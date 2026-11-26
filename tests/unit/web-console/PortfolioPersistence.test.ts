@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRealManagerSuite } from '../../helpers/di-mocks.js';
 import { ManagerBackedPortfolioElementStore } from '../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
-import { CONSOLE_PORTFOLIO_ELEMENT_TYPES, PortfolioElementVersionConflictError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
+import { CONSOLE_PORTFOLIO_ELEMENT_TYPES, PortfolioElementRenameUnsupportedError, PortfolioElementVersionConflictError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
 
 const USER_ID = '00000000-0000-4000-8000-000000000001';
 const NOW = new Date('2026-09-28T00:00:00Z');
@@ -16,9 +16,9 @@ afterEach(async () => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture() {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-persistence-'));
-  directories.push(directory);
+function fixture(existingDirectory?: string) {
+  const directory = existingDirectory ?? fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-persistence-'));
+  if (!existingDirectory) directories.push(directory);
   const suite = createRealManagerSuite(directory);
   const managers = { personas: suite.personaManager, skills: suite.skillManager, templates: suite.templateManager,
     agents: suite.agentManager, memories: suite.memoryManager, ensembles: suite.ensembleManager };
@@ -31,12 +31,35 @@ describe.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('portfolio persistence: %s', type
     metadata: { description: 'Persistence example', goal: 'Assist carefully', elements: [], instructions: 'Apply careful review.' },
     tags: ['original'], content: 'Original reference body', now: NOW };
 
-  it('honors exclusive create when another writer wins after the existence check', async () => {
+  it.each(['Renamed Element', null])('refuses rename to %s atomically while ordinary edits still work', async displayName => {
     const { store, managers } = fixture();
+    const created = await store.create({ ...input, name: 'original-name', displayName: 'Original Name' });
+    const before = await store.findByName(USER_ID, type, created.canonicalName);
+    const rawBefore = (await managers[type].findForUpdate(created.canonicalName))?.content;
+    const allBefore = await store.listByUser(USER_ID);
+    await expect(store.update({ userId: USER_ID, type, canonicalName: created.canonicalName,
+      expectedContentHash: created.contentHash, displayName, tags: ['should-not-write'], now: NOW,
+    })).rejects.toBeInstanceOf(PortfolioElementRenameUnsupportedError);
+    expect(await store.findByName(USER_ID, type, created.canonicalName)).toMatchObject({
+      name: before!.name, content: before!.content, contentHash: before!.contentHash, tags: before!.tags });
+    expect((await managers[type].findForUpdate(created.canonicalName))?.content).toBe(rawBefore);
+    const allAfter = await store.listByUser(USER_ID);
+    expect(allAfter.complete).toBe(true);
+    expect(allAfter.items.map(item => item.name)).toEqual(allBefore.items.map(item => item.name));
+    expect(await store.findByName(USER_ID, type, 'renamed-element')).toBeNull();
+    const updated = await store.update({ userId: USER_ID, type, canonicalName: created.canonicalName,
+      expectedContentHash: before!.contentHash, tags: ['ordinary-edit'], now: NOW });
+    expect(updated?.tags).toEqual(['ordinary-edit']);
+  });
+
+  it('honors exclusive create when another writer wins after the existence check', async () => {
+    const { store, managers, directory } = fixture();
+    // A separate lock owner models a writer outside this process's name mutex.
+    const winner = fixture(directory).store;
     const manager = managers[type];
     const original = manager.save.bind(manager);
     jest.spyOn(manager, 'save').mockImplementationOnce(async (...args) => {
-      await store.create({ ...input, tags: ['winner'] });
+      await winner.create({ ...input, tags: ['winner'] });
       return original(...args);
     });
     await expect(store.create(input)).rejects.toThrow(/already exists/i);
@@ -135,4 +158,31 @@ it('preserves a same-path recreation against a stale guarded update', async () =
   expect(raw).not.toContain('Stale update');
   expect(raw).toContain('Replacement reference');
   expect((await store.listByUser(USER_ID, { type: 'skills' })).items).toHaveLength(1);
+});
+
+it.each([['one', 'two'], ['alpha', 'alternate']])('lists same-name files %s and %s distinctly without a second storage resolution', async (first, second) => {
+  const { directory, managers, store } = fixture();
+  fs.mkdirSync(path.join(directory, 'personas'), {recursive: true});
+  for (const tag of [first, second]) fs.writeFileSync(path.join(directory, 'personas', `${tag}.md`),
+    `---\nname: Alpha\ndescription: Same name fixture\ntags: [${tag}]\n---\nBody ${tag}`);
+  const guarded = jest.spyOn(managers.personas, 'findForUpdate');
+  const report = await store.listByUser(USER_ID, {type: 'personas'});
+  expect(report.failures).toEqual([]);
+  expect(report.items.map(item => item.tags).sort()).toEqual([[first], [second]].sort());
+  expect(report.items.every(item => item.contentHash === undefined)).toBe(true);
+  expect(guarded).not.toHaveBeenCalled();
+});
+
+it('keeps a readable non-skill summary when storage becomes unreadable after discovery', async () => {
+  const {store, managers, directory} = fixture();
+  const manager = managers.personas;
+  const element = await manager.importElement('---\nname: Available\ndescription: Fixture\n---\nBody');
+  await manager.save(element, 'available.md');
+  const report = await manager.listReport();
+  fs.unlinkSync(path.join(directory, 'personas', 'available.md'));
+  jest.spyOn(manager, 'listReport').mockResolvedValue(report);
+  const listed = await store.listByUser(USER_ID, {type: 'personas'});
+  expect(listed.complete).toBe(true);
+  expect(listed.items).toMatchObject([{name: 'Available'}]);
+  expect(listed.failures).toEqual([]);
 });

@@ -267,6 +267,8 @@ export class PersonaElement extends BaseElement implements IElement {
         gatekeeper: sanitizeGatekeeperPolicy((metadata as any).gatekeeper, metadata.name || 'unknown', 'persona', metadata as unknown as Record<string, unknown>),
       };
 
+      this.importDefinitionExtensions(parsed.data.extensions);
+
       // Dual-field loading: detect v2 format (instructions in YAML frontmatter)
       const bodyText = parsed.content.trim();
       if (metadata.instructions) {

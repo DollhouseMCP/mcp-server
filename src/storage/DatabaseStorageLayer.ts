@@ -13,7 +13,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { and, eq, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
 import { withUserContext } from '../database/rls.js';
 import { elements } from '../database/schema/elements.js';
@@ -188,12 +188,12 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
     values: ElementWriteValues,
     options?: WriteContentOptions,
   ): Promise<ElementIdRow[]> {
+    this.validateConditionalWrite(options);
     if (options?.expectedIdentity) {
-      return this.updateExpectedElementRow(tx, values, options.expectedIdentity, options.expectedStorageRevision);
+      return this.updateExpectedElementRow(tx, values, options.expectedIdentity, options.expectedStorageRevision, options.saveAttempt);
     }
-    if (options?.expectedStorageRevision !== undefined) throw new Error('A guarded revision requires row identity');
     if (options?.exclusive) {
-      return this.insertElementRowExclusive(tx, values, options.elementLabel);
+      return this.insertElementRowExclusive(tx, values, options.elementLabel, options.saveAttempt);
     }
     return tx
       .insert(elements)
@@ -210,41 +210,22 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
     values: ElementWriteValues,
     expected: NonNullable<WriteContentOptions['expectedIdentity']>,
     revision?: string,
+    saveAttempt?: WriteContentOptions['saveAttempt'],
   ): Promise<ElementIdRow[]> {
-    if (revision !== undefined && (!/^[1-9]\d{0,18}$/u.test(revision) || BigInt(revision) > 9223372036854775807n)) {
-      throw new Error('Invalid guarded storage revision');
-    }
     if (expected.name !== values.name) {
+      if (saveAttempt) saveAttempt.refusedBeforeWrite = true;
       throw this.createStaleWriteError(values.elementType, values.name, expected);
     }
-    const rows = await tx
-      .update(elements)
-      .set(this.buildElementUpdateSet(values))
-      .where(and(
-        eq(elements.userId, values.userId),
-        eq(elements.elementType, values.elementType),
-        eq(elements.id, expected.id),
-        eq(elements.name, expected.name),
-        revision === undefined ? undefined : eq(elements.storageRevision, BigInt(revision)),
-      ))
-      .returning({ id: elements.id });
-    if (rows.length !== 1) {
-      if (revision !== undefined) {
-        const current = await tx.select({ id: elements.id }).from(elements).where(and(
-          eq(elements.id, expected.id), eq(elements.userId, values.userId),
-          eq(elements.elementType, values.elementType), eq(elements.name, expected.name),
-        )).limit(1);
-        if (current.length) throw Object.assign(new Error('Element content changed before guarded save'), { code: 'ECONTENTCONFLICT' });
-      }
-      throw this.createStaleWriteError(values.elementType, values.name, expected);
-    }
-    return rows;
+    return this.updateConditionalRow(tx, values.elementType, values.userId, this.buildElementUpdateSet(values),
+      { expectedIdentity: expected, expectedStorageRevision: revision, saveAttempt },
+      () => this.createStaleWriteError(values.elementType, values.name, expected));
   }
 
   private async insertElementRowExclusive(
     tx: DrizzleTx,
     values: ElementWriteValues,
     elementLabel?: string,
+    saveAttempt?: WriteContentOptions['saveAttempt'],
   ): Promise<ElementIdRow[]> {
     // Atomic create-or-fail — mirrors file-mode createFileExclusive semantics.
     // Unique index on (user_id, element_type, name) raises 23505 on duplicate.
@@ -252,6 +233,7 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
       return await tx.insert(elements).values(values).returning({ id: elements.id });
     } catch (error) {
       if (isUniqueViolation(error)) {
+        if (saveAttempt) saveAttempt.refusedBeforeWrite = true;
         const label = elementLabel ?? capitalize(values.elementType);
         const conflict = new Error(`${label} '${values.name}' already exists`) as NodeJS.ErrnoException;
         conflict.code = 'EEXIST';

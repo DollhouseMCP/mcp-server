@@ -1,6 +1,7 @@
 import { sanitizeStorageError } from '../storage/StorageScanError.js';
 import { promises as fs, Stats } from 'node:fs';
 import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { FileLockManager, type WrittenFileVersion } from '../security/fileLockManager.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { logger } from '../utils/logger.js';
@@ -428,19 +429,23 @@ export class FileOperationsService implements IFileOperationsService {
         throw new Error(`Content exceeds maximum size of ${maxSize} bytes`);
       }
 
-      // Use 'wx' flag for atomic creation - fails if file already exists
-      // This prevents TOCTOU race conditions
-      const fileHandle = options.mode === undefined
-        ? await fs.open(validatedPath, 'wx')
-        : await fs.open(validatedPath, 'wx', options.mode);
+      const temporary = await this.enforceWriteAllowlist(
+        path.join(path.dirname(validatedPath), `.${path.basename(validatedPath)}.${randomUUID()}.tmp`),
+        'createFileExclusive:temporary',
+      );
+      let ownsTemporary = false;
       try {
-        await fileHandle.writeFile(content, { encoding: options.encoding ?? 'utf-8' });
-        if (options.onWritten) {
-          const written = await fileHandle.stat();
-          options.onWritten({ mtimeMs: written.mtimeMs, sizeBytes: written.size });
-        }
+        const staged = await this.writeExclusiveBytes(temporary, content, options, () => { ownsTemporary = true; });
+        const written = await this.publishExclusiveStage(temporary, validatedPath, content, options, staged);
+        if (written === false) return false;
+        if (written) options.onWritten?.(written);
       } finally {
-        await fileHandle.close();
+        if (ownsTemporary) {
+          try { await fs.unlink(temporary); }
+          catch (cause) {
+            if (!isAbsentPathError(cause)) logger.warn('Could not remove exclusive-create temporary file', { temporary, cause });
+          }
+        }
       }
 
       SecurityMonitor.logSecurityEvent({
@@ -452,12 +457,51 @@ export class FileOperationsService implements IFileOperationsService {
 
       return true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-        // File already exists - this is expected in race condition scenarios
-        return false;
-      }
       logger.error(`Failed to create file exclusively: ${filePath}`, error);
       throw error;
+    }
+  }
+
+  private async publishExclusiveStage(temporary: string, filePath: string, content: string,
+    options: FileCreateOptions, staged: WrittenFileVersion | undefined): Promise<WrittenFileVersion | undefined | false> {
+    try {
+      await fs.link(temporary, filePath);
+      return staged;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') return false;
+      if (!['EPERM', 'ENOTSUP', 'ENOSYS'].includes(code ?? '')) throw cause;
+    }
+    logger.warn('Hard links unavailable; exclusive create uses direct publication', { filePath });
+    return this.writeExclusiveFallback(filePath, content, options);
+  }
+
+  private async writeExclusiveFallback(filePath: string, content: string,
+    options: FileCreateOptions): Promise<WrittenFileVersion | undefined | false> {
+    let opened = false;
+    try {
+      return await this.writeExclusiveBytes(filePath, content, options, () => { opened = true; });
+    } catch (cause) {
+      // Only a refused wx open proves that this attempt never published a destination.
+      if (!opened && (cause as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      logger.warn('Failed direct exclusive write; destination left in place', { filePath, cause });
+      throw cause;
+    }
+  }
+
+  private async writeExclusiveBytes(filePath: string, content: string, options: FileCreateOptions,
+    onOpened?: () => void): Promise<WrittenFileVersion | undefined> {
+    const handle = options.mode === undefined
+      ? await fs.open(filePath, 'wx')
+      : await fs.open(filePath, 'wx', options.mode);
+    try {
+      onOpened?.();
+      await handle.writeFile(content, { encoding: options.encoding ?? 'utf-8' });
+      if (!options.onWritten) return undefined;
+      const written = await handle.stat();
+      return { mtimeMs: written.mtimeMs, sizeBytes: written.size };
+    } finally {
+      await handle.close();
     }
   }
 

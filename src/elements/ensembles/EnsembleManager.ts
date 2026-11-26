@@ -607,10 +607,11 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     // Use SerializationService for frontmatter creation
     // Use CORE_SCHEMA to support numbers (priority) and booleans (allowNested)
     const body = element.content || this.buildDefaultBody(element);
-    return Promise.resolve(this.serializationService.createFrontmatter(frontmatter, body, {
+    return Promise.resolve(this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(frontmatter, { strategy: 'remove-both' }),
+        ...element.persistedExtensionFields() }, body, {
       method: 'manual',
       schema: 'json',  // Fix #914: standardize on JSON schema across all managers
-      cleanMetadata: true,  // Fix #913: standardize across all managers
+      cleanMetadata: false,  // Fix #913: standardize across all managers
       cleaningStrategy: 'remove-both',
       sortKeys: true,
       lineWidth: 100,
@@ -680,6 +681,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
 
       // Create ensemble
       const ensemble = this.createElement(metadata, content);
+      ensemble.importDefinitionExtensions(parsed.extensions);
 
       // Log successful import
       SecurityMonitor.logSecurityEvent({
@@ -714,7 +716,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     format: 'json' | 'yaml' | 'markdown' = 'markdown'
   ): Promise<string> {
     if (format === 'json') {
-      return element.serializeToJSON();
+      return JSON.stringify(element.definitionExportData(JSON.parse(element.serializeToJSON())), null, 2);
     }
 
     // For YAML and Markdown, use the same format (frontmatter + content)
@@ -863,13 +865,18 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
   /**
    * Override save to validate before persisting
    */
-  override async save(element: Ensemble, filePath: string, options?: ElementSaveOptions): Promise<void> {
+  protected override beforeSourceSave(element: Ensemble): Promise<void> {
     // Validate ensemble before saving
     const validationResult = this.validate(element);
     if (!validationResult.valid) {
       const errors = validationResult.errors?.map(e => e.message).join(', ') || 'Unknown validation error';
       throw new Error(`Cannot save invalid ensemble: ${errors}`);
     }
+    return Promise.resolve();
+  }
+
+  override async save(element: Ensemble, filePath: string, options?: ElementSaveOptions): Promise<void> {
+    await this.beforeSourceSave(element);
 
     // Call base implementation
     await super.save(element, filePath, options);

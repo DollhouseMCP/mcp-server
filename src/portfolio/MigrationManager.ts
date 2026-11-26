@@ -1,8 +1,10 @@
+import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 /**
  * Migration Manager - Handles migration from legacy structure to portfolio structure
  */
 
 import * as path from 'node:path';
+import type { ElementManagerLookup } from '../elements/ElementManagerLookup.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
 import { PortfolioManager } from './PortfolioManager.js';
 import { ElementType } from './types.js';
@@ -13,11 +15,14 @@ import { FileLockManager } from '../security/fileLockManager.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { FileOperationsService } from '../services/FileOperationsService.js';
 import { SECURITY_LIMITS } from '../security/constants.js';
+import { SecureYamlParser } from '../security/secureYamlParser.js';
+import yaml from 'js-yaml';
 
 export interface MigrationResult {
   success: boolean;
   migratedCount: number;
   errors: string[];
+  warnings?: string[];
   backedUp: boolean;
   backupPath?: string;
 }
@@ -26,27 +31,18 @@ export class MigrationManager {
   private readonly portfolioManager: PortfolioManager;
   private readonly fileLockManager: FileLockManager;
   private readonly fileOperations: FileOperationsService;
-  /**
-   * Phase 4.5 follow-up: optional storage-layer factory. When present AND
-   * the factory produces a writable (database-backed) layer, `migratePersona`
-   * writes through it instead of the legacy filesystem path. Narrow scope —
-   * this migration only fires for legacy v1→v2 deployments where
-   * `hasLegacyPersonas() && !portfolioExists()`. Fresh DB-mode containerized
-   * deployments never hit this path, but rounding out the cluster keeps the
-   * storage-layer routing pattern consistent across all element-write sites.
-   */
-  private readonly storageLayerFactory?: import('../storage/IStorageLayerFactory.js').IStorageLayerFactory;
+  private readonly managerLookup: ElementManagerLookup;
 
   constructor(
     portfolioManager: PortfolioManager,
     fileLockManager: FileLockManager,
     fileOperationsService: FileOperationsService,
-    storageLayerFactory?: import('../storage/IStorageLayerFactory.js').IStorageLayerFactory,
+    managerLookup: ElementManagerLookup,
   ) {
     this.portfolioManager = portfolioManager;
     this.fileLockManager = fileLockManager;
     this.fileOperations = fileOperationsService;
-    this.storageLayerFactory = storageLayerFactory;
+    this.managerLookup = managerLookup;
   }
   
   /**
@@ -116,7 +112,12 @@ export class MigrationManager {
       // Migrate each persona
       await visitSequentially(personaFiles.values(), async file => {
         try {
-          await this.migratePersona(file);
+          try { await this.migratePersona(file); }
+          catch (error) {
+            if (!(error instanceof DefinitionCommittedReadbackError)) throw error;
+            result.warnings ??= [];
+            result.warnings.push(`Warning: ${file}: ${error.message}`);
+          }
           result.migratedCount++;
           
           // SECURITY FIX: DMCP-SEC-006 - Log each successful migration for audit trail
@@ -283,35 +284,15 @@ export class MigrationManager {
     
     const validatedContent = validationResult.sanitizedContent || normalizedContent;
 
-    // Phase 4.5 follow-up: when a storage-layer factory is wired AND it
-    // produces a writable layer, persist through it instead of the legacy
-    // filesystem write. Without this, DB-mode operators upgrading from v1
-    // would have their migrated personas land on the per-user portfolio
-    // dir (filesystem) instead of in Postgres. Narrow path but rounds out
-    // the cluster.
-    const { persistElementViaFactory } = await import('../storage/persistElementViaFactory.js');
-    const elementDir = path.dirname(newPath);
-    const elementName = path.basename(normalizedFilename, path.extname(normalizedFilename));
-    const persistedViaStorageLayer = await persistElementViaFactory(
-      this.storageLayerFactory,
-      ElementType.PERSONA,
-      elementName,
-      validatedContent,
-      { elementDir, fileExtension: path.extname(normalizedFilename) || '.md', scanCooldownMs: 0 },
-      { exclusive: false },
-    );
-
-    if (!persistedViaStorageLayer) {
-      // SECURITY FIX: Replace direct write with atomic operation
-      // FIXED: Race condition vulnerability in file writes during migration
-      // Original issue: Line 147 used non-atomic fs.writeFile operation
-      // Security impact: Race conditions could cause data corruption or partial writes
-      // Fix: Replaced with FileOperationsService.writeFile for guaranteed atomicity
-      await this.fileOperations.writeFile(newPath, validatedContent, {
-        source: 'MigrationManager.migratePersona'
-      });
+    let readbackFailure: DefinitionCommittedReadbackError | undefined;
+    try {
+      await this.managerLookup.managerFor(ElementType.PERSONA).writeDefinitionContent(this.preparePersonaDefinition(validatedContent, normalizedFilename),
+        { kind: 'create', path: normalizedFilename });
+    } catch (error) {
+      if (!(error instanceof DefinitionCommittedReadbackError)) throw error;
+      readbackFailure = error;
     }
-    
+
     // SECURITY FIX: DMCP-SEC-006 - Log file operations for security audit trail
     SecurityMonitor.logSecurityEvent({
       type: 'FILE_COPIED',
@@ -330,8 +311,18 @@ export class MigrationManager {
     });
     
     logger.debug(`[MigrationManager] Migrated: ${filename}`);
+    if (readbackFailure) throw readbackFailure;
   }
   
+  private preparePersonaDefinition(content: string, filename: string): string {
+    const parsed = SecureYamlParser.safeMatter(content);
+    if (typeof parsed.data.name === 'string' && parsed.data.name.trim()) return content;
+    // Legacy body-only personas took their identity from their filename.
+    const metadata = { ...parsed.data, name: path.basename(filename, path.extname(filename)),
+      description: parsed.data.description ?? 'Migrated legacy persona' };
+    return `---\n${yaml.dump(metadata, { schema: yaml.JSON_SCHEMA })}---\n${parsed.content}`;
+  }
+
   /**
    * Create backup of legacy personas
    */

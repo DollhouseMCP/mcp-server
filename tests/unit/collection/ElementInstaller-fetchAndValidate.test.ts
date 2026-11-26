@@ -10,8 +10,11 @@ import { createTestFileOperationsService } from '../../helpers/di-mocks.js';
 import type { ElementManagerLookup } from '../../../src/elements/ElementManagerLookup.js';
 
 /** Every type's manager certifies the requested name absent. */
-function absentManagerLookup(): ElementManagerLookup {
-  return { managerFor: () => ({ findByName: async () => undefined }) } as unknown as ElementManagerLookup;
+function absentManagerLookup(directory = TEST_PORTFOLIO_DIR): ElementManagerLookup {
+  return { managerFor: () => ({ findByName: async () => undefined,
+    writeDefinitionContent: async (content: string, write: { path: string }) =>
+      fs.writeFile(path.join(directory, write.path), content, { flag: 'wx' }),
+  }) } as unknown as ElementManagerLookup;
 }
 
 const TEST_PORTFOLIO_DIR = path.join(os.tmpdir(), 'fetch-and-validate-portfolio');
@@ -214,7 +217,7 @@ describe('ElementInstaller.installContent (all six element types)', () => {
     const mockPortfolioManager = { getElementDir: jest.fn(() => portfolioDir) } as any;
     installer = new ElementInstaller(mockGitHubClient, {
       portfolioManager: mockPortfolioManager,
-      managerLookup: absentManagerLookup(),
+      managerLookup: absentManagerLookup(portfolioDir),
       unifiedIndexManager: { search: jest.fn() } as unknown as UnifiedIndexManager,
       fileOperations: createTestFileOperationsService(),
     });

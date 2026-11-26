@@ -1,3 +1,4 @@
+import { AsyncKeyedLock } from '../utils/AsyncKeyedLock.js';
 import { logger } from '../utils/logger.js';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -28,6 +29,13 @@ export interface WrittenFileVersion {
 }
 
 export class FileLockManager {
+  private readonly nameLocks = new AsyncKeyedLock();
+
+  /** Serialize name availability checks together with their publication. */
+  withNameLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    return this.nameLocks.runExclusive(key, operation);
+  }
+
   // Map of resource identifiers to their lock promises
   private readonly locks = new Map<string, Promise<any>>();
 

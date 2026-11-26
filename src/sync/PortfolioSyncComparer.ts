@@ -9,6 +9,7 @@
 
 import { ElementType } from '../portfolio/types.js';
 import { GitHubIndexEntry } from '../portfolio/GitHubPortfolioIndexer.js';
+import { collectionFailuresForName, type CollectionReport } from '../elements/base/CollectionReport.js';
 import { logger } from '../utils/logger.js';
 
 export type SyncMode = 'additive' | 'mirror' | 'backup';
@@ -20,10 +21,19 @@ export interface SyncAction {
   action: 'add' | 'update' | 'delete' | 'skip';
   reason?: string;
   localSha?: string;
+  localName?: string;
+  localReference?: string;
   remoteSha?: string;
 }
 
+export interface LocalSyncFailure {
+  readonly type: ElementType;
+  readonly reference?: string;
+  readonly reason: string;
+}
+
 export interface SyncActions {
+  localFailures?: readonly LocalSyncFailure[];
   toAdd: SyncAction[];
   toUpdate: SyncAction[];
   toDelete: SyncAction[];
@@ -37,7 +47,8 @@ export class PortfolioSyncComparer {
   compareElements(
     githubElements: Map<ElementType, GitHubIndexEntry[]>,
     localElements: Map<ElementType, any[]>,
-    mode: SyncMode
+    mode: SyncMode,
+    localReports: ReadonlyMap<ElementType, CollectionReport<unknown>> = new Map(),
   ): SyncActions {
     const actions: SyncActions = {
       toAdd: [],
@@ -71,6 +82,8 @@ export class PortfolioSyncComparer {
       );
     }
 
+    this.excludeUncertifiedActions(actions, localReports);
+
     logger.info('Comparison complete', {
       toAdd: actions.toAdd.length,
       toUpdate: actions.toUpdate.length,
@@ -79,6 +92,33 @@ export class PortfolioSyncComparer {
     });
 
     return actions;
+  }
+
+  /** Keep incompleteness separate from ordinary up-to-date skips. */
+  private excludeUncertifiedActions(actions: SyncActions, reports: ReadonlyMap<ElementType, CollectionReport<unknown>>): void {
+    const failures: LocalSyncFailure[] = [];
+    for (const [type, report] of reports) {
+      for (const failure of report.failures) failures.push({type, reference: failure.reference, reason: failure.error.failures[0]?.reason ?? failure.error.message});
+      if (report.authoritative === false || (!report.complete && report.failures.length === 0)) {
+        failures.push({type, reason: 'Element index is not authoritative'});
+      }
+    }
+    if (failures.length === 0) return;
+    actions.localFailures = failures;
+    const blocked: SyncAction[] = [];
+    for (const bucket of ['toAdd', 'toUpdate', 'toDelete', 'toSkip'] as const) {
+      actions[bucket] = actions[bucket].filter(action => {
+        const report = reports.get(action.type);
+        if (!report) return true;
+        const holding = [...collectionFailuresForName(report, action.name),
+          ...collectionFailuresForName(report, action.localName ?? action.name)];
+        if (!holding.length) return true;
+        const references = [...new Set(holding.map(f => `${action.type}/${f.reference || 'collection'}`))];
+        blocked.push({...action, action: 'skip', reason: `local definition unreadable: ${references.join(', ')}`});
+        return false;
+      });
+    }
+    actions.toSkip.push(...blocked);
   }
 
   /**
@@ -119,6 +159,8 @@ export class PortfolioSyncComparer {
           name: githubElement.name,
           path: githubElement.path,
           action: 'update',
+          localName: localElement.name || localElement.metadata?.name,
+          localReference: localElement.filePath || localElement.filename,
           reason: mode === 'backup' ? 'backup mode' : 'newer on GitHub',
           localSha: localElement.sha,
           remoteSha: githubElement.sha
@@ -145,7 +187,9 @@ export class PortfolioSyncComparer {
           actions.toDelete.push({
             type,
             name: localElement.name || localElement.metadata?.name || name,
-            path: `${type}/${name}.md`,
+            path: localElement.filePath || localElement.filename,
+            localName: localElement.name || localElement.metadata?.name || name,
+            localReference: localElement.filePath || localElement.filename,
             action: 'delete',
             reason: 'not on GitHub',
             localSha: localElement.sha

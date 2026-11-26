@@ -24,6 +24,7 @@ export interface IElement {
   // Features
   references?: Reference[];
   extensions?: Record<string, any>;
+  importDefinitionExtensions?(value: unknown): void;
   ratings?: ElementRatings;
   
   // Core operations

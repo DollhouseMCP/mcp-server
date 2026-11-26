@@ -171,7 +171,8 @@ export class ElementListOperations<T extends IElement> {
       const snapshot = await this.storageLayer.readCollection(options);
       this.evictChanged(snapshot.diff);
       const failures = this.snapshotFailures(snapshot);
-      const report = { items: snapshot.entries, failures, complete: failures.length === 0 };
+      const report = { items: snapshot.entries, failures, complete: snapshot.complete && failures.length === 0,
+        authoritative: snapshot.authoritative };
       return { ...report, items: collectionSurvivors(report, entry => entry.name) };
     } catch (cause) {
       return { items: [], failures: [{ error: this.readFailure(cause) }], complete: false };

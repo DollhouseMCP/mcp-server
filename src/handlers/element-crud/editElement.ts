@@ -122,6 +122,7 @@ const FIELD_TYPE_RULES: Partial<Record<string, {
   // elements handled separately by validateAndNormalizeEnsembleElements (accepts dict too)
 
   // Object fields
+  extensions: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v) },
   goal: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.AGENT] },
   autonomy: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.AGENT] },
   resilience: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.AGENT] },
@@ -168,7 +169,7 @@ function validateFieldTypes(
   const errors: string[] = [];
 
   for (const [field, value] of Object.entries(input)) {
-    if (value === undefined || value === null) continue;
+    if (value === undefined || (value === null && field !== 'extensions')) continue;
 
     const rule = FIELD_TYPE_RULES[field];
     if (!rule) continue;
@@ -177,11 +178,16 @@ function validateFieldTypes(
     if (rule.elementTypes && !rule.elementTypes.includes(elementType)) continue;
 
     if (!rule.check(value)) {
-      errors.push(`Field '${field}' expects ${rule.expected}, got ${Array.isArray(value) ? 'array' : typeof value}`);
+      errors.push(`Field '${field}' expects ${rule.expected}, got ${editFieldValueType(value)}`);
     }
   }
 
   return errors;
+}
+
+function editFieldValueType(value: unknown): string {
+  if (value === null) return 'null';
+  return Array.isArray(value) ? 'array' : typeof value;
 }
 
 // Merge options for secure deep merging
@@ -616,7 +622,8 @@ function collectUnknownEditProperties(
   normalizedType: ElementType,
   input: Record<string, unknown>
 ): ReturnType<typeof detectUnknownMetadataProperties> {
-  const warnings = detectUnknownMetadataProperties(normalizedType, input);
+  const { extensions: _extensions, ...metadataInput } = input;
+  const warnings = detectUnknownMetadataProperties(normalizedType, metadataInput);
   if (input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)) {
     warnings.push(...detectUnknownMetadataProperties(
       normalizedType,
@@ -775,6 +782,18 @@ async function buildElementUpdate(
   return plan;
 }
 
+function applyTextFieldUpdate(key: string, value: unknown, state: EditRoutingState): boolean {
+  if (key === 'instructions' && typeof value === 'string') {
+    applyInstructionsUpdate(value, state.normalizedType, state.element);
+    return true;
+  }
+  if (key === 'content' && typeof value === 'string') {
+    applyContentUpdate(value, state.normalizedType, state.element);
+    return true;
+  }
+  return false;
+}
+
 async function routeEditField(
   key: string,
   value: unknown,
@@ -783,6 +802,10 @@ async function routeEditField(
   if (state.metadataFields.has(key) && !SPECIAL_ROUTE_FIELDS.has(key)) {
     const metadata = ensureUpdateMetadata(state.updateObject);
     metadata[key] = value;
+    return { applied: true };
+  }
+  if (key === 'extensions') {
+    state.updateObject.extensions = value;
     return { applied: true };
   }
   if (key === 'elements' && state.normalizedType === ElementType.ENSEMBLE) {
@@ -799,12 +822,7 @@ async function routeEditField(
     const updateError = await routeNestedMetadata(value as Record<string, unknown>, state);
     return updateError ? { applied: true, error: updateError } : { applied: true };
   }
-  if (key === 'instructions' && typeof value === 'string') {
-    applyInstructionsUpdate(value, state.normalizedType, state.element);
-    return { applied: true };
-  }
-  if (key === 'content' && typeof value === 'string') {
-    applyContentUpdate(value, state.normalizedType, state.element);
+  if (applyTextFieldUpdate(key, value, state)) {
     return { applied: true };
   }
   if (SPECIAL_ROUTE_FIELDS.has(key)) {
@@ -900,9 +918,16 @@ function applyMergedElementUpdate(
     return `Description length validation failed:\n${formattedErrors}`;
   }
   for (const [key, value] of Object.entries(mergedData)) {
-    if (key !== 'metadata') {
+    if (key !== 'metadata' && !(key === 'extensions' && element instanceof BaseElement)) {
       element[key] = value;
     }
+  }
+  if (element instanceof BaseElement && Object.hasOwn(updateObject, 'extensions')) {
+    element.importDefinitionExtensions(deepMerge(
+      element.definitionExtensionsForWrite() ?? {},
+      updateObject.extensions as Record<string, unknown>,
+      MERGE_OPTIONS
+    ));
   }
   if (mergedData.metadata && element.metadata) {
     element.metadata = deepMerge(

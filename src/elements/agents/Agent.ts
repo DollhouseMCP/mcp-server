@@ -67,6 +67,21 @@ interface AgentLiveSnapshot {
 }
 
 export class Agent extends BaseElement implements IElement {
+  protected override computedExtensionFields(): Record<string, unknown> {
+    return { instructions: this.instructions };
+  }
+
+  public override definitionExportData(data: Record<string, unknown> = {}): ReturnType<BaseElement['definitionExportData']> {
+    const exported = super.definitionExportData(data);
+    const ruleEngineConfig = this.extensions?.ruleEngineConfig;
+    return ruleEngineConfig === undefined ? exported
+      : { ...exported, metadata: { ...exported.metadata, ruleEngineConfig } as AgentMetadata };
+  }
+
+  protected override definitionTextFields(): Record<string, unknown> {
+    return { instructions: this.instructions, content: this.content };
+  }
+
   public declare metadata: AgentMetadata;
   // instructions and content inherited from BaseElement (v2.0 dual-field architecture)
   private state: AgentState;

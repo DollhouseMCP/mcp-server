@@ -15,6 +15,17 @@ export interface CollectionReport<T> {
   readonly items: T[];
   readonly failures: CollectionFailure[];
   readonly complete: boolean;
+  /** Discovery authority is independent of individual unreadable records. */
+  readonly authoritative?: boolean;
+}
+
+/** Failed records that prevent certifying this name, using storage-owned folded/slug evidence. */
+export function collectionFailuresForName(report: CollectionReport<unknown>, name: string): CollectionFailure[] {
+  if (report.authoritative === false || (!report.complete && report.failures.length === 0)) {
+    return [{ error: new ElementIndeterminateError('Element index is not authoritative') }, ...report.failures];
+  }
+  return report.failures.filter(failure => !failure.reference || couldHoldElementName(failure.reference,
+    failure.candidateNames ?? (failure.elementName ? [failure.elementName] : []), name));
 }
 
 /** Client-facing diagnostics deliberately omit Error instances and causes. */

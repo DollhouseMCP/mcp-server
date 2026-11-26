@@ -44,6 +44,8 @@ describe('list report decoration on files', () => {
         },
         import: async () => expect(await handler['postImportListingNotice']()).toBe('Total personas: 2'),
         console: async () => {
+          await suite.personaManager.save(persona, 'listed-persona-id.md');
+          await suite.personaManager.save(existing, 'kept.md');
           const store = new ManagerBackedPortfolioElementStore({ managers: {
             personas: suite.personaManager, skills: suite.skillManager, templates: suite.templateManager,
             agents: suite.agentManager, memories: suite.memoryManager, ensembles: suite.ensembleManager,

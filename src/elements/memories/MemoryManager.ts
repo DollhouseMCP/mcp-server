@@ -1,3 +1,4 @@
+import type { DefinitionSourceFrame } from '../base/ElementPersister.js';
 import { storageReferenceFromPath } from '../../storage/StorageReference.js';
 /**
  * MemoryManager - Implementation of IElementManager for Memory elements
@@ -22,12 +23,12 @@ import type { MemoryHeadUpdateAdapter, MemoryUpdateCandidate, PendingMemoryUpdat
 import type { ElementValidationResult } from '../../types/elements/IElement.js';
 import { ElementType } from '../../portfolio/types.js';
 import { toSingularLabel } from '../../utils/elementTypeNormalization.js';
-import type { ElementManagerDeps } from '../base/BaseElementManager.js';
+import type { ElementManagerDeps, ElementUpdateTarget } from '../base/BaseElementManager.js';
 import { BaseElementManager } from '../base/BaseElementManager.js';
 import {
   STORAGE_LAYER_CONFIG
 } from '../../config/performance-constants.js';
-import { isWritableStorageLayer, type ElementSaveOptions, type UnindexedEntry } from '../../storage/IStorageLayer.js';
+import { isWritableStorageLayer, type ElementSaveOptions, type SaveAttemptWitness, type UnindexedEntry } from '../../storage/IStorageLayer.js';
 import { ELEMENT_FILE_EXTENSIONS, acceptedExtensions, canonicalElementName } from '../../storage/ElementNameKeys.js';
 import { markContentRejection } from '../../security/contentRejection.js';
 import { callerNamesOf, certifyNamedCandidate } from '../base/ElementNameEvidence.js';
@@ -48,7 +49,7 @@ import { LRUCache } from '../../cache/LRUCache.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { logger } from '../../utils/logger.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
-import { SecureYamlParser } from '../../security/secureYamlParser.js';
+import { SecureYamlParser, hasFrontmatterFraming, matchFrontmatterFrame } from '../../security/secureYamlParser.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { MEMORY_CONSTANTS, MEMORY_SECURITY_EVENTS, SEED_MEMORY_FILENAME, DEFAULT_MEMORY_NAME } from './constants.js';
 import { validateMemoryControlFields } from './memoryYamlValidation.js';
@@ -123,6 +124,7 @@ type GuardedMemoryRead = Readonly<{memory: Memory; content: string; locator: str
 type MemoryWritePhase = 'not-started' | 'started' | 'known-committed';
 interface MemoryWriteAttempt {
   phase: MemoryWritePhase;
+  saveAttempt?: SaveAttemptWitness;
 }
 
 export class MemoryManager extends BaseElementManager<Memory> {
@@ -380,6 +382,20 @@ export class MemoryManager extends BaseElementManager<Memory> {
    *
    * This is the INPUT counterpart to serializeElement() (OUTPUT).
    */
+  protected override sourceDefinitionName(data: Record<string, unknown>): unknown {
+    const metadata = data.metadata && typeof data.metadata === 'object' ? data.metadata as Record<string, unknown> : data;
+    return metadata.name;
+  }
+
+  protected override validateSourceMetadata(raw: Record<string, unknown>): void {
+    if (!validateMemoryControlFields(raw)) throw new Error('Invalid memory source control fields');
+  }
+
+  protected override definitionSourceFrame(content: string): DefinitionSourceFrame {
+    return { metadata: hasFrontmatterFraming(content) ? matchFrontmatterFrame(content)?.frontmatter ?? '' : content,
+      maxSourceLength: MEMORY_CONSTANTS.MAX_YAML_SIZE, maxMetadataLength: MEMORY_CONSTANTS.MAX_YAML_SIZE };
+  }
+
   protected override parseContent(content: string): { data: Record<string, unknown>; content: string } {
     if (content.length > MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE) {
       throw markContentRejection(new Error('Memory exceeds the bounded legacy recovery read limit'));
@@ -488,14 +504,14 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // Load saved entries if present (from pure YAML entries array)
     const entries = parsedData.data.entries;
     if (Array.isArray(entries) && entries.length > 0) {
-      memory.deserialize(JSON.stringify({
+      memory.deserializeRuntimeState(JSON.stringify({
         id: memory.id,
         type: memory.type,
         version: memory.version,
         metadata: memory.metadata,
         extensions: memory.extensions,
         entries,
-      }), options);
+      }), memory, options);
     }
 
     // If markdown content exists after frontmatter, add it as a memory entry.
@@ -704,6 +720,21 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * @throws {Error} When path validation fails or file system errors occur
    * @throws {Error} When atomic write operation fails
    */
+  protected override supportsSourcePublication(): boolean { return !this.isGuardedHeadUpdateEnabled(); }
+
+  protected override async saveDefinitionSource(element: Memory, filePath: string, content: string,
+    options?: ElementSaveOptions): Promise<string> {
+    if (this.guardedUpdateAdapter) throw new Error('Raw memory definition writes require ordinary storage');
+    let locator = '';
+    const source = { content, publish: async (resolvedPath: string, attemptOptions?: ElementSaveOptions) => {
+      locator = await super.saveDefinitionSource(element, resolvedPath, content, attemptOptions);
+    } };
+    const operation = this.saveAfterUpgradePreflight(element, filePath, options, false, undefined, source);
+    this.upgradeSaveOperations.add(operation);
+    try { await operation; return locator; }
+    finally { this.upgradeSaveOperations.delete(operation); }
+  }
+
   override save(element: Memory, filePath?: string, options?: ElementSaveOptions): Promise<void> {
     if (!this.memoryUpgrade) return this.saveMemoryKnown(element, filePath, options);
     const operation = this.saveAfterUpgradePreflight(element, filePath, options);
@@ -772,12 +803,18 @@ export class MemoryManager extends BaseElementManager<Memory> {
   }
 
   private async saveAfterUpgradePreflight(element: Memory, filePath?: string, options?: ElementSaveOptions,
-    unacknowledgedAppend = false, verifyUnacknowledgedSource?: () => void): Promise<void> {
+    unacknowledgedAppend = false, verifyUnacknowledgedSource?: () => void,
+    source?: { readonly content: string; readonly publish: (resolvedPath: string, options?: ElementSaveOptions) => Promise<void> }): Promise<void> {
     const attempt: MemoryWriteAttempt = { phase: 'not-started' };
-    const write = () => this.saveMemoryKnown(element, filePath, options, attempt, verifyUnacknowledgedSource);
+    // A fresh witness belongs to this definition save, never to caller-supplied evidence.
+    if (!this.guardedUpdateAdapter && !unacknowledgedAppend) {
+      attempt.saveAttempt = {};
+      options = { ...options, saveAttempt: attempt.saveAttempt };
+    }
+    const write = () => this.saveMemoryKnown(element, filePath, options, attempt, verifyUnacknowledgedSource, source);
     if (!this.memoryUpgrade) return write();
     // Quiet candidates still normalize; the repair audit waits for live publication.
-    if (!this.guardedUpdateAdapter) this.repairLegacySaveName(element, !unacknowledgedAppend);
+    if (!this.guardedUpdateAdapter && !source) this.repairLegacySaveName(element, !unacknowledgedAppend);
     // A definite pure validation refusal is not a started/unknown write.
     const validation = element.validate();
     if (!validation.valid) throw new Error(`Invalid memory: ${validation.errors?.map(error => error.message).join(', ')}`);
@@ -788,7 +825,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     if (this.captureUpgradeOwner() !== owner || this.memoriesDir !== root) throw new MemoryDrainRefusedError('Memory preflight ownership changed');
     const target = JSON.stringify([isWritableStorageLayer(this.storageLayer) ? 'database' : 'file', owner, root,
       filePath ?? element.getFilePath() ?? element.metadata.name]);
-    const candidate = element.serialize();
+    const candidate = source?.content ?? element.serialize();
     return this.memoryUpgrade.runTarget(this.upgradeTargetKey(), async () => {
       if (this.captureUpgradeOwner() !== owner || this.memoriesDir !== root) throw new MemoryDrainRefusedError('Memory write ownership changed');
       const loaded = this.upgradeLoadedSnapshots.get(element);
@@ -812,7 +849,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
             });
           }
         } catch (cause) {
-          if (this.guardedUpdateAdapter) throw cause;
+          if (this.guardedUpdateAdapter || attempt.saveAttempt?.refusedBeforeWrite) throw cause;
           let outcome: 'refused-before-write' | 'unknown' | 'known-committed' = 'unknown';
           if (attempt.phase === 'not-started') outcome = 'refused-before-write';
           else if (attempt.phase === 'known-committed') outcome = 'known-committed';
@@ -835,7 +872,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
       if (error.outcome === 'refused-before-write') return undefined;
       return error.outcome;
     };
-    return undefined;
+    return error => {
+      if (attempt.saveAttempt?.refusedBeforeWrite) return undefined;
+      return error instanceof MemoryWriteOutcomeError ? error.outcome : 'unknown';
+    };
   }
 
   private async readUpgradeContent(filePath: string): Promise<string> {
@@ -965,13 +1005,14 @@ export class MemoryManager extends BaseElementManager<Memory> {
   }
 
   private async saveMemoryKnown(element: Memory, filePath?: string, options?: ElementSaveOptions,
-    attempt?: MemoryWriteAttempt, verifyUnacknowledgedSource?: () => void): Promise<void> {
+    attempt?: MemoryWriteAttempt, verifyUnacknowledgedSource?: () => void,
+    source?: { readonly content: string; readonly publish: (resolvedPath: string, options?: ElementSaveOptions) => Promise<void> }): Promise<void> {
     if (this.guardedUpdateAdapter) {
       await this.saveGuardedMemory(element, filePath, options, attempt);
       if (attempt) attempt.phase = 'known-committed';
       return;
     }
-    this.repairLegacySaveName(element);
+    if (!source) this.repairLegacySaveName(element);
 
     // Validate element structure before save
     const validation = element.validate();
@@ -1010,7 +1051,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // double-emit alongside base's element:save:error event.
     verifyUnacknowledgedSource?.();
     if (attempt) attempt.phase = 'started';
-    await super.save(element, resolvedRelativePath, options);
+    if (source) await source.publish(resolvedRelativePath, options);
+    else await super.save(element, resolvedRelativePath, options);
     if (attempt) attempt.phase = 'known-committed';
   }
 
@@ -1088,6 +1130,11 @@ export class MemoryManager extends BaseElementManager<Memory> {
   }
 
   isGuardedHeadUpdateEnabled(): boolean { return this.guardedUpdateAdapter !== undefined; }
+
+  override async findForUpdate(name: string): Promise<ElementUpdateTarget<Memory> | undefined> {
+    if (this.guardedUpdateAdapter) throw new Error('Memory updates require the memory head contract');
+    return super.findForUpdate(name);
+  }
 
   /** Capture the effective backend owner independently from the transport session identity. */
   captureGuardedTenant(): string {
@@ -1576,6 +1623,18 @@ export class MemoryManager extends BaseElementManager<Memory> {
     return this.readMemoryReport(options);
   }
 
+  override summaryReport(options?: { includePublic?: boolean }): Promise<CollectionReport<ElementIndexEntry>> {
+    this.assertReportOptions(options);
+    // The storage snapshot supplies the same newest-owner shadowsSurvivors verdict as listReport.
+    return super.summaryReport(options);
+  }
+
+  private assertReportOptions(options?: { includePublic?: boolean }): void {
+    if (this.guardedUpdateAdapter && options?.includePublic) {
+      throw new Error('Guarded database memory public inclusion is unavailable; use owned qualified memory reads');
+    }
+  }
+
   /**
    * The underlying reason of a classified failure (a YAML parse message) for the internal audit only;
    * a filesystem error is reduced to its client-safe form, so no absolute path is recorded.
@@ -1589,9 +1648,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
   }
 
   private async readMemoryReport(options?: { includePublic?: boolean }, select?: (entry: ElementIndexEntry) => boolean): Promise<CollectionReport<Memory>> {
-    if (this.guardedUpdateAdapter && options?.includePublic) {
-      throw new Error('Guarded database memory public inclusion is unavailable; use owned qualified memory reads');
-    }
+    this.assertReportOptions(options);
     const report = await this.readCollectionReport(options, select);
     const namespace = this.getCacheNamespace();
     const previous = this.reportedListFailures.get(namespace) ?? new Map<string, string>();
@@ -2442,15 +2499,17 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // Create memory instance
     const memory = new Memory(metadata, this.metadataService, this, this._retentionPolicyService);
 
-    // Load entries if present
-    if (entries) {
+    if (typeof parsed.instructions === 'string') memory.instructions = parsed.instructions;
+
+    // Preserve the complete imported definition, including root-level extensions.
+    if (entries || parsed.extensions) {
       memory.deserialize(JSON.stringify({
         id: memory.id,
         type: memory.type,
         version: memory.version,
         metadata: memory.metadata,
-        extensions: memory.extensions,
-        entries: entries
+        extensions: parsed.extensions,
+        entries: entries ?? []
       }));
     }
 
@@ -2529,13 +2588,11 @@ export class MemoryManager extends BaseElementManager<Memory> {
   ): Promise<string> {
     try {
     if (format === 'json') {
-      return Promise.resolve(element.serialize());
+      return Promise.resolve(JSON.stringify(element.definitionExportData(JSON.parse(element.serialize())), null, 2));
     }
 
     const stats = element.getStats();
-    const data = {
-      metadata: element.metadata,
-      extensions: element.extensions,
+    const data = element.definitionExportData({
       stats: {
         totalEntries: stats.totalEntries,
         totalSize: stats.totalSize,
@@ -2543,7 +2600,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
         newestEntry: stats.newestEntry?.toISOString()
       },
       entries: JSON.parse(element.serialize()).entries
-    };
+    });
 
     // SECURITY FIX: Use secure YAML dumping
     // FIX #1430: Use JSON_SCHEMA to preserve booleans (autoLoad) and numbers (priority)
@@ -2591,7 +2648,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     const payload: Record<string, unknown> = {
       metadata,
       ...(element.instructions ? { instructions: element.instructions } : {}),
-      extensions: element.extensions,
+      extensions: element.definitionExtensionsForWrite(),
       stats: {
         totalEntries: stats.totalEntries,
         totalSize: stats.totalSize,

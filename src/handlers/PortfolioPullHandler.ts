@@ -1,3 +1,5 @@
+import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
+import { PortfolioPullAbortedError, pullFailureDetail, safePullFailureReason, carryCompletedPull, pullFinalizationFailure, type PullProgress, type PullCommittedActions, type PullCommittedElement, type PullMutation } from './PortfolioPullError.js';
 /**
  * PortfolioPullHandler - Handles pulling portfolio elements from GitHub
  * 
@@ -6,6 +8,8 @@
  * Supports multiple sync modes (additive, mirror, backup) and dry-run.
  */
 
+import { ElementIndeterminateError } from '../elements/base/ElementReadError.js';
+import type { CollectionReport } from '../elements/base/CollectionReport.js';
 import { PortfolioRepoManager } from '../portfolio/PortfolioRepoManager.js';
 import { GitHubPortfolioIndexer } from '../portfolio/GitHubPortfolioIndexer.js';
 import { PortfolioManager } from '../portfolio/PortfolioManager.js';
@@ -18,9 +22,10 @@ import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { IFileOperationsService } from '../services/FileOperationsService.js';
 import { TokenManager } from '../security/tokenManager.js';
-import * as path from 'path';
+import * as path from 'node:path';
+import { visitSequentially } from '../utils/visitSequentially.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
-import { isWritableStorageLayer } from '../storage/IStorageLayer.js';
+import { withMemoryManager, type ElementManagerLookup } from '../elements/ElementManagerLookup.js';
 import type { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryRegistry.js';
 
 export interface PullOptions {
@@ -48,16 +53,7 @@ export interface PortfolioPullHandlerDependencies {
   downloader: PortfolioDownloader;
   fileOperations: IFileOperationsService;
   tokenManager: TokenManager;
-  /**
-   * Phase 4.5 follow-up: optional storage-layer factory. When present AND
-   * the factory produces a writable (database-backed) layer for the element
-   * type, `downloadAndSaveElement` writes through it instead of the legacy
-   * filesystem-only `fileOperations.writeFile` path. This closes the bug
-   * where portfolio pulls in DB mode landed on per-user portfolio files
-   * (often tmpfs in containerized deployments) and vanished on every
-   * restart. Same correctness pattern as the ElementInstaller fix.
-   */
-  storageLayerFactory?: import('../storage/IStorageLayerFactory.js').IStorageLayerFactory;
+  managerLookup: ElementManagerLookup;
 }
 
 export class PortfolioPullHandler {
@@ -72,7 +68,7 @@ export class PortfolioPullHandler {
     const bound = new PortfolioPullHandler({ portfolioRepoManager: this.portfolioRepoManager,
       githubIndexer: this.githubIndexer, portfolioManager: this.portfolioManager, indexManager,
       syncComparer: this.syncComparer, downloader: this.downloader, fileOperations: this.fileOperations,
-      tokenManager: this.tokenManager, storageLayerFactory: this.storageLayerFactory, memoryRegistry: this.memoryRegistry });
+      tokenManager: this.tokenManager, managerLookup: withMemoryManager(this.managerLookup, () => operation.manager), memoryRegistry: this.memoryRegistry });
     bound.memoryOperation = Object.freeze({ provider, operation });
     return bound;
   }
@@ -90,18 +86,20 @@ export class PortfolioPullHandler {
     this.assertMemoryOperation();
     const local = await this.getAllLocalElements();
     this.assertMemoryOperation();
-    const compared = this.syncComparer.compareElements(remote?.elements ?? new Map(), local, mode);
+    const compared = this.syncComparer.compareElements(remote?.elements ?? new Map(), local.elements, mode, local.reports);
     const copy = (actions: SyncAction[]): SyncAction[] => {
       const result = actions.map(a => Object.freeze({type:a.type,name:a.name,path:a.path,action:a.action,
-        reason:a.reason,localSha:a.localSha,remoteSha:a.remoteSha}));
+        reason:a.reason,localSha:a.localSha,remoteSha:a.remoteSha,localName:a.localName,localReference:a.localReference}));
       Object.freeze(result);
       return result;
     };
-    const actions = Object.freeze({toAdd:copy(compared.toAdd),toUpdate:copy(compared.toUpdate),
+    const localFailures = compared.localFailures?.map(failure => Object.freeze({...failure}));
+    if (localFailures) Object.freeze(localFailures);
+    const actions = Object.freeze({localFailures,toAdd:copy(compared.toAdd),toUpdate:copy(compared.toUpdate),
       toDelete:copy(compared.toDelete),toSkip:copy(compared.toSkip)});
     for (const action of [...actions.toAdd,...actions.toUpdate,...actions.toDelete]) this.assertMutationType(action.type);
     this.preparedPull = Object.freeze({mode,username:remote?.username ?? '',repository:remote?.repository ?? '',
-      totalElements:remote?.totalElements ?? 0,localCount:this.countElements(local),actions});
+      totalElements:remote?.totalElements ?? 0,localCount:this.countElements(local.elements),actions});
   }
 
   private originalBindingFailure?: { readonly cause: unknown };
@@ -121,9 +119,9 @@ export class PortfolioPullHandler {
     }
   }
 
-  private portfolioRepoManager: PortfolioRepoManager;
-  private githubIndexer: GitHubPortfolioIndexer;
-  private portfolioManager: PortfolioManager;
+  private readonly portfolioRepoManager: PortfolioRepoManager;
+  private readonly githubIndexer: GitHubPortfolioIndexer;
+  private readonly portfolioManager: PortfolioManager;
   private readonly fixedIndex?: PortfolioIndexManager;
   private readonly memoryRegistry?: DatabaseTenantMemoryRegistry;
   private get indexManager(): PortfolioIndexManager {
@@ -131,11 +129,11 @@ export class PortfolioPullHandler {
     if (!this.fixedIndex) throw new Error('Authentic selected portfolio index required');
     return this.fixedIndex;
   }
-  private syncComparer: PortfolioSyncComparer;
-  private downloader: PortfolioDownloader;
+  private readonly syncComparer: PortfolioSyncComparer;
+  private readonly downloader: PortfolioDownloader;
   private readonly fileOperations: IFileOperationsService;
   private readonly tokenManager: TokenManager;
-  private readonly storageLayerFactory?: import('../storage/IStorageLayerFactory.js').IStorageLayerFactory;
+  private readonly managerLookup: ElementManagerLookup;
 
   constructor(dependencies: PortfolioPullHandlerDependencies) {
     if (!dependencies.portfolioManager) {
@@ -157,7 +155,7 @@ export class PortfolioPullHandler {
     this.downloader = dependencies.downloader;
     this.fileOperations = dependencies.fileOperations;
     this.tokenManager = dependencies.tokenManager;
-    this.storageLayerFactory = dependencies.storageLayerFactory;
+    this.managerLookup = dependencies.managerLookup;
   }
 
   private requiresDeletionConfirmation(actions: SyncActions, mode: SyncMode, options: PullOptions): boolean {
@@ -168,19 +166,25 @@ export class PortfolioPullHandler {
     results: Awaited<ReturnType<PortfolioPullHandler['executeSyncActions']>>,
     progressMessages: string[],
     personaIndicator: string,
+    mode: SyncMode,
   ): PullResult {
+      if (results.incomplete && mode !== 'additive' && !progressMessages.some(message => message.startsWith('Mirroring incomplete:'))) {
+        progressMessages.push('Mirroring incomplete: some records were not compared or actions were refused.');
+      }
       // Step 8: Return success summary
       return {
         content: [{
           type: "text",
-          text: `${personaIndicator}✅ **Portfolio Pull Complete**\n\n` +
+          text: `${personaIndicator}${results.incomplete ? '⚠️ **Portfolio Pull Incomplete**' : '✅ **Portfolio Pull Complete**'}\n\n` +
                 progressMessages.join('\n') + '\n\n' +
                 `**Summary:**\n` +
                 `  📥 Added: ${results.added}\n` +
                 `  🔄 Updated: ${results.updated}\n` +
                 `  🔗 Skipped: ${results.skipped}\n` +
                 (results.deleted > 0 ? `  🗑️ Deleted: ${results.deleted}\n` : '') +
-                `\nYour local portfolio is now synchronized with GitHub!`
+                (results.refused > 0 ? `  ⚠️ Refused: ${results.refused}\n` : '') +
+                (results.incomplete ? '\nPull finished with skipped or refused records; synchronization is incomplete.'
+                  : '\nYour local portfolio is now synchronized with GitHub!')
         }]
       };
 
@@ -192,6 +196,7 @@ export class PortfolioPullHandler {
   async executePull(options: PullOptions, personaIndicator: string): Promise<PullResult> {
     this.assertMemoryOperation();
     if (this.memoryRegistry && !this.memoryOperation) throw new Error('Authentic selected portfolio pull operation required');
+    let completed: PullProgress | undefined;
     try {
       logger.info('Starting portfolio pull operation', { options });
 
@@ -221,17 +226,18 @@ export class PortfolioPullHandler {
       progressMessages.push(`📊 Found ${githubIndex.totalElements} elements on GitHub`);
       
       // Step 3: Get local portfolio state
-      if (!this.preparedPull) await this.indexManager.rebuildIndex();
       this.assertMemoryOperation();
-      const localElements = this.preparedPull ? new Map<ElementType, any[]>() : await this.getAllLocalElements();
+      const localElements = this.preparedPull ? {elements: new Map<ElementType, any[]>(), reports: new Map()} : await this.getAllLocalElements();
       this.assertMemoryOperation();
-      progressMessages.push(`📁 Found ${this.preparedPull?.localCount ?? this.countElements(localElements)} local elements`);
+      progressMessages.push(`📁 Found ${this.preparedPull?.localCount ?? this.countElements(localElements.elements)} local elements`);
       
       // Step 4: Compare and determine sync actions
       const syncActions = this.preparedPull?.actions ?? this.syncComparer.compareElements(
-        'elements' in githubIndex ? githubIndex.elements : new Map(), localElements, syncMode
+        'elements' in githubIndex ? githubIndex.elements : new Map(), localElements.elements, syncMode, localElements.reports
       );
       
+      this.appendInventoryNotices(syncActions, syncMode, progressMessages);
+
       // Step 5: Handle dry-run mode
       if (options.dryRun) {
         return this.formatDryRunResults(syncActions, progressMessages, personaIndicator);
@@ -239,11 +245,13 @@ export class PortfolioPullHandler {
       
       // Step 6: Check for deletions requiring confirmation
       if (this.requiresDeletionConfirmation(syncActions, syncMode, options)) {
+        const deletionList = syncActions.toDelete.map(a => '  - ' + a.name).join('\n');
         return {
           content: [{
             type: "text",
             text: `${personaIndicator}⚠️ Pull operation would delete ${syncActions.toDelete.length} local elements.\n\n` +
-                  `Elements to delete:\n${syncActions.toDelete.map(a => `  - ${a.name}`).join('\n')}\n\n` +
+                  `Elements to delete:\n${deletionList}\n\n` +
+                  progressMessages.join('\n') + '\n\n' +
                   `To proceed, run with \`force: true\` or \`confirmDeletions: false\``
           }]
         };
@@ -263,11 +271,12 @@ export class PortfolioPullHandler {
         progressMessages
       );
       
+      if (results.committed) completed = {committed: results.committed, notices: progressMessages};
       this.assertMemoryOperation();
-      return this.formatPullCompletion(results, progressMessages, personaIndicator);
+      return carryCompletedPull(this.formatPullCompletion(results, progressMessages, personaIndicator, syncMode), completed);
       
     } catch (error) {
-      if (this.memoryOperation) throw error;
+      if (this.memoryOperation) throw pullFinalizationFailure(error, completed);
       logger.error('Portfolio pull failed', { error });
       return {
         content: [{
@@ -308,19 +317,33 @@ export class PortfolioPullHandler {
   /**
    * Get all local elements organized by type
    */
-  private async getAllLocalElements(): Promise<Map<ElementType, any[]>> {
+  private async getAllLocalElements(): Promise<{elements: Map<ElementType, any[]>;
+    reports: Map<ElementType, CollectionReport<unknown>>}> {
     const elements = new Map<ElementType, any[]>();
-    const elementTypes = Object.values(ElementType);
-    
-    for (const type of elementTypes) {
-      const typeElements = await this.indexManager.getElementsByType(type);
+    const reports = new Map<ElementType, CollectionReport<unknown>>();
+    await visitSequentially(Object.values(ElementType).values(), async type => {
+      const report = await this.managerLookup.managerFor(type).summaryReport();
       this.assertMemoryOperation();
-      if (typeElements.length > 0) {
-        elements.set(type, typeElements);
-      }
+      reports.set(type, report);
+      elements.set(type, report.items.map(entry => ({...entry, lastModified: new Date(entry.mtimeMs)})));
+    });
+    return {elements, reports};
+  }
+
+  private appendInventoryNotices(actions: SyncActions, mode: SyncMode, messages: string[]): void {
+    const failures = actions.localFailures ?? [];
+    if (!failures.length) return;
+    const records = failures.filter(failure => failure.reference).length;
+    const scopes = new Set(failures.filter(failure => !failure.reference).map(failure => failure.type)).size;
+    const notice = `${records} local records not compared` + (scopes ? `; ${scopes} type inventories unavailable` : '');
+    messages.push(`⚠️ ${notice}.`);
+    for (const failure of failures) {
+      messages.push(`Skipped local definition unreadable: ${failure.type}/${failure.reference || 'collection'} (${failure.reason})`);
     }
-    
-    return elements;
+    for (const action of actions.toSkip) {
+      if (action.reason?.startsWith('local definition unreadable:')) messages.push(`Skipped ${action.type}/${action.name}: ${action.reason}`);
+    }
+    if (mode === 'mirror' || mode === 'backup') messages.push(`Mirroring incomplete: ${notice}.`);
   }
 
   /**
@@ -338,7 +361,7 @@ export class PortfolioPullHandler {
    * Format dry-run results for display
    */
   private formatDryRunResults(
-    syncActions: { toAdd: SyncAction[], toUpdate: SyncAction[], toDelete: SyncAction[], toSkip: SyncAction[] },
+    syncActions: SyncActions,
     progressMessages: string[],
     personaIndicator: string
   ): PullResult {
@@ -392,99 +415,127 @@ export class PortfolioPullHandler {
    * Execute the sync actions
    */
   private async executeSyncActions(
-    syncActions: { toAdd: SyncAction[], toUpdate: SyncAction[], toDelete: SyncAction[], toSkip: SyncAction[] },
+    syncActions: SyncActions,
     username: string,
     repository: string,
     progressMessages: string[]
-  ): Promise<{ added: number, updated: number, deleted: number, skipped: number }> {
+  ): Promise<{ added: number, updated: number, deleted: number, skipped: number, refused: number, incomplete: boolean, committed?: PullCommittedActions }> {
+    if (this.memoryOperation) return this.executeBoundSyncActions(syncActions, username, repository, progressMessages);
     const results = {
       added: 0,
       updated: 0,
       deleted: 0,
-      skipped: syncActions.toSkip.length
+      skipped: syncActions.toSkip.length,
+      refused: 0,
+      incomplete: Boolean(syncActions.localFailures?.length)
     };
     
-    // PERFORMANCE: Process downloads in parallel batches for improved speed
-    const BATCH_SIZE = 5; // Process 5 downloads at a time to avoid rate limiting
-    
-    // Helper function to process a batch of actions
-    const processBatch = async (actions: SyncAction[], operation: string) => {
-      const results = await Promise.allSettled(
-        actions.map(async (action) => {
-          this.assertMutationType(action.type);
-          progressMessages.push(`${operation}: ${action.type}/${action.name}`);
-          await this.downloadAndSaveElement(action, username, repository);
-          this.assertMemoryOperation();
-          return action;
-        })
-      );
-      
-      this.assertMemoryOperation();
-      if (this.memoryOperation) {
-        const failed = results.find(result => result.status === 'rejected');
-        if (failed?.status === 'rejected') throw failed.reason;
-      }
-      return results.map((result, index) => ({
-        action: actions[index],
-        success: result.status === 'fulfilled',
-        error: result.status === 'rejected' ? result.reason : null
-      }));
-    };
-    
-    // Process additions in batches
-    for (let i = 0; i < syncActions.toAdd.length; i += BATCH_SIZE) {
-      const batch = syncActions.toAdd.slice(i, i + BATCH_SIZE);
-      const batchResults = await processBatch(batch, '📥 Downloading');
-      this.assertMemoryOperation();
-      
-      for (const result of batchResults) {
-        if (result.success) {
-          results.added++;
-        } else {
-          logger.error(`Failed to add ${result.action.type}/${result.action.name}`, { error: result.error });
-          progressMessages.push(`❌ Failed to add: ${result.action.type}/${result.action.name}`);
-        }
-      }
-    }
-    
-    // Process updates in batches
-    for (let i = 0; i < syncActions.toUpdate.length; i += BATCH_SIZE) {
-      const batch = syncActions.toUpdate.slice(i, i + BATCH_SIZE);
-      const batchResults = await processBatch(batch, '🔄 Updating');
-      this.assertMemoryOperation();
-      
-      for (const result of batchResults) {
-        if (result.success) {
-          results.updated++;
-        } else {
-          logger.error(`Failed to update ${result.action.type}/${result.action.name}`, { error: result.error });
-          progressMessages.push(`❌ Failed to update: ${result.action.type}/${result.action.name}`);
-        }
-      }
-    }
-    
+    results.added = await this.processDownloadActions(syncActions.toAdd, 'add', username, repository, progressMessages);
+    results.updated = await this.processDownloadActions(syncActions.toUpdate, 'update', username, repository, progressMessages);
+
     // Process deletions
-    for (const action of syncActions.toDelete) {
+    await visitSequentially(syncActions.toDelete.values(), async action => {
       try {
         progressMessages.push(`🗑️ Deleting: ${action.type}/${action.name}`);
         await this.deleteLocalElement(action);
         this.assertMemoryOperation();
         results.deleted++;
       } catch (error) {
-        if (this.memoryOperation) throw error;
         logger.error(`Failed to delete ${action.type}/${action.name}`, { error });
-        progressMessages.push(`❌ Failed to delete: ${action.type}/${action.name}`);
+        progressMessages.push(`❌ Failed to delete: ${action.type}/${action.name}${pullFailureDetail(error)}`);
       }
-    }
+    });
     
     // PERFORMANCE: Batch rebuild index after all operations complete
     if (results.added > 0 || results.updated > 0 || results.deleted > 0) {
       progressMessages.push('🔄 Rebuilding index...');
-      await this.indexManager.rebuildIndex();
-      this.assertMemoryOperation();
+      results.incomplete = !(await this.rebuildAfterPull(progressMessages)) || results.incomplete;
     }
     
+    results.refused = syncActions.toAdd.length + syncActions.toUpdate.length + syncActions.toDelete.length
+      - results.added - results.updated - results.deleted;
+    results.incomplete ||= results.refused > 0;
     return results;
+  }
+
+  /** Bound mutations are sequential: a failure must not launch or leave later actions running. */
+  private async executeBoundSyncActions(actions: SyncActions, username: string, repository: string, messages: string[]) {
+    const committed: Record<PullMutation, PullCommittedElement[]> = {add: [], update: [], delete: []};
+    const groups = [ ['add', actions.toAdd], ['update', actions.toUpdate], ['delete', actions.toDelete] ] as const;
+    await visitSequentially(groups.values(), async ([operation, group]) => {
+      await visitSequentially(group.values(), async action => {
+        try {
+          this.assertMutationType(action.type);
+          messages.push(`${operation}: ${action.type}/${action.name}`);
+          if (operation === 'delete') await this.deleteLocalElement(action);
+          else await this.downloadAndSaveElement(action, username, repository);
+          committed[operation].push({type: action.type, name: action.name});
+        } catch (cause) {
+          if (cause instanceof DefinitionCommittedReadbackError) {
+            committed[operation].push({ type: action.type, name: action.name });
+            messages.push(`Warning: ${action.type}/${action.name}: ${cause.message}`);
+            throw new PortfolioPullAbortedError(committed, messages,
+              { stage: 'readback', action: { operation, type: action.type, name: action.name, reason: safePullFailureReason(cause.cause) } }, cause);
+          }
+
+          throw new PortfolioPullAbortedError(committed, messages,
+            {stage: 'action', action: {operation, type: action.type, name: action.name,
+              reason: safePullFailureReason(cause)}}, cause);
+        }
+      });
+    });
+    let incomplete = Boolean(actions.localFailures?.length);
+    if (committed.add.length + committed.update.length + committed.delete.length > 0) {
+      messages.push('🔄 Rebuilding index...');
+      try { incomplete = !(await this.rebuildAfterPull(messages)) || incomplete; }
+      catch (cause) { throw pullFinalizationFailure(cause, {committed, notices: messages}); }
+    }
+    return {added: committed.add.length, updated: committed.update.length, deleted: committed.delete.length,
+      skipped: actions.toSkip.length, refused: 0, incomplete, committed};
+  }
+
+  private async rebuildAfterPull(messages: string[]): Promise<boolean> {
+    try {
+      await this.indexManager.rebuildIndex();
+      this.assertMemoryOperation();
+      return true;
+    } catch (error) {
+      this.assertMemoryOperation();
+      if (!(error instanceof ElementIndeterminateError)) throw error;
+      messages.push(`⚠️ Index rebuild incomplete: ${error.message}`);
+      return false;
+    }
+  }
+
+  private async processDownloadActions(actions: SyncAction[], operation: 'add' | 'update', username: string,
+    repository: string, messages: string[]): Promise<number> {
+    const batchSize = 5;
+    let completed = 0;
+    const offsets = Array.from({ length: Math.ceil(actions.length / batchSize) }, (_, index) => index * batchSize);
+    await visitSequentially(offsets.values(), async offset => {
+      const batch = actions.slice(offset, offset + batchSize);
+      const results = await Promise.allSettled(batch.map(async action => {
+        this.assertMutationType(action.type);
+        const verb = operation === 'add' ? '📥 Downloading' : '🔄 Updating';
+        messages.push(`${verb}: ${action.type}/${action.name}`);
+        await this.downloadAndSaveElement(action, username, repository);
+        this.assertMemoryOperation();
+      }));
+      this.assertMemoryOperation();
+      results.forEach((result, index) => {
+        if (result.status === 'fulfilled') completed++;
+        else if (result.reason instanceof DefinitionCommittedReadbackError) {
+          completed++;
+          messages.push(`Warning: ${batch[index].type}/${batch[index].name}: ${result.reason.message}`);
+        }
+        else {
+          const action = batch[index];
+          logger.error(`Failed to ${operation} ${action.type}/${action.name}`, { error: result.reason });
+          messages.push(`❌ Failed to ${operation}: ${action.type}/${action.name}${pullFailureDetail(result.reason)}`);
+        }
+      });
+    });
+    return completed;
   }
 
   /**
@@ -508,6 +559,13 @@ export class PortfolioPullHandler {
       details: `Downloading element: ${action.type}/${action.name} from ${username}/${repository}`
     });
     
+    const manager = this.managerLookup.managerFor(action.type);
+    const target = action.action === 'update' ? await manager.findForUpdate(action.localName ?? action.name) : undefined;
+    this.assertMutationType(action.type);
+    if (action.action === 'update' && (!target || (action.localReference && target.path !== action.localReference))) {
+      throw Object.assign(new Error('Matched element moved or disappeared before download'), { code: 'ECONTENTCONFLICT' });
+    }
+
     // Download the element content
     const elementData = await this.downloader.downloadFromGitHub(
       this.portfolioRepoManager,
@@ -517,41 +575,10 @@ export class PortfolioPullHandler {
     );
     
     this.assertMutationType(action.type);
-    // Save to local portfolio
-    const elementDir = this.portfolioManager.getElementDir(action.type);
     const fileName = path.basename(action.path);
-    const filePath = path.join(elementDir, fileName);
-
-    // Phase 4.5 follow-up: when a storage-layer factory is wired AND it
-    // produces a writable layer for this element type, persist through it
-    // instead of writing to filesystem. Without this, DB-mode pulls land
-    // on the per-user portfolio dir (typically tmpfs in containers) and
-    // vanish on every restart. Filesystem-mode deployments fall through.
-    const { persistElementViaFactory } = await import('../storage/persistElementViaFactory.js');
-    this.assertMutationType(action.type);
-    const elementName = path.basename(action.path, path.extname(action.path));
-    const persistedViaStorageLayer = await persistElementViaFactory(
-      this.storageLayerFactory,
-      action.type,
-      elementName,
-      elementData.content,
-      { elementDir, fileExtension: path.extname(fileName) || '.md', scanCooldownMs: 0 },
-      { exclusive: false },
-    );
-
-    this.assertMemoryOperation();
-    if (!persistedViaStorageLayer) {
-      // Ensure parent directory exists before writing (defensive check)
-      await this.fileOperations.createDirectory(elementDir);
-
-      this.assertMutationType(action.type);
-      await this.fileOperations.writeFile(filePath, elementData.content, {
-        encoding: 'utf-8',
-        source: 'PortfolioPullHandler.downloadAndSaveElement'
-      });
-      this.assertMemoryOperation();
-    }
-
+    await manager.writeDefinitionContent(elementData.content, target
+      ? { kind: 'replace', target }
+      : { kind: 'create', path: fileName });
     this.assertMemoryOperation();
     // SECURITY: Log successful save for audit trail
     SecurityMonitor.logSecurityEvent({
@@ -570,31 +597,19 @@ export class PortfolioPullHandler {
    */
   private async deleteLocalElement(action: SyncAction): Promise<void> {
     this.assertMutationType(action.type);
-    const elementDir = this.portfolioManager.getElementDir(action.type);
-    // Use the original filename from the path to preserve extension
-    const fileName = path.basename(action.path) || `${action.name}.md`;
-    const filePath = path.join(elementDir, fileName);
-    
-    // SECURITY: Log deletion attempt for audit trail
     SecurityMonitor.logSecurityEvent({
       type: 'ELEMENT_DELETED',
       severity: 'MEDIUM',
       source: 'PortfolioPullHandler.deleteLocalElement',
-      details: `Attempting to delete: ${action.type}/${fileName}`
+      details: `Attempting to delete: ${action.type}/${action.localReference ?? action.localName ?? action.name}`
     });
-    
-    const layer = this.memoryOperation && this.storageLayerFactory?.createForElement(action.type,
-      { elementDir, fileExtension: path.extname(fileName) || '.md', scanCooldownMs: 0 });
-    if (layer && isWritableStorageLayer(layer)) {
-      this.assertMutationType(action.type);
-      await layer.deleteContent(action.type, action.name);
-      this.assertMemoryOperation();
-      return;
-    }
+    const manager = this.managerLookup.managerFor(action.type);
+    const target = await manager.resolveDeletionTarget(action.localName ?? action.name);
     this.assertMutationType(action.type);
-    await this.fileOperations.deleteFile(filePath, action.type, {
-      source: 'PortfolioPullHandler.deleteLocalElement'
-    });
+    if (action.localReference && target.storageIdentity !== action.localReference) {
+      throw Object.assign(new Error('Matched element moved before deletion'), { code: 'ECONTENTCONFLICT' });
+    }
+    await manager.deleteResolved(target);
     this.assertMemoryOperation();
     // PERFORMANCE: Skip individual index rebuild - will batch rebuild after all operations
 
@@ -603,7 +618,7 @@ export class PortfolioPullHandler {
       type: 'ELEMENT_DELETED',
       severity: 'MEDIUM',
       source: 'PortfolioPullHandler.deleteLocalElement',
-      details: `Successfully deleted: ${action.type}/${fileName}`
+      details: `Successfully deleted: ${action.type}/${target.storageIdentity}`
     });
   }
 

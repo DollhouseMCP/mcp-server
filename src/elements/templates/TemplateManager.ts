@@ -87,6 +87,17 @@ export class TemplateManager extends BaseElementManager<Template> {
 
     await super.save(template, filePath, options);
 
+    this.reportSavedTemplate(template, filePath);
+  }
+
+  protected override async saveDefinitionSource(template: Template, filePath: string, content: string,
+    options?: ElementSaveOptions): Promise<string> {
+    const locator = await super.saveDefinitionSource(template, filePath, content, options);
+    this.reportSavedTemplate(template, filePath);
+    return locator;
+  }
+
+  private reportSavedTemplate(template: Template, filePath: string): void {
     SecurityMonitor.logSecurityEvent({
       type: 'TEMPLATE_SAVED',
       severity: 'LOW',
@@ -156,10 +167,10 @@ export class TemplateManager extends BaseElementManager<Template> {
       data.content || '',
       this.metadataService
     );
-    // Set instructions (rendering directives) if provided
-    if (data.instructions) {
-      template.instructions = data.instructions;
-    }
+    template.instructions = typeof data.instructions === 'string' && data.instructions
+      ? data.instructions
+      : this.definitionMetadataFields(data.metadata ?? {}).instructions ?? '';
+    delete template.metadata.instructions;
 
     await this.save(template, filename);
     // Note: No reload() here — save() caches the element correctly.
@@ -182,6 +193,7 @@ export class TemplateManager extends BaseElementManager<Template> {
   private importElementSync(data: string, format: TemplateFormat): Template {
     try {
       let metadata: Partial<TemplateMetadata>;
+      let definition: Record<string, any> = {};
       let content = '';
 
       switch (format) {
@@ -189,6 +201,7 @@ export class TemplateManager extends BaseElementManager<Template> {
           const jsonData = this.serializationService.parseJson(data, {
             source: 'TemplateManager.importElement'
           });
+          definition = jsonData;
           metadata = this.sanitizeMetadata(jsonData.metadata || {});
           content = jsonData.content || '';
           break;
@@ -201,6 +214,7 @@ export class TemplateManager extends BaseElementManager<Template> {
             source: 'TemplateManager.importElement'
           });
 
+          definition = parsed.data;
           metadata = this.sanitizeMetadata(parsed.data.metadata || parsed.data);
           content = parsed.content || '';
           break;
@@ -212,6 +226,7 @@ export class TemplateManager extends BaseElementManager<Template> {
             validateContent: true,
             source: 'TemplateManager.importElement'
           });
+          definition = mdParsed.data;
           metadata = this.sanitizeMetadata(mdParsed.data);
           content = mdParsed.content;
           break;
@@ -221,7 +236,13 @@ export class TemplateManager extends BaseElementManager<Template> {
           throw new Error(`Unsupported import format: ${format}`);
       }
 
-      const template = new Template(metadata, content, this.metadataService);
+      const sourceMetadata = definition.metadata ?? definition;
+      const authored = this.definitionMetadataFields({ ...sourceMetadata,
+        instructions: definition.instructions ?? sourceMetadata.instructions });
+      const template = new Template({ ...metadata, ...authored }, content, this.metadataService);
+      template.instructions = authored.instructions ?? '';
+      delete template.metadata.instructions;
+      template.importDefinitionExtensions(definition.extensions ?? sourceMetadata.extensions);
       const validation = template.validate();
       if (!validation.valid) {
         throw new Error(`Invalid template: ${validation.errors?.map(e => e.message).join(', ')}`);
@@ -242,11 +263,12 @@ export class TemplateManager extends BaseElementManager<Template> {
     try {
       switch (format) {
         case 'json':
-          return (template as any).serializeToJSON ? (template as any).serializeToJSON() : template.serialize();
+          return JSON.stringify(template.definitionExportData(JSON.parse(template.serializeToJSON())), null, 2);
 
         case 'yaml': {
           const yamlData = {
-            metadata: template.metadata,
+            metadata: template.definitionExportData().metadata,
+            ...(template.instructions ? { instructions: template.instructions } : {}),
             content: template.content,
             id: template.id,
             version: template.version
@@ -261,13 +283,16 @@ export class TemplateManager extends BaseElementManager<Template> {
         }
 
         case 'markdown': {
+          const { extensions: _extensions, ...metadata } = template.definitionExportData().metadata as TemplateMetadata & {extensions?: unknown};
           return this.serializationService.createFrontmatter(
-            template.metadata,
+            { ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+              ...(template.instructions ? { instructions: template.instructions } : {}),
+              ...template.persistedExtensionFields() },
             template.content,
             {
               method: 'manual',
               schema: 'json',  // Fix #914: standardize on JSON schema across all managers
-              cleanMetadata: true,
+              cleanMetadata: false,
               cleaningStrategy: 'remove-both'  // Fix #913: standardize across all managers
             }
           );
@@ -317,8 +342,15 @@ export class TemplateManager extends BaseElementManager<Template> {
     return Promise.resolve().then(() => this.parseMetadataSync(data));
   }
 
+  private definitionMetadataFields(data: {created?: unknown; instructions?: unknown}): Pick<Partial<TemplateMetadata>, 'instructions' | 'created'> {
+    return {
+      ...(typeof data.created === 'string' ? {created: data.created} : {}),
+      ...(typeof data.instructions === 'string' && data.instructions ? {instructions: data.instructions} : {}),
+    };
+  }
+
   private parseMetadataSync(data: any): TemplateMetadata {
-    const sanitized = this.sanitizeMetadata(data);
+    const sanitized = { ...this.sanitizeMetadata(data), ...this.definitionMetadataFields(data) };
     // Use Template constructor to ensure required fields are populated
     const tempTemplate = new Template(sanitized, '', this.metadataService);
     return tempTemplate.metadata;
@@ -326,12 +358,12 @@ export class TemplateManager extends BaseElementManager<Template> {
 
   protected override createElement(metadata: TemplateMetadata, bodyContent: string): Template {
     // Fix #912: Prefer explicit format_version marker, fall back to instructions-presence check
-    const metadataInstructions = metadata.instructions;
+    const metadataInstructions = this.definitionMetadataFields(metadata).instructions;
     delete (metadata as any).format_version;  // Strip marker from runtime metadata
     const template = new Template(metadata, bodyContent, this.metadataService);
     if (metadataInstructions) {
       template.instructions = metadataInstructions;
-      delete metadata.instructions;
+      delete template.metadata.instructions;
     }
     return template;
   }
@@ -367,13 +399,13 @@ export class TemplateManager extends BaseElementManager<Template> {
     if (template.instructions) {
       metadata.instructions = template.instructions;
     }
-    return this.serializationService.createFrontmatter(
-      metadata,
+    return this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+        ...template.persistedExtensionFields() },
       template.content || this.buildDefaultBody(template),
       {
         method: 'manual',
         schema: 'json',  // Fix #914: standardize on JSON schema across all managers
-        cleanMetadata: true,
+        cleanMetadata: false,
         cleaningStrategy: 'remove-both',  // Fix #913: standardize across all managers
         sortKeys: true,
         lineWidth: 80,

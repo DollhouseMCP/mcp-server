@@ -85,7 +85,16 @@ describe('ElementInstaller - Source Priority Support (Issue #1447)', () => {
 
     // The owning manager certifies local existence; the index is never consulted for it.
     localManager = { findByName: jest.fn<(name: string) => Promise<unknown>>().mockResolvedValue(undefined) };
-    managerLookup = { managerFor: jest.fn(() => localManager as unknown as BaseElementManager<any>) };
+    managerLookup = { managerFor: jest.fn((type: ElementType) => ({ ...localManager,
+      findForUpdate: jest.fn<() => Promise<undefined>>().mockResolvedValue(undefined),
+      writeDefinitionContent: async (content: string, write: { path: string }) => {
+        try { await fs.writeFile(path.join(testPortfolioDir, type, write.path), content, { flag: 'wx' }); }
+        catch (cause) {
+          if ((cause as NodeJS.ErrnoException).code === 'EEXIST') throw Object.assign(new Error('Element already exists'), { code: 'EEXIST' });
+          throw cause;
+        }
+      },
+    }) as unknown as BaseElementManager<any>) };
 
     // Create installer with DI pattern (refactored constructor)
     installer = new ElementInstaller(mockGitHubClient, {
@@ -111,13 +120,34 @@ describe('ElementInstaller - Source Priority Support (Issue #1447)', () => {
     }
   });
 
+  it.each([false, true])('keeps sanitized failure details when a later source is occupied (force=%s)', async force => {
+    const previousNodeEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = 'production';
+      const message = "Occupant Bar changed at /home/tenant/private/foo.md and C:\\private\\foo.md";
+      const attempt = jest.spyOn(installer as any, 'tryInstallFromSource')
+        .mockResolvedValueOnce({ success: false, message })
+        .mockResolvedValue({ success: false, alreadyExists: true, message: 'Already installed' });
+      const operation = installer.installElement('foo', ElementType.PERSONA, 'library/personas/foo.md',
+        { preferredSource: ElementSource.GITHUB, force });
+      const result = await operation.catch(error => error as Error);
+      if (force) expect(result).toBeInstanceOf(Error);
+      else expect(result).toMatchObject({ success: false, alreadyExists: true });
+      expect(result.message).toContain('GitHub Portfolio:');
+      expect(result.message).toContain('Occupant Bar changed');
+      expect(result.message).not.toContain('/home/tenant');
+      expect(result.message).not.toContain('C:\\private');
+      expect(attempt).toHaveBeenCalledTimes(force ? 3 : 2);
+    } finally {
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previousNodeEnv;
+    }
+  });
+
   it('propagates a denied existence probe instead of permitting installation', async () => {
     const denied = Object.assign(new Error('access denied'), { code: 'EACCES' });
-    const files = installer['fileOperations'];
-    const exists = jest.spyOn(files, 'exists').mockRejectedValue(denied);
-    try {
-      await expect(installer['checkFileExists']('/denied/element.md', 'element.md')).rejects.toBe(denied);
-    } finally { exists.mockRestore(); }
+    localManager.findByName.mockRejectedValueOnce(denied);
+    await expect(installer['checkLocalElement']('element', ElementType.SKILL)).rejects.toBe(denied);
   });
 
   describe('Source Priority Behavior', () => {
@@ -907,10 +937,7 @@ category: "test"
         size: validContent.length
       });
 
-      const result = await installer.installContent(collectionPath);
-
-      expect(result.success).toBe(false);
-      expect(result.message).toContain('already exists');
+      await expect(installer.installContent(collectionPath)).resolves.toMatchObject({ success: false, alreadyExists: true });
     });
   });
 

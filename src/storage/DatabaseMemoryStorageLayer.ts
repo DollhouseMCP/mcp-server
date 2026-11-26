@@ -444,41 +444,18 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       return rows;
     }
 
+    this.validateConditionalWrite(options);
     if (options?.expectedIdentity) {
       const expected = options.expectedIdentity;
       if (expected.name !== values.name) {
+        if (options.saveAttempt) options.saveAttempt.refusedBeforeWrite = true;
         throw this.createStaleWriteError(values.name, expected.id);
       }
-      const rows = await tx
-        .update(elements)
-        .set(updateSet)
-        .where(and(
-          eq(elements.userId, userId),
-          eq(elements.elementType, 'memories'),
-          eq(elements.id, expected.id),
-          eq(elements.name, expected.name),
-        ))
-        .returning({ id: elements.id });
-      if (rows.length !== 1) {
-        throw this.createStaleWriteError(values.name, expected.id);
-      }
-      return rows;
+      return this.updateConditionalRow(tx, 'memories', userId, updateSet,
+        { ...options, expectedIdentity: expected }, () => this.createStaleWriteError(values.name, expected.id));
     }
 
-    if (options?.exclusive) {
-      // Atomic create-or-fail — mirrors file-mode createFileExclusive semantics.
-      try {
-        return await tx.insert(elements).values(values).returning({ id: elements.id });
-      } catch (err) {
-        if (isUniqueViolation(err)) {
-          const label = options.elementLabel ?? 'Memory';
-          const conflict = new Error(`${label} '${values.name}' already exists`) as NodeJS.ErrnoException;
-          conflict.code = 'EEXIST';
-          throw conflict;
-        }
-        throw err;
-      }
-    }
+    if (options?.exclusive) return this.insertElementRowExclusive(tx, values, options);
 
     return tx
       .insert(elements)
@@ -488,6 +465,26 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
         set: updateSet,
       })
       .returning({ id: elements.id });
+  }
+
+  private async insertElementRowExclusive(
+    tx: DrizzleTx,
+    values: typeof elements.$inferInsert,
+    options: WriteContentOptions,
+  ): Promise<Array<{ id: string }>> {
+    // Only a unique conflict at the INSERT proves that this attempt did not write.
+    try {
+      return await tx.insert(elements).values(values).returning({ id: elements.id });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        if (options.saveAttempt) options.saveAttempt.refusedBeforeWrite = true;
+        const label = options.elementLabel ?? 'Memory';
+        const conflict = new Error(`${label} '${values.name}' already exists`) as NodeJS.ErrnoException;
+        conflict.code = 'EEXIST';
+        throw conflict;
+      }
+      throw err;
+    }
   }
 
   private createStaleWriteError(name: string, expectedId: string): NodeJS.ErrnoException {

@@ -327,10 +327,20 @@ export interface WriteContentOptions {
   expectedIdentity?: DatabaseStorageIdentity;
   /** Same-read monotonic row revision; requires expectedIdentity. */
   expectedStorageRevision?: string;
+  saveAttempt?: SaveAttemptWitness;
+}
+
+/** Evidence for one save invocation, owned freshly by its caller. Never reuse between saves.
+ * Only a persistence precondition that proves no write occurred may set this flag.
+ * Error codes alone are not outcome evidence; post-write failures leave it unset.
+ */
+export interface SaveAttemptWitness {
+  refusedBeforeWrite?: true;
 }
 
 /** Options shared by manager and persister save paths. */
 export interface ElementSaveOptions {
+  saveAttempt?: SaveAttemptWitness;
   exclusive?: boolean;
   expectedIdentity?: DatabaseStorageIdentity;
   expectedStorageRevision?: string;

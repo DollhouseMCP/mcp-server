@@ -449,7 +449,7 @@ export class Skill extends BaseElement implements IElement {
       this.instructions = parsed.instructions || '';
       this.content = parsed.content || '';
       this.references = parsed.references || [];
-      this.extensions = parsed.extensions || {};
+      this.importDefinitionExtensions(parsed.extensions);
       this.ratings = parsed.ratings || this.ratings;
       
       // Update ID and version if provided
@@ -493,6 +493,9 @@ export class Skill extends BaseElement implements IElement {
    */
   clone(newParameters?: Record<string, any>): Skill {
     const cloned = new Skill(this.metadata, this.instructions, this.metadataService, this.content);
+
+    cloned.extensions = structuredClone(this.extensions);
+    this.copyDefinitionExtensionsTo(cloned);
 
     // Copy current parameters
     this.parameters.forEach((value, key) => {

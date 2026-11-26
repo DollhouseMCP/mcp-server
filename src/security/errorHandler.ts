@@ -26,7 +26,7 @@ export class SecureErrorHandler {
     IP_ADDRESSES: /\b(?:(?:\d{1,3}\.){3}\d{1,3}|(?:0\d{1,2}\.){3}0\d{1,2})\b/g,
     PORTS: /:\d{4,5}\b/g,
     HOME_DIRS: /~\/[^\s]+/g,
-    USER_PATHS: /\/(?:Users|home)\/[^\/\s]+/gi,
+    USER_PATHS: /\/(?:Users|home)\/[^/\s]+/gi,
     TEMP_PATHS: /\/(?:tmp|var\/folders)\/[^\s]+/gi,
     ENV_VARS: /\$[A-Z_][A-Z0-9_]*/g,
   };
@@ -133,7 +133,7 @@ export class SecureErrorHandler {
   /**
    * Sanitize error messages to remove sensitive information
    */
-  private static sanitizeErrorMessage(message: string): string {
+  static sanitizeErrorMessage(message: string): string {
     if (!message) return 'Unknown error';
 
     // Use pre-compiled patterns for better performance

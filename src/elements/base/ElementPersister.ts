@@ -56,6 +56,7 @@ export interface ElementPersisterHost<T extends IElement> {
    * validation) is dispatched correctly via the host reference.
    */
   validateSerializedContent(content: string): void;
+  beforeSourceSave?(element: T, filePath: string): Promise<void>;
   beforeSave?(element: T, filePath: string): Promise<void>;
   afterSave?(element: T, filePath: string): Promise<void>;
   /** Storage identity plus the readable database target name; file labels remain unchanged. */
@@ -87,6 +88,12 @@ export interface ElementPersisterDependencies<T extends IElement> {
   readonly elementTypeToContext: ElementTypeToContext;
 }
 
+export interface DefinitionSourceFrame {
+  metadata: string;
+  maxSourceLength: number;
+  maxMetadataLength: number;
+}
+
 export class ElementPersister<T extends IElement> {
   private readonly host: ElementPersisterHost<T>;
   private readonly cache: ElementCache<T>;
@@ -111,8 +118,7 @@ export class ElementPersister<T extends IElement> {
   }
 
   /** Capture the exact definition and guarded write evidence together. */
-  async resolveUpdateTarget(name: string): Promise<{ path: string; content: string; options: ElementSaveOptions } | undefined> {
-    if (this.host.elementType === 'memories') throw new Error('Memory updates require the memory head contract');
+  async resolveUpdateTarget(name: string): Promise<{ path: string; content: string; modifiedAt?: Date; options: ElementSaveOptions } | undefined> {
     if (isWritableStorageLayer(this.storageLayer)) {
       const identity = await this.storageLayer.resolveContentIdentity(this.host.elementType, name);
       if (!identity) return undefined;
@@ -137,7 +143,7 @@ export class ElementPersister<T extends IElement> {
         if (before.dev !== after.dev || before.ino !== after.ino) {
           throw Object.assign(new Error('Update target changed during observation'), { code: 'ECONTENTCONFLICT' });
         }
-        return { path: target, content, options: { updateOnly: true, expectedFileSnapshot: {
+        return { path: target, content, modifiedAt: after.mtime, options: { updateOnly: true, expectedFileSnapshot: {
           sha256: createHash('sha256').update(content).digest('hex'), dev: after.dev, ino: after.ino,
         } } };
       } catch (error) {
@@ -152,17 +158,22 @@ export class ElementPersister<T extends IElement> {
    * Identical to the former BaseElementManager.save() body.
    */
   async save(element: T, filePath: string, options?: ElementSaveOptions): Promise<void> {
-    return this.cache.withDirectoryPin(lease => this.saveAndCache(element, filePath, lease, options));
+    await this.cache.withDirectoryPin(lease => this.saveAndCache(element, filePath, lease, options));
   }
 
-  private async saveAndCache(element: T, filePath: string, lease: CachePublicationLease, options?: ElementSaveOptions): Promise<void> {
+  saveSource(element: T, filePath: string, content: string, options?: ElementSaveOptions): Promise<string> {
+    return this.cache.withDirectoryPin(lease => this.saveAndCache(element, filePath, lease, options, content));
+  }
+
+  private async saveAndCache(element: T, filePath: string, lease: CachePublicationLease, options?: ElementSaveOptions,
+    source?: string): Promise<string> {
     this.cache.assertPublicationLease(lease);
     if (options?.updateOnly && options.exclusive) {
       throw new Error('An update-only save cannot also create exclusively');
     }
     const { relativePath, absolutePath } = await this.host.normalizeAndValidatePath(filePath);
 
-    await this.fileLockManager.withLock(`element:${absolutePath}`, async () => {
+    return this.fileLockManager.withLock(`element:${absolutePath}`, async () => {
       const correlationId = randomUUID();
       const transaction = new ElementTransactionScope(this.host.getElementLabel(), correlationId);
 
@@ -193,7 +204,8 @@ export class ElementPersister<T extends IElement> {
         if (!isDbMode) {
           await this.storageLayer.notifySaved(savedRelativePath, absolutePath);
         }
-        this.cache.cacheElement(element, savedRelativePath, lease, writtenVersion);
+        if (source === undefined) this.cache.cacheElement(element, savedRelativePath, lease, writtenVersion);
+        else this.cache.uncacheByPath(savedRelativePath);
         this.events.eventDispatcher.emitAsync(
           'element:save:success',
           this.events.createEventPayload({ correlationId, filePath: savedRelativePath, element }),
@@ -215,13 +227,7 @@ export class ElementPersister<T extends IElement> {
       });
 
       await transaction.run(async () => {
-        if (this.host.beforeSave) {
-          await this.host.beforeSave(element, relativePath);
-        }
-
-        const content = await this.host.serializeElement(element);
-        // Dispatch through the host so subclass overrides (e.g. MemoryManager) are called.
-        this.host.validateSerializedContent(content);
+        const content = await this.prepareSaveContent(element, relativePath, source);
         this.cache.assertPublicationLease(lease);
 
         if (isDbMode) {
@@ -229,7 +235,7 @@ export class ElementPersister<T extends IElement> {
             this.host.elementType,
             element.metadata.name,
             content,
-            {
+            source !== undefined ? { author: '', version: '', description: '', tags: [] } : {
               author: element.metadata.author ?? '',
               version: element.metadata.version ?? '1.0.0',
               description: element.metadata.description,
@@ -240,23 +246,21 @@ export class ElementPersister<T extends IElement> {
               elementLabel: this.host.getElementLabelCapitalized(),
               expectedIdentity: options?.expectedIdentity,
               expectedStorageRevision: options?.expectedStorageRevision,
+              saveAttempt: options?.saveAttempt,
             },
           );
           savedRelativePath = elementId;
         } else if (options?.exclusive) {
           await this.fileOperations.createDirectory(path.dirname(absolutePath));
-          // The created file's version, observed on the exclusive handle itself before it closes.
+          // The created file's version, observed at its published destination.
           let createdVersion: StorageCacheVersion | undefined;
           const created = await this.fileOperations.createFileExclusive(absolutePath, content, {
             source: `${this.host.constructor.name}.save`,
             onWritten: version => { createdVersion = version; },
           });
           if (!created) {
-            const error = new Error(
-              `${this.host.getElementLabelCapitalized()} '${element.metadata.name}' already exists`,
-            ) as NodeJS.ErrnoException;
-            error.code = 'EEXIST';
-            throw error;
+            if (options.saveAttempt) options.saveAttempt.refusedBeforeWrite = true;
+            throw await this.occupiedFileError(relativePath);
           }
           writtenVersion = createdVersion;
         } else {
@@ -268,8 +272,7 @@ export class ElementPersister<T extends IElement> {
           // Unguarded updateOnly checks existence only; expectedFileSnapshot also
           // checks content and inode identity. External writers are not coordinated.
           // Preserve the existing atomic temp-file + rename publication.
-          if (options?.updateOnly) await this.fileOperations.stat(absolutePath);
-          await this.verifyFileSnapshot(absolutePath, options?.expectedFileSnapshot);
+          await this.verifyFileSnapshot(absolutePath, options);
           // The write's own observation (its temporary file, before the rename); a write that reports
           // none caches the instance unversioned, so the next load reads the file again.
           const written = await this.fileOperations.writeFile(absolutePath, content, { encoding: 'utf-8' });
@@ -282,16 +285,53 @@ export class ElementPersister<T extends IElement> {
       });
 
       logger.info(`${this.host.getElementLabelCapitalized()} saved: ${element.metadata.name}`);
+      return savedRelativePath;
     });
   }
 
-  private async verifyFileSnapshot(absolutePath: string, expected: ElementSaveOptions['expectedFileSnapshot']): Promise<void> {
-    if (!expected) return;
-    const current = await this.fileOperations.stat(absolutePath);
-    const raw = await this.fileOperations.readElementFile(absolutePath, this.host.elementType);
-    if (current.dev !== expected.dev || current.ino !== expected.ino ||
-      createHash('sha256').update(raw).digest('hex') !== expected.sha256) {
-      throw Object.assign(new Error('Element content changed before guarded save'), { code: 'ECONTENTCONFLICT' });
+  private async prepareSaveContent(element: T, filePath: string, source?: string): Promise<string> {
+    if (source !== undefined) {
+      await this.host.beforeSourceSave?.(element, filePath);
+      return source;
+    }
+    await this.host.beforeSave?.(element, filePath);
+    const content = await this.host.serializeElement(element);
+    this.host.validateSerializedContent(content);
+    return content;
+  }
+
+  private async occupiedFileError(reference: string): Promise<NodeJS.ErrnoException> {
+    let occupant: string;
+    let cause: unknown;
+    try { occupant = (await this.loader.loadDefinition(reference)).metadata.name; }
+    catch (error) { occupant = `unreadable definition at ${reference}`; cause = error; }
+    return Object.assign(new Error(`${this.host.getElementLabelCapitalized()} '${occupant}' already exists at '${reference}'`,
+      { cause }), { code: 'EEXIST', occupantName: occupant });
+  }
+
+  private async assertFileDeletionIdentity(target: ElementDeletionTarget<T>, reference: string): Promise<void> {
+    if (target.kind !== 'element') return;
+    const current = await this.loader.loadDefinition(reference);
+    if (current.metadata.name !== target.element.metadata.name) {
+      throw Object.assign(new Error('Element identity changed before deletion'), { code: 'ECONTENTCONFLICT' });
+    }
+  }
+
+  private async verifyFileSnapshot(absolutePath: string, options?: ElementSaveOptions): Promise<void> {
+    const expected = options?.expectedFileSnapshot;
+    if (!expected && !options?.updateOnly) return;
+    try {
+      const current = await this.fileOperations.stat(absolutePath);
+      if (!expected) return;
+      const raw = await this.fileOperations.readElementFile(absolutePath, this.host.elementType);
+      if (current.dev !== expected.dev || current.ino !== expected.ino ||
+        createHash('sha256').update(raw).digest('hex') !== expected.sha256) {
+        throw Object.assign(new Error('Element content changed before guarded save'), { code: 'ECONTENTCONFLICT' });
+      }
+    } catch (error) {
+      // This entire check precedes the write, including a vanished/unreadable source.
+      if (options?.saveAttempt) options.saveAttempt.refusedBeforeWrite = true;
+      throw error;
     }
   }
 
@@ -360,6 +400,7 @@ export class ElementPersister<T extends IElement> {
             const elementForValidation = await this.loader.loadElementSnapshot(relativePath);
             await this.assertDeleteAllowed(elementForValidation);
           }
+          await this.assertFileDeletionIdentity(target, relativePath);
           const movedToBackup = await this.host.createBackupBeforeDelete(absolutePath, notifyCommitted);
           if (!movedToBackup) {
             await this.fileOperations.deleteFile(absolutePath, this.host.elementType, {
@@ -468,6 +509,28 @@ export class ElementPersister<T extends IElement> {
     } catch {
       return false;
     }
+  }
+
+  /** Source-only checks: authored fields must not disappear before validation. */
+  validateSourceContent(content: string, frame: DefinitionSourceFrame): Record<string, unknown> {
+    if (content.length > frame.maxSourceLength) throw new SecurityError('Definition source exceeds maximum size', 'medium');
+    const contentContext = this.elementTypeToContext[this.host.elementType];
+    const validation = ContentValidator.validateAndSanitize(content, { contentContext, maxLength: frame.maxSourceLength });
+    if (!validation.isValid && validation.severity === 'critical') {
+      throw new SecurityError('Critical security threat in definition source', 'critical');
+    }
+    const raw = frame.metadata.trim() ? SecureYamlParser.parseRawYaml(frame.metadata, {
+      maxSize: frame.maxMetadataLength, schema: 'core', contentPolicy: 'structure-only',
+    }) : {};
+    const nested = raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)
+      ? raw.metadata as Record<string, unknown> : undefined;
+    for (const record of [raw, nested]) {
+      if (!record) continue;
+      SecureYamlParser.assertFieldValues(record);
+      const errors = getGatekeeperAuthoringErrors(record);
+      if (errors.length) throw new Error(`Invalid gatekeeper policy in definition source: ${errors.join('; ')}`);
+    }
+    return raw;
   }
 
   /**

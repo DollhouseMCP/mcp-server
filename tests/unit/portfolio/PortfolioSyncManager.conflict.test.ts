@@ -1,3 +1,4 @@
+import { DefinitionCommittedReadbackError } from '../../../src/elements/base/DefinitionCommittedReadbackError.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import * as fs from 'fs/promises';
 import * as path from 'path';
@@ -63,6 +64,7 @@ describe('PortfolioSyncManager conflict handling', () => {
                 type: ElementType.PERSONA,
                 version: '2.0.0',
                 downloadUrl: 'https://example.com/test-persona.md',
+                path: 'personas/test-persona.md',
                 lastModified: '2024-01-02T00:00:00.000Z',
                 author: 'remote',
                 size: 42
@@ -135,11 +137,35 @@ describe('PortfolioSyncManager conflict handling', () => {
     }
   });
 
+  it('refuses a revoked binding after committed download readback failure', async () => {
+    const deps = baseDependencies();
+    let revoked = false;
+    const refusal = new Error('operation revoked');
+    const write = jest.fn(async () => {
+      revoked = true;
+      throw new DefinitionCommittedReadbackError('committed.md', new Error('readback failed'));
+    });
+    const manager = new PortfolioSyncManager({
+      managerLookup: { managerFor: () => ({ findForUpdate: async () => undefined, writeDefinitionContent: write }) } as any,
+      configManager: deps.configManager as any, portfolioManager: deps.portfolioManager as any,
+      portfolioRepoManager: deps.repoManager as any, indexer: deps.indexer as any,
+      fileOperations: deps.fileOperations as any, tokenManager: mockTokenManager as any,
+    });
+    (manager as any).memoryOperation = { provider: { assertOperation: () => { if (revoked) throw refusal; } }, operation: {} };
+    await expect((manager as any).downloadElement('Test Persona', ElementType.PERSONA, undefined, true)).rejects.toBe(refusal);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
   it('returns conflict metadata when download would overwrite local changes', async () => {
     const deps = baseDependencies();
     deps.portfolioManager.getElementPath.mockReturnValue(localPath);
 
     const manager = new PortfolioSyncManager({
+      managerLookup: { managerFor: () => ({
+        findForUpdate: async () => ({ element: { metadata: { name: 'Test Persona' } },
+          content: await fs.readFile(localPath, 'utf8'), path: localPath, modifiedAt: (await fs.stat(localPath)).mtime, options: {} }),
+        writeDefinitionContent: async (content: string) => fs.writeFile(localPath, content),
+      }) } as any,
       configManager: deps.configManager as any,
       portfolioManager: deps.portfolioManager as any,
       portfolioRepoManager: deps.repoManager as any,
@@ -172,6 +198,11 @@ describe('PortfolioSyncManager conflict handling', () => {
     deps.portfolioManager.getElementPath.mockReturnValue(localPath);
 
     const manager = new PortfolioSyncManager({
+      managerLookup: { managerFor: () => ({
+        findForUpdate: async () => ({ element: { metadata: { name: 'Test Persona' } },
+          content: await fs.readFile(localPath, 'utf8'), path: localPath, modifiedAt: (await fs.stat(localPath)).mtime, options: {} }),
+        writeDefinitionContent: async (content: string) => fs.writeFile(localPath, content),
+      }) } as any,
       configManager: deps.configManager as any,
       portfolioManager: deps.portfolioManager as any,
       portfolioRepoManager: deps.repoManager as any,

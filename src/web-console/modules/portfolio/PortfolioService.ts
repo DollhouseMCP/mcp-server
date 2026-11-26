@@ -14,6 +14,7 @@ import {
   PORTFOLIO_ELEMENT_METADATA_MAX_BYTES,
   PORTFOLIO_ELEMENT_TAGS_MAX,
   PortfolioElementVersionConflictError,
+  PortfolioElementRenameUnsupportedError,
   type ConsolePortfolioElementDetailRecord,
   type ConsolePortfolioElementSummaryRecord,
   type ConsolePortfolioElementType,
@@ -243,6 +244,9 @@ export class PortfolioService {
       return store.completeUpdatePublication
         ? await store.completeUpdatePublication(updated, publish) : await publish();
     } catch (error) {
+      if (error instanceof PortfolioElementRenameUnsupportedError) {
+        return problem(422, 'portfolio_rename_unsupported', 'Rename not supported', error.message);
+      }
       if (error instanceof PortfolioElementVersionConflictError) {
         return problem(412, 'precondition_failed', 'Precondition failed', 'Portfolio element changed before the write completed.');
       }

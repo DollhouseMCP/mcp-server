@@ -100,6 +100,16 @@ describe('MemoryManager', () => {
     manager.clearCache();
   });
 
+  it('returns a rejected promise instead of throwing for guarded findForUpdate', async () => {
+    const original = (manager as any).guardedUpdateAdapter;
+    (manager as any).guardedUpdateAdapter = {};
+    try {
+      let pending!: ReturnType<typeof manager.findForUpdate>;
+      expect(() => { pending = manager.findForUpdate('guarded-memory'); }).not.toThrow();
+      await expect(pending.catch(cause => cause.message)).resolves.toBe('Memory updates require the memory head contract');
+    } finally { (manager as any).guardedUpdateAdapter = original; }
+  });
+
   it('propagates a denied system probe without trying later memory locations', async () => {
     const denied = Object.assign(new Error('system access denied'), { code: 'EACCES' });
     const fileOperations = container.resolve<FileOperationsService>('FileOperationsService');

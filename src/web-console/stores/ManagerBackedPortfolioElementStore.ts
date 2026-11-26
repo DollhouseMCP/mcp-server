@@ -1,6 +1,6 @@
+import { DefinitionIdentityChangeError } from '../../elements/base/DefinitionIdentityChangeError.js';
 import { TenantMemoryOperationProvider } from '../../storage/TenantMemoryOperationProvider.js';
 import type { CollectionReport, CollectionFailure } from '../../elements/base/CollectionReport.js';
-import { ElementMissingError, elementReadFailure, GuardedReadConflict } from '../../elements/base/ElementReadError.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
 import type { ContextTracker } from '../../security/encryption/ContextTracker.js';
 import type { MemoryManager } from '../../elements/memories/MemoryManager.js';
@@ -20,6 +20,7 @@ import {
   PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES,
   PortfolioElementAlreadyExistsError,
   PortfolioElementVersionConflictError,
+  PortfolioElementRenameUnsupportedError,
   PortfolioElementUnreadableError,
   type ConsolePortfolioElementCreateInput,
   type ConsolePortfolioElementDeleteInput,
@@ -36,6 +37,7 @@ import {
 type PortfolioElementManager = Pick<BaseElementManager<IElement>,
   | 'findByName'
   | 'findForUpdate'
+  | 'writeOrdinaryDefinitionContent'
   | 'getFileExtension'
   | 'importElement'
   | 'list'
@@ -44,6 +46,8 @@ type PortfolioElementManager = Pick<BaseElementManager<IElement>,
   | 'delete'
   | 'deleteResolved'
   | 'storageReferenceOf'
+  | 'readDefinitionContent'
+  | 'parseDefinitionContent'
   | 'exportElement'
   | 'validate'
 >;
@@ -137,29 +141,20 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
       this.assertOperationBinding();
       // A failed definition has no trustworthy tags; its candidate names cannot prove provider membership.
       failures.push(...report.failures);
-      await visitSequentially(report.items.values(), async element => {
+      for (const element of report.items) {
         let record: ConsolePortfolioElementSummaryRecord;
-        let readFailure: CollectionFailure | undefined;
         try {
-          record = await this.toRecord(userId, type, element);
+          record = this.toSummary(userId, type, element);
         } catch (error) {
           this.assertOperationBinding();
-          const failure = elementReadFailure(error, element.metadata.name);
-          if (failure instanceof GuardedReadConflict) throw failure;
-          readFailure = { reference: element.metadata.name, error: failure };
-          // Metadata is sufficient for filtering, but an unreadable item is reported only as a failure.
           record = this.toInvalidSummaryFallback(userId, type, element, error);
         }
         const filterTag = filters.tag;
         if (filterTag && !record.tags.some(tag => tag.toLowerCase() === filterTag.toLowerCase())) {
-          return;
-        }
-        if (readFailure) {
-          failures.push(readFailure);
-          return;
+          continue;
         }
         records.push(record);
-      });
+      }
     });
     this.assertOperationBinding();
     records.sort((left, right) => left.type.localeCompare(right.type) || left.name.localeCompare(right.name));
@@ -200,10 +195,10 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     if (await this.findElement(input.type, canonicalName)) {
       throw new PortfolioElementAlreadyExistsError();
     }
-    const element = await manager.importElement(rawContentFromInput(input, input.type), managerFormatForType(input.type));
+    let element: IElement;
     this.assertOperationBinding();
     try {
-      await manager.save(element, elementPath(manager, canonicalName), { exclusive: true });
+      element = await manager.writeOrdinaryDefinitionContent(rawContentFromInput(input, input.type), { kind: 'create', path: elementPath(manager, canonicalName) });
     } catch (error) {
       // Preserve the console's 409 contract when storage detects a collision
       // after the preflight findElement check.
@@ -221,8 +216,8 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
   }
 
   /**
-   * The saved element as storage now holds it, found by the name it was saved under (a display-name
-   * edit renames it); a save that cannot be read back is a typed failure, never the pre-save record.
+   * Read the saved element under its unchanged authored name. Display-name renames are refused;
+   * a save that cannot be read back is a typed failure, never the pre-save record.
    */
   private async readBack(type: ConsolePortfolioElementType, savedName: string): Promise<IElement> {
     const persisted = await this.findElement(type, savedName);
@@ -235,14 +230,16 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     const manager = this.manager(input.type);
     const guarded = this.guardedManager(input.type);
     if (guarded) return this.updateGuardedMemory(input, guarded);
-    const target = input.type === 'skills' ? await manager.findForUpdate(input.canonicalName).catch(error => {
+    const target = await manager.findForUpdate(input.canonicalName).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ECONTENTCONFLICT') throw new PortfolioElementVersionConflictError();
       throw error;
-    }) : undefined;
-    const existing = input.type === 'skills' ? target?.element : await this.findElement(input.type, input.canonicalName);
+    });
+    const existing = target?.element;
     if (!existing) return null;
     const existingRecord = await this.toRecord(input.userId, input.type, existing, false, target?.content);
     this.assertExpectedHash(input.expectedContentHash, existingRecord);
+    const editedName = input.displayName === undefined ? existing.metadata.name : input.displayName ?? input.canonicalName;
+    if (editedName !== existing.metadata.name) throw new PortfolioElementRenameUnsupportedError();
 
     const updatedRaw = rawContentFromInput({
       name: existingRecord.name,
@@ -251,11 +248,12 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
       content: input.content ?? existingRecord.content,
       tags: input.tags ?? existingRecord.tags,
     }, input.type);
-    const updated = await manager.importElement(updatedRaw, managerFormatForType(input.type));
+    let updated: IElement;
     this.assertOperationBinding();
     try {
-      await manager.save(updated, target?.path ?? elementPath(manager, existingRecord.canonicalName), target?.options);
+      updated = await manager.writeOrdinaryDefinitionContent(updatedRaw, { kind: 'replace', target: target! });
     } catch (error) {
+      if (error instanceof DefinitionIdentityChangeError) throw new PortfolioElementRenameUnsupportedError();
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ECONTENTCONFLICT') throw new PortfolioElementVersionConflictError();
       if (target && (code === 'ENOENT' || code === 'ESTALE')) return null;
@@ -432,6 +430,16 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     }
   }
 
+  private toSummary(userId: string, type: ConsolePortfolioElementType, element: IElement): ConsolePortfolioElementSummaryRecord {
+    const metadata = element.metadata;
+    return {
+      userId, type, name: metadata.name, canonicalName: canonicalizePortfolioElementName(metadata.name),
+      displayName: metadata.name, version: 1, updatedAt: parseUpdatedAt(metadata.modified),
+      validationStatus: this.manager(type).validate(element).valid ? 'valid' : 'invalid',
+      tags: Array.isArray(metadata.tags) ? metadata.tags.filter((tag): tag is string => typeof tag === 'string') : [],
+    };
+  }
+
   private async toRecord(
     userId: string,
     type: ConsolePortfolioElementType,
@@ -440,16 +448,15 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     capturedContent?: string,
     capturedMemoryBaseline?: Record<string, unknown>,
   ): Promise<ConsolePortfolioElementDetailRecord> {
-    if (type === 'skills' && capturedContent === undefined) {
-      const snapshot = await this.manager(type).findForUpdate(element.metadata.name);
-      if (!snapshot) throw new ElementMissingError(element.metadata.name, undefined);
-      element = snapshot.element;
-      capturedContent = snapshot.content;
-    }
-    const rawContent = capturedContent ?? await this.rawContentFor(type, element);
+    const rawContent = capturedContent ?? await this.manager(type).readDefinitionContent(element);
+    this.assertOperationBinding();
     let parsed: ReturnType<typeof parseRawContent>;
     try {
-      parsed = parseRawContent(type, rawContent);
+      if (type === 'memories') parsed = parseRawContent(type, rawContent);
+      else {
+        const definition = this.manager(type).parseDefinitionContent(rawContent);
+        parsed = { metadata: jsonClone(definition.data), content: definition.content.trimStart() };
+      }
     } catch (error) {
       if (classifyUnreadable) throw new PortfolioElementUnreadableError(error);
       throw error;
@@ -540,7 +547,7 @@ function editableGuardedMemoryYaml(baseline: Record<string, unknown>, rawMetadat
 function guardedMemoryYaml(input: ConsolePortfolioElementUpdateInput, baseline: Record<string, unknown>): string {
   if (!isRecord(baseline) || !Array.isArray(baseline.entries)) throw new Error('Incomplete memory baseline');
   const originalMetadata = isRecord(baseline.metadata) ? baseline.metadata : Object.fromEntries(Object.entries(pickMemoryConfig(baseline)).filter(([key]) => key !== 'instructions'));
-  if (input.displayName != null && input.displayName !== originalMetadata.name) throw new Error('Guarded memory rename is unavailable');
+  if (input.displayName != null && input.displayName !== originalMetadata.name) throw new PortfolioElementRenameUnsupportedError();
   const result = structuredClone(baseline);
   let body: Record<string, unknown> = {};
   if (input.content !== undefined) {
@@ -554,7 +561,7 @@ function guardedMemoryYaml(input: ConsolePortfolioElementUpdateInput, baseline: 
   const config = isRecord(body.metadata) ? body.metadata : Object.fromEntries(Object.entries(pickMemoryConfig(body)).filter(([key]) => key !== 'instructions'));
   const requestMetadata = Object.fromEntries(Object.entries(input.metadata ?? {}).filter(([key]) => key !== 'tags'));
   const metadata: Record<string, unknown> = {...originalMetadata, ...config, ...requestMetadata, modified: input.now.toISOString()};
-  if (metadata.name !== originalMetadata.name) throw new Error('Guarded memory rename is unavailable');
+  if (metadata.name !== originalMetadata.name) throw new PortfolioElementRenameUnsupportedError();
   if (metadata.unique_id !== originalMetadata.unique_id) throw new Error('Guarded memory identity change is unavailable');
   if (input.tags !== undefined) metadata.tags = [...input.tags];
   validateGuardedMemoryTags(metadata);
@@ -619,7 +626,19 @@ function memoryYamlFromInput(input: {
   config.name = input.displayName ?? input.name;
   if (input.tags.length) config.tags = [...input.tags];
 
-  return yaml.dump({ metadata: config, entries }, { lineWidth: -1, noRefs: true });
+  const { instructions, ...metadata } = config;
+  return yaml.dump({ metadata, entries, ...memoryRootFieldsFromContent(parsed, instructions) },
+    { lineWidth: -1, noRefs: true });
+}
+
+// Root definition fields belong beside entries, even when content nests its metadata.
+function memoryRootFieldsFromContent(parsed: unknown, fallbackInstructions: unknown): Record<string, unknown> {
+  const root = isRecord(parsed) ? parsed : {};
+  const instructions = Object.hasOwn(root, 'instructions') ? root.instructions : fallbackInstructions;
+  return {
+    ...(typeof instructions === 'string' ? { instructions } : {}),
+    ...(root.extensions === undefined ? {} : { extensions: root.extensions }),
+  };
 }
 
 // Entries come from either a parsed structured doc (`entries:` array) or a

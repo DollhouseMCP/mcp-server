@@ -11,6 +11,7 @@
  * @since v2.2.0 — Phase 4, Step 4.3
  */
 
+import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import { eq, and, or, gt, inArray, sql } from 'drizzle-orm';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import type { DatabaseInstance } from '../database/connection.js';
@@ -577,6 +578,37 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     const row = rows[0];
     if (!row) throw Object.assign(new Error('Update target not found'), { code: 'ENOENT' });
     return { content: row.content, identity: { id: row.id, name: row.name }, revision: row.revision.toString() };
+  }
+
+  /** Shared precondition validation for both definition writers; head writes use their own contract. */
+  protected validateConditionalWrite(options?: WriteContentOptions): void {
+    const revision = options?.expectedStorageRevision;
+    if (revision === undefined) return;
+    if (!options?.expectedIdentity) throw new Error('A guarded revision requires row identity');
+    if (!/^[1-9]\d{0,18}$/u.test(revision) || BigInt(revision) > 9223372036854775807n) {
+      throw new Error('Invalid guarded storage revision');
+    }
+  }
+
+  /** Update the observed row once. Zero affected rows prove this attempt never wrote. */
+  protected async updateConditionalRow(tx: DrizzleTx, elementType: string, userId: string,
+    updateSet: PgUpdateSetSource<typeof elements>, options: WriteContentOptions & { expectedIdentity: DatabaseStorageIdentity },
+    staleError: () => Error): Promise<Array<{ id: string }>> {
+    this.validateConditionalWrite(options);
+    const expected = options.expectedIdentity;
+    const identity = and(eq(elements.userId, userId), eq(elements.elementType, elementType),
+      eq(elements.id, expected.id), eq(elements.name, expected.name));
+    const revision = options.expectedStorageRevision;
+    const rows = await tx.update(elements).set(updateSet).where(and(identity,
+      revision === undefined ? undefined : eq(elements.storageRevision, BigInt(revision))))
+      .returning({ id: elements.id });
+    if (rows.length === 1) return rows;
+    if (options.saveAttempt) options.saveAttempt.refusedBeforeWrite = true;
+    if (revision !== undefined) {
+      const current = await tx.select({ id: elements.id }).from(elements).where(identity).limit(1);
+      if (current.length) throw Object.assign(new Error('Element content changed before guarded save'), { code: 'ECONTENTCONFLICT' });
+    }
+    throw staleError();
   }
 
   // ── Protected helpers for subclasses ──────────────────────────────

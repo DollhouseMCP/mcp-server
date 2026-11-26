@@ -169,12 +169,12 @@ describe('tenant-bound console caller store',()=>{
       await expect(bound.completeUpdatePublication!(record,publish)).rejects.toThrow('context changed');
     });expect(complete).not.toHaveBeenCalled();expect(publish).not.toHaveBeenCalled();
   });
-  it('propagates binding failure instead of invalid-summary fallback after awaited content parsing',async()=>{
+  it('refuses binding drift after a collection read containing readable items',async()=>{
     const f=await fixture();f.modes.set(f.first,[{protocol_version:1,profile:DATABASE_MEMORY_LEGACY_PROFILE,mode:'legacy',generation:'1'}]);
     const {service}=composed(f);const manager=await f.registry.resolve(f.registry.capture());
     const memory=new Memory({name:'Parsing Memory',description:'Owned parsing memory'},f.container.resolve('MetadataService'));
-    jest.spyOn(manager,'listReport').mockResolvedValue({items:[memory],failures:[],complete:true});const entered=deferred();const release=deferred();
-    jest.spyOn(manager as unknown as {serializeElement(memory:Memory):Promise<string>},'serializeElement').mockImplementation(async()=>{entered.resolve();await release.promise;throw new Error('Owned parsing failure');});
+    const entered=deferred();const release=deferred();
+    jest.spyOn(manager,'listReport').mockImplementation(async()=>{entered.resolve();await release.promise;return {items:[memory],failures:[],complete:true};});
     const context=invocation(f.tracker,f.first);
     await f.tracker.runAsync(context,async()=>{
       const pending=service.listElements(request(f.first));try{await Promise.race([entered.promise,pending.then(()=>{throw new Error('Listing completed before owned barrier');})]);context.requestId=randomUUID();}finally{release.resolve();}

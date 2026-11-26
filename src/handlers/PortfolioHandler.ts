@@ -1,3 +1,4 @@
+import { PortfolioPullAbortedError, pullResultFinalizationFailure } from './PortfolioPullError.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
 import { elementReadFailure } from '../elements/base/ElementReadError.js';
 import { collectionReportNotice } from '../elements/base/CollectionReport.js';
@@ -71,7 +72,7 @@ export class PortfolioHandler {
         if (provider !== this.memoryComposition?.provider) throw new Error('Memory caller provider binding mismatch');
         provider.assertOperation(operation);
         const view = bindTenantMemoryIndexView(provider, operation, this.memoryComposition.dependencies);
-        let result: T;
+        let result: T | undefined;
         try {
             if (!view.unifiedIndex) throw new Error('Selected remote index collaborators required');
             const bound = this.bindMemoryOperation(provider, operation, view);
@@ -80,12 +81,16 @@ export class PortfolioHandler {
             provider.assertOperation(operation);
         } catch (cause) {
             try { await view.dispose(); } catch { /* Preserve the original action refusal. */ }
-            throw cause;
+            throw pullResultFinalizationFailure(result, cause);
         }
-        await view.dispose();
-        this.assertMemoryOperation();
-        provider.assertOperation(operation);
-        return result;
+        try {
+            await view.dispose();
+            this.assertMemoryOperation();
+            provider.assertOperation(operation);
+            return result;
+        } catch (cause) {
+            throw pullResultFinalizationFailure(result, cause);
+        }
     }
 
     private readonly fixedPortfolioIndex?: PortfolioIndexManager;
@@ -584,7 +589,12 @@ export class PortfolioHandler {
         dryRun: boolean;
         confirmDeletions?: boolean;
       }): ReturnType<PortfolioHandler['syncPortfolioBody']> {
-        return this.withMemoryOperation(bound => bound.syncPortfolioBody(options));
+        return this.withMemoryOperation(bound => bound.syncPortfolioBody(options)).catch(error => {
+            // Only the outer public call formats the failure, after selected-scope disposal.
+            // AQL already owns a captured scope and renders the propagated error.message.
+            if (this.boundOperation || !(error instanceof PortfolioPullAbortedError)) throw error;
+            return {isError: true, content: [{type: 'text' as const, text: error.message}]};
+        });
     }
 
     private async syncPortfolioPush(username: string) {
