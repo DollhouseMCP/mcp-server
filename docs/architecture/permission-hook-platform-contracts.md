@@ -25,6 +25,7 @@ Keep this file in sync with:
 | Codex | `pretooluse-codex.sh` | `codex` | Allow: exit `0` with zero stdout bytes. Deny: JSON on stdout: `hookSpecificOutput.hookEventName = "PreToolUse"`, `permissionDecision = "deny"`, `permissionDecisionReason` optional |
 | Cursor | `pretooluse-cursor.sh` | `cursor` | JSON on stdout: `{ permission: "allow" | "deny" | "ask", reason? }` |
 | VS Code / Copilot | `pretooluse-vscode.sh` | `vscode` | JSON on stdout: Claude-compatible `hookSpecificOutput` payload |
+| Antigravity | `pretooluse-antigravity.sh` | `antigravity` | JSON on stdout: `{ decision: "allow" | "deny" | "ask" | "force_ask", reason? }` |
 | Gemini CLI | `pretooluse-gemini.sh` | `gemini` | JSON on stdout: `{ decision: "allow" | "deny", reason? }` |
 | Windsurf | `pretooluse-windsurf.sh` | `windsurf` | Exit `0` to allow, exit `2` to block; denial reason goes to stderr |
 
@@ -74,7 +75,51 @@ element policies, applied identically to `evaluate_permission` (hooks) and
   unidentifiable target always yields `ask` (fail closed). An element
   `denyPatterns` match still wins over an ownership `ask`.
 
+## Antigravity
+
+The global installer merges the named `dollhouse-gatekeeper` entry into
+`~/.gemini/config/hooks.json`. It preserves unrelated top-level keys, events,
+and hooks, retains indentation/newline style, and backs up changed settings.
+The entry contains `PreToolUse: [{ matcher: "*", hooks: [{ type: "command",
+command: "<shell-quoted installed pretooluse-antigravity.sh>", timeout: 10 }] }]`.
+The installed wrapper is executable. Reinstallation is idempotent. Status checks
+validate the command, matcher and timeout, rather than trusting a marker alone.
+
+For an explicit project-local registration, call `installPermissionHook(
+'antigravity', { workspaceDir })`; this targets `.agents/hooks.json` under that
+workspace instead of the global file. The host marker reports the last selected
+installation scope. `uninstallAntigravityPermissionHook({ workspaceDir })` removes
+only that scope's exact installed command and retains other hooks and shared
+assets. Omit `workspaceDir` for global install/removal. No workspace is selected
+implicitly from the current directory.
+
+Antigravity sends camelCase `toolCall: { id, name, args }` and `hookEventName:
+"PreToolUse"`. The wrapper normalizes:
+
+- `run_command` / `args.CommandLine` to `Bash` / `input.command`.
+- `edit_file`, `write_file`, `read_file` / `args.Path` to `Edit`, `Write`, `Read`
+  / `input.file_path`, retaining the other file arguments.
+- `call_mcp_tool` to its MCP tool name and nested arguments. A separate server
+  and tool name become `mcp__<server>__<tool>`; already-qualified names stay intact.
+  Both camelCase and snake_case MCP argument keys are supported.
+- Unknown tools retain their original name and complete argument object.
+- `conversationId`, `cwd`, `modelName` and `toolCall.id` to session, working
+  directory, model and tool-use identifiers. `lastUserInput` is not forwarded.
+
+The evaluator preserves `ask` for Antigravity. The wrapper also preserves a
+valid `force_ask` response; the policy engine currently generates only
+allow/deny/ask. Output contains only `decision` and an optional string `reason`.
+Missing port discovery, connection refusal, timeout, HTTP failure, outage or
+malformed input/response returns exit `0` with `{"decision":"allow"}`. The wrapper
+shares port discovery and runtime timeout configuration with the other hooks,
+but makes one HTTP attempt capped at five seconds to leave time within the
+host's ten-second deadline. Authority `off` also returns explicit allow.
+This adapter does not install or change any live settings until explicitly invoked.
+
 ## Outage Behavior
+
+The following outage rules apply to the six pre-existing adapters. Antigravity
+uses its explicit fail-open contract above.
 
 Missing port discovery, malformed hook input, exhausted connection retries,
 unexpected HTTP replies, and responses with `{"status":"outage"}` all use the
@@ -140,7 +185,7 @@ below the host's hook timeout leaves time to emit the outage decision.
 
 - Codex `PreToolUse` currently supports deny/block only; explicit `permissionDecision: "allow"` and `"ask"` are parsed by Codex but not supported, so DollhouseMCP leaves the allow path as zero stdout bytes.
 - Codex allow/no-op tests must assert exact empty stdout, not `trim() === ""`, because even a lone newline is still hook output.
-- All platform wrappers use the shared port discovery, HTTP retry, and outage logic.
+- The six pre-existing platform wrappers use the shared port discovery, HTTP retry, and outage logic. Antigravity shares port discovery/configuration but retains its separate deadline and fail-open contract.
 - Windsurf is intentionally different: it never emits a JSON allow/deny envelope. It returns exit code `0` to allow and `2` to block.
 - Startup hook asset repair runs sequentially because several hosts share `~/.dollhouse/hooks/pretooluse-dollhouse.sh` and `permission-port-discovery.sh`; concurrent rewrites were flaky on Windows.
 - Startup repair results are surfaced through:
@@ -230,6 +275,8 @@ Codex `PreToolUse` allow is a zero-byte stdout success path:
 
 ## Verification Matrix
 
+- Antigravity executable adapter: `tests/integration/hooks/antigravity-permission-hook.test.ts`
+- Antigravity install/status/remove: `tests/unit/utils/antigravityHooks.test.ts`
 - Direct shell execution coverage:
   - `tests/unit/di/permissionServerIntegration.test.ts`
 - Adapter-level formatter coverage:

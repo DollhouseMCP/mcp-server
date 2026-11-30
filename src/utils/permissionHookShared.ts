@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
+import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
 import { logger } from './logger.js';
 
 export interface PermissionHookMarker {
@@ -80,6 +81,8 @@ export interface InstallPermissionHookResult {
 export interface InstallPermissionHookOptions {
   homeDir?: string;
   sourceScriptPath?: string;
+  /** Explicit project-local Antigravity registration; otherwise use global settings. */
+  workspaceDir?: string;
   now?: Date;
 }
 
@@ -137,6 +140,7 @@ export interface HookAssetAuditResult {
 }
 
 export const MANAGED_HOOK_WRAPPER_BASENAMES = {
+  'antigravity': 'pretooluse-antigravity.sh',
   'vscode': 'pretooluse-vscode.sh',
   'cursor': 'pretooluse-cursor.sh',
   'windsurf': 'pretooluse-windsurf.sh',
@@ -425,6 +429,10 @@ export function getVsCodeUserSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.config', 'Code', 'User', 'settings.json');
 }
 
+export function getAntigravityHookSettingsPath(homeDir = homedir(), workspaceDir?: string): string {
+  return workspaceDir ? join(workspaceDir, '.agents', 'hooks.json') : join(homeDir, '.gemini', 'config', 'hooks.json');
+}
+
 export function getGeminiHookSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.gemini', 'settings.json');
 }
@@ -454,7 +462,15 @@ function toPermissionHookStatus(raw: PermissionHookMarker): PermissionHookStatus
   }
 
   const scriptReady = existsSync(raw.scriptPath);
-  const settingsReady = !raw.settingsPath || existsSync(raw.settingsPath);
+  let settingsReady = !raw.settingsPath || existsSync(raw.settingsPath);
+  if (raw.host === 'antigravity') {
+    try {
+      settingsReady = Boolean(raw.settingsPath && hasAntigravityHook(
+        JSON.parse(readFileSync(raw.settingsPath, 'utf-8')),
+        antigravityHookCommand(raw.scriptPath),
+      ));
+    } catch { settingsReady = false; }
+  }
   const additionalPathsReady = !raw.additionalPaths || raw.additionalPaths.every((path) => existsSync(path));
   const assetsPrepared = (raw.assetsPrepared ?? raw.configured ?? true) && scriptReady;
   const configured = (raw.configured ?? true) && scriptReady && settingsReady && additionalPathsReady;
