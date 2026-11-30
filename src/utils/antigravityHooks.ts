@@ -7,7 +7,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** The command is shell-quoted because an installed home may contain spaces. */
 export function antigravityHookCommand(scriptPath: string): string {
-  return `'${scriptPath.replaceAll("'", String.raw`'\''`)}'`;
+  const escapedPath = scriptPath.replaceAll("'", String.raw`'\''`);
+  return `'${escapedPath}'`;
 }
 
 export function hasAntigravityHook(parsed: unknown, command: string): boolean {

@@ -1,4 +1,4 @@
-import { antigravityHookCommand, ensureAntigravityPreToolUseHook, removeAntigravityHook } from './antigravityHooks.js';
+import { antigravityHookCommand, ensureAntigravityPreToolUseHook, hasAntigravityHook, removeAntigravityHook } from './antigravityHooks.js';
 import { dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
@@ -373,13 +373,16 @@ async function installAntigravityPermissionHook(options: InstallPermissionHookOp
     backupPath = await writeBackupIfPresent(settingsPath, raw);
     await writeFile(settingsPath, printAntigravitySettings(parsed, raw), 'utf-8');
   }
+  const configured = hasAntigravityHook(parsed, antigravityHookCommand(scriptPath));
+  // Status probes hooks.json so an operator's later enable/disable change is visible.
   const markerPath = await writeHookMarker(homeDir, {
-    host: 'antigravity', scriptPath, settingsPath, configured: true, assetsPrepared: true,
+    host: 'antigravity', scriptPath, settingsPath, assetsPrepared: true,
     installedAt: (options.now ?? new Date()).toISOString(),
   });
-  return { supported: true, installed: true, configured: true, assetsPrepared: true,
+  return { supported: true, installed: configured, configured, assetsPrepared: true,
     host: 'antigravity', scriptPath, settingsPath, markerPath, backupPath,
-    message: 'Installed Antigravity PreToolUse hook in hooks.json.' };
+    message: configured ? 'Installed Antigravity PreToolUse hook in hooks.json.'
+      : 'Prepared Antigravity hook assets; dollhouse-gatekeeper remains disabled in hooks.json.' };
 }
 
 /** Leaves shared assets and every other user hook intact. Scope matches install. */

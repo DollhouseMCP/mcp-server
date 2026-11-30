@@ -49,6 +49,10 @@ Client-specific normalization includes:
 
 ## Antigravity
 
+A named entry with `enabled: false` remains disabled during installation. The
+installer reports `installed: false` and `configured: false` with prepared assets;
+status follows later enable/disable changes in `hooks.json`.
+
 The global installer merges the named `dollhouse-gatekeeper` entry into
 `~/.gemini/config/hooks.json`. It preserves unrelated top-level keys, events,
 and hooks, retains indentation/newline style, and backs up changed settings.
