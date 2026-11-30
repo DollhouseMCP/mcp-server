@@ -61,6 +61,32 @@ suite('Dockerized permission hook adapters', () => {
     }
   });
 
+  it.each(['allow', 'deny', 'ask', 'force_ask'])('runs Antigravity in Linux and preserves %s', decision => {
+    const result = runHookCase({
+      hookScript: '/workspace/scripts/pretooluse-antigravity.sh',
+      payload: { hookEventName: 'PreToolUse', conversationId: 'antigravity-fixture', cwd: '/workspace',
+        toolCall: { id: 'call-fixture', name: 'run_command', args: { CommandLine: 'make deploy' } } },
+      response: { decision, reason: 'fixture' },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ decision, reason: 'fixture' });
+    expect(result.requestBody).toEqual({ tool_name: 'Bash', input: { command: 'make deploy' },
+      platform: 'antigravity', session_id: 'docker-hook-session', cwd: '/workspace', tool_use_id: 'call-fixture' });
+  });
+
+  it('uses the Antigravity conversation when the Docker session override is empty', () => {
+    const result = runHookCase({
+      hookScript: '/workspace/scripts/pretooluse-antigravity.sh',
+      hookEnv: { DOLLHOUSE_SESSION_ID: '' },
+      payload: { hookEventName: 'PreToolUse', conversationId: 'antigravity-fixture',
+        toolCall: { name: 'run_command', args: { CommandLine: 'make deploy' } } },
+      response: { decision: 'allow' },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ decision: 'allow' });
+    expect(result.requestBody.session_id).toBe('antigravity-fixture');
+  });
+
   it('runs the Claude Code shared hook inside Docker and preserves the request contract', () => {
     const result = runHookCase({
       hookScript: '/workspace/scripts/pretooluse-dollhouse.sh',

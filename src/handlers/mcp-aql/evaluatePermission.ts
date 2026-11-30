@@ -54,6 +54,11 @@ function formatGemini(decision: string, reason?: string): Record<string, unknown
   return withReason({ decision: decision === 'ask' ? 'deny' : decision }, reason);
 }
 
+/** Antigravity preserves interactive ask decisions. */
+function formatAntigravity(decision: string, reason?: string): Record<string, unknown> {
+  return withReason({ decision }, reason);
+}
+
 /** Cursor: uses 'permission' field instead of 'decision' */
 function formatCursor(decision: string, reason?: string): Record<string, unknown> {
   return withReason({ permission: decision }, reason);
@@ -91,6 +96,7 @@ function formatClaudeCode(decision: string, reason?: string): Record<string, unk
 
 /** Platform formatter lookup */
 const platformFormatters: Record<string, (decision: string, reason?: string) => Record<string, unknown>> = {
+  antigravity: formatAntigravity,
   gemini: formatGemini,
   cursor: formatCursor,
   windsurf: formatWindsurf,
@@ -111,7 +117,8 @@ function warnOnUnknownPlatform(platform: string): void {
     })
     .catch((error) => {
       console.warn(
-        `[evaluatePermission] Failed to load logger while handling unknown platform "${platform}".`,
+        '[evaluatePermission] Failed to load logger while handling unknown platform "%s".',
+        platform,
         error,
       );
     });
@@ -130,6 +137,7 @@ export function formatPermissionResponse(
   reason?: string,
 ): Record<string, unknown> {
   switch (platform) {
+    case 'antigravity': return formatAntigravity(decision, reason);
     case 'gemini': return formatGemini(decision, reason);
     case 'cursor': return formatCursor(decision, reason);
     case 'windsurf': return formatWindsurf(decision, reason);

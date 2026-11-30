@@ -63,6 +63,12 @@ describe('evaluatePermission', () => {
         });
     });
 
+    it.each(['allow', 'deny', 'ask'] as const)('formats Antigravity %s without changing its decision', decision => {
+      expect(formatPermissionResponse(decision, 'antigravity', input, 'fixture'))
+        .toEqual({ decision, reason: 'fixture' });
+      expect(formatPermissionResponse(decision, 'antigravity', input)).toEqual({ decision });
+    });
+
     it('should format gemini response (maps ask to deny)', () => {
       expect(formatPermissionResponse('ask', 'gemini', input, 'Needs approval'))
         .toEqual({ decision: 'deny', reason: 'Needs approval' });
@@ -357,7 +363,8 @@ describe('evaluatePermission', () => {
       expect(SUPPORTED_PLATFORMS).toContain('windsurf');
       expect(SUPPORTED_PLATFORMS).toContain('codex');
       expect(SUPPORTED_PLATFORMS).toContain('vscode');
-      expect(SUPPORTED_PLATFORMS.length).toBe(6);
+      expect(SUPPORTED_PLATFORMS).toContain('antigravity');
+      expect(SUPPORTED_PLATFORMS).toHaveLength(7);
     });
 
     it('should default to claude_code format for unknown platform', () => {

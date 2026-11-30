@@ -147,7 +147,7 @@ function buildHookEnvironment(hookEnv, tempHomePath) {
   return {
     ...filteredHookEnv,
     HOME: tempHomePath,
-    DOLLHOUSE_SESSION_ID: 'docker-hook-session',
+    DOLLHOUSE_SESSION_ID: filteredHookEnv.DOLLHOUSE_SESSION_ID ?? 'docker-hook-session',
   };
 }
 

@@ -25,6 +25,7 @@ Keep this file in sync with:
 | Codex | `pretooluse-codex.sh` | `codex` | Allow: exit `0` with zero stdout bytes. Deny: JSON on stdout: `hookSpecificOutput.hookEventName = "PreToolUse"`, `permissionDecision = "deny"`, `permissionDecisionReason` optional |
 | Cursor | `pretooluse-cursor.sh` | `cursor` | JSON on stdout: `{ permission: "allow" | "deny" | "ask", reason? }` |
 | VS Code / Copilot | `pretooluse-vscode.sh` | `vscode` | JSON on stdout: Claude-compatible `hookSpecificOutput` payload |
+| Antigravity | `pretooluse-antigravity.sh` | `antigravity` | JSON on stdout: `{ decision: "allow" | "deny" | "ask" | "force_ask", reason? }` |
 | Gemini CLI | `pretooluse-gemini.sh` | `gemini` | JSON on stdout: `{ decision: "allow" | "deny", reason? }` |
 | Windsurf | `pretooluse-windsurf.sh` | `windsurf` | Exit `0` to allow, exit `2` to block; denial reason goes to stderr |
 
@@ -45,6 +46,53 @@ Client-specific normalization includes:
 - VS Code: converts `runTerminalCommand` and related names into `Bash`
 - Windsurf: converts `pre_run_command` and `pre_mcp_tool_use` events into standard `tool_name` + `input`
 - Codex/Cursor/Gemini wrappers: primarily set the platform id and delegate to the shared shell bridge
+
+## Antigravity
+
+A named entry with `enabled: false` remains disabled during installation. The
+installer reports `installed: false` and `configured: false` with prepared assets;
+status follows later enable/disable changes in `hooks.json`.
+
+The global installer merges the named `dollhouse-gatekeeper` entry into
+`~/.gemini/config/hooks.json`. It preserves unrelated top-level keys, events,
+and hooks, retains indentation/newline style, and backs up changed settings.
+The entry contains `PreToolUse: [{ matcher: "*", hooks: [{ type: "command",
+command: "<shell-quoted installed pretooluse-antigravity.sh>", timeout: 10 }] }]`.
+The installed wrapper is executable. Reinstallation is idempotent. Status checks
+validate the command, matcher and timeout, rather than trusting a marker alone.
+
+For an explicit project-local registration, call `installPermissionHook(
+'antigravity', { workspaceDir })`; this targets `.agents/hooks.json` under that
+workspace instead of the global file. The host marker reports the last selected
+installation scope. `uninstallAntigravityPermissionHook({ workspaceDir })` removes
+only that scope's exact installed command and retains other hooks and shared
+assets. Omit `workspaceDir` for global install/removal. No workspace is selected
+implicitly from the current directory.
+
+Antigravity sends camelCase `toolCall: { id, name, args }` and `hookEventName:
+"PreToolUse"`. The wrapper normalizes:
+
+- `run_command` / `args.CommandLine` to `Bash` / `input.command`.
+- `edit_file`, `write_file`, `read_file` / `args.Path` to `Edit`, `Write`, `Read`
+  / `input.file_path`, retaining the other file arguments.
+- `call_mcp_tool` to its MCP tool name and nested arguments. A separate server
+  and tool name become `mcp__<server>__<tool>`; already-qualified names stay intact.
+  Both camelCase and snake_case MCP argument keys are supported.
+- Unknown tools retain their original name and complete argument object.
+- A non-empty `DOLLHOUSE_SESSION_ID` takes precedence over a non-empty
+  `conversationId` for `session_id`; when neither is present, `session_id` is omitted.
+- `cwd`, `modelName` and `toolCall.id` to working directory, model and tool-use
+  identifiers. `lastUserInput` is not forwarded.
+
+The evaluator preserves `ask` for Antigravity. The wrapper also preserves a
+valid `force_ask` response; the policy engine currently generates only
+allow/deny/ask. Output contains only `decision` and an optional string `reason`.
+Missing port discovery, connection refusal, timeout, HTTP failure, outage or
+malformed input/response returns exit `0` with `{"decision":"allow"}`. The wrapper
+shares port discovery and runtime timeout configuration with the other hooks,
+but makes one HTTP attempt capped at five seconds to leave time within the
+host's ten-second deadline. Authority `off` also returns explicit allow.
+This adapter does not install or change any live settings until explicitly invoked.
 
 ## Fail-Open Rules
 
@@ -163,6 +211,8 @@ Codex `PreToolUse` allow is a zero-byte stdout success path:
 
 ## Verification Matrix
 
+- Antigravity executable adapter: `tests/integration/hooks/antigravity-permission-hook.test.ts`
+- Antigravity install/status/remove: `tests/unit/utils/antigravityHooks.test.ts`
 - Direct shell execution coverage:
   - `tests/unit/di/permissionServerIntegration.test.ts`
 - Adapter-level formatter coverage:
