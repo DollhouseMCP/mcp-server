@@ -30,6 +30,23 @@ describe('Antigravity hook installation', () => {
     expect(await reconcilePermissionHookStatus('antigravity', { homeDir: home })).toMatchObject({ assetsCurrent: true });
   });
 
+  it.each([false, true])('preserves disabled registration and reports it accurately (workspace=%s)', async workspace => {
+    const workspaceDir = workspace ? join(home, 'project') : undefined;
+    const path = getAntigravityHookSettingsPath(home, workspaceDir);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({ 'dollhouse-gatekeeper': { enabled: false } }));
+    const result = await installPermissionHook('antigravity', { homeDir: home, workspaceDir });
+    expect(result).toMatchObject({ supported: true, installed: false, configured: false, assetsPrepared: true });
+    expect(result.message).toContain('remains disabled');
+    const config = JSON.parse(await readFile(path, 'utf-8'));
+    expect(config['dollhouse-gatekeeper'].enabled).toBe(false);
+    expect(getPermissionHookStatus(home, 'antigravity')).toMatchObject({ installed: false, configured: false });
+    expect(await getPermissionHookStatusAsync(home, 'antigravity')).toMatchObject({ installed: false, configured: false });
+    config['dollhouse-gatekeeper'].enabled = true;
+    await writeFile(path, JSON.stringify(config));
+    expect(getPermissionHookStatus(home, 'antigravity')).toMatchObject({ installed: true, configured: true });
+  });
+
   it('preserves user keys, hooks, events, indentation and CRLF; reinstall is idempotent', async () => {
     const path = getAntigravityHookSettingsPath(home);
     const existing = { custom: { enabled: true }, 'dollhouse-gatekeeper': {
