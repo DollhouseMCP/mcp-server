@@ -7,11 +7,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** The command is shell-quoted because an installed home may contain spaces. */
 export function antigravityHookCommand(scriptPath: string): string {
-  return `'${scriptPath.replaceAll("'", "'\\''")}'`;
+  return `'${scriptPath.replaceAll("'", String.raw`'\''`)}'`;
 }
 
 export function hasAntigravityHook(parsed: unknown, command: string): boolean {
-  if (!isRecord(parsed) || !isRecord(parsed[ENTRY])) return false;
+  if (!isRecord(parsed) || !isRecord(parsed[ENTRY]) || parsed[ENTRY].enabled === false) return false;
   const entries = parsed[ENTRY].PreToolUse;
   return Array.isArray(entries) && entries.some(entry => isRecord(entry)
     && entry.matcher === '*' && Array.isArray(entry.hooks)

@@ -394,8 +394,14 @@ export async function uninstallAntigravityPermissionHook(options: InstallPermiss
     await writeFile(settingsPath, printAntigravitySettings(parsed, raw), 'utf-8');
   }
   const markerPath = getPermissionHookMarkerPath(homeDir, 'antigravity');
-  const marker = JSON.parse(await readOptionalUtf8(markerPath, '{}')) as { settingsPath?: string };
-  if (marker.settingsPath === settingsPath) await rm(markerPath, { force: true });
+  let marker: { settingsPath?: string } | null;
+  try {
+    marker = JSON.parse(await readOptionalUtf8(markerPath, '{}')) as { settingsPath?: string } | null;
+  } catch {
+    // A corrupt marker cannot undo hook removal; retain it for diagnosis.
+    return { removed, settingsPath };
+  }
+  if (marker?.settingsPath === settingsPath) await rm(markerPath, { force: true });
   return { removed, settingsPath };
 }
 

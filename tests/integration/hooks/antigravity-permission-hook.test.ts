@@ -45,7 +45,10 @@ describe('Antigravity executable permission adapter', () => {
             } } }],
           }));
           res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(text);
-        })().catch(error => { res.statusCode = 500; res.end(String(error)); });
+        })().catch(() => {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end('{"error":"fixture_server_error"}');
+        });
       });
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -59,10 +62,10 @@ describe('Antigravity executable permission adapter', () => {
     await rm(home, { recursive: true, force: true });
   });
 
-  async function run(payload: unknown = envelope()): Promise<Record<string, unknown>> {
+  async function run(payload: unknown = envelope(), environment: NodeJS.ProcessEnv = {}): Promise<Record<string, unknown>> {
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(process.platform === 'win32' ? 'bash' : '/bin/bash', [script], { env: {
-        ...process.env, HOME: home, DOLLHOUSE_SESSION_ID: '', DOLLHOUSE_HOOK_INITIAL_TIMEOUT: '1',
+        ...process.env, HOME: home, DOLLHOUSE_SESSION_ID: '', DOLLHOUSE_HOOK_INITIAL_TIMEOUT: '1', ...environment,
       }, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = ''; let stderr = '';
       child.stdout.on('data', chunk => { stdout += chunk; });
@@ -75,6 +78,22 @@ describe('Antigravity executable permission adapter', () => {
     expect(result.stderr).toBe('');
     return JSON.parse(result.stdout);
   }
+
+  it.each([
+    ['explicit-session', 'explicit-session'],
+    ['', 'conversation-fixture'],
+    [undefined, 'conversation-fixture'],
+  ])('resolves session precedence for environment value %s', async (sessionId, expected) => {
+    await run(envelope(), { DOLLHOUSE_SESSION_ID: sessionId });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].session_id).toBe(expected);
+  });
+
+  it.each(['', undefined])('omits an absent conversation id: %s', async conversationId => {
+    await run({ ...envelope(), conversationId });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).not.toHaveProperty('session_id');
+  });
 
   it.each(['allow', 'deny', 'ask', 'force_ask'])('emits exactly the Antigravity %s contract', async decision => {
     reply = JSON.stringify({ decision, reason: 'fixture', overwrite: true });
