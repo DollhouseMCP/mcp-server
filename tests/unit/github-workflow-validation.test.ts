@@ -467,6 +467,18 @@ describe('GitHub Workflow Validation', () => {
       expect(checkoutStep?.with?.ref).toBe('${{ steps.source-ref.outputs.ref }}');
     });
 
+    it('should wait for npm before login and publish immediately after login', () => {
+      const steps = workflow.jobs.publish.steps;
+      const waitIndex = steps.findIndex(step => step.name === 'Wait for npm package propagation');
+
+      expect(waitIndex).toBeGreaterThanOrEqual(0);
+      expect(steps.slice(waitIndex, waitIndex + 3).map(step => step.name)).toEqual([
+        'Wait for npm package propagation',
+        'Login to MCP Registry (OIDC)',
+        'Publish to MCP Registry',
+      ]);
+    });
+
     it('should verify publisher downloads with pinned Sigstore bundle checks', () => {
       const publishJob = workflow.jobs.publish;
       const cosignStep = publishJob.steps.find(step => step.name === 'Install cosign');
