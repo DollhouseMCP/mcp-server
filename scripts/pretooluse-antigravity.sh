@@ -17,7 +17,7 @@ debug() { return 0; } # The port helper must not put diagnostics on stdout.
 allow() { printf '%s\n' '{"decision":"allow"}'; }
 
 INPUT=$(cat)
-PAYLOAD=$(jq -sce '
+PAYLOAD=$(jq -sce --arg env_session_id "${DOLLHOUSE_SESSION_ID:-}" '
   select(length == 1) | .[0]
   | def record: type == "object";
   select(record and .hookEventName == "PreToolUse")
@@ -43,7 +43,9 @@ PAYLOAD=$(jq -sce '
      else {tool_name: $name, input: $args} end)
   | select(.input | record)
   | . + {platform: "antigravity"}
-  + (if ($root.conversationId | type) == "string" then {session_id: $root.conversationId} else {} end)
+  + (if ($env_session_id | length) > 0 then {session_id: $env_session_id}
+     elif ($root.conversationId | type) == "string" and ($root.conversationId | length) > 0 then {session_id: $root.conversationId}
+     else {} end)
   + (if ($root.cwd | type) == "string" then {cwd: $root.cwd} else {} end)
   + (if ($root.modelName | type) == "string" then {model: $root.modelName} else {} end)
   + (if ($root.toolCall.id | type) == "string" then {tool_use_id: $root.toolCall.id} else {} end)

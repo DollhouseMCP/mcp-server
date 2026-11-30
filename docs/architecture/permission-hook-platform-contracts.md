@@ -75,8 +75,10 @@ Antigravity sends camelCase `toolCall: { id, name, args }` and `hookEventName:
   and tool name become `mcp__<server>__<tool>`; already-qualified names stay intact.
   Both camelCase and snake_case MCP argument keys are supported.
 - Unknown tools retain their original name and complete argument object.
-- `conversationId`, `cwd`, `modelName` and `toolCall.id` to session, working
-  directory, model and tool-use identifiers. `lastUserInput` is not forwarded.
+- A non-empty `DOLLHOUSE_SESSION_ID` takes precedence over a non-empty
+  `conversationId` for `session_id`; when neither is present, `session_id` is omitted.
+- `cwd`, `modelName` and `toolCall.id` to working directory, model and tool-use
+  identifiers. `lastUserInput` is not forwarded.
 
 The evaluator preserves `ask` for Antigravity. The wrapper also preserves a
 valid `force_ask` response; the policy engine currently generates only

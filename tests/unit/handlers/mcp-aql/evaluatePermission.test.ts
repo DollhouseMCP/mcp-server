@@ -364,7 +364,7 @@ describe('evaluatePermission', () => {
       expect(SUPPORTED_PLATFORMS).toContain('codex');
       expect(SUPPORTED_PLATFORMS).toContain('vscode');
       expect(SUPPORTED_PLATFORMS).toContain('antigravity');
-      expect(SUPPORTED_PLATFORMS.length).toBe(7);
+      expect(SUPPORTED_PLATFORMS).toHaveLength(7);
     });
 
     it('should default to claude_code format for unknown platform', () => {

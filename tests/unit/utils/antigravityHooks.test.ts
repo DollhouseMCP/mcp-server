@@ -22,7 +22,9 @@ describe('Antigravity hook installation', () => {
         type: 'command', command: antigravityHookCommand(result.scriptPath!), timeout: 10,
       }] }] },
     });
-    expect((await stat(result.scriptPath!)).mode & 0o111).toBe(0o111);
+    const scriptStats = await stat(result.scriptPath!);
+    expect(scriptStats.isFile()).toBe(true);
+    if (process.platform !== 'win32') expect(scriptStats.mode & 0o111).toBe(0o111);
     expect(getPermissionHookStatus(home, 'antigravity')).toMatchObject({ installed: true, configured: true });
     expect(await getPermissionHookStatusAsync(home, 'antigravity')).toMatchObject({ installed: true });
     expect(await reconcilePermissionHookStatus('antigravity', { homeDir: home })).toMatchObject({ assetsCurrent: true });
@@ -60,7 +62,7 @@ describe('Antigravity hook installation', () => {
     expect(getPermissionHookStatus(home, 'antigravity').installed).toBe(false);
   });
 
-  it.each(['deleted', 'wrong-command', 'wrong-timeout', 'malformed'])('detects configuration drift: %s', async drift => {
+  it.each(['deleted', 'wrong-command', 'wrong-timeout', 'malformed', 'disabled'])('detects configuration drift: %s', async drift => {
     const result = await installPermissionHook('antigravity', { homeDir: home });
     const path = result.settingsPath!;
     const config = JSON.parse(await readFile(path, 'utf-8'));
@@ -69,6 +71,7 @@ describe('Antigravity hook installation', () => {
     else {
       const hook = config['dollhouse-gatekeeper'].PreToolUse[0].hooks[0];
       if (drift === 'wrong-command') hook.command = 'unrelated';
+      else if (drift === 'disabled') config['dollhouse-gatekeeper'].enabled = false;
       else hook.timeout = 1;
       await writeFile(path, JSON.stringify(config));
     }
@@ -88,6 +91,14 @@ describe('Antigravity hook installation', () => {
     expect(await uninstallAntigravityPermissionHook({ homeDir: home })).toMatchObject({ removed: true });
     expect(JSON.parse(await readFile(result.settingsPath!, 'utf-8'))).toEqual({});
     expect(await uninstallAntigravityPermissionHook({ homeDir: home })).toMatchObject({ removed: false });
+  });
+
+  it.each(['{broken', 'null'])('uninstalls with a corrupt marker retained: %s', async marker => {
+    const result = await installPermissionHook('antigravity', { homeDir: home });
+    await writeFile(result.markerPath!, marker);
+    await expect(uninstallAntigravityPermissionHook({ homeDir: home })).resolves.toMatchObject({ removed: true });
+    expect(JSON.parse(await readFile(result.settingsPath!, 'utf-8'))).toEqual({});
+    expect(await readFile(result.markerPath!, 'utf-8')).toBe(marker);
   });
 
   it('does not report an uninstalled host as configured', () => {
