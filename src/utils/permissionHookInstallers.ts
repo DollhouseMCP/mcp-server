@@ -1,11 +1,15 @@
+import { antigravityHookCommand, ensureAntigravityPreToolUseHook, removeAntigravityHook } from './antigravityHooks.js';
 import { dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile, rm } from 'node:fs/promises';
 import {
   type InstallPermissionHookOptions,
   type InstallPermissionHookResult,
   detectIndent,
   ensureCommandHook,
+  getAntigravityHookSettingsPath,
+  getPermissionHookMarkerPath,
+  getPrimaryHookScriptPath,
   getClaudeHookSettingsPath,
   getCodexConfigPath,
   getCodexHookSettingsPath,
@@ -350,6 +354,51 @@ async function mergeCodexConfig(configPath: string): Promise<{ changed: boolean;
   return { changed: true, backupPath };
 }
 
+function printAntigravitySettings(parsed: Record<string, unknown>, raw: string): string {
+  const text = JSON.stringify(parsed, null, detectIndent(raw)) + '\n';
+  return raw.includes('\r\n') ? text.replaceAll('\n', '\r\n') : text;
+}
+
+async function installAntigravityPermissionHook(options: InstallPermissionHookOptions): Promise<InstallPermissionHookResult> {
+  const homeDir = options.homeDir ?? homedir();
+  const settingsPath = getAntigravityHookSettingsPath(homeDir, options.workspaceDir);
+  const raw = await readOptionalUtf8(settingsPath, '{}\n');
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  const scriptPath = getPrimaryHookScriptPath('antigravity', homeDir);
+  const changed = ensureAntigravityPreToolUseHook(parsed, antigravityHookCommand(scriptPath));
+  await installHookAssetsForHost('antigravity', homeDir, options.sourceScriptPath);
+  let backupPath: string | undefined;
+  if (changed) {
+    await mkdir(dirname(settingsPath), { recursive: true });
+    backupPath = await writeBackupIfPresent(settingsPath, raw);
+    await writeFile(settingsPath, printAntigravitySettings(parsed, raw), 'utf-8');
+  }
+  const markerPath = await writeHookMarker(homeDir, {
+    host: 'antigravity', scriptPath, settingsPath, configured: true, assetsPrepared: true,
+    installedAt: (options.now ?? new Date()).toISOString(),
+  });
+  return { supported: true, installed: true, configured: true, assetsPrepared: true,
+    host: 'antigravity', scriptPath, settingsPath, markerPath, backupPath,
+    message: 'Installed Antigravity PreToolUse hook in hooks.json.' };
+}
+
+/** Leaves shared assets and every other user hook intact. Scope matches install. */
+export async function uninstallAntigravityPermissionHook(options: InstallPermissionHookOptions = {}): Promise<{ removed: boolean; settingsPath: string }> {
+  const homeDir = options.homeDir ?? homedir();
+  const settingsPath = getAntigravityHookSettingsPath(homeDir, options.workspaceDir);
+  const raw = await readOptionalUtf8(settingsPath, '{}\n');
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  const removed = removeAntigravityHook(parsed, antigravityHookCommand(getPrimaryHookScriptPath('antigravity', homeDir)));
+  if (removed) {
+    await writeBackupIfPresent(settingsPath, raw);
+    await writeFile(settingsPath, printAntigravitySettings(parsed, raw), 'utf-8');
+  }
+  const markerPath = getPermissionHookMarkerPath(homeDir, 'antigravity');
+  const marker = JSON.parse(await readOptionalUtf8(markerPath, '{}')) as { settingsPath?: string };
+  if (marker.settingsPath === settingsPath) await rm(markerPath, { force: true });
+  return { removed, settingsPath };
+}
+
 async function installClaudeCodePermissionHook(
   homeDir: string,
   installedAt: string,
@@ -585,6 +634,10 @@ export async function installPermissionHook(
   const normalizedClient = normalizePermissionHookClient(client);
   const homeDir = options.homeDir ?? homedir();
   const installedAt = (options.now ?? new Date()).toISOString();
+
+  if (normalizedClient === 'antigravity') {
+    return installAntigravityPermissionHook(options);
+  }
 
   if (normalizedClient === 'claude-code') {
     return installClaudeCodePermissionHook(homeDir, installedAt, options.sourceScriptPath);

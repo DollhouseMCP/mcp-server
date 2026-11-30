@@ -15,6 +15,7 @@ export const PERMISSION_AUTHORITY_MODES = ['off', 'shared', 'authoritative'] as 
 export type PermissionAuthorityMode = typeof PERMISSION_AUTHORITY_MODES[number];
 
 export const PERMISSION_AUTHORITY_HOSTS = [
+  'antigravity',
   'claude-code',
   'codex',
   'cursor',
