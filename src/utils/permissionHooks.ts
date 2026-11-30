@@ -15,6 +15,7 @@ export {
   type PermissionHookStatus,
   type ReconcilePermissionHookOptions,
   detectIndent,
+  getAntigravityHookSettingsPath,
   getClaudeHookSettingsPath,
   getCodexConfigPath,
   getPermissionHookDiagnosticsPath,
@@ -41,6 +42,7 @@ export {
 } from './permissionHookShared.js';
 
 export {
+  uninstallAntigravityPermissionHook,
   ensureClaudePreToolUseHook,
   ensureCodexPreToolUseHook,
   ensureCursorPreToolUseHook,
@@ -60,3 +62,5 @@ export {
   repairPermissionHooksOnStartup,
   summarizePermissionHookHealth,
 } from './permissionHookStatus.js';
+
+export { ensureAntigravityPreToolUseHook } from './antigravityHooks.js';
