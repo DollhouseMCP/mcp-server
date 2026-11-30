@@ -144,9 +144,6 @@ jobs:
       - name: Verify mcp-publisher installation
         run: mcp-publisher --version
 
-      - name: Login to MCP Registry (OIDC)
-        run: mcp-publisher login github-oidc
-
       - name: Wait for npm package propagation
         if: ${{ github.event.inputs.dry_run != 'true' && startsWith(steps.source-ref.outputs.ref, 'refs/tags/') }}
         shell: bash
@@ -175,6 +172,9 @@ jobs:
 
           echo "::error::Timed out waiting for ${PACKAGE_NAME}@${PACKAGE_VERSION} to appear on npm. Rerun the workflow after npm propagation completes."
           exit 1
+
+      - name: Login to MCP Registry (OIDC)
+        run: mcp-publisher login github-oidc
 
       - name: Publish to MCP Registry
         shell: bash
