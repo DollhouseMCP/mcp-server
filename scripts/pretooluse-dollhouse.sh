@@ -409,7 +409,7 @@ while [[ $ATTEMPT -le $MAX_RETRIES ]]; do
   (( REMAINING > 0 )) || break
   LAST_ATTEMPT="$ATTEMPT"
   CURRENT_TIMEOUT=$((TIMEOUT < REMAINING ? TIMEOUT : REMAINING))
-  CURL_OUTPUT=$(printf '%s\n' "$HOOK_CURL_CONFIG" | curl --config - -s --max-time "$CURRENT_TIMEOUT" --write-out '\n%{http_code}' -X POST "$ENDPOINT" \
+  CURL_OUTPUT=$(printf '%s\n' "$HOOK_CURL_CONFIG" | curl -q --config - --noproxy '*' -s --max-time "$CURRENT_TIMEOUT" --write-out '\n%{http_code}' -X POST "$ENDPOINT" \
     -H "Content-Type: application/json" \
     -d "$PAYLOAD" \
     2>/dev/null)

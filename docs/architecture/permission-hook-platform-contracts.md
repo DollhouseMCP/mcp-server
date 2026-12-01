@@ -59,6 +59,8 @@ Profiles contain `{ version: 1, mode: "local", endpoint: null, token, installati
 `DOLLHOUSE_RUN_DIR`, when configured by the owner, overrides the runtime root
 consistently for installation, repair, markers, diagnostics, verification and
 connection presence. Tests must explicitly isolate that override as well as HOME.
+Local curl transport ignores user curl configuration and bypasses proxies, so a
+loopback credential cannot be forwarded through ambient proxy settings.
 Tokens are generic opaque Bearer credentials, scoped only to read-only permission
 evaluation. They are independent of console tokens and PID port discovery.
 Host settings contain only the wrapper command, never tokens or ephemeral sessions.

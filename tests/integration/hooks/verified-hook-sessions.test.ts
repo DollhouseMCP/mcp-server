@@ -155,7 +155,13 @@ describeShell('installed hooks through production route, MCP initialization and 
 
   it.each(platforms)('%s evaluates only its verified session and returns native decisions', async platform => {
     await connect(platform, 'deny');
-    const result = await run(platform);
+    // A local credential must never leave loopback via ambient proxy settings
+    // or user curl configuration, even when NO_PROXY is explicitly empty.
+    const proxy = 'http://127.0.0.1:9';
+    await writeFile(join(home, '.curlrc'), `proxy = "${proxy}"\n`);
+    const result = await run(platform, envelope(platform), {
+      http_proxy: proxy, HTTP_PROXY: proxy, all_proxy: proxy, ALL_PROXY: proxy, no_proxy: '', NO_PROXY: '',
+    });
     expect(nativeDecision(platform, result.stdout, result.code)).toBe('deny');
     expect(received).toHaveLength(1);
     expect(received[0]).not.toHaveProperty('session_id');
