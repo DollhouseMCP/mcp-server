@@ -20,7 +20,7 @@ export function hookProfilePath(runDir, platform) {
 }
 
 export function isOpaqueHookToken(token) {
-  return typeof token === 'string' && token.length >= 1 && token.length <= 4096 && TOKEN.test(token);
+  return typeof token === 'string' && token.length >= 1 && token.length <= 4096 && !/\s/u.test(token) && TOKEN.test(token);
 }
 
 function readHookBinding(value) {

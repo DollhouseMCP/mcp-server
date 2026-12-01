@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { LocalHookSessionDirectory, publishLocalHookSession, verifiedHookHost } from '../../../src/utils/localPermissionHookSessions.js';
 import { evaluateHookSessions, selectHookSessions, HookInstallationLimiter, type HookPolicyResult, type VerifiedHookPolicySession } from '../../../src/utils/permissionHookSessions.js';
 import type { VerifiedHookCredential } from '../../../src/utils/permissionHookCredentials.js';
-import { evaluateHookPeer } from '../../../src/utils/permissionHookPeer.js';
+import { evaluateHookPeer, startHookPeer } from '../../../src/utils/permissionHookPeer.js';
 
 const principal: VerifiedHookCredential = { installationId: 'fixture', hostPlatform: 'claude_code', bindingMode: 'host-strictest-union', scope: 'permission:evaluate' };
 function session(id: string, result: HookPolicyResult, hostPlatform = 'claude_code'): VerifiedHookPolicySession {
@@ -52,6 +52,17 @@ describe('verified hook selection and strictest union', () => {
     closing.isActive = jest.fn<() => Promise<boolean>>().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     expect(await evaluateHookSessions([session('denying', { decision: 'deny' }), closing], input)).toEqual({ decision: 'deny' });
   });
+  it.each(['before', 'after'])('retains a healthy denial when another liveness check throws %s evaluation', async when => {
+    const failing = session('failing', { decision: 'allow' });
+    failing.isActive = when === 'before' ? async () => { throw new Error('unreadable presence'); }
+      : jest.fn<() => Promise<boolean>>().mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('expired lease'));
+    expect(await evaluateHookSessions([session('denying', { decision: 'deny' }), failing], input)).toEqual({ decision: 'deny' });
+  });
+  it('does not use a disconnected denial as authority when its own liveness check fails', async () => {
+    const gone = session('gone', { decision: 'deny' });
+    gone.isActive = jest.fn<() => Promise<boolean>>().mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('disconnected'));
+    expect(await evaluateHookSessions([gone, session('other', { decision: 'allow' })], input)).toEqual({ status: 'outage', code: 'session_unavailable' });
+  });
   it('scopes quotas to installation identity without relaxing their limit', () => {
     const limiter = new HookInstallationLimiter(2, 60000);
     expect(limiter.tryAcquire('installation-a')).toBe(true);
@@ -61,6 +72,9 @@ describe('verified hook selection and strictest union', () => {
   });
   it('accepts only exact trusted platform names or explicit owner configuration', () => {
     expect(verifiedHookHost('codex-mcp-client')).toBe('codex');
+    expect(verifiedHookHost('gemini-cli-mcp-client')).toBe('gemini');
+    expect(verifiedHookHost('Visual Studio Code')).toBe('vscode');
+    expect(verifiedHookHost('Code - OSS')).toBe('vscode');
     expect(verifiedHookHost('Devin')).toBe('windsurf');
     expect(verifiedHookHost('not-claude-code')).toBeNull();
     expect(verifiedHookHost('unknown', 'claude-code')).toBe('claude_code');
@@ -98,6 +112,15 @@ describe('production local hook session presence and authenticated peer', () => 
     const before = await directory.list('claude_code');
     await publish('deny');
     expect(await directory.isCurrent('claude_code', before)).toBe(false);
+  });
+  it('allows a policy lookup longer than two seconds to return its actual denial', async () => {
+    const key = randomBytes(32).toString('base64url');
+    const peer = await startHookPeer(key, async () => {
+      await new Promise(resolve => setTimeout(resolve, 2200));
+      return { decision: 'deny', reason: 'verified ownership policy' };
+    });
+    handles.push(peer);
+    expect(await evaluateHookPeer(peer.port, key, input)).toEqual({ decision: 'deny', reason: 'verified ownership policy' });
   });
   it('refuses unsigned responses from a stale/reused loopback port', async () => {
     const server = createServer((_req, res) => { res.writeHead(200); res.end('{"decision":"allow"}'); });

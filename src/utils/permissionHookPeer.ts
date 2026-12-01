@@ -3,7 +3,11 @@ import { createServer, request, type IncomingMessage } from 'node:http';
 import type { HookEvaluationInput, HookPolicyResult } from './permissionHookSessions.js';
 
 const MAX_BYTES = 256 * 1024;
-const TIMEOUT_MS = 2000;
+const HANDSHAKE_TIMEOUT_MS = 2000;
+// The bridge supports a total network budget up to 20s (15s by default).
+// Framing stays short, but policy may perform an uncached ownership lookup;
+// do not turn an otherwise timely policy decision into an early HTTP outage.
+const POLICY_TIMEOUT_MS = 20000;
 function signature(key: string, nonce: string, body: string): string {
   return createHmac('sha256', key).update(nonce).update('\n').update(body).digest('base64url');
 }
@@ -28,7 +32,7 @@ export async function startHookPeer(key: string, evaluate: (input: HookEvaluatio
       const nonce = req.headers['x-hook-nonce'];
       const body = await readBody(req);
       if (!active || req.method !== 'POST' || req.url !== '/evaluate' || typeof nonce !== 'string' ||
-          !/^\d{13}\.[a-f0-9-]{36}$/u.test(nonce) || Math.abs(Date.now() - Number(nonce.split('.')[0])) > TIMEOUT_MS * 2 ||
+          !/^\d{13}\.[a-f0-9-]{36}$/u.test(nonce) || Math.abs(Date.now() - Number(nonce.split('.')[0])) > HANDSHAKE_TIMEOUT_MS * 2 ||
           used.has(nonce) || !validSignature(key, nonce, body, req.headers['x-hook-signature'])) {
         res.writeHead(401); res.end(); return;
       }
@@ -43,8 +47,8 @@ export async function startHookPeer(key: string, evaluate: (input: HookEvaluatio
       res.end(response);
     } catch { if (!res.destroyed) { res.writeHead(503); res.end(); } }
   });
-  server.requestTimeout = TIMEOUT_MS;
-  server.headersTimeout = TIMEOUT_MS;
+  server.requestTimeout = HANDSHAKE_TIMEOUT_MS;
+  server.headersTimeout = HANDSHAKE_TIMEOUT_MS;
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   server.unref();
   const address = server.address();
@@ -74,7 +78,7 @@ export async function evaluateHookPeer(port: number, key: string, input: HookEva
         resolve(result);
       } catch { reject(new Error('Hook peer evaluation unavailable')); }
     });
-    const deadline = setTimeout(() => req.destroy(new Error('Hook peer deadline exceeded')), TIMEOUT_MS);
+    const deadline = setTimeout(() => req.destroy(new Error('Hook peer deadline exceeded')), POLICY_TIMEOUT_MS);
     req.once('close', () => clearTimeout(deadline));
     req.once('error', () => reject(new Error('Hook peer evaluation unavailable')));
     req.end(body);

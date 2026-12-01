@@ -114,7 +114,9 @@ describeShell('installed hooks through production route, MCP initialization and 
     };
     const closeBinding = attachPermissionHookConnection({ server: sdk, handler, tracker, session: createStdioSession(),
       runDir, policySessionId: () => policySessionId, whenReady: callback => callback() });
-    const client = new Client({ name: HOOK_PLATFORMS[platform], version: '1' });
+    const clientNames: Record<string, string> = { codex: 'codex-mcp-client', gemini: 'gemini-cli-mcp-client',
+      vscode: 'Visual Studio Code', windsurf: 'Devin' };
+    const client = new Client({ name: clientNames[platform] ?? HOOK_PLATFORMS[platform], version: '1' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await sdk.connect(serverTransport);
     await client.connect(clientTransport);

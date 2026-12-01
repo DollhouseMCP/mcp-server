@@ -84,11 +84,17 @@ Initialized local MCP connections publish private leased presence with an
 independent connection UUID, after activation restoration is ready. Exact SDK
 client names identify the host; owners can explicitly configure a nonsecret
 `DOLLHOUSE_HOOK_HOST` on the MCP process for clients with unrecognized names.
+Exact initialization aliases include Gemini CLI's
+[`gemini-cli-mcp-client`](https://github.com/google-gemini/gemini-cli/blob/b2f046fbe32d697a19fd5ea6882e82febcfd24f2/packages/core/src/tools/mcp-client.ts)
+and VS Code's product `nameLong` (for example `Visual Studio Code`), sent by its
+[MCP request handler](https://github.com/microsoft/vscode/blob/0b29fac4db82c16c6e2dfd151692c1645b27031c/src/vs/workbench/contrib/mcp/common/mcpServerRequestHandler.ts).
 Unknown clients remain unavailable rather than being guessed from ambient
 terminal variables. The local broker calls each originating connection's real
 MCP-AQL evaluator with its captured context and trusted activation session.
 Loopback peer requests and responses use nonce-bound HMAC authentication; peer
-keys stay in owner-private server state and are never transmitted. A disconnected
+keys stay in owner-private server state and are never transmitted. Framing has a
+short deadline, while policy evaluation can use up to the bridge's 20-second
+maximum network budget; each host retains its own shorter request deadline. A disconnected
 connection removes its own presence; an expired lease on a still-live process is
 an outage. PID liveness alone never authenticates a policy response.
 

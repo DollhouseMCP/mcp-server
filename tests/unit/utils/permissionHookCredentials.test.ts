@@ -36,7 +36,7 @@ describe('permission hook credentials', () => {
       hostPlatform: 'claude_code', bindingMode: 'host-strictest-union' });
     expect(Object.isFrozen(verified)).toBe(true);
     for (const authorization of [undefined, '', 'Basic fixture', 'Bearer invalid', `Bearer ${'a'.repeat(64)}`,
-      `Bearer ${profile.token}\r\ninjected`, `Bearer ${profile.token} extra`]) {
+      `Bearer ${profile.token}\r\ninjected`, `Bearer ${profile.token} extra`, `Bearer ${profile.token}\n`]) {
       expect(await credentials.verify(authorization)).toBeNull();
     }
   });
@@ -76,7 +76,7 @@ describe('permission hook credentials', () => {
     expect(() => localHookCurlConfig(profile)).toThrow('unavailable');
   });
 
-  it.each(['invalid\r\nheader', 'invalid"header', 'invalid\\header', 'invalid token'])(
+  it.each(['invalid\r\nheader', 'invalid"header', 'invalid\\header', 'invalid token', 'invalid\n', 'invalid\r\n'])(
     'rejects curl-config injection in a token', async token => {
       const profile = await ensureHookProfile(runDir);
       expect(() => localHookCurlConfig({ ...profile, token })).toThrow();

@@ -35,23 +35,30 @@ export function selectHookSessions(
   return matching;
 }
 
+async function safelyActive(session: VerifiedHookPolicySession): Promise<boolean> {
+  try { return await session.isActive(); }
+  catch { return false; }
+}
+
 /** A concurrent permissive session never removes a deny/confirm from another session. */
 export async function evaluateHookSessions(
   sessions: VerifiedHookPolicySession[], input: HookEvaluationInput,
 ): Promise<HookPolicyResult> {
-  if (!sessions.length || !(await Promise.all(sessions.map(s => s.isActive()))).every(Boolean)) {
+  const activeBefore = await Promise.all(sessions.map(safelyActive));
+  if (!sessions.length || !activeBefore.some(Boolean)) {
     return { status: 'outage', code: 'session_unavailable' };
   }
-  const outcomes = await Promise.all(sessions.map(async session => {
+  const outcomes = await Promise.all(sessions.map(async (session, index) => {
+    if (!activeBefore[index]) return { status: 'outage', code: 'session_unavailable' } as const;
     try { return await session.evaluate(input); }
     catch { return { status: 'outage', code: 'evaluation_failed' } as const; }
   }));
-  const activeAfter = await Promise.all(sessions.map(s => s.isActive()));
+  const activeAfter = await Promise.all(sessions.map(safelyActive));
   // A verified, still-active denial is final, even if another session closes or
   // becomes unavailable. An outage must never downgrade that denial to a prompt.
   const denied = outcomes.find((result, index) => activeAfter[index] && 'decision' in result && result.decision === 'deny');
   if (denied) return denied;
-  if (!activeAfter.every(Boolean)) return { status: 'outage', code: 'session_unavailable' };
+  if (!activeBefore.every(Boolean) || !activeAfter.every(Boolean)) return { status: 'outage', code: 'session_unavailable' };
   const outage = outcomes.find(result => 'status' in result);
   if (outage) return outage;
   return outcomes.find(result => 'decision' in result && result.decision === 'ask') ?? { decision: 'allow' };

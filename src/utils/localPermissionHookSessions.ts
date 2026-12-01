@@ -123,7 +123,7 @@ export class LocalHookSessionDirectory implements HookSessionDirectory {
 export function verifiedHookHost(clientName: string | undefined, configuredHost?: string): string | null {
   const aliases: Readonly<Record<string, string>> = {
     'claude-code': 'claude_code', claude_code: 'claude_code', codex: 'codex', 'codex-mcp-client': 'codex',
-    cursor: 'cursor', vscode: 'vscode', 'visual-studio-code': 'vscode', 'gemini-cli': 'gemini', gemini: 'gemini',
+    cursor: 'cursor', vscode: 'vscode', 'visual-studio-code': 'vscode', 'visual studio code': 'vscode', 'visual studio code - insiders': 'vscode', 'code - oss': 'vscode', 'gemini-cli': 'gemini', 'gemini-cli-mcp-client': 'gemini', gemini: 'gemini',
     windsurf: 'windsurf', devin: 'windsurf', 'devin-desktop': 'windsurf', antigravity: 'antigravity',
   };
   const source = configuredHost ?? clientName;
