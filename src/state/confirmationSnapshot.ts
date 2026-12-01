@@ -39,6 +39,7 @@ function mergeEntries(before: unknown, after: unknown, latest: unknown): Array<[
 }
 
 function same(a: unknown, b: unknown): boolean {
-  // Match JSONB serialization: optional undefined properties are absent at rest.
-  return canonicalJSON(JSON.parse(JSON.stringify(a ?? null))) === canonicalJSON(JSON.parse(JSON.stringify(b ?? null)));
+  // Records are JSON-compatible data. canonicalJSON already omits optional
+  // undefined properties and normalizes undefined array entries for JSONB.
+  return canonicalJSON(a ?? null) === canonicalJSON(b ?? null);
 }

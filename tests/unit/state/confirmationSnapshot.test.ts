@@ -8,6 +8,12 @@ describe('atomic confirmation snapshot deltas', () => {
     const current = { ...base, cliApprovals: [['a', { consumed: true, approvedAt: 'now' }], ['c', { consumed: false }]], permissionPromptActive: true };
     expect(mergeConfirmationSnapshot(base, next, current)).toEqual({ ...current, cliApprovals: [['a', { consumed: true, approvedAt: 'now' }], ['c', { consumed: false }], ['b', { consumed: false }]] });
   });
+  it('compares JSON-compatible records without cloning, ignoring nested optional keys and property order', () => {
+    const base = { ...emptyConfirmationSnapshot(), cliApprovals: [['a', { detail: { nested: undefined, values: [undefined, 1] }, consumed: false }]] };
+    const next = { ...base, cliApprovals: [['a', { consumed: false, detail: { values: [null, 1] } }]] };
+    const current = { ...base, cliApprovals: [['a', { consumed: true }]] };
+    expect(mergeConfirmationSnapshot(base, next, current)).toEqual(current);
+  });
   it('refuses overlapping stale decisions or deletes rather than losing concurrent approval state', () => {
     const base = { ...emptyConfirmationSnapshot(), cliApprovals: [['a', { consumed: false }]] };
     const latest = { ...base, cliApprovals: [['a', { consumed: true }]] };

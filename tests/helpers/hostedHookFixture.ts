@@ -62,7 +62,10 @@ export class FixtureHookStore implements HookStore {
     if (opened.some(({ g, record }) => !record || !usableHookApproval(record, g.inputHash) || this.claims.has(c.userId + ':' + g.approvalId))) return false;
     for (const { g } of opened) this.claims.add(c.userId + ':' + g.approvalId);
     try { if (audit) await this.audit(audit); }
-    catch (error) { for (const { g } of opened) this.claims.delete(c.userId + ':' + g.approvalId); throw error; }
+    catch (error) {
+      for (const { g } of opened) this.claims.delete(c.userId + ':' + g.approvalId);
+      throw error;
+    }
     await visitSequentially(opened.values(), async ({ g, store, record }) => {
       store.saveCliApproval(g.approvalId, { ...record!, consumed: true });
       await store.persist();

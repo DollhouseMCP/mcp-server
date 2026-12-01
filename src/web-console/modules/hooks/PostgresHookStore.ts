@@ -112,7 +112,10 @@ export class PostgresHookStore implements HookStore {
         if (audit) await tx.insert(hookDecisions).values(audit);
         return true;
       });
-    } catch (error) { if (error instanceof GrantUnavailable) return false; throw error; }
+    } catch (error) {
+      if (error instanceof GrantUnavailable) return false;
+      throw error;
+    }
   }
 
 }
