@@ -71,10 +71,10 @@ suite('Dockerized permission hook adapters', () => {
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ decision, reason: 'fixture' });
     expect(result.requestBody).toEqual({ tool_name: 'Bash', input: { command: 'make deploy' },
-      platform: 'antigravity', session_id: 'docker-hook-session', cwd: '/workspace', tool_use_id: 'call-fixture' });
+      platform: 'antigravity', cwd: '/workspace', tool_use_id: 'call-fixture' });
   });
 
-  it('uses the Antigravity conversation when the Docker session override is empty', () => {
+  it('never forwards the Antigravity conversation as a policy session', () => {
     const result = runHookCase({
       hookScript: '/workspace/scripts/pretooluse-antigravity.sh',
       hookEnv: { DOLLHOUSE_SESSION_ID: '' },
@@ -84,7 +84,7 @@ suite('Dockerized permission hook adapters', () => {
     });
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ decision: 'allow' });
-    expect(result.requestBody.session_id).toBe('antigravity-fixture');
+    expect(result.requestBody).not.toHaveProperty('session_id');
   });
 
   it('runs the Claude Code shared hook inside Docker and preserves the request contract', () => {
@@ -114,7 +114,6 @@ suite('Dockerized permission hook adapters', () => {
       tool_name: 'Read',
       input: { file_path: 'README.md' },
       platform: 'claude_code',
-      session_id: 'docker-hook-session',
     });
   });
 
@@ -138,7 +137,6 @@ suite('Dockerized permission hook adapters', () => {
       tool_name: 'Bash',
       input: { command: 'pwd' },
       platform: 'codex',
-      session_id: 'docker-hook-session',
     });
   });
 
@@ -164,7 +162,6 @@ suite('Dockerized permission hook adapters', () => {
       tool_name: 'Bash',
       input: { command: 'git status' },
       platform: 'cursor',
-      session_id: 'docker-hook-session',
     });
   });
 
@@ -190,7 +187,6 @@ suite('Dockerized permission hook adapters', () => {
       tool_name: 'Write',
       input: { file_path: 'notes.txt' },
       platform: 'gemini',
-      session_id: 'docker-hook-session',
     });
   });
 
@@ -223,7 +219,7 @@ suite('Dockerized permission hook adapters', () => {
         cwd: '/workspace',
       },
       platform: 'vscode',
-      session_id: 'docker-hook-session',
+      cwd: '/workspace',
     });
   });
 
@@ -253,7 +249,6 @@ suite('Dockerized permission hook adapters', () => {
         cwd: '/workspace',
       },
       platform: 'windsurf',
-      session_id: 'docker-hook-session',
     });
   });
 

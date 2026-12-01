@@ -1122,6 +1122,17 @@ export class ConsoleTokenStore {
    * `{ ok: false }` when the proof does not match. Unavailable storage
    * rejects the operation.
    */
+  /** Load existing owner enrollment for an offline privileged command; never provisions or repairs it. */
+  async loadEnrolledOwner(): Promise<void> {
+    await this.withTokenFileLock(async () => {
+      const state = await this.readWithStatus();
+      if (state.status !== 'ok' || !state.data.totp.enrolled || this.requiresRecovery(state.data)) {
+        throw new TotpError('Existing owner enrollment is required', 'STORE_NOT_INITIALIZED');
+      }
+      this.publishTokenFile(state.data);
+    });
+  }
+
   async verifyTotp(code: string): Promise<TotpVerification> {
     this.assertTokenFileNotRecovering();
     if (!this.data) return { ok: false };

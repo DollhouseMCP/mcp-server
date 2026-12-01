@@ -38,7 +38,6 @@ The wrappers normalize each client's native payload into the shared `/api/evalua
   "tool_name": "Bash",
   "input": { "command": "git status" },
   "platform": "cursor",
-  "session_id": "optional",
   "cwd": "optional"
 }
 ```
@@ -50,6 +49,96 @@ Client-specific normalization includes:
 - VS Code: converts `runTerminalCommand` and related names into `Bash`
 - Windsurf: converts `pre_run_command` and `pre_mcp_tool_use` events into standard `tool_name` + `input`
 - Codex/Cursor/Gemini wrappers: primarily set the platform id and delegate to the shared shell bridge
+
+## Verified installation and session binding (#3359)
+
+Each host gets a separate owner-only (0600 on POSIX) profile under
+`~/.dollhouse/run/hook-config-<host>.json`. Host filenames use the installer names
+(`claude-code`, `codex`, `cursor`, `vscode`, `gemini-cli`, `windsurf`, `antigravity`).
+Profiles contain `{ version: 1, mode: "local", endpoint: null, token, installationId }`.
+`DOLLHOUSE_RUN_DIR`, when configured by the owner, overrides the runtime root
+consistently for installation, repair, markers, diagnostics, verification and
+connection presence. Tests must explicitly isolate that override as well as HOME.
+Local curl transport ignores user curl configuration and bypasses proxies, so a
+loopback credential cannot be forwarded through ambient proxy settings.
+Tokens are generic opaque Bearer credentials, scoped only to read-only permission
+evaluation. They are independent of console tokens and PID port discovery.
+Host settings contain only the wrapper command, never tokens or ephemeral sessions.
+The bridge supplies Authorization using `curl --config -` on stdin, with xtrace
+and export-all disabled before reading credentials. It normalizes input in one jq
+pass and responses in one pass (a third pass is used on an authority-cache miss).
+Write/Edit/NotebookEdit/MultiEdit bodies are removed before HTTP transmission;
+file paths and other policy-relevant arguments remain.
+
+The evaluation route rejects body/query/header session claims, including ones
+that happen to match a real session. It derives the host and installation solely
+from the authenticated profile. Resolution is:
+
+- An explicit owner-selected `pinnedSessionId` always takes precedence. Only that
+  exact verified active connection can evaluate; disconnect/absence means
+  `503 { status: "outage", code: "session_unavailable" }`.
+- Otherwise `bindingMode` defaults to `host-strictest-union`: all verified active
+  connections of the authenticated host evaluate their own policy. Zero means
+  outage; one uses its policy; multiple aggregate **deny > ask/confirm > allow**.
+  A verified still-active denial returns immediately and cancels pending peer
+  requests; another session's slow or failed lookup cannot replace it with an outage.
+  No leader, newest session, or caller claim selects policy.
+- Optional `strict-single` refuses multiple matching connections with the same
+  outage. `pinned` requires an explicit pin. Closing connections and membership
+  changes invalidate an in-flight unpinned selection rather than weakening it.
+
+Initialized local MCP connections publish private leased presence with an
+independent connection UUID, after activation restoration is ready. Exact SDK
+client names identify the host; owners can explicitly configure a nonsecret
+`DOLLHOUSE_HOOK_HOST` on the MCP process for clients with unrecognized names.
+Exact initialization aliases include Gemini CLI's
+[`gemini-cli-mcp-client`](https://github.com/google-gemini/gemini-cli/blob/b2f046fbe32d697a19fd5ea6882e82febcfd24f2/packages/core/src/tools/mcp-client.ts)
+and VS Code's product `nameLong` (for example `Visual Studio Code`), sent by its
+[MCP request handler](https://github.com/microsoft/vscode/blob/0b29fac4db82c16c6e2dfd151692c1645b27031c/src/vs/workbench/contrib/mcp/common/mcpServerRequestHandler.ts).
+Unknown clients remain unavailable rather than being guessed from ambient
+terminal variables. The local broker calls each originating connection's real
+MCP-AQL evaluator with its captured context and its live policy collector,
+including executing-agent policies. No logical `session_id` parameter is used:
+persisted/dashboard reports cannot supply hook authority.
+Loopback peer requests and responses use nonce-bound HMAC authentication; peer
+keys stay in owner-private server state and are never transmitted. Framing has a
+short deadline, while policy evaluation can use up to the bridge's 20-second
+maximum network budget; each host retains its own shorter request deadline. A disconnected
+connection removes its own presence; an expired lease on a still-live process is
+an outage. PID liveness alone never authenticates a policy response.
+
+Successful HTTP decisions carry an internal version/installation marker that the
+bridge validates and removes before native host output. An older unauthenticated
+server cannot silently satisfy an upgraded hook. Other API routes retain their
+existing console/JWT authentication. Neither hook HTTP nor MCP tool input exposes
+credential mutation or outage-hand-off setters.
+
+Startup upgrades installed assets and provisions legacy installations once;
+issued profiles, pins, installation IDs and revocation state are preserved.
+A missing issued profile requires owner restoration from a private backup;
+startup never recreates it as an unpinned, unrevoked installation. Unsafe profile
+permissions, links, ambiguous copied tokens and malformed state refuse evaluation.
+Windsurf registration also supports `.windsurf/hooks.json` and `.devin/hooks.json`
+alongside `.codeium/windsurf/hooks.json`, preserving other hooks.
+
+Owners with existing console authenticator enrollment can invoke the offline
+`node <package>/dist/cli/permission-hook-owner.js` command in their terminal:
+`pin PLATFORM SESSION`, `mode PLATFORM host-strictest-union|strict-single`,
+`revoke PLATFORM`, `rotate PLATFORM`, `handoff MINUTES`, or `resume`.
+PLATFORM is the permission platform ID in the matrix. Owner-side presence files
+under `~/.dollhouse/run/hook-sessions/` contain the connection `id` and
+`hostPlatform` used for a pin; inspect only those fields, never expose peer keys. Each command requires fresh
+hidden authenticator/backup-code entry, never an argument or environment secret.
+The hand-off is local, audited, separate from server authority, lasts 1–15 minutes,
+and only defers during an outage. Authenticated recovery clears it automatically;
+an unverified response or a later GET cannot clear it. Expired state cannot enable
+hand-off. This owner-private-file boundary does not claim isolation against arbitrary
+same-UID code that can rewrite the installation itself.
+
+The profile schema also reserves `mode: "remote"` with an HTTPS endpoint for
+#3367. Phase 0 refuses remote transport; the credential-verifier/session-directory
+interfaces allow a hosted issuer and presence adapter without changing native
+wrappers or the resolution precedence.
 
 ## Ownership Policy Stage
 
@@ -107,8 +196,8 @@ Antigravity sends camelCase `toolCall: { id, name, args }` and `hookEventName:
   and tool name become `mcp__<server>__<tool>`; already-qualified names stay intact.
   Both camelCase and snake_case MCP argument keys are supported.
 - Unknown tools retain their original name and complete argument object.
-- A non-empty `DOLLHOUSE_SESSION_ID` takes precedence over a non-empty
-  `conversationId` for `session_id`; when neither is present, `session_id` is omitted.
+- Neither `DOLLHOUSE_SESSION_ID` nor `conversationId` is forwarded as a policy
+  session. The authenticated installation and verified MCP connections select policy.
 - `cwd`, `modelName` and `toolCall.id` to working directory, model and tool-use
   identifiers. `lastUserInput` is not forwarded.
 
@@ -116,7 +205,8 @@ The evaluator preserves `ask` for Antigravity. The wrapper also preserves a
 valid `force_ask` response; the policy engine currently generates only
 allow/deny/ask. Output contains only `decision` and an optional string `reason`.
 Missing port discovery, connection refusal, timeout, HTTP failure, outage or
-malformed input/response returns exit `0` with `{"decision":"allow"}`. The wrapper
+malformed input/response uses the same strict outage policy as the other hosts:
+`ask` for high-risk/unclassifiable calls; explicit `allow` for low-risk calls. The wrapper
 shares port discovery and runtime timeout configuration with the other hooks,
 but makes one HTTP attempt capped at five seconds to leave time within the
 host's ten-second deadline. Authority `off` also returns explicit allow.
@@ -124,8 +214,8 @@ This adapter does not install or change any live settings until explicitly invok
 
 ## Outage Behavior
 
-The following outage rules apply to the six pre-existing adapters. Antigravity
-uses its explicit fail-open contract above.
+The following outage rules apply to all seven installed adapters. An outage is
+distinguishable from a successful policy decision; it never selects a fallback policy session.
 
 Missing port discovery, malformed hook input, exhausted connection retries,
 unexpected HTTP replies, and responses with `{"status":"outage"}` all use the
@@ -133,6 +223,7 @@ same outage rules.
 
 | Client or hook event | High risk or unclassifiable | Low risk or authority off |
 | --- | --- | --- |
+| Antigravity | `decision: "ask"` | `decision: "allow"` |
 | Claude Code and VS Code | `hookSpecificOutput.permissionDecision: "ask"` | No output |
 | Cursor `preToolUse` | `permission: "deny"` with `user_message` | No output |
 | Cursor `beforeShellExecution` and `beforeMCPExecution` | `permission: "ask"` with `user_message` | No output |
@@ -191,15 +282,15 @@ below the host's hook timeout leaves time to emit the outage decision.
 
 - Codex `PreToolUse` currently supports deny/block only; explicit `permissionDecision: "allow"` and `"ask"` are parsed by Codex but not supported, so DollhouseMCP leaves the allow path as zero stdout bytes.
 - Codex allow/no-op tests must assert exact empty stdout, not `trim() === ""`, because even a lone newline is still hook output.
-- The six pre-existing platform wrappers use the shared port discovery, HTTP retry, and outage logic. Antigravity shares port discovery/configuration but retains its separate deadline and fail-open contract.
+- All seven wrappers use the shared authenticated transport, normalization and outage logic. Antigravity retains its shorter one-attempt deadline.
 - Windsurf is intentionally different: it never emits a JSON allow/deny envelope. It returns exit code `0` to allow and `2` to block.
 - Startup hook asset repair runs sequentially because several hosts share `~/.dollhouse/hooks/pretooluse-dollhouse.sh` and `permission-port-discovery.sh`; concurrent rewrites were flaky on Windows.
 - Startup repair results are surfaced through:
   - `get_build_info`
   - `/api/permissions/status`
   - `/api/health`
-- Shared hook diagnostics use `~/.dollhouse/run/permission-hook-diagnostics/permission-hook-diagnostics.jsonl`. At 50 MiB, the active log rolls into a separate `rotated-*` directory beside it. Every log is owner-only (0600), and every segment is retained for the owner to manage. Records contain tool name, stage, outcome, platform, timestamp, retry timing, and curl exit status. The runtime health and status endpoints show the latest record. Earlier logs at `~/.dollhouse/run/permission-hook-diagnostics.jsonl` and any owner-managed archive remain untouched.
-- The diagnostics CLI accepts only that fixed destination under `DOLLHOUSE_RUN_DIR` (default `~/.dollhouse/run`). The runtime root must already exist, belong to the current user, and not be a symlink or group/other-writable. The writer derives its destination from the canonical configured root; arbitrary CLI paths and alternate `DOLLHOUSE_HOOK_DIAGNOSTICS_LOG` destinations are refused. Diagnostic directories remain 0700 and symlink/hardlinked logs are refused. Logging refusal does not change a hook's permission decision or its fail-open behavior.
+- Shared hook diagnostics use `~/.dollhouse/run/permission-hook-diagnostics/permission-hook-diagnostics.jsonl`. At 50 MiB or after 24 hours, the active log rolls into a separate `rotated-*` directory beside it. Every log is owner-only (0600), and every segment is retained for the owner to manage. Records contain tool name, stage, outcome, platform, timestamp, retry timing, curl exit status, and a fixed metadata-only reason code. File bodies, raw input, payloads, tokens and raw responses are never diagnostic fields. The runtime health and status endpoints show the latest record. Earlier logs at `~/.dollhouse/run/permission-hook-diagnostics.jsonl` and any owner-managed archive remain untouched.
+- The diagnostics CLI accepts only that fixed destination under `DOLLHOUSE_RUN_DIR` (default `~/.dollhouse/run`). The runtime root must already exist, belong to the current user, and not be a symlink or group/other-writable. The writer derives its destination from the canonical configured root; arbitrary CLI paths and alternate `DOLLHOUSE_HOOK_DIAGNOSTICS_LOG` destinations are refused. Diagnostic directories remain 0700 and symlink/hardlinked logs are refused. Logging refusal does not change a hook's permission decision or its outage policy.
 
 ## Example Payloads
 
@@ -281,6 +372,9 @@ Codex `PreToolUse` allow is a zero-byte stdout success path:
 ```
 
 ## Verification Matrix
+
+- All seven installed wrappers against the production route, real SDK initialization, verified presence and originating evaluators: `tests/integration/hooks/verified-hook-sessions.test.ts`
+- Credential, selection, peer, owner-control, repair, minimization and rotation units: `tests/unit/utils/permissionHook*.test.ts`
 
 - Antigravity executable adapter: `tests/integration/hooks/antigravity-permission-hook.test.ts`
 - Antigravity install/status/remove: `tests/unit/utils/antigravityHooks.test.ts`

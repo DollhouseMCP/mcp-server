@@ -4,6 +4,7 @@ export interface PermissionHookDiagnosticRecord {
   stage: string;
   outcome: string;
   toolName?: string;
+  reason?: string;
   elapsedMs?: number;
   attempt?: number;
   timeoutSeconds?: number;

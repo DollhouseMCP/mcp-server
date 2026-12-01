@@ -104,6 +104,26 @@ describePosix('private permission-hook diagnostics', () => {
     expect(await readLatestPermissionDiagnostic(log)).toMatchObject({ toolName: 'Read' });
   });
 
+  it('rotates a day-old active segment without deleting or rewriting it', async () => {
+    await mkdir(dirname(log), { recursive: true, mode: 0o700 });
+    const retained = JSON.stringify({ ...base, timestamp: '2000-01-01T00:00:00.000Z' }) + '\n';
+    await writeFile(log, retained, { mode: 0o600 });
+    await appendPermissionDiagnostic(log, { ...base, toolName: 'Read' });
+    const segments = (await readdir(dirname(log), { withFileTypes: true })).filter(entry => entry.isDirectory());
+    expect(segments).toHaveLength(1);
+    expect(await readFile(join(dirname(log), segments[0].name, basename(log)), 'utf8')).toBe(retained);
+    expect(await readLatestPermissionDiagnostic(log)).toMatchObject({ toolName: 'Read' });
+    expect((await stat(log)).mode & 0o777).toBe(0o600);
+  });
+
+  it('records only fixed reason codes, never an arbitrary response or input reason', async () => {
+    await appendPermissionDiagnostic(log, { ...base, reason: 'session_unavailable' });
+    expect(await readLatestPermissionDiagnostic(log)).toMatchObject({ reason: 'session_unavailable' });
+    await appendPermissionDiagnostic(log, { ...base, reason: 'private_fixture_value', payload: 'private_fixture_value' });
+    expect(await readLatestPermissionDiagnostic(log)).not.toHaveProperty('reason');
+    expect(await readFile(log, 'utf8')).not.toContain('private_fixture_value');
+  });
+
   describe('CLI destination confinement', () => {
     const runCli = (target: string, runDir: string) => execFileAsync(process.execPath, [
       cli, target, 'codex', 'curl_retry', 'retrying', 'Bash', '1', '1', '5', '28',

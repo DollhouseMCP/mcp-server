@@ -268,6 +268,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   const app = express();
   result.app = app;
   app.disable('x-powered-by');
+  // Hook credentials authorize only evaluation. This exact POST route runs
+  // before console/JWT auth without granting access to any other API route.
+  const hookEvaluationRouter = express.Router();
 
   // Security headers
   app.use((_req, res, next) => {
@@ -286,6 +289,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     ].join('; '));
     next();
   });
+
+  if (options.mcpAqlHandler) app.use('/api', hookEvaluationRouter);
 
   // Authentication middleware (#1780). Supports two auth modes:
   // 1. Unified JWT auth (DOLLHOUSE_AUTH_ENABLED=true) — validates JWTs from IAuthProvider
@@ -422,7 +427,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     // Permission evaluation routes (POST /evaluate_permission, GET /permissions/status)
     const { registerPermissionRoutes } = await import('./routes/permissionRoutes.js');
     const permRouter = (await import('express')).Router();
-    registerPermissionRoutes(permRouter, options.mcpAqlHandler);
+    registerPermissionRoutes(permRouter, options.mcpAqlHandler, { evaluationRouter: hookEvaluationRouter });
     app.use('/api', permRouter);
 
     logger.info('[WebUI] API routes using MCP-AQL Gateway + permission routes');

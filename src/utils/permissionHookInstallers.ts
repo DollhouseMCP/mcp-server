@@ -16,10 +16,12 @@ import {
   getCursorHookSettingsPath,
   getGeminiHookSettingsPath,
   getHookWrapperBasename,
+  getHookWrapperPath,
   normalizeHooksRoot,
   getVsCodeHookSettingsPath,
   getVsCodeUserSettingsPath,
   getWindsurfHookSettingsPath,
+  getWindsurfHookSettingsPaths,
   installHookAssetsForHost,
   normalizeHookHost,
   readOptionalUtf8,
@@ -540,6 +542,17 @@ async function installCursorPermissionHook(
   };
 }
 
+/** Repair new Devin/legacy registration paths without changing unrelated hooks. */
+export async function repairWindsurfHookRegistration(homeDir: string): Promise<boolean> {
+  const scriptPath = getHookWrapperPath('windsurf', homeDir)!;
+  const results = await Promise.allSettled(getWindsurfHookSettingsPaths(homeDir)
+    .map(settingsPath => mergeWindsurfHooks(settingsPath, `bash ${scriptPath}`)));
+  // Distinct settings files can update independently, but every write must settle
+  // before installation/repair reports success or failure.
+  if (results.some(result => result.status === 'rejected')) throw new Error('Windsurf registration update did not complete');
+  return results.some(result => result.status === 'fulfilled' && result.value.changed);
+}
+
 async function installWindsurfPermissionHook(
   homeDir: string,
   installedAt: string,
@@ -548,11 +561,14 @@ async function installWindsurfPermissionHook(
   const host = 'windsurf';
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getWindsurfHookSettingsPath(homeDir);
+  const extraPaths = getWindsurfHookSettingsPaths(homeDir).filter(path => path !== settingsPath);
   const settingsResult = await mergeWindsurfHooks(settingsPath, `bash ${scriptPath}`);
+  await repairWindsurfHookRegistration(homeDir);
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
     settingsPath,
+    additionalPaths: extraPaths,
     configured: true,
     assetsPrepared: true,
     installedAt,
@@ -566,6 +582,7 @@ async function installWindsurfPermissionHook(
     host,
     scriptPath,
     settingsPath,
+    additionalPaths: extraPaths,
     markerPath,
     backupPath: settingsResult.backupPath,
     message: 'Installed Windsurf permission hooks and updated hooks.json.',

@@ -36,10 +36,29 @@ function createMockHandler(readResult?: unknown) {
   } as any;
 }
 
-function createApp(handler: any, options?: { homeDir?: string }) {
+function createApp(handler: any, options?: { homeDir?: string; hostPlatform?: string; verifiedSessionId?: string; membershipCurrent?: boolean }) {
   const app = express();
   const router = express.Router();
-  registerPermissionRoutes(router, handler, options);
+  const hostPlatform = options?.hostPlatform ?? 'claude_code';
+  const sessionId = options?.verifiedSessionId ?? 'verified-session';
+  // Unit route/format fixtures inject a trusted connection explicitly. The installed
+  // end-to-end suite separately exercises production credentials and presence.
+  registerPermissionRoutes(router, handler, { ...options,
+    verifyHookCredential: async () => ({ installationId: 'fixture-installation', hostPlatform,
+      bindingMode: 'host-strictest-union', scope: 'permission:evaluate' }),
+    hookSessions: { isCurrent: async () => options?.membershipCurrent ?? true, list: async () => [{ id: sessionId, hostPlatform, connectionId: sessionId, isActive: async () => true,
+      evaluate: async input => {
+        const results = await handler.handleRead({ operation: 'evaluate_permission', params: { ...input, platform: 'antigravity' } });
+        const result = Array.isArray(results) ? results[0] : results;
+        if (!result?.success) return { status: 'outage', code: 'evaluation_failed' };
+        const data = result.data;
+        if (data?.status === 'outage') return data;
+        const decision = data?.hookSpecificOutput?.permissionDecision ?? data?.permission ?? data?.decision ??
+          (hostPlatform === 'codex' && data && Object.keys(data).length === 0 ? 'allow' : undefined);
+        if (!['allow', 'ask', 'deny'].includes(decision)) return { status: 'outage', code: 'invalid_decision' };
+        return { decision, reason: data?.hookSpecificOutput?.permissionDecisionReason ?? data?.reason };
+      } } ] },
+  });
   app.use('/api', router);
   return app;
 }
@@ -65,6 +84,7 @@ describe('permissionRoutes', () => {
 
   beforeEach(async () => {
     tempHome = await mkdtemp(join(tmpdir(), 'permission-routes-home-'));
+    await mkdir(runDir, { recursive: true, mode: 0o700 });
     _resetPermissionHookStartupRepairSummaryForTests();
   });
 
@@ -72,6 +92,7 @@ describe('permissionRoutes', () => {
     _resetPermissionHookStartupRepairSummaryForTests();
     await unlink(latestPortFile).catch(() => {});
     await rm(tempHome, { recursive: true, force: true });
+    await rm(runDir, { recursive: true, force: true });
   });
 
   describe('POST /api/evaluate_permission', () => {
@@ -84,7 +105,8 @@ describe('permissionRoutes', () => {
         .send({ tool_name: 'Bash', input: { command: 'npm test' }, platform: 'claude_code' });
 
       expect(res.status).toBe(200);
-      expect(res.body).toEqual({
+      expect(res.body).toMatchObject({
+        _dollhouseHook: { version: 1, installationId: 'fixture-installation' },
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: 'allow',
@@ -95,33 +117,26 @@ describe('permissionRoutes', () => {
         params: {
           tool_name: 'Bash',
           input: { command: 'npm test' },
-          platform: 'claude_code',
+          platform: 'antigravity',
         },
       });
     });
 
-    it('should pass session_id through to evaluate_permission when provided', async () => {
+    it.each(['allow', 'deny'])('a membership change cannot weaken a still-active %s decision', async decision => {
+      const handler = createMockHandler([{ success: true, data: { decision } }]);
+      const response = await request(createApp(handler, { membershipCurrent: false })).post('/api/evaluate_permission')
+        .send({ tool_name: 'Bash' });
+      if (decision === 'deny') expect(response.body.hookSpecificOutput.permissionDecision).toBe('deny');
+      else expect(response.body).toMatchObject({ status: 'outage', code: 'session_unavailable' });
+    });
+
+    it('rejects caller session claims without invoking any policy', async () => {
       const handler = createMockHandler();
-      const app = createApp(handler);
-
-      await request(app)
-        .post('/api/evaluate_permission')
-        .send({
-          tool_name: 'Bash',
-          input: { command: 'rm -rf /tmp/demo' },
-          platform: 'claude_code',
-          session_id: 'session-follower-1',
-        });
-
-      expect(handler.handleRead).toHaveBeenCalledWith({
-        operation: 'evaluate_permission',
-        params: {
-          tool_name: 'Bash',
-          input: { command: 'rm -rf /tmp/demo' },
-          platform: 'claude_code',
-          session_id: 'session-follower-1',
-        },
-      });
+      const response = await request(createApp(handler)).post('/api/evaluate_permission')
+        .send({ tool_name: 'Bash', session_id: 'caller-session' });
+      expect(response.status).toBe(503);
+      expect(response.body).toMatchObject({ status: 'outage', code: 'session_unavailable' });
+      expect(handler.handleRead).not.toHaveBeenCalled();
     });
 
     it('should pass cwd through to evaluate_permission for the ownership policy (Issue #3153)', async () => {
@@ -134,7 +149,6 @@ describe('permissionRoutes', () => {
           tool_name: 'Bash',
           input: { command: 'gh pr merge 42' },
           platform: 'claude_code',
-          session_id: 'session-follower-1',
           cwd: '/work/repo',
         });
 
@@ -143,8 +157,7 @@ describe('permissionRoutes', () => {
         params: {
           tool_name: 'Bash',
           input: { command: 'gh pr merge 42' },
-          platform: 'claude_code',
-          session_id: 'session-follower-1',
+          platform: 'antigravity',
           cwd: '/work/repo',
         },
       });
@@ -267,7 +280,7 @@ describe('permissionRoutes', () => {
 
       expect(handler.handleRead).toHaveBeenCalledWith(
         expect.objectContaining({
-          params: expect.objectContaining({ platform: 'claude_code' }),
+          params: expect.objectContaining({ platform: 'antigravity' }),
         }),
       );
     });
@@ -289,7 +302,8 @@ describe('permissionRoutes', () => {
         .post('/api/evaluate_permission')
         .send({ tool_name: 'Bash', input: { command: 'git push --force' } });
 
-      expect(res.body).toEqual({
+      expect(res.body).toMatchObject({
+        _dollhouseHook: { version: 1, installationId: 'fixture-installation' },
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
@@ -309,7 +323,8 @@ describe('permissionRoutes', () => {
         .post('/api/evaluate_permission')
         .send({ tool_name: 'Bash', input: { command: 'git push --force' }, platform: 'claude_code' });
 
-      expect(res.body).toEqual({
+      expect(res.body).toMatchObject({
+        _dollhouseHook: { version: 1, installationId: 'fixture-installation' },
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
@@ -811,13 +826,12 @@ describe('permissionRoutes', () => {
           tool_name: 'Bash',
           input: { command: 'rm -rf /tmp/demo' },
           platform: 'claude_code',
-          session_id: 'session-a',
         });
 
       const status = await request(app).get('/api/permissions/status');
       expect(status.body.recentDecisions).toEqual([
         expect.objectContaining({
-          session_id: 'session-a',
+          session_id: 'verified-session',
           decision: 'deny',
           reason: 'Blocked by policy',
         }),
@@ -842,7 +856,7 @@ describe('permissionRoutes', () => {
             },
           }]),
       } as any;
-      const app = createApp(handler);
+      const app = createApp(handler, { hostPlatform: 'codex', verifiedSessionId: 'session-codex' });
 
       const response = await request(app)
         .post('/api/evaluate_permission')
@@ -850,7 +864,6 @@ describe('permissionRoutes', () => {
           tool_name: 'Bash',
           input: { command: 'pwd' },
           platform: 'codex',
-          session_id: 'session-codex',
           turn_id: 'turn-42',
           tool_use_id: 'tool-use-99',
           transcript_path: '/Users/codex/.codex/transcripts/session.jsonl',
@@ -858,7 +871,7 @@ describe('permissionRoutes', () => {
           model: 'gpt-5.4',
         });
 
-      expect(response.body).toEqual({});
+      expect(response.body).toEqual({ _dollhouseHook: { version: 1, installationId: 'fixture-installation' } });
 
       const status = await request(app).get('/api/permissions/status');
       expect(status.body.recentDecisions[0]).toEqual(expect.objectContaining({
@@ -908,7 +921,7 @@ describe('permissionRoutes', () => {
             },
           }]),
       } as any;
-      const app = createApp(handler);
+      const app = createApp(handler, { hostPlatform: 'cursor' });
 
       await request(app)
         .post('/api/evaluate_permission')
@@ -930,7 +943,6 @@ describe('permissionRoutes', () => {
       expect(status.body.recentDecisions[0].details).toEqual(expect.arrayContaining([
         { label: 'Platform', value: 'cursor', monospace: true },
         { label: 'File', value: '/opt/dollhouse/example.txt', monospace: true },
-        { label: 'Matched Pattern', value: 'Edit:*', monospace: true },
       ]));
     });
   });
