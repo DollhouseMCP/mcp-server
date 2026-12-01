@@ -99,3 +99,25 @@ it('rate limits one administrator across distinct approval requests', async () =
   }
   expect(prove).toHaveBeenCalledTimes(5);
 });
+
+it.each(['235\u200B711', '\u202E235711', '235711\u0000', '２３５７１１'])('refuses a Unicode-altered proof without rewriting it or reaching the authenticator', async submitted => {
+  const { preview, post, prove, reset } = await fixture();
+  const { approval_id, ...binding } = await preview();
+  const req = request();
+  req.headers['idempotency-key'] = approval_id;
+  req.body = { ...binding, proof: submitted };
+  expect((await post.handler(req)).status).toBe(422);
+  expect(prove).not.toHaveBeenCalled();
+  expect(reset).not.toHaveBeenCalled();
+});
+
+it('preserves canonical backup-code bytes when validating the HTTP proof', async () => {
+  const { preview, post, prove } = await fixture();
+  const { approval_id, ...binding } = await preview();
+  const req = request();
+  req.headers['idempotency-key'] = approval_id;
+  const backup = 'ABCD-EFGH-JKMP';
+  req.body = { ...binding, proof: backup };
+  expect((await post.handler(req)).status).toBe(204);
+  expect(prove).toHaveBeenCalledWith(admin, backup);
+});

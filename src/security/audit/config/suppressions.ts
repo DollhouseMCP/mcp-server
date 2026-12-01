@@ -85,6 +85,11 @@ export const suppressions: Suppression[] = [
   // ========================================
   {
     rule: RULE_DMCP_SEC_004,
+    file: 'src/web-console/canary/CanaryRun.ts',
+    reason: 'FALSE POSITIVE (#3272): The detected request.params access only copies canaryRequest() parameters. runCanary() creates the session and goal IDs internally with randomUUID(), uses the inert canary identity, and invokes GET handlers in-process. This module has no HTTP input boundary; the synthetic request never comes from the network. Other rules and neighboring route files remain covered.'
+  },
+  {
+    rule: RULE_DMCP_SEC_004,
     file: 'src/metrics/sinks/MemoryMetricsSink.ts',
     reason: 'FALSE POSITIVE: Internal metrics storage — does not process user input directly. Metric names and sources are server-generated constants. Input normalization is handled at the route handler boundary.'
   },
