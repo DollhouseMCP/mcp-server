@@ -1,3 +1,4 @@
+import { visitSequentially } from './visitSequentially.js';
 import { readFile, writeFile, lstat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { HOOK_PLATFORMS, validateHookProfile, configureRemoteHookProfile, type HookTargetProfile } from '../../scripts/permission-hook-profile.mjs';
@@ -27,38 +28,41 @@ export async function installRemotePermissionHook(platform: string, rawProfile: 
   };
   // Upgrade only this installation's literal command before merging settings,
   // so a preexisting local registration does not become a duplicate remote call.
-  for (const path of existingPaths[host] ?? []) {
-    let state;
-    try { state = await lstat(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
-    if (!state.isFile() || state.nlink !== 1) throw new Error('Hook settings must be a regular owner file');
-    const settings: unknown = JSON.parse(await readFile(path, 'utf8'));
-    if (quoteManagedCommand(settings, script, quotedCommand)) await writeFile(path, JSON.stringify(settings, null, 2) + '\n');
-  }
+  await visitSequentially((existingPaths[host] ?? []).values(), path => upgradeRegistration(path, script, quotedCommand, true));
   const result = await installPermissionHook(host, { homeDir: home });
-  for (const path of [result.settingsPath, ...(result.additionalPaths ?? [])].filter((p): p is string => Boolean(p?.endsWith('.json')))) {
-    const state = await lstat(path);
-    if (!state.isFile() || state.nlink !== 1) throw new Error('Hook settings must be a regular owner file');
-    const settings: unknown = JSON.parse(await readFile(path, 'utf8'));
-    if (quoteManagedCommand(settings, script, quotedCommand)) await writeFile(path, JSON.stringify(settings, null, 2) + '\n');
-  }
-  if (options.highRiskOnly) {
-    const path = host === 'claude-code' ? getClaudeHookSettingsPath(home) : getVsCodeHookSettingsPath(home);
-    const state = await lstat(path);
-    if (!state.isFile() || state.nlink !== 1) throw new Error('Hook settings must be a regular owner file');
-    const settings = JSON.parse(await readFile(path, 'utf8')) as { hooks?: { PreToolUse?: Array<{ matcher?: string; hooks?: Array<{ command?: string }> }> } };
-    const entries = settings.hooks?.PreToolUse ?? [];
-    const updated: typeof entries = [];
-    for (const entry of entries) {
-      const managed = (entry.hooks ?? []).filter(h => h.command === quotedCommand);
-      if (!managed.length) { updated.push(entry); continue; }
-      const unrelated = (entry.hooks ?? []).filter(h => !managed.includes(h));
-      if (unrelated.length) updated.push({ ...entry, hooks: unrelated });
-      updated.push({ ...entry, matcher: HOSTED_HIGH_RISK_MATCHER, hooks: managed });
-    }
-    if (settings.hooks) settings.hooks.PreToolUse = updated;
-    await writeFile(path, JSON.stringify(settings, null, 2) + '\n');
-  }
+  const paths = [result.settingsPath, ...(result.additionalPaths ?? [])].filter((p): p is string => Boolean(p?.endsWith('.json')));
+  await visitSequentially(new Set(paths).values(), path => upgradeRegistration(path, script, quotedCommand, false));
+  if (options.highRiskOnly) await applyHighRiskMatcher(home, host, quotedCommand);
   return result;
+}
+
+async function readOwnedSettings(path: string): Promise<unknown> {
+  const state = await lstat(path);
+  if (!state.isFile() || state.nlink !== 1 || typeof process.getuid === 'function' && state.uid !== process.getuid()) throw new Error('Hook settings must be a regular owner file');
+  return JSON.parse(await readFile(path, 'utf8'));
+}
+async function upgradeRegistration(path: string, script: string, quotedCommand: string, optional: boolean): Promise<void> {
+  let settings: unknown;
+  try { settings = await readOwnedSettings(path); }
+  catch (error) {
+    if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (quoteManagedCommand(settings, script, quotedCommand)) await writeFile(path, JSON.stringify(settings, null, 2) + '\n');
+}
+async function applyHighRiskMatcher(home: string, host: string, quotedCommand: string): Promise<void> {
+  const path = host === 'claude-code' ? getClaudeHookSettingsPath(home) : getVsCodeHookSettingsPath(home);
+  const settings = await readOwnedSettings(path) as { hooks?: { PreToolUse?: Array<{ matcher?: string; hooks?: Array<{ command?: string }> }> } };
+  const entries = settings.hooks?.PreToolUse ?? [], updated: typeof entries = [];
+  for (const entry of entries) {
+    const managed = (entry.hooks ?? []).filter(h => h.command === quotedCommand);
+    if (!managed.length) { updated.push(entry); continue; }
+    const unrelated = (entry.hooks ?? []).filter(h => !managed.includes(h));
+    if (unrelated.length) updated.push({ ...entry, hooks: unrelated });
+    updated.push({ ...entry, matcher: HOSTED_HIGH_RISK_MATCHER, hooks: managed });
+  }
+  if (settings.hooks) settings.hooks.PreToolUse = updated;
+  await writeFile(path, JSON.stringify(settings, null, 2) + '\n');
 }
 
 /** Optional native transport. This fragment contains a credential: the owner

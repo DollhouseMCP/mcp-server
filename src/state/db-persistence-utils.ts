@@ -13,7 +13,7 @@
  * @since v2.2.0 — Phase 4, Step 4.2
  */
 
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { logger } from '../utils/logger.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import type { DatabaseInstance } from '../database/connection.js';
@@ -118,7 +118,7 @@ export async function loadSessionRow(
     const rows = await tx
       .select()
       .from(sessions)
-      .where(eq(sessions.sessionId, sessionId))
+      .where(and(eq(sessions.userId, userId), eq(sessions.sessionId, sessionId)))
       .limit(1);
 
     return rows[0] ?? null;

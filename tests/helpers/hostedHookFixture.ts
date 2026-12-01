@@ -1,3 +1,6 @@
+import { usableHookApproval, type HookApprovalGrant } from '../../src/web-console/modules/hooks/HookApprovalGrant.js';
+import type { IConfirmationStore } from '../../src/state/IConfirmationStore.js';
+import { visitSequentially } from '../../src/utils/visitSequentially.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -25,28 +28,48 @@ export class FixtureHookStore implements HookStore {
     return { credential: structuredClone(publicHookCredential(credential)), token };
   }
   async verify(authorization: unknown) {
-    const parsed = hookTokenId(authorization), row = parsed ? this.rows.get(parsed.id) : undefined;
-    if (!row || this.disabled.has(row.userId) || row.revokedAt || row.expiresAt.getTime() <= Date.now() || row.tokenHash !== parsed?.hash) return null;
+    const parsed = hookTokenId(authorization);
+    if (!parsed) return null;
+    const row = this.rows.get(parsed.id);
+    if (row?.tokenHash !== parsed.hash || this.disabled.has(row.userId) || row.revokedAt || row.expiresAt.getTime() <= Date.now()) return null;
     row.lastUsedAt = new Date(); return structuredClone(row);
   }
   async list(userId: string) { return [...this.rows.values()].filter(c => c.userId === userId).map(c => structuredClone(publicHookCredential(c))); }
   async update(userId: string, id: string, input: HookCredentialInput, rotate: boolean) {
-    const c = this.rows.get(id); if (!c || c.userId !== userId || c.hostPlatform !== input.hostPlatform || c.revokedAt) return null;
+    const c = this.rows.get(id);
+    if (c?.userId !== userId || c.hostPlatform !== input.hostPlatform || c.revokedAt) return null;
     const token = rotate ? newHookToken(id) : undefined;
     if (!rotate) Object.assign(c, { pinnedSessionId: input.pinnedSessionId, bindingMode: input.bindingMode,
       zeroSessionPolicy: input.zeroSessionPolicy, baselineElements: input.baselineElements });
-    if (token) c.tokenHash = hookTokenHash(token);
+    if (token) { c.tokenHash = hookTokenHash(token); }
     c.version++;
     return { credential: structuredClone(publicHookCredential(c)), ...(token ? { token } : {}) };
   }
   async revoke(userId: string, id: string) {
-    const c = this.rows.get(id); if (!c || c.userId !== userId) return false; c.revokedAt = new Date(); return true;
+    const c = this.rows.get(id);
+    if (c?.userId !== userId) return false;
+    c.revokedAt = new Date();
+    return true;
   }
   async audit(input: HookDecisionAudit) { this.audits.push(structuredClone(input)); }
   async decisions(userId: string) { return this.audits.filter(a => a.userId === userId); }
-  async claimApproval(userId: string, _id: string, approvalId: string) {
-    const key = userId + ':' + approvalId; if (this.claims.has(key)) return false; this.claims.add(key); return true;
+  confirmationStore!: (user: string, session: string) => IConfirmationStore;
+  async claimApprovals(c: HookCredential, grants: HookApprovalGrant[], audit?: HookDecisionAudit) {
+    const opened = await Promise.all(grants.map(async g => {
+      const store = this.confirmationStore(c.userId, g.sessionId); await store.initialize();
+      const record = store.getCliApproval(g.approvalId); return { g, store, record };
+    }));
+    if (opened.some(({ g, record }) => !record || !usableHookApproval(record, g.inputHash) || this.claims.has(c.userId + ':' + g.approvalId))) return false;
+    for (const { g } of opened) this.claims.add(c.userId + ':' + g.approvalId);
+    try { if (audit) await this.audit(audit); }
+    catch (error) { for (const { g } of opened) this.claims.delete(c.userId + ':' + g.approvalId); throw error; }
+    await visitSequentially(opened.values(), async ({ g, store, record }) => {
+      store.saveCliApproval(g.approvalId, { ...record!, consumed: true });
+      await store.persist();
+    });
+    return true;
   }
+
 }
 
 export const hookPolicy = (decision: 'allow' | 'ask' | 'deny'): ActiveElement[] => decision === 'allow' ? [] : [{
@@ -61,11 +84,14 @@ export async function hostedHookFixture(home: string) {
   const policy = new Map<string, ActiveElement[]>(), fileOps = new FileOperationsService(new FileLockManager());
   const stateDir = join(home, 'approval-state'); await mkdir(stateDir, { recursive: true });
   const confirmationStore = (user: string, session: string) => new FileConfirmationStore(fileOps, join(stateDir, user), session, resolver);
-  const approvals = new HostedHookApprovals({ store, auditHmac: resolver, confirmationStore });
+  store.confirmationStore = confirmationStore;
+  const approvals = new HostedHookApprovals({ auditHmac: resolver, confirmationStore });
   const rateStore = new InMemoryRateLimitStore(), limiter = new HookRateLimiter(rateStore);
   const service = new HostedHookService({ store, runtime, policy: { load: async (user, session, baseline) => {
     if (baseline) return hookPolicy('deny');
-    const current = policy.get(user + ':' + session); if (!current) throw new Error('Fixture has no authoritative policy'); return current;
+    const current = policy.get(user + ':' + session);
+    if (!current) throw new Error('Fixture has no authoritative policy');
+    return current;
   } }, approvals, limiter, auditHmac: resolver });
   async function issue(userId = randomUUID(), hostPlatform = 'claude_code') {
     const issued = await store.issue(userId, parseHookCredentialInput({ hostPlatform }));

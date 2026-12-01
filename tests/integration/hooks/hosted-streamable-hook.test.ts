@@ -52,4 +52,13 @@ describe('StreamableHttpServer hosted hook mount and originating live MCP policy
     await transport.terminateSession();
     const closed = await post(); expect(closed.status).toBe(503); expect(closed.body.code).toBe('session_unavailable');
   });
+  it('owns malformed and oversized native body errors before the SDK parser, without echoing private content', async () => {
+    for (const body of ['{"private":"RAW_PRIVATE_SENTINEL",', JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { content: 'RAW_PRIVATE_SENTINEL' + 'x'.repeat(270000) } })]) {
+      const result = await request(env.runtime.app).post('/hooks/v1/evaluate').set('Content-Type', 'application/json')
+        .set('Authorization', 'Bearer ' + issued.token).send(body);
+      expect(result.status).toBe(400); expect(result.type).toBe('application/json');
+      expect(result.body).toMatchObject({ status: 'outage', code: 'invalid_request' });
+      expect(JSON.stringify(result.body)).not.toContain('RAW_PRIVATE_SENTINEL');
+    }
+  });
 });

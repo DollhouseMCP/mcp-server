@@ -15,8 +15,9 @@ export function createStreamableHttpApp(options: {
   readonly host: string;
   readonly allowedHosts?: string[];
   readonly onboarding?: OnboardingHttpRouters;
+  readonly hostedHookRouter?: Router;
 }): Express {
-  if (!options.onboarding) return createMcpExpressApp(options);
+  if (!options.onboarding && !options.hostedHookRouter) return createMcpExpressApp(options);
   const app = express();
   // SDK 1.27 host-selection parity, using its exported validators directly.
   // Its app factory installs express.json() first, so it cannot host these routes.
@@ -25,9 +26,14 @@ export function createStreamableHttpApp(options: {
   else if (options.host === '0.0.0.0' || options.host === '::') {
     logger.warn('Server is binding to all interfaces without DNS rebinding protection; configure allowedHosts or authentication.');
   }
-  app.get('/auth/onboarding/invitation', options.onboarding.claimPageRouter);
-  app.use('/auth/onboarding', options.onboarding.apiRouter);
-  app.use('/api/v1/admin/accounts/invitations', ...invitationAdminBodyBoundary());
+  if (options.onboarding) {
+    app.get('/auth/onboarding/invitation', options.onboarding.claimPageRouter);
+    app.use('/auth/onboarding', options.onboarding.apiRouter);
+    app.use('/api/v1/admin/accounts/invitations', ...invitationAdminBodyBoundary());
+  }
+  // Hooks own their size limit and fixed JSON parse-error response. The SDK's
+  // earlier generic parser must never handle raw native tool_input errors.
+  if (options.hostedHookRouter) app.use(options.hostedHookRouter);
   app.use(express.json());
   return app;
 }

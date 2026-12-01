@@ -1,35 +1,35 @@
+import { usableHookApproval, type HookApprovalGrant } from './HookApprovalGrant.js';
 import { GatekeeperSession } from '../../../handlers/mcp-aql/GatekeeperSession.js';
 import type { IConfirmationStore } from '../../../state/IConfirmationStore.js';
 import { redactToolInput, type AuditHmacResolver } from '../../../security/toolRedaction.js';
 import type { ActiveElement } from '../../../handlers/mcp-aql/policies/ElementPolicies.js';
 import type { HookEvaluationInput } from '../../../utils/permissionHookSessions.js';
-import type { HookCredential, HookStore } from './HookTypes.js';
+import type { HookCredential } from './HookTypes.js';
 
 /** Console's existing ApprovalModule decides these ordinary session approvals. */
 export class HostedHookApprovals {
   constructor(private readonly options: {
-    store: HookStore;
     auditHmac: AuditHmacResolver;
     confirmationStore: (userId: string, sessionId: string) => IConfirmationStore;
   }) {}
 
-  async checkOrRequest(c: HookCredential, sessionId: string, input: HookEvaluationInput, policy: ActiveElement[]): Promise<{ allowed: boolean; approvalId?: string }> {
+  async prepare(c: HookCredential, sessionId: string, input: HookEvaluationInput, policy: ActiveElement[]): Promise<{ allowed: boolean; approvalId?: string; grant?: HookApprovalGrant }> {
     // Installation, credential revision, session and current policy participate
     // in the exact-input proof. Another installation or changed policy cannot
     // spend this approval, even with an identical command.
     const policyHashes = await Promise.all(policy.map(async element =>
       (await redactToolInput('HookPolicy', { element }, this.options.auditHmac)).hash));
-    const bound = { ...input.input, __hookBinding: { installationId: c.installationId, version: c.version, sessionId,
-      policy: policyHashes.sort() } };
+    policyHashes.sort((a, b) => a.localeCompare(b));
+    const bound = { ...input.input, __hookBinding: { credentialId: c.id, installationId: c.installationId, version: c.version, sessionId,
+      policy: policyHashes } };
     const confirmation = metadataOnlyStore(this.options.confirmationStore(c.userId, sessionId));
     const session = new GatekeeperSession(undefined, 100, 100, confirmation, sessionId, this.options.auditHmac);
     await session.initialize();
-    const approved = await session.checkCliApprovalForInput(input.tool_name, bound, { allowToolSession: false, allowInputSession: false });
-    if (approved) {
-      await confirmation.persist();
-      if (await this.options.store.claimApproval(c.userId, c.id, approved.requestId)) return { allowed: true };
-    }
     const hash = (await redactToolInput(input.tool_name, bound, this.options.auditHmac)).hash;
+    const approved = await session.checkCliApprovalForInput(input.tool_name, bound, {
+      allowToolSession: false, allowInputSession: false, consume: false,
+    });
+    if (approved && usableHookApproval(approved, hash)) return { allowed: true, grant: { sessionId, approvalId: approved.requestId, inputHash: hash } };
     const pending = session.getAllCliApprovals().find(r => r.toolName === input.tool_name && r.toolInputHash === hash &&
       !r.consumed && !r.approvedAt && !r.deniedAt && !r.expiredAt && !r.cancelledAt && Date.parse(r.requestedAt) + (r.ttlMs ?? 300000) > Date.now());
     if (pending) return { allowed: false, approvalId: pending.requestId };

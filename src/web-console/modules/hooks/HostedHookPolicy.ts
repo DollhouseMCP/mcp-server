@@ -1,3 +1,4 @@
+import { visitSequentially } from '../../../utils/visitSequentially.js';
 import type { ActiveElement } from '../../../handlers/mcp-aql/policies/ElementPolicies.js';
 import { classifyTool, evaluateCliToolPolicy } from '../../../handlers/mcp-aql/policies/ToolClassification.js';
 import { detectGitHubMutations } from '../../../handlers/mcp-aql/policies/OwnershipPolicy.js';
@@ -42,19 +43,19 @@ export class CanonicalHostedHookPolicyReader implements HostedHookPolicyReader {
   private async collect(store: IPortfolioElementStore, userId: string, refs: ArrayLike<{ type: string; name: string }>): Promise<ActiveElement[]> {
     const pending = Array.from(refs, e => ({ ...e, depth: 0 }));
     const seen = new Set<string>(), result: ActiveElement[] = [];
-    for (let index = 0; index < pending.length; index++) {
-      const ref = pending[index], singular = toPolicyElementType(ref.type);
+    await visitSequentially(pending.values(), async ref => {
+      const singular = toPolicyElementType(ref.type);
       if (!['persona', 'skill', 'agent', 'memory', 'ensemble', 'template'].includes(singular)) throw new Error('Unsupported active policy reference');
       const type = (singular === 'memory' ? 'memories' : singular + 's') as ConsolePortfolioElementType;
       const name = canonicalizePortfolioName(ref.name), key = type + ':' + name;
-      if (seen.has(key)) continue;
+      if (seen.has(key)) return;
       if (seen.size >= 256 || ref.depth > 8) throw new Error('Policy collection exceeds its bound');
       seen.add(key);
       const element = await store.findByName(userId, type, name);
       if (!element || element.validationStatus === 'invalid') throw new Error('An active policy element is unavailable');
       result.push({ type: singular, name: element.name, metadata: { ...element.metadata, name: element.name } });
       pending.push(...ensembleReferences(singular, element.metadata.elements, ref.depth));
-    }
+    });
     return result;
   }
 

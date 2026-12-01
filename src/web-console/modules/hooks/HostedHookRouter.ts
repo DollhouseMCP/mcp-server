@@ -1,4 +1,5 @@
 import { Router, json, type ErrorRequestHandler } from 'express';
+import { normalizeIp } from '../../../auth/embedded-as/rateLimit.js';
 import { isLoopbackHost } from '../../../auth/oauth/url.js';
 import type { HookStore } from './HookTypes.js';
 import { HostedHookService, outage } from './HostedHookService.js';
@@ -11,7 +12,7 @@ export function createHostedHookRouter(store: HookStore, service: HostedHookServ
     try {
       // req.secure honors only StreamableHttpServer's explicitly trusted proxy
       // chain. An arbitrary Internet X-Forwarded-Proto header grants no TLS.
-      const loopback = isLoopbackHost(req.hostname) && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.ip ?? req.socket.remoteAddress ?? '');
+      const loopback = isLoopbackHost(req.hostname) && isLoopbackHost(normalizeIp(req.ip ?? req.socket.remoteAddress ?? ''));
       if (!req.secure && !loopback) { const r = outage('https_required', 400); res.status(r.status).json(r.body); return; }
       const credential = await store.verify(req.headers.authorization);
       if (!credential || Object.hasOwn(req.query, 'session_id') || Object.hasOwn(req.query, 'sessionId') ||

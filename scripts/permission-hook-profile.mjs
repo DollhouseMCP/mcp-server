@@ -43,6 +43,16 @@ function readHookBinding(value) {
   return binding;
 }
 
+export function validateRemoteHookEndpoint(raw) {
+  try {
+    if (typeof raw !== 'string') throw new Error('Invalid endpoint');
+    const endpoint = new URL(raw);
+    const secure = endpoint.protocol === 'https:' || endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname);
+    if (secure && !endpoint.username && !endpoint.password && !endpoint.hash && !endpoint.search && endpoint.pathname === '/hooks/v1/evaluate') return endpoint.href;
+  } catch { /* Only the fixed error below may escape target validation. */ }
+  throw new Error('Invalid permission hook target');
+}
+
 export function validateHookProfile(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || value.version !== 1 ||
       !isOpaqueHookToken(value.token) || typeof value.installationId !== 'string' || !UUID.test(value.installationId)) {
@@ -53,12 +63,7 @@ export function validateHookProfile(value) {
     return { version: 1, mode: 'local', endpoint: null, token: value.token, installationId: value.installationId, ...binding };
   }
   if (value.mode === 'remote' && typeof value.endpoint === 'string') {
-    try {
-      const endpoint = new URL(value.endpoint);
-      if ((endpoint.protocol === 'https:' || (endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname))) && !endpoint.username && !endpoint.password && !endpoint.hash && !endpoint.search && endpoint.pathname === '/hooks/v1/evaluate') {
-        return { version: 1, mode: 'remote', endpoint: endpoint.href, token: value.token, installationId: value.installationId, ...binding };
-      }
-    } catch { /* Only the fixed error below may escape profile validation. */ }
+    return { version: 1, mode: 'remote', endpoint: validateRemoteHookEndpoint(value.endpoint), token: value.token, installationId: value.installationId, ...binding };
   }
   throw new Error('Invalid permission hook target');
 }
@@ -223,7 +228,7 @@ function targetHash(profile) {
 }
 export async function remoteHookCooldown(runDir, platform, action = 'read') {
   const profile = await readHookProfile(runDir, platform);
-  if (!profile || profile.mode !== 'remote' || profile.revoked) return false;
+  if (profile?.mode !== 'remote' || profile.revoked) return false;
   const path = cooldownPath(runDir, platform), hash = targetHash(profile), now = Date.now();
   return withRecoverableFileWriteLock(path + '.lock', async () => {
     const current = await readPrivateState(runDir, path);

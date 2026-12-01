@@ -76,7 +76,7 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     if (list.status !== 200 || feed.status !== 200) throw new Error('Could not load hook installations');
     installations = list.body.installations; sessions = connected.status === 200 ? connected.body.sessions ?? [] : [];
     root.querySelector('[data-hook-installations]').innerHTML = installations.map(c => {
-      const status = c.revokedAt ? 'Revoked' : Date.parse(c.expiresAt) <= Date.now() ? 'Expired' : 'Active';
+      const status = credentialStatus(c);
       return '<section data-hook-row="' + escapeHtml(c.id) + '"><strong>' + escapeHtml(c.hostPlatform) + '</strong> · ' + status +
         '<p>Installation ' + escapeHtml(c.installationId) + ' · expires ' + escapeHtml(c.expiresAt) + ' · last used ' + escapeHtml(c.lastUsedAt || 'never') + '</p>' +
         '<p>Binding: ' + escapeHtml(c.pinnedSessionId || c.bindingMode) + '</p>' +
@@ -91,11 +91,11 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     const submit = form.querySelector('button[type="submit"]');
     if (submit.disabled) return;
     const values = new FormData(form);
-    const highRisk = values.has('highRisk'), hostPlatform = String(values.get('hostPlatform'));
+    const highRisk = values.has('highRisk'), hostPlatform = formText(values, 'hostPlatform');
     if (highRisk && !['claude_code', 'vscode'].includes(hostPlatform)) { error('This matcher preset is supported by Claude Code and VS Code. Other hosts use their native matcher settings.'); return; }
-    const body = { hostPlatform, expiresInDays: Number(values.get('days')), bindingMode: String(values.get('bindingMode')),
+    const body = { hostPlatform, expiresInDays: Number(values.get('days')), bindingMode: formText(values, 'bindingMode'),
       zeroSessionPolicy: values.has('baseline') ? 'baseline' : 'unavailable', baselineElements: values.has('baseline')
-        ? [{ type: String(values.get('baselineType')), name: String(values.get('baselineName')) }] : [] };
+        ? [{ type: formText(values, 'baselineType'), name: formText(values, 'baselineName') }] : [] };
     submit.disabled = true;
     void post('/me/hooks', { body }).then(async response => {
       if (response.status !== 201) throw new Error('Hook token creation was refused');
@@ -109,9 +109,11 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     if (!c) return;
     const action = button.dataset.hookAction, path = '/me/hooks/' + encodeURIComponent(c.id);
     const pin = action === 'rotate' ? c.pinnedSessionId : row.querySelector('[data-hook-pin]').value;
-    const body = { hostPlatform: c.hostPlatform, pinnedSessionId: pin || null, bindingMode: action === 'rotate' ? c.bindingMode : pin ? 'pinned' : row.querySelector('[data-hook-mode]').value,
+    let mode = c.bindingMode;
+    if (action !== 'rotate') { mode = row.querySelector('[data-hook-mode]').value; if (pin) mode = 'pinned'; }
+    const body = { hostPlatform: c.hostPlatform, pinnedSessionId: pin || null, bindingMode: mode,
       zeroSessionPolicy: c.zeroSessionPolicy, baselineElements: c.baselineElements, expiresInDays: 30 };
-    const operation = action === 'revoke' ? del(path) : action === 'rotate' ? post(path + '/rotate', { body }) : patch(path, { body });
+    const operation = updateHook(action, path, body);
     button.disabled = true;
     void operation.then(async response => {
       if (![200, 204].includes(response.status)) throw new Error('Hook update refused');
@@ -123,4 +125,18 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
   });
   root.querySelector('[data-hook-refresh]').addEventListener('click', () => { void refresh().catch(() => error('Hook status is unavailable.')); });
   await refresh().catch(() => error('Hook status is unavailable.'));
+}
+
+function formText(values, key) {
+  const value = values.get(key);
+  return typeof value === 'string' ? value : '';
+}
+function credentialStatus(c) {
+  if (c.revokedAt) return 'Revoked';
+  return Date.parse(c.expiresAt) <= Date.now() ? 'Expired' : 'Active';
+}
+function updateHook(action, path, body) {
+  if (action === 'revoke') return del(path);
+  if (action === 'rotate') return post(path + '/rotate', { body });
+  return patch(path, { body });
 }

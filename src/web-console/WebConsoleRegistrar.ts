@@ -491,6 +491,16 @@ export class WebConsoleRegistrar {
     return container.hasRegistration('MemoryUpgradeLifecycle') ? container.resolve<import('../lifecycle/MemoryUpgradeLifecycle.js').MemoryUpgradeLifecycle>('MemoryUpgradeLifecycle') : undefined;
   }
 
+  private registerHostedHooks(container: DiContainerFacade, registry: ConsoleModuleRegistry, database: DatabaseInstance | undefined,
+    stores: Pick<ConsoleStoreSet, 'runtimeSessionControlStore' | 'portfolioStore'>,
+    activations: ISessionActivationStateAdapter, executions: SessionExecutionReader) {
+    if (!database || this.options.enableApiV1Mount !== true || !this.options.publicBaseUrl || isRouteModuleOmitted(this.options, 'hooks')) return undefined;
+    const hosted = bootstrapHostedHooks({ db: database, container, publicBaseUrl: this.options.publicBaseUrl,
+      runtime: stores.runtimeSessionControlStore, activations, executions, portfolio: stores.portfolioStore });
+    registry.register(hosted.module);
+    return hosted;
+  }
+
   async bootstrapAndRegister(container: DiContainerFacade): Promise<WebConsoleComposition> {
     const onboardingConfiguration = this.cloneOnboardingConfiguration();
     const database = resolveConsoleDatabase(container);
@@ -546,11 +556,7 @@ export class WebConsoleRegistrar {
     const sessionApprovalEventSink = resolveSessionApprovalEventSink(container, database, this.options);
     const sessionExecutionReader = resolveSessionExecutionReader(container, database, this.options);
     const sessionGatekeeperReader = resolveSessionGatekeeperReader(container, database, this.options);
-    const hostedHooks = database && this.options.enableApiV1Mount === true && this.options.publicBaseUrl && !isRouteModuleOmitted(this.options, 'hooks')
-      ? bootstrapHostedHooks({ db: database, container, publicBaseUrl: this.options.publicBaseUrl,
-        runtime: stores.runtimeSessionControlStore, activations: sessionActivationStateAdapter,
-        executions: sessionExecutionReader, portfolio: stores.portfolioStore }) : undefined;
-    if (hostedHooks) registry.register(hostedHooks.module);
+    const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
     const ownedActivityQuery = resolveOwnedActivityQuery(container, database, this.options);
     const ownedMetricQuery = resolveOwnedMetricQuery(container, database, this.options);

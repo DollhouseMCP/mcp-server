@@ -1,4 +1,8 @@
-import { and, desc, eq, gt, isNull } from 'drizzle-orm';
+import { visitSequentially } from '../../../utils/visitSequentially.js';
+import { and, asc, desc, eq, gt, inArray, isNull } from 'drizzle-orm';
+import { sessions } from '../../../database/schema/sessions.js';
+import type { CliApprovalRecord } from '../../../handlers/mcp-aql/GatekeeperTypes.js';
+import { usableHookApproval, type HookApprovalGrant } from './HookApprovalGrant.js';
 import { timingSafeEqual } from 'node:crypto';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import { withSystemContext } from '../../../database/admin.js';
@@ -33,7 +37,7 @@ export class PostgresHookStore implements HookStore {
         .where(and(eq(hookCredentials.id, parsed.id), isNull(hookCredentials.revokedAt), gt(hookCredentials.expiresAt, now),
           isNull(users.disabledAt), isNull(users.deletedAt), eq(users.activationState, 'active'))).limit(1);
       const row = rows[0];
-      if (!row || row.credential.scope !== 'permission:evaluate' || row.userVersion !== row.credential.authzVersion ||
+      if (row?.credential.scope !== 'permission:evaluate' || row.userVersion !== row.credential.authzVersion ||
           !/^[a-f0-9]{64}$/u.test(row.credential.tokenHash) ||
           !timingSafeEqual(Buffer.from(row.credential.tokenHash, 'hex'), Buffer.from(parsed.hash, 'hex'))) return null;
       await tx.update(hookCredentials).set({ lastUsedAt: now }).where(eq(hookCredentials.id, row.credential.id));
@@ -81,12 +85,44 @@ export class PostgresHookStore implements HookStore {
       .where(eq(hookDecisions.userId, userId)).orderBy(desc(hookDecisions.createdAt)).limit(100));
     return rows as HookDecisionAudit[];
   }
-  async claimApproval(userId: string, credentialId: string, approvalId: string): Promise<boolean> {
-    const rows = await withUserContext(this.db, userId, tx => tx.insert(hookApprovalConsumptions)
-      .values({ userId, credentialId, approvalId }).onConflictDoNothing().returning({ id: hookApprovalConsumptions.approvalId }));
-    return rows.length === 1;
+  async claimApprovals(c: HookCredential, grants: HookApprovalGrant[], audit?: HookDecisionAudit): Promise<boolean> {
+    if (!grants.length) return true;
+    if (audit && (audit.userId !== c.userId || audit.credentialId !== c.id || audit.installationId !== c.installationId)) return false;
+    if (grants.length > 500 || new Set(grants.map(g => g.approvalId)).size !== grants.length) return false;
+    try {
+      return await withUserContext(this.db, c.userId, async tx => {
+        const credential = await tx.select().from(hookCredentials).where(and(eq(hookCredentials.id, c.id), eq(hookCredentials.userId, c.userId),
+          eq(hookCredentials.version, c.version), isNull(hookCredentials.revokedAt), gt(hookCredentials.expiresAt, new Date()))).for('update');
+        if (!credential[0]) throw new GrantUnavailable();
+        const rows = await tx.select().from(sessions).where(and(eq(sessions.userId, c.userId),
+          inArray(sessions.sessionId, grants.map(g => g.sessionId)))).orderBy(asc(sessions.sessionId)).for('update');
+        for (const grant of grants) {
+          const row = rows.find(r => r.sessionId === grant.sessionId);
+          if (!row || !findGrant(row.cliApprovals, grant)) throw new GrantUnavailable();
+        }
+        const claimed = await tx.insert(hookApprovalConsumptions).values(grants.map(g => ({ userId: c.userId,
+          credentialId: c.id, approvalId: g.approvalId }))).onConflictDoNothing().returning({ id: hookApprovalConsumptions.approvalId });
+        if (claimed.length !== grants.length) throw new GrantUnavailable();
+        await visitSequentially(rows.values(), async row => {
+          const wanted = new Set(grants.filter(g => g.sessionId === row.sessionId).map(g => g.approvalId));
+          const entries = row.cliApprovals as Array<[string, CliApprovalRecord]>;
+          const consumed = entries.map(([id, record]) => [id, wanted.has(id) ? { ...record, consumed: true } : record]);
+          await tx.update(sessions).set({ cliApprovals: consumed, updatedAt: new Date() }).where(and(eq(sessions.userId, c.userId), eq(sessions.id, row.id)));
+        });
+        if (audit) await tx.insert(hookDecisions).values(audit);
+        return true;
+      });
+    } catch (error) { if (error instanceof GrantUnavailable) return false; throw error; }
   }
+
 }
 function fromRow(row: typeof hookCredentials.$inferSelect): HookCredential {
   return row as HookCredential;
+}
+
+class GrantUnavailable extends Error {}
+function findGrant(raw: unknown, grant: HookApprovalGrant): boolean {
+  if (!Array.isArray(raw)) return false;
+  const matches = raw.filter(entry => Array.isArray(entry) && entry[0] === grant.approvalId);
+  return matches.length === 1 && usableHookApproval(matches[0][1] as CliApprovalRecord, grant.inputHash);
 }

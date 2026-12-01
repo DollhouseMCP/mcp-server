@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { stdin, stderr } from 'node:process';
 import { parseArgs } from 'node:util';
-import { validateHookProfile } from '../../scripts/permission-hook-profile.mjs';
+import { validateHookProfile, validateRemoteHookEndpoint } from '../../scripts/permission-hook-profile.mjs';
 import { installRemotePermissionHook } from '../utils/remotePermissionHooks.js';
 
 try {
@@ -15,7 +15,7 @@ try {
   }
   // Validate the target before prompting; the credential never enters argv,
   // settings commands, environment variables, or shell history.
-  validateHookProfile({ version: 1, mode: 'remote', endpoint: values.endpoint, installationId: values['installation-id'], token: 'validation-placeholder' });
+  validateRemoteHookEndpoint(values.endpoint);
   if (!stdin.isTTY || !stderr.isTTY) throw new Error('Interactive owner terminal required');
   const hiddenOutput = new Writable({ write(_chunk, _encoding, done) { done(); } });
   const terminal = createInterface({ input: stdin, output: hiddenOutput, terminal: true });

@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { SUPPORTED_PLATFORMS } from '../../../handlers/mcp-aql/evaluatePermission.js';
+import type { HookApprovalGrant } from './HookApprovalGrant.js';
 import { assertUuid } from '../../stores/ConsoleStoreValidation.js';
 
 export type HookBindingMode = 'pinned' | 'host-strictest-union' | 'strict-single';
@@ -26,7 +27,7 @@ export interface HookStore {
   revoke(userId: string, id: string): Promise<boolean>;
   audit(input: HookDecisionAudit): Promise<void>;
   decisions(userId: string): Promise<HookDecisionAudit[]>;
-  claimApproval(userId: string, credentialId: string, approvalId: string): Promise<boolean>;
+  claimApprovals(credential: HookCredential, grants: HookApprovalGrant[], audit?: HookDecisionAudit): Promise<boolean>;
 }
 export interface HookCredentialInput {
   hostPlatform: string; pinnedSessionId: string | null; bindingMode: HookBindingMode;
@@ -63,7 +64,7 @@ export function newHookToken(id: string): string { assertUuid(id, 'credentialId'
 export function hookTokenHash(token: string): string { return createHash('sha256').update(token).digest('hex'); }
 export function hookTokenId(authorization: unknown): { id: string; hash: string } | null {
   if (typeof authorization !== 'string') return null;
-  const match = /^Bearer (dhk_([a-f0-9-]{36})\.[A-Za-z0-9_-]{43})$/iu.exec(authorization);
+  const match = /^Bearer (dhk_([a-f0-9-]{36})\.[a-z0-9_-]{43})$/iu.exec(authorization);
   if (match?.[0] !== authorization) return null;
   try { assertUuid(match[2], 'credentialId'); } catch { return null; }
   return { id: match[2], hash: hookTokenHash(match[1]) };

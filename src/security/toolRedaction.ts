@@ -60,7 +60,7 @@ function isSecretKeyName(name: string): boolean {
  */
 const PEM_HEADER_PATTERN = /-----BEGIN [A-Z ]+-----/;
 const SECRET_VALUE_PATTERNS = [
-  /dhk_[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/i,             // Hosted permission-hook token
+  /dhk_[a-f0-9-]{36}\.[a-z0-9_-]{43}/i,             // Hosted permission-hook token
   // Cloud providers
   /AKIA[0-9A-Z]{16}/,                              // AWS access key id
   /AIza[\w-]{35}/,                                 // Google API key

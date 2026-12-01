@@ -13,7 +13,7 @@ beforeAll(async () => {
   dom = new JSDOM('<!doctype html><body><main></main></body>', { url: 'https://hooks.example.test/ui/' });
   Object.defineProperties(globalThis, { document: { configurable: true, value: dom.window.document }, navigator: { configurable: true, value: dom.window.navigator },
     location: { configurable: true, value: dom.window.location }, FormData: { configurable: true, value: dom.window.FormData } });
-  ui = await import('../../../../src/web-console/ui/local-hooks.js');
+  ui = await import(new URL('../../../../src/web-console/ui/local-hooks.js', import.meta.url).href);
 });
 beforeEach(() => {
   document.body.innerHTML = '<main></main>'; jest.clearAllMocks();

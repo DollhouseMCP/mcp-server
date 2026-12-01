@@ -47,7 +47,7 @@ export function bootstrapHostedHooks(options: {
       return child.resolve<MCPAQLHandler>('mcpAqlHandler').getActiveElementsForGatekeeperPolicy();
     },
   });
-  const approvals = new HostedHookApprovals({ store, auditHmac,
+  const approvals = new HostedHookApprovals({ auditHmac,
     confirmationStore: (userId, sessionId) => new DatabaseConfirmationStore(options.db, userId, sessionId, auditHmac) });
   const limiter = new HookRateLimiter(new PostgresHookWindowStore(options.db));
   const service = new HostedHookService({ store, runtime: options.runtime, policy, approvals, limiter, auditHmac });

@@ -1,3 +1,4 @@
+import type { HookApprovalGrant } from './HookApprovalGrant.js';
 import { randomUUID } from 'node:crypto';
 import type { HookCredential, HookStore, HookDecisionAudit } from './HookTypes.js';
 import type { IRuntimeSessionControlStore, RuntimeSessionPresence } from '../../services/runtime/IRuntimeSessionControlStore.js';
@@ -18,7 +19,7 @@ export class HostedHookService {
   }) {}
 
   async evaluate(c: HookCredential, input: HookEvaluationInput, native: boolean): Promise<Outcome> {
-    const state = { sessions: [] as string[], approvalsRequired: false };
+    const state = { sessions: [] as string[], approvalsRequired: false, grants: [] as HookApprovalGrant[] };
     let auditHash: string;
     try { auditHash = (await redactToolInput(input.tool_name, input.input, this.options.auditHmac)).hash; }
     catch { return outage('evaluation_unavailable'); }
@@ -28,23 +29,37 @@ export class HostedHookService {
         result = { status: 'outage', code: 'rate_limited' }; code = 'rate_limited';
       } else {
         result = await this.evaluateBinding(c, input, state);
-        code = 'status' in result ? 'session_unavailable' :
-          state.approvalsRequired && result.decision === 'ask' ? 'approval_required' : 'policy';
+        code = decisionReasonCode(result, state.approvalsRequired);
       }
     } catch { result = { status: 'outage', code: 'evaluation_failed' }; code = 'evaluation_unavailable'; }
-    // At-rest audit is mandatory; a failed audit cannot acknowledge an allow.
-    try {
-      await this.options.store.audit({ id: randomUUID(), userId: c.userId, credentialId: c.id,
-        installationId: c.installationId, toolName: input.tool_name, inputHash: auditHash,
-        decision: 'decision' in result ? result.decision : 'outage', reasonCode: code, sessionIds: state.sessions, createdAt: new Date() });
-    } catch { return outage('evaluation_unavailable'); }
+    const saved = await this.persistDecision(c, input, auditHash, state, result, code);
+    if (!saved) return outage('evaluation_unavailable');
+    result = saved.result; code = saved.code;
     if ('status' in result) return outage(code, code === 'rate_limited' ? 429 : 503);
     const response = formatPermissionResponse(result.decision, c.hostPlatform, input.input, result.reason);
     return { status: 200, body: native ? response : { ...response, _dollhouseHook: { version: 1, installationId: c.installationId } } };
   }
 
+  private async persistDecision(c: HookCredential, input: HookEvaluationInput, auditHash: string,
+    state: { sessions: string[]; grants: HookApprovalGrant[] }, result: HookPolicyResult, code: HookDecisionAudit['reasonCode']) {
+    let audit: HookDecisionAudit = { id: randomUUID(), userId: c.userId, credentialId: c.id, installationId: c.installationId,
+      toolName: input.tool_name, inputHash: auditHash, decision: 'decision' in result ? result.decision : 'outage',
+      reasonCode: code, sessionIds: state.sessions, createdAt: new Date() };
+    try {
+      if ('decision' in result && result.decision === 'allow' && state.grants.length) {
+        // The allowing audit and ALL grant receipts commit together. An audit
+        // failure cannot burn approvals without authorizing the call.
+        if (await this.options.store.claimApprovals(c, state.grants, audit)) return { result, code };
+        result = { status: 'outage', code: 'session_unavailable' }; code = 'session_unavailable';
+        audit = { ...audit, decision: 'outage', reasonCode: code };
+      }
+      await this.options.store.audit(audit);
+      return { result, code };
+    } catch { return null; }
+  }
+
   private async evaluateBinding(c: HookCredential, input: HookEvaluationInput,
-    state: { sessions: string[]; approvalsRequired: boolean }): Promise<HookPolicyResult> {
+    state: { sessions: string[]; approvalsRequired: boolean; grants: HookApprovalGrant[] }): Promise<HookPolicyResult> {
     const present = await this.presence(c);
     const verified: VerifiedHookPolicySession[] = present.map(p => ({
       id: p.sessionId, hostPlatform: c.hostPlatform, connectionId: presenceKey(p),
@@ -67,14 +82,14 @@ export class HostedHookService {
   }
 
   private async evaluateSession(c: HookCredential, sessionId: string, input: HookEvaluationInput,
-    state: { approvalsRequired: boolean }): Promise<HookPolicyResult> {
+    state: { approvalsRequired: boolean; grants: HookApprovalGrant[] }): Promise<HookPolicyResult> {
     const policy = await this.options.policy.load(c.userId, sessionId);
     const result = await evaluateHostedHookPolicy(input, policy);
     if (!('decision' in result) || result.decision !== 'ask' || NATIVE_ASK_HOSTS.has(c.hostPlatform)) return result;
-    const approval = await this.options.approvals.checkOrRequest(c, sessionId, input, policy);
-    if (approval.allowed) return { decision: 'allow' };
+    const approval = await this.options.approvals.prepare(c, sessionId, input, policy);
+    if (approval.allowed && approval.grant) { state.grants.push(approval.grant); return { decision: 'allow' }; }
     state.approvalsRequired = true;
-    return { decision: 'ask', reason: 'Approve request ' + approval.approvalId + ' in Console Sessions (' + sessionId + '), then retry the same tool call. No tool call has run.' };
+    return { decision: 'ask', reason: (result.reason ? result.reason + ' ' : '') + 'Approve request ' + approval.approvalId + ' in Console Sessions (' + sessionId + '), then retry the same tool call. No tool call has run.' };
   }
 
   private async evaluateBaseline(c: HookCredential, input: HookEvaluationInput, present: RuntimeSessionPresence[]): Promise<HookPolicyResult> {
@@ -99,4 +114,9 @@ function presenceKey(p: RuntimeSessionPresence): string { return p.sessionId + '
 function membership(p: RuntimeSessionPresence[]): string { return p.map(presenceKey).sort((a, b) => a.localeCompare(b)).join(','); }
 export function outage(code = 'session_unavailable', status = 503): Outcome {
   return { status, body: { status: 'outage', code, reason: 'Hosted hook evaluation is unavailable; no permission was granted.' } };
+}
+
+function decisionReasonCode(result: HookPolicyResult, approvalsRequired: boolean): HookDecisionAudit['reasonCode'] {
+  if ('status' in result) return 'session_unavailable';
+  return approvalsRequired && result.decision === 'ask' ? 'approval_required' : 'policy';
 }

@@ -129,7 +129,8 @@ its failure behavior before relying on it. See the
 [official Claude hook reference](https://code.claude.com/docs/en/hooks).
 
 **Native HTTP sends raw `tool_input`, including file bodies, over TLS into
-server RAM.** Its literal Authorization header makes the managed settings a
+server RAM.** Request JSON is limited to 256 KiB; oversized or malformed native
+calls are refused. Use wrappers for large file edits. Its literal Authorization header makes the managed settings a
 credential-bearing file: deploy with mode 0600 through the owner's trusted
 administrator, never Git or an environment variable. This is an explicit
 alternative to the token-free wrapper registration, not an automatic install.
@@ -154,9 +155,14 @@ Codex, Gemini and Windsurf/Devin get a denial naming an ordinary Console session
 approval request. The owner reviews the original call locally, approves the
 **single-use** request in Console Sessions and retries; no long-poll runs inside
 a hook timeout. The policy is evaluated again before a grant can be consumed.
-Approval HMACs bind installation, credential revision, verified session, current
+Approval HMACs bind installation, credential identity/revision, verified session, current
 policy and evaluated input. Changed input/policy/binding cannot spend a grant.
-A durable unique consumption receipt prevents concurrent/replayed spending.
+Grants are prepared without consumption. Only a fully verified allowing union
+can consume all required grants and its allowing audit in one transaction; partial approvals, denials
+and outages spend none. Durable unique consumption receipts prevent concurrent
+or replayed spending. Session confirmation persistence merges per-record deltas
+under a row lock and refuses overlapping stale changes, preserving independent
+requests, Console decisions and live MCP prompt/confirmation state.
 
 For wrappers, "exact input" means the minimized evaluated input: stripped file
 bodies are deliberately not available for approval binding. Native HTTP binds

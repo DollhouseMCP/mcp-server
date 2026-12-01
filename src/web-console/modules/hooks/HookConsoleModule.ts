@@ -3,6 +3,7 @@ import { requireConsoleAuthentication } from '../../middleware/ConsoleAuthentica
 import { parseHookCredentialInput, type HookCredentialInput, type HookStore } from './HookTypes.js';
 import type { HostedHookService } from './HostedHookService.js';
 import { assertUuid } from '../../stores/ConsoleStoreValidation.js';
+import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
 
 export function createHookConsoleModule(store: HookStore, service: HostedHookService, endpoint: string): ConsoleModuleDescriptor {
   async function pinIsValid(userId: string, input: HookCredentialInput): Promise<boolean> {
@@ -15,7 +16,11 @@ export function createHookConsoleModule(store: HookStore, service: HostedHookSer
     let input: HookCredentialInput | undefined;
     try {
       if (action !== 'mint') assertUuid(id, 'credentialId');
-      if (action !== 'revoke') input = parseHookCredentialInput(req.body);
+      if (action !== 'revoke') {
+        const parsed = parseHookCredentialInput(req.body);
+        input = { ...parsed, baselineElements: parsed.baselineElements.map(element => ({ ...element,
+          name: UnicodeValidator.normalize(element.name).normalizedContent })) };
+      }
     } catch { return { status: 400, body: { code: 'invalid_hook_configuration' } }; }
     try {
       if (action === 'revoke') {

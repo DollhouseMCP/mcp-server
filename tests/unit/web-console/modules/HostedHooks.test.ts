@@ -109,19 +109,20 @@ describe('hosted verified hook authority and durable approvals', () => {
   });
   it('consumes an approval at most once across concurrent retries and rejects changed input or credential binding', async () => {
     const a = await f.issue(undefined, 'codex'), sid = await f.connect(a.bound.userId, 'codex', 'ask');
-    const requested = await f.approvals.checkOrRequest(a.bound, sid, input, hookPolicy('ask'));
+    const requested = await f.approvals.prepare(a.bound, sid, input, hookPolicy('ask'));
     const approvals = new ConfirmationSessionApprovalStore(({ userId, sessionId }) => f.confirmationStore(userId, sessionId));
     const service = new ApprovalService({ runtimeStore: f.runtime, approvalStore: approvals });
     const req = { consoleAuthentication: { userId: a.bound.userId }, consoleContext: { correlationId: randomUUID() }, body: { scope: 'once' } } as ConsoleRequest;
     expect((await service.decide(req, sid, requested.approvalId!, 'approved')).status).toBe(200);
-    expect((await f.approvals.checkOrRequest(a.bound, sid, { ...input, input: { command: 'DIFFERENT' } }, hookPolicy('ask'))).allowed).toBe(false);
-    expect((await f.approvals.checkOrRequest({ ...a.bound, version: 2 }, sid, input, hookPolicy('ask'))).allowed).toBe(false);
-    const retried = await Promise.all(Array.from({ length: 4 }, () => f.approvals.checkOrRequest(a.bound, sid, input, hookPolicy('ask'))));
-    expect(retried.filter(r => r.allowed)).toHaveLength(1);
+    expect((await f.approvals.prepare(a.bound, sid, { ...input, input: { command: 'DIFFERENT' } }, hookPolicy('ask'))).allowed).toBe(false);
+    expect((await f.approvals.prepare({ ...a.bound, version: 2 }, sid, input, hookPolicy('ask'))).allowed).toBe(false);
+    const prepared = await f.approvals.prepare(a.bound, sid, input, hookPolicy('ask'));
+    const retried = await Promise.all(Array.from({ length: 4 }, () => f.store.claimApprovals(a.bound, [prepared.grant!])));
+    expect(retried.filter(Boolean)).toHaveLength(1);
   });
   it.each(['Write', 'Edit', 'NotebookEdit'])('%s approvals persist only HMAC metadata even for native raw file bodies', async tool_name => {
     const a = await f.issue(undefined, 'codex'), sid = await f.connect(a.bound.userId, 'codex', 'ask');
-    await f.approvals.checkOrRequest(a.bound, sid, { tool_name, input: { file_path: '/tmp/fixture', content: 'PRIVATE_FILE_SENTINEL', old_string: 'PRIVATE_FILE_SENTINEL', new_string: 'PRIVATE_FILE_SENTINEL', new_source: 'PRIVATE_FILE_SENTINEL' } }, []);
+    await f.approvals.prepare(a.bound, sid, { tool_name, input: { file_path: '/tmp/fixture', content: 'PRIVATE_FILE_SENTINEL', old_string: 'PRIVATE_FILE_SENTINEL', new_string: 'PRIVATE_FILE_SENTINEL', new_source: 'PRIVATE_FILE_SENTINEL' } }, []);
     async function scan(directory: string): Promise<void> {
       for (const entry of await readdir(directory, { withFileTypes: true })) {
         const path = join(directory, entry.name);
@@ -129,6 +130,44 @@ describe('hosted verified hook authority and durable approvals', () => {
       }
     }
     await scan(f.stateDir);
+  });
+
+  it('retains session A approval while B asks, then spends both only when the entire strictest union allows', async () => {
+    const a = await f.issue(undefined, 'codex');
+    const left = await f.connect(a.bound.userId, 'codex', 'ask'), right = await f.connect(a.bound.userId, 'codex', 'ask');
+    const approvals = new ConfirmationSessionApprovalStore(({ userId, sessionId }) => f.confirmationStore(userId, sessionId));
+    const service = new ApprovalService({ runtimeStore: f.runtime, approvalStore: approvals });
+    const req = { consoleAuthentication: { userId: a.bound.userId }, consoleContext: { correlationId: randomUUID() }, body: { scope: 'once' } } as ConsoleRequest;
+    await f.service.evaluate(a.bound, input, false);
+    const l = (await approvals.list(a.bound.userId, left))[0], r = (await approvals.list(a.bound.userId, right))[0];
+    await service.decide(req, left, l.requestId, 'approved');
+    expect(JSON.stringify((await f.service.evaluate(a.bound, input, false)).body)).toContain('deny');
+    expect((await approvals.find(a.bound.userId, left, l.requestId))!.consumed).toBe(false);
+    f.policy.set(a.bound.userId + ':' + right, hookPolicy('deny'));
+    await f.service.evaluate(a.bound, input, false);
+    expect((await approvals.find(a.bound.userId, left, l.requestId))!.consumed).toBe(false);
+    f.policy.delete(a.bound.userId + ':' + right);
+    expect((await f.service.evaluate(a.bound, input, false)).status).toBe(503);
+    expect((await approvals.find(a.bound.userId, left, l.requestId))!.consumed).toBe(false);
+    f.policy.set(a.bound.userId + ':' + right, hookPolicy('ask'));
+    await service.decide(req, right, r.requestId, 'approved');
+    const auditFailure = jest.spyOn(f.store, 'audit').mockRejectedValueOnce(new Error('Fixture audit unavailable'));
+    expect((await f.service.evaluate(a.bound, input, false)).status).toBe(503);
+    expect((await approvals.find(a.bound.userId, left, l.requestId))!.consumed).toBe(false);
+    expect((await approvals.find(a.bound.userId, right, r.requestId))!.consumed).toBe(false);
+    auditFailure.mockRestore();
+    const allowed = await f.service.evaluate(a.bound, input, false);
+    expect(allowed.body.hookSpecificOutput).toBeUndefined(); expect(allowed.body._dollhouseHook).toBeDefined();
+    expect((await approvals.find(a.bound.userId, left, l.requestId))!.consumed).toBe(true);
+    expect((await approvals.find(a.bound.userId, right, r.requestId))!.consumed).toBe(true);
+  });
+
+  it.each(['codex', 'gemini', 'windsurf'])('%s keeps the local ownership-check requirement visible alongside Console approval instructions', async host => {
+    const a = await f.issue(undefined, host), sid = await f.connect(a.bound.userId, host, 'allow');
+    f.policy.set(a.bound.userId + ':' + sid, [{ type: 'skill', name: 'ownership', metadata: { name: 'ownership', gatekeeper: { ownershipPolicy: {} } as any } }]);
+    const r = await f.service.evaluate(a.bound, { tool_name: 'Bash', input: { command: 'gh pr merge 17' } }, false);
+    expect(JSON.stringify(r.body)).toContain('local Dollhouse server or policy relay');
+    expect(JSON.stringify(r.body)).toContain('Approve request');
   });
 
 });
