@@ -167,7 +167,7 @@ export async function reconcilePermissionHookStatus(
       assetsPrepared: audit.assetsPrepared,
       assetsCurrent: audit.assetsCurrent,
       autoRepaired,
-      needsRepair: !audit.assetsCurrent,
+      needsRepair: !audit.assetsCurrent || (normalizedHost === 'antigravity' && Boolean(baseStatus.scriptPath) && !baseStatus.configured),
     };
   } catch (error) {
     return buildHookRepairFailureStatus(fallbackStatus, error);
