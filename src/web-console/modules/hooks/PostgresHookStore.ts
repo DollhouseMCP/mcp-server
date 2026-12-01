@@ -1,5 +1,5 @@
 import { visitSequentially } from '../../../utils/visitSequentially.js';
-import { and, asc, desc, eq, gt, inArray, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, lt, or } from 'drizzle-orm';
 import { sessions } from '../../../database/schema/sessions.js';
 import type { CliApprovalRecord } from '../../../handlers/mcp-aql/GatekeeperTypes.js';
 import { usableHookApproval, type HookApprovalGrant } from './HookApprovalGrant.js';
@@ -12,6 +12,8 @@ import { hookCredentials, hookDecisions, hookApprovalConsumptions } from '../../
 import { assertUuid } from '../../stores/ConsoleStoreValidation.js';
 import { createHookCredential, hookTokenHash, hookTokenId, newHookToken, publicHookCredential,
   type HookCredential, type HookCredentialInput, type HookDecisionAudit, type HookStore } from './HookTypes.js';
+
+const LAST_USED_REFRESH_MS = 60_000;
 
 /** Authentication is the only unscoped read; every management/audit operation is tenant-bound. */
 export class PostgresHookStore implements HookStore {
@@ -40,7 +42,15 @@ export class PostgresHookStore implements HookStore {
       if (row?.credential.scope !== 'permission:evaluate' || row.userVersion !== row.credential.authzVersion ||
           !/^[a-f0-9]{64}$/u.test(row.credential.tokenHash) ||
           !timingSafeEqual(Buffer.from(row.credential.tokenHash, 'hex'), Buffer.from(parsed.hash, 'hex'))) return null;
-      await tx.update(hookCredentials).set({ lastUsedAt: now }).where(eq(hookCredentials.id, row.credential.id));
+      const before = new Date(now.getTime() - LAST_USED_REFRESH_MS);
+      if (row.credential.lastUsedAt === null || row.credential.lastUsedAt < before) {
+        // Skip fresh rows entirely; the predicate also prevents concurrent stale
+        // readers from each writing after the first request refreshes the row.
+        await tx.update(hookCredentials).set({ lastUsedAt: now }).where(and(
+          eq(hookCredentials.id, row.credential.id),
+          or(isNull(hookCredentials.lastUsedAt), lt(hookCredentials.lastUsedAt, before)),
+        ));
+      }
       return fromRow(row.credential);
     });
   }
