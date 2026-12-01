@@ -45,6 +45,7 @@ export interface HttpTestEnvironmentOptions {
   sseStallWatcher?: import('../../src/server/http/SseStallWatcher.js').ISseStallWatcher;
   memoryUpgradeLifecycle?: import('../../src/lifecycle/MemoryUpgradeLifecycle.js').MemoryUpgradeLifecycle;
   authMiddleware?: import('express').RequestHandler;
+  hostedHookRouter?: import('express').Router;
   onTransport?: (transport: import('@modelcontextprotocol/sdk/server/streamableHttp.js').StreamableHTTPServerTransport) => void;
   runtimeCommandPollIntervalMs?: number;
   runtimeSessionControl?: StreamableHttpRuntimeSessionControl;
@@ -146,7 +147,7 @@ export async function createHttpTestEnvironment(
 
   // Create HTTP runtime with session factory
   const runtime = await createStreamableHttpRuntime(
-    async (transport) => {
+    async (transport, _authClaims, clientInfo) => {
       options.onTransport?.(transport);
       const userIdForSession = options.userIdSequence?.[sessionUserIdIdx++];
       const sessionContext = userIdForSession === undefined
@@ -155,7 +156,8 @@ export async function createHttpTestEnvironment(
       sessionContexts.push(sessionContext);
       const { server, dispose } = await container.createServerForHttpSession(sessionContext);
       await server.connect(transport);
-      return { dispose, contextSessionId: sessionContext.sessionId, runtimeSession: options.runtimeSession };
+      return { dispose, contextSessionId: sessionContext.sessionId, runtimeSession: options.runtimeSession
+        ? { ...options.runtimeSession, clientInfo: options.runtimeSession.clientInfo ?? clientInfo } : undefined };
     },
     {
       host: '127.0.0.1',
@@ -172,6 +174,7 @@ export async function createHttpTestEnvironment(
       streamCredentialRecheckMs: options.streamCredentialRecheckMs,
       isStreamCredentialActive: options.isStreamCredentialActive,
       authMiddleware: options.authMiddleware,
+      hostedHookRouter: options.hostedHookRouter,
       streamKeepaliveMs: options.streamKeepaliveMs ?? 15000,
       sseStallWatcher: options.sseStallWatcher ?? new SseStallWatcher(options.streamKeepaliveMs ?? 15000),
       runtimeSessionControl: options.runtimeSessionControl,

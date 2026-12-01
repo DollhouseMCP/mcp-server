@@ -1,3 +1,4 @@
+import { hookCredentials } from './schema/hookCredentials.js';
 import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import {
   accountAllowlistEntries,
@@ -57,6 +58,7 @@ export async function purgeUserScopedData(tx: DrizzleTx, userId: string): Promis
   await tx.delete(consoleSessions).where(eq(consoleSessions.userId, userId));
   await tx.delete(dangerZoneBlocks).where(eq(dangerZoneBlocks.userId, userId));
   await tx.delete(dangerZoneBlockEvidence).where(eq(dangerZoneBlockEvidence.userId, userId));
+  await tx.delete(hookCredentials).where(eq(hookCredentials.userId, userId));
   await tx.delete(sessions).where(eq(sessions.userId, userId));
   await tx.delete(userSettings).where(eq(userSettings.userId, userId));
   // elements last: cascades element_tags, element_relationships, memory_entries,
@@ -79,6 +81,7 @@ export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
   'console_sessions',
   'danger_zone_blocks',
   'danger_zone_block_evidence',
+  'hook_credentials',
   'sessions',
   'user_settings',
   'elements',
@@ -98,6 +101,8 @@ export const USER_SCOPED_CASCADE_VIA_PARENT: readonly string[] = [
   'ensemble_members',
   'element_provenance',
   'session_activation_records',
+  'hook_decisions',
+  'hook_approval_consumptions',
   'security_invalidation_acks',
   'account_factor_backup_codes',
 ];

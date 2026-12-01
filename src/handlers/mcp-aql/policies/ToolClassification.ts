@@ -622,7 +622,7 @@ export function evaluateCliToolPolicy(
   // Build the strings to match against patterns
   const matchTargets = buildMatchTargets(toolName, toolInput);
   const elementTypeSummary = summarizeElementTypes(activeElements);
-  logger.debug(`[CliPolicy] Evaluating ${toolName} against ${activeElements.length} elements (${elementTypeSummary}), matchTargets: [${matchTargets.join(', ')}]`);
+  logger.debug(`[CliPolicy] Evaluating ${toolName} against ${activeElements.length} elements (${elementTypeSummary}), matchTargetCount: ${matchTargets.length}`);
 
   let anyElementHasAllowPatterns = false;
   let toolAllowedByAnyElement = false;
@@ -743,7 +743,7 @@ function evaluateElementRestrictions(
       matchedTarget: denyMatch.target,
     });
     decisionChain.push(`DENY: ${element.type} '${element.name}' denyPattern '${denyMatch.pattern}' matches '${denyMatch.target}'`);
-    logger.debug(`[CliPolicy] DENY: ${element.type} '${element.name}' denyPattern '${denyMatch.pattern}' matched '${denyMatch.target}' (${elapsed(startTime)})`);
+    logger.debug(`[CliPolicy] DENY: ${element.type} '${element.name}' deny pattern matched (${elapsed(startTime)})`);
     return {
       terminal: {
         behavior: 'deny',
@@ -764,7 +764,7 @@ function evaluateElementRestrictions(
       matchedTarget: confirmMatch.target,
     });
     decisionChain.push(`CONFIRM: ${element.type} '${element.name}' confirmPattern '${confirmMatch.pattern}' matches '${confirmMatch.target}'`);
-    logger.debug(`[CliPolicy] CONFIRM: ${element.type} '${element.name}' confirmPattern '${confirmMatch.pattern}' matched '${confirmMatch.target}' (${elapsed(startTime)})`);
+    logger.debug(`[CliPolicy] CONFIRM: ${element.type} '${element.name}' confirm pattern matched (${elapsed(startTime)})`);
     return {
       terminal: {
         behavior: 'confirm' as const,
@@ -787,7 +787,7 @@ function evaluateElementRestrictions(
         matchedTarget: allowMatch.target,
       });
       decisionChain.push(`${element.type} '${element.name}': allowPattern '${allowMatch.pattern}' matches '${allowMatch.target}'`);
-      logger.debug(`[CliPolicy] ALLOW: ${element.type} '${element.name}' allowPattern '${allowMatch.pattern}' matched '${allowMatch.target}'`);
+      logger.debug(`[CliPolicy] ALLOW: ${element.type} '${element.name}' allow pattern matched`);
       return { hasAllowPatterns: true, allowed: true };
     }
     evaluatedElements.push({ type: element.type, name: element.name });

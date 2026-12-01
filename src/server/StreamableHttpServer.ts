@@ -45,6 +45,8 @@ export interface AttachTransportOptions {
 }
 
 export interface StreamableHttpRuntimeOptions {
+  /** Separate least-privilege hosted hook route; never part of cookie or MCP auth. */
+  hostedHookRouter?: Router;
   host?: string;
   port?: number;
   mcpPath?: string;
@@ -1044,6 +1046,8 @@ export async function createStreamableHttpRuntime(
       version: PACKAGE_VERSION,
     });
   });
+
+  if (options.hostedHookRouter) app.use(options.hostedHookRouter);
 
   if (options.webConsoleApiV1) {
     const parseConsoleJson = json();

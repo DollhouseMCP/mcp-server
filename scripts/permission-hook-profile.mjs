@@ -1,6 +1,6 @@
 import { constants, realpathSync } from 'node:fs';
 import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -55,7 +55,7 @@ export function validateHookProfile(value) {
   if (value.mode === 'remote' && typeof value.endpoint === 'string') {
     try {
       const endpoint = new URL(value.endpoint);
-      if (endpoint.protocol === 'https:' && !endpoint.username && !endpoint.password && !endpoint.hash && !endpoint.search) {
+      if ((endpoint.protocol === 'https:' || (endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname))) && !endpoint.username && !endpoint.password && !endpoint.hash && !endpoint.search && endpoint.pathname === '/hooks/v1/evaluate') {
         return { version: 1, mode: 'remote', endpoint: endpoint.href, token: value.token, installationId: value.installationId, ...binding };
       }
     } catch { /* Only the fixed error below may escape profile validation. */ }
@@ -134,6 +134,21 @@ export async function updateHookProfile(runDir, platform, update) {
   });
 }
 
+/** Explicit owner reprovisioning only; preserve prior credential evidence privately. */
+export async function configureRemoteHookProfile(runDir, platform, rawProfile) {
+  const profile = validateHookProfile(rawProfile);
+  if (profile.mode !== 'remote') throw new Error('Remote profile required');
+  const path = hookProfilePath(runDir, platform);
+  await mkdir(runDir, { recursive: true, mode: 0o700 });
+  await verifyRunDirectory(runDir);
+  return withRecoverableFileWriteLock(path + '.lock', async () => {
+    const previous = await readHookProfile(runDir, platform);
+    if (previous) await writePrivateState(runDir, join(runDir, '.hook-profile-' + randomUUID() + '.previous'), previous);
+    await writePrivateState(runDir, path, profile);
+    return profile;
+  });
+}
+
 const handoffPath = runDir => join(runDir, 'hook-outage-handoff.json');
 async function readHookHandoff(runDir) {
   try {
@@ -189,14 +204,40 @@ export async function ensureHookProfile(runDir, platform) {
   });
 }
 
-/** The mode is validated now, but remote transport remains disabled until #3367. */
+/** The credential is emitted only as curl stdin configuration. */
 export function localHookCurlConfig(profile) {
   const validated = validateHookProfile(profile);
-  if (validated.mode !== 'local' || validated.revoked) throw new Error('Permission hook credential is unavailable');
+  if (validated.revoked) throw new Error('Permission hook credential is unavailable');
   // Bearer syntax forbids CR/LF, quote and backslash. JSON quoting additionally
   // protects curl's config syntax; callers send this through stdin, never argv.
   const authorization = `Authorization: Bearer ${validated.token}`;
   return `header = ${JSON.stringify(authorization)}\n`;
+}
+
+function cooldownPath(runDir, platform) {
+  if (!Object.hasOwn(HOOK_PLATFORMS, platform)) throw new Error('Unknown hook platform');
+  return join(runDir, 'hook-connect-cooldown-' + HOOK_PLATFORMS[platform] + '.json');
+}
+function targetHash(profile) {
+  return createHash('sha256').update(profile.installationId).update('\0').update(profile.endpoint ?? '').update('\0').update(profile.token).digest('hex');
+}
+export async function remoteHookCooldown(runDir, platform, action = 'read') {
+  const profile = await readHookProfile(runDir, platform);
+  if (!profile || profile.mode !== 'remote' || profile.revoked) return false;
+  const path = cooldownPath(runDir, platform), hash = targetHash(profile), now = Date.now();
+  return withRecoverableFileWriteLock(path + '.lock', async () => {
+    const current = await readPrivateState(runDir, path);
+    if (action === 'record') {
+      await writePrivateState(runDir, path, { version: 1, targetHash: hash, createdAt: now, expiresAt: now + 20000 });
+      return true;
+    }
+    if (action === 'clear') {
+      if (current?.targetHash === hash) await rm(path);
+      return false;
+    }
+    return Boolean(current?.version === 1 && current.targetHash === hash && Number.isFinite(current.createdAt) &&
+      Number.isFinite(current.expiresAt) && current.createdAt <= now && current.expiresAt > now && current.expiresAt <= current.createdAt + 20000);
+  });
 }
 
 function isInvokedDirectly() {
@@ -207,15 +248,18 @@ function isInvokedDirectly() {
 if (isInvokedDirectly()) {
   try {
     const runDir = process.env.DOLLHOUSE_RUN_DIR || join(homedir(), '.dollhouse', 'run');
-    if (process.argv[2] === 'clear-handoff') await clearHookHandoff(runDir);
+    if (process.argv[2] === 'remote-connect-failed') await remoteHookCooldown(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code', 'record');
+    else if (process.argv[2] === 'remote-recovered') await remoteHookCooldown(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code', 'clear');
+    else if (process.argv[2] === 'clear-handoff') await clearHookHandoff(runDir);
     else if (process.argv[2] === 'curl-config') {
-      let config = '', installationId = '';
+      let config = '', installationId = '', endpoint = '', cooldown = false;
       try {
         const profile = await readHookProfile(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code');
-        if (profile) { config = localHookCurlConfig(profile); installationId = profile.installationId; }
+        if (profile) { config = localHookCurlConfig(profile); installationId = profile.installationId;
+          if (profile.mode === 'remote') { endpoint = profile.endpoint; cooldown = await remoteHookCooldown(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code'); } }
       } catch { /* Missing/unsafe credentials cannot enable evaluation. */ }
       const handoff = await readHookHandoff(runDir);
-      process.stdout.write(config + '\0' + installationId + '\0' + String(handoff.active) + '\0' + String(handoff.present) + '\0');
+      process.stdout.write(config + '\0' + installationId + '\0' + String(handoff.active) + '\0' + String(handoff.present) + '\0' + endpoint + '\0' + String(cooldown) + '\0');
     } else throw new Error('Unsupported hook profile action');
   } catch {
     // No exception object, token, endpoint or raw profile is written to diagnostics.

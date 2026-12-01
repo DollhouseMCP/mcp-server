@@ -190,7 +190,7 @@ describe('hosted connection UI', () => {
     const clicked = jest.fn();
     sessionsTab.addEventListener('click', clicked);
     const panel = document.querySelector<HTMLElement>('#panel')!;
-    await connect.init(panel, { toast: jest.fn(), hasRoute: () => true });
+    await connect.init(panel, { toast: jest.fn(), hasRoute: (_method: string, path: string) => ['/me/sessions', '/me/security/sessions'].includes(path) });
     panel.querySelector<HTMLButtonElement>('#connect-open-sessions')!.click();
     expect(clicked).toHaveBeenCalledTimes(1);
   });

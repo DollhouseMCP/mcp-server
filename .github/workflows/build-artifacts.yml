@@ -5,7 +5,7 @@ on:
   push:
     branches: [main, develop, beta]
   pull_request:
-    branches: [main, develop, beta]
+    branches: [main, develop, beta, feat/3359-verified-hook-sessions]
   workflow_dispatch:
 
 permissions:

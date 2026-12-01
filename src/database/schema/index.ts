@@ -96,3 +96,5 @@ export type {
 } from './webConsole.js';
 
 export { dangerZoneBlocks, dangerZoneBlockEvidence } from './dangerZoneBlocks.js';
+
+export { hookCredentials, hookDecisions, hookApprovalConsumptions } from './hookCredentials.js';

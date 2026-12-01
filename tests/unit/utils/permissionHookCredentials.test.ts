@@ -71,9 +71,9 @@ describe('permission hook credentials', () => {
       expect(() => validateHookProfile({ ...profile, mode: 'remote', endpoint })).toThrow();
     });
 
-  it('recognizes the future remote schema but never activates remote transport', async () => {
-    const profile = validateHookProfile({ ...await ensureHookProfile(runDir), mode: 'remote', endpoint: 'https://example.invalid' });
-    expect(() => localHookCurlConfig(profile)).toThrow('unavailable');
+  it('activates validated HTTPS remote profiles without exposing credentials', async () => {
+    const profile = validateHookProfile({ ...await ensureHookProfile(runDir), mode: 'remote', endpoint: 'https://example.invalid/hooks/v1/evaluate' });
+    expect(localHookCurlConfig(profile)).toContain('Authorization: Bearer ' + profile.token);
   });
 
   it.each(['invalid\r\nheader', 'invalid"header', 'invalid\\header', 'invalid token', 'invalid\n', 'invalid\r\n'])(

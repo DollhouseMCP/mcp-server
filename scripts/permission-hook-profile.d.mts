@@ -19,3 +19,7 @@ export function updateHookProfile(runDir: string, platform: string, update: (cur
 export function hookHandoffActive(runDir: string): Promise<boolean>;
 export function writeOwnerHookHandoff(runDir: string, durationMs: number): Promise<void>;
 export function clearHookHandoff(runDir: string): Promise<void>;
+
+export function remoteHookCooldown(runDir: string, platform: string, action?: "read" | "record" | "clear"): Promise<boolean>;
+
+export function configureRemoteHookProfile(runDir: string, platform: string, profile: HookTargetProfile): Promise<HookTargetProfile>;

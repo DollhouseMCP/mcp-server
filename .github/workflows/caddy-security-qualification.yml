@@ -2,7 +2,7 @@ name: Caddy Security Qualification
 
 on:
   pull_request:
-    branches: [beta]
+    branches: [beta, feat/3359-verified-hook-sessions]
   push:
     branches: [beta]
 
