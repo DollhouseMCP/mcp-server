@@ -22,7 +22,7 @@ function actionFromArgs(args: string[]): OwnerHookAction {
 try {
   if (!stdin.isTTY || !stderr.isTTY) throw new Error('Owner hook control requires an interactive owner terminal');
   const action = actionFromArgs(process.argv.slice(2));
-  const store = new ConsoleTokenStore();
+  const store = new ConsoleTokenStore(env.DOLLHOUSE_CONSOLE_TOKEN_FILE);
   const info = await lstat(store.getFilePath());
   if (!info.isFile() || info.nlink !== 1 || (typeof process.getuid === 'function' &&
       (info.uid !== process.getuid() || (info.mode & 0o777) !== 0o600))) throw new Error('Private enrolled owner authentication is required');

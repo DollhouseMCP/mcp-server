@@ -21,7 +21,7 @@ export class PermissionHookCredentials {
   readonly verify: HookCredentialVerifier = async authorization => {
     if (typeof authorization !== 'string') return null;
     const match = /^Bearer ([^\s]+)$/iu.exec(authorization);
-    if (!match || match[0] !== authorization || !isOpaqueHookToken(match[1])) return null;
+    if (match?.[0] !== authorization || !isOpaqueHookToken(match[1])) return null;
     const digest = createHash('sha256').update(match[1]).digest();
     const matches = await Promise.all(Object.keys(HOOK_PLATFORMS).map(async hostPlatform => {
       try {
