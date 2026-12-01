@@ -2,6 +2,9 @@ import { createHmac } from 'node:crypto';
 import { AeadSecretEncryptionService } from '../../security/SecretEncryption.js';
 import { PostgresHookDeviceStore } from './PostgresHookDeviceStore.js';
 import { createHookDeviceRouter } from './HookDeviceRouter.js';
+import type { IConsoleIdentityResolver } from '../../identity/IConsoleIdentityResolver.js';
+import type { IAuthProvider } from '../../../auth/IAuthProvider.js';
+import { createHookPairingRouter } from './HookPairingRouter.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import { DatabaseConfirmationStore } from '../../../state/DatabaseConfirmationStore.js';
 import type { DiContainerFacade } from '../../../di/DiContainerFacade.js';
@@ -25,6 +28,7 @@ import { createHookConsoleModule } from './HookConsoleModule.js';
 import { isLoopbackHost } from '../../../auth/oauth/url.js';
 
 export function bootstrapHostedHooks(options: {
+  identityResolver: IConsoleIdentityResolver;
   db: DatabaseInstance; container: DiContainerFacade; publicBaseUrl: string; opaqueValueHmacKey: Buffer;
   runtime: IRuntimeSessionControlStore; activations: ISessionActivationStateAdapter;
   executions: SessionExecutionReader; portfolio: IPortfolioElementStore;
@@ -61,5 +65,9 @@ export function bootstrapHostedHooks(options: {
     new AeadSecretEncryptionService({ keyId: 'hook-device-v1', key }), endpoint.href);
   const router = createHostedHookRouter(store, service);
   router.use(createHookDeviceRouter(devices, windows, endpoint.origin));
+  if (options.container.hasRegistration('AuthProvider')) {
+    router.use(createHookPairingRouter({ store, endpoint: endpoint.href, identity: options.identityResolver,
+      auth: options.container.resolve<IAuthProvider>('AuthProvider'), windows }));
+  }
   return { store, service, router, module: createHookConsoleModule(store, service, endpoint.href, { store: devices, limits: windows }) };
 }

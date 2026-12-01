@@ -1,4 +1,5 @@
 import type { SignupActivation } from './signupIntentStore.js';
+import { CONNECT_OAUTH_CLIENT_ID, CONNECT_HOOK_SCOPE } from './ConnectOAuthConstants.js';
 import { offlineAccessConsentHandlers, offlineAccessParConsentHandlers } from './offlineAccessConsent.js';
 /**
  * EmbeddedAuthorizationServer
@@ -752,7 +753,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
       // no-op for resource access — the mcp scope check on /mcp is the
       // gate (must-fix #15). profile/email map to id_token claims if the
       // client requests them; without configured claims they're silent.
-      scopes_supported: ['openid', 'offline_access', 'mcp', 'profile', 'email'],
+      scopes_supported: ['openid', 'offline_access', 'mcp', 'profile', 'email', CONNECT_HOOK_SCOPE],
       subject_types_supported: ['public'],
       id_token_signing_alg_values_supported: [ALGORITHM],
     });
@@ -927,6 +928,12 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
       // oidc-provider defaults to RS256.
       clients: [
         {
+          client_id: CONNECT_OAUTH_CLIENT_ID, client_name: 'Dollhouse local setup',
+          token_endpoint_auth_method: 'none', grant_types: ['authorization_code'],
+          response_types: ['code'], application_type: 'native',
+          redirect_uris: ['http://127.0.0.1/callback'], id_token_signed_response_alg: 'ES256',
+        },
+        {
           client_id: DEFAULT_CLIENT_ID,
           token_endpoint_auth_method: 'none',
           grant_types: ['authorization_code', 'refresh_token'],
@@ -1009,7 +1016,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
           // tokens at the OP's own userinfo endpoint (RFC 8707).
           useGrantedResource: () => true,
           getResourceServerInfo: () => ({
-            scope: 'mcp openid offline_access',
+            scope: 'mcp openid offline_access ' + CONNECT_HOOK_SCOPE,
             accessTokenFormat: 'jwt',
             audience: this.resource,
           }),
@@ -1040,7 +1047,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
       // rejects the registration. The original consent-prompt concern is
       // moot because devInteractions.enabled=false hands consent rendering
       // to our InteractionRouter. profile+email added in cycle 24 too.
-      scopes: ['openid', 'offline_access', 'profile', 'email', 'mcp'],
+      scopes: ['openid', 'offline_access', 'profile', 'email', 'mcp', CONNECT_HOOK_SCOPE],
       // PKCE is required for all clients; oidc-provider 9.x defaults to S256-only
       // when 'plain' is not in code_challenge_methods_supported (which it isn't).
       pkce: { required: () => true },

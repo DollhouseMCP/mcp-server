@@ -1,3 +1,4 @@
+import { CONNECT_HOOK_SCOPE } from './ConnectOAuthConstants.js';
 /**
  * InteractionRouter
  *
@@ -1626,6 +1627,8 @@ function renderScopeList(scopes: string[]): string {
 
 function scopeDisplay(scope: string): { title: string; description: string } {
   switch (scope) {
+    case CONNECT_HOOK_SCOPE:
+      return { title: 'Pair local permission hooks', description: 'Create or revoke evaluation-only hook installations for your account. Hook credentials remain active until their expiry or your explicit revocation.' };
     case 'mcp':
       return {
         title: 'Use DollhouseMCP tools',
