@@ -53,7 +53,8 @@ describeShell('installed hooks through production route, MCP initialization and 
 
   beforeEach(async () => {
     home = await mkdtemp(join(tmpdir(), 'installed verified hooks '));
-    runDir = join(home, '.dollhouse', 'run');
+    // Every host is installed and exercised against a nondefault runtime root.
+    runDir = join(home, 'configured-private-runtime');
     previousRunDir = process.env.DOLLHOUSE_RUN_DIR;
     previousHost = process.env.DOLLHOUSE_HOOK_HOST;
     delete process.env.DOLLHOUSE_HOOK_HOST;
@@ -88,10 +89,10 @@ describeShell('installed hooks through production route, MCP initialization and 
     await rm(home, { recursive: true, force: true });
   });
 
-  async function connect(platform: string, decision: 'allow' | 'ask' | 'deny') {
+  async function connect(platform: string, decision: 'allow' | 'ask' | 'deny', beforeRead?: () => Promise<void>) {
     const sdk = new McpServer({ name: 'fixture-server', version: '1' }, { capabilities: {} });
     const tracker = new ContextTracker();
-    const policySessionId = `verified-policy-${decision}-${randomUUID()}`;
+    const verifiedContext = Object.freeze({ ...createStdioSession(), sessionId: `verified-${randomUUID()}` });
     const elements = [{ type: 'skill', name: 'owner-policy', metadata: { gatekeeper: { externalRestrictions: {
       description: 'fixture policy', [`${decision === 'ask' ? 'confirm' : decision}Patterns`]: ['Bash:make deploy*'],
     } } } }];
@@ -99,21 +100,20 @@ describeShell('installed hooks through production route, MCP initialization and 
     // classifier, element policy collector, evaluator and native formatter run.
     const handlers = { memoryManager: {}, gatekeeper: new Gatekeeper(undefined, { enableAuditLogging: false }),
       elementCRUD: { getActiveElementsForPolicy: async () => elements,
-        getPolicyElementsForReport: async (id: string) => {
-          expect(id).toBe(policySessionId);
-          return { items: elements, failures: [], complete: true };
-        } } } as unknown as HandlerRegistry;
+        getPolicyElementsForReport: async () => { throw new Error('Persisted reports must not authorize installed hooks'); } } } as unknown as HandlerRegistry;
     const handler = new MCPAQLHandler(handlers, tracker);
     const actualRead = handler.handleRead.bind(handler);
     handler.handleRead = async request => {
       const params = (request as { params: Record<string, unknown> }).params;
-      expect(params.session_id).toBe(policySessionId);
+      expect(params).not.toHaveProperty('session_id');
+      expect(tracker.getContext()?.session?.sessionId).toBe(verifiedContext.sessionId);
       expect(tracker.getContext()?.session?.transport).toBe('stdio');
       received.push(params);
+      await beforeRead?.();
       return actualRead(request);
     };
-    const closeBinding = attachPermissionHookConnection({ server: sdk, handler, tracker, session: createStdioSession(),
-      runDir, policySessionId: () => policySessionId, whenReady: callback => callback() });
+    const closeBinding = attachPermissionHookConnection({ server: sdk, handler, tracker, session: verifiedContext,
+      runDir, whenReady: callback => callback() });
     const clientNames: Record<string, string> = { codex: 'codex-mcp-client', gemini: 'gemini-cli-mcp-client',
       vscode: 'Visual Studio Code', windsurf: 'Devin' };
     const client = new Client({ name: clientNames[platform] ?? HOOK_PLATFORMS[platform], version: '1' });
@@ -158,7 +158,7 @@ describeShell('installed hooks through production route, MCP initialization and 
     const result = await run(platform);
     expect(nativeDecision(platform, result.stdout, result.code)).toBe('deny');
     expect(received).toHaveLength(1);
-    expect(received[0].session_id).not.toBe('untrusted-client-claim');
+    expect(received[0]).not.toHaveProperty('session_id');
     expect(result.stdout).not.toContain('_dollhouseHook');
     const diagnosticPath = getPermissionHookDiagnosticsPath(home);
     const diagnostics = await readFile(diagnosticPath, 'utf8');
@@ -212,6 +212,16 @@ process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr ||
     expect((await post('claude_code')).body.hookSpecificOutput.permissionDecision).toBe('deny');
     await updateHookProfile(runDir, 'claude_code', p => ({ ...p, bindingMode: 'strict-single' }));
     expect((await post('claude_code')).body).toMatchObject({ status: 'outage', code: 'session_unavailable' });
+  });
+  it('returns an active denial without waiting for another session to finish its policy lookup', async () => {
+    let release!: () => void;
+    const deferred = new Promise<void>(resolve => { release = resolve; });
+    await connect('claude_code', 'allow', () => deferred);
+    await connect('claude_code', 'deny');
+    try {
+      const result = await run('claude_code');
+      expect(nativeDecision('claude_code', result.stdout, result.code)).toBe('deny');
+    } finally { release(); await new Promise(resolve => setImmediate(resolve)); }
   });
   it('honors an owner pin, then refuses its disconnected session instead of selecting another', async () => {
     const pinned = await connect('codex', 'deny');

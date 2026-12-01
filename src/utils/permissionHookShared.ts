@@ -157,8 +157,8 @@ export function getPermissionHookScriptPath(homeDir = homedir()): string {
   return join(homeDir, '.dollhouse', 'hooks', 'pretooluse-dollhouse.sh');
 }
 
-function getPermissionHookRunDir(homeDir = homedir()): string {
-  return join(homeDir, '.dollhouse', 'run');
+export function getPermissionHookRunDir(homeDir = homedir()): string {
+  return process.env.DOLLHOUSE_RUN_DIR || join(homeDir, '.dollhouse', 'run');
 }
 
 export function getPermissionHookDiagnosticsPath(homeDir = homedir()): string {

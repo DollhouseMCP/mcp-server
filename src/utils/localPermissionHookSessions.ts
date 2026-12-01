@@ -102,7 +102,7 @@ export class LocalHookSessionDirectory implements HookSessionDirectory {
     const sessions: VerifiedHookPolicySession[] = [];
     for (const { name, record } of records) {
       sessions.push({ id: record.id, hostPlatform, connectionId: record.connectionId,
-        evaluate: input => evaluateHookPeer(record.port, record.key, input),
+        evaluate: (input, signal) => evaluateHookPeer(record.port, record.key, input, signal),
         isActive: async () => {
           const current = await this.current(name, hostPlatform);
           return Boolean(current?.connectionId === record.connectionId && current.id === record.id &&

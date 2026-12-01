@@ -3,10 +3,13 @@ import type { MCPAQLHandler } from '../handlers/mcp-aql/MCPAQLHandler.js';
 
 /** The internal canonical formatter preserves confirm (deny-only clients are formatted last). */
 export async function evaluateConnectionHookPolicy(
-  handler: MCPAQLHandler, input: HookEvaluationInput, policySessionId: string,
+  handler: MCPAQLHandler, input: HookEvaluationInput,
 ): Promise<HookPolicyResult> {
   const results: unknown = await handler.handleRead({ operation: 'evaluate_permission', params: {
-    ...input, session_id: policySessionId, platform: 'antigravity',
+    // No session_id parameter: reporting-by-logical-ID also reads persisted
+    // snapshots and omits executing agents. This bound handler's live collector
+    // is authoritative, under the captured verified connection context.
+    ...input, platform: 'antigravity',
   } });
   const result = Array.isArray(results) && results.length === 1 ? results[0] : results;
   if (!result || typeof result !== 'object' || !('success' in result) || result.success !== true || !('data' in result)) {

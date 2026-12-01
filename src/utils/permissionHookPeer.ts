@@ -43,6 +43,7 @@ export async function startHookPeer(key: string, evaluate: (input: HookEvaluatio
       if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
           typeof (payload as HookEvaluationInput).tool_name !== 'string') throw new Error('Invalid hook peer input');
       const response = JSON.stringify(await evaluate(payload as HookEvaluationInput));
+      if (!active || res.destroyed) return;
       res.writeHead(200, { 'Content-Type': 'application/json', 'X-Hook-Signature': signature(key, nonce, response) });
       res.end(response);
     } catch { if (!res.destroyed) { res.writeHead(503); res.end(); } }
@@ -65,10 +66,10 @@ function isHookPolicyResult(value: unknown): value is HookPolicyResult {
   return 'status' in value && value.status === 'outage' && 'code' in value &&
     typeof value.code === 'string' && /^[a-z_]{1,64}$/u.test(value.code);
 }
-export async function evaluateHookPeer(port: number, key: string, input: HookEvaluationInput): Promise<HookPolicyResult> {
+export async function evaluateHookPeer(port: number, key: string, input: HookEvaluationInput, signal?: AbortSignal): Promise<HookPolicyResult> {
   const body = JSON.stringify(input); const nonce = `${Date.now()}.${randomUUID()}`;
   return new Promise((resolve, reject) => {
-    const req = request({ hostname: '127.0.0.1', port, method: 'POST', path: '/evaluate',
+    const req = request({ hostname: '127.0.0.1', port, method: 'POST', path: '/evaluate', signal,
       headers: { 'Content-Type': 'application/json', 'X-Hook-Nonce': nonce, 'X-Hook-Signature': signature(key, nonce, body) } }, async res => {
       try {
         const response = await readBody(res);

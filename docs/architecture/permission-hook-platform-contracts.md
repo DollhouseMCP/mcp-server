@@ -56,6 +56,9 @@ Each host gets a separate owner-only (0600 on POSIX) profile under
 `~/.dollhouse/run/hook-config-<host>.json`. Host filenames use the installer names
 (`claude-code`, `codex`, `cursor`, `vscode`, `gemini-cli`, `windsurf`, `antigravity`).
 Profiles contain `{ version: 1, mode: "local", endpoint: null, token, installationId }`.
+`DOLLHOUSE_RUN_DIR`, when configured by the owner, overrides the runtime root
+consistently for installation, repair, markers, diagnostics, verification and
+connection presence. Tests must explicitly isolate that override as well as HOME.
 Tokens are generic opaque Bearer credentials, scoped only to read-only permission
 evaluation. They are independent of console tokens and PID port discovery.
 Host settings contain only the wrapper command, never tokens or ephemeral sessions.
@@ -75,6 +78,8 @@ from the authenticated profile. Resolution is:
 - Otherwise `bindingMode` defaults to `host-strictest-union`: all verified active
   connections of the authenticated host evaluate their own policy. Zero means
   outage; one uses its policy; multiple aggregate **deny > ask/confirm > allow**.
+  A verified still-active denial returns immediately and cancels pending peer
+  requests; another session's slow or failed lookup cannot replace it with an outage.
   No leader, newest session, or caller claim selects policy.
 - Optional `strict-single` refuses multiple matching connections with the same
   outage. `pinned` requires an explicit pin. Closing connections and membership
@@ -90,7 +95,9 @@ and VS Code's product `nameLong` (for example `Visual Studio Code`), sent by its
 [MCP request handler](https://github.com/microsoft/vscode/blob/0b29fac4db82c16c6e2dfd151692c1645b27031c/src/vs/workbench/contrib/mcp/common/mcpServerRequestHandler.ts).
 Unknown clients remain unavailable rather than being guessed from ambient
 terminal variables. The local broker calls each originating connection's real
-MCP-AQL evaluator with its captured context and trusted activation session.
+MCP-AQL evaluator with its captured context and its live policy collector,
+including executing-agent policies. No logical `session_id` parameter is used:
+persisted/dashboard reports cannot supply hook authority.
 Loopback peer requests and responses use nonce-bound HMAC authentication; peer
 keys stay in owner-private server state and are never transmitted. Framing has a
 short deadline, while policy evaluation can use up to the bridge's 20-second

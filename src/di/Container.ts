@@ -13,7 +13,7 @@ import { getValidatedMaxBackupsPerElement, STORAGE_LAYER_CONFIG } from "../confi
 import { BackupService } from "../services/BackupService.js";
 import { resolveSessionIdentity } from "../services/sessionIdentity.js";
 import { attachPermissionHookConnection } from './permissionHookConnection.js';
-import { homedir } from 'node:os';
+import { getPermissionHookRunDir } from '../utils/permissionHookShared.js';
 import type { PortfolioManager } from "../portfolio/PortfolioManager.js";
 import { ElementType } from "../portfolio/PortfolioManager.js";
 import type { MigrationManager } from "../portfolio/MigrationManager.js";
@@ -1459,8 +1459,7 @@ export class DollhouseContainer {
     if (env.DOLLHOUSE_PERMISSION_SERVER && env.DOLLHOUSE_WEB_CONSOLE) {
       this.hookConnectionCleanups.push(attachPermissionHookConnection({
         server, handler: bundle.mcpAqlHandler, session: stdioSession, tracker: contextTracker,
-        runDir: process.env.DOLLHOUSE_RUN_DIR || path.join(homedir(), '.dollhouse', 'run'),
-        policySessionId: () => this.resolve<IActivationStateStore>('ActivationStore').getSessionId(),
+        runDir: getPermissionHookRunDir(),
         whenReady: start => { if (this.hookPolicyReady) start(); else this.hookReadyCallbacks.push(start); },
       }));
     }

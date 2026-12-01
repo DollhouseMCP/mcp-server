@@ -63,6 +63,21 @@ describe('verified hook selection and strictest union', () => {
     gone.isActive = jest.fn<() => Promise<boolean>>().mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('disconnected'));
     expect(await evaluateHookSessions([gone, session('other', { decision: 'allow' })], input)).toEqual({ status: 'outage', code: 'session_unavailable' });
   });
+  it('returns a verified denial before an unrelated slow evaluation and cancels that peer', async () => {
+    let release!: (result: HookPolicyResult) => void;
+    let cancellation: AbortSignal | undefined;
+    const deferred = new Promise<HookPolicyResult>(resolve => { release = resolve; });
+    const slow = session('slow', { decision: 'allow' });
+    slow.evaluate = async (_input, signal) => { cancellation = signal; return deferred; };
+    let answer: HookPolicyResult | undefined;
+    const result = evaluateHookSessions([slow, session('denying', { decision: 'deny' })], input).then(value => { answer = value; });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(answer).toEqual({ decision: 'deny' });
+      expect(cancellation?.aborted).toBe(true);
+    } finally { release({ decision: 'allow' }); }
+    await result;
+  });
   it('scopes quotas to installation identity without relaxing their limit', () => {
     const limiter = new HookInstallationLimiter(2, 60000);
     expect(limiter.tryAcquire('installation-a')).toBe(true);

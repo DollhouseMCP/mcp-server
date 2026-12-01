@@ -12,7 +12,6 @@ export function attachPermissionHookConnection(options: {
   session: Readonly<SessionContext>;
   tracker: ContextTracker;
   runDir: string;
-  policySessionId: () => string;
   whenReady: (start: () => void) => void;
 }): () => Promise<void> {
   let closed = false;
@@ -29,7 +28,7 @@ export function attachPermissionHookConnection(options: {
       pending = publishLocalHookSession({ runDir: options.runDir, hostPlatform, evaluate: input => {
         if (closed) return Promise.resolve({ status: 'outage', code: 'session_unavailable' });
         const context = options.tracker.createSessionContext('llm-request', options.session, { source: 'permission-hook' });
-        return options.tracker.runAsync(context, () => evaluateConnectionHookPolicy(options.handler, input, options.policySessionId()));
+        return options.tracker.runAsync(context, () => evaluateConnectionHookPolicy(options.handler, input));
       } });
       void pending.then(async handle => { if (closed) await handle.close(); }).catch(() => {
         logger.warn('[PermissionHooks] Verified connection registration unavailable');

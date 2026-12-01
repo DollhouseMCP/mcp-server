@@ -9,7 +9,6 @@
 
 import express, { Router, type Response, type Request } from 'express';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { PermissionHookCredentials, type HookCredentialVerifier, type VerifiedHookCredential } from '../../utils/permissionHookCredentials.js';
 import { LocalHookSessionDirectory } from '../../utils/localPermissionHookSessions.js';
 import { evaluateHookSessions, selectHookSessions, HookInstallationLimiter, type HookSessionDirectory } from '../../utils/permissionHookSessions.js';
@@ -23,6 +22,7 @@ import { ensureLatestPortFile } from '../portDiscovery.js';
 import {
   getLastPermissionHookStartupRepairSummary,
   getPermissionHookDiagnosticsPath,
+  getPermissionHookRunDir,
   getPermissionHookStatusAsync,
   readLastPermissionHookDiagnostic,
   reconcilePermissionHookStatus,
@@ -441,7 +441,7 @@ export function registerPermissionRoutes(
   const authorityHomeDir = options.homeDir ?? homedir();
   const autoRepairHookAssets = options.autoRepairHookAssets ?? process.env.NODE_ENV !== 'test';
   const decisionTracker = createPermissionDecisionTracker();
-  const runDir = process.env.DOLLHOUSE_RUN_DIR || join(authorityHomeDir, '.dollhouse', 'run');
+  const runDir = getPermissionHookRunDir(authorityHomeDir);
   const verifyCredential = options.verifyHookCredential ?? new PermissionHookCredentials(runDir).verify;
   const hookSessions = options.hookSessions ?? new LocalHookSessionDirectory(runDir);
   /**

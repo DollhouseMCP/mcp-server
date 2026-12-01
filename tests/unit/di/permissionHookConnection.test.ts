@@ -27,7 +27,7 @@ describe('permission hook connection lifecycle', () => {
     };
     let ready: (() => void) | undefined;
     dispose = attachPermissionHookConnection({ server, runDir, tracker: new ContextTracker(), session: createStdioSession(),
-      handler: {} as MCPAQLHandler, policySessionId: () => 'own-policy', whenReady: callback => { ready = callback; } });
+      handler: {} as MCPAQLHandler, whenReady: callback => { ready = callback; } });
     const directory = new LocalHookSessionDirectory(runDir);
     expect(await directory.list('claude_code')).toEqual([]);
     expect(ready).toBeUndefined();
@@ -41,7 +41,7 @@ describe('permission hook connection lifecycle', () => {
   it('never guesses an unknown initialized host from a session id or ambient terminal', async () => {
     const server = { getClientVersion: () => ({ name: 'unrecognized-client' }), oninitialized: () => {} };
     dispose = attachPermissionHookConnection({ server, runDir, tracker: new ContextTracker(), session: createStdioSession(),
-      handler: {} as MCPAQLHandler, policySessionId: () => 'claude-code', whenReady: callback => callback() });
+      handler: {} as MCPAQLHandler, whenReady: callback => callback() });
     server.oninitialized();
     expect(await new LocalHookSessionDirectory(runDir).list('claude_code')).toEqual([]);
   });

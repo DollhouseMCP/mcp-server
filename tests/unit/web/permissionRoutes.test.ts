@@ -48,7 +48,7 @@ function createApp(handler: any, options?: { homeDir?: string; hostPlatform?: st
       bindingMode: 'host-strictest-union', scope: 'permission:evaluate' }),
     hookSessions: { isCurrent: async () => options?.membershipCurrent ?? true, list: async () => [{ id: sessionId, hostPlatform, connectionId: sessionId, isActive: async () => true,
       evaluate: async input => {
-        const results = await handler.handleRead({ operation: 'evaluate_permission', params: { ...input, platform: 'antigravity', session_id: sessionId } });
+        const results = await handler.handleRead({ operation: 'evaluate_permission', params: { ...input, platform: 'antigravity' } });
         const result = Array.isArray(results) ? results[0] : results;
         if (!result?.success) return { status: 'outage', code: 'evaluation_failed' };
         const data = result.data;
@@ -84,6 +84,7 @@ describe('permissionRoutes', () => {
 
   beforeEach(async () => {
     tempHome = await mkdtemp(join(tmpdir(), 'permission-routes-home-'));
+    await mkdir(runDir, { recursive: true, mode: 0o700 });
     _resetPermissionHookStartupRepairSummaryForTests();
   });
 
@@ -91,6 +92,7 @@ describe('permissionRoutes', () => {
     _resetPermissionHookStartupRepairSummaryForTests();
     await unlink(latestPortFile).catch(() => {});
     await rm(tempHome, { recursive: true, force: true });
+    await rm(runDir, { recursive: true, force: true });
   });
 
   describe('POST /api/evaluate_permission', () => {
@@ -116,7 +118,6 @@ describe('permissionRoutes', () => {
           tool_name: 'Bash',
           input: { command: 'npm test' },
           platform: 'antigravity',
-          session_id: 'verified-session',
         },
       });
     });
@@ -157,7 +158,6 @@ describe('permissionRoutes', () => {
           tool_name: 'Bash',
           input: { command: 'gh pr merge 42' },
           platform: 'antigravity',
-          session_id: 'verified-session',
           cwd: '/work/repo',
         },
       });
@@ -280,7 +280,7 @@ describe('permissionRoutes', () => {
 
       expect(handler.handleRead).toHaveBeenCalledWith(
         expect.objectContaining({
-          params: expect.objectContaining({ platform: 'antigravity', session_id: 'verified-session' }),
+          params: expect.objectContaining({ platform: 'antigravity' }),
         }),
       );
     });
