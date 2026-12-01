@@ -139,7 +139,7 @@ async function readHookHandoff(runDir) {
   try {
     const state = await readPrivateState(runDir, handoffPath(runDir));
     const now = Date.now();
-    const valid = Boolean(state && state.version === 1 && typeof state.nonce === 'string' && UUID.test(state.nonce) &&
+    const valid = Boolean(state?.version === 1 && typeof state.nonce === 'string' && UUID.test(state.nonce) &&
       Number.isSafeInteger(state.createdAt) && Number.isSafeInteger(state.expiresAt) && state.createdAt <= now &&
       state.expiresAt - state.createdAt > 0 && state.expiresAt - state.createdAt <= 900000);
     return { present: valid, active: valid && state.expiresAt > now };
@@ -195,7 +195,8 @@ export function localHookCurlConfig(profile) {
   if (validated.mode !== 'local' || validated.revoked) throw new Error('Permission hook credential is unavailable');
   // Bearer syntax forbids CR/LF, quote and backslash. JSON quoting additionally
   // protects curl's config syntax; callers send this through stdin, never argv.
-  return `header = ${JSON.stringify(`Authorization: Bearer ${validated.token}`)}\n`;
+  const authorization = `Authorization: Bearer ${validated.token}`;
+  return `header = ${JSON.stringify(authorization)}\n`;
 }
 
 function isInvokedDirectly() {

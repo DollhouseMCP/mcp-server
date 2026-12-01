@@ -33,8 +33,9 @@ source "$SCRIPT_DIR/permission-hook-config.sh"
 PORT_FILE="$RUN_DIR/permission-server.port"
 AUTHORITY_FILE="$RUN_DIR/permission-authority.json"
 HOOK_PLATFORM="${DOLLHOUSE_HOOK_PLATFORM:-claude_code}"
+readonly ANTIGRAVITY_PLATFORM="antigravity"
 permission_hook_load_runtime_config
-if [[ "$HOOK_PLATFORM" == "antigravity" ]]; then
+if [[ "$HOOK_PLATFORM" == "$ANTIGRAVITY_PLATFORM" ]]; then
   MAX_RETRIES=0
   (( INITIAL_TIMEOUT <= 5 )) || INITIAL_TIMEOUT=5
   REQUEST_BUDGET_SECONDS=5
@@ -174,13 +175,13 @@ handle_outage() {
 
   if [[ "$HOOK_HANDOFF_ACTIVE" == "true" ]]; then
     append_diagnostic_record "owner_handoff" "outage_deferred"
-    [[ "$HOOK_PLATFORM" != "antigravity" ]] || emit_response '{"decision":"allow"}'
+    [[ "$HOOK_PLATFORM" != "$ANTIGRAVITY_PLATFORM" ]] || emit_response '{"decision":"allow"}'
     return 0
   fi
 
   if ! is_outage_high_risk; then
     append_diagnostic_record "$stage" "outage_deferred"
-    [[ "$HOOK_PLATFORM" != "antigravity" ]] || emit_response '{"decision":"allow"}'
+    [[ "$HOOK_PLATFORM" != "$ANTIGRAVITY_PLATFORM" ]] || emit_response '{"decision":"allow"}'
     return 0
   fi
 
@@ -258,7 +259,7 @@ authority_host_for_platform() {
     vscode) echo "vscode" ;;
     windsurf) echo "windsurf" ;;
     gemini) echo "gemini-cli" ;;
-    antigravity) echo "antigravity" ;;
+    antigravity) echo "$ANTIGRAVITY_PLATFORM" ;;
     *) echo "" ;;
   esac
 
@@ -314,8 +315,8 @@ cache_file_age_seconds() {
 format_host_decision() {
   local decision="$1"
   local reason="$2"
-  jq -cn --arg platform "$HOOK_PLATFORM" --arg decision "$decision" --arg reason "$reason" '
-    if $platform == "antigravity" then {decision: $decision, reason: $reason}
+  jq -cn --arg platform "$HOOK_PLATFORM" --arg decision "$decision" --arg reason "$reason" --arg antigravity "$ANTIGRAVITY_PLATFORM" '
+    if $platform == $antigravity then {decision: $decision, reason: $reason}
     elif $platform == "cursor" then {permission: $decision, user_message: $reason}
     elif $platform == "gemini" then {decision: $decision, reason: $reason}
     else {
@@ -363,7 +364,7 @@ debug "Authority mode for ${AUTHORITY_HOST:-unknown}: $AUTHORITY_MODE"
 
 if [[ "$AUTHORITY_MODE" == "off" ]]; then
   append_diagnostic_record "authority_off" "no_decision"
-  [[ "$HOOK_PLATFORM" != "antigravity" ]] || emit_response '{"decision":"allow"}'
+  [[ "$HOOK_PLATFORM" != "$ANTIGRAVITY_PLATFORM" ]] || emit_response '{"decision":"allow"}'
   exit 0
 fi
 
@@ -431,6 +432,10 @@ while [[ $ATTEMPT -le $MAX_RETRIES ]]; do
         exit $? ;;
       outage)
         handle_server_outage "$RESPONSE_CODE"
+        exit $? ;;
+      success) ;;
+      *)
+        handle_outage "response_malformed" "the permission server returned an unrecognized decision status"
         exit $? ;;
     esac
 

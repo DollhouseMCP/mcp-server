@@ -10,9 +10,9 @@
 import express, { Router, type Response, type Request } from 'express';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { PermissionHookCredentials, type HookCredentialVerifier } from '../../utils/permissionHookCredentials.js';
+import { PermissionHookCredentials, type HookCredentialVerifier, type VerifiedHookCredential } from '../../utils/permissionHookCredentials.js';
 import { LocalHookSessionDirectory } from '../../utils/localPermissionHookSessions.js';
-import { evaluateHookSessions, selectHookSessions, type HookSessionDirectory } from '../../utils/permissionHookSessions.js';
+import { evaluateHookSessions, selectHookSessions, HookInstallationLimiter, type HookSessionDirectory } from '../../utils/permissionHookSessions.js';
 import { logger } from '../../utils/logger.js';
 import type { MCPAQLHandler } from '../../handlers/mcp-aql/MCPAQLHandler.js';
 import {
@@ -29,7 +29,6 @@ import {
   summarizePermissionHookHealth,
 } from '../../utils/permissionHooks.js';
 
-import { SlidingWindowRateLimiter } from '../../utils/SlidingWindowRateLimiter.js';
 import {
   type PermissionAuthorityHost,
   type PermissionAuthorityMode,
@@ -131,7 +130,6 @@ interface PermissionDecisionTracker {
   getRecentDecisions(): PermissionDecision[];
 }
 
-const CLAUDE_COMPATIBLE_HOOK_PLATFORMS = new Set(['claude_code', 'vscode']);
 const CONTEXT_DETAIL_FIELDS: Array<{
   key: keyof PermissionDecisionContext;
   label: string;
@@ -189,37 +187,6 @@ function extractReason(result: Record<string, unknown>): string {
   }
 
   return extractString(result, ['reason', 'message'], '');
-}
-
-function shouldNormalizeClaudeHook(platform: string | undefined): boolean {
-  return platform !== undefined && CLAUDE_COMPATIBLE_HOOK_PLATFORMS.has(platform);
-}
-
-function normalizePermissionResponseForPlatform(
-  platform: string,
-  input: Record<string, unknown>,
-  result: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  const decision = extractDecision(result, platform);
-  if (decision !== 'allow' && decision !== 'deny' && decision !== 'ask') return undefined;
-  if (!shouldNormalizeClaudeHook(platform)) {
-    return result;
-  }
-
-  const nested = result.hookSpecificOutput;
-  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-    const nestedDecision = (nested as Record<string, unknown>).permissionDecision;
-    if (nestedDecision === decision) {
-      return result;
-    }
-  }
-
-  return formatPermissionResponse(
-    decision,
-    platform,
-    input,
-    extractReason(result),
-  );
 }
 
 function buildDecisionDetails(
@@ -457,6 +424,15 @@ function hasClaimedHookSession(req: Request): boolean {
     ['session_id', 'session-id', 'x-session-id', 'x-dollhouse-session-id', 'mcp-session-id'].some(key => Object.hasOwn(req.headers, key));
 }
 
+async function authenticateHookRequest(req: Request, verify: HookCredentialVerifier, claimedPlatform: string): Promise<VerifiedHookCredential | null> {
+  try {
+    const credential = await verify(req.headers.authorization);
+    if (credential?.scope !== 'permission:evaluate' || hasClaimedHookSession(req) ||
+        (req.body?.platform !== undefined && claimedPlatform !== credential.hostPlatform)) return null;
+    return credential;
+  } catch { return null; }
+}
+
 export function registerPermissionRoutes(
   router: Router,
   handler: MCPAQLHandler,
@@ -474,7 +450,7 @@ export function registerPermissionRoutes(
    * Routes through evaluate_permission MCP-AQL READ operation.
    * Evaluation failures are reported to the hook as outages.
    */
-  const permissionLimiter = new SlidingWindowRateLimiter(
+  const permissionLimiter = new HookInstallationLimiter(
     PERMISSION_ROUTE_RATE_LIMIT_REQUESTS,
     PERMISSION_ROUTE_RATE_LIMIT_WINDOW_MS,
   );
@@ -504,15 +480,13 @@ export function registerPermissionRoutes(
     };
     const input = body.input;
 
-    if (!permissionLimiter.tryAcquire()) {
-      respondWithPermissionOutage(res, decisionTracker, platform, 'rate_limited', context, tool_name);
+    const credential = await authenticateHookRequest(req, verifyCredential, platform);
+    if (!credential) {
+      respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
       return;
     }
-    let credential;
-    try { credential = await verifyCredential(req.headers.authorization); } catch { credential = null; }
-    if (!credential || credential.scope !== 'permission:evaluate' || hasClaimedHookSession(req) ||
-        (body.platform !== undefined && platform !== credential.hostPlatform)) {
-      respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
+    if (!permissionLimiter.tryAcquire(credential.installationId + ':' + credential.hostPlatform)) {
+      respondWithPermissionOutage(res, decisionTracker, credential.hostPlatform, 'rate_limited', context, tool_name);
       return;
     }
     platform = credential.hostPlatform;
@@ -532,7 +506,8 @@ export function registerPermissionRoutes(
       context.session_id = selected.length === 1 ? selected[0].id : undefined;
       const outcome = await evaluateHookSessions(selected, { tool_name, input: input || {},
         ...(context.cwd ? { cwd: context.cwd } : {}) });
-      if (!credential.pinnedSessionId && hookSessions.isCurrent &&
+      // Membership uncertainty cannot weaken a known still-active denial.
+      if ((!('decision' in outcome) || outcome.decision !== 'deny') && !credential.pinnedSessionId && hookSessions.isCurrent &&
           !await hookSessions.isCurrent(credential.hostPlatform, candidates)) {
         respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
         return;
@@ -543,29 +518,14 @@ export function registerPermissionRoutes(
         respondWithPermissionOutage(res, decisionTracker, platform, code, context, tool_name);
         return;
       }
-      const rawResult = formatPermissionResponse(outcome.decision, credential.hostPlatform, input || {}, outcome.reason);
-      if (!rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) {
-        respondWithPermissionOutage(res, decisionTracker, platform, 'invalid_decision', context, tool_name);
-        return;
-      }
-      const result = rawResult as Record<string, unknown>;
-      if (result.status === PERMISSION_RATE_LIMIT_OUTAGE.status && result.code === PERMISSION_RATE_LIMIT_OUTAGE.code) {
-        respondWithPermissionOutage(res, decisionTracker, platform, 'rate_limited', context, tool_name);
-        return;
-      }
-      const responseData = normalizePermissionResponseForPlatform(platform, input || {}, result);
-      if (!responseData) {
-        respondWithPermissionOutage(res, decisionTracker, platform, 'invalid_decision', context, tool_name);
-        return;
-      }
-      const trackedResult = { ...result, ...responseData };
-      const decision = extractDecision(trackedResult, platform);
+      const result = formatPermissionResponse(outcome.decision, credential.hostPlatform, input || {}, outcome.reason);
+      const decision = extractDecision(result, platform);
       logger.debug(`[WebUI/Gateway] evaluate_permission: ${tool_name} → ${decision} (${elapsedMs}ms)`);
 
       // Track decision for live dashboard feed
-      decisionTracker.trackDecision(context, tool_name, input || {}, trackedResult, platform);
+      decisionTracker.trackDecision(context, tool_name, input || {}, result, platform);
 
-      res.json({ ...responseData, _dollhouseHook: { version: 1, installationId: credential.installationId } });
+      res.json({ ...result, _dollhouseHook: { version: 1, installationId: credential.installationId } });
     } catch {
       const elapsedMs = Date.now() - startMs;
       logger.error(`[WebUI/Gateway] evaluate_permission error (${elapsedMs}ms)`);

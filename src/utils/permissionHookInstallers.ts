@@ -545,12 +545,12 @@ async function installCursorPermissionHook(
 /** Repair new Devin/legacy registration paths without changing unrelated hooks. */
 export async function repairWindsurfHookRegistration(homeDir: string): Promise<boolean> {
   const scriptPath = getHookWrapperPath('windsurf', homeDir)!;
-  let changed = false;
-  for (const settingsPath of getWindsurfHookSettingsPaths(homeDir)) {
-    const result = await mergeWindsurfHooks(settingsPath, `bash ${scriptPath}`);
-    changed ||= result.changed;
-  }
-  return changed;
+  const results = await Promise.allSettled(getWindsurfHookSettingsPaths(homeDir)
+    .map(settingsPath => mergeWindsurfHooks(settingsPath, `bash ${scriptPath}`)));
+  // Distinct settings files can update independently, but every write must settle
+  // before installation/repair reports success or failure.
+  if (results.some(result => result.status === 'rejected')) throw new Error('Windsurf registration update did not complete');
+  return results.some(result => result.status === 'fulfilled' && result.value.changed);
 }
 
 async function installWindsurfPermissionHook(
@@ -563,7 +563,7 @@ async function installWindsurfPermissionHook(
   const settingsPath = getWindsurfHookSettingsPath(homeDir);
   const extraPaths = getWindsurfHookSettingsPaths(homeDir).filter(path => path !== settingsPath);
   const settingsResult = await mergeWindsurfHooks(settingsPath, `bash ${scriptPath}`);
-  for (const path of extraPaths) await mergeWindsurfHooks(path, `bash ${scriptPath}`);
+  await repairWindsurfHookRegistration(homeDir);
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,

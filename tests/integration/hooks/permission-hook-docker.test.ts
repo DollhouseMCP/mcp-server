@@ -219,6 +219,7 @@ suite('Dockerized permission hook adapters', () => {
         cwd: '/workspace',
       },
       platform: 'vscode',
+      cwd: '/workspace',
     });
   });
 

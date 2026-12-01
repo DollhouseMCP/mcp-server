@@ -20,6 +20,7 @@ import { attachPermissionHookConnection } from '../../../src/di/permissionHookCo
 import { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
 import { createStdioSession } from '../../../src/context/StdioSession.js';
 import { MCPAQLHandler, type HandlerRegistry } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
+import { visitSequentially } from '../../../src/utils/visitSequentially.js';
 import { Gatekeeper } from '../../../src/handlers/mcp-aql/Gatekeeper.js';
 
 const describeShell = process.platform === 'win32' ? describe.skip : describe;
@@ -245,6 +246,16 @@ process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr ||
     expect(received).toHaveLength(1);
     expect(received[0].input).toEqual({ file_path: 'fixture' });
     expect(JSON.stringify(received)).not.toContain('PRIVATE_');
+  });
+  it('rejects unauthenticated floods before charging the authenticated installation quota', async () => {
+    await connect('claude_code', 'deny');
+    await visitSequentially(Array.from({ length: 121 }).values(), async () => {
+      const response = await request(app).post('/api/evaluate_permission').send({ tool_name: 'Bash' });
+      expect(response.body).toMatchObject({ status: 'outage', code: 'session_unavailable' });
+    });
+    expect(received).toHaveLength(0);
+    expect((await post('claude_code')).body.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(received).toHaveLength(1);
   });
   it('expires owner hand-off without deferring and removes it on verified recovery', async () => {
     await writeOwnerHookHandoff(runDir, 60000);

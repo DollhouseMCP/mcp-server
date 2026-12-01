@@ -768,7 +768,7 @@ describe('Permission Server Integration', () => {
       await fs.writeFile(PORT_FILE, String(testPort), 'utf-8');
 
       const startedAt = Date.now();
-      const { code, stdout } = await runHookScript(
+      const result = await runHookScript(
         {
           tool_name: 'Read',
           tool_input: { file_path: './test-fixture.txt' },
@@ -785,8 +785,7 @@ describe('Permission Server Integration', () => {
       await fs.unlink(PORT_FILE).catch(() => {});
       await fs.unlink(PID_PORT_FILE).catch(() => {});
 
-      expect(code).toBe(0);
-      expect(stdout).toBe('');
+      expect(result).toEqual({ code: 0, stdout: '', stderr: '' });
       expect(elapsedMs).toBeLessThan(20_000);
     }, 20000);
 

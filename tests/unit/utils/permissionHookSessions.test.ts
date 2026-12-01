@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { visitSequentially } from '../../../src/utils/visitSequentially.js';
 import { createServer } from 'node:http';
 import { LocalHookSessionDirectory, publishLocalHookSession, verifiedHookHost } from '../../../src/utils/localPermissionHookSessions.js';
-import { evaluateHookSessions, selectHookSessions, type HookPolicyResult, type VerifiedHookPolicySession } from '../../../src/utils/permissionHookSessions.js';
+import { evaluateHookSessions, selectHookSessions, HookInstallationLimiter, type HookPolicyResult, type VerifiedHookPolicySession } from '../../../src/utils/permissionHookSessions.js';
 import type { VerifiedHookCredential } from '../../../src/utils/permissionHookCredentials.js';
 import { evaluateHookPeer } from '../../../src/utils/permissionHookPeer.js';
 
@@ -44,6 +46,18 @@ describe('verified hook selection and strictest union', () => {
     const closing = session('closing', { decision: 'allow' });
     closing.isActive = jest.fn<() => Promise<boolean>>().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     expect(await evaluateHookSessions([closing], input)).toEqual({ status: 'outage', code: 'session_unavailable' });
+  });
+  it('retains a still-active denial when another selected connection closes', async () => {
+    const closing = session('permissive', { decision: 'allow' });
+    closing.isActive = jest.fn<() => Promise<boolean>>().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect(await evaluateHookSessions([session('denying', { decision: 'deny' }), closing], input)).toEqual({ decision: 'deny' });
+  });
+  it('scopes quotas to installation identity without relaxing their limit', () => {
+    const limiter = new HookInstallationLimiter(2, 60000);
+    expect(limiter.tryAcquire('installation-a')).toBe(true);
+    expect(limiter.tryAcquire('installation-a')).toBe(true);
+    expect(limiter.tryAcquire('installation-a')).toBe(false);
+    expect(limiter.tryAcquire('installation-b')).toBe(true);
   });
   it('accepts only exact trusted platform names or explicit owner configuration', () => {
     expect(verifiedHookHost('codex-mcp-client')).toBe('codex');
@@ -100,6 +114,40 @@ describe('production local hook session presence and authenticated peer', () => 
     const record = JSON.parse(await readFile(join(root, (await readdir(root))[0]), 'utf8'));
     await expect(evaluateHookPeer(record.port, 'wrong-private-key', input)).rejects.toThrow('unavailable');
     expect(JSON.stringify(record)).not.toContain('Authorization');
+  });
+  it('reclaims more than 256 proven-dead crash records before bounding live membership', async () => {
+    await publish('deny');
+    const root = join(runDir, 'hook-sessions');
+    const deadPid = 1073741823;
+    expect(() => process.kill(deadPid, 0)).toThrow();
+    await visitSequentially(Array.from({ length: 300 }).values(), async () => {
+      const id = randomUUID();
+      await writeFile(join(root, `session-${id}.json`), JSON.stringify({ version: 1, id, connectionId: id,
+        hostPlatform: 'claude_code', pid: deadPid, port: 1, key: randomBytes(32).toString('base64url'), expiresAt: Date.now() - 1000 }), { mode: 0o600 });
+    });
+    const sessions = await new LocalHookSessionDirectory(runDir).list('claude_code');
+    expect(sessions).toHaveLength(1);
+    expect(await sessions[0].evaluate(input)).toEqual({ decision: 'deny' });
+    expect(await readdir(root)).toHaveLength(1);
+  });
+  it('retains unsafe candidates instead of reclaiming unverified metadata', async () => {
+    await publish('deny');
+    const root = join(runDir, 'hook-sessions');
+    const path = join(root, `session-${randomUUID()}.json`);
+    await writeFile(path, '{malformed', { mode: 0o600 });
+    await expect(new LocalHookSessionDirectory(runDir).list('claude_code')).rejects.toThrow('unavailable');
+    expect(await readFile(path, 'utf8')).toBe('{malformed');
+  });
+  it('still refuses more than 256 live matching sessions without removing any', async () => {
+    const root = join(runDir, 'hook-sessions');
+    await mkdir(root, { mode: 0o700 });
+    await visitSequentially(Array.from({ length: 257 }).values(), async () => {
+      const id = randomUUID();
+      await writeFile(join(root, `session-${id}.json`), JSON.stringify({ version: 1, id, connectionId: id,
+        hostPlatform: 'claude_code', pid: process.pid, port: 1, key: randomBytes(32).toString('base64url'), expiresAt: Date.now() + 15000 }), { mode: 0o600 });
+    });
+    await expect(new LocalHookSessionDirectory(runDir).list('claude_code')).rejects.toThrow('exceeds its bound');
+    expect(await readdir(root)).toHaveLength(257);
   });
   it('does not omit live sessions with an expired lease from the strictest union', async () => {
     await publish();

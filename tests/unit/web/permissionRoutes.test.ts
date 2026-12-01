@@ -36,7 +36,7 @@ function createMockHandler(readResult?: unknown) {
   } as any;
 }
 
-function createApp(handler: any, options?: { homeDir?: string; hostPlatform?: string; verifiedSessionId?: string }) {
+function createApp(handler: any, options?: { homeDir?: string; hostPlatform?: string; verifiedSessionId?: string; membershipCurrent?: boolean }) {
   const app = express();
   const router = express.Router();
   const hostPlatform = options?.hostPlatform ?? 'claude_code';
@@ -46,7 +46,7 @@ function createApp(handler: any, options?: { homeDir?: string; hostPlatform?: st
   registerPermissionRoutes(router, handler, { ...options,
     verifyHookCredential: async () => ({ installationId: 'fixture-installation', hostPlatform,
       bindingMode: 'host-strictest-union', scope: 'permission:evaluate' }),
-    hookSessions: { list: async () => [{ id: sessionId, hostPlatform, connectionId: sessionId, isActive: async () => true,
+    hookSessions: { isCurrent: async () => options?.membershipCurrent ?? true, list: async () => [{ id: sessionId, hostPlatform, connectionId: sessionId, isActive: async () => true,
       evaluate: async input => {
         const results = await handler.handleRead({ operation: 'evaluate_permission', params: { ...input, platform: 'antigravity', session_id: sessionId } });
         const result = Array.isArray(results) ? results[0] : results;
@@ -119,6 +119,14 @@ describe('permissionRoutes', () => {
           session_id: 'verified-session',
         },
       });
+    });
+
+    it.each(['allow', 'deny'])('a membership change cannot weaken a still-active %s decision', async decision => {
+      const handler = createMockHandler([{ success: true, data: { decision } }]);
+      const response = await request(createApp(handler, { membershipCurrent: false })).post('/api/evaluate_permission')
+        .send({ tool_name: 'Bash' });
+      if (decision === 'deny') expect(response.body.hookSpecificOutput.permissionDecision).toBe('deny');
+      else expect(response.body).toMatchObject({ status: 'outage', code: 'session_unavailable' });
     });
 
     it('rejects caller session claims without invoking any policy', async () => {

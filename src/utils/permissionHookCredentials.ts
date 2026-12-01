@@ -26,7 +26,7 @@ export class PermissionHookCredentials {
     const matches = await Promise.all(Object.keys(HOOK_PLATFORMS).map(async hostPlatform => {
       try {
         const profile = await readHookProfile(this.runDir, hostPlatform);
-        if (!profile || profile.mode !== 'local' || profile.revoked ||
+        if (profile?.mode !== 'local' || profile.revoked ||
             !timingSafeEqual(digest, createHash('sha256').update(profile.token).digest())) return null;
         return Object.freeze({ installationId: profile.installationId, hostPlatform,
           ...(profile.pinnedSessionId ? { pinnedSessionId: profile.pinnedSessionId } : {}),

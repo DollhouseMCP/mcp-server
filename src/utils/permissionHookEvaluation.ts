@@ -13,7 +13,7 @@ export async function evaluateConnectionHookPolicy(
     return { status: 'outage', code: 'evaluation_failed' };
   }
   const data = result.data as Record<string, unknown> | null;
-  if (data && data.status === 'outage') return { status: 'outage', code: data.code === 'rate_limited' ? 'rate_limited' : 'evaluation_failed' };
+  if (data?.status === 'outage') return { status: 'outage', code: data.code === 'rate_limited' ? 'rate_limited' : 'evaluation_failed' };
   if (!data || !['allow', 'deny', 'ask'].includes(data.decision as string) ||
       (data.reason !== undefined && typeof data.reason !== 'string')) return { status: 'outage', code: 'invalid_decision' };
   return { decision: data.decision as 'allow' | 'deny' | 'ask', ...(typeof data.reason === 'string' ? { reason: data.reason } : {}) };

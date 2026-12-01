@@ -2442,9 +2442,9 @@ export class DollhouseContainer {
     // Memory obligations must settle before closing any transport or storage.
     await this.memoryUpgradeLifecycle.quiesceAndDrain();
     try {
-    for (const close of this.hookConnectionCleanups.splice(0)) {
-      try { await close(); }
-      catch { logger.warn('[PermissionHooks] Connection cleanup unavailable; its lease remains fail-closed'); }
+    const hookClosures = await Promise.allSettled(this.hookConnectionCleanups.splice(0).map(close => close()));
+    if (hookClosures.some(result => result.status === 'rejected')) {
+      logger.warn('[PermissionHooks] Connection cleanup unavailable; its lease remains fail-closed');
     }
     // Close the HTTP server first so the port is freed immediately (#1856)
     try {

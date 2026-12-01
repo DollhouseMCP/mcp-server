@@ -602,5 +602,5 @@ export async function auditHookCredential(host: string, homeDir: string): Promis
   const platformId = Object.keys(HOOK_PLATFORMS).find(platform => HOOK_PLATFORMS[platform] === normalizeHookHost(host));
   if (!platformId) return false;
   const profile = await readHookProfile(getPermissionHookRunDir(homeDir), platformId);
-  return Boolean(profile && profile.mode === 'local' && !profile.revoked);
+  return Boolean(profile?.mode === 'local' && !profile.revoked);
 }

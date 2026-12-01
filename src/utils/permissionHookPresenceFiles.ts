@@ -42,8 +42,7 @@ export async function listPresenceNames(root: string): Promise<string[]> {
   try {
     if (!privateEntry(await lstat(root), true)) throw new Error('Unsafe hook presence directory');
     const entries = await readdir(root);
-    if (entries.length > 256) throw new Error('Hook presence inventory exceeds its bound');
-    return entries.filter(name => NAME.test(name)).sort();
+    return entries.filter(name => NAME.test(name)).sort((a, b) => a.localeCompare(b));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
@@ -63,5 +62,15 @@ export async function writePresence(root: string, name: string, record: HookPres
 export async function removePresence(root: string, name: string, connectionId: string): Promise<void> {
   const current = await readPresence(root, name) as Partial<HookPresence>;
   if (current.connectionId !== connectionId) throw new Error('Hook presence ownership changed');
+  await rm(join(root, name));
+}
+
+/** Reclaim only a still-identical, owner-private record whose process is proven dead. */
+export async function pruneDeadPresence(root: string, name: string, expected: HookPresence): Promise<void> {
+  const current = await readPresence(root, name) as HookPresence;
+  if (current.connectionId !== expected.connectionId || current.pid !== expected.pid ||
+      current.key !== expected.key || current.port !== expected.port) throw new Error('Hook presence changed before reclamation');
+  try { process.kill(current.pid, 0); return; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new Error('Hook presence liveness is unknown'); }
   await rm(join(root, name));
 }

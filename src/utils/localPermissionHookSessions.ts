@@ -1,8 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { HOOK_PLATFORMS } from '../../scripts/permission-hook-profile.mjs';
+import { visitSequentially } from './visitSequentially.js';
 import { SESSION_ID_PATTERN } from '../services/sessionIdentity.js';
 import { evaluateHookPeer, startHookPeer } from './permissionHookPeer.js';
-import { hookPresenceRoot, listPresenceNames, readPresence, removePresence, writePresence, type HookPresence } from './permissionHookPresenceFiles.js';
+import { hookPresenceRoot, listPresenceNames, pruneDeadPresence, readPresence, removePresence, writePresence, type HookPresence } from './permissionHookPresenceFiles.js';
 import type { HookEvaluationInput, HookPolicyResult, HookSessionDirectory, VerifiedHookPolicySession } from './permissionHookSessions.js';
 
 const LEASE_MS = 15000;
@@ -16,13 +17,12 @@ function validPresence(value: unknown): value is HookPresence {
     Number.isFinite(entry.expiresAt) && entry.expiresAt > 0 && entry.expiresAt <= Date.now() + LEASE_MS + 1000 &&
     typeof entry.key === 'string' && /^[A-Za-z0-9_-]{43}$/u.test(entry.key);
 }
-function alive(entry: HookPresence): boolean {
-  try { process.kill(entry.pid, 0); }
+function processExists(pid: number): boolean {
+  try { process.kill(pid, 0); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
     throw new Error('Hook connection liveness is unknown');
   }
-  if (entry.expiresAt <= Date.now()) throw new Error('Live hook connection lease is unavailable');
   return true;
 }
 
@@ -74,8 +74,13 @@ export class LocalHookSessionDirectory implements HookSessionDirectory {
     try {
       const value = await readPresence(hookPresenceRoot(this.runDir), name);
       if (!validPresence(value) || value.id !== value.connectionId || name !== `session-${value.connectionId}.json`) throw new Error('Invalid hook presence');
+      if (!processExists(value.pid)) {
+        await pruneDeadPresence(hookPresenceRoot(this.runDir), name, value);
+        return null;
+      }
       if (value.hostPlatform !== hostPlatform) return null;
-      return alive(value) ? value : null;
+      if (value.expiresAt <= Date.now()) throw new Error('Live hook connection lease is unavailable');
+      return value;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       // An unreadable/malformed candidate cannot silently disappear from the union.
@@ -86,15 +91,21 @@ export class LocalHookSessionDirectory implements HookSessionDirectory {
   async list(hostPlatform: string, pinnedSessionId?: string): Promise<VerifiedHookPolicySession[]> {
     if (pinnedSessionId && !/^[a-f0-9-]{36}$/u.test(pinnedSessionId)) return [];
     const names = pinnedSessionId ? [`session-${pinnedSessionId}.json`] : await listPresenceNames(hookPresenceRoot(this.runDir));
-    const records = await Promise.all(names.map(async name => ({ name, record: await this.current(name, hostPlatform) })));
+    const records: Array<{ name: string; record: HookPresence }> = [];
+    // Reclaim proven-dead history before bounding active membership. Ordered
+    // reads avoid an unbounded file-descriptor burst after many crashed sessions.
+    await visitSequentially(names.values(), async name => {
+      const record = await this.current(name, hostPlatform);
+      if (record) records.push({ name, record });
+      if (records.length > 256) throw new Error('Verified hook session inventory exceeds its bound');
+    });
     const sessions: VerifiedHookPolicySession[] = [];
     for (const { name, record } of records) {
-      if (!record || record.hostPlatform !== hostPlatform) continue;
       sessions.push({ id: record.id, hostPlatform, connectionId: record.connectionId,
         evaluate: input => evaluateHookPeer(record.port, record.key, input),
         isActive: async () => {
           const current = await this.current(name, hostPlatform);
-          return Boolean(current && current.connectionId === record.connectionId && current.id === record.id &&
+          return Boolean(current?.connectionId === record.connectionId && current.id === record.id &&
             current.hostPlatform === record.hostPlatform && current.pid === record.pid && current.key === record.key && current.port === record.port);
         } });
     }
@@ -103,7 +114,7 @@ export class LocalHookSessionDirectory implements HookSessionDirectory {
 
   async isCurrent(hostPlatform: string, selection: VerifiedHookPolicySession[]): Promise<boolean> {
     const current = await this.list(hostPlatform);
-    const ids = (sessions: VerifiedHookPolicySession[]) => sessions.map(s => s.connectionId).sort().join(',');
+    const ids = (sessions: VerifiedHookPolicySession[]) => sessions.map(s => s.connectionId).sort((a, b) => a.localeCompare(b)).join(',');
     return ids(current) === ids(selection);
   }
 }
