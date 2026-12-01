@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
-import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   appendPermissionDiagnostic,
   getPermissionDiagnosticPath,
@@ -9,6 +12,8 @@ import {
 } from '../../../scripts/permission-hook-diagnostics.mjs';
 
 const describePosix = process.getuid ? describe : describe.skip;
+const execFileAsync = promisify(execFile);
+const cli = fileURLToPath(new URL('../../../scripts/permission-hook-diagnostics.mjs', import.meta.url));
 
 describePosix('private permission-hook diagnostics', () => {
   let home: string;
@@ -97,5 +102,78 @@ describePosix('private permission-hook diagnostics', () => {
     await appendPermissionDiagnostic(log, { ...base, toolName: 'Read' });
     await appendFile(log, '{"toolName":"Write"');
     expect(await readLatestPermissionDiagnostic(log)).toMatchObject({ toolName: 'Read' });
+  });
+
+  describe('CLI destination confinement', () => {
+    const runCli = (target: string, runDir: string) => execFileAsync(process.execPath, [
+      cli, target, 'codex', 'curl_retry', 'retrying', 'Bash', '1', '1', '5', '28',
+    ], { env: { ...process.env, HOME: home, DOLLHOUSE_RUN_DIR: runDir }, timeout: 5000 });
+
+    beforeEach(async () => {
+      await mkdir(join(home, 'run'), { mode: 0o700 });
+    });
+
+    it('writes only the fixed private destination under the configured root', async () => {
+      await expect(runCli(log, join(home, 'run'))).resolves.toMatchObject({ stdout: '', stderr: '' });
+      expect(await readLatestPermissionDiagnostic(log)).toMatchObject({ ...base, toolName: 'Bash', curlExit: 28 });
+      expect((await stat(log)).mode & 0o777).toBe(0o600);
+      expect((await stat(dirname(log))).mode & 0o777).toBe(0o700);
+    });
+
+    it.each(['outside.jsonl', 'run-other/permission-hook-diagnostics/permission-hook-diagnostics.jsonl',
+      'run/permission-hook-diagnostics/wrong.jsonl', 'run/permission-hook-diagnostics/../../escaped.jsonl'])(
+      'refuses an arbitrary, sibling or traversal destination: %s', async relative => {
+        const target = `${home}/${relative}`;
+        await expect(runCli(target, join(home, 'run'))).rejects.toMatchObject({ code: 1, stdout: '', stderr: '' });
+        await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(await readdir(join(home, 'run'))).toEqual([]);
+      });
+
+    it('refuses a missing runtime root without creating it', async () => {
+      const missing = join(home, 'missing');
+      await expect(runCli(getPermissionDiagnosticPath(missing), missing)).rejects.toMatchObject({ code: 1 });
+      await expect(stat(missing)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('uses the private HOME runtime root when no override is configured', async () => {
+      const runDir = join(home, '.dollhouse', 'run');
+      await mkdir(runDir, { recursive: true, mode: 0o700 });
+      const target = getPermissionDiagnosticPath(runDir);
+      await execFileAsync(process.execPath, [cli, target, 'codex', 'authority_off', 'no_decision'], {
+        env: { ...process.env, HOME: home, DOLLHOUSE_RUN_DIR: '' }, timeout: 5000,
+      });
+      expect(await readLatestPermissionDiagnostic(target)).toMatchObject({ stage: 'authority_off' });
+    });
+
+    it.each([0o770, 0o777])('refuses a writable runtime root (%i)', async mode => {
+      await chmod(join(home, 'run'), mode);
+      await expect(runCli(log, join(home, 'run'))).rejects.toMatchObject({ code: 1 });
+      expect(await readdir(join(home, 'run'))).toEqual([]);
+    });
+
+    it('refuses a symlink runtime root', async () => {
+      const alias = join(home, 'alias');
+      await symlink(join(home, 'run'), alias);
+      await expect(runCli(getPermissionDiagnosticPath(alias), alias)).rejects.toMatchObject({ code: 1 });
+      expect(await readdir(join(home, 'run'))).toEqual([]);
+    });
+
+    it('does not follow a symlink diagnostics directory', async () => {
+      const outside = join(home, 'outside');
+      await mkdir(outside, { mode: 0o700 });
+      await symlink(outside, dirname(log));
+      await runCli(log, join(home, 'run'));
+      expect(await readdir(outside)).toEqual([]);
+    });
+
+    it.each(['symlink', 'hardlink'])('refuses a %s log without changing its target', async kind => {
+      await mkdir(dirname(log), { mode: 0o700 });
+      const outside = join(home, 'retained.jsonl');
+      await writeFile(outside, 'retained fixture', { mode: 0o600 });
+      if (kind === 'symlink') await symlink(outside, log);
+      else await link(outside, log);
+      await expect(runCli(log, join(home, 'run'))).rejects.toMatchObject({ code: 1 });
+      expect(await readFile(outside, 'utf8')).toBe('retained fixture');
+    });
   });
 });

@@ -553,6 +553,8 @@ export async function installHookAssetsForHost(
   homeDir: string,
   sourceScriptPath?: string,
 ): Promise<{ scriptPath: string }> {
+  // Keep writes ordered and fail fast: no later asset may still be publishing
+  // when an earlier copy fails and installation/repair returns to its caller.
   for (const asset of getManagedHookAssets(client, homeDir, sourceScriptPath)) {
     if (!statSync(asset.sourcePath).isFile()) {
       throw new Error(`Permission hook ${asset.kind} is not a file: ${asset.sourcePath}`);

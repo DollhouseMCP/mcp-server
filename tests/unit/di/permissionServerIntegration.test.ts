@@ -16,7 +16,6 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as http from 'node:http';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 
 // Hook script lives in the repo at scripts/ — works on both dev machines and CI
 const HOOK_SCRIPT = path.join(process.cwd(), 'scripts', 'pretooluse-dollhouse.sh');
@@ -1407,7 +1406,8 @@ function runHookScript(
         DOLLHOUSE_SESSION_ID: 'session-hook-test',
         DOLLHOUSE_HOOK_DIAGNOSTICS_LOG: path.join(
           fixture,
-          `permission-hook-test-${process.pid}-${Date.now()}-${randomUUID()}.jsonl`,
+          'permission-hook-diagnostics',
+          'permission-hook-diagnostics.jsonl',
         ),
         DOLLHOUSE_RUN_DIR: fixture,
         ...envOverrides,

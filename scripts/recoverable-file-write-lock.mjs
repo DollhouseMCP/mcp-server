@@ -95,13 +95,14 @@ async function acquire(staging, lockPath, deadline, onReclaimed) {
  * can unlink. A crashed reclaimer can leave an empty directory, which any
  * writer can remove without disturbing a published owner.
  */
-export async function withRecoverableFileWriteLock(lockPath, operation, timeoutMs = WAIT_LIMIT_MS, onReclaimed) {
+export async function withRecoverableFileWriteLock(lockPath, operation, timeoutMs, onReclaimed) {
+  const timeout = timeoutMs === undefined ? WAIT_LIMIT_MS : timeoutMs;
   const staging = await fs.mkdtemp(`${lockPath}.pending-`);
   const marker = `owner-${process.pid}-${HOST}-${randomUUID()}`;
   let ownedDirectory = staging;
   try {
     await fs.writeFile(path.join(staging, marker), '', { flag: 'wx', mode: 0o600 });
-    await acquire(staging, lockPath, performance.now() + timeoutMs, onReclaimed);
+    await acquire(staging, lockPath, performance.now() + timeout, onReclaimed);
     ownedDirectory = lockPath;
     return await operation();
   } finally {

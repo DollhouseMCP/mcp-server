@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { constants, realpathSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, rename } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { lstat, mkdir, mkdtemp, open, realpath, rename } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { withRecoverableFileWriteLock } from './recoverable-file-write-lock.mjs';
 
@@ -113,11 +114,38 @@ function isInvokedDirectly() {
   }
 }
 
+async function cliDiagnosticPath(requestedPath) {
+  if (typeof process.getuid !== 'function') return null;
+  const runDir = resolve(process.env.DOLLHOUSE_RUN_DIR || join(homedir(), '.dollhouse', 'run'));
+  if (typeof requestedPath !== 'string' || resolve(requestedPath) !== getPermissionDiagnosticPath(runDir)) {
+    throw new Error('Permission hook diagnostics require the configured private destination');
+  }
+
+  const root = await lstat(runDir);
+  if (!root.isDirectory() || root.uid !== process.getuid() || (root.mode & 0o022) !== 0) {
+    throw new Error('Permission hook diagnostics require an owned runtime directory');
+  }
+  const canonicalRoot = await realpath(runDir);
+  const canonicalState = await lstat(canonicalRoot);
+  if (root.dev !== canonicalState.dev || root.ino !== canonicalState.ino) {
+    throw new Error('Permission hook diagnostics runtime directory changed');
+  }
+  // Derive the filesystem target from the configured root, never from argv.
+  return getPermissionDiagnosticPath(canonicalRoot);
+}
+
 if (isInvokedDirectly()) {
-  const [, , path, platform, stage, outcome, toolName, elapsedMs, attempt, timeoutSeconds, curlExit] = process.argv;
-  appendPermissionDiagnostic(path, {
-    platform, stage, outcome, toolName,
-    elapsedMs: Number(elapsedMs), attempt: Number(attempt), timeoutSeconds: Number(timeoutSeconds),
-    curlExit: curlExit === '' ? undefined : Number(curlExit),
-  }).catch(() => { process.exitCode = 1; });
+  const [, , requestedPath, platform, stage, outcome, toolName, elapsedMs, attempt, timeoutSeconds, curlExit] = process.argv;
+  try {
+    const target = await cliDiagnosticPath(requestedPath);
+    if (target) {
+      await appendPermissionDiagnostic(target, {
+        platform, stage, outcome, toolName,
+        elapsedMs: Number(elapsedMs), attempt: Number(attempt), timeoutSeconds: Number(timeoutSeconds),
+        curlExit: curlExit === '' ? undefined : Number(curlExit),
+      });
+    }
+  } catch {
+    process.exitCode = 1;
+  }
 }
