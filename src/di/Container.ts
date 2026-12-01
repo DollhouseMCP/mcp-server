@@ -12,6 +12,8 @@ import { env } from "../config/env.js";
 import { getValidatedMaxBackupsPerElement, STORAGE_LAYER_CONFIG } from "../config/performance-constants.js";
 import { BackupService } from "../services/BackupService.js";
 import { resolveSessionIdentity } from "../services/sessionIdentity.js";
+import { attachPermissionHookConnection } from './permissionHookConnection.js';
+import { homedir } from 'node:os';
 import type { PortfolioManager } from "../portfolio/PortfolioManager.js";
 import { ElementType } from "../portfolio/PortfolioManager.js";
 import type { MigrationManager } from "../portfolio/MigrationManager.js";
@@ -171,6 +173,9 @@ import {
 } from '../storage/FileAgentStateStore.js';
 
 type LowLevelMcpServer = {
+  oninitialized?: () => void;
+  onclose?: () => void;
+  getClientVersion?: () => { name: string } | undefined;
   connect(transport: unknown): Promise<void>;
 };
 
@@ -214,6 +219,9 @@ interface ServiceRecord<T = unknown> {
 const DEFAULT_REGISTER_OPTIONS: RegisterOptions = { singleton: true };
 
 export class DollhouseContainer {
+  private hookPolicyReady = false;
+  private readonly hookReadyCallbacks: Array<() => void> = [];
+  private readonly hookConnectionCleanups: Array<() => Promise<void>> = [];
   private readonly userDangerZoneEnforcers = new Map<string, Promise<DangerZoneEnforcer>>();
   private readonly services = new Map<string, ServiceRecord>();
   private readonly memoryUpgradeLifecycle = new MemoryUpgradeLifecycle();
@@ -737,6 +745,8 @@ export class DollhouseContainer {
       await this.deferredPatternEncryption(timer);
       this.deferredBackgroundValidator(timer);
     });
+    this.hookPolicyReady = true;
+    this.hookReadyCallbacks.splice(0).forEach(start => start());
   }
 
   /**
@@ -1446,6 +1456,14 @@ export class DollhouseContainer {
     });
 
     this.resolve<ServerSetup>('ServerSetup').setupServer(server as unknown as Parameters<ServerSetup['setupServer']>[0], toolRegistry, bundle.elementCrudHandler);
+    if (env.DOLLHOUSE_PERMISSION_SERVER && env.DOLLHOUSE_WEB_CONSOLE) {
+      this.hookConnectionCleanups.push(attachPermissionHookConnection({
+        server, handler: bundle.mcpAqlHandler, session: stdioSession, tracker: contextTracker,
+        runDir: process.env.DOLLHOUSE_RUN_DIR || path.join(homedir(), '.dollhouse', 'run'),
+        policySessionId: () => this.resolve<IActivationStateStore>('ActivationStore').getSessionId(),
+        whenReady: start => { if (this.hookPolicyReady) start(); else this.hookReadyCallbacks.push(start); },
+      }));
+    }
 
     return {
       ...bundle,
@@ -2424,6 +2442,10 @@ export class DollhouseContainer {
     // Memory obligations must settle before closing any transport or storage.
     await this.memoryUpgradeLifecycle.quiesceAndDrain();
     try {
+    for (const close of this.hookConnectionCleanups.splice(0)) {
+      try { await close(); }
+      catch { logger.warn('[PermissionHooks] Connection cleanup unavailable; its lease remains fail-closed'); }
+    }
     // Close the HTTP server first so the port is freed immediately (#1856)
     try {
       const { shutdownWebServer } = await import('../web/server.js');

@@ -16,6 +16,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as http from 'node:http';
 import { spawn } from 'node:child_process';
+import { ensureHookProfile, HOOK_PLATFORMS, hookProfilePath } from '../../../scripts/permission-hook-profile.mjs';
 
 // Hook script lives in the repo at scripts/ — works on both dev machines and CI
 const HOOK_SCRIPT = path.join(process.cwd(), 'scripts', 'pretooluse-dollhouse.sh');
@@ -24,7 +25,7 @@ const CURSOR_HOOK_SCRIPT = path.join(process.cwd(), 'scripts', 'pretooluse-curso
 const GEMINI_HOOK_SCRIPT = path.join(process.cwd(), 'scripts', 'pretooluse-gemini.sh');
 const VSCODE_HOOK_SCRIPT = path.join(process.cwd(), 'scripts', 'pretooluse-vscode.sh');
 const WINDSURF_HOOK_SCRIPT = path.join(process.cwd(), 'scripts', 'pretooluse-windsurf.sh');
-const SAFE_TEST_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+const SAFE_TEST_PATH = [path.dirname(process.execPath), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter);
 const BASH_BINARY = '/bin/bash';
 
 describe('Permission Server Integration', () => {
@@ -40,6 +41,7 @@ describe('Permission Server Integration', () => {
     PORT_FILE = path.join(RUN_DIR, 'permission-server.port');
     PID_PORT_FILE = path.join(RUN_DIR, `permission-server-${process.pid}.port`);
     process.env.DOLLHOUSE_RUN_DIR = RUN_DIR;
+    await ensureTestProfiles(RUN_DIR);
   });
 
   afterEach(async () => {
@@ -396,7 +398,7 @@ describe('Permission Server Integration', () => {
       ['non-JSON', '<html>503</html>', 200],
       ['malformed decision', '{"hookSpecificOutput":{"permissionDecision":"maybe"}}', 200],
       ['malformed decision', '{}', 200],
-      ['malformed decision', '{"decision":"allow"}{"decision":"deny"}', 200],
+      ['non-JSON', '{"decision":"allow"}{"decision":"deny"}', 200],
       ['HTTP error', '{"decision":"allow"}', 503],
       ['reported that evaluation is unavailable', '{"status":"outage","decision":"allow"}', 503],
       ['reported that evaluation is unavailable', '{"status":"outage","decision":"allow"}', 200],
@@ -503,6 +505,7 @@ describe('Permission Server Integration', () => {
       // Start server and write port file
       testPort = await listenOnLoopback(mockServer);
       await fs.mkdir(tempRunDir, { recursive: true });
+      await ensureTestProfiles(tempRunDir);
       await fs.writeFile(tempPortFile, String(testPort), 'utf-8');
 
       // Run hook script
@@ -536,7 +539,6 @@ describe('Permission Server Integration', () => {
         tool_name: 'Read',
         input: { file_path: './test-fixture.txt' },
         platform: 'claude_code',
-        session_id: 'session-hook-test',
       });
       if (stdout.trim()) {
         const response = JSON.parse(stdout.trim());
@@ -544,7 +546,7 @@ describe('Permission Server Integration', () => {
       }
     });
 
-    itBash('hook script should forward Codex session metadata from the raw hook payload', async () => {
+    itBash('hook script should omit Codex session claims and retain non-authoritative metadata from the raw hook payload', async () => {
       let testPort = 0;
       let capturedBody: Record<string, unknown> | null = null;
       const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'dollhouse-hook-home-'));
@@ -567,6 +569,7 @@ describe('Permission Server Integration', () => {
 
       testPort = await listenOnLoopback(mockServer);
       await fs.mkdir(tempRunDir, { recursive: true });
+      await ensureTestProfiles(tempRunDir);
       await fs.writeFile(tempPortFile, String(testPort), 'utf-8');
 
       const { code, stdout } = await new Promise<{ code: number; stdout: string }>((resolve) => {
@@ -584,8 +587,7 @@ describe('Permission Server Integration', () => {
         hookProc.stdin.write(JSON.stringify({
           tool_name: 'Bash',
           tool_input: { command: 'pwd' },
-          session_id: 'session-codex-raw',
-          turn_id: 'turn-88',
+            turn_id: 'turn-88',
           tool_use_id: 'tooluse-77',
           transcript_path: '/Users/codex/.codex/transcripts/session.jsonl',
           cwd: '/workspace/codex',
@@ -603,7 +605,6 @@ describe('Permission Server Integration', () => {
         tool_name: 'Bash',
         input: { command: 'pwd' },
         platform: 'codex',
-        session_id: 'session-codex-raw',
         turn_id: 'turn-88',
         tool_use_id: 'tooluse-77',
         transcript_path: '/Users/codex/.codex/transcripts/session.jsonl',
@@ -632,6 +633,7 @@ describe('Permission Server Integration', () => {
 
       testPort = await listenOnLoopback(mockServer);
       await fs.mkdir(tempRunDir, { recursive: true });
+      await ensureTestProfiles(tempRunDir);
       await fs.writeFile(tempPortFile, String(testPort), 'utf-8');
 
       const { stdout } = await runHookScript(
@@ -678,6 +680,7 @@ describe('Permission Server Integration', () => {
 
       testPort = await listenOnLoopback(mockServer);
       await fs.mkdir(tempRunDir, { recursive: true });
+      await ensureTestProfiles(tempRunDir);
       await fs.writeFile(tempPortFile, String(testPort), 'utf-8');
 
       const { stdout } = await runHookScript(
@@ -866,7 +869,6 @@ describe('Permission Server Integration', () => {
         tool_name: 'Bash',
         input: { command: 'node -p "require(\'./package.json\').version"' },
         platform: 'codex',
-        session_id: 'session-hook-test',
       });
       expect(stdout).toBe('');
     });
@@ -882,8 +884,9 @@ describe('Permission Server Integration', () => {
       const legacyLog = path.join(runDir, 'permission-hook-diagnostics.jsonl');
       const secretInput = 'fixture-private-command';
       await fs.mkdir(runDir, { recursive: true });
+      await ensureTestProfiles(runDir);
       await fs.writeFile(legacyLog, 'legacy evidence', { mode: 0o644 });
-      for (const asset of ['permission-hook-diagnostics.mjs', 'recoverable-file-write-lock.mjs']) {
+      for (const asset of ['permission-hook-profile.mjs', 'permission-hook-diagnostics.mjs', 'recoverable-file-write-lock.mjs', 'permission-hook-input.jq', 'permission-hook-response.jq']) {
         await fs.copyFile(path.join(process.cwd(), 'scripts', asset), path.join(tempHome, asset));
       }
 
@@ -924,6 +927,7 @@ describe('Permission Server Integration', () => {
         timestamp: expect.any(String),
         platform: 'codex',
         stage: 'port_discovery_failed',
+        reason: 'port_discovery_failed',
         outcome: 'outage_deny',
         toolName: 'Bash',
         elapsedMs: expect.any(Number),
@@ -1012,7 +1016,6 @@ describe('Permission Server Integration', () => {
         tool_name: 'Bash',
         input: { command: 'git status' },
         platform: 'cursor',
-        session_id: 'session-hook-test',
       });
       expect(JSON.parse(stdout.trim())).toEqual({
         permission: 'deny',
@@ -1062,7 +1065,6 @@ describe('Permission Server Integration', () => {
         tool_name: 'Write',
         input: { file_path: 'notes.txt' },
         platform: 'gemini',
-        session_id: 'session-hook-test',
       });
       expect(JSON.parse(stdout.trim())).toEqual({
         decision: 'allow',
@@ -1119,7 +1121,7 @@ describe('Permission Server Integration', () => {
           cwd: '/workspace',
         },
         platform: 'vscode',
-        session_id: 'session-hook-test',
+        cwd: '/workspace',
       });
       expect(JSON.parse(stdout.trim())).toEqual({
         hookSpecificOutput: {
@@ -1177,7 +1179,6 @@ describe('Permission Server Integration', () => {
         tool_name: 'Bash',
         input: { command: 'npm test' },
         platform: 'vscode',
-        session_id: 'session-hook-test',
       });
     });
 
@@ -1227,7 +1228,6 @@ describe('Permission Server Integration', () => {
         tool_name: 'Read',
         input: { file_path: 'src/index.ts' },
         platform: 'windsurf',
-        session_id: 'session-hook-test',
       });
     });
 
@@ -1276,7 +1276,6 @@ describe('Permission Server Integration', () => {
         tool_name: 'Read',
         input: { file_path: './test-fixture.txt' },
         platform: 'claude_code',
-        session_id: 'session-hook-test',
       });
       expect(JSON.parse(stdout.trim())).toEqual({
         hookSpecificOutput: {
@@ -1359,6 +1358,22 @@ function httpPost(port: number, body: Record<string, unknown>): Promise<any> {
  * Bind a test server on loopback using an OS-assigned port.
  */
 function listenOnLoopback(server: http.Server): Promise<number> {
+  // These are transport/format unit fixtures. Mark only explicitly generated
+  // fixture responses; production authentication is covered by installed E2E.
+  server.prependListener('request', (_req, res) => {
+    const end = res.end.bind(res);
+    res.end = ((chunk?: unknown) => {
+      if (typeof chunk === 'string') {
+        try {
+          const value = JSON.parse(chunk);
+          if (value && typeof value === 'object' && !Array.isArray(value) && value.status !== 'outage') {
+            chunk = JSON.stringify({ ...value, _dollhouseHook: { version: 1, installationId: TEST_INSTALLATION_ID } });
+          }
+        } catch { /* Malformed fixture responses stay malformed. */ }
+      }
+      return end(chunk);
+    }) as typeof res.end;
+  });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
@@ -1392,12 +1407,13 @@ async function reserveUnusedLoopbackPort(): Promise<number> {
   return port;
 }
 
-function runHookScript(
+async function runHookScript(
   payload: Record<string, unknown> | string,
   envOverrides: Record<string, string> = {},
   scriptPath = HOOK_SCRIPT,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const fixture = process.env.DOLLHOUSE_RUN_DIR!;
+  await ensureTestProfiles(envOverrides.DOLLHOUSE_RUN_DIR ?? fixture);
   return new Promise((resolve) => {
     const hookProc = spawn(BASH_BINARY, [scriptPath], {
       env: isolatedServerEnv(fixture, {
@@ -1421,4 +1437,14 @@ function runHookScript(
     hookProc.on('close', (c: number) => resolve({ code: c, stdout: out, stderr: err }));
     hookProc.stdin.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
   });
+}
+
+const TEST_INSTALLATION_ID = '00000000-0000-4000-8000-000000000001';
+async function ensureTestProfiles(runDir: string): Promise<void> {
+  for (const platform of Object.keys(HOOK_PLATFORMS)) {
+    const profile = await ensureHookProfile(runDir, platform);
+    if (profile.installationId !== TEST_INSTALLATION_ID) {
+      await fs.writeFile(hookProfilePath(runDir, platform), JSON.stringify({ ...profile, installationId: TEST_INSTALLATION_ID }), { mode: 0o600 });
+    }
+  }
 }

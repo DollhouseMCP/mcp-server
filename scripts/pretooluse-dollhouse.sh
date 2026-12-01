@@ -18,6 +18,13 @@
 # Set DOLLHOUSE_RUN_DIR to override the runtime-state directory (used by tests
 # to isolate port-file writes from the shared ~/.dollhouse/run/ location).
 
+# A profile credential belongs on curl stdin, never in xtrace, argv or an
+# inherited/export-all environment. Host settings contain only the wrapper path.
+set +x
+set +a
+HOOK_CURL_CONFIG=""
+export -n HOOK_CURL_CONFIG INPUT TOOL_INPUT PAYLOAD RESPONSE NORMALIZED_RESPONSE EMITTED_RESPONSE
+
 RUN_DIR="${DOLLHOUSE_RUN_DIR:-$HOME/.dollhouse/run}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # Resolved at runtime via SCRIPT_DIR.
@@ -27,13 +34,17 @@ PORT_FILE="$RUN_DIR/permission-server.port"
 AUTHORITY_FILE="$RUN_DIR/permission-authority.json"
 HOOK_PLATFORM="${DOLLHOUSE_HOOK_PLATFORM:-claude_code}"
 permission_hook_load_runtime_config
+if [[ "$HOOK_PLATFORM" == "antigravity" ]]; then
+  MAX_RETRIES=0
+  (( INITIAL_TIMEOUT <= 5 )) || INITIAL_TIMEOUT=5
+  REQUEST_BUDGET_SECONDS=5
+fi
 LEGACY_DIAGNOSTICS_LOG="$RUN_DIR/permission-hook-diagnostics.jsonl"
 DIAGNOSTICS_LOG="${DOLLHOUSE_HOOK_DIAGNOSTICS_LOG:-$RUN_DIR/permission-hook-diagnostics/permission-hook-diagnostics.jsonl}"
 OUTAGE_WARNING_MARKER="$RUN_DIR/permission-hook-outage-warning"
 
 INPUT=""
 TOOL_NAME=""
-TOOL_INPUT=""
 MCP_TOOL=""
 HOOK_EVENT=""
 AUTHORITY_HOST=""
@@ -70,7 +81,7 @@ append_diagnostic_record() {
   fi
   node "$SCRIPT_DIR/permission-hook-diagnostics.mjs" "$DIAGNOSTICS_LOG" \
     "$HOOK_PLATFORM" "$stage" "$outcome" "$diagnostic_tool" \
-    "$((SECONDS * 1000))" "$LAST_ATTEMPT" "$CURRENT_TIMEOUT" "$LAST_CURL_EXIT" \
+    "$((SECONDS * 1000))" "$LAST_ATTEMPT" "$CURRENT_TIMEOUT" "$LAST_CURL_EXIT" "$stage" \
     >/dev/null 2>&1 || true
 }
 
@@ -161,8 +172,15 @@ handle_outage() {
   local decision="ask"
   debug "$reason"
 
+  if [[ "$HOOK_HANDOFF_ACTIVE" == "true" ]]; then
+    append_diagnostic_record "owner_handoff" "outage_deferred"
+    [[ "$HOOK_PLATFORM" != "antigravity" ]] || emit_response '{"decision":"allow"}'
+    return 0
+  fi
+
   if ! is_outage_high_risk; then
     append_diagnostic_record "$stage" "outage_deferred"
+    [[ "$HOOK_PLATFORM" != "antigravity" ]] || emit_response '{"decision":"allow"}'
     return 0
   fi
 
@@ -240,6 +258,7 @@ authority_host_for_platform() {
     vscode) echo "vscode" ;;
     windsurf) echo "windsurf" ;;
     gemini) echo "gemini-cli" ;;
+    antigravity) echo "antigravity" ;;
     *) echo "" ;;
   esac
 
@@ -296,7 +315,8 @@ format_host_decision() {
   local decision="$1"
   local reason="$2"
   jq -cn --arg platform "$HOOK_PLATFORM" --arg decision "$decision" --arg reason "$reason" '
-    if $platform == "cursor" then {permission: $decision, user_message: $reason}
+    if $platform == "antigravity" then {decision: $decision, reason: $reason}
+    elif $platform == "cursor" then {permission: $decision, user_message: $reason}
     elif $platform == "gemini" then {decision: $decision, reason: $reason}
     else {
       hookSpecificOutput: {
@@ -311,126 +331,26 @@ format_host_decision() {
 
 # Validate the response before treating no output as intentional. The Codex
 # adapter uses an empty object for evaluated allows.
-normalize_response() {
-  local response="$1"
-  jq -ce --arg platform "$HOOK_PLATFORM" '
-    def valid_decision: IN("allow", "deny", "ask");
-    def optional_reason: . == null or type == "string";
-    if type != "object" then
-      empty
-    elif .status == "outage" then
-      {status: "outage", code: (.code | strings // "")}
-    elif $platform == "codex" and length == 0 then
-      {status: "success"}
-    else
-      (if has("hookSpecificOutput") then
-         .hookSpecificOutput
-         | objects
-         | select(.hookEventName == null or .hookEventName == "PreToolUse")
-         | .permissionDecision
-       elif $platform == "cursor" then .permission // .decision
-       elif $platform == "windsurf" or $platform == "vscode" then
-         .decision // (if (.allowed | type) == "boolean" then (if .allowed then "allow" else "deny" end) else null end)
-       else .decision
-       end) as $decision
-      | (.hookSpecificOutput.permissionDecisionReason // .hookSpecificOutput.reason // .reason // .message) as $reason
-      | select(($decision | valid_decision) and ($reason | optional_reason))
-      | if $platform == "windsurf" then
-          {status: "success", blocked: ($decision != "allow"), reason: $reason}
-        elif $platform == "codex" and $decision == "allow" then
-          {status: "success"}
-        elif $platform == "codex" and $decision == "ask" then
-          empty
-        elif $platform == "cursor" and has("permission") then
-          {status: "success", output: .}
-        elif $platform == "cursor" then
-          {status: "success", output: ({permission: $decision} + (if $reason then {reason: $reason} else {} end))}
-        elif $platform == "gemini" then
-          select(has("decision") and $decision != "ask") | {status: "success", output: .}
-        elif $platform == "claude_code" and .hookSpecificOutput.hookEventName == "PreToolUse" then
-          {status: "success", output: .}
-        else
-          {status: "success", output: {
-            hookSpecificOutput: ({
-              hookEventName: "PreToolUse",
-              permissionDecision: $decision
-            }
-            + (if $platform == "claude_code" or $platform == "codex" or $reason
-               then {permissionDecisionReason: ($reason // "")}
-               else {} end))
-          }}
-        end
-    end
-  ' 2>/dev/null <<< "$response"
-}
-
-normalize_tool_input() {
-  local name="$1"
-  case "$HOOK_PLATFORM:$name" in
-    vscode:runTerminalCommand|vscode:run_terminal_command|vscode:run_in_terminal|vscode:terminal_command)
-      TOOL_NAME="Bash"
-      TOOL_INPUT=$(jq -c '
-        (.tool_input // .toolInput // .toolArgs // .input // {}) as $args
-        | {command: ($args.command // $args.commandLine // "")}
-        + (if (.cwd // .working_directory // .workingDirectory) == null then {}
-           else {cwd: (.cwd // .working_directory // .workingDirectory)} end)
-      ' <<< "$INPUT")
-      ;;
-    vscode:createFile|vscode:create_file|vscode:writeFile|vscode:write_file) TOOL_NAME="Write" ;;
-    vscode:editFile|vscode:edit_file|vscode:editFiles|vscode:replace_string_in_file|vscode:multi_edit) TOOL_NAME="Edit" ;;
-    vscode:readFile|vscode:read_file|vscode:openFile|vscode:open_file) TOOL_NAME="Read" ;;
-    vscode:findFiles|vscode:find_files|vscode:glob_search) TOOL_NAME="Glob" ;;
-    vscode:searchWorkspace|vscode:search_workspace|vscode:searchInFiles|vscode:grep_search) TOOL_NAME="Grep" ;;
-    vscode:fetchWebPage|vscode:fetch_web_page|vscode:fetch_webpage) TOOL_NAME="WebFetch" ;;
-    vscode:searchWeb|vscode:search_web) TOOL_NAME="WebSearch" ;;
-    *) ;;
-  esac
+read_hook_response() {
+  {
+    IFS= read -r -d '' RESPONSE_STATUS &&
+    IFS= read -r -d '' RESPONSE_CODE &&
+    IFS= read -r -d '' RESPONSE_BLOCKED &&
+    IFS= read -r -d '' RESPONSE_REASON &&
+    IFS= read -r -d '' NORMALIZED_RESPONSE
+  } < <(jq -Rjs --arg platform "$HOOK_PLATFORM" --arg installation_id "$HOOK_INSTALLATION_ID" \
+    -f "$SCRIPT_DIR/permission-hook-response.jq" <<< "$RESPONSE" 2>/dev/null)
 }
 
 read_hook_input() {
-  local parsed
-  parsed=$(jq -ces 'select(length == 1) | .[0] | objects' 2>/dev/null <<< "$INPUT") || return 1
-  HOOK_EVENT=$(jq -r '.hook_event_name // .hookEventName // .agent_action_name // .event_name // .eventName // .event // empty' <<< "$parsed")
-  MCP_TOOL=$(jq -r 'has("mcp_server_name") or has("mcpServerName") or has("server_name")' <<< "$parsed")
-
-  case "$HOOK_PLATFORM:$HOOK_EVENT" in
-    cursor:beforeShellExecution)
-      TOOL_NAME="Bash"
-      TOOL_INPUT=$(jq -c '{command} + (if .cwd then {cwd} else {} end)' <<< "$parsed")
-      ;;
-    windsurf:pre_run_command)
-      TOOL_NAME="Bash"
-      TOOL_INPUT=$(jq -c '
-        {command: (.tool_info.command_line // .toolInfo.commandLine // .command_line // .commandLine // .command // .input.command // .tool_input.command // "")}
-        + (if (.cwd // .working_directory // .workingDirectory // .tool_info.cwd // .toolInfo.cwd) == null then {}
-           else {cwd: (.cwd // .working_directory // .workingDirectory // .tool_info.cwd // .toolInfo.cwd)} end)
-      ' <<< "$parsed")
-      ;;
-    windsurf:pre_mcp_tool_use)
-      MCP_TOOL="true"
-      TOOL_NAME=$(jq -r '
-        .tool_info.mcp_tool_name // .tool_name // .toolName // (.tool | objects | .name)
-        // .tool_info.name // .toolInfo.name // .name // .mcp_tool_name // empty | strings
-      ' <<< "$parsed")
-      TOOL_INPUT=$(jq -c '
-        (.tool_info.mcp_tool_arguments // .tool_arguments // .toolArgs // .input.arguments // .arguments // .tool_input // .input // {})
-        + ((.tool_info.mcp_server_name // .server_name // .serverName // .mcp_server_name) as $server
-           | if $server == null then {} else {server_name: $server} end)
-      ' <<< "$parsed")
-      ;;
-    *)
-      TOOL_NAME=$(jq -r '.tool_name // .toolName // .tool // .name // empty | strings' <<< "$parsed")
-      TOOL_INPUT=$(jq -c '[.tool_input, .toolInput, .toolArgs, .input] | map(select(. != null)) | if length == 0 then {} else first end' <<< "$parsed")
-      [[ "$HOOK_EVENT" != "beforeMCPExecution" ]] || MCP_TOOL="true"
-      if [[ "$HOOK_PLATFORM" == "cursor" && "$MCP_TOOL" == "true" ]]; then
-        TOOL_INPUT=$(jq -c 'if type == "string" then fromjson else . end' <<< "$TOOL_INPUT")
-      fi
-      normalize_tool_input "$TOOL_NAME"
-      ;;
-  esac
-
-  [[ -n "${TOOL_NAME//[[:space:]]/}" && -n "$TOOL_INPUT" ]] || return 1
-  jq -e 'type == "object"' >/dev/null <<< "$TOOL_INPUT"
+  # A single JSON parse produces framed fields; no input is executed or evaluated.
+  {
+    IFS= read -r -d '' TOOL_NAME &&
+    IFS= read -r -d '' HOOK_EVENT &&
+    IFS= read -r -d '' MCP_TOOL &&
+    IFS= read -r -d '' PAYLOAD
+  } < <(jq -jes --arg platform "$HOOK_PLATFORM" -f "$SCRIPT_DIR/permission-hook-input.jq" <<< "$INPUT" 2>/dev/null) || return 1
+  [[ -n "${TOOL_NAME//[[:space:]]/}" && -n "$PAYLOAD" ]]
 }
 
 # shellcheck disable=SC1091 # Resolved at runtime via SCRIPT_DIR.
@@ -443,11 +363,27 @@ debug "Authority mode for ${AUTHORITY_HOST:-unknown}: $AUTHORITY_MODE"
 
 if [[ "$AUTHORITY_MODE" == "off" ]]; then
   append_diagnostic_record "authority_off" "no_decision"
+  [[ "$HOOK_PLATFORM" != "antigravity" ]] || emit_response '{"decision":"allow"}'
   exit 0
+fi
+
+HOOK_HANDOFF_ACTIVE="false"
+HOOK_HANDOFF_PRESENT="false"
+if ! { IFS= read -r -d '' HOOK_CURL_CONFIG && IFS= read -r -d '' HOOK_INSTALLATION_ID &&
+       IFS= read -r -d '' HOOK_HANDOFF_ACTIVE && IFS= read -r -d '' HOOK_HANDOFF_PRESENT; } \
+    < <(node "$SCRIPT_DIR/permission-hook-profile.mjs" curl-config 2>/dev/null); then
+  HOOK_CURL_CONFIG=""
+  HOOK_HANDOFF_ACTIVE="false"
+  HOOK_HANDOFF_PRESENT="false"
 fi
 
 if ! read_hook_input 2>/dev/null; then
   handle_outage "parse_tool_name_failed" "could not parse the hook tool name or input"
+  exit $?
+fi
+
+if [[ -z "$HOOK_CURL_CONFIG" ]]; then
+  handle_server_outage "session_unavailable"
   exit $?
 fi
 
@@ -461,58 +397,6 @@ debug "Endpoint: $ENDPOINT"
 debug "Evaluating: $TOOL_NAME"
 debug "Platform: $HOOK_PLATFORM"
 
-# VS Code and Windsurf historically only pass the session from the environment.
-case "$HOOK_PLATFORM" in
-  vscode|windsurf)
-    HOOK_SESSION_ID=""
-    TURN_ID=""
-    TOOL_USE_ID=""
-    TRANSCRIPT_PATH=""
-    CWD=""
-    MODEL=""
-    ;;
-  *)
-    HOOK_SESSION_ID=$(jq -r '.session_id // .sessionId // empty' <<< "$INPUT")
-    TURN_ID=$(jq -r '.turn_id // .turnId // empty' <<< "$INPUT")
-    TOOL_USE_ID=$(jq -r '.tool_use_id // .toolUseId // empty' <<< "$INPUT")
-    TRANSCRIPT_PATH=$(jq -r '.transcript_path // .transcriptPath // empty' <<< "$INPUT")
-    CWD=$(jq -r '.cwd // empty' <<< "$INPUT")
-    MODEL=$(jq -r '.model // empty' <<< "$INPUT")
-    ;;
-esac
-
-SESSION_ID="${DOLLHOUSE_SESSION_ID:-$HOOK_SESSION_ID}"
-
-if [[ -n "$SESSION_ID" ]]; then
-  debug "Using DOLLHOUSE_SESSION_ID=$SESSION_ID"
-fi
-
-PAYLOAD=$(jq -cn \
-  --arg tool_name "$TOOL_NAME" \
-  --arg platform "$HOOK_PLATFORM" \
-  --arg session_id "$SESSION_ID" \
-  --arg turn_id "$TURN_ID" \
-  --arg tool_use_id "$TOOL_USE_ID" \
-  --arg transcript_path "$TRANSCRIPT_PATH" \
-  --arg cwd "$CWD" \
-  --arg model "$MODEL" \
-  --argjson input "$TOOL_INPUT" \
-  '{
-    tool_name: $tool_name,
-    input: $input,
-    platform: $platform
-  }
-  + (if ($session_id | length) > 0 then { session_id: $session_id } else {} end)
-  + (if ($turn_id | length) > 0 then { turn_id: $turn_id } else {} end)
-  + (if ($tool_use_id | length) > 0 then { tool_use_id: $tool_use_id } else {} end)
-  + (if ($transcript_path | length) > 0 then { transcript_path: $transcript_path } else {} end)
-  + (if ($cwd | length) > 0 then { cwd: $cwd } else {} end)
-  + (if ($model | length) > 0 then { model: $model } else {} end)')
-if [[ -z "$PAYLOAD" ]]; then
-  handle_outage "parse_tool_name_failed" "could not prepare the hook request"
-  exit $?
-fi
-
 # Call the DollhouseMCP permission evaluation endpoint with exponential backoff.
 # Retry on transient failures (connection refused, timeout) but not on HTTP errors.
 ATTEMPT=0
@@ -524,7 +408,7 @@ while [[ $ATTEMPT -le $MAX_RETRIES ]]; do
   (( REMAINING > 0 )) || break
   LAST_ATTEMPT="$ATTEMPT"
   CURRENT_TIMEOUT=$((TIMEOUT < REMAINING ? TIMEOUT : REMAINING))
-  CURL_OUTPUT=$(curl -s --max-time "$CURRENT_TIMEOUT" --write-out '\n%{http_code}' -X POST "$ENDPOINT" \
+  CURL_OUTPUT=$(printf '%s\n' "$HOOK_CURL_CONFIG" | curl --config - -s --max-time "$CURRENT_TIMEOUT" --write-out '\n%{http_code}' -X POST "$ENDPOINT" \
     -H "Content-Type: application/json" \
     -d "$PAYLOAD" \
     2>/dev/null)
@@ -534,31 +418,37 @@ while [[ $ATTEMPT -le $MAX_RETRIES ]]; do
   RESPONSE="${CURL_OUTPUT%$'\n'*}"
 
   if [[ $CURL_EXIT -eq 0 && -n "$RESPONSE" ]]; then
-    if ! response_json=$(jq -cs 'if length == 1 then .[0] else null end' 2>/dev/null <<< "$RESPONSE"); then
-      handle_outage "response_not_json" "the permission server returned non-JSON"
-      exit $?
-    fi
-    if ! result=$(normalize_response "$response_json"); then
+    if ! read_hook_response; then
       handle_outage "response_malformed" "the permission server returned a malformed decision"
       exit $?
     fi
-    if [[ $(jq -r '.status' <<< "$result") == "outage" ]]; then
-      handle_server_outage "$(jq -r '.code' <<< "$result")"
-      exit $?
-    fi
+    case "$RESPONSE_STATUS" in
+      not_json)
+        handle_outage "response_not_json" "the permission server returned non-JSON"
+        exit $? ;;
+      malformed)
+        handle_outage "response_malformed" "the permission server returned a malformed decision"
+        exit $? ;;
+      outage)
+        handle_server_outage "$RESPONSE_CODE"
+        exit $? ;;
+    esac
+
     if [[ "$HTTP_STATUS" != 2[0-9][0-9] ]]; then
       handle_outage "response_http_error" "the permission server returned an HTTP error"
       exit $?
     fi
 
     rmdir "$OUTAGE_WARNING_MARKER" 2>/dev/null || true
-    if [[ $(jq -r '.blocked // false' <<< "$result") == "true" ]]; then
-      reason=$(jq -r '.reason // empty' <<< "$result")
-      [[ -z "$reason" ]] || printf '%s\n' "$reason" >&2
+    if [[ "$HOOK_HANDOFF_PRESENT" == "true" ]]; then
+      node "$SCRIPT_DIR/permission-hook-profile.mjs" clear-handoff >/dev/null 2>&1 || true
+    fi
+    if [[ "$RESPONSE_BLOCKED" == "true" ]]; then
+      append_diagnostic_record "response_normalized" "deny"
+      [[ -z "$RESPONSE_REASON" ]] || printf '%s\n' "$RESPONSE_REASON" >&2
       exit 2
     fi
 
-    NORMALIZED_RESPONSE=$(jq -c '.output // empty' <<< "$result")
     EMITTED_RESPONSE="$NORMALIZED_RESPONSE"
     if [[ -n "$NORMALIZED_RESPONSE" ]]; then
       append_diagnostic_record "response_normalized" "success"

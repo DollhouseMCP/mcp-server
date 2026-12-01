@@ -240,6 +240,7 @@ describe('permissionHooks', () => {
 
       const markerRaw = await readFile(getPermissionHookMarkerPath(tempHome, 'claude-code'), 'utf-8');
       expect(JSON.parse(markerRaw)).toEqual({
+        credentialProfileVersion: 1,
         host: 'claude-code',
         scriptPath: getPermissionHookScriptPath(tempHome),
         settingsPath: join(tempHome, '.claude', 'settings.json'),
@@ -425,6 +426,7 @@ describe('permissionHooks', () => {
         host: 'windsurf',
         scriptPath: join(tempHome, '.dollhouse', 'hooks', 'pretooluse-windsurf.sh'),
         settingsPath: getWindsurfHookSettingsPath(tempHome),
+        additionalPaths: [join(tempHome, '.windsurf', 'hooks.json'), join(tempHome, '.devin', 'hooks.json')],
       });
     });
 

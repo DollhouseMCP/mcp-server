@@ -403,6 +403,9 @@ const envSchema = z.object({
   // ============================================================================
   /** Enable the unified web console (logs + metrics tabs) */
   DOLLHOUSE_WEB_CONSOLE: envBool(true),
+  // Owner process configuration only; never supplied by a hook request.
+  DOLLHOUSE_RUN_DIR: z.string().min(1).optional(),
+  DOLLHOUSE_HOOK_HOST: z.string().min(1).optional(),
 
   /**
    * Port the web console leader binds to (#1794, #1798).

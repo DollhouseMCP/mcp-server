@@ -6,6 +6,8 @@ import { homedir, platform } from 'node:os';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
 import { logger } from './logger.js';
+import { ensureHookProfile, readHookProfile } from './permissionHookCredentials.js';
+import { HOOK_PLATFORMS } from '../../scripts/permission-hook-profile.mjs';
 import {
   getPermissionDiagnosticPath, readLatestPermissionDiagnostic, type PermissionHookDiagnosticRecord,
 } from '../../scripts/permission-hook-diagnostics.mjs';
@@ -20,6 +22,7 @@ export interface PermissionHookMarker {
   configured?: boolean;
   assetsPrepared?: boolean;
   installedAt: string;
+  credentialProfileVersion?: 1;
 }
 
 export interface PermissionHookStatus {
@@ -100,7 +103,7 @@ export interface PermissionHookStartupRepairSummary {
 }
 
 export interface HookAssetDescriptor {
-  kind: 'bridge' | 'port-helper' | 'config-helper' | 'diagnostics-helper' | 'lock-helper' | 'wrapper';
+  kind: 'bridge' | 'port-helper' | 'config-helper' | 'input-helper' | 'response-helper' | 'profile-helper' | 'diagnostics-helper' | 'lock-helper' | 'wrapper';
   sourcePath: string;
   targetPath: string;
 }
@@ -262,11 +265,6 @@ export function getManagedHookAssets(
   const hooksDir = dirname(getPermissionHookScriptPath(homeDir));
   const assets: HookAssetDescriptor[] = [
     {
-      kind: 'bridge',
-      sourcePath: sourceScriptPath ?? join(repoRootFromModule(), 'scripts', 'pretooluse-dollhouse.sh'),
-      targetPath: getPermissionHookScriptPath(homeDir),
-    },
-    {
       kind: 'port-helper',
       sourcePath: join(repoRootFromModule(), 'scripts', 'permission-port-discovery.sh'),
       targetPath: join(hooksDir, 'permission-port-discovery.sh'),
@@ -277,6 +275,16 @@ export function getManagedHookAssets(
       targetPath: join(hooksDir, 'permission-hook-config.sh'),
     },
     {
+      kind: 'input-helper',
+      sourcePath: join(repoRootFromModule(), 'scripts', 'permission-hook-input.jq'),
+      targetPath: join(hooksDir, 'permission-hook-input.jq'),
+    },
+    {
+      kind: 'response-helper',
+      sourcePath: join(repoRootFromModule(), 'scripts', 'permission-hook-response.jq'),
+      targetPath: join(hooksDir, 'permission-hook-response.jq'),
+    },
+    {
       kind: 'diagnostics-helper',
       sourcePath: join(repoRootFromModule(), 'scripts', 'permission-hook-diagnostics.mjs'),
       targetPath: join(hooksDir, 'permission-hook-diagnostics.mjs'),
@@ -285,6 +293,16 @@ export function getManagedHookAssets(
       kind: 'lock-helper',
       sourcePath: join(repoRootFromModule(), 'scripts', 'recoverable-file-write-lock.mjs'),
       targetPath: join(hooksDir, 'recoverable-file-write-lock.mjs'),
+    },
+    {
+      kind: 'profile-helper',
+      sourcePath: join(repoRootFromModule(), 'scripts', 'permission-hook-profile.mjs'),
+      targetPath: join(hooksDir, 'permission-hook-profile.mjs'),
+    },
+    {
+      kind: 'bridge',
+      sourcePath: sourceScriptPath ?? join(repoRootFromModule(), 'scripts', 'pretooluse-dollhouse.sh'),
+      targetPath: getPermissionHookScriptPath(homeDir),
     },
   ];
 
@@ -381,6 +399,10 @@ export function getCursorHookSettingsPath(homeDir = homedir()): string {
 
 export function getWindsurfHookSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.codeium', 'windsurf', 'hooks.json');
+}
+
+export function getWindsurfHookSettingsPaths(homeDir = homedir()): string[] {
+  return [getWindsurfHookSettingsPath(homeDir), join(homeDir, '.windsurf', 'hooks.json'), join(homeDir, '.devin', 'hooks.json')];
 }
 
 export function getCodexHookSettingsPath(homeDir = homedir()): string {
@@ -544,7 +566,7 @@ export async function writeHookMarker(
 ): Promise<string> {
   const markerPath = getPermissionHookMarkerPath(homeDir, marker.host);
   await mkdir(dirname(markerPath), { recursive: true });
-  await writeFile(markerPath, JSON.stringify(marker, null, 2) + '\n', 'utf-8');
+  await writeFile(markerPath, JSON.stringify({ ...marker, credentialProfileVersion: 1 }, null, 2) + '\n', 'utf-8');
   return markerPath;
 }
 
@@ -561,5 +583,24 @@ export async function installHookAssetsForHost(
     }
     await copyHookAsset(asset.sourcePath, asset.targetPath);
   }
+  const platformId = Object.keys(HOOK_PLATFORMS).find(platform => HOOK_PLATFORMS[platform] === normalizeHookHost(client));
+  if (platformId) {
+    const runDir = getPermissionHookRunDir(homeDir);
+    const markerPath = getPermissionHookMarkerPath(homeDir, normalizeHookHost(client));
+    const markerRaw = await readOptionalUtf8File(markerPath) ?? (client === 'claude-code' ? await readOptionalUtf8File(getPermissionHookMarkerPath(homeDir)) : undefined);
+    const marker = markerRaw ? JSON.parse(markerRaw) as PermissionHookMarker : undefined;
+    if (marker?.credentialProfileVersion === 1 && !(await readHookProfile(runDir, platformId))) {
+      throw new Error('Owner credential restoration is required; an issued binding cannot be replaced automatically');
+    }
+    await ensureHookProfile(runDir, platformId);
+    if (marker && marker.credentialProfileVersion !== 1) await writeHookMarker(homeDir, marker);
+  }
   return { scriptPath: getPrimaryHookScriptPath(client, homeDir) };
+}
+
+export async function auditHookCredential(host: string, homeDir: string): Promise<boolean> {
+  const platformId = Object.keys(HOOK_PLATFORMS).find(platform => HOOK_PLATFORMS[platform] === normalizeHookHost(host));
+  if (!platformId) return false;
+  const profile = await readHookProfile(getPermissionHookRunDir(homeDir), platformId);
+  return Boolean(profile && profile.mode === 'local' && !profile.revoked);
 }

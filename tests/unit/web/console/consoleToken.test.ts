@@ -65,6 +65,27 @@ describe('ConsoleTokenStore', () => {
     await rm(testDir, { recursive: true, force: true });
   });
 
+  describe('offline owner enrollment loading', () => {
+    it('never provisions missing state and never repairs corrupt state', async () => {
+      const store = new ConsoleTokenStore(tokenFilePath);
+      await expect(store.loadEnrolledOwner()).rejects.toThrow('Existing owner enrollment');
+      await expect(readFile(tokenFilePath)).rejects.toMatchObject({ code: 'ENOENT' });
+      await writeFile(tokenFilePath, '{corrupt');
+      await expect(store.loadEnrolledOwner()).rejects.toThrow('Existing owner enrollment');
+      expect(await readFile(tokenFilePath, 'utf8')).toBe('{corrupt');
+    });
+    it('loads enrolled authentication for fresh owner proof without issuing another console token', async () => {
+      const original = new ConsoleTokenStore(tokenFilePath);
+      await original.ensureInitialized('Fixture');
+      const secret = await enrollTotp(original);
+      const retained = await readFile(tokenFilePath, 'utf8');
+      const restarted = new ConsoleTokenStore(tokenFilePath);
+      await restarted.loadEnrolledOwner();
+      expect(await readFile(tokenFilePath, 'utf8')).toBe(retained);
+      await expect(restarted.verifyTotp(currentTotpCode(secret))).resolves.toMatchObject({ ok: true });
+    });
+  });
+
   describe('ensureInitialized', () => {
     it.each(['approval-file-only', 'corrupt-token', 'unreadable-token', 'recovering-token'])(
       'leaves %s untouched during stdio bootstrap and refuses approval',

@@ -7,8 +7,12 @@
  * - Decision tracking ring buffer for the live dashboard feed
  */
 
-import express, { Router, type Response } from 'express';
+import express, { Router, type Response, type Request } from 'express';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { PermissionHookCredentials, type HookCredentialVerifier } from '../../utils/permissionHookCredentials.js';
+import { LocalHookSessionDirectory } from '../../utils/localPermissionHookSessions.js';
+import { evaluateHookSessions, selectHookSessions, type HookSessionDirectory } from '../../utils/permissionHookSessions.js';
 import { logger } from '../../utils/logger.js';
 import type { MCPAQLHandler } from '../../handlers/mcp-aql/MCPAQLHandler.js';
 import {
@@ -108,6 +112,7 @@ const PERMISSION_ROUTE_RATE_LIMIT_REQUESTS = 120;
 const PERMISSION_ROUTE_RATE_LIMIT_WINDOW_MS = 60_000;
 const DECISION_BUFFER_SIZE = 200;
 const PERMISSION_OUTAGES = {
+  session_unavailable: { status: 503, reason: 'The hook connection has no verified policy session.' },
   rate_limited: { status: 429, reason: PERMISSION_RATE_LIMIT_OUTAGE.reason },
   invalid_request: { status: 400, reason: 'A valid tool name is required.' },
   evaluation_failed: { status: 503, reason: 'Permission evaluation could not complete.' },
@@ -426,6 +431,10 @@ async function resolveInstalledPermissionAuthorityHosts(
 export interface RegisterPermissionRoutesOptions {
   homeDir?: string;
   autoRepairHookAssets?: boolean;
+  verifyHookCredential?: HookCredentialVerifier;
+  hookSessions?: HookSessionDirectory;
+  /** Only POST evaluation mounts before general console auth; every other route remains protected. */
+  evaluationRouter?: Router;
 }
 
 function respondWithPermissionOutage(
@@ -442,6 +451,12 @@ function respondWithPermissionOutage(
   res.status(status).json(payload);
 }
 
+/** Session claims never contribute authority, even when they match a real connection. */
+function hasClaimedHookSession(req: Request): boolean {
+  return ['session_id', 'sessionId'].some(key => Object.hasOwn(req.body ?? {}, key) || Object.hasOwn(req.query, key)) ||
+    ['session_id', 'session-id', 'x-session-id', 'x-dollhouse-session-id', 'mcp-session-id'].some(key => Object.hasOwn(req.headers, key));
+}
+
 export function registerPermissionRoutes(
   router: Router,
   handler: MCPAQLHandler,
@@ -450,6 +465,9 @@ export function registerPermissionRoutes(
   const authorityHomeDir = options.homeDir ?? homedir();
   const autoRepairHookAssets = options.autoRepairHookAssets ?? process.env.NODE_ENV !== 'test';
   const decisionTracker = createPermissionDecisionTracker();
+  const runDir = process.env.DOLLHOUSE_RUN_DIR || join(authorityHomeDir, '.dollhouse', 'run');
+  const verifyCredential = options.verifyHookCredential ?? new PermissionHookCredentials(runDir).verify;
+  const hookSessions = options.hookSessions ?? new LocalHookSessionDirectory(runDir);
   /**
    * POST /api/evaluate_permission
    * Permission evaluation endpoint for PreToolUse hooks.
@@ -460,8 +478,7 @@ export function registerPermissionRoutes(
     PERMISSION_ROUTE_RATE_LIMIT_REQUESTS,
     PERMISSION_ROUTE_RATE_LIMIT_WINDOW_MS,
   );
-  router.post('/evaluate_permission', express.json(), async (req, res) => {
-    await selfHealLatestPermissionPortFile(req.socket.localPort);
+  (options.evaluationRouter ?? router).post('/evaluate_permission', express.json(), async (req, res) => {
 
     const body = (req.body ?? {}) as {
       tool_name?: string;
@@ -474,12 +491,11 @@ export function registerPermissionRoutes(
       cwd?: string;
       model?: string;
     };
-    const platform = typeof body.platform === 'string' ? body.platform.normalize('NFC') : 'claude_code';
+    let platform = typeof body.platform === 'string' ? body.platform.normalize('NFC') : 'claude_code';
 
     // Unicode normalization (NFC) on string inputs to prevent homograph attacks
     const tool_name = normalizeOptionalRequestString(body.tool_name)?.trim() || undefined;
     const context: PermissionDecisionContext = {
-      session_id: normalizeOptionalRequestString(body.session_id),
       turn_id: normalizeOptionalRequestString(body.turn_id),
       tool_use_id: normalizeOptionalRequestString(body.tool_use_id),
       transcript_path: normalizeOptionalRequestString(body.transcript_path),
@@ -492,6 +508,14 @@ export function registerPermissionRoutes(
       respondWithPermissionOutage(res, decisionTracker, platform, 'rate_limited', context, tool_name);
       return;
     }
+    let credential;
+    try { credential = await verifyCredential(req.headers.authorization); } catch { credential = null; }
+    if (!credential || credential.scope !== 'permission:evaluate' || hasClaimedHookSession(req) ||
+        (body.platform !== undefined && platform !== credential.hostPlatform)) {
+      respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
+      return;
+    }
+    platform = credential.hostPlatform;
     if (!tool_name) {
       respondWithPermissionOutage(res, decisionTracker, platform, 'invalid_request', context);
       return;
@@ -499,25 +523,27 @@ export function registerPermissionRoutes(
 
     const startMs = Date.now();
     try {
-      const opResult = asSingleResult(await handler.handleRead({
-        operation: 'evaluate_permission',
-        params: {
-          tool_name,
-          input: input || {},
-          platform,
-          ...(context.session_id ? { session_id: context.session_id } : {}),
-          ...(context.cwd ? { cwd: context.cwd } : {}),
-        },
-      }));
-      const elapsedMs = Date.now() - startMs;
-
-      if (!opResult.success) {
-        logger.warn(`[WebUI/Gateway] evaluate_permission failed (${elapsedMs}ms)`);
-        respondWithPermissionOutage(res, decisionTracker, platform, 'evaluation_failed', context, tool_name);
+      const candidates = await hookSessions.list(credential.hostPlatform, credential.pinnedSessionId);
+      const selected = selectHookSessions(credential, candidates);
+      if (!selected) {
+        respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
         return;
       }
-
-      const rawResult = opResult.data;
+      context.session_id = selected.length === 1 ? selected[0].id : undefined;
+      const outcome = await evaluateHookSessions(selected, { tool_name, input: input || {},
+        ...(context.cwd ? { cwd: context.cwd } : {}) });
+      if (!credential.pinnedSessionId && hookSessions.isCurrent &&
+          !await hookSessions.isCurrent(credential.hostPlatform, candidates)) {
+        respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
+        return;
+      }
+      const elapsedMs = Date.now() - startMs;
+      if ('status' in outcome) {
+        const code = Object.hasOwn(PERMISSION_OUTAGES, outcome.code) ? outcome.code as PermissionOutageCode : 'evaluation_failed';
+        respondWithPermissionOutage(res, decisionTracker, platform, code, context, tool_name);
+        return;
+      }
+      const rawResult = formatPermissionResponse(outcome.decision, credential.hostPlatform, input || {}, outcome.reason);
       if (!rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) {
         respondWithPermissionOutage(res, decisionTracker, platform, 'invalid_decision', context, tool_name);
         return;
@@ -539,11 +565,11 @@ export function registerPermissionRoutes(
       // Track decision for live dashboard feed
       decisionTracker.trackDecision(context, tool_name, input || {}, trackedResult, platform);
 
-      res.json(responseData);
+      res.json({ ...responseData, _dollhouseHook: { version: 1, installationId: credential.installationId } });
     } catch {
       const elapsedMs = Date.now() - startMs;
       logger.error(`[WebUI/Gateway] evaluate_permission error (${elapsedMs}ms)`);
-      respondWithPermissionOutage(res, decisionTracker, platform, 'evaluation_failed', context, tool_name);
+      respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
     }
   });
 
