@@ -1141,7 +1141,19 @@ describe('ToolClassification', () => {
     });
 
     afterEach(() => {
-      logSpy.mockRestore();
+      try {
+        const messages = logSpy.mock.calls.map(args => String(args[0])).join('\n');
+        // Debug output describes counts/outcomes, never commands or policy patterns.
+        for (const privateInput of [
+          CMD_GIT_STATUS, CMD_GIT_PUSH_FORCE, 'gh pr merge 42 --admin --merge', 'npm test',
+          'curl http://example.com', 'git log', 'rm -rf /', PATTERN_BASH_GIT_ALL,
+          PATTERN_BASH_GIT_PUSH, PATTERN_GH_PR_MERGE_ADMIN, 'Bash:git push --force*', 'Bash:npm *',
+        ]) {
+          expect(messages).not.toContain(privateInput);
+        }
+      } finally {
+        logSpy.mockRestore();
+      }
     });
 
     it('should log when no active elements are present', () => {
@@ -1151,7 +1163,7 @@ describe('ToolClassification', () => {
       );
     });
 
-    it('should log match targets, element count, and type summary at evaluation start', () => {
+    it('should log only match-target count, element count, and type summary at evaluation start', () => {
       const elements: ActiveElement[] = [
         {
           type: 'persona', name: 'dev',
@@ -1171,7 +1183,7 @@ describe('ToolClassification', () => {
       ];
       evaluateCliToolPolicy('Bash', { command: CMD_GIT_STATUS }, elements);
       expect(logSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/Evaluating Bash against 2 elements \(1 persona, 1 ensemble\).*matchTargets/)
+        expect.stringMatching(/Evaluating Bash against 2 elements \(1 persona, 1 ensemble\).*matchTargetCount: 2/)
       );
     });
 
@@ -1220,7 +1232,7 @@ describe('ToolClassification', () => {
       }];
       evaluateCliToolPolicy('Bash', { command: CMD_GIT_PUSH_FORCE }, elements);
       expect(logSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/DENY:.*skill 'safety'.*denyPattern/)
+        expect.stringMatching(/DENY:.*skill 'safety'.*deny pattern matched/)
       );
     });
 
@@ -1239,7 +1251,7 @@ describe('ToolClassification', () => {
       }];
       evaluateCliToolPolicy('Bash', { command: 'gh pr merge 42 --admin --merge' }, elements);
       expect(logSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/CONFIRM:.*ensemble 'auto-dollhouse'.*confirmPattern/)
+        expect.stringMatching(/CONFIRM:.*ensemble 'auto-dollhouse'.*confirm pattern matched/)
       );
     });
 
@@ -1257,7 +1269,7 @@ describe('ToolClassification', () => {
       }];
       evaluateCliToolPolicy('Bash', { command: 'npm test' }, elements);
       expect(logSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/ALLOW:.*persona 'dev'.*allowPattern/)
+        expect.stringMatching(/ALLOW:.*persona 'dev'.*allow pattern matched/)
       );
     });
 

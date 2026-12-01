@@ -33,7 +33,10 @@ describe('Connect Local Hooks private owner workflow', () => {
     expect(root.textContent).not.toContain(profile.token);
     root.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
     await new Promise(resolve => setTimeout(resolve, 0));
-    expect(post).toHaveBeenCalledWith('/me/hooks', expect.objectContaining({ body: expect.objectContaining({ hostPlatform: 'claude_code', zeroSessionPolicy: 'unavailable' }) }));
+    expect(post).toHaveBeenCalledWith(
+      '/me/hooks',
+      expect.objectContaining({ body: expect.objectContaining({ hostPlatform: 'claude_code', zeroSessionPolicy: 'unavailable' }) }),
+    );
     expect(root.querySelector<HTMLInputElement>('input[aria-label="New one-time Hook Token"]')!.value).toBe(profile.token);
     expect(root.querySelector('pre')).toBeNull();
     const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('button'));
