@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import type { IRateLimitStore } from '../../../auth/embedded-as/storage/IRateLimitStore.js';
 import { reserveAdminTotpAttempt } from '../../../auth/embedded-as/totp/AdminTotpRateLimit.js';
@@ -98,9 +99,9 @@ class SecurityAdminBlockRecovery {
   private async applyReset(req: ConsoleRequest, route: ConsoleRouteDefinition, userId: string): Promise<ConsoleHandlerResult> {
     const actor = requireConsoleAuthentication(req);
     const binding = parseBinding(req.body);
-    const proof = bodyRecord(req.body)?.proof;
+    const proof = normalizedProof(req.body);
     const approvalId = req.headers['idempotency-key'];
-    if (!binding || typeof proof !== 'string' || proof.trim().length < 6 || proof.length > 64 ||
+    if (!binding || proof === null ||
         typeof approvalId !== 'string' || !UUID.test(approvalId)) {
       return problem(422, 'validation_failed', 'A current reset approval and authenticator code are required.');
     }
@@ -145,6 +146,14 @@ function targetUserId(req: ConsoleRequest): string | null {
 
 function bodyRecord(body: unknown): Record<string, unknown> | undefined {
   return body !== null && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : undefined;
+}
+
+/** Authenticator proofs are opaque: validate Unicode, never rewrite a code. */
+function normalizedProof(body: unknown): string | null {
+  const proof = bodyRecord(body)?.proof;
+  if (typeof proof !== 'string' || proof.trim().length < 6 || proof.length > 64) return null;
+  const checked = UnicodeValidator.normalize(proof);
+  return checked.isValid && checked.normalizedContent === proof ? checked.normalizedContent : null;
 }
 
 function parseBinding(body: unknown): (RecoveryBinding & { readonly approval_tag: string }) | null {
