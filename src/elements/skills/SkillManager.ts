@@ -148,6 +148,7 @@ export class SkillManager extends BaseElementManager<Skill> {
     try {
       let metadata: any;
       let instructions: string;
+      let extensions: Record<string, unknown> | undefined;
       let content = '';
 
       if (format === 'yaml' || format === 'markdown') {
@@ -159,6 +160,7 @@ export class SkillManager extends BaseElementManager<Skill> {
         });
 
         metadata = result.data.metadata ?? result.data;
+        extensions = result.data.extensions ?? metadata.extensions;
         const explicitInstructions = result.data.instructions ?? metadata.instructions;
         const isV2 = typeof explicitInstructions === 'string';
         instructions = isV2 ? (explicitInstructions ?? '') : (result.content || '');
@@ -170,6 +172,7 @@ export class SkillManager extends BaseElementManager<Skill> {
           source: 'SkillManager.importElement'
         });
 
+        extensions = parsed.extensions ?? parsed.metadata?.extensions;
         if (typeof parsed.content === 'string') content = parsed.content;
         if (parsed.metadata) {
           metadata = parsed.metadata;
@@ -181,7 +184,9 @@ export class SkillManager extends BaseElementManager<Skill> {
         }
       }
 
-      return new Skill(metadata, instructions, this.metadataService, content);
+      const skill = new Skill(metadata, instructions, this.metadataService, content);
+      skill.importDefinitionExtensions(extensions);
+      return skill;
     } catch (error) {
       logger.error('Failed to import skill:', error);
       throw error;
@@ -198,7 +203,7 @@ export class SkillManager extends BaseElementManager<Skill> {
 
     if (format === 'yaml') {
       const data = {
-        metadata: element.metadata,
+        metadata: element.definitionExportData().metadata,
         instructions: element.instructions,
         parameters: Object.fromEntries(element.parameters)
       };
@@ -212,7 +217,7 @@ export class SkillManager extends BaseElementManager<Skill> {
 
     // For JSON, spread metadata properties directly (maintain backward compatibility)
     const data = {
-      ...element.metadata,
+      ...element.definitionExportData().metadata,
       instructions: element.instructions,
       parameters: Object.fromEntries(element.parameters)
     };
@@ -308,9 +313,10 @@ export class SkillManager extends BaseElementManager<Skill> {
     // Body is the reference content
     const body = element.content || this.buildDefaultBody(element);
 
-    return Promise.resolve(this.serializationService.createFrontmatter(metadata, body, {
+    return Promise.resolve(this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+        ...element.persistedExtensionFields() }, body, {
       method: 'matter',
-      cleanMetadata: true,
+      cleanMetadata: false,
       cleaningStrategy: 'remove-both',  // Fix #913: standardize across all managers
       schema: 'json'  // Fix #914: failsafe corrupts booleans/numbers to strings
     }));

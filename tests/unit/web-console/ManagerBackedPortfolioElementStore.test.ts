@@ -1,10 +1,11 @@
+import { SecureYamlParser } from '../../../src/security/secureYamlParser.js';
 import { problemForConsoleError } from '../../../src/web-console/platform/ProblemResponses.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import yaml from 'js-yaml';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
-import { ElementMissingError, ElementUnreadableError } from '../../../src/elements/base/ElementReadError.js';
+import { ElementUnreadableError } from '../../../src/elements/base/ElementReadError.js';
 import type { MemoryManager } from '../../../src/elements/memories/MemoryManager.js';
 
 import type { ElementValidationResult, IElement } from '../../../src/types/elements/IElement.js';
@@ -64,15 +65,15 @@ describe('ManagerBackedPortfolioElementStore', () => {
     expect(report.complete).toBe(false);
     expect(report.failures).toContainEqual(expect.objectContaining({ reference: 'broken.md', error }));
   });
-  it('retains typed absence when a listed skill vanishes before its snapshot read', async () => {
+  it('keeps a readable listed skill without a second snapshot read', async () => {
     const manager = new FakeManager(SKILLS_TYPE, [{ metadata: { name: 'Vanished', description: 'fixture' }, body: 'Instructions' }]);
     jest.spyOn(manager, 'findForUpdate').mockResolvedValue(undefined);
     const store = new ManagerBackedPortfolioElementStore({ managers: managersWith(manager, SKILLS_TYPE),
       getCurrentUserId: () => USER_ID });
     const report = await store.listByUser(USER_ID, { type: SKILLS_TYPE });
-    expect(report.items).toEqual([]);
-    expect(report.complete).toBe(false);
-    expect(report.failures[0].error).toBeInstanceOf(ElementMissingError);
+    expect(report.items).toHaveLength(1);
+    expect(report.complete).toBe(true);
+    expect(manager.findForUpdate).not.toHaveBeenCalled();
   });
 
   it('projects manager elements with content-hash concurrency metadata', async () => {
@@ -124,16 +125,15 @@ describe('ManagerBackedPortfolioElementStore', () => {
 
     const report = await store.listByUser(USER_ID);
     const list = report.items;
-    expect(report.complete).toBe(false);
-    expect(report.failures).toEqual([expect.objectContaining({ reference: 'Threat Modeling' })]);
+    expect(report.complete).toBe(true);
+    expect(report.failures).toEqual([]);
 
-    expect(list).toHaveLength(1);
+    expect(list).toHaveLength(2);
     expect(list.find(record => record.name === 'Good Skill')?.validationStatus).toBe('valid');
-    expect(list.find(record => record.name === 'Threat Modeling')).toBeUndefined();
+    expect(list.find(record => record.name === 'Threat Modeling')).toBeDefined();
     expect(await store.listByUser(USER_ID, { tag: 'ok' })).toMatchObject({ complete: true, failures: [],
       items: [expect.objectContaining({ name: 'Good Skill' })] });
-    expect(await store.listByUser(USER_ID, { tag: 'security' })).toMatchObject({ complete: false, items: [],
-      failures: [expect.objectContaining({ reference: 'Threat Modeling' })] });
+    expect(await store.listByUser(USER_ID, { tag: 'security' })).toMatchObject({ complete: true, items: [expect.objectContaining({ name: 'Threat Modeling' })], failures: [] });
   });
 
   it('fails closed when the explicit user and ambient manager user differ', async () => {
@@ -245,7 +245,10 @@ describe('ManagerBackedPortfolioElementStore', () => {
       store.create(elementInput('ensembles', 'Real Ensemble', '', { description: 'Ensemble description', elements: [] })),
     ]);
 
-    const { items: records } = await store.listByUser(USER_ID);
+    const { items: summaries } = await store.listByUser(USER_ID);
+    expect(summaries).toHaveLength(6);
+    expect(summaries.every(item => item.contentHash === undefined)).toBe(true);
+    const records = await Promise.all(summaries.map(item => store.findByName(USER_ID, item.type, item.canonicalName)));
 
     expect(records).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: 'personas', name: 'Real Persona', contentHash: expect.stringMatching(/^[a-f0-9]{64}$/u) }),
@@ -280,7 +283,7 @@ describe('ManagerBackedPortfolioElementStore', () => {
       instructions: 'Preserved instructions', extensions: { custom: { fraction: 0.5 } }, stats: { totalEntries: 1 } };
     const document = representation === 'flat' ? { ...config, ...body } : { metadata: config, ...body };
     const manager = new FakeManager('memories', [{ metadata: config, body: '' }]);
-    manager.exportElement = async () => yaml.dump(document, { noRefs: true });
+    manager.readDefinitionContent = async () => yaml.dump(document, { noRefs: true });
     const store = new ManagerBackedPortfolioElementStore({ managers: managersWith(manager, 'memories'),
       getCurrentUserId: () => USER_ID });
     const record = await store.findByName(USER_ID, 'memories', 'projected-memory');
@@ -485,6 +488,12 @@ class FakeManager {
     return new FakeElement(this.type, { name, description }, match[2]);
   }
 
+  async writeOrdinaryDefinitionContent(raw: string): Promise<FakeElement> {
+    const element = await this.importElement(raw);
+    await this.save(element);
+    return element;
+  }
+
   async findForUpdate(name: string) {
     const element = await this.findByName(name);
     return element ? { element, path: `${canonical(name)}.md`, options: { updateOnly: true } } : undefined;
@@ -519,6 +528,14 @@ class FakeManager {
 
   validate(element: FakeElement): ElementValidationResult {
     return element.validate();
+  }
+
+  parseDefinitionContent(content: string) {
+    return SecureYamlParser.safeMatter(content);
+  }
+
+  async readDefinitionContent(element: FakeElement): Promise<string> {
+    return this.rawContentFor(element.metadata.name);
   }
 
   async serializeForStorage(element: FakeElement): Promise<string> {

@@ -116,6 +116,13 @@ export class PortfolioElementAlreadyExistsError extends Error {
   }
 }
 
+export class PortfolioElementRenameUnsupportedError extends Error {
+  constructor() {
+    super('Renaming portfolio elements is not supported.');
+    this.name = 'PortfolioElementRenameUnsupportedError';
+  }
+}
+
 export class PortfolioElementVersionConflictError extends Error {
   constructor(message = 'portfolio element version conflict') {
     super(message);

@@ -9,7 +9,7 @@ import { InMemoryPortfolioSyncJobStore } from '../../../src/web-console/stores/I
 import { ManagerBackedPortfolioElementStore, type ManagerBackedPortfolioManagers } from '../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
 import { problemForConsoleError } from '../../../src/web-console/platform/ProblemResponses.js';
 import { ConsoleStoreValidationError } from '../../../src/web-console/stores/ConsoleStoreValidation.js';
-import { PortfolioElementVersionConflictError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
+import { PortfolioElementVersionConflictError, PortfolioElementRenameUnsupportedError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
 import { describe, it, expect, jest } from '@jest/globals';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -84,7 +84,7 @@ async function fixture(seedMetadata: Partial<MemoryMetadata> = {}, tenantResolve
   const memory = new Memory({ name: 'Owned memory', description: 'Original description', retentionDays: 36500,
     tags: ['original'], autoLoad: true, priority: 3, ...seedMetadata }, metadataService);
   memory.instructions = 'Original instructions';
-  memory.extensions = { nested: { value: 'original' } };
+  memory.importDefinitionExtensions({ nested: { value: 'original' } });
   const seededEntry = await memory.addEntry('Original entry', ['original'], { nested: { value: 'original' } });
   if (expired) seededEntry.expiresAt = new Date('2000-01-01T00:00:00Z');
   try {
@@ -1734,7 +1734,8 @@ posix('guarded console legacy raw-name identity', () => {
       const before = await f.owners.readHeadSnapshot('head.yaml'); const save = jest.spyOn(manager, 'save'); const write = jest.spyOn(f.owners, 'updateOwnedHead');
       const edit = yaml.load((get.body as {content: string}).content) as Record<string, unknown>; edit.name = 'RD';
       const body = mode === 'display' ? {display_name: 'RD'} : mode === 'metadata' ? {metadata: {name: 'RD'}} : {content: yaml.dump(edit)};
-      await expect(service.updateElement(request(body, get.headers!.ETag), 'memories', 'rd')).rejects.toThrow('rename');
+      await expect(service.updateElement(request(body, get.headers!.ETag), 'memories', 'rd')).resolves.toMatchObject({
+        status: 422, body: {code: 'portfolio_rename_unsupported'} });
       expect(save).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled(); expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(before);
       const target = (await manager.findGuardedMemoryForUpdate('rd', USER))!; const state = target.memory.serialize();
       const direct = structuredClone(target.replacementBaseline); (direct.metadata as Record<string, unknown>).name = 'RD';
@@ -2104,7 +2105,7 @@ posix('guarded console existing-owner UPDATE', () => {
       const snapshot = await f.owners.readHeadSnapshot('head.yaml');
       const save = jest.spyOn(manager, 'save'); const write = jest.spyOn(f.owners, 'updateOwnedHead');
       await expect(store.update({userId: USER, type: 'memories', canonicalName: 'owned-memory', expectedVersion: 1,
-        expectedContentHash: before!.contentHash, displayName: 'Other name', now: new Date()})).rejects.toThrow('rename');
+        expectedContentHash: before!.contentHash, displayName: 'Other name', now: new Date()})).rejects.toBeInstanceOf(PortfolioElementRenameUnsupportedError);
       expect(save).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
       expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(snapshot);
     } finally {await f.cleanup();}
@@ -2324,7 +2325,7 @@ posix('guarded console existing-owner UPDATE', () => {
       const raw = await fs.readFile(path.join(f.tenantRoot, 'head.yaml'), 'utf8');
       const write = jest.spyOn(f.owners, 'updateOwnedHead');
       await expect(store.update({userId: USER, type: 'memories', canonicalName: 'owned-memory', expectedVersion: 1,
-        expectedContentHash: before!.contentHash, now: new Date(), metadata: {[field]: 'Changed identity'}})).rejects.toThrow(field === 'name' ? 'rename' : 'identity change');
+        expectedContentHash: before!.contentHash, now: new Date(), metadata: {[field]: 'Changed identity'}})).rejects.toThrow(field === 'name' ? 'Renaming portfolio elements is not supported' : 'identity change');
       expect(write).not.toHaveBeenCalled();
       expect(await fs.readFile(path.join(f.tenantRoot, 'head.yaml'), 'utf8')).toBe(raw);
       expect(store.getPendingGuardedUpdate(USER, 'owned-memory')).toBeUndefined();

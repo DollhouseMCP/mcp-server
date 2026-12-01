@@ -213,10 +213,11 @@ describe('ElementInstaller shared-pool integration', () => {
   describe('when sharedPoolInstaller is NOT provided', () => {
     it('falls back to existing per-user install path', async () => {
       const mockFileOps = createMockFileOps();
+      const writeDefinitionContent = jest.fn(async () => undefined);
 
       const installer = new ElementInstaller(createMockGitHubClient(), {
         portfolioManager: createMockPortfolioManager(),
-        managerLookup: createMockManagerLookup(),
+        managerLookup: { managerFor: () => ({ writeDefinitionContent }) } as unknown as ElementManagerLookup,
         unifiedIndexManager: createMockUnifiedIndexManager(),
         fileOperations: mockFileOps,
       });
@@ -224,7 +225,8 @@ describe('ElementInstaller shared-pool integration', () => {
       const result = await installer.installContent('library/personas/guides/test-persona.md');
 
       expect(result.success).toBe(true);
-      expect(mockFileOps.writeFile).toHaveBeenCalled();
+      expect(writeDefinitionContent).toHaveBeenCalled();
+      expect(mockFileOps.writeFile).not.toHaveBeenCalled();
     });
   });
 });

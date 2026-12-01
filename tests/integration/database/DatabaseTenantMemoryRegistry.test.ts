@@ -1,3 +1,5 @@
+import { PortfolioPullHandler } from '../../../src/handlers/PortfolioPullHandler.js';
+import { ElementType } from '../../../src/portfolio/types.js';
 /** Isolated required PostgreSQL composition proof, not live admission. */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -67,6 +69,45 @@ required('required PostgreSQL private tenant composition', () => {
     const [row] = await f.maintenance`SELECT mode FROM public.memory_backend_modes WHERE user_id=${f.userId}::uuid`;
     expect(row.mode).toBeNull(); phase('nullable-catalog', 'assertions-complete');
   });
+  it.each(['guarded', 'read_only'])('%s definition creates preserve the HEAD ordinary-save refusal', async mode => {
+    const f = await fixture(`definition-create-${mode}`);
+    await f.maintenance`INSERT INTO public.memory_backend_modes
+      (user_id,backend,protocol_version,profile,mode,generation)
+      VALUES (${f.userId}::uuid,'database',1,${guardedProfile},${mode},1)`;
+    const before = await f.snapshot();
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'pg-tenant-definition-'));
+    let deps!: ElementManagerDeps;
+    const root = admittedMemoryContainer(f.db, () => f.userId, directory, factory => incoming => {
+      deps = incoming; return factory.createAdmittedMemoryManager(incoming);
+    });
+    let registry: DatabaseTenantMemoryRegistry | undefined;
+    try {
+      root.manager();
+      registry = new DatabaseTenantMemoryRegistry({ db: f.db, getEffectiveTenant: () => f.userId,
+        createManagerDeps: (factory, resolver) => ({ ...deps, fileWatchService: undefined, storageLayerFactory: factory, getCurrentUserId: resolver }),
+        getAttribution: () => ({ contextRoot: 'owned-definition-test', sessionId: 'test-session', transport: 'http' }) });
+      const manager = await registry.resolve(registry.capture());
+      expect(manager.isGuardedHeadUpdateEnabled()).toBe(true);
+      const named = 'metadata:\n  name: new-memory\n  description: Reference\nentries: []\n';
+      const refusal = 'Dormant memory adapter supports unchanged-name UPDATE only';
+      await expect(manager.writeOrdinaryDefinitionContent(named, { kind: 'create', path: 'new-memory.yaml' })).rejects.toThrow(refusal);
+      for (const content of [named, 'metadata:\n  description: Reference\nentries: []\n']) {
+        const handler = new PortfolioPullHandler({ managerLookup: { managerFor: () => manager },
+          portfolioRepoManager: {}, githubIndexer: {}, portfolioManager: {}, indexManager: {}, syncComparer: {},
+          downloader: { downloadFromGitHub: async () => ({ content }) }, fileOperations: {}, tokenManager: {},
+        } as any);
+        await expect((handler as any).downloadAndSaveElement({ action: 'add', type: ElementType.MEMORY,
+          name: 'new-memory', path: 'memories/new-memory.yaml' }, 'owner', 'repo')).rejects.toThrow(refusal);
+        await expect((handler as any).downloadAndSaveElement({ action: 'update', type: ElementType.MEMORY,
+          name: f.name, path: 'memories/existing.yaml' }, 'owner', 'repo')).rejects.toThrow('Memory updates require the memory head contract');
+      }
+      expect(await f.snapshot()).toEqual(before);
+    } finally {
+      registry?.close();
+      try { await root.container.dispose(); } finally { await rm(directory, { recursive: true, force: true }); }
+    }
+  });
+
   it('constructs separate actual RLS-bound legacy and closed guarded managers while sharing same-tenant entries', async () => {
     const f = await fixture('mixed-tenants'); const before = await f.snapshot();
     await f.maintenance`INSERT INTO public.memory_backend_modes

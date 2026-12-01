@@ -1,3 +1,4 @@
+import { PortfolioElementRenameUnsupportedError } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
 import { describe, expect, it } from '@jest/globals';
 
 import {
@@ -753,6 +754,17 @@ describe('PortfolioModule', () => {
       status: 404,
       body: { code: 'portfolio_element_not_found' },
     });
+  });
+
+  it('maps rename refusal through the PATCH route to a distinct 422', async () => {
+    class RenameRefusingStore extends InMemoryPortfolioElementStore {
+      override async update(): Promise<never> { throw new PortfolioElementRenameUnsupportedError(); }
+    }
+    const { module } = moduleFixtureWithStore(new RenameRefusingStore([portfolioElement()]));
+    const update = findRoute(module.routes, ELEMENT_DETAIL_PATH, 'PATCH');
+    await expect(update.handler(consoleRequest({ params: { type: 'skills', name: REVIEW_HELPER_NAME },
+      headers: { 'if-match': REVIEW_HELPER_V3_ETAG }, body: { display_name: 'New Name', content: 'Unwritten edit' },
+    }))).resolves.toMatchObject({ status: 422, body: { code: 'portfolio_rename_unsupported', detail: 'Renaming portfolio elements is not supported.' } });
   });
 
   it('maps raced store version conflicts to precondition failures', async () => {

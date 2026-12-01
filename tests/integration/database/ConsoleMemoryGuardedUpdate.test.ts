@@ -19,7 +19,7 @@ import { ValidationRegistry } from '../../../src/services/validation/ValidationR
 import { ValidationService } from '../../../src/services/validation/ValidationService.js';
 import { TriggerValidationService } from '../../../src/services/validation/TriggerValidationService.js';
 import { ManagerBackedPortfolioElementStore } from '../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
-import { PortfolioElementVersionConflictError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
+import { PortfolioElementVersionConflictError, PortfolioElementRenameUnsupportedError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
 import { makeEquivalentFixture, type EquivalentFixture } from './fixtures/2905-equivalent-reconciliation-fixture.js';
 
 class ObservedManager extends MemoryManager {
@@ -104,6 +104,17 @@ function input(context: Context, contentHash: string | undefined) {
 }
 
 requiredDescribe('actual guarded console memory UPDATE with owned PostgreSQL', () => {
+  it('refuses guarded memory renames with the typed console error before dispatch', () => isolated('rename', async context => {
+    const { f, manager, store } = context;
+    const observed = await baseline(context);
+    const before = await f.snapshot();
+    const save = jest.spyOn(manager, 'saveForGuardedOperation');
+    await expect(store.update({ ...input(context, observed.contentHash), displayName: 'Other Memory', tags: ['unwritten'] }))
+      .rejects.toBeInstanceOf(PortfolioElementRenameUnsupportedError);
+    expect(save).not.toHaveBeenCalled();
+    expect(await f.snapshot()).toEqual(before);
+  }));
+
   it('commits the public update with preserved full fields and a matching response ETag without legacy writes', () => isolated('success', async context => {
     const { f, manager, layer, store, mark } = context;
     const raw = `${f.raw}\nunique_id: ${f.memoryId}\ninstructions: Preserve console instructions\nextensions:\n  nested:\n    evidence: preserved\n`;

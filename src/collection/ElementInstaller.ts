@@ -1,3 +1,4 @@
+import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 /**
  * Install AI customization elements from collection with source priority support
  * Supports all element types: personas, skills, templates, agents, memories, ensembles
@@ -24,7 +25,6 @@
 
 import * as path from 'node:path';
 import { type ElementManagerLookup, withMemoryManager } from '../elements/ElementManagerLookup.js';
-import { randomUUID } from 'node:crypto';
 import type { GitHubClient } from './GitHubClient.js';
 import type { IElementMetadata } from '../types/elements/IElement.js';
 import { validatePath, validateFilename, validateContentSize } from '../security/InputValidator.js';
@@ -32,6 +32,7 @@ import { SECURITY_LIMITS } from '../security/constants.js';
 import { ContentValidator } from '../security/contentValidator.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { SecurityError } from '../errors/SecurityError.js';
+import { SecureErrorHandler } from '../security/errorHandler.js';
 import {
   CollectionContentInvalidError,
   CollectionElementNotFoundError,
@@ -50,7 +51,6 @@ import type { UnifiedIndexManager } from '../portfolio/UnifiedIndexManager.js';
 import { logger } from '../utils/logger.js';
 import type { IFileOperationsService } from '../services/FileOperationsService.js';
 import type { ISharedPoolInstaller } from '../collection/shared-pool/ISharedPoolInstaller.js';
-import type { IStorageLayerFactory } from '../storage/IStorageLayerFactory.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
 import type { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryRegistry.js';
 import { selectNamedCandidate } from '../elements/base/ElementNameEvidence.js';
@@ -138,7 +138,7 @@ export class ElementInstaller {
     const bound = new ElementInstaller(this.githubClient, { portfolioManager: this.portfolioManager,
       managerLookup: withMemoryManager(this.managerLookup, () => operation.manager),
       unifiedIndexManager, fileOperations: this.fileOperations, sharedPoolInstaller: this.sharedPoolInstaller,
-      storageLayerFactory: this.storageLayerFactory, memoryRegistry: this.memoryRegistry });
+      memoryRegistry: this.memoryRegistry });
     bound.memoryOperation = Object.freeze({ provider, operation });
     return bound;
   }
@@ -185,16 +185,6 @@ export class ElementInstaller {
   // of writing to the user's per-user portfolio.
   private readonly sharedPoolInstaller?: ISharedPoolInstaller;
 
-  // Phase 4.5 follow-up: optional storage-layer factory. When present AND the
-  // factory produces a writable (database-backed) storage layer for the
-  // element type, installFromCollection writes through it instead of the
-  // legacy filesystem-only atomicWriteFile path. This closes the bug where
-  // `install_collection_content` succeeded at the filesystem level under
-  // DB-mode but never persisted to Postgres — meaning installs vanished on
-  // every container restart with tmpfs. Same correctness pattern as Phase H's
-  // CollectionIndexCache and CollectionIndexManager wiring.
-  private readonly storageLayerFactory?: IStorageLayerFactory;
-
   constructor(
     githubClient: GitHubClient,
     options: {
@@ -203,7 +193,6 @@ export class ElementInstaller {
       unifiedIndexManager?: UnifiedIndexManager;
       fileOperations?: IFileOperationsService;
       sharedPoolInstaller?: ISharedPoolInstaller;
-      storageLayerFactory?: IStorageLayerFactory;
       memoryRegistry?: DatabaseTenantMemoryRegistry;
     }
   ) {
@@ -228,7 +217,6 @@ export class ElementInstaller {
     // Initialize file operations service
     this.fileOperations = options.fileOperations;
     this.sharedPoolInstaller = options.sharedPoolInstaller;
-    this.storageLayerFactory = options.storageLayerFactory;
   }
 
   /**
@@ -316,7 +304,8 @@ export class ElementInstaller {
       elementName,
       elementType,
       collectionPath,
-      fallbackOnError
+      fallbackOnError,
+      force
     );
   }
 
@@ -390,7 +379,8 @@ export class ElementInstaller {
     elementName: string,
     elementType: ElementType,
     collectionPath: string,
-    fallbackOnError: boolean
+    fallbackOnError: boolean,
+    force = false
   ): Promise<InstallResult> {
     const errors: Array<{ source: ElementSource; error: Error }> = [];
 
@@ -400,19 +390,21 @@ export class ElementInstaller {
         elementName,
         elementType,
         collectionPath,
-        fallbackOnError
+        fallbackOnError,
+        force
       );
       this.assertMemoryOperation();
 
-      if (installResult.success) {
+      if (installResult.success || (!force && installResult.alreadyExists)) {
         installResult.source = source;
         installResult.message = `${installResult.message}\n\nSource: ${getSourceDisplayName(source)}`;
+        if (installResult.alreadyExists && errors.length > 0) {
+          installResult.message += `\n\nEarlier source failures:\n${this.formatSourceFailures(errors)}`;
+        }
         return installResult;
       }
 
-      if (installResult.error) {
-        errors.push(installResult.error);
-      }
+      errors.push(installResult.error ?? { source, error: new Error(installResult.message) });
     }
 
     // All sources failed
@@ -439,7 +431,8 @@ export class ElementInstaller {
     elementName: string,
     elementType: ElementType,
     collectionPath: string,
-    fallbackOnError: boolean
+    fallbackOnError: boolean,
+    force = false
   ): Promise<InstallResult & { error?: { source: ElementSource; error: Error } }> {
     // ENHANCEMENT (PR #1453): Log attempt to install from source
     logger.debug('Attempting installation from source', {
@@ -454,7 +447,8 @@ export class ElementInstaller {
         source,
         elementName,
         elementType,
-        collectionPath
+        collectionPath,
+        force
       );
       this.assertMemoryOperation();
 
@@ -552,6 +546,11 @@ export class ElementInstaller {
     return message;
   }
 
+  private formatSourceFailures(errors: Array<{ source: ElementSource; error: Error }>): string {
+    return errors.map(({ source, error }) =>
+      `  • ${getSourceDisplayName(source)}: ${SecureErrorHandler.sanitizeErrorMessage(error.message)}`).join('\n');
+  }
+
   /**
    * Create comprehensive error for when all sources fail
    * Extracted to reduce cognitive complexity
@@ -565,9 +564,7 @@ export class ElementInstaller {
   private createAllSourcesFailedError(
     errors: Array<{ source: ElementSource; error: Error }>
   ): Error {
-    const errorSummary = errors
-      .map(({ source, error }) => `  • ${getSourceDisplayName(source)}: ${error.message}`)
-      .join('\n');
+    const errorSummary = this.formatSourceFailures(errors);
 
     // ENHANCEMENT: Provide helpful next steps when all sources fail
     const suggestions = [
@@ -599,7 +596,8 @@ export class ElementInstaller {
     source: ElementSource,
     elementName: string,
     elementType: ElementType,
-    collectionPath: string
+    collectionPath: string,
+    force = false
   ): Promise<InstallResult> {
     switch (source) {
       case ElementSource.LOCAL:
@@ -610,7 +608,7 @@ export class ElementInstaller {
         };
 
       case ElementSource.GITHUB:
-        return await this.installFromGitHub(elementName, elementType);
+        return await this.installFromGitHub(elementName, elementType, force);
 
       case ElementSource.COLLECTION:
         return await this.installFromCollection(collectionPath);
@@ -647,7 +645,8 @@ export class ElementInstaller {
    */
   private async installFromGitHub(
     elementName: string,
-    elementType: ElementType
+    elementType: ElementType,
+    force = false
   ): Promise<InstallResult> {
     try {
       // ENHANCEMENT: Validate elementName before using it for filename generation
@@ -695,6 +694,12 @@ export class ElementInstaller {
         elementType,
         downloadUrl: match.entry.githubDownloadUrl
       });
+
+      // Capture the matched local definition before downloading, so force cannot replace a later edit.
+      this.assertMutationType(elementType);
+      const manager = this.managerLookup.managerFor(elementType);
+      const target = force ? await manager.findForUpdate(elementName) : undefined;
+      this.assertMemoryOperation();
 
       // Fetch content from GitHub
       const response = await fetch(match.entry.githubDownloadUrl);
@@ -746,7 +751,12 @@ export class ElementInstaller {
 
       // SECURITY: Atomic write
       this.assertMutationType(elementType);
-      await this.atomicWriteFile(localPath, sanitizedContent);
+      try {
+        await manager.writeDefinitionContent(sanitizedContent, target
+          ? { kind: 'replace', target } : { kind: 'create', path: filename });
+      } catch (error) {
+        return this.installCollisionResult(error, filename, metadata.name, force, { metadata, filename, elementType });
+      }
       this.assertMemoryOperation();
 
       // ENHANCEMENT (PR #1453): Log successful installation
@@ -782,6 +792,19 @@ export class ElementInstaller {
     }
   }
 
+  private installCollisionResult(error: unknown, filename: string, incomingName: string, force = false,
+    committed?: Pick<InstallResult, 'metadata' | 'filename' | 'elementType'>): InstallResult {
+    this.assertMemoryOperation();
+    if (error instanceof DefinitionCommittedReadbackError) return { success: true, message: `Warning: ${error.message}`, ...committed };
+    if (force) throw error;
+    const conflict = error as NodeJS.ErrnoException & { occupantName?: string };
+    if (conflict?.code !== 'EEXIST') throw error;
+    const detail = conflict.occupantName !== undefined && conflict.occupantName !== incomingName
+      ? `The destination is occupied by '${conflict.occupantName}'.` : 'The element has already been installed.';
+    return { success: false, alreadyExists: true,
+      message: `AI customization element already exists: ${filename}\n\n${detail}` };
+  }
+
   /**
    * Install element from collection (refactored from installContent)
    *
@@ -814,40 +837,13 @@ export class ElementInstaller {
     // FIX (SonarCloud L704): Remove unused elementDir variable
     const { filename, localPath } = this.prepareFilePath(sanitizedPath, elementType);
 
-    // SECURITY: Check if file already exists before any write operations
-    const existsResult = await this.checkFileExists(localPath, filename);
-    this.assertMemoryOperation();
-    if (existsResult) {
-      logger.debug('Element already exists in collection', {
-        filename,
-        elementType
-      });
-      return existsResult;
-    }
-
-    // STEP 4: ALL VALIDATION COMPLETE - NOW PERFORM ATOMIC WRITE OPERATION
-    //
-    // Phase 4.5 follow-up: when a storage-layer factory is injected AND it
-    // produces a writable (database-backed) layer for this element type,
-    // route the write through it. That hits the same code path as
-    // create_element and ensures the install actually lands in Postgres in
-    // DB mode. Without this, atomicWriteFile would write to the per-user
-    // portfolio directory only — which is typically tmpfs in containerized
-    // DB-mode deployments, so the install vanishes on every restart.
-    // Filesystem-mode deployments fall through to the legacy atomicWriteFile
-    // path (factory either absent or produces a non-writable layer).
     this.assertMutationType(elementType);
-    const persistedViaStorageLayer = await this.persistViaStorageLayerIfDbMode(
-      elementType,
-      metadata,
-      sanitizedContent,
-    );
-    this.assertMemoryOperation();
-    if (!persistedViaStorageLayer) {
-      this.assertMutationType(elementType);
-      await this.atomicWriteFile(localPath, sanitizedContent);
-      this.assertMemoryOperation();
+    try {
+      await this.managerLookup.managerFor(elementType).writeDefinitionContent(sanitizedContent, { kind: 'create', path: filename });
+    } catch (error) {
+      return this.installCollisionResult(error, filename, metadata.name, false, { metadata, filename, elementType });
     }
+    this.assertMemoryOperation();
 
     // ENHANCEMENT (PR #1453): Log successful installation
     logger.debug('Element installed successfully from collection', {
@@ -855,7 +851,7 @@ export class ElementInstaller {
       elementType,
       filename,
       localPath,
-      target: persistedViaStorageLayer ? 'storage-layer' : 'filesystem',
+      target: 'element-manager',
     });
 
     return {
@@ -970,72 +966,6 @@ export class ElementInstaller {
       metadata,
       content: sanitizedContent,
     };
-  }
-
-  /**
-   * Phase 4.5 follow-up: if a storage-layer factory is wired AND it produces
-   * a writable layer for this element type, persist the element through it
-   * (Postgres in DB mode). Returns true on success so the caller skips the
-   * filesystem fallback. Returns false when no factory is wired or when the
-   * layer isn't writable (filesystem mode) — the caller falls back to the
-   * legacy atomicWriteFile path.
-   */
-  private async persistViaStorageLayerIfDbMode(
-    elementType: ElementType,
-    metadata: IElementMetadata,
-    sanitizedContent: string,
-  ): Promise<boolean> {
-    if (!this.storageLayerFactory) {
-      return false;
-    }
-    const { isWritableStorageLayer } = await import('../storage/IStorageLayer.js');
-    this.assertMemoryOperation();
-    // FileStorageOptions are only used by the filesystem backend; the
-    // database backend ignores them. Pass sensible values so the filesystem
-    // path stays consistent if someone wires this through it.
-    const layer = this.storageLayerFactory.createForElement(elementType, {
-      elementDir: this.portfolioManager.getElementDir(elementType),
-      fileExtension: elementFileExtension(elementType),
-      scanCooldownMs: 0,
-    });
-    if (!isWritableStorageLayer(layer)) {
-      return false;
-    }
-    this.assertMutationType(elementType);
-    await layer.writeContent(
-      elementType,
-      metadata.name,
-      sanitizedContent,
-      {
-        author: metadata.author ?? '',
-        version: metadata.version ?? '1.0.0',
-        description: metadata.description,
-        tags: (metadata as { tags?: string[] }).tags ?? [],
-      },
-      {
-        exclusive: true,
-        elementLabel: this.singularElementLabel(elementType),
-      },
-    );
-    this.assertMemoryOperation();
-    return true;
-  }
-
-  /**
-   * Map element-type plural name to the human-readable singular for the
-   * "already exists" error message produced by writeContent's exclusive
-   * path. Memory → "Memory", personas → "Persona", etc.
-   */
-  private singularElementLabel(elementType: ElementType): string {
-    const singular: Record<string, string> = {
-      personas: 'Persona',
-      skills: 'Skill',
-      templates: 'Template',
-      agents: 'Agent',
-      memories: 'Memory',
-      ensembles: 'Ensemble',
-    };
-    return singular[elementType] ?? elementType;
   }
 
   /**
@@ -1216,28 +1146,6 @@ export class ElementInstaller {
     return { filename, localPath, elementDir };
   }
 
-  /**
-   * Check if file already exists
-   * Extracted from installFromCollection() to reduce cognitive complexity
-   *
-   * @param localPath - Local file path to check
-   * @param filename - Filename for error message
-   * @returns InstallResult if file exists, null otherwise
-   * @private
-   */
-  private async checkFileExists(localPath: string, filename: string): Promise<InstallResult | null> {
-    const exists = await this.fileOperations.exists(localPath);
-    this.assertMemoryOperation();
-    if (exists) {
-      return {
-        success: false,
-        message: `AI customization element already exists: ${filename}\n\nThe element has already been installed.`,
-        alreadyExists: true
-      };
-    }
-    // File doesn't exist, proceed with installation
-    return null;
-  }
 
   /**
    * Install AI customization element from the collection (backward compatible)
@@ -1319,54 +1227,6 @@ export class ElementInstaller {
           metadata,
           elementType,
         };
-    }
-  }
-
-  /**
-   * Atomic file write operation with guaranteed cleanup on failure
-   *
-   * SECURITY FIX: This method ensures that file writes are atomic and any
-   * failures during the write process will not leave partial or corrupted
-   * files on the filesystem. Uses temporary file + rename for atomicity.
-   *
-   * @param destination - Final destination path for the file
-   * @param content - Content to write to the file
-   * @throws Error if write operation fails (with guaranteed cleanup)
-   */
-  private async atomicWriteFile(destination: string, content: string): Promise<void> {
-    // Generate unique temporary file name to avoid collisions
-    const tempFile = `${destination}.tmp.${Date.now()}.${randomUUID()}`;
-
-    try {
-      // SECURITY: Write to temporary file first
-      // If this fails, no files are left on disk
-      this.assertMemoryOperation();
-      await this.fileOperations.writeFile(tempFile, content, {
-        source: 'ElementInstaller.atomicWriteFile'
-      });
-
-      // SECURITY: Atomic rename operation
-      // On most filesystems, rename is atomic - the file appears with complete content
-      // or doesn't appear at all. This prevents partial file corruption.
-      this.assertMemoryOperation();
-      await this.fileOperations.renameFile(tempFile, destination);
-      this.assertMemoryOperation();
-
-    } catch (error) {
-      // SECURITY: Guaranteed cleanup of temporary file on ANY failure
-      // This ensures no temporary files are left behind even if the
-      // rename operation fails after successful write
-      try {
-        await this.fileOperations.deleteFile(tempFile, undefined, {
-          source: 'ElementInstaller.atomicWriteFile.cleanup'
-        });
-      } catch {
-        // Ignore cleanup errors - the file may not exist if writeFile failed
-        // The original error is more important to propagate
-      }
-
-      // Re-throw the original error to maintain error handling semantics
-      throw error;
     }
   }
 

@@ -387,6 +387,9 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       basePersona.content
     );
 
+    cloned.extensions = structuredClone(basePersona.extensions);
+    basePersona.copyDefinitionExtensionsTo(cloned);
+
     // Set the ID
     cloned.id = uniqueId;
 
@@ -1659,6 +1662,10 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     return this.settle(() => {
       const personaData = data as PersonaMetadata;
       const metadata = this.toPersonaElementMetadata(personaData);
+      if (Array.isArray(metadata.triggers)) {
+        const triggers = this.triggerValidationService.validateTriggers(metadata.triggers, ElementType.PERSONA, metadata.name).validTriggers;
+        metadata.triggers = triggers.length ? triggers : undefined;
+      }
 
       if (!metadata.unique_id) {
         metadata.unique_id = generateUniqueId(metadata.name, metadata.author);
@@ -1746,10 +1753,11 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
 
       // Fix #909: Use SerializationService instead of manual YAML construction.
       // JSON schema preserves booleans and numbers; remove-both cleans null/undefined.
-      const personaContent = this.serializationService.createFrontmatter(metadata, body, {
+      const personaContent = this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+        ...element.persistedExtensionFields() }, body, {
         method: 'manual',
         schema: 'json',
-        cleanMetadata: true,
+        cleanMetadata: false,
         cleaningStrategy: 'remove-both',
         sortKeys: true
       });
@@ -1789,10 +1797,12 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       let metadata: PersonaMetadata;
       let instructions: string;
       let content: string;
+      let extensions: Record<string, unknown> | undefined;
 
       if (format === 'json' || format === 'yaml') {
         const parsed = JSON.parse(data) as Persona;
         metadata = parsed.metadata;
+        extensions = (parsed as unknown as { extensions?: Record<string, unknown> }).extensions;
         instructions = parsed.instructions || '';
         content = parsed.content || '';
       } else {
@@ -1804,10 +1814,11 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
         this.validateMetadataKeys(parsed.data);
 
         metadata = parsed.data as PersonaMetadata;
+        extensions = parsed.data.extensions;
         const bodyText = parsed.content;
 
         // Dual-field loading: detect v2 format (instructions in YAML frontmatter)
-        if (metadata.instructions) {
+        if (typeof metadata.instructions === 'string') {
           // v2 format: instructions from YAML, body text is content (reference material)
           instructions = metadata.instructions;
           content = bodyText;
@@ -1822,6 +1833,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       const elementMetadata = this.toPersonaElementMetadata(metadata);
       const element = this.createElement(elementMetadata, instructions);
       element.content = content;
+      element.importDefinitionExtensions(extensions);
       return element;
     });
   }
@@ -1830,6 +1842,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     // Use base element serialization for secure YAML generation
     // Pass instructions (behavioral directives) as the primary text
     const element = this.createElement(persona.metadata, persona.instructions);
+    persona.copyDefinitionExtensionsTo(element);
     element.content = persona.content;  // Preserve reference material
     return await this.serializeElement(element);
   }
@@ -1853,6 +1866,13 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
 
       return { allowed: true };
     });
+  }
+
+  protected override async beforeSourceSave(persona: PersonaElement): Promise<void> {
+    const candidate = new PersonaElement(structuredClone(persona.metadata), persona.instructions,
+      persona.filename, this.metadataService, persona.content);
+    candidate.extensions = structuredClone(persona.extensions);
+    await this.beforeSave(candidate);
   }
 
   protected override beforeSave(persona: PersonaElement): Promise<void> {

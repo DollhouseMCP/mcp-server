@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRealManagerSuite } from '../../../helpers/di-mocks.js';
 import { ManagerBackedPortfolioElementStore } from '../../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
-import { PortfolioElementUnreadableError, type IPortfolioElementStore } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
+import { PortfolioElementUnreadableError, PortfolioElementRenameUnsupportedError, type IPortfolioElementStore } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
 
 import { ContextTracker } from '../../../../src/security/encryption/ContextTracker.js';
 import {
@@ -806,7 +806,34 @@ describe('strict integration management', () => {
   }
 
   describe.each([false, true])('full edit protection (manager-backed: %s)', managerBacked => {
-    it.each(['description', 'tags', 'custom', 'gatekeeper', 'triggers', 'displayName'] as const)('preserves %s edits before no-op and regeneration', async field => {
+    it('handles authored display-name changes explicitly before regeneration', async () => {
+      const portfolioStore = generatedStore(managerBacked);
+      const f = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore });
+      await runAsUser(f.contextTracker, async () => {
+        await f.catalog.createSkill({ provider: 'gmail' });
+        const existing = await portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME);
+        if (!existing) throw new Error('Missing generated skill');
+        const update = portfolioStore.update({ userId: USER_ID, type: 'skills', canonicalName: GENERATED_SKILL_NAME,
+          expectedVersion: existing.version, expectedContentHash: existing.contentHash, displayName: 'My Helper', now: new Date(TIMESTAMP) });
+        if (managerBacked) {
+          await expect(update).rejects.toBeInstanceOf(PortfolioElementRenameUnsupportedError);
+          expect(await portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME)).toEqual(existing);
+        } else {
+          await expect(update).resolves.toMatchObject({ displayName: 'My Helper' });
+        }
+        // Existing renamed/authored skills still receive regeneration protection.
+        const seeded = await portfolioStore.create({ userId: USER_ID, type: 'skills', name: 'my-helper', displayName: 'My Helper',
+          metadata: existing.metadata, content: existing.content, tags: existing.tags, now: new Date(TIMESTAMP) });
+        const before = await portfolioStore.findByName(USER_ID, 'skills', seeded.canonicalName);
+        for (const specHash of [SPEC_HASH, 'b'.repeat(64)]) {
+          await f.specStore.upsert({ descriptorId: DESCRIPTOR_ID, spec: openApiSpec(), specHash, createdAt: new Date(TIMESTAMP), updatedAt: new Date(TIMESTAMP) });
+          await expect(f.catalog.updateSkill({ provider: 'gmail', skillName: seeded.canonicalName })).rejects.toThrow('different skill_name');
+          expect(await portfolioStore.findByName(USER_ID, 'skills', seeded.canonicalName)).toEqual(before);
+        }
+      });
+    });
+
+    it.each(['description', 'tags', 'custom', 'gatekeeper', 'triggers'] as const)('preserves %s edits before no-op and regeneration', async field => {
       const portfolioStore = generatedStore(managerBacked);
       const f = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore });
       await runAsUser(f.contextTracker, async () => {
@@ -822,7 +849,7 @@ describe('strict integration management', () => {
         const edited = await portfolioStore.update({ userId: USER_ID, type: 'skills', canonicalName: GENERATED_SKILL_NAME,
           expectedVersion: existing.version, expectedContentHash: existing.contentHash, metadata,
           ...(field === 'tags' ? { tags: ['my-tag'] } : {}),
-          ...(field === 'displayName' ? { displayName: 'My Helper' } : {}), now: new Date(TIMESTAMP) });
+          now: new Date(TIMESTAMP) });
         if (!edited) throw new Error('Missing edited skill');
         const target = edited.canonicalName;
         const before = await portfolioStore.findByName(USER_ID, 'skills', target);
@@ -934,9 +961,9 @@ describe('strict integration management', () => {
       let enter!: () => void; let release!: () => void;
       const entered = new Promise<void>(resolve => { enter = resolve; });
       const barrier = new Promise<void>(resolve => { release = resolve; });
-      const originalImport = suite.skillManager.importElement.bind(suite.skillManager);
-      const spy = jest.spyOn(suite.skillManager, 'importElement').mockImplementationOnce(async (...args) => {
-        enter(); await barrier; return originalImport(...args);
+      const originalWrite = suite.skillManager.writeOrdinaryDefinitionContent.bind(suite.skillManager);
+      const spy = jest.spyOn(suite.skillManager, 'writeOrdinaryDefinitionContent').mockImplementationOnce(async (...args) => {
+        enter(); await barrier; return originalWrite(...args);
       });
       const pending = f.catalog.updateSkill({ provider: 'gmail' });
       await entered; // Store has already accepted the old expectedContentHash.

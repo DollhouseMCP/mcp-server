@@ -183,6 +183,17 @@ export interface MemorySearchOptions {
  * - Preserve "pinned" memories regardless of age
  */
 export class Memory extends BaseElement implements IElement {
+  public override definitionExtensionsForWrite(): Record<string, unknown> | undefined {
+    return super.definitionExtensionsForWrite() ?? structuredClone(this.extensions);
+  }
+
+  protected override effectiveExtensionsOnImport(
+    incoming: Record<string, unknown> | undefined,
+    defaults: Record<string, unknown>
+  ): Record<string, unknown> {
+    return incoming ?? { ...defaults };
+  }
+
   // instructions inherited from BaseElement (v2.0 dual-field architecture)
   // content: overridden below with a custom getter that returns formatted entries
 
@@ -581,6 +592,7 @@ export class Memory extends BaseElement implements IElement {
     candidate.version = this.version;
     candidate.metadata = { ...this.metadata };
     candidate.extensions = { ...this.extensions };
+    this.copyDefinitionExtensionsTo(candidate);
     candidate.instructions = this.instructions;
     candidate.entries = new Map(this.entries);
     candidate.maxEntries = this.maxEntries;
@@ -631,6 +643,7 @@ export class Memory extends BaseElement implements IElement {
     this.version = configured.version;
     this.metadata = structuredClone(configured.metadata);
     this.extensions = structuredClone(configured.extensions);
+    configured.copyDefinitionExtensionsTo(this);
     this.entries = structuredClone(configured.entries);
     this.instructions = typeof instructions === 'string' ? instructions : '';
     this.maxEntries = configured.maxEntries;
@@ -647,6 +660,7 @@ export class Memory extends BaseElement implements IElement {
     copy.version = this.version;
     copy.metadata = structuredClone(this.metadata);
     copy.extensions = structuredClone(this.extensions);
+    this.copyDefinitionExtensionsTo(copy);
     copy.instructions = this.instructions;
     const entries = structuredClone(this.entries);
     if (preview) copy.entries = entries;
@@ -1397,7 +1411,7 @@ export class Memory extends BaseElement implements IElement {
           logger.warn(`Invalid onFull policy for memory '${this.metadata.name}'; using 'error' to preserve entries`);
         }
       }
-      this.extensions = parsed.extensions || {};
+      this.importDefinitionExtensions(parsed.extensions);
       this.maxEntries = Math.min((this.metadata as MemoryMetadata).maxEntries || MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT,
         MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT);
 

@@ -1,3 +1,5 @@
+import { DefinitionIdentityChangeError } from './DefinitionIdentityChangeError.js';
+import { foldedNameKey, slugNameKey } from '../../storage/ElementNameKeys.js';
 import { storageReferenceFromPath } from '../../storage/StorageReference.js';
 /**
  * BaseElementManager - Abstract base class for all element managers
@@ -42,6 +44,8 @@ import type { FileLockManager } from '../../security/fileLockManager.js';
 import { assertUnsanitizedReference } from '../../security/InputValidator.js';
 import type { LRUCache } from '../../cache/LRUCache.js';
 import * as path from 'node:path';
+import { DefinitionCommittedReadbackError } from './DefinitionCommittedReadbackError.js';
+import { SECURITY_LIMITS } from '../../security/constants.js';
 import { SecureYamlParser } from '../../security/secureYamlParser.js';
 import { PathValidator } from '../../security/pathValidator.js';
 import type { ElementEventDispatcher, ElementEventPayload } from '../../events/ElementEventDispatcher.js';
@@ -74,7 +78,7 @@ import type { MetadataService } from '../../services/MetadataService.js';
 import { type CachePublicationLease, ElementCache } from './ElementCache.js';
 import { ElementEventCoordinator } from './ElementEventCoordinator.js';
 import { ElementLoader } from './ElementLoader.js';
-import { ElementPersister } from './ElementPersister.js';
+import { ElementPersister, type DefinitionSourceFrame } from './ElementPersister.js';
 import { ElementListOperations } from './ElementListOperations.js';
 import { ElementResolver, type CallerTextKind, type ResolvedDefinition } from './ElementResolver.js';
 import { requireCompleteCollection, type CollectionReport } from './CollectionReport.js';
@@ -94,9 +98,14 @@ export type BackupServiceProvider = () => BackupService | undefined;
 export interface ElementUpdateTarget<T extends IElement> {
   readonly element: T;
   readonly content?: string;
+  readonly modifiedAt?: Date;
   readonly path: string;
   readonly options: ElementSaveOptions;
 }
+
+export type ElementDefinitionWrite<T extends IElement> =
+  | { readonly kind: 'create'; readonly path?: string }
+  | { readonly kind: 'replace'; readonly target: ElementUpdateTarget<T> };
 
 export interface BaseElementManagerOptions {
   elementDirOverride?: string;
@@ -409,6 +418,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       scanEvicting: () => this._listOps.scanEvicting(),
       serializeElement: (el: T) => this.serializeElement(el),
       validateSerializedContent: (c: string) => this.validateSerializedContent(c),
+      beforeSourceSave: (el: T, fp: string) => this.beforeSourceSave(el, fp),
       beforeSave: (el: T, fp: string) => this.beforeSave ? this.beforeSave(el, fp) : Promise.resolve(),
       afterSave: (el: T, fp: string) => this.afterSave ? this.afterSave(el, fp) : Promise.resolve(),
       afterDelete: (fp: string, displayName?: string) => this.afterDelete ? this.afterDelete(fp, displayName) : Promise.resolve(),
@@ -543,7 +553,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   }
 
   /** Complete hydration of exact snapshot bytes; intentionally no read/cache publication. */
-  protected hydrateDefinitionFromContent(content: string, relativePath: string, options?: { suppressLoadPolicy?: boolean; quietMemory?: boolean }): Promise<T> {
+  protected hydrateDefinitionFromContent(content: string, relativePath: string, options?: { captureReadSnapshot?: boolean; suppressLoadPolicy?: boolean; quietMemory?: boolean }): Promise<T> {
     return this._loader.hydrateDefinitionFromContent(content, relativePath, options);
   }
 
@@ -551,12 +561,120 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return this._persister.save(element, filePath, options);
   }
 
+  /** Validation serialization is never the source publication payload. */
+  protected async validateDefinitionSource(content: string, reference = ''): Promise<T> {
+    const frame = this.definitionSourceFrame(content);
+    const raw = this._persister.validateSourceContent(content, frame);
+    this.validateSourceMetadata(raw);
+    const element = await this.hydrateDefinitionFromContent(content, reference, {
+      captureReadSnapshot: false, suppressLoadPolicy: true,
+    });
+    this.validateSerializedContent(await this.serializeElement(element));
+    return element;
+  }
+
+  protected definitionSourceFrame(content: string): DefinitionSourceFrame {
+    if (content.length > 1024 * 1024) throw new Error('Definition source exceeds maximum size');
+    return { metadata: SecureYamlParser.safeMatter(content, undefined, {
+      contentContext: ELEMENT_TYPE_TO_CONTEXT[this.elementType],
+    }).matter, maxSourceLength: 1024 * 1024, maxMetadataLength: SECURITY_LIMITS.MAX_YAML_LENGTH };
+  }
+
+  private hasAuthoredSourceName(content: string): boolean {
+    const name = this.sourceDefinitionName(this.parseContent(content).data);
+    return typeof name === 'string' && name.trim().length > 0;
+  }
+
+  protected sourceDefinitionName(data: Record<string, unknown>): unknown { return data.name; }
+
+  protected supportsSourcePublication(): boolean { return true; }
+
+  /** Parse stored definition bytes using this type's loader format rules. */
+  parseDefinitionContent(content: string): { data: Record<string, unknown>; content: string } {
+    return this.parseContent(content);
+  }
+
+
+  protected validateSourceMetadata(_raw: Record<string, unknown>): void { /* Type-specific controls. */ }
+
+  /** Preserve accepted source bytes under the same create/replace guards as ordinary writes. */
+  async writeDefinitionContent(content: string, write: ElementDefinitionWrite<T>): Promise<T> {
+    const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
+    const element = await this.validateDefinitionSource(content, reference);
+    if (!this.supportsSourcePublication() || !this.hasAuthoredSourceName(content)) {
+      return this.writeOrdinaryDefinitionContent(content, write);
+    }
+    const locator = await this.writeGuardedDefinition(element, write,
+      (filePath, options) => this.saveDefinitionSource(element, filePath, content, options));
+    try {
+      const returned = await this.hydrateDefinitionFromContent(content, locator, { suppressLoadPolicy: true });
+      return Object.assign(returned, { filePath: locator, filename: path.basename(locator) });
+    } catch (cause) { throw new DefinitionCommittedReadbackError(locator, cause); }
+  }
+
+  /** Console definitions retain ordinary hooks and serialized publication. */
+  async writeOrdinaryDefinitionContent(content: string, write: ElementDefinitionWrite<T>): Promise<T> {
+    const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
+    const element = await this.hydrateDefinitionFromContent(content, reference, {
+      captureReadSnapshot: false, suppressLoadPolicy: true,
+    });
+    if (!this.hasAuthoredSourceName(content)) {
+      if (write.kind === 'replace') element.metadata.name = write.target.element.metadata.name;
+      else if (write.path) element.metadata.name = this.extractNameFromPath(write.path);
+    }
+    await this.writeGuardedDefinition(element, write, (filePath, options) => this.save(element, filePath, options));
+    return element;
+  }
+
+  private async writeGuardedDefinition<R>(element: T, write: ElementDefinitionWrite<T>,
+    publish: (filePath: string, options?: ElementSaveOptions) => Promise<R>): Promise<R> {
+    if (write.kind === 'create') {
+      return this.withNewElementClaim(element, () => publish(write.path ?? this.getElementFilename(element.metadata.name), { exclusive: true }));
+    }
+    const { target } = write;
+    if (element.metadata.name !== target.element.metadata.name) {
+      throw new DefinitionIdentityChangeError(target.element.metadata.name, element.metadata.name);
+    }
+    if (!target.options.expectedFileSnapshot && !target.options.expectedIdentity) {
+      throw new Error('Definition replacement requires an observed storage snapshot');
+    }
+    return publish(target.path, target.options);
+  }
+
+  protected async saveDefinitionSource(element: T, filePath: string, content: string, options?: ElementSaveOptions): Promise<string> {
+    return this._persister.saveSource(element, filePath, content, options);
+  }
+
+  protected beforeSourceSave(_element: T, _filePath: string): Promise<void> { return Promise.resolve(); }
+
+  /** Claim a selector-equivalent name until exclusive publication completes. */
+  protected async saveNewElement(element: T, filePath: string): Promise<void> {
+    await this.withNewElementClaim(element, () => this.save(element, filePath, { exclusive: true }));
+  }
+
+  private async withNewElementClaim<R>(element: T, publish: () => Promise<R>): Promise<R> {
+    const keys = [...new Set([foldedNameKey(element.metadata.name), slugNameKey(element.metadata.name)])]
+      .sort((left, right) => {
+        if (left < right) return -1;
+        return left > right ? 1 : 0;
+      }).map(key => JSON.stringify([this.elementDir, this.getCacheNamespace(), this.elementType, key]));
+    const withKeys = (index: number, operation: () => Promise<R>): Promise<R> => index === keys.length
+      ? operation() : this.fileLockManager.withNameLock(keys[index], () => withKeys(index + 1, operation));
+    return withKeys(0, async () => {
+      const occupant = await this.nameTakenBy(element.metadata.name);
+      if (occupant !== undefined) {
+        throw Object.assign(new Error(`Element '${occupant}' already exists`), { code: 'EEXIST', occupantName: occupant });
+      }
+      return publish();
+    });
+  }
+
   /** Resolve once so an update cannot silently insert or retarget a replacement row. */
   async findForUpdate(name: string): Promise<ElementUpdateTarget<T> | undefined> {
     const target = await this._persister.resolveUpdateTarget(name);
     if (!target) return undefined;
     try {
-      const element = await this._loader.loadDefinitionFromContent(target.content, target.path);
+      const element = await this._loader.hydrateDefinitionFromContent(target.content, target.path, { suppressLoadPolicy: true });
       // A target read outside the index is accepted by the same rule as a direct load by name.
       return element && acceptsDirectDefinition(name, target.path, element.metadata.name, n => this.getElementFilename(n),
         callerNamesOf(this.storageLayer, name)) ? { element, ...target } : undefined;
@@ -738,7 +856,12 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   protected afterActiveReferenceLookup(_element: T): Promise<void> { return Promise.resolve(); }
 
   async listSummaries(options?: { includePublic?: boolean }): Promise<ElementIndexEntry[]> {
-    return this._listOps.listSummaries(options);
+    return requireCompleteCollection(await this.summaryReport(options));
+  }
+
+  /** Fresh metadata survivors and failures without loading definitions or presentation hooks. */
+  summaryReport(options?: { includePublic?: boolean }): Promise<CollectionReport<ElementIndexEntry>> {
+    return this._listOps.summaryReport(options);
   }
 
 
@@ -1494,6 +1617,12 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
    * Subclasses implement format-specific export logic.
    */
   abstract exportElement(element: T, format?: 'json' | 'yaml' | 'markdown'): Promise<string>;
+
+  /** Read stored bytes by the identity already attached to this element; never select again by name. */
+  async readDefinitionContent(element: T): Promise<string> {
+    const reference = this.storageReferenceOf(element);
+    return this.classifiedRead(reference, () => this.storageLayer.readContent(reference));
+  }
 
   /**
    * The storage reference the cache attached when this element was resolved: a relative path on

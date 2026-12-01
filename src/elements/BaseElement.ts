@@ -90,6 +90,79 @@ export abstract class BaseElement implements IElement {
   // Features
   public references?: Reference[];
   public extensions?: Record<string, any>;
+
+  private definitionExtensions?: Record<string, unknown>;
+  private runtimeExtensionDefaults?: Record<string, unknown>;
+
+  /** Capture authored data independently; constructor/computed values retain runtime authority. */
+  public importDefinitionExtensions(value: unknown): void {
+    this.runtimeExtensionDefaults ??= { ...this.extensions };
+    const incoming = value && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown> : undefined;
+    const runtime = Object.fromEntries(Object.entries(this.extensions ?? {}).filter(([key]) =>
+      Object.hasOwn(this.runtimeExtensionDefaults!, key) || !Object.hasOwn(this.definitionExtensions ?? {}, key)));
+    this.definitionExtensions = incoming === undefined ? undefined : structuredClone(incoming);
+    this.extensions = this.effectiveExtensionsOnImport(incoming, this.runtimeExtensionDefaults, runtime);
+    delete (this.metadata as IElementMetadata & { extensions?: unknown }).extensions;
+  }
+
+  /** Type-owned runtime policy, separate from the exact authored record. */
+  protected effectiveExtensionsOnImport(
+    incoming: Record<string, unknown> | undefined,
+    defaults: Record<string, unknown>,
+    runtime: Record<string, unknown>
+  ): Record<string, unknown> {
+    return { ...incoming, ...defaults, ...runtime, ...this.computedExtensionFields() };
+  }
+
+  /** Computed authority must not depend on when the first import happened. */
+  protected computedExtensionFields(): Record<string, unknown> {
+    return {};
+  }
+
+  /** Carry authored provenance through detached persistence/runtime copies. */
+  public copyDefinitionExtensionsTo(target: BaseElement): void {
+    target.definitionExtensions = this.definitionExtensions === undefined ? undefined : structuredClone(this.definitionExtensions);
+    target.runtimeExtensionDefaults = this.runtimeExtensionDefaults && { ...this.runtimeExtensionDefaults };
+  }
+
+  /** Internal state is not a definition import, even when it uses the JSON deserializer. */
+  public deserializeRuntimeState(data: string, source: BaseElement = this, options?: { suppressLoadPolicy?: boolean }): void {
+    const authored = source.definitionExtensions;
+    const defaults = source.runtimeExtensionDefaults;
+    const effective = source.extensions;
+    try {
+      this.deserialize(data, options);
+    } finally {
+      this.definitionExtensions = authored === undefined ? undefined : structuredClone(authored);
+      this.runtimeExtensionDefaults = defaults && { ...defaults };
+      this.extensions = source === this ? effective : structuredClone(effective);
+    }
+  }
+
+  /** Emit exactly the authored record, preserving empty versus absent. */
+  public persistedExtensionFields(): { extensions?: Record<string, unknown> } {
+    return this.definitionExtensions === undefined ? {} : { extensions: structuredClone(this.definitionExtensions) };
+  }
+
+  /** Project a public export without promoting runtime extension state to authored data. */
+  public definitionExportData(data: Record<string, unknown> = {}): Record<string, unknown> & { metadata: IElementMetadata } {
+    const fields = { ...data };
+    delete fields.extensions;
+    const metadata: IElementMetadata & { extensions?: unknown } = { ...this.metadata };
+    delete metadata.extensions;
+    const authored = this.persistedExtensionFields();
+    return { ...fields, ...this.definitionTextFields(), metadata: { ...metadata, ...authored }, ...authored };
+  }
+
+  /** Types opt in only to authored text, never a derived display getter. */
+  protected definitionTextFields(): Record<string, unknown> { return {}; }
+
+  /** One definition-write base for serializers and definition-level extension edits. */
+  public definitionExtensionsForWrite(): Record<string, unknown> | undefined {
+    return this.persistedExtensionFields().extensions;
+  }
+
   public ratings?: ElementRatings;
   
   // Internal state
@@ -435,7 +508,7 @@ export abstract class BaseElement implements IElement {
    * Default deserialization from JSON.
    * Subclasses can override for custom formats.
    */
-  public deserialize(data: string): void {
+  public deserialize(data: string, _options?: { suppressLoadPolicy?: boolean }): void {
     try {
       // Normalize Unicode input before parsing
       const validationResult = UnicodeValidator.normalize(data);
@@ -452,7 +525,7 @@ export abstract class BaseElement implements IElement {
       this.version = normalizeVersion(String(parsed.version ?? '1.0.0'));
       this.metadata = { ...parsed.metadata, name: this.identityName(parsed.metadata.name, parsed.type) };
       this.references = parsed.references || [];
-      this.extensions = parsed.extensions || {};
+      this.importDefinitionExtensions(parsed.extensions);
       this.ratings = parsed.ratings;
       
       this._isDirty = false;

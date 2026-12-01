@@ -1,3 +1,4 @@
+import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 /**
  * PortfolioSyncManager - Handles synchronization between local and GitHub portfolios
  * 
@@ -27,6 +28,9 @@ import { PortfolioElementAdapter } from '../tools/portfolio/PortfolioElementAdap
 import { IFileOperationsService, isAbsentPathError } from '../services/FileOperationsService.js';
 import { elementReadFailure } from '../elements/base/ElementReadError.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
+import { withMemoryManager, type ElementManagerLookup } from '../elements/ElementManagerLookup.js';
+import type { BaseElementManager, ElementUpdateTarget } from '../elements/base/BaseElementManager.js';
+import type { IElement } from '../types/elements/IElement.js';
 import type { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryRegistry.js';
 
 export interface SyncOperation {
@@ -100,16 +104,8 @@ export interface PortfolioSyncManagerDependencies {
   indexer: GitHubPortfolioIndexer;
   fileOperations: IFileOperationsService;
   tokenManager: TokenManager;
-  /**
-   * Phase 4.5 follow-up: optional storage-layer factory. When present AND
-   * the factory produces a writable (database-backed) layer for the element
-   * type, `downloadElement` writes through it instead of the legacy
-   * filesystem-only path. Closes the bug where DB-mode sync downloads
-   * landed on tmpfs and vanished on restart. Same correctness pattern as
-   * the ElementInstaller and PortfolioPullHandler fixes.
-   */
   memoryRegistry?: DatabaseTenantMemoryRegistry;
-  storageLayerFactory?: import('../storage/IStorageLayerFactory.js').IStorageLayerFactory;
+  managerLookup: ElementManagerLookup;
 }
 
 export class PortfolioSyncManager {
@@ -123,7 +119,7 @@ export class PortfolioSyncManager {
     provider.assertOperation(operation);
     const bound = new PortfolioSyncManager({ configManager: this.configManager, portfolioManager: this.portfolioManager,
       portfolioRepoManager: this.repoManager, indexer: this.indexer, fileOperations: this.fileOperations,
-      tokenManager: this.tokenManager, storageLayerFactory: this.storageLayerFactory, memoryRegistry: this.memoryRegistry });
+      tokenManager: this.tokenManager, managerLookup: withMemoryManager(this.managerLookup, () => operation.manager), memoryRegistry: this.memoryRegistry });
     bound.memoryOperation = Object.freeze({ provider, operation });
     return bound;
   }
@@ -152,7 +148,7 @@ export class PortfolioSyncManager {
   private readonly indexer: GitHubPortfolioIndexer;
   private readonly fileOperations: IFileOperationsService;
   private readonly tokenManager: TokenManager;
-  private readonly storageLayerFactory?: import('../storage/IStorageLayerFactory.js').IStorageLayerFactory;
+  private readonly managerLookup: ElementManagerLookup;
 
   constructor(dependencies: PortfolioSyncManagerDependencies) {
     this.configManager = dependencies.configManager;
@@ -161,7 +157,7 @@ export class PortfolioSyncManager {
     this.indexer = dependencies.indexer;
     this.fileOperations = dependencies.fileOperations;
     this.tokenManager = dependencies.tokenManager;
-    this.storageLayerFactory = dependencies.storageLayerFactory;
+    this.managerLookup = dependencies.managerLookup;
     this.memoryRegistry = dependencies.memoryRegistry;
   }
   
@@ -380,8 +376,9 @@ export class PortfolioSyncManager {
         return this.buildRemoteElementNotFoundResult(elementName, elementType, entries);
       }
 
-      const localPath = this.portfolioManager.getElementPath(elementType, `${elementName}.md`);
-      const localContent = await this.readLocalElementContent(localPath, 'PortfolioSyncManager.downloadElement');
+      const manager = this.managerLookup.managerFor(elementType);
+      const target = await this.readLocalElementContent(manager, entry.name);
+      const localContent = target?.content ?? null;
       this.assertMemoryOperation();
       const remoteContent = await this.fetchRemoteElementContent(entry.downloadUrl, token);
       this.assertMemoryOperation();
@@ -390,11 +387,11 @@ export class PortfolioSyncManager {
         return securityFailure;
       }
 
-      const conflictResult = await this.resolveDownloadConflict({
+      const conflictResult = this.resolveDownloadConflict({
         elementName,
         elementType,
-        localPath,
         localContent,
+        localModified: target?.modifiedAt ?? new Date(target?.element.metadata.modified ?? 0),
         remoteContent,
         entry,
         config,
@@ -405,19 +402,14 @@ export class PortfolioSyncManager {
         return conflictResult;
       }
 
-      const persistedViaStorageLayer = await this.persistDownloadedElement(
-        elementName,
-        elementType,
-        localPath,
-        remoteContent
-      );
+      await this.persistDownloadedElement(manager, elementType, remoteContent, target, entry.path);
       this.assertMemoryOperation();
 
       logger.info('Element downloaded from GitHub', {
         element: elementName,
         type: elementType,
         version: entry.version,
-        target: persistedViaStorageLayer ? 'storage-layer' : 'filesystem',
+        target: 'element-manager',
       });
       
       return {
@@ -426,6 +418,10 @@ export class PortfolioSyncManager {
       };
       
     } catch (error) {
+      if (error instanceof DefinitionCommittedReadbackError) {
+        this.assertMemoryOperation();
+        return { success: true, message: `Warning: ${error.message}` };
+      }
       if (this.memoryOperation) throw error;
       return {
         success: false,
@@ -485,14 +481,12 @@ export class PortfolioSyncManager {
     };
   }
 
-  private async readLocalElementContent(localPath: string, source: string): Promise<string | null> {
-    try {
-      return await this.fileOperations.readFile(localPath, { source });
-    } catch (cause) {
-      this.assertMemoryOperation();
-      if (isAbsentPathError(cause)) return null;
-      throw elementReadFailure(cause, path.basename(localPath));
-    }
+  private readLocalElementContent(manager: BaseElementManager<IElement>, name: string): Promise<ElementUpdateTarget<IElement> | undefined> {
+    return manager.findForUpdate(name).catch(cause => {
+      const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ECONTENTCONFLICT' || code === 'ESTALE') throw cause;
+      throw elementReadFailure(cause, path.basename(name));
+    });
   }
 
   private async fetchRemoteElementContent(downloadUrl: string, token: string): Promise<string> {
@@ -520,17 +514,17 @@ export class PortfolioSyncManager {
     };
   }
 
-  private async resolveDownloadConflict(args: {
+  private resolveDownloadConflict(args: {
     elementName: string;
     elementType: ElementType;
-    localPath: string;
     localContent: string | null;
+    localModified: Date;
     remoteContent: string;
     entry: GitHubIndexEntry;
     config: DollhouseConfig;
     force?: boolean;
-  }): Promise<SyncResult | null> {
-    const { elementName, elementType, localPath, localContent, remoteContent, entry, config, force } = args;
+  }): SyncResult | null {
+    const { elementName, elementType, localContent, localModified, remoteContent, entry, config, force } = args;
     if (!localContent) {
       return null;
     }
@@ -545,7 +539,7 @@ export class PortfolioSyncManager {
 
     const diff = this.generateDiff(localContent, remoteContent);
     this.assertMemoryOperation();
-    const conflictInfo = await this.buildConflictInfo(elementName, elementType, localPath, localContent, entry);
+    const conflictInfo = this.buildConflictInfo(elementName, elementType, localContent, entry, localModified);
     this.assertMemoryOperation();
     logger.warn('Sync conflict detected', { element: elementName, type: elementType, conflict: conflictInfo });
     return {
@@ -557,35 +551,14 @@ export class PortfolioSyncManager {
   }
 
   private async persistDownloadedElement(
-    elementName: string,
-    elementType: ElementType,
-    localPath: string,
-    remoteContent: string
-  ): Promise<boolean> {
-    const { persistElementViaFactory } = await import('../storage/persistElementViaFactory.js');
-    this.assertMemoryOperation();
-    const elementDir = path.dirname(localPath);
+    manager: BaseElementManager<IElement>, elementType: ElementType, remoteContent: string,
+    target: ElementUpdateTarget<IElement> | undefined, remotePath: string,
+  ): Promise<void> {
     this.assertMutationType(elementType, 'download');
-    const persistedViaStorageLayer = await persistElementViaFactory(
-      this.storageLayerFactory,
-      elementType,
-      elementName,
-      remoteContent,
-      { elementDir, fileExtension: path.extname(localPath) || '.md', scanCooldownMs: 0 },
-      { exclusive: false },
-    );
+    await manager.writeDefinitionContent(remoteContent, target ? { kind: 'replace', target } : { kind: 'create', path: path.basename(remotePath) });
     this.assertMemoryOperation();
-
-    if (!persistedViaStorageLayer) {
-      this.assertMutationType(elementType, 'download');
-      await this.fileOperations.createDirectory(elementDir);
-      this.assertMemoryOperation();
-      await this.fileOperations.writeFile(localPath, remoteContent, { source: 'PortfolioSyncManager.downloadElement' });
-    this.assertMemoryOperation();
-    }
-    return persistedViaStorageLayer;
   }
-  
+
   /**
    * Upload a specific element to GitHub
    */
@@ -1212,23 +1185,14 @@ export class PortfolioSyncManager {
   /**
    * Build conflict metadata for UX/logging
    */
-  private async buildConflictInfo(
+  private buildConflictInfo(
     elementName: string,
     elementType: ElementType,
-    localPath: string,
     localContent: string,
-    remoteEntry: GitHubIndexEntry
-  ): Promise<ConflictInfo> {
+    remoteEntry: GitHubIndexEntry,
+    localModified: Date,
+  ): ConflictInfo {
     const localMeta = this.extractMetadata(localContent);
-    let localModified: Date;
-    try {
-      const stats = await this.fileOperations.stat(localPath);
-      this.assertMemoryOperation();
-      localModified = stats.mtime;
-    } catch (cause) {
-      this.assertMemoryOperation();
-      throw elementReadFailure(cause, path.basename(localPath));
-    }
 
     const remoteModified = remoteEntry.lastModified ? new Date(remoteEntry.lastModified) : new Date();
 

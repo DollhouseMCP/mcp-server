@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import * as path from 'path';
 
 // Create mock functions first
+const mockLink = jest.fn<() => Promise<void>>();
 const mockUnlink = jest.fn<() => Promise<void>>();
 const mockMkdir = jest.fn<() => Promise<void>>();
 const mockAccess = jest.fn<() => Promise<void>>();
@@ -13,6 +14,7 @@ const mockOpen = jest.fn<() => Promise<any>>();
 // Mock fs module BEFORE importing the service
 jest.unstable_mockModule('fs', () => ({
   promises: {
+    link: mockLink,
     unlink: mockUnlink,
     mkdir: mockMkdir,
     access: mockAccess,
@@ -76,13 +78,14 @@ describe('FileOperationsService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockLink.mockResolvedValue(undefined);
     // Create a new service instance with a new FileLockManager mock
     service = new FileOperationsService(new FileLockManager() as any);
   });
 
   describe('readFile', () => {
     it('should read file using atomic lock manager', async () => {
-      const filePath = '/test/file.txt';
+      const filePath = path.resolve('test', 'file.txt');
       const content = 'test content';
       mockAtomicReadFile.mockResolvedValue(content);
 
@@ -93,7 +96,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should pass encoding options', async () => {
-      const filePath = '/test/file.txt';
+      const filePath = path.resolve('test', 'file.txt');
       mockAtomicReadFile.mockResolvedValue('');
 
       await service.readFile(filePath, { encoding: 'base64' });
@@ -102,7 +105,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should throw error if file exceeds max size', async () => {
-      const filePath = '/test/large_file.txt';
+      const filePath = path.resolve('test', 'large_file.txt');
       const largeContent = 'a'.repeat(10 * 1024 * 1024 + 1); // 10MB + 1 byte
       mockAtomicReadFile.mockResolvedValue(largeContent);
 
@@ -112,7 +115,7 @@ describe('FileOperationsService', () => {
 
   describe('readElementFile', () => {
     it('should delegate to readFile', async () => {
-      const filePath = '/test/element.md';
+      const filePath = path.resolve('test', 'element.md');
       const content = 'element content';
       mockAtomicReadFile.mockResolvedValue(content);
 
@@ -125,7 +128,7 @@ describe('FileOperationsService', () => {
 
   describe('writeFile', () => {
     it('should write file using atomic lock manager', async () => {
-      const filePath = '/test/file.txt';
+      const filePath = path.resolve('test', 'file.txt');
       const content = 'new content';
       mockAtomicWriteFile.mockResolvedValue(undefined);
 
@@ -135,8 +138,8 @@ describe('FileOperationsService', () => {
     });
 
     it('should use active session PathValidator validated path for writes', async () => {
-      const filePath = '/users/alice/file.txt';
-      const validatedPath = '/real/users/alice/file.txt';
+      const filePath = path.resolve('users', 'alice', 'file.txt');
+      const validatedPath = path.resolve('real', 'users', 'alice', 'file.txt');
       const content = 'new content';
       const enforceWritablePath = jest.fn<(filePath: string) => Promise<string>>()
         .mockResolvedValue(validatedPath);
@@ -154,7 +157,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should log and rethrow active session write sandbox violations', async () => {
-      const filePath = '/users/bob/file.txt';
+      const filePath = path.resolve('users', 'bob', 'file.txt');
       const error = new Error('Write access denied');
       service.setSessionContainerRegistryProvider(() => ({
         getActiveContainer: () => ({
@@ -176,7 +179,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should throw error if content exceeds max size', async () => {
-      const filePath = '/test/large_file.txt';
+      const filePath = path.resolve('test', 'large_file.txt');
       const largeContent = 'a'.repeat(10 * 1024 * 1024 + 1);
 
       await expect(service.writeFile(filePath, largeContent)).rejects.toThrow('Content exceeds maximum size');
@@ -186,7 +189,7 @@ describe('FileOperationsService', () => {
 
   describe('deleteFile', () => {
     it('should delete file using fs.unlink', async () => {
-      const filePath = '/test/file.txt';
+      const filePath = path.resolve('test', 'file.txt');
       mockUnlink.mockResolvedValue(undefined);
 
       await service.deleteFile(filePath);
@@ -195,7 +198,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should log security event when elementType is provided', async () => {
-      const filePath = '/test/element.md';
+      const filePath = path.resolve('test', 'element.md');
       mockUnlink.mockResolvedValue(undefined);
 
       await service.deleteFile(filePath, ElementType.PERSONA);
@@ -210,7 +213,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should ignore ENOENT errors', async () => {
-      const filePath = '/test/missing.txt';
+      const filePath = path.resolve('test', 'missing.txt');
       const error: any = new Error('File not found');
       error.code = 'ENOENT';
       mockUnlink.mockRejectedValue(error);
@@ -219,7 +222,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should throw other errors', async () => {
-      const filePath = '/test/locked.txt';
+      const filePath = path.resolve('test', 'locked.txt');
       const error: any = new Error('Permission denied');
       error.code = 'EACCES';
       mockUnlink.mockRejectedValue(error);
@@ -230,7 +233,7 @@ describe('FileOperationsService', () => {
 
   describe('createDirectory', () => {
     it('should create directory recursively', async () => {
-      const dirPath = '/test/dir';
+      const dirPath = path.resolve('test', 'dir');
       mockMkdir.mockResolvedValue(undefined);
 
       await service.createDirectory(dirPath);
@@ -241,7 +244,7 @@ describe('FileOperationsService', () => {
 
   describe('resolvePath', () => {
     it('should resolve valid paths', () => {
-      const base = '/base';
+      const base = path.resolve('base');
       const relative = 'file.txt';
 
       const result = service.resolvePath(relative, base);
@@ -249,7 +252,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should throw on traversal attempts', () => {
-      const base = '/base';
+      const base = path.resolve('base');
       const relative = '../outside.txt';
 
       expect(() => service.resolvePath(relative, base)).toThrow();
@@ -258,11 +261,11 @@ describe('FileOperationsService', () => {
 
   describe('validatePath', () => {
     it('should return true for valid paths', () => {
-      expect(service.validatePath('file.txt', '/base')).toBe(true);
+      expect(service.validatePath('file.txt', path.resolve('base'))).toBe(true);
     });
 
     it('should return false for invalid paths', () => {
-      expect(service.validatePath('../outside.txt', '/base')).toBe(false);
+      expect(service.validatePath('../outside.txt', path.resolve('base'))).toBe(false);
     });
   });
 
@@ -270,19 +273,19 @@ describe('FileOperationsService', () => {
     it.each(['ENOTDIR', 'EACCES', 'EIO'])('classifies access error %s', async code => {
       const error = Object.assign(new Error(code), { code });
       mockAccess.mockRejectedValue(error);
-      if (code === 'ENOTDIR') await expect(service.exists('/test/file.txt')).resolves.toBe(false);
-      else await expect(service.exists('/test/file.txt')).rejects.toMatchObject({ cause: error });
+      if (code === 'ENOTDIR') await expect(service.exists(path.resolve('test', 'file.txt'))).resolves.toBe(false);
+      else await expect(service.exists(path.resolve('test', 'file.txt'))).rejects.toMatchObject({ cause: error });
     });
     it('should return true if file exists', async () => {
       mockAccess.mockResolvedValue(undefined);
-      const result = await service.exists('/test/file.txt');
+      const result = await service.exists(path.resolve('test', 'file.txt'));
       expect(result).toBe(true);
-      expect(mockAccess).toHaveBeenCalledWith('/test/file.txt');
+      expect(mockAccess).toHaveBeenCalledWith(path.resolve('test', 'file.txt'));
     });
 
     it('should return false if file does not exist', async () => {
       mockAccess.mockRejectedValue(Object.assign(new Error('gone'), { code: 'ENOENT' }));
-      const result = await service.exists('/test/file.txt');
+      const result = await service.exists(path.resolve('test', 'file.txt'));
       expect(result).toBe(false);
     });
   });
@@ -292,14 +295,14 @@ describe('FileOperationsService', () => {
       const files = ['file1.txt', 'file2.txt'];
       mockReaddir.mockResolvedValue(files);
 
-      const result = await service.listDirectory('/test/dir');
+      const result = await service.listDirectory(path.resolve('test', 'dir'));
       expect(result).toEqual(files);
-      expect(mockReaddir).toHaveBeenCalledWith('/test/dir');
+      expect(mockReaddir).toHaveBeenCalledWith(path.resolve('test', 'dir'));
     });
 
     it('should throw error if listing fails', async () => {
       mockReaddir.mockRejectedValue(new Error('Access denied'));
-      await expect(service.listDirectory('/test/dir')).rejects.toThrow('Access denied');
+      await expect(service.listDirectory(path.resolve('test', 'dir'))).rejects.toThrow('Access denied');
     });
   });
 
@@ -307,13 +310,13 @@ describe('FileOperationsService', () => {
     it('should rename file', async () => {
       mockRename.mockResolvedValue(undefined);
 
-      await service.renameFile('/old/path', '/new/path');
-      expect(mockRename).toHaveBeenCalledWith('/old/path', '/new/path');
+      await service.renameFile(path.resolve('old', 'path'), path.resolve('new', 'path'));
+      expect(mockRename).toHaveBeenCalledWith(path.resolve('old', 'path'), path.resolve('new', 'path'));
     });
 
     it('should throw error if rename fails', async () => {
       mockRename.mockRejectedValue(new Error('Failed'));
-      await expect(service.renameFile('/old/path', '/new/path')).rejects.toThrow('Failed');
+      await expect(service.renameFile(path.resolve('old', 'path'), path.resolve('new', 'path'))).rejects.toThrow('Failed');
     });
   });
 
@@ -322,22 +325,23 @@ describe('FileOperationsService', () => {
       const mockStats = { size: 1024, isFile: () => true, isDirectory: () => false };
       mockStat.mockResolvedValue(mockStats);
 
-      const result = await service.stat('/test/file.txt');
+      const result = await service.stat(path.resolve('test', 'file.txt'));
       expect(result).toBe(mockStats);
-      expect(mockStat).toHaveBeenCalledWith('/test/file.txt');
+      expect(mockStat).toHaveBeenCalledWith(path.resolve('test', 'file.txt'));
     });
 
     it('should throw error if stat fails', async () => {
       mockStat.mockRejectedValue(new Error('File not found'));
-      await expect(service.stat('/test/missing.txt')).rejects.toThrow('File not found');
+      await expect(service.stat(path.resolve('test', 'missing.txt'))).rejects.toThrow('File not found');
     });
   });
 
   describe('createFileExclusive', () => {
     it('should create file exclusively when it does not exist', async () => {
-      const filePath = '/test/new-file.txt';
+      const filePath = path.resolve('test', 'new-file.txt');
       const content = 'new content';
       const mockFileHandle = {
+        stat: jest.fn<() => Promise<{dev: number; ino: number}>>().mockResolvedValue({dev: 1, ino: 2}),
         writeFile: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
         close: jest.fn<() => Promise<void>>().mockResolvedValue(undefined)
       };
@@ -346,17 +350,25 @@ describe('FileOperationsService', () => {
       const result = await service.createFileExclusive(filePath, content);
 
       expect(result).toBe(true);
-      expect(mockOpen).toHaveBeenCalledWith(filePath, 'wx');
+      const staged = mockOpen.mock.calls[0][0];
+      expect(path.dirname(staged)).toBe(path.dirname(filePath));
+      expect(path.basename(staged)).toMatch(/^\.new-file\.txt\..+\.tmp$/u);
+      expect(mockLink).toHaveBeenCalledWith(staged, filePath);
+      expect(mockUnlink).toHaveBeenCalledWith(staged);
       expect(mockFileHandle.writeFile).toHaveBeenCalledWith(content, { encoding: 'utf-8' });
       expect(mockFileHandle.close).toHaveBeenCalled();
     });
 
     it('should return false if file already exists', async () => {
-      const filePath = '/test/existing-file.txt';
+      const filePath = path.resolve('test', 'existing-file.txt');
       const content = 'content';
       const error: any = new Error('File exists');
       error.code = 'EEXIST';
-      mockOpen.mockRejectedValue(error);
+      mockOpen.mockResolvedValue({
+        writeFile: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+        close: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+      });
+      mockLink.mockRejectedValue(error);
 
       const result = await service.createFileExclusive(filePath, content);
 
@@ -364,7 +376,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should throw error if content exceeds max size', async () => {
-      const filePath = '/test/large-file.txt';
+      const filePath = path.resolve('test', 'large-file.txt');
       const largeContent = 'a'.repeat(10 * 1024 * 1024 + 1);
 
       await expect(service.createFileExclusive(filePath, largeContent)).rejects.toThrow('Content exceeds maximum size');
@@ -372,7 +384,7 @@ describe('FileOperationsService', () => {
     });
 
     it('should throw other errors', async () => {
-      const filePath = '/test/file.txt';
+      const filePath = path.resolve('test', 'file.txt');
       const content = 'content';
       const error: any = new Error('Permission denied');
       error.code = 'EACCES';
@@ -386,17 +398,17 @@ describe('FileOperationsService', () => {
     const stat = jest.spyOn(service, 'stat').mockRejectedValue(error);
     try {
       // Only a missing path is absence; ENOTDIR and every other failure reject, client-safe, with the cause retained.
-      if (code === 'ENOENT') await expect(service.directoryExists('/test')).resolves.toBe(false);
-      else await expect(service.directoryExists('/test')).rejects.toMatchObject({ code, cause: error });
+      if (code === 'ENOENT') await expect(service.directoryExists(path.resolve('test'))).resolves.toBe(false);
+      else await expect(service.directoryExists(path.resolve('test'))).rejects.toMatchObject({ code, cause: error });
     } finally { stat.mockRestore(); }
   });
 
   it('answers true for a directory and refuses a file at the path as ENOTDIR, like the storage backend', async () => {
     const stat = jest.spyOn(service, 'stat').mockResolvedValue({ isDirectory: () => true } as import('node:fs').Stats);
     try {
-      await expect(service.directoryExists('/test')).resolves.toBe(true);
+      await expect(service.directoryExists(path.resolve('test'))).resolves.toBe(true);
       stat.mockResolvedValue({ isDirectory: () => false } as import('node:fs').Stats);
-      await expect(service.directoryExists('/test')).rejects.toMatchObject({ code: 'ENOTDIR' });
+      await expect(service.directoryExists(path.resolve('test'))).rejects.toMatchObject({ code: 'ENOTDIR' });
     } finally { stat.mockRestore(); }
   });
 

@@ -76,6 +76,10 @@ export interface TemplateSections {
 }
 
 export class Template extends BaseElement implements IElement {
+  protected override definitionTextFields(): Record<string, unknown> {
+    return this.instructions ? { instructions: this.instructions } : {};
+  }
+
   public declare metadata: TemplateMetadata;
   // instructions and content inherited from BaseElement (v2.0 dual-field architecture)
   private compiledTemplate?: CompiledTemplate;
@@ -985,7 +989,7 @@ export class Template extends BaseElement implements IElement {
       
       // Update other properties
       this.references = parsed.references || [];
-      this.extensions = parsed.extensions || {};
+      this.importDefinitionExtensions(parsed.extensions);
       this.ratings = parsed.ratings || this.ratings;
       
       // Update ID and version if provided

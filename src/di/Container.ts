@@ -1652,9 +1652,7 @@ export class DollhouseContainer {
       downloader: this.resolve('PortfolioDownloader'),
       fileOperations: this.resolve('FileOperationsService'),
       tokenManager: child.resolve('TokenManager'),
-      storageLayerFactory: this.hasRegistration('StorageLayerFactory')
-        ? this.resolve('StorageLayerFactory')
-        : undefined,
+      managerLookup: this.resolve('ElementManagerLookup'),
     }));
     child.register('SubmitToPortfolioTool', () => new SubmitToPortfolioTool(this.resolve('APICache'), {
       authManager: child.resolve('GitHubAuthManager'),
@@ -1674,9 +1672,7 @@ export class DollhouseContainer {
       indexer: child.resolve('GitHubPortfolioIndexer'),
       fileOperations: this.resolve('FileOperationsService'),
       tokenManager: child.resolve('TokenManager'),
-      storageLayerFactory: this.hasRegistration('StorageLayerFactory')
-        ? this.resolve('StorageLayerFactory')
-        : undefined,
+      managerLookup: this.resolve('ElementManagerLookup'),
     }));
 
     // Bridge: attach per-session activation store to the activation registry

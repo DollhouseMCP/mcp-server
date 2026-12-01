@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { ElementUnreadableError } from '../../../src/elements/base/ElementReadError.js';
 import { ActivationMetricsTracker } from '../../../src/metrics/ActivationMetricsTracker.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -110,6 +111,10 @@ function mockMemoryReads(manager: MemoryManager) {
     const items = await read(options);
     return { items: select ? items.filter(item => select(item.metadata)) : items, failures: [], complete: true };
   });
+  jest.spyOn(manager, 'summaryReport').mockImplementation(async () => ({
+    items: (await read()).map(item => ({name: item.metadata.name, filePath: item.metadata.name,
+      description: '', version: '1.0.0', author: '', tags: [], mtimeMs: 0, sizeBytes: 0})), failures: [], complete: true,
+  }));
   jest.spyOn(manager as any, 'scanAndEvict').mockResolvedValue(undefined);
   jest.spyOn((manager as any)._listOps, 'refreshCollection').mockResolvedValue(undefined);
   jest.spyOn(manager, 'findByName').mockImplementation(async name => (await read()).find(item => item.metadata.name === name));
@@ -898,7 +903,9 @@ describe('actual agent execution retains its authentic selected memory operation
 describe('bound portfolio mutation helpers (actual provider, controlled remote/storage collaborators)', () => {
   function pull(f: Awaited<ReturnType<typeof fixture>>, types: ElementType[]) {
     const actions=types.map(type=>({type,name:'Bound owner',path:`${type}/bound-owner.yaml`,action:'add' as const}));
-    const deps={ memoryRegistry:f.registry,
+    const writeDefinitionContent = jest.fn(async () => undefined);
+    const deps={ memoryRegistry:f.registry, writeDefinitionContent,
+      managerLookup: { managerFor: () => ({ summaryReport: async () => ({items: [], failures: [], complete: true}), writeDefinitionContent }) },
       portfolioManager:{initialize:jest.fn(async()=>{}),getElementDir:()=>f.directory},
       githubIndexer:{getIndex:jest.fn(async()=>({totalElements:types.length,elements:new Map(),username:'fixture',repository:'fixture'}))},
       portfolioRepoManager:{},syncComparer:{compareElements:()=>({toAdd:actions,toUpdate:[],toDelete:[],toSkip:[]})},
@@ -907,7 +914,18 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
       tokenManager:{},
     };
     const index={rebuildIndex:jest.fn(async()=>{}),getElementsByType:jest.fn(async()=>[])};
-    return {deps,index,root:new PortfolioPullHandler(deps as unknown as PortfolioPullHandlerDependencies)};
+    const root = new PortfolioPullHandler(deps as unknown as PortfolioPullHandlerDependencies);
+    const bind = root.bindMemoryOperation.bind(root);
+    jest.spyOn(root, 'bindMemoryOperation').mockImplementation((provider, operation, selectedIndex) => {
+      const bound = bind(provider, operation, selectedIndex);
+      mockMemoryReads(operation.manager);
+      jest.spyOn(operation.manager, 'writeDefinitionContent').mockImplementation(async () => {
+        await writeDefinitionContent();
+        return new Memory({ name: 'Bound owner' }, f.container.resolve('MetadataService'));
+      });
+      return bound;
+    });
+    return {deps,index,root};
   }
 
   it('refuses configured unbound helpers and forged operations before remote or local effects',async()=>{
@@ -918,6 +936,48 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
     await f.tracker.runAsync(invocation(f.tracker,f.first),async()=>{
       expect(()=>p.root.bindMemoryOperation(provider,{manager:{} as MemoryManager,assertCurrent:()=>{}},p.index as unknown as PortfolioIndexManager)).toThrow('Authentic bound');
       expect(p.deps.downloader.downloadFromGitHub).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each(['EMEMORYADMISSION', 'EMEMORYLEGACYDENIED', 'EOWNERMANIFEST', 'EVOLUMEOWNER'])('preserves wrapped %s admission/ownership failures as the abort cause', async code => {
+    const f = await fixture(), p = pull(f, [ElementType.SKILL]);
+    const provider = new TenantMemoryOperationProvider(f.registry, f.tracker);
+    const failure = new ElementUnreadableError('Read failed', {cause: Object.assign(new Error('Authority refused'), {code})});
+    p.deps.writeDefinitionContent.mockRejectedValue(failure);
+    await f.tracker.runAsync(invocation(f.tracker, f.first), async () => {
+      const operation = await provider.resolve(provider.capture());
+      const bound = p.root.bindMemoryOperation(provider, operation, p.index as unknown as PortfolioIndexManager);
+      await expect(bound.executePull({direction: 'pull'}, '')).rejects.toMatchObject({name: 'PortfolioPullAbortedError', cause: failure});
+    });
+  });
+
+  it('reports committed progress through AQL and stops before the next add', async () => {
+    const f = await fixture(), p = pull(f, [ElementType.SKILL, ElementType.SKILL, ElementType.SKILL]);
+    const provider = new TenantMemoryOperationProvider(f.registry, f.tracker);
+    const actions = p.deps.syncComparer.compareElements().toAdd;
+    actions.forEach((action, index) => { action.name = `Owner ${index}`; action.path = `skills/owner-${index}.yaml`; });
+    const failure = new Error('Storage unavailable');
+    p.deps.writeDefinitionContent.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    const deps = indexDependencies(f);
+    const args = [{getAuthStatus: async () => ({isAuthenticated: true, username: 'fixture'})}, deps.portfolioManager, p.root,
+      undefined, undefined, {ensureInitialized: async () => {}}, f.container.resolve('PersonaIndicatorService'),
+      f.container.resolve('ConfigManager'), {}, {}, {checkPortfolioExists: async () => true, getRepositoryName: () => 'fixture'},
+      undefined, {provider, dependencies: deps}];
+    const portfolioHandler = new PortfolioHandler(...args as ConstructorParameters<typeof PortfolioHandler>);
+    await f.tracker.runAsync(invocation(f.tracker, f.first), async () => {
+      const operation = await provider.resolve(provider.capture());
+      mockMemoryReads(operation.manager).mockResolvedValue([]);
+      const handler = aql(f, provider, operation.manager, permissiveGate(), {portfolioHandler});
+      const result = await handler.handleCreate({operation: 'sync_portfolio', params: {direction: 'pull', force: true}});
+      expect(result.success).toBe(false);
+      const text = JSON.stringify(result);
+      expect(text).toContain('Committed add: 1');
+      expect(text).toContain('skills/Owner 0');
+      expect(text).toContain('Failed add: skills/Owner 1: Storage or validation operation failed');
+      expect(text).toContain('partially changed; the pull did not finish');
+      expect(p.deps.writeDefinitionContent).toHaveBeenCalledTimes(2);
+      expect(p.deps.downloader.downloadFromGitHub).toHaveBeenCalledTimes(2);
+      await handler.dispose();
     });
   });
 
@@ -967,6 +1027,24 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
     });
   });
 
+  it('keeps incomplete inventory notices frozen through BOTH preflight', async () => {
+    const f = await fixture(), p = pull(f, [ElementType.SKILL]);
+    const provider = new TenantMemoryOperationProvider(f.registry, f.tracker);
+    const failure = {type: ElementType.SKILL, reference: 'original.md', reason: 'Unreadable'};
+    p.deps.syncComparer.compareElements = (() => ({toAdd: [], toUpdate: [], toDelete: [], toSkip: [], localFailures: [failure]})) as any;
+    await f.tracker.runAsync(invocation(f.tracker, f.first), async () => {
+      const operation = await provider.resolve(provider.capture());
+      const bound = p.root.bindMemoryOperation(provider, operation, p.index as unknown as PortfolioIndexManager);
+      await bound.preflightCombinedPull({direction: 'both'});
+      failure.reference = 'mutated.md';
+      const result = await bound.executePull({direction: 'both', dryRun: true}, '');
+      expect(result.content[0].text).toContain('skills/original.md');
+      expect(result.content[0].text).not.toContain('mutated.md');
+      expect(p.deps.githubIndexer.getIndex).toHaveBeenCalledTimes(1);
+      expect(p.index.rebuildIndex).not.toHaveBeenCalled();
+    });
+  });
+
   it('preserves non-memory guarded pull and original LEGACY memory writes',async()=>{
     const f=await fixture();const provider=new TenantMemoryOperationProvider(f.registry,f.tracker);
     for(const [tenant,type] of [[f.first,ElementType.SKILL],[f.second,ElementType.MEMORY]] as const){
@@ -975,7 +1053,8 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
       await f.scope.run(tenant,()=>f.tracker.runAsync(invocation(f.tracker,tenant),async()=>{
         const operation=await provider.resolve(provider.capture());const bound=p.root.bindMemoryOperation(provider,operation,p.index as unknown as PortfolioIndexManager);
         const result=await bound.executePull({direction:'pull'},'');expect(result.content[0].text).toContain('Portfolio Pull Complete');
-        expect(p.deps.portfolioManager.initialize).toHaveBeenCalledTimes(1);expect(p.deps.fileOperations.writeFile).toHaveBeenCalledTimes(1);
+        expect(p.deps.portfolioManager.initialize).toHaveBeenCalledTimes(1);expect(p.deps.writeDefinitionContent).toHaveBeenCalledTimes(1);
+        expect(p.deps.fileOperations.writeFile).not.toHaveBeenCalled();
         expect(p.deps.downloader.downloadFromGitHub).toHaveBeenCalledTimes(1);operation.assertCurrent();
       }));
     }
@@ -991,7 +1070,7 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
       const original=provider.assertOperation.bind(provider);
       jest.spyOn(provider,'assertOperation').mockImplementation(op=>{try{original(op);}catch(cause){firstCause??=cause;throw cause;}});
       const caught=await bound.executePull({direction:'pull'},'').catch(cause=>cause);
-      expect(firstCause).toBeInstanceOf(Error);expect(caught).toBe(firstCause);
+      expect(firstCause).toBeInstanceOf(Error);expect(caught).toMatchObject({name: 'PortfolioPullAbortedError', cause: firstCause});
       expect(p.deps.fileOperations.writeFile).not.toHaveBeenCalled();expect(p.deps.fileOperations.createDirectory).not.toHaveBeenCalled();
     });
   });

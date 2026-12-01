@@ -1,3 +1,5 @@
+import { hasFrontmatterFraming, matchFrontmatterFrame } from '../../security/secureYamlParser.js';
+import type { DefinitionSourceFrame } from '../base/ElementPersister.js';
 import { certifyNamedReference } from '../base/ElementNameEvidence.js';
 import { foldedNameKey } from '../../storage/ElementNameKeys.js';
 import { ElementMissingError, identityResolutionFailure } from '../base/ElementReadError.js';
@@ -425,7 +427,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       // In DB mode, the storage layer does a plain INSERT and converts the 23505 unique-
       // constraint violation into an "already exists" error. The duplicate-name refusal above
       // (duplicateNameRefusal) catches the common case; exclusive handles concurrent-create races.
-      await this.save(agent, this.getFilename(sanitizedInput.name), { exclusive: true });
+      await this.saveNewElement(agent, this.getFilename(sanitizedInput.name));
 
       SecurityMonitor.logSecurityEvent({
         type: 'ELEMENT_CREATED',
@@ -765,6 +767,9 @@ export class AgentManager extends BaseElementManager<Agent> {
         ...agent.extensions,
         instructions: parsed.instructions || ''
       };
+      agent.instructions = parsed.instructions ?? agent.instructions;
+      agent.importDefinitionExtensions(parsed.extensions);
+      agent.content = parsed.content ?? agent.content;
       return Promise.resolve(agent);
     }
 
@@ -780,11 +785,12 @@ export class AgentManager extends BaseElementManager<Agent> {
       ? result.data.instructions
       : undefined;
     agent.instructions = metadataInstructions ?? result.content.trim();
-    agent.content = metadataInstructions ? result.content.trim() : '';
+    agent.content = metadataInstructions !== undefined ? result.content.trim() : '';
     agent.extensions = {
       ...agent.extensions,
       instructions: agent.instructions
     };
+    agent.importDefinitionExtensions(result.data.extensions);
     return Promise.resolve(agent);
   }
 
@@ -793,7 +799,7 @@ export class AgentManager extends BaseElementManager<Agent> {
    */
   async exportElement(agent: Agent, format: 'json' | 'yaml' | 'markdown' = 'markdown'): Promise<string> {
     if (format === 'json') {
-      return agent.serializeToJSON();
+      return JSON.stringify(agent.definitionExportData(JSON.parse(agent.serializeToJSON())), null, 2);
     }
 
     return this.serializeElement(agent);
@@ -808,6 +814,11 @@ export class AgentManager extends BaseElementManager<Agent> {
    * throws "YAML must contain an object" when the content is malformed — a
    * diagnostic we want to preserve for operators and callers.
    */
+  protected override definitionSourceFrame(content: string): DefinitionSourceFrame {
+    return { metadata: hasFrontmatterFraming(content) ? matchFrontmatterFrame(content)?.frontmatter ?? '' : content,
+      maxSourceLength: MAX_FILE_SIZE, maxMetadataLength: MAX_YAML_SIZE };
+  }
+
   protected override parseContent(content: string): { data: Record<string, unknown>; content: string } {
     if (content.length > MAX_FILE_SIZE) {
       throw new Error(`Agent file exceeds maximum size of ${MAX_FILE_SIZE} bytes`);
@@ -832,11 +843,12 @@ export class AgentManager extends BaseElementManager<Agent> {
     agent: Agent,
     filePath: string,
   ): Promise<void> {
-    this.bindAgentStorageIdentity(agent, filePath);
+    const definitionPath = filePath || this.getElementFilename(agent.metadata.name);
+    this.bindAgentStorageIdentity(agent, definitionPath);
     if (isWritableStorageLayer(this.storageLayer)) {
       await this.warnOnceForDbModeOrphanedStateFiles();
     } else {
-      await this.hydrateAgentState(agent, this.stripExtension(filePath));
+      await this.hydrateAgentState(agent, this.stripExtension(definitionPath));
     }
 
     SecurityMonitor.logSecurityEvent({
@@ -862,13 +874,21 @@ export class AgentManager extends BaseElementManager<Agent> {
    * Override BaseElementManager.save to persist state when required.
    */
   override async save(agent: Agent, filePath: string, options?: ElementSaveOptions): Promise<void> {
+    await this.withAgentSave(agent, filePath, savePath => super.save(agent, savePath, options));
+  }
+
+  protected override saveDefinitionSource(agent: Agent, filePath: string, content: string, options?: ElementSaveOptions): Promise<string> {
+    return this.withAgentSave(agent, filePath, savePath => super.saveDefinitionSource(agent, savePath, content, options));
+  }
+
+  private async withAgentSave<R>(agent: Agent, filePath: string, publish: (savePath: string) => Promise<R>): Promise<R> {
     // In DB mode, filePath is a UUID — pass it through unchanged. Appending
     // `.md` would break storage-layer lookups which index by UUID, not path.
     // In file mode, normalize to a `<name>.md` filename for on-disk storage.
     const isDb = isWritableStorageLayer(this.storageLayer);
     const savePath = isDb ? filePath : this.normalizeAgentFilePath(filePath);
 
-    await super.save(agent, savePath, options);
+    const result = await publish(savePath);
 
     // State persistence uses the agent's logical name (not path/UUID) so that
     // .state.yaml sidecar files stay stable across file/DB mode.
@@ -881,6 +901,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       agent.markStatePersisted();
       this.hydratedAgents.add(agent);
     }
+    return result;
   }
 
   /**
@@ -2495,7 +2516,7 @@ export class AgentManager extends BaseElementManager<Agent> {
   private applyPersistedAgentState(agent: Agent, state: AgentState): void {
     const serialized = JSON.parse(agent.serializeToJSON());
     serialized.state = state;
-    agent.deserialize(JSON.stringify(serialized));
+    agent.deserializeRuntimeState(JSON.stringify(serialized));
     agent[COMMIT_PERSISTED_VERSION](state.stateVersion ?? 0);
     agent.markStatePersisted();
     this.hydratedAgents.add(agent);
@@ -2527,7 +2548,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       sessionCount: 0,
       stateVersion: 0,
     };
-    recoveryAgent.deserialize(JSON.stringify(serialized));
+    recoveryAgent.deserializeRuntimeState(JSON.stringify(serialized), agent);
     recoveryAgent[COMMIT_PERSISTED_VERSION](state?.stateVersion ?? 0);
     recoveryAgent.markStatePersisted();
     this.bindAgentStorageIdentity(recoveryAgent, storageIdentity);
@@ -2568,8 +2589,8 @@ export class AgentManager extends BaseElementManager<Agent> {
     serialized.state = synchronizedState;
     try {
       const synchronizationCandidate = new Agent(sourceAgent.metadata, this.metadataService);
-      synchronizationCandidate.deserialize(JSON.stringify(serialized));
-      sourceAgent.deserialize(synchronizationCandidate.serializeToJSON());
+      synchronizationCandidate.deserializeRuntimeState(JSON.stringify(serialized), sourceAgent);
+      sourceAgent.deserializeRuntimeState(synchronizationCandidate.serializeToJSON(), synchronizationCandidate);
       sourceAgent[COMMIT_PERSISTED_VERSION](persistedVersion);
       if (sourceHadPendingState) {
         sourceAgent[MARK_STATE_FOR_PERSISTENCE]();
@@ -3083,10 +3104,11 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
     const body = agent.content || this.buildDefaultBody(agent);
 
-    return Promise.resolve(this.serializationService.createFrontmatter(metadata, body, {
+    return Promise.resolve(this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+        ...agent.persistedExtensionFields() }, body, {
       method: 'manual',
       schema: 'json',  // Use JSON schema to preserve booleans/numbers in v2 metadata
-      cleanMetadata: true,
+      cleanMetadata: false,
       cleaningStrategy: 'remove-both',  // Remove both null and undefined
       sortKeys: true
     }));

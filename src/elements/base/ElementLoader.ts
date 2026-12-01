@@ -142,6 +142,7 @@ export class ElementLoader<T extends IElement> {
       const metadata = await this.host.parseMetadata(parsed.data);
       const element = this.host.createElement(metadata, parsed.content);
       this.host.captureLoadedContent?.(element, content, relativePath);
+      element.importDefinitionExtensions?.(parsed.data.extensions);
 
       if (this.host.afterLoad) {
         await this.host.afterLoad(element, relativePath, parsed);
@@ -198,23 +199,24 @@ export class ElementLoader<T extends IElement> {
       const parsed = this.host.parseContent(content);
       this.host.migrateMetadataDefaults(parsed.data, relativePath);
       const metadata = await this.host.parseMetadata(parsed.data);
-      return this.host.createElement(metadata, parsed.content);
+      const element = this.host.createElement(metadata, parsed.content);
+      element.importDefinitionExtensions?.(parsed.data.extensions);
+      return element;
     } catch (cause) {
       throw elementReadFailure(cause, relativePath);
     }
   }
 
   /** Hydrate a same-read snapshot completely without reading storage or publishing cache state. */
-  async hydrateDefinitionFromContent(content: string, relativePath: string, options?: { suppressLoadPolicy?: boolean; quietMemory?: boolean }): Promise<T> {
+  async hydrateDefinitionFromContent(content: string, relativePath: string, options?: { captureReadSnapshot?: boolean; suppressLoadPolicy?: boolean; quietMemory?: boolean }): Promise<T> {
     try {
       const parsed = this.host.parseContent(content);
       this.host.migrateMetadataDefaults(parsed.data, relativePath);
       const metadata = await this.host.parseMetadata(parsed.data);
       const element = this.host.createElement(metadata, parsed.content, options);
-      this.host.captureLoadedContent?.(element, content, relativePath);
-      if (parsed.data.extensions && typeof parsed.data.extensions === 'object' && !Array.isArray(parsed.data.extensions)) {
-        element.extensions = structuredClone(parsed.data.extensions as Record<string, unknown>);
-      }
+      // Incoming definitions are not evidence of bytes observed in storage.
+      if (options?.captureReadSnapshot !== false) this.host.captureLoadedContent?.(element, content, relativePath);
+      element.importDefinitionExtensions?.(parsed.data.extensions);
       if (this.host.afterLoad) await this.host.afterLoad(element, relativePath, parsed, options);
       return element;
     } catch (cause) {
@@ -317,7 +319,9 @@ export class ElementLoader<T extends IElement> {
       const parsed = this.host.parseContent(raw);
       this.host.migrateMetadataDefaults(parsed.data, reference);
       const metadata = await this.host.parseMetadata(parsed.data);
-      return this.host.createElement(metadata, parsed.content);
+      const element = this.host.createElement(metadata, parsed.content);
+      element.importDefinitionExtensions?.(parsed.data.extensions);
+      return element;
     } catch (cause) {
       throw elementReadFailure(cause, reference);
     }

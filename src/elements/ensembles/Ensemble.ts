@@ -71,6 +71,15 @@ import {
  * - Status tracking
  */
 export class Ensemble extends BaseElement implements IElement {
+  protected override definitionTextFields(): Record<string, unknown> {
+    return { ...(this.instructions ? { instructions: this.instructions } : {}),
+      ...(this.content ? { content: this.content } : {}) };
+  }
+
+  protected override computedExtensionFields(): Record<string, unknown> {
+    return { elementCount: this.elements.length };
+  }
+
   public declare metadata: EnsembleMetadata;
   // instructions and content inherited from BaseElement (v2.0 dual-field architecture)
 
