@@ -19,6 +19,8 @@ Keep this file in sync with:
 
 ## Contract Matrix
 
+`verifiedHookHost` in `src/utils/localPermissionHookSessions.ts` is the canonical client-name alias registry (for example, `devin-desktop` and `devin` map to `windsurf`).
+
 | Client | Installed hook script | Permission platform id | Expected hook result |
 | --- | --- | --- | --- |
 | Claude Code | `pretooluse-dollhouse.sh` | `claude_code` | JSON on stdout: `hookSpecificOutput.hookEventName = "PreToolUse"`, `permissionDecision = "allow" | "deny" | "ask"` |
