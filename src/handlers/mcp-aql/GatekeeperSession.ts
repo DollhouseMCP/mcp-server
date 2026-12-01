@@ -610,7 +610,7 @@ export class GatekeeperSession {
   async checkCliApprovalForInput(
     toolName: string,
     toolInput: Record<string, unknown>,
-    options: { readonly allowToolSession?: boolean; readonly allowInputSession?: boolean } = {},
+    options: { readonly allowToolSession?: boolean; readonly allowInputSession?: boolean; readonly consume?: boolean } = {},
   ): Promise<CliApprovalRecord | undefined> {
     this.touch();
     this.expireStaleApprovals();
@@ -639,7 +639,7 @@ export class GatekeeperSession {
   private matchInputScopedCliApproval(
     toolName: string,
     inputHash: string,
-    options: { readonly allowToolSession?: boolean; readonly allowInputSession?: boolean },
+    options: { readonly allowToolSession?: boolean; readonly allowInputSession?: boolean; readonly consume?: boolean },
   ): CliApprovalRecord | undefined {
     for (const [, record] of this.state.cliApprovals) {
       if ((record.scope === 'tool_session' && options.allowToolSession === false) ||
@@ -652,7 +652,7 @@ export class GatekeeperSession {
         !record.consumed &&
         isUsableCliApproval(record)
       ) {
-        this.consumeIfSingleUseCliApproval(record);
+        if (options.consume !== false) this.consumeIfSingleUseCliApproval(record);
         return record;
       }
     }

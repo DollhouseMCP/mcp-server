@@ -12,6 +12,7 @@ export const HOOK_PLATFORMS: Readonly<Record<string, string>>;
 export function hookProfilePath(runDir: string, platform?: string): string;
 export function isOpaqueHookToken(token: unknown): token is string;
 export function validateHookProfile(value: unknown): HookTargetProfile;
+export function validateRemoteHookEndpoint(value: unknown): string;
 export function readHookProfile(runDir: string, platform?: string): Promise<HookTargetProfile | null>;
 export function ensureHookProfile(runDir: string, platform?: string): Promise<HookTargetProfile>;
 export function localHookCurlConfig(profile: HookTargetProfile): string;
@@ -19,3 +20,7 @@ export function updateHookProfile(runDir: string, platform: string, update: (cur
 export function hookHandoffActive(runDir: string): Promise<boolean>;
 export function writeOwnerHookHandoff(runDir: string, durationMs: number): Promise<void>;
 export function clearHookHandoff(runDir: string): Promise<void>;
+
+export function remoteHookCooldown(runDir: string, platform: string, action?: "read" | "record" | "clear"): Promise<boolean>;
+
+export function configureRemoteHookProfile(runDir: string, platform: string, profile: HookTargetProfile): Promise<HookTargetProfile>;

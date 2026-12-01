@@ -1,3 +1,4 @@
+import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
 import { TenantMemoryOperationProvider } from '../storage/TenantMemoryOperationProvider.js';
 import { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryRegistry.js';
 import { DatabaseMemoryAccountDeletionBoundary } from '../storage/DatabaseMemoryAccountDeletionBoundary.js';
@@ -388,6 +389,7 @@ export interface WebConsoleApiV1Mount {
 }
 
 export interface WebConsoleComposition {
+  readonly hostedHookRouter?: import('express').Router;
   readonly onboarding?: OnboardingHttpRouters;
   readonly activationProfile: WebConsoleActivationProfile;
   readonly registry: ConsoleModuleRegistry;
@@ -489,6 +491,32 @@ export class WebConsoleRegistrar {
     return container.hasRegistration('MemoryUpgradeLifecycle') ? container.resolve<import('../lifecycle/MemoryUpgradeLifecycle.js').MemoryUpgradeLifecycle>('MemoryUpgradeLifecycle') : undefined;
   }
 
+  private registerHostedHooks(container: DiContainerFacade, registry: ConsoleModuleRegistry, database: DatabaseInstance | undefined,
+    stores: Pick<ConsoleStoreSet, 'runtimeSessionControlStore' | 'portfolioStore'>,
+    activations: ISessionActivationStateAdapter, executions: SessionExecutionReader) {
+    if (!database || this.options.enableApiV1Mount !== true || !this.options.publicBaseUrl || isRouteModuleOmitted(this.options, 'hooks')) return undefined;
+    const hosted = bootstrapHostedHooks({ db: database, container, publicBaseUrl: this.options.publicBaseUrl,
+      runtime: stores.runtimeSessionControlStore, activations, executions, portfolio: stores.portfolioStore });
+    registry.register(hosted.module);
+    return hosted;
+  }
+
+  private hostedHookRouteDependencies(hostedHooks: ReturnType<typeof bootstrapHostedHooks> | undefined,
+    stores: Pick<ConsoleStoreSet, 'portfolioStore' | 'runtimeSessionControlStore'>,
+    sessionActivationStateAdapter: ISessionActivationStateAdapter, sessionExecutionReader: SessionExecutionReader) {
+    return hostedHooks ? [
+      routeDependency('hooks', 'hookStore', markProductionAdapter(hostedHooks.store, 'PostgresHookStore'), 'Hosted hooks require durable hashed credentials, decision audits and approval-consumption receipts.'),
+      routeDependency('hooks', 'portfolioStore', stores.portfolioStore, 'Hosted hooks require current tenant-bound policy elements.'),
+      routeDependency('hooks', 'runtimeSessionControlStore', stores.runtimeSessionControlStore, 'Hosted hooks require verified session presence.'),
+      routeDependency('hooks', 'sessionActivationStateAdapter', sessionActivationStateAdapter, 'Hosted hooks require canonical Console activations.'),
+      routeDependency('hooks', 'sessionExecutionReader', sessionExecutionReader, 'Hosted hooks require executing-agent policy references.'),
+    ] : [];
+  }
+
+  private hostedHookMount(hostedHooks: ReturnType<typeof bootstrapHostedHooks> | undefined) {
+    return hostedHooks ? { hostedHookRouter: hostedHooks.router } : {};
+  }
+
   async bootstrapAndRegister(container: DiContainerFacade): Promise<WebConsoleComposition> {
     const onboardingConfiguration = this.cloneOnboardingConfiguration();
     const database = resolveConsoleDatabase(container);
@@ -544,6 +572,7 @@ export class WebConsoleRegistrar {
     const sessionApprovalEventSink = resolveSessionApprovalEventSink(container, database, this.options);
     const sessionExecutionReader = resolveSessionExecutionReader(container, database, this.options);
     const sessionGatekeeperReader = resolveSessionGatekeeperReader(container, database, this.options);
+    const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
     const ownedActivityQuery = resolveOwnedActivityQuery(container, database, this.options);
     const ownedMetricQuery = resolveOwnedMetricQuery(container, database, this.options);
@@ -844,6 +873,7 @@ export class WebConsoleRegistrar {
       stores: createProductionCoreStores(stores),
       registeredRouteModuleIds: registeredRouteModuleIds(registry),
       routeDependencies: [
+        ...this.hostedHookRouteDependencies(hostedHooks, stores, sessionActivationStateAdapter, sessionExecutionReader),
         ...(onboarding ? [routeDependency(
           onboarding.adminModule.id, 'onboardingRateLimits', protectedCorrelationRateLimitStore,
           'Durable invitation routes require the shared PostgreSQL rate-limit adapter.',
@@ -907,6 +937,7 @@ export class WebConsoleRegistrar {
     if (onboarding && !apiV1Mount) throw new Error('Private beta onboarding requires an activated console API mount.');
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
     const composition: WebConsoleComposition = {
+      ...this.hostedHookMount(hostedHooks),
       ...(onboarding ? { onboarding: { claimPageRouter: onboarding.claimPageRouter, apiRouter: onboarding.apiRouter } } : {}),
       activationProfile,
       registry,

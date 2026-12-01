@@ -250,6 +250,13 @@ export function getPrimaryHookScriptPath(host: string, homeDir = homedir()): str
   return getHookWrapperPath(host, homeDir) ?? getPermissionHookScriptPath(homeDir);
 }
 
+/** Keep remote registrations stable across explicit install and startup repair. */
+export async function getInstalledHookCommand(host: string, homeDir: string, scriptPath: string): Promise<string> {
+  const id = Object.keys(HOOK_PLATFORMS).find(key => HOOK_PLATFORMS[key] === normalizeHookHost(host));
+  const profile = id ? await readHookProfile(getPermissionHookRunDir(homeDir), id) : null;
+  return profile?.mode === 'remote' ? "bash '" + scriptPath.replaceAll("'", String.raw`'\''`) + "'" : `bash ${scriptPath}`;
+}
+
 export async function readLastPermissionHookDiagnostic(
   homeDir = homedir(),
 ): Promise<PermissionHookDiagnosticRecord | null> {
@@ -602,5 +609,5 @@ export async function auditHookCredential(host: string, homeDir: string): Promis
   const platformId = Object.keys(HOOK_PLATFORMS).find(platform => HOOK_PLATFORMS[platform] === normalizeHookHost(host));
   if (!platformId) return false;
   const profile = await readHookProfile(getPermissionHookRunDir(homeDir), platformId);
-  return Boolean(profile?.mode === 'local' && !profile.revoked);
+  return Boolean(profile && !profile.revoked);
 }

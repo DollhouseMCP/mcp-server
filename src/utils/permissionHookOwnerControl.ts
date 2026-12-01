@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { HookTargetProfile } from '../../scripts/permission-hook-profile.mjs';
 import type { ConsoleTokenStore } from '../web/console/consoleToken.js';
-import { HOOK_PLATFORMS, updateHookProfile, writeOwnerHookHandoff, clearHookHandoff } from '../../scripts/permission-hook-profile.mjs';
+import { HOOK_PLATFORMS, readHookProfile, updateHookProfile, writeOwnerHookHandoff, clearHookHandoff } from '../../scripts/permission-hook-profile.mjs';
 
 export type OwnerHookAction = { type: 'handoff'; minutes: number } | { type: 'resume' } |
   { type: 'pin'; platform: string; sessionId: string } | { type: 'mode'; platform: string; mode: 'host-strictest-union' | 'strict-single' } |
@@ -17,6 +17,7 @@ export class PermissionHookOwnerControl {
     }
     if ('platform' in action && !Object.hasOwn(HOOK_PLATFORMS, action.platform)) throw new Error('Unknown hook platform');
     if (action.type === 'pin' && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/u.test(action.sessionId)) throw new Error('Invalid hook pin');
+    if ('platform' in action && (await readHookProfile(this.runDir, action.platform))?.mode === 'remote') throw new Error('Manage hosted credentials and bindings in the hosted Console');
     if (!(await this.store.verifyTotp(confirmationCode)).ok) throw new Error('Owner verification failed');
     if (action.type === 'handoff') { await writeOwnerHookHandoff(this.runDir, action.minutes * 60000); return; }
     if (action.type === 'resume') { await clearHookHandoff(this.runDir); return; }
@@ -25,6 +26,7 @@ export class PermissionHookOwnerControl {
 }
 
 function applyOwnerBindingAction(profile: HookTargetProfile, action: Exclude<OwnerHookAction, { type: 'handoff' | 'resume' }>): HookTargetProfile {
+  if (profile.mode === 'remote') throw new Error('Manage hosted credentials and bindings in the hosted Console');
   if (action.type === 'pin') return { ...profile, pinnedSessionId: action.sessionId, bindingMode: 'pinned' };
   if (action.type === 'mode') {
     const { pinnedSessionId: _pin, ...unpinned } = profile;

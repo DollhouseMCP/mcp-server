@@ -4,7 +4,7 @@
  * Persists Gatekeeper confirmation and CLI approval state to the sessions
  * table (confirmations, cli_approvals, cli_session_approvals JSONB columns
  * and permission_prompt_active boolean). In-memory Maps are the hot path;
- * database writes are fire-and-forget.
+ * callers may await persistence. Row-locked deltas preserve independent writers.
  *
  * This is a low-level persistence layer. Business logic (LRU eviction,
  * TTL management, single-use invalidation, scope promotion) lives in
@@ -18,6 +18,8 @@ import type { ConfirmationRecord, CliApprovalRecord } from '../handlers/mcp-aql/
 import { env } from '../config/env.js';
 import { normalizeCliApprovalRecord, type AuditHmacResolver } from '../security/toolRedaction.js';
 import type { DatabaseInstance } from '../database/connection.js';
+import { withUserContext } from '../database/rls.js';
+import { emptyConfirmationSnapshot, mergeConfirmationSnapshot, type ConfirmationSnapshot } from './confirmationSnapshot.js';
 import { withSystemContext } from '../database/admin.js';
 import { sessions } from '../database/schema/index.js';
 import { and, eq, type SQL } from 'drizzle-orm';
@@ -28,7 +30,6 @@ import {
   handleDbInitializeError,
   loadSessionRow,
   ensureSessionRow,
-  updateSessionColumns,
 } from './db-persistence-utils.js';
 import { PersistQueue } from './PersistQueue.js';
 
@@ -60,7 +61,9 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
   private readonly cliApprovals = new Map<string, CliApprovalRecord>();
   private readonly cliSessionApprovals = new Map<string, CliApprovalRecord>();
   private permissionPromptActive = false;
+  private permissionPromptWritten = false;
   private initialized = false;
+  private persistedSnapshot: ConfirmationSnapshot = emptyConfirmationSnapshot();
   private readonly persistQueue: PersistQueue;
 
   private readonly auditHmacResolver?: AuditHmacResolver;
@@ -92,6 +95,8 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
 
       const row = await loadSessionRow(this.db, this.userId, this.sessionId);
       if (!row) return;
+      this.persistedSnapshot = structuredClone({ confirmations: row.confirmations, cliApprovals: row.cliApprovals,
+        cliSessionApprovals: row.cliSessionApprovals, permissionPromptActive: row.permissionPromptActive });
 
       // Clear before populating to prevent duplicates on re-initialization
       this.confirmations.clear();
@@ -201,6 +206,7 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
 
   savePermissionPromptActive(active: boolean): void {
     this.permissionPromptActive = active;
+    this.permissionPromptWritten = true;
   }
 
   getPermissionPromptActive(): boolean {
@@ -250,12 +256,19 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
   }
 
   private async persistToDb(): Promise<void> {
-    await updateSessionColumns(this.db, this.userId, this.sessionId, {
-      confirmations: Array.from(this.confirmations.entries()),
-      cliApprovals: Array.from(this.cliApprovals.entries()),
-      cliSessionApprovals: Array.from(this.cliSessionApprovals.entries()),
-      permissionPromptActive: this.permissionPromptActive,
+    const next = structuredClone({ confirmations: Array.from(this.confirmations.entries()),
+      cliApprovals: Array.from(this.cliApprovals.entries()), cliSessionApprovals: Array.from(this.cliSessionApprovals.entries()),
+      permissionPromptActive: this.permissionPromptWritten ? this.permissionPromptActive : this.persistedSnapshot.permissionPromptActive });
+    await withUserContext(this.db, this.userId, async tx => {
+      const where = and(eq(sessions.userId, this.userId), eq(sessions.sessionId, this.sessionId));
+      const rows = await tx.select().from(sessions).where(where).for('update');
+      if (!rows[0]) throw new Error('Confirmation session unavailable');
+      const merged = mergeConfirmationSnapshot(this.persistedSnapshot, next, rows[0]);
+      await tx.update(sessions).set({ ...merged, updatedAt: new Date(), lastActive: new Date() }).where(where);
     });
+    // Track this instance's last snapshot, not unseen concurrent changes. A
+    // later write from its stale hot cache must not turn those into deletions.
+    this.persistedSnapshot = next;
   }
 
   /**

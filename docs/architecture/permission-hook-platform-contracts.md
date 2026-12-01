@@ -135,10 +135,11 @@ an unverified response or a later GET cannot clear it. Expired state cannot enab
 hand-off. This owner-private-file boundary does not claim isolation against arbitrary
 same-UID code that can rewrite the installation itself.
 
-The profile schema also reserves `mode: "remote"` with an HTTPS endpoint for
-#3367. Phase 0 refuses remote transport; the credential-verifier/session-directory
-interfaces allow a hosted issuer and presence adapter without changing native
-wrappers or the resolution precedence.
+Phase 1 (#3367) activates `mode: "remote"` with the fixed
+`https://<host>/hooks/v1/evaluate` endpoint. Local mode remains independent;
+remote Hook Tokens are not accepted by the local credential verifier. See
+[Hosted HTTPS permission hooks](hosted-permission-hooks.md) for installation,
+privacy, approvals, durable credentials and the current replica-affinity limit.
 
 ## Ownership Policy Stage
 

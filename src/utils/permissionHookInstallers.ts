@@ -10,6 +10,7 @@ import {
   getAntigravityHookSettingsPath,
   getPermissionHookMarkerPath,
   getPrimaryHookScriptPath,
+  getInstalledHookCommand,
   getClaudeHookSettingsPath,
   getCodexConfigPath,
   getCodexHookSettingsPath,
@@ -418,7 +419,7 @@ async function installClaudeCodePermissionHook(
   const host = 'claude-code';
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getClaudeHookSettingsPath(homeDir);
-  const settingsResult = await mergeClaudeSettings(settingsPath, `bash ${scriptPath}`);
+  const settingsResult = await mergeClaudeSettings(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
@@ -451,7 +452,7 @@ async function installVsCodePermissionHook(
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getVsCodeHookSettingsPath(homeDir);
   const userSettingsPath = getVsCodeUserSettingsPath(homeDir);
-  const hookResult = await mergeVsCodeHookSettings(settingsPath, `bash ${scriptPath}`);
+  const hookResult = await mergeVsCodeHookSettings(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const userSettingsResult = await mergeVsCodeUserSettings(userSettingsPath);
   const markerPath = await writeHookMarker(homeDir, {
     host,
@@ -486,7 +487,7 @@ async function installGeminiCliPermissionHook(
   const host = 'gemini-cli';
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getGeminiHookSettingsPath(homeDir);
-  const settingsResult = await mergeGeminiSettings(settingsPath, `bash ${scriptPath}`);
+  const settingsResult = await mergeGeminiSettings(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
@@ -518,7 +519,7 @@ async function installCursorPermissionHook(
   const host = 'cursor';
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getCursorHookSettingsPath(homeDir);
-  const settingsResult = await mergeCursorHooks(settingsPath, `bash ${scriptPath}`);
+  const settingsResult = await mergeCursorHooks(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
@@ -546,7 +547,7 @@ async function installCursorPermissionHook(
 export async function repairWindsurfHookRegistration(homeDir: string): Promise<boolean> {
   const scriptPath = getHookWrapperPath('windsurf', homeDir)!;
   const results = await Promise.allSettled(getWindsurfHookSettingsPaths(homeDir)
-    .map(settingsPath => mergeWindsurfHooks(settingsPath, `bash ${scriptPath}`)));
+    .map(async settingsPath => mergeWindsurfHooks(settingsPath, await getInstalledHookCommand('windsurf', homeDir, scriptPath))));
   // Distinct settings files can update independently, but every write must settle
   // before installation/repair reports success or failure.
   if (results.some(result => result.status === 'rejected')) throw new Error('Windsurf registration update did not complete');
@@ -562,7 +563,7 @@ async function installWindsurfPermissionHook(
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getWindsurfHookSettingsPath(homeDir);
   const extraPaths = getWindsurfHookSettingsPaths(homeDir).filter(path => path !== settingsPath);
-  const settingsResult = await mergeWindsurfHooks(settingsPath, `bash ${scriptPath}`);
+  const settingsResult = await mergeWindsurfHooks(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   await repairWindsurfHookRegistration(homeDir);
   const markerPath = await writeHookMarker(homeDir, {
     host,
@@ -598,7 +599,7 @@ async function installCodexPermissionHook(
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getCodexHookSettingsPath(homeDir);
   const configPath = getCodexConfigPath(homeDir);
-  const hooksResult = await mergeCodexHooks(settingsPath, `bash ${scriptPath}`);
+  const hooksResult = await mergeCodexHooks(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const configResult = await mergeCodexConfig(configPath);
   const markerPath = await writeHookMarker(homeDir, {
     host,

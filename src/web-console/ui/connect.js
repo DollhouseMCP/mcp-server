@@ -45,6 +45,14 @@ export async function init(panelEl, ctx = {}) {
   host.innerHTML = pageShell();
   bindStaticActions();
   await Promise.all([loadEndpoint(), refreshSessions()]);
+  if (ctx.hasRoute?.('GET', '/me/hooks') === true) {
+    const section = document.createElement('section'); section.className = 'connect-status';
+    host.append(section);
+    const { initLocalHooks } = await import('./local-hooks.js');
+    await initLocalHooks(section, ctx);
+    const notice = host.querySelector('.connect-notice');
+    if (notice) notice.textContent = 'Hosted permission hooks are available below under Local Hooks. OAuth tool access and hook evaluation use separate credentials.';
+  }
 }
 
 function pageShell() {

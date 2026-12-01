@@ -370,8 +370,11 @@ fi
 
 HOOK_HANDOFF_ACTIVE="false"
 HOOK_HANDOFF_PRESENT="false"
+HOOK_ENDPOINT=""
+HOOK_CONNECT_COOLDOWN="false"
 if ! { IFS= read -r -d '' HOOK_CURL_CONFIG && IFS= read -r -d '' HOOK_INSTALLATION_ID &&
-       IFS= read -r -d '' HOOK_HANDOFF_ACTIVE && IFS= read -r -d '' HOOK_HANDOFF_PRESENT; } \
+       IFS= read -r -d '' HOOK_HANDOFF_ACTIVE && IFS= read -r -d '' HOOK_HANDOFF_PRESENT &&
+       { IFS= read -r -d '' HOOK_ENDPOINT || true; } && { IFS= read -r -d '' HOOK_CONNECT_COOLDOWN || true; }; } \
     < <(node "$SCRIPT_DIR/permission-hook-profile.mjs" curl-config 2>/dev/null); then
   HOOK_CURL_CONFIG=""
   HOOK_HANDOFF_ACTIVE="false"
@@ -388,12 +391,20 @@ if [[ -z "$HOOK_CURL_CONFIG" ]]; then
   exit $?
 fi
 
-if ! PORT=$(resolve_permission_port); then
-  handle_outage "port_discovery_failed" "the permission server may not be running (no usable permission server port file was found)"
-  exit $?
+if [[ -n "$HOOK_ENDPOINT" ]]; then
+  ENDPOINT="$HOOK_ENDPOINT"
+  MAX_RETRIES=0
+  if [[ "$HOOK_CONNECT_COOLDOWN" == "true" ]]; then
+    handle_server_outage "session_unavailable"
+    exit $?
+  fi
+else
+  if ! PORT=$(resolve_permission_port); then
+    handle_outage "port_discovery_failed" "the permission server may not be running (no usable permission server port file was found)"
+    exit $?
+  fi
+  ENDPOINT="http://127.0.0.1:${PORT}/api/evaluate_permission"
 fi
-
-ENDPOINT="http://127.0.0.1:${PORT}/api/evaluate_permission"
 debug "Endpoint: $ENDPOINT"
 debug "Evaluating: $TOOL_NAME"
 debug "Platform: $HOOK_PLATFORM"
@@ -409,12 +420,15 @@ while [[ $ATTEMPT -le $MAX_RETRIES ]]; do
   (( REMAINING > 0 )) || break
   LAST_ATTEMPT="$ATTEMPT"
   CURRENT_TIMEOUT=$((TIMEOUT < REMAINING ? TIMEOUT : REMAINING))
-  CURL_OUTPUT=$(printf '%s\n' "$HOOK_CURL_CONFIG" | curl -q --config - --noproxy '*' -s --max-time "$CURRENT_TIMEOUT" --write-out '\n%{http_code}' -X POST "$ENDPOINT" \
+  CURL_OUTPUT=$(printf '%s\n' "$HOOK_CURL_CONFIG" | curl -q --config - --connect-timeout 2 --noproxy '*' -s --max-time "$CURRENT_TIMEOUT" --write-out '\n%{http_code}' -X POST "$ENDPOINT" \
     -H "Content-Type: application/json" \
     -d "$PAYLOAD" \
     2>/dev/null)
   CURL_EXIT=$?
   LAST_CURL_EXIT="$CURL_EXIT"
+  if [[ -n "$HOOK_ENDPOINT" && ( "$CURL_EXIT" -eq 6 || "$CURL_EXIT" -eq 7 ) ]]; then
+    node "$SCRIPT_DIR/permission-hook-profile.mjs" remote-connect-failed >/dev/null 2>&1 || true
+  fi
   HTTP_STATUS="${CURL_OUTPUT##*$'\n'}"
   RESPONSE="${CURL_OUTPUT%$'\n'*}"
 
@@ -444,6 +458,9 @@ while [[ $ATTEMPT -le $MAX_RETRIES ]]; do
       exit $?
     fi
 
+    if [[ -n "$HOOK_ENDPOINT" ]]; then
+      node "$SCRIPT_DIR/permission-hook-profile.mjs" remote-recovered >/dev/null 2>&1 || true
+    fi
     rmdir "$OUTAGE_WARNING_MARKER" 2>/dev/null || true
     if [[ "$HOOK_HANDOFF_PRESENT" == "true" ]]; then
       node "$SCRIPT_DIR/permission-hook-profile.mjs" clear-handoff >/dev/null 2>&1 || true

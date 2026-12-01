@@ -3,7 +3,7 @@ name: QA Tests
 
 on:
   pull_request:
-    branches: [develop, beta]
+    branches: [develop, beta, feat/3359-verified-hook-sessions]
   workflow_dispatch:
 
 permissions:

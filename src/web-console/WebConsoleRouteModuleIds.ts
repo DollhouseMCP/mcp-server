@@ -26,6 +26,7 @@ export const WEB_CONSOLE_BASELINE_ROUTE_MODULE_IDS = [
 // replacement, so they must never be required for readiness.
 export const WEB_CONSOLE_OPTIONAL_ROUTE_MODULE_IDS = [
   'collection',
+  'hooks',
 ] as const;
 
 export const WEB_CONSOLE_OMITTABLE_ROUTE_MODULE_IDS = [
