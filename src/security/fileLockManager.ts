@@ -29,6 +29,9 @@ export interface WrittenFileVersion {
 }
 
 export class FileLockManager {
+  private static readonly MAX_WAIT_TIME_SAMPLES_PER_RESOURCE = 100;
+  private static readonly MAX_TRACKED_WAIT_TIME_RESOURCES = 500;
+
   private readonly nameLocks = new AsyncKeyedLock();
 
   /** Serialize name availability checks together with their publication. */
@@ -36,8 +39,8 @@ export class FileLockManager {
     return this.nameLocks.runExclusive(key, operation);
   }
 
-  // Map of resource identifiers to their lock promises
-  private readonly locks = new Map<string, Promise<any>>();
+  // Per-resource tail queue backed by AsyncKeyedLock
+  private readonly locks = new AsyncKeyedLock();
 
   // Lock acquisition metrics for monitoring
   private metrics = {
@@ -80,43 +83,38 @@ export class FileLockManager {
     const startTime = Date.now();
     this.metrics.totalLockRequests++;
 
-    // Step 1: Wait for any existing operation on this resource
-    const existingLock = this.locks.get(resource);
-    if (existingLock) {
-      this.metrics.concurrentWaits++;
-      const shortResource = path.basename(resource);
-      logger.debug(`Lock contention on: ${shortResource}`, { resource });
-      this.logListener?.('debug', 'Detect lock contention', { resource });
+    // Step 1: Claim our tail slot synchronously before any await so 3+ waiters
+    // form a strict FIFO chain rather than all waking behind the same holder.
+    // If anything throws before the operation starts (e.g. a throwing log listener),
+    // release the lease immediately so later waiters do not hang.
+    const lease = this.locks.acquire(resource);
+    try {
+      if (lease.contended) {
+        this.metrics.concurrentWaits++;
+        const shortResource = path.basename(resource);
+        logger.debug(`Lock contention on: ${shortResource}`, { resource });
+        this.logListener?.('debug', 'Detect lock contention', { resource });
 
-      try {
-        await existingLock;
-      } catch {
-        // Previous operation failed, but we can proceed
-        logger.debug(`Previous operation on ${resource} failed, proceeding`);
+        await lease.ready;
       }
+    } catch (error) {
+      lease.release();
+      throw error;
     }
 
-    // Step 2: Start the real operation immediately
-    const operationPromise = operation();
+    // Step 2: Start the real operation once we hold the lock.
+    // Invoking through an async wrapper runs synchronously up to the first await
+    // while converting any synchronous throw into a rejection so release always runs.
+    const operationPromise = (async () => operation())();
 
-    // Step 3: Store a suppressed copy in the map.
-    // Subsequent callers await THIS — the actual work, not a timeout-wrapped shell.
-    // .catch(() => {}) prevents unhandled rejection if the operation rejects
-    // before any caller awaits operationPromise directly.
-    const suppressedPromise = operationPromise.catch(() => {});
-    this.locks.set(resource, suppressedPromise);
+    // Step 3: Release our tail slot when the real operation finishes — NOT when
+    // the caller's timeout fires. .catch(() => {}) prevents unhandled rejection
+    // if the operation rejects after the caller has timed out.
+    void operationPromise.catch(() => {}).finally(lease.release);
 
-    // Step 4: Clean up the map entry when the operation actually finishes.
-    // Identity check prevents stale cleanup from removing a newer lock.
-    void suppressedPromise.finally(() => {
-      if (this.locks.get(resource) === suppressedPromise) {
-        this.locks.delete(resource);
-      }
-    });
-
-    // Step 5: Race against timeout for the CALLER's benefit only.
+    // Step 4: Race against timeout for the CALLER's benefit only.
     // If timeout fires, the caller gets an error, but the lock stays
-    // in the map until the real operation completes (step 4).
+    // held until the real operation completes (step 3).
     const timeout = options.timeout ?? this.DEFAULT_TIMEOUT_MS;
     let timeoutHandle: NodeJS.Timeout | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
@@ -136,10 +134,7 @@ export class FileLockManager {
 
       // Record metrics on success (timeout path doesn't reach here)
       const waitTime = Date.now() - startTime;
-      if (!this.metrics.lockWaitTime.has(resource)) {
-        this.metrics.lockWaitTime.set(resource, []);
-      }
-      this.metrics.lockWaitTime.get(resource)!.push(waitTime);
+      this.recordWaitTime(resource, waitTime);
 
       if (waitTime > 5) {
         const shortResource = path.basename(resource);
@@ -150,7 +145,7 @@ export class FileLockManager {
     } catch (error) {
       clearTimeout(timeoutHandle);
       // Do NOT delete the lock — the operation may still be running.
-      // The suppressedPromise.finally() callback handles map cleanup.
+      // The step 3 release handles the queue tail and map cleanup.
       throw error;
     }
   }
@@ -218,6 +213,31 @@ export class FileLockManager {
   }
 
   /**
+   * Record a wait-time sample while bounding both samples per resource and
+   * total tracked resources (evicting the least-recently-used resource).
+   */
+  private recordWaitTime(resource: string, waitTime: number): void {
+    const existing = this.metrics.lockWaitTime.get(resource);
+    if (existing) {
+      this.metrics.lockWaitTime.delete(resource);
+      this.metrics.lockWaitTime.set(resource, existing);
+      existing.push(waitTime);
+      if (existing.length > FileLockManager.MAX_WAIT_TIME_SAMPLES_PER_RESOURCE) {
+        existing.shift();
+      }
+      return;
+    }
+
+    if (this.metrics.lockWaitTime.size >= FileLockManager.MAX_TRACKED_WAIT_TIME_RESOURCES) {
+      const oldestResource = this.metrics.lockWaitTime.keys().next().value;
+      if (oldestResource !== undefined) {
+        this.metrics.lockWaitTime.delete(oldestResource);
+      }
+    }
+    this.metrics.lockWaitTime.set(resource, [waitTime]);
+  }
+
+  /**
    * Get lock metrics for monitoring
    */
   getMetrics() {
@@ -240,7 +260,11 @@ export class FileLockManager {
   }
 
   /**
-   * Clear all locks (use with caution - mainly for testing)
+   * Clear all locks (use with caution — mainly for testing/recovery).
+   * Only call when no operation holds or waits on a lock: clearing during active
+   * work lets a new caller on the same key run concurrently with existing holders,
+   * and pre-clear leases still wake pre-clear waiters on release while their map
+   * cleanup becomes a no-op.
    */
   clearAllLocks(): void {
     this.locks.clear();
