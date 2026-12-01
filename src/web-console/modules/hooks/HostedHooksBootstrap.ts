@@ -1,3 +1,6 @@
+import type { IConsoleIdentityResolver } from '../../identity/IConsoleIdentityResolver.js';
+import type { IAuthProvider } from '../../../auth/IAuthProvider.js';
+import { createHookPairingRouter } from './HookPairingRouter.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import { DatabaseConfirmationStore } from '../../../state/DatabaseConfirmationStore.js';
 import type { DiContainerFacade } from '../../../di/DiContainerFacade.js';
@@ -21,6 +24,7 @@ import { createHookConsoleModule } from './HookConsoleModule.js';
 import { isLoopbackHost } from '../../../auth/oauth/url.js';
 
 export function bootstrapHostedHooks(options: {
+  identityResolver: IConsoleIdentityResolver;
   db: DatabaseInstance; container: DiContainerFacade; publicBaseUrl: string;
   runtime: IRuntimeSessionControlStore; activations: ISessionActivationStateAdapter;
   executions: SessionExecutionReader; portfolio: IPortfolioElementStore;
@@ -51,5 +55,10 @@ export function bootstrapHostedHooks(options: {
     confirmationStore: (userId, sessionId) => new DatabaseConfirmationStore(options.db, userId, sessionId, auditHmac) });
   const limiter = new HookRateLimiter(new PostgresHookWindowStore(options.db));
   const service = new HostedHookService({ store, runtime: options.runtime, policy, approvals, limiter, auditHmac });
-  return { store, service, router: createHostedHookRouter(store, service), module: createHookConsoleModule(store, service, endpoint.href) };
+  const router = createHostedHookRouter(store, service);
+  if (options.container.hasRegistration('AuthProvider')) {
+    router.use(createHookPairingRouter({ store, endpoint: endpoint.href, identity: options.identityResolver,
+      auth: options.container.resolve<IAuthProvider>('AuthProvider'), windows: new PostgresHookWindowStore(options.db) }));
+  }
+  return { store, service, router, module: createHookConsoleModule(store, service, endpoint.href) };
 }

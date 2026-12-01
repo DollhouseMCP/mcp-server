@@ -492,11 +492,11 @@ export class WebConsoleRegistrar {
   }
 
   private registerHostedHooks(container: DiContainerFacade, registry: ConsoleModuleRegistry, database: DatabaseInstance | undefined,
-    stores: Pick<ConsoleStoreSet, 'runtimeSessionControlStore' | 'portfolioStore'>,
+    stores: Pick<ConsoleStoreSet, 'runtimeSessionControlStore' | 'portfolioStore' | 'identityResolver'>,
     activations: ISessionActivationStateAdapter, executions: SessionExecutionReader) {
     if (!database || this.options.enableApiV1Mount !== true || !this.options.publicBaseUrl || isRouteModuleOmitted(this.options, 'hooks')) return undefined;
     const hosted = bootstrapHostedHooks({ db: database, container, publicBaseUrl: this.options.publicBaseUrl,
-      runtime: stores.runtimeSessionControlStore, activations, executions, portfolio: stores.portfolioStore });
+      runtime: stores.runtimeSessionControlStore, activations, executions, portfolio: stores.portfolioStore, identityResolver: stores.identityResolver });
     registry.register(hosted.module);
     return hosted;
   }

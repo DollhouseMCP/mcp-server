@@ -46,6 +46,10 @@ export async function init(panelEl, ctx = {}) {
   bindStaticActions();
   await Promise.all([loadEndpoint(), refreshSessions()]);
   if (ctx.hasRoute?.('GET', '/me/hooks') === true) {
+    const pair = document.createElement('section'); pair.className = 'connect-status';
+    host.append(pair);
+    const { initPairLocalHooks } = await import('./pair-local-hooks.js');
+    await initPairLocalHooks(pair, ctx);
     const section = document.createElement('section'); section.className = 'connect-status';
     host.append(section);
     const { initLocalHooks } = await import('./local-hooks.js');

@@ -136,6 +136,11 @@ jobs:
       - name: Build project
         run: npm run build
 
+      - name: Verify account-linked connect and installed remote hooks
+        if: matrix.os == 'ubuntu-latest'
+        timeout-minutes: 5
+        run: npm run test:integration -- --runInBand tests/integration/connect/
+
       - name: Debug file structure
         shell: bash
         run: |
