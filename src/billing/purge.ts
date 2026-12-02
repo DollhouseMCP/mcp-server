@@ -12,7 +12,8 @@ export async function purgeBillingUserDataWithTx(tx: DrizzleTx, userId: string):
     FROM billing_customers c LEFT JOIN subscriptions s ON s.billing_customer_id=c.id
     WHERE c.user_id=${userId}::uuid GROUP BY c.id
     ON CONFLICT (stripe_customer_id) DO NOTHING`);
-  await tx.execute(sql`DELETE FROM rate_limit_state WHERE scope='billing:promo' AND key=${`billing:user:${userId}`}`);
+  const limiterKey = `billing:user:${userId}`;
+  await tx.execute(sql`DELETE FROM rate_limit_state WHERE scope='billing:promo' AND key=${limiterKey}`);
   await tx.execute(sql`SELECT set_config('app.billing_user_purge',${userId},true)`);
   await tx.delete(supervisionUsageEvents).where(eq(supervisionUsageEvents.userId, userId));
   await tx.execute(sql`SELECT set_config('app.billing_user_purge','',true)`);

@@ -40,6 +40,17 @@ function snapshotValue(row: typeof entitlements.$inferSelect, modules: ModuleSna
     currency: row.currency, policyDigest: row.policyDigest, modules };
 }
 
+function subscriptionGrant(sub: typeof subscriptions.$inferSelect, item: typeof subscriptionItems.$inferSelect, currency: string, now: Date): Grant[] {
+  if (sub.currency !== currency) throw new Error('Billing currency mismatch');
+  const live = ['active', 'trialing'].includes(sub.status);
+  if (!live && !sub.inactiveSince) return [];
+  // Missing/future Stripe periods never become perpetual access or fabricated grace.
+  if (!sub.currentPeriodStart || sub.currentPeriodStart > now || !sub.currentPeriodEnd || !TIERS.includes(sub.tier as Tier)) return [];
+  return [{ id: item.id, tier: sub.tier as Tier, modules: [item.module as Module],
+    source: sub.status === 'trialing' ? 'trial' : 'subscription', activeUntil: sub.currentPeriodEnd,
+    endedAt: item.endedAt ?? (live ? null : sub.inactiveSince) }];
+}
+
 /** Privileged, standalone service. It is not registered with MCP-AQL or HTTP routes. */
 export class PostgresBilling {
   readonly policyDigest: string;
@@ -60,7 +71,9 @@ export class PostgresBilling {
       const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
       const { modules, ...fields } = next;
       // Stable module ordering and exact date serialization make repeated reconciliation a no-op.
-      const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, previous.sort((a,b) => MODULES.indexOf(a.module)-MODULES.indexOf(b.module))), next);
+      const orderedPrevious = [...previous];
+      orderedPrevious.sort((a,b) => MODULES.indexOf(a.module)-MODULES.indexOf(b.module));
+      const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, orderedPrevious), next);
       if (unchanged) return { ...next, authzVersion: old.authzVersion };
       const version = old ? old.authzVersion + 1 : 1;
       const [saved] = old
@@ -82,16 +95,7 @@ export class PostgresBilling {
       const rows = await tx.select({ sub: subscriptions, item: subscriptionItems }).from(subscriptions)
         .innerJoin(subscriptionItems, eq(subscriptionItems.subscriptionId, subscriptions.id))
         .where(eq(subscriptions.billingCustomerId, customerId));
-      for (const { sub, item } of rows) {
-        if (sub.currency !== this.catalog.currency) throw new Error('Billing currency mismatch');
-        const live = ['active', 'trialing'].includes(sub.status);
-        const end = item.endedAt ?? sub.inactiveSince ?? sub.currentPeriodEnd;
-        // Missing Stripe period data never becomes perpetual paid access or fabricated grace.
-        if (!sub.currentPeriodEnd || !TIERS.includes(sub.tier as Tier)) continue;
-        grants.push({ id: item.id, tier: sub.tier as Tier, modules: [item.module as Module],
-          source: sub.status === 'trialing' ? 'trial' : 'subscription', activeUntil: sub.currentPeriodEnd,
-          endedAt: item.endedAt ?? (live ? null : end ?? now) });
-      }
+      grants.push(...rows.flatMap(({ sub, item }) => subscriptionGrant(sub, item, this.catalog.currency, now)));
     }
     const promos = await tx.select().from(promoRedemptions).where(principalWhere(promoRedemptions, p));
     for (const promo of promos) grants.push({ id: promo.id, tier: promo.grantedTier as Tier, modules: promo.grantedModules as Module[],

@@ -145,6 +145,27 @@ describe('usage cap and append-only ledger',()=>{
   await sqlCode(admin().update(b.supervisionUsageEvents).set({creditsDelta:5}).where(eq(b.supervisionUsageEvents.id,events[0].id)),'PB011');
   await sqlCode(admin().delete(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.id,events[0].id)),'PB011');
  });
+ it('rejects expired non-Gateway grants before using their higher credit allowance',async()=>{
+  if(!available)return;const u=await user();
+  const p=await promo({durationDays:null});await new PromoService(admin(),{consume:async()=>true}).redeem({userId:u},p.code.code);
+  const expiry=new Date(now.getTime()+60_000);
+  await admin().insert(b.adminComps).values({userId:u,tier:'enterprise',modules:['adapters'],grantedBy:u,reason:'expiry regression',expiresAt:expiry});
+  expect((await service().reconcile({userId:u},now)).supervisionCreditsMonthly).toBe(40);
+  const ledger=new UsageLedger(admin(),catalog,1);
+  expect((await ledger.spend({userId:u},{idempotencyKey:randomUUID(),credits:1,kind:'llm'},now)).status).toBe('spent');
+  await expect(ledger.spend({userId:u},{idempotencyKey:randomUUID(),credits:20,kind:'llm'},expiry)).rejects.toThrow('Billing unavailable');
+  expect((await admin().select().from(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.userId,u)))).toHaveLength(1);
+ });
+ it('resets monthly credits within annual subscriptions without sharing an annual cap',async()=>{
+  if(!available)return;const u=await user();const {input}=await subscription(u);
+  const first=new Date('2030-01-31T12:00:00Z'),second=new Date('2030-02-28T12:00:00Z'),end=new Date('2031-01-31T12:00:00Z');
+  await syncSubscription(admin(),{userId:u},{...input,subscription:{...input.subscription,billingInterval:'year',currentPeriodStart:first,currentPeriodEnd:end},fetchedAt:new Date(now.getTime()+1)});
+  await service().reconcile({userId:u},first);const ledger=new UsageLedger(admin(),catalog,1);
+  expect(await ledger.spend({userId:u},{idempotencyKey:randomUUID(),credits:10,kind:'llm'},first)).toEqual({status:'spent',creditsUsed:10});
+  expect(await ledger.spend({userId:u},{idempotencyKey:randomUUID(),credits:1,kind:'llm'},first)).toEqual({status:'human_confirmation_required'});
+  expect(await ledger.spend({userId:u},{idempotencyKey:randomUUID(),credits:10,kind:'llm'},second)).toEqual({status:'spent',creditsUsed:10});
+  const buckets=await admin().select().from(b.supervisionUsagePeriods).where(eq(b.supervisionUsagePeriods.userId,u));expect(buckets).toHaveLength(2);
+ });
  it('refuses null caps and rolls the bucket back if an event fails validation',async()=>{
   if(!available)return;const u=await user();
   await sqlCode(admin().execute(sql`SELECT public.billing_spend_credits(${u}::uuid,NULL,${randomUUID()},NOW(),NOW()+INTERVAL '1 month',1,'llm',NULL)`),'PB007');
@@ -194,6 +215,11 @@ describe('idempotent reconciliation, invalidation and source sync',()=>{
   expect(await syncSubscription(admin(),{userId:u},reordered)).toBe('unchanged');
   await syncSubscription(admin(),{userId:u},{...input,subscription:{...input.subscription,currentPeriodStart:undefined,currentPeriodEnd:undefined},fetchedAt:new Date(now.getTime()+2)});
   expect((await s.reconcile({userId:u})).effectiveTier).toBe('free');
+ });
+ it.each(['incomplete','past_due','unpaid','paused'] as const)('does not grant first-time %s accounts paid-module grace',async status=>{
+  if(!available)return;const u=await user();await customer(u);
+  await syncSubscription(admin(),{userId:u},{subscription:{stripeSubscriptionId:`sub_${randomUUID()}`,tier:'pro',billingInterval:'month',status,seatQuantity:1,currency:'usd',currentPeriodStart:prior,currentPeriodEnd:later},items:[{module:'gateway',stripeItemId:'si_test',stripePriceId:'price_test'}],fetchedAt:now});
+  const state=await service().reconcile({userId:u});expect(state.effectiveTier).toBe('free');expect(state.modules[1].status).toBe('inactive');
  });
  it('handles trial and paused subscriptions, and refuses currency ambiguity',async()=>{
   if(!available)return;const u=await user();const {input}=await subscription(u);

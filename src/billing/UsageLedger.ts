@@ -1,10 +1,17 @@
+import { usagePeriod } from './usagePeriod.js';
 import { eq, sql } from 'drizzle-orm';
 import { withSystemContext } from '../database/admin.js';
 import type { DatabaseInstance } from '../database/connection.js';
-import { billingCustomers, entitlements, subscriptions } from '../database/schema/billing.js';
+import { billingCustomers, entitlements, subscriptions, moduleEntitlements } from '../database/schema/billing.js';
 import { getErrorCode } from '../database/db-utils.js';
 import { lockBillingParent, principalWhere } from './PostgresBilling.js';
-import { catalogDigest, type PlanCatalog, type Principal } from './model.js';
+import { catalogDigest, snapshotExpired, MODULES, type PlanCatalog, type Principal } from './model.js';
+
+function requirePaidGateway(modules: typeof moduleEntitlements.$inferSelect[], now: Date): void {
+  if (modules.length !== MODULES.length || snapshotExpired(modules, now)) throw new Error('Billing unavailable');
+  const gateway = modules.find(module => module.module === 'gateway');
+  if (!gateway || gateway.grantedTier === 'free' || !['active', 'trialing'].includes(gateway.status)) throw new Error('Paid supervision unavailable');
+}
 
 /** No entitlement UPDATE occurs here. Pricing is supplied by the trusted catalog owner. */
 export class UsageLedger {
@@ -22,14 +29,15 @@ export class UsageLedger {
         await lockBillingParent(tx, p);
         const [snapshot] = await tx.select().from(entitlements).where(principalWhere(entitlements, p)).for('share');
         if (!snapshot || snapshot.dirty || snapshot.policyDigest !== this.policyDigest) throw new Error('Billing unavailable');
-        const modules = await tx.execute(sql`SELECT 1 FROM module_entitlements WHERE entitlement_id=${snapshot.id} AND module='gateway' AND status IN ('active','trialing') AND granted_tier<>'free' AND (active_until IS NULL OR active_until>${now.toISOString()}::timestamptz)`);
-        if (modules.length !== 1) throw new Error('Paid supervision unavailable');
+        const modules = await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, snapshot.id));
+        requirePaidGateway(modules, now);
         const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, p));
         const periods = customer ? await tx.select().from(subscriptions).where(eq(subscriptions.billingCustomerId, customer.id)) : [];
         const active = periods.filter(s => ['active','trialing'].includes(s.status) && s.currentPeriodStart && s.currentPeriodEnd && s.currentPeriodStart <= now && s.currentPeriodEnd > now);
         if (active.length > 1) throw new Error('Ambiguous billing period');
-        const start = active[0]?.currentPeriodStart ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-        const end = active[0]?.currentPeriodEnd ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+        const period = active[0] ? usagePeriod(active[0].currentPeriodStart!, active[0].currentPeriodEnd!, active[0].billingInterval as 'month' | 'year', now)
+          : { start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)) };
+        const { start, end } = period;
         const overage = snapshot.overLimitPolicy === 'metered_cap' ? Math.floor(snapshot.monthlySpendCapCents / this.creditPriceCents) : 0;
         const cap = Math.min(2_147_483_647, snapshot.supervisionCreditsMonthly + overage);
         const [row] = await tx.execute(sql`SELECT public.billing_spend_credits(${p.userId ?? null}::uuid,${p.orgId ?? null}::uuid,${input.idempotencyKey},${start.toISOString()}::timestamptz,${end.toISOString()}::timestamptz,${input.credits},${input.kind},${cap}) AS used`);

@@ -24,6 +24,12 @@ export interface VerifiedSubscriptionSnapshot {
   fetchedAt: Date;
 }
 
+function inactiveBoundary(old: typeof subscriptions.$inferSelect | undefined, status: string, fetchedAt: Date): Date | null {
+  if (['active', 'trialing'].includes(status)) return null;
+  if (old?.inactiveSince) return old.inactiveSince;
+  return old && ['active', 'trialing'].includes(old.status) ? fetchedAt : null;
+}
+
 /** #3380 must re-fetch from Stripe BEFORE calling this trusted system-only writer.
  * Webhook event order is never used as authority; equal-time conflicting snapshots
  * require another fetch. No raw webhook payload is persisted here.
@@ -53,15 +59,16 @@ export async function syncSubscription(db: DatabaseInstance, p: Principal, input
       await tx.update(subscriptions).set({ lastSyncedAt: input.fetchedAt }).where(eq(subscriptions.id, old.id));
       return 'unchanged';
     }
-    const live = ['active','trialing'].includes(input.subscription.status);
     const fields = { ...projection, lastSyncedAt: input.fetchedAt, sourceDigest: digest,
-      inactiveSince: live ? null : old?.inactiveSince ?? input.fetchedAt };
+      inactiveSince: inactiveBoundary(old, input.subscription.status, input.fetchedAt) };
     const [saved] = old ? await tx.update(subscriptions).set(fields).where(eq(subscriptions.id, old.id)).returning()
       : await tx.insert(subscriptions).values({ ...fields, billingCustomerId: customer.id }).returning();
     // Keep ended module rows: these stable boundaries anchor independent 30-day grace.
+    const includedModules = ordered.map(item => sql`${item.module}`);
+    const includedSql = sql.join(includedModules, sql`, `);
+    const notIncluded = ordered.length ? sql`${subscriptionItems.module} NOT IN (${includedSql})` : undefined;
     await tx.update(subscriptionItems).set({ endedAt: sql`COALESCE(ended_at, ${input.fetchedAt.toISOString()}::timestamptz)` })
-      .where(and(eq(subscriptionItems.subscriptionId, saved.id), ordered.length
-        ? sql`${subscriptionItems.module} NOT IN (${sql.join(ordered.map(i => sql`${i.module}`), sql`, `)})` : undefined));
+      .where(and(eq(subscriptionItems.subscriptionId, saved.id), notIncluded));
     await ordered.reduce<Promise<void>>(async (previous, item) => {
       await previous;
       await tx.insert(subscriptionItems).values({ subscriptionId: saved.id, ...item }).onConflictDoUpdate({

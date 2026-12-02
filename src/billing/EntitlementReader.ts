@@ -1,4 +1,4 @@
-import { LocalEntitlements, DETERMINISTIC_GATEKEEPER, principalKey, unavailableAccess,
+import { LocalEntitlements, DETERMINISTIC_GATEKEEPER, principalKey, snapshotExpired, unavailableAccess,
   type Principal, type RuntimeAccess, type Snapshot } from './model.js';
 
 export interface EntitlementStore {
@@ -18,7 +18,7 @@ export class EntitlementReader {
       if (!current || current.dirty || current.policyDigest !== this.store.policyDigest) return this.unavailable(key);
       const now = this.clock();
       let cached = this.cache.get(key);
-      if (!cached || cached.version !== current.version || now.getTime() - cached.loadedAt >= 60_000) {
+      if (cached?.version !== current.version || now.getTime() - cached.loadedAt >= 60_000) {
         const snapshot = await this.store.snapshot(principal, current.version);
         if (!snapshot) return this.unavailable(key);
         cached = { version: current.version, snapshot, loadedAt: now.getTime() };
@@ -27,8 +27,7 @@ export class EntitlementReader {
       }
       const { snapshot } = cached;
       // Time-based expiry requires reconciliation even if no webhook arrived.
-      if (snapshot.modules.some(m => (m.activeUntil && m.status !== 'grace' && m.activeUntil <= now)
-        || (m.graceUntil && m.graceUntil <= now))) return this.unavailable(key);
+      if (snapshotExpired(snapshot.modules, now)) return this.unavailable(key);
       return { status: 'available', paidModules: snapshot.modules.filter(m => m.grantedTier !== 'free'
         && ['active', 'trialing'].includes(m.status)).map(m => m.module),
       readExportModules: snapshot.modules.filter(m => ['active', 'trialing', 'grace'].includes(m.status)).map(m => m.module),

@@ -80,8 +80,8 @@ separate unavailable, duplicate, inactive, expired, exhausted, card and principa
 refusals without returning code material.
 
 `UsageLedger` requires an explicit positive integer cents-per-credit price. It
-reads a non-dirty entitlement under a share lock, uses the current Stripe period
-(or UTC calendar month for non-subscription grants), and computes included
+reads a non-dirty entitlement under a share lock, validates expiry of every contributing module grant, uses the current Stripe period
+(monthly UTC anniversary buckets within yearly subscriptions, or UTC calendar months for non-subscription grants), and computes included
 credits plus the explicitly capped overage. RPC PB008 means cap/period refusal;
 PB009 means an idempotency mismatch. Atomic bucket UPSERT and event insert commit
 together; retries cannot charge twice, including across replicas. Events reject
