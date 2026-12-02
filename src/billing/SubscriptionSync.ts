@@ -1,0 +1,73 @@
+import { createHash } from 'node:crypto';
+import { and, eq, sql } from 'drizzle-orm';
+import { withSystemContext } from '../database/admin.js';
+import type { DatabaseInstance } from '../database/connection.js';
+import { billingCustomers, subscriptions, subscriptionItems } from '../database/schema/billing.js';
+import { lockBillingPrincipal, principalWhere } from './PostgresBilling.js';
+import type { Principal, Module, Tier } from './model.js';
+
+interface SubscriptionInput {
+  stripeSubscriptionId: string;
+  tier: Tier;
+  billingInterval: 'month' | 'year';
+  status: 'incomplete' | 'incomplete_expired' | 'trialing' | 'active' | 'past_due' | 'canceled' | 'unpaid' | 'paused';
+  seatQuantity: number;
+  currency: string;
+  currentPeriodStart?: Date | null;
+  currentPeriodEnd?: Date | null;
+  cancelAtPeriodEnd?: boolean;
+  stripeUpdatedAt?: Date | null;
+}
+export interface VerifiedSubscriptionSnapshot {
+  subscription: SubscriptionInput;
+  items: { module: Module; stripeItemId: string; stripePriceId: string }[];
+  fetchedAt: Date;
+}
+
+/** #3380 must re-fetch from Stripe BEFORE calling this trusted system-only writer.
+ * Webhook event order is never used as authority; equal-time conflicting snapshots
+ * require another fetch. No raw webhook payload is persisted here.
+ */
+export async function syncSubscription(db: DatabaseInstance, p: Principal, input: VerifiedSubscriptionSnapshot): Promise<'applied' | 'unchanged' | 'stale'> {
+  input = structuredClone(input);
+  const projection = {
+    stripeSubscriptionId: input.subscription.stripeSubscriptionId, tier: input.subscription.tier,
+    billingInterval: input.subscription.billingInterval, status: input.subscription.status,
+    seatQuantity: input.subscription.seatQuantity, currency: input.subscription.currency,
+    currentPeriodStart: input.subscription.currentPeriodStart ?? null, currentPeriodEnd: input.subscription.currentPeriodEnd ?? null,
+    cancelAtPeriodEnd: input.subscription.cancelAtPeriodEnd ?? false, stripeUpdatedAt: input.subscription.stripeUpdatedAt ?? null,
+  };
+  const ordered = [...input.items].sort((a,b) => a.module.localeCompare(b.module));
+  if (new Set(ordered.map(i => i.module)).size !== ordered.length) throw new Error('Duplicate subscription module');
+  const digest = createHash('sha256').update(JSON.stringify({ subscription: projection, items: ordered })).digest('hex');
+  return withSystemContext(db, async tx => {
+    await lockBillingPrincipal(tx, p);
+    const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, p));
+    if (!customer) throw new Error('Billing customer unavailable');
+    const [old] = await tx.select().from(subscriptions).where(eq(subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId)).for('update');
+    if (old && old.billingCustomerId !== customer.id) throw new Error('Subscription principal mismatch');
+    if (old?.lastSyncedAt && input.fetchedAt < old.lastSyncedAt) return 'stale';
+    if (old?.stripeUpdatedAt && input.subscription.stripeUpdatedAt && input.subscription.stripeUpdatedAt < old.stripeUpdatedAt) return 'stale';
+    if (old?.lastSyncedAt?.getTime() === input.fetchedAt.getTime() && old.sourceDigest !== digest) throw new Error('Conflicting snapshot; refetch required');
+    if (old?.sourceDigest === digest) {
+      await tx.update(subscriptions).set({ lastSyncedAt: input.fetchedAt }).where(eq(subscriptions.id, old.id));
+      return 'unchanged';
+    }
+    const live = ['active','trialing'].includes(input.subscription.status);
+    const fields = { ...projection, lastSyncedAt: input.fetchedAt, sourceDigest: digest,
+      inactiveSince: live ? null : old?.inactiveSince ?? input.fetchedAt };
+    const [saved] = old ? await tx.update(subscriptions).set(fields).where(eq(subscriptions.id, old.id)).returning()
+      : await tx.insert(subscriptions).values({ ...fields, billingCustomerId: customer.id }).returning();
+    // Keep ended module rows: these stable boundaries anchor independent 30-day grace.
+    await tx.update(subscriptionItems).set({ endedAt: sql`COALESCE(ended_at, ${input.fetchedAt.toISOString()}::timestamptz)` })
+      .where(and(eq(subscriptionItems.subscriptionId, saved.id), ordered.length
+        ? sql`${subscriptionItems.module} NOT IN (${sql.join(ordered.map(i => sql`${i.module}`), sql`, `)})` : undefined));
+    await ordered.reduce<Promise<void>>(async (previous, item) => {
+      await previous;
+      await tx.insert(subscriptionItems).values({ subscriptionId: saved.id, ...item }).onConflictDoUpdate({
+        target: [subscriptionItems.subscriptionId, subscriptionItems.module], set: { ...item, endedAt: null },
+      });
+    }, Promise.resolve());
+    return 'applied';
+  });
+}

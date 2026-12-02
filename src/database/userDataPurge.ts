@@ -1,3 +1,4 @@
+import { purgeBillingUserDataWithTx } from '../billing/purge.js';
 import { hookCredentials } from './schema/hookCredentials.js';
 import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import {
@@ -42,6 +43,7 @@ import {
  * purged here nor removed transitively (see {@link USER_SCOPED_CASCADE_VIA_PARENT}).
  */
 export async function purgeUserScopedData(tx: DrizzleTx, userId: string): Promise<void> {
+  await purgeBillingUserDataWithTx(tx, userId);
   // portfolio_sync_jobs RESTRICT-references user_integrations, so it must precede it.
   await tx.delete(sessionActivityEvents).where(eq(sessionActivityEvents.userId, userId));
   await tx.delete(portfolioSyncJobs).where(eq(portfolioSyncJobs.userId, userId));
@@ -68,6 +70,12 @@ export async function purgeUserScopedData(tx: DrizzleTx, userId: string): Promis
 
 /** Physical table names purged directly by {@link purgeUserScopedData}. */
 export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
+  'billing_customers',
+  'entitlements',
+  'promo_redemptions',
+  'admin_comps',
+  'supervision_usage_events',
+  'supervision_usage_periods',
   'session_activity_events',
   'portfolio_sync_jobs',
   'user_integrations',
@@ -93,6 +101,9 @@ export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
  * `runtime_session_presence`, etc.), so they need no explicit delete.
  */
 export const USER_SCOPED_CASCADE_VIA_PARENT: readonly string[] = [
+  'subscriptions',
+  'subscription_items',
+  'module_entitlements',
   'element_tags',
   'element_relationships',
   'memory_entries',

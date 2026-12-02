@@ -1,0 +1,157 @@
+import { createHash, randomBytes } from 'node:crypto';
+import type { AnyPgColumn } from 'drizzle-orm/pg-core';
+import { isDeepStrictEqual } from 'node:util';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import type { DatabaseInstance } from '../database/connection.js';
+import type { DrizzleTx } from '../database/db-utils.js';
+import { withSystemContext } from '../database/admin.js';
+import { users } from '../database/schema/users.js';
+import { organizations, billingCustomers, subscriptions, subscriptionItems, entitlements,
+  moduleEntitlements, promoRedemptions, adminComps, promoCodes } from '../database/schema/billing.js';
+import { catalogDigest, deriveSnapshot, principalKey, TIERS, MODULES,
+  type Principal, type Grant, type PlanCatalog, type ModuleSnapshot, type Snapshot, type Tier, type Module } from './model.js';
+
+export function principalWhere(table: { userId: AnyPgColumn; orgId: AnyPgColumn }, p: Principal) {
+  return p.userId ? eq(table.userId, p.userId) : eq(table.orgId, p.orgId!);
+}
+export async function lockBillingParent(tx: DrizzleTx, p: Principal): Promise<void> {
+  principalKey(p);
+  // Users lock first, matching account deletion. Prevent a queued writer resurrecting
+  // billing data while an account is being erased or retained as a tombstone.
+  const parent = p.userId
+    ? await tx.select({ id: users.id }).from(users).where(and(eq(users.id, p.userId), isNull(users.deletedAt))).for('key share')
+    : await tx.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, p.orgId!)).for('key share');
+  if (!parent[0]) throw new Error('Billing principal unavailable');
+}
+export async function lockBillingPrincipal(tx: DrizzleTx, p: Principal): Promise<void> {
+  await lockBillingParent(tx, p);
+  const key = principalKey(p);
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key},0))`);
+}
+function moduleRows(rows: typeof moduleEntitlements.$inferSelect[]): ModuleSnapshot[] {
+  return rows.map(row => ({ module: row.module as Module, status: row.status as ModuleSnapshot['status'],
+    sourceType: row.sourceType as ModuleSnapshot['sourceType'], sourceRef: row.sourceRef,
+    grantedTier: row.grantedTier as Tier, activeUntil: row.activeUntil, graceUntil: row.graceUntil }));
+}
+function snapshotValue(row: typeof entitlements.$inferSelect, modules: ModuleSnapshot[]): Snapshot {
+  return { effectiveTier: row.effectiveTier as Tier, maxElements: row.maxElements, maxStorageBytes: row.maxStorageBytes,
+    maxSessions: row.maxSessions, retentionDays: row.retentionDays, supervisionCreditsMonthly: row.supervisionCreditsMonthly,
+    overLimitPolicy: row.overLimitPolicy as Snapshot['overLimitPolicy'], monthlySpendCapCents: row.monthlySpendCapCents,
+    currency: row.currency, policyDigest: row.policyDigest, modules };
+}
+
+/** Privileged, standalone service. It is not registered with MCP-AQL or HTTP routes. */
+export class PostgresBilling {
+  readonly policyDigest: string;
+  private readonly catalog: PlanCatalog;
+  constructor(private readonly db: DatabaseInstance, catalog: PlanCatalog) {
+    this.catalog = structuredClone(catalog);
+    this.policyDigest = catalogDigest(this.catalog);
+  }
+
+  async reconcile(principal: Principal, now = new Date()): Promise<Snapshot & { authzVersion: number }> {
+    return withSystemContext(this.db, async tx => {
+      await lockBillingPrincipal(tx, principal);
+      const [old] = await tx.select().from(entitlements).where(principalWhere(entitlements, principal));
+      const previous = old ? moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, old.id))) : [];
+      const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, principal));
+      const grants = await this.grants(tx, principal, customer?.id, now);
+      const budget = customer ? { overLimitPolicy: customer.overLimitPolicy as Snapshot['overLimitPolicy'], monthlySpendCapCents: customer.monthlySpendCapCents } : undefined;
+      const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
+      const { modules, ...fields } = next;
+      // Stable module ordering and exact date serialization make repeated reconciliation a no-op.
+      const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, previous.sort((a,b) => MODULES.indexOf(a.module)-MODULES.indexOf(b.module))), next);
+      if (unchanged) return { ...next, authzVersion: old.authzVersion };
+      const version = old ? old.authzVersion + 1 : 1;
+      const [saved] = old
+        ? await tx.update(entitlements).set({ ...fields, dirty: false, reconciledAt: now, authzVersion: version }).where(eq(entitlements.id, old.id)).returning()
+        : await tx.insert(entitlements).values({ ...principal, ...fields, dirty: false, reconciledAt: now }).returning();
+      await modules.reduce<Promise<void>>(async (previousWrite, module) => {
+        await previousWrite;
+        await tx.insert(moduleEntitlements).values({ entitlementId: saved.id, ...module }).onConflictDoUpdate({
+          target: [moduleEntitlements.entitlementId, moduleEntitlements.module], set: module,
+        });
+      }, Promise.resolve());
+      return { ...next, authzVersion: version };
+    });
+  }
+
+  private async grants(tx: DrizzleTx, p: Principal, customerId: string | undefined, now: Date): Promise<Grant[]> {
+    const grants: Grant[] = [];
+    if (customerId) {
+      const rows = await tx.select({ sub: subscriptions, item: subscriptionItems }).from(subscriptions)
+        .innerJoin(subscriptionItems, eq(subscriptionItems.subscriptionId, subscriptions.id))
+        .where(eq(subscriptions.billingCustomerId, customerId));
+      for (const { sub, item } of rows) {
+        if (sub.currency !== this.catalog.currency) throw new Error('Billing currency mismatch');
+        const live = ['active', 'trialing'].includes(sub.status);
+        const end = item.endedAt ?? sub.inactiveSince ?? sub.currentPeriodEnd;
+        // Missing Stripe period data never becomes perpetual paid access or fabricated grace.
+        if (!sub.currentPeriodEnd || !TIERS.includes(sub.tier as Tier)) continue;
+        grants.push({ id: item.id, tier: sub.tier as Tier, modules: [item.module as Module],
+          source: sub.status === 'trialing' ? 'trial' : 'subscription', activeUntil: sub.currentPeriodEnd,
+          endedAt: item.endedAt ?? (live ? null : end ?? now) });
+      }
+    }
+    const promos = await tx.select().from(promoRedemptions).where(principalWhere(promoRedemptions, p));
+    for (const promo of promos) grants.push({ id: promo.id, tier: promo.grantedTier as Tier, modules: promo.grantedModules as Module[],
+      source: 'promo', activeUntil: promo.grantExpiresAt, revokedAt: promo.revokedAt });
+    const comps = await tx.select().from(adminComps).where(principalWhere(adminComps, p));
+    for (const comp of comps) grants.push({ id: comp.id, tier: comp.tier as Tier, modules: comp.modules as Module[],
+      source: 'admin_comp', activeUntil: comp.expiresAt, revokedAt: comp.revokedAt });
+    return grants;
+  }
+
+  async version(p: Principal): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    principalKey(p);
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx.select({ version: entitlements.authzVersion, dirty: entitlements.dirty, policyDigest: entitlements.policyDigest })
+        .from(entitlements).where(principalWhere(entitlements, p));
+      return row ?? null;
+    });
+  }
+
+  async snapshot(p: Principal, expectedVersion: number): Promise<Snapshot | null> {
+    principalKey(p);
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx.select().from(entitlements).where(principalWhere(entitlements, p)).for('share');
+      if (!row || row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) return null;
+      const modules = moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id)));
+      return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
+    });
+  }
+}
+
+export function normalizePromoCode(code: string): string {
+  const normalized = code.trim().replaceAll('-', '').toUpperCase();
+  if (!/^[A-Z0-9]{32,64}$/.test(normalized)) throw new Error('Invalid promo code');
+  return normalized;
+}
+export const hashPromoCode = (code: string): string => createHash('sha256').update(normalizePromoCode(code)).digest('hex');
+
+/** Generate only in an admin delivery flow. The DB retains a hash and six-character prefix. */
+export function generatePromoCode(): { code: string; codeHash: string; codePrefix: string } {
+  const code = randomBytes(20).toString('hex').toUpperCase();
+  return { code, codeHash: hashPromoCode(code), codePrefix: code.slice(0, 6) };
+}
+
+export interface RedemptionLimiter { consume(key: string): Promise<boolean> }
+export class PromoService {
+  constructor(private readonly db: DatabaseInstance, private readonly limiter: RedemptionLimiter) {}
+  async redeem(principal: Principal, code: string, verifiedCard = false): Promise<string> {
+    const key = principalKey(principal);
+    if (!await this.limiter.consume(key)) throw new Error('Promo redemption rate limited');
+    const digest = hashPromoCode(code);
+    return withSystemContext(this.db, async tx => {
+      await lockBillingPrincipal(tx, principal);
+      const [row] = await tx.execute(sql`SELECT public.billing_redeem_promo(${digest},${principal.userId ?? null}::uuid,${principal.orgId ?? null}::uuid,${verifiedCard}) AS id`);
+      return String(row.id);
+    });
+  }
+  async create(input: Omit<typeof promoCodes.$inferInsert, 'codeHash' | 'codePrefix' | 'redemptionsCount'>): Promise<{ id: string; code: string }> {
+    const { code, codeHash, codePrefix } = generatePromoCode();
+    const [row] = await withSystemContext(this.db, tx => tx.insert(promoCodes).values({ ...input, codeHash, codePrefix, redemptionsCount: 0 }).returning({ id: promoCodes.id }));
+    // Deliver once through the authenticated admin flow; never log or persist code.
+    return { id: row.id, code };
+  }
+}
