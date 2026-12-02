@@ -3,6 +3,7 @@
  * Represents a behavioral profile that defines AI personality and interaction style.
  */
 
+import { generateUniqueId } from '../utils/filesystem.js';
 import { BaseElement } from '../elements/BaseElement.js';
 import { IElement, IElementMetadata, ElementValidationResult } from '../types/elements/index.js';
 import { ElementType } from '../portfolio/types.js';
@@ -66,6 +67,11 @@ export class PersonaElement extends BaseElement implements IElement {
       license: metadata.license || 'CC-BY-SA-4.0',
       created_date: metadata.created_date || new Date().toISOString().split('T')[0]
     };
+  }
+
+  /** Match the persona create path's name/date/author identity format. */
+  public override generateNewId(): string {
+    return generateUniqueId(this.metadata.name, this.metadata.author);
   }
 
   /**

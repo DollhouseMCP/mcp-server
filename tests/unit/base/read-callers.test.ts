@@ -104,7 +104,7 @@ describe('caller read dispositions', () => {
     await expect(TemplateActivationStrategy.prototype.activate.call(host as any, 'unreadable')).rejects.toBe(failure);
   });
 
-  it.each(['editPersona', 'validatePersona', 'deletePersona'] as const)('%s propagates failed persona discovery', async method => {
+  it.each(['validatePersona', 'deletePersona'] as const)('%s propagates failed persona discovery', async method => {
     const host = { findPersonaAsync: async () => { throw failure; } };
     const invoke = PersonaManager.prototype[method] as (...args: string[]) => Promise<unknown>;
     await expect(invoke.call(host as any, 'unreadable', 'description', 'Changed description')).rejects.toBe(failure);

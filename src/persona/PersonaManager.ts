@@ -33,7 +33,6 @@ import type { PersonaImporter, ImportResult } from './export-import/PersonaImpor
 import { BaseElementManager, type ElementManagerDeps } from '../elements/base/BaseElementManager.js';
 import { requireCompleteCollection } from '../elements/base/CollectionReport.js';
 import { VALIDATION_CONSTANTS } from '../elements/base/ElementValidation.js';
-import { normalizeVersion } from '../elements/BaseElement.js';
 import type { TriggerValidationService } from '../services/validation/TriggerValidationService.js';
 import type { ValidationService } from '../services/validation/ValidationService.js';
 import type { MetadataService } from '../services/MetadataService.js';
@@ -63,100 +62,6 @@ export interface PersonaManagerDeps extends ElementManagerDeps {
   personaImporter?: PersonaImporter;
   notifier?: StateChangeNotifier;
   contextTracker?: ContextTracker;
-}
-
-/**
- * Validate + sanitize an edit-value through the security pipeline
- * (Unicode normalization → ContentValidator). Logs a CONTENT_INJECTION_ATTEMPT
- * security event on rejection. Throws on any validation failure; returns
- * the sanitized value on success. Extracted from editPersona to keep its
- * cognitive complexity ≤15 (S3776).
- */
-function validateAndSanitizeEditValue(value: string, fieldName: string): string {
-  const unicodeResult = UnicodeValidator.normalize(value);
-  if (!unicodeResult.isValid && unicodeResult.severity === 'critical') {
-    throw new Error(`Value contains dangerous Unicode patterns: ${unicodeResult.detectedIssues?.join(', ')}`);
-  }
-  const valueValidation = ContentValidator.validateAndSanitize(unicodeResult.normalizedContent);
-  if (!valueValidation.isValid) {
-    SecurityMonitor.logSecurityEvent({
-      type: 'CONTENT_INJECTION_ATTEMPT',
-      severity: 'MEDIUM',
-      source: 'PersonaManager.editPersona',
-      details: `Edit value validation failed: ${valueValidation.detectedPatterns?.join(', ')}`,
-      additionalData: {
-        field: fieldName,
-        severity: valueValidation.severity,
-      },
-    });
-    throw new Error(`Security Validation Failed: The new value contains prohibited content: ${valueValidation.detectedPatterns?.join(', ')}`);
-  }
-  return valueValidation.sanitizedContent || unicodeResult.normalizedContent;
-}
-
-/**
- * Dispatch a sanitized edit value into the matching persona field.
- * Mutates `persona` in place. Extracted from editPersona to keep its
- * cognitive complexity ≤15 (S3776).
- */
-function applyEditValueToPersona(
-  persona: PersonaElement,
-  field: string,
-  sanitizedValue: string,
-): void {
-  if (field === 'instructions') {
-    persona.instructions = sanitizedValue;
-    return;
-  }
-  if (field === 'triggers') {
-    persona.metadata.triggers = sanitizedValue
-      .split(',')
-      .map(t => sanitizeInput(t.trim(), 50))
-      .filter(t => t.length > 0);
-    return;
-  }
-  if (field === 'name') {
-    persona.assignName(canonicalElementName(sanitizedValue));
-    return;
-  }
-  if (field === 'category') {
-    persona.metadata.category = sanitizeInput(sanitizedValue, 50).toLowerCase() || 'general';
-    return;
-  }
-  if (field === 'description') {
-    persona.metadata.description = sanitizedValue;
-    return;
-  }
-  if (field === 'version') {
-    persona.metadata.version = sanitizedValue;
-    persona.version = sanitizedValue;
-  }
-}
-
-/**
- * Auto-increment a persona's version following semver rules. Pre-release
- * versions bump the pre-release counter; standard versions bump patch.
- * Returns the new version string. Extracted from editPersona to keep
- * its cognitive complexity ≤15 (S3776).
- */
-function bumpPatchVersion(currentVersion: string | undefined): string {
-  if (!currentVersion) return '1.0.0';
-  const normalized = normalizeVersion(String(currentVersion));
-  const versionMatch = /^(\d+)\.(\d+)\.(\d+)(-.*)?$/.exec(normalized);
-  if (!versionMatch) return '1.0.1';
-
-  const [, major, minor, patch, preRelease] = versionMatch;
-  if (!preRelease) {
-    return `${major}.${minor}.${Number.parseInt(patch) + 1}`;
-  }
-
-  const preReleaseMatch = /^-([a-zA-Z]+)\.?(\d+)?$/.exec(preRelease);
-  if (!preReleaseMatch) {
-    return `${major}.${minor}.${Number.parseInt(patch) + 1}`;
-  }
-  const [, preReleaseType, preReleaseNum] = preReleaseMatch;
-  const nextNum = Number.parseInt(preReleaseNum || '0') + 1;
-  return `${major}.${minor}.${patch}-${preReleaseType}.${nextNum}`;
 }
 
 /**
@@ -1173,123 +1078,6 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     return persona;
   }
 
-  /**
-   * Edit an existing persona
-   */
-  async editPersona(personaIdentifier: string, field: string, value: string) {
-    if (!personaIdentifier || !field || !value) {
-      throw new Error('Missing parameters. Usage: editPersona "persona_name" "field" "new_value"');
-    }
-
-    // Issue #843: Use async fallback to recover from cache eviction
-    const persona = await this.findPersonaAsync(personaIdentifier);
-
-    if (!persona) {
-      // SECURITY: Sanitize user input before including in error messages
-      const sanitizedId = sanitizeInput(personaIdentifier, 100);
-      throw new Error(`Persona not found: "${sanitizedId}"`);
-    }
-
-    this.initializePathValidator();
-
-    // Use specialized validator for edit validation
-    const validationResult = await this.validator.validateEdit(persona, { [field]: value });
-
-    if (!validationResult.isValid) {
-      throw new Error(`Validation failed: ${validationResult.errors.join(', ')}`);
-    }
-
-    // Log warnings if any
-    if (validationResult.warnings.length > 0) {
-      logger.warn(`Persona edit warnings: ${validationResult.warnings.join(', ')}`);
-    }
-
-    const fieldAliasMap: Record<string, string> = {
-      content: 'instructions'
-    };
-    const normalizedInputField = field.toLowerCase();
-    const normalizedField = fieldAliasMap[normalizedInputField] ?? normalizedInputField;
-
-    const validFields = ['name', 'description', 'instructions', 'triggers', 'version', 'category'];
-    if (!validFields.includes(normalizedField)) {
-      const fieldList = [...validFields, ...Object.keys(fieldAliasMap)].join(', ');
-      // SECURITY: Sanitize user input before including in error messages
-      const sanitizedField = sanitizeInput(field, 50);
-      throw new Error(`Invalid field: "${sanitizedField}" is not editable. Valid fields: ${fieldList}`);
-    }
-
-    const isDefault = isDefaultPersona(persona.filename);
-    let editablePersona = this.clonePersona(persona, { writableCopy: isDefault });
-
-    try {
-      const sanitizedValue = validateAndSanitizeEditValue(value, normalizedField);
-      applyEditValueToPersona(editablePersona, normalizedField, sanitizedValue);
-
-      // Auto-increment version when an unrelated field changed
-      if (normalizedField !== 'version') {
-        editablePersona.version = bumpPatchVersion(editablePersona.version);
-        editablePersona.metadata.version = editablePersona.version;
-      }
-
-      editablePersona.metadata.unique_id = editablePersona.unique_id;
-
-      // Path validation handled by BaseElementManager.save()
-      await super.save(editablePersona, editablePersona.filename);
-      await this.reload();
-
-      const fieldDisplay = fieldAliasMap[normalizedInputField]
-        ? `${normalizedField} (alias: ${field})`
-        : normalizedField;
-
-      // SECURITY: Phase 4.4 - Log persona edit event
-      SecurityMonitor.logSecurityEvent({
-        type: 'ELEMENT_CREATED',
-        severity: 'LOW',
-        source: 'PersonaManager.editPersona',
-        details: `Persona edited: ${editablePersona.metadata.name} (field: ${normalizedField})`,
-        additionalData: {
-          field: normalizedField,
-          isDefaultPersonaCopy: isDefault,
-          oldValue: persona.content.substring(0, 50),
-          newValue: editablePersona.content.substring(0, 50)
-        }
-      });
-
-      return {
-        success: true,
-        message: `Persona Updated Successfully. Field Updated: ${fieldDisplay}`,
-        isDefault,
-        newName: editablePersona.metadata.name || persona.metadata.name,
-        version: editablePersona.metadata.version,
-        newId: isDefault ? editablePersona.unique_id : undefined,
-        // The stored reference of the writable copy, the key a lookup of it uses.
-        newFilename: isDefault ? editablePersona.filename : undefined
-      };
-    } catch (error) {
-      const sanitized = SecureErrorHandler.sanitizeError(error);
-      throw new Error(`Error Updating Persona: ${sanitized.message}`);
-    }
-  }
-
-  /**
-   * Edit existing persona and return the updated persona (for PersonaHandler compatibility)
-   */
-  async editExistingPersona(persona: PersonaElement, field: string, value: string): Promise<PersonaElement> {
-    const result = await this.editPersona(persona.filename, field, value);
-    // Note: editPersona already calls reload(), no need to reload again
-
-    // A copy-on-write edit saved a writable copy: look it up by its stored reference (a unique_id is
-    // not a name), through the shared read contract.
-    const identifierToFind = result.isDefault && result.newFilename ? result.newFilename : persona.filename;
-    const updatedPersona = await this.findPersonaAsync(identifierToFind);
-    if (!updatedPersona) {
-      // SECURITY: Don't include unsanitized user input in error messages
-      throw new Error('Failed to retrieve updated persona');
-    }
-
-    return updatedPersona;
-  }
-
 
   /**
    * Validate a persona and return a formatted report
@@ -1612,14 +1400,16 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       personaToSave.unique_id = result.persona.unique_id;
       personaToSave.id = personaToSave.unique_id;
 
-      await super.save(personaToSave, personaToSave.filename);
+      const target = overwrite ? await this.findForUpdate(personaToSave.metadata.name) : undefined;
+      const persisted = await this.writeDefinitionContent(await this.serializeElement(personaToSave), target
+        ? { kind: 'replace', target } : { kind: 'create', path: personaToSave.filename });
       // Note: reload() intentionally NOT called here (Issue #491).
-      // Import only adds files — no active persona cleanup needed.
+      // Source publication evicts the cached definition; the next read re-hydrates it.
 
       return {
         ...result,
-        persona: personaToSave,
-        filename: personaToSave.filename
+        persona: persisted,
+        filename: persisted.filename
       };
     }
     return result;

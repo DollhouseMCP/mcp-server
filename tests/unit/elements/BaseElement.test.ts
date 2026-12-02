@@ -63,6 +63,16 @@ describe('normalizeVersion', () => {
 
 describe('BaseElement', () => {
   describe('constructor', () => {
+    it.each(['skills_stored_123', 'a'.repeat(256), '550e8400-e29b-41d4-a716-446655440000'])(
+      'restores the supplied persisted identity %s', unique_id => {
+        expect(new TestElement({ name: 'Stored', unique_id }).id).toBe(unique_id);
+      });
+
+    it.each([undefined, null, '', 42, {}, '../escape', 'with space', 'line\nbreak', 'a'.repeat(257)])(
+      'generates an identity for absent or malformed stored identity %j', unique_id => {
+        expect(new TestElement({ name: 'Stored', unique_id }).id).toMatch(/^personas_stored_\d+$/);
+      });
+
     it('should initialize with default values', () => {
       const element = new TestElement();
 

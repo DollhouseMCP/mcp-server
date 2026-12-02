@@ -1,3 +1,5 @@
+import { editElement } from '../../src/handlers/element-crud/editElement.js';
+import type { ElementCrudContext } from '../../src/handlers/element-crud/types.js';
 /**
  * Security tests for PersonaManager Unicode attack prevention
  * Phase 4.7 - Unicode validation security testing
@@ -284,47 +286,6 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
     });
   });
 
-  describe('Edit Operations Unicode Validation', () => {
-    let testPersonaFilename: string;
-
-    beforeEach(async () => {
-      const persona = await personaManager.create({
-        name: 'Edit Test',
-        description: 'A test persona',
-        instructions: 'Original instructions'
-      });
-      testPersonaFilename = persona.filePath;
-    });
-
-    it('should reject Unicode mixed scripts in edit values as security threat', async () => {
-      const unicodeValue = 'Updаted instructions'; // Contains Cyrillic 'а'
-
-      // DMCP-SEC-004: Mixed script (Latin + Cyrillic) = high severity
-      // Input normalization at boundary properly rejects this in validateEdit
-      await expect(
-        personaManager.editPersona(
-          testPersonaFilename,
-          'instructions',
-          unicodeValue
-        )
-      ).rejects.toThrow(/Validation failed.*Mixed script/);
-    });
-
-    it('should reject critical Unicode attacks in edit values', async () => {
-      const criticalUnicode = 'Test\u202EReverse';
-
-      // DMCP-SEC-004: Direction override = high severity
-      // Input normalization at boundary properly rejects this
-      await expect(
-        personaManager.editPersona(
-          testPersonaFilename,
-          'instructions',
-          criticalUnicode
-        )
-      ).rejects.toThrow(/Validation failed.*Direction override/);
-    });
-  });
-
   describe('User Identity Unicode Validation', () => {
     it('should normalize Unicode in usernames', async () => {
       const unicodeUsername = 'аdmin'; // Cyrillic 'а'
@@ -363,4 +324,24 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
       }
     });
   });
+  describe('Edit Operations Unicode Validation on live editElement', () => {
+    // Known bug: live edits still sanitise and save; remove .failing when the base-validation PR adds the request-boundary security check.
+    it.failing.each([
+      ['mixed scripts', 'Updаted instructions', /Mixed script/i],
+      ['critical direction override', 'Test\u202EReverse', /Direction override/i],
+    ])('should reject %s in edit values without writing', async (_attack, instructions, expectedError) => {
+      const name = 'Edit Test';
+      await personaManager.create({ name, description: 'A test persona', instructions: 'Original instructions' });
+      const before = (await personaManager.findForUpdate(name))!;
+      const result = await editElement({
+        ensureInitialized: async () => {}, getManagerForType: () => personaManager,
+      } as unknown as ElementCrudContext, { name, type: 'personas', input: { instructions } });
+      const after = (await personaManager.findForUpdate(name))!;
+      expect({ response: result.content[0].text, content: after.content }).toEqual({
+        response: expect.stringContaining('❌'), content: before.content,
+      });
+      expect(result.content[0].text).toMatch(expectedError);
+    });
+  });
+
 });

@@ -30,31 +30,36 @@ describe('editElement - ensemble elements (Issue #658)', () => {
     mockContext = {
       skillManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(undefined),
+        replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       templateManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(undefined),
+        replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       agentManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(undefined),
+        replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       memoryManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(undefined),
+        replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       ensembleManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(undefined),
+        replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       personaManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(undefined),
+        replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       ensureInitialized: jest.fn().mockResolvedValue(undefined),
       getPersonaIndicator: jest.fn().mockReturnValue('>> '),
     } as any;
+    const manager = mockContext.ensembleManager as any;
+    manager.findForUpdate = jest.fn(async (name: string) => {
+      const element = await manager.findByName(name);
+      return element ? { element, path: 'stored-ensemble.md', options: {}, observed: { name: element.metadata.name } } : undefined;
+    });
     mockContext.getManagerForType = (type: string) => ({
       [ElementType.PERSONA]: mockContext.personaManager, [ElementType.SKILL]: mockContext.skillManager,
       [ElementType.TEMPLATE]: mockContext.templateManager, [ElementType.AGENT]: mockContext.agentManager,
@@ -78,7 +83,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(Array.isArray(saved.metadata.elements)).toBe(true);
       expect(saved.metadata.elements).toHaveLength(1);
       expect(saved.metadata.elements[0].element_name).toBe('bridge-session');
@@ -103,7 +108,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(2);
       const names = saved.metadata.elements.map((e: any) => e.element_name);
       expect(names).toContain('session-notes');
@@ -126,7 +131,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Invalid');
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
   });
 
@@ -146,7 +151,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(1);
       expect(saved.metadata.elements[0].element_name).toBe('my-skill');
     });
@@ -166,7 +171,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements[0].element_name).toBe('my-skill');
       expect(saved.metadata.elements[0].element_type).toBe('skill');
     });
@@ -187,7 +192,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('missing element_name');
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should return error for non-object item in array', async () => {
@@ -203,7 +208,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('❌');
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
   });
 
@@ -227,7 +232,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(3);
       const names = saved.metadata.elements.map((e: any) => e.element_name);
       expect(names).toContain('existing-skill');
@@ -254,7 +259,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(2);
       const skillA = saved.metadata.elements.find((e: any) => e.element_name === 'skill-a');
       expect(skillA.priority).toBe(90);
@@ -281,7 +286,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(2);
       const names = saved.metadata.elements.map((e: any) => e.element_name);
       expect(names).toContain('existing-skill');
@@ -311,7 +316,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(2);
       for (const elem of saved.metadata.elements) {
         expect(elem).not.toHaveProperty('_remove');
@@ -343,7 +348,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(2);
       const names = saved.metadata.elements.map((e: any) => e.element_name);
       expect(names).toContain('skill-a');
@@ -374,7 +379,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(3);
       const elemMap = new Map(saved.metadata.elements.map((e: any) => [e.element_name, e]));
       expect(elemMap.get('A').priority).toBe(90);      // updated
@@ -403,7 +408,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).toContain('not found');
       // Existing elements preserved
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(1);
       expect(saved.metadata.elements[0].element_name).toBe('skill-a');
     });
@@ -428,7 +433,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.elements).toHaveLength(0);
     });
   });
@@ -448,7 +453,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Invalid');
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should return error for number elements', async () => {
@@ -465,7 +470,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Invalid');
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should return error for null elements', async () => {
@@ -482,7 +487,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Invalid');
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should return error when _remove is a string instead of boolean', async () => {
@@ -504,7 +509,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('_remove');
       expect(result.content[0].text).toContain('boolean');
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should return error when _remove is a number instead of boolean', async () => {
@@ -526,7 +531,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('_remove');
       expect(result.content[0].text).toContain('boolean');
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
   });
 
@@ -537,7 +542,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       ]);
 
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(existing);
-      mockContext.ensembleManager.save = jest.fn().mockResolvedValue(undefined);
+      mockContext.ensembleManager.replaceEditedElement = jest.fn().mockResolvedValue(undefined);
 
       const result = await editElement(mockContext, {
         name: 'MetaTest',
@@ -553,7 +558,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
 
       expect(result.content[0].text).toContain('✅');
       // Both existing and new elements should be present
-      const savedElement = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const savedElement = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       const savedElements = savedElement.metadata.elements;
       expect(savedElements).toHaveLength(2);
       expect(savedElements.map((e: any) => e.element_name).sort()).toEqual(['existing-skill', 'new-skill']);
@@ -582,7 +587,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       const existing = createMockEnsemble('MetaTest', []);
 
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(existing);
-      mockContext.ensembleManager.save = jest.fn().mockResolvedValue(undefined);
+      mockContext.ensembleManager.replaceEditedElement = jest.fn().mockResolvedValue(undefined);
 
       const result = await editElement(mockContext, {
         name: 'MetaTest',
@@ -598,7 +603,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const savedElement = (mockContext.ensembleManager.save as jest.Mock).mock.calls[0][0];
+      const savedElement = (mockContext.ensembleManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(savedElement.metadata.activationStrategy).toBe('sequential');
       expect(savedElement.metadata.elements).toHaveLength(1);
     });

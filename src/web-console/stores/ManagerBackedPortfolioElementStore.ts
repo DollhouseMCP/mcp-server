@@ -198,7 +198,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     let element: IElement;
     this.assertOperationBinding();
     try {
-      element = await manager.writeOrdinaryDefinitionContent(rawContentFromInput(input, input.type), { kind: 'create', path: elementPath(manager, canonicalName) });
+      ({ element } = await manager.writeOrdinaryDefinitionContent(rawContentFromInput(input, input.type), { kind: 'create', path: elementPath(manager, canonicalName) }));
     } catch (error) {
       // Preserve the console's 409 contract when storage detects a collision
       // after the preflight findElement check.
@@ -251,7 +251,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     let updated: IElement;
     this.assertOperationBinding();
     try {
-      updated = await manager.writeOrdinaryDefinitionContent(updatedRaw, { kind: 'replace', target: target! });
+      ({ element: updated } = await manager.writeOrdinaryDefinitionContent(updatedRaw, { kind: 'replace', target: target! }));
     } catch (error) {
       if (error instanceof DefinitionIdentityChangeError) throw new PortfolioElementRenameUnsupportedError();
       const code = (error as NodeJS.ErrnoException).code;

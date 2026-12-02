@@ -56,6 +56,7 @@ import { type ElementValidator } from '../../services/validation/ElementValidato
 import {
   type IStorageLayer,
   type ElementSaveOptions,
+  type ElementPublication,
   type StorageCacheVersion,
   type StorageCollectionSnapshot,
   type StorageScanOptions,
@@ -96,6 +97,7 @@ export type BackupServiceProvider = () => BackupService | undefined;
 
 /** A resolved update target; identity is carried unchanged into the save. */
 export interface ElementUpdateTarget<T extends IElement> {
+  readonly observed: Readonly<{ name: string; id: string }>;
   readonly element: T;
   readonly content?: string;
   readonly modifiedAt?: Date;
@@ -602,7 +604,10 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
     const element = await this.validateDefinitionSource(content, reference);
     if (!this.supportsSourcePublication() || !this.hasAuthoredSourceName(content)) {
-      return this.writeOrdinaryDefinitionContent(content, write);
+      // Replication normalization must not acquire authoring identity rules.
+      const normalized = await this.prepareOrdinaryDefinition(content, write);
+      await this.writeGuardedDefinition(normalized, write, (filePath, options) => this.save(normalized, filePath, options));
+      return normalized;
     }
     const locator = await this.writeGuardedDefinition(element, write,
       (filePath, options) => this.saveDefinitionSource(element, filePath, content, options));
@@ -613,17 +618,44 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   }
 
   /** Console definitions retain ordinary hooks and serialized publication. */
-  async writeOrdinaryDefinitionContent(content: string, write: ElementDefinitionWrite<T>): Promise<T> {
+  async writeOrdinaryDefinitionContent(content: string, write: ElementDefinitionWrite<T>): Promise<Readonly<{ element: T; publication: ElementPublication }>> {
+    const element = await this.prepareOrdinaryDefinition(content, write);
+    const publication = await this.saveAuthoredDefinition(element, write);
+    return Object.freeze({ element, publication });
+  }
+
+  private async prepareOrdinaryDefinition(content: string, write: ElementDefinitionWrite<T>): Promise<T> {
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
     const element = await this.hydrateDefinitionFromContent(content, reference, {
       captureReadSnapshot: false, suppressLoadPolicy: true,
     });
     if (!this.hasAuthoredSourceName(content)) {
-      if (write.kind === 'replace') element.metadata.name = write.target.element.metadata.name;
+      if (write.kind === 'replace') element.metadata.name = write.target.observed.name;
       else if (write.path) element.metadata.name = this.extractNameFromPath(write.path);
     }
-    await this.writeGuardedDefinition(element, write, (filePath, options) => this.save(element, filePath, options));
     return element;
+  }
+
+  /** Replace a fresh edited object using the identity and snapshot captured by findForUpdate. */
+  async replaceEditedElement(element: T, target: ElementUpdateTarget<T>): Promise<void> {
+    await this.saveAuthoredDefinition(element, { kind: 'replace', target });
+  }
+
+  /** Authoring owns identity; replication never enters this path. */
+  private async saveAuthoredDefinition(element: T, write: ElementDefinitionWrite<T>): Promise<ElementPublication> {
+    if (write.kind === 'replace') {
+      element.id = write.target.observed.id;
+    } else {
+      if (!element.generateNewId) throw new Error('Authoring creation requires an element identity generator');
+      element.id = element.generateNewId();
+    }
+    element.metadata.unique_id = element.id;
+    let publication: ElementPublication | undefined;
+    await this.writeGuardedDefinition(element, write, (filePath, options) => this.save(element, filePath, {
+      ...options, onPublished: written => { publication = written; },
+    }));
+    if (!publication) throw new Error('Authoring save completed without a publication receipt');
+    return publication;
   }
 
   private async writeGuardedDefinition<R>(element: T, write: ElementDefinitionWrite<T>,
@@ -632,8 +664,8 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       return this.withNewElementClaim(element, () => publish(write.path ?? this.getElementFilename(element.metadata.name), { exclusive: true }));
     }
     const { target } = write;
-    if (element.metadata.name !== target.element.metadata.name) {
-      throw new DefinitionIdentityChangeError(target.element.metadata.name, element.metadata.name);
+    if (element.metadata.name !== target.observed.name) {
+      throw new DefinitionIdentityChangeError(target.observed.name, element.metadata.name);
     }
     if (!target.options.expectedFileSnapshot && !target.options.expectedIdentity) {
       throw new Error('Definition replacement requires an observed storage snapshot');
@@ -677,7 +709,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       const element = await this._loader.hydrateDefinitionFromContent(target.content, target.path, { suppressLoadPolicy: true });
       // A target read outside the index is accepted by the same rule as a direct load by name.
       return element && acceptsDirectDefinition(name, target.path, element.metadata.name, n => this.getElementFilename(n),
-        callerNamesOf(this.storageLayer, name)) ? { element, ...target } : undefined;
+        callerNamesOf(this.storageLayer, name)) ? Object.freeze({ element, ...target, observed: Object.freeze({ name: element.metadata.name, id: element.id }) }) : undefined;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
