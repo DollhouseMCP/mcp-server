@@ -488,10 +488,10 @@ class FakeManager {
     return new FakeElement(this.type, { name, description }, match[2]);
   }
 
-  async writeOrdinaryDefinitionContent(raw: string): Promise<FakeElement> {
+  async writeOrdinaryDefinitionContent(raw: string) {
     const element = await this.importElement(raw);
     await this.save(element);
-    return element;
+    return { element, publication: { content: raw, locator: `${canonical(element.metadata.name)}.md` } };
   }
 
   async findForUpdate(name: string) {

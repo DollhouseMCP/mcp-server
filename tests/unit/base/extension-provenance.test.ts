@@ -233,6 +233,8 @@ it.each(['cached-create', 'extensionless-file'])('memory %s extension edit retai
     let memory;
     if (source === 'cached-create') {
       memory = await betaMemoryFixture(manager, false);
+      // Persist the deterministic fixture; edits now read storage, not unsaved cache changes.
+      await manager.save(memory, 'beta-fixture.yaml');
     } else {
       const data = yaml.load(betaBytes) as any;
       delete data.extensions;
@@ -245,11 +247,12 @@ it.each(['cached-create', 'extensionless-file'])('memory %s extension edit retai
     const result = await editElement(editContext(), {name: memory.metadata.name, type: ElementType.MEMORY,
       input: {extensions: {custom: 1}, version: '1.0.1'}});
     expect(result.content[0].text).not.toContain('❌');
-    expect(memory.extensions).toEqual({...defaults, custom: 1});
+    expect(memory.extensions).toEqual(defaults);
+    expect((await manager.findByName(memory.metadata.name)).extensions).toEqual({...defaults, custom: 1});
     const bytes = await readFile(path.join(root, 'memories', memory.getFilePath()), 'utf8');
-    // Captured from beta81812845's actual serializer after its effective-extensions edit semantics.
-    const expected = await readFile(path.resolve('tests/fixtures/memories', `beta-edit-${source}.yaml`), 'utf8');
-    expect(bytes).toBe(expected);
+    // Keep beta's cold-loaded bytes except for its regenerated id: edits now preserve the stored id.
+    const expected = await readFile(path.resolve('tests/fixtures/memories', 'beta-edit-extensionless-file.yaml'), 'utf8');
+    expect(bytes).toBe(expected.replace('unique_id: memories_beta-fixture_1577836800000', 'unique_id: beta-fixture'));
     const fresh = createTestElementManagerLookup(root);
     try { expect((await fresh.lookup.managerFor(ElementType.MEMORY).load(memory.getFilePath())).extensions).toEqual({...defaults, custom: 1}); }
     finally { await fresh.dispose(); }

@@ -885,15 +885,6 @@ describe('AgentManager.read() flexible fallback (#607)', () => {
       expect(writes).not.toContain(requestedState);
     }
 
-    it('updates a flexibly resolved agent in its original file', async () => {
-      arrangeFlexibleAgent(AGENT_CONTENT_LEGACY_V2);
-
-      await expect(agentManager.update('legacy-poster', { description: 'Updated' }))
-        .resolves.toBe(true);
-
-      expectOriginalDefinitionOnly(writtenBasenames());
-    });
-
     it('converts a flexibly resolved v1 agent in its original file', async () => {
       arrangeFlexibleAgent(AGENT_CONTENT_LEGACY);
       const agent = await agentManager.read('legacy-poster');

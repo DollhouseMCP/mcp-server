@@ -339,7 +339,16 @@ export interface SaveAttemptWitness {
 }
 
 /** Options shared by manager and persister save paths. */
+/** Exact bytes and locator of a completed storage write, not a later read. */
+export interface ElementPublication {
+  readonly content: string;
+  /** Relative storage path on the file backend; row id on the database backend. */
+  readonly locator: string;
+}
+
 export interface ElementSaveOptions {
+  /** Synchronous observation of the write's own bytes/locator; observer errors never fail the save. */
+  onPublished?: (publication: Readonly<ElementPublication>) => void;
   saveAttempt?: SaveAttemptWitness;
   exclusive?: boolean;
   expectedIdentity?: DatabaseStorageIdentity;

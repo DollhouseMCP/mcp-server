@@ -80,6 +80,22 @@ requiredDescribe('dormant central memory UPDATE with owned PostgreSQL', () => {
     await expect(manager.findByName(missing)).resolves.toBeUndefined();
   }));
 
+  it('reports exact committed bytes and locator even when the publication observer throws', () => isolated(async (f, makeManager) => {
+    const { manager } = await makeManager();
+    const memory = await manager.load(f.memoryId);
+    await memory.addEntry('Committed with a throwing observer');
+    const observer = jest.fn((_receipt: {content: string; locator: string}) => {
+      throw new Error('Observer must not fail a guarded save');
+    });
+    await expect(manager.save(memory, f.memoryId, {onPublished: observer})).resolves.toBeUndefined();
+    const persisted = await f.layer.readHeadSnapshot(f.memoryId);
+    expect(observer).toHaveBeenCalledTimes(1);
+    expect(Object.isFrozen(observer.mock.calls[0][0])).toBe(true);
+    expect(observer.mock.calls[0][0]).toEqual({content: persisted.content, locator: persisted.token.locator});
+    expect(persisted.content).toContain('Committed with a throwing observer');
+    expect(manager['guardedUpdateAdapter']!.getPendingUpdate(memory)).toBeUndefined();
+  }));
+
   it('manager save and Memory.save commit captured content and refresh durable authority without legacy upsert', () => isolated(async (f, makeManager) => {
     const { manager, layer } = await makeManager();
     const legacy = jest.spyOn(layer, 'writeContent');

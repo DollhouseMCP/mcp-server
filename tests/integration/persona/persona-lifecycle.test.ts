@@ -4,7 +4,6 @@
 
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import fs from 'fs/promises';
-import { logger } from '../../../src/utils/logger.js';
 import { TestServer } from '../../helpers/test-server.js';
 import {
   createTestPersonaFile,
@@ -14,7 +13,6 @@ import {
 } from '../../helpers/file-utils.js';
 import { TEST_PERSONAS, createTestPersona } from '../../helpers/test-fixtures.js';
 import * as path from 'path';
-import { restoreFilePermissions, shouldSkipPermissionTest } from '../../helpers/permissionTestHelper.js';
 
 describe('Persona Lifecycle Integration', () => {
   let portfolioDir: string;
@@ -200,173 +198,7 @@ describe('Persona Lifecycle Integration', () => {
     });
   });
   
-  describe('Persona Editing', () => {
-    beforeEach(async () => {
-      await createTestPersonaFile(personasDir, TEST_PERSONAS.technical);
-      await testServer.personaManager.reload();
-    });
-
-    it('should edit persona and update file', async () => {
-      const result = await testServer.personaManager.editPersona(
-        'Technical Assistant',
-        'description',
-        'An enhanced technical documentation helper'
-      );
-
-      expect(result.success).toBe(true);
-
-      // Verify in-memory update
-      const persona = testServer.personaManager.findPersona('Technical Assistant');
-      expect(persona?.metadata.description).toBe('An enhanced technical documentation helper');
-      expect(String(persona?.metadata.version)).toBe('1.0.1'); // Auto-incremented
-
-      // Verify file update
-      const filePath = path.join(personasDir, 'technical-assistant.md');
-      const fileContent = await readPersonaFile(filePath);
-      expect(fileContent.metadata.description).toBe('An enhanced technical documentation helper');
-      expect(String(fileContent.metadata.version)).toBe('1.0.1');
-    });
-    
-    it('should handle concurrent edits gracefully', async () => {
-      // Simulate concurrent edits
-      const edits = [
-        testServer.personaManager.editPersona('Technical Assistant', 'description', 'Edit 1'),
-        testServer.personaManager.editPersona('Technical Assistant', 'category', 'technical'),
-        testServer.personaManager.editPersona('Technical Assistant', 'version', '2.0')
-      ];
-      
-      // Use Promise.allSettled to handle potential race conditions
-      const results = await Promise.allSettled(edits);
-      
-      // Verify all edits completed successfully
-      const fulfilled = results.filter((result): result is PromiseFulfilledResult<{ success: boolean }> => result.status === 'fulfilled');
-      expect(results.filter(result => result.status === 'rejected').map(result => String(result.reason))).toEqual([]);
-      expect(fulfilled).toHaveLength(results.length);
-      const successCount = fulfilled.filter(result => result.value.success).length;
-      expect(successCount).toBeGreaterThan(0);
-      
-      // Verify final state - at least one of each edit should have succeeded
-      const persona = testServer.personaManager.findPersona('Technical Assistant');
-      expect(persona).toBeDefined();
-    });
-    
-    // Copy-on-write: When editing a default/seed persona, create a user copy instead
-    it('should create a copy when editing default personas', async () => {
-      // Use one of the actual default persona names from DEFAULT_PERSONAS list
-      // Create a default persona using the Creative Writer name
-      const defaultPersonaContent = `---
-name: Creative Writer
-description: Original default description
-category: creative
-unique_id: creative-writer
-author: system
-version: 1.0.0
-triggers:
-  - creative
-  - writing
----
-
-Original default creative writer persona content.`;
-
-      const defaultFilename = 'creative-writer.md';
-      const defaultPath = path.join(personasDir, defaultFilename);
-      await fs.writeFile(defaultPath, defaultPersonaContent);
-      await testServer.personaManager.reload();
-
-      // Verify the default persona exists
-      const beforeEdit = testServer.personaManager.findPersona(defaultFilename);
-      expect(beforeEdit).toBeDefined();
-      expect(beforeEdit?.metadata.name).toBe('Creative Writer');
-
-      // Edit the default persona - this should trigger copy-on-write
-      await testServer.personaManager.editPersona(defaultFilename, 'description', 'Modified description for testing');
-
-      // Reload to pick up changes
-      await testServer.personaManager.reload();
-
-      // Verify: Original default file should still exist unchanged
-      const originalContent = await fs.readFile(defaultPath, 'utf-8');
-      expect(originalContent).toContain('Original default description');
-      expect(originalContent).not.toContain('Modified description for testing');
-
-      // Verify: A new copy should have been created with the modification
-      const allPersonas = await testServer.personaManager.list();
-
-      // Should now have 2 "Creative Writer" personas: original default + modified copy
-      const creativeWriters = allPersonas.filter(p => p.metadata.name === 'Creative Writer');
-      expect(creativeWriters).toHaveLength(2);
-
-      const original = creativeWriters.find(p => p.filename === defaultFilename);
-      const modifiedCopy = creativeWriters.find(p => p.filename !== defaultFilename);
-
-      // Verify original is unchanged
-      expect(original).toBeDefined();
-      expect(original?.metadata.description).toBe('Original default description');
-
-      // Verify copy was created with modifications
-      expect(modifiedCopy).toBeDefined();
-      expect(modifiedCopy?.metadata.description).toBe('Modified description for testing');
-      expect(modifiedCopy?.filename).not.toBe(defaultFilename);
-      expect(modifiedCopy?.unique_id).not.toBe('creative-writer');
-      expect(modifiedCopy?.metadata.version).not.toBe('1.0.0'); // Version should be incremented
-    });
-  });
-  
   describe('Error Handling', () => {
-    it('should handle file system errors gracefully', async () => {
-      // Create a persona with a valid category
-      // v2: create() with object syntax
-      await testServer.personaManager.create({
-        name: 'Error Test',
-        description: 'Test persona for permission testing',
-        instructions: 'This is a test persona created specifically for testing file permission errors. It needs to be at least 50 characters long to pass validation.',
-        category: 'creative'
-      });
-      
-      const filePath = path.join(personasDir, 'error-sample.md');
-      const { promises: fs } = await import('node:fs');
-      
-      // FIX (SonarCloud S1143): Refactored to avoid throw statement with finally block
-      // The pattern of throw before finally can mask errors and make debugging difficult
-      let testPassed = false;
-      let testError: any = null;
-
-      try {
-        // Make the file read-only (simulate permission error)
-        // On Windows, we need to handle permissions differently
-        // Set file to read-only (same for all platforms)
-        await fs.chmod(filePath, 0o444);
-
-        // Try to edit (should fail gracefully)
-        const result = await testServer.personaManager.editPersona(
-          'Error Test',
-          'description',
-          'Updated description'
-        );
-
-        expect(result.success).toBe(false);
-        expect(result.message).toContain('Failed to edit persona');
-        testPassed = true;
-      } catch (chmodError: any) {
-        // Store the error for later handling
-        testError = chmodError;
-      }
-
-      // Always attempt cleanup using test utility
-      // SECURITY: 0o644 is safe for test files (read for all, write for owner)
-      // This is test-only code in a temporary test directory
-      await restoreFilePermissions(filePath, 0o644);
-
-      // Now handle any test errors after cleanup is complete
-      if (!testPassed && testError) {
-        const skipResult = shouldSkipPermissionTest(testError);
-        if (skipResult.skipped) {
-          logger.info(`File permission test skipped - ${skipResult.reason}`);
-          return;
-        }
-        throw testError;
-      }
-    });
     
     it('should recover from corrupted persona files', async () => {
       // Create a corrupted file with invalid YAML that will cause parsing errors

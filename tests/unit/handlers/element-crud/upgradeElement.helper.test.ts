@@ -31,10 +31,11 @@ describe('upgradeElement helper', () => {
 
   function makeManager(element: any = null) {
     return {
+      findForUpdate: jest.fn().mockResolvedValue(element ? { element, path: element.filename || 'stored-reference.md', options: {}, observed: { name: element.metadata.name } } : undefined),
       list: jest.fn().mockResolvedValue(element ? [element] : []),
       findByName: jest.fn().mockResolvedValue(element),
       load: jest.fn().mockResolvedValue(element),
-      save: jest.fn().mockResolvedValue(undefined),
+      replaceEditedElement: jest.fn().mockResolvedValue(undefined),
     };
   }
 
@@ -54,6 +55,25 @@ describe('upgradeElement helper', () => {
       [ElementType.TEMPLATE]: mockContext.templateManager, [ElementType.AGENT]: mockContext.agentManager,
       [ElementType.MEMORY]: mockContext.memoryManager, [ElementType.ENSEMBLE]: mockContext.ensembleManager,
     } as Record<string, unknown>)[type];
+  });
+
+  describe('guard error mapping', () => {
+    it('maps a conflict during lookup to retry without publishing', async () => {
+      const manager = makeManager();
+      manager.findForUpdate.mockRejectedValue(Object.assign(new Error('inode changed'), { code: 'ECONTENTCONFLICT' }));
+      mockContext.skillManager = manager as any;
+      const result = await upgradeElement(mockContext, { name: 'test-element', type: 'skills' });
+      expect(getText(result)).toContain('changed since read; retry');
+      expect(manager.replaceEditedElement).not.toHaveBeenCalled();
+    });
+
+    it.each(['ECONTENTCONFLICT', 'ENOENT', 'ESTALE'])('maps %s during publication', async code => {
+      const manager = makeManager(makeElement({ instructions: 'Original instructions' }));
+      manager.replaceEditedElement.mockRejectedValue(Object.assign(new Error('storage failure'), { code }));
+      mockContext.skillManager = manager as any;
+      const result = await upgradeElement(mockContext, { name: 'test-element', type: 'skills' });
+      expect(getText(result)).toContain(code === 'ECONTENTCONFLICT' ? 'changed since read; retry' : 'not found or moved');
+    });
   });
 
   describe('input validation', () => {
@@ -101,7 +121,7 @@ describe('upgradeElement helper', () => {
       expect(text).toContain('Upgraded');
       expect(text).toContain('v2 dual-field format');
       // Save should have been called
-      expect((mockContext.personaManager as any).save).toHaveBeenCalled();
+      expect((mockContext.personaManager as any).replaceEditedElement).toHaveBeenCalled();
     });
 
     it('should map skill body text to instructions', async () => {
@@ -119,7 +139,7 @@ describe('upgradeElement helper', () => {
       });
 
       expect(getText(result)).toContain('Upgraded');
-      expect((mockContext.skillManager as any).save).toHaveBeenCalled();
+      expect((mockContext.skillManager as any).replaceEditedElement).toHaveBeenCalled();
     });
 
     it('should map agent body text to instructions', async () => {
@@ -247,7 +267,7 @@ describe('upgradeElement helper', () => {
       const text = getText(result);
       // Should show preview, not save
       expect(text).toMatch(/no field changes needed|Dry run/i);
-      expect((mockContext.personaManager as any).save).not.toHaveBeenCalled();
+      expect((mockContext.personaManager as any).replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should show field changes in dry_run when overrides differ', async () => {
@@ -269,7 +289,7 @@ describe('upgradeElement helper', () => {
       const text = getText(result);
       expect(text).toContain('Dry run');
       expect(text).toContain('instructions');
-      expect((mockContext.personaManager as any).save).not.toHaveBeenCalled();
+      expect((mockContext.personaManager as any).replaceEditedElement).not.toHaveBeenCalled();
     });
   });
 
@@ -289,7 +309,7 @@ describe('upgradeElement helper', () => {
         instructions_override: 'Custom instructions.',
       });
 
-      const savedElement = (mockContext.skillManager as any).save.mock.calls[0][0];
+      const savedElement = (mockContext.skillManager as any).replaceEditedElement.mock.calls[0][0];
       expect(savedElement.instructions).toBe('Custom instructions.');
     });
 
@@ -308,7 +328,7 @@ describe('upgradeElement helper', () => {
         content_override: 'New reference material.',
       });
 
-      const savedElement = (mockContext.templateManager as any).save.mock.calls[0][0];
+      const savedElement = (mockContext.templateManager as any).replaceEditedElement.mock.calls[0][0];
       expect(savedElement.content).toBe('New reference material.');
     });
 
@@ -329,7 +349,7 @@ describe('upgradeElement helper', () => {
 
       // Should save despite being v2 — overrides force re-save
       expect(getText(result)).toContain('Upgraded');
-      expect((mockContext.personaManager as any).save).toHaveBeenCalled();
+      expect((mockContext.personaManager as any).replaceEditedElement).toHaveBeenCalled();
     });
   });
 
@@ -342,7 +362,7 @@ describe('upgradeElement helper', () => {
         filename: 'save-fail.md',
       });
       const manager = makeManager(element);
-      manager.save.mockRejectedValue(new Error('Disk full'));
+      manager.replaceEditedElement.mockRejectedValue(new Error('Disk full'));
       mockContext.personaManager = manager as any;
 
       const result = await upgradeElement(mockContext, {
@@ -354,7 +374,7 @@ describe('upgradeElement helper', () => {
       expect(getText(result)).toContain('Disk full');
     });
 
-    it('should return error when filename cannot be determined', async () => {
+    it('uses the captured target even when the element has no filename', async () => {
       const element = {
         metadata: { name: 'NoFile' },
         instructions: 'Text.',
@@ -368,7 +388,8 @@ describe('upgradeElement helper', () => {
         type: 'skill',
       });
 
-      expect(getText(result)).toContain('Cannot determine file path');
+      expect(getText(result)).toContain('✅');
+      expect(mockContext.skillManager.replaceEditedElement).toHaveBeenCalledWith(element, expect.objectContaining({ path: 'stored-reference.md' }));
     });
   });
 });

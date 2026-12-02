@@ -10,6 +10,8 @@
  * @see Plan: Dual-Field Element Architecture
  */
 
+import { elementUpdateErrorMessage, findElementUpdateTarget } from './elementUpdateErrors.js';
+import type { BaseElementManager } from '../../elements/base/BaseElementManager.js';
 import { ElementType } from '../../portfolio/PortfolioManager.js';
 import { ElementCrudContext } from './types.js';
 import { logger } from '../../utils/logger.js';
@@ -18,12 +20,12 @@ import {
   normalizeElementTypeInput,
   formatValidElementTypesList,
   getElementTypeLabel,
-  resolveElementByName,
   ElementManagerOperations,
 } from './helpers.js';
 
 type ElementManagerWithPersistence<T> = ElementManagerOperations<T> & {
-  save(element: T, filePath: string): Promise<void>;
+  findForUpdate: BaseElementManager<any>['findForUpdate'];
+  replaceEditedElement: BaseElementManager<any>['replaceEditedElement'];
 };
 
 export interface UpgradeElementArgs {
@@ -124,12 +126,14 @@ export async function upgradeElement(
     return error(`Element type '${label}' is not yet supported for upgrade`);
   }
 
-  const element = await resolveElementByName(manager, name);
-  if (!element) {
+  const { target, error: observationError } = await findElementUpdateTarget(manager, name);
+  if (observationError) return error(observationError);
+  if (!target) {
     const label = getElementTypeLabel(normalizedType);
     throw new ElementNotFoundError(label, name);
   }
 
+  const element = target.element;
   const displayName = (element as any).metadata?.name || name;
   const label = getElementTypeLabel(normalizedType);
   const current = { instructions: ((element as any).instructions || '').trim(), content: getElementContent(element) };
@@ -161,15 +165,10 @@ export async function upgradeElement(
     (element as any).content = next.content;
   }
 
-  const filename = upgradeTarget(element);
-  if (!filename) {
-    return error(`Cannot determine file path for ${label} '${name}'`);
-  }
-
   try {
-    await manager.save(element, filename);
+    await manager.replaceEditedElement(element, target);
   } catch (err) {
-    return error(`Failed to save upgraded element: ${err instanceof Error ? err.message : 'Unknown error'}`);
+    return error(elementUpdateErrorMessage(err) ?? `Failed to save upgraded element: ${err instanceof Error ? err.message : 'Unknown error'}`);
   }
 
   logger.info(`[upgradeElement] Upgraded ${label} '${displayName}' to v2 dual-field format`, {
@@ -221,12 +220,6 @@ function previewUpgrade(label: string, displayName: string, current: UpgradeFiel
         `Run without dry_run to apply these changes.`
     }]
   };
-}
-
-/** The storage reference the element was loaded under, or '' when it has none. */
-function upgradeTarget(element: any): string {
-  const candidate = typeof element.getFilePath === 'function' ? element.getFilePath() : (element.filePath || element.filename);
-  return typeof candidate === 'string' && candidate.length > 0 ? candidate : '';
 }
 
 function error(message: string) {

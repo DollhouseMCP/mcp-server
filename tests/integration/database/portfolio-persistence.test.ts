@@ -245,3 +245,31 @@ describe.each(['file', 'database'])('%s console accepted definition formats', ba
       expectedContentHash: updated!.contentHash, now: NOW })).resolves.toBeTruthy();
   });
 });
+
+
+describe.each(['file', 'database'])('%s console authoring identity', backend => {
+  it.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('%s creates fresh ids and keeps them on updates', async type => {
+    const { store, managers } = fixture(backend);
+    const created = await store.create({userId: USER_ID, type, name: 'identity-example', displayName: 'identity-example',
+      metadata: {unique_id: 'caller_id', description: 'Identity fixture', instructions: 'Follow detailed instructions', elements: [], goal: 'Assist carefully'},
+      content: 'Reference material', tags: [], now: NOW});
+    const before = (await managers[type].findForUpdate(created.canonicalName))!;
+    expect(before.element.id).not.toBe('caller_id');
+    expect(before.element.id).toMatch(type === 'personas'
+      ? /^identity-example_\d{8}-\d{9}-[a-z0-9]+_.+$/
+      : new RegExp(`^${type}_identity-example_\\d+$`));
+    expect(before.content).toContain(`unique_id: ${before.element.id}`);
+    for (const identity of [before.element.id, undefined, 'different_id']) {
+      const current = (await store.findByName(USER_ID, type, created.canonicalName))!;
+      const metadata = {...current.metadata, description: 'Updated identity fixture'};
+      if (identity === undefined) delete metadata.unique_id;
+      else metadata.unique_id = identity;
+      const updated = await store.update({userId: USER_ID, type, canonicalName: created.canonicalName,
+        metadata, expectedContentHash: current.contentHash, now: NOW});
+      expect(updated).not.toBeNull();
+      const after = (await managers[type].findForUpdate(created.canonicalName))!;
+      expect(after.element.id).toBe(before.element.id);
+      expect(after.content).toContain(`unique_id: ${before.element.id}`);
+    }
+  });
+});

@@ -111,6 +111,8 @@ export class SkillManager extends BaseElementManager<Skill> {
     await this.assertNameAvailable(sanitizedName);
 
     const { content, instructions, ...metadata } = data;
+    // Creation always assigns a fresh identity; only loading restores one.
+    delete metadata.unique_id;
     // Dual-field: instructions = behavioral directives, content = reference material
     // For skills, instructions is the primary field (how to apply the skill)
     const effectiveInstructions = instructions || content || '';

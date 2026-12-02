@@ -219,7 +219,13 @@ export abstract class BaseElement implements IElement {
     });
 
     this.type = type;
-    this.id = metadata.name ? this.generateId(normalized.name) : uuidv4();
+    // Use only the supplied identity, not MetadataService's generated default.
+    const storedId = metadata.unique_id;
+    if (typeof storedId === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(storedId)) {
+      this.id = storedId;
+    } else {
+      this.id = metadata.name ? this.generateId(normalized.name) : uuidv4();
+    }
     this.version = normalized.version || '1.0.0';  // Guaranteed by normalizeMetadata, but add fallback for type safety
 
     // Spread normalized common metadata
@@ -261,6 +267,11 @@ export abstract class BaseElement implements IElement {
     };
   }
   
+  /** Generate a fresh authoring identity using this element type's format. */
+  public generateNewId(): string {
+    return this.generateId(this.metadata.name);
+  }
+
   /**
    * Generate a unique ID for the element based on its name and type.
    * Format: type_name-slug_timestamp

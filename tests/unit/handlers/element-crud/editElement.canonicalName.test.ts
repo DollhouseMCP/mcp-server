@@ -1,8 +1,4 @@
-/**
- * An edited name takes the element's own name rule (BaseElement.assignName), as a constructed or
- * loaded one does: the edit response, the instance and the stored definition carry the canonical
- * name the index holds.
- */
+/** Name normalization still runs, but edits cannot change the stored identity. */
 import { describe, expect, it, afterEach, beforeEach } from '@jest/globals';
 import { mkdtemp, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -39,7 +35,7 @@ describe('editElement name assignment', () => {
   const creators: Record<string, () => Promise<unknown>> = {
     skills: () => suite.skillManager.create({ name: 'Edit Me', description: 'd', content: 'Follow these detailed instructions.' }),
     templates: () => suite.templateManager.create({ name: 'Edit Me', description: 'd', content: 'Template body {{x}}' }),
-    // Agent creates take a hyphenated name; the edit may then rename it freely.
+    // Agent creates take a hyphenated name.
     agents: () => suite.agentManager.create('edit-me', 'd', 'Follow these detailed agent instructions.', {} as never),
     ensembles: () => suite.ensembleManager.create({ name: 'Edit Me', description: 'd', elements: [] } as never),
   };
@@ -49,19 +45,22 @@ describe('editElement name assignment', () => {
     expect(CANONICAL).toBe('Café Notes');
   });
 
-  it.each(['skills', 'templates', 'agents', 'ensembles'] as const)('stores the canonical name for an edited %s', async type => {
+  it.each(['skills', 'templates', 'agents', 'ensembles'] as const)('refuses a canonicalized rename for %s', async type => {
     const manager = (suite as Record<string, any>)[`${type.slice(0, -1)}Manager`];
     const dir: string = manager['elementDir'];
     await mkdir(dir, { recursive: true });
     await creators[type]();
     const edited = await editElement(context(), { name: type === 'agents' ? 'edit-me' : 'Edit Me', type, input: { name: RAW } });
     const text = (edited as { content: Array<{ text: string }> }).content.map(part => part.text).join('\n');
+    expect(text).toContain('Renaming through edit is not supported');
     expect(text).toContain(CANONICAL);
     expect(text).not.toContain(RAW.trim());
     const instance = await manager.findByName(CANONICAL);
-    expect(instance?.metadata.name).toBe(CANONICAL);
+    expect(instance).toBeUndefined();
+    expect((await manager.findByName(type === 'agents' ? 'edit-me' : 'Edit Me')).metadata.name).toBe(type === 'agents' ? 'edit-me' : 'Edit Me');
     const stored = await Promise.all((await readdir(dir)).filter(file => /\.(md|yaml)$/.test(file)).map(file => readFile(path.join(dir, file), 'utf8')));
-    expect(stored.some(body => body.includes(`name: ${CANONICAL}`))).toBe(true);
+    expect(stored).toHaveLength(1);
+    expect(stored.some(body => body.includes(`name: ${CANONICAL}`))).toBe(false);
     expect(stored.some(body => body.includes(RAW.trim()))).toBe(false);
   });
 });

@@ -72,7 +72,6 @@ export function createMockPersonaManager(overrides: Partial<any> = {}) {
     reload: jest.fn().mockResolvedValue(undefined),
     // v2: Use unified create() instead of createNewPersona
     create: jest.fn().mockResolvedValue({ metadata: { name: 'test-persona' } }),
-    editExistingPersona: jest.fn().mockResolvedValue(undefined),
     exportElement: jest.fn().mockResolvedValue(undefined),
     importPersona: jest.fn().mockResolvedValue(undefined),
     validatePersona: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),

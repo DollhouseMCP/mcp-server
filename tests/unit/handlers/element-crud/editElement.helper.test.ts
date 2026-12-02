@@ -29,43 +29,69 @@ describe('editElement helper', () => {
     mockContext = {
       skillManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(),
+        replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       templateManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(),
+        replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       agentManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(),
+        replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       memoryManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(),
+        replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       ensembleManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(),
+        replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       personaManager: {
         findByName: jest.fn().mockResolvedValue(null),
-        save: jest.fn().mockResolvedValue(),
-        editPersona: jest.fn().mockResolvedValue({
-          success: true,
-          message: 'Persona updated',
-          newName: 'Persona Name',
-          version: '1.1',
-          isDefault: false,
-        }),
+        replaceEditedElement: jest.fn().mockResolvedValue(),
+
       },
       ensureInitialized: jest.fn().mockResolvedValue(),
       getPersonaIndicator: jest.fn().mockReturnValue('>> '),
     } as any;
+    for (const key of ['skillManager', 'templateManager', 'agentManager', 'memoryManager', 'ensembleManager', 'personaManager']) {
+      const manager = (mockContext as any)[key];
+      manager.findForUpdate = jest.fn(async (name: string) => {
+        const element = await manager.findByName(name);
+        return element ? { element, path: element.filename ?? 'stored-reference.md', options: {}, observed: { name: element.metadata.name } } : undefined;
+      });
+    }
     mockContext.getManagerForType = (type: string) => ({
       [ElementType.PERSONA]: mockContext.personaManager, [ElementType.SKILL]: mockContext.skillManager,
       [ElementType.TEMPLATE]: mockContext.templateManager, [ElementType.AGENT]: mockContext.agentManager,
       [ElementType.MEMORY]: mockContext.memoryManager, [ElementType.ENSEMBLE]: mockContext.ensembleManager,
     } as Record<string, unknown>)[type];
+  });
+
+  describe('target observation', () => {
+    it('maps a conflict during lookup to retry without publishing', async () => {
+      const manager = mockContext.skillManager as any;
+      manager.findForUpdate.mockRejectedValue(Object.assign(new Error('inode changed'), { code: 'ECONTENTCONFLICT' }));
+      const result = await editElement(mockContext, { name: TEST_SKILL_NAME, type: ElementType.SKILL, input: { description: 'Edited' } });
+      expect(result.content[0].text).toContain('changed since read; retry');
+      expect(manager.replaceEditedElement).not.toHaveBeenCalled();
+      expect(manager.findByName).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('without a fork strategy only observes the target (exists=%s)', async exists => {
+      const manager = mockContext.skillManager as any;
+      const element = createMockElement(TEST_SKILL_NAME);
+      manager.findForUpdate.mockResolvedValue(exists ? { element, path: 'captured.md', options: {}, observed: { name: TEST_SKILL_NAME } } : undefined);
+      const operation = editElement(mockContext, { name: TEST_SKILL_NAME, type: ElementType.SKILL, input: { description: 'Edited' } });
+      if (exists) expect((await operation).content[0].text).toContain('✅');
+      else {
+        await expect(operation).rejects.toBeInstanceOf(ElementNotFoundError);
+        expect(manager.replaceEditedElement).not.toHaveBeenCalled();
+      }
+      expect(manager.findByName).not.toHaveBeenCalled();
+      expect(manager.findForUpdate).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('fork on edit', () => {
@@ -77,7 +103,7 @@ describe('editElement helper', () => {
 
       await expect(editElement(mockContext, { name: TEST_SKILL_NAME, type: ElementType.SKILL, input: { description: 'edited' } }))
         .rejects.toBeInstanceOf(ElementNotFoundError);
-      expect((mockContext.skillManager as any).save).not.toHaveBeenCalled();
+      expect((mockContext.skillManager as any).replaceEditedElement).not.toHaveBeenCalled();
     });
   });
 
@@ -163,7 +189,7 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.skillManager.save).toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
     });
 
@@ -177,7 +203,7 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.templateManager.save).toHaveBeenCalled();
+      expect(mockContext.templateManager.replaceEditedElement).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
     });
 
@@ -191,7 +217,7 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.agentManager.save).toHaveBeenCalled();
+      expect(mockContext.agentManager.replaceEditedElement).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
     });
 
@@ -205,11 +231,11 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.memoryManager.save).toHaveBeenCalled();
+      expect(mockContext.memoryManager.replaceEditedElement).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
     });
 
-    it('applies an edited onFull policy to the cached memory before the next add', async () => {
+    it('applies an edited onFull policy to the target memory before the next add', async () => {
       const element = new Memory({ name: TEST_MEMORY_NAME, maxEntries: 2 }, createTestMetadataService());
       const oldest = await element.addEntry('Oldest');
       await element.addEntry('Newer');
@@ -224,7 +250,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).not.toContain('Unrecognized');
-      expect(mockContext.memoryManager.save).toHaveBeenCalledWith(element, 'test-memory.yaml');
+      expect(mockContext.memoryManager.replaceEditedElement).toHaveBeenCalledWith(element, expect.objectContaining({ element, path: 'stored-reference.md' }));
       expect(element.getOnFullPolicy()).toBe('evict_oldest');
       await element.addEntry('Newest');
       expect(element.getEntries().has(oldest.id)).toBe(false);
@@ -245,7 +271,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain("Invalid onFull policy: use 'error' or 'evict_oldest'.");
-      expect(mockContext.memoryManager.save).not.toHaveBeenCalled();
+      expect(mockContext.memoryManager.replaceEditedElement).not.toHaveBeenCalled();
       expect(element.metadata.onFull).toBeUndefined();
       expect(element.getOnFullPolicy()).toBe('error');
       await expect(element.addEntry('Rejected')).rejects.toThrow('is full');
@@ -266,7 +292,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain("Use 'onFull' when editing a memory policy");
-      expect(mockContext.memoryManager.save).not.toHaveBeenCalled();
+      expect(mockContext.memoryManager.replaceEditedElement).not.toHaveBeenCalled();
       expect(element.metadata.onFull).toBeUndefined();
     });
 
@@ -286,7 +312,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('append-only');
       expect(result.content[0].text).toContain('addEntry');
       // Should NOT have called save since validation failed early
-      expect(mockContext.memoryManager.save).not.toHaveBeenCalled();
+      expect(mockContext.memoryManager.replaceEditedElement).not.toHaveBeenCalled();
     });
   });
 
@@ -358,7 +384,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.settings.theme).toBe('dark');
       expect(saved.metadata.settings.verbose).toBe(false);  // Preserved
     });
@@ -385,7 +411,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.settings.display).toEqual({
         theme: 'dark',
         density: 'comfortable',
@@ -407,7 +433,7 @@ describe('editElement helper', () => {
         validate: () => ({ valid: true }),
       };
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(mockEnsemble);
-      mockContext.ensembleManager.save = jest.fn().mockResolvedValue(mockEnsemble);
+      mockContext.ensembleManager.replaceEditedElement = jest.fn().mockResolvedValue(mockEnsemble);
 
       const result = await editElement(mockContext, {
         name: TEST_ENSEMBLE_NAME,
@@ -419,7 +445,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).toContain('Updated');
-      expect(mockContext.ensembleManager.save).toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).toHaveBeenCalled();
     });
 
     it('should reject non-string ensemble member identity fields instead of stringifying them', async () => {
@@ -442,7 +468,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('must use string');
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should treat an empty ensemble.elements patch as an explicit sync request', async () => {
@@ -460,7 +486,7 @@ describe('editElement helper', () => {
       );
       const syncSpy = jest.spyOn(ensemble, 'syncElementsFromMetadata');
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
-      mockContext.ensembleManager.save = jest.fn().mockResolvedValue(ensemble);
+      mockContext.ensembleManager.replaceEditedElement = jest.fn().mockResolvedValue(ensemble);
 
       const result = await editElement(mockContext, {
         name: TEST_ENSEMBLE_NAME,
@@ -489,7 +515,7 @@ describe('editElement helper', () => {
       );
       const syncSpy = jest.spyOn(ensemble, 'syncElementsFromMetadata');
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
-      mockContext.ensembleManager.save = jest.fn().mockResolvedValue(ensemble);
+      mockContext.ensembleManager.replaceEditedElement = jest.fn().mockResolvedValue(ensemble);
 
       const result = await editElement(mockContext, {
         name: TEST_ENSEMBLE_NAME,
@@ -514,7 +540,7 @@ describe('editElement helper', () => {
         createTestMetadataService()
       );
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
-      mockContext.ensembleManager.save = jest.fn().mockResolvedValue(ensemble);
+      mockContext.ensembleManager.replaceEditedElement = jest.fn().mockResolvedValue(ensemble);
 
       const result = await editElement(mockContext, {
         name: TEST_ENSEMBLE_NAME,
@@ -524,7 +550,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('❌ Invalid');
       expect(result.content[0].text).toContain("'elements'");
-      expect(mockContext.ensembleManager.save).not.toHaveBeenCalled();
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should replace arrays entirely (not merge element-by-element)', async () => {
@@ -542,7 +568,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.tags).toEqual(['new1', 'new2', 'new3']);
     });
 
@@ -561,7 +587,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.description).toBe('New description');
       expect(saved.metadata.author).toBe('New Author');
       expect(saved.metadata.tags).toEqual(['tag1', 'tag2']);
@@ -576,8 +602,8 @@ describe('editElement helper', () => {
         filename: 'test-persona.md'
       };
 
-      (mockContext.personaManager.findByName as jest.Mock).mockResolvedValueOnce(mockPersona);
-      (mockContext.personaManager.save as jest.Mock).mockResolvedValueOnce();
+      (mockContext.personaManager.findByName as jest.Mock).mockResolvedValue(mockPersona);
+      (mockContext.personaManager.replaceEditedElement as jest.Mock).mockResolvedValueOnce();
 
       const result = await editElement(mockContext, {
         name: 'Test Persona',
@@ -586,7 +612,7 @@ describe('editElement helper', () => {
       });
 
       expect(mockContext.personaManager.findByName).toHaveBeenCalled();
-      expect(mockContext.personaManager.save).toHaveBeenCalled();
+      expect(mockContext.personaManager.replaceEditedElement).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).toContain('Test Persona');
     });
@@ -663,8 +689,8 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      expect(mockContext.skillManager.save).toHaveBeenCalled();
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      expect(mockContext.skillManager.replaceEditedElement).toHaveBeenCalled();
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.version).toBe('1.0.1');
       expect(saved.metadata.version).toBe('1.0.1');
     });
@@ -680,7 +706,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.version).toBe('2.0.0');
       expect(saved.metadata.version).toBe('2.0.0');
     });
@@ -697,7 +723,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Invalid version format');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should reject non-string versions instead of stringifying them', async () => {
@@ -712,7 +738,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("expects string or number, got object");
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should handle pre-release version auto-increment', async () => {
@@ -728,7 +754,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.version).toBe('1.0.0-beta.2');
     });
   });
@@ -758,7 +784,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.priority).toBe(42);
     });
 
@@ -773,7 +799,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.enabled).toBe(true);
     });
 
@@ -788,7 +814,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.tags).toEqual(['tag1', 'tag2']);
     });
 
@@ -803,7 +829,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.config).toEqual({ setting1: 'value1', setting2: 'value2' });
     });
   });
@@ -819,10 +845,10 @@ describe('editElement helper', () => {
       })).rejects.toThrow('Find failed');
     });
 
-    it('should handle manager.save errors gracefully', async () => {
+    it('should handle manager.replaceEditedElement errors gracefully', async () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
-      mockContext.skillManager.save = jest.fn().mockRejectedValue(new Error('Save failed'));
+      mockContext.skillManager.replaceEditedElement = jest.fn().mockRejectedValue(new Error('Save failed'));
 
       const result = await editElement(mockContext, {
         name: TEST_SKILL_NAME,
@@ -847,7 +873,7 @@ describe('editElement helper', () => {
       });
 
       expect(mockContext.skillManager.findByName).toHaveBeenCalled();
-      expect(mockContext.skillManager.save).toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).toContain(TEST_SKILL_NAME);
     });
@@ -862,7 +888,7 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.templateManager.save).toHaveBeenCalled();
+      expect(mockContext.templateManager.replaceEditedElement).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
     });
 
@@ -876,7 +902,7 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.agentManager.save).toHaveBeenCalled();
+      expect(mockContext.agentManager.replaceEditedElement).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
     });
 
@@ -890,13 +916,13 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.memoryManager.save).toHaveBeenCalled();
+      expect(mockContext.memoryManager.replaceEditedElement).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
     });
   });
 
-  describe('filename generation', () => {
-    it('should generate .md extension for skills', async () => {
+  describe('captured storage reference', () => {
+    it('passes the captured skill target to the base writer', async () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
@@ -906,13 +932,13 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.skillManager.save).toHaveBeenCalledWith(
+      expect(mockContext.skillManager.replaceEditedElement).toHaveBeenCalledWith(
         expect.anything(),
-        'test-skill.md'
+        expect.objectContaining({ element, path: 'stored-reference.md' })
       );
     });
 
-    it('should generate .yaml extension for memories', async () => {
+    it('passes the captured memory target to the base writer', async () => {
       const element = createMockElement(TEST_MEMORY_NAME);
       mockContext.memoryManager.findByName = jest.fn().mockResolvedValue(element);
 
@@ -922,13 +948,13 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.memoryManager.save).toHaveBeenCalledWith(
+      expect(mockContext.memoryManager.replaceEditedElement).toHaveBeenCalledWith(
         expect.anything(),
-        'test-memory.yaml'
+        expect.objectContaining({ element, path: 'stored-reference.md' })
       );
     });
 
-    it('should sanitize filenames with special characters', async () => {
+    it('uses the captured path without deriving it from the display name', async () => {
       const element = createMockElement('Test Skill With Spaces!');
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
@@ -938,9 +964,9 @@ describe('editElement helper', () => {
         input: { description: 'Updated' },
       });
 
-      expect(mockContext.skillManager.save).toHaveBeenCalledWith(
+      expect(mockContext.skillManager.replaceEditedElement).toHaveBeenCalledWith(
         expect.anything(),
-        expect.stringMatching(/^[a-z0-9-]+\.md$/)
+        expect.objectContaining({ element, path: 'stored-reference.md' })
       );
     });
   });
@@ -968,7 +994,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).not.toContain('Unknown property');
-      const saved = (mockContext.agentManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.agentManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.content).toBe('new reference material');
       // extensions.instructions should remain unchanged (content doesn't affect it)
       expect(saved.extensions.instructions).toBe('old instructions');
@@ -986,7 +1012,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.agentManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.agentManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.instructions).toBe('updated behavioral protocol');
       expect(saved.extensions.instructions).toBe('updated behavioral protocol');
     });
@@ -1005,7 +1031,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.agentManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.agentManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.instructions).toBe('updated instructions');
       expect(saved.extensions.instructions).toBe('updated instructions');
     });
@@ -1027,7 +1053,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.agentManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.agentManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.instructions).toBe('new instructions');
       expect(saved.extensions.instructions).toBe('new instructions');
     });
@@ -1073,7 +1099,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).not.toContain('Unrecognized Field');
-      const saved = (mockContext.agentManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.agentManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.goal).toEqual({ template: 'Complete: {task}', parameters: [{ name: 'task', type: 'string', required: true }] });
     });
 
@@ -1096,7 +1122,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.agentManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.agentManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.activates).toEqual(activatesObj);
     });
 
@@ -1121,7 +1147,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.agentManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.agentManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.autonomy).toEqual({ maxTurns: 10 });
       expect(saved.metadata.resilience).toEqual({ retryPolicy: 'exponential' });
     });
@@ -1138,7 +1164,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).not.toContain('Unrecognized Field');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.domains).toEqual(['coding', 'review']);
     });
 
@@ -1153,7 +1179,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.category).toBe('development');
     });
 
@@ -1168,7 +1194,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.templateManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.templateManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.variables).toEqual(['title', 'body']);
     });
 
@@ -1206,7 +1232,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.agentManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.agentManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       // instructions should be set directly on element, not routed to metadata
       expect(saved.instructions).toBe('new behavioral directives');
       expect(saved.extensions.instructions).toBe('new behavioral directives');
@@ -1228,7 +1254,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.content).toBe('new reference material');
     });
   });
@@ -1249,7 +1275,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('Field type validation failed');
       expect(result.content[0].text).toContain("'tags'");
       expect(result.content[0].text).toContain('array');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should reject string where array is expected (triggers)', async () => {
@@ -1265,7 +1291,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'triggers'");
       expect(result.content[0].text).toContain('array');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should reject array where object is expected (gatekeeper)', async () => {
@@ -1281,7 +1307,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'gatekeeper'");
       expect(result.content[0].text).toContain('object');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should reject top-level externalRestrictions during edit', async () => {
@@ -1302,7 +1328,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Gatekeeper policy validation failed');
       expect(result.content[0].text).toContain('externalRestrictions must be nested');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should reject metadata gatekeeper without externalRestrictions description during edit', async () => {
@@ -1325,7 +1351,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('externalRestrictions.description is required');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should allow top-level metadata descriptions beyond the generic metadata field limit', async () => {
@@ -1344,7 +1370,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.description).toBe(substantiveDescription);
     });
 
@@ -1366,7 +1392,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Description length validation failed');
       expect(result.content[0].text).toContain('input.metadata.description');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should reject nested descriptions that collectively exceed the frontmatter budget', async () => {
@@ -1387,7 +1413,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('aggregate frontmatter description budget');
-      expect(mockContext.templateManager.save).not.toHaveBeenCalled();
+      expect(mockContext.templateManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should include existing descriptions in the aggregate frontmatter budget', async () => {
@@ -1407,7 +1433,7 @@ describe('editElement helper', () => {
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('element.metadata description fields total');
-      expect(mockContext.templateManager.save).not.toHaveBeenCalled();
+      expect(mockContext.templateManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should format empty metadata keys without doubled path separators', async () => {
@@ -1430,7 +1456,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('input.metadata[""].description');
       expect(result.content[0].text).not.toContain('input.metadata..description');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should allow nested documentation descriptions beyond the generic metadata field limit during edit', async () => {
@@ -1464,7 +1490,7 @@ describe('editElement helper', () => {
 
       expect(longDescription.length).toBeGreaterThan(SECURITY_LIMITS.MAX_METADATA_FIELD_LENGTH);
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.templateManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.templateManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       expect(saved.metadata.variables[0].description).toBe(longDescription);
     });
 
@@ -1481,7 +1507,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'description'");
       expect(result.content[0].text).toContain('string');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should reject string where number is expected (priority)', async () => {
@@ -1497,7 +1523,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'priority'");
       expect(result.content[0].text).toContain('number');
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should report multiple type errors in a single response', async () => {
@@ -1518,7 +1544,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain("'tags'");
       expect(result.content[0].text).toContain("'description'");
       expect(result.content[0].text).toContain("'gatekeeper'");
-      expect(mockContext.skillManager.save).not.toHaveBeenCalled();
+      expect(mockContext.skillManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should skip element-type-scoped rules for non-matching types', async () => {
@@ -1556,7 +1582,7 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'goal'");
       expect(result.content[0].text).toContain('object');
-      expect(mockContext.agentManager.save).not.toHaveBeenCalled();
+      expect(mockContext.agentManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should allow null/undefined values (skip validation)', async () => {
@@ -1619,7 +1645,7 @@ describe('editElement helper', () => {
       });
 
       expect(result.content[0].text).toContain('✅');
-      const saved = (mockContext.skillManager.save as jest.Mock).mock.calls[0][0];
+      const saved = (mockContext.skillManager.replaceEditedElement as jest.Mock).mock.calls[0][0];
       // id should not be changed
       expect(saved.metadata.id).not.toBe('new-id');
     });

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 /**
  * Tests for ForkOnEditStrategy — fork-on-edit for shared elements.
  */
@@ -6,6 +7,9 @@ import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { createRealManagerSuite } from '../../../helpers/di-mocks.js';
+import { logger } from '../../../../src/utils/logger.js';
+import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { ForkOnEditStrategy } from '../../../../src/collection/shared-pool/ForkOnEditStrategy.js';
 import type { ForkContext } from '../../../../src/collection/shared-pool/ForkOnEditStrategy.js';
 import type { IProvenanceStore } from '../../../../src/collection/shared-pool/IProvenanceStore.js';
@@ -16,6 +20,7 @@ describe('ForkOnEditStrategy', () => {
   let userDir: string;
   let mockStore: jest.Mocked<IProvenanceStore>;
   let strategy: ForkOnEditStrategy;
+  let suite: ReturnType<typeof createRealManagerSuite>;
 
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fork-edit-test-'));
@@ -33,10 +38,13 @@ describe('ForkOnEditStrategy', () => {
       listByOrigin: jest.fn<IProvenanceStore['listByOrigin']>(),
     };
 
+    suite = createRealManagerSuite(path.dirname(userDir));
     strategy = new ForkOnEditStrategy(mockStore, sharedDir);
   });
 
   afterEach(async () => {
+    jest.restoreAllMocks();
+    await suite.personaManager.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
@@ -47,10 +55,10 @@ describe('ForkOnEditStrategy', () => {
         metadata: { name },
         id: `shared-${name}`,
         getFilePath: () => filePath,
-        rawContent: `---\nname: ${name}\n---\nShared content`,
+        rawContent: `---\nname: ${name}\nunique_id: shared-${name}\n---\nShared content`,
       },
       elementType: 'personas',
-      userElementDir: userDir,
+      manager: suite.personaManager,
     };
   }
 
@@ -64,7 +72,7 @@ describe('ForkOnEditStrategy', () => {
         rawContent: `---\nname: ${name}\n---\nUser content`,
       },
       elementType: 'personas',
-      userElementDir: userDir,
+      manager: suite.personaManager,
     };
   }
 
@@ -81,7 +89,7 @@ describe('ForkOnEditStrategy', () => {
       const ctx: ForkContext = {
         element: { metadata: { name: 'no-path' } },
         elementType: 'personas',
-        userElementDir: userDir,
+        manager: suite.personaManager,
         };
       const result = await strategy.evaluateAndFork(ctx);
       expect(result.forked).toBe(false);
@@ -91,6 +99,8 @@ describe('ForkOnEditStrategy', () => {
   describe('evaluateAndFork — shared element', () => {
     it('forks a shared element to the user portfolio', async () => {
       const ctx = makeSharedElement('code-reviewer');
+      const log = jest.spyOn(logger, 'info');
+      const security = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
       // Write the shared file so it can be read
       await fs.writeFile(
         path.join(sharedDir, 'personas', 'code-reviewer.md'),
@@ -101,7 +111,10 @@ describe('ForkOnEditStrategy', () => {
 
       expect(result.forked).toBe(true);
       if (result.forked) {
-        expect(result.forkedElementPath).toBe(path.join(userDir, 'code-reviewer.md'));
+        const locator = (await suite.personaManager.findForUpdate('code-reviewer'))!.path;
+        expect(result.forkedElementPath).toBe(locator);
+        expect(log).toHaveBeenCalledWith('[ForkOnEditStrategy] Element forked from shared pool', expect.objectContaining({ forkPath: locator }));
+        expect(security).toHaveBeenCalledWith(expect.objectContaining({ source: 'ForkOnEditStrategy.materializeFork', additionalData: expect.objectContaining({ forkPath: locator }) }));
         expect(result.originalElementId).toBe('shared-code-reviewer');
       }
     });
@@ -139,6 +152,30 @@ describe('ForkOnEditStrategy', () => {
       const savedRecord = (mockStore.save as jest.Mock).mock.calls[0][0];
       expect(savedRecord.contentHash).toHaveLength(64);
       expect(savedRecord.contentHash).toMatch(/^[0-9a-f]{64}$/);
+      const fork = (await suite.personaManager.findForUpdate('hashed'))!;
+      expect(fork.element.id).not.toBe(ctx.element.id);
+      expect(fork.element.id).toMatch(/^hashed_\d{8}-\d{9}-[a-z0-9]+_.+$/);
+      expect(savedRecord.contentHash).toBe(createHash('sha256').update(fork.content, 'utf8').digest('hex'));
+      expect(savedRecord.contentHash).not.toBe(createHash('sha256').update(ctx.element.rawContent!, 'utf8').digest('hex'));
+    });
+
+    it.each(['write', 'delete'])('retains the publication hash after a concurrent %s', async mutation => {
+      const ctx = makeSharedElement('racing');
+      const manager = suite.personaManager;
+      const ordinary = manager.writeOrdinaryDefinitionContent.bind(manager);
+      let publishedContent = '';
+      jest.spyOn(manager, 'writeOrdinaryDefinitionContent').mockImplementationOnce(async (...args) => {
+        const result = await ordinary(...args);
+        publishedContent = result.publication.content;
+        const target = (await manager.findForUpdate('racing'))!;
+        if (mutation === 'delete') await manager.deleteResolved(await manager.resolveDeletionTarget('racing'));
+        else await manager.writeDefinitionContent(target.content.replace('Shared content', 'Concurrent content'), {kind: 'replace', target});
+        return result;
+      });
+      expect((await strategy.evaluateAndFork(ctx)).forked).toBe(true);
+      expect(mockStore.save).toHaveBeenCalledWith(expect.objectContaining({
+        contentHash: createHash('sha256').update(publishedContent, 'utf8').digest('hex'),
+      }));
     });
 
     it('uses rawContent from element when available', async () => {
@@ -155,7 +192,9 @@ describe('ForkOnEditStrategy', () => {
     it('creates user directory if it does not exist', async () => {
       const deepUserDir = path.join(tmpDir, 'deep', 'nested', 'user', 'personas');
       const ctx = makeSharedElement('deep-fork');
-      ctx.userElementDir = deepUserDir;
+      await suite.personaManager.dispose();
+      suite = createRealManagerSuite(path.dirname(deepUserDir));
+      ctx.manager = suite.personaManager;
 
       const result = await strategy.evaluateAndFork(ctx);
       expect(result.forked).toBe(true);

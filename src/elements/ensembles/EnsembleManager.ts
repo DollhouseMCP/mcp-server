@@ -263,6 +263,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     }
 
     return Promise.resolve({
+      unique_id: data.unique_id,
       name,
       description: this.parseDescription(data),
       version: data.version || '1.0.0',
