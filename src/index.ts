@@ -459,7 +459,6 @@ export class DollhouseMCPServer implements IToolHandler {
   async editElement(args: {name: string; type: string; input: Record<string, unknown>}) {
     await this.ensureInitialized();
     // FIX: Issue #276 - Route all element types through elementCRUDHandler for consistent error handling
-    // PersonaHandler.editPersona is deprecated; elementCRUDHandler handles personas via PersonaActivationStrategy
     const normalizedType = this.elementCrudHandlerOrThrow.normalizeElementType(args.type);
     return this.elementCrudHandlerOrThrow.editElement({...args, type: normalizedType});
   }

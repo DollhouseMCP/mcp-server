@@ -4,7 +4,7 @@
  * the storage layer vouches it is current, so an externally edited persona file is read again.
  */
 import { describe, expect, it, afterEach, beforeEach } from '@jest/globals';
-import { mkdtemp, mkdir, writeFile, readFile, rm, utimes, access } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createRealManagerSuite } from '../../helpers/di-mocks.js';
@@ -28,23 +28,6 @@ describe('persona lookups through the shared resolver', () => {
   afterEach(async () => {
     await suite.personaManager.dispose();
     await rm(root, { recursive: true, force: true });
-  });
-  const exists = (file: string) => access(path.join(dir, file)).then(() => true, () => false);
-
-  it('selects the persona named "helper", never the file helper.md, for every caller', async () => {
-    const personas = suite.personaManager;
-    expect((await personas.findPersonaAsync('helper'))?.filename).toBe('helper-2.md');
-    expect(personas.findPersona('helper')?.filename).toBe('helper-2.md');
-    expect((await personas.activatePersona('helper')).success).toBe(true);
-    expect(personas.getActivePersonas().map(item => item.filename)).toEqual(['helper-2.md']);
-    personas.deactivatePersona('helper');
-    expect(personas.getActivePersonas()).toEqual([]);
-    expect(JSON.stringify(await personas.validatePersona('helper'))).not.toContain('Assistant');
-    await personas.editPersona('helper', 'description', 'edited through its name');
-    expect(await readFile(path.join(dir, 'helper-2.md'), 'utf8')).toContain('edited through its name');
-    expect(await readFile(path.join(dir, 'helper.md'), 'utf8')).toContain('renamed away from its filename');
-    expect((await personas.deletePersona('helper')).success).toBe(true);
-    expect([await exists('helper.md'), await exists('helper-2.md')]).toEqual([true, false]);
   });
 
   it('serves an externally edited persona file fresh outside enforcement', async () => {

@@ -319,7 +319,7 @@ export class PersonaHandler {
               `📊 ${await this.postImportListingNotice()}\n\n` +
               `🎯 **Ready to use:** \`activate_persona "${newPersona.metadata.name}"\`\n` +
               `📤 **Share it:** \`submit_collection_content "${newPersona.metadata.name}"\`\n` +
-              `✏️ **Edit it:** \`edit_persona "${newPersona.metadata.name}" "field" "new value"\``,
+              `✏️ **Edit it:** \`mcp_aql_update({ operation: "edit_element", element_type: "personas", params: { element_name: ${JSON.stringify(newPersona.metadata.name)}, input: { description: "new value" } } })\``,
           },
         ],
       };
@@ -457,85 +457,6 @@ export class PersonaHandler {
     }
   }
 
-  async editPersona(personaIdentifier: string, field: string, value: string) {
-    if (!personaIdentifier || !field || !value) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}❌ **Missing Parameters**\n\n` +
-              `Usage: \`edit_persona "persona_name" "field" "new_value"\`\n\n` +
-              `**Editable fields:**\n` +
-              `• **name** - Display name\n` +
-              `• **description** - Brief description\n` +
-              `• **instructions** - Main persona content\n` +
-              `• **triggers** - Comma-separated keywords\n` +
-              `• **version** - Version number`,
-          },
-        ],
-      };
-    }
-
-    const persona = await this.personaManager.find(p =>
-      p.filename === personaIdentifier ||
-      p.metadata.name.toLowerCase() === personaIdentifier.toLowerCase() ||
-      slugify(p.metadata.name || '') === slugify(personaIdentifier)
-    );
-
-    if (!persona) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}❌ **Persona Not Found**\n\n` +
-              `Could not find persona: "${personaIdentifier}"\n\n` +
-              `Use \`list_personas\` to see available personas.`,
-          },
-        ],
-      };
-    }
-
-      const fieldAliasMap: Record<string, string> = {
-        content: 'instructions'
-      };
-      const normalizedField = field.toLowerCase();
-      const canonicalField = fieldAliasMap[normalizedField] ?? normalizedField;
-      const fieldDisplay = fieldAliasMap[normalizedField]
-        ? `${canonicalField} (alias: ${field})`
-        : field;
-
-      try {
-        const updatedPersona = await this.personaManager.editExistingPersona(persona, field, value);
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: `${this.indicatorService.getPersonaIndicator()}✅ **Persona Updated Successfully!**\n\n` +
-                `🎭 **${MCPInputValidator.sanitizeForDisplay(updatedPersona.metadata.name || '')}**\n` +
-                `📝 **Field Updated:** ${fieldDisplay}\n` +
-                `🔄 **New Value:** ${canonicalField === 'instructions' ? 'Content updated' : MCPInputValidator.sanitizeForDisplay(value)}\n` +
-                `📊 **Version:** ${updatedPersona.version}\n` +
-                `\n` +
-                `Use \`get_persona_details "${MCPInputValidator.sanitizeForDisplay(updatedPersona.metadata.name || '')}"\` to see all changes.`,
-            },
-          ],
-      };
-    } catch (error) {
-      const sanitized = SecureErrorHandler.sanitizeError(error);
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}❌ **Error Updating Persona**\n\n` +
-              `Failed to update persona: ${sanitized.message}\n\n` +
-              `Please check file permissions and try again.`,
-          },
-        ],
-      };
-    }
-  }
-
   async validatePersona(personaIdentifier: string) {
     if (!personaIdentifier) {
       return {
@@ -606,7 +527,7 @@ export class PersonaHandler {
 
       if (issues.length > 0) {
         report += `**Recommendation:** Fix the issues above before using this persona.\n`;
-        report += `Use \`edit_persona "${persona.metadata.name}" "field" "value"\` to make corrections.`;
+        report += `Use \`mcp_aql_update({ operation: "edit_element", element_type: "personas", params: { element_name: ${JSON.stringify(persona.metadata.name)}, input: { description: "new value" } } })\` to make corrections.`;
       } else {
         report += `**Status:** Persona is functional but could be improved.\n`;
         report += `Address warnings above for optimal performance.`;

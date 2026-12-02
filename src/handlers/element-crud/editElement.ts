@@ -1,3 +1,5 @@
+import { elementUpdateErrorMessage, findElementUpdateTarget } from './elementUpdateErrors.js';
+import type { BaseElementManager, ElementUpdateTarget } from '../../elements/base/BaseElementManager.js';
 import { ElementType } from '../../portfolio/PortfolioManager.js';
 import { Ensemble } from '../../elements/ensembles/Ensemble.js';
 import { ENSEMBLE_PATTERNS } from '../../elements/ensembles/constants.js';
@@ -18,7 +20,6 @@ import type { ElementManagerOperations } from './helpers.js';
 import {
   normalizeElementTypeInput,
   formatValidElementTypesList,
-  getElementFilename,
   getElementTypeLabel,
   resolveElementByName,
   KNOWN_METADATA_PROPERTIES,
@@ -32,7 +33,9 @@ import {
 import type { ResolveElementTypesResult } from '../../utils/elementTypeResolver.js';
 
 type ElementManagerWithPersistence<T> = ElementManagerOperations<T> & {
-  save(element: T, filePath: string): Promise<void>;
+  findForUpdate: BaseElementManager<any>['findForUpdate'];
+  replaceEditedElement: BaseElementManager<any>['replaceEditedElement'];
+  writeOrdinaryDefinitionContent: BaseElementManager<any>['writeOrdinaryDefinitionContent'];
   delete?(filePath: string): Promise<void>;
 };
 
@@ -64,6 +67,7 @@ export interface EditElementArgs {
 // Read-only fields that cannot be modified through the edit API
 const READ_ONLY_FIELDS = new Set([
   'id',
+  'unique_id',
   'type',
   'filePath',
   'filename',
@@ -598,24 +602,18 @@ async function resolveForkedElement(
   context: ElementCrudContext,
   manager: ElementManagerWithPersistence<any>,
   normalizedType: ElementType,
-  name: string,
-  element: any
-): Promise<any> {
+  name: string
+): Promise<void> {
   if (!context.forkOnEditStrategy) {
-    return element;
+    return;
   }
-  const forkResult = await context.forkOnEditStrategy.evaluateAndFork({
+  const element = await resolveElementByName(manager, name);
+  if (!element) throw new ElementNotFoundError(getElementTypeLabel(normalizedType), name);
+  await context.forkOnEditStrategy.evaluateAndFork({
     element: element as { metadata: { name: string }; id?: string; getFilePath?: () => string; rawContent?: string },
     elementType: normalizedType,
-    userElementDir: context.portfolioManager.getElementDir(normalizedType),
+    manager,
   });
-  if (!forkResult.forked) {
-    return element;
-  }
-  // A fork that the post-fork lookup cannot certify is a failed edit, never an edit of the shared original.
-  const forked = await resolveElementByName(manager, name);
-  if (!forked) throw new ElementNotFoundError(getElementTypeLabel(normalizedType), name);
-  return forked;
 }
 
 function collectUnknownEditProperties(
@@ -972,20 +970,13 @@ function applyEditVersion(element: any, inputVersion: unknown): string | undefin
 async function saveEditedElement(
   manager: ElementManagerWithPersistence<any>,
   element: any,
-  normalizedType: ElementType,
-  name: string
+  target: ElementUpdateTarget<any>
 ): Promise<string | undefined> {
-  const filePathCandidate = typeof element.getFilePath === 'function'
-    ? element.getFilePath()
-    : (element.filePath || element.filename);
-  const filename = typeof filePathCandidate === 'string' && filePathCandidate.length > 0
-    ? filePathCandidate
-    : getElementFilename(normalizedType, element.metadata?.name || name);
   try {
-    await manager.save(element, filename);
+    await manager.replaceEditedElement(element, target);
     return undefined;
   } catch (saveError) {
-    return `Failed to save element: ${saveError instanceof Error ? saveError.message : 'Unknown error'}`;
+    return elementUpdateErrorMessage(saveError) ?? `Failed to save element: ${saveError instanceof Error ? saveError.message : 'Unknown error'}`;
   }
 }
 
@@ -1072,15 +1063,11 @@ export async function editElement(
     return error(`Element type '${labelPlural}' is not yet supported for editing`);
   }
 
-  let element = await resolveElementByName(manager, name);
-  if (!element) {
-    const label = getElementTypeLabel(normalizedType);
-    throw new ElementNotFoundError(label, name);
-  }
-
-  element = await resolveForkedElement(context, manager, normalizedType, name, element);
-
-  const editableElement = element;
+  await resolveForkedElement(context, manager, normalizedType, name);
+  const { target, error: observationError } = await findElementUpdateTarget(manager, name);
+  if (observationError) return error(observationError);
+  if (!target) throw new ElementNotFoundError(getElementTypeLabel(normalizedType), name);
+  const element = target.element;
 
   const unknownPropertyWarnings = collectUnknownEditProperties(normalizedType, input);
   const warningText = formatUnknownPropertyWarnings(unknownPropertyWarnings);
@@ -1090,13 +1077,13 @@ export async function editElement(
     return error(validationError);
   }
 
-  const updatePlan = await buildElementUpdate(input, normalizedType, name, editableElement, context);
+  const updatePlan = await buildElementUpdate(input, normalizedType, name, element, context);
   if (updatePlan.error) {
     return error(updatePlan.error);
   }
 
   const mergeError = applyMergedElementUpdate(
-    editableElement,
+    element,
     updatePlan.updateObject,
     normalizedType,
     input
@@ -1120,7 +1107,7 @@ export async function editElement(
   if (versionError) {
     return error(versionError);
   }
-  const saveError = await saveEditedElement(manager, element, normalizedType, name);
+  const saveError = await saveEditedElement(manager, element, target);
   if (saveError) {
     return error(saveError);
   }

@@ -1,3 +1,4 @@
+import { notifyElementPublished } from './notifyElementPublished.js';
 /**
  * ElementPersister - Save, delete, exists, and content-validation logic.
  *
@@ -279,6 +280,7 @@ export class ElementPersister<T extends IElement> {
           writtenVersion = written ?? undefined;
         }
 
+        notifyElementPublished(options, { content, locator: savedRelativePath });
         if (this.host.afterSave) {
           await this.host.afterSave(element, savedRelativePath);
         }

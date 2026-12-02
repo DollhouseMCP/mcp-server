@@ -4,7 +4,6 @@ import { ActivationMetricsTracker } from '../../src/metrics/ActivationMetricsTra
 import * as os from 'os';
 import * as path from 'path';
 import { PersonaManager } from '../../src/persona/PersonaManager.js';
-import { BaseElementManager } from '../../src/elements/base/BaseElementManager.js';
 import type { PortfolioManager } from '../../src/portfolio/PortfolioManager.js';
 import type { FileLockManager } from '../../src/security/fileLockManager.js';
 import type { FileOperationsService } from '../../src/services/FileOperationsService.js';
@@ -476,15 +475,21 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
 
     let saveSpy: jest.SpyInstance;
     let reloadSpy: jest.SpyInstance;
+    let targetSpy: jest.SpyInstance;
 
     beforeEach(() => {
       (personaManager as any).personasHydrated = true;
-      saveSpy = jest.spyOn(BaseElementManager.prototype as any, 'save').mockResolvedValue(undefined);
+      targetSpy = jest.spyOn(personaManager, 'findForUpdate').mockResolvedValue(undefined);
+      saveSpy = jest.spyOn(personaManager, 'writeDefinitionContent').mockImplementation(async (content, intent) => {
+        const element = await personaManager.hydrateDefinitionFromContent(content, intent.kind === 'create' ? intent.path! : intent.target.path);
+        return element;
+      });
       reloadSpy = jest.spyOn(personaManager, 'reload').mockResolvedValue(undefined);
     });
 
     afterEach(() => {
       saveSpy.mockRestore();
+      targetSpy.mockRestore();
       reloadSpy.mockRestore();
     });
 
@@ -506,7 +511,7 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       );
       expect(saveSpy).toHaveBeenCalled();
       // Issue #491: reload() intentionally removed from importPersona —
-      // import only adds files, no active persona cleanup needed.
+      // guarded publication handles cache updates.
       expect(reloadSpy).not.toHaveBeenCalled();
     });
 
@@ -523,6 +528,8 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
     });
 
     it('should allow overwrite when specified', async () => {
+      const target = { element: importedPersona, path: 'existing-persona.md', options: {}, observed: { name: importedPersona.metadata.name } };
+      targetSpy.mockResolvedValue(target);
       mockPersonaImporter.importPersona.mockResolvedValue({
         success: true,
         message: 'Overwritten successfully',
@@ -538,7 +545,7 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
         expect.any(Map),
         true
       );
-      expect(saveSpy).toHaveBeenCalled();
+      expect(saveSpy).toHaveBeenCalledWith(expect.any(String), { kind: 'replace', target });
     });
 
     it('should handle v1 import with bold markdown without YAML corruption (#906)', async () => {

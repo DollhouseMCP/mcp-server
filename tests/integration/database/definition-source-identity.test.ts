@@ -38,7 +38,7 @@ describe.each(['file', 'database'])('%s source persona identity gate', backend =
     const manager = env.container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(ElementType.PERSONA);
     const name = 'Zero\u200bWidth Persona';
     const source = `---\nname: ${JSON.stringify(name).replaceAll('\u200b', '\\u200b')}\ndescription: Identity gate\ninstructions: Follow the contract\n---\nReference body\n`;
-    const written = await manager.writeOrdinaryDefinitionContent(source, { kind: 'create', path: 'ordinary.md' });
+    const { element: written } = await manager.writeOrdinaryDefinitionContent(source, { kind: 'create', path: 'ordinary.md' });
     expect(written.metadata.name).toBe(canonicalElementName(name));
     expect((await manager.findByName(canonicalElementName(name)))?.metadata.name).toBe(canonicalElementName(name));
   });

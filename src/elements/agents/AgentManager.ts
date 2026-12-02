@@ -513,6 +513,7 @@ export class AgentManager extends BaseElementManager<Agent> {
   ): Agent {
     const agent = new Agent({
       ...normalizedMetadata,
+      unique_id: undefined, // Creation must not restore a caller-supplied identity.
       name: sanitizedInput.name,
       description: sanitizedInput.description
     }, this.metadataService);
@@ -641,92 +642,6 @@ export class AgentManager extends BaseElementManager<Agent> {
       `Agent "${name}" resolved via flexible matching to file with metadata name "${resolved.definition.metadata.name}". ` +
       `Consider renaming the file to match the expected convention (#607).`
     );
-  }
-
-  /**
-   * Update metadata/content for an existing agent.
-   */
-  async update(
-    name: string,
-    updates: Partial<AgentMetadata>,
-    content?: string
-  ): Promise<boolean> {
-    const agent = await this.read(name);
-    if (!agent) {
-      logger.warn(`Agent not found for update: ${name}`);
-      return false;
-    }
-
-    // Use specialized validator for edit validation
-    const validationResult = await this.validator.validateEdit(agent, {
-      ...updates,
-      content
-    });
-
-    if (!validationResult.isValid) {
-      logger.error(`Agent update validation failed: ${validationResult.errors.join(', ')}`);
-      return false;
-    }
-
-    // Log warnings if any
-    if (validationResult.warnings.length > 0) {
-      logger.warn(`Agent update warnings: ${validationResult.warnings.join(', ')}`);
-    }
-
-    if (updates.description !== undefined) {
-      agent.metadata.description = sanitizeInput(
-        UnicodeValidator.normalize(updates.description).normalizedContent,
-        500
-      );
-    }
-
-    if (updates.specializations !== undefined) {
-      agent.extensions = {
-        ...agent.extensions,
-        specializations: updates.specializations.map(item => sanitizeInput(item, 50))
-      };
-    }
-
-    if (updates.decisionFramework !== undefined) {
-      agent.extensions = {
-        ...agent.extensions,
-        decisionFramework: updates.decisionFramework
-      };
-    }
-
-    if (updates.riskTolerance !== undefined) {
-      agent.extensions = {
-        ...agent.extensions,
-        riskTolerance: updates.riskTolerance
-      };
-    }
-
-    if (updates.learningEnabled !== undefined) {
-      agent.extensions = {
-        ...agent.extensions,
-        learningEnabled: updates.learningEnabled
-      };
-    }
-
-    if (updates.maxConcurrentGoals !== undefined) {
-      agent.metadata.maxConcurrentGoals = updates.maxConcurrentGoals;
-    }
-
-    agent.metadata.modified = new Date().toISOString();
-
-    if (content !== undefined) {
-      // Use ContentValidator for multi-line content to preserve formatting (newlines, tabs)
-      // while still detecting prompt injection attacks
-      const contentValidation = ContentValidator.validateAndSanitize(content, { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'agent' });
-      agent.extensions = {
-        ...agent.extensions,
-        instructions: contentValidation.sanitizedContent || ''
-      };
-    }
-
-    await this.save(agent, this.getAgentSaveTarget(agent, name));
-    logger.info(`Agent updated: ${name}`);
-    return true;
   }
 
   /**

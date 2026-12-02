@@ -20,6 +20,7 @@
  * @module collection/shared-pool/ForkOnEditStrategy
  */
 
+import type { BaseElementManager } from '../../elements/base/BaseElementManager.js';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -45,6 +46,8 @@ export type ForkDecision = ForkResult | NoForkNeeded;
  * Context needed to evaluate and execute a fork decision.
  */
 export interface ForkContext {
+  /** The caller-selected manager keeps publication bound to the active owner. */
+  manager: Pick<BaseElementManager<any>, 'writeOrdinaryDefinitionContent'>;
   /** The resolved element being edited. */
   element: {
     metadata: { name: string };
@@ -54,8 +57,6 @@ export interface ForkContext {
   };
   /** The element type (e.g. 'personas'). */
   elementType: string;
-  /** The user's portfolio directory for this element type. */
-  userElementDir: string;
 }
 
 export class ForkOnEditStrategy {
@@ -98,17 +99,17 @@ export class ForkOnEditStrategy {
   private async materializeFork(ctx: ForkContext): Promise<ForkResult> {
     const originalPath = ctx.element.getFilePath?.() ?? '';
     const fileName = path.basename(originalPath);
-    const forkPath = path.join(ctx.userElementDir, fileName);
 
     const content = ctx.element.rawContent ??
       await fs.readFile(originalPath, 'utf-8');
 
-    await fs.mkdir(ctx.userElementDir, { recursive: true });
-    const tmpPath = `${forkPath}.tmp`;
-    await fs.writeFile(tmpPath, content, 'utf-8');
-    await fs.rename(tmpPath, forkPath);
+    const { publication } = await ctx.manager.writeOrdinaryDefinitionContent(content, { kind: 'create', path: fileName });
+    const forkPath = publication.locator;
+    if (typeof forkPath !== 'string' || forkPath.length === 0) {
+      throw new Error('Published fork did not return a storage locator');
+    }
 
-    const contentHash = createHash('sha256').update(content, 'utf-8').digest('hex');
+    const contentHash = createHash('sha256').update(publication.content, 'utf-8').digest('hex');
     const originalId = ctx.element.id ?? originalPath;
 
     const provenanceRecord: ProvenanceRecord = {

@@ -1,3 +1,4 @@
+import { notifyElementPublished } from '../base/notifyElementPublished.js';
 import type { DefinitionSourceFrame } from '../base/ElementPersister.js';
 import { storageReferenceFromPath } from '../../storage/StorageReference.js';
 /**
@@ -1337,6 +1338,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       };
       if (this.deferredGuardedPublications.has(element)) await publish();
       else await adapter.completePublication(element, publish);
+      notifyElementPublished(options, { content, locator: outcome.token.locator });
     } catch (cause) {
       adapter.recordFailure(element, candidate, original, cause, committed);
       if (adapter.getPendingUpdate(element)?.status === 'refused') {
@@ -2428,9 +2430,9 @@ export class MemoryManager extends BaseElementManager<Memory> {
     if (metadata.name !== undefined) await this.assertNameAvailable(metadata.name);
 
     // Separate content and instructions from metadata fields
-    // Note: BaseElement.constructor generates the element id from the name,
-    // so we don't need to set id here — it would be ignored.
+    // Creation always assigns a fresh identity; only loading restores one.
     const { content, instructions, ...metadataFields } = metadata;
+    delete metadataFields.unique_id;
 
     // Create instance
     const memory = new Memory(metadataFields, this.metadataService, this, this._retentionPolicyService);
@@ -2835,6 +2837,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
 
     const metadata: MemoryMetadata = {
+      unique_id: metadataSource.unique_id,
       name: sanitizedName,
       description: sanitizedDescription,
       version: metadataSource.version || '1.0.0',

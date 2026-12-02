@@ -52,6 +52,21 @@ describe('Portfolio download storage identity', () => {
     await env?.dispose();
   });
 
+  it.each(['pull', 'sync'])('%s replicates source identity on create and replace', async operation => {
+    const manager = env.container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(type);
+    let remote = definition('Foo', 'remote body').replace('version:', 'unique_id: first_source_id\nversion:');
+    download.mockImplementation(async () => ({content: remote}));
+    jest.mocked(globalThis.fetch).mockImplementation(async () => new Response(remote));
+    for (const action of ['add', 'update'] as const) {
+      if (action === 'update') remote = remote.replace('first_source_id', 'second_source_id');
+      if (operation === 'pull') await pullDownload(action);
+      else expect((await sync.handleSyncOperation({operation: 'download', element_name: 'Foo', element_type: type, force: true})).success).toBe(true);
+      const target = (await manager.findForUpdate('Foo'))!;
+      expect(target.content).toBe(remote);
+      expect(target.element.id).toBe(action === 'add' ? 'first_source_id' : 'second_source_id');
+    }
+  });
+
   it('second unchanged authored download performs no publication', async () => {
     jest.mocked(globalThis.fetch).mockImplementation(async () => new Response(definition('Foo', 'remote body')));
     const manager = env.container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(type);

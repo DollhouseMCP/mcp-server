@@ -150,10 +150,10 @@ describe('PersonaTools Deprecation Tests', () => {
                 input: { name: 'Updated Editable Persona' }
             });
             expect(editNameResponse.content[0].type).toBe('text');
-            expect(editNameResponse.content[0].text).toContain('✅');
+            expect(editNameResponse.content[0].text).toContain('Renaming through edit is not supported');
 
             const editDescResponse = await server.editElement({
-                name: 'Updated Editable Persona',
+                name: 'Editable Persona',
                 type: 'personas',
                 input: { description: 'Updated description' }
             });
@@ -445,7 +445,7 @@ describe('PersonaTools Deprecation Tests', () => {
             const editResponse = await server.editElement({
                 name: 'Migration Sample Persona',
                 type: 'personas',
-                input: { name: 'Updated Migration Sample' }
+                input: { description: 'Updated migration sample description' }
             });
             expect(editResponse.content[0].type).toBe('text');
             expect(editResponse.content[0].text).toContain('✅');

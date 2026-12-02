@@ -234,7 +234,7 @@ describe('autoIncrementVersion in editElement', () => {
     expect(updatedSkill!.version).toBe('1.0.0-beta.2');
   });
 
-  it('should initialize version to 1.0.0 when missing', async () => {
+  it('bumps the hydrated default version when the stored version is missing', async () => {
     const skill = new Skill({
       name: 'No Version Skill',
       description: 'Test skill'
@@ -254,9 +254,8 @@ describe('autoIncrementVersion in editElement', () => {
     });
 
     const updatedSkill = await skillManager.load(filename);
-    // When version is missing, autoIncrementVersion initializes to 1.0.0
-    // (first version assignment). A subsequent edit would bump to 1.0.1.
-    expect(updatedSkill!.version).toBe('1.0.0');
+    // Fresh hydration initializes a missing version to 1.0.0 before the edit.
+    expect(updatedSkill!.version).toBe('1.0.1');
   });
 
   it('should NOT increment version when explicitly setting version field', async () => {

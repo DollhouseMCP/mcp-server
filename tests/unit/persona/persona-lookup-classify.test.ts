@@ -82,16 +82,6 @@ describe('persona lookups on files', () => {
     expect(personas.getActivePersonas().map(nameOf).sort((a, b) => String(a).localeCompare(String(b))))
       .toEqual(['Lower Persona', 'Upper Persona']);
   }, BOUND);
-
-  it('returns the writable copy a copy-on-write edit of a default persona saved (#1020a)', async () => {
-    await writeFile(path.join(dir, 'creative-writer.md'), persona('Creative Writer', 'creative-writer'));
-    await personas.list();
-    const original = personas.findPersona('creative-writer.md')!;
-    const updated = await personas.editExistingPersona(original, 'description', 'An edited copy');
-    expect(updated.metadata.description).toBe('An edited copy');
-    expect((updated as any).filename).not.toBe('creative-writer.md');
-    expect(personas.findPersona('creative-writer.md')?.metadata.description).toBe('fixture persona');
-  }, BOUND);
 });
 
 describe('persona lookups on the database', () => {

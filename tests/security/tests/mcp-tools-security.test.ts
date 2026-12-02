@@ -133,44 +133,16 @@ describe('MCP Tools Security Tests', () => {
       }
     );
     
-    test.each(commandInjectionPayloads)(
-      'should prevent command injection in edit_persona with payload: %s',
-      async (payload) => {
-        // Create a unique persona name for this test to avoid cache conflicts
-        const uniqueName = `SafePersona-${Date.now()}-${randomUUID()}`;
+    test('refuses a name payload as an unsupported rename without writing', async () => {
+      const name = `RenameProbe-${randomUUID()}`;
+      await server.createElement({ name, type: 'persona', description: 'Safe description', content: 'Safe instructions' });
+      const manager = container.resolve<import('../../../src/persona/PersonaManager.js').PersonaManager>('PersonaManager');
+      const before = (await manager.findForUpdate(name))!;
+      const result = await server.editElement({ name, type: 'persona', input: { name: 'Changed Persona' } });
+      expect(result.content[0].text).toContain('Renaming through edit is not supported');
+      expect((await manager.findForUpdate(name))!.content).toBe(before.content);
+    });
 
-        // First create a safe persona (v2: use createElement)
-        await server.createElement({ name: uniqueName, type: 'persona', description: 'Safe description', content: 'Safe instructions' });
-
-        // Try to inject via edit
-        const result = await server.editElement({ name: uniqueName, type: 'persona', input: { name: payload } });
-        
-        // Check the response
-        const responseText = result.content[0].text;
-        
-        if (responseText.includes('Security Validation Failed') ||
-            responseText.includes('prohibited content') ||
-            responseText.includes('invalid characters') ||
-            responseText.includes('❌')) {
-          // Good - the dangerous payload was rejected
-          expect(responseText).toMatch(/prohibited content|security|validation failed|invalid characters|❌/i);
-        } else {
-          // The persona was updated with a sanitized name
-          // v2: Response format is "✅ ${type} '${name}' updated successfully"
-          const nameMatch = responseText.match(/✅.*'([^']+)'.*updated/i);
-          if (nameMatch) {
-            const updatedName = nameMatch[1];
-            // The updated name should NOT contain the dangerous characters
-            expect(updatedName).not.toMatch(/[;&|`$()]/);
-
-            // If the original payload had dangerous chars, they should be removed
-            if (/[;&|`$()]/.test(payload)) {
-              expect(updatedName).not.toBe(payload);
-            }
-          }
-        }
-      }
-    );
   });
   
   describe('Path Traversal Prevention', () => {

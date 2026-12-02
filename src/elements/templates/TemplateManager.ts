@@ -158,9 +158,11 @@ export class TemplateManager extends BaseElementManager<Template> {
     // FIX: Issue #20 - Check for duplicate before creating
     await this.assertNameAvailable(sanitizedName);
 
+    const metadata = { ...data.metadata };
+    delete metadata.unique_id;
     const template = new Template(
       {
-        ...data.metadata,
+        ...metadata,
         name: sanitizedName,
         description: data.description || ''
       },
@@ -426,7 +428,7 @@ export class TemplateManager extends BaseElementManager<Template> {
   }
 
   private sanitizeMetadata(data: any): Partial<TemplateMetadata> {
-    const metadata: Partial<TemplateMetadata> = {};
+    const metadata: Partial<TemplateMetadata> = { unique_id: data.unique_id };
 
     if (data.name) {
       // The one canonical name (idempotent, so the constructor's own canonicalisation is a no-op).

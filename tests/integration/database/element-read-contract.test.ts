@@ -329,7 +329,7 @@ describe.each(['file', 'database'] as const)('%s element read contract', backend
     }
   });
 
-  it('an edited name carries the canonical form in the response, the instance and the stored definition', async () => {
+  it('a canonicalized rename is refused without changing the stored identity', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'element-read-contract-'));
     const user = backend === 'database' ? fixedUserId(await ensureTestUser()) : undefined;
     const suite = createRealManagerSuite(root, { storageLayerFactory: user ? new DatabaseStorageLayerFactory(getTestDb(), user) : undefined });
@@ -343,14 +343,17 @@ describe.each(['file', 'database'] as const)('%s element read contract', backend
       const edited = await editElement(context, { name: 'Edit Me', type: 'skills', input: { name: raw } });
       expect((edited as { content: Array<{ text: string }> }).content.map(part => part.text).join('\n')).toContain(canonical);
       const instance = await suite.skillManager.findByName(canonical);
-      expect(instance?.metadata.name).toBe(canonical);
+      expect(instance).toBeUndefined();
+      expect(edited.content[0].text).toContain('Renaming through edit is not supported');
+      expect((await suite.skillManager.findByName('Edit Me'))?.metadata.name).toBe('Edit Me');
       const stored = user
         ? (await withUserContext(getTestDb(), user(), tx => tx.select({ name: elements.name, rawContent: elements.rawContent }).from(elements)
           .where(eq(elements.elementType, 'skills'))))
         : await Promise.all((await readdir(path.join(root, 'skills'))).filter(file => file.endsWith('.md'))
           .map(async file => ({ name: undefined, rawContent: await readFile(path.join(root, 'skills', file), 'utf8') })));
-      expect(stored.some(row => row.rawContent.includes(`name: ${canonical}`))).toBe(true);
-      if (user) expect(stored.map(row => row.name)).toContain(canonical);
+      expect(stored).toHaveLength(1);
+      expect(stored.some(row => row.rawContent.includes(`name: ${canonical}`))).toBe(false);
+      if (user) expect(stored.map(row => row.name)).toEqual(['Edit Me']);
     } finally {
       await suite.skillManager.dispose();
       await rm(root, { recursive: true, force: true });

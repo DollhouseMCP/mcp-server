@@ -126,7 +126,7 @@ it('does not recreate a skill deleted after lookup and before the locked save', 
     metadata: { description: 'Deleted skill', instructions: 'Review carefully.' }, content: 'Original reference', tags: [], now: NOW });
   const save = managers.skills.save.bind(managers.skills);
   jest.spyOn(managers.skills, 'save').mockImplementationOnce(async (...args) => {
-    expect(args[2]).toEqual({ updateOnly: true, expectedFileSnapshot: {
+    expect(args[2]).toEqual({ updateOnly: true, onPublished: expect.any(Function), expectedFileSnapshot: {
       dev: expect.any(Number), ino: expect.any(Number), sha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
     } });
     await managers.skills.delete(args[1]);
