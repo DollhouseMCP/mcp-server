@@ -67,7 +67,11 @@ export class PostgresBilling {
       const previous = old ? moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, old.id))) : [];
       const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, principal));
       const grants = await this.grants(tx, principal, customer?.id, now);
-      const budget = customer ? { overLimitPolicy: customer.overLimitPolicy as Snapshot['overLimitPolicy'], monthlySpendCapCents: customer.monthlySpendCapCents } : undefined;
+      const budget = customer ? {
+        overLimitPolicy: customer.overLimitPolicy as Snapshot['overLimitPolicy'],
+        monthlySpendCapCents: customer.monthlySpendCapCents,
+        monthlySpendCapCurrency: customer.monthlySpendCapCurrency,
+      } : undefined;
       const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
       const { modules, ...fields } = next;
       // Stable module ordering and exact date serialization make repeated reconciliation a no-op.

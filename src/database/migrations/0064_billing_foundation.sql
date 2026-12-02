@@ -16,17 +16,19 @@ CREATE TABLE IF NOT EXISTS billing_customers (
   stripe_customer_id text NOT NULL,
   over_limit_policy text NOT NULL DEFAULT 'human_confirm_fallback',
   monthly_spend_cap_cents integer NOT NULL DEFAULT 0,
-  CONSTRAINT billing_customers_check_0 CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
-  CONSTRAINT billing_customers_check_1 CHECK (char_length(stripe_customer_id) BETWEEN 1 AND 255),
-  CONSTRAINT billing_customers_check_2 CHECK (over_limit_policy IN ('metered_cap','human_confirm_fallback')),
-  CONSTRAINT billing_customers_check_3 CHECK (monthly_spend_cap_cents >= 0)
+  monthly_spend_cap_currency text NOT NULL DEFAULT 'usd',
+  CONSTRAINT billing_customers_principal_xor_chk CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
+  CONSTRAINT billing_customers_stripe_id_len_chk CHECK (char_length(stripe_customer_id) BETWEEN 1 AND 255),
+  CONSTRAINT billing_customers_over_limit_policy_chk CHECK (over_limit_policy IN ('metered_cap','human_confirm_fallback')),
+  CONSTRAINT billing_customers_spend_cap_cents_chk CHECK (monthly_spend_cap_cents >= 0),
+  CONSTRAINT billing_customers_spend_cap_currency_chk CHECK (monthly_spend_cap_currency ~ '^[a-z]{3}$')
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS billing_customers_unique_0 ON billing_customers (stripe_customer_id);
+CREATE UNIQUE INDEX IF NOT EXISTS billing_customers_stripe_customer_id_uidx ON billing_customers (stripe_customer_id);
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS billing_customers_unique_1 ON billing_customers (user_id) WHERE user_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS billing_customers_user_id_uidx ON billing_customers (user_id) WHERE user_id IS NOT NULL;
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS billing_customers_unique_2 ON billing_customers (org_id) WHERE org_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS billing_customers_org_id_uidx ON billing_customers (org_id) WHERE org_id IS NOT NULL;
 --> statement-breakpoint
 ALTER TABLE billing_customers ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -48,16 +50,18 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   last_synced_at timestamptz,
   inactive_since timestamptz,
   source_digest text,
-  CONSTRAINT subscriptions_check_0 CHECK (tier IN ('free','pro','team','business','enterprise')),
-  CONSTRAINT subscriptions_check_1 CHECK (billing_interval IN ('month','year')),
-  CONSTRAINT subscriptions_check_2 CHECK (status IN ('incomplete','incomplete_expired','trialing','active','past_due','canceled','unpaid','paused')),
-  CONSTRAINT subscriptions_check_3 CHECK (seat_quantity >= 1),
-  CONSTRAINT subscriptions_check_4 CHECK (currency ~ '^[a-z]{3}$'),
-  CONSTRAINT subscriptions_check_5 CHECK (current_period_end IS NULL OR current_period_start IS NULL OR current_period_end > current_period_start),
-  CONSTRAINT subscriptions_check_6 CHECK (source_digest IS NULL OR source_digest ~ '^[a-f0-9]{64}$')
+  CONSTRAINT subscriptions_tier_chk CHECK (tier IN ('free','pro','team','business','enterprise')),
+  CONSTRAINT subscriptions_billing_interval_chk CHECK (billing_interval IN ('month','year')),
+  CONSTRAINT subscriptions_status_chk CHECK (status IN ('incomplete','incomplete_expired','trialing','active','past_due','canceled','unpaid','paused')),
+  CONSTRAINT subscriptions_seat_quantity_chk CHECK (seat_quantity >= 1),
+  CONSTRAINT subscriptions_currency_chk CHECK (currency ~ '^[a-z]{3}$'),
+  CONSTRAINT subscriptions_period_order_chk CHECK (current_period_end IS NULL OR current_period_start IS NULL OR current_period_end > current_period_start),
+  CONSTRAINT subscriptions_source_digest_chk CHECK (source_digest IS NULL OR source_digest ~ '^[a-f0-9]{64}$')
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_unique_0 ON subscriptions (stripe_subscription_id);
+CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_stripe_subscription_id_uidx ON subscriptions (stripe_subscription_id);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS subscriptions_billing_customer_id_idx ON subscriptions (billing_customer_id);
 --> statement-breakpoint
 ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -70,10 +74,10 @@ CREATE TABLE IF NOT EXISTS subscription_items (
   stripe_item_id text NOT NULL,
   stripe_price_id text NOT NULL,
   ended_at timestamptz,
-  CONSTRAINT subscription_items_check_0 CHECK (module IN ('dollhouse','gateway','adapters'))
+  CONSTRAINT subscription_items_module_chk CHECK (module IN ('dollhouse','gateway','adapters'))
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS subscription_items_unique_0 ON subscription_items (subscription_id,module);
+CREATE UNIQUE INDEX IF NOT EXISTS subscription_items_subscription_module_uidx ON subscription_items (subscription_id,module);
 --> statement-breakpoint
 ALTER TABLE subscription_items ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -96,23 +100,23 @@ CREATE TABLE IF NOT EXISTS entitlements (
   reconciled_at timestamptz,
   dirty boolean NOT NULL DEFAULT FALSE,
   policy_digest text NOT NULL,
-  CONSTRAINT entitlements_check_0 CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
-  CONSTRAINT entitlements_check_1 CHECK (effective_tier IN ('free','pro','team','business','enterprise')),
-  CONSTRAINT entitlements_check_2 CHECK (over_limit_policy IN ('metered_cap','human_confirm_fallback')),
-  CONSTRAINT entitlements_check_3 CHECK (currency ~ '^[a-z]{3}$'),
-  CONSTRAINT entitlements_check_4 CHECK (authz_version >= 1),
-  CONSTRAINT entitlements_check_5 CHECK (policy_digest ~ '^[a-f0-9]{64}$'),
-  CONSTRAINT entitlements_check_6 CHECK (max_elements >= 0),
-  CONSTRAINT entitlements_check_7 CHECK (max_storage_bytes >= 0),
-  CONSTRAINT entitlements_check_8 CHECK (max_sessions >= 0),
-  CONSTRAINT entitlements_check_9 CHECK (retention_days >= 0),
-  CONSTRAINT entitlements_check_10 CHECK (supervision_credits_monthly >= 0),
-  CONSTRAINT entitlements_check_11 CHECK (monthly_spend_cap_cents >= 0)
+  CONSTRAINT entitlements_principal_xor_chk CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
+  CONSTRAINT entitlements_effective_tier_chk CHECK (effective_tier IN ('free','pro','team','business','enterprise')),
+  CONSTRAINT entitlements_over_limit_policy_chk CHECK (over_limit_policy IN ('metered_cap','human_confirm_fallback')),
+  CONSTRAINT entitlements_currency_chk CHECK (currency ~ '^[a-z]{3}$'),
+  CONSTRAINT entitlements_authz_version_chk CHECK (authz_version >= 1),
+  CONSTRAINT entitlements_policy_digest_chk CHECK (policy_digest ~ '^[a-f0-9]{64}$'),
+  CONSTRAINT entitlements_max_elements_chk CHECK (max_elements >= 0),
+  CONSTRAINT entitlements_max_storage_bytes_chk CHECK (max_storage_bytes >= 0),
+  CONSTRAINT entitlements_max_sessions_chk CHECK (max_sessions >= 0),
+  CONSTRAINT entitlements_retention_days_chk CHECK (retention_days >= 0),
+  CONSTRAINT entitlements_supervision_credits_chk CHECK (supervision_credits_monthly >= 0),
+  CONSTRAINT entitlements_spend_cap_cents_chk CHECK (monthly_spend_cap_cents >= 0)
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS entitlements_unique_0 ON entitlements (user_id) WHERE user_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS entitlements_user_id_uidx ON entitlements (user_id) WHERE user_id IS NOT NULL;
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS entitlements_unique_1 ON entitlements (org_id) WHERE org_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS entitlements_org_id_uidx ON entitlements (org_id) WHERE org_id IS NOT NULL;
 --> statement-breakpoint
 ALTER TABLE entitlements ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -128,13 +132,13 @@ CREATE TABLE IF NOT EXISTS module_entitlements (
   granted_tier text NOT NULL,
   active_until timestamptz,
   grace_until timestamptz,
-  CONSTRAINT module_entitlements_check_0 CHECK (module IN ('dollhouse','gateway','adapters')),
-  CONSTRAINT module_entitlements_check_1 CHECK (status IN ('inactive','trialing','active','grace','expired')),
-  CONSTRAINT module_entitlements_check_2 CHECK (source_type IN ('free','trial','subscription','promo','admin_comp')),
-  CONSTRAINT module_entitlements_check_3 CHECK (granted_tier IN ('free','pro','team','business','enterprise'))
+  CONSTRAINT module_entitlements_module_chk CHECK (module IN ('dollhouse','gateway','adapters')),
+  CONSTRAINT module_entitlements_status_chk CHECK (status IN ('inactive','trialing','active','grace','expired')),
+  CONSTRAINT module_entitlements_source_type_chk CHECK (source_type IN ('free','trial','subscription','promo','admin_comp')),
+  CONSTRAINT module_entitlements_granted_tier_chk CHECK (granted_tier IN ('free','pro','team','business','enterprise'))
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS module_entitlements_unique_0 ON module_entitlements (entitlement_id,module);
+CREATE UNIQUE INDEX IF NOT EXISTS module_entitlements_entitlement_module_uidx ON module_entitlements (entitlement_id,module);
 --> statement-breakpoint
 ALTER TABLE module_entitlements ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -152,12 +156,16 @@ CREATE TABLE IF NOT EXISTS admin_comps (
   revoked_at timestamptz,
   revoked_by uuid,
   created_at timestamptz NOT NULL DEFAULT NOW(),
-  CONSTRAINT admin_comps_check_0 CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
-  CONSTRAINT admin_comps_check_1 CHECK (tier IN ('free','pro','team','business','enterprise')),
-  CONSTRAINT admin_comps_check_2 CHECK (cardinality(modules) BETWEEN 1 AND 3 AND modules <@ ARRAY['dollhouse','gateway','adapters']::text[] AND array_position(modules,NULL) IS NULL),
-  CONSTRAINT admin_comps_check_3 CHECK (char_length(reason) BETWEEN 1 AND 2000),
-  CONSTRAINT admin_comps_check_4 CHECK ((revoked_at IS NULL) = (revoked_by IS NULL))
+  CONSTRAINT admin_comps_principal_xor_chk CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
+  CONSTRAINT admin_comps_tier_chk CHECK (tier IN ('free','pro','team','business','enterprise')),
+  CONSTRAINT admin_comps_modules_chk CHECK (cardinality(modules) BETWEEN 1 AND 3 AND modules <@ ARRAY['dollhouse','gateway','adapters']::text[] AND array_position(modules,NULL) IS NULL),
+  CONSTRAINT admin_comps_reason_len_chk CHECK (char_length(reason) BETWEEN 1 AND 2000),
+  CONSTRAINT admin_comps_revocation_pair_chk CHECK ((revoked_at IS NULL) = (revoked_by IS NULL))
 );
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS admin_comps_user_id_idx ON admin_comps (user_id) WHERE user_id IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS admin_comps_org_id_idx ON admin_comps (org_id) WHERE org_id IS NOT NULL;
 --> statement-breakpoint
 ALTER TABLE admin_comps ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -176,16 +184,16 @@ CREATE TABLE IF NOT EXISTS promo_codes (
   campaign_tag text,
   expires_at timestamptz,
   active boolean NOT NULL DEFAULT TRUE,
-  CONSTRAINT promo_codes_check_0 CHECK (code_hash ~ '^[a-f0-9]{64}$'),
-  CONSTRAINT promo_codes_check_1 CHECK (code_prefix ~ '^[A-Z0-9]{6}$'),
-  CONSTRAINT promo_codes_check_2 CHECK (tier IN ('free','pro','team','business','enterprise')),
-  CONSTRAINT promo_codes_check_3 CHECK (cardinality(modules) BETWEEN 1 AND 3 AND modules <@ ARRAY['dollhouse','gateway','adapters']::text[] AND array_position(modules,NULL) IS NULL),
-  CONSTRAINT promo_codes_check_4 CHECK (duration_days IS NULL OR duration_days > 0),
-  CONSTRAINT promo_codes_check_5 CHECK (max_redemptions IS NULL OR max_redemptions > 0),
-  CONSTRAINT promo_codes_check_6 CHECK (redemptions_count >= 0)
+  CONSTRAINT promo_codes_code_hash_chk CHECK (code_hash ~ '^[a-f0-9]{64}$'),
+  CONSTRAINT promo_codes_code_prefix_chk CHECK (code_prefix ~ '^[A-Z0-9]{6}$'),
+  CONSTRAINT promo_codes_tier_chk CHECK (tier IN ('free','pro','team','business','enterprise')),
+  CONSTRAINT promo_codes_modules_chk CHECK (cardinality(modules) BETWEEN 1 AND 3 AND modules <@ ARRAY['dollhouse','gateway','adapters']::text[] AND array_position(modules,NULL) IS NULL),
+  CONSTRAINT promo_codes_duration_days_chk CHECK (duration_days IS NULL OR duration_days > 0),
+  CONSTRAINT promo_codes_max_redemptions_chk CHECK (max_redemptions IS NULL OR max_redemptions > 0),
+  CONSTRAINT promo_codes_redemptions_count_chk CHECK (redemptions_count >= 0)
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS promo_codes_unique_0 ON promo_codes (code_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS promo_codes_code_hash_uidx ON promo_codes (code_hash);
 --> statement-breakpoint
 ALTER TABLE promo_codes ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -201,14 +209,18 @@ CREATE TABLE IF NOT EXISTS promo_redemptions (
   granted_tier text NOT NULL,
   granted_modules text[] NOT NULL,
   revoked_at timestamptz,
-  CONSTRAINT promo_redemptions_check_0 CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
-  CONSTRAINT promo_redemptions_check_1 CHECK (granted_tier IN ('free','pro','team','business','enterprise')),
-  CONSTRAINT promo_redemptions_check_2 CHECK (cardinality(granted_modules) BETWEEN 1 AND 3 AND granted_modules <@ ARRAY['dollhouse','gateway','adapters']::text[] AND array_position(granted_modules,NULL) IS NULL)
+  CONSTRAINT promo_redemptions_principal_xor_chk CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
+  CONSTRAINT promo_redemptions_granted_tier_chk CHECK (granted_tier IN ('free','pro','team','business','enterprise')),
+  CONSTRAINT promo_redemptions_granted_modules_chk CHECK (cardinality(granted_modules) BETWEEN 1 AND 3 AND granted_modules <@ ARRAY['dollhouse','gateway','adapters']::text[] AND array_position(granted_modules,NULL) IS NULL)
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS promo_redemptions_unique_0 ON promo_redemptions (promo_code_id,user_id) WHERE user_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS promo_redemptions_code_user_uidx ON promo_redemptions (promo_code_id,user_id) WHERE user_id IS NOT NULL;
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS promo_redemptions_unique_1 ON promo_redemptions (promo_code_id,org_id) WHERE org_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS promo_redemptions_code_org_uidx ON promo_redemptions (promo_code_id,org_id) WHERE org_id IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS promo_redemptions_user_id_idx ON promo_redemptions (user_id) WHERE user_id IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS promo_redemptions_org_id_idx ON promo_redemptions (org_id) WHERE org_id IS NOT NULL;
 --> statement-breakpoint
 ALTER TABLE promo_redemptions ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -221,7 +233,7 @@ CREATE TABLE IF NOT EXISTS billing_webhook_events (
   received_at timestamptz NOT NULL DEFAULT NOW(),
   processed_at timestamptz,
   error_message text,
-  CONSTRAINT billing_webhook_events_check_0 CHECK (status IN ('received','processed','ignored','failed'))
+  CONSTRAINT billing_webhook_events_status_chk CHECK (status IN ('received','processed','ignored','failed'))
 );
 --> statement-breakpoint
 ALTER TABLE billing_webhook_events ENABLE ROW LEVEL SECURITY;
@@ -237,13 +249,15 @@ CREATE TABLE IF NOT EXISTS supervision_usage_events (
   credits_delta integer NOT NULL,
   event_kind text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT NOW(),
-  CONSTRAINT supervision_usage_events_check_0 CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
-  CONSTRAINT supervision_usage_events_check_1 CHECK (credits_delta > 0),
-  CONSTRAINT supervision_usage_events_check_2 CHECK (char_length(idempotency_key) BETWEEN 1 AND 200),
-  CONSTRAINT supervision_usage_events_check_3 CHECK (char_length(event_kind) BETWEEN 1 AND 100)
+  CONSTRAINT supervision_usage_events_principal_xor_chk CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
+  CONSTRAINT supervision_usage_events_credits_delta_chk CHECK (credits_delta > 0),
+  CONSTRAINT supervision_usage_events_idempotency_key_len_chk CHECK (char_length(idempotency_key) BETWEEN 1 AND 200),
+  CONSTRAINT supervision_usage_events_event_kind_len_chk CHECK (char_length(event_kind) BETWEEN 1 AND 100)
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS supervision_usage_events_unique_0 ON supervision_usage_events (idempotency_key);
+CREATE UNIQUE INDEX IF NOT EXISTS supervision_usage_events_user_idempotency_key_uidx ON supervision_usage_events (user_id,idempotency_key) WHERE user_id IS NOT NULL;
+--> statement-breakpoint
+CREATE UNIQUE INDEX IF NOT EXISTS supervision_usage_events_org_idempotency_key_uidx ON supervision_usage_events (org_id,idempotency_key) WHERE org_id IS NOT NULL;
 --> statement-breakpoint
 ALTER TABLE supervision_usage_events ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -258,16 +272,16 @@ CREATE TABLE IF NOT EXISTS supervision_usage_periods (
   credits_used integer NOT NULL DEFAULT 0,
   overage_credits_reported integer NOT NULL DEFAULT 0,
   stripe_meter_idempotency_key text,
-  CONSTRAINT supervision_usage_periods_check_0 CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
-  CONSTRAINT supervision_usage_periods_check_1 CHECK (period_end > period_start),
-  CONSTRAINT supervision_usage_periods_check_2 CHECK (credits_used >= 0),
-  CONSTRAINT supervision_usage_periods_check_3 CHECK (overage_credits_reported >= 0),
-  CONSTRAINT supervision_usage_periods_check_4 CHECK (overage_credits_reported <= credits_used)
+  CONSTRAINT supervision_usage_periods_principal_xor_chk CHECK ((user_id IS NOT NULL) <> (org_id IS NOT NULL)),
+  CONSTRAINT supervision_usage_periods_period_order_chk CHECK (period_end > period_start),
+  CONSTRAINT supervision_usage_periods_credits_used_chk CHECK (credits_used >= 0),
+  CONSTRAINT supervision_usage_periods_overage_reported_chk CHECK (overage_credits_reported >= 0),
+  CONSTRAINT supervision_usage_periods_overage_le_used_chk CHECK (overage_credits_reported <= credits_used)
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS supervision_usage_periods_unique_0 ON supervision_usage_periods (user_id,period_start) WHERE user_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS supervision_usage_periods_user_period_start_uidx ON supervision_usage_periods (user_id,period_start) WHERE user_id IS NOT NULL;
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS supervision_usage_periods_unique_1 ON supervision_usage_periods (org_id,period_start) WHERE org_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS supervision_usage_periods_org_period_start_uidx ON supervision_usage_periods (org_id,period_start) WHERE org_id IS NOT NULL;
 --> statement-breakpoint
 ALTER TABLE supervision_usage_periods ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
@@ -282,10 +296,10 @@ CREATE TABLE IF NOT EXISTS billing_cleanup_jobs (
   lease_until timestamptz,
   lease_id uuid,
   expires_at timestamptz NOT NULL DEFAULT NOW() + INTERVAL '30 days',
-  CONSTRAINT billing_cleanup_jobs_check_0 CHECK (attempts >= 0)
+  CONSTRAINT billing_cleanup_jobs_attempts_chk CHECK (attempts >= 0)
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS billing_cleanup_jobs_unique_0 ON billing_cleanup_jobs (stripe_customer_id);
+CREATE UNIQUE INDEX IF NOT EXISTS billing_cleanup_jobs_stripe_customer_id_uidx ON billing_cleanup_jobs (stripe_customer_id);
 --> statement-breakpoint
 ALTER TABLE billing_cleanup_jobs ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint

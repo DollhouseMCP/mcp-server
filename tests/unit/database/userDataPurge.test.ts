@@ -3,8 +3,11 @@ import { eq } from 'drizzle-orm';
 
 import {
   collectDeletionIdentity,
+  getRegisteredUserScopedPurgeHooks,
   purgeNonCascadeUserIdentity,
   purgeUserScopedData,
+  registerUserScopedPurgeHook,
+  unregisterUserScopedPurgeHook,
 } from '../../../src/database/userDataPurge.js';
 import {
   approvalAuditEvents,
@@ -184,6 +187,30 @@ describe('purgeUserScopedData', () => {
       .toEqual(eq(integrationProviderDescriptors.ownerUserId, USER_ID));
     // Ordering: RESTRICT dependency.
     expect(tables.indexOf(portfolioSyncJobs)).toBeLessThan(tables.indexOf(userIntegrations));
+  });
+
+  it('runs registered and per-call deletion hooks before core table deletes without domain coupling', async () => {
+    const { tx, deletes } = captureTx();
+    const order: string[] = [];
+    const hookName = 'test-domain-hook';
+    registerUserScopedPurgeHook(hookName, async (_innerTx, id) => {
+      expect(id).toBe(USER_ID);
+      expect(deletes).toHaveLength(0);
+      order.push('registered');
+    });
+    try {
+      expect(getRegisteredUserScopedPurgeHooks()).toContain(hookName);
+      await purgeUserScopedData(tx, USER_ID, [async (_innerTx, id) => {
+        expect(id).toBe(USER_ID);
+        expect(deletes).toHaveLength(0);
+        order.push('extra');
+      }]);
+      expect(order).toEqual(['registered', 'extra']);
+      expect(deletes.length).toBeGreaterThan(0);
+    } finally {
+      unregisterUserScopedPurgeHook(hookName);
+    }
+    expect(getRegisteredUserScopedPurgeHooks()).not.toContain(hookName);
   });
 });
 

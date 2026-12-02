@@ -95,21 +95,38 @@ function deriveModule(module: Module, grants: readonly Grant[], previous: readon
     sourceType: 'free', sourceRef: null, grantedTier: 'free', activeUntil: null, graceUntil: null };
 }
 
-const DEFAULT_BUDGET: Pick<Snapshot, 'overLimitPolicy' | 'monthlySpendCapCents'> = Object.freeze({
+export interface SpendBudget {
+  readonly overLimitPolicy: Snapshot['overLimitPolicy'];
+  readonly monthlySpendCapCents: number;
+  readonly monthlySpendCapCurrency?: string;
+}
+
+const DEFAULT_BUDGET: SpendBudget = Object.freeze({
   overLimitPolicy: 'human_confirm_fallback', monthlySpendCapCents: 0,
 });
 
 /** Pure derivation. Stacking is maximum coverage/limits, never additive credits or time. */
 export function deriveSnapshot(
   catalog: PlanCatalog, grants: readonly Grant[], previous: readonly ModuleSnapshot[], now: Date,
-  budget = DEFAULT_BUDGET,
+  budget: SpendBudget = DEFAULT_BUDGET,
 ): Snapshot {
   const policyDigest = catalogDigest(catalog);
   if (!Number.isSafeInteger(budget.monthlySpendCapCents) || budget.monthlySpendCapCents < 0) throw new Error('Invalid spend cap');
+  if (budget.monthlySpendCapCurrency !== undefined && budget.monthlySpendCapCurrency !== catalog.currency) {
+    throw new Error('Billing currency mismatch');
+  }
   const modules = MODULES.map(module => deriveModule(module, grants, previous, now));
   const tiers = modules.filter(m => ['active', 'trialing'].includes(m.status)).map(m => m.grantedTier);
   const effectiveTier = TIERS[Math.max(0, ...tiers.map(t => TIERS.indexOf(t)))];
-  return { ...catalog.tiers[effectiveTier], ...budget, effectiveTier, currency: catalog.currency, policyDigest, modules };
+  return {
+    ...catalog.tiers[effectiveTier],
+    overLimitPolicy: budget.overLimitPolicy,
+    monthlySpendCapCents: budget.monthlySpendCapCents,
+    effectiveTier,
+    currency: catalog.currency,
+    policyDigest,
+    modules,
+  };
 }
 
 /** Limits can depend on any module's grant, not only the module executing a call. */

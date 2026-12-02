@@ -1,8 +1,14 @@
-import { usagePeriod } from './usagePeriod.js';
-import { eq, sql } from 'drizzle-orm';
+import { resolveNonOverlappingPeriod, usagePeriod } from './usagePeriod.js';
+import { and, eq, gt, lt, sql } from 'drizzle-orm';
 import { withSystemContext } from '../database/admin.js';
 import type { DatabaseInstance } from '../database/connection.js';
-import { billingCustomers, entitlements, subscriptions, moduleEntitlements } from '../database/schema/billing.js';
+import {
+  billingCustomers,
+  entitlements,
+  subscriptions,
+  moduleEntitlements,
+  supervisionUsagePeriods,
+} from '../database/schema/billing.js';
 import { getErrorCode } from '../database/db-utils.js';
 import { lockBillingParent, principalWhere } from './PostgresBilling.js';
 import { catalogDigest, snapshotExpired, MODULES, type PlanCatalog, type Principal } from './model.js';
@@ -33,11 +39,19 @@ export class UsageLedger {
         requirePaidGateway(modules, now);
         const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, p));
         const periods = customer ? await tx.select().from(subscriptions).where(eq(subscriptions.billingCustomerId, customer.id)) : [];
-        const active = periods.filter(s => ['active','trialing'].includes(s.status) && s.currentPeriodStart && s.currentPeriodEnd && s.currentPeriodStart <= now && s.currentPeriodEnd > now);
+        const active = periods.filter(s => ['active', 'trialing'].includes(s.status) && s.currentPeriodStart && s.currentPeriodEnd && s.currentPeriodStart <= now && s.currentPeriodEnd > now);
         if (active.length > 1) throw new Error('Ambiguous billing period');
-        const period = active[0] ? usagePeriod(active[0].currentPeriodStart!, active[0].currentPeriodEnd!, active[0].billingInterval as 'month' | 'year', now)
+        const desired = active[0] ? usagePeriod(active[0].currentPeriodStart!, active[0].currentPeriodEnd!, active[0].billingInterval as 'month' | 'year', now)
           : { start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)) };
-        const { start, end } = period;
+        const overlapping = await tx
+          .select({ periodStart: supervisionUsagePeriods.periodStart, periodEnd: supervisionUsagePeriods.periodEnd })
+          .from(supervisionUsagePeriods)
+          .where(and(
+            principalWhere(supervisionUsagePeriods, p),
+            lt(supervisionUsagePeriods.periodStart, desired.end),
+            gt(supervisionUsagePeriods.periodEnd, desired.start),
+          ));
+        const { start, end } = resolveNonOverlappingPeriod(desired, overlapping, now);
         const overage = snapshot.overLimitPolicy === 'metered_cap' ? Math.floor(snapshot.monthlySpendCapCents / this.creditPriceCents) : 0;
         const cap = Math.min(2_147_483_647, snapshot.supervisionCreditsMonthly + overage);
         const [row] = await tx.execute(sql`SELECT public.billing_spend_credits(${p.userId ?? null}::uuid,${p.orgId ?? null}::uuid,${input.idempotencyKey},${start.toISOString()}::timestamptz,${end.toISOString()}::timestamptz,${input.credits},${input.kind},${cap}) AS used`);

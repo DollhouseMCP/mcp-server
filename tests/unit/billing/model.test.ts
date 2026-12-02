@@ -49,9 +49,19 @@ describe('standalone entitlement derivation', () => {
       expect(deriveSnapshot(catalog,[grant({source,activeUntil:now})],[],now).modules[1].status).toBe('inactive');
     }
   });
-  it('validates explicit catalog prices/limits and principal XOR', () => {
+  it('validates explicit catalog prices/limits, spend-cap currency, and principal XOR', () => {
     expect(() => catalogDigest({...catalog,currency:'USD'})).toThrow();
     expect(() => catalogDigest({...catalog,tiers:{...catalog.tiers,free:limits(1)}})).toThrow();
+    expect(() => deriveSnapshot(catalog, [], [], now, {
+      overLimitPolicy: 'metered_cap',
+      monthlySpendCapCents: 500,
+      monthlySpendCapCurrency: 'eur',
+    })).toThrow('Billing currency mismatch');
+    expect(deriveSnapshot(catalog, [], [], now, {
+      overLimitPolicy: 'metered_cap',
+      monthlySpendCapCents: 500,
+      monthlySpendCapCurrency: 'usd',
+    }).monthlySpendCapCents).toBe(500);
     expect(() => principalKey({userId:p.userId,orgId:p.userId} as never)).toThrow();
     expect(() => principalKey({userId:'x'})).toThrow();
   });
