@@ -7,6 +7,8 @@
  */
 
 import { whoami, login, logout, get } from './api.js';
+import { consoleLoginReturnPath, connectClientFromSearch } from './connect-intent.js';
+import { initialConsoleTab } from './connect-onboarding.js';
 import { hookDeviceCodeFromLocation, hookDeviceReturnPath } from './hook-device.js';
 import { loadConsoleMetadata } from './console-meta.js';
 import { initElevation } from './elevation.js';
@@ -107,6 +109,7 @@ const TAB_MODULES = {
 // can await a module being ready without racing the lazy import.
 const tabModulePromises = new Map();
 let consoleMetadata = null;
+let connectBootstrap = null;
 
 function initTabs() {
   document.querySelectorAll('.console-tab').forEach(tab => {
@@ -143,6 +146,7 @@ function ensureTabModule(name) {
       manifest: consoleMetadata.manifest,
       roleCatalog: consoleMetadata.roleCatalog,
       hasRoute: consoleMetadata.hasRoute,
+      connectBootstrap,
     });
   })().catch(error => {
     tabModulePromises.delete(name);
@@ -296,7 +300,7 @@ function initStepUp() {
     );
     if (stepUpUrl) {
       const url = new URL(stepUpUrl, globalThis.location.origin);
-      url.searchParams.set('return_to', '/ui');
+      url.searchParams.set('return_to', signInReturnPath());
       // Defer so the toast is visible before navigation.
       setTimeout(() => { globalThis.location.href = url.toString(); }, 1200);
     }
@@ -304,6 +308,14 @@ function initStepUp() {
 }
 
 /* ── Auth gate ──────────────────────────────────────────────────────────── */
+
+function signInReturnPath() {
+  const search = globalThis.location.search;
+  if (!hookDeviceCodeFromLocation()) return consoleLoginReturnPath(search);
+  const client = connectClientFromSearch(search);
+  const path = hookDeviceReturnPath();
+  return client ? path + '&client=' + encodeURIComponent(client) : path;
+}
 
 function showGate(message) {
   const gate = document.getElementById('auth-gate');
@@ -335,17 +347,26 @@ function showConsole(principal, metadata) {
 // The tab to open on load: the `?tab=` param (e.g. when returning from step-up),
 // falling back to the guided connection setup. Validated against the real tabs.
 function initialTab() {
-  const requested = new URLSearchParams(globalThis.location.search).get('tab');
   const available = [...document.querySelectorAll('.console-tab:not([hidden])')].map(t => t.dataset.tab);
   if (hookDeviceCodeFromLocation() && available.includes('connect')) return 'connect';
-  if (available.includes(requested)) return requested;
-  return available.includes('connect') ? 'connect' : available[0];
+  return initialConsoleTab(available, globalThis.location.search, connectBootstrap?.connect?.first_run === true);
 }
 
 // Strip a provider prefix (e.g. "local_live_user" → "live_user") for a friendlier
 // chip than the raw UUID before the profile loads.
 function cleanSub(sub) {
   return typeof sub === 'string' ? sub.replace(/^[a-z0-9]+_/i, '') : undefined;
+}
+
+async function loadConnectBootstrap(metadata) {
+  if (!metadata.hasRoute('GET', '/me/sessions')) return null;
+  try {
+    const result = await get('/me/sessions');
+    return result.status === 200 ? result.body : null;
+  } catch {
+    // Unavailable history is not evidence of a first run.
+    return null;
+  }
 }
 
 async function runAuthGate() {
@@ -364,6 +385,7 @@ async function runAuthGate() {
       showGate('Console capabilities could not be loaded. Confirm the server is ready, then retry.');
       return;
     }
+    connectBootstrap = await loadConnectBootstrap(metadata);
     showConsole(principal, metadata);
     globalThis.dispatchEvent(new CustomEvent('dh:authenticated', { detail: { principal } }));
     const tab = initialTab();
@@ -396,7 +418,7 @@ function init() {
   });
   const hookSignIn = document.getElementById('auth-gate-hook-setup');
   if (hookSignIn) hookSignIn.hidden = !hookDeviceCodeFromLocation();
-  document.getElementById('auth-gate-signin')?.addEventListener('click', () => login(hookDeviceReturnPath()));
+  document.getElementById('auth-gate-signin')?.addEventListener('click', () => login(signInReturnPath()));
   document.getElementById('logout-btn')?.addEventListener('click', () => logout());
   runAuthGate().catch(() => showGate('The console could not start. Reload the page to retry.'));
 }

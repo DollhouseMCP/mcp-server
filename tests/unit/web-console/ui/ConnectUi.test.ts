@@ -82,13 +82,13 @@ describe('hosted connection endpoint validation', () => {
 
   it('generates distinct hosted commands and a Cursor base64 JSON link', () => {
     const artifacts = connect.connectionArtifacts('https://mcp.example.test/mcp', 'https://mcp.example.test');
-    expect(artifacts.claudeAdd).toBe("claude mcp add --transport http --scope user dollhouse-beta 'https://mcp.example.test/mcp'");
-    expect(artifacts.codexLogin).toBe('codex mcp login dollhouse-beta');
+    expect(artifacts.claudeAdd).toBe("claude mcp add --transport http --scope user dollhouse 'https://mcp.example.test/mcp'");
+    expect(artifacts.codexLogin).toBe('codex mcp login dollhouse');
     const link = new URL(artifacts.cursorLink);
     expect(link.protocol).toBe('cursor:');
-    expect(link.searchParams.get('name')).toBe('dollhouse-beta');
+    expect(link.searchParams.get('name')).toBe('dollhouse');
     expect(JSON.parse(Buffer.from(link.searchParams.get('config')!, 'base64').toString('utf8'))).toEqual({ url: artifacts.endpoint });
-    expect(JSON.parse(artifacts.cursorConfig)).toEqual({ mcpServers: { 'dollhouse-beta': { url: artifacts.endpoint } } });
+    expect(JSON.parse(artifacts.cursorConfig)).toEqual({ mcpServers: { 'dollhouse': { url: artifacts.endpoint } } });
   });
 
   it('generates artifacts for an authoritative custom MCP path', () => {
@@ -96,7 +96,7 @@ describe('hosted connection endpoint validation', () => {
     expect(artifacts.endpoint).toBe('https://mcp.example.test/remote-mcp');
     expect(artifacts.claudeAdd).toContain("'https://mcp.example.test/remote-mcp'");
     expect(JSON.parse(artifacts.cursorConfig)).toEqual({
-      mcpServers: { 'dollhouse-beta': { url: 'https://mcp.example.test/remote-mcp' } },
+      mcpServers: { 'dollhouse': { url: 'https://mcp.example.test/remote-mcp' } },
     });
   });
 
