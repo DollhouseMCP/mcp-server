@@ -1,6 +1,6 @@
 /** Pure connection configuration; native formats stay separate from UI and permission evaluation. */
 
-export const DEFAULT_CONNECTION_NAME = 'dollhouse-beta';
+export const DEFAULT_CONNECTION_NAME = 'dollhouse';
 
 export function validateConnectionName(value) {
   const match = typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.exec(value);

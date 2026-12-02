@@ -878,3 +878,23 @@ function cookieHeader(setCookies: string[] | undefined, name: string): string {
   if (!value) throw new Error(`Missing cookie ${name}`);
   return `${name}=${encodeURIComponent(value)}`;
 }
+
+describe('Connect deep-link login round trip', () => {
+  it.each(['claude-code', 'cursor', 'vscode', 'claude', 'codex', 'antigravity'])('keeps %s in the server-side transaction across OAuth', async client => {
+    const { app, oauthClient } = buildFixture();
+    const login = await request(app).get(LOGIN_PATH).query({ return_to: '/ui?client=' + client });
+    const state = new URL(login.headers.location).searchParams.get('state');
+    const callback = await request(app).get(CALLBACK_PATH).query({ code: AUTH_CODE, state })
+      .set('Cookie', cookieHeader(login.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE));
+    expect(callback.status).toBe(302); expect(callback.headers.location).toBe('/ui?tab=connect&client=' + client);
+    expect(oauthClient.exchangeRequests[0].redirectUri).toBe(ORIGIN + CALLBACK_PATH);
+  });
+  it('accepts a direct allowlisted client but removes a malicious return hint', async () => {
+    const { app } = buildFixture();
+    const login = await request(app).get(LOGIN_PATH).query({ return_to: 'https://evil.test', client: 'cursor' });
+    const state = new URL(login.headers.location).searchParams.get('state');
+    const callback = await request(app).get(CALLBACK_PATH).query({ code: AUTH_CODE, state })
+      .set('Cookie', cookieHeader(login.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE));
+    expect(callback.headers.location).toBe('/ui?tab=connect&client=cursor');
+  });
+});

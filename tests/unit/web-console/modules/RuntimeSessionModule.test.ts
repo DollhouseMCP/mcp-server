@@ -663,3 +663,19 @@ describe('RuntimeSessionModule', () => {
     expect((result.body as { code: string }).code).toBe('invalid_request');
   });
 });
+
+describe('hosted onboarding metadata on the existing live-session read', () => {
+  it.each([true, false])('distinguishes historical sessions (%s) from a fresh account with no live sessions', async hasHistory => {
+    const seen: string[] = [];
+    const module = createRuntimeSessionModule({ runtimeStore: new InMemoryRuntimeSessionControlStore(), accountAdminStore: accountStore(), now: () => NOW,
+      connect: { defaultConnectionName: 'company-tools', hasHistory: async userId => { seen.push(userId); return hasHistory; } } });
+    const result = await findRoute(module.routes, 'GET', '/api/v1/me/sessions').handler(request());
+    expect(result.body).toEqual({ sessions: [], connect: { first_run: !hasHistory, default_connection_name: 'company-tools' } });
+    expect(seen).toEqual([USER_ID]);
+  });
+  it('keeps existing/local session reads unchanged when hosted onboarding is not configured', async () => {
+    const module = createRuntimeSessionModule({ runtimeStore: new InMemoryRuntimeSessionControlStore(), accountAdminStore: accountStore() });
+    const result = await findRoute(module.routes, 'GET', '/api/v1/me/sessions').handler(request());
+    expect(result.body).toEqual({ sessions: [] });
+  });
+});

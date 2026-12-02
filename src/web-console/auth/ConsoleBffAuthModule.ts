@@ -1,3 +1,4 @@
+import { normalizeConnectReturnPath } from './ConnectIntent.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { logger } from '../../utils/logger.js';
@@ -24,7 +25,6 @@ import type {
 } from '../platform/ConsolePlatformTypes.js';
 import { CONSOLE_CAPABILITIES } from '../platform/ConsolePlatformTypes.js';
 import { capabilitiesForRoles } from '../modules/account-admin/AccountAdminRoleAuthority.js';
-import { normalizeConsoleReturnPath } from '../platform/ConsoleReturnPaths.js';
 import type { IConsoleOAuthClient } from './IConsoleOAuthClient.js';
 
 const LOGIN_TRANSACTION_TTL_MS = 10 * 60 * 1000;
@@ -243,7 +243,7 @@ class ConsoleBffAuthService {
 
     return {
       status: 302,
-      redirectTo: transaction.returnTo ?? '/',
+      redirectTo: normalizeConnectReturnPath(transaction.returnTo),
       cookies: [
         { operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE },
         { operation: 'set', name: CONSOLE_SESSION_COOKIE, value: sessionValue },
@@ -412,7 +412,7 @@ class ConsoleBffAuthService {
     });
     return {
       status: 302,
-      redirectTo: transaction.returnTo ?? '/',
+      redirectTo: normalizeConnectReturnPath(transaction.returnTo),
       cookies: [{ operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE }],
     };
   }
@@ -499,7 +499,7 @@ function pkceContext(transactionId: string): { secretClass: string; ownerId: str
 }
 
 function readReturnTo(req: ConsoleRequest): string {
-  return normalizeConsoleReturnPath(singleQueryValue(req.query.return_to));
+  return normalizeConnectReturnPath(singleQueryValue(req.query.return_to), req.query.client);
 }
 
 function readRequestedAdminCapability(req: ConsoleRequest): ConsoleCapability | null {
