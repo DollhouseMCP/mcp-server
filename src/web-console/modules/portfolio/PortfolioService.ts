@@ -92,6 +92,8 @@ export class PortfolioService {
    * Portable full-portfolio export for data portability (#2241).
    * Intentionally read-only and never gated on paid billing status so users can
    * export in Active, Trialing, PastDue, GraceReadOnly, and FreeHosted states.
+   * Fails closed (503) if the listing is incomplete or any element cannot be
+   * read, so users never receive a silently truncated backup before account deletion.
    */
   async exportPortfolio(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
     const auth = requireConsoleAuthentication(req);
@@ -100,11 +102,35 @@ export class PortfolioService {
     store.assertOperationBinding?.();
     const summaries = await store.listByUser(userId);
     store.assertOperationBinding?.();
+    if (!summaries.complete || summaries.failures.length > 0) {
+      const evidence = collectionReportEvidence(summaries);
+      return incompletePortfolioExport(evidence.failures);
+    }
     const details: ConsolePortfolioElementDetailRecord[] = [];
+    const readFailures: Array<Readonly<Record<string, unknown>>> = [];
     for (const summary of summaries.items) {
-      const detail = await store.findByName(userId, summary.type, summary.canonicalName);
-      store.assertOperationBinding?.();
-      if (detail) details.push(detail);
+      try {
+        const detail = await store.findByName(userId, summary.type, summary.canonicalName);
+        store.assertOperationBinding?.();
+        if (!detail) {
+          readFailures.push({
+            reference: `${summary.type}/${summary.canonicalName}`,
+            name: summary.name,
+            reason: 'Element disappeared during export.',
+          });
+        } else {
+          details.push(detail);
+        }
+      } catch (error) {
+        readFailures.push({
+          reference: `${summary.type}/${summary.canonicalName}`,
+          name: summary.name,
+          reason: error instanceof Error ? error.message : 'Element could not be read.',
+        });
+      }
+    }
+    if (readFailures.length > 0) {
+      return incompletePortfolioExport(readFailures);
     }
     return {
       status: 200,
@@ -502,6 +528,25 @@ function parseFields(value: unknown):
 
 function invalidRequest(detail: string): ConsoleHandlerResult {
   return problem(400, 'invalid_request', 'Invalid request', detail);
+}
+
+function incompletePortfolioExport(
+  failures: readonly Readonly<Record<string, unknown>>[],
+): ConsoleHandlerResult {
+  const count = failures.length;
+  const countLabel = count === 1 ? '1 element' : count > 1 ? `${count} elements` : 'one or more elements';
+  return {
+    status: 503,
+    headers: { 'Cache-Control': 'no-store' },
+    body: {
+      type: 'about:blank',
+      title: 'Portfolio export incomplete',
+      status: 503,
+      code: 'portfolio_export_incomplete',
+      detail: `Portfolio export could not be completed because ${countLabel} could not be read. Resolve unreadable elements or retry before deleting your account.`,
+      failures,
+    },
+  };
 }
 
 function parseElementPath(type: string, name: string):

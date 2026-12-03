@@ -1,10 +1,15 @@
 import { describe, expect, it } from '@jest/globals';
 
+import { ElementReadError } from '../../../../src/elements/base/ElementReadError.js';
 import { createPortfolioModule } from '../../../../src/web-console/modules/portfolio/PortfolioModule.js';
 import { InMemoryPortfolioElementStore } from '../../../../src/web-console/stores/InMemoryPortfolioElementStore.js';
 import { InMemoryPortfolioSyncJobStore } from '../../../../src/web-console/stores/InMemoryPortfolioSyncJobStore.js';
 import { InMemoryUserIntegrationStore } from '../../../../src/web-console/stores/InMemoryUserIntegrationStore.js';
-import type { ConsolePortfolioElementDetailRecord } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
+import {
+  PortfolioElementUnreadableError,
+  type ConsolePortfolioElementDetailRecord,
+  type IPortfolioElementStore,
+} from '../../../../src/web-console/stores/IPortfolioElementStore.js';
 import type { ConsoleRequest, ConsoleRouteDefinition } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 
 const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
@@ -188,6 +193,99 @@ describe('Portfolio export (GET /api/v1/me/portfolio/export)', () => {
         expect.objectContaining({
           name: `portable-${billingState.toLowerCase()}`,
         }),
+      ],
+    });
+  });
+
+  it('fails closed (503 portfolio_export_incomplete) when listByUser returns an incomplete report with failures', async () => {
+    const baseStore = new InMemoryPortfolioElementStore([elementRecord()]);
+    const partialStore: IPortfolioElementStore = {
+      summarizeByUser: userId => baseStore.summarizeByUser(userId),
+      listByUser: async userId => {
+        const listed = await baseStore.listByUser(userId);
+        return {
+          items: listed.items,
+          complete: false,
+          failures: [
+            {
+              reference: 'skills/corrupt-skill.md',
+              elementName: 'corrupt-skill',
+              error: new ElementReadError('Corrupt YAML frontmatter'),
+            },
+          ],
+        };
+      },
+      findByName: (userId, type, name) => baseStore.findByName(userId, type, name),
+      create: input => baseStore.create(input),
+      update: input => baseStore.update(input),
+      delete: input => baseStore.delete(input),
+    };
+
+    const module = createPortfolioModule({
+      portfolioStore: partialStore,
+      integrationStore: new InMemoryUserIntegrationStore(),
+      syncJobStore: new InMemoryPortfolioSyncJobStore(),
+      enablePortfolioWriteRoutes: false,
+      now: () => NOW,
+    });
+
+    const result = await findExportRoute(module.routes).handler(authenticatedRequest());
+    expect(result.status).toBe(503);
+    expect(result.headers).toEqual({ 'Cache-Control': 'no-store' });
+    expect(result.body).toMatchObject({
+      code: 'portfolio_export_incomplete',
+      failures: [
+        {
+          reference: 'skills/corrupt-skill.md',
+          name: 'corrupt-skill',
+          reason: 'Corrupt YAML frontmatter',
+        },
+      ],
+    });
+  });
+
+  it('fails closed (503 portfolio_export_incomplete) when an element becomes unreadable or disappears during detail fetch', async () => {
+    const baseStore = new InMemoryPortfolioElementStore([
+      elementRecord(),
+      elementRecord({
+        type: 'skills',
+        name: 'broken-skill',
+        canonicalName: 'broken-skill',
+      }),
+    ]);
+    const failingDetailStore: IPortfolioElementStore = {
+      summarizeByUser: userId => baseStore.summarizeByUser(userId),
+      listByUser: (userId, filters) => baseStore.listByUser(userId, filters),
+      findByName: async (userId, type, name) => {
+        if (name === 'broken-skill') {
+          throw new PortfolioElementUnreadableError(new Error('Invalid element payload'));
+        }
+        return baseStore.findByName(userId, type, name);
+      },
+      create: input => baseStore.create(input),
+      update: input => baseStore.update(input),
+      delete: input => baseStore.delete(input),
+    };
+
+    const module = createPortfolioModule({
+      portfolioStore: failingDetailStore,
+      integrationStore: new InMemoryUserIntegrationStore(),
+      syncJobStore: new InMemoryPortfolioSyncJobStore(),
+      enablePortfolioWriteRoutes: false,
+      now: () => NOW,
+    });
+
+    const result = await findExportRoute(module.routes).handler(authenticatedRequest());
+    expect(result.status).toBe(503);
+    expect(result.headers).toEqual({ 'Cache-Control': 'no-store' });
+    expect(result.body).toMatchObject({
+      code: 'portfolio_export_incomplete',
+      failures: [
+        {
+          reference: 'skills/broken-skill',
+          name: 'broken-skill',
+          reason: 'Invalid element payload',
+        },
       ],
     });
   });

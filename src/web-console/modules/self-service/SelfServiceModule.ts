@@ -12,6 +12,7 @@ import type { HookStore } from '../hooks/HookTypes.js';
 import {
   SelfServiceAccountDeletionService,
   type CancelActiveSubscriptionsHook,
+  type PurgeUserDataHook,
   type RevokeHookCredentialsHook,
 } from './SelfServiceAccountDeletionService.js';
 import { SelfServiceProfileService } from './SelfServiceProfileService.js';
@@ -32,6 +33,7 @@ export interface SelfServiceModuleOptions {
   readonly oauthGrantRevocationService?: IOAuthGrantRevocationService | null;
   readonly hookStore?: Pick<HookStore, 'list' | 'revoke' | 'revokeAllForUser'> | null;
   readonly revokeHookCredentials?: RevokeHookCredentialsHook | null;
+  readonly purgeUserData?: PurgeUserDataHook | null;
   readonly securityAuditSink?: AuditSink | null;
   readonly cancelActiveSubscriptions?: CancelActiveSubscriptionsHook | null;
   readonly now?: () => Date;
@@ -46,6 +48,7 @@ export function createSelfServiceModule(options: SelfServiceModuleOptions): Cons
     oauthGrantRevocationService: options.oauthGrantRevocationService,
     hookStore: options.hookStore,
     revokeHookCredentials: options.revokeHookCredentials,
+    purgeUserData: options.purgeUserData,
     securityAuditSink: options.securityAuditSink,
     cancelActiveSubscriptions: options.cancelActiveSubscriptions,
     now: options.now,

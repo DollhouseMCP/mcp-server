@@ -4,6 +4,7 @@ export {
   SelfServiceAccountDeletionService,
   SELF_DELETE_CONFIRMATION_VALUE,
   type CancelActiveSubscriptionsHook,
+  type PurgeUserDataHook,
   type RevokeHookCredentialsHook,
   type SelfServiceAccountDeletionServiceOptions,
   type SubscriptionCancellationResult,

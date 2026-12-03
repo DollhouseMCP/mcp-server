@@ -2,10 +2,20 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { createHash } from 'node:crypto';
 
 import type { AuditSink, DurableAuditEvent } from '../../../../src/security/auditSink.js';
+import {
+  getRegisteredUserScopedPurgeHooks,
+  registerUserScopedPurgeHook,
+  unregisterUserScopedPurgeHook,
+} from '../../../../src/database/userDataPurge.js';
+import type { DrizzleTx } from '../../../../src/database/db-utils.js';
 import { createSelfServiceModule } from '../../../../src/web-console/modules/self-service/SelfServiceModule.js';
 import { InMemoryConsoleAccountAdminStore } from '../../../../src/web-console/stores/InMemoryConsoleAccountAdminStore.js';
 import { InMemoryConsoleSessionStore } from '../../../../src/web-console/stores/InMemoryConsoleSessionStore.js';
-import type { ConsolePrincipalSummary } from '../../../../src/web-console/stores/IConsoleAccountAdminStore.js';
+import {
+  WouldOrphanAccountsAdminError,
+  type ConsolePrincipalSummary,
+} from '../../../../src/web-console/stores/IConsoleAccountAdminStore.js';
+import { softDeleteConsolePrincipalWithTx } from '../../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
 import type { ConsoleRequest, ConsoleRouteDefinition } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 import type { IOAuthGrantRevocationService } from '../../../../src/web-console/services/oauth/IConsoleOAuthGrantRevocationService.js';
 import type { HookStore, PublicHookCredential } from '../../../../src/web-console/modules/hooks/HookTypes.js';
@@ -214,12 +224,18 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       return { cancelledCount: 1 };
     });
 
+    const purgeUserData = jest.fn(async (userId: string) => {
+      expect(userId).toBe(USER_ID);
+      callOrder.push('purge_user_data');
+    });
+
     const module = createSelfServiceModule({
       accountAdminStore: baseAccountStore,
       userConfigStore: new InMemoryUserConfigStore(),
       sessionStore,
       oauthGrantRevocationService,
       hookStore,
+      purgeUserData,
       securityAuditSink,
       cancelActiveSubscriptions,
       now: () => NOW,
@@ -244,13 +260,15 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       hook_credentials_revoked: 2,
     });
 
-    // Strict execution order: cancel subscriptions -> soft-delete -> revoke credentials -> audit.
+    // Strict execution order: cancel subscriptions -> revoke sessions/OAuth/hooks
+    // (while auth_accounts still resolves OAuth subjects) -> soft-delete & purge -> audit.
     expect(callOrder).toEqual([
       'cancel_active_subscriptions',
-      'soft_delete_user',
       'revoke_console_sessions',
       'revoke_oauth_grants',
       'revoke_dhk_hooks',
+      'soft_delete_user',
+      'purge_user_data',
       'audit:account.self_deleted',
     ]);
 
@@ -381,5 +399,199 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       },
     });
     expect(fullStore.revokedIds).toEqual(['55555555-5555-4555-8555-555555555551']);
+  });
+
+  it('rejects self-deletion of the sole enabled account administrator BEFORE cancelling subscriptions or revoking credentials', async () => {
+    for (const adminRole of ['admin', 'account_admin'] as const) {
+      const accountAdminStore = new InMemoryConsoleAccountAdminStore([
+        principalFixture({ roles: [adminRole] }),
+      ]);
+      const sessionStore = new InMemoryConsoleSessionStore();
+      const sessionHash = await seedSession(sessionStore, `admin-session-${adminRole}`);
+      const cancelActiveSubscriptions = jest.fn(async () => ({ cancelledCount: 1 }));
+      const hookStore = createFakeHookStore([
+        hookCredentialFixture('66666666-6666-4666-8666-666666666661'),
+      ]);
+
+      const module = createSelfServiceModule({
+        accountAdminStore,
+        userConfigStore: new InMemoryUserConfigStore(),
+        sessionStore,
+        hookStore,
+        cancelActiveSubscriptions,
+        now: () => NOW,
+      });
+      const route = findDeleteRoute(module.routes);
+
+      const result = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+      expect(result).toMatchObject({
+        status: 422,
+        body: { code: 'would_orphan_accounts_admin' },
+      });
+      expect(cancelActiveSubscriptions).not.toHaveBeenCalled();
+      expect(accountAdminStore.getDeletedAt(USER_ID)).toBeNull();
+      expect(await sessionStore.findActiveByIdHash(sessionHash, NOW)).not.toBeNull();
+      expect(hookStore.revokedIds).toEqual([]);
+    }
+  });
+
+  it('allows an account administrator to self-delete when another enabled account administrator remains, and maps concurrent WouldOrphanAccountsAdminError to 422', async () => {
+    const secondAdminId = '918f3d47-73ae-7f10-a0de-0742618d4fb9';
+    const accountAdminStore = new InMemoryConsoleAccountAdminStore([
+      principalFixture({ roles: ['account_admin'] }),
+      principalFixture({
+        userId: secondAdminId,
+        primarySub: 'github_admin-2',
+        username: 'bob',
+        email: 'bob@example.test',
+        roles: ['admin'],
+        accountCorrelationId: '8d0e5e89-52d0-4f88-a7bc-8f2f65a708b8',
+      }),
+    ]);
+
+    const module = createSelfServiceModule({
+      accountAdminStore,
+      userConfigStore: new InMemoryUserConfigStore(),
+      now: () => NOW,
+    });
+    const route = findDeleteRoute(module.routes);
+
+    const okResult = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+    expect(okResult).toMatchObject({ status: 200, body: { deleted: true } });
+    expect(await accountAdminStore.countEnabledAccountsAdmins()).toBe(1);
+
+    // Simulate a concurrent race where softDeletePrincipal detects the last-admin constraint atomically.
+    const racingStore = new InMemoryConsoleAccountAdminStore([
+      principalFixture({ roles: ['account_admin'] }),
+      principalFixture({
+        userId: secondAdminId,
+        primarySub: 'github_admin-2',
+        username: 'bob',
+        email: 'bob@example.test',
+        roles: ['admin'],
+        accountCorrelationId: '8d0e5e89-52d0-4f88-a7bc-8f2f65a708b8',
+      }),
+    ]);
+    racingStore.softDeletePrincipal = async () => {
+      throw new WouldOrphanAccountsAdminError();
+    };
+    const raceModule = createSelfServiceModule({
+      accountAdminStore: racingStore,
+      userConfigStore: new InMemoryUserConfigStore(),
+      now: () => NOW,
+    });
+    const raceResult = await findDeleteRoute(raceModule.routes).handler(authenticatedRequest({ confirm: 'DELETE' }));
+    expect(raceResult).toMatchObject({
+      status: 422,
+      body: { code: 'would_orphan_accounts_admin' },
+    });
+  });
+
+  it('softDeleteConsolePrincipalWithTx serializes timestamps as ISO strings in SQL fragments, enforces atomic last-admin guard, and invokes user-scoped purge hooks', async () => {
+    const executedSqlStrings: string[] = [];
+    const deletedTables: unknown[] = [];
+    let capturedSetPayload: Record<string, unknown> | null = null;
+    const purgeHookSpy = jest.fn(async (_tx: DrizzleTx, userId: string) => {
+      expect(userId).toBe(USER_ID);
+    });
+
+    const inspectSqlParams = (chunk: unknown): void => {
+      if (!chunk || typeof chunk !== 'object') return;
+      if (chunk instanceof Date) {
+        throw new Error('Raw JS Date interpolated directly into SQL fragment instead of ISO string');
+      }
+      if (Array.isArray(chunk)) {
+        for (const item of chunk) inspectSqlParams(item);
+        return;
+      }
+      const record = chunk as Record<string, unknown>;
+      if ('queryChunks' in record) inspectSqlParams(record.queryChunks);
+      if (Array.isArray(record.value)) {
+        executedSqlStrings.push(record.value.join(''));
+      }
+    };
+
+    const createFakeTx = (target: Record<string, unknown>, liveAdminRows: Array<{ id: string }>) => {
+      let executeIndex = 0;
+      const tx = {
+        execute: jest.fn(async (query: unknown) => {
+          inspectSqlParams(query);
+          executeIndex += 1;
+          if (executeIndex === 1) return [target];
+          if (executeIndex === 2 && target.is_account_admin && target.disabled_at === null) {
+            return liveAdminRows;
+          }
+          return [];
+        }),
+        select: jest.fn(() => ({
+          from: () => ({
+            where: () => Promise.resolve([]),
+          }),
+        })),
+        delete: jest.fn((table: unknown) => {
+          deletedTables.push(table);
+          return {
+            where: () => Promise.resolve([]),
+          };
+        }),
+        insert: jest.fn(() => ({
+          values: () => ({
+            onConflictDoUpdate: () => Promise.resolve([]),
+            onConflictDoNothing: () => Promise.resolve([]),
+          }),
+        })),
+        update: jest.fn(() => ({
+          set: (payload: Record<string, unknown>) => {
+            capturedSetPayload = payload;
+            inspectSqlParams(payload.disabledAt);
+            return {
+              where: () => ({
+                returning: () => Promise.resolve([{ deletedAt: NOW, authzVersion: 4 }]),
+              }),
+            };
+          },
+        })),
+      };
+      return tx as unknown as DrizzleTx;
+    };
+
+    // 1. Atomic last-admin guard throws WouldOrphanAccountsAdminError without deleting anything.
+    const orphanTx = createFakeTx(
+      { id: USER_ID, email: 'admin@example.test', disabled_at: null, is_account_admin: true },
+      [{ id: USER_ID }],
+    );
+    await expect(softDeleteConsolePrincipalWithTx(orphanTx, { userId: USER_ID, deletedAt: NOW }))
+      .rejects.toThrow(WouldOrphanAccountsAdminError);
+    expect(deletedTables).toHaveLength(0);
+
+    // 2. Ordinary user soft-delete runs registered purge hooks (including #3386 billing hook),
+    // purges user-scoped tables, scrubs PII, and serializes timestamp in SQL fragment without raw Date.
+    expect(getRegisteredUserScopedPurgeHooks()).toContain('billing');
+    registerUserScopedPurgeHook('test-self-delete-probe', purgeHookSpy);
+    try {
+      const okTx = createFakeTx(
+        { id: USER_ID, email: 'alice@example.test', disabled_at: null, is_account_admin: false },
+        [],
+      );
+      const outcome = await softDeleteConsolePrincipalWithTx(okTx, { userId: USER_ID, deletedAt: NOW });
+      expect(outcome).toEqual({
+        userId: USER_ID,
+        deletedAt: NOW,
+        authzVersion: 4,
+      });
+      expect(purgeHookSpy).toHaveBeenCalledTimes(1);
+      expect(deletedTables.length).toBeGreaterThan(10);
+      expect(capturedSetPayload).toMatchObject({
+        username: `deleted-${USER_ID}`,
+        email: null,
+        displayName: null,
+        externalId: null,
+        deletedAt: NOW,
+        updatedAt: NOW,
+      });
+      expect(executedSqlStrings.some(fragment => fragment.includes('::timestamptz'))).toBe(true);
+    } finally {
+      unregisterUserScopedPurgeHook('test-self-delete-probe');
+    }
   });
 });

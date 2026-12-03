@@ -1,4 +1,5 @@
 import type { AuditSink } from '../../../security/auditSink.js';
+import { DatabaseMemoryLegacyPermissionError } from '../../../storage/DatabaseMemoryLegacyMutationGuard.js';
 import { requireConsoleAuthentication } from '../../middleware/ConsoleAuthentication.js';
 import {
   CONSOLE_CSRF_COOKIE,
@@ -7,7 +8,11 @@ import {
 } from '../../middleware/ConsoleCookies.js';
 import type { ConsoleHandlerResult, ConsoleRequest } from '../../platform/ConsolePlatformTypes.js';
 import type { IOAuthGrantRevocationService } from '../../services/oauth/IConsoleOAuthGrantRevocationService.js';
-import type { IConsoleAccountAdminStore } from '../../stores/IConsoleAccountAdminStore.js';
+import {
+  WouldOrphanAccountsAdminError,
+  type IConsoleAccountAdminStore,
+  type PrincipalSoftDeletionOutcome,
+} from '../../stores/IConsoleAccountAdminStore.js';
 import type { IConsoleSessionStore } from '../../stores/IConsoleSessionStore.js';
 import type { HookStore } from '../hooks/HookTypes.js';
 import { serializeSelfAccountDeletion } from './SelfServiceDtos.js';
@@ -32,12 +37,18 @@ export type RevokeHookCredentialsHook = (
   revokedAt: Date,
 ) => Promise<number>;
 
+export type PurgeUserDataHook = (
+  userId: string,
+  deletedAt: Date,
+) => Promise<void>;
+
 export interface SelfServiceAccountDeletionServiceOptions {
   readonly accountAdminStore: IConsoleAccountAdminStore;
   readonly sessionStore?: IConsoleSessionStore | null;
   readonly oauthGrantRevocationService?: IOAuthGrantRevocationService | null;
   readonly hookStore?: Pick<HookStore, 'list' | 'revoke' | 'revokeAllForUser'> | null;
   readonly revokeHookCredentials?: RevokeHookCredentialsHook | null;
+  readonly purgeUserData?: PurgeUserDataHook | null;
   readonly securityAuditSink?: AuditSink | null;
   readonly cancelActiveSubscriptions?: CancelActiveSubscriptionsHook | null;
   readonly now?: () => Date;
@@ -47,10 +58,14 @@ export interface SelfServiceAccountDeletionServiceOptions {
  * Self-serve account deletion (`POST /api/v1/me/account/delete`).
  *
  * Execution order is strictly enforced:
- * 1. Validate explicit confirmation (`{ confirm: "DELETE" }`).
+ * 1. Validate explicit confirmation (`{ confirm: "DELETE" }`) and ensure the
+ *    caller is not the sole enabled account administrator (`would_orphan_accounts_admin`).
  * 2. Cancel active billing subscriptions via the injectable hook FIRST (fail closed).
- * 3. Soft-delete `users.deleted_at` (aligned with async billing/data purge hooks).
- * 4. Revoke active console sessions, OAuth grants, and `dhk_` hook credentials.
+ * 3. Revoke active console sessions, OAuth grants (while `auth_accounts` still
+ *    resolves linked subjects), and `dhk_` hook credentials.
+ * 4. Atomically soft-delete `users.deleted_at`, re-verify the last-admin guard,
+ *    scrub PII, and purge user-scoped personal data (including registered
+ *    billing purge hooks).
  * 5. Record a `security_audit_events` entry and clear browser session cookies.
  */
 export class SelfServiceAccountDeletionService {
@@ -86,8 +101,21 @@ export class SelfServiceAccountDeletionService {
       );
     }
 
-    // Fail closed if cancelling any active subscription fails: never soft-delete
-    // or revoke credentials while a recurring subscription could keep billing.
+    // Preserve the last-enabled-account-administrator invariant BEFORE cancelling
+    // any subscriptions or revoking credentials; also enforced atomically inside
+    // softDeletePrincipal to prevent concurrent admin deletion races.
+    const isAccountsAdmin = principal.roles.includes('admin') || principal.roles.includes('account_admin');
+    if (isAccountsAdmin && await this.options.accountAdminStore.countEnabledAccountsAdmins() <= 1) {
+      return problem(
+        422,
+        'would_orphan_accounts_admin',
+        'Validation failed',
+        'Deleting this account would leave zero enabled account administrators.',
+      );
+    }
+
+    // Fail closed if cancelling any active subscription fails: never soft-delete,
+    // purge data, or revoke credentials while a recurring subscription could keep billing.
     let subscriptionsCancelled = 0;
     if (this.options.cancelActiveSubscriptions) {
       try {
@@ -115,14 +143,8 @@ export class SelfServiceAccountDeletionService {
       }
     }
 
-    const softDeleted = await this.options.accountAdminStore.softDeletePrincipal({
-      userId: actor.userId,
-      deletedAt: occurredAt,
-    });
-    if (!softDeleted) {
-      return problem(404, 'not_found', 'Not found', 'User principal was not found.');
-    }
-
+    // Revoke OAuth grants, console sessions, and dhk_ hooks before softDeletePrincipal
+    // removes auth_accounts and hook_credentials rows during user-data purge.
     const browserSessionsRevoked = this.options.sessionStore
       ? await this.options.sessionStore.revokeForUser(actor.userId, occurredAt)
       : 0;
@@ -137,6 +159,37 @@ export class SelfServiceAccountDeletionService {
     }
 
     const hookCredentialsRevoked = await this.revokeHookCredentials(actor.userId, occurredAt);
+
+    let softDeleted: PrincipalSoftDeletionOutcome | null;
+    try {
+      softDeleted = await this.options.accountAdminStore.softDeletePrincipal({
+        userId: actor.userId,
+        deletedAt: occurredAt,
+      });
+    } catch (error) {
+      if (error instanceof WouldOrphanAccountsAdminError) {
+        return problem(
+          422,
+          'would_orphan_accounts_admin',
+          'Validation failed',
+          'Deleting this account would leave zero enabled account administrators.',
+        );
+      }
+      if (error instanceof DatabaseMemoryLegacyPermissionError) {
+        return problem(
+          409,
+          'memory_deletion_unavailable',
+          'Conflict',
+          'Account deletion is unavailable for this memory storage mode.',
+        );
+      }
+      throw error;
+    }
+    if (!softDeleted) {
+      return problem(404, 'not_found', 'Not found', 'User principal was not found.');
+    }
+
+    await this.options.purgeUserData?.(actor.userId, occurredAt);
 
     await this.options.securityAuditSink?.write({
       eventType: 'account.self_deleted',

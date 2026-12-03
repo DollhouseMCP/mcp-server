@@ -34,6 +34,7 @@ import type {
   UnlinkedIdentityQuery,
 } from './IConsoleAccountAdminStore.js';
 import {
+  WouldOrphanAccountsAdminError,
   clonePrincipalSummary,
   cloneRoleAssignment,
   validateIdentityLinkInput,
@@ -280,13 +281,29 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
     validatePrincipalSoftDeletionInput(input);
     const principal = this.principals.get(input.userId);
     if (!principal || this.softDeletedAt.has(input.userId)) return null;
+    if (!principal.disabledAt && this.hasAccountsAdminRole(input.userId) && this.countEnabledAccountsAdminsSync() <= 1) {
+      throw new WouldOrphanAccountsAdminError();
+    }
     const deletedAt = new Date(input.deletedAt);
     const updated: ConsolePrincipalSummary = {
       ...principal,
+      primarySub: null,
+      username: `deleted-${input.userId}`,
+      displayName: null,
+      email: null,
+      emailVerified: false,
+      authMethods: [],
+      roles: [],
       disabledAt: principal.disabledAt ?? deletedAt,
       authzVersion: principal.authzVersion + 1,
     };
     this.principals.set(input.userId, clonePrincipalSummary(updated));
+    for (const [id, assignment] of this.roles) {
+      if (assignment.userId === input.userId) this.roles.delete(id);
+    }
+    for (const [sub, identity] of this.identities) {
+      if (identity.linkedUserId === input.userId) this.identities.delete(sub);
+    }
     this.softDeletedAt.set(input.userId, deletedAt);
     return {
       userId: input.userId,
@@ -374,7 +391,7 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
   private countEnabledAccountsAdminsSync(): number {
     let count = 0;
     for (const principal of this.principals.values()) {
-      if (!principal.disabledAt && this.hasAccountsAdminRole(principal.userId)) count += 1;
+      if (!this.softDeletedAt.has(principal.userId) && !principal.disabledAt && this.hasAccountsAdminRole(principal.userId)) count += 1;
     }
     return count;
   }

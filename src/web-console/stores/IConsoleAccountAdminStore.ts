@@ -119,6 +119,17 @@ export interface PrincipalSoftDeletionOutcome {
   readonly authzVersion: number;
 }
 
+/**
+ * Thrown when deleting or soft-deleting a principal would leave zero enabled
+ * account administrators (`admin` or `account_admin`).
+ */
+export class WouldOrphanAccountsAdminError extends Error {
+  constructor(message = 'Deleting this account would leave zero enabled account administrators.') {
+    super(message);
+    this.name = 'WouldOrphanAccountsAdminError';
+  }
+}
+
 /** One provider login (auth account). Several may resolve to one user. */
 export interface LinkedIdentity {
   readonly sub: string;

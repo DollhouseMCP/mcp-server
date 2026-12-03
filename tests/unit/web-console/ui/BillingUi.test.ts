@@ -380,6 +380,30 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('#billing-export-feedback')?.textContent).toContain('Exported 2 portfolio elements');
   });
 
+  it('refuses download and surfaces a prominent error when portfolio export is incomplete (503)', async () => {
+    const download = jest.fn();
+    const toast = jest.fn();
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot() });
+    get.mockResolvedValueOnce({
+      status: 503,
+      body: {
+        code: 'portfolio_export_incomplete',
+        detail: 'Portfolio export could not be completed because 1 element could not be read. Resolve unreadable elements or retry before deleting your account.',
+        failures: [{ reference: 'skills/corrupt.md', reason: 'Corrupt YAML' }],
+      },
+    });
+
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast, download });
+
+    panel.querySelector<HTMLButtonElement>('#billing-export-portfolio')!.click();
+    await flushMicrotasks();
+
+    expect(download).not.toHaveBeenCalled();
+    expect(panel.querySelector('#billing-export-feedback')?.textContent).toContain('could not be completed');
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining('could not be completed'), 'error');
+  });
+
   it('enforces DELETE confirmation, surfaces fail-closed errors, and completes account deletion', async () => {
     const toast = jest.fn();
     const onAccountDeleted = jest.fn();
