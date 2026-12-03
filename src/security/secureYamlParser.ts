@@ -1,3 +1,4 @@
+import { isElementVersion } from '../utils/elementVersion.js';
 /**
  * Secure YAML Parser for DollhouseMCP - For Markdown Files with YAML Frontmatter
  * 
@@ -106,7 +107,7 @@ export class SecureYamlParser {
     name: (v) => typeof v === 'string' && v.length <= 100,
     description: (v) => typeof v === 'string',
     author: (v) => typeof v === 'string' && v.length <= 100,
-    version: (v) => typeof v === 'string' && /^\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?$/.test(v),
+    version: isElementVersion,
     category: (v) => typeof v === 'string' && v.length <= 50,
     age_rating: (v) => ['all', '13+', '18+'].includes(v),
     price: (v) => typeof v === 'string' && (v === 'free' || /^\$\d+\.\d{2}$/.test(v)),
@@ -299,7 +300,7 @@ export class SecureYamlParser {
   private static assertFieldValue(key: string, value: unknown): void {
     const fieldValidator = Object.hasOwn(this.FIELD_VALIDATORS, key) ? this.FIELD_VALIDATORS[key] : undefined;
     if (typeof fieldValidator === 'function' && !fieldValidator(value)) {
-      throw markContentRejection(new SecurityError(`Invalid value for field '${key}'`, 'medium'));
+      throw markContentRejection(new SecurityError(`Invalid value for field '${key}'`, 'medium'), key);
     }
   }
 

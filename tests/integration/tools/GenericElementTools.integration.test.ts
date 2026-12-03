@@ -43,7 +43,7 @@ describe('Generic Element Tools Integration (handler-based)', () => {
         type: ElementType.TEMPLATE,
         description: 'Template for meeting notes',
         content: '# Meeting Notes\n\nDate: {{date}}\nAttendees: {{attendees}}',
-        metadata: { variables: ['date', 'attendees'] }
+        metadata: { variables: ['date', 'attendees'].map(name => ({name, type: 'string'})) }
       });
 
       expect(result.content[0].text).toContain('✅ Created template');
@@ -58,7 +58,8 @@ describe('Generic Element Tools Integration (handler-based)', () => {
         description: 'Test description'
       } as any);
 
-      expect(result.content[0].text).toContain('❌ Invalid element type');
+      expect(result).toMatchObject({isError:true,structuredContent:{success:false,code:'element_request_invalid',issues:[expect.objectContaining({path:'type'})]}});
+      expect(result.content[0].text).toContain('Invalid element type');
       expect(result.content[0].text).toContain('Valid types:');
     });
   });

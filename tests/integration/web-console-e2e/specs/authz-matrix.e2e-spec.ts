@@ -43,7 +43,7 @@ describe('cross-user isolation (owner-scoped /me)', () => {
 
   it("user B cannot see or read user A's element", async () => {
     const created = await world.clients.userA.post(base, {
-      body: { name: 'iso-secret', content: 'private to A', metadata: {} },
+      body: { name: 'iso-secret', content: 'private to A', metadata: { description: 'Console test fixture' } },
     });
     expect(created.status).toBe(201);
     try {

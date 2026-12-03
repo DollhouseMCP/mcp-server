@@ -413,7 +413,7 @@ category: [unclosed array
         
         await expect(
           installer.installContent(invalidPath)
-        ).rejects.toThrow(/invalid.*path.*format|collection.*path|unknown.*element.*type|missing.*required/i);
+        ).rejects.toThrow(/invalid.*path.*format|collection.*path|unknown.*element.*type|missing.*required|description.*required/i);
         
         // Reset for next iteration
         mockGitHubClient.fetchFromGitHub.mockClear();

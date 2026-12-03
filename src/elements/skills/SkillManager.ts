@@ -82,7 +82,7 @@ export class SkillManager extends BaseElementManager<Skill> {
    */
   async create(data: Partial<SkillMetadata> & { content?: string; instructions?: string }): Promise<Skill> {
     // Use specialized validator for input validation
-    const validationResult = await this.validator.validateCreate(data);
+    const validationResult = await this.validateAuthoredCreate(data, data);
 
     if (!validationResult.isValid) {
       throw new Error(`Validation failed: ${validationResult.errors.join(', ')}`);
@@ -128,6 +128,7 @@ export class SkillManager extends BaseElementManager<Skill> {
       effectiveContent
     );
 
+    await this.validatePreparedRequest(skill, filename, 'metadata.');
     await this.save(skill, filename);
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.

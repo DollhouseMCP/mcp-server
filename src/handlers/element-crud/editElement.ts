@@ -1,10 +1,20 @@
+import { normalizeAuthoredAgentGoals } from '../../elements/agents/agentGoalInput.js';
+import {effectiveEnsembleMemberName} from '../../elements/ensembles/ensembleConfiguration.js';
+import { isDeepStrictEqual } from 'node:util';
+import { DefinitionIdentityChangeError, assertDefinitionIdentity } from '../../elements/base/DefinitionIdentityChangeError.js';
+import { validateRawRequestTextFields } from '../../services/validation/GenericElementValidator.js';
+import { indexMemoryEntries, type MemoryEntryIndex, prepareAuthoredMemoryEntry, storedMemoryEntries } from '../../elements/memories/memoryEntryAuthoring.js';
+import { isElementVersion } from '../../utils/elementVersion.js';
+import { normalizeAgentAliases } from '../../elements/agents/agentFields.js';
+import { ElementRequestValidationError, refuseElementRequest as refuseEdit, refuseElementRequestIssues as refuseEditIssues } from '../../services/validation/ElementRequestValidationError.js';
+import { requestRepresentations, suppliedRequestFieldValue } from '../../services/validation/requestTypeFields.js';
 import { elementUpdateErrorMessage, findElementUpdateTarget } from './elementUpdateErrors.js';
 import type { BaseElementManager, ElementUpdateTarget } from '../../elements/base/BaseElementManager.js';
 import { ElementType } from '../../portfolio/PortfolioManager.js';
 import { Ensemble } from '../../elements/ensembles/Ensemble.js';
 import { ENSEMBLE_PATTERNS } from '../../elements/ensembles/constants.js';
 import type { EnsembleElementInput } from '../../elements/ensembles/types.js';
-import { resolveElementTypes, rewriteMemberDependencies } from '../../utils/elementTypeResolver.js';
+import { rewriteMemberDependencies } from '../../utils/elementTypeResolver.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
 import type { ElementCrudContext } from './types.js';
 import { generateMemoryId } from '../../elements/memories/utils.js';
@@ -13,11 +23,15 @@ import { logger } from '../../utils/logger.js';
 import { BaseElement, normalizeVersion } from '../../elements/BaseElement.js';
 import { ValidationService, type ValidationFieldType } from '../../services/validation/ValidationService.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
-import { ContentValidator } from '../../security/contentValidator.js';
+import { normalizeEditText, formatRequestWarnings } from '../../services/validation/normalizeRequestText.js';
 import { ElementNotFoundError } from '../../utils/ErrorHandler.js';
-import { deepMerge, DANGEROUS_PROPERTIES } from '../../utils/deepMerge.js';
+import { DANGEROUS_PROPERTIES } from '../../utils/deepMerge.js';
+import { mergeElementChanges, EDIT_READ_ONLY_FIELDS as READ_ONLY_FIELDS } from '../../utils/mergeElementChanges.js';
 import type { ElementManagerOperations } from './helpers.js';
 import {
+  findRequestDescriptionIssues,
+  assertRequestMemberTypes,
+  resolveRequestElementTypes,
   normalizeElementTypeInput,
   formatValidElementTypesList,
   getElementTypeLabel,
@@ -26,13 +40,15 @@ import {
   detectUnknownMetadataProperties,
   formatUnknownPropertyWarnings,
   formatElementResolutionWarnings,
-  collectGatekeeperAuthoringErrors,
-  findOversizedDescriptionFields,
+  collectGatekeeperAuthoringIssues,
+  findOversizedDescriptionIssues,
   formatGatekeeperValidationMessage,
 } from './helpers.js';
 import type { ResolveElementTypesResult } from '../../utils/elementTypeResolver.js';
 
 type ElementManagerWithPersistence<T> = ElementManagerOperations<T> & {
+  validateEditRequest: BaseElementManager<any>['validateEditRequest'];
+  validatePreparedRequest: BaseElementManager<any>['validatePreparedRequest'];
   findForUpdate: BaseElementManager<any>['findForUpdate'];
   replaceEditedElement: BaseElementManager<any>['replaceEditedElement'];
   writeOrdinaryDefinitionContent: BaseElementManager<any>['writeOrdinaryDefinitionContent'];
@@ -63,17 +79,6 @@ export interface EditElementArgs {
   /** Nested input object - fields are deep-merged with existing element */
   input: unknown;
 }
-
-// Read-only fields that cannot be modified through the edit API
-const READ_ONLY_FIELDS = new Set([
-  'id',
-  'unique_id',
-  'type',
-  'filePath',
-  'filename',
-  '_status',
-  '_isDirty'
-]);
 
 function hasOwnRecordProperty(value: unknown, key: string): boolean {
   return typeof value === 'object' &&
@@ -127,7 +132,7 @@ const FIELD_TYPE_RULES: Partial<Record<string, {
 
   // Object fields
   extensions: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v) },
-  goal: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.AGENT] },
+  goal: { expected: 'string or object', check: (v) => typeof v === 'string' || (typeof v === 'object' && v !== null && !Array.isArray(v)), elementTypes: [ElementType.AGENT] },
   autonomy: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.AGENT] },
   resilience: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.AGENT] },
   gatekeeper: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v) },
@@ -155,6 +160,10 @@ const FIELD_TYPE_RULES: Partial<Record<string, {
   priority: { expected: 'number', check: (v) => typeof v === 'number' },
 };
 
+function getFieldTypeRule(key: string) {
+  return Object.hasOwn(FIELD_TYPE_RULES, key) ? FIELD_TYPE_RULES[key] : undefined;
+}
+
 /**
  * Issue #662: Validate field types in input before applying to element.
  *
@@ -168,21 +177,22 @@ const FIELD_TYPE_RULES: Partial<Record<string, {
  */
 function validateFieldTypes(
   input: Record<string, unknown>,
-  elementType: ElementType
-): string[] {
-  const errors: string[] = [];
+  elementType: ElementType, prefix = ''
+): {path: string; message: string}[] {
+  const errors: {path: string; message: string}[] = [];
 
   for (const [field, value] of Object.entries(input)) {
     if (value === undefined || (value === null && field !== 'extensions')) continue;
 
-    const rule = FIELD_TYPE_RULES[field];
+    const ruleKey = elementType === ElementType.AGENT && field === 'goals' ? 'goal' : field;
+    const rule = getFieldTypeRule(ruleKey);
     if (!rule) continue;
 
     // Skip if rule doesn't apply to this element type
     if (rule.elementTypes && !rule.elementTypes.includes(elementType)) continue;
 
     if (!rule.check(value)) {
-      errors.push(`Field '${field}' expects ${rule.expected}, got ${editFieldValueType(value)}`);
+      errors.push({path:`${prefix}${field}`, message:`Field '${field}' expects ${rule.expected}, got ${editFieldValueType(value)}`});
     }
   }
 
@@ -194,19 +204,7 @@ function editFieldValueType(value: unknown): string {
   return Array.isArray(value) ? 'array' : typeof value;
 }
 
-// Merge options for secure deep merging
-const MERGE_OPTIONS = {
-  skipProperties: DANGEROUS_PROPERTIES,
-  readOnlyFields: READ_ONLY_FIELDS
-};
 const SPECIAL_ROUTE_FIELDS = new Set(['instructions', 'content', 'elements', 'metadata', 'entries', 'version']);
-const CONTENT_CONTEXT_BY_TYPE: Partial<Record<ElementType, 'persona' | 'skill' | 'template' | 'agent' | 'memory'>> = {
-  [ElementType.AGENT]: 'agent',
-  [ElementType.SKILL]: 'skill',
-  [ElementType.TEMPLATE]: 'template',
-  [ElementType.PERSONA]: 'persona',
-  [ElementType.MEMORY]: 'memory',
-};
 
 /**
  * Map field names to their appropriate validation field types.
@@ -216,16 +214,7 @@ function getFieldTypeForValidation(fieldName: string): ValidationFieldType | nul
   // Normalize field name (handle both 'description' and 'metadata.description')
   const normalizedField = fieldName.replace(/^metadata\./, '');
 
-  switch (normalizedField) {
-    case 'name':
-      return 'name';
-    case 'description':
-      return 'description';
-    case 'content':
-      return 'content';
-    default:
-      return null; // No special validation needed
-  }
+  return normalizedField === 'content' ? 'content' : null;
 }
 
 /**
@@ -328,7 +317,7 @@ function normalizeEnsembleArrayItem(
     return { error: `Element at index ${index} must be an object with element_name and element_type` };
   }
   const object = item as Record<string, unknown>;
-  const name = object.element_name || object.name;
+  const name = effectiveEnsembleMemberName(object);
   const type = object.element_type || object.type;
   if (typeof name !== 'string' || name.length === 0) {
     return { error: `Element at index ${index} is missing element_name (or name)` };
@@ -362,7 +351,7 @@ function normalizeEnsembleElementDictionary(value: Record<string, unknown>): {
       };
     }
     const inner = item as Record<string, unknown>;
-    const name = inner.element_name || inner.name || key;
+    const name = effectiveEnsembleMemberName(inner) || key;
     const type = inner.element_type || inner.type;
     if (typeof name !== 'string' || typeof type !== 'string') {
       return {
@@ -408,11 +397,11 @@ function mergeEnsembleElements(
   const warnings: string[] = [];
 
   for (const inc of incoming) {
-    const name = String(inc.element_name || inc.name || '');
-    if (!name) continue;
+    const name = effectiveEnsembleMemberName(inc);
+    if (typeof name !== 'string' || !name) continue;
 
     const existingIndex = result.findIndex(
-      e => String(e.element_name || e.name || '') === name
+      e => effectiveEnsembleMemberName(e) === name
     );
 
     // Issue #662: _remove marker — drop element from collection
@@ -457,7 +446,9 @@ async function applyEnsembleElementsUpdate(
   updateObj: Record<string, unknown>,
   collectionWarnings: string[],
   context: ElementCrudContext,
+  paths: readonly string[] = ['elements'],
 ): Promise<string | null> {
+  assertRequestMemberTypes(elementsInput, paths);
   const validated = validateAndNormalizeEnsembleElements(elementsInput);
   if (!validated.success) {
     return `Invalid 'elements' format: ${validated.error}`;
@@ -472,9 +463,9 @@ async function applyEnsembleElementsUpdate(
   const incoming: EnsembleElementInput[] = [];
   const aliases = new Map<string, string>();
   await visitSequentially(validated.elements.values(), async entry => {
-    const name = entry.element_name || entry.name;
-    if (name && !ENSEMBLE_PATTERNS.ELEMENT_NAME_PATTERN.test(name)) {
-      const resolution = await resolveElementTypes([entry], context);
+    const name = effectiveEnsembleMemberName(entry);
+    if (typeof name === 'string' && !ENSEMBLE_PATTERNS.ELEMENT_NAME_PATTERN.test(name)) {
+      const resolution = await resolveRequestElementTypes([entry], context, paths);
       const resolved: EnsembleElementInput = resolution.resolved[0] ?? entry;
       const canonical = resolved.element_name;
       if (canonical && canonical !== name) aliases.set(name, canonical);
@@ -484,11 +475,19 @@ async function applyEnsembleElementsUpdate(
     }
   });
   const mergeResult = mergeEnsembleElements(existingTyped, rewriteMemberDependencies(incoming, aliases));
+  // Infer after merging so a partial member edit retains its stored type.
+  const resolution = await resolveRequestElementTypes(mergeResult.elements, context, paths);
+  const invalidNames = resolution.resolved.filter(member =>
+    typeof member.element_name !== 'string' || !ENSEMBLE_PATTERNS.ELEMENT_NAME_PATTERN.test(member.element_name));
+  if (invalidNames.length) {
+    const message = 'Invalid ensemble member name format. Use a listed display name or a canonical name matching ^[a-zA-Z0-9_-]+$.';
+    throw new ElementRequestValidationError([message], paths.map(path => ({path, message})));
+  }
   collectionWarnings.push(...mergeResult.warnings);
   if (!updateObj.metadata) {
     updateObj.metadata = {};
   }
-  (updateObj.metadata as Record<string, unknown>).elements = mergeResult.elements;
+  (updateObj.metadata as Record<string, unknown>).elements = resolution.resolved;
   return null;
 }
 
@@ -520,7 +519,7 @@ async function syncEnsembleElementsIfNeeded(
   if (hasElementsUpdate && element instanceof Ensemble) {
     // Issue #466: Resolve missing element_type via portfolio lookup before sync
     if (context && Array.isArray(element.metadata.elements)) {
-      const result = await resolveElementTypes(element.metadata.elements, context);
+      const result = await resolveRequestElementTypes(element.metadata.elements, context, hasOwnRecordProperty(input.metadata, 'elements') ? ['metadata.elements'] : ['elements']);
       element.metadata.elements = result.resolved;
       element.syncElementsFromMetadata();
       return result;
@@ -542,7 +541,7 @@ async function syncEnsembleElementsIfNeeded(
  * @param entries - Array of memory entries from input
  * @returns Result with success status, optional error message, and normalized entries map
  */
-function handleMemoryEntryUpdate(entries: unknown[]): {
+function handleMemoryEntryUpdate(entries: unknown[], stored: readonly Record<string, unknown>[]): {
   success: boolean;
   message?: string;
   entriesMap: Map<string, unknown>;
@@ -550,8 +549,9 @@ function handleMemoryEntryUpdate(entries: unknown[]): {
   const entriesMap = new Map();
   const errors: string[] = [];
 
+  const storedIndex = indexMemoryEntries(stored);
   for (let i = 0; i < entries.length; i++) {
-    const result = normalizeMemoryEntry(entries[i], i);
+    const result = normalizeMemoryEntry(entries[i], i, storedIndex);
     if (result.error) {
       errors.push(result.error);
     } else if (result.id && result.entry) {
@@ -568,7 +568,8 @@ function handleMemoryEntryUpdate(entries: unknown[]): {
 
 function normalizeMemoryEntry(
   entry: unknown,
-  index: number
+  index: number,
+  stored: MemoryEntryIndex
 ): { id?: string; entry?: Record<string, unknown>; error?: string } {
   if (!entry || typeof entry !== 'object') {
     return { error: `Entry at index ${index} is not a valid object` };
@@ -585,7 +586,7 @@ function normalizeMemoryEntry(
     return {
       id: entryObject.id as string,
       entry: {
-        ...entryObject,
+        ...prepareAuthoredMemoryEntry(entryObject, stored),
         timestamp,
         tags: Array.isArray(entryObject.tags) ? entryObject.tags : [],
         metadata: typeof entryObject.metadata === 'object' && entryObject.metadata !== null
@@ -602,13 +603,11 @@ async function resolveForkedElement(
   context: ElementCrudContext,
   manager: ElementManagerWithPersistence<any>,
   normalizedType: ElementType,
-  name: string
+  element: unknown
 ): Promise<void> {
   if (!context.forkOnEditStrategy) {
     return;
   }
-  const element = await resolveElementByName(manager, name);
-  if (!element) throw new ElementNotFoundError(getElementTypeLabel(normalizedType), name);
   await context.forkOnEditStrategy.evaluateAndFork({
     element: element as { metadata: { name: string }; id?: string; getFilePath?: () => string; rawContent?: string },
     elementType: normalizedType,
@@ -650,67 +649,54 @@ function logUnknownEditProperties(
   });
 }
 
-function validateEditInput(
-  input: Record<string, unknown>,
-  normalizedType: ElementType,
-  validator: ValidationService
-): string | undefined {
-  if (normalizedType === ElementType.MEMORY && 'content' in input) {
-    return `Memory content cannot be modified via edit_element. ` +
-      `Memory uses an append-only architecture. ` +
-      `Use the 'addEntry' operation to add new entries to this memory.`;
-  }
-
-  const onFullError = normalizedType === ElementType.MEMORY
-    ? validateMemoryOnFullEditInput(input)
-    : undefined;
-  if (onFullError) {
-    return onFullError;
-  }
-
-  const typeErrors = validateFieldTypes(input, normalizedType);
-  if (typeErrors.length > 0) {
-    const formattedErrors = typeErrors.map(typeError => `  • ${typeError}`).join('\n');
-    return `Field type validation failed:\n${formattedErrors}`;
-  }
-  const gatekeeperErrors = collectGatekeeperAuthoringErrors(input, input.metadata);
-  if (gatekeeperErrors.length > 0) {
-    return formatGatekeeperValidationMessage(gatekeeperErrors);
-  }
-  const oversizedDescriptionFields = findOversizedDescriptionFields(input);
-  if (oversizedDescriptionFields.length > 0) {
-    const formattedErrors = oversizedDescriptionFields
-      .map(descriptionError => `  • ${descriptionError}`)
-      .join('\n');
-    return `Description length validation failed:\n${formattedErrors}`;
-  }
-
-  for (const [field, value] of Object.entries(input)) {
-    if (typeof value !== 'string') {
-      continue;
-    }
-    const validationError = validateFieldValue(validator, field, value);
-    if (validationError) {
-      return `Invalid value for '${field}': ${validationError}`;
-    }
-  }
-  return undefined;
+function editInputRecords(input: Record<string, unknown>): {record: Record<string, unknown>; prefix: string}[] {
+  const nested = input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
+    ? input.metadata as Record<string, unknown> : {};
+  return [{record:input, prefix:''}, {record:nested, prefix:'metadata.'}];
 }
 
-function validateMemoryOnFullEditInput(input: Record<string, unknown>): string | undefined {
-  const nested = input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
-    ? input.metadata as Record<string, unknown>
-    : undefined;
-  const allowed = MEMORY_CONSTANTS.ON_FULL_POLICIES as readonly string[];
-  for (const candidate of [input, nested]) {
-    if (candidate && Object.hasOwn(candidate, 'on_full')) {
-      return "Use 'onFull' when editing a memory policy; choose 'error' or 'evict_oldest'.";
+function validateEditInput(input: Record<string, unknown>, normalizedType: ElementType, validator: ValidationService): void {
+  const records = editInputRecords(input);
+  if (normalizedType === ElementType.MEMORY) {
+    for (const {record, prefix} of records) {
+      if ('content' in record) refuseEdit(`${prefix}content`,
+        `Memory content cannot be modified via edit_element. Memory uses an append-only architecture. ` +
+        `Use the 'addEntry' operation to add new entries to this memory.`);
     }
-    if (candidate && Object.hasOwn(candidate, 'onFull') && !allowed.includes(candidate.onFull as string)) {
-      return "Invalid onFull policy: use 'error' or 'evict_oldest'.";
-    }
+    validateMemoryOnFullEditInput(input);
   }
-  return undefined;
+  refuseEditIssues(records.flatMap(({record, prefix}) => validateFieldTypes(record, normalizedType, prefix)), 'Field type validation failed:');
+  for (const {record, prefix} of records) {
+    const rawVersion = validateRawRequestTextFields({version:record.version}, normalizedType);
+    if (!rawVersion.isValid) throw new ElementRequestValidationError(rawVersion.errors,
+      rawVersion.issues?.map(issue => ({...issue, path:`${prefix}${issue.path}`})));
+    const versionError = validateEditVersion(record.version);
+    if (versionError) refuseEdit(`${prefix}version`, versionError);
+  }
+  const gatekeeperIssues = collectGatekeeperAuthoringIssues(input, input.metadata);
+  if (gatekeeperIssues.length) throw new ElementRequestValidationError(
+    [formatGatekeeperValidationMessage(gatekeeperIssues.map(issue => issue.message))], gatekeeperIssues);
+  const descriptionIssues = findRequestDescriptionIssues(input);
+  refuseEditIssues(descriptionIssues, 'Description length validation failed:');
+  for (const {record, prefix} of records) validateEditStringFields(record, validator, prefix);
+}
+
+function validateEditStringFields(input: Record<string, unknown>, validator: ValidationService, prefix = ''): void {
+  for (const [field, value] of Object.entries(input)) {
+    if (typeof value !== 'string') continue;
+    const validationError = validateFieldValue(validator, field, value);
+    if (validationError) refuseEdit(`${prefix}${field}`, `Invalid value for '${field}': ${validationError}`);
+  }
+}
+
+function validateMemoryOnFullEditInput(input: Record<string, unknown>): void {
+  const allowed = MEMORY_CONSTANTS.ON_FULL_POLICIES as readonly string[];
+  for (const {record, prefix} of editInputRecords(input)) {
+    if (Object.hasOwn(record, 'on_full')) refuseEdit(`${prefix}on_full`,
+      "Use 'onFull' when editing a memory policy; choose 'error' or 'evict_oldest'.");
+    if (Object.hasOwn(record, 'onFull') && !allowed.includes(record.onFull as string)) refuseEdit(`${prefix}onFull`,
+      "Invalid onFull policy: use 'error' or 'evict_oldest'.");
+  }
 }
 
 interface EditUpdatePlan {
@@ -720,6 +706,7 @@ interface EditUpdatePlan {
   appliedFields: string[];
   skippedFields: string[];
   error?: string;
+  resolution?: ResolveElementTypesResult;
 }
 
 interface EditRoutingState {
@@ -758,35 +745,38 @@ async function buildElementUpdate(
     collectionWarnings: plan.collectionWarnings,
   };
 
-  for (const [key, value] of Object.entries(input)) {
+  await visitSequentially(Object.entries(input).values(), async ([key, value]) => {
     if (DANGEROUS_PROPERTIES.includes(key)) {
       plan.skippedFields.push(key);
-      continue;
+      return;
     }
     if (READ_ONLY_FIELDS.has(key)) {
       logger.warn(`[editElement] Skipping read-only field: ${key}`);
       plan.skippedFields.push(key);
-      continue;
+      return;
     }
     const routeResult = await routeEditField(key, value, state);
     if (routeResult.error) {
-      plan.error = routeResult.error;
-      return plan;
+      refuseEdit(key === 'metadata' ? 'metadata.elements' : key, routeResult.error);
     }
     if (routeResult.applied) {
       plan.appliedFields.push(key);
     }
+  });
+  if (normalizedType === ElementType.AGENT && plan.updateObject.metadata) {
+    normalizeAgentAliases(plan.updateObject.metadata as Record<string, unknown>);
+    plan.updateObject.metadata = normalizeAuthoredAgentGoals(plan.updateObject.metadata as Record<string, unknown>);
   }
   return plan;
 }
 
 function applyTextFieldUpdate(key: string, value: unknown, state: EditRoutingState): boolean {
   if (key === 'instructions' && typeof value === 'string') {
-    applyInstructionsUpdate(value, state.normalizedType, state.element);
+    state.updateObject.instructions = value;
     return true;
   }
   if (key === 'content' && typeof value === 'string') {
-    applyContentUpdate(value, state.normalizedType, state.element);
+    state.updateObject.content = value;
     return true;
   }
   return false;
@@ -851,10 +841,9 @@ async function routeNestedMetadata(
   state: EditRoutingState
 ): Promise<string | undefined> {
   if (state.normalizedType !== ElementType.ENSEMBLE || !hasOwnRecordProperty(metadataValue, 'elements')) {
-    state.updateObject.metadata = deepMerge(
+    state.updateObject.metadata = mergeElementChanges(
       (state.updateObject.metadata || {}) as Record<string, unknown>,
-      metadataValue,
-      MERGE_OPTIONS
+      metadataValue
     );
     return undefined;
   }
@@ -865,82 +854,192 @@ async function routeNestedMetadata(
     state.updateObject,
     state.collectionWarnings,
     state.context,
+    ['metadata.elements'],
   );
   if (updateError) {
     return updateError;
   }
   const { elements: _extracted, ...restMetadata } = metadataValue;
   if (Object.keys(restMetadata).length > 0) {
-    state.updateObject.metadata = deepMerge(
+    state.updateObject.metadata = mergeElementChanges(
       state.updateObject.metadata as Record<string, unknown>,
-      restMetadata,
-      MERGE_OPTIONS
+      restMetadata
     );
   }
   return undefined;
 }
 
-function applyInstructionsUpdate(value: string, normalizedType: ElementType, element: any): void {
-  const validation = ContentValidator.validateAndSanitize(value, {
-    maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH,
-    contentContext: CONTENT_CONTEXT_BY_TYPE[normalizedType],
+async function prepareEditTarget(
+  context: ElementCrudContext, manager: ElementManagerWithPersistence<any>, normalizedType: ElementType,
+  name: string, input: Record<string, unknown>, validator: ValidationService,
+): Promise<{ target?: ElementUpdateTarget<any>; error?: string; plan?: EditUpdatePlan; warnings?: string[] }> {
+  validateEditInput(input, normalizedType, validator);
+  const observed = context.forkOnEditStrategy ? undefined : await findElementUpdateTarget(manager, name);
+  if (observed?.error) return {error: observed.error};
+  const candidate = observed ? observed.target?.element : await resolveElementByName(manager, name);
+  if (!candidate) throw new ElementNotFoundError(getElementTypeLabel(normalizedType), name);
+  const warnings: string[] = [];
+  const admission = await prepareEditPlan(candidate, input, normalizedType, name, context, manager, warnings);
+  if (admission.error || observed) return {...observed, ...admission, warnings};
+  await resolveForkedElement(context, manager, normalizedType, candidate);
+  const fresh = await findElementUpdateTarget(manager, name);
+  if (fresh.error || !fresh.target) return fresh;
+  // Snapshot evidence and any stored-value dependencies must describe the same read.
+  const freshWarnings: string[] = [];
+  return {...fresh, ...await prepareEditPlan(fresh.target.element, input, normalizedType, name, context, manager, freshWarnings), warnings: freshWarnings};
+}
+
+async function prepareEditPlan(candidate: any, input: Record<string, unknown>, normalizedType: ElementType, name: string,
+  context: ElementCrudContext, manager: ElementManagerWithPersistence<any>, warnings: string[]): Promise<{error?: string; plan?: EditUpdatePlan}> {
+  await validateEditRequestInput(manager, candidate, input, normalizedType, context, warnings);
+  const textIssues: {path: string; message: string}[] = [];
+  const textError = normalizeEditText(input, normalizedType, textIssues);
+  if (textError) throw new ElementRequestValidationError([textError], textIssues);
+
+  const plan = await buildElementUpdate(input, normalizedType, name, candidate, context);
+  if (plan.error) return { error: plan.error };
+  const planError = validateEditPlan(candidate, plan, input, normalizedType);
+  if (planError) return { error: planError };
+  await preflightEnsembleEdit(candidate, plan, input, context);
+  await preflightPreparedFields(candidate, plan, input, normalizedType, manager);
+  return {plan};
+}
+
+/** Match final name/version and metadata normalization on a detached authoring object. */
+async function preflightPreparedFields(element: any, plan: EditUpdatePlan, input: Record<string, unknown>,
+  type: ElementType, manager: ElementManagerWithPersistence<any>): Promise<void> {
+  const candidate = Object.assign(Object.create(Object.getPrototypeOf(element)), element, {
+    metadata: structuredClone(element.metadata), extensions: structuredClone(element.extensions),
   });
-  const sanitizedInstructions = validation.sanitizedContent || '';
-  element.instructions = sanitizedInstructions;
-  if (normalizedType === ElementType.AGENT) {
-    element.extensions ??= {};
-    element.extensions.instructions = sanitizedInstructions;
+  applyMergedElementUpdate(candidate, plan.updateObject, type);
+  normalizeEditedMetadata(candidate);
+  const versionError = applyEditVersion(candidate, input.version);
+  if (versionError) refuseEdit('version', versionError);
+  try {
+    assertDefinitionIdentity(element.metadata.name, candidate.metadata.name);
+  } catch (error) {
+    if (!(error instanceof DefinitionIdentityChangeError)) throw error;
+    const changes = {name: (plan.updateObject.metadata as Record<string, unknown>)?.name};
+    refuseEditIssues(suppliedEditIssuePaths('name', changes, input, input.metadata as Record<string, unknown> ?? {})
+      .map(path => ({path, message: elementUpdateErrorMessage(error)!})), 'Identity change refused:');
+  }
+  try {
+    await manager.validatePreparedRequest(candidate);
+  } catch (error) {
+    if (!(error instanceof ElementRequestValidationError)) throw error;
+    const nested = input.metadata as Record<string, unknown> ?? {};
+    const changes = {...input, ...nested};
+    const issues = error.issues.flatMap(issue => issue.path === 'metadata' ? [issue] : suppliedEditIssuePaths(issue.path, changes, input, nested)
+      .map(path => ({...issue, path: suppliedRequestFieldValue(changes, issue.path) === undefined ? `metadata.${path}` : path})));
+    throw new ElementRequestValidationError(error.errors, issues);
   }
 }
 
-function applyContentUpdate(value: string, normalizedType: ElementType, element: any): void {
-  const validation = ContentValidator.validateAndSanitize(value, {
-    maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH,
-    contentContext: CONTENT_CONTEXT_BY_TYPE[normalizedType],
+/** Exercise the ensemble's member parser on a detached candidate before a fork can write. */
+async function preflightEnsembleEdit(element: any, plan: EditUpdatePlan, input: Record<string, unknown>, context: ElementCrudContext): Promise<void> {
+  if (!(element instanceof Ensemble) || !hasEnsembleElementsUpdate(input)) return;
+  // Preflight needs definition state, not active instance caches or method overrides.
+  const state = Object.fromEntries(Object.entries(element).filter(([key, value]) =>
+    typeof value !== 'function' && !['elementInstances', 'instanceAccessTimes', 'sharedContext', 'lastActivationResult'].includes(key)));
+  const candidate = Object.assign(Object.create(Object.getPrototypeOf(element)), structuredClone(state));
+  applyMergedElementUpdate(candidate, plan.updateObject, ElementType.ENSEMBLE);
+  // Resolve storage-backed references separately from the pure member parser.
+  if (Array.isArray(candidate.metadata.elements)) {
+    plan.resolution = await resolveRequestElementTypes(candidate.metadata.elements, context, suppliedEditIssuePaths('elements', {...input, ...input.metadata as Record<string, unknown>}, input, input.metadata as Record<string, unknown> ?? {}));
+    candidate.metadata.elements = plan.resolution.resolved;
+  }
+  await syncEnsembleElementsIfNeeded(candidate, input);
+  ensureUpdateMetadata(plan.updateObject).elements = candidate.metadata.elements;
+}
+
+/** Map a manager-relative path back to the representation the caller supplied. */
+function suppliedEditIssuePaths(path: string, changes: Record<string, unknown>, topLevel: Record<string, unknown>, nested: Record<string, unknown>): string[] {
+  const expected = suppliedRequestFieldValue(changes, path);
+  if (expected === undefined) return [path];
+  const paths: string[] = [];
+  if (isDeepStrictEqual(expected, suppliedRequestFieldValue(topLevel, path))) paths.push(path);
+  if (isDeepStrictEqual(expected, suppliedRequestFieldValue(nested, path))) paths.push(`metadata.${path}`);
+  return paths.length ? paths : [path];
+}
+
+async function validateEditRequestInput(
+  manager: ElementManagerWithPersistence<any>, element: any, input: Record<string, unknown>,
+  type: ElementType, context: ElementCrudContext, warnings: string[],
+): Promise<void> {
+  const nested = input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
+    ? input.metadata as Record<string, unknown> : {};
+  const { metadata: _metadata, ...topLevel } = input;
+  await visitSequentially(requestRepresentations(topLevel, nested).values(), async changes => {
+    if (!Object.keys(changes).length) return;
+    const prepareEditFields = type === ElementType.ENSEMBLE && Object.hasOwn(changes, 'elements')
+      ? async (normalizedChanges: Record<string, unknown>): Promise<Record<string, unknown>> => {
+        const normalized: Record<string, unknown> = {};
+        const memberError = await applyEnsembleElementsUpdate(normalizedChanges.elements, element, normalized, [], context, suppliedEditIssuePaths('elements', changes, topLevel, nested));
+        if (memberError) throw new ElementRequestValidationError([memberError], suppliedEditIssuePaths('elements', changes, topLevel, nested).map(path => ({path, message:memberError})));
+        return {...normalizedChanges, elements: (normalized.metadata as Record<string, unknown>).elements};
+      } : undefined;
+    // Only the explicit MCP version is stringified by applyEditVersion at publication.
+    const storedChanges = typeof input.version === 'number' && changes.version === input.version
+      ? {...changes, version: String(input.version)} : changes;
+    const validation = prepareEditFields
+      ? await manager.validateEditRequest(element, storedChanges, {prepareEditFields})
+      : await manager.validateEditRequest(element, storedChanges);
+    if (!validation.isValid) {
+      const issues = validation.issues?.flatMap(issue => suppliedEditIssuePaths(issue.path, changes, topLevel, nested).map(path => ({...issue, path})));
+      throw new ElementRequestValidationError(validation.errors, issues);
+    }
+    warnings.push(...validation.warnings.filter(message => !warnings.includes(message)));
   });
-  element.content = validation.sanitizedContent || '';
+}
+
+
+function validateEditPlan(element: any, plan: EditUpdatePlan, input: Record<string, unknown>, type: ElementType): string | undefined {
+  const mergedData = mergeElementChanges(element, plan.updateObject);
+  const descriptionIssues = findOversizedDescriptionIssues(mergedData.metadata, 'element.metadata').map(issue => {
+    const field = issue.path.replace(/^element\.metadata\.?/, '');
+    let path = 'metadata';
+    if (field) path = field.startsWith('[') ? `metadata${field}` : `metadata.${field}`;
+    if (Object.hasOwn(input, field)) path = field;
+    return {...issue, path};
+  });
+  refuseEditIssues(descriptionIssues, 'Description length validation failed:');
+  if (type === ElementType.MEMORY && Array.isArray(input.entries)) {
+    const result = handleMemoryEntryUpdate(input.entries.map(entry => entry && typeof entry === 'object' ? { ...entry } : entry), storedMemoryEntries(element));
+    if (!result.success) refuseEdit('entries', `Memory entry validation errors:\n${result.message}`);
+    plan.updateObject.entries = result.entriesMap;
+  }
+  return undefined;
 }
 
 function applyMergedElementUpdate(
   element: any,
   updateObject: Record<string, unknown>,
-  normalizedType: ElementType,
-  input: Record<string, unknown>
+  type: ElementType,
 ): string | undefined {
-  const mergedData = deepMerge(element, updateObject, MERGE_OPTIONS);
-  const descriptionErrors = findOversizedDescriptionFields(mergedData.metadata, 'element.metadata');
-  if (descriptionErrors.length > 0) {
-    const formattedErrors = descriptionErrors
-      .map(descriptionError => `  • ${descriptionError}`)
-      .join('\n');
-    return `Description length validation failed:\n${formattedErrors}`;
-  }
+  const mergedData = mergeElementChanges(element, updateObject);
   for (const [key, value] of Object.entries(mergedData)) {
     if (key !== 'metadata' && !(key === 'extensions' && element instanceof BaseElement)) {
       element[key] = value;
     }
   }
   if (element instanceof BaseElement && Object.hasOwn(updateObject, 'extensions')) {
-    element.importDefinitionExtensions(deepMerge(
+    element.importDefinitionExtensions(mergeElementChanges(
       element.definitionExtensionsForWrite() ?? {},
-      updateObject.extensions as Record<string, unknown>,
-      MERGE_OPTIONS
+      updateObject.extensions as Record<string, unknown>
     ));
   }
   if (mergedData.metadata && element.metadata) {
-    element.metadata = deepMerge(
+    element.metadata = mergeElementChanges(
       element.metadata,
-      mergedData.metadata as Record<string, unknown>,
-      MERGE_OPTIONS
+      mergedData.metadata as Record<string, unknown>
     );
   }
-  if (normalizedType === ElementType.MEMORY && input.entries && Array.isArray(input.entries)) {
-    const memoryResult = handleMemoryEntryUpdate(input.entries);
-    if (!memoryResult.success) {
-      return `Memory entry validation errors:\n${memoryResult.message}\n\nValid entries were saved.`;
-    }
-    element.entries = memoryResult.entriesMap;
+  // Agent instructions have a runtime extension mirror, not authored extension data.
+  if (type === ElementType.AGENT && typeof updateObject.instructions === 'string') {
+    element.extensions ??= {};
+    element.extensions.instructions = updateObject.instructions;
   }
+
   return undefined;
 }
 
@@ -963,19 +1062,23 @@ function applyEditVersion(element: any, inputVersion: unknown): string | undefin
   if (typeof inputVersion !== 'string' && typeof inputVersion !== 'number') {
     return 'Invalid version format: version must be a string or number';
   }
-  const update = updateVersionExplicit(element, inputVersion.toString());
+  const update = updateVersionExplicit(element, String(inputVersion));
   return update.success ? undefined : update.message || 'Failed to update version';
 }
 
 async function saveEditedElement(
   manager: ElementManagerWithPersistence<any>,
   element: any,
-  target: ElementUpdateTarget<any>
+  target: ElementUpdateTarget<any>, input: Record<string, unknown>
 ): Promise<string | undefined> {
   try {
     await manager.replaceEditedElement(element, target);
     return undefined;
   } catch (saveError) {
+    if (saveError instanceof ElementRequestValidationError) throw saveError;
+    if (saveError instanceof DefinitionIdentityChangeError && (Object.hasOwn(input, 'name') || hasOwnRecordProperty(input.metadata, 'name'))) {
+      refuseEdit(Object.hasOwn(input, 'name') ? 'name' : 'metadata.name', elementUpdateErrorMessage(saveError)!);
+    }
     return elementUpdateErrorMessage(saveError) ?? `Failed to save element: ${saveError instanceof Error ? saveError.message : 'Unknown error'}`;
   }
 }
@@ -1036,7 +1139,7 @@ export async function editElement(
 ) {
   const { type: guardedType } = normalizeElementTypeInput(args.type);
   if (guardedType === ElementType.MEMORY && context.memoryManager.isGuardedHeadUpdateEnabled?.()) {
-    return error('Guarded memory supports immediate append/clear and console UPDATE only');
+    refuseEdit('input', 'Guarded memory supports immediate append/clear and console UPDATE only');
   }
   await context.ensureInitialized();
 
@@ -1047,24 +1150,23 @@ export async function editElement(
 
   // Validate input is provided
   if (rawInput === null || typeof rawInput !== 'object') {
-    return error('Missing or invalid input object. Provide fields to update as a nested object.');
+    refuseEdit('input', 'Missing or invalid input object. Provide fields to update as a nested object.');
   }
-  const input = rawInput as Record<string, unknown>;
+  const input = { ...(rawInput as Record<string, unknown>) };
 
   const { type: normalizedType } = normalizeElementTypeInput(type);
 
   if (!normalizedType) {
-    return error(`Invalid element type '${type}'. Valid types: ${formatValidElementTypesList()}`);
+    refuseEdit('type', `Invalid element type '${type}'. Valid types: ${formatValidElementTypesList()}`);
   }
 
   const manager = getManagerForType(context, normalizedType);
   if (!manager) {
     const labelPlural = getElementTypeLabel(normalizedType, { plural: true });
-    return error(`Element type '${labelPlural}' is not yet supported for editing`);
+    refuseEdit('type', `Element type '${labelPlural}' is not yet supported for editing`);
   }
 
-  await resolveForkedElement(context, manager, normalizedType, name);
-  const { target, error: observationError } = await findElementUpdateTarget(manager, name);
+  const { target, error: observationError, plan: updatePlan, warnings = [] } = await prepareEditTarget(context, manager, normalizedType, name, input, validator);
   if (observationError) return error(observationError);
   if (!target) throw new ElementNotFoundError(getElementTypeLabel(normalizedType), name);
   const element = target.element;
@@ -1072,31 +1174,16 @@ export async function editElement(
   const unknownPropertyWarnings = collectUnknownEditProperties(normalizedType, input);
   const warningText = formatUnknownPropertyWarnings(unknownPropertyWarnings);
   logUnknownEditProperties(normalizedType, name, unknownPropertyWarnings);
-  const validationError = validateEditInput(input, normalizedType, validator);
-  if (validationError) {
-    return error(validationError);
-  }
 
-  const updatePlan = await buildElementUpdate(input, normalizedType, name, element, context);
-  if (updatePlan.error) {
-    return error(updatePlan.error);
-  }
-
-  const mergeError = applyMergedElementUpdate(
-    element,
-    updatePlan.updateObject,
-    normalizedType,
-    input
-  );
-  if (mergeError) {
-    return error(mergeError);
-  }
+  if (!updatePlan) throw new Error('Edit plan missing after successful admission');
+  applyMergedElementUpdate(element, updatePlan.updateObject, normalizedType);
 
   // Sync ensemble elements from metadata (extracted for clarity)
   // Issue #466: Resolve element_type via portfolio lookup before sync, surface warnings
   let resolutionWarningText = '';
   if (normalizedType === ElementType.ENSEMBLE) {
-    const resolutionResult = await syncEnsembleElementsIfNeeded(element, input, context);
+    await syncEnsembleElementsIfNeeded(element, input);
+    const resolutionResult = updatePlan.resolution;
     if (resolutionResult) {
       resolutionWarningText = formatElementResolutionWarnings(resolutionResult);
     }
@@ -1107,7 +1194,7 @@ export async function editElement(
   if (versionError) {
     return error(versionError);
   }
-  const saveError = await saveEditedElement(manager, element, target);
+  const saveError = await saveEditedElement(manager, element, target, input);
   if (saveError) {
     return error(saveError);
   }
@@ -1115,7 +1202,7 @@ export async function editElement(
     normalizedType,
     name,
     element,
-    warningText,
+    warningText + formatRequestWarnings(warnings),
     resolutionWarningText,
     updatePlan
   );
@@ -1134,14 +1221,16 @@ function getManagerForType(context: ElementCrudContext, type: ElementType): Elem
   return (context.getManagerForType(type) as ElementManagerWithPersistence<any> | undefined) ?? null;
 }
 
+function validateEditVersion(version: unknown): string | undefined {
+  if (version === undefined) return undefined;
+  if (typeof version !== 'string' && typeof version !== 'number') return 'Invalid version format: version must be a string or number';
+  return isElementVersion(version, 'edit-input') ? undefined
+    : `Invalid version format: '${version}'. Please use format like 1.0.0, 1.0, or 1`;
+}
+
 function updateVersionExplicit(element: any, versionString: string) {
-  const isValid = /^(\d+)(\.\d+)?(\.\d+)?(-[a-zA-Z0-9.-]+)?$/.test(versionString);
-  if (!isValid) {
-    return {
-      success: false,
-      message: `Invalid version format: '${versionString}'. Please use format like 1.0.0, 1.0, or 1`
-    };
-  }
+  const error = validateEditVersion(versionString);
+  if (error) return { success: false, message: error };
 
   try {
     element.version = versionString;

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRealManagerSuite } from '../../../helpers/di-mocks.js';
 import { ManagerBackedPortfolioElementStore } from '../../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
-import { PortfolioElementUnreadableError, PortfolioElementRenameUnsupportedError, type IPortfolioElementStore } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
+import { PortfolioElementRequestValidationError, PortfolioElementUnreadableError, PortfolioElementRenameUnsupportedError, type IPortfolioElementStore } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
 
 import { ContextTracker } from '../../../../src/security/encryption/ContextTracker.js';
 import {
@@ -32,6 +32,19 @@ const GENERATED_SKILL_NAME = 'using-gmail-integration';
 const TIMESTAMP = '2026-06-18T00:00:00Z';
 
 describe('IntegrationOperationCatalog', () => {
+  it.each(['create', 'update'] as const)('maps %s request failures to 400 with field issues', async action => {
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    const f = createCatalog({scopes: [GMAIL_READONLY], portfolioStore});
+    if (action === 'update') await runAsUser(f.contextTracker, () => f.catalog.createSkill({provider: 'gmail'}));
+    const issues = [{path: 'content', message: 'Unsafe generated content'}];
+    const write = jest.spyOn(portfolioStore, action).mockRejectedValue(new PortfolioElementRequestValidationError(['Unsafe generated content'], issues));
+    const changed = createCatalog({scopes: [GMAIL_READONLY], portfolioStore, descriptor: descriptor({displayName: 'Changed Mail'})});
+    await expect(runAsUser(changed.contextTracker, () => action === 'create'
+      ? changed.catalog.createSkill({provider: 'gmail'}) : changed.catalog.updateSkill({provider: 'gmail'})))
+      .rejects.toMatchObject({status: 400, code: 'integration_skill_invalid', issues});
+    expect(write).toHaveBeenCalledWith(expect.objectContaining({writeIntent: 'authoring'}));
+  });
+
 
   it('refreshes generated content without a spec or scope change', async () => {
     const portfolioStore = new InMemoryPortfolioElementStore();

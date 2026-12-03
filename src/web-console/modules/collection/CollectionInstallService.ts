@@ -1,3 +1,4 @@
+import { PortfolioElementRequestValidationError } from '../../stores/IPortfolioElementStore.js';
 import type {
   ConsoleHandlerResult,
   ConsoleRequest,
@@ -120,7 +121,7 @@ export class CollectionInstallService {
 
     try {
       store.assertOperationBinding?.();
-      const record = await store.create({
+      const record = await store.create({ writeIntent: 'authoring',
         userId: auth.userId,
         type,
         name: validated.name,
@@ -140,6 +141,9 @@ export class CollectionInstallService {
       return result;
     } catch (error) {
       store.assertOperationBinding?.();
+      if (error instanceof PortfolioElementRequestValidationError) {
+        return requestValidationProblem(error);
+      }
       if (error instanceof PortfolioElementAlreadyExistsError) {
         return problem(409, 'portfolio_element_exists', 'Conflict',
           'A portfolio element with that name already exists.');
@@ -170,7 +174,13 @@ function collectionPathFromBody(body: unknown):
   return { kind: 'valid', value: path };
 }
 
+function requestValidationProblem(error: PortfolioElementRequestValidationError): ConsoleHandlerResult {
+  return {status: 422, body: {type: 'about:blank', title: 'Unprocessable element', status: 422,
+    code: 'collection_element_invalid', detail: error.message, issues: error.issues}};
+}
+
 function classifyFetchError(error: unknown): ConsoleHandlerResult {
+  if (error instanceof PortfolioElementRequestValidationError) return requestValidationProblem(error);
   // Typed classification first — stable against message rewording, and
   // cause-chain-aware so a typed error survives the GitHub client's McpError
   // wrapper. The installer/GitHub client throw CollectionErrors for their own

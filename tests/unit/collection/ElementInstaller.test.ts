@@ -86,6 +86,7 @@ describe('ElementInstaller - Source Priority Support (Issue #1447)', () => {
     // The owning manager certifies local existence; the index is never consulted for it.
     localManager = { findByName: jest.fn<(name: string) => Promise<unknown>>().mockResolvedValue(undefined) };
     managerLookup = { managerFor: jest.fn((type: ElementType) => ({ ...localManager,
+      validateDefinitionRequest: async () => {},
       findForUpdate: jest.fn<() => Promise<undefined>>().mockResolvedValue(undefined),
       writeDefinitionContent: async (content: string, write: { path: string }) => {
         try { await fs.writeFile(path.join(testPortfolioDir, type, write.path), content, { flag: 'wx' }); }

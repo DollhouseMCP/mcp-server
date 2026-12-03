@@ -50,8 +50,11 @@ describe('editElement name assignment', () => {
     const dir: string = manager['elementDir'];
     await mkdir(dir, { recursive: true });
     await creators[type]();
-    const edited = await editElement(context(), { name: type === 'agents' ? 'edit-me' : 'Edit Me', type, input: { name: RAW } });
-    const text = (edited as { content: Array<{ text: string }> }).content.map(part => part.text).join('\n');
+    const edited = await editElement(context(), { name: type === 'agents' ? 'edit-me' : 'Edit Me', type, input: { name: RAW } }).then(
+      () => undefined, (cause: unknown) => cause,
+    );
+    expect(edited).toMatchObject({code:'element_request_invalid',issues:[expect.objectContaining({path:'name'})]});
+    const text = (edited as Error).message;
     expect(text).toContain('Renaming through edit is not supported');
     expect(text).toContain(CANONICAL);
     expect(text).not.toContain(RAW.trim());

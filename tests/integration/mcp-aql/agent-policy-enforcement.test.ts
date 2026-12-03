@@ -872,7 +872,8 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
 
   describe('Malformed gatekeeper policy validation', () => {
     it('should reject agent creation with invalid gatekeeper policy type', async () => {
-      const result = await agentManager.create(
+      const save = jest.spyOn(agentManager, 'save');
+      await expect(agentManager.create(
         'bad-policy-agent',
         'Agent with invalid gatekeeper',
         '# Test Agent\n\ngoal: Execute test tasks\nsteps:\n  - Complete the task',
@@ -883,12 +884,16 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
           },
           gatekeeper: 'not-an-object',  // Invalid: should be an object
         } as any
-      );
-      expect(result.success).toBe(false);
+      )).rejects.toMatchObject({code: 'element_request_invalid', message: expect.stringContaining('must be an object'),
+        issues: expect.arrayContaining([expect.objectContaining({path: expect.any(String), message: expect.stringContaining('must be an object')})])});
+      expect(save).not.toHaveBeenCalled();
+      expect(await agentManager.findForUpdate('bad-policy-agent')).toBeUndefined();
+      save.mockRestore();
     });
 
     it('should reject agent creation with non-array deny list', async () => {
-      const result = await agentManager.create(
+      const save = jest.spyOn(agentManager, 'save');
+      await expect(agentManager.create(
         'bad-deny-agent',
         'Agent with invalid deny list',
         '# Test Agent\n\ngoal: Execute test tasks\nsteps:\n  - Complete the task',
@@ -899,8 +904,11 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
           },
           gatekeeper: { deny: 'delete_element' },  // Invalid: should be an array
         } as any
-      );
-      expect(result.success).toBe(false);
+      )).rejects.toMatchObject({code: 'element_request_invalid', message: expect.stringContaining('deny must be an array'),
+        issues: expect.arrayContaining([expect.objectContaining({path: expect.any(String), message: expect.stringContaining('deny must be an array')})])});
+      expect(save).not.toHaveBeenCalled();
+      expect(await agentManager.findForUpdate('bad-deny-agent')).toBeUndefined();
+      save.mockRestore();
     });
   });
 });

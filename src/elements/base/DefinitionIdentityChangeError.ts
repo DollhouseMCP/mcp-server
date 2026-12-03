@@ -7,3 +7,8 @@ export class DefinitionIdentityChangeError extends Error {
     this.name = 'DefinitionIdentityChangeError';
   }
 }
+
+/** Both request preflight and publication require the exact observed authored name. */
+export function assertDefinitionIdentity(expectedName: string, incomingName: string): void {
+  if (incomingName !== expectedName) throw new DefinitionIdentityChangeError(expectedName, incomingName);
+}

@@ -217,8 +217,12 @@ export class ContextTracker {
    * Dispose of the context tracker and clean up resources
    * Implements cleanup for proper DI lifecycle management
    */
-  async dispose(): Promise<void> {
-    this.clearContext();
-    logger.debug('ContextTracker disposed');
+  dispose(): Promise<void> {
+    // Preserve immediate cleanup and the Promise rejection contract.
+    return new Promise<void>(resolve => {
+      this.storage.disable();
+      logger.debug('ContextTracker disposed');
+      resolve();
+    });
   }
 }

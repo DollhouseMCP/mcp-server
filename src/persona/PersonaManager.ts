@@ -1010,7 +1010,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     const effectiveContent = instructions.trim() ? content : '';
 
     // Use specialized validator for initial validation
-    const validationResult = await this.validator.validateCreate({
+    const validationResult = await this.validateAuthoredCreate(data, {
       name,
       description,
       content: effectiveInstructions
@@ -1055,6 +1055,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     persona.unique_id = metadata.unique_id ?? validatedInputs.uniqueId;
     persona.id = persona.unique_id;
 
+    await this.validatePreparedRequest(persona, persona.filename, 'metadata.');
     await super.save(persona, persona.filename);
     // Note: reload() intentionally NOT called here (Issue #491).
     // save() already caches the element correctly. reload() would clear the
@@ -1380,7 +1381,8 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     this.initializePathValidator();
 
     const personasMap = await this.getAllPersonas();
-    const result = await this.personaImporter.importPersona(source, personasMap, overwrite);
+    const result = await this.personaImporter.importPersona(source, personasMap, overwrite, (raw, shadowed) =>
+      this.validateDefinitionRequest(raw, {kind: 'create'}, 'authoring', undefined, shadowed ? [shadowed] : []));
     if (result.success && result.persona) {
       // Convert legacy PersonaMetadata to PersonaElementMetadata
       const elementMetadata = this.toPersonaElementMetadata(result.persona.metadata);

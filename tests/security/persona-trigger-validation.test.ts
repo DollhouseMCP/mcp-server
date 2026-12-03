@@ -129,17 +129,14 @@ describe('PersonaManager - Trigger Validation Security', () => {
       expect(persona.metadata.triggers).toBeUndefined();
     });
 
-    it('should reject triggers with injection patterns', async () => {
-      const persona = await personaManager.create({
+    it('should refuse the request when triggers contain injection patterns', async () => {
+      await expect(personaManager.create({
         name: 'Test Persona',
         description: 'A test persona',
         instructions: 'Test instructions',
         triggers: ['$(evil)', '`malicious`', '${code}']
-      });
-
-      expect(persona).toBeDefined();
-      // All malicious triggers should be rejected
-      expect(persona.metadata.triggers).toBeUndefined();
+      })).rejects.toMatchObject({code: 'element_request_invalid',
+        issues: expect.arrayContaining([expect.objectContaining({path: 'triggers[0]'})])});
     });
   });
 
@@ -246,19 +243,14 @@ describe('PersonaManager - Trigger Validation Security', () => {
   });
 
   describe('Trigger Sanitization', () => {
-    it('should sanitize triggers with dangerous content', async () => {
-      const persona = await personaManager.create({
+    it('should refuse dangerous triggers instead of filtering them', async () => {
+      await expect(personaManager.create({
         name: 'Test Persona',
         description: 'A test persona',
         instructions: 'Test instructions',
         triggers: ['<script>alert(1)</script>', 'normal-trigger']
-      });
-
-      expect(persona).toBeDefined();
-      // Script tag should be sanitized/rejected
-      const triggers = persona.metadata.triggers || [];
-      expect(triggers.some(t => t.includes('<script>'))).toBe(false);
-      expect(triggers).toContain('normal-trigger');
+      })).rejects.toMatchObject({code: 'element_request_invalid',
+        issues: expect.arrayContaining([expect.objectContaining({path: 'triggers[0]'})])});
     });
   });
 

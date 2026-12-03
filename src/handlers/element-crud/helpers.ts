@@ -1,3 +1,9 @@
+import { collectGatekeeperAuthoringIssues } from '../../services/validation/GenericElementValidator.js';
+import {ensembleMemberTypeIssues} from '../../elements/ensembles/ensembleConfiguration.js';
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { ValidationError } from '../../security/errors.js';
+import { resolveElementTypes } from '../../utils/elementTypeResolver.js';
+import { AGENT_KNOWN_METADATA_FIELDS } from '../../elements/agents/agentFields.js';
 /**
  * FIX: DMCP-SEC-006 - Security audit suppression
  * This file contains only helper utilities for element operations.
@@ -15,7 +21,7 @@ import {
   ALL_ELEMENT_TYPES,
   formatElementTypesList as sharedFormatElementTypesList,
 } from '../../utils/elementTypeNormalization.js';
-import { parseElementPolicy, analyzePatternSyntax, getGatekeeperAuthoringErrors } from '../mcp-aql/policies/ElementPolicies.js';
+import { parseElementPolicy, analyzePatternSyntax } from '../mcp-aql/policies/ElementPolicies.js';
 import { findPatternConflicts } from '../../utils/patternMatcher.js';
 
 export function sanitizeMetadata(metadata: Record<string, any> | undefined): Record<string, any> {
@@ -67,11 +73,15 @@ function sanitizeMetadataObject(metadata: Record<string, any>, removedKeys: stri
  * The same budget applies across all nested description fields, preventing several
  * individually valid fields from collectively exceeding the frontmatter limit.
  */
-export function findOversizedDescriptionFields(
+export function findOversizedDescriptionFields(value: unknown, path = 'input', maxLength = SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH): string[] {
+  return findOversizedDescriptionIssues(value, path, maxLength).map(issue => issue.message);
+}
+
+export function findOversizedDescriptionIssues(
   value: unknown,
   path = 'input',
   maxLength = SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH
-): string[] {
+): {path: string; message: string}[] {
   const descriptions: Array<{ readonly path: string; readonly length: number }> = [];
   const seen = new WeakSet<object>();
 
@@ -104,37 +114,24 @@ export function findOversizedDescriptionFields(
 
   const errors = descriptions
     .filter(description => description.length > maxLength)
-    .map(description =>
-      `${description.path} exceeds maximum description length of ${maxLength} characters (frontmatter overhead reserved)`
-    );
+    .map(description => ({path:description.path,
+      message:`${description.path} exceeds maximum description length of ${maxLength} characters (frontmatter overhead reserved)`
+    }));
   const aggregateLength = descriptions.reduce((total, description) => total + description.length, 0);
   if (descriptions.length > 1 && aggregateLength > maxLength) {
-    errors.push(
+    errors.push({path, message:
       `${path} description fields total ${aggregateLength} characters, exceeding the aggregate ` +
       `frontmatter description budget of ${maxLength} characters`
-    );
+    });
   }
 
   return errors;
 }
 
-function asMetadataRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
+export { collectGatekeeperAuthoringIssues } from '../../services/validation/GenericElementValidator.js';
 
-export function collectGatekeeperAuthoringErrors(
-  input: Record<string, unknown> | undefined,
-  metadata?: unknown
-): string[] {
-  const normalizeGatekeeperError = (error: string): string =>
-    error.replace(/^Invalid gatekeeper policy:\s*/, '').trim();
-
-  return [...new Set([
-    ...getGatekeeperAuthoringErrors(input),
-    ...getGatekeeperAuthoringErrors(asMetadataRecord(metadata)),
-  ].map(normalizeGatekeeperError))];
+export function collectGatekeeperAuthoringErrors(input: Record<string, unknown> | undefined, metadata?: unknown): string[] {
+  return [...new Set(collectGatekeeperAuthoringIssues(input, metadata).map(issue => issue.message))];
 }
 
 export function formatGatekeeperValidationMessage(errors: string[]): string {
@@ -245,23 +242,7 @@ export const KNOWN_METADATA_PROPERTIES: Record<ElementType, Set<string>> = {
     'variables', 'template', 'category', 'outputFormat', 'output_format',
     'content', 'instructions', 'format', 'schema'
   ]),
-  [ElementType.AGENT]: new Set([
-    // Common metadata
-    'name', 'description', 'author', 'version', 'tags', 'created', 'modified',
-    // Gatekeeper policy (all element types)
-    'gatekeeper',
-    // Agent V1 fields (legacy, still supported)
-    'goals', 'constraints', 'capabilities', 'triggers', 'state', 'actions',
-    'decisionFramework', 'decision_framework', 'skills',
-    // Agent V2 fields (v2.0.0 Agentic Loop Redesign)
-    'goal', 'activates', 'tools', 'systemPrompt', 'system_prompt',
-    'autonomy', 'resilience', 'successCriteria', 'success_criteria',
-    // Issue #585: Body content fields (stored in extensions.instructions)
-    'content', 'instructions',
-    // V1 backward compatibility
-    'specializations', 'riskTolerance', 'risk_tolerance',
-    'learningEnabled', 'learning_enabled', 'maxConcurrentGoals', 'max_concurrent_goals'
-  ]),
+  [ElementType.AGENT]: new Set(AGENT_KNOWN_METADATA_FIELDS),
   [ElementType.MEMORY]: new Set([
     // Common metadata
     'name', 'description', 'author', 'version', 'tags', 'created', 'modified',
@@ -564,4 +545,37 @@ export async function resolveElementByName<T extends ElementWithOptionalName>(
     return undefined;
   }
   return manager.findByName(name);
+}
+
+/** Preserve description diagnostics while exposing request-relative paths. */
+export function findRequestDescriptionIssues(value: unknown): {path: string; message: string}[] {
+  return findOversizedDescriptionIssues(value).map(issue => ({...issue, path:issue.path.replace(/^input(?:\.|(?=\[))/, '')}));
+}
+
+/** Only the resolver's explicit caller-name refusal is a request error. */
+export async function resolveRequestElementTypes(
+  elements: Parameters<typeof resolveElementTypes>[0], context: Parameters<typeof resolveElementTypes>[1], paths: readonly string[],
+): ReturnType<typeof resolveElementTypes> {
+  assertRequestMemberTypes(elements, paths);
+  try {
+    const resolution = await resolveElementTypes(elements, context);
+    if (resolution.notFound.length || resolution.ambiguous.length) {
+      const message = `Cannot infer ensemble member types. Provide element_type for: ${[
+        ...resolution.notFound, ...resolution.ambiguous.map(member => member.element_name),
+      ].join(', ')}`;
+      throw new ElementRequestValidationError([message], paths.map(path => ({path, message})));
+    }
+    return resolution;
+  } catch (cause) {
+    if (!(cause instanceof ValidationError)) throw cause;
+    throw new ElementRequestValidationError([cause.message], paths.map(path => ({path, message:cause.message})));
+  }
+}
+
+/** Attribute shared member-shape diagnostics to each supplied elements location. */
+export function assertRequestMemberTypes(elements: unknown, paths: readonly string[]): void {
+  const issues = ensembleMemberTypeIssues(elements).flatMap(issue => paths.map(path => ({
+    ...issue, path: `${path}${issue.path.slice('elements'.length)}`,
+  })));
+  if (issues.length) throw new ElementRequestValidationError(issues.map(issue => issue.message), issues);
 }

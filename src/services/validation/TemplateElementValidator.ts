@@ -16,12 +16,16 @@ import { MetadataService } from '../MetadataService.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 
 const VALID_OUTPUT_FORMATS = ['text', 'markdown', 'json', 'yaml', 'html', 'xml'];
-const VARIABLE_PLACEHOLDER_REGEX = /\{\{[^}]+\}\}/g;
 // Issue #705: Module-level constants so regex objects are compiled once, not per validation call
 const SECTION_DETECTION_REGEX = /<(?:template|style|script)>[\s\S]*?<\/(?:template|style|script)>/i;
 const TEMPLATE_SECTION_EXTRACT_REGEX = /<template>([\s\S]*?)<\/template>/i;
 
 export class TemplateElementValidator extends GenericElementValidator {
+  protected override readonly typeControlFields = ['output_format', 'variables.[].name', 'variables.[].type'];
+  protected override readonly typeFieldAliases = {
+    "outputFormat": "output_format"
+};
+
   constructor(
     validationService: ValidationService,
     triggerValidationService: TriggerValidationService,
@@ -39,8 +43,6 @@ export class TemplateElementValidator extends GenericElementValidator {
   ): Promise<ValidationResult> {
     // First run generic validation
     const baseResult = await super.validateCreate(data, options);
-    const errors = [...baseResult.errors];
-    const warnings = [...baseResult.warnings];
     const suggestions = [...(baseResult.suggestions || [])];
 
     if (!data || typeof data !== 'object') {
@@ -49,44 +51,34 @@ export class TemplateElementValidator extends GenericElementValidator {
 
     const record = data as Record<string, unknown>;
 
-    // Validate output format if present
-    if (record.output_format !== undefined) {
-      const formatResult = this.validateOutputFormat(record.output_format);
-      if (!formatResult.isValid) {
-        errors.push(...formatResult.errors);
-      }
-      warnings.push(...formatResult.warnings);
-    }
-
-    // Validate template syntax in content
-    if (record.content && typeof record.content === 'string') {
-      const syntaxResult = this.validateTemplateSyntax(record.content);
-      if (!syntaxResult.isValid) {
-        errors.push(...syntaxResult.errors);
-      }
-      warnings.push(...syntaxResult.warnings);
-    }
-
-    // Validate variables if present
-    if (record.variables !== undefined) {
-      const varsResult = this.validateVariables(record.variables);
-      if (!varsResult.isValid) {
-        errors.push(...varsResult.errors);
-      }
-      warnings.push(...varsResult.warnings);
-    }
-
     // Additional template-specific suggestions
     if (!record.output_format) {
       suggestions.push('Consider specifying an output_format (text, markdown, json, etc.)');
     }
 
-    return {
-      isValid: errors.length === 0,
-      errors,
-      warnings,
-      suggestions: suggestions.length > 0 ? suggestions : undefined
-    };
+    baseResult.suggestions = suggestions.length ? suggestions : undefined;
+    return baseResult;
+  }
+
+  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[]): void {
+    // Validate output format if present
+    if (record.output_format !== undefined) {
+      const formatResult = this.validateOutputFormat(record.output_format);
+      this.appendValidationResult(formatResult, errors, warnings);
+    }
+
+    // Validate template syntax in content
+    if (record.content && typeof record.content === 'string') {
+      const syntaxResult = this.validateTemplateSyntax(record.content);
+      this.appendValidationResult(syntaxResult, errors, warnings);
+    }
+
+    // Validate variables if present
+    if (record.variables !== undefined) {
+      const varsResult = this.validateVariables(record.variables);
+      this.appendValidationResult(varsResult, errors, warnings);
+    }
+
   }
 
   /**
@@ -129,11 +121,11 @@ export class TemplateElementValidator extends GenericElementValidator {
     // Uses module-level constants so regex objects are compiled once, not per validation call.
     const hasSections = SECTION_DETECTION_REGEX.test(content);
     const templateMatch = hasSections ? TEMPLATE_SECTION_EXTRACT_REGEX.exec(content) : null;
-    const checkContent = hasSections ? (templateMatch ? templateMatch[1] : '') : content;
+    const sectionContent = templateMatch ? templateMatch[1] : '';
+    const checkContent = hasSections ? sectionContent : content;
 
     // Find all variable placeholders
-    const placeholders = checkContent.match(VARIABLE_PLACEHOLDER_REGEX) || [];
-    const uniquePlaceholders = new Set(placeholders);
+    const uniquePlaceholders = this.findVariablePlaceholders(checkContent);
 
     if (uniquePlaceholders.size > 0) {
       // Check for unbalanced braces
@@ -155,6 +147,25 @@ export class TemplateElementValidator extends GenericElementValidator {
       errors: [],
       warnings
     };
+  }
+
+  /** Scan once: a failed closing brace cannot belong to a later placeholder. */
+  private findVariablePlaceholders(content: string): Set<string> {
+    const placeholders = new Set<string>();
+    let cursor = 0;
+    while (cursor < content.length) {
+      const start = content.indexOf('{{', cursor);
+      if (start < 0) break;
+      const close = content.indexOf('}', start + 2);
+      if (close < 0) break;
+      if (close > start + 2 && content[close + 1] === '}') {
+        placeholders.add(content.slice(start, close + 2));
+        cursor = close + 2;
+      } else {
+        cursor = close + 1;
+      }
+    }
+    return placeholders;
   }
 
   /**
@@ -217,7 +228,7 @@ export class TemplateElementValidator extends GenericElementValidator {
         ]);
       }
 
-      if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(decl.name)) {
+      if (!/^[a-zA-Z_]\w*$/.test(decl.name)) {
         return ValidatorHelpers.fail([`Invalid variable name '${decl.name}' - must be alphanumeric with underscores`]);
       }
     }
@@ -244,7 +255,7 @@ export class TemplateElementValidator extends GenericElementValidator {
 
     // Validate each variable name
     for (const [key, value] of Object.entries(vars)) {
-      if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key)) {
+      if (!/^[a-zA-Z_]\w*$/.test(key)) {
         return ValidatorHelpers.fail([`Invalid variable name '${key}' - must be alphanumeric with underscores`]);
       }
 

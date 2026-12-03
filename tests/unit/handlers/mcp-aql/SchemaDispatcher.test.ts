@@ -348,7 +348,8 @@ describe('SchemaDispatcher', () => {
           elementName: 'TestPersona',
           elementType: 'persona',
           description: 'A test persona',
-        })
+        }),
+        'typed'
       );
     });
 
@@ -366,7 +367,8 @@ describe('SchemaDispatcher', () => {
           elementName: 'TestSkill',
           elementType: 'skill',
           description: 'A test skill',
-        })
+        }),
+        'typed'
       );
     });
 
@@ -382,7 +384,8 @@ describe('SchemaDispatcher', () => {
       expect(mockElementCRUD.createElement).toHaveBeenCalledWith(
         expect.objectContaining({
           elementType: 'persona',
-        })
+        }),
+        'typed'
       );
     });
 
@@ -423,7 +426,7 @@ describe('SchemaDispatcher', () => {
           elementName: 'MyPersona',
           elementType: 'persona',
           input: { description: 'Updated description' },
-        })
+        }), 'typed'
       );
     });
 
@@ -447,7 +450,8 @@ describe('SchemaDispatcher', () => {
           metadata: {
             variables: [{ name: 'name', type: 'string', required: true }],
           },
-        })
+        }),
+        'typed'
       );
     });
 
@@ -468,14 +472,16 @@ describe('SchemaDispatcher', () => {
         expect.objectContaining({
           elementName: 'RenderTemplate',
           elementType: 'template',
-        })
+        }),
+        'typed'
       );
       expect(mockElementCRUD.createElement).not.toHaveBeenCalledWith(
         expect.objectContaining({
           metadata: expect.objectContaining({
             variables: 'name',
           }),
-        })
+        }),
+        'typed'
       );
     });
 
@@ -588,7 +594,7 @@ describe('SchemaDispatcher', () => {
         content: 'Imported content',
         instructions: undefined,
         metadata: undefined,
-      });
+      }, 'typed');
     });
 
     it('rejects an existing imported element when overwrite is false', async () => {
@@ -794,7 +800,8 @@ describe('SchemaDispatcher', () => {
           metadata: expect.objectContaining({
             systemPrompt: 'You are a helpful assistant.',
           }),
-        })
+        }),
+        'typed'
       );
     });
 
@@ -817,7 +824,8 @@ describe('SchemaDispatcher', () => {
           metadata: expect.objectContaining({
             systemPrompt: 'You are a snake_case assistant.',
           }),
-        })
+        }),
+        'typed'
       );
     });
 
@@ -845,7 +853,8 @@ describe('SchemaDispatcher', () => {
           metadata: expect.objectContaining({
             goal,
           }),
-        })
+        }),
+        'typed'
       );
     });
 
@@ -873,7 +882,8 @@ describe('SchemaDispatcher', () => {
           metadata: expect.objectContaining({
             activates,
           }),
-        })
+        }),
+        'typed'
       );
     });
 
@@ -901,7 +911,8 @@ describe('SchemaDispatcher', () => {
           metadata: expect.objectContaining({
             tools,
           }),
-        })
+        }),
+        'typed'
       );
     });
 
@@ -929,7 +940,8 @@ describe('SchemaDispatcher', () => {
           metadata: expect.objectContaining({
             autonomy,
           }),
-        })
+        }),
+        'typed'
       );
     });
 
@@ -958,7 +970,8 @@ describe('SchemaDispatcher', () => {
           elementName: 'CompleteAgent',
           elementType: 'agent',
           metadata: expect.objectContaining(v2Fields),
-        })
+        }),
+        'typed'
       );
     });
 
@@ -983,7 +996,8 @@ describe('SchemaDispatcher', () => {
           metadata: expect.objectContaining({
             systemPrompt: 'Metadata prompt',
           }),
-        })
+        }),
+        'typed'
       );
     });
 
@@ -1005,7 +1019,8 @@ describe('SchemaDispatcher', () => {
           metadata: expect.objectContaining({
             systemPrompt: 'Should not be merged',
           }),
-        })
+        }),
+        'typed'
       );
     });
   });

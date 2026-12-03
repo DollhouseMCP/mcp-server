@@ -11,7 +11,7 @@ import type { ElementManagerLookup } from '../../../src/elements/ElementManagerL
 
 /** Every type's manager certifies the requested name absent. */
 function absentManagerLookup(directory = TEST_PORTFOLIO_DIR): ElementManagerLookup {
-  return { managerFor: () => ({ findByName: async () => undefined,
+  return { managerFor: () => ({ validateDefinitionRequest: async () => {}, findByName: async () => undefined,
     writeDefinitionContent: async (content: string, write: { path: string }) =>
       fs.writeFile(path.join(directory, write.path), content, { flag: 'wx' }),
   }) } as unknown as ElementManagerLookup;
