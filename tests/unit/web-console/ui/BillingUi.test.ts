@@ -144,31 +144,69 @@ afterAll(() => {
   }
 });
 
-describe('Billing tab visibility via console-meta billingEnabled', () => {
-  it('keeps Billing & Plan tab hidden when billingEnabled is false and reveals it when true', async () => {
-    const roleCatalog = { roles: [], capabilities: [], grants: {} };
+describe('Billing tab visibility via console-meta billingEnabled and route manifest', () => {
+  const roleCatalog = { roles: [], capabilities: [], grants: {} };
 
+  it('keeps Billing & Plan tab hidden when billingEnabled is false even if GET /me/billing is present', async () => {
     get.mockResolvedValueOnce({
       status: 200,
-      body: { apiVersion: 'v1', billingEnabled: false, routes: [{ method: 'GET', path: '/api/v1/me/sessions' }] },
+      body: {
+        apiVersion: 'v1',
+        billingEnabled: false,
+        routes: [
+          { method: 'GET', path: '/api/v1/me/sessions' },
+          { method: 'GET', path: '/api/v1/me/billing' },
+        ],
+      },
     });
     get.mockResolvedValueOnce({ status: 200, body: roleCatalog });
 
     const disabledMeta = await consoleMeta.loadConsoleMetadata();
     expect(disabledMeta.billingEnabled).toBe(false);
+    expect(disabledMeta.hasRoute('GET', '/me/billing')).toBe(true);
     appShell.configureAvailableTabs(disabledMeta);
     expect(document.querySelector<HTMLButtonElement>('[data-tab="connect"]')?.hidden).toBe(false);
     expect(document.querySelector<HTMLButtonElement>('[data-tab="billing"]')?.hidden).toBe(true);
+  });
 
+  it('keeps Billing & Plan tab hidden when billingEnabled is true but GET /me/billing is absent from the route manifest', async () => {
     get.mockResolvedValueOnce({
       status: 200,
-      body: { apiVersion: 'v1', billingEnabled: true, routes: [{ method: 'GET', path: '/api/v1/me/sessions' }] },
+      body: {
+        apiVersion: 'v1',
+        billingEnabled: true,
+        routes: [{ method: 'GET', path: '/api/v1/me/sessions' }],
+      },
     });
     get.mockResolvedValueOnce({ status: 200, body: roleCatalog });
 
-    const enabledMeta = await consoleMeta.loadConsoleMetadata();
-    expect(enabledMeta.billingEnabled).toBe(true);
-    appShell.configureAvailableTabs(enabledMeta);
+    const enabledWithoutRouteMeta = await consoleMeta.loadConsoleMetadata();
+    expect(enabledWithoutRouteMeta.billingEnabled).toBe(true);
+    expect(enabledWithoutRouteMeta.hasRoute('GET', '/me/billing')).toBe(false);
+    appShell.configureAvailableTabs(enabledWithoutRouteMeta);
+    expect(document.querySelector<HTMLButtonElement>('[data-tab="connect"]')?.hidden).toBe(false);
+    expect(document.querySelector<HTMLButtonElement>('[data-tab="billing"]')?.hidden).toBe(true);
+  });
+
+  it('reveals Billing & Plan tab when billingEnabled is true and GET /me/billing is present in the route manifest', async () => {
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: {
+        apiVersion: 'v1',
+        billingEnabled: true,
+        routes: [
+          { method: 'GET', path: '/api/v1/me/sessions' },
+          { method: 'GET', path: '/api/v1/me/billing' },
+        ],
+      },
+    });
+    get.mockResolvedValueOnce({ status: 200, body: roleCatalog });
+
+    const enabledWithRouteMeta = await consoleMeta.loadConsoleMetadata();
+    expect(enabledWithRouteMeta.billingEnabled).toBe(true);
+    expect(enabledWithRouteMeta.hasRoute('GET', '/me/billing')).toBe(true);
+    appShell.configureAvailableTabs(enabledWithRouteMeta);
+    expect(document.querySelector<HTMLButtonElement>('[data-tab="connect"]')?.hidden).toBe(false);
     expect(document.querySelector<HTMLButtonElement>('[data-tab="billing"]')?.hidden).toBe(false);
   });
 });

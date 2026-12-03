@@ -76,7 +76,7 @@ const TAB_MODULES = {
   },
   billing: {
     load: () => import('./billing.js'),
-    requiredRoutes: [],
+    requiredRoutes: [['GET', '/me/billing']],
     requiresBillingEnabled: true,
   },
   users: {
