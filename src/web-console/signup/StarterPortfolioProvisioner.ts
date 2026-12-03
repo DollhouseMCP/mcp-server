@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
+import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import type { DatabaseInstance } from '../../database/connection.js';
 import { withUserContext } from '../../database/rls.js';
@@ -43,7 +44,7 @@ export interface PostgresStarterPortfolioProvisionerOptions {
   readonly db: DatabaseInstance;
   readonly loadStarterElements?: () => Promise<readonly StarterElementContent[]>;
   readonly specs?: readonly StarterElementSpec[];
-  readonly resourceLocator?: Pick<PackageResourceLocator, 'locate'>;
+  readonly resourceLocator?: Pick<PackageResourceLocator, 'locate' | 'getPackageRoot'>;
 }
 
 /**
@@ -134,12 +135,17 @@ export class PostgresStarterPortfolioProvisioner implements IStarterPortfolioPro
 
 export async function loadBundledStarterElements(
   specs: readonly StarterElementSpec[] = DEFAULT_STARTER_ELEMENT_SPECS,
-  locator: Pick<PackageResourceLocator, 'locate'> = new PackageResourceLocator(),
+  locator: Pick<PackageResourceLocator, 'locate' | 'getPackageRoot'> = new PackageResourceLocator(),
 ): Promise<StarterElementContent[]> {
   const loaded: StarterElementContent[] = [];
+  const packageRoot = locator.getPackageRoot();
   for (const spec of specs) {
     try {
-      const locatedPath = await locator.locate(spec.relativePath);
+      // Bundled `data/` assets ship at the package root (alongside package.json),
+      // outside `src/` and `dist/`. Check package root first with strict containment,
+      // then fall back to locator.locate() for tree-relative or custom locators.
+      const locatedPath = await locatePackageRootAsset(packageRoot, spec.relativePath)
+        ?? await locator.locate(spec.relativePath);
       if (!locatedPath) {
         logger.warn('[StarterPortfolioProvisioner] Starter element asset not found; skipping', {
           elementType: spec.elementType,
@@ -162,6 +168,28 @@ export async function loadBundledStarterElements(
     }
   }
   return loaded;
+}
+
+async function locatePackageRootAsset(
+  packageRoot: string,
+  relativePath: string,
+): Promise<string | null> {
+  if (!relativePath || path.isAbsolute(relativePath)) return null;
+  const resolvedRoot = path.resolve(packageRoot);
+  const candidate = path.resolve(resolvedRoot, relativePath);
+  const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+  if (candidate === resolvedRoot || !candidate.startsWith(prefix)) return null;
+  try {
+    const [realRoot, realCandidate] = await Promise.all([
+      realpath(resolvedRoot),
+      realpath(candidate),
+    ]);
+    const realPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+    if (realCandidate === realRoot || !realCandidate.startsWith(realPrefix)) return null;
+    return realCandidate;
+  } catch {
+    return null;
+  }
 }
 
 function extractBodyContent(rawContent: string): string | null {

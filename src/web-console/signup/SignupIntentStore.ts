@@ -7,6 +7,8 @@ import type { SignupDeepLinkParams } from './SignupQueryParams.js';
 export const SIGNUP_INTENT_MODEL = 'SelfSignupIntent';
 export const SIGNUP_INTENT_CONSUMED_MODEL = 'SelfSignupIntentConsumed';
 export const SIGNUP_INTERACTION_BINDING_MODEL = 'SelfSignupInteractionBinding';
+export const SIGNUP_INTENT_CLAIMED_INTERACTION_MODEL = 'SelfSignupIntentClaimedInteraction';
+export const SIGNUP_INTENT_CLAIMED_SUBJECT_MODEL = 'SelfSignupIntentClaimedSubject';
 export const SIGNUP_INTENT_TTL_SECONDS = 15 * 60; // 15 minutes (matches magic-link TTL)
 export const SIGNUP_INTERACTION_BINDING_TTL_SECONDS = 15 * 60;
 
@@ -84,24 +86,76 @@ export async function readSignupIntentFromCookie(
   return { intentHash, intent };
 }
 
-/** Bind an active OIDC interaction uid to the verified signup intent hash. */
+/**
+ * Atomically claim a signup intent for at most ONE OIDC interaction.
+ *
+ * Returns `true` when this interaction wins the claim or retries its own
+ * existing claim; returns `false` if the intent was already claimed by a
+ * different interaction so one Turnstile token can never authorize multiple
+ * authentication interactions.
+ */
 export async function bindSignupIntentToInteraction(
   storage: IAuthStorageLayer,
   interactionId: string,
   intentHash: string,
-): Promise<void> {
+): Promise<boolean> {
+  const claimed = await storage.genericInsertIfAbsent(
+    SIGNUP_INTENT_CLAIMED_INTERACTION_MODEL,
+    intentHash,
+    { interactionId },
+    SIGNUP_INTENT_TTL_SECONDS,
+  );
+  if (!claimed) {
+    const existing = await storage.genericGet(
+      SIGNUP_INTENT_CLAIMED_INTERACTION_MODEL,
+      intentHash,
+    ) as { interactionId?: unknown } | null;
+    if (
+      typeof existing?.interactionId !== 'string'
+      || !constantTimeEquals(existing.interactionId, interactionId)
+    ) {
+      return false;
+    }
+  }
   await storage.genericSet(
     SIGNUP_INTERACTION_BINDING_MODEL,
     interactionId,
     { intentHash },
     SIGNUP_INTERACTION_BINDING_TTL_SECONDS,
   );
+  return true;
+}
+
+/**
+ * Atomically claim a signup intent for at most ONE authenticated subject (`sub`)
+ * before account provisioning. Permits idempotent retries for the exact same
+ * subject while blocking a second identity from reusing the same intent even
+ * within the same interaction or when the BFF callback is withheld.
+ */
+export async function claimSignupIntentForSubject(
+  storage: IAuthStorageLayer,
+  intentHash: string,
+  sub: string,
+): Promise<boolean> {
+  const claimed = await storage.genericInsertIfAbsent(
+    SIGNUP_INTENT_CLAIMED_SUBJECT_MODEL,
+    intentHash,
+    { sub },
+    SIGNUP_INTENT_TTL_SECONDS,
+  );
+  if (claimed) return true;
+
+  const existing = await storage.genericGet(
+    SIGNUP_INTENT_CLAIMED_SUBJECT_MODEL,
+    intentHash,
+  ) as { sub?: unknown } | null;
+  return typeof existing?.sub === 'string' && constantTimeEquals(existing.sub, sub);
 }
 
 /**
  * Verify that an auth callback (GitHub OAuth or Magic-Link POST) belongs to a
- * live, browser-bound signup intent for the expected provider (and email when
- * applicable).
+ * live, browser-bound signup intent exclusively claimed by this interaction
+ * for the expected provider (and email when applicable).
  */
 export async function verifySignupIntentForInteraction(
   cookieHeader: string | undefined,
@@ -119,6 +173,17 @@ export async function verifySignupIntentForInteraction(
     | { intentHash?: unknown }
     | null;
   if (typeof binding?.intentHash !== 'string' || !constantTimeEquals(binding.intentHash, resolved.intentHash)) {
+    return null;
+  }
+
+  const claimedInteraction = await storage.genericGet(
+    SIGNUP_INTENT_CLAIMED_INTERACTION_MODEL,
+    resolved.intentHash,
+  ) as { interactionId?: unknown } | null;
+  if (
+    typeof claimedInteraction?.interactionId !== 'string'
+    || !constantTimeEquals(claimedInteraction.interactionId, interactionId)
+  ) {
     return null;
   }
 

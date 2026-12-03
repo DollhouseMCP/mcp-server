@@ -196,7 +196,7 @@ export class PostgresSelfSignupBillingProvisioner implements ISelfSignupBillingP
   }
 
   private async grantReverseTrial(userId: string, now: Date): Promise<void> {
-    const sortedModules = [...this.trial.modules].sort();
+    const sortedModules = [...this.trial.modules].sort((a, b) => a.localeCompare(b));
     const codeHash = createHash('sha256')
       .update(`${REVERSE_TRIAL_CAMPAIGN_TAG}:${this.trial.tier}:${sortedModules.join(',')}:${this.trial.durationDays}`)
       .digest('hex');

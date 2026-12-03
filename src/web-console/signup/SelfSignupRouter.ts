@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import express, { type Request, type Response, type Router } from 'express';
 import type { IAuthStorageLayer } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
 import { normalizeIp } from '../../auth/embedded-as/rateLimit.js';
+import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { logger } from '../../utils/logger.js';
 import { CONSOLE_SIGNUP_INTENT_COOKIE, readCookie } from '../middleware/ConsoleCookies.js';
 import type { SelfSignupConfiguration, SelfSignupProvider } from './SelfSignupConfiguration.js';
@@ -67,7 +68,7 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
     const styleNonce = randomBytes(16).toString('base64url');
     res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce));
 
-    const parsed = parseSignupDeepLinkParams(req.query as Record<string, unknown>);
+    const parsed = parseSignupDeepLinkParams(normalizeRecordStrings(req.query as Record<string, unknown>));
     if (!parsed.ok) {
       sendSignupError(req, res, 400, 'invalid_signup_params', 'The signup link contains invalid parameters.', styleNonce);
       return;
@@ -187,7 +188,7 @@ async function handleSignupPost(
 
   // Merge query + body deep-link params (body wins for form hidden inputs),
   // validating strictly against allowlists and rejecting open-redirect probes.
-  const mergedParams: Record<string, unknown> = {
+  const mergedParams: Record<string, unknown> = normalizeRecordStrings({
     ...(req.query as Record<string, unknown>),
     ...(body.plan !== undefined ? { plan: body.plan } : {}),
     ...(body.interval !== undefined ? { interval: body.interval } : {}),
@@ -198,7 +199,7 @@ async function handleSignupPost(
     ...(body.return_to !== undefined ? { return_to: body.return_to } : {}),
     ...(body.next !== undefined ? { next: body.next } : {}),
     ...(body.url !== undefined ? { url: body.url } : {}),
-  };
+  });
   const parsedParams = parseSignupDeepLinkParams(mergedParams);
   if (!parsedParams.ok) {
     sendSignupError(req, res, 400, 'invalid_signup_params', 'The signup request contains invalid parameters.', styleNonce);
@@ -338,15 +339,29 @@ function isTosAccepted(value: unknown): boolean {
   return normalized === '1' || normalized === 'true' || normalized === 'on' || normalized === 'yes';
 }
 
+function normalizeUserString(value: string): string {
+  return UnicodeValidator.normalize(value).normalizedContent;
+}
+
+function normalizeRecordStrings(record: Record<string, unknown>): Record<string, unknown> {
+  const normalized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    normalized[key] = typeof value === 'string' ? normalizeUserString(value) : value;
+  }
+  return normalized;
+}
+
 function readBodyString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
+  const trimmed = normalizeUserString(value).trim();
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function readHeaderString(value: string | string[] | undefined): string | undefined {
   const first = Array.isArray(value) ? value[0] : value;
-  return typeof first === 'string' && first.trim().length > 0 ? first.trim() : undefined;
+  if (typeof first !== 'string') return undefined;
+  const trimmed = normalizeUserString(first).trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function constantTimeEquals(a: string, b: string): boolean {

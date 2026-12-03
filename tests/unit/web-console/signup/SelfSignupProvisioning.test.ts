@@ -8,6 +8,8 @@ import {
   type ISelfSignupBillingProvisioner,
 } from '../../../../src/web-console/signup/SelfSignupBillingProvisioner.js';
 import {
+  DEFAULT_STARTER_ELEMENT_SPECS,
+  loadBundledStarterElements,
   PostgresStarterPortfolioProvisioner,
   type IStarterPortfolioProvisioner,
 } from '../../../../src/web-console/signup/StarterPortfolioProvisioner.js';
@@ -126,6 +128,27 @@ describe('PostgresStarterPortfolioProvisioner (RLS-isolated starter portfolio)',
     expect(insertedElements.every(el => el.userId === USER_ID && el.visibility === 'private')).toBe(true);
     expect(insertedTags).toHaveLength(3);
     expect(insertedTags.every(tag => tag.userId === USER_ID)).toBe(true);
+  });
+
+  it('loads all default starter elements from package-root data/ directory on disk', async () => {
+    const loaded = await loadBundledStarterElements();
+    expect(loaded).toHaveLength(DEFAULT_STARTER_ELEMENT_SPECS.length);
+    for (const spec of DEFAULT_STARTER_ELEMENT_SPECS) {
+      const match = loaded.find(item => item.elementType === spec.elementType && item.name === spec.name);
+      expect(match).toBeDefined();
+      expect(match!.rawContent.trim().length).toBeGreaterThan(50);
+    }
+
+    // Also verify default PostgresStarterPortfolioProvisioner (no loadStarterElements override)
+    // inserts all 4 bundled elements into RLS-scoped storage.
+    const { db, insertedElements } = createMockRlsDatabase([]);
+    const defaultProvisioner = new PostgresStarterPortfolioProvisioner({ db });
+    const result = await defaultProvisioner.provisionForUser(USER_ID);
+    expect(result).toEqual({
+      provisionedCount: DEFAULT_STARTER_ELEMENT_SPECS.length,
+      skippedExisting: false,
+    });
+    expect(insertedElements).toHaveLength(DEFAULT_STARTER_ELEMENT_SPECS.length);
   });
 
   it('skips provisioning idempotently when the user already has elements', async () => {

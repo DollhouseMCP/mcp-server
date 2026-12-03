@@ -292,16 +292,18 @@ async function handleGet(
     if (resolvedIntent) {
       const matchedMethod = methods.find(m => m.id === resolvedIntent.intent.provider);
       if (matchedMethod) {
-        await bindSignupIntentToInteraction(storage, details.uid, resolvedIntent.intentHash);
-        await storage.genericSet(
-          METHOD_CHOICE_MODEL,
-          details.uid,
-          { methodId: matchedMethod.id },
-          METHOD_CHOICE_TTL_SECONDS,
-        );
-        method = matchedMethod;
-        if (resolvedIntent.intent.provider === 'magic-link' && resolvedIntent.intent.email) {
-          signupMagicLinkEmail = resolvedIntent.intent.email;
+        const claimed = await bindSignupIntentToInteraction(storage, details.uid, resolvedIntent.intentHash);
+        if (claimed) {
+          await storage.genericSet(
+            METHOD_CHOICE_MODEL,
+            details.uid,
+            { methodId: matchedMethod.id },
+            METHOD_CHOICE_TTL_SECONDS,
+          );
+          method = matchedMethod;
+          if (resolvedIntent.intent.provider === 'magic-link' && resolvedIntent.intent.email) {
+            signupMagicLinkEmail = resolvedIntent.intent.email;
+          }
         }
       }
     }

@@ -49,7 +49,10 @@ import {
   type SignInAllowlistAuthority,
 } from '../allowlistGate.js';
 import { normalizeIp } from '../rateLimit.js';
-import { verifySignupIntentForInteraction } from '../../../web-console/signup/SignupIntentStore.js';
+import {
+  claimSignupIntentForSubject,
+  verifySignupIntentForInteraction,
+} from '../../../web-console/signup/SignupIntentStore.js';
 
 const PROVIDER_NAME = 'magic-link' as const;
 const REQUEST_RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -262,19 +265,22 @@ export class MagicLinkMethod implements IAuthMethod {
             }
           }
 
-          const selfSignupVerified = this.options.selfSignupEnabled === true
-            ? Boolean(await verifySignupIntentForInteraction(
+          const verifiedIntent = this.options.selfSignupEnabled === true
+            ? await verifySignupIntentForInteraction(
               req.headers.cookie,
               verified.interactionId,
               PROVIDER_NAME,
               this.options.storage,
               { expectedEmail: verified.email },
-            ))
-            : false;
+            )
+            : null;
 
           // Cookie matched (or token has no interactionId — CLI-issued
           // case below). Now mark consumed; subsequent replays fail.
-          const consume = await this.consumeMagicLink(token, { selfSignupVerified });
+          const consume = await this.consumeMagicLink(token, {
+            selfSignupVerified: Boolean(verifiedIntent),
+            signupIntentHash: verifiedIntent?.intentHash,
+          });
           if (consume.kind === 'error') {
             res.status(400).type('html').send(renderMagicLinkError(consume.reason));
             return;
@@ -347,7 +353,7 @@ export class MagicLinkMethod implements IAuthMethod {
    */
   async consumeMagicLink(
     token: string,
-    options?: { readonly selfSignupVerified?: boolean },
+    options?: { readonly selfSignupVerified?: boolean; readonly signupIntentHash?: string },
   ): Promise<
     | { kind: 'ok'; interactionId: string | undefined; identity: AuthenticatedIdentity }
     | { kind: 'denied'; reason: string }
@@ -383,6 +389,11 @@ export class MagicLinkMethod implements IAuthMethod {
       externalSub: hashEmail(email),
     };
     const existing = await this.options.storage.getAccount(sub);
+    const selfSignupVerified = this.options.selfSignupEnabled === true
+      && options?.selfSignupVerified === true
+      && (options.signupIntentHash
+        ? await claimSignupIntentForSubject(this.options.storage, options.signupIntentHash, sub)
+        : true);
     const gate = await provisionAccountThroughAllowlistGate(
       gateIdentity,
       {
@@ -390,7 +401,7 @@ export class MagicLinkMethod implements IAuthMethod {
         authority: this.options.signInAllowlistAuthority,
         required: this.options.allowlistRequired ?? false,
         selfSignupEnabled: this.options.selfSignupEnabled,
-        selfSignupVerified: options?.selfSignupVerified,
+        selfSignupVerified,
         existingAccount: Boolean(existing),
       },
       {

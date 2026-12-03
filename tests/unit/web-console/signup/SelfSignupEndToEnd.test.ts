@@ -29,7 +29,10 @@ import {
 } from '../../../../src/web-console/middleware/ConsoleCookies.js';
 import type { ConsoleRequest } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 import {
+  bindSignupIntentToInteraction,
+  claimSignupIntentForSubject,
   createSelfSignupRouter,
+  createSignupIntent,
   resolveSelfSignupConfiguration,
   SelfSignupAccountProvisioner,
   SIGNUP_CSRF_COOKIE,
@@ -677,6 +680,68 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       } finally {
         await stopTestServer(server);
       }
+    });
+
+    it('claims each signup intent for only one interaction and one subject even if BFF callback is withheld', async () => {
+      const storage = new InMemoryAuthStorageLayer();
+      const handle = await createSignupIntent(storage, {
+        provider: 'github',
+        tosAcceptedAt: new Date(),
+        params: {},
+      });
+      const cookieHeader = `${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(handle.cookieValue)}`;
+
+      // First interaction wins the atomic claim; retry for the exact same interaction also succeeds.
+      expect(await bindSignupIntentToInteraction(storage, 'uid-first', handle.intentHash)).toBe(true);
+      expect(await bindSignupIntentToInteraction(storage, 'uid-first', handle.intentHash)).toBe(true);
+
+      // A second interaction attempting to reuse the same signup intent is rejected.
+      expect(await bindSignupIntentToInteraction(storage, 'uid-second', handle.intentHash)).toBe(false);
+      expect(await verifySignupIntentForInteraction(cookieHeader, 'uid-first', 'github', storage)).not.toBeNull();
+      expect(await verifySignupIntentForInteraction(cookieHeader, 'uid-second', 'github', storage)).toBeNull();
+
+      // Subject claim allows one GitHub identity (plus retries for that same identity)
+      // and blocks provisioning a second identity even when the BFF callback was withheld.
+      let activeUser = { id: 5001, login: 'first-user', email: 'first@example.com' };
+      const githubMethod = new GithubSocialMethod({
+        clientId: 'gh-client',
+        clientSecret: 'gh-secret',
+        callbackUrl: 'https://app.example.com/auth/social/github/callback',
+        storage,
+        allowlistRequired: true,
+        selfSignupEnabled: true,
+        fetchImpl: (async (url: string | URL | Request) => {
+          const href = String(url);
+          if (href.includes('github.com/login/oauth/access_token')) {
+            return new Response(JSON.stringify({ access_token: 'gh-tok' }), { status: 200 });
+          }
+          if (href.endsWith('/user')) {
+            return new Response(JSON.stringify({ id: activeUser.id, login: activeUser.login, name: activeUser.login }), { status: 200 });
+          }
+          return new Response(JSON.stringify([{ email: activeUser.email, verified: true, primary: true }]), { status: 200 });
+        }) as typeof fetch,
+      });
+
+      const firstResult = await githubMethod.processCallback({
+        code: 'code-first',
+        state: 'uid-first',
+        selfSignupVerified: true,
+        signupIntentHash: handle.intentHash,
+      });
+      expect(firstResult.kind).toBe('ok');
+
+      // Retry for the exact same subject still succeeds.
+      expect(await claimSignupIntentForSubject(storage, handle.intentHash, 'github_5001')).toBe(true);
+
+      // Second distinct GitHub identity reusing the same intent while withholding BFF callback is denied.
+      activeUser = { id: 5002, login: 'second-user', email: 'second@example.com' };
+      const secondResult = await githubMethod.processCallback({
+        code: 'code-second',
+        state: 'uid-first',
+        selfSignupVerified: true,
+        signupIntentHash: handle.intentHash,
+      });
+      expect(secondResult.kind).toBe('denied');
     });
 
     it('still denies explicitly tombstoned/revoked identities even when selfSignupEnabled=true', async () => {
