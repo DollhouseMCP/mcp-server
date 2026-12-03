@@ -201,14 +201,6 @@ export function resolveCheckoutLineItems(
   return lineItems;
 }
 
-function parseMetadataModules(raw: string | undefined): Module[] {
-  if (!raw) return [];
-  return raw
-    .split(',')
-    .map(m => m.trim())
-    .filter((m): m is Module => MODULES.includes(m as Module));
-}
-
 function normalizeStatus(status: string): DbSubscriptionStatus {
   if (SUBSCRIPTION_STATUSES.has(status as DbSubscriptionStatus)) {
     return status as DbSubscriptionStatus;
@@ -218,14 +210,16 @@ function normalizeStatus(status: string): DbSubscriptionStatus {
 
 /**
  * Project a freshly fetched authoritative Stripe subscription into `VerifiedSubscriptionSnapshot`
- * for `syncSubscriptionWithTx`. Resolves tier and modules primarily from the configured
- * `BillingPriceCatalog`, with verified fallback to subscription metadata when price IDs match.
+ * for `syncSubscriptionWithTx`. Resolves tier and modules strictly from recognized prices in
+ * `BillingPriceCatalog` — never falls back to unverified subscription metadata or a default
+ * paid tier when no item matches a configured price. Returns `null` when no item price is
+ * recognized so unrelated Stripe products cannot grant paid entitlements.
  */
 export function mapStripeSubscriptionToSnapshot(
   subscription: StripeSubscription,
   priceCatalog: BillingPriceCatalog,
   fetchedAt: Date,
-): VerifiedSubscriptionSnapshot {
+): VerifiedSubscriptionSnapshot | null {
   const priceById = new Map<string, BillingPriceEntry>();
   for (const entry of priceCatalog.entries) {
     priceById.set(entry.stripePriceId, entry);
@@ -238,53 +232,30 @@ export function mapStripeSubscriptionToSnapshot(
   let maxSeatQuantity = 1;
 
   for (const item of subscription.items) {
-    maxSeatQuantity = Math.max(maxSeatQuantity, item.quantity || 1);
     const catalogEntry = priceById.get(item.priceId);
-    if (catalogEntry) {
-      if (!resolvedTier || TIERS.indexOf(catalogEntry.tier) > TIERS.indexOf(resolvedTier)) {
-        resolvedTier = catalogEntry.tier;
-      }
-      if (!resolvedInterval) {
-        resolvedInterval = catalogEntry.interval;
-      }
-      for (const mod of catalogEntry.modules) {
-        if (!seenModules.has(mod)) {
-          seenModules.add(mod);
-          mappedItems.push({
-            module: mod,
-            stripeItemId: item.id,
-            stripePriceId: item.priceId,
-          });
-        }
-      }
-    } else if (!resolvedInterval && (item.interval === 'month' || item.interval === 'year')) {
-      resolvedInterval = item.interval;
+    if (!catalogEntry) continue;
+    maxSeatQuantity = Math.max(maxSeatQuantity, item.quantity || 1);
+    if (!resolvedTier || TIERS.indexOf(catalogEntry.tier) > TIERS.indexOf(resolvedTier)) {
+      resolvedTier = catalogEntry.tier;
     }
-  }
-
-  // Fallback to subscription metadata if price catalog did not cover an item
-  if (!resolvedTier) {
-    const metaTier = subscription.metadata.plan ?? subscription.metadata.tier;
-    resolvedTier = TIERS.includes(metaTier as Tier) ? (metaTier as Tier) : 'pro';
-  }
-  if (!resolvedInterval) {
-    const metaInterval = subscription.metadata.interval;
-    resolvedInterval = metaInterval === 'year' ? 'year' : 'month';
-  }
-  if (mappedItems.length === 0 && subscription.items.length > 0) {
-    const firstItem = subscription.items[0];
-    const metaModules = parseMetadataModules(subscription.metadata.modules);
-    const fallbackModules: Module[] = metaModules.length > 0 ? metaModules : ['dollhouse'];
-    for (const mod of fallbackModules) {
+    if (!resolvedInterval) {
+      resolvedInterval = catalogEntry.interval;
+    }
+    for (const mod of catalogEntry.modules) {
       if (!seenModules.has(mod)) {
         seenModules.add(mod);
         mappedItems.push({
           module: mod,
-          stripeItemId: firstItem.id,
-          stripePriceId: firstItem.priceId,
+          stripeItemId: item.id,
+          stripePriceId: item.priceId,
         });
       }
     }
+  }
+
+  // Fail closed: require at least one recognized catalog price before granting entitlements.
+  if (mappedItems.length === 0 || !resolvedTier || !resolvedInterval) {
+    return null;
   }
 
   const currentPeriodStart = subscription.currentPeriodStart
@@ -306,7 +277,10 @@ export function mapStripeSubscriptionToSnapshot(
       currentPeriodStart: validPeriod ? currentPeriodStart : null,
       currentPeriodEnd: validPeriod ? currentPeriodEnd : null,
       cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
-      stripeUpdatedAt: fetchedAt,
+      // Stripe Subscription objects do not expose a mutable server-side updated timestamp;
+      // pre-fetch `fetchedAt` enforces monotonic ordering via `subscriptions.last_synced_at`
+      // while keeping `sourceDigest` stable across unchanged re-fetches.
+      stripeUpdatedAt: null,
     },
     items: mappedItems,
     fetchedAt,

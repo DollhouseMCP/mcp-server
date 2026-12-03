@@ -37,11 +37,14 @@ import { env } from '../../../../src/config/env.js';
 import { createBillingConsoleModule } from '../../../../src/web-console/modules/billing/BillingConsoleModule.js';
 import { createStripeWebhookRouter } from '../../../../src/web-console/modules/billing/StripeWebhookRouter.js';
 import { StripeWebhookService } from '../../../../src/web-console/modules/billing/StripeWebhookService.js';
-import type {
-  BillingCustomerRecord,
-  BillingPromoRedemptionResult,
-  BillingWebhookApplyInput,
-  IBillingConsoleStore,
+import type { DatabaseInstance } from '../../../../src/database/connection.js';
+import { elements } from '../../../../src/database/schema/elements.js';
+import {
+  PostgresBillingConsoleStore,
+  type BillingCustomerRecord,
+  type BillingPromoRedemptionResult,
+  type BillingWebhookApplyInput,
+  type IBillingConsoleStore,
 } from '../../../../src/web-console/modules/billing/BillingStore.js';
 import type { VerifiedSubscriptionSnapshot } from '../../../../src/billing/SubscriptionSync.js';
 
@@ -257,7 +260,11 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
       this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'ignored' });
       return 'ignored';
     }
-    this.subscriptions.set(input.verifiedSnapshot.subscription.stripeSubscriptionId, input.verifiedSnapshot);
+    const existingSub = this.subscriptions.get(input.verifiedSnapshot.subscription.stripeSubscriptionId);
+    const isStale = Boolean(existingSub && input.verifiedSnapshot.fetchedAt < existingSub.fetchedAt);
+    if (!isStale) {
+      this.subscriptions.set(input.verifiedSnapshot.subscription.stripeSubscriptionId, input.verifiedSnapshot);
+    }
     this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'processed' });
     this.auditEvents.push({
       eventType: 'billing.webhook.processed',
@@ -269,6 +276,7 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
         stripeSubscriptionId: input.verifiedSnapshot.subscription.stripeSubscriptionId,
         subscriptionStatus: input.verifiedSnapshot.subscription.status,
         tier: input.verifiedSnapshot.subscription.tier,
+        syncOutcome: isStale ? 'stale' : 'applied',
       },
     });
     return 'processed';
@@ -809,6 +817,154 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         'invoice.payment_failed',
         'customer.subscription.deleted',
       ]);
+    });
+
+    it('preserves pre-fetch ordering so a delayed older Stripe response cannot overwrite a newer cancellation', async () => {
+      await store.ensureBillingCustomerRecord(userId, 'cus_webhook_1');
+      const app = await buildApp();
+      const nowSec = Math.floor(clockMs / 1000);
+
+      let resolveSlowFetch!: (sub: StripeSubscription) => void;
+      const slowFetchPromise = new Promise<StripeSubscription>(resolve => {
+        resolveSlowFetch = resolve;
+      });
+      let notifyFirstFetchEntered!: () => void;
+      const firstFetchEntered = new Promise<void>(resolve => {
+        notifyFirstFetchEntered = resolve;
+      });
+
+      let fetchCount = 0;
+      stripe.retrieveSubscription.mockImplementation(async () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          // Delivery 1 starts first (at t=0) and stays in flight while clock advances.
+          notifyFirstFetchEntered();
+          return slowFetchPromise;
+        }
+        // Delivery 2 starts later (at t+10s) and finishes immediately with canceled state.
+        return makeStripeSub({ status: 'canceled' });
+      });
+
+      const sendSigned = (id: string, type: string) => {
+        const raw = JSON.stringify({
+          id,
+          type,
+          data: { object: { id: 'sub_lifecycle_1', customer: 'cus_webhook_1' } },
+        });
+        const sig = signStripeWebhookPayload(raw, WEBHOOK_SECRET, Math.floor(clockMs / 1000));
+        return request(app)
+          .post('/webhooks/stripe')
+          .set('Content-Type', 'application/json')
+          .set('stripe-signature', sig)
+          .send(raw)
+          .then(res => res);
+      };
+
+      // Start Delivery 1 at t=0 (slow active fetch) and wait deterministically until it enters retrieveSubscription.
+      const delivery1Promise = sendSigned('evt_slowactive1', 'customer.subscription.updated');
+      await firstFetchEntered;
+      expect(fetchCount).toBe(1);
+
+      // Advance clock by 10 seconds and complete Delivery 2 (fast canceled fetch)
+      clockMs = (nowSec + 10) * 1000;
+      const delivery2 = await sendSigned('evt_fastcanceled2', 'customer.subscription.deleted');
+      expect(delivery2.status).toBe(200);
+      expect(store.subscriptions.get('sub_lifecycle_1')?.subscription.status).toBe('canceled');
+
+      // Advance clock further and let Delivery 1 finally finish with stale active snapshot
+      clockMs = (nowSec + 25) * 1000;
+      resolveSlowFetch(makeStripeSub({ status: 'active' }));
+      const delivery1 = await delivery1Promise;
+      expect(delivery1.status).toBe(200);
+
+      // Canceled state must NOT be overwritten by the delayed earlier fetch!
+      expect(store.subscriptions.get('sub_lifecycle_1')?.subscription.status).toBe('canceled');
+      const billing = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(billing.body.effectiveTier).toBe('free');
+    });
+
+    it('ignores subscriptions with unrecognized Stripe price IDs instead of granting paid entitlements', async () => {
+      await store.ensureBillingCustomerRecord(userId, 'cus_webhook_1');
+      const app = await buildApp();
+      const nowSec = Math.floor(clockMs / 1000);
+
+      stripe.retrieveSubscription.mockResolvedValueOnce(makeStripeSub({
+        id: 'sub_unrelated_1',
+        status: 'active',
+        metadata: { userId, plan: 'enterprise', interval: 'year', modules: 'dollhouse,gateway,adapters' },
+        items: [{ id: 'si_other', priceId: 'price_unmapped_product', quantity: 1, interval: 'month' }],
+      }));
+
+      const raw = JSON.stringify({
+        id: 'evt_unmapped1',
+        type: 'customer.subscription.updated',
+        data: { object: { id: 'sub_unrelated_1', customer: 'cus_webhook_1' } },
+      });
+      const sig = signStripeWebhookPayload(raw, WEBHOOK_SECRET, nowSec);
+      const res = await request(app)
+        .post('/webhooks/stripe')
+        .set('Content-Type', 'application/json')
+        .set('stripe-signature', sig)
+        .send(raw);
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ received: true, status: 'ignored' });
+      expect(store.subscriptions.has('sub_unrelated_1')).toBe(false);
+
+      const billing = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(billing.body.effectiveTier).toBe('free');
+    });
+  });
+
+  describe('PostgresBillingConsoleStore.getUserPortfolioStorageBytes', () => {
+    it('queries canonical elements.raw_content and propagates database errors instead of masking them as 0', async () => {
+      let queriedTable: unknown = null;
+      const okTx = {
+        execute: jest.fn<() => Promise<Record<string, unknown>[]>>()
+          .mockResolvedValueOnce([{ canBypassRls: true }])
+          .mockResolvedValueOnce([]),
+        select: () => ({
+          from: (table: unknown) => {
+            queriedTable = table;
+            return {
+              where: async () => [{ totalBytes: '12345' }],
+            };
+          },
+        }),
+      };
+      const okDb = {
+        transaction: async (work: (tx: unknown) => Promise<unknown>) => work(okTx),
+      } as unknown as DatabaseInstance;
+
+      const pgStore = new PostgresBillingConsoleStore(
+        okDb,
+        DEFAULT_BILLING_PLAN_CATALOG,
+        new PromoRateLimiter(new InMemoryRateLimitStore()),
+      );
+      expect(await pgStore.getUserPortfolioStorageBytes(userId)).toBe(12345);
+      expect(queriedTable).toBe(elements);
+
+      const failingTx = {
+        execute: jest.fn<() => Promise<Record<string, unknown>[]>>()
+          .mockResolvedValueOnce([{ canBypassRls: true }])
+          .mockResolvedValueOnce([]),
+        select: () => ({
+          from: () => ({
+            where: async () => {
+              throw new Error('relation "elements" does not exist');
+            },
+          }),
+        }),
+      };
+      const failingDb = {
+        transaction: async (work: (tx: unknown) => Promise<unknown>) => work(failingTx),
+      } as unknown as DatabaseInstance;
+      const failingStore = new PostgresBillingConsoleStore(
+        failingDb,
+        DEFAULT_BILLING_PLAN_CATALOG,
+        new PromoRateLimiter(new InMemoryRateLimitStore()),
+      );
+      await expect(failingStore.getUserPortfolioStorageBytes(userId)).rejects.toThrow('relation "elements" does not exist');
     });
   });
 });

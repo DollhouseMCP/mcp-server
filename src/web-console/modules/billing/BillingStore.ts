@@ -3,6 +3,7 @@ import type { DatabaseInstance } from '../../../database/connection.js';
 import { withSystemContext } from '../../../database/admin.js';
 import { getErrorCode } from '../../../database/db-utils.js';
 import { users } from '../../../database/schema/users.js';
+import { elements } from '../../../database/schema/elements.js';
 import {
   billingCustomers,
   billingWebhookEvents,
@@ -289,20 +290,17 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
   }
 
   async getUserPortfolioStorageBytes(userId: string): Promise<number> {
-    try {
-      return await withSystemContext(this.db, async tx => {
-        const rows = await tx.execute(sql`
-          SELECT COALESCE(SUM(octet_length(content)), 0)::bigint AS total_bytes
-          FROM portfolio_elements
-          WHERE user_id = ${userId}::uuid
-        `);
-        const raw = rows[0]?.total_bytes;
-        const parsed = typeof raw === 'number' ? raw : Number(raw ?? 0);
-        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-      });
-    } catch {
-      return 0;
-    }
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx
+        .select({
+          totalBytes: sql<number>`COALESCE(SUM(octet_length(${elements.rawContent})), 0)::bigint`,
+        })
+        .from(elements)
+        .where(eq(elements.userId, userId));
+      const raw = row?.totalBytes;
+      const parsed = typeof raw === 'number' ? raw : Number(raw ?? 0);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+    });
   }
 
   async recordSecurityAuditEvent(event: {

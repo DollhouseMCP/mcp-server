@@ -286,7 +286,7 @@ export class BillingService {
   private async collectUsage(userId: string, now: Date): Promise<BillingUsageSnapshot> {
     const [elements, storageBytes, sessions, credits] = await Promise.all([
       this.countElements(userId),
-      this.options.store.getUserPortfolioStorageBytes(userId).catch(() => 0),
+      this.options.store.getUserPortfolioStorageBytes(userId),
       this.countActiveSessions(userId, now),
       this.options.store.getCurrentCreditUsage(userId, now),
     ]);

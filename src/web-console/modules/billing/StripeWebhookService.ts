@@ -231,14 +231,30 @@ export class StripeWebhookService {
       return { status: 200, body: { received: true, status: outcome } };
     }
 
+    // Capture the ordering timestamp BEFORE initiating the Stripe fetch so a slow
+    // earlier fetch can never stamp a newer `fetchedAt` than a faster later fetch.
+    const fetchStartedAt = this.now();
     // Re-fetch authoritative subscription directly from Stripe outside any DB transaction.
     const authoritativeSub = await this.options.stripe.retrieveSubscription(stripeSubscriptionId);
-    const fetchedAt = this.now();
     const verifiedSnapshot = mapStripeSubscriptionToSnapshot(
       authoritativeSub,
       this.options.priceCatalog,
-      fetchedAt,
+      fetchStartedAt,
     );
+
+    if (!verifiedSnapshot) {
+      const outcome = await this.options.store.applyStripeWebhookEvent({
+        eventId: envelope.id,
+        eventType: envelope.type,
+        stripeCustomerId: null,
+        verifiedSnapshot: null,
+        now: fetchStartedAt,
+      });
+      return {
+        status: 200,
+        body: { received: true, status: outcome },
+      };
+    }
 
     const outcome = await this.options.store.applyStripeWebhookEvent({
       eventId: envelope.id,
@@ -246,7 +262,7 @@ export class StripeWebhookService {
       stripeCustomerId: authoritativeSub.customer || stripeCustomerId,
       fallbackUserId: fallbackUserId ?? authoritativeSub.metadata.userId ?? null,
       verifiedSnapshot,
-      now: fetchedAt,
+      now: fetchStartedAt,
     });
 
     return {

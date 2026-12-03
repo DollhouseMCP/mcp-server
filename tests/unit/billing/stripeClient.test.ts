@@ -268,17 +268,79 @@ describe('BillingConfig', () => {
       items: [{ id: 'si_1', priceId: 'price_team_bundle_y', quantity: 3, interval: 'year' }],
     }, priceCatalog, now);
 
-    expect(snapshot.subscription).toMatchObject({
+    expect(snapshot).not.toBeNull();
+    expect(snapshot!.subscription).toMatchObject({
       stripeSubscriptionId: 'sub_bundle_1',
       tier: 'team',
       billingInterval: 'year',
       status: 'active',
       seatQuantity: 3,
       currency: 'usd',
+      stripeUpdatedAt: null,
     });
-    expect(snapshot.items).toEqual([
+    expect(snapshot!.items).toEqual([
       { module: 'dollhouse', stripeItemId: 'si_1', stripePriceId: 'price_team_bundle_y' },
       { module: 'gateway', stripeItemId: 'si_1', stripePriceId: 'price_team_bundle_y' },
+    ]);
+  });
+
+  it('rejects unrecognized Stripe price IDs instead of falling back to metadata or default pro tier', () => {
+    const priceCatalog = parseStripePriceMapFromJson(JSON.stringify({
+      'pro:month:dollhouse': 'price_pro_dh_m',
+    }));
+    const now = new Date('2026-12-03T12:00:00.000Z');
+
+    // Unrecognized price with spoofed/stale metadata must return null (no paid grant).
+    const unmapped = mapStripeSubscriptionToSnapshot({
+      id: 'sub_other_product',
+      customer: 'cus_1',
+      status: 'active',
+      currency: 'usd',
+      currentPeriodStart: 1_764_547_200,
+      currentPeriodEnd: 1_767_225_600,
+      cancelAtPeriodEnd: false,
+      metadata: { plan: 'enterprise', interval: 'year', modules: 'dollhouse,gateway,adapters' },
+      items: [{ id: 'si_unknown', priceId: 'price_unrelated_product', quantity: 1, interval: 'month' }],
+    }, priceCatalog, now);
+    expect(unmapped).toBeNull();
+
+    // Empty price catalog must never invent paid grants.
+    const emptyCatalogResult = mapStripeSubscriptionToSnapshot({
+      id: 'sub_any',
+      customer: 'cus_1',
+      status: 'active',
+      currency: 'usd',
+      currentPeriodStart: 1_764_547_200,
+      currentPeriodEnd: 1_767_225_600,
+      cancelAtPeriodEnd: false,
+      metadata: { plan: 'pro', modules: 'dollhouse' },
+      items: [{ id: 'si_1', priceId: 'price_pro_dh_m', quantity: 1, interval: 'month' }],
+    }, { entries: [] }, now);
+    expect(emptyCatalogResult).toBeNull();
+
+    // Mixed subscription: only recognized prices contribute tier/modules; unknown items are ignored.
+    const mixed = mapStripeSubscriptionToSnapshot({
+      id: 'sub_mixed',
+      customer: 'cus_1',
+      status: 'active',
+      currency: 'usd',
+      currentPeriodStart: 1_764_547_200,
+      currentPeriodEnd: 1_767_225_600,
+      cancelAtPeriodEnd: false,
+      metadata: { plan: 'enterprise', modules: 'dollhouse,gateway,adapters' },
+      items: [
+        { id: 'si_unknown', priceId: 'price_unrelated', quantity: 10, interval: 'year' },
+        { id: 'si_known', priceId: 'price_pro_dh_m', quantity: 1, interval: 'month' },
+      ],
+    }, priceCatalog, now);
+    expect(mixed).not.toBeNull();
+    expect(mixed!.subscription).toMatchObject({
+      tier: 'pro',
+      billingInterval: 'month',
+      seatQuantity: 1,
+    });
+    expect(mixed!.items).toEqual([
+      { module: 'dollhouse', stripeItemId: 'si_known', stripePriceId: 'price_pro_dh_m' },
     ]);
   });
 });
