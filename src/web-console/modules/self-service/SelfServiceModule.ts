@@ -1,4 +1,5 @@
 import type { AuditSink } from '../../../security/auditSink.js';
+import type { DatabaseMemoryAccountDeletionBoundary } from '../../../storage/DatabaseMemoryAccountDeletionBoundary.js';
 import type { IUserConfigStore } from '../../../storage/userConfig/IUserConfigStore.js';
 import type {
   ConsoleHandlerResult,
@@ -8,6 +9,7 @@ import type {
 import type { IOAuthGrantRevocationService } from '../../services/oauth/IConsoleOAuthGrantRevocationService.js';
 import type { IConsoleAccountAdminStore } from '../../stores/IConsoleAccountAdminStore.js';
 import type { IConsoleSessionStore } from '../../stores/IConsoleSessionStore.js';
+import type { IUserIntegrationStore } from '../../stores/IUserIntegrationStore.js';
 import type { HookStore } from '../hooks/HookTypes.js';
 import {
   SelfServiceAccountDeletionService,
@@ -29,6 +31,8 @@ const SELF_CAPABILITY = 'console:self';
 export interface SelfServiceModuleOptions {
   readonly accountAdminStore: IConsoleAccountAdminStore;
   readonly userConfigStore: IUserConfigStore;
+  readonly memoryDeletionBoundary?: Pick<DatabaseMemoryAccountDeletionBoundary, 'checkBeforeAuthMutation'> | null;
+  readonly integrationStore?: Pick<IUserIntegrationStore, 'hasBlockingCredentialMaterial'> | null;
   readonly sessionStore?: IConsoleSessionStore | null;
   readonly oauthGrantRevocationService?: IOAuthGrantRevocationService | null;
   readonly hookStore?: Pick<HookStore, 'list' | 'revoke' | 'revokeAllForUser'> | null;
@@ -44,6 +48,8 @@ export function createSelfServiceModule(options: SelfServiceModuleOptions): Cons
   const settingsService = new SelfServiceSettingsService(options.userConfigStore);
   const accountDeletionService = new SelfServiceAccountDeletionService({
     accountAdminStore: options.accountAdminStore,
+    memoryDeletionBoundary: options.memoryDeletionBoundary,
+    integrationStore: options.integrationStore,
     sessionStore: options.sessionStore,
     oauthGrantRevocationService: options.oauthGrantRevocationService,
     hookStore: options.hookStore,

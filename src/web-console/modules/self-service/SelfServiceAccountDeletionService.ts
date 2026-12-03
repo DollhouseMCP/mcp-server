@@ -1,4 +1,5 @@
 import type { AuditSink } from '../../../security/auditSink.js';
+import { DatabaseMemoryAccountDeletionBoundary } from '../../../storage/DatabaseMemoryAccountDeletionBoundary.js';
 import { DatabaseMemoryLegacyPermissionError } from '../../../storage/DatabaseMemoryLegacyMutationGuard.js';
 import { requireConsoleAuthentication } from '../../middleware/ConsoleAuthentication.js';
 import {
@@ -14,6 +15,7 @@ import {
   type PrincipalSoftDeletionOutcome,
 } from '../../stores/IConsoleAccountAdminStore.js';
 import type { IConsoleSessionStore } from '../../stores/IConsoleSessionStore.js';
+import type { IUserIntegrationStore } from '../../stores/IUserIntegrationStore.js';
 import type { HookStore } from '../hooks/HookTypes.js';
 import { serializeSelfAccountDeletion } from './SelfServiceDtos.js';
 
@@ -44,6 +46,8 @@ export type PurgeUserDataHook = (
 
 export interface SelfServiceAccountDeletionServiceOptions {
   readonly accountAdminStore: IConsoleAccountAdminStore;
+  readonly memoryDeletionBoundary?: Pick<DatabaseMemoryAccountDeletionBoundary, 'checkBeforeAuthMutation'> | null;
+  readonly integrationStore?: Pick<IUserIntegrationStore, 'hasBlockingCredentialMaterial'> | null;
   readonly sessionStore?: IConsoleSessionStore | null;
   readonly oauthGrantRevocationService?: IOAuthGrantRevocationService | null;
   readonly hookStore?: Pick<HookStore, 'list' | 'revoke' | 'revokeAllForUser'> | null;
@@ -58,18 +62,26 @@ export interface SelfServiceAccountDeletionServiceOptions {
  * Self-serve account deletion (`POST /api/v1/me/account/delete`).
  *
  * Execution order is strictly enforced:
- * 1. Validate explicit confirmation (`{ confirm: "DELETE" }`) and ensure the
- *    caller is not the sole enabled account administrator (`would_orphan_accounts_admin`).
- * 2. Cancel active billing subscriptions via the injectable hook FIRST (fail closed).
+ * 1. Validate explicit confirmation (`{ confirm: "DELETE" }`), last-enabled
+ *    account-admin guard, memory-deletion boundary preflight, and integration
+ *    credential cleanup prerequisite BEFORE any irreversible side effect.
+ * 2. Cancel active billing subscriptions via the injectable hook (fail closed).
  * 3. Revoke active console sessions, OAuth grants (while `auth_accounts` still
  *    resolves linked subjects), and `dhk_` hook credentials.
- * 4. Atomically soft-delete `users.deleted_at`, re-verify the last-admin guard,
- *    scrub PII, and purge user-scoped personal data (including registered
- *    billing purge hooks).
+ * 4. Atomically soft-delete `users.deleted_at`, re-verify the last-admin guard
+ *    and memory-deletion boundary, scrub PII, and purge user-scoped personal
+ *    data (including registered billing purge hooks).
  * 5. Record a `security_audit_events` entry and clear browser session cookies.
  */
 export class SelfServiceAccountDeletionService {
-  constructor(private readonly options: SelfServiceAccountDeletionServiceOptions) {}
+  constructor(private readonly options: SelfServiceAccountDeletionServiceOptions) {
+    if (options.memoryDeletionBoundary instanceof DatabaseMemoryAccountDeletionBoundary) {
+      if (!options.accountAdminStore.requireMemoryDeletionBoundary) {
+        throw new Error('Protected self-service account deletion requires matching store memory deletion boundary');
+      }
+      options.accountAdminStore.requireMemoryDeletionBoundary(options.memoryDeletionBoundary);
+    }
+  }
 
   async deleteAccount(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
     const actor = requireConsoleAuthentication(req);
@@ -111,6 +123,55 @@ export class SelfServiceAccountDeletionService {
         'would_orphan_accounts_admin',
         'Validation failed',
         'Deleting this account would leave zero enabled account administrators.',
+      );
+    }
+
+    // Preflight memory-deletion boundary BEFORE cancelling subscriptions or
+    // revoking credentials so a 409 refusal never causes irreversible side effects.
+    if (this.options.memoryDeletionBoundary) {
+      try {
+        await this.options.memoryDeletionBoundary.checkBeforeAuthMutation(actor.userId);
+      } catch (cause) {
+        await this.writeAuditBestEffort({
+          eventType: cause instanceof DatabaseMemoryLegacyPermissionError
+            ? 'account.self_delete_rejected'
+            : 'account.self_delete_failed',
+          actorId: actor.userId,
+          targetId: actor.userId,
+          metadata: {
+            correlationId,
+            reason: 'memory_deletion_unavailable',
+          },
+          occurredAt: occurredAt.getTime(),
+        });
+        if (!(cause instanceof DatabaseMemoryLegacyPermissionError)) throw cause;
+        return problem(
+          409,
+          'memory_deletion_unavailable',
+          'Conflict',
+          'Account deletion is unavailable for this memory storage mode.',
+        );
+      }
+    }
+
+    // Preserve integration credential cleanup prerequisite BEFORE cancelling
+    // subscriptions, revoking sessions, or purging user_integrations.
+    if (this.options.integrationStore && await this.options.integrationStore.hasBlockingCredentialMaterial(actor.userId)) {
+      await this.writeAuditBestEffort({
+        eventType: 'account.self_delete_rejected',
+        actorId: actor.userId,
+        targetId: actor.userId,
+        metadata: {
+          correlationId,
+          reason: 'integration_credential_cleanup_pending',
+        },
+        occurredAt: occurredAt.getTime(),
+      });
+      return problem(
+        409,
+        'integration_credential_cleanup_pending',
+        'Conflict',
+        'Provider credentials must be disconnected and remotely revoked before deleting this account.',
       );
     }
 

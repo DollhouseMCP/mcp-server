@@ -2,6 +2,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { createHash } from 'node:crypto';
 
 import type { AuditSink, DurableAuditEvent } from '../../../../src/security/auditSink.js';
+import { DatabaseMemoryLegacyPermissionError } from '../../../../src/storage/DatabaseMemoryLegacyMutationGuard.js';
 import {
   getRegisteredUserScopedPurgeHooks,
   registerUserScopedPurgeHook,
@@ -11,6 +12,8 @@ import type { DrizzleTx } from '../../../../src/database/db-utils.js';
 import { createSelfServiceModule } from '../../../../src/web-console/modules/self-service/SelfServiceModule.js';
 import { InMemoryConsoleAccountAdminStore } from '../../../../src/web-console/stores/InMemoryConsoleAccountAdminStore.js';
 import { InMemoryConsoleSessionStore } from '../../../../src/web-console/stores/InMemoryConsoleSessionStore.js';
+import { InMemoryUserIntegrationStore } from '../../../../src/web-console/stores/InMemoryUserIntegrationStore.js';
+import type { UserIntegrationRecord } from '../../../../src/web-console/stores/IUserIntegrationStore.js';
 import {
   WouldOrphanAccountsAdminError,
   type ConsolePrincipalSummary,
@@ -229,9 +232,26 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       callOrder.push('purge_user_data');
     });
 
+    const memoryDeletionBoundary = {
+      checkBeforeAuthMutation: jest.fn(async (userId: string) => {
+        expect(userId).toBe(USER_ID);
+        callOrder.push('memory_deletion_preflight');
+      }),
+    };
+
+    const integrationStore = {
+      hasBlockingCredentialMaterial: jest.fn(async (userId: string) => {
+        expect(userId).toBe(USER_ID);
+        callOrder.push('integration_cleanup_preflight');
+        return false;
+      }),
+    };
+
     const module = createSelfServiceModule({
       accountAdminStore: baseAccountStore,
       userConfigStore: new InMemoryUserConfigStore(),
+      memoryDeletionBoundary,
+      integrationStore,
       sessionStore,
       oauthGrantRevocationService,
       hookStore,
@@ -260,9 +280,12 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       hook_credentials_revoked: 2,
     });
 
-    // Strict execution order: cancel subscriptions -> revoke sessions/OAuth/hooks
-    // (while auth_accounts still resolves OAuth subjects) -> soft-delete & purge -> audit.
+    // Strict execution order: preflights (memory boundary + integration cleanup) ->
+    // cancel subscriptions -> revoke sessions/OAuth/hooks (while auth_accounts still
+    // resolves OAuth subjects) -> soft-delete & purge -> audit.
     expect(callOrder).toEqual([
+      'memory_deletion_preflight',
+      'integration_cleanup_preflight',
       'cancel_active_subscriptions',
       'revoke_console_sessions',
       'revoke_oauth_grants',
@@ -593,5 +616,149 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
     } finally {
       unregisterUserScopedPurgeHook('test-self-delete-probe');
     }
+  });
+
+  it('rejects self-deletion (409 integration_credential_cleanup_pending) BEFORE cancelling subscriptions or revoking credentials when connected integration credentials remain', async () => {
+    const accountAdminStore = new InMemoryConsoleAccountAdminStore([principalFixture()]);
+    const sessionStore = new InMemoryConsoleSessionStore();
+    const sessionHash = await seedSession(sessionStore, 'integration-guard-session');
+    const oauthGrantRevocationService: IOAuthGrantRevocationService = {
+      revokePrincipalGrants: jest.fn<IOAuthGrantRevocationService['revokePrincipalGrants']>(async () => ({
+        linkedSubjectsProcessed: 0,
+        oauthGrantFamiliesDiscovered: 0,
+        oauthGrantFamiliesRevoked: 0,
+      })),
+    };
+    const hookStore = createFakeHookStore([
+      hookCredentialFixture('77777777-7777-4777-8777-777777777771'),
+    ]);
+    const connectedIntegration: UserIntegrationRecord = {
+      id: '88888888-8888-4888-8888-888888888881',
+      userId: USER_ID,
+      provider: 'github' as UserIntegrationRecord['provider'],
+      externalAccountLabel: 'alice',
+      externalInstallationId: 'inst-1',
+      authorizedPermissions: {
+        repository_selection: 'selected',
+        permissions: { contents: 'read' },
+      },
+      accessTokenCiphertext: Buffer.from('encrypted-token'),
+      refreshTokenCiphertext: null,
+      credentialKeyVersion: null,
+      status: 'connected',
+      errorReason: null,
+      cleanupAttemptCount: 0,
+      cleanupNextAttemptAt: null,
+      cleanupLeaseId: null,
+      cleanupLeaseExpiresAt: null,
+      connectedAt: NOW,
+      lastSyncAt: null,
+      revokedAt: null,
+    };
+    const integrationStore = new InMemoryUserIntegrationStore([connectedIntegration]);
+    const cancelActiveSubscriptions = jest.fn(async () => ({ cancelledCount: 1 }));
+    const auditEvents: DurableAuditEvent[] = [];
+    const securityAuditSink: AuditSink = {
+      write: async event => { auditEvents.push(event); },
+    };
+
+    const module = createSelfServiceModule({
+      accountAdminStore,
+      userConfigStore: new InMemoryUserConfigStore(),
+      integrationStore,
+      sessionStore,
+      oauthGrantRevocationService,
+      hookStore,
+      securityAuditSink,
+      cancelActiveSubscriptions,
+      now: () => NOW,
+    });
+    const route = findDeleteRoute(module.routes);
+
+    const result = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+
+    expect(result).toMatchObject({
+      status: 409,
+      body: { code: 'integration_credential_cleanup_pending' },
+    });
+    expect(cancelActiveSubscriptions).not.toHaveBeenCalled();
+    expect(oauthGrantRevocationService.revokePrincipalGrants).not.toHaveBeenCalled();
+    expect(accountAdminStore.getDeletedAt(USER_ID)).toBeNull();
+    expect(await sessionStore.findActiveByIdHash(sessionHash, NOW)).not.toBeNull();
+    expect(hookStore.revokedIds).toEqual([]);
+    expect(auditEvents).toEqual([
+      expect.objectContaining({
+        eventType: 'account.self_delete_rejected',
+        actorId: USER_ID,
+        targetId: USER_ID,
+        metadata: {
+          correlationId: CORRELATION_ID,
+          reason: 'integration_credential_cleanup_pending',
+        },
+      }),
+    ]);
+  });
+
+  it('preflights memoryDeletionBoundary.checkBeforeAuthMutation (409 memory_deletion_unavailable) BEFORE cancelling subscriptions or revoking credentials', async () => {
+    const accountAdminStore = new InMemoryConsoleAccountAdminStore([principalFixture()]);
+    const sessionStore = new InMemoryConsoleSessionStore();
+    const sessionHash = await seedSession(sessionStore, 'memory-boundary-session');
+    const oauthGrantRevocationService: IOAuthGrantRevocationService = {
+      revokePrincipalGrants: jest.fn<IOAuthGrantRevocationService['revokePrincipalGrants']>(async () => ({
+        linkedSubjectsProcessed: 0,
+        oauthGrantFamiliesDiscovered: 0,
+        oauthGrantFamiliesRevoked: 0,
+      })),
+    };
+    const hookStore = createFakeHookStore([
+      hookCredentialFixture('99999999-9999-4999-8999-999999999991'),
+    ]);
+    const memoryDeletionBoundary = {
+      checkBeforeAuthMutation: jest.fn(async () => {
+        throw new DatabaseMemoryLegacyPermissionError();
+      }),
+    };
+    const cancelActiveSubscriptions = jest.fn(async () => ({ cancelledCount: 1 }));
+    const auditEvents: DurableAuditEvent[] = [];
+    const securityAuditSink: AuditSink = {
+      write: async event => { auditEvents.push(event); },
+    };
+
+    const module = createSelfServiceModule({
+      accountAdminStore,
+      userConfigStore: new InMemoryUserConfigStore(),
+      memoryDeletionBoundary,
+      sessionStore,
+      oauthGrantRevocationService,
+      hookStore,
+      securityAuditSink,
+      cancelActiveSubscriptions,
+      now: () => NOW,
+    });
+    const route = findDeleteRoute(module.routes);
+
+    const result = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+
+    expect(result).toMatchObject({
+      status: 409,
+      body: { code: 'memory_deletion_unavailable' },
+    });
+    expect(memoryDeletionBoundary.checkBeforeAuthMutation).toHaveBeenCalledWith(USER_ID);
+    expect(cancelActiveSubscriptions).not.toHaveBeenCalled();
+    expect(oauthGrantRevocationService.revokePrincipalGrants).not.toHaveBeenCalled();
+    expect(accountAdminStore.getDeletedAt(USER_ID)).toBeNull();
+    expect(await sessionStore.findActiveByIdHash(sessionHash, NOW)).not.toBeNull();
+    expect(hookStore.revokedIds).toEqual([]);
+    expect(auditEvents).toEqual([
+      expect.objectContaining({
+        eventType: 'account.self_delete_rejected',
+        actorId: USER_ID,
+        targetId: USER_ID,
+        metadata: {
+          correlationId: CORRELATION_ID,
+          reason: 'memory_deletion_unavailable',
+        },
+      }),
+    ]);
   });
 });

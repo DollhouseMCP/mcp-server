@@ -849,6 +849,8 @@ export class WebConsoleRegistrar {
     registerRouteModule(registry, this.options, 'selfService', () => createSelfServiceModule({
       accountAdminStore: stores.accountAdminStore,
       userConfigStore,
+      memoryDeletionBoundary,
+      integrationStore: stores.integrationStore,
       sessionStore: stores.sessionStore,
       oauthGrantRevocationService,
       hookStore: hostedHooks?.store ?? (database ? new PostgresHookStore(database) : null),
