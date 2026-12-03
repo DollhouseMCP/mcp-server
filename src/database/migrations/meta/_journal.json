@@ -449,6 +449,20 @@
       "when": 1796100000000,
       "tag": "0063_hosted_permission_hooks",
       "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1796169600000,
+      "tag": "0064_billing_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1796169600001,
+      "tag": "0065_billing_atomic_operations",
+      "breakpoints": true
     }
   ]
 }

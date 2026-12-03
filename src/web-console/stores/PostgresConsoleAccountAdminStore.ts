@@ -1,3 +1,4 @@
+import { purgeBillingUserDataWithTx } from '../../billing/purge.js';
 import type { DatabaseMemoryAccountDeletionBoundary } from '../../storage/DatabaseMemoryAccountDeletionBoundary.js';
 import { invitationIdentityAllowedSql } from '../../auth/InvitationAuthenticationPolicy.js';
 import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
@@ -493,6 +494,9 @@ export async function deleteConsolePrincipalWithTx(
   await tx.delete(authAccounts).where(eq(authAccounts.userId, input.userId));
   await tx.delete(accountFactors).where(eq(accountFactors.userId, input.userId));
   await tx.delete(userAdminRoles).where(eq(userAdminRoles.userId, input.userId));
+
+  // Capture the external cancellation retry before either hard deletion or tombstone.
+  await purgeBillingUserDataWithTx(tx, input.userId);
 
   // Attempt the true delete inside a savepoint. A RESTRICT reference from the
   // tamper-evident audit chain (or a role this user granted to someone else)

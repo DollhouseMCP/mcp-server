@@ -36,7 +36,11 @@ export class PostgresAdminAuditWriter implements IAdminAuditWriter {
   ) {}
 
   async write(event: ConsoleAdminAuditEvent): Promise<void> {
-    await withSystemContext(this.db, tx => appendConsoleAdminAuditEventWithTx(tx, event, this.hmacKeyResolver));
+    await withSystemContext(this.db, tx => this.writeWithTx(tx, event));
+  }
+
+  async writeWithTx(tx: DrizzleTx, event: ConsoleAdminAuditEvent): Promise<void> {
+    await appendConsoleAdminAuditEventWithTx(tx, event, this.hmacKeyResolver);
   }
 }
 

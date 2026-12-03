@@ -32,6 +32,30 @@ import {
 } from './authPrincipalLock.js';
 
 /**
+ * Domain-specific deletion hook executed inside {@link purgeUserScopedData} before
+ * the core database cascade replay. Keeps `src/database/` decoupled from domain
+ * packages such as `src/billing/`.
+ */
+export type UserScopedPurgeHook = (tx: DrizzleTx, userId: string) => Promise<void>;
+
+const userScopedPurgeHooks = new Map<string, UserScopedPurgeHook>();
+
+/** Register an idempotent named hook to run during {@link purgeUserScopedData}. */
+export function registerUserScopedPurgeHook(name: string, hook: UserScopedPurgeHook): void {
+  userScopedPurgeHooks.set(name, hook);
+}
+
+/** Remove a previously registered purge hook by name. */
+export function unregisterUserScopedPurgeHook(name: string): void {
+  userScopedPurgeHooks.delete(name);
+}
+
+/** Return the currently registered purge hook names. */
+export function getRegisteredUserScopedPurgeHooks(): readonly string[] {
+  return [...userScopedPurgeHooks.keys()];
+}
+
+/**
  * The complete set of user-owned tables that `ON DELETE CASCADE` off `users.id`, expressed
  * as the top-level deletes that also sweep their own cascade children. A hard `DELETE FROM
  * users` removes all of this through the DB cascade; when the `users` row is retained
@@ -41,7 +65,16 @@ import {
  * `userDataPurge.drift.test.ts` fails if any table that cascades off `users.id` is neither
  * purged here nor removed transitively (see {@link USER_SCOPED_CASCADE_VIA_PARENT}).
  */
-export async function purgeUserScopedData(tx: DrizzleTx, userId: string): Promise<void> {
+export async function purgeUserScopedData(
+  tx: DrizzleTx,
+  userId: string,
+  extraHooks: readonly UserScopedPurgeHook[] = [],
+): Promise<void> {
+  const hooks = [...userScopedPurgeHooks.values(), ...extraHooks];
+  await hooks.reduce<Promise<void>>(
+    (previous, hook) => previous.then(() => hook(tx, userId)),
+    Promise.resolve(),
+  );
   // portfolio_sync_jobs RESTRICT-references user_integrations, so it must precede it.
   await tx.delete(sessionActivityEvents).where(eq(sessionActivityEvents.userId, userId));
   await tx.delete(portfolioSyncJobs).where(eq(portfolioSyncJobs.userId, userId));
@@ -68,6 +101,12 @@ export async function purgeUserScopedData(tx: DrizzleTx, userId: string): Promis
 
 /** Physical table names purged directly by {@link purgeUserScopedData}. */
 export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
+  'billing_customers',
+  'entitlements',
+  'promo_redemptions',
+  'admin_comps',
+  'supervision_usage_events',
+  'supervision_usage_periods',
   'session_activity_events',
   'portfolio_sync_jobs',
   'user_integrations',
@@ -93,6 +132,9 @@ export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
  * `runtime_session_presence`, etc.), so they need no explicit delete.
  */
 export const USER_SCOPED_CASCADE_VIA_PARENT: readonly string[] = [
+  'subscriptions',
+  'subscription_items',
+  'module_entitlements',
   'element_tags',
   'element_relationships',
   'memory_entries',
