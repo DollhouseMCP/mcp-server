@@ -39,6 +39,7 @@ export interface SelfAccountDeletionDto {
   readonly browser_sessions_revoked: number;
   readonly oauth_grants_revoked: number;
   readonly hook_credentials_revoked: number;
+  readonly mcp_sessions_terminated: number;
 }
 
 export function serializeSelfProfile(principal: ConsolePrincipalSummary): SelfProfileDto {
@@ -80,6 +81,7 @@ export function serializeSelfAccountDeletion(input: {
   readonly browserSessionsRevoked: number;
   readonly oauthGrantsRevoked: number;
   readonly hookCredentialsRevoked: number;
+  readonly mcpSessionsTerminated?: number;
 }): SelfAccountDeletionDto {
   return {
     deleted: true,
@@ -88,6 +90,7 @@ export function serializeSelfAccountDeletion(input: {
     browser_sessions_revoked: input.browserSessionsRevoked,
     oauth_grants_revoked: input.oauthGrantsRevoked,
     hook_credentials_revoked: input.hookCredentialsRevoked,
+    mcp_sessions_terminated: input.mcpSessionsTerminated ?? 0,
   };
 }
 

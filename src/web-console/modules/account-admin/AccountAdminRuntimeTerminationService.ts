@@ -2,6 +2,7 @@ import type {
   IRuntimeSessionControlStore,
   RuntimeTerminationAck,
   RuntimeTerminationReason,
+  RuntimeTerminationRequesterKind,
 } from '../../services/runtime/IRuntimeSessionControlStore.js';
 
 export interface AccountRuntimeTerminationSummary {
@@ -26,6 +27,7 @@ export class AccountAdminRuntimeTerminationService {
   async terminatePrincipalSessions(input: {
     readonly userId: string;
     readonly requestedByUserId: string;
+    readonly requestedByKind?: Extract<RuntimeTerminationRequesterKind, 'admin' | 'self'>;
     readonly reason: Extract<RuntimeTerminationReason, 'admin_disabled' | 'credential_revoked'>;
   }): Promise<AccountRuntimeTerminationSummary> {
     const sessions = await this.options.runtimeStore.listPresenceByUser(input.userId, {
@@ -38,7 +40,7 @@ export class AccountAdminRuntimeTerminationService {
         targetReplicaId: session.replicaId,
         reason: input.reason,
         requestedAt: this.now(),
-        requestedBy: { kind: 'admin', userId: input.requestedByUserId },
+        requestedBy: { kind: input.requestedByKind ?? 'admin', userId: input.requestedByUserId },
       })));
     const acks = await Promise.all(commands.map(command => this.waitForAck(command.commandId)));
     return summarizeAcks(acks);

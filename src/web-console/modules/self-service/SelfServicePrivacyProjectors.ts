@@ -58,6 +58,7 @@ export function projectSelfAccountDeletion(value: unknown): SelfAccountDeletionD
     browser_sessions_revoked: nonNegativeIntegerField(input, 'browser_sessions_revoked'),
     oauth_grants_revoked: nonNegativeIntegerField(input, 'oauth_grants_revoked'),
     hook_credentials_revoked: nonNegativeIntegerField(input, 'hook_credentials_revoked'),
+    mcp_sessions_terminated: nonNegativeIntegerField(input, 'mcp_sessions_terminated'),
   };
 }
 

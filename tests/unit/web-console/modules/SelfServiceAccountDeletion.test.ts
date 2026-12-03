@@ -21,16 +21,76 @@ import {
 import { softDeleteConsolePrincipalWithTx } from '../../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
 import type { ConsoleRequest, ConsoleRouteDefinition } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 import type { IOAuthGrantRevocationService } from '../../../../src/web-console/services/oauth/IConsoleOAuthGrantRevocationService.js';
+import type { RuntimeTerminationAckResult } from '../../../../src/web-console/services/runtime/IRuntimeSessionControlStore.js';
+import { InMemoryRuntimeSessionControlStore } from '../../../../src/web-console/services/runtime/InMemoryRuntimeSessionControlStore.js';
 import type { HookStore, PublicHookCredential } from '../../../../src/web-console/modules/hooks/HookTypes.js';
+import { WebConsoleRegistrar } from '../../../../src/web-console/WebConsoleRegistrar.js';
+import type { DiContainerFacade } from '../../../../src/di/DiContainerFacade.js';
 import { InMemoryUserConfigStore } from '../../../../src/storage/userConfig/InMemoryUserConfigStore.js';
 
 const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
 const PRIMARY_SUB = 'github_user-7';
 const ACCOUNT_CORRELATION_ID = '7d0e5e89-52d0-4f88-a7bc-8f2f65a708b8';
 const CORRELATION_ID = '9a0e5e89-52d0-4f88-a7bc-8f2f65a708b9';
+const RUNTIME_REPLICA_ID = 'replica-self-delete-1';
 const NOW = new Date('2026-12-03T12:00:00.000Z');
 const SELF_CAPABILITY = 'console:self';
 const DELETE_PATH = '/api/v1/me/account/delete';
+
+class AckingRuntimeSessionControlStore extends InMemoryRuntimeSessionControlStore {
+  readonly createdCommands: Array<Parameters<InMemoryRuntimeSessionControlStore['createTerminationCommand']>[0]> = [];
+
+  constructor(
+    private readonly ackForSession: (sessionId: string) => {
+      readonly result: RuntimeTerminationAckResult;
+      readonly errorCode?: string;
+    },
+    private readonly onCommandCreated?: () => void,
+  ) {
+    super();
+  }
+
+  override async createTerminationCommand(
+    input: Parameters<InMemoryRuntimeSessionControlStore['createTerminationCommand']>[0],
+  ): ReturnType<InMemoryRuntimeSessionControlStore['createTerminationCommand']> {
+    this.createdCommands.push(input);
+    this.onCommandCreated?.();
+    const command = await super.createTerminationCommand(input);
+    const ack = this.ackForSession(command.sessionId);
+    await this.acknowledgeCommand({
+      commandId: command.commandId,
+      replicaId: command.targetReplicaId,
+      acknowledgedAt: NOW,
+      result: ack.result,
+      ...(ack.errorCode ? { errorCode: ack.errorCode } : {}),
+    });
+    return command;
+  }
+}
+
+class ThrowingRuntimeSessionControlStore extends InMemoryRuntimeSessionControlStore {
+  override async listPresenceByUser(): ReturnType<InMemoryRuntimeSessionControlStore['listPresenceByUser']> {
+    await Promise.resolve();
+    throw new Error('runtime store unavailable');
+  }
+}
+
+async function seedRuntimePresence(
+  store: InMemoryRuntimeSessionControlStore,
+  sessionId = 'mcp-session-1',
+): Promise<void> {
+  await store.registerPresence({
+    sessionId,
+    userId: USER_ID,
+    accountCorrelationId: ACCOUNT_CORRELATION_ID,
+    replicaId: RUNTIME_REPLICA_ID,
+    transport: 'streamable-http',
+    clientInfo: { name: 'claude-code', version: '1.0.0' },
+    startedAt: new Date(NOW.getTime() - 60_000),
+    lastActiveAt: NOW,
+    leaseUntil: new Date(NOW.getTime() + 60_000),
+  });
+}
 
 function principalFixture(overrides: Partial<ConsolePrincipalSummary> = {}): ConsolePrincipalSummary {
   return {
@@ -247,6 +307,12 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       }),
     };
 
+    const runtimeStore = new AckingRuntimeSessionControlStore(
+      () => ({ result: 'terminated' }),
+      () => { callOrder.push('terminate_runtime_sessions'); },
+    );
+    await seedRuntimePresence(runtimeStore, 'mcp-session-active-1');
+
     const module = createSelfServiceModule({
       accountAdminStore: baseAccountStore,
       userConfigStore: new InMemoryUserConfigStore(),
@@ -254,6 +320,8 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       integrationStore,
       sessionStore,
       oauthGrantRevocationService,
+      runtimeSessionControlStore: runtimeStore,
+      runtimeTerminationAcknowledgementTimeoutMs: 1,
       hookStore,
       purgeUserData,
       securityAuditSink,
@@ -278,11 +346,13 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       browser_sessions_revoked: 2,
       oauth_grants_revoked: 2,
       hook_credentials_revoked: 2,
+      mcp_sessions_terminated: 1,
     });
 
     // Strict execution order: preflights (memory boundary + integration cleanup) ->
     // cancel subscriptions -> revoke sessions/OAuth/hooks (while auth_accounts still
-    // resolves OAuth subjects) -> soft-delete & purge -> audit.
+    // resolves OAuth subjects) -> terminate active MCP runtimes (while
+    // runtime_session_presence still exists) -> soft-delete & purge -> audit.
     expect(callOrder).toEqual([
       'memory_deletion_preflight',
       'integration_cleanup_preflight',
@@ -290,10 +360,22 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       'revoke_console_sessions',
       'revoke_oauth_grants',
       'revoke_dhk_hooks',
+      'terminate_runtime_sessions',
       'soft_delete_user',
       'purge_user_data',
       'audit:account.self_deleted',
     ]);
+
+    // Verify runtime termination command provenance and acknowledgement.
+    expect(runtimeStore.createdCommands).toEqual([
+      expect.objectContaining({
+        sessionId: 'mcp-session-active-1',
+        targetReplicaId: RUNTIME_REPLICA_ID,
+        reason: 'credential_revoked',
+        requestedBy: { kind: 'self', userId: USER_ID },
+      }),
+    ]);
+    await expect(runtimeStore.listPendingCommandsForReplica(RUNTIME_REPLICA_ID)).resolves.toEqual([]);
 
     // Verify state mutations persisted cleanly.
     expect(baseAccountStore.getDeletedAt(USER_ID)).toEqual(NOW);
@@ -316,6 +398,9 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
           browserSessionsRevoked: 2,
           oauthGrantsRevoked: 2,
           hookCredentialsRevoked: 2,
+          mcpSessionsTerminated: 1,
+          runtimeSessionsRequested: 1,
+          runtimeSessionsAcknowledged: 1,
           deletedAt: NOW.toISOString(),
         }),
       }),
@@ -351,12 +436,23 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
     const cancelActiveSubscriptions = jest.fn(async () => {
       throw new Error('Stripe API unreachable');
     });
+    const runtimeTerminationService = {
+      terminatePrincipalSessions: jest.fn(async () => ({
+        requested: 0,
+        acknowledged: 0,
+        terminated: 0,
+        alreadyAbsent: 0,
+        failed: 0,
+        timedOut: 0,
+      })),
+    };
 
     const module = createSelfServiceModule({
       accountAdminStore,
       userConfigStore: new InMemoryUserConfigStore(),
       sessionStore,
       oauthGrantRevocationService,
+      runtimeTerminationService,
       hookStore,
       securityAuditSink,
       cancelActiveSubscriptions,
@@ -379,6 +475,7 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
     expect(await accountAdminStore.findPrincipal(USER_ID)).not.toBeNull();
     expect(await sessionStore.findActiveByIdHash(sessionHash, NOW)).not.toBeNull();
     expect(oauthGrantRevocationService.revokePrincipalGrants).not.toHaveBeenCalled();
+    expect(runtimeTerminationService.terminatePrincipalSessions).not.toHaveBeenCalled();
     expect(hookStore.revokedIds).toEqual([]);
 
     // Failure was audited without leaking raw upstream error strings.
@@ -758,6 +855,272 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
           correlationId: CORRELATION_ID,
           reason: 'memory_deletion_unavailable',
         },
+      }),
+    ]);
+  });
+
+  it('treats both terminated and already_absent runtime acknowledgements as successful before purging presence', async () => {
+    const callOrder: string[] = [];
+    const accountAdminStore = new InMemoryConsoleAccountAdminStore([principalFixture()]);
+    const originalSoftDelete = accountAdminStore.softDeletePrincipal.bind(accountAdminStore);
+    accountAdminStore.softDeletePrincipal = async input => {
+      callOrder.push('soft_delete_user');
+      return originalSoftDelete(input);
+    };
+    const runtimeStore = new AckingRuntimeSessionControlStore(
+      sessionId => ({ result: sessionId === 'mcp-session-1' ? 'terminated' : 'already_absent' }),
+      () => { callOrder.push('terminate_runtime_command'); },
+    );
+    await seedRuntimePresence(runtimeStore, 'mcp-session-1');
+    await seedRuntimePresence(runtimeStore, 'mcp-session-2');
+    const purgeUserData = jest.fn(async () => {
+      callOrder.push('purge_user_data');
+    });
+
+    const module = createSelfServiceModule({
+      accountAdminStore,
+      userConfigStore: new InMemoryUserConfigStore(),
+      runtimeSessionControlStore: runtimeStore,
+      runtimeTerminationAcknowledgementTimeoutMs: 1,
+      purgeUserData,
+      now: () => NOW,
+    });
+    const route = findDeleteRoute(module.routes);
+
+    const result = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+
+    expect(result).toMatchObject({
+      status: 200,
+      body: {
+        deleted: true,
+        mcp_sessions_terminated: 2,
+      },
+    });
+    expect(callOrder).toEqual([
+      'terminate_runtime_command',
+      'terminate_runtime_command',
+      'soft_delete_user',
+      'purge_user_data',
+    ]);
+    expect(accountAdminStore.getDeletedAt(USER_ID)).toEqual(NOW);
+  });
+
+  it('fails closed (503 runtime_termination_ack_timeout) BEFORE soft-deleting or purging presence when an active MCP runtime does not acknowledge termination', async () => {
+    const accountAdminStore = new InMemoryConsoleAccountAdminStore([principalFixture()]);
+    const softDeleteSpy = jest.spyOn(accountAdminStore, 'softDeletePrincipal');
+    const runtimeStore = new InMemoryRuntimeSessionControlStore();
+    await seedRuntimePresence(runtimeStore, 'mcp-session-unacked');
+    const purgeUserData = jest.fn(async () => {});
+    const auditEvents: DurableAuditEvent[] = [];
+    const securityAuditSink: AuditSink = {
+      write: async event => { auditEvents.push(event); },
+    };
+
+    const module = createSelfServiceModule({
+      accountAdminStore,
+      userConfigStore: new InMemoryUserConfigStore(),
+      runtimeSessionControlStore: runtimeStore,
+      runtimeTerminationAcknowledgementTimeoutMs: 1,
+      purgeUserData,
+      securityAuditSink,
+      now: () => NOW,
+    });
+    const route = findDeleteRoute(module.routes);
+
+    const result = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+
+    expect(result).toMatchObject({
+      status: 503,
+      body: {
+        code: 'runtime_termination_ack_timeout',
+      },
+    });
+    expect(result.cookies).toBeUndefined();
+    expect(softDeleteSpy).not.toHaveBeenCalled();
+    expect(purgeUserData).not.toHaveBeenCalled();
+    expect(accountAdminStore.getDeletedAt(USER_ID)).toBeNull();
+    expect(await accountAdminStore.findPrincipal(USER_ID)).not.toBeNull();
+    // Runtime presence and pending command remain discoverable for retry or admin termination.
+    await expect(runtimeStore.listPresenceByUser(USER_ID, { now: NOW })).resolves.toHaveLength(1);
+    await expect(runtimeStore.listPendingCommandsForReplica(RUNTIME_REPLICA_ID)).resolves.toHaveLength(1);
+    expect(auditEvents).toEqual([
+      expect.objectContaining({
+        eventType: 'account.self_delete_failed',
+        actorId: USER_ID,
+        targetId: USER_ID,
+        metadata: expect.objectContaining({
+          correlationId: CORRELATION_ID,
+          reason: 'runtime_termination_ack_timeout',
+          runtimeSessionsRequested: 1,
+          runtimeSessionsAcknowledged: 0,
+          runtimeSessionsTerminated: 0,
+          runtimeSessionsFailed: 0,
+          runtimeSessionsTimedOut: 1,
+        }),
+      }),
+    ]);
+  });
+
+  it('fails closed (503 runtime_termination_failed) BEFORE soft-deleting or purging presence when a replica reports failed termination acknowledgement', async () => {
+    const accountAdminStore = new InMemoryConsoleAccountAdminStore([principalFixture()]);
+    const softDeleteSpy = jest.spyOn(accountAdminStore, 'softDeletePrincipal');
+    const runtimeStore = new AckingRuntimeSessionControlStore(() => ({
+      result: 'failed',
+      errorCode: 'local_termination_failed',
+    }));
+    await seedRuntimePresence(runtimeStore, 'mcp-session-failed-ack');
+    const purgeUserData = jest.fn(async () => {});
+    const auditEvents: DurableAuditEvent[] = [];
+    const securityAuditSink: AuditSink = {
+      write: async event => { auditEvents.push(event); },
+    };
+
+    const module = createSelfServiceModule({
+      accountAdminStore,
+      userConfigStore: new InMemoryUserConfigStore(),
+      runtimeSessionControlStore: runtimeStore,
+      runtimeTerminationAcknowledgementTimeoutMs: 1,
+      purgeUserData,
+      securityAuditSink,
+      now: () => NOW,
+    });
+    const route = findDeleteRoute(module.routes);
+
+    const result = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+
+    expect(result).toMatchObject({
+      status: 503,
+      body: {
+        code: 'runtime_termination_failed',
+      },
+    });
+    expect(result.cookies).toBeUndefined();
+    expect(softDeleteSpy).not.toHaveBeenCalled();
+    expect(purgeUserData).not.toHaveBeenCalled();
+    expect(accountAdminStore.getDeletedAt(USER_ID)).toBeNull();
+    await expect(runtimeStore.listPresenceByUser(USER_ID, { now: NOW })).resolves.toHaveLength(1);
+    expect(auditEvents).toEqual([
+      expect.objectContaining({
+        eventType: 'account.self_delete_failed',
+        actorId: USER_ID,
+        targetId: USER_ID,
+        metadata: expect.objectContaining({
+          correlationId: CORRELATION_ID,
+          reason: 'runtime_termination_failed',
+          runtimeSessionsRequested: 1,
+          runtimeSessionsAcknowledged: 1,
+          runtimeSessionsTerminated: 0,
+          runtimeSessionsFailed: 1,
+          runtimeSessionsTimedOut: 0,
+        }),
+      }),
+    ]);
+  });
+
+  it('fails closed (503 runtime_termination_failed) BEFORE soft-deleting or purging presence when runtime termination throws', async () => {
+    const accountAdminStore = new InMemoryConsoleAccountAdminStore([principalFixture()]);
+    const softDeleteSpy = jest.spyOn(accountAdminStore, 'softDeletePrincipal');
+    const purgeUserData = jest.fn(async () => {});
+    const auditEvents: DurableAuditEvent[] = [];
+    const securityAuditSink: AuditSink = {
+      write: async event => { auditEvents.push(event); },
+    };
+
+    const module = createSelfServiceModule({
+      accountAdminStore,
+      userConfigStore: new InMemoryUserConfigStore(),
+      runtimeSessionControlStore: new ThrowingRuntimeSessionControlStore(),
+      runtimeTerminationAcknowledgementTimeoutMs: 1,
+      purgeUserData,
+      securityAuditSink,
+      now: () => NOW,
+    });
+    const route = findDeleteRoute(module.routes);
+
+    const result = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+
+    expect(result).toMatchObject({
+      status: 503,
+      body: {
+        code: 'runtime_termination_failed',
+      },
+    });
+    expect(result.cookies).toBeUndefined();
+    expect(softDeleteSpy).not.toHaveBeenCalled();
+    expect(purgeUserData).not.toHaveBeenCalled();
+    expect(accountAdminStore.getDeletedAt(USER_ID)).toBeNull();
+    expect(auditEvents).toEqual([
+      expect.objectContaining({
+        eventType: 'account.self_delete_failed',
+        actorId: USER_ID,
+        targetId: USER_ID,
+        metadata: expect.objectContaining({
+          correlationId: CORRELATION_ID,
+          reason: 'runtime_termination_failed',
+          runtimeSessionsRequested: 0,
+          runtimeSessionsAcknowledged: 0,
+          runtimeSessionsTerminated: 0,
+          runtimeSessionsFailed: 1,
+          runtimeSessionsTimedOut: 0,
+        }),
+      }),
+    ]);
+  });
+
+  it('wires runtimeSessionControlStore through WebConsoleRegistrar so self-delete terminates active MCP runtimes', async () => {
+    const factories = new Map<string, () => unknown>();
+    const values = new Map<string, unknown>();
+    const container: DiContainerFacade = {
+      register<T>(name: string, factory: () => T): void {
+        factories.set(name, factory);
+      },
+      resolve<T>(name: string): T {
+        if (values.has(name)) return values.get(name) as T;
+        const factory = factories.get(name);
+        if (!factory) throw new Error(`Missing service: ${name}`);
+        const value = factory();
+        values.set(name, value);
+        return value as T;
+      },
+      hasRegistration(name: string): boolean {
+        return values.has(name) || factories.has(name);
+      },
+    };
+
+    const registrar = new WebConsoleRegistrar({
+      registerCleanup: false,
+      opaqueValueHmacKey: Buffer.alloc(32, 7),
+      runtimeTerminationAcknowledgementTimeoutMs: 1,
+      now: () => NOW,
+    });
+    const composition = await registrar.bootstrapAndRegister(container);
+    const accountAdminStore = composition.accountAdminStore as InMemoryConsoleAccountAdminStore;
+    jest.spyOn(accountAdminStore, 'findPrincipal').mockResolvedValue(principalFixture());
+    const softDeleteSpy = jest.spyOn(accountAdminStore, 'softDeletePrincipal');
+    await seedRuntimePresence(
+      composition.runtimeSessionControlStore as InMemoryRuntimeSessionControlStore,
+      'mcp-session-wired-1',
+    );
+
+    const selfServiceModule = composition.registry.getModules().find(mod => mod.id === 'selfService');
+    if (!selfServiceModule) throw new Error('Missing selfService module');
+    const route = findDeleteRoute(selfServiceModule.routes);
+
+    const result = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+
+    expect(result).toMatchObject({
+      status: 503,
+      body: { code: 'runtime_termination_ack_timeout' },
+    });
+    expect(softDeleteSpy).not.toHaveBeenCalled();
+    expect(accountAdminStore.getDeletedAt(USER_ID)).toBeNull();
+    await expect(
+      composition.runtimeSessionControlStore.listPendingCommandsForReplica(RUNTIME_REPLICA_ID),
+    ).resolves.toEqual([
+      expect.objectContaining({
+        sessionId: 'mcp-session-wired-1',
+        reason: 'credential_revoked',
+        requestedBy: { kind: 'self', userId: USER_ID },
       }),
     ]);
   });

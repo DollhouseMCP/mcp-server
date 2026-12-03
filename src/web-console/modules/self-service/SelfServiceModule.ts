@@ -7,9 +7,11 @@ import type {
   ConsoleRequest,
 } from '../../platform/ConsolePlatformTypes.js';
 import type { IOAuthGrantRevocationService } from '../../services/oauth/IConsoleOAuthGrantRevocationService.js';
+import type { IRuntimeSessionControlStore } from '../../services/runtime/IRuntimeSessionControlStore.js';
 import type { IConsoleAccountAdminStore } from '../../stores/IConsoleAccountAdminStore.js';
 import type { IConsoleSessionStore } from '../../stores/IConsoleSessionStore.js';
 import type { IUserIntegrationStore } from '../../stores/IUserIntegrationStore.js';
+import { AccountAdminRuntimeTerminationService } from '../account-admin/AccountAdminRuntimeTerminationService.js';
 import type { HookStore } from '../hooks/HookTypes.js';
 import {
   SelfServiceAccountDeletionService,
@@ -35,6 +37,9 @@ export interface SelfServiceModuleOptions {
   readonly integrationStore?: Pick<IUserIntegrationStore, 'hasBlockingCredentialMaterial'> | null;
   readonly sessionStore?: IConsoleSessionStore | null;
   readonly oauthGrantRevocationService?: IOAuthGrantRevocationService | null;
+  readonly runtimeSessionControlStore?: IRuntimeSessionControlStore | null;
+  readonly runtimeTerminationAcknowledgementTimeoutMs?: number;
+  readonly runtimeTerminationService?: Pick<AccountAdminRuntimeTerminationService, 'terminatePrincipalSessions'> | null;
   readonly hookStore?: Pick<HookStore, 'list' | 'revoke' | 'revokeAllForUser'> | null;
   readonly revokeHookCredentials?: RevokeHookCredentialsHook | null;
   readonly purgeUserData?: PurgeUserDataHook | null;
@@ -46,12 +51,22 @@ export interface SelfServiceModuleOptions {
 export function createSelfServiceModule(options: SelfServiceModuleOptions): ConsoleModuleDescriptor {
   const profileService = new SelfServiceProfileService(options.accountAdminStore, options.now);
   const settingsService = new SelfServiceSettingsService(options.userConfigStore);
+  const runtimeTerminationService = options.runtimeTerminationService ?? (
+    options.runtimeSessionControlStore
+      ? new AccountAdminRuntimeTerminationService({
+        runtimeStore: options.runtimeSessionControlStore,
+        acknowledgementTimeoutMs: options.runtimeTerminationAcknowledgementTimeoutMs,
+        now: options.now,
+      })
+      : null
+  );
   const accountDeletionService = new SelfServiceAccountDeletionService({
     accountAdminStore: options.accountAdminStore,
     memoryDeletionBoundary: options.memoryDeletionBoundary,
     integrationStore: options.integrationStore,
     sessionStore: options.sessionStore,
     oauthGrantRevocationService: options.oauthGrantRevocationService,
+    runtimeTerminationService,
     hookStore: options.hookStore,
     revokeHookCredentials: options.revokeHookCredentials,
     purgeUserData: options.purgeUserData,

@@ -853,6 +853,8 @@ export class WebConsoleRegistrar {
       integrationStore: stores.integrationStore,
       sessionStore: stores.sessionStore,
       oauthGrantRevocationService,
+      runtimeSessionControlStore: stores.runtimeSessionControlStore,
+      runtimeTerminationAcknowledgementTimeoutMs: this.options.runtimeTerminationAcknowledgementTimeoutMs,
       hookStore: hostedHooks?.store ?? (database ? new PostgresHookStore(database) : null),
       securityAuditSink: database ? new DatabaseAuditSink(database) : null,
       cancelActiveSubscriptions: this.options.cancelActiveSubscriptions ?? null,
