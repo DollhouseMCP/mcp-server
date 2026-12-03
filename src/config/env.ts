@@ -863,6 +863,22 @@ const envSchema = z.object({
   // Strongly recommended for any shared or multi-user environment.
   // Minimum 32 characters enforced to prevent weak passphrases.
   DOLLHOUSE_TOKEN_SECRET: z.string().min(32).optional(),
+
+  // ============================================================================
+  // Hosted Billing & Entitlement Enforcement Configuration (Issue #3382)
+  // ============================================================================
+  /**
+   * Enable hosted tier quota and per-module entitlement enforcement on mutating
+   * writes. Defaults to false (pass-through). Local open-source AGPL mode is
+   * never metered, gated, or locked regardless of this flag, and deterministic
+   * Gatekeeper permission evaluations are always unlimited (0 credits).
+   */
+  DOLLHOUSE_BILLING_ENABLED: envBool(false),
+  /**
+   * Billing & Plan portal URL returned in structured entitlement upgrade and
+   * grace-period error payloads.
+   */
+  DOLLHOUSE_BILLING_PORTAL_URL: z.string().trim().min(1).default('/billing'),
 });
 
 /**

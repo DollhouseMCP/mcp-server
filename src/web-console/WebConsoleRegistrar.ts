@@ -25,6 +25,7 @@ import type { IAdminAuditWriter } from './audit/IAdminAuditWriter.js';
 import type { IConsoleIdentityResolver } from './identity/IConsoleIdentityResolver.js';
 import { ConsoleModuleRegistry } from './platform/ConsoleModuleRegistry.js';
 import { assembleSecuredConsoleRouter } from './platform/ConsoleSecuredRouterAssembler.js';
+import type { ConsoleEntitlementEnforcementOptions } from './middleware/entitlementEnforcement.js';
 import type { IConsoleSessionStore } from './stores/IConsoleSessionStore.js';
 import { InMemoryConsoleSessionStore } from './stores/InMemoryConsoleSessionStore.js';
 import type { IIdempotencyStore } from './stores/IIdempotencyStore.js';
@@ -358,6 +359,7 @@ export interface WebConsoleRegistrarOptions {
   readonly operatorConfigStore?: IOperatorConfigStore | null;
   readonly signingKeyStore?: ISigningKeyStore | null;
   readonly authPolicyStore?: IConsoleAuthPolicyStore | null;
+  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly adminAuditQuery?: IAdminAuditQuery | null;
   readonly approvalAuditQuery?: IApprovalAuditQuery | null;
   readonly authenticationAuditQuery?: IAuthenticationAuditQuery | null;
@@ -1322,6 +1324,7 @@ function createApiV1Mount(options: {
     authPolicyStore: options.authPolicyStore,
     protectedCorrelationRateLimiter: options.protectedCorrelationRateLimiter,
     collectionFetchRateLimiter: options.collectionFetchRateLimiter,
+    entitlementEnforcement: options.options.entitlementEnforcement,
     idleTimeoutMs: options.options.consoleSessionIdleTimeoutMs ?? 30 * 60 * 1000,
     now: options.options.now,
     reportInternalError: options.options.reportApiV1InternalError,

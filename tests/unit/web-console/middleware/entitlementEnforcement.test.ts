@@ -1,0 +1,643 @@
+import { randomUUID } from 'node:crypto';
+import { Duplex } from 'node:stream';
+import http from 'node:http';
+import { describe, expect, it, jest } from '@jest/globals';
+import express, { type Response } from 'express';
+
+import {
+  LocalEntitlements,
+  catalogDigest,
+  deriveSnapshot,
+  type Grant,
+  type PlanCatalog,
+  type Snapshot,
+} from '../../../../src/billing/model.js';
+import {
+  EntitlementReader,
+  type EntitlementStore,
+} from '../../../../src/billing/EntitlementReader.js';
+import { EntitlementEnforcer } from '../../../../src/billing/EntitlementEnforcer.js';
+import {
+  createConsoleEntitlementMiddleware,
+  createRouteEntitlementMiddleware,
+  createStoreBackedUsageProvider,
+  estimatePortfolioElementPayloadBytes,
+  isPortfolioExportSyncRequest,
+  type ConsoleUsageProvider,
+} from '../../../../src/web-console/middleware/entitlementEnforcement.js';
+import { CONSOLE_CSRF_COOKIE, CONSOLE_SESSION_COOKIE } from '../../../../src/web-console/middleware/ConsoleCookies.js';
+import { ConsoleModuleRegistry } from '../../../../src/web-console/platform/ConsoleModuleRegistry.js';
+import { assembleSecuredConsoleRouter } from '../../../../src/web-console/platform/ConsoleSecuredRouterAssembler.js';
+import type { ConsoleRequest, ConsoleRouteDefinition } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
+import { InMemoryAdminAuditWriter } from '../../../../src/web-console/audit/InMemoryAdminAuditWriter.js';
+import { InMemoryConsoleIdentityResolver } from '../../../../src/web-console/identity/InMemoryConsoleIdentityResolver.js';
+import { HmacConsoleOpaqueValueService } from '../../../../src/web-console/security/ConsoleOpaqueValues.js';
+import { InMemoryConsoleSessionStore } from '../../../../src/web-console/stores/InMemoryConsoleSessionStore.js';
+import { InMemoryIdempotencyStore } from '../../../../src/web-console/stores/InMemoryIdempotencyStore.js';
+import { InMemoryPortfolioElementStore } from '../../../../src/web-console/stores/InMemoryPortfolioElementStore.js';
+import { InMemoryPortfolioSyncJobStore } from '../../../../src/web-console/stores/InMemoryPortfolioSyncJobStore.js';
+import { InMemoryUserIntegrationStore } from '../../../../src/web-console/stores/InMemoryUserIntegrationStore.js';
+import {
+  GITHUB_USER_INTEGRATION_PROVIDER,
+  type UserIntegrationProvider,
+} from '../../../../src/web-console/stores/IUserIntegrationStore.js';
+import { InMemoryRuntimeSessionControlStore } from '../../../../src/web-console/services/runtime/InMemoryRuntimeSessionControlStore.js';
+import { createPortfolioModule } from '../../../../src/web-console/modules/portfolio/PortfolioModule.js';
+import { createHookConsoleModule } from '../../../../src/web-console/modules/hooks/HookConsoleModule.js';
+import type { HookStore } from '../../../../src/web-console/modules/hooks/HookTypes.js';
+import type { HostedHookService } from '../../../../src/web-console/modules/hooks/HostedHookService.js';
+
+const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
+const CONSOLE_ORIGIN = 'https://console.example.test';
+const PORTAL_URL = 'https://console.example.test/billing';
+const NOW = new Date('2030-01-15T00:00:00Z');
+const FUTURE = new Date('2030-02-01T00:00:00Z');
+
+const CATALOG: PlanCatalog = {
+  currency: 'usd',
+  tiers: {
+    free: { maxElements: 2, maxStorageBytes: 500, maxSessions: 1, retentionDays: 7, supervisionCreditsMonthly: 0 },
+    pro: { maxElements: 50, maxStorageBytes: 50_000, maxSessions: 10, retentionDays: 90, supervisionCreditsMonthly: 100 },
+    team: { maxElements: 200, maxStorageBytes: 200_000, maxSessions: 50, retentionDays: 180, supervisionCreditsMonthly: 500 },
+    business: { maxElements: 1000, maxStorageBytes: 1_000_000, maxSessions: 200, retentionDays: 365, supervisionCreditsMonthly: 2000 },
+    enterprise: { maxElements: 10_000, maxStorageBytes: 10_000_000, maxSessions: 2000, retentionDays: 3650, supervisionCreditsMonthly: 10_000 },
+  },
+};
+
+function makeGrant(overrides: Partial<Grant> = {}): Grant {
+  return {
+    id: 'sub-pro',
+    tier: 'pro',
+    modules: ['dollhouse', 'gateway', 'adapters'],
+    source: 'subscription',
+    activeUntil: FUTURE,
+    ...overrides,
+  };
+}
+
+function readerFor(snapshot: Snapshot | null, options: { outage?: boolean } = {}): EntitlementReader {
+  const digest = catalogDigest(CATALOG);
+  const store: EntitlementStore = {
+    policyDigest: digest,
+    version: async () => {
+      if (options.outage) throw new Error('db down');
+      if (!snapshot) return null;
+      return { version: 1, dirty: false, policyDigest: digest };
+    },
+    snapshot: async () => snapshot,
+  };
+  return new EntitlementReader(store, () => NOW);
+}
+
+interface HttpResponse {
+  readonly status: number;
+  readonly body: unknown;
+  readonly etag?: string;
+}
+
+async function sendRequest(
+  app: express.Express,
+  options: {
+    method: string;
+    path: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+  },
+): Promise<HttpResponse> {
+  const payload = options.body !== undefined ? Buffer.from(JSON.stringify(options.body), 'utf8') : null;
+  const responseChunks: Buffer[] = [];
+  const socket = new Duplex({
+    read() { /* pushed below */ },
+    write(chunk, _encoding, callback) {
+      responseChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      callback();
+    },
+  });
+  Object.assign(socket, { remoteAddress: '127.0.0.1', encrypted: false });
+
+  const req = new http.IncomingMessage(socket as never);
+  req.method = options.method;
+  req.url = options.path;
+  const normalizedHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(options.headers ?? {})) {
+    normalizedHeaders[k.toLowerCase()] = v;
+  }
+  if (payload !== null) {
+    normalizedHeaders['content-type'] = 'application/json';
+    normalizedHeaders['content-length'] = String(payload.length);
+  }
+  req.headers = normalizedHeaders;
+  (req as unknown as { body: unknown }).body = options.body;
+
+  const res = new http.ServerResponse(req);
+  res.assignSocket(socket as never);
+
+  const completed = new Promise<void>(resolve => {
+    res.on('finish', resolve);
+  });
+
+  app(req, res);
+  await completed;
+
+  const raw = Buffer.concat(responseChunks).toString('utf8');
+  const headerSplit = raw.indexOf('\r\n\r\n');
+  let bodyText = headerSplit >= 0 ? raw.slice(headerSplit + 4) : '';
+  if (String(res.getHeader('transfer-encoding') ?? '').toLowerCase() === 'chunked') {
+    bodyText = decodeChunked(bodyText);
+  }
+  let parsed: unknown = bodyText;
+  try { parsed = bodyText ? JSON.parse(bodyText) : undefined; } catch { /* keep raw text */ }
+  const rawEtag = res.getHeader('etag');
+  return { status: res.statusCode, body: parsed, etag: typeof rawEtag === 'string' ? rawEtag : undefined };
+}
+
+function decodeChunked(raw: string): string {
+  let out = '';
+  let offset = 0;
+  while (offset < raw.length) {
+    const lineEnd = raw.indexOf('\r\n', offset);
+    if (lineEnd === -1) break;
+    const size = Number.parseInt(raw.slice(offset, lineEnd).trim(), 16);
+    if (!Number.isFinite(size) || size === 0) break;
+    const start = lineEnd + 2;
+    out += raw.slice(start, start + size);
+    offset = start + size + 2;
+  }
+  return out;
+}
+
+async function buildConsoleHarness(options: {
+  enforcer: EntitlementEnforcer;
+  usageProvider?: ConsoleUsageProvider;
+  seedElementCount?: number;
+}) {
+  const opaqueValues = new HmacConsoleOpaqueValueService(Buffer.alloc(32, 11));
+  const sessionStore = new InMemoryConsoleSessionStore();
+  const identityResolver = new InMemoryConsoleIdentityResolver([
+    { userId: USER_ID, sub: 'sub-user-1', authzVersion: 1, disabledAt: null },
+  ]);
+  const portfolioStore = new InMemoryPortfolioElementStore();
+  const integrationStore = new InMemoryUserIntegrationStore();
+  const syncJobStore = new InMemoryPortfolioSyncJobStore();
+  const runtimeStore = new InMemoryRuntimeSessionControlStore();
+
+  await integrationStore.connect({
+    userId: USER_ID,
+    provider: GITHUB_USER_INTEGRATION_PROVIDER as UserIntegrationProvider,
+    externalAccountLabel: 'testuser',
+    externalInstallationId: 'inst-gh-1',
+    authorizedPermissions: { repository_selection: 'selected', permissions: { contents: 'write' } },
+    accessTokenCiphertext: Buffer.from('cipher-token'),
+    refreshTokenCiphertext: null,
+    credentialKeyVersion: 'v1',
+    connectedAt: NOW,
+  });
+
+  const seedCount = options.seedElementCount ?? 0;
+  for (let i = 0; i < seedCount; i++) {
+    await portfolioStore.create({
+      userId: USER_ID,
+      type: 'personas',
+      name: `seed-persona-${i}`,
+      displayName: `Seed Persona ${i}`,
+      metadata: { description: 'seed' },
+      content: 'Seed content',
+      tags: [],
+      now: NOW,
+    });
+  }
+
+  const hookStore: HookStore = {
+    list: async () => [],
+    decisions: async () => [],
+    issue: async () => ({
+      token: 'dhk_test_secret_token',
+      credential: {
+        id: '018f3d47-73ae-7f10-a0de-0742618d4fb9',
+        userId: USER_ID,
+        installationId: 'inst-1',
+        hostPlatform: 'claude_code',
+        scope: 'permission:evaluate',
+        version: 1,
+        pinnedSessionId: null,
+        bindingMode: 'host-strictest-union',
+        zeroSessionPolicy: 'unavailable',
+        baselineElements: [],
+        createdAt: NOW,
+        expiresAt: FUTURE,
+        revokedAt: null,
+        lastUsedAt: null,
+      },
+    }),
+    update: async () => null,
+    revoke: async () => true,
+    verify: async () => null,
+    audit: async () => undefined,
+    claimApprovals: async () => true,
+  };
+  const hookService = { presence: async () => [] } as unknown as HostedHookService;
+
+  const registry = new ConsoleModuleRegistry();
+  registry.register(createPortfolioModule({
+    portfolioStore,
+    integrationStore,
+    syncJobStore,
+    enablePortfolioWriteRoutes: true,
+    now: () => NOW,
+  }));
+  registry.register(createHookConsoleModule(hookStore, hookService, 'https://hooks.example.test/hooks/v1/evaluate'));
+  registry.register({
+    id: 'adapters-test',
+    apiVersion: 'v1',
+    capabilities: ['console:self'],
+    routes: [
+      {
+        method: 'GET',
+        path: '/api/v1/me/adapters/export',
+        audience: 'self',
+        requiredCapability: 'console:self',
+        ownership: 'authenticated_user',
+        elevation: 'none',
+        privacyClass: 'self_private',
+        idempotency: 'not_applicable',
+        entitlement: { module: 'adapters', operation: 'export' },
+        handler: () => ({ status: 200, body: { exported: true } }),
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/me/adapters/descriptors',
+        audience: 'self',
+        requiredCapability: 'console:self',
+        ownership: 'authenticated_user',
+        elevation: 'none',
+        privacyClass: 'self_private',
+        idempotency: 'required',
+        entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
+        handler: () => ({ status: 201, body: { created: true } }),
+      },
+    ],
+  });
+
+  const rawSession = 'session-raw-token-value';
+  const rawCsrf = 'csrf-raw-token-value';
+  await sessionStore.create({
+    idHash: opaqueValues.hashOpaqueValue(rawSession),
+    userId: USER_ID,
+    authSub: 'sub-user-1',
+    csrfTokenHash: opaqueValues.hashOpaqueValue(rawCsrf),
+    grantedCapabilities: ['console:self'],
+    elevation: null,
+    createdAt: NOW,
+    lastUsedAt: NOW,
+    idleExpiresAt: FUTURE,
+    absoluteExpiresAt: FUTURE,
+    revokedAt: null,
+    lastIp: '127.0.0.1',
+    userAgent: 'test-agent',
+  });
+
+  const usageProvider = options.usageProvider ?? createStoreBackedUsageProvider({
+    portfolioStore,
+    runtimeStore,
+    now: () => NOW,
+  });
+
+  const app = express();
+  app.use(assembleSecuredConsoleRouter(registry, {
+    sessionStore,
+    identityResolver,
+    opaqueValues,
+    consoleOrigin: CONSOLE_ORIGIN,
+    adminAuditWriter: new InMemoryAdminAuditWriter(),
+    idempotencyStore: new InMemoryIdempotencyStore(),
+    runtimeStore,
+    entitlementEnforcement: {
+      enforcer: options.enforcer,
+      usageProvider,
+    },
+    idleTimeoutMs: 30 * 60 * 1000,
+    now: () => NOW,
+  }));
+
+  const authHeaders = (includeIdempotency = false): Record<string, string> => ({
+    Cookie: `${CONSOLE_SESSION_COOKIE}=${rawSession}; ${CONSOLE_CSRF_COOKIE}=${rawCsrf}`,
+    Origin: CONSOLE_ORIGIN,
+    'X-CSRF-Token': rawCsrf,
+    'X-Console-Request': '1',
+    ...(includeIdempotency ? { 'Idempotency-Key': randomUUID() } : {}),
+  });
+
+  return { app, authHeaders, portfolioStore };
+}
+
+describe('web-console entitlementEnforcement middleware', () => {
+  it('enforces hosted element quotas and returns structured HTTP 402 upgrade payload with portalUrl', async () => {
+    const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+    const enforcer = new EntitlementEnforcer({
+      reader: readerFor(freeSnapshot),
+      billingEnabled: true,
+      portalUrl: PORTAL_URL,
+    });
+    const { app, authHeaders } = await buildConsoleHarness({ enforcer, seedElementCount: 2 });
+
+    // Free limit is 2 elements; creating a 3rd returns HTTP 402 ENTITLEMENT_LIMIT_EXCEEDED.
+    const blocked = await sendRequest(app, {
+      method: 'POST',
+      path: '/api/v1/me/portfolio/elements/personas',
+      headers: authHeaders(true),
+      body: { name: 'third-persona', metadata: { description: 'Third' }, content: 'Hello world' },
+    });
+    expect(blocked.status).toBe(402);
+    expect(blocked.body).toMatchObject({
+      error: {
+        code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+        module: 'dollhouse',
+        resource: 'elements',
+        limit: 2,
+        current: 2,
+        portalUrl: PORTAL_URL,
+      },
+    });
+
+    // Reads remain 100% accessible.
+    const list = await sendRequest(app, {
+      method: 'GET',
+      path: '/api/v1/me/portfolio/elements',
+      headers: authHeaders(),
+    });
+    expect(list.status).toBe(200);
+  });
+
+  it('enforces per-module 30-day GraceReadOnly on portfolio while keeping reads, push exports, and deletes working', async () => {
+    const graceSnapshot = deriveSnapshot(
+      CATALOG,
+      [makeGrant({ modules: ['dollhouse'], endedAt: NOW })],
+      [],
+      NOW,
+    );
+    const enforcer = new EntitlementEnforcer({
+      reader: readerFor(graceSnapshot),
+      billingEnabled: true,
+      portalUrl: PORTAL_URL,
+    });
+    const { app, authHeaders } = await buildConsoleHarness({ enforcer, seedElementCount: 5 });
+
+    // Creating a new element above Free limit (5 > 2) -> HTTP 402 MODULE_IN_GRACE_READ_ONLY
+    const blockedCreate = await sendRequest(app, {
+      method: 'POST',
+      path: '/api/v1/me/portfolio/elements/personas',
+      headers: authHeaders(true),
+      body: { name: 'grace-blocked', metadata: { description: 'Blocked' }, content: 'content' },
+    });
+    expect(blockedCreate.status).toBe(402);
+    expect(blockedCreate.body).toMatchObject({
+      error: {
+        code: 'MODULE_IN_GRACE_READ_ONLY',
+        module: 'dollhouse',
+        resource: 'elements',
+        limit: 2,
+        current: 5,
+        portalUrl: PORTAL_URL,
+      },
+    });
+
+    // Pulling into portfolio while above Free limits -> HTTP 402 MODULE_IN_GRACE_READ_ONLY
+    const blockedPull = await sendRequest(app, {
+      method: 'POST',
+      path: '/api/v1/me/portfolio/sync',
+      headers: authHeaders(true),
+      body: { provider: 'github', direction: 'pull', conflict_policy: 'prefer_local' },
+    });
+    expect(blockedPull.status).toBe(402);
+    expect(blockedPull.body).toMatchObject({
+      error: {
+        code: 'MODULE_IN_GRACE_READ_ONLY',
+        module: 'dollhouse',
+        portalUrl: PORTAL_URL,
+      },
+    });
+
+    // Push-only portfolio export succeeds during GraceReadOnly!
+    const exportPush = await sendRequest(app, {
+      method: 'POST',
+      path: '/api/v1/me/portfolio/sync',
+      headers: authHeaders(true),
+      body: { provider: 'github', direction: 'push', conflict_policy: 'prefer_local' },
+    });
+    expect(exportPush.status).toBe(202);
+
+    // Reads remain 100% accessible!
+    const summary = await sendRequest(app, {
+      method: 'GET',
+      path: '/api/v1/me/portfolio',
+      headers: authHeaders(),
+    });
+    expect(summary.status).toBe(200);
+
+    // Deleting an existing element in GraceReadOnly remains allowed so users can reduce usage.
+    const detail = await sendRequest(app, {
+      method: 'GET',
+      path: '/api/v1/me/portfolio/elements/personas/seed-persona-0',
+      headers: authHeaders(),
+    });
+    expect(detail.status).toBe(200);
+    const del = await sendRequest(app, {
+      method: 'DELETE',
+      path: '/api/v1/me/portfolio/elements/personas/seed-persona-0',
+      headers: {
+        ...authHeaders(true),
+        'If-Match': detail.etag ?? '',
+      },
+    });
+    expect(del.status).toBe(200);
+  });
+
+  it('returns HTTP 403 MODULE_NOT_ENTITLED on FreeHosted paid module writes and HTTP 503 fail-closed on unavailable state', async () => {
+    const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+    const freeEnforcer = new EntitlementEnforcer({
+      reader: readerFor(freeSnapshot),
+      billingEnabled: true,
+      portalUrl: PORTAL_URL,
+    });
+    const freeHarness = await buildConsoleHarness({ enforcer: freeEnforcer });
+
+    const blockedAdapter = await sendRequest(freeHarness.app, {
+      method: 'POST',
+      path: '/api/v1/me/adapters/descriptors',
+      headers: freeHarness.authHeaders(true),
+      body: {},
+    });
+    expect(blockedAdapter.status).toBe(403);
+    expect(blockedAdapter.body).toMatchObject({
+      error: {
+        code: 'MODULE_NOT_ENTITLED',
+        module: 'adapters',
+        resource: 'module_access',
+        limit: 0,
+        portalUrl: PORTAL_URL,
+      },
+    });
+
+    const adapterExport = await sendRequest(freeHarness.app, {
+      method: 'GET',
+      path: '/api/v1/me/adapters/export',
+      headers: freeHarness.authHeaders(),
+    });
+    expect(adapterExport.status).toBe(200);
+
+    const outageEnforcer = new EntitlementEnforcer({
+      reader: readerFor(null, { outage: true }),
+      billingEnabled: true,
+      portalUrl: PORTAL_URL,
+    });
+    const outageHarness = await buildConsoleHarness({ enforcer: outageEnforcer });
+
+    const failClosed = await sendRequest(outageHarness.app, {
+      method: 'POST',
+      path: '/api/v1/me/portfolio/elements/personas',
+      headers: outageHarness.authHeaders(true),
+      body: { name: 'outage-write', metadata: { description: 'Blocked' }, content: 'Blocked' },
+    });
+    expect(failClosed.status).toBe(503);
+    expect(failClosed.body).toMatchObject({
+      error: {
+        code: 'ENTITLEMENT_UNAVAILABLE',
+        module: 'dollhouse',
+        portalUrl: PORTAL_URL,
+      },
+    });
+  });
+
+  it('isolates grace to only the dropped module (gateway) without interrupting dollhouse or adapters', async () => {
+    const partialGrace = deriveSnapshot(
+      CATALOG,
+      [
+        makeGrant({ id: 'active-sub', modules: ['dollhouse', 'adapters'] }),
+        makeGrant({ id: 'ended-gw', modules: ['gateway'], endedAt: NOW }),
+      ],
+      [],
+      NOW,
+    );
+    const enforcer = new EntitlementEnforcer({
+      reader: readerFor(partialGrace),
+      billingEnabled: true,
+      portalUrl: PORTAL_URL,
+    });
+    const { app, authHeaders } = await buildConsoleHarness({ enforcer, seedElementCount: 5 });
+
+    // Gateway mutating write (mint hook) -> HTTP 402 MODULE_IN_GRACE_READ_ONLY
+    const blockedHook = await sendRequest(app, {
+      method: 'POST',
+      path: '/api/v1/me/hooks',
+      headers: authHeaders(),
+      body: { hostPlatform: 'claude_code', scope: 'all_sessions', bindingMode: 'strict', zeroSessionPolicy: 'outage', baselineElements: [] },
+    });
+    expect(blockedHook.status).toBe(402);
+    expect(blockedHook.body).toMatchObject({
+      error: {
+        code: 'MODULE_IN_GRACE_READ_ONLY',
+        module: 'gateway',
+        resource: 'module_access',
+        portalUrl: PORTAL_URL,
+      },
+    });
+
+    // Gateway reads & decision exports remain 100% accessible!
+    const hookList = await sendRequest(app, { method: 'GET', path: '/api/v1/me/hooks', headers: authHeaders() });
+    expect(hookList.status).toBe(200);
+    const hookDecisions = await sendRequest(app, { method: 'GET', path: '/api/v1/me/hooks/decisions', headers: authHeaders() });
+    expect(hookDecisions.status).toBe(200);
+
+    // Dollhouse writes (above Free limit 2, within Pro limit 50) succeed 100% unaffected!
+    const createdElement = await sendRequest(app, {
+      method: 'POST',
+      path: '/api/v1/me/portfolio/elements/personas',
+      headers: authHeaders(true),
+      body: { name: 'active-pro-persona', metadata: { description: 'Active persona' }, content: 'Still active!' },
+    });
+    expect(createdElement.status).toBe(201);
+
+    // Adapters writes also remain 100% unaffected!
+    const createdAdapter = await sendRequest(app, {
+      method: 'POST',
+      path: '/api/v1/me/adapters/descriptors',
+      headers: authHeaders(true),
+      body: {},
+    });
+    expect(createdAdapter.status).toBe(201);
+  });
+
+  it('passes through completely in local AGPL mode and when DOLLHOUSE_BILLING_ENABLED=false', async () => {
+    const localEnforcer = new EntitlementEnforcer({
+      reader: new LocalEntitlements(),
+      billingEnabled: true,
+      portalUrl: PORTAL_URL,
+    });
+    const localHarness = await buildConsoleHarness({ enforcer: localEnforcer, seedElementCount: 5 });
+    const localCreate = await sendRequest(localHarness.app, {
+      method: 'POST',
+      path: '/api/v1/me/portfolio/elements/personas',
+      headers: localHarness.authHeaders(true),
+      body: { name: 'local-unlimited', metadata: { description: 'Local persona' }, content: 'Unlimited in AGPL local mode' },
+    });
+    expect(localCreate.status).toBe(201);
+
+    const disabledEnforcer = new EntitlementEnforcer({
+      reader: readerFor(null, { outage: true }),
+      billingEnabled: false,
+      portalUrl: PORTAL_URL,
+    });
+    const disabledHarness = await buildConsoleHarness({ enforcer: disabledEnforcer, seedElementCount: 5 });
+    const disabledCreate = await sendRequest(disabledHarness.app, {
+      method: 'POST',
+      path: '/api/v1/me/adapters/descriptors',
+      headers: disabledHarness.authHeaders(true),
+      body: {},
+    });
+    expect(disabledCreate.status).toBe(201);
+  });
+
+  it('always passes deterministic_gatekeeper routes through standalone middleware without calling auth or reader', async () => {
+    const readerSpy = { read: jest.fn<() => never>(() => { throw new Error('must not be called'); }) };
+    const enforcer = new EntitlementEnforcer({
+      reader: readerSpy,
+      billingEnabled: true,
+      portalUrl: PORTAL_URL,
+    });
+    const middleware = createRouteEntitlementMiddleware(
+      { module: 'gateway', operation: 'deterministic_gatekeeper', resource: 'deterministic_gatekeeper' },
+      { enforcer },
+    );
+
+    const next = jest.fn();
+    middleware({} as ConsoleRequest, {} as Response, next);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(next).toHaveBeenCalledWith();
+    expect(readerSpy.read).not.toHaveBeenCalled();
+
+    // Also verify route without entitlement policy returns a pass-through.
+    const passthrough = createConsoleEntitlementMiddleware(
+      {
+        method: 'GET',
+        path: '/api/v1/health',
+        audience: 'public',
+        requiredCapability: 'none',
+        handler: () => ({ status: 200 }),
+      } as ConsoleRouteDefinition,
+      { enforcer },
+    );
+    const next2 = jest.fn();
+    passthrough({} as ConsoleRequest, {} as Response, next2);
+    expect(next2).toHaveBeenCalledTimes(1);
+  });
+
+  it('accurately estimates payload bytes and classifies export sync requests', () => {
+    expect(estimatePortfolioElementPayloadBytes({ content: 'hello', metadata: { a: 1 } }))
+      .toBe(Buffer.byteLength('hello', 'utf8') + Buffer.byteLength(JSON.stringify({ a: 1 }), 'utf8'));
+    expect(estimatePortfolioElementPayloadBytes(null)).toBe(0);
+    expect(isPortfolioExportSyncRequest({ direction: 'push' })).toBe(true);
+    expect(isPortfolioExportSyncRequest({ direction: 'pull' })).toBe(false);
+    expect(isPortfolioExportSyncRequest({ direction: 'bidirectional' })).toBe(false);
+    expect(isPortfolioExportSyncRequest(null)).toBe(false);
+  });
+});

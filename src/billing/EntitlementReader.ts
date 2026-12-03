@@ -33,7 +33,12 @@ export class EntitlementReader {
       readExportModules: snapshot.modules.filter(m => ['active', 'trialing', 'grace'].includes(m.status)).map(m => m.module),
       limits: { maxElements: snapshot.maxElements, maxStorageBytes: snapshot.maxStorageBytes, maxSessions: snapshot.maxSessions,
         retentionDays: snapshot.retentionDays, supervisionCreditsMonthly: snapshot.supervisionCreditsMonthly },
-      gatekeeper: DETERMINISTIC_GATEKEEPER };
+      gatekeeper: DETERMINISTIC_GATEKEEPER,
+      effectiveTier: snapshot.effectiveTier,
+      modules: snapshot.modules.map(m => ({ ...m })),
+      overLimitPolicy: snapshot.overLimitPolicy,
+      monthlySpendCapCents: snapshot.monthlySpendCapCents,
+      currency: snapshot.currency };
     } catch {
       return this.unavailable(key);
     }

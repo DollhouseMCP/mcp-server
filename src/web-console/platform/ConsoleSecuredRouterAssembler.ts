@@ -10,11 +10,13 @@ import {
   createConsoleAuthenticationMiddleware,
   createConsoleAuthorizationMiddleware,
   createConsoleCsrfProtectionMiddleware,
+  createConsoleEntitlementMiddleware,
   createConsoleOwnershipMiddleware,
   createConsoleRateLimitMiddleware,
   createConsoleSecurityHeadersMiddleware,
   executeWithConsoleIdempotency,
   writeConsoleAdminAudit,
+  type ConsoleEntitlementEnforcementOptions,
 } from '../middleware/index.js';
 import type { IConsoleOpaqueValueService } from '../security/ConsoleOpaqueValues.js';
 import type { IConsoleSessionStore } from '../stores/IConsoleSessionStore.js';
@@ -49,6 +51,7 @@ export interface SecuredConsoleRouterOptions {
   readonly authPolicyStore?: IConsoleAuthPolicyStore;
   readonly protectedCorrelationRateLimiter?: ConsoleProtectedCorrelationRateLimiter | null;
   readonly collectionFetchRateLimiter?: ConsoleCollectionFetchRateLimiter | null;
+  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly idleTimeoutMs: number;
   readonly now?: () => Date;
   readonly reportInternalError?: (error: unknown, correlationId: string) => void;
@@ -155,6 +158,7 @@ function middlewareForRoute(input: {
     createConsoleAuthorizationMiddleware(input.route, input.options),
     createConsoleOwnershipMiddleware(input.route, input.options),
     createConsoleRateLimitMiddleware(input.route, input.options),
+    createConsoleEntitlementMiddleware(input.route, input.options.entitlementEnforcement),
     createSecuredHandler(input.route, input.options),
   ];
 }
