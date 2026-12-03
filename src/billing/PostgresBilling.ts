@@ -61,36 +61,39 @@ export class PostgresBilling {
   }
 
   async reconcile(principal: Principal, now = new Date()): Promise<Snapshot & { authzVersion: number }> {
-    return withSystemContext(this.db, async tx => {
-      await lockBillingPrincipal(tx, principal);
-      const [old] = await tx.select().from(entitlements).where(principalWhere(entitlements, principal));
-      const previous = old ? moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, old.id))) : [];
-      const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, principal));
-      const grants = await this.grants(tx, principal, customer?.id, now);
-      const budget = customer ? {
-        overLimitPolicy: customer.overLimitPolicy as Snapshot['overLimitPolicy'],
-        monthlySpendCapCents: customer.monthlySpendCapCents,
-        monthlySpendCapCurrency: customer.monthlySpendCapCurrency,
-      } : undefined;
-      const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
-      const { modules, ...fields } = next;
-      // Stable module ordering and exact date serialization make repeated reconciliation a no-op.
-      const orderedPrevious = [...previous];
-      orderedPrevious.sort((a,b) => MODULES.indexOf(a.module)-MODULES.indexOf(b.module));
-      const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, orderedPrevious), next);
-      if (unchanged) return { ...next, authzVersion: old.authzVersion };
-      const version = old ? old.authzVersion + 1 : 1;
-      const [saved] = old
-        ? await tx.update(entitlements).set({ ...fields, dirty: false, reconciledAt: now, authzVersion: version }).where(eq(entitlements.id, old.id)).returning()
-        : await tx.insert(entitlements).values({ ...principal, ...fields, dirty: false, reconciledAt: now }).returning();
-      await modules.reduce<Promise<void>>(async (previousWrite, module) => {
-        await previousWrite;
-        await tx.insert(moduleEntitlements).values({ entitlementId: saved.id, ...module }).onConflictDoUpdate({
-          target: [moduleEntitlements.entitlementId, moduleEntitlements.module], set: module,
-        });
-      }, Promise.resolve());
-      return { ...next, authzVersion: version };
-    });
+    return withSystemContext(this.db, tx => this.reconcileWithTx(tx, principal, now));
+  }
+
+  /** Transaction-scoped reconciliation for atomic composition inside webhook/policy transactions. */
+  async reconcileWithTx(tx: DrizzleTx, principal: Principal, now = new Date()): Promise<Snapshot & { authzVersion: number }> {
+    await lockBillingPrincipal(tx, principal);
+    const [old] = await tx.select().from(entitlements).where(principalWhere(entitlements, principal));
+    const previous = old ? moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, old.id))) : [];
+    const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, principal));
+    const grants = await this.grants(tx, principal, customer?.id, now);
+    const budget = customer ? {
+      overLimitPolicy: customer.overLimitPolicy as Snapshot['overLimitPolicy'],
+      monthlySpendCapCents: customer.monthlySpendCapCents,
+      monthlySpendCapCurrency: customer.monthlySpendCapCurrency,
+    } : undefined;
+    const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
+    const { modules, ...fields } = next;
+    // Stable module ordering and exact date serialization make repeated reconciliation a no-op.
+    const orderedPrevious = [...previous];
+    orderedPrevious.sort((a,b) => MODULES.indexOf(a.module)-MODULES.indexOf(b.module));
+    const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, orderedPrevious), next);
+    if (unchanged) return { ...next, authzVersion: old.authzVersion };
+    const version = old ? old.authzVersion + 1 : 1;
+    const [saved] = old
+      ? await tx.update(entitlements).set({ ...fields, dirty: false, reconciledAt: now, authzVersion: version }).where(eq(entitlements.id, old.id)).returning()
+      : await tx.insert(entitlements).values({ ...principal, ...fields, dirty: false, reconciledAt: now }).returning();
+    await modules.reduce<Promise<void>>(async (previousWrite, module) => {
+      await previousWrite;
+      await tx.insert(moduleEntitlements).values({ entitlementId: saved.id, ...module }).onConflictDoUpdate({
+        target: [moduleEntitlements.entitlementId, moduleEntitlements.module], set: module,
+      });
+    }, Promise.resolve());
+    return { ...next, authzVersion: version };
   }
 
   private async grants(tx: DrizzleTx, p: Principal, customerId: string | undefined, now: Date): Promise<Grant[]> {
@@ -132,7 +135,7 @@ export class PostgresBilling {
 
 export function normalizePromoCode(code: string): string {
   const normalized = code.trim().replaceAll('-', '').toUpperCase();
-  if (!/^[A-Z0-9]{32,64}$/.test(normalized)) throw new Error('Invalid promo code');
+  if (!/^[A-Z0-9]{6,64}$/.test(normalized)) throw new Error('Invalid promo code');
   return normalized;
 }
 export const hashPromoCode = (code: string): string => createHash('sha256').update(normalizePromoCode(code)).digest('hex');

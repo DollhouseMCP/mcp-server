@@ -1,4 +1,5 @@
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
+import { bootstrapBilling, type BillingBootstrapConfig } from './modules/billing/BillingBootstrap.js';
 import { TenantMemoryOperationProvider } from '../storage/TenantMemoryOperationProvider.js';
 import { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryRegistry.js';
 import { DatabaseMemoryAccountDeletionBoundary } from '../storage/DatabaseMemoryAccountDeletionBoundary.js';
@@ -338,6 +339,12 @@ export interface WebConsoleRegistrarOptions {
    * so operators opt in via DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED.
    */
   readonly enableCollectionRoutes?: boolean;
+  /**
+   * Registers hosted billing routes (`/api/v1/me/billing*`) and Stripe webhook ingestion
+   * (`POST /webhooks/stripe`). Off by default; opt in via `DOLLHOUSE_BILLING_ENABLED=true`.
+   */
+  readonly enableBillingRoutes?: boolean;
+  readonly billingConfig?: BillingBootstrapConfig;
   readonly portfolioSyncJobStore?: IPortfolioSyncJobStore | null;
   readonly portfolioSyncWorker?: IConsolePortfolioSyncWorker | null;
   readonly portfolioSyncJobExecutor?: IPortfolioSyncJobExecutor | null;
@@ -390,6 +397,10 @@ export interface WebConsoleApiV1Mount {
 
 export interface WebConsoleComposition {
   readonly hostedHookRouter?: import('express').Router;
+  readonly billingWebhookRouter?: import('express').Router;
+  readonly cancelActiveSubscriptionsForUser?: (
+    userId: string,
+  ) => Promise<{ readonly canceledSubscriptionIds: readonly string[] }>;
   readonly onboarding?: OnboardingHttpRouters;
   readonly activationProfile: WebConsoleActivationProfile;
   readonly registry: ConsoleModuleRegistry;
@@ -517,6 +528,49 @@ export class WebConsoleRegistrar {
     return hostedHooks ? { hostedHookRouter: hostedHooks.router } : {};
   }
 
+  private registerBilling(
+    registry: ConsoleModuleRegistry,
+    database: DatabaseInstance | undefined,
+    stores: Pick<ConsoleStoreSet, 'runtimeSessionControlStore' | 'portfolioStore'>,
+  ) {
+    if (
+      this.options.enableBillingRoutes !== true ||
+      !database ||
+      !this.options.publicBaseUrl ||
+      isRouteModuleOmitted(this.options, 'billing')
+    ) {
+      return undefined;
+    }
+    const billing = bootstrapBilling({
+      db: database,
+      publicBaseUrl: this.options.publicBaseUrl,
+      config: this.options.billingConfig,
+      portfolioStore: stores.portfolioStore,
+      runtimeStore: stores.runtimeSessionControlStore,
+      now: this.options.now,
+    });
+    registry.register(billing.module);
+    return billing;
+  }
+
+  private billingRouteDependencies(billing: ReturnType<typeof bootstrapBilling> | undefined) {
+    return billing ? [
+      routeDependency(
+        'billing',
+        'billingStore',
+        markProductionAdapter(billing.store, 'PostgresBillingConsoleStore'),
+        'Hosted billing requires durable PostgreSQL entitlements, subscriptions, promo redemptions, and webhook idempotency ledgers.',
+      ),
+    ] : [];
+  }
+
+  private billingMount(billing: ReturnType<typeof bootstrapBilling> | undefined) {
+    return billing ? {
+      billingWebhookRouter: billing.webhookRouter,
+      cancelActiveSubscriptionsForUser: billing.cancelActiveSubscriptionsForUser,
+    } : {};
+  }
+
   async bootstrapAndRegister(container: DiContainerFacade): Promise<WebConsoleComposition> {
     const onboardingConfiguration = this.cloneOnboardingConfiguration();
     const database = resolveConsoleDatabase(container);
@@ -573,6 +627,7 @@ export class WebConsoleRegistrar {
     const sessionExecutionReader = resolveSessionExecutionReader(container, database, this.options);
     const sessionGatekeeperReader = resolveSessionGatekeeperReader(container, database, this.options);
     const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader);
+    const billing = this.registerBilling(registry, database, stores);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
     const ownedActivityQuery = resolveOwnedActivityQuery(container, database, this.options);
     const ownedMetricQuery = resolveOwnedMetricQuery(container, database, this.options);
@@ -874,6 +929,7 @@ export class WebConsoleRegistrar {
       registeredRouteModuleIds: registeredRouteModuleIds(registry),
       routeDependencies: [
         ...this.hostedHookRouteDependencies(hostedHooks, stores, sessionActivationStateAdapter, sessionExecutionReader),
+        ...this.billingRouteDependencies(billing),
         ...(onboarding ? [routeDependency(
           onboarding.adminModule.id, 'onboardingRateLimits', protectedCorrelationRateLimitStore,
           'Durable invitation routes require the shared PostgreSQL rate-limit adapter.',
@@ -938,6 +994,7 @@ export class WebConsoleRegistrar {
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
     const composition: WebConsoleComposition = {
       ...this.hostedHookMount(hostedHooks),
+      ...this.billingMount(billing),
       ...(onboarding ? { onboarding: { claimPageRouter: onboarding.claimPageRouter, apiRouter: onboarding.apiRouter } } : {}),
       activationProfile,
       registry,

@@ -462,6 +462,27 @@ const envSchema = z.object({
    */
   DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED: envBool(false),
   /**
+   * Enables hosted billing routes (`/api/v1/me/billing*`) and Stripe webhook ingestion
+   * (`POST /webhooks/stripe`). Defaults off so local/self-hosted deployments never mount
+   * billing endpoints unless operators explicitly opt in.
+   */
+  DOLLHOUSE_BILLING_ENABLED: envBool(false),
+  /** Stripe secret API key (`sk_test_...` / `sk_live_...`) for Checkout, Portal, and subscription verification. */
+  DOLLHOUSE_STRIPE_SECRET_KEY: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Stripe webhook signing secret (`whsec_...`) required by `POST /webhooks/stripe`. Fails closed (503) when absent. */
+  DOLLHOUSE_STRIPE_WEBHOOK_SECRET: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Optional Stripe Billing Portal configuration ID (`bpc_...`). */
+  DOLLHOUSE_STRIPE_PORTAL_CONFIGURATION_ID: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Optional JSON map from `tier:interval[:modules]` keys to Stripe Price IDs (`price_...`). */
+  DOLLHOUSE_STRIPE_PRICE_MAP: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Optional JSON override for the billing PlanCatalog limits and currency. */
+  DOLLHOUSE_BILLING_PLAN_CATALOG: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /**
    * Enables the sign-in allowlist admin routes (/api/v1/admin/accounts/allowlist*)
    * on the replacement console. Defaults on: the console is the operator surface
    * for managing the sign-in allowlist, and the routes are admin-capability +

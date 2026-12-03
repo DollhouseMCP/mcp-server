@@ -1274,7 +1274,7 @@ export async function startStreamableHttpServer(
 
 function resolveWebConsoleHttpMounts(
   container: DollhouseContainer,
-): Pick<StreamableHttpRuntimeOptions, 'webConsoleApiV1' | 'onboarding' | 'hostedHookRouter'> {
+): Pick<StreamableHttpRuntimeOptions, 'webConsoleApiV1' | 'onboarding' | 'hostedHookRouter' | 'billingWebhookRouter'> {
   if (!container.hasRegistration('WebConsoleComposition')) return {};
   const composition = container.resolve<WebConsoleComposition>('WebConsoleComposition');
   if (!composition.apiV1Mount) {
@@ -1289,6 +1289,7 @@ function resolveWebConsoleHttpMounts(
     },
     onboarding: composition.onboarding,
     hostedHookRouter: composition.hostedHookRouter,
+    billingWebhookRouter: composition.billingWebhookRouter,
   };
 }
 

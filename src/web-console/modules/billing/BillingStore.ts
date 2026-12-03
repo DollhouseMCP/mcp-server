@@ -1,0 +1,430 @@
+import { and, eq, gt, isNull, lte, sql } from 'drizzle-orm';
+import type { DatabaseInstance } from '../../../database/connection.js';
+import { withSystemContext } from '../../../database/admin.js';
+import { getErrorCode } from '../../../database/db-utils.js';
+import { users } from '../../../database/schema/users.js';
+import {
+  billingCustomers,
+  billingWebhookEvents,
+  promoRedemptions,
+  supervisionUsagePeriods,
+} from '../../../database/schema/billing.js';
+import {
+  PostgresBilling,
+  PromoService,
+  lockBillingPrincipal,
+  principalWhere,
+  type RedemptionLimiter,
+} from '../../../billing/PostgresBilling.js';
+import { syncSubscriptionWithTx, type VerifiedSubscriptionSnapshot } from '../../../billing/SubscriptionSync.js';
+import { applyBillingEvent } from '../../../billing/WebhookLedger.js';
+import type { Module, PlanCatalog, Principal, Snapshot, Tier } from '../../../billing/model.js';
+import { appendSecurityAuditEventWithTx } from '../../../security/auditSink.js';
+
+export interface BillingCustomerRecord {
+  readonly id: string;
+  readonly userId: string | null;
+  readonly orgId: string | null;
+  readonly stripeCustomerId: string;
+  readonly overLimitPolicy: Snapshot['overLimitPolicy'];
+  readonly monthlySpendCapCents: number;
+  readonly monthlySpendCapCurrency: string;
+}
+
+export interface BillingUserIdentity {
+  readonly id: string;
+  readonly email: string | null;
+  readonly displayName: string | null;
+  readonly username: string;
+}
+
+export interface BillingCreditPeriodUsage {
+  readonly creditsUsed: number;
+  readonly periodStart: Date;
+  readonly periodEnd: Date;
+}
+
+export interface BillingPromoRedemptionResult {
+  readonly redemptionId: string;
+  readonly tier: Tier;
+  readonly modules: readonly Module[];
+  readonly expiresAt: Date | null;
+}
+
+export interface BillingWebhookApplyInput {
+  readonly eventId: string;
+  readonly eventType: string;
+  readonly stripeCustomerId: string | null;
+  readonly fallbackUserId?: string | null;
+  readonly verifiedSnapshot?: VerifiedSubscriptionSnapshot | null;
+  readonly now: Date;
+}
+
+export interface IBillingConsoleStore {
+  reconcileUser(userId: string, now?: Date): Promise<Snapshot>;
+  getCustomerByUserId(userId: string): Promise<BillingCustomerRecord | null>;
+  getCustomerByStripeId(stripeCustomerId: string): Promise<BillingCustomerRecord | null>;
+  getUserIdentity(userId: string): Promise<BillingUserIdentity | null>;
+  ensureBillingCustomerRecord(userId: string, stripeCustomerId: string): Promise<BillingCustomerRecord>;
+  updateBillingPolicy(
+    userId: string,
+    policy: { readonly overLimitPolicy: Snapshot['overLimitPolicy']; readonly monthlySpendCapCents: number },
+    now?: Date,
+  ): Promise<{ readonly overLimitPolicy: Snapshot['overLimitPolicy']; readonly monthlySpendCapCents: number }>;
+  redeemPromoCode(userId: string, code: string, now?: Date): Promise<BillingPromoRedemptionResult>;
+  getCurrentCreditUsage(userId: string, now?: Date): Promise<BillingCreditPeriodUsage>;
+  getUserPortfolioStorageBytes(userId: string): Promise<number>;
+  recordSecurityAuditEvent(event: {
+    readonly eventType: string;
+    readonly actorId?: string;
+    readonly targetId?: string;
+    readonly metadata: Record<string, unknown>;
+    readonly occurredAt?: number;
+  }): Promise<void>;
+  hasWebhookEvent(stripeEventId: string): Promise<boolean>;
+  applyStripeWebhookEvent(input: BillingWebhookApplyInput): Promise<'duplicate' | 'processed' | 'ignored'>;
+}
+
+function defaultCalendarMonthWindow(now: Date): { periodStart: Date; periodEnd: Date } {
+  return {
+    periodStart: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
+    periodEnd: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)),
+  };
+}
+
+function toCustomerRecord(row: typeof billingCustomers.$inferSelect): BillingCustomerRecord {
+  return {
+    id: row.id,
+    userId: row.userId,
+    orgId: row.orgId,
+    stripeCustomerId: row.stripeCustomerId,
+    overLimitPolicy: row.overLimitPolicy as Snapshot['overLimitPolicy'],
+    monthlySpendCapCents: row.monthlySpendCapCents,
+    monthlySpendCapCurrency: row.monthlySpendCapCurrency,
+  };
+}
+
+/**
+ * Production PostgreSQL billing console store backed by Phase 1's `PostgresBilling`,
+ * `PromoService`, `SubscriptionSync`, `WebhookLedger`, and `security_audit_events`.
+ */
+export class PostgresBillingConsoleStore implements IBillingConsoleStore {
+  private readonly billing: PostgresBilling;
+  private readonly promos: PromoService;
+  private readonly currency: string;
+
+  constructor(
+    private readonly db: DatabaseInstance,
+    catalog: PlanCatalog,
+    promoLimiter: RedemptionLimiter,
+  ) {
+    this.billing = new PostgresBilling(db, catalog);
+    this.promos = new PromoService(db, promoLimiter);
+    this.currency = catalog.currency;
+  }
+
+  async reconcileUser(userId: string, now = new Date()): Promise<Snapshot> {
+    const result = await this.billing.reconcile({ userId }, now);
+    const { authzVersion: _version, ...snapshot } = result;
+    return snapshot;
+  }
+
+  async getCustomerByUserId(userId: string): Promise<BillingCustomerRecord | null> {
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx
+        .select()
+        .from(billingCustomers)
+        .where(eq(billingCustomers.userId, userId));
+      return row ? toCustomerRecord(row) : null;
+    });
+  }
+
+  async getCustomerByStripeId(stripeCustomerId: string): Promise<BillingCustomerRecord | null> {
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx
+        .select()
+        .from(billingCustomers)
+        .where(eq(billingCustomers.stripeCustomerId, stripeCustomerId));
+      return row ? toCustomerRecord(row) : null;
+    });
+  }
+
+  async getUserIdentity(userId: string): Promise<BillingUserIdentity | null> {
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx
+        .select({
+          id: users.id,
+          email: users.email,
+          displayName: users.displayName,
+          username: users.username,
+        })
+        .from(users)
+        .where(and(eq(users.id, userId), isNull(users.deletedAt)));
+      return row ?? null;
+    });
+  }
+
+  async ensureBillingCustomerRecord(userId: string, stripeCustomerId: string): Promise<BillingCustomerRecord> {
+    return withSystemContext(this.db, async tx => {
+      await lockBillingPrincipal(tx, { userId });
+      const [existing] = await tx
+        .select()
+        .from(billingCustomers)
+        .where(eq(billingCustomers.userId, userId));
+      if (existing) return toCustomerRecord(existing);
+
+      await tx
+        .insert(billingCustomers)
+        .values({
+          userId,
+          stripeCustomerId,
+          monthlySpendCapCurrency: this.currency,
+        })
+        .onConflictDoNothing();
+
+      const [saved] = await tx
+        .select()
+        .from(billingCustomers)
+        .where(eq(billingCustomers.userId, userId));
+      if (!saved) throw new Error('Failed to create billing customer record');
+      return toCustomerRecord(saved);
+    });
+  }
+
+  async updateBillingPolicy(
+    userId: string,
+    policy: { readonly overLimitPolicy: Snapshot['overLimitPolicy']; readonly monthlySpendCapCents: number },
+    now = new Date(),
+  ): Promise<{ readonly overLimitPolicy: Snapshot['overLimitPolicy']; readonly monthlySpendCapCents: number }> {
+    return withSystemContext(this.db, async tx => {
+      await lockBillingPrincipal(tx, { userId });
+      const [updated] = await tx
+        .update(billingCustomers)
+        .set({
+          overLimitPolicy: policy.overLimitPolicy,
+          monthlySpendCapCents: policy.monthlySpendCapCents,
+          monthlySpendCapCurrency: this.currency,
+        })
+        .where(eq(billingCustomers.userId, userId))
+        .returning();
+      if (!updated) {
+        throw new Error('Billing customer unavailable');
+      }
+      await this.billing.reconcileWithTx(tx, { userId }, now);
+      await appendSecurityAuditEventWithTx(tx, {
+        eventType: 'billing.policy.updated',
+        actorId: userId,
+        targetId: userId,
+        metadata: {
+          overLimitPolicy: policy.overLimitPolicy,
+          monthlySpendCapCents: policy.monthlySpendCapCents,
+        },
+        occurredAt: now.getTime(),
+      });
+      return {
+        overLimitPolicy: updated.overLimitPolicy as Snapshot['overLimitPolicy'],
+        monthlySpendCapCents: updated.monthlySpendCapCents,
+      };
+    });
+  }
+
+  async redeemPromoCode(userId: string, code: string, now = new Date()): Promise<BillingPromoRedemptionResult> {
+    const redemptionId = await this.promos.redeem({ userId }, code, false);
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx
+        .select()
+        .from(promoRedemptions)
+        .where(and(eq(promoRedemptions.id, redemptionId), eq(promoRedemptions.userId, userId)));
+      if (!row) throw new Error('Promo redemption record unavailable');
+      await this.billing.reconcileWithTx(tx, { userId }, now);
+      await appendSecurityAuditEventWithTx(tx, {
+        eventType: 'billing.promo.redeemed',
+        actorId: userId,
+        targetId: userId,
+        metadata: {
+          redemptionId: row.id,
+          grantedTier: row.grantedTier,
+          grantedModules: row.grantedModules,
+          grantExpiresAt: row.grantExpiresAt ? row.grantExpiresAt.toISOString() : null,
+        },
+        occurredAt: now.getTime(),
+      });
+      return {
+        redemptionId: row.id,
+        tier: row.grantedTier as Tier,
+        modules: row.grantedModules as Module[],
+        expiresAt: row.grantExpiresAt,
+      };
+    });
+  }
+
+  async getCurrentCreditUsage(userId: string, now = new Date()): Promise<BillingCreditPeriodUsage> {
+    const fallback = defaultCalendarMonthWindow(now);
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx
+        .select({
+          creditsUsed: supervisionUsagePeriods.creditsUsed,
+          periodStart: supervisionUsagePeriods.periodStart,
+          periodEnd: supervisionUsagePeriods.periodEnd,
+        })
+        .from(supervisionUsagePeriods)
+        .where(and(
+          principalWhere(supervisionUsagePeriods, { userId }),
+          lte(supervisionUsagePeriods.periodStart, now),
+          gt(supervisionUsagePeriods.periodEnd, now),
+        ));
+      if (!row) {
+        return {
+          creditsUsed: 0,
+          periodStart: fallback.periodStart,
+          periodEnd: fallback.periodEnd,
+        };
+      }
+      return {
+        creditsUsed: row.creditsUsed,
+        periodStart: row.periodStart,
+        periodEnd: row.periodEnd,
+      };
+    });
+  }
+
+  async getUserPortfolioStorageBytes(userId: string): Promise<number> {
+    try {
+      return await withSystemContext(this.db, async tx => {
+        const rows = await tx.execute(sql`
+          SELECT COALESCE(SUM(octet_length(content)), 0)::bigint AS total_bytes
+          FROM portfolio_elements
+          WHERE user_id = ${userId}::uuid
+        `);
+        const raw = rows[0]?.total_bytes;
+        const parsed = typeof raw === 'number' ? raw : Number(raw ?? 0);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+      });
+    } catch {
+      return 0;
+    }
+  }
+
+  async recordSecurityAuditEvent(event: {
+    readonly eventType: string;
+    readonly actorId?: string;
+    readonly targetId?: string;
+    readonly metadata: Record<string, unknown>;
+    readonly occurredAt?: number;
+  }): Promise<void> {
+    await withSystemContext(this.db, tx => appendSecurityAuditEventWithTx(tx, event));
+  }
+
+  async hasWebhookEvent(stripeEventId: string): Promise<boolean> {
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx
+        .select({ stripeEventId: billingWebhookEvents.stripeEventId })
+        .from(billingWebhookEvents)
+        .where(eq(billingWebhookEvents.stripeEventId, stripeEventId));
+      return Boolean(row);
+    });
+  }
+
+  async applyStripeWebhookEvent(
+    input: BillingWebhookApplyInput,
+  ): Promise<'duplicate' | 'processed' | 'ignored'> {
+    return applyBillingEvent(this.db, { id: input.eventId, type: input.eventType }, async tx => {
+      if (!input.stripeCustomerId || !input.verifiedSnapshot) {
+        return 'ignored';
+      }
+
+      let [customer] = await tx
+        .select()
+        .from(billingCustomers)
+        .where(eq(billingCustomers.stripeCustomerId, input.stripeCustomerId));
+
+      // On checkout.session.completed, if a customer row was not yet inserted locally,
+      // safely bind it only when fallbackUserId references a live user with no customer row.
+      if (!customer && input.fallbackUserId && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(input.fallbackUserId)) {
+        const [liveUser] = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(and(eq(users.id, input.fallbackUserId), isNull(users.deletedAt)));
+        if (liveUser) {
+          await lockBillingPrincipal(tx, { userId: liveUser.id });
+          await tx
+            .insert(billingCustomers)
+            .values({
+              userId: liveUser.id,
+              stripeCustomerId: input.stripeCustomerId,
+              monthlySpendCapCurrency: this.currency,
+            })
+            .onConflictDoNothing();
+          [customer] = await tx
+            .select()
+            .from(billingCustomers)
+            .where(eq(billingCustomers.stripeCustomerId, input.stripeCustomerId));
+        }
+      }
+
+      if (!customer) {
+        return 'ignored';
+      }
+
+      const principal: Principal = customer.userId
+        ? { userId: customer.userId }
+        : { orgId: customer.orgId! };
+
+      const syncOutcome = await syncSubscriptionWithTx(tx, principal, input.verifiedSnapshot);
+      await this.billing.reconcileWithTx(tx, principal, input.now);
+      await appendSecurityAuditEventWithTx(tx, {
+        eventType: 'billing.webhook.processed',
+        actorId: 'stripe:webhook',
+        targetId: customer.userId ?? customer.orgId ?? undefined,
+        metadata: {
+          stripeEventId: input.eventId,
+          stripeEventType: input.eventType,
+          stripeSubscriptionId: input.verifiedSnapshot.subscription.stripeSubscriptionId,
+          subscriptionStatus: input.verifiedSnapshot.subscription.status,
+          tier: input.verifiedSnapshot.subscription.tier,
+          syncOutcome,
+        },
+        occurredAt: input.now.getTime(),
+      });
+      return 'processed';
+    });
+  }
+}
+
+export function classifyPromoError(error: unknown): {
+  readonly status: number;
+  readonly code: string;
+  readonly detail: string;
+} {
+  if (error instanceof Error && error.message === 'Promo redemption rate limited') {
+    return {
+      status: 429,
+      code: 'rate_limited',
+      detail: 'Too many promo redemption attempts. Please wait a minute and try again.',
+    };
+  }
+  if (error instanceof Error && error.message === 'Invalid promo code') {
+    return {
+      status: 400,
+      code: 'invalid_promo_code',
+      detail: 'Promo code is invalid.',
+    };
+  }
+  const pgCode = getErrorCode(error);
+  switch (pgCode) {
+    case 'PB001':
+      return { status: 400, code: 'promo_invalid', detail: 'Promo code is invalid or unavailable.' };
+    case 'PB002':
+      return { status: 400, code: 'promo_already_redeemed', detail: 'Promo code has already been redeemed for this account.' };
+    case 'PB003':
+      return { status: 400, code: 'promo_inactive', detail: 'Promo code is no longer active.' };
+    case 'PB004':
+      return { status: 400, code: 'promo_expired', detail: 'Promo code has expired.' };
+    case 'PB005':
+      return { status: 400, code: 'promo_exhausted', detail: 'Promo code has reached its redemption limit.' };
+    case 'PB006':
+      return { status: 400, code: 'promo_card_required', detail: 'A verified payment method is required for this promo code.' };
+    default:
+      return { status: 503, code: 'billing_unavailable', detail: 'Billing promo service is temporarily unavailable.' };
+  }
+}
