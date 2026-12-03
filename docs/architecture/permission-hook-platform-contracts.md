@@ -399,3 +399,89 @@ Before changing a hook contract:
 - update the adapter tests
 - update the Docker hook tests if the platform is covered there
 - confirm the install-hook tests still point the client at the correct wrapper script
+
+## Account-linked local setup (`connect`, #3379)
+
+```sh
+npx @dollhousemcp/mcp-server connect --url https://mcp.dollhousemcp.com --with-hooks
+# Explicit automation selection (browser consent is still required):
+npx @dollhousemcp/mcp-server connect --client claude-code,codex --with-hooks --non-interactive
+# No network, login, or writes:
+npx @dollhousemcp/mcp-server connect --client cursor --with-hooks --dry-run
+```
+
+`connect` registers hosted MCP URLs in selected **user** configurations. It does
+not start a local MCP server, install a service, change `--web`/file-mode auth or
+meter local use. Without `--with-hooks` it leaves hooks alone. The default
+connection name is `dollhouse-beta`; `--name` chooses another unused name.
+Existing conflicting entries are refused, never silently replaced. JSONC
+comments and unrelated settings are preserved; Codex uses an appended TOML table.
+
+The setup client `dollhouse-connect` uses authorization-code PKCE S256, fresh
+cryptographic state/verifier, a three-minute browser deadline, and an ephemeral
+`127.0.0.1` listener at `/callback`. Callback host/state (including duplicates)
+and same-origin issuer/endpoints are checked. HTTPS is mandatory except on real
+loopback development origins. This client receives no refresh token and keeps
+its OAuth access token only in memory. **Each AI client still performs its own
+native MCP OAuth login** on first connection; setup neither copies tokens into
+client settings nor modifies another client's private OAuth cache.
+
+With hooks, the browser explicitly consents to `hooks:pair`. Only a verified
+OAuth bearer naming this setup client and this scope can use `POST /hooks/v1/pair`.
+The server resolves the canonical account, issues an existing-schema hook
+credential for the selected platform, and returns a remote profile. Request
+bodies cannot select a user, session, pin, baseline, or broader scope. Cookie
+sessions and `dhk_` tokens do not grant pairing authority. Credentials retain
+`permission:evaluate` only, unpinned host-strictest-union, zero-session outage,
+and the existing 30-day expiry. A per-user pairing budget limits minting;
+compensating own-credential revocation is not blocked by that budget.
+
+The existing installers run in a disposable private HOME before the local
+commit. Credentials reach that subprocess on stdin, not argv or environment.
+Profiles and private backups are `0600`, newly installed scripts executable,
+and existing client-file modes retained. The final commit uses a local owner
+lock, per-file atomic replacement, concurrent-change checks, and guarded
+compensation if a later write fails. This is not a cross-file filesystem
+transaction; interruption or a concurrent external editor can still require
+manual reconciliation. Linked, foreign-owned, unsafe-directory and ambiguous
+config inputs are refused. Custom runtime directories require an explicit
+standard-directory setup invocation; no override is silently repointed.
+Windows retains its filesystem's user-profile ACL semantics; POSIX mode checks
+in qualification run on POSIX filesystems. The shell bridge requires bash,
+curl, jq and Node on PATH.
+
+The setup smoke check calls the real evaluation endpoint without executing a
+tool. A no-session outage is reported as needing an active verified MCP session,
+never as policy approval. Actual installed-wrapper end-to-end tests use verified
+fixture sessions. Existing wrappers strip Write/Edit/NotebookEdit bodies and
+send authorization using `curl --config -` stdin. Setup does not change outage
+handoff, diagnostics privacy/rotation, policy authority or local hook semantics.
+If local setup fails after minting, the CLI attempts to revoke every newly minted
+credential; an uncertain cleanup explicitly directs the owner to Console.
+
+Connect's **Pair local hooks** card exposes a token-free setup command and
+refreshes public installation metadata while open. Revocation uses the existing
+Console API's cookie authentication, CSRF, idempotency and tenant checks. No
+credential secret is rendered by this card. Existing Local Hooks management
+continues to support explicit pins, rotation and detailed policy setup.
+
+User MCP configuration locations and transport fields (native-client versions
+must support remote MCP and OAuth):
+
+| Client | User configuration | Server map / endpoint field |
+| --- | --- | --- |
+| Claude Code | `~/.claude.json` | `mcpServers`, `type: http`, `url` |
+| Cursor | `~/.cursor/mcp.json` | `mcpServers`, `url` |
+| VS Code | OS Code/User `mcp.json` | `servers`, `type: http`, `url` |
+| Codex | `~/.codex/config.toml` | `mcp_servers`, `url` |
+| Gemini CLI | `~/.gemini/settings.json` | `mcpServers`, `httpUrl` |
+| Windsurf (legacy Cascade) | `~/.codeium/windsurf/mcp_config.json` | `mcpServers`, `serverUrl` |
+| Devin Local | `~/.config/devin/mcp_config.json` (Windows: AppData/Roaming/devin) | `mcpServers`, `url` |
+| Antigravity | `~/.gemini/config/mcp_config.json` | `mcpServers`, `serverUrl` |
+
+Devin's dedicated MCP file applies to v3000.3+; older imported configurations
+are not rewritten. Its hook identity uses the existing `windsurf` canonical
+alias. Platform references: [Devin MCP configuration](https://docs.devin.ai/cli/extensibility/mcp/configuration),
+[Antigravity MCP](https://antigravity.google/docs/mcp), and
+[Gemini MCP](https://geminicli.com/docs/tools/mcp-server/). These configuration
+fixtures do not claim native-client or live-host deployment qualification.
