@@ -9,6 +9,7 @@ import {
 import { createEntitlementReader, type EntitlementStore } from '../../billing/EntitlementReader.js';
 import {
   EntitlementEnforcer,
+  type EntitlementDenyDecision,
   type NumericQuotaResource,
   type QuotaUsageCheck,
 } from '../../billing/EntitlementEnforcer.js';
@@ -62,6 +63,94 @@ export interface ConsoleEntitlementEnforcementOptions {
 const PASS_THROUGH: RequestHandler = (_request, _response, next): void => next();
 
 /**
+ * Thrown when a hosted entitlement or quota check rejects a route execution
+ * before any side effects occur. Allows the idempotency layer to release the
+ * unused claim while returning the structured HTTP 402/403/503 upgrade payload.
+ */
+export class ConsoleEntitlementDeniedError extends Error {
+  constructor(readonly decision: EntitlementDenyDecision) {
+    super(decision.payload.error.message);
+    this.name = 'ConsoleEntitlementDeniedError';
+  }
+}
+
+export function isConsoleEntitlementDeniedError(error: unknown): error is ConsoleEntitlementDeniedError {
+  return error instanceof ConsoleEntitlementDeniedError;
+}
+
+/**
+ * Evaluate a single route entitlement policy for an authenticated console
+ * request. Returns `null` when allowed, or the `EntitlementDenyDecision` when
+ * rejected.
+ */
+export async function evaluateRouteEntitlementPolicy(
+  policy: ConsoleRouteEntitlementPolicy,
+  req: ConsoleRequest,
+  options: ConsoleEntitlementEnforcementOptions,
+): Promise<EntitlementDenyDecision | null> {
+  if (!options.enforcer.isEnabled()) {
+    return null;
+  }
+
+  const operation = policy.resolveOperation ? policy.resolveOperation(req) : policy.operation;
+
+  if (operation === 'deterministic_gatekeeper' || policy.resource === 'deterministic_gatekeeper') {
+    return null;
+  }
+
+  const auth = requireConsoleAuthentication(req);
+  const principal = options.resolvePrincipal ? options.resolvePrincipal(req) : { userId: auth.userId };
+
+  const decision = await options.enforcer.check({
+    principal,
+    module: policy.module,
+    operation,
+    resource: policy.resource,
+    requirePaidModule: policy.requirePaidModule,
+    resolveQuotas: policy.resolveQuotaDeltas
+      ? async () => {
+          const deltaContext: ConsoleQuotaDeltaContext = {
+            userId: auth.userId,
+            ...(options.usageProvider?.getPortfolioElementStorageDelta
+              ? {
+                  resolvePortfolioElementUpdateDelta: (type: string, name: string, patchBody: unknown) =>
+                    options.usageProvider!.getPortfolioElementStorageDelta!(auth.userId, type, name, patchBody),
+                }
+              : {}),
+          };
+          const deltas = await policy.resolveQuotaDeltas!(req, deltaContext);
+          if (deltas.length === 0) return [];
+          if (!options.usageProvider) {
+            throw new Error('Usage provider is unavailable for required quota check');
+          }
+          return await measureConsoleQuotas(auth.userId, deltas, options.usageProvider);
+        }
+      : undefined,
+  });
+
+  return decision.allowed ? null : decision;
+}
+
+/**
+ * Evaluate entitlement enforcement for a `ConsoleRouteDefinition` inside the
+ * secured router execution path (after idempotency replay checks). Throws
+ * `ConsoleEntitlementDeniedError` when denied.
+ */
+export async function assertConsoleRouteEntitled(
+  route: ConsoleRouteDefinition,
+  req: ConsoleRequest,
+  options?: ConsoleEntitlementEnforcementOptions | null,
+): Promise<void> {
+  if (!options || !options.enforcer.isEnabled() || !route.entitlement) {
+    return;
+  }
+  const denial = await evaluateRouteEntitlementPolicy(route.entitlement, req, options);
+  if (denial) {
+    throw new ConsoleEntitlementDeniedError(denial);
+  }
+}
+
+/**
  * Create entitlement & quota enforcement middleware for a console route.
  *
  * - Returns a zero-overhead pass-through when options are omitted, when
@@ -100,54 +189,17 @@ export function createRouteEntitlementMiddleware(
   return (request, response, next): void => {
     const req = request as ConsoleRequest;
     void (async (): Promise<void> => {
-      const operation = policy.resolveOperation ? policy.resolveOperation(req) : policy.operation;
-
-      if (operation === 'deterministic_gatekeeper' || policy.resource === 'deterministic_gatekeeper') {
+      const denial = await evaluateRouteEntitlementPolicy(policy, req, options);
+      if (!denial) {
         next();
         return;
       }
-
-      const auth = requireConsoleAuthentication(req);
-      const principal = options.resolvePrincipal ? options.resolvePrincipal(req) : { userId: auth.userId };
-
-      const decision = await options.enforcer.check({
-        principal,
-        module: policy.module,
-        operation,
-        resource: policy.resource,
-        requirePaidModule: policy.requirePaidModule,
-        resolveQuotas: policy.resolveQuotaDeltas
-          ? async () => {
-              const deltaContext: ConsoleQuotaDeltaContext = {
-                userId: auth.userId,
-                ...(options.usageProvider?.getPortfolioElementStorageDelta
-                  ? {
-                      resolvePortfolioElementUpdateDelta: (type: string, name: string, patchBody: unknown) =>
-                        options.usageProvider!.getPortfolioElementStorageDelta!(auth.userId, type, name, patchBody),
-                    }
-                  : {}),
-              };
-              const deltas = await policy.resolveQuotaDeltas!(req, deltaContext);
-              if (deltas.length === 0) return [];
-              if (!options.usageProvider) {
-                throw new Error('Usage provider is unavailable for required quota check');
-              }
-              return await measureQuotas(auth.userId, deltas, options.usageProvider);
-            }
-          : undefined,
-      });
-
-      if (decision.allowed) {
-        next();
-        return;
-      }
-
-      response.status(decision.status).json(decision.payload);
+      response.status(denial.status).json(denial.payload);
     })().catch(next);
   };
 }
 
-async function measureQuotas(
+export async function measureConsoleQuotas(
   userId: string,
   deltas: readonly ConsoleQuotaDelta[],
   usageProvider: ConsoleUsageProvider,

@@ -45,6 +45,9 @@ import {
   type UserIntegrationProvider,
 } from '../../../../src/web-console/stores/IUserIntegrationStore.js';
 import { InMemoryRuntimeSessionControlStore } from '../../../../src/web-console/services/runtime/InMemoryRuntimeSessionControlStore.js';
+import { ConsolePortfolioSyncExecutor } from '../../../../src/web-console/services/portfolio-sync/ConsolePortfolioSyncExecutor.js';
+import { AeadSecretEncryptionService } from '../../../../src/web-console/security/SecretEncryption.js';
+import { integrationSecretContext } from '../../../../src/web-console/modules/integrations/IntegrationSecretContext.js';
 import { createPortfolioModule } from '../../../../src/web-console/modules/portfolio/PortfolioModule.js';
 import { createHookConsoleModule } from '../../../../src/web-console/modules/hooks/HookConsoleModule.js';
 import type { HookStore } from '../../../../src/web-console/modules/hooks/HookTypes.js';
@@ -324,12 +327,14 @@ async function buildConsoleHarness(options: {
     now: () => NOW,
   }));
 
-  const authHeaders = (includeIdempotency = false): Record<string, string> => ({
+  const authHeaders = (idempotency?: boolean | string): Record<string, string> => ({
     Cookie: `${CONSOLE_SESSION_COOKIE}=${rawSession}; ${CONSOLE_CSRF_COOKIE}=${rawCsrf}`,
     Origin: CONSOLE_ORIGIN,
     'X-CSRF-Token': rawCsrf,
     'X-Console-Request': '1',
-    ...(includeIdempotency ? { 'Idempotency-Key': randomUUID() } : {}),
+    ...(typeof idempotency === 'string'
+      ? { 'Idempotency-Key': idempotency }
+      : (idempotency ? { 'Idempotency-Key': randomUUID() } : {})),
   });
 
   return { app, authHeaders, portfolioStore };
@@ -997,6 +1002,329 @@ describe('web-console entitlementEnforcement middleware', () => {
         status: 503,
         payload: { error: { code: 'ENTITLEMENT_UNAVAILABLE', portalUrl: PORTAL_URL } },
       });
+    });
+  });
+
+  describe('Round 2 P2 regression: replay completed idempotent requests before checking quotas', () => {
+    it('replays a completed 201 create request that consumed the final slot instead of returning 402, and releases denied claims', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      // Free limit is 2 elements; seed 1 so the next create consumes the last slot (2/2).
+      const { app, authHeaders, portfolioStore } = await buildConsoleHarness({
+        enforcer,
+        seedElementCount: 1,
+      });
+
+      const finalSlotKey = randomUUID();
+      const createPayload = {
+        name: 'final-slot-persona',
+        metadata: { description: 'Consumes last Free slot' },
+        content: 'hello',
+      };
+
+      const firstAttempt = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(finalSlotKey),
+        body: createPayload,
+      });
+      expect(firstAttempt.status).toBe(201);
+
+      // Retrying the completed request with the SAME Idempotency-Key must replay 201, NOT 402!
+      const replayAttempt = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(finalSlotKey),
+        body: createPayload,
+      });
+      expect(replayAttempt.status).toBe(201);
+      expect(replayAttempt.body).toEqual(firstAttempt.body);
+      expect((await portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(2);
+
+      // A fresh request with a NEW Idempotency-Key now hits the 2-element quota -> 402.
+      const overLimitKey = randomUUID();
+      const overLimitPayload = {
+        name: 'third-persona',
+        metadata: { description: 'Over Free limit' },
+        content: 'blocked',
+      };
+      const blocked = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(overLimitKey),
+        body: overLimitPayload,
+      });
+      expect(blocked.status).toBe(402);
+      expect(blocked.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'elements',
+          limit: 2,
+          current: 2,
+          portalUrl: PORTAL_URL,
+        },
+      });
+
+      // Because the 402 denial released its unused idempotency claim, freeing a
+      // slot and retrying with the same key succeeds cleanly with 201.
+      const existingDetail = await sendRequest(app, {
+        method: 'GET',
+        path: '/api/v1/me/portfolio/elements/personas/seed-persona-0',
+        headers: authHeaders(),
+      });
+      expect(existingDetail.status).toBe(200);
+      const deleted = await sendRequest(app, {
+        method: 'DELETE',
+        path: '/api/v1/me/portfolio/elements/personas/seed-persona-0',
+        headers: { ...authHeaders(true), 'If-Match': existingDetail.etag ?? '' },
+      });
+      expect(deleted.status).toBe(200);
+
+      const retriedAfterCleanup = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(overLimitKey),
+        body: overLimitPayload,
+      });
+      expect(retriedAfterCleanup.status).toBe(201);
+    });
+  });
+
+  describe('Round 2 P1 regression: enforce projected quotas during GitHub portfolio sync imports', () => {
+    const encryption = new AeadSecretEncryptionService({
+      keyId: 'sync-test-key',
+      key: Buffer.alloc(32, 9),
+    });
+
+    async function makeSyncFixture(options: {
+      enforcer: EntitlementEnforcer;
+      remoteFiles: Readonly<Record<string, string>>;
+      seedElements?: readonly { name: string; content: string }[];
+    }) {
+      const portfolioStore = new InMemoryPortfolioElementStore();
+      const integrationStore = new InMemoryUserIntegrationStore();
+      const runtimeStore = new InMemoryRuntimeSessionControlStore();
+
+      const connected = await integrationStore.connect({
+        userId: USER_ID,
+        provider: GITHUB_USER_INTEGRATION_PROVIDER as UserIntegrationProvider,
+        externalAccountLabel: 'syncuser',
+        externalInstallationId: 'inst-sync-1',
+        authorizedPermissions: { repository_selection: 'selected', permissions: { contents: 'write' } },
+        accessTokenCiphertext: encryption.encrypt(
+          Buffer.from('ghs_test_token', 'utf8'),
+          integrationSecretContext('access_token', USER_ID, GITHUB_USER_INTEGRATION_PROVIDER as UserIntegrationProvider),
+        ),
+        refreshTokenCiphertext: null,
+        credentialKeyVersion: 'sync-test-key',
+        connectedAt: NOW,
+      });
+
+      for (const seed of options.seedElements ?? []) {
+        await portfolioStore.create({
+          userId: USER_ID,
+          type: 'personas',
+          name: seed.name,
+          displayName: seed.name,
+          metadata: { description: 'seed' },
+          content: seed.content,
+          tags: [],
+          now: NOW,
+        });
+      }
+
+      const remote = new Map<string, string>(Object.entries(options.remoteFiles));
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const pathname = new URL(url).pathname;
+        const key = pathname.split('/contents/')[1] ?? '';
+        if (init?.method === 'PUT') {
+          const parsedBody = JSON.parse(String(init.body)) as { content: string };
+          remote.set(key, Buffer.from(parsedBody.content, 'base64').toString('utf8'));
+          return new Response(JSON.stringify({ content: { path: key } }), { status: 200 });
+        }
+        if (!key.includes('/')) {
+          const entries = [...remote.keys()]
+            .filter(file => file.startsWith(`${key}/`))
+            .map(file => ({ type: 'file', name: file.split('/')[1], path: file }));
+          return new Response(JSON.stringify(entries), { status: 200 });
+        }
+        const content = remote.get(key);
+        if (content === undefined) {
+          return new Response(JSON.stringify({}), { status: 404 });
+        }
+        return new Response(JSON.stringify({
+          content: Buffer.from(content, 'utf8').toString('base64'),
+          sha: 'remote-sha',
+        }), { status: 200 });
+      };
+
+      const usageProvider = createStoreBackedUsageProvider({
+        portfolioStore,
+        runtimeStore,
+        now: () => NOW,
+      });
+
+      const executor = new ConsolePortfolioSyncExecutor({
+        integrationStore,
+        portfolioStore,
+        secretEncryption: encryption,
+        entitlementEnforcement: {
+          enforcer: options.enforcer,
+          usageProvider,
+        },
+        fetch: fetchImpl,
+        now: () => NOW,
+      });
+
+      return {
+        executor,
+        portfolioStore,
+        remote,
+        job: (direction: 'pull' | 'push' | 'bidirectional', conflictPolicy: 'fail' | 'prefer_local' | 'prefer_remote' = 'prefer_remote') => ({
+          id: randomUUID(),
+          userId: USER_ID,
+          integrationId: connected.id,
+          direction,
+          conflictPolicy,
+          status: 'running' as const,
+          claimVersion: 1,
+          claimedByWorkerId: 'test-worker',
+          leaseUntil: FUTURE,
+          attemptCount: 1,
+          resultSummary: null,
+          operationalErrorCode: null,
+          createdAt: NOW,
+          startedAt: NOW,
+          completedAt: null,
+        }),
+      };
+    }
+
+    it('stops GitHub pull imports before exceeding maxElements and reports structured upgrade error', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      // Free maxElements = 2; remote repository has 3 personas.
+      const fixture = await makeSyncFixture({
+        enforcer,
+        remoteFiles: {
+          'personas/one.md': '---\nname: one\ndescription: first\n---\nBody one',
+          'personas/two.md': '---\nname: two\ndescription: second\n---\nBody two',
+          'personas/three.md': '---\nname: three\ndescription: third\n---\nBody three',
+        },
+      });
+
+      const outcome = await fixture.executor.execute(fixture.job('pull'));
+      expect(outcome).toMatchObject({
+        status: 'failed',
+        operationalErrorCode: 'portfolio_sync_entitlement_limit_exceeded',
+        resultSummary: {
+          pulled: 2,
+          error: {
+            code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+            module: 'dollhouse',
+            resource: 'elements',
+            limit: 2,
+            current: 2,
+            portalUrl: PORTAL_URL,
+          },
+        },
+      });
+      expect((await fixture.portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(2);
+    });
+
+    it('stops GitHub pull updates whose net storage growth exceeds maxStorageBytes without mutating the element', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      // Free maxStorageBytes = 500; existing element is small, remote update expands it to 650+ bytes.
+      const fixture = await makeSyncFixture({
+        enforcer,
+        seedElements: [{ name: 'existing', content: 'tiny' }],
+        remoteFiles: {
+          'personas/existing.md': `---\nname: existing\ndescription: expanded\n---\n${'X'.repeat(650)}`,
+        },
+      });
+
+      const outcome = await fixture.executor.execute(fixture.job('pull', 'prefer_remote'));
+      expect(outcome).toMatchObject({
+        status: 'failed',
+        operationalErrorCode: 'portfolio_sync_entitlement_limit_exceeded',
+        resultSummary: {
+          updated: 0,
+          error: {
+            code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+            module: 'dollhouse',
+            resource: 'storage_bytes',
+            limit: 500,
+            portalUrl: PORTAL_URL,
+          },
+        },
+      });
+      const persisted = await fixture.portfolioStore.findByName(USER_ID, 'personas', 'existing');
+      expect(persisted?.content).toBe('tiny');
+    });
+
+    it('keeps push-only exports working in GraceReadOnly and allows unlimited pulls in local AGPL mode', async () => {
+      const graceSnapshot = deriveSnapshot(
+        CATALOG,
+        [makeGrant({ modules: ['dollhouse'], endedAt: NOW })],
+        [],
+        NOW,
+      );
+      const graceEnforcer = new EntitlementEnforcer({
+        reader: readerFor(graceSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      // User has 3 elements (over Free limit 2) in GraceReadOnly: push export MUST succeed!
+      const graceFixture = await makeSyncFixture({
+        enforcer: graceEnforcer,
+        remoteFiles: {},
+        seedElements: [
+          { name: 'el-1', content: 'one' },
+          { name: 'el-2', content: 'two' },
+          { name: 'el-3', content: 'three' },
+        ],
+      });
+      const pushOutcome = await graceFixture.executor.execute(graceFixture.job('push', 'prefer_local'));
+      expect(pushOutcome).toMatchObject({
+        status: 'succeeded',
+        resultSummary: { pushed: 3 },
+      });
+
+      // Local AGPL mode pulls all 3 remote elements with zero quota restriction.
+      const localEnforcer = new EntitlementEnforcer({
+        reader: new LocalEntitlements(),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      const localFixture = await makeSyncFixture({
+        enforcer: localEnforcer,
+        remoteFiles: {
+          'personas/one.md': '---\nname: one\ndescription: first\n---\nBody one',
+          'personas/two.md': '---\nname: two\ndescription: second\n---\nBody two',
+          'personas/three.md': '---\nname: three\ndescription: third\n---\nBody three',
+        },
+      });
+      const localPull = await localFixture.executor.execute(localFixture.job('pull'));
+      expect(localPull).toMatchObject({
+        status: 'succeeded',
+        resultSummary: { pulled: 3 },
+      });
+      expect((await localFixture.portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(3);
     });
   });
 });

@@ -123,7 +123,10 @@ function writeRoutes(service: PortfolioService): ConsoleModuleDescriptor['routes
         operation: 'write',
         resource: 'elements',
         resolveOperation: req => (isPortfolioExportSyncRequest(req.body) ? 'export' : 'write'),
-        resolveQuotaDeltas: () => [{ resource: 'elements', delta: 0 }],
+        resolveQuotaDeltas: () => [
+          { resource: 'elements', delta: 0 },
+          { resource: 'storage_bytes', delta: 0 },
+        ],
       },
       privacyProjector: projectPortfolioSyncJob,
       handler: req => service.startSync(req),

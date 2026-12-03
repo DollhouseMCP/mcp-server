@@ -608,6 +608,15 @@ export class WebConsoleRegistrar {
       storageBackend: storageBackend,
     });
     const securityInvalidationReadiness = securityInvalidationRuntime.readiness;
+    const entitlementEnforcement = resolveWebConsoleEntitlementEnforcement({
+      options: this.options,
+      container,
+      activationProfile,
+      storageBackend,
+      database,
+      portfolioStore: stores.portfolioStore,
+      runtimeStore: stores.runtimeSessionControlStore,
+    });
     const portfolioSyncWorker = resolvePortfolioSyncWorker({
       activationProfile,
       container,
@@ -615,6 +624,7 @@ export class WebConsoleRegistrar {
       stores,
       secretEncryption,
       storageBackend: storageBackend,
+      entitlementEnforcement,
     });
     const productionReadiness = await resolveProductionReadinessForActivation(
       activationProfile,
@@ -924,15 +934,6 @@ export class WebConsoleRegistrar {
         adminAuditWriter,
         authPolicyStore,
       },
-    });
-    const entitlementEnforcement = resolveWebConsoleEntitlementEnforcement({
-      options: this.options,
-      container,
-      activationProfile,
-      storageBackend,
-      database,
-      portfolioStore: stores.portfolioStore,
-      runtimeStore: stores.runtimeSessionControlStore,
     });
     const apiV1Mount = createApiV1Mount({
       memoryUpgradeLifecycle: this.resolveMemoryUpgradeLifecycle(container),
@@ -2405,6 +2406,7 @@ function resolvePortfolioSyncWorker(options: {
   readonly stores: ConsoleStoreSet;
   readonly secretEncryption: ISecretEncryptionService | null;
   readonly storageBackend: 'memory' | 'postgres';
+  readonly entitlementEnforcement: ConsoleEntitlementEnforcementOptions | null;
 }): IConsolePortfolioSyncWorker | null {
   if (options.options.portfolioSyncWorker !== undefined) {
     return options.options.portfolioSyncWorker;
@@ -2424,6 +2426,7 @@ function resolvePortfolioSyncWorker(options: {
       options.stores,
       options.secretEncryption,
       options.options.portfolioSyncRepositoryName,
+      options.entitlementEnforcement,
     );
   const worker = new ConsolePortfolioSyncWorker({
     store: options.stores.portfolioSyncJobStore,
@@ -2444,6 +2447,7 @@ function resolvePortfolioSyncJobExecutor(
   stores: ConsoleStoreSet,
   secretEncryption: ISecretEncryptionService | null,
   repositoryName?: string,
+  entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null,
 ): IPortfolioSyncJobExecutor | undefined {
   if (!secretEncryption) return undefined;
   return markProductionAdapter(
@@ -2452,6 +2456,7 @@ function resolvePortfolioSyncJobExecutor(
       portfolioStore: stores.portfolioStore,
       secretEncryption,
       repositoryName,
+      entitlementEnforcement,
       ...resolveConsolePortfolioSyncContext(container),
     }),
     'ConsolePortfolioSyncExecutor',

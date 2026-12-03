@@ -7,14 +7,15 @@ import { ConsoleAdminAuditExecutionError } from '../stores/ConsoleStoreValidatio
 import type { IAdminAuditWriter } from '../audit/IAdminAuditWriter.js';
 import type { IConsoleIdentityResolver } from '../identity/IConsoleIdentityResolver.js';
 import {
+  assertConsoleRouteEntitled,
   createConsoleAuthenticationMiddleware,
   createConsoleAuthorizationMiddleware,
   createConsoleCsrfProtectionMiddleware,
-  createConsoleEntitlementMiddleware,
   createConsoleOwnershipMiddleware,
   createConsoleRateLimitMiddleware,
   createConsoleSecurityHeadersMiddleware,
   executeWithConsoleIdempotency,
+  isConsoleEntitlementDeniedError,
   writeConsoleAdminAudit,
   type ConsoleEntitlementEnforcementOptions,
 } from '../middleware/index.js';
@@ -158,7 +159,6 @@ function middlewareForRoute(input: {
     createConsoleAuthorizationMiddleware(input.route, input.options),
     createConsoleOwnershipMiddleware(input.route, input.options),
     createConsoleRateLimitMiddleware(input.route, input.options),
-    createConsoleEntitlementMiddleware(input.route, input.options.entitlementEnforcement),
     createSecuredHandler(input.route, input.options),
   ];
 }
@@ -232,7 +232,12 @@ function createSecuredHandler(
           route,
           req,
           options.idempotencyStore,
-          () => executeAuditedConsoleRoute(route, req, options, occurredAt),
+          async () => {
+            // Check hosted entitlements inside the newly-claimed execution path
+            // so completed idempotent requests replay without re-checking quotas.
+            await assertConsoleRouteEntitled(route, req, options.entitlementEnforcement);
+            return executeAuditedConsoleRoute(route, req, options, occurredAt);
+          },
           occurredAt,
         );
         if (execution.interceptedAuditResult) {
@@ -255,6 +260,10 @@ function createSecuredHandler(
         }
         sendConsoleHandlerResult(response, execution.result, req);
       } catch (error) {
+        if (isConsoleEntitlementDeniedError(error)) {
+          response.status(error.decision.status).json(error.decision.payload);
+          return;
+        }
         next(error);
       }
     };
