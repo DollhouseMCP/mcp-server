@@ -609,8 +609,8 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
           plan: 'pro',
           interval: 'month',
           modules: ['dollhouse', 'gateway'],
-          successUrl: '/console?tab=billing&checkout=success',
-          cancelUrl: `${CONSOLE_ORIGIN}/console?tab=billing&checkout=cancel`,
+          successUrl: '/ui?tab=billing&checkout=success',
+          cancelUrl: `${CONSOLE_ORIGIN}/ui?tab=billing&checkout=cancel`,
         });
 
       expect(created.status).toBe(200);
@@ -624,15 +624,15 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         allowPromotionCodes: true,
         mode: 'subscription',
         clientReferenceId: userId,
-        successUrl: `${CONSOLE_ORIGIN}/console?tab=billing&checkout=success`,
-        cancelUrl: `${CONSOLE_ORIGIN}/console?tab=billing&checkout=cancel`,
+        successUrl: `${CONSOLE_ORIGIN}/ui?tab=billing&checkout=success`,
+        cancelUrl: `${CONSOLE_ORIGIN}/ui?tab=billing&checkout=cancel`,
       }));
 
       // Portal is now available because customer row was ensured.
       const portal = await request(app)
         .post('/api/v1/me/billing/portal')
         .set(writeHeaders())
-        .send({ returnUrl: '/console?tab=billing' });
+        .send({ returnUrl: '/ui?tab=billing' });
       expect(portal.status).toBe(200);
       expect(portal.body).toEqual({ url: 'https://billing.stripe.com/p/session/bps_live_123' });
 
@@ -642,13 +642,13 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         '//evil.example/phish',
         '/\\evil.example',
         'javascript:alert(1)',
-        'https://user:pass@console.example.test/console',
-        '/console\r\nLocation: https://evil.example',
+        'https://user:pass@console.example.test/ui',
+        '/ui\r\nLocation: https://evil.example',
       ]) {
         const badCheckout = await request(app)
           .post('/api/v1/me/billing/checkout')
           .set(writeHeaders())
-          .send({ plan: 'pro', interval: 'month', successUrl: badUrl, cancelUrl: '/console' });
+          .send({ plan: 'pro', interval: 'month', successUrl: badUrl, cancelUrl: '/ui' });
         expect(badCheckout.status).toBe(400);
         expect(badCheckout.body.code).toBe('invalid_redirect_url');
 
@@ -661,12 +661,35 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       }
     });
 
+    it('defaults omitted checkout and portal redirect URLs to the mounted /ui console route', async () => {
+      const app = await buildApp();
+
+      const checkout = await request(app)
+        .post('/api/v1/me/billing/checkout')
+        .set(writeHeaders())
+        .send({ plan: 'pro', interval: 'month' });
+      expect(checkout.status).toBe(200);
+      expect(stripe.createCheckoutSession).toHaveBeenCalledWith(expect.objectContaining({
+        successUrl: `${CONSOLE_ORIGIN}/ui?tab=billing&checkout=success`,
+        cancelUrl: `${CONSOLE_ORIGIN}/ui?tab=billing&checkout=cancel`,
+      }));
+
+      const portal = await request(app)
+        .post('/api/v1/me/billing/portal')
+        .set(writeHeaders())
+        .send({});
+      expect(portal.status).toBe(200);
+      expect(stripe.createBillingPortalSession).toHaveBeenCalledWith(expect.objectContaining({
+        returnUrl: `${CONSOLE_ORIGIN}/ui?tab=billing`,
+      }));
+    });
+
     it('rejects portal with 400 when user has no Stripe customer yet and fails closed 503 when Stripe is unconfigured', async () => {
       const app = await buildApp();
       const noCustomer = await request(app)
         .post('/api/v1/me/billing/portal')
         .set(writeHeaders())
-        .send({ returnUrl: '/console?tab=billing' });
+        .send({ returnUrl: '/ui?tab=billing' });
       expect(noCustomer.status).toBe(400);
       expect(noCustomer.body.code).toBe('no_billing_customer');
 
@@ -680,7 +703,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       const portal503 = await request(unconfiguredApp)
         .post('/api/v1/me/billing/portal')
         .set(writeHeaders())
-        .send({ returnUrl: '/console?tab=billing' });
+        .send({ returnUrl: '/ui?tab=billing' });
       expect(portal503.status).toBe(503);
     });
   });

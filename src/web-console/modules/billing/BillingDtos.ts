@@ -196,7 +196,7 @@ export function parseCheckoutRequest(
   const successUrl = resolveValidatedBillingUrl(
     body.successUrl,
     allowedBaseUrl,
-    '/console?tab=billing&checkout=success',
+    '/ui?tab=billing&checkout=success',
   );
   if (!successUrl) {
     return { ok: false, code: 'invalid_redirect_url', detail: 'successUrl must be a safe relative path or same-origin URL.' };
@@ -205,7 +205,7 @@ export function parseCheckoutRequest(
   const cancelUrl = resolveValidatedBillingUrl(
     body.cancelUrl,
     allowedBaseUrl,
-    '/console?tab=billing&checkout=cancel',
+    '/ui?tab=billing&checkout=cancel',
   );
   if (!cancelUrl) {
     return { ok: false, code: 'invalid_redirect_url', detail: 'cancelUrl must be a safe relative path or same-origin URL.' };
@@ -231,7 +231,7 @@ export function parsePortalRequest(
     return { ok: false, code: 'invalid_request', detail: 'Request body must be a JSON object.' };
   }
   const body = (rawBody ?? {}) as Record<string, unknown>;
-  const returnUrl = resolveValidatedBillingUrl(body.returnUrl, allowedBaseUrl, '/console?tab=billing');
+  const returnUrl = resolveValidatedBillingUrl(body.returnUrl, allowedBaseUrl, '/ui?tab=billing');
   if (!returnUrl) {
     return { ok: false, code: 'invalid_redirect_url', detail: 'returnUrl must be a safe relative path or same-origin URL.' };
   }

@@ -167,8 +167,8 @@ describe('StripeClient', () => {
     const checkout = await client.createCheckoutSession({
       customerId: customer.id,
       lineItems: [{ price: 'price_pro_month', quantity: 1 }],
-      successUrl: 'https://console.example.test/console?tab=billing&checkout=success',
-      cancelUrl: 'https://console.example.test/console?tab=billing&checkout=cancel',
+      successUrl: 'https://console.example.test/ui?tab=billing&checkout=success',
+      cancelUrl: 'https://console.example.test/ui?tab=billing&checkout=cancel',
       allowPromotionCodes: true,
       mode: 'subscription',
       clientReferenceId: 'u1',
@@ -182,7 +182,7 @@ describe('StripeClient', () => {
 
     const portal = await client.createBillingPortalSession({
       customerId: customer.id,
-      returnUrl: 'https://console.example.test/console?tab=billing',
+      returnUrl: 'https://console.example.test/ui?tab=billing',
       configurationId: 'bpc_123',
     });
     expect(portal.url).toBe('https://billing.stripe.com/p/session/bps_1');
