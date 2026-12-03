@@ -5,9 +5,11 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
 import type { DrizzleTx } from '../database/db-utils.js';
 import { withSystemContext } from '../database/admin.js';
+import { withUserRead } from '../database/rls.js';
 import { users } from '../database/schema/users.js';
 import { organizations, billingCustomers, subscriptions, subscriptionItems, entitlements,
   moduleEntitlements, promoRedemptions, adminComps, promoCodes } from '../database/schema/billing.js';
+import type { EntitlementStore } from './EntitlementReader.js';
 import { catalogDigest, deriveSnapshot, principalKey, TIERS, MODULES,
   type Principal, type Grant, type PlanCatalog, type ModuleSnapshot, type Snapshot, type Tier, type Module } from './model.js';
 
@@ -125,6 +127,69 @@ export class PostgresBilling {
       const [row] = await tx.select().from(entitlements).where(principalWhere(entitlements, p)).for('share');
       if (!row || row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) return null;
       const modules = moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id)));
+      return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
+    });
+  }
+}
+
+/**
+ * Narrowly scoped, RLS-compatible read-only `EntitlementStore` for the hosted
+ * application database role (`dollhouse_app`, `NOSUPERUSER NOBYPASSRLS`).
+ *
+ * Reads only the authenticated user's own `entitlements` and
+ * `module_entitlements` rows via `withUserRead` (`app.current_user_id` +
+ * `SET TRANSACTION READ ONLY`), matching the `billing_entitlement_read` and
+ * `billing_module_read` SELECT policies without requiring `withSystemContext`
+ * or elevating the application database connection.
+ */
+export class UserScopedPostgresBillingReader implements EntitlementStore {
+  readonly policyDigest: string;
+
+  constructor(private readonly db: DatabaseInstance, catalog: PlanCatalog) {
+    this.policyDigest = catalogDigest(structuredClone(catalog));
+  }
+
+  async version(p: Principal): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    principalKey(p);
+    // Org-scoped RLS SELECT policies are intentionally absent until Phase 4;
+    // fail closed (unavailable) rather than bypassing tenant isolation.
+    if (!p.userId) return null;
+    const userId = p.userId;
+    return withUserRead(this.db, userId, async tx => {
+      const [row] = await tx
+        .select({
+          version: entitlements.authzVersion,
+          dirty: entitlements.dirty,
+          policyDigest: entitlements.policyDigest,
+        })
+        .from(entitlements)
+        .where(eq(entitlements.userId, userId));
+      return row ?? null;
+    });
+  }
+
+  async snapshot(p: Principal, expectedVersion: number): Promise<Snapshot | null> {
+    principalKey(p);
+    if (!p.userId) return null;
+    const userId = p.userId;
+    return withUserRead(this.db, userId, async tx => {
+      // Single-statement LEFT JOIN reads entitlements and module_entitlements
+      // from one consistent MVCC snapshot inside a READ ONLY transaction
+      // without acquiring row locks or risking torn reads across reconciliations.
+      const rows = await tx
+        .select({
+          entitlement: entitlements,
+          module: moduleEntitlements,
+        })
+        .from(entitlements)
+        .leftJoin(moduleEntitlements, eq(moduleEntitlements.entitlementId, entitlements.id))
+        .where(eq(entitlements.userId, userId));
+      if (rows.length === 0) return null;
+      const row = rows[0].entitlement;
+      if (row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) {
+        return null;
+      }
+      const modules = moduleRows(rows.flatMap(entry => (entry.module ? [entry.module] : [])));
       return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
     });
   }

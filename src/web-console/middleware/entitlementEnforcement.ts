@@ -15,7 +15,7 @@ import {
   type NumericQuotaResource,
   type QuotaUsageCheck,
 } from '../../billing/EntitlementEnforcer.js';
-import { PostgresBilling } from '../../billing/PostgresBilling.js';
+import { UserScopedPostgresBillingReader } from '../../billing/PostgresBilling.js';
 import { env } from '../../config/env.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import { withUserRead } from '../../database/rls.js';
@@ -72,12 +72,11 @@ export interface ConsoleQuotaAdmissionLock {
   withPrincipalLock<T>(principal: Principal, work: () => Promise<T>): Promise<T>;
 }
 
-const QUOTA_LOCK_NAMESPACE = 'billing:quota-admission:';
-
 /**
  * In-process per-principal FIFO async mutex. Serializes concurrent quota-gated
  * mutations for the same billing principal while allowing different principals
- * to proceed in parallel without blocking one another.
+ * to proceed in parallel without blocking one another or holding database pool
+ * connections.
  */
 export class InProcessPrincipalQuotaLock implements ConsoleQuotaAdmissionLock {
   private readonly tails = new Map<string, Promise<void>>();
@@ -104,25 +103,36 @@ export class InProcessPrincipalQuotaLock implements ConsoleQuotaAdmissionLock {
   }
 }
 
+export interface PrincipalQuotaLockOptions {
+  /**
+   * Optional externally-managed distributed lock (e.g., backed by an isolated
+   * lock coordinator or dedicated connection pool that never shares connections
+   * with the application database pool used inside `work()`).
+   */
+  readonly distributedLock?: ConsoleQuotaAdmissionLock | null;
+}
+
 /**
- * Build a per-principal quota admission lock. Uses an in-process async mutex,
- * and when a PostgreSQL database handle is available also acquires a
- * transaction-scoped `pg_advisory_xact_lock` so concurrent replicas serialize
- * quota admission and persistence atomically per billing principal.
+ * Build a per-principal quota admission lock.
+ *
+ * Uses an in-process per-principal FIFO async mutex that holds zero database
+ * pool connections, preventing pool starvation / self-deadlock when `work()`
+ * executes entitlement reads, usage queries, and mutations against the shared
+ * application database pool. When an isolated `distributedLock` is explicitly
+ * provided, layers the local mutex in front of it.
  */
-export function createPrincipalQuotaLock(database?: DatabaseInstance | null): ConsoleQuotaAdmissionLock {
+export function createPrincipalQuotaLock(
+  options?: PrincipalQuotaLockOptions,
+): ConsoleQuotaAdmissionLock {
   const localLock = new InProcessPrincipalQuotaLock();
-  if (!database) {
+  const distributedLock = options?.distributedLock;
+  if (!distributedLock) {
     return localLock;
   }
   return {
     withPrincipalLock<T>(principal: Principal, work: () => Promise<T>): Promise<T> {
-      const lockKey = `${QUOTA_LOCK_NAMESPACE}${principalKey(principal)}`;
       return localLock.withPrincipalLock(principal, () =>
-        database.transaction(async tx => {
-          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
-          return await work();
-        }),
+        distributedLock.withPrincipalLock(principal, work),
       );
     },
   };
@@ -720,16 +730,24 @@ export function resolveWebConsoleEntitlementEnforcement(
     };
   }
 
+  // Prefer the least-privilege application database pool (`dollhouse_app`) over
+  // any admin/system pool so entitlement and usage reads always run under RLS
+  // (`withUserRead`) without consuming privileged connections or requiring
+  // SUPERUSER / BYPASSRLS.
+  const appDatabase = input.container.hasRegistration('DatabaseInstance')
+    ? input.container.resolve<DatabaseInstance>('DatabaseInstance')
+    : input.database;
+
   let store: EntitlementStore;
   if (input.container.hasRegistration('BillingEntitlementStore')) {
     store = input.container.resolve<EntitlementStore>('BillingEntitlementStore');
-  } else if (input.database) {
+  } else if (appDatabase) {
     const catalog = input.options.billingPlanCatalog ?? (
       input.container.hasRegistration('BillingPlanCatalog')
         ? input.container.resolve<PlanCatalog>('BillingPlanCatalog')
         : DEFAULT_HOSTED_PLAN_CATALOG
     );
-    store = new PostgresBilling(input.database, catalog);
+    store = new UserScopedPostgresBillingReader(appDatabase, catalog);
   } else {
     // Hosted postgres mode with billing enabled and no database handle must fail
     // closed on mutating writes rather than silently passing through.
@@ -749,9 +767,12 @@ export function resolveWebConsoleEntitlementEnforcement(
   const usageProvider = createStoreBackedUsageProvider({
     portfolioStore: input.portfolioStore,
     runtimeStore: input.runtimeStore,
-    database: input.database,
+    database: appDatabase,
     now: input.options.now,
   });
-  const quotaLock = createPrincipalQuotaLock(input.database);
+  const distributedLock = input.container.hasRegistration('BillingQuotaLock')
+    ? input.container.resolve<ConsoleQuotaAdmissionLock>('BillingQuotaLock')
+    : undefined;
+  const quotaLock = createPrincipalQuotaLock({ distributedLock });
   return { enforcer, usageProvider, quotaLock };
 }

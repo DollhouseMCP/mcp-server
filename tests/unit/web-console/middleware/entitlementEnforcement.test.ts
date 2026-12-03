@@ -16,6 +16,10 @@ import {
   EntitlementReader,
   type EntitlementStore,
 } from '../../../../src/billing/EntitlementReader.js';
+import {
+  PostgresBilling,
+  UserScopedPostgresBillingReader,
+} from '../../../../src/billing/PostgresBilling.js';
 import { EntitlementEnforcer } from '../../../../src/billing/EntitlementEnforcer.js';
 import {
   createConsoleEntitlementMiddleware,
@@ -31,6 +35,8 @@ import {
 } from '../../../../src/web-console/middleware/entitlementEnforcement.js';
 import type { DiContainerFacade } from '../../../../src/di/DiContainerFacade.js';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
+import { entitlements, moduleEntitlements } from '../../../../src/database/schema/billing.js';
+import { elements } from '../../../../src/database/schema/elements.js';
 import { CONSOLE_CSRF_COOKIE, CONSOLE_SESSION_COOKIE } from '../../../../src/web-console/middleware/ConsoleCookies.js';
 import { ConsoleModuleRegistry } from '../../../../src/web-console/platform/ConsoleModuleRegistry.js';
 import { assembleSecuredConsoleRouter } from '../../../../src/web-console/platform/ConsoleSecuredRouterAssembler.js';
@@ -189,12 +195,20 @@ async function buildConsoleHarness(options: {
   portfolioStore?: IPortfolioElementStore;
   runtimeStore?: IRuntimeSessionControlStore;
   quotaLock?: ConsoleQuotaAdmissionLock;
+  additionalUsers?: readonly string[];
 }) {
   const opaqueValues = new HmacConsoleOpaqueValueService(Buffer.alloc(32, 11));
   const sessionStore = new InMemoryConsoleSessionStore();
-  const identityResolver = new InMemoryConsoleIdentityResolver([
-    { userId: USER_ID, sub: 'sub-user-1', authzVersion: 1, disabledAt: null },
-  ]);
+  const extraUsers = options.additionalUsers ?? [];
+  const allUsers = [USER_ID, ...extraUsers];
+  const identityResolver = new InMemoryConsoleIdentityResolver(
+    allUsers.map((userId, idx) => ({
+      userId,
+      sub: `sub-user-${idx + 1}`,
+      authzVersion: 1,
+      disabledAt: null,
+    })),
+  );
   const portfolioStore = options.portfolioStore ?? new InMemoryPortfolioElementStore();
   const integrationStore = new InMemoryUserIntegrationStore();
   const syncJobStore = new InMemoryPortfolioSyncJobStore();
@@ -314,23 +328,28 @@ async function buildConsoleHarness(options: {
     ],
   });
 
-  const rawSession = 'session-raw-token-value';
-  const rawCsrf = 'csrf-raw-token-value';
-  await sessionStore.create({
-    idHash: opaqueValues.hashOpaqueValue(rawSession),
-    userId: USER_ID,
-    authSub: 'sub-user-1',
-    csrfTokenHash: opaqueValues.hashOpaqueValue(rawCsrf),
-    grantedCapabilities: ['console:self'],
-    elevation: null,
-    createdAt: NOW,
-    lastUsedAt: NOW,
-    idleExpiresAt: FUTURE,
-    absoluteExpiresAt: FUTURE,
-    revokedAt: null,
-    lastIp: '127.0.0.1',
-    userAgent: 'test-agent',
-  });
+  const userTokens = new Map<string, { rawSession: string; rawCsrf: string }>();
+  for (let i = 0; i < allUsers.length; i++) {
+    const userId = allUsers[i];
+    const rawSession = i === 0 ? 'session-raw-token-value' : `session-raw-token-${i}`;
+    const rawCsrf = i === 0 ? 'csrf-raw-token-value' : `csrf-raw-token-${i}`;
+    userTokens.set(userId, { rawSession, rawCsrf });
+    await sessionStore.create({
+      idHash: opaqueValues.hashOpaqueValue(rawSession),
+      userId,
+      authSub: `sub-user-${i + 1}`,
+      csrfTokenHash: opaqueValues.hashOpaqueValue(rawCsrf),
+      grantedCapabilities: ['console:self'],
+      elevation: null,
+      createdAt: NOW,
+      lastUsedAt: NOW,
+      idleExpiresAt: FUTURE,
+      absoluteExpiresAt: FUTURE,
+      revokedAt: null,
+      lastIp: '127.0.0.1',
+      userAgent: 'test-agent',
+    });
+  }
 
   const usageProvider = options.usageProvider === null
     ? undefined
@@ -358,17 +377,24 @@ async function buildConsoleHarness(options: {
     now: () => NOW,
   }));
 
-  const authHeaders = (idempotency?: boolean | string): Record<string, string> => ({
-    Cookie: `${CONSOLE_SESSION_COOKIE}=${rawSession}; ${CONSOLE_CSRF_COOKIE}=${rawCsrf}`,
-    Origin: CONSOLE_ORIGIN,
-    'X-CSRF-Token': rawCsrf,
-    'X-Console-Request': '1',
-    ...(typeof idempotency === 'string'
-      ? { 'Idempotency-Key': idempotency }
-      : (idempotency ? { 'Idempotency-Key': randomUUID() } : {})),
-  });
+  const authHeadersForUser = (userId: string, idempotency?: boolean | string): Record<string, string> => {
+    const tokens = userTokens.get(userId);
+    if (!tokens) throw new Error(`Unknown harness user: ${userId}`);
+    return {
+      Cookie: `${CONSOLE_SESSION_COOKIE}=${tokens.rawSession}; ${CONSOLE_CSRF_COOKIE}=${tokens.rawCsrf}`,
+      Origin: CONSOLE_ORIGIN,
+      'X-CSRF-Token': tokens.rawCsrf,
+      'X-Console-Request': '1',
+      ...(typeof idempotency === 'string'
+        ? { 'Idempotency-Key': idempotency }
+        : (idempotency ? { 'Idempotency-Key': randomUUID() } : {})),
+    };
+  };
 
-  return { app, authHeaders, portfolioStore };
+  const authHeaders = (idempotency?: boolean | string): Record<string, string> =>
+    authHeadersForUser(USER_ID, idempotency);
+
+  return { app, authHeaders, authHeadersForUser, portfolioStore };
 }
 
 describe('web-console entitlementEnforcement middleware', () => {
@@ -1566,17 +1592,18 @@ describe('web-console entitlementEnforcement middleware', () => {
       expect(replayWinner.body).toEqual(winnerBody);
     });
 
-    it('acquires a Postgres transaction advisory lock when DB-backed and fails closed with 503 if lock acquisition fails', async () => {
-      const executeMock = jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]);
-      const transactionMock = jest.fn(async (callback: (tx: { execute: typeof executeMock }) => Promise<unknown>) =>
-        callback({ execute: executeMock }));
-      const fakeDb = { transaction: transactionMock } as unknown as DatabaseInstance;
-
-      const lock = createPrincipalQuotaLock(fakeDb);
+    it('layers optional isolated distributed locks inside the local mutex and fails closed with 503 if lock acquisition fails', async () => {
+      let distributedCalls = 0;
+      const distributedLock: ConsoleQuotaAdmissionLock = {
+        withPrincipalLock: async (_principal, work) => {
+          distributedCalls += 1;
+          return work();
+        },
+      };
+      const lock = createPrincipalQuotaLock({ distributedLock });
       const result = await lock.withPrincipalLock({ userId: USER_ID }, async () => 'locked-result');
       expect(result).toBe('locked-result');
-      expect(transactionMock).toHaveBeenCalledTimes(1);
-      expect(executeMock).toHaveBeenCalledTimes(1);
+      expect(distributedCalls).toBe(1);
 
       // If lock acquisition fails before entering work, route fails closed with 503 ENTITLEMENT_UNAVAILABLE.
       const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
@@ -1587,7 +1614,7 @@ describe('web-console entitlementEnforcement middleware', () => {
       });
       const failingLock: ConsoleQuotaAdmissionLock = {
         withPrincipalLock: async () => {
-          throw new Error('pg advisory lock unavailable');
+          throw new Error('quota lock coordinator unavailable');
         },
       };
       const { app, authHeaders } = await buildConsoleHarness({ enforcer, quotaLock: failingLock });
@@ -1742,6 +1769,441 @@ describe('web-console entitlementEnforcement middleware', () => {
       const paginatedProvider = createStoreBackedUsageProvider({ runtimeStore: paginatedDouble, now: () => NOW });
       expect(await paginatedProvider.getActiveSessionCount!(USER_ID)).toBe(2001);
       expect(paginatedDouble.listOperationalPresence).toHaveBeenCalledTimes(5);
+    });
+  });
+
+  describe('Round 4 P1 & P2 regression: NOSUPERUSER app-role billing reader and 1-connection pool deadlock safety', () => {
+    function inspectSqlChunks(query: unknown): { text: string; params: unknown[] } {
+      const textParts: string[] = [];
+      const params: unknown[] = [];
+      const visit = (node: unknown): void => {
+        if (node && typeof node === 'object') {
+          const record = node as { queryChunks?: unknown[]; value?: unknown };
+          if (Array.isArray(record.queryChunks)) {
+            for (const chunk of record.queryChunks) visit(chunk);
+            return;
+          }
+          if (Array.isArray(record.value) && record.value.every(part => typeof part === 'string')) {
+            textParts.push(record.value.join(''));
+            return;
+          }
+        }
+        params.push(node);
+      };
+      visit(query);
+      return { text: textParts.join(''), params };
+    }
+
+    function createAppRolePoolDb(options: {
+      maxConnections: number;
+      snapshotsByUser: ReadonlyMap<string, { version: number; snapshot: Snapshot; dirty?: boolean }>;
+      getStorageBytesByUser?: (userId: string) => Promise<number> | number;
+    }) {
+      let activeConnections = 0;
+      let maxConcurrentConnections = 0;
+      let totalTransactions = 0;
+      const waiters: Array<() => void> = [];
+
+      const acquire = async (): Promise<void> => {
+        if (activeConnections < options.maxConnections) {
+          activeConnections += 1;
+        } else {
+          await new Promise<void>(resolve => {
+            waiters.push(resolve);
+          });
+        }
+        totalTransactions += 1;
+        if (activeConnections > maxConcurrentConnections) {
+          maxConcurrentConnections = activeConnections;
+        }
+      };
+
+      const release = (): void => {
+        const next = waiters.shift();
+        if (next) {
+          // Hand off the active connection slot directly to the next queued
+          // waiter so concurrent arrivals can never exceed maxConnections.
+          next();
+          return;
+        }
+        activeConnections -= 1;
+      };
+
+      const db = {
+        transaction: async <T>(callback: (tx: unknown) => Promise<T>): Promise<T> => {
+          await acquire();
+          let currentUserId: string | null = null;
+          let readOnly = false;
+          try {
+            const tx = {
+              execute: async (query: unknown): Promise<unknown[]> => {
+                const { text, params } = inspectSqlChunks(query);
+                if (text.includes('canBypassRls') || text.includes('pg_roles')) {
+                  // Hosted application role: NOSUPERUSER NOBYPASSRLS!
+                  return [{ currentUser: 'dollhouse_app', canBypassRls: false }];
+                }
+                if (text.includes("set_config('app.current_user_id'")) {
+                  const candidate = params.find(p => typeof p === 'string') as string | undefined;
+                  currentUserId = candidate && candidate.length > 0 ? candidate : null;
+                  return [];
+                }
+                if (text.includes('SET TRANSACTION READ ONLY')) {
+                  readOnly = true;
+                  return [];
+                }
+                return [];
+              },
+              select: (selection?: Record<string, unknown>) => ({
+                from: (table: unknown) => {
+                  let joinedModuleTable = false;
+                  const runSelect = async (): Promise<unknown[]> => {
+                    // Enforce RLS: dollhouse_app sees zero rows unless app.current_user_id is set.
+                    if (!currentUserId) return [];
+                    if (table === entitlements) {
+                      const entry = options.snapshotsByUser.get(currentUserId);
+                      if (!entry) return [];
+                      const entRow = {
+                        id: `ent-${currentUserId}`,
+                        userId: currentUserId,
+                        orgId: null,
+                        effectiveTier: entry.snapshot.effectiveTier,
+                        maxElements: entry.snapshot.maxElements,
+                        maxStorageBytes: entry.snapshot.maxStorageBytes,
+                        maxSessions: entry.snapshot.maxSessions,
+                        retentionDays: entry.snapshot.retentionDays,
+                        supervisionCreditsMonthly: entry.snapshot.supervisionCreditsMonthly,
+                        overLimitPolicy: entry.snapshot.overLimitPolicy,
+                        monthlySpendCapCents: entry.snapshot.monthlySpendCapCents,
+                        currency: entry.snapshot.currency,
+                        authzVersion: entry.version,
+                        reconciledAt: NOW,
+                        dirty: entry.dirty ?? false,
+                        policyDigest: entry.snapshot.policyDigest,
+                      };
+                      if (joinedModuleTable) {
+                        return entry.snapshot.modules.map((mod, idx) => ({
+                          entitlement: entRow,
+                          module: {
+                            id: `mod-${currentUserId}-${idx}`,
+                            entitlementId: entRow.id,
+                            ...mod,
+                          },
+                        }));
+                      }
+                      if (selection && 'version' in selection) {
+                        return [{
+                          version: entRow.authzVersion,
+                          dirty: entRow.dirty,
+                          policyDigest: entRow.policyDigest,
+                        }];
+                      }
+                      return [entRow];
+                    }
+                    if (table === elements) {
+                      const totalBytes = options.getStorageBytesByUser
+                        ? await options.getStorageBytesByUser(currentUserId)
+                        : 0;
+                      return [{ totalBytes }];
+                    }
+                    return [];
+                  };
+
+                  const queryBuilder = {
+                    leftJoin: (joinTable: unknown) => {
+                      if (joinTable === moduleEntitlements) joinedModuleTable = true;
+                      return queryBuilder;
+                    },
+                    where: () => ({
+                      then: (
+                        onFulfilled?: (value: unknown[]) => unknown,
+                        onRejected?: (reason: unknown) => unknown,
+                      ) => runSelect().then(onFulfilled, onRejected),
+                      for: async (mode: string) => {
+                        if (readOnly && mode === 'share') {
+                          throw new Error('cannot execute SELECT FOR SHARE in a read-only transaction');
+                        }
+                        return runSelect();
+                      },
+                    }),
+                  };
+                  return queryBuilder;
+                },
+              }),
+            };
+            return await callback(tx);
+          } finally {
+            release();
+          }
+        },
+      } as unknown as DatabaseInstance;
+
+      return {
+        db,
+        stats: () => ({
+          activeConnections,
+          maxConcurrentConnections,
+          totalTransactions,
+        }),
+      };
+    }
+
+    function makeContainer(values: Record<string, unknown> = {}): DiContainerFacade {
+      const map = new Map(Object.entries(values));
+      return {
+        register(name, factory) { map.set(name, factory()); },
+        resolve<T>(name: string): T {
+          if (!map.has(name)) throw new Error(`Missing service: ${name}`);
+          return map.get(name) as T;
+        },
+        hasRegistration(name: string): boolean { return map.has(name); },
+      };
+    }
+
+    it('reads valid entitlements under NOSUPERUSER NOBYPASSRLS dollhouse_app role without calling withSystemContext (P1)', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const otherUserId = '018f3d47-73ae-7f10-a0de-0742618d4fb9';
+      const pool = createAppRolePoolDb({
+        maxConnections: 4,
+        snapshotsByUser: new Map([
+          [USER_ID, { version: 3, snapshot: freeSnapshot }],
+        ]),
+      });
+
+      // 1. Contrast: PostgresBilling uses withSystemContext(), which rejects dollhouse_app
+      //    and causes EntitlementReader to report unavailable (503).
+      const privilegedReader = new EntitlementReader(new PostgresBilling(pool.db, CATALOG), () => NOW);
+      expect((await privilegedReader.read({ userId: USER_ID })).status).toBe('unavailable');
+
+      // 2. UserScopedPostgresBillingReader uses withUserRead() (RLS-compatible, READ ONLY)
+      //    and reads the user's own snapshot cleanly on dollhouse_app!
+      const appRoleStore = new UserScopedPostgresBillingReader(pool.db, CATALOG);
+      expect(await appRoleStore.version({ userId: USER_ID })).toEqual({
+        version: 3,
+        dirty: false,
+        policyDigest: freeSnapshot.policyDigest,
+      });
+      const loaded = await appRoleStore.snapshot({ userId: USER_ID }, 3);
+      expect(loaded).not.toBeNull();
+      expect(loaded!.effectiveTier).toBe('free');
+      expect(loaded!.maxElements).toBe(2);
+      expect(loaded!.modules).toHaveLength(3);
+
+      // Tenant isolation & org fail-closed checks:
+      expect(await appRoleStore.version({ userId: otherUserId })).toBeNull();
+      expect(await appRoleStore.version({ orgId: otherUserId })).toBeNull();
+      expect(await appRoleStore.snapshot({ orgId: otherUserId }, 1)).toBeNull();
+
+      // 3. resolveWebConsoleEntitlementEnforcement wires UserScopedPostgresBillingReader on
+      //    DatabaseInstance (dollhouse_app) even when SystemDatabaseInstance is passed as input.database!
+      const systemDbSpy = {
+        transaction: jest.fn(async () => {
+          throw new Error('entitlement reads must not consume SystemDatabaseInstance when DatabaseInstance is present');
+        }),
+      } as unknown as DatabaseInstance;
+      const portfolioStore = new InMemoryPortfolioElementStore();
+      const runtimeStore = new InMemoryRuntimeSessionControlStore();
+
+      const resolved = resolveWebConsoleEntitlementEnforcement({
+        options: {
+          billingEnabled: true,
+          billingPortalUrl: PORTAL_URL,
+          billingPlanCatalog: CATALOG,
+          now: () => NOW,
+        },
+        container: makeContainer({ DatabaseInstance: pool.db }),
+        activationProfile: 'shared-hosted',
+        storageBackend: 'postgres',
+        database: systemDbSpy,
+        portfolioStore,
+        runtimeStore,
+      });
+      expect(resolved).not.toBeNull();
+
+      // Within Free limits -> allowed (NOT 503!).
+      const { app, authHeaders } = await buildConsoleHarness({
+        enforcer: resolved!.enforcer,
+        usageProvider: resolved!.usageProvider,
+        quotaLock: resolved!.quotaLock,
+        portfolioStore,
+        runtimeStore,
+      });
+      const allowedCreate = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: { name: 'app-role-ok', metadata: { description: 'ok' }, content: 'body' },
+      });
+      expect(allowedCreate.status).toBe(201);
+      expect(systemDbSpy.transaction).not.toHaveBeenCalled();
+
+      // Exceeding Free maxElements (2) -> 402 ENTITLEMENT_LIMIT_EXCEEDED (NOT 503!).
+      const secondCreate = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: { name: 'app-role-second', metadata: { description: 'ok' }, content: 'body' },
+      });
+      expect(secondCreate.status).toBe(201);
+
+      const thirdBlocked = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: { name: 'app-role-third', metadata: { description: 'over' }, content: 'body' },
+      });
+      expect(thirdBlocked.status).toBe(402);
+      expect(thirdBlocked.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'elements',
+          limit: 2,
+          current: 2,
+          portalUrl: PORTAL_URL,
+        },
+      });
+    });
+
+    it('never deadlocks a 1-connection pool during concurrent same-principal and cross-principal quota-gated writes (P2)', async () => {
+      const userB = '018f3d47-73ae-7f10-a0de-0742618d4fb3';
+      const userC = '018f3d47-73ae-7f10-a0de-0742618d4fb4';
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const innerPortfolioStore = new InMemoryPortfolioElementStore();
+      const runtimeStore = new InMemoryRuntimeSessionControlStore();
+
+      const singleConnPool = createAppRolePoolDb({
+        maxConnections: 1,
+        snapshotsByUser: new Map([
+          [USER_ID, { version: 1, snapshot: freeSnapshot }],
+          [userB, { version: 1, snapshot: freeSnapshot }],
+          [userC, { version: 1, snapshot: freeSnapshot }],
+        ]),
+        getStorageBytesByUser: async (userId: string) => {
+          const summary = await innerPortfolioStore.summarizeByUser(userId);
+          let bytes = 0;
+          for (const item of summary.items) {
+            const detail = await innerPortfolioStore.findByName(userId, item.type, item.canonicalName);
+            if (detail) {
+              bytes += serializedPortfolioElementByteLength({
+                name: detail.name,
+                displayName: detail.displayName,
+                metadata: detail.metadata,
+                content: detail.content,
+                tags: detail.tags,
+              }, detail.type);
+            }
+          }
+          return bytes;
+        },
+      });
+
+      // Every portfolio store operation ALSO borrows from the SAME 1-connection pool!
+      const pooledPortfolioStore: IPortfolioElementStore = {
+        summarizeByUser: userId =>
+          singleConnPool.db.transaction(async () => innerPortfolioStore.summarizeByUser(userId)),
+        listByUser: (userId, filters) =>
+          singleConnPool.db.transaction(async () => innerPortfolioStore.listByUser(userId, filters)),
+        findByName: (userId, type, canonicalName) =>
+          singleConnPool.db.transaction(async () => innerPortfolioStore.findByName(userId, type, canonicalName)),
+        create: input =>
+          singleConnPool.db.transaction(async () => {
+            await new Promise(resolve => setTimeout(resolve, 15));
+            return innerPortfolioStore.create(input);
+          }),
+        update: input =>
+          singleConnPool.db.transaction(async () => innerPortfolioStore.update(input)),
+        delete: input =>
+          singleConnPool.db.transaction(async () => innerPortfolioStore.delete(input)),
+      };
+
+      const resolved = resolveWebConsoleEntitlementEnforcement({
+        options: {
+          billingEnabled: true,
+          billingPortalUrl: PORTAL_URL,
+          billingPlanCatalog: CATALOG,
+          now: () => NOW,
+        },
+        container: makeContainer({ DatabaseInstance: singleConnPool.db }),
+        activationProfile: 'shared-hosted',
+        storageBackend: 'postgres',
+        database: singleConnPool.db,
+        portfolioStore: pooledPortfolioStore,
+        runtimeStore,
+      });
+      expect(resolved).not.toBeNull();
+
+      const { app, authHeadersForUser } = await buildConsoleHarness({
+        enforcer: resolved!.enforcer,
+        usageProvider: resolved!.usageProvider,
+        quotaLock: resolved!.quotaLock,
+        portfolioStore: pooledPortfolioStore,
+        runtimeStore,
+        seedElementCount: 1, // USER_ID starts at 1/2 elements (1 slot remaining)
+        additionalUsers: [userB, userC],
+      });
+
+      const withDeadlockTimeout = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => reject(new Error(`Pool deadlock detected during: ${label}`)), 3000);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+
+      // Fire 4 concurrent quota-gated writes simultaneously on the 1-connection pool:
+      // - 2 racing writes for USER_ID competing for its 1 remaining Free slot (must serialize: 1x 201, 1x 402)
+      // - 1 write for userB and 1 write for userC (distinct principals, both must succeed with 201)
+      const [userARace1, userARace2, userBRes, userCRes] = await withDeadlockTimeout(
+        Promise.all([
+          sendRequest(app, {
+            method: 'POST',
+            path: '/api/v1/me/portfolio/elements/personas',
+            headers: authHeadersForUser(USER_ID, randomUUID()),
+            body: { name: 'pool-race-a1', metadata: { description: 'A1' }, content: 'Body A1' },
+          }),
+          sendRequest(app, {
+            method: 'POST',
+            path: '/api/v1/me/portfolio/elements/personas',
+            headers: authHeadersForUser(USER_ID, randomUUID()),
+            body: { name: 'pool-race-a2', metadata: { description: 'A2' }, content: 'Body A2' },
+          }),
+          sendRequest(app, {
+            method: 'POST',
+            path: '/api/v1/me/portfolio/elements/personas',
+            headers: authHeadersForUser(userB, randomUUID()),
+            body: { name: 'pool-user-b', metadata: { description: 'B' }, content: 'Body B' },
+          }),
+          sendRequest(app, {
+            method: 'POST',
+            path: '/api/v1/me/portfolio/elements/personas',
+            headers: authHeadersForUser(userC, randomUUID()),
+            body: { name: 'pool-user-c', metadata: { description: 'C' }, content: 'Body C' },
+          }),
+        ]),
+        'concurrent same-principal and cross-principal quota-gated writes on 1-connection pool',
+      );
+
+      // Same principal serialized cleanly: strictly 1 created, 1 rejected with 402.
+      expect([userARace1.status, userARace2.status].sort((a, b) => a - b)).toEqual([201, 402]);
+      expect((await innerPortfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(2);
+
+      // Distinct principals never starved each other on the 1-connection pool: both succeeded!
+      expect(userBRes.status).toBe(201);
+      expect(userCRes.status).toBe(201);
+      expect((await innerPortfolioStore.summarizeByUser(userB)).items).toHaveLength(1);
+      expect((await innerPortfolioStore.summarizeByUser(userC)).items).toHaveLength(1);
+
+      // Confirm the 1-connection pool was genuinely exercised with zero leaked connections.
+      const stats = singleConnPool.stats();
+      expect(stats.activeConnections).toBe(0);
+      expect(stats.maxConcurrentConnections).toBe(1);
+      expect(stats.totalTransactions).toBeGreaterThanOrEqual(10);
     });
   });
 });
