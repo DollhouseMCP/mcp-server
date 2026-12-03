@@ -4,6 +4,13 @@ import { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryReg
 import { DatabaseMemoryAccountDeletionBoundary } from '../storage/DatabaseMemoryAccountDeletionBoundary.js';
 import { bootstrapWebConsoleOnboarding } from './WebConsoleOnboardingBootstrap.js';
 import type { PrivateBetaOnboardingConfiguration } from '../invitations/onboarding/PrivateBetaOnboardingConfiguration.js';
+import { bootstrapWebConsoleSelfSignup } from './WebConsoleSelfSignupBootstrap.js';
+import type {
+  ISelfSignupBillingProvisioner,
+  IStarterPortfolioProvisioner,
+  ITurnstileVerifier,
+  SelfSignupConfiguration,
+} from './signup/index.js';
 import type { OnboardingHttpRouters } from '../server/createStreamableHttpApp.js';
 import type { DiContainerFacade } from '../di/DiContainerFacade.js';
 import type { DatabaseInstance } from '../database/connection.js';
@@ -299,6 +306,10 @@ export type { WebConsoleOmittableRouteModuleId };
 
 export interface WebConsoleRegistrarOptions {
   readonly onboardingConfiguration?: PrivateBetaOnboardingConfiguration | null;
+  readonly selfSignupConfiguration?: SelfSignupConfiguration | null;
+  readonly selfSignupTurnstileVerifier?: ITurnstileVerifier;
+  readonly selfSignupStarterPortfolio?: IStarterPortfolioProvisioner;
+  readonly selfSignupBillingProvisioner?: ISelfSignupBillingProvisioner;
   readonly activationProfile?: WebConsoleActivationProfile;
   readonly deploymentSignal?: WebConsoleDeploymentSignal;
   readonly productionReadiness?: WebConsoleProductionReadinessOptions;
@@ -391,6 +402,7 @@ export interface WebConsoleApiV1Mount {
 export interface WebConsoleComposition {
   readonly hostedHookRouter?: import('express').Router;
   readonly onboarding?: OnboardingHttpRouters;
+  readonly selfSignupRouter?: import('express').Router;
   readonly activationProfile: WebConsoleActivationProfile;
   readonly registry: ConsoleModuleRegistry;
   readonly sessionStore: IConsoleSessionStore;
@@ -626,6 +638,17 @@ export class WebConsoleRegistrar {
       accountAdminEnabled: !isRouteModuleOmitted(this.options, 'accountAdmin'),
       publicBaseUrl: this.options.publicBaseUrl,
     });
+    const selfSignup = bootstrapWebConsoleSelfSignup({
+      configuration: this.options.selfSignupConfiguration ?? null,
+      database,
+      authStorage,
+      rateLimits: protectedCorrelationRateLimitStore,
+      apiEnabled: this.options.enableApiV1Mount === true,
+      turnstileVerifier: this.options.selfSignupTurnstileVerifier,
+      starterPortfolio: this.options.selfSignupStarterPortfolio,
+      billingProvisioner: this.options.selfSignupBillingProvisioner,
+      now: this.options.now,
+    });
     const apiV1MountState = createApiV1MountState();
     const migrationLedgerMonitor = resolveMigrationLedgerMonitor(this.options, database);
     const canaryMonitor = createCanaryMonitor(container, this.options, database, {
@@ -668,6 +691,7 @@ export class WebConsoleRegistrar {
         secretEncryption,
         publicBaseUrl: integrationPublicBaseUrl,
         now: this.options.now,
+        selfSignupCompletion: selfSignup?.completionHandler,
       }));
     }
     registerRouteModule(registry, this.options, 'audit', () => createAuditModule({
@@ -935,10 +959,12 @@ export class WebConsoleRegistrar {
       userContext: resolveConsoleUserContext(container),
     });
     if (onboarding && !apiV1Mount) throw new Error('Private beta onboarding requires an activated console API mount.');
+    if (selfSignup && !apiV1Mount) throw new Error('Self-serve public signup requires an activated console API mount.');
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
     const composition: WebConsoleComposition = {
       ...this.hostedHookMount(hostedHooks),
       ...(onboarding ? { onboarding: { claimPageRouter: onboarding.claimPageRouter, apiRouter: onboarding.apiRouter } } : {}),
+      ...(selfSignup ? { selfSignupRouter: selfSignup.router } : {}),
       activationProfile,
       registry,
       ...stores,

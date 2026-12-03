@@ -186,4 +186,15 @@ export interface IAuthMethod {
    * flagged at "5 instanceof checks in createRouter".
    */
   contributeRoutes?(router: Router, deps: ContributeRoutesDeps): void;
+
+  /**
+   * Optional. Implemented by MagicLinkMethod so `/signup` flows with a
+   * pre-validated email dispatch the magic link directly during
+   * `GET /interaction/:uid` without prompting for the email a second time.
+   */
+  beginSignupMagicLink?(
+    interactionId: string,
+    email: string,
+    ip: string,
+  ): Promise<InteractionStep>;
 }

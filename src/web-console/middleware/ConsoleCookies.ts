@@ -4,13 +4,15 @@ export const CONSOLE_SESSION_COOKIE = 'dh_session';
 export const CONSOLE_CSRF_COOKIE = 'dh_csrf';
 export const CONSOLE_LOGIN_STATE_COOKIE = 'dh_login_state';
 export const CONSOLE_INTEGRATION_STATE_COOKIE = 'dh_integration_state';
+export const CONSOLE_SIGNUP_INTENT_COOKIE = 'dh_signup_intent';
 const MAX_COOKIE_VALUE_BYTES = 3500;
 
 export type ConsoleCookieName =
   | typeof CONSOLE_SESSION_COOKIE
   | typeof CONSOLE_CSRF_COOKIE
   | typeof CONSOLE_LOGIN_STATE_COOKIE
-  | typeof CONSOLE_INTEGRATION_STATE_COOKIE;
+  | typeof CONSOLE_INTEGRATION_STATE_COOKIE
+  | typeof CONSOLE_SIGNUP_INTENT_COOKIE;
 
 export type ConsoleCookieDirective =
   | {
@@ -81,6 +83,8 @@ function cookiePolicy(name: unknown): {
       return { path: `${CONSOLE_API_PREFIX}/auth`, httpOnly: true, defaultMaxAgeSeconds: 600 };
     case CONSOLE_INTEGRATION_STATE_COOKIE:
       return { path: `${CONSOLE_API_PREFIX}/me/integrations`, httpOnly: true, defaultMaxAgeSeconds: 600 };
+    case CONSOLE_SIGNUP_INTENT_COOKIE:
+      return { path: '/', httpOnly: true, defaultMaxAgeSeconds: 900 };
     default:
       throw new Error('Unknown console cookie name');
   }

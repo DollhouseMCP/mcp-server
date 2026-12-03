@@ -40,5 +40,15 @@ export function instrumentAuthMethod(
     findAccount: (sub) =>
       monitor.timeAuthOp(OP_FIND_ACCOUNT, () => method.findAccount(sub), method.id),
     contributeRoutes: method.contributeRoutes?.bind(method),
+    ...(method.beginSignupMagicLink
+      ? {
+          beginSignupMagicLink: (interactionId, email, ip) =>
+            monitor.timeAuthOp(
+              OP_BEGIN,
+              () => method.beginSignupMagicLink!(interactionId, email, ip),
+              method.id,
+            ),
+        }
+      : {}),
   };
 }

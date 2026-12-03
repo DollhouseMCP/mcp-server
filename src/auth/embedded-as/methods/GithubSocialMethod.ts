@@ -51,6 +51,7 @@ import {
   renderAllowlistDeniedPage,
   type SignInAllowlistAuthority,
 } from '../allowlistGate.js';
+import { verifySignupIntentForInteraction } from '../../../web-console/signup/SignupIntentStore.js';
 import {
   GITHUB_API_EMAILS_URL,
   GITHUB_AUTHORIZE_URL,
@@ -111,6 +112,8 @@ export interface GithubSocialMethodOptions {
   allowlistRequired?: boolean;
   /** Optional replacement sign-in allowlist authority for hosted console cutover. */
   signInAllowlistAuthority?: SignInAllowlistAuthority;
+  /** Mirrors `DOLLHOUSE_SELF_SIGNUP_ENABLED`. Default false preserves invite/allowlist-only behavior. */
+  selfSignupEnabled?: boolean;
 }
 
 interface GithubProfile {
@@ -291,7 +294,16 @@ export class GithubSocialMethod implements IAuthMethod {
       return;
     }
 
-    const result = await this.processCallback({ code, state });
+    const selfSignupVerified = this.options.selfSignupEnabled === true
+      ? Boolean(await verifySignupIntentForInteraction(
+        req.headers.cookie,
+        state,
+        'github',
+        this.options.storage,
+      ))
+      : false;
+
+    const result = await this.processCallback({ code, state, selfSignupVerified });
     if (result.kind === 'error') {
       sendAuthError(res, req, 400, 'github_callback_failed', result.reason);
       return;
@@ -347,7 +359,7 @@ export class GithubSocialMethod implements IAuthMethod {
    * email, persists the account, and returns the identity for the caller
    * to drive provider.interactionFinished with.
    */
-  async processCallback(input: { code: string; state: string }): Promise<GithubCallbackResult> {
+  async processCallback(input: { code: string; state: string; selfSignupVerified?: boolean }): Promise<GithubCallbackResult> {
     if (!input.code || !input.state) {
       return { kind: 'error', reason: 'missing code or state' };
     }
@@ -398,6 +410,9 @@ export class GithubSocialMethod implements IAuthMethod {
         storage: this.options.storage,
         authority: this.options.signInAllowlistAuthority,
         required: this.options.allowlistRequired ?? false,
+        selfSignupEnabled: this.options.selfSignupEnabled,
+        selfSignupVerified: input.selfSignupVerified,
+        existingAccount: Boolean(existing),
       });
       if (!preliminaryGate.allowed) {
         return { kind: 'denied', reason: preliminaryGate.reason };
@@ -437,6 +452,9 @@ export class GithubSocialMethod implements IAuthMethod {
         storage: this.options.storage,
         authority: this.options.signInAllowlistAuthority,
         required: this.options.allowlistRequired ?? false,
+        selfSignupEnabled: this.options.selfSignupEnabled,
+        selfSignupVerified: input.selfSignupVerified,
+        existingAccount: Boolean(existing),
       },
       {
         sub: identity.sub,

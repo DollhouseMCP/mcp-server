@@ -47,6 +47,10 @@ import {
   resetAdminTotpRateLimit,
 } from './totp/AdminTotpRateLimit.js';
 import { allowCspFormActionOrigin } from './securityHeaders.js';
+import {
+  bindSignupIntentToInteraction,
+  readSignupIntentFromCookie,
+} from '../../web-console/signup/SignupIntentStore.js';
 
 const CSRF_MODEL = 'InteractionCsrf';
 const CSRF_TTL_SECONDS = 600; // 10 min, matches oidc-provider's default interaction TTL.
@@ -147,6 +151,8 @@ export interface InteractionRouterDeps {
    */
   defaultResource: string;
   adminStepUp?: AdminStepUpInteractionDeps;
+  /** Mirrors `DOLLHOUSE_SELF_SIGNUP_ENABLED`. Default false preserves invite/allowlist-only behavior. */
+  selfSignupEnabled?: boolean;
 }
 
 export interface AdminStepUpInteractionDeps {
@@ -170,7 +176,7 @@ export interface FinishInteractionOptions {
 }
 
 export function createInteractionRouter(deps: InteractionRouterDeps): Router {
-  const { provider, methods, storage, defaultResource, adminStepUp } = deps;
+  const { provider, methods, storage, defaultResource, adminStepUp, selfSignupEnabled } = deps;
   const router = express.Router();
   // Cycle-13 fix (HIGH): cap urlencoded body at 4kb to match the
   // per-method routers (LocalAccountMethod, MagicLinkMethod). The
@@ -186,7 +192,7 @@ export function createInteractionRouter(deps: InteractionRouterDeps): Router {
   // rejections in handleGet/handlePost surface as a real 500 instead of
   // a hung request (the prior `void` discard swallowed the rejection).
   router.get('/:uid', (req, res, next) => {
-    handleGet(req, res, provider, methods, storage).catch(next);
+    handleGet(req, res, provider, methods, storage, selfSignupEnabled === true).catch(next);
   });
 
   router.post('/:uid', (req, res, next) => {
@@ -247,12 +253,22 @@ async function resolveMethodForRequest(
   return { kind: 'chooser' };
 }
 
+interface SignupMagicLinkCapableMethod extends IAuthMethod {
+  beginSignupMagicLink(interactionId: string, email: string, ip: string): Promise<InteractionStep>;
+}
+
+function supportsSignupMagicLink(method: IAuthMethod): method is SignupMagicLinkCapableMethod {
+  return 'beginSignupMagicLink' in method
+    && typeof (method as Partial<SignupMagicLinkCapableMethod>).beginSignupMagicLink === 'function';
+}
+
 async function handleGet(
   req: Request,
   res: Response,
   provider: OidcProviderForInteractions,
   methods: readonly IAuthMethod[],
   storage: IAuthStorageLayer,
+  selfSignupEnabled: boolean,
 ): Promise<void> {
   let details;
   try {
@@ -265,20 +281,52 @@ async function handleGet(
 
   if (await rejectMissingScope(req, res, provider, details)) return;
 
-  const resolution = await resolveMethodForRequest(req, details, methods, storage);
-  if (resolution.kind === 'chooser') {
-    res.type('html').send(renderLoginChooser(methods, details.uid));
-    return;
+  // When self-serve public signup is enabled and this browser carries a valid
+  // signup intent cookie, bind the OIDC interaction to the intent and route
+  // directly into the chosen method without showing the LoginChooser or
+  // asking for the magic-link email a second time.
+  let signupMagicLinkEmail: string | undefined;
+  let method: IAuthMethod | undefined;
+  if (selfSignupEnabled) {
+    const resolvedIntent = await readSignupIntentFromCookie(req.headers.cookie, storage);
+    if (resolvedIntent) {
+      const matchedMethod = methods.find(m => m.id === resolvedIntent.intent.provider);
+      if (matchedMethod) {
+        await bindSignupIntentToInteraction(storage, details.uid, resolvedIntent.intentHash);
+        await storage.genericSet(
+          METHOD_CHOICE_MODEL,
+          details.uid,
+          { methodId: matchedMethod.id },
+          METHOD_CHOICE_TTL_SECONDS,
+        );
+        method = matchedMethod;
+        if (resolvedIntent.intent.provider === 'magic-link' && resolvedIntent.intent.email) {
+          signupMagicLinkEmail = resolvedIntent.intent.email;
+        }
+      }
+    }
   }
 
-  const method = resolution.method;
+  if (!method) {
+    const resolution = await resolveMethodForRequest(req, details, methods, storage);
+    if (resolution.kind === 'chooser') {
+      res.type('html').send(renderLoginChooser(methods, details.uid));
+      return;
+    }
+    method = resolution.method;
+  }
+
   const ctx = makeContext(details, req);
 
   // H8: catch beginInteraction throws so a method bug surfaces as a
   // structured 500 instead of a silent hang.
   let step: InteractionStep;
   try {
-    step = await method.beginInteraction(ctx);
+    if (signupMagicLinkEmail && supportsSignupMagicLink(method)) {
+      step = await method.beginSignupMagicLink(details.uid, signupMagicLinkEmail, req.ip ?? 'unknown');
+    } else {
+      step = await method.beginInteraction(ctx);
+    }
   } catch (err) {
     logger.error('[InteractionRouter] beginInteraction threw', {
       methodId: method.id,

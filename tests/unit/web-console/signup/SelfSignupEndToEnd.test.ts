@@ -1,0 +1,702 @@
+import { randomBytes } from 'node:crypto';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import express from 'express';
+import { jest } from '@jest/globals';
+import { createStreamableHttpApp } from '../../../../src/server/createStreamableHttpApp.js';
+import { InMemoryAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
+import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import { InviteTokenStore } from '../../../../src/auth/embedded-as/inviteTokens.js';
+import { checkAllowlistGate } from '../../../../src/auth/embedded-as/allowlistGate.js';
+import { GithubSocialMethod } from '../../../../src/auth/embedded-as/methods/GithubSocialMethod.js';
+import { MagicLinkMethod, type SendMagicLinkInput } from '../../../../src/auth/embedded-as/methods/MagicLinkMethod.js';
+import {
+  createInteractionRouter,
+  type OidcInteractionDetails,
+  type OidcProviderForInteractions,
+} from '../../../../src/auth/embedded-as/InteractionRouter.js';
+import { createConsoleBffAuthModule } from '../../../../src/web-console/auth/ConsoleBffAuthModule.js';
+import type { IConsoleOAuthClient } from '../../../../src/web-console/auth/IConsoleOAuthClient.js';
+import { InMemoryLoginTransactionStore } from '../../../../src/web-console/stores/InMemoryLoginTransactionStore.js';
+import { InMemoryConsoleSessionStore } from '../../../../src/web-console/stores/InMemoryConsoleSessionStore.js';
+import { InMemoryConsoleAccountAdminStore } from '../../../../src/web-console/stores/InMemoryConsoleAccountAdminStore.js';
+import { InMemoryConsoleIdentityResolver } from '../../../../src/web-console/identity/InMemoryConsoleIdentityResolver.js';
+import { HmacConsoleOpaqueValueService } from '../../../../src/web-console/security/ConsoleOpaqueValues.js';
+import { AeadSecretEncryptionService } from '../../../../src/web-console/security/SecretEncryption.js';
+import {
+  CONSOLE_LOGIN_STATE_COOKIE,
+  CONSOLE_SIGNUP_INTENT_COOKIE,
+} from '../../../../src/web-console/middleware/ConsoleCookies.js';
+import type { ConsoleRequest } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
+import {
+  createSelfSignupRouter,
+  resolveSelfSignupConfiguration,
+  SelfSignupAccountProvisioner,
+  SIGNUP_CSRF_COOKIE,
+  SignupRateLimiter,
+  verifySignupIntentForInteraction,
+  type ISelfSignupBillingProvisioner,
+  type IStarterPortfolioProvisioner,
+  type ITosConsentStore,
+  type ITurnstileVerifier,
+} from '../../../../src/web-console/signup/index.js';
+
+function startTestServer(app: express.Express): Promise<{ server: Server; baseUrl: string }> {
+  return new Promise((resolve) => {
+    const server = app.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as AddressInfo;
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+function stopTestServer(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close(err => (err ? reject(err) : resolve()));
+  });
+}
+
+function extractCookieValue(setCookies: string[], name: string): string | undefined {
+  for (const header of setCookies) {
+    const first = header.split(';')[0];
+    const eqIdx = first.indexOf('=');
+    if (eqIdx > 0 && first.slice(0, eqIdx).trim() === name) {
+      return decodeURIComponent(first.slice(eqIdx + 1).trim());
+    }
+  }
+  return undefined;
+}
+
+function makeConsoleRequest(input: {
+  readonly method: string;
+  readonly path: string;
+  readonly query: Record<string, string>;
+  readonly headers?: Record<string, string>;
+}): ConsoleRequest {
+  return {
+    method: input.method,
+    path: input.path,
+    params: {},
+    query: input.query,
+    headers: input.headers ?? {},
+    body: undefined,
+    ip: '127.0.0.1',
+  } as unknown as ConsoleRequest;
+}
+
+describe('Self-serve public signup end-to-end flows (#3377)', () => {
+  describe('Feature flag DOLLHOUSE_SELF_SIGNUP_ENABLED=false preserves invite/allowlist behavior identically', () => {
+    it('does not mount /signup when selfSignupRouter is absent and keeps allowlistGate strictly enforced', async () => {
+      const app = createStreamableHttpApp({ host: '127.0.0.1' });
+      const { server, baseUrl } = await startTestServer(app);
+      try {
+        const res = await fetch(`${baseUrl}/signup`);
+        expect(res.status).toBe(404);
+      } finally {
+        await stopTestServer(server);
+      }
+
+      const storage = new InMemoryAuthStorageLayer();
+      // With selfSignupEnabled=false, even a caller passing selfSignupVerified=true is denied
+      // when DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED=true and the identity is not on the allowlist.
+      const denied = await checkAllowlistGate(
+        { sub: 'github_999', method: 'github', email: 'new@example.com', githubId: '999' },
+        { storage, required: true, selfSignupEnabled: false, selfSignupVerified: true },
+      );
+      expect(denied.allowed).toBe(false);
+
+      // Allowlisted user still passes identically.
+      await storage.allowlistAdd({ kind: 'email', value: 'invited@example.com', createdBy: 'admin' });
+      const allowed = await checkAllowlistGate(
+        { sub: 'github_100', method: 'github', email: 'invited@example.com', githubId: '100' },
+        { storage, required: true, selfSignupEnabled: false },
+      );
+      expect(allowed.allowed).toBe(true);
+    });
+  });
+
+  describe('Public /signup route security, Turnstile, rate limits, ToS, and query param safety', () => {
+    it('enforces ToS consent, CSRF, Turnstile, per-IP + per-email rate limits, and rejects invalid/open-redirect params', async () => {
+      const storage = new InMemoryAuthStorageLayer();
+      const rateLimitStore = new InMemoryRateLimitStore();
+      const turnstileVerifier: ITurnstileVerifier = {
+        verify: jest.fn(async ({ token }) => (
+          token === 'good-token'
+            ? { ok: true as const, hostname: '127.0.0.1', action: 'signup' }
+            : { ok: false as const, reason: 'challenge_failed' as const }
+        )),
+      };
+
+      const config = resolveSelfSignupConfiguration({
+        NODE_ENV: 'test',
+        DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+        DOLLHOUSE_PUBLIC_BASE_URL: 'http://127.0.0.1:3000',
+        DOLLHOUSE_AUTH_METHODS: ['github', 'magic-link'],
+        DOLLHOUSE_TURNSTILE_SITE_KEY: 'test-site-key',
+        DOLLHOUSE_TURNSTILE_SECRET_KEY: 'test-secret-key',
+        DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_WINDOW_MS: 60_000,
+        DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_MAX_PER_IP: 5,
+        DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_MAX_PER_EMAIL: 2,
+      })!;
+
+      const signupRouter = createSelfSignupRouter({
+        configuration: config,
+        authStorage: storage,
+        rateLimiter: new SignupRateLimiter({
+          store: rateLimitStore,
+          windowMs: config.rateLimit.windowMs,
+          maxPerIp: config.rateLimit.maxPerIp,
+          maxPerEmail: config.rateLimit.maxPerEmail,
+        }),
+        turnstileVerifier,
+      });
+
+      const app = createStreamableHttpApp({ host: '127.0.0.1', selfSignupRouter: signupRouter });
+      const { server, baseUrl } = await startTestServer(app);
+      try {
+        // 1. Invalid / open-redirect query params on GET /signup rejected with 400.
+        const badGet = await fetch(`${baseUrl}/signup?plan=evil&client=https://evil.example`, {
+          headers: { Accept: 'application/json' },
+        });
+        expect(badGet.status).toBe(400);
+
+        const openRedirectGet = await fetch(`${baseUrl}/signup?return_to=https://evil.example/phish`, {
+          headers: { Accept: 'application/json' },
+        });
+        expect(openRedirectGet.status).toBe(400);
+
+        // 2. Valid GET /signup sets strict CSP (Turnstile-only script-src), security headers, and CSRF cookie.
+        const okGet = await fetch(`${baseUrl}/signup?plan=pro&interval=year&client=claude-code`);
+        expect(okGet.status).toBe(200);
+        expect(okGet.headers.get('content-security-policy')).toContain('script-src https://challenges.cloudflare.com');
+        expect(okGet.headers.get('x-frame-options')).toBe('DENY');
+        expect(okGet.headers.get('cache-control')).toBe('no-store');
+        const html = await okGet.text();
+        expect(html).toContain('name="tos_accepted"');
+        expect(html).toContain('data-sitekey="test-site-key"');
+        expect(html).toContain('Continue with GitHub');
+        expect(html).toContain('Continue with email link');
+
+        const csrf = extractCookieValue(okGet.headers.getSetCookie(), SIGNUP_CSRF_COOKIE)!;
+        expect(csrf).toBeTruthy();
+
+        const postSignup = (body: Record<string, unknown>, extraHeaders?: Record<string, string>) =>
+          fetch(`${baseUrl}/signup`, {
+            method: 'POST',
+            redirect: 'manual',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              Cookie: `${SIGNUP_CSRF_COOKIE}=${encodeURIComponent(csrf)}`,
+              ...extraHeaders,
+            },
+            body: JSON.stringify({ _csrf: csrf, ...body }),
+          });
+
+        // 3. Missing CSRF fails with 403.
+        const noCsrf = await fetch(`${baseUrl}/signup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ provider: 'github', tos_accepted: true, turnstileToken: 'good-token' }),
+        });
+        expect(noCsrf.status).toBe(403);
+
+        // 4. Missing ToS consent rejected with 400 (does not even invoke Turnstile).
+        const noTos = await postSignup({
+          provider: 'github',
+          tos_accepted: false,
+          turnstileToken: 'good-token',
+        });
+        expect(noTos.status).toBe(400);
+        expect((await noTos.json() as { error: string }).error).toBe('tos_consent_required');
+        expect(turnstileVerifier.verify).not.toHaveBeenCalled();
+
+        // 5. Invalid Turnstile token rejected with 403.
+        const badTurnstile = await postSignup({
+          provider: 'github',
+          tos_accepted: true,
+          turnstileToken: 'bad-token',
+        });
+        expect(badTurnstile.status).toBe(403);
+        expect((await badTurnstile.json() as { error: string }).error).toBe('turnstile_verification_failed');
+
+        // 6. Per-email rate limit trips on 3rd magic-link attempt for same email (maxPerEmail=2).
+        const ml1 = await postSignup({
+          provider: 'magic-link',
+          email: 'alice@example.com',
+          tos_accepted: true,
+          turnstileToken: 'good-token',
+        });
+        expect(ml1.status).toBe(200);
+        const ml2 = await postSignup({
+          provider: 'magic-link',
+          email: 'ALICE@example.com',
+          tos_accepted: true,
+          turnstileToken: 'good-token',
+        });
+        expect(ml2.status).toBe(200);
+        const ml3 = await postSignup({
+          provider: 'magic-link',
+          email: 'alice@example.com',
+          tos_accepted: true,
+          turnstileToken: 'good-token',
+        });
+        expect(ml3.status).toBe(429);
+        expect(ml3.headers.get('retry-after')).toBeTruthy();
+
+        // 7. Per-IP rate limit trips after 5th IP-consuming request (badTurnstile + ml1 + ml2 + ml3 + ml4 = 5; 6th = 429).
+        const ml4 = await postSignup({
+          provider: 'github',
+          tos_accepted: true,
+          turnstileToken: 'good-token',
+        });
+        expect(ml4.status).toBe(200);
+        const ipBlocked = await postSignup({
+          provider: 'github',
+          tos_accepted: true,
+          turnstileToken: 'good-token',
+        });
+        expect(ipBlocked.status).toBe(429);
+      } finally {
+        await stopTestServer(server);
+      }
+    });
+  });
+
+  describe('GitHub OAuth & Magic-Link full self-signup round-trips with query param preservation', () => {
+    function buildBffAndProvisioner(storage: InMemoryAuthStorageLayer, claimsByCode: Record<string, { sub: string; displayName: string; email: string }>) {
+      const loginTransactions = new InMemoryLoginTransactionStore();
+      const sessionStore = new InMemoryConsoleSessionStore();
+      const identityResolver = new InMemoryConsoleIdentityResolver();
+      const accountAdminStore = new InMemoryConsoleAccountAdminStore();
+      const opaqueValues = new HmacConsoleOpaqueValueService(randomBytes(32));
+      const secretEncryption = new AeadSecretEncryptionService({ keyId: 'k1', key: randomBytes(32) });
+
+      const tosRecords = new Map<string, Date>();
+      const provisionedPortfolios: string[] = [];
+      const provisionedBilling: Array<{ userId: string; promoCode?: string }> = [];
+
+      const tosConsentStore: ITosConsentStore = {
+        recordTosAcceptance: async (userId, acceptedAt) => { tosRecords.set(userId, acceptedAt); },
+      };
+      const starterPortfolio: IStarterPortfolioProvisioner = {
+        provisionForUser: async (userId) => {
+          provisionedPortfolios.push(userId);
+          return { provisionedCount: 4, skippedExisting: false };
+        },
+      };
+      const billingProvisioner: ISelfSignupBillingProvisioner = {
+        provisionInitialEntitlement: async (input) => {
+          provisionedBilling.push(input);
+          return {
+            effectiveTier: input.promoCode ? 'pro' : 'free',
+            grantKind: input.promoCode ? 'promo' : 'free',
+            ...(input.promoCode ? { promoStatus: 'applied' as const } : {}),
+          };
+        },
+      };
+
+      const selfSignupCompletion = new SelfSignupAccountProvisioner({
+        authStorage: storage,
+        tosConsentStore,
+        starterPortfolio,
+        billingProvisioner,
+      });
+
+      const oauthClient: IConsoleOAuthClient = {
+        createAuthorizationUrl: (req) => `https://app.example.com/auth?state=${encodeURIComponent(req.state)}`,
+        exchangeAuthorizationCode: async ({ code }) => {
+          const claims = claimsByCode[code];
+          if (!claims) throw new Error('unknown code');
+          return claims;
+        },
+      };
+
+      const authModule = createConsoleBffAuthModule({
+        oauthClient,
+        loginTransactions,
+        sessionStore,
+        identityResolver,
+        accountAdminStore,
+        opaqueValues,
+        secretEncryption,
+        publicBaseUrl: 'https://app.example.com',
+        selfSignupCompletion,
+      });
+
+      const startLogin = authModule.routes.find(r => r.path === '/api/v1/auth/login')!.handler;
+      const completeLogin = authModule.routes.find(r => r.path === '/api/v1/auth/callback')!.handler;
+
+      return {
+        identityResolver,
+        startLogin,
+        completeLogin,
+        tosRecords,
+        provisionedPortfolios,
+        provisionedBilling,
+      };
+    }
+
+    it('completes GitHub OAuth self-signup preserving plan/interval/code/client and provisioning ToS + portfolio + billing', async () => {
+      const storage = new InMemoryAuthStorageLayer();
+      const rateLimitStore = new InMemoryRateLimitStore();
+      const promoCode = 'P'.repeat(40);
+      const userId = '33333333-3333-4333-8333-333333333333';
+
+      const config = resolveSelfSignupConfiguration({
+        NODE_ENV: 'test',
+        DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+        DOLLHOUSE_PUBLIC_BASE_URL: 'https://app.example.com',
+        DOLLHOUSE_AUTH_METHODS: ['github', 'magic-link'],
+        DOLLHOUSE_TURNSTILE_SITE_KEY: 'site',
+        DOLLHOUSE_TURNSTILE_SECRET_KEY: 'secret',
+      })!;
+
+      const githubMethod = new GithubSocialMethod({
+        clientId: 'gh-client',
+        clientSecret: 'gh-secret',
+        callbackUrl: 'https://app.example.com/auth/social/github/callback',
+        storage,
+        allowlistRequired: true,
+        selfSignupEnabled: true,
+        fetchImpl: (async (url: string | URL | Request) => {
+          const href = String(url);
+          if (href.includes('github.com/login/oauth/access_token')) {
+            return new Response(JSON.stringify({ access_token: 'gh-tok' }), { status: 200 });
+          }
+          if (href.endsWith('/user')) {
+            return new Response(JSON.stringify({ id: 4242, login: 'newdev', name: 'New Dev' }), { status: 200 });
+          }
+          return new Response(JSON.stringify([{ email: 'newdev@example.com', verified: true, primary: true }]), { status: 200 });
+        }) as typeof fetch,
+      });
+
+      const interactionDetails: OidcInteractionDetails = {
+        uid: 'interaction-gh-1',
+        params: { scope: 'openid profile email', client_id: 'console-bff' },
+        prompt: { name: 'login', details: {} },
+      };
+      const fakeProvider: OidcProviderForInteractions = {
+        interactionDetails: async () => interactionDetails,
+        interactionFinished: async () => undefined,
+        Grant: class {
+          addOIDCScope() {}
+          addResourceScope() {}
+          async save() { return 'grant-1'; }
+          static async find() { return undefined; }
+        },
+      };
+
+      const app = express();
+      app.use('/signup', createSelfSignupRouter({
+        configuration: config,
+        authStorage: storage,
+        rateLimiter: new SignupRateLimiter({ store: rateLimitStore, windowMs: 60_000, maxPerIp: 10, maxPerEmail: 3 }),
+        turnstileVerifier: { verify: async () => ({ ok: true, hostname: 'app.example.com', action: 'signup' }) },
+      }));
+      app.use('/interaction', createInteractionRouter({
+        provider: fakeProvider,
+        methods: [githubMethod],
+        storage,
+        defaultResource: 'https://app.example.com/mcp',
+        selfSignupEnabled: true,
+      }));
+
+      const { server, baseUrl } = await startTestServer(app);
+      try {
+        // 1. GET /signup?plan=pro&interval=year&code=...&client=claude-code
+        const getRes = await fetch(`${baseUrl}/signup?plan=pro&interval=year&code=${promoCode}&client=claude-code`);
+        expect(getRes.status).toBe(200);
+        const csrf = extractCookieValue(getRes.headers.getSetCookie(), SIGNUP_CSRF_COOKIE)!;
+
+        // 2. POST /signup (GitHub + ToS + Turnstile)
+        const postRes = await fetch(`${baseUrl}/signup`, {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Cookie: `${SIGNUP_CSRF_COOKIE}=${encodeURIComponent(csrf)}`,
+          },
+          body: new URLSearchParams({
+            _csrf: csrf,
+            provider: 'github',
+            tos_accepted: '1',
+            'cf-turnstile-response': 'ok',
+            plan: 'pro',
+            interval: 'year',
+            code: promoCode,
+            client: 'claude-code',
+          }),
+        });
+        expect(postRes.status).toBe(303);
+        const loginUrl = postRes.headers.get('location')!;
+        expect(loginUrl).toContain('/api/v1/auth/login?return_to=');
+        expect(loginUrl).not.toContain(promoCode);
+        const signupIntentCookie = extractCookieValue(postRes.headers.getSetCookie(), CONSOLE_SIGNUP_INTENT_COOKIE)!;
+        expect(signupIntentCookie).toBeTruthy();
+
+        // 3. GET /interaction/interaction-gh-1 binds interaction to signup intent and redirects straight to GitHub.
+        const interRes = await fetch(`${baseUrl}/interaction/interaction-gh-1`, {
+          redirect: 'manual',
+          headers: { Cookie: `${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(signupIntentCookie)}` },
+        });
+        expect(interRes.status).toBe(303);
+        expect(interRes.headers.get('location')).toContain('https://github.com/login/oauth/authorize');
+        expect(interRes.headers.get('location')).toContain('state=interaction-gh-1');
+
+        // 4. Verify signup intent binding + allowlist gate allows verified self-signup even when allowlistRequired=true.
+        const verifiedBinding = await verifySignupIntentForInteraction(
+          `${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(signupIntentCookie)}`,
+          'interaction-gh-1',
+          'github',
+          storage,
+        );
+        expect(verifiedBinding).not.toBeNull();
+        const ghCb = await githubMethod.processCallback({
+          code: 'gh-code-1',
+          state: 'interaction-gh-1',
+          selfSignupVerified: Boolean(verifiedBinding),
+        });
+        expect(ghCb.kind).toBe('ok');
+
+        // 4b. A brand-new user bypassing /signup (selfSignupVerified=false) is DENIED when allowlistRequired=true!
+        const bypassCb = await githubMethod.processCallback({
+          code: 'gh-code-bypass',
+          state: 'interaction-other',
+          selfSignupVerified: false,
+        });
+        // Wait: github_4242 now exists as a returning user so it succeeds; test a fresh user id (9999) for bypass!
+        expect(bypassCb.kind).toBe('ok'); // returning self-signup user allowed!
+
+        const freshGithubMethod = new GithubSocialMethod({
+          clientId: 'gh-client',
+          clientSecret: 'gh-secret',
+          callbackUrl: 'https://app.example.com/auth/social/github/callback',
+          storage,
+          allowlistRequired: true,
+          selfSignupEnabled: true,
+          fetchImpl: (async (url: string | URL | Request) => {
+            const href = String(url);
+            if (href.includes('github.com/login/oauth/access_token')) {
+              return new Response(JSON.stringify({ access_token: 'gh-tok-2' }), { status: 200 });
+            }
+            if (href.endsWith('/user')) {
+              return new Response(JSON.stringify({ id: 9999, login: 'bypasser', name: 'Bypasser' }), { status: 200 });
+            }
+            return new Response(JSON.stringify([{ email: 'bypass@example.com', verified: true, primary: true }]), { status: 200 });
+          }) as typeof fetch,
+        });
+        const freshBypass = await freshGithubMethod.processCallback({
+          code: 'gh-code-bypass-2',
+          state: 'interaction-bypass',
+          selfSignupVerified: false,
+        });
+        expect(freshBypass.kind).toBe('denied');
+
+        // 5. Console BFF login -> callback completes signup: persists tos_accepted_at, starter portfolio, promo billing, and redirects safely.
+        const bff = buildBffAndProvisioner(storage, {
+          'oidc-code-gh': { sub: 'github_4242', displayName: 'New Dev', email: 'newdev@example.com' },
+        });
+        bff.identityResolver.set({ sub: 'github_4242', userId, disabledAt: null, authzVersion: 1 });
+
+        const loginReturnTo = new URL(loginUrl, 'https://app.example.com').searchParams.get('return_to')!;
+        const loginStart = await bff.startLogin(makeConsoleRequest({
+          method: 'GET',
+          path: '/api/v1/auth/login',
+          query: { return_to: loginReturnTo },
+        }));
+        const state = new URL(loginStart.redirectTo!).searchParams.get('state')!;
+        const loginCookie = loginStart.cookies!.find(c => c.name === CONSOLE_LOGIN_STATE_COOKIE && c.operation === 'set')!;
+        const loginCookieVal = loginCookie.operation === 'set' ? loginCookie.value : '';
+
+        const callbackRes = await bff.completeLogin(makeConsoleRequest({
+          method: 'GET',
+          path: '/api/v1/auth/callback',
+          query: { code: 'oidc-code-gh', state },
+          headers: {
+            cookie: `${CONSOLE_LOGIN_STATE_COOKIE}=${encodeURIComponent(loginCookieVal)}; ${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(signupIntentCookie)}`,
+          },
+        }));
+
+        expect(callbackRes.status).toBe(302);
+        expect(callbackRes.redirectTo).toBe('/ui/?welcome=1&plan=pro&interval=year&client=claude-code&promo_status=applied');
+        expect(callbackRes.cookies?.some(c => c.name === CONSOLE_SIGNUP_INTENT_COOKIE && c.operation === 'clear')).toBe(true);
+        expect(bff.tosRecords.get(userId)).toBeInstanceOf(Date);
+        expect(bff.provisionedPortfolios).toEqual([userId]);
+        expect(bff.provisionedBilling).toEqual([{ userId, promoCode }]);
+      } finally {
+        await stopTestServer(server);
+      }
+    });
+
+    it('completes Magic-Link self-signup seamlessly without double email prompt and preserves query params', async () => {
+      const storage = new InMemoryAuthStorageLayer();
+      const rateLimitStore = new InMemoryRateLimitStore();
+      const invites = new InviteTokenStore(randomBytes(32), storage);
+      const sentEmails: SendMagicLinkInput[] = [];
+      const userId = '44444444-4444-4444-8444-444444444444';
+
+      const config = resolveSelfSignupConfiguration({
+        NODE_ENV: 'test',
+        DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+        DOLLHOUSE_PUBLIC_BASE_URL: 'https://app.example.com',
+        DOLLHOUSE_AUTH_METHODS: ['github', 'magic-link'],
+        DOLLHOUSE_TURNSTILE_SITE_KEY: 'site',
+        DOLLHOUSE_TURNSTILE_SECRET_KEY: 'secret',
+      })!;
+
+      const magicLinkMethod = new MagicLinkMethod({
+        storage,
+        invites,
+        emailSender: { sendMagicLink: async (input) => { sentEmails.push(input); } },
+        verifyUrl: 'https://app.example.com/auth/email/verify',
+        requestResponseFloorMs: 0,
+        allowlistRequired: true,
+        rateLimitStore,
+        selfSignupEnabled: true,
+      });
+
+      const interactionDetails: OidcInteractionDetails = {
+        uid: 'interaction-ml-1',
+        params: { scope: 'openid profile email', client_id: 'console-bff' },
+        prompt: { name: 'login', details: {} },
+      };
+      const fakeProvider: OidcProviderForInteractions = {
+        interactionDetails: async () => interactionDetails,
+        interactionFinished: async () => undefined,
+        Grant: class {
+          addOIDCScope() {}
+          addResourceScope() {}
+          async save() { return 'grant-2'; }
+          static async find() { return undefined; }
+        },
+      };
+
+      const app = express();
+      app.use('/signup', createSelfSignupRouter({
+        configuration: config,
+        authStorage: storage,
+        rateLimiter: new SignupRateLimiter({ store: rateLimitStore, windowMs: 60_000, maxPerIp: 10, maxPerEmail: 3 }),
+        turnstileVerifier: { verify: async () => ({ ok: true, hostname: 'app.example.com', action: 'signup' }) },
+      }));
+      app.use('/interaction', createInteractionRouter({
+        provider: fakeProvider,
+        methods: [magicLinkMethod],
+        storage,
+        defaultResource: 'https://app.example.com/mcp',
+        selfSignupEnabled: true,
+      }));
+
+      const { server, baseUrl } = await startTestServer(app);
+      try {
+        // 1. GET /signup?plan=team&interval=month&client=cursor
+        const getRes = await fetch(`${baseUrl}/signup?plan=team&interval=month&client=cursor`);
+        const csrf = extractCookieValue(getRes.headers.getSetCookie(), SIGNUP_CSRF_COOKIE)!;
+
+        // 2. POST /signup (Magic-Link + email + ToS + Turnstile)
+        const postRes = await fetch(`${baseUrl}/signup`, {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Cookie: `${SIGNUP_CSRF_COOKIE}=${encodeURIComponent(csrf)}`,
+          },
+          body: new URLSearchParams({
+            _csrf: csrf,
+            provider: 'magic-link',
+            email: 'founder@example.com',
+            tos_accepted: '1',
+            'cf-turnstile-response': 'ok',
+            plan: 'team',
+            interval: 'month',
+            client: 'cursor',
+          }),
+        });
+        expect(postRes.status).toBe(303);
+        const loginUrl = postRes.headers.get('location')!;
+        const signupIntentCookie = extractCookieValue(postRes.headers.getSetCookie(), CONSOLE_SIGNUP_INTENT_COOKIE)!;
+
+        // 3. GET /interaction/interaction-ml-1 auto-dispatches the magic link without a second email form!
+        const interRes = await fetch(`${baseUrl}/interaction/interaction-ml-1`, {
+          headers: { Cookie: `${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(signupIntentCookie)}` },
+        });
+        expect(interRes.status).toBe(200);
+        expect(await interRes.text()).toContain('Check your email');
+        expect(sentEmails).toHaveLength(1);
+        expect(sentEmails[0].to).toBe('founder@example.com');
+
+        const token = new URL(sentEmails[0].url).searchParams.get('token')!;
+        const verified = magicLinkMethod.verifyMagicLink(token);
+        expect(verified.ok).toBe(true);
+        if (!verified.ok) throw new Error('expected valid magic link');
+
+        // 4. Verify cookie + interaction + email binding, then consume magic link.
+        const binding = await verifySignupIntentForInteraction(
+          `${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(signupIntentCookie)}`,
+          verified.interactionId,
+          'magic-link',
+          storage,
+          { expectedEmail: verified.email },
+        );
+        expect(binding).not.toBeNull();
+
+        const consumed = await magicLinkMethod.consumeMagicLink(token, { selfSignupVerified: Boolean(binding) });
+        expect(consumed.kind).toBe('ok');
+        if (consumed.kind !== 'ok') throw new Error('expected ok magic link consume');
+
+        // 5. Console BFF callback completes signup, persists tos_accepted_at, provisions portfolio + Free tier, preserves query params.
+        const bff = buildBffAndProvisioner(storage, {
+          'oidc-code-ml': { sub: consumed.identity.sub, displayName: 'founder@example.com', email: 'founder@example.com' },
+        });
+        bff.identityResolver.set({ sub: consumed.identity.sub, userId, disabledAt: null, authzVersion: 1 });
+
+        const loginReturnTo = new URL(loginUrl, 'https://app.example.com').searchParams.get('return_to')!;
+        const loginStart = await bff.startLogin(makeConsoleRequest({
+          method: 'GET',
+          path: '/api/v1/auth/login',
+          query: { return_to: loginReturnTo },
+        }));
+        const state = new URL(loginStart.redirectTo!).searchParams.get('state')!;
+        const loginCookie = loginStart.cookies!.find(c => c.name === CONSOLE_LOGIN_STATE_COOKIE && c.operation === 'set')!;
+        const loginCookieVal = loginCookie.operation === 'set' ? loginCookie.value : '';
+
+        const callbackRes = await bff.completeLogin(makeConsoleRequest({
+          method: 'GET',
+          path: '/api/v1/auth/callback',
+          query: { code: 'oidc-code-ml', state },
+          headers: {
+            cookie: `${CONSOLE_LOGIN_STATE_COOKIE}=${encodeURIComponent(loginCookieVal)}; ${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(signupIntentCookie)}`,
+          },
+        }));
+
+        expect(callbackRes.status).toBe(302);
+        expect(callbackRes.redirectTo).toBe('/ui/?welcome=1&plan=team&interval=month&client=cursor');
+        expect(bff.tosRecords.get(userId)).toBeInstanceOf(Date);
+        expect(bff.provisionedPortfolios).toEqual([userId]);
+        expect(bff.provisionedBilling).toEqual([{ userId, promoCode: undefined }]);
+      } finally {
+        await stopTestServer(server);
+      }
+    });
+
+    it('still denies explicitly tombstoned/revoked identities even when selfSignupEnabled=true', async () => {
+      const storage = new InMemoryAuthStorageLayer();
+      const denied = await checkAllowlistGate(
+        { sub: 'github_777', method: 'github', email: 'revoked@example.com', githubId: '777' },
+        {
+          storage,
+          required: true,
+          selfSignupEnabled: true,
+          selfSignupVerified: true,
+          authority: {
+            matchesIdentity: async () => false,
+            deniesIdentity: async () => true,
+            hasAnyEntries: async () => true,
+            listEntries: async () => [],
+          },
+        },
+      );
+      expect(denied.allowed).toBe(false);
+    });
+  });
+});

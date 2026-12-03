@@ -15,9 +15,10 @@ export function createStreamableHttpApp(options: {
   readonly host: string;
   readonly allowedHosts?: string[];
   readonly onboarding?: OnboardingHttpRouters;
+  readonly selfSignupRouter?: Router;
   readonly hostedHookRouter?: Router;
 }): Express {
-  if (!options.onboarding && !options.hostedHookRouter) return createMcpExpressApp(options);
+  if (!options.onboarding && !options.selfSignupRouter && !options.hostedHookRouter) return createMcpExpressApp(options);
   const app = express();
   // SDK 1.27 host-selection parity, using its exported validators directly.
   // Its app factory installs express.json() first, so it cannot host these routes.
@@ -30,6 +31,10 @@ export function createStreamableHttpApp(options: {
     app.get('/auth/onboarding/invitation', options.onboarding.claimPageRouter);
     app.use('/auth/onboarding', options.onboarding.apiRouter);
     app.use('/api/v1/admin/accounts/invitations', ...invitationAdminBodyBoundary());
+  }
+  // Self-serve public signup owns its bounded body parser and Turnstile CSP.
+  if (options.selfSignupRouter) {
+    app.use('/signup', options.selfSignupRouter);
   }
   // Hooks own their size limit and fixed JSON parse-error response. The SDK's
   // earlier generic parser must never handle raw native tool_input errors.

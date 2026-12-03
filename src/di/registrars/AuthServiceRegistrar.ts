@@ -156,6 +156,7 @@ export class AuthServiceRegistrar {
       adminTotpService: adminStepUp.adminTotpService,
       consoleIdentityResolver: adminStepUp.consoleIdentityResolver,
       signInAllowlistAuthority,
+      selfSignupEnabled: env.DOLLHOUSE_SELF_SIGNUP_ENABLED,
       // PerformanceMonitor for auth-flow timing. Optional — when present,
       // each method's three IAuthMethod entry points (beginInteraction /
       // completeInteraction / findAccount) record per-call duration into
