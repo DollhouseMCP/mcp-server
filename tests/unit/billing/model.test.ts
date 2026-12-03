@@ -64,6 +64,15 @@ describe('standalone entitlement derivation', () => {
     }).monthlySpendCapCents).toBe(500);
     expect(() => principalKey({userId:p.userId,orgId:p.userId} as never)).toThrow();
     expect(() => principalKey({userId:'x'})).toThrow();
+    expect(principalKey({userId:p.userId.toUpperCase()})).toBe(principalKey(p));
+    expect(principalKey({orgId:'ABCDEF01-2345-4678-9ABC-DEF012345678'})).toBe('billing:org:abcdef01-2345-4678-9abc-def012345678');
+  });
+  it('projects the earliest item endedAt boundary onto active snapshots so runtime expiry trips on time', () => {
+    const earlyEnd = new Date('2030-01-20T00:00:00Z');
+    const result = deriveSnapshot(catalog, [grant({ modules: ['gateway'], activeUntil: future, endedAt: earlyEnd })], [], now);
+    expect(result.modules[1]).toMatchObject({ status: 'active', activeUntil: earlyEnd });
+    const unlimitedWithEarlyEnd = deriveSnapshot(catalog, [grant({ modules: ['gateway'], activeUntil: null, endedAt: earlyEnd })], [], now);
+    expect(unlimitedWithEarlyEnd.modules[1]).toMatchObject({ status: 'active', activeUntil: earlyEnd });
   });
   it('local/file adapter is entirely independent of a database and Gatekeeper remains non-billable', () => {
     expect(new LocalEntitlements().read()).toMatchObject({status:'local',limits:'unlimited',gatekeeper:{required:true,unlimited:true,credits:0}});

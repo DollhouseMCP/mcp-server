@@ -33,7 +33,7 @@ export function principalKey(principal: Principal): string {
   if (Boolean(userId) === Boolean(orgId)) throw new Error('Exactly one billing principal is required');
   const id = userId ?? orgId;
   if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(id!)) throw new Error('Invalid billing principal');
-  return `billing:${userId ? 'user' : 'org'}:${id}`;
+  return `billing:${userId ? 'user' : 'org'}:${id!.toLowerCase()}`;
 }
 
 export function catalogDigest(catalog: PlanCatalog): string {
@@ -77,13 +77,19 @@ function graceSnapshot(module: Module, relevant: readonly Grant[], old: ModuleSn
   };
 }
 
+function earliestEnd(activeUntil: Date | null, endedAt?: Date | null): Date | null {
+  if (!activeUntil) return endedAt ?? null;
+  if (!endedAt) return activeUntil;
+  return endedAt < activeUntil ? endedAt : activeUntil;
+}
+
 function deriveModule(module: Module, grants: readonly Grant[], previous: readonly ModuleSnapshot[], now: Date): ModuleSnapshot {
   const relevant = grants.filter(g => g.modules.includes(module));
   const active = relevant.filter(g => activeGrant(g, now))
     .sort((a, b) => rank(b) - rank(a) || a.id.localeCompare(b.id))[0];
   if (active) return {
     module, status: active.source === 'trial' ? 'trialing' : 'active', sourceType: active.source,
-    sourceRef: active.id, grantedTier: active.tier, activeUntil: active.activeUntil, graceUntil: null,
+    sourceRef: active.id, grantedTier: active.tier, activeUntil: earliestEnd(active.activeUntil, active.endedAt), graceUntil: null,
   };
   const old = previous.find(m => m.module === module);
   const grace = graceSnapshot(module, relevant, old, now);
