@@ -4,6 +4,7 @@ import {
   type IStripeClient,
 } from '../../../billing/StripeClient.js';
 import {
+  extractUnmappedSubscriptionState,
   mapStripeSubscriptionToSnapshot,
   type BillingPriceCatalog,
 } from '../../../billing/BillingConfig.js';
@@ -246,8 +247,9 @@ export class StripeWebhookService {
       const outcome = await this.options.store.applyStripeWebhookEvent({
         eventId: envelope.id,
         eventType: envelope.type,
-        stripeCustomerId: null,
+        stripeCustomerId: authoritativeSub.customer || stripeCustomerId,
         verifiedSnapshot: null,
+        unmappedSubscription: extractUnmappedSubscriptionState(authoritativeSub),
         now: fetchStartedAt,
       });
       return {

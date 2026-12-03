@@ -33,6 +33,11 @@ import { InMemoryConsoleIdentityResolver } from '../../../../src/web-console/ide
 import { InMemoryConsoleSessionStore } from '../../../../src/web-console/stores/InMemoryConsoleSessionStore.js';
 import { InMemoryIdempotencyStore } from '../../../../src/web-console/stores/InMemoryIdempotencyStore.js';
 import { InMemoryRuntimeSessionControlStore } from '../../../../src/web-console/services/runtime/InMemoryRuntimeSessionControlStore.js';
+import { InMemoryConsoleAccountAdminStore } from '../../../../src/web-console/stores/InMemoryConsoleAccountAdminStore.js';
+import { InMemoryConsoleSecurityInvalidationStore } from '../../../../src/web-console/services/invalidation/InMemoryConsoleSecurityInvalidationStore.js';
+import { InMemoryAccountAdminMutationTransactionRunner } from '../../../../src/web-console/modules/account-admin/AccountAdminMutationTransaction.js';
+import { AccountAdminDeletionService } from '../../../../src/web-console/modules/account-admin/AccountAdminDeletionService.js';
+import type { ConsoleRequest, ConsoleRouteDefinition } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 import { env } from '../../../../src/config/env.js';
 import { createBillingConsoleModule } from '../../../../src/web-console/modules/billing/BillingConsoleModule.js';
 import { createStripeWebhookRouter } from '../../../../src/web-console/modules/billing/StripeWebhookRouter.js';
@@ -248,9 +253,52 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
 
   async applyStripeWebhookEvent(input: BillingWebhookApplyInput): Promise<'duplicate' | 'processed' | 'ignored'> {
     if (this.webhookEvents.has(input.eventId)) return 'duplicate';
-    if (!input.stripeCustomerId || !input.verifiedSnapshot) {
+    if (!input.stripeCustomerId) {
       this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'ignored' });
       return 'ignored';
+    }
+    if (!input.verifiedSnapshot) {
+      if (!input.unmappedSubscription) {
+        this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'ignored' });
+        return 'ignored';
+      }
+      const customer = this.customersByStripe.get(input.stripeCustomerId);
+      const existingSub = this.subscriptions.get(input.unmappedSubscription.stripeSubscriptionId);
+      if (!customer || !existingSub) {
+        this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'ignored' });
+        return 'ignored';
+      }
+      const isStale = input.now < existingSub.fetchedAt;
+      if (!isStale) {
+        this.subscriptions.set(existingSub.subscription.stripeSubscriptionId, {
+          subscription: {
+            ...existingSub.subscription,
+            status: input.unmappedSubscription.status,
+            currentPeriodStart: input.unmappedSubscription.currentPeriodStart,
+            currentPeriodEnd: input.unmappedSubscription.currentPeriodEnd,
+            cancelAtPeriodEnd: input.unmappedSubscription.cancelAtPeriodEnd,
+            stripeUpdatedAt: null,
+          },
+          items: [],
+          fetchedAt: input.now,
+        });
+      }
+      this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'processed' });
+      this.auditEvents.push({
+        eventType: 'billing.webhook.processed',
+        actorId: 'stripe:webhook',
+        targetId: customer.userId ?? undefined,
+        metadata: {
+          stripeEventId: input.eventId,
+          stripeEventType: input.eventType,
+          stripeSubscriptionId: existingSub.subscription.stripeSubscriptionId,
+          subscriptionStatus: input.unmappedSubscription.status,
+          tier: existingSub.subscription.tier,
+          unmappedPricesCleared: true,
+          syncOutcome: isStale ? 'stale' : 'applied',
+        },
+      });
+      return 'processed';
     }
     let customer = this.customersByStripe.get(input.stripeCustomerId);
     if (!customer && input.fallbackUserId) {
@@ -913,6 +961,188 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
 
       const billing = await request(app).get('/api/v1/me/billing').set(readHeaders());
       expect(billing.body.effectiveTier).toBe('free');
+    });
+
+    it('ends previously granted module entitlements when a tracked subscription switches to an unmapped price', async () => {
+      await store.ensureBillingCustomerRecord(userId, 'cus_webhook_1');
+      const app = await buildApp();
+      const nowSec = Math.floor(clockMs / 1000);
+
+      // Step 1: Track an active Pro subscription with a recognized price.
+      stripe.retrieveSubscription.mockResolvedValueOnce(makeStripeSub({
+        id: 'sub_tracked_1',
+        status: 'active',
+        items: [{ id: 'si_known', priceId: 'price_pro_dh_m', quantity: 1, interval: 'month' }],
+      }));
+      const raw1 = JSON.stringify({
+        id: 'evt_trackedactive1',
+        type: 'customer.subscription.updated',
+        data: { object: { id: 'sub_tracked_1', customer: 'cus_webhook_1' } },
+      });
+      const r1 = await request(app)
+        .post('/webhooks/stripe')
+        .set('Content-Type', 'application/json')
+        .set('stripe-signature', signStripeWebhookPayload(raw1, WEBHOOK_SECRET, nowSec))
+        .send(raw1);
+      expect(r1.status).toBe(200);
+      expect(r1.body).toEqual({ received: true, status: 'processed' });
+      expect((await request(app).get('/api/v1/me/billing').set(readHeaders())).body.effectiveTier).toBe('pro');
+
+      // Step 2: Subscription switches its only item to an unmapped Stripe price.
+      clockMs = (nowSec + 10) * 1000;
+      stripe.retrieveSubscription.mockResolvedValueOnce(makeStripeSub({
+        id: 'sub_tracked_1',
+        status: 'active',
+        items: [{ id: 'si_unmapped', priceId: 'price_unmapped_product', quantity: 1, interval: 'month' }],
+      }));
+      const raw2 = JSON.stringify({
+        id: 'evt_trackedunmapped2',
+        type: 'customer.subscription.updated',
+        data: { object: { id: 'sub_tracked_1', customer: 'cus_webhook_1' } },
+      });
+      const r2 = await request(app)
+        .post('/webhooks/stripe')
+        .set('Content-Type', 'application/json')
+        .set('stripe-signature', signStripeWebhookPayload(raw2, WEBHOOK_SECRET, nowSec + 10))
+        .send(raw2);
+      expect(r2.status).toBe(200);
+      expect(r2.body).toEqual({ received: true, status: 'processed' });
+      expect(store.subscriptions.get('sub_tracked_1')?.items).toEqual([]);
+      expect(store.auditEvents.some(e => e.metadata.unmappedPricesCleared === true)).toBe(true);
+
+      // Previously active Pro entitlement must end immediately instead of staying stuck active.
+      const afterClear = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(afterClear.body.effectiveTier).toBe('free');
+    });
+  });
+
+  describe('AccountAdminDeletionService billing cancellation hook', () => {
+    async function createDeletionFixture(
+      cancelActiveSubscriptionsForUser: (id: string) => Promise<{ readonly canceledSubscriptionIds: readonly string[] }>,
+    ) {
+      const adminId = randomUUID();
+      const targetId = randomUUID();
+      const now = new Date('2026-12-03T12:00:00.000Z');
+      const accountAdminStore = new InMemoryConsoleAccountAdminStore([
+        {
+          userId: adminId,
+          primarySub: 'admin-sub',
+          username: 'admin-user',
+          displayName: 'Admin User',
+          email: 'admin@example.test',
+          emailVerified: true,
+          authMethods: ['local-password'],
+          roles: ['admin'],
+          disabledAt: null,
+          createdAt: now,
+          lastLoginAt: now,
+          adminFactorEnrolled: true,
+          accountCorrelationId: randomUUID(),
+          authzVersion: 1,
+        },
+        {
+          userId: targetId,
+          primarySub: 'paying-sub',
+          username: 'paying-user',
+          displayName: 'Paying User',
+          email: 'paying@example.test',
+          emailVerified: true,
+          authMethods: ['local-password'],
+          roles: [],
+          disabledAt: null,
+          createdAt: now,
+          lastLoginAt: now,
+          adminFactorEnrolled: false,
+          accountCorrelationId: randomUUID(),
+          authzVersion: 1,
+        },
+      ]);
+      const sessionStore = new InMemoryConsoleSessionStore();
+      const auditWriter = new InMemoryAdminAuditWriter();
+      const invalidationStore = new InMemoryConsoleSecurityInvalidationStore();
+      const transactionRunner = new InMemoryAccountAdminMutationTransactionRunner({
+        accountAdminStore,
+        securityInvalidationStore: invalidationStore,
+        adminAuditWriter: auditWriter,
+      });
+      const revokeGrants = jest.fn(async () => ({ oauthGrantFamiliesRevoked: 1 }));
+      const revokeSessionsSpy = jest.spyOn(sessionStore, 'revokeForUser');
+      const service = new AccountAdminDeletionService({
+        accountAdminStore,
+        sessionStore,
+        oauthGrantRevocationService: { revokePrincipalGrants: revokeGrants },
+        transactionRunner,
+        cancelActiveSubscriptionsForUser,
+        now: () => now,
+      });
+      const req = {
+        method: 'DELETE',
+        originalUrl: `/api/v1/admin/accounts/users/${targetId}`,
+        ip: '127.0.0.1',
+        headers: { 'user-agent': 'billing-test' },
+        get: (name: string) => (name.toLowerCase() === 'user-agent' ? 'billing-test' : undefined),
+        body: {},
+        consoleContext: { correlationId: randomUUID(), receivedAt: now },
+        consoleAuthentication: {
+          sessionIdHash: Buffer.alloc(32, 1),
+          userId: adminId,
+          authSub: 'admin-sub',
+          authzVersion: 1,
+          grantedCapabilities: ['console:admin:accounts'],
+          elevation: {
+            capabilities: ['console:admin:accounts'],
+            expiresAt: new Date(now.getTime() + 300_000),
+            acr: 'urn:dollhouse:acr:admin-stepup',
+            amr: ['otp'],
+            authTime: now,
+          },
+        },
+      } as unknown as ConsoleRequest;
+      const route = {
+        method: 'DELETE',
+        path: '/api/v1/admin/accounts/users/:user_id',
+        audience: 'admin',
+        requiredCapability: 'console:admin:accounts',
+        auditOperation: 'accounts.users.delete',
+      } as unknown as ConsoleRouteDefinition;
+      return { service, req, route, targetId, accountAdminStore, revokeGrants, revokeSessionsSpy };
+    }
+
+    it('fails closed before destructive writes when Stripe subscription cancellation fails', async () => {
+      const cancelHook = jest.fn(async () => {
+        throw new Error('Stripe cancellation failed');
+      });
+      const f = await createDeletionFixture(cancelHook);
+
+      const res = await f.service.deletePrincipal(f.req, f.route, f.targetId);
+      expect(res.status).toBe(503);
+      expect((res.body as { code?: string }).code).toBe('billing_cancellation_failed');
+      expect(cancelHook).toHaveBeenCalledWith(f.targetId);
+      expect(f.revokeSessionsSpy).not.toHaveBeenCalled();
+      expect(f.revokeGrants).not.toHaveBeenCalled();
+      expect(await f.accountAdminStore.findPrincipal(f.targetId)).not.toBeNull();
+    });
+
+    it('cancels active subscriptions before revoking credentials and deleting the account', async () => {
+      const order: string[] = [];
+      const cancelHook = jest.fn(async () => {
+        order.push('cancel_billing');
+        return { canceledSubscriptionIds: ['sub_paid_1'] };
+      });
+      const f = await createDeletionFixture(cancelHook);
+      f.revokeSessionsSpy.mockImplementation(async () => {
+        order.push('revoke_sessions');
+        return 1;
+      });
+      f.revokeGrants.mockImplementation(async () => {
+        order.push('revoke_grants');
+        return { oauthGrantFamiliesRevoked: 1 };
+      });
+
+      const res = await f.service.deletePrincipal(f.req, f.route, f.targetId);
+      expect(res.status).toBe(200);
+      expect(order).toEqual(['cancel_billing', 'revoke_sessions', 'revoke_grants']);
+      expect(await f.accountAdminStore.findPrincipal(f.targetId)).toBeNull();
     });
   });
 

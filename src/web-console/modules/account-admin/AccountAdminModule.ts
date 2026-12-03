@@ -86,6 +86,9 @@ export interface AccountAdminModuleOptions {
   readonly runtimeTerminationAcknowledgementTimeoutMs?: number;
   readonly accountAdminMutationTransactionRunner: IAccountAdminMutationTransactionRunner;
   readonly integrationStore?: IUserIntegrationStore | null;
+  readonly cancelActiveSubscriptionsForUser?: (
+    userId: string,
+  ) => Promise<{ readonly canceledSubscriptionIds: readonly string[] }>;
   readonly enableAccountAllowlistRoutes?: boolean;
   readonly now?: () => Date;
 }
@@ -128,6 +131,7 @@ export function createAccountAdminModule(options: AccountAdminModuleOptions): Co
     transactionRunner,
     runtimeTerminationService,
     integrationStore: options.integrationStore,
+    cancelActiveSubscriptionsForUser: options.cancelActiveSubscriptionsForUser,
     now: options.now,
   });
   const identityService = new AccountAdminIdentityService({

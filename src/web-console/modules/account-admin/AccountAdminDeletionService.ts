@@ -26,6 +26,10 @@ export interface AccountAdminDeletionServiceOptions {
   readonly transactionRunner: IAccountAdminMutationTransactionRunner;
   readonly runtimeTerminationService?: AccountAdminRuntimeTerminationService | null;
   readonly integrationStore?: IUserIntegrationStore | null;
+  /** Optional billing hook to cancel active Stripe subscriptions before destructive deletion (fail-closed). */
+  readonly cancelActiveSubscriptionsForUser?: (
+    userId: string,
+  ) => Promise<{ readonly canceledSubscriptionIds: readonly string[] }>;
   readonly now?: () => Date;
 }
 
@@ -91,6 +95,26 @@ export class AccountAdminDeletionService {
     const cleanupPreparation = await this.prepareIntegrationCredentialDeletion(req, route, userId);
     if (cleanupPreparation.blockedResult) return cleanupPreparation.blockedResult;
     const cleanupOverrideApplied = cleanupPreparation.overrideApplied;
+
+    // Cancel active Stripe subscriptions BEFORE revoking credentials or deleting
+    // the billing customer row. Fail closed so an active paying subscription is
+    // never orphaned if Stripe cancellation fails or Stripe is unavailable.
+    if (this.options.cancelActiveSubscriptionsForUser) {
+      try {
+        await this.options.cancelActiveSubscriptionsForUser(userId);
+      } catch {
+        await this.writeAttemptAudit(req, route, 'failed', 'billing_cancellation_failed', userId, {
+          phase: 'pre_delete_billing_cancellation',
+          ...cleanupOverrideAuditArgs(cleanupOverrideApplied),
+        });
+        return problem(
+          503,
+          'billing_cancellation_failed',
+          'Service unavailable',
+          'Active billing subscriptions could not be canceled before deleting the account.',
+        );
+      }
+    }
 
     // Revoke sessions/grants/runtime BEFORE removing the identity: grant
     // revocation resolves the user's auth_accounts subjects, which the delete

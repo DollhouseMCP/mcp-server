@@ -208,6 +208,38 @@ function normalizeStatus(status: string): DbSubscriptionStatus {
   return 'incomplete';
 }
 
+export interface UnmappedStripeSubscriptionState {
+  readonly stripeSubscriptionId: string;
+  readonly status: DbSubscriptionStatus;
+  readonly currentPeriodStart: Date | null;
+  readonly currentPeriodEnd: Date | null;
+  readonly cancelAtPeriodEnd: boolean;
+}
+
+/**
+ * Extract non-granting status/period metadata for a Stripe subscription that currently has
+ * no recognized catalog prices. Used exclusively to end module coverage on a previously
+ * tracked subscription without ever creating or granting entitlements for an untracked one.
+ */
+export function extractUnmappedSubscriptionState(
+  subscription: StripeSubscription,
+): UnmappedStripeSubscriptionState {
+  const currentPeriodStart = subscription.currentPeriodStart
+    ? new Date(subscription.currentPeriodStart * 1000)
+    : null;
+  const currentPeriodEnd = subscription.currentPeriodEnd
+    ? new Date(subscription.currentPeriodEnd * 1000)
+    : null;
+  const validPeriod = currentPeriodStart && currentPeriodEnd && currentPeriodEnd > currentPeriodStart;
+  return {
+    stripeSubscriptionId: subscription.id,
+    status: normalizeStatus(subscription.status),
+    currentPeriodStart: validPeriod ? currentPeriodStart : null,
+    currentPeriodEnd: validPeriod ? currentPeriodEnd : null,
+    cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
+  };
+}
+
 /**
  * Project a freshly fetched authoritative Stripe subscription into `VerifiedSubscriptionSnapshot`
  * for `syncSubscriptionWithTx`. Resolves tier and modules strictly from recognized prices in

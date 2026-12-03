@@ -782,6 +782,7 @@ export class WebConsoleRegistrar {
       runtimeTerminationAcknowledgementTimeoutMs: this.options.runtimeTerminationAcknowledgementTimeoutMs,
       accountAdminMutationTransactionRunner,
       memoryDeletionBoundary,
+      cancelActiveSubscriptionsForUser: billing?.cancelActiveSubscriptionsForUser,
       enableAccountAllowlistRoutes: this.options.enableAccountAllowlistRoutes === true,
       now: this.options.now,
     }));
