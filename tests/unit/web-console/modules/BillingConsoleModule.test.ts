@@ -18,6 +18,8 @@ import {
   parseStripePriceMapFromJson,
 } from '../../../../src/billing/BillingConfig.js';
 import {
+  StripeClient,
+  createCancelActiveSubscriptionsForUser,
   signStripeWebhookPayload,
   type IStripeClient,
   type StripeSubscription,
@@ -374,8 +376,10 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
     billingEnabled?: boolean;
     stripeClient?: IStripeClient | null;
     webhookSecret?: string;
+    runtimeStore?: InMemoryRuntimeSessionControlStore;
   }): Promise<Server> {
     const billingEnabled = opts?.billingEnabled ?? true;
+    const runtimeStore = opts?.runtimeStore ?? new InMemoryRuntimeSessionControlStore();
     const now = new Date(clockMs);
     const sessions = new InMemoryConsoleSessionStore();
     await sessions.create({
@@ -405,6 +409,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         stripe: effectiveStripe,
         priceCatalog,
         publicBaseUrl: CONSOLE_ORIGIN,
+        runtimeStore,
         now: () => new Date(clockMs),
       }));
       const webhookService = new StripeWebhookService({
@@ -431,7 +436,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       consoleOrigin: CONSOLE_ORIGIN,
       adminAuditWriter: new InMemoryAdminAuditWriter(),
       idempotencyStore: new InMemoryIdempotencyStore(),
-      runtimeStore: new InMemoryRuntimeSessionControlStore(),
+      runtimeStore,
       idleTimeoutMs: 600_000,
       now: () => new Date(clockMs),
     }));
@@ -526,6 +531,70 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
     it('requires authentication', async () => {
       const app = await buildApp();
       expect((await request(app).get('/api/v1/me/billing')).status).toBe(401);
+    });
+
+    it('reports uncapped active session counts above 100 and 500 without list-limit truncation', async () => {
+      const runtimeStore = new InMemoryRuntimeSessionControlStore();
+      const now = new Date(clockMs);
+      const activeLease = new Date(clockMs + 300_000);
+      const expiredLease = new Date(clockMs - 1_000);
+      const accountCorrelationId = randomUUID();
+      const otherUserId = randomUUID();
+
+      // Register 501 active sessions for the user (exceeds both the default 100 list limit
+      // and the 500 max list limit / enterprise default allowance).
+      for (let i = 0; i < 501; i += 1) {
+        await runtimeStore.registerPresence({
+          sessionId: `active-session-${i}`,
+          userId,
+          accountCorrelationId,
+          replicaId: 'replica-a',
+          transport: 'streamable-http',
+          startedAt: now,
+          lastActiveAt: now,
+          leaseUntil: activeLease,
+        });
+      }
+      // Register non-countable sessions: closing, expired, and another user's active session.
+      await runtimeStore.registerPresence({
+        sessionId: 'closing-session',
+        userId,
+        accountCorrelationId,
+        replicaId: 'replica-a',
+        transport: 'streamable-http',
+        startedAt: now,
+        lastActiveAt: now,
+        leaseUntil: activeLease,
+      });
+      await runtimeStore.markPresenceClosing('closing-session', now);
+      await runtimeStore.registerPresence({
+        sessionId: 'expired-session',
+        userId,
+        accountCorrelationId,
+        replicaId: 'replica-a',
+        transport: 'streamable-http',
+        startedAt: new Date(clockMs - 10_000),
+        lastActiveAt: new Date(clockMs - 5_000),
+        leaseUntil: expiredLease,
+      });
+      await runtimeStore.registerPresence({
+        sessionId: 'other-user-session',
+        userId: otherUserId,
+        accountCorrelationId: randomUUID(),
+        replicaId: 'replica-a',
+        transport: 'streamable-http',
+        startedAt: now,
+        lastActiveAt: now,
+        leaseUntil: activeLease,
+      });
+
+      // Confirm listPresenceByUser still applies the default 100 limit, while GET /api/v1/me/billing is uncapped.
+      expect(await runtimeStore.listPresenceByUser(userId, { now })).toHaveLength(100);
+
+      const app = await buildApp({ runtimeStore });
+      const res = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(res.status).toBe(200);
+      expect(res.body.usage.sessions).toBe(501);
     });
   });
 
@@ -1142,6 +1211,42 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       const res = await f.service.deletePrincipal(f.req, f.route, f.targetId);
       expect(res.status).toBe(200);
       expect(order).toEqual(['cancel_billing', 'revoke_sessions', 'revoke_grants']);
+      expect(await f.accountAdminStore.findPrincipal(f.targetId)).toBeNull();
+    });
+
+    it('proceeds with account deletion when the Stripe customer was already deleted remotely (404/resource_missing)', async () => {
+      let selectCall = 0;
+      const mockDb = {
+        transaction: async (work: (t: unknown) => Promise<unknown>) => work({
+          execute: jest.fn<() => Promise<Record<string, unknown>[]>>()
+            .mockResolvedValueOnce([{ canBypassRls: true }])
+            .mockResolvedValueOnce([]),
+          select: () => ({
+            from: () => ({
+              where: async () => {
+                selectCall += 1;
+                if (selectCall === 1) return [{ id: 'c1', stripeCustomerId: 'cus_already_deleted' }];
+                return [];
+              },
+            }),
+          }),
+        }),
+      } as unknown as DatabaseInstance;
+      const stripeMissing = new StripeClient({
+        secretKey: 'sk_test_fixture',
+        fetchFn: async () => new Response(
+          JSON.stringify({ error: { code: 'resource_missing', type: 'invalid_request_error' } }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } },
+        ),
+      });
+      const cancelHook = createCancelActiveSubscriptionsForUser({
+        db: mockDb,
+        stripe: stripeMissing,
+      });
+      const f = await createDeletionFixture(cancelHook);
+
+      const res = await f.service.deletePrincipal(f.req, f.route, f.targetId);
+      expect(res.status).toBe(200);
       expect(await f.accountAdminStore.findPrincipal(f.targetId)).toBeNull();
     });
   });

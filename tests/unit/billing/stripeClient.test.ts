@@ -432,4 +432,79 @@ describe('cancelActiveSubscriptionsForUser', () => {
       }),
     ).rejects.toThrow('Stripe outage');
   });
+
+  it('treats an already-deleted Stripe customer (404 or resource_missing) as successful cleanup', async () => {
+    const userId = '00000000-0000-4000-8000-000000000001';
+
+    // Case 1: Remote customer returns HTTP 404 with no local active subscriptions.
+    const dbNoLocal = mockDbWithCustomer({ id: 'c1', stripeCustomerId: 'cus_deleted_404' }, []);
+    const stripe404 = new StripeClient({
+      secretKey: 'sk_test_fixture',
+      fetchFn: async () => jsonResponse({ error: { code: 'resource_missing', type: 'invalid_request_error' } }, 404),
+    });
+    await expect(
+      cancelActiveSubscriptionsForUser(userId, { db: dbNoLocal, stripe: stripe404 }),
+    ).resolves.toEqual({ canceledSubscriptionIds: [] });
+
+    // Case 2: Remote customer returns HTTP 400 with stripeCode='resource_missing' and stale local active subscription.
+    const dbWithStaleLocal = mockDbWithCustomer(
+      { id: 'c2', stripeCustomerId: 'cus_deleted_400' },
+      [{ stripeSubscriptionId: 'sub_stale_local', status: 'active' }],
+    );
+    const stripeResourceMissing = new StripeClient({
+      secretKey: 'sk_test_fixture',
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/v1/subscriptions?')) {
+          return jsonResponse({ error: { code: 'resource_missing', type: 'invalid_request_error' } }, 400);
+        }
+        if (init?.method === 'DELETE' && url.endsWith('/v1/subscriptions/sub_stale_local')) {
+          return jsonResponse({ error: { code: 'resource_missing', type: 'invalid_request_error' } }, 404);
+        }
+        return jsonResponse({ error: { code: 'unexpected' } }, 500);
+      },
+    });
+    await expect(
+      cancelActiveSubscriptionsForUser(userId, { db: dbWithStaleLocal, stripe: stripeResourceMissing }),
+    ).resolves.toEqual({ canceledSubscriptionIds: ['sub_stale_local'] });
+  });
+
+  it('still fails closed on non-404 Stripe errors (500, auth 401, network) during customer subscription lookup', async () => {
+    const userId = '00000000-0000-4000-8000-000000000001';
+
+    const stripe500 = new StripeClient({
+      secretKey: 'sk_test_fixture',
+      fetchFn: async () => jsonResponse({ error: { code: 'api_error', type: 'api_error' } }, 500),
+    });
+    await expect(
+      cancelActiveSubscriptionsForUser(userId, {
+        db: mockDbWithCustomer({ id: 'c1', stripeCustomerId: 'cus_err_500' }, []),
+        stripe: stripe500,
+      }),
+    ).rejects.toBeInstanceOf(StripeApiError);
+
+    const stripe401 = new StripeClient({
+      secretKey: 'sk_test_fixture',
+      fetchFn: async () => jsonResponse({ error: { code: 'api_key_expired', type: 'authentication_error' } }, 401),
+    });
+    await expect(
+      cancelActiveSubscriptionsForUser(userId, {
+        db: mockDbWithCustomer({ id: 'c1', stripeCustomerId: 'cus_err_401' }, []),
+        stripe: stripe401,
+      }),
+    ).rejects.toBeInstanceOf(StripeApiError);
+
+    const stripeNetworkErr = new StripeClient({
+      secretKey: 'sk_test_fixture',
+      fetchFn: async () => {
+        throw new TypeError('fetch failed');
+      },
+    });
+    await expect(
+      cancelActiveSubscriptionsForUser(userId, {
+        db: mockDbWithCustomer({ id: 'c1', stripeCustomerId: 'cus_err_net' }, []),
+        stripe: stripeNetworkErr,
+      }),
+    ).rejects.toThrow('fetch failed');
+  });
 });

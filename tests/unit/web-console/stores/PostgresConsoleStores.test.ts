@@ -2683,6 +2683,21 @@ describe('PostgresRuntimeSessionControlStore', () => {
     expect((await store.listOperationalPresence({ now: NOW })).items).toHaveLength(1);
   });
 
+  it('counts active runtime presence for a user via uncapped aggregate query', async () => {
+    const store = new PostgresRuntimeSessionControlStore({} as DatabaseInstance);
+    const countChain: Record<string, jest.Mock> = {};
+    countChain.from = jest.fn(() => countChain);
+    countChain.where = jest.fn(() => Promise.resolve([{ count: 2000 }]));
+    countChain.limit = jest.fn(() => {
+      throw new Error('countActivePresenceByUser must not apply a row limit');
+    });
+    transaction.select = jest.fn().mockReturnValueOnce(countChain);
+
+    await expect(store.countActivePresenceByUser(USER_ID, NOW)).resolves.toBe(2000);
+    expect(countChain.where).toHaveBeenCalledTimes(1);
+    expect(countChain.limit).not.toHaveBeenCalled();
+  });
+
   it('reads recorded presence without hiding closed or expired ownership evidence', async () => {
     const store = new PostgresRuntimeSessionControlStore({} as DatabaseInstance);
     transaction.select = jest.fn()

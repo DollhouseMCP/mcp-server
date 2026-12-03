@@ -136,6 +136,25 @@ export class PostgresRuntimeSessionControlStore implements IRuntimeSessionContro
     return rows.map(row => fromPresenceRow(row));
   }
 
+  async countActivePresenceByUser(
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<number> {
+    assertUuid(userId, 'userId');
+    const rows = await withSystemContext(this.db, tx =>
+      tx.select({
+        count: sql<number>`count(*)::int`,
+      })
+        .from(runtimeSessionPresence)
+        .where(and(
+          eq(runtimeSessionPresence.userId, userId),
+          eq(runtimeSessionPresence.status, 'active'),
+          gt(runtimeSessionPresence.leaseUntil, now),
+        )),
+    );
+    return Number(rows[0]?.count ?? 0);
+  }
+
   // Known limitation: the keyset sorts/cursors on last_active_at, which a heartbeat
   // mutates. A session that heartbeats above the page cursor between page requests can
   // be skipped from a full paged sweep — acceptable for a live operational snapshot

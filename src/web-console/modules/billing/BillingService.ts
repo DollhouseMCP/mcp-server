@@ -316,8 +316,7 @@ export class BillingService {
     const store = this.options.runtimeStore;
     if (!store) return 0;
     try {
-      const presences = await store.listPresenceByUser(userId, { now });
-      return presences.filter(p => p.status === 'active').length;
+      return await store.countActivePresenceByUser(userId, now);
     } catch {
       return 0;
     }

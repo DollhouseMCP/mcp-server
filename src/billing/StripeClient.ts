@@ -123,6 +123,10 @@ export class StripeApiError extends Error {
   }
 }
 
+function isStripeResourceMissingError(error: unknown): boolean {
+  return error instanceof StripeApiError && (error.status === 404 || error.stripeCode === 'resource_missing');
+}
+
 export interface StripeClientOptions {
   readonly secretKey: string;
   readonly apiBaseUrl?: string;
@@ -459,7 +463,7 @@ export class StripeClient implements IStripeClient {
       );
       return parseStripeSubscription(raw);
     } catch (error) {
-      if (error instanceof StripeApiError && (error.status === 404 || error.stripeCode === 'resource_missing')) {
+      if (isStripeResourceMissingError(error)) {
         return null;
       }
       throw error;
@@ -479,7 +483,7 @@ export class StripeClient implements IStripeClient {
         options?.idempotencyKey,
       );
     } catch (error) {
-      if (error instanceof StripeApiError && (error.status === 404 || error.stripeCode === 'resource_missing')) {
+      if (isStripeResourceMissingError(error)) {
         return;
       }
       throw error;
@@ -496,7 +500,7 @@ export class StripeClient implements IStripeClient {
       const live = await this.listActiveSubscriptions(input.customerId);
       for (const sub of live) ids.add(sub.id);
     } catch (error) {
-      if (!(error instanceof StripeApiError && (error.status === 404 || error.stripeCode === 'resource_missing'))) {
+      if (!isStripeResourceMissingError(error)) {
         throw error;
       }
     }
@@ -609,16 +613,28 @@ export async function cancelActiveSubscriptionsForUser(
   }
 
   const toCancel = new Set<string>(local.localActiveSubIds);
-  const remoteActive = await deps.stripe.listActiveSubscriptions(local.stripeCustomerId);
-  for (const sub of remoteActive) {
-    toCancel.add(sub.id);
+  try {
+    const remoteActive = await deps.stripe.listActiveSubscriptions(local.stripeCustomerId);
+    for (const sub of remoteActive) {
+      toCancel.add(sub.id);
+    }
+  } catch (error) {
+    if (!isStripeResourceMissingError(error)) {
+      throw error;
+    }
   }
 
   const canceledSubscriptionIds: string[] = [];
   for (const subscriptionId of toCancel) {
-    await deps.stripe.cancelSubscription(subscriptionId, {
-      idempotencyKey: `account-delete-cancel:${userId}:${subscriptionId}`,
-    });
+    try {
+      await deps.stripe.cancelSubscription(subscriptionId, {
+        idempotencyKey: `account-delete-cancel:${userId}:${subscriptionId}`,
+      });
+    } catch (error) {
+      if (!isStripeResourceMissingError(error)) {
+        throw error;
+      }
+    }
     canceledSubscriptionIds.push(subscriptionId);
   }
 
