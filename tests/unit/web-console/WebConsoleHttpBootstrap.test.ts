@@ -106,6 +106,16 @@ describe('WebConsoleHttpBootstrap', () => {
       key: Buffer.alloc(32, 2),
     });
     expect(options?.protectedCorrelationSelectorHmacKey).toEqual(Buffer.alloc(32, 3));
+    expect(options?.billingEnabled).toBe(false);
+  });
+
+  it('propagates DOLLHOUSE_BILLING_ENABLED into bootstrap options', () => {
+    expect(resolveWebConsoleHttpBootstrapOptions(env({
+      DOLLHOUSE_BILLING_ENABLED: true,
+    }))?.billingEnabled).toBe(true);
+    expect(resolveWebConsoleHttpBootstrapOptions(env({
+      DOLLHOUSE_BILLING_ENABLED: false,
+    }))?.billingEnabled).toBe(false);
   });
 
   it('fails clearly when required hosted mount keys are missing or malformed', () => {

@@ -188,8 +188,11 @@ import {
   type IPortfolioActivityEventSink,
 } from './modules/portfolio/PortfolioActivityEvents.js';
 import { PostgresConsoleSessionActivityStore } from './stores/IConsoleSessionActivityStore.js';
+import { DatabaseAuditSink } from '../security/auditSink.js';
+import { PostgresHookStore } from './modules/hooks/PostgresHookStore.js';
 import { createRuntimeSessionModule } from './modules/runtime-sessions/RuntimeSessionModule.js';
 import { createSelfServiceModule } from './modules/self-service/SelfServiceModule.js';
+import type { CancelActiveSubscriptionsHook } from './modules/self-service/SelfServiceAccountDeletionService.js';
 import { createSelfSecurityModule } from './modules/self-security/SelfSecurityModule.js';
 import { createSecurityAdminModule } from './modules/security-admin/index.js';
 import type { AdminTotpService } from '../auth/embedded-as/totp/AdminTotpService.js';
@@ -338,6 +341,10 @@ export interface WebConsoleRegistrarOptions {
    * so operators opt in via DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED.
    */
   readonly enableCollectionRoutes?: boolean;
+  /** Enables hosted billing & plan console UI discovery (`DOLLHOUSE_BILLING_ENABLED`). */
+  readonly billingEnabled?: boolean;
+  /** Optional billing hook called before soft-deleting a user on self-serve account deletion. */
+  readonly cancelActiveSubscriptions?: CancelActiveSubscriptionsHook | null;
   readonly portfolioSyncJobStore?: IPortfolioSyncJobStore | null;
   readonly portfolioSyncWorker?: IConsolePortfolioSyncWorker | null;
   readonly portfolioSyncJobExecutor?: IPortfolioSyncJobExecutor | null;
@@ -656,6 +663,7 @@ export class WebConsoleRegistrar {
     // lazily so it reflects every module registered after this point.
     registry.register(createConsoleMetaModule({
       getRouteManifest: () => registry.createRouteManifest(),
+      billingEnabled: this.options.billingEnabled === true,
     }));
     if (consoleOAuthClient && secretEncryption && integrationPublicBaseUrl) {
       registry.register(createConsoleBffAuthModule({
@@ -841,6 +849,11 @@ export class WebConsoleRegistrar {
     registerRouteModule(registry, this.options, 'selfService', () => createSelfServiceModule({
       accountAdminStore: stores.accountAdminStore,
       userConfigStore,
+      sessionStore: stores.sessionStore,
+      oauthGrantRevocationService,
+      hookStore: hostedHooks?.store ?? (database ? new PostgresHookStore(database) : null),
+      securityAuditSink: database ? new DatabaseAuditSink(database) : null,
+      cancelActiveSubscriptions: this.options.cancelActiveSubscriptions ?? null,
       now: this.options.now,
     }));
     registerRouteModule(registry, this.options, 'selfSecurity', () => createSelfSecurityModule({

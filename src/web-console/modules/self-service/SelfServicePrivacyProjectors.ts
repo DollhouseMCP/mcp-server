@@ -1,4 +1,5 @@
 import {
+  type SelfAccountDeletionDto,
   type SelfProfileDto,
   type SelfSettingsDto,
 } from './SelfServiceDtos.js';
@@ -48,6 +49,18 @@ export function projectSelfSetting(value: unknown): unknown {
   };
 }
 
+export function projectSelfAccountDeletion(value: unknown): SelfAccountDeletionDto {
+  const input = asRecord(value);
+  return {
+    deleted: true,
+    deleted_at: stringField(input, 'deleted_at'),
+    subscriptions_cancelled: nonNegativeIntegerField(input, 'subscriptions_cancelled'),
+    browser_sessions_revoked: nonNegativeIntegerField(input, 'browser_sessions_revoked'),
+    oauth_grants_revoked: nonNegativeIntegerField(input, 'oauth_grants_revoked'),
+    hook_credentials_revoked: nonNegativeIntegerField(input, 'hook_credentials_revoked'),
+  };
+}
+
 function asRecord(value: unknown): Readonly<Record<string, unknown>> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
@@ -66,6 +79,11 @@ function booleanField(record: Readonly<Record<string, unknown>>, key: string): b
 
 function numberField(record: Readonly<Record<string, unknown>>, key: string): number {
   return typeof record[key] === 'number' && Number.isFinite(record[key]) ? record[key] : 0;
+}
+
+function nonNegativeIntegerField(record: Readonly<Record<string, unknown>>, key: string): number {
+  const value = record[key];
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
 function stringArrayField(record: Readonly<Record<string, unknown>>, key: string): readonly string[] {

@@ -53,9 +53,11 @@ export async function loadConsoleMetadata() {
   }
 
   const routeKeys = new Set(routes.map(route => routeKey(route.method, route.path)));
+  const billingEnabled = manifestResponse.body?.billingEnabled === true;
   return Object.freeze({
     manifest: manifestResponse.body,
     roleCatalog: roleCatalogResponse.body,
+    billingEnabled,
     hasRoute: (method, path) => routeKeys.has(routeKey(method, path)),
     hasRoutes: requiredRoutes => requiredRoutes.every(([method, path]) => routeKeys.has(routeKey(method, path))),
   });

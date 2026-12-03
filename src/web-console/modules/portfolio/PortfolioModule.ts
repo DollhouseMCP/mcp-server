@@ -13,6 +13,7 @@ import {
   projectPortfolioElementList,
   projectPortfolioElementRender,
   projectPortfolioElementValidation,
+  projectPortfolioExport,
   projectPortfolioSyncJob,
   projectPortfolioSummary,
 } from './PortfolioPrivacyProjectors.js';
@@ -62,6 +63,18 @@ export function createPortfolioModule(options: PortfolioModuleOptions): ConsoleM
       idempotency: 'not_applicable',
       privacyProjector: projectPortfolioSummary,
       handler: req => service.getSummary(req),
+    },
+    {
+      method: 'GET',
+      path: '/api/v1/me/portfolio/export',
+      audience: 'self',
+      requiredCapability: SELF_CAPABILITY,
+      ownership: 'authenticated_user',
+      elevation: 'none',
+      privacyClass: 'self_private',
+      idempotency: 'not_applicable',
+      privacyProjector: projectPortfolioExport,
+      handler: req => service.exportPortfolio(req),
     },
     {
       method: 'GET',

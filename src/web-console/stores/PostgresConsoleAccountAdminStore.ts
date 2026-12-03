@@ -26,6 +26,8 @@ import type {
   PrincipalAuthzVersionBumpInput,
   PrincipalDeletionInput,
   PrincipalDeletionOutcome,
+  PrincipalSoftDeletionInput,
+  PrincipalSoftDeletionOutcome,
   PrincipalDirectoryPage,
   PrincipalDirectoryQuery,
   PrincipalDisableInput,
@@ -50,6 +52,7 @@ import {
   validatePrincipalEnableInput,
   validatePrincipalAuthzVersionBumpInput,
   validatePrincipalDeletionInput,
+  validatePrincipalSoftDeletionInput,
   validatePrincipalProfileUpdateInput,
   validateRoleGrantInput,
   validateRoleRevokeInput,
@@ -213,6 +216,11 @@ export class PostgresConsoleAccountAdminStore implements IConsoleAccountAdminSto
   async deletePrincipal(input: PrincipalDeletionInput): Promise<PrincipalDeletionOutcome | null> {
     if (isInternalUserId(input.userId)) return null;
     return withSystemContext(this.db, tx => deleteConsolePrincipalWithTx(tx, input, this.memoryDeletionBoundary));
+  }
+
+  async softDeletePrincipal(input: PrincipalSoftDeletionInput): Promise<PrincipalSoftDeletionOutcome | null> {
+    if (isInternalUserId(input.userId)) return null;
+    return withSystemContext(this.db, tx => softDeleteConsolePrincipalWithTx(tx, input));
   }
 
   async listLinkedIdentities(userId: string): Promise<LinkedIdentity[]> {
@@ -530,6 +538,31 @@ export async function deleteConsolePrincipalWithTx(
       authzVersion: rows[0] ? Number(rows[0].authzVersion) : null,
     };
   }
+}
+
+export async function softDeleteConsolePrincipalWithTx(
+  tx: DrizzleTx,
+  input: PrincipalSoftDeletionInput,
+): Promise<PrincipalSoftDeletionOutcome | null> {
+  validatePrincipalSoftDeletionInput(input);
+  const rows = await tx.update(users)
+    .set({
+      deletedAt: input.deletedAt,
+      disabledAt: sql`COALESCE(${users.disabledAt}, ${input.deletedAt})`,
+      authzVersion: sql`${users.authzVersion} + 1`,
+      updatedAt: input.deletedAt,
+    })
+    .where(and(eq(users.id, input.userId), isNull(users.deletedAt)))
+    .returning({
+      deletedAt: users.deletedAt,
+      authzVersion: users.authzVersion,
+    });
+  if (!rows[0]?.deletedAt) return null;
+  return {
+    userId: input.userId,
+    deletedAt: new Date(rows[0].deletedAt),
+    authzVersion: Number(rows[0].authzVersion),
+  };
 }
 
 export async function linkConsoleIdentityWithTx(

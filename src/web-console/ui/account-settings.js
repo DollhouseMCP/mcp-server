@@ -1,6 +1,7 @@
 /** Profile and allowlisted account settings self-service panel. */
 
 import { del, get, patch, put } from './api.js';
+import { exportPortfolioBundle, submitAccountDeletion } from './billing.js';
 
 const THEME_SETTING_KEY = 'display_config.theme';
 const PROFILE_PATH = '/me/profile';
@@ -34,8 +35,12 @@ export async function openAccountSettings({ hasRoute, toast }) {
 
   const profileForm = panel.querySelector('#account-profile-form');
   const themeForm = panel.querySelector('#account-theme-form');
+  const exportSection = panel.querySelector('#account-export-section');
+  const deleteForm = panel.querySelector('#account-delete-form');
   profileForm.hidden = !hasRoute('GET', PROFILE_PATH);
   themeForm.hidden = !hasRoute('GET', SETTINGS_PATH);
+  exportSection.hidden = !hasRoute('GET', '/me/portfolio/export');
+  deleteForm.hidden = !hasRoute('POST', '/me/account/delete');
   profileForm.dataset.canPatch = String(hasRoute('PATCH', PROFILE_PATH));
   themeForm.dataset.canPut = String(hasRoute('PUT', '/me/settings/:key'));
   themeForm.dataset.canDelete = String(hasRoute('DELETE', '/me/settings/:key'));
@@ -53,6 +58,34 @@ export async function openAccountSettings({ hasRoute, toast }) {
     saveTheme(themeForm, toast);
   });
   themeForm.querySelector(THEME_RESET_SELECTOR).addEventListener('click', () => resetTheme(themeForm, toast));
+  exportSection.querySelector('#account-export-portfolio-btn')?.addEventListener('click', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await exportPortfolioBundle({
+        toast,
+        onStatus: (message, kind) => showFeedback(exportSection, 'export', message, kind),
+      });
+    } finally {
+      button.disabled = false;
+    }
+  });
+  const deleteInput = deleteForm.querySelector('#account-delete-confirm');
+  const deleteButton = deleteForm.querySelector('#account-delete-submit');
+  deleteInput?.addEventListener('input', () => {
+    if (deleteButton) deleteButton.disabled = deleteInput.value !== 'DELETE';
+  });
+  deleteForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!deleteInput || !deleteButton) return;
+    deleteButton.disabled = true;
+    const result = await submitAccountDeletion({
+      confirmValue: deleteInput.value,
+      toast,
+      onStatus: (message, kind) => showFeedback(deleteForm, 'delete', message, kind),
+    });
+    if (!result.ok) deleteButton.disabled = deleteInput.value !== 'DELETE';
+  });
 }
 
 function accountPanel() {
@@ -81,6 +114,19 @@ function accountPanel() {
           <label class="portfolio-field"><span>Theme</span><select name="theme" disabled><option value="light">Light</option><option value="dark">Dark</option></select></label>
           <div class="account-settings-feedback" data-theme-feedback aria-live="polite"></div>
           <div class="account-settings-actions"><button class="btn btn-ghost" data-theme-reset type="button" disabled>Reset saved theme</button><button class="btn btn-primary" type="submit" disabled>Save appearance</button></div>
+        </form>
+        <section class="account-settings-section" id="account-export-section" hidden>
+          <h3>Data portability</h3>
+          <p class="account-settings-note">Export all of your portfolio elements, metadata, and content as a portable JSON bundle at any time.</p>
+          <div class="account-settings-feedback" data-export-feedback aria-live="polite"></div>
+          <div class="account-settings-actions"><button class="btn" id="account-export-portfolio-btn" type="button">Export my portfolio</button></div>
+        </section>
+        <form class="account-settings-section" id="account-delete-form" hidden>
+          <h3>Delete account</h3>
+          <p class="account-settings-note">Cancels active subscriptions first, soft-deletes your account, and revokes active sessions, OAuth grants, and local hook credentials.</p>
+          <label class="portfolio-field"><span>Type DELETE to confirm</span><input id="account-delete-confirm" name="confirm" autocomplete="off" placeholder="DELETE"></label>
+          <div class="account-settings-feedback" data-delete-feedback aria-live="polite"></div>
+          <div class="account-settings-actions"><button class="btn btn-danger" id="account-delete-submit" type="submit" disabled>Delete account</button></div>
         </form>
       </div>
       <footer class="account-settings-foot"><button class="btn btn-ghost" data-account-close type="button">Close</button></footer>

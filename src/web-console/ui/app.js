@@ -74,6 +74,11 @@ const TAB_MODULES = {
     load: () => import('./integrations.js'),
     requiredRoutes: [['GET', '/me/integrations']],
   },
+  billing: {
+    load: () => import('./billing.js'),
+    requiredRoutes: [],
+    requiresBillingEnabled: true,
+  },
   users: {
     load: () => import('./users-admin.js'),
     requiredRoutes: [['GET', '/admin/accounts/users']],
@@ -136,6 +141,7 @@ function ensureTabModule(name) {
       viewSessionLogs,
       manifest: consoleMetadata.manifest,
       roleCatalog: consoleMetadata.roleCatalog,
+      billingEnabled: consoleMetadata.billingEnabled === true,
       hasRoute: consoleMetadata.hasRoute,
     });
   })().catch(error => {
@@ -147,7 +153,7 @@ function ensureTabModule(name) {
   return loading;
 }
 
-function configureAvailableTabs(metadata) {
+export function configureAvailableTabs(metadata) {
   consoleMetadata = metadata;
   document.querySelectorAll('.console-tab').forEach(tab => {
     const definition = TAB_MODULES[tab.dataset.tab];
@@ -159,12 +165,16 @@ function configureAvailableTabs(metadata) {
   if (accountSecurity) accountSecurity.hidden = !metadata.hasRoute('GET', '/me/security/factors');
   const accountSettings = document.getElementById('account-settings');
   if (accountSettings) {
-    accountSettings.hidden = !metadata.hasRoute('GET', '/me/profile') && !metadata.hasRoute('GET', '/me/settings');
+    accountSettings.hidden = !metadata.hasRoute('GET', '/me/profile')
+      && !metadata.hasRoute('GET', '/me/settings')
+      && !metadata.hasRoute('GET', '/me/portfolio/export')
+      && !metadata.hasRoute('POST', '/me/account/delete');
   }
 }
 
-function tabDefinitionAvailable(definition, metadata) {
+export function tabDefinitionAvailable(definition, metadata) {
   if (!definition || !metadata?.hasRoutes(definition.requiredRoutes)) return false;
+  if (definition.requiresBillingEnabled && metadata.billingEnabled !== true) return false;
   if (!definition.requiredAnyRoutes) return true;
   return definition.requiredAnyRoutes.some(([method, path]) => metadata.hasRoute(method, path));
 }

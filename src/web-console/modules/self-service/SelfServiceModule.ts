@@ -1,13 +1,23 @@
+import type { AuditSink } from '../../../security/auditSink.js';
 import type { IUserConfigStore } from '../../../storage/userConfig/IUserConfigStore.js';
 import type {
   ConsoleHandlerResult,
   ConsoleModuleDescriptor,
   ConsoleRequest,
 } from '../../platform/ConsolePlatformTypes.js';
+import type { IOAuthGrantRevocationService } from '../../services/oauth/IConsoleOAuthGrantRevocationService.js';
 import type { IConsoleAccountAdminStore } from '../../stores/IConsoleAccountAdminStore.js';
+import type { IConsoleSessionStore } from '../../stores/IConsoleSessionStore.js';
+import type { HookStore } from '../hooks/HookTypes.js';
+import {
+  SelfServiceAccountDeletionService,
+  type CancelActiveSubscriptionsHook,
+  type RevokeHookCredentialsHook,
+} from './SelfServiceAccountDeletionService.js';
 import { SelfServiceProfileService } from './SelfServiceProfileService.js';
 import { SelfServiceSettingsService } from './SelfServiceSettingsService.js';
 import {
+  projectSelfAccountDeletion,
   projectSelfProfile,
   projectSelfSetting,
   projectSelfSettings,
@@ -18,12 +28,28 @@ const SELF_CAPABILITY = 'console:self';
 export interface SelfServiceModuleOptions {
   readonly accountAdminStore: IConsoleAccountAdminStore;
   readonly userConfigStore: IUserConfigStore;
+  readonly sessionStore?: IConsoleSessionStore | null;
+  readonly oauthGrantRevocationService?: IOAuthGrantRevocationService | null;
+  readonly hookStore?: Pick<HookStore, 'list' | 'revoke' | 'revokeAllForUser'> | null;
+  readonly revokeHookCredentials?: RevokeHookCredentialsHook | null;
+  readonly securityAuditSink?: AuditSink | null;
+  readonly cancelActiveSubscriptions?: CancelActiveSubscriptionsHook | null;
   readonly now?: () => Date;
 }
 
 export function createSelfServiceModule(options: SelfServiceModuleOptions): ConsoleModuleDescriptor {
   const profileService = new SelfServiceProfileService(options.accountAdminStore, options.now);
   const settingsService = new SelfServiceSettingsService(options.userConfigStore);
+  const accountDeletionService = new SelfServiceAccountDeletionService({
+    accountAdminStore: options.accountAdminStore,
+    sessionStore: options.sessionStore,
+    oauthGrantRevocationService: options.oauthGrantRevocationService,
+    hookStore: options.hookStore,
+    revokeHookCredentials: options.revokeHookCredentials,
+    securityAuditSink: options.securityAuditSink,
+    cancelActiveSubscriptions: options.cancelActiveSubscriptions,
+    now: options.now,
+  });
   const routes: ConsoleModuleDescriptor['routes'] = [
     {
       method: 'GET',
@@ -97,6 +123,18 @@ export function createSelfServiceModule(options: SelfServiceModuleOptions): Cons
       privacyProjector: projectSelfSetting,
       handler: req => withSettingKey(req, key => settingsService.deleteSetting(req, key)),
     },
+    {
+      method: 'POST',
+      path: '/api/v1/me/account/delete',
+      audience: 'self',
+      requiredCapability: SELF_CAPABILITY,
+      ownership: 'authenticated_user',
+      elevation: 'none',
+      privacyClass: 'self_security',
+      idempotency: 'required',
+      privacyProjector: projectSelfAccountDeletion,
+      handler: req => accountDeletionService.deleteAccount(req),
+    },
   ];
   return {
     id: 'selfService',
@@ -105,6 +143,7 @@ export function createSelfServiceModule(options: SelfServiceModuleOptions): Cons
     events: [
       { type: 'profile.updated.v1', schemaId: 'profile.updated.v1' },
       { type: 'settings.updated.v1', schemaId: 'settings.updated.v1' },
+      { type: 'account.self_deleted.v1', schemaId: 'account.self_deleted.v1' },
     ],
     routes,
   };

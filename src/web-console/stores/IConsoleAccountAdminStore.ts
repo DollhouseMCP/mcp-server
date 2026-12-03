@@ -108,6 +108,17 @@ export interface PrincipalDeletionInput {
   readonly deletedAt: Date;
 }
 
+export interface PrincipalSoftDeletionInput {
+  readonly userId: string;
+  readonly deletedAt: Date;
+}
+
+export interface PrincipalSoftDeletionOutcome {
+  readonly userId: string;
+  readonly deletedAt: Date;
+  readonly authzVersion: number;
+}
+
 /** One provider login (auth account). Several may resolve to one user. */
 export interface LinkedIdentity {
   readonly sub: string;
@@ -190,6 +201,14 @@ export interface IConsoleAccountAdminStore {
    * RESTRICT references block it. Returns null when the user does not exist.
    */
   deletePrincipal(input: PrincipalDeletionInput): Promise<PrincipalDeletionOutcome | null>;
+  /**
+   * Soft-delete an account by setting `users.deleted_at` and `disabled_at` and
+   * bumping `authz_version`. Used by self-serve account deletion so credentials
+   * invalidate immediately while keeping the row available for async purge sweeps
+   * (including registered billing purge hooks). Returns null when missing or
+   * already soft-deleted.
+   */
+  softDeletePrincipal?(input: PrincipalSoftDeletionInput): Promise<PrincipalSoftDeletionOutcome | null>;
   /** Provider logins (auth accounts) currently linked to this user. */
   listLinkedIdentities(userId: string): Promise<LinkedIdentity[]>;
   /** Logins not yet attached to any user (`user_id IS NULL`) — the link picker's source, keyset-paged. */
@@ -279,6 +298,10 @@ export function validatePrincipalAuthzVersionBumpInput(input: PrincipalAuthzVers
 export function validatePrincipalDeletionInput(input: PrincipalDeletionInput): void {
   assertUuid(input.userId, 'userId');
   assertUuid(input.deletedByUserId, 'deletedByUserId');
+}
+
+export function validatePrincipalSoftDeletionInput(input: PrincipalSoftDeletionInput): void {
+  assertUuid(input.userId, 'userId');
 }
 
 export function validateIdentitySub(sub: string, name = 'sub'): void {

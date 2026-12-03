@@ -1,0 +1,431 @@
+/* global document */
+import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { JSDOM } from 'jsdom';
+
+const get = jest.fn<(...args: any[]) => Promise<any>>();
+const post = jest.fn<(...args: any[]) => Promise<any>>();
+const patch = jest.fn<(...args: any[]) => Promise<any>>();
+const put = jest.fn<(...args: any[]) => Promise<any>>();
+const del = jest.fn<(...args: any[]) => Promise<any>>();
+const whoami = jest.fn<(...args: any[]) => Promise<any>>();
+const login = jest.fn();
+const logout = jest.fn();
+const stepUp = jest.fn();
+const stepDown = jest.fn();
+
+jest.unstable_mockModule('../../../../src/web-console/ui/api', () => ({
+  get,
+  post,
+  patch,
+  put,
+  del,
+  whoami,
+  login,
+  logout,
+  stepUp,
+  stepDown,
+}));
+
+let dom: JSDOM;
+let billingUi: typeof import('../../../../src/web-console/ui/billing');
+let consoleMeta: typeof import('../../../../src/web-console/ui/console-meta');
+let appShell: typeof import('../../../../src/web-console/ui/app');
+
+function billingSnapshot(overrides: Record<string, unknown> = {}) {
+  return {
+    billingEnabled: true,
+    effectiveTier: 'pro',
+    currency: 'usd',
+    overLimitPolicy: 'human_confirm_fallback',
+    monthlySpendCapCents: 0,
+    portalAvailable: true,
+    checkoutAvailable: true,
+    trial: {
+      active: true,
+      endsAt: '2026-12-17T00:00:00.000Z',
+    },
+    limits: {
+      maxElements: 250,
+      maxStorageBytes: 104_857_600,
+      maxSessions: 10,
+      retentionDays: 30,
+      supervisionCreditsMonthly: 500,
+    },
+    usage: {
+      elements: 42,
+      storageBytes: 1_572_864,
+      sessions: 3,
+      supervisionCreditsUsed: 120,
+      supervisionCreditsPeriodStart: '2026-12-01T00:00:00.000Z',
+      supervisionCreditsPeriodEnd: '2027-01-01T00:00:00.000Z',
+    },
+    modules: [
+      {
+        module: 'dollhouse',
+        status: 'trialing',
+        sourceType: 'trial',
+        grantedTier: 'pro',
+        activeUntil: '2026-12-17T00:00:00.000Z',
+        graceUntil: null,
+      },
+      {
+        module: 'gateway',
+        status: 'grace',
+        sourceType: 'subscription',
+        grantedTier: 'team',
+        activeUntil: '2026-12-01T00:00:00.000Z',
+        graceUntil: '2026-12-31T00:00:00.000Z',
+      },
+      {
+        module: 'adapters',
+        status: 'expired',
+        sourceType: 'free',
+        grantedTier: 'free',
+        activeUntil: null,
+        graceUntil: null,
+      },
+    ],
+    deterministicGatekeeper: {
+      required: true,
+      unlimited: true,
+      credits: 0,
+    },
+    ...overrides,
+  };
+}
+
+function flushMicrotasks(): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+beforeAll(async () => {
+  dom = new JSDOM(
+    '<!doctype html><body><main id="panel"></main><nav id="console-tabs"><button class="console-tab" data-tab="connect" hidden>Connect</button><button class="console-tab" data-tab="billing" hidden>Billing &amp; Plan</button></nav><button id="account-settings" hidden></button><button id="account-security" hidden></button></body>',
+    { url: 'https://console.example.test/ui/?tab=billing', pretendToBeVisual: true },
+  );
+  Object.defineProperties(globalThis, {
+    document: { configurable: true, value: dom.window.document },
+    window: { configurable: true, value: dom.window },
+    HTMLElement: { configurable: true, value: dom.window.HTMLElement },
+    CustomEvent: { configurable: true, value: dom.window.CustomEvent },
+    localStorage: { configurable: true, value: dom.window.localStorage },
+    location: { configurable: true, value: dom.window.location },
+    addEventListener: { configurable: true, value: dom.window.addEventListener.bind(dom.window) },
+    removeEventListener: { configurable: true, value: dom.window.removeEventListener.bind(dom.window) },
+    dispatchEvent: { configurable: true, value: dom.window.dispatchEvent.bind(dom.window) },
+  });
+  whoami.mockResolvedValue(null);
+  billingUi = await import('../../../../src/web-console/ui/billing');
+  consoleMeta = await import('../../../../src/web-console/ui/console-meta');
+  appShell = await import('../../../../src/web-console/ui/app');
+});
+
+beforeEach(() => {
+  document.body.innerHTML = `
+    <main id="panel"></main>
+    <nav id="console-tabs">
+      <button class="console-tab" data-tab="connect" hidden>Connect</button>
+      <button class="console-tab" data-tab="billing" hidden>Billing &amp; Plan</button>
+    </nav>
+    <button id="account-settings" hidden></button>
+    <button id="account-security" hidden></button>
+  `;
+  get.mockReset();
+  post.mockReset();
+  patch.mockReset();
+  put.mockReset();
+  del.mockReset();
+});
+
+afterAll(() => {
+  dom.window.close();
+  for (const key of ['document', 'window', 'HTMLElement', 'CustomEvent', 'localStorage', 'location', 'addEventListener', 'removeEventListener', 'dispatchEvent']) {
+    Reflect.deleteProperty(globalThis, key);
+  }
+});
+
+describe('Billing tab visibility via console-meta billingEnabled', () => {
+  it('keeps Billing & Plan tab hidden when billingEnabled is false and reveals it when true', async () => {
+    const roleCatalog = { roles: [], capabilities: [], grants: {} };
+
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: { apiVersion: 'v1', billingEnabled: false, routes: [{ method: 'GET', path: '/api/v1/me/sessions' }] },
+    });
+    get.mockResolvedValueOnce({ status: 200, body: roleCatalog });
+
+    const disabledMeta = await consoleMeta.loadConsoleMetadata();
+    expect(disabledMeta.billingEnabled).toBe(false);
+    appShell.configureAvailableTabs(disabledMeta);
+    expect(document.querySelector<HTMLButtonElement>('[data-tab="connect"]')?.hidden).toBe(false);
+    expect(document.querySelector<HTMLButtonElement>('[data-tab="billing"]')?.hidden).toBe(true);
+
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: { apiVersion: 'v1', billingEnabled: true, routes: [{ method: 'GET', path: '/api/v1/me/sessions' }] },
+    });
+    get.mockResolvedValueOnce({ status: 200, body: roleCatalog });
+
+    const enabledMeta = await consoleMeta.loadConsoleMetadata();
+    expect(enabledMeta.billingEnabled).toBe(true);
+    appShell.configureAvailableTabs(enabledMeta);
+    expect(document.querySelector<HTMLButtonElement>('[data-tab="billing"]')?.hidden).toBe(false);
+  });
+});
+
+describe('Billing & Plan UI', () => {
+  it('renders trial countdown banner, independent module status cards, quota bars, and Deterministic Gatekeeper 0-credit notice', async () => {
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot() });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+
+    await billingUi.init(panel, {
+      toast: jest.fn(),
+      now: () => Date.parse('2026-12-03T00:00:00.000Z'),
+    });
+
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Pro');
+    expect(panel.querySelector('#billing-trial-banner')?.textContent).toContain('Your trial ends in 14 days (Dec 17, 2026).');
+
+    // Module status cards
+    const dollhouseCard = panel.querySelector('[data-billing-module="dollhouse"]')!;
+    expect(dollhouseCard.textContent).toContain('DollhouseMCP Hosted');
+    expect(dollhouseCard.getAttribute('data-module-status')).toBe('trialing');
+    expect(dollhouseCard.textContent).toContain('Dec 17, 2026');
+
+    const gatewayCard = panel.querySelector('[data-billing-module="gateway"]')!;
+    expect(gatewayCard.textContent).toContain('Dollhouse AI Supervision Gateway');
+    expect(gatewayCard.getAttribute('data-module-status')).toBe('grace');
+    expect(gatewayCard.textContent).toContain('Dec 31, 2026');
+
+    const adaptersCard = panel.querySelector('[data-billing-module="adapters"]')!;
+    expect(adaptersCard.textContent).toContain('MCP-AQL Hosted Adapters');
+    expect(adaptersCard.getAttribute('data-module-status')).toBe('expired');
+
+    // Usage vs quota bars
+    expect(panel.querySelector('[data-quota="elements"]')?.textContent).toContain('42 / 250');
+    expect(panel.querySelector('[data-quota="storage"]')?.textContent).toContain('1.5 MB / 100.0 MB');
+    expect(panel.querySelector('[data-quota="sessions"]')?.textContent).toContain('3 / 10');
+    expect(panel.querySelector('[data-quota="retention"]')?.textContent).toContain('30 days');
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')?.textContent).toContain('120 / 500 credits');
+    expect(panel.querySelector('#billing-gatekeeper-note')?.textContent).toContain('0 credits');
+    expect(panel.querySelector('#billing-gatekeeper-note')?.textContent).toContain('unlimited');
+  });
+
+  it('hides the trial countdown banner when trial.active is false', async () => {
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({ trial: { active: false, endsAt: null } }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+
+    await billingUi.init(panel, { toast: jest.fn() });
+    expect(panel.querySelector('#billing-trial-banner')).toBeNull();
+  });
+
+  it('saves supervision over-limit policy via PATCH /api/v1/me/billing/policy', async () => {
+    const toast = jest.fn();
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot() });
+    patch.mockResolvedValueOnce({
+      status: 200,
+      body: { overLimitPolicy: 'metered_cap', monthlySpendCapCents: 2500 },
+    });
+
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast });
+
+    const meteredRadio = panel.querySelector<HTMLInputElement>('input[name="overLimitPolicy"][value="metered_cap"]')!;
+    const capInput = panel.querySelector<HTMLInputElement>('#billing-spend-cap-dollars')!;
+    expect(capInput.disabled).toBe(true);
+
+    meteredRadio.checked = true;
+    meteredRadio.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    expect(capInput.disabled).toBe(false);
+
+    capInput.value = '25';
+    panel.querySelector<HTMLFormElement>('#billing-policy-form')!
+      .dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+
+    expect(patch).toHaveBeenCalledWith('/me/billing/policy', {
+      body: {
+        overLimitPolicy: 'metered_cap',
+        monthlySpendCapCents: 2500,
+      },
+    });
+    expect(panel.querySelector('#billing-policy-feedback')?.textContent).toContain('Over-limit policy saved.');
+    expect(toast).toHaveBeenCalledWith('Over-limit policy saved.', 'success');
+  });
+
+  it('redeems promo / event codes via POST /api/v1/me/billing/redeem and handles errors', async () => {
+    const toast = jest.fn();
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ effectiveTier: 'free' }) });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast });
+
+    // Rate-limited error
+    post.mockResolvedValueOnce({ status: 429, body: { detail: 'Promo rate limit exceeded.' } });
+    const input = panel.querySelector<HTMLInputElement>('#billing-promo-code')!;
+    input.value = 'BAD-CODE';
+    panel.querySelector<HTMLFormElement>('#billing-promo-form')!
+      .dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+    expect(panel.querySelector('#billing-promo-feedback')?.textContent).toContain('Promo rate limit exceeded.');
+
+    // Successful redemption refreshes the view with returned billing snapshot
+    post.mockResolvedValueOnce({
+      status: 200,
+      body: {
+        redeemed: true,
+        tier: 'team',
+        modules: ['dollhouse'],
+        expiresAt: '2027-01-03T00:00:00.000Z',
+        billing: billingSnapshot({ effectiveTier: 'team' }),
+      },
+    });
+    input.value = 'EVENT-2026';
+    panel.querySelector<HTMLFormElement>('#billing-promo-form')!
+      .dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+
+    expect(post).toHaveBeenLastCalledWith('/me/billing/redeem', { body: { code: 'EVENT-2026' } });
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Team');
+    expect(panel.querySelector('#billing-promo-feedback')?.textContent).toContain('Team access granted');
+  });
+
+  it('starts checkout and billing portal sessions and rejects unsafe redirect URLs', async () => {
+    const navigateTo = jest.fn();
+    const toast = jest.fn();
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ effectiveTier: 'free' }) });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast, navigateTo });
+
+    // Switch interval to annual
+    panel.querySelector<HTMLButtonElement>('[data-billing-interval="year"]')!.click();
+    post.mockResolvedValueOnce({
+      status: 200,
+      body: { url: 'https://checkout.stripe.com/c/pay/cs_test_123', sessionId: 'cs_test_123' },
+    });
+    panel.querySelector<HTMLButtonElement>('[data-checkout-plan="team"]')!.click();
+    await flushMicrotasks();
+
+    expect(post).toHaveBeenCalledWith('/me/billing/checkout', {
+      body: {
+        plan: 'team',
+        interval: 'year',
+        modules: ['dollhouse'],
+        successUrl: '/ui/?tab=billing&checkout=success',
+        cancelUrl: '/ui/?tab=billing&checkout=cancel',
+      },
+    });
+    expect(navigateTo).toHaveBeenCalledWith('https://checkout.stripe.com/c/pay/cs_test_123');
+
+    // Portal navigation
+    post.mockResolvedValueOnce({
+      status: 200,
+      body: { url: 'https://billing.stripe.com/p/session/bps_test_123' },
+    });
+    panel.querySelector<HTMLButtonElement>('#billing-portal-btn')!.click();
+    await flushMicrotasks();
+    expect(post).toHaveBeenCalledWith('/me/billing/portal', {
+      body: { returnUrl: '/ui/?tab=billing' },
+    });
+    expect(navigateTo).toHaveBeenCalledWith('https://billing.stripe.com/p/session/bps_test_123');
+
+    // Reject non-https redirect URL
+    expect(billingUi.safeBillingRedirectUrl('http://checkout.stripe.com/c/pay/1')).toBeNull();
+    expect(billingUi.safeBillingRedirectUrl('javascript:alert(1)')).toBeNull();
+    expect(billingUi.safeBillingRedirectUrl('https://checkout.stripe.com/c/pay/1')).toBe('https://checkout.stripe.com/c/pay/1');
+  });
+
+  it('exports portfolio bundle even during GraceReadOnly / past-due states', async () => {
+    const download = jest.fn();
+    const toast = jest.fn();
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        effectiveTier: 'free',
+        modules: [
+          {
+            module: 'dollhouse',
+            status: 'grace',
+            sourceType: 'subscription',
+            grantedTier: 'pro',
+            activeUntil: '2026-12-01T00:00:00.000Z',
+            graceUntil: '2026-12-31T00:00:00.000Z',
+          },
+        ],
+      }),
+    });
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: {
+        format: 'dollhouse.portfolio.export.v1',
+        exported_at: '2026-12-03T12:00:00.000Z',
+        total_elements: 2,
+        elements: [{ name: 'persona-1' }, { name: 'skill-1' }],
+      },
+    });
+
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast, download });
+
+    panel.querySelector<HTMLButtonElement>('#billing-export-portfolio')!.click();
+    await flushMicrotasks();
+
+    expect(get).toHaveBeenCalledWith('/me/portfolio/export');
+    expect(download).toHaveBeenCalledWith(
+      expect.stringMatching(/^dollhouse-portfolio-export-\d{4}-\d{2}-\d{2}\.json$/),
+      expect.objectContaining({ total_elements: 2 }),
+    );
+    expect(panel.querySelector('#billing-export-feedback')?.textContent).toContain('Exported 2 portfolio elements');
+  });
+
+  it('enforces DELETE confirmation, surfaces fail-closed errors, and completes account deletion', async () => {
+    const toast = jest.fn();
+    const onAccountDeleted = jest.fn();
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot() });
+
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast, onAccountDeleted });
+
+    const input = panel.querySelector<HTMLInputElement>('#billing-delete-confirm')!;
+    const submitBtn = panel.querySelector<HTMLButtonElement>('#billing-delete-submit')!;
+    expect(submitBtn.disabled).toBe(true);
+
+    input.value = 'delete';
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    expect(submitBtn.disabled).toBe(true);
+
+    input.value = 'DELETE';
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    expect(submitBtn.disabled).toBe(false);
+
+    // Fail-closed response from backend (e.g. Stripe cancellation error)
+    post.mockResolvedValueOnce({
+      status: 503,
+      body: {
+        code: 'subscription_cancellation_failed',
+        detail: 'Could not cancel your active subscription. Your account was not deleted.',
+      },
+    });
+    panel.querySelector<HTMLFormElement>('#billing-delete-form')!
+      .dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+
+    expect(onAccountDeleted).not.toHaveBeenCalled();
+    expect(panel.querySelector('#billing-delete-feedback')?.textContent).toContain('Your account was not deleted');
+    expect(submitBtn.disabled).toBe(false);
+
+    // Successful deletion
+    post.mockResolvedValueOnce({
+      status: 200,
+      body: { deleted: true, deleted_at: '2026-12-03T12:00:00.000Z' },
+    });
+    panel.querySelector<HTMLFormElement>('#billing-delete-form')!
+      .dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+
+    expect(post).toHaveBeenLastCalledWith('/me/account/delete', { body: { confirm: 'DELETE' } });
+    expect(onAccountDeleted).toHaveBeenCalledTimes(1);
+  });
+});

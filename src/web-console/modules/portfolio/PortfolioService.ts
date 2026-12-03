@@ -36,6 +36,7 @@ import {
   serializePortfolioSyncJob,
   serializePortfolioElementDetail,
   serializePortfolioElementList,
+  serializePortfolioExport,
   serializePortfolioSummary,
   type PortfolioElementFields,
 } from './PortfolioDtos.js';
@@ -84,6 +85,31 @@ export class PortfolioService {
     return {
       status: 200,
       body: { ...serializePortfolioSummary(records.items), ...collectionReportEvidence(records) },
+    };
+  }
+
+  /**
+   * Portable full-portfolio export for data portability (#2241).
+   * Intentionally read-only and never gated on paid billing status so users can
+   * export in Active, Trialing, PastDue, GraceReadOnly, and FreeHosted states.
+   */
+  async exportPortfolio(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
+    const auth = requireConsoleAuthentication(req);
+    const userId = auth.userId;
+    const store = this.store.bindForOperation ? await this.store.bindForOperation(userId) : this.store;
+    store.assertOperationBinding?.();
+    const summaries = await store.listByUser(userId);
+    store.assertOperationBinding?.();
+    const details: ConsolePortfolioElementDetailRecord[] = [];
+    for (const summary of summaries.items) {
+      const detail = await store.findByName(userId, summary.type, summary.canonicalName);
+      store.assertOperationBinding?.();
+      if (detail) details.push(detail);
+    }
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: serializePortfolioExport(details, this.now()),
     };
   }
 

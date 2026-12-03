@@ -299,6 +299,7 @@ export interface ConsoleRouteManifestEntry {
 export interface ConsoleRouteManifest {
   readonly apiVersion: 'v1';
   readonly routes: readonly ConsoleRouteManifestEntry[];
+  readonly billingEnabled?: boolean;
 }
 
 /**

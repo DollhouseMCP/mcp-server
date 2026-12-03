@@ -462,6 +462,11 @@ const envSchema = z.object({
    */
   DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED: envBool(false),
   /**
+   * Enables hosted billing, plan management, and the Billing & Plan console tab.
+   * Defaults off so self-hosted and local deployments hide billing surfaces.
+   */
+  DOLLHOUSE_BILLING_ENABLED: envBool(false),
+  /**
    * Enables the sign-in allowlist admin routes (/api/v1/admin/accounts/allowlist*)
    * on the replacement console. Defaults on: the console is the operator surface
    * for managing the sign-in allowlist, and the routes are admin-capability +
