@@ -69,3 +69,17 @@
   .connect-route-header { flex-direction: column; align-items: stretch; }
   .connect-direct-action { justify-items: start; text-align: left; }
 }
+.connect-checklist { border: 1px solid var(--teal); border-radius: 14px; padding: 1rem; background: var(--paper); }
+.connect-checklist h3 { margin-top: 0; font-family: var(--font-heading); }
+.connect-checklist ol { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.25rem 2rem; padding-left: 1.5rem; }
+.connect-checklist li { padding: .5rem; border-radius: 8px; }
+.connect-checklist li > * { display: block; margin-bottom: .5rem; }
+.connect-checklist li[aria-current="step"] { background: var(--surface-1); outline: 1px solid var(--teal); }
+.connect-checklist [data-step-status] { color: var(--ink-500); font-size: .85rem; }
+.connect-checklist [data-complete="true"] > strong, .connect-checklist .connect-verified { color: #167a3e; }
+.connect-checklist output { display: block; margin-top: .75rem; }
+.connect-compare { color: var(--ink-500); font-size: .9rem; }
+.connect-compare a { display: inline-block; margin-right: 1rem; }
+@media (max-width: 700px) { .connect-checklist ol { grid-template-columns: 1fr; } .connect-route-tabs { flex: 0 1 auto; } }
+html[data-theme="dark"] .connect-checklist [data-complete="true"] > strong,
+html[data-theme="dark"] .connect-checklist .connect-verified { color: #77dca0; }

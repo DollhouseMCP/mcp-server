@@ -1,3 +1,5 @@
+import { consoleLoginReturnPath } from './connect-intent.js';
+import { initialConsoleTab } from './connect-onboarding.js';
 /**
  * DollhouseMCP web console — shell controller.
  *
@@ -102,6 +104,7 @@ const TAB_MODULES = {
 // can await a module being ready without racing the lazy import.
 const tabModulePromises = new Map();
 let consoleMetadata = null;
+let connectBootstrap = null;
 
 function initTabs() {
   document.querySelectorAll('.console-tab').forEach(tab => {
@@ -137,6 +140,7 @@ function ensureTabModule(name) {
       manifest: consoleMetadata.manifest,
       roleCatalog: consoleMetadata.roleCatalog,
       hasRoute: consoleMetadata.hasRoute,
+      connectBootstrap,
     });
   })().catch(error => {
     tabModulePromises.delete(name);
@@ -272,7 +276,7 @@ function initStepUp() {
     toast(`This action needs fresh admin elevation${capabilitySuffix}.`, 'warn');
     if (stepUpUrl) {
       const url = new URL(stepUpUrl, globalThis.location.origin);
-      url.searchParams.set('return_to', '/ui');
+      url.searchParams.set('return_to', consoleLoginReturnPath(globalThis.location.search));
       // Defer so the toast is visible before navigation.
       setTimeout(() => { globalThis.location.href = url.toString(); }, 1200);
     }
@@ -311,10 +315,8 @@ function showConsole(principal, metadata) {
 // The tab to open on load: the `?tab=` param (e.g. when returning from step-up),
 // falling back to the guided connection setup. Validated against the real tabs.
 function initialTab() {
-  const requested = new URLSearchParams(globalThis.location.search).get('tab');
   const available = [...document.querySelectorAll('.console-tab:not([hidden])')].map(t => t.dataset.tab);
-  if (available.includes(requested)) return requested;
-  return available.includes('connect') ? 'connect' : available[0];
+  return initialConsoleTab(available, globalThis.location.search, connectBootstrap?.connect?.first_run === true);
 }
 
 // Strip a provider prefix (e.g. "local_live_user" → "live_user") for a friendlier
@@ -338,6 +340,10 @@ async function runAuthGate() {
     } catch {
       showGate('Console capabilities could not be loaded. Confirm the server is ready, then retry.');
       return;
+    }
+    if (metadata.hasRoute('GET', '/me/sessions')) {
+      try { const result = await get('/me/sessions'); connectBootstrap = result.status === 200 ? result.body : null; }
+      catch { connectBootstrap = null; } // Unavailable is not evidence of a first run.
     }
     showConsole(principal, metadata);
     globalThis.dispatchEvent(new CustomEvent('dh:authenticated', { detail: { principal } }));
@@ -369,7 +375,7 @@ function init() {
     localStorage.setItem(THEME_KEY, theme);
     applyTheme(theme);
   });
-  document.getElementById('auth-gate-signin')?.addEventListener('click', () => login('/ui'));
+  document.getElementById('auth-gate-signin')?.addEventListener('click', () => login(consoleLoginReturnPath(globalThis.location.search)));
   document.getElementById('logout-btn')?.addEventListener('click', () => logout());
   runAuthGate();
 }

@@ -2,6 +2,7 @@
 /** Public configuration only. The browser controller is serialized without module dependencies. */
 export interface OnboardingClaimPageConfig {
   readonly claimPath: string; readonly maxTokenLength: number;
+  readonly selectedClient?: string | null;
   readonly roles: Readonly<Record<string, { readonly name: string; readonly summary: string }>>;
 }
 interface ClaimMetadata {
@@ -11,9 +12,11 @@ interface ClaimMetadata {
 
 /** Keep this function self-contained: only its compiled source and public config enter the HTML. */
 export function startOnboardingClaimPage(config: OnboardingClaimPageConfig): void {
+  const clients = ['claude-code', 'cursor', 'vscode', 'claude', 'codex', 'antigravity'];
+  const client = config.selectedClient && clients.includes(config.selectedClient) ? config.selectedClient : null;
   let sessionContextAllowed = !location.href.includes('#');
   const fragment = new URLSearchParams(location.hash.slice(1));
-  history.replaceState(null, '', config.claimPath); // Before fetch, listeners, or reading account data.
+  history.replaceState(null, '', config.claimPath + (client ? '?client=' + encodeURIComponent(client) : '')); // Before fetch, listeners, or reading account data.
   let credential = Array.from(fragment).length === 1 ? fragment.get('token') : null;
   if (!credential || credential.length > config.maxTokenLength) credential = null;
   fragment.delete('token');
