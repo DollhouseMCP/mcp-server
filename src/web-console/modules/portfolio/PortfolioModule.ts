@@ -144,10 +144,13 @@ function writeRoutes(service: PortfolioService): ConsoleModuleDescriptor['routes
         module: 'dollhouse',
         operation: 'write',
         resource: 'elements',
-        resolveQuotaDeltas: req => [
-          { resource: 'elements', delta: 1 },
-          { resource: 'storage_bytes', delta: estimatePortfolioElementPayloadBytes(req.body) },
-        ],
+        resolveQuotaDeltas: req => {
+          const type = typeof req.params.type === 'string' ? req.params.type : undefined;
+          return [
+            { resource: 'elements', delta: 1 },
+            { resource: 'storage_bytes', delta: estimatePortfolioElementPayloadBytes(req.body, type) },
+          ];
+        },
       },
       privacyProjector: projectPortfolioElementDetail,
       handler: req => withTypeParam(req, type => service.createElement(req, type)),
@@ -170,7 +173,7 @@ function writeRoutes(service: PortfolioService): ConsoleModuleDescriptor['routes
           const name = typeof req.params.name === 'string' ? req.params.name : '';
           const storageDelta = context?.resolvePortfolioElementUpdateDelta
             ? await context.resolvePortfolioElementUpdateDelta(type, name, req.body)
-            : estimatePortfolioElementPayloadBytes(req.body);
+            : estimatePortfolioElementPayloadBytes(req.body, type);
           return [
             { resource: 'elements', delta: 0 },
             { resource: 'storage_bytes', delta: storageDelta },

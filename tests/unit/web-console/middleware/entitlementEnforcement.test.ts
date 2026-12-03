@@ -19,11 +19,14 @@ import {
 import { EntitlementEnforcer } from '../../../../src/billing/EntitlementEnforcer.js';
 import {
   createConsoleEntitlementMiddleware,
+  createPrincipalQuotaLock,
   createRouteEntitlementMiddleware,
   createStoreBackedUsageProvider,
   estimatePortfolioElementPayloadBytes,
   isPortfolioExportSyncRequest,
   resolveWebConsoleEntitlementEnforcement,
+  serializedPortfolioElementByteLength,
+  type ConsoleQuotaAdmissionLock,
   type ConsoleUsageProvider,
 } from '../../../../src/web-console/middleware/entitlementEnforcement.js';
 import type { DiContainerFacade } from '../../../../src/di/DiContainerFacade.js';
@@ -37,14 +40,21 @@ import { InMemoryConsoleIdentityResolver } from '../../../../src/web-console/ide
 import { HmacConsoleOpaqueValueService } from '../../../../src/web-console/security/ConsoleOpaqueValues.js';
 import { InMemoryConsoleSessionStore } from '../../../../src/web-console/stores/InMemoryConsoleSessionStore.js';
 import { InMemoryIdempotencyStore } from '../../../../src/web-console/stores/InMemoryIdempotencyStore.js';
+import type { IPortfolioElementStore } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
 import { InMemoryPortfolioElementStore } from '../../../../src/web-console/stores/InMemoryPortfolioElementStore.js';
+import { rawContentFromInput } from '../../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
 import { InMemoryPortfolioSyncJobStore } from '../../../../src/web-console/stores/InMemoryPortfolioSyncJobStore.js';
 import { InMemoryUserIntegrationStore } from '../../../../src/web-console/stores/InMemoryUserIntegrationStore.js';
 import {
   GITHUB_USER_INTEGRATION_PROVIDER,
   type UserIntegrationProvider,
 } from '../../../../src/web-console/stores/IUserIntegrationStore.js';
+import type {
+  IRuntimeSessionControlStore,
+  RuntimeSessionPresence,
+} from '../../../../src/web-console/services/runtime/IRuntimeSessionControlStore.js';
 import { InMemoryRuntimeSessionControlStore } from '../../../../src/web-console/services/runtime/InMemoryRuntimeSessionControlStore.js';
+import { PostgresRuntimeSessionControlStore } from '../../../../src/web-console/services/runtime/PostgresRuntimeSessionControlStore.js';
 import { ConsolePortfolioSyncExecutor } from '../../../../src/web-console/services/portfolio-sync/ConsolePortfolioSyncExecutor.js';
 import { AeadSecretEncryptionService } from '../../../../src/web-console/security/SecretEncryption.js';
 import { integrationSecretContext } from '../../../../src/web-console/modules/integrations/IntegrationSecretContext.js';
@@ -176,16 +186,19 @@ async function buildConsoleHarness(options: {
   enforcer: EntitlementEnforcer;
   usageProvider?: ConsoleUsageProvider | null;
   seedElementCount?: number;
+  portfolioStore?: IPortfolioElementStore;
+  runtimeStore?: IRuntimeSessionControlStore;
+  quotaLock?: ConsoleQuotaAdmissionLock;
 }) {
   const opaqueValues = new HmacConsoleOpaqueValueService(Buffer.alloc(32, 11));
   const sessionStore = new InMemoryConsoleSessionStore();
   const identityResolver = new InMemoryConsoleIdentityResolver([
     { userId: USER_ID, sub: 'sub-user-1', authzVersion: 1, disabledAt: null },
   ]);
-  const portfolioStore = new InMemoryPortfolioElementStore();
+  const portfolioStore = options.portfolioStore ?? new InMemoryPortfolioElementStore();
   const integrationStore = new InMemoryUserIntegrationStore();
   const syncJobStore = new InMemoryPortfolioSyncJobStore();
-  const runtimeStore = new InMemoryRuntimeSessionControlStore();
+  const runtimeStore = options.runtimeStore ?? new InMemoryRuntimeSessionControlStore();
 
   await integrationStore.connect({
     userId: USER_ID,
@@ -281,6 +294,23 @@ async function buildConsoleHarness(options: {
         entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
         handler: () => ({ status: 201, body: { created: true } }),
       },
+      {
+        method: 'POST',
+        path: '/api/v1/me/test-sessions/activate',
+        audience: 'self',
+        requiredCapability: 'console:self',
+        ownership: 'authenticated_user',
+        elevation: 'none',
+        privacyClass: 'self_private',
+        idempotency: 'required',
+        entitlement: {
+          module: 'dollhouse',
+          operation: 'write',
+          resource: 'sessions',
+          resolveQuotaDeltas: () => [{ resource: 'sessions', delta: 0 }],
+        },
+        handler: () => ({ status: 200, body: { activated: true } }),
+      },
     ],
   });
 
@@ -322,6 +352,7 @@ async function buildConsoleHarness(options: {
     entitlementEnforcement: {
       enforcer: options.enforcer,
       usageProvider,
+      ...(options.quotaLock ? { quotaLock: options.quotaLock } : {}),
     },
     idleTimeoutMs: 30 * 60 * 1000,
     now: () => NOW,
@@ -641,9 +672,29 @@ describe('web-console entitlementEnforcement middleware', () => {
     expect(next2).toHaveBeenCalledTimes(1);
   });
 
-  it('accurately estimates payload bytes and classifies export sync requests', () => {
-    expect(estimatePortfolioElementPayloadBytes({ content: 'hello', metadata: { a: 1 } }))
-      .toBe(Buffer.byteLength('hello', 'utf8') + Buffer.byteLength(JSON.stringify({ a: 1 }), 'utf8'));
+  it('accurately estimates payload bytes from persisted rawContent representation and classifies export sync requests', () => {
+    const sampleBody = {
+      name: 'hello-persona',
+      metadata: { a: 1 },
+      content: 'hello',
+      tags: ['alpha', 'beta'],
+    };
+    const expectedRaw = rawContentFromInput({
+      name: 'hello-persona',
+      displayName: null,
+      metadata: { a: 1 },
+      content: 'hello',
+      tags: ['alpha', 'beta'],
+    }, 'personas');
+    expect(estimatePortfolioElementPayloadBytes(sampleBody, 'personas'))
+      .toBe(Buffer.byteLength(expectedRaw, 'utf8'));
+    expect(serializedPortfolioElementByteLength({
+      name: 'hello-persona',
+      displayName: null,
+      metadata: { a: 1 },
+      content: 'hello',
+      tags: ['alpha', 'beta'],
+    }, 'personas')).toBe(Buffer.byteLength(expectedRaw, 'utf8'));
     expect(estimatePortfolioElementPayloadBytes(null)).toBe(0);
     expect(isPortfolioExportSyncRequest({ direction: 'push' })).toBe(true);
     expect(isPortfolioExportSyncRequest({ direction: 'pull' })).toBe(false);
@@ -1325,6 +1376,372 @@ describe('web-console entitlementEnforcement middleware', () => {
         resultSummary: { pulled: 3 },
       });
       expect((await localFixture.portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(3);
+    });
+  });
+
+  describe('Round 3 P2 regression: exact rawContent storage delta, atomic quota admission, and uncapped session counts', () => {
+    it('accounts for tags-only PATCH growth and near-limit create serialization overhead using exact persisted rawContent bytes', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      // Free maxStorageBytes is 500 bytes.
+      const { app, authHeaders, portfolioStore } = await buildConsoleHarness({ enforcer });
+
+      // 1. Near-limit CREATE: content (460 B) + JSON metadata (24 B) = 484 B <= 500 B,
+      //    but serialized rawContent with frontmatter delimiters, name, and tags exceeds 500 B!
+      const nearLimitBody = {
+        name: 'near-limit-persona',
+        metadata: { description: 'tight' },
+        content: 'X'.repeat(460),
+        tags: ['tag-alpha', 'tag-beta'],
+      };
+      const naiveBytes = Buffer.byteLength(nearLimitBody.content, 'utf8')
+        + Buffer.byteLength(JSON.stringify(nearLimitBody.metadata), 'utf8');
+      const persistedBytes = Buffer.byteLength(rawContentFromInput({
+        name: nearLimitBody.name,
+        displayName: null,
+        metadata: nearLimitBody.metadata,
+        content: nearLimitBody.content,
+        tags: nearLimitBody.tags,
+      }, 'personas'), 'utf8');
+      expect(naiveBytes).toBeLessThanOrEqual(500);
+      expect(persistedBytes).toBeGreaterThan(500);
+
+      const blockedNearLimitCreate = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: nearLimitBody,
+      });
+      expect(blockedNearLimitCreate.status).toBe(402);
+      expect(blockedNearLimitCreate.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'storage_bytes',
+          limit: 500,
+          current: 0,
+          portalUrl: PORTAL_URL,
+        },
+      });
+      expect((await portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(0);
+
+      // 2. Create an element just under 500 bytes (400 B content + ~62 B YAML frontmatter = ~462 B).
+      const created = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: {
+          name: 'tag-growth-persona',
+          metadata: { description: 'base' },
+          content: 'Y'.repeat(400),
+          tags: [],
+        },
+      });
+      expect(created.status).toBe(201);
+      expect(created.etag).toBeDefined();
+
+      // 3. Tags-only PATCH adds >100 bytes of YAML tag entries without touching content/metadata.
+      //    Must project positive growth and reject with HTTP 402 without mutating tags!
+      const largeTags = ['production-release-v1', 'security-reviewed-tag', 'enterprise-governance-tag', 'audit-trail-required'];
+      const blockedTagsPatch = await sendRequest(app, {
+        method: 'PATCH',
+        path: '/api/v1/me/portfolio/elements/personas/tag-growth-persona',
+        headers: {
+          ...authHeaders(true),
+          'If-Match': created.etag ?? '',
+        },
+        body: { tags: largeTags },
+      });
+      expect(blockedTagsPatch.status).toBe(402);
+      expect(blockedTagsPatch.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'storage_bytes',
+          limit: 500,
+          portalUrl: PORTAL_URL,
+        },
+      });
+      const persistedAfterDeniedPatch = await portfolioStore.findByName(USER_ID, 'personas', 'tag-growth-persona');
+      expect(persistedAfterDeniedPatch?.tags).toEqual([]);
+
+      // 4. A small tags-only PATCH that stays within the 500-byte persisted limit succeeds.
+      const allowedTagsPatch = await sendRequest(app, {
+        method: 'PATCH',
+        path: '/api/v1/me/portfolio/elements/personas/tag-growth-persona',
+        headers: {
+          ...authHeaders(true),
+          'If-Match': created.etag ?? '',
+        },
+        body: { tags: ['ok'] },
+      });
+      expect(allowedTagsPatch.status).toBe(200);
+      const persistedAfterAllowedPatch = await portfolioStore.findByName(USER_ID, 'personas', 'tag-growth-persona');
+      expect(persistedAfterAllowedPatch?.tags).toEqual(['ok']);
+    });
+
+    it('serializes concurrent distinct-key creates racing for 1 remaining slot so strictly 1 succeeds and 1 returns 402', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+
+      // Wrap InMemoryPortfolioElementStore with an async delay on create() so
+      // two concurrent requests would both measure count=1 and both succeed if
+      // quota admission + mutation were not serialized per billing principal.
+      const innerStore = new InMemoryPortfolioElementStore();
+      const delayedStore: IPortfolioElementStore = {
+        summarizeByUser: userId => innerStore.summarizeByUser(userId),
+        listByUser: (userId, filters) => innerStore.listByUser(userId, filters),
+        findByName: (userId, type, canonicalName) => innerStore.findByName(userId, type, canonicalName),
+        create: async input => {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          return innerStore.create(input);
+        },
+        update: input => innerStore.update(input),
+        delete: input => innerStore.delete(input),
+      };
+
+      // Free maxElements = 2; seed 1 element so strictly 1 slot remains.
+      const { app, authHeaders, portfolioStore } = await buildConsoleHarness({
+        enforcer,
+        portfolioStore: delayedStore,
+        seedElementCount: 1,
+      });
+
+      const keyA = randomUUID();
+      const keyB = randomUUID();
+      const payloadA = { name: 'racer-a', metadata: { description: 'A' }, content: 'Body A' };
+      const payloadB = { name: 'racer-b', metadata: { description: 'B' }, content: 'Body B' };
+
+      const [resA, resB] = await Promise.all([
+        sendRequest(app, {
+          method: 'POST',
+          path: '/api/v1/me/portfolio/elements/personas',
+          headers: authHeaders(keyA),
+          body: payloadA,
+        }),
+        sendRequest(app, {
+          method: 'POST',
+          path: '/api/v1/me/portfolio/elements/personas',
+          headers: authHeaders(keyB),
+          body: payloadB,
+        }),
+      ]);
+
+      const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([201, 402]);
+
+      const loser = resA.status === 402 ? resA : resB;
+      const winnerKey = resA.status === 201 ? keyA : keyB;
+      const winnerPayload = resA.status === 201 ? payloadA : payloadB;
+      const winnerBody = resA.status === 201 ? resA.body : resB.body;
+
+      expect(loser.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'elements',
+          limit: 2,
+          current: 2,
+          portalUrl: PORTAL_URL,
+        },
+      });
+      expect((await portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(2);
+
+      // Replaying the winning Idempotency-Key still returns 201 without re-checking quotas.
+      const replayWinner = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(winnerKey),
+        body: winnerPayload,
+      });
+      expect(replayWinner.status).toBe(201);
+      expect(replayWinner.body).toEqual(winnerBody);
+    });
+
+    it('acquires a Postgres transaction advisory lock when DB-backed and fails closed with 503 if lock acquisition fails', async () => {
+      const executeMock = jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]);
+      const transactionMock = jest.fn(async (callback: (tx: { execute: typeof executeMock }) => Promise<unknown>) =>
+        callback({ execute: executeMock }));
+      const fakeDb = { transaction: transactionMock } as unknown as DatabaseInstance;
+
+      const lock = createPrincipalQuotaLock(fakeDb);
+      const result = await lock.withPrincipalLock({ userId: USER_ID }, async () => 'locked-result');
+      expect(result).toBe('locked-result');
+      expect(transactionMock).toHaveBeenCalledTimes(1);
+      expect(executeMock).toHaveBeenCalledTimes(1);
+
+      // If lock acquisition fails before entering work, route fails closed with 503 ENTITLEMENT_UNAVAILABLE.
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      const failingLock: ConsoleQuotaAdmissionLock = {
+        withPrincipalLock: async () => {
+          throw new Error('pg advisory lock unavailable');
+        },
+      };
+      const { app, authHeaders } = await buildConsoleHarness({ enforcer, quotaLock: failingLock });
+      const res = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: { name: 'lock-fail-persona', metadata: { description: 'd' }, content: 'body' },
+      });
+      expect(res.status).toBe(503);
+      expect(res.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_UNAVAILABLE',
+          module: 'dollhouse',
+          resource: 'elements',
+          portalUrl: PORTAL_URL,
+        },
+      });
+    });
+
+    it('counts all active sessions beyond 500 and blocks Enterprise accounts exceeding 2,000 active sessions', async () => {
+      const enterpriseSnapshot = deriveSnapshot(
+        CATALOG,
+        [makeGrant({ id: 'sub-ent', tier: 'enterprise', modules: ['dollhouse', 'gateway', 'adapters'] })],
+        [],
+        NOW,
+      );
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(enterpriseSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+
+      const runtimeStore = new InMemoryRuntimeSessionControlStore();
+      const accountCorrelationId = '018f3d47-73ae-7f10-a0de-0742618d4fb2';
+      // Register 2,001 active unexpired sessions (> 500 listing cap AND > 2,000 Enterprise limit),
+      // plus 2 expired and 1 closing session that MUST NOT be counted.
+      for (let i = 0; i < 2001; i++) {
+        await runtimeStore.registerPresence({
+          sessionId: `ent-session-${i}`,
+          userId: USER_ID,
+          accountCorrelationId,
+          replicaId: 'replica-1',
+          transport: 'streamable-http',
+          startedAt: NOW,
+          lastActiveAt: NOW,
+          leaseUntil: FUTURE,
+        });
+      }
+      await runtimeStore.registerPresence({
+        sessionId: 'expired-session-1',
+        userId: USER_ID,
+        accountCorrelationId,
+        replicaId: 'replica-1',
+        transport: 'streamable-http',
+        startedAt: new Date('2029-12-01T00:00:00Z'),
+        lastActiveAt: new Date('2029-12-01T00:00:00Z'),
+        leaseUntil: new Date('2030-01-01T00:00:00Z'),
+      });
+      await runtimeStore.registerPresence({
+        sessionId: 'closing-session-1',
+        userId: USER_ID,
+        accountCorrelationId,
+        replicaId: 'replica-1',
+        transport: 'streamable-http',
+        startedAt: NOW,
+        lastActiveAt: NOW,
+        leaseUntil: FUTURE,
+      });
+      await runtimeStore.markPresenceClosing('closing-session-1', NOW);
+
+      const provider = createStoreBackedUsageProvider({ runtimeStore, now: () => NOW });
+      expect(await provider.getActiveSessionCount!(USER_ID)).toBe(2001);
+
+      const { app, authHeaders } = await buildConsoleHarness({ enforcer, runtimeStore });
+      const blocked = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/test-sessions/activate',
+        headers: authHeaders(true),
+        body: {},
+      });
+      expect(blocked.status).toBe(402);
+      expect(blocked.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'sessions',
+          limit: 2000,
+          current: 2001,
+          portalUrl: PORTAL_URL,
+        },
+      });
+    });
+
+    it('uses aggregate SQL COUNT(*) on PostgresRuntimeSessionControlStore and exhausts pages when custom stores omit countActivePresenceByUser', async () => {
+      // 1. PostgresRuntimeSessionControlStore.countActivePresenceByUser runs an uncapped COUNT(*) query.
+      const whereMock = jest.fn<() => Promise<Array<{ total: number }>>>().mockResolvedValue([{ total: 2001 }]);
+      const fromMock = jest.fn(() => ({ where: whereMock }));
+      const selectMock = jest.fn(() => ({ from: fromMock }));
+      const executeMock = jest.fn<() => Promise<unknown[]>>()
+        .mockResolvedValueOnce([{ currentUser: 'dollhouse_admin', canBypassRls: true }])
+        .mockResolvedValue([]);
+      const fakeDb = {
+        transaction: jest.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
+          callback({ execute: executeMock, select: selectMock })),
+      } as unknown as DatabaseInstance;
+
+      const pgStore = new PostgresRuntimeSessionControlStore(fakeDb);
+      const pgProvider = createStoreBackedUsageProvider({ runtimeStore: pgStore, now: () => NOW });
+      expect(await pgProvider.getActiveSessionCount!(USER_ID)).toBe(2001);
+      expect(selectMock).toHaveBeenCalledTimes(1);
+
+      // 2. Fallback pagination via listOperationalPresence when a custom test double omits countActivePresenceByUser.
+      const makePresence = (id: string): RuntimeSessionPresence => ({
+        sessionId: id,
+        userId: USER_ID,
+        accountCorrelationId: '018f3d47-73ae-7f10-a0de-0742618d4fb2',
+        replicaId: 'replica-1',
+        transport: 'streamable-http',
+        clientInfo: null,
+        startedAt: NOW,
+        lastActiveAt: NOW,
+        requestCount: 0,
+        errorCount: 0,
+        leaseUntil: FUTURE,
+        status: 'active',
+        closedAt: null,
+      });
+      const pages = [
+        Array.from({ length: 500 }, (_, i) => makePresence(`p1-${i}`)),
+        Array.from({ length: 500 }, (_, i) => makePresence(`p2-${i}`)),
+        Array.from({ length: 500 }, (_, i) => makePresence(`p3-${i}`)),
+        Array.from({ length: 500 }, (_, i) => makePresence(`p4-${i}`)),
+        [makePresence('p5-0')],
+      ];
+      let pageIdx = 0;
+      const paginatedDouble = {
+        listPresenceByUser: jest.fn(async () => {
+          throw new Error('should prefer paginated listOperationalPresence over capped listPresenceByUser');
+        }),
+        listOperationalPresence: jest.fn(async () => {
+          const items = pages[pageIdx] ?? [];
+          pageIdx += 1;
+          const last = items.at(-1);
+          const nextCursor = pageIdx < pages.length && last
+            ? { lastActiveAt: last.lastActiveAt, sessionId: last.sessionId }
+            : null;
+          return { items, nextCursor };
+        }),
+      } as unknown as IRuntimeSessionControlStore;
+
+      const paginatedProvider = createStoreBackedUsageProvider({ runtimeStore: paginatedDouble, now: () => NOW });
+      expect(await paginatedProvider.getActiveSessionCount!(USER_ID)).toBe(2001);
+      expect(paginatedDouble.listOperationalPresence).toHaveBeenCalledTimes(5);
     });
   });
 });

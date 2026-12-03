@@ -27,8 +27,9 @@ import {
 } from '../../platform/ConsoleSessionActivationBridgeState.js';
 import type { EntitlementDenyDecision, EntitlementErrorCode } from '../../../billing/EntitlementEnforcer.js';
 import {
-  estimatePortfolioElementPayloadBytes,
   measureConsoleQuotas,
+  serializedPortfolioElementByteLength,
+  withConsolePrincipalQuotaLock,
   type ConsoleEntitlementEnforcementOptions,
 } from '../../middleware/entitlementEnforcement.js';
 import type {
@@ -176,27 +177,36 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       await visitSequentially(files.values(), async file => {
         const parsed = await client.readElementFile(file);
         if (!parsed) return;
-        const existing = await this.options.portfolioStore.findByName(job.userId, type, parsed.canonicalName);
-        if (existing) {
-          await this.applyRemoteUpdate(job, type, existing, parsed, counters);
-          return;
-        }
-        const incomingBytes = estimatePortfolioElementPayloadBytes({
-          content: parsed.content,
-          metadata: parsed.metadata,
-        });
-        await this.assertImportEntitled(job.userId, 1, incomingBytes);
-        await this.options.portfolioStore.create({
-          userId: job.userId,
-          type,
-          name: parsed.name,
-          displayName: parsed.displayName,
-          metadata: parsed.metadata,
-          content: parsed.content,
-          tags: parsed.tags,
-          now: this.now(),
-        });
-        counters.pulled += 1;
+        await withConsolePrincipalQuotaLock(
+          this.options.entitlementEnforcement,
+          { userId: job.userId },
+          async () => {
+            const existing = await this.options.portfolioStore.findByName(job.userId, type, parsed.canonicalName);
+            if (existing) {
+              await this.applyRemoteUpdate(job, type, existing, parsed, counters);
+              return;
+            }
+            const incomingBytes = serializedPortfolioElementByteLength({
+              name: parsed.name,
+              displayName: parsed.displayName,
+              metadata: parsed.metadata,
+              content: parsed.content,
+              tags: parsed.tags,
+            }, type);
+            await this.assertImportEntitled(job.userId, 1, incomingBytes);
+            await this.options.portfolioStore.create({
+              userId: job.userId,
+              type,
+              name: parsed.name,
+              displayName: parsed.displayName,
+              metadata: parsed.metadata,
+              content: parsed.content,
+              tags: parsed.tags,
+              now: this.now(),
+            });
+            counters.pulled += 1;
+          },
+        );
       });
     });
   }
@@ -220,14 +230,20 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       counters.skipped += 1;
       return;
     }
-    const existingBytes = estimatePortfolioElementPayloadBytes({
-      content: existing.content,
+    const existingBytes = serializedPortfolioElementByteLength({
+      name: existing.name,
+      displayName: existing.displayName,
       metadata: existing.metadata,
-    });
-    const incomingBytes = estimatePortfolioElementPayloadBytes({
-      content: parsed.content,
+      content: existing.content,
+      tags: existing.tags,
+    }, type);
+    const incomingBytes = serializedPortfolioElementByteLength({
+      name: existing.name,
+      displayName: parsed.displayName,
       metadata: parsed.metadata,
-    });
+      content: parsed.content,
+      tags: parsed.tags,
+    }, type);
     await this.assertImportEntitled(job.userId, 0, incomingBytes - existingBytes);
     await this.options.portfolioStore.update({
       userId: job.userId,

@@ -3,6 +3,8 @@ import type { RequestHandler } from 'express';
 
 import {
   DEFAULT_HOSTED_PLAN_CATALOG,
+  DETERMINISTIC_GATEKEEPER,
+  principalKey,
   type PlanCatalog,
   type Principal,
 } from '../../billing/model.js';
@@ -27,12 +29,20 @@ import type {
   ConsoleRouteDefinition,
   ConsoleRouteEntitlementPolicy,
 } from '../platform/ConsolePlatformTypes.js';
-import type { IRuntimeSessionControlStore } from '../services/runtime/IRuntimeSessionControlStore.js';
+import type {
+  IRuntimeSessionControlStore,
+  RuntimeOperationalCursor,
+} from '../services/runtime/IRuntimeSessionControlStore.js';
 import {
   canonicalizePortfolioElementName,
   isConsolePortfolioElementType,
+  type ConsolePortfolioElementType,
   type IPortfolioElementStore,
 } from '../stores/IPortfolioElementStore.js';
+import {
+  rawContentFromInput,
+  type PortfolioElementRawContentInput,
+} from '../stores/ManagerBackedPortfolioElementStore.js';
 import { requireConsoleAuthentication } from './ConsoleAuthentication.js';
 
 export type { ConsoleQuotaDelta, ConsoleQuotaDeltaContext, ConsoleRouteEntitlementPolicy };
@@ -53,11 +63,95 @@ export interface ConsoleUsageProvider {
   ): Promise<number>;
 }
 
+export interface ConsoleQuotaAdmissionLock {
+  /**
+   * Serialize quota measurement + admission + underlying mutation for a single
+   * billing principal so concurrent requests with distinct Idempotency-Keys
+   * cannot both observe the same remaining slot and exceed plan limits.
+   */
+  withPrincipalLock<T>(principal: Principal, work: () => Promise<T>): Promise<T>;
+}
+
+const QUOTA_LOCK_NAMESPACE = 'billing:quota-admission:';
+
+/**
+ * In-process per-principal FIFO async mutex. Serializes concurrent quota-gated
+ * mutations for the same billing principal while allowing different principals
+ * to proceed in parallel without blocking one another.
+ */
+export class InProcessPrincipalQuotaLock implements ConsoleQuotaAdmissionLock {
+  private readonly tails = new Map<string, Promise<void>>();
+
+  async withPrincipalLock<T>(principal: Principal, work: () => Promise<T>): Promise<T> {
+    const key = principalKey(principal);
+    const previous = this.tails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const nextTail = previous.then(() => current);
+    this.tails.set(key, nextTail);
+
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+      if (this.tails.get(key) === nextTail) {
+        this.tails.delete(key);
+      }
+    }
+  }
+}
+
+/**
+ * Build a per-principal quota admission lock. Uses an in-process async mutex,
+ * and when a PostgreSQL database handle is available also acquires a
+ * transaction-scoped `pg_advisory_xact_lock` so concurrent replicas serialize
+ * quota admission and persistence atomically per billing principal.
+ */
+export function createPrincipalQuotaLock(database?: DatabaseInstance | null): ConsoleQuotaAdmissionLock {
+  const localLock = new InProcessPrincipalQuotaLock();
+  if (!database) {
+    return localLock;
+  }
+  return {
+    withPrincipalLock<T>(principal: Principal, work: () => Promise<T>): Promise<T> {
+      const lockKey = `${QUOTA_LOCK_NAMESPACE}${principalKey(principal)}`;
+      return localLock.withPrincipalLock(principal, () =>
+        database.transaction(async tx => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+          return await work();
+        }),
+      );
+    },
+  };
+}
+
+const DEFAULT_QUOTA_LOCKS = new WeakMap<EntitlementEnforcer, ConsoleQuotaAdmissionLock>();
+
+function resolveQuotaLock(options: ConsoleEntitlementEnforcementOptions): ConsoleQuotaAdmissionLock {
+  if (options.quotaLock) {
+    return options.quotaLock;
+  }
+  let lock = DEFAULT_QUOTA_LOCKS.get(options.enforcer);
+  if (!lock) {
+    lock = new InProcessPrincipalQuotaLock();
+    DEFAULT_QUOTA_LOCKS.set(options.enforcer, lock);
+  }
+  return lock;
+}
+
 export interface ConsoleEntitlementEnforcementOptions {
   readonly enforcer: EntitlementEnforcer;
   readonly usageProvider?: ConsoleUsageProvider;
   /** Optional principal resolver; defaults to `{ userId: auth.userId }`. */
   readonly resolvePrincipal?: (req: ConsoleRequest) => Principal;
+  /**
+   * Optional per-principal lock serializing quota measurement + mutation.
+   * Defaults to an in-process per-principal mutex scoped to `enforcer`.
+   */
+  readonly quotaLock?: ConsoleQuotaAdmissionLock;
 }
 
 const PASS_THROUGH: RequestHandler = (_request, _response, next): void => next();
@@ -148,6 +242,86 @@ export async function assertConsoleRouteEntitled(
   if (denial) {
     throw new ConsoleEntitlementDeniedError(denial);
   }
+}
+
+/**
+ * Execute a quota-gated or entitlement-gated route atomically with respect to
+ * other mutating writes for the same billing principal.
+ *
+ * When a route declares numeric quota deltas on a mutating write, both the
+ * entitlement/quota check and the underlying mutation run under the principal's
+ * quota admission lock so concurrent requests with distinct Idempotency-Keys
+ * cannot race past element or storage limits.
+ */
+export async function executeWithConsoleRouteEntitlement<T>(
+  route: ConsoleRouteDefinition,
+  req: ConsoleRequest,
+  options: ConsoleEntitlementEnforcementOptions | null | undefined,
+  execute: () => Promise<T>,
+): Promise<T> {
+  if (!options || !options.enforcer.isEnabled() || !route.entitlement) {
+    return execute();
+  }
+  const policy = route.entitlement;
+  const operation = policy.resolveOperation ? policy.resolveOperation(req) : policy.operation;
+  if (operation === 'deterministic_gatekeeper' || policy.resource === 'deterministic_gatekeeper') {
+    return execute();
+  }
+
+  const requiresQuotaSerialization = operation === 'write' && policy.resolveQuotaDeltas !== undefined;
+  if (!requiresQuotaSerialization) {
+    await assertConsoleRouteEntitled(route, req, options);
+    return execute();
+  }
+
+  const auth = requireConsoleAuthentication(req);
+  const principal = options.resolvePrincipal ? options.resolvePrincipal(req) : { userId: auth.userId };
+  const lock = resolveQuotaLock(options);
+
+  let enteredWork = false;
+  try {
+    return await lock.withPrincipalLock(principal, async () => {
+      enteredWork = true;
+      await assertConsoleRouteEntitled(route, req, options);
+      return execute();
+    });
+  } catch (error) {
+    if (!enteredWork) {
+      throw new ConsoleEntitlementDeniedError({
+        allowed: false,
+        status: 503,
+        payload: {
+          error: {
+            code: 'ENTITLEMENT_UNAVAILABLE',
+            module: policy.module,
+            resource: policy.resource ?? 'module_access',
+            limit: null,
+            current: null,
+            portalUrl: options.enforcer.getPortalUrl(),
+            message: 'Quota coordination is temporarily unavailable. Mutating writes are temporarily paused until billing state can be verified.',
+          },
+        },
+        gatekeeper: DETERMINISTIC_GATEKEEPER,
+      });
+    }
+    throw error;
+  }
+}
+
+/**
+ * Run a background/service quota admission + mutation step under the same
+ * per-principal lock used by console HTTP routes.
+ */
+export async function withConsolePrincipalQuotaLock<T>(
+  options: ConsoleEntitlementEnforcementOptions | null | undefined,
+  principal: Principal,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (!options || !options.enforcer.isEnabled()) {
+    return work();
+  }
+  const lock = resolveQuotaLock(options);
+  return lock.withPrincipalLock(principal, work);
 }
 
 /**
@@ -243,19 +417,45 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+
 /**
- * Estimate UTF-8 byte size of a portfolio element mutation request payload.
+ * Compute the exact UTF-8 byte length of the persisted `rawContent`
+ * representation written to `elements.raw_content` by
+ * `ManagerBackedPortfolioElementStore.rawContentFromInput()`.
  */
-export function estimatePortfolioElementPayloadBytes(body: unknown): number {
+export function serializedPortfolioElementByteLength(
+  input: PortfolioElementRawContentInput,
+  type: ConsolePortfolioElementType,
+): number {
+  return Buffer.byteLength(rawContentFromInput(input, type), 'utf8');
+}
+
+/**
+ * Estimate UTF-8 byte size of a portfolio element mutation request payload
+ * using the exact persisted `rawContent` representation (including element
+ * name, tags, YAML formatting, and frontmatter delimiters).
+ */
+export function estimatePortfolioElementPayloadBytes(body: unknown, type?: string): number {
   if (!isPlainObject(body)) return 0;
-  let total = 0;
-  if (typeof body.content === 'string') {
-    total += Buffer.byteLength(body.content, 'utf8');
-  }
-  if (isPlainObject(body.metadata)) {
-    total += Buffer.byteLength(JSON.stringify(body.metadata), 'utf8');
-  }
-  return total;
+  const resolvedType: ConsolePortfolioElementType =
+    typeof type === 'string' && isConsolePortfolioElementType(type) ? type : 'personas';
+  const name = typeof body.name === 'string' ? body.name : '';
+  const displayName =
+    typeof body.display_name === 'string'
+      ? body.display_name
+      : typeof body.displayName === 'string'
+        ? body.displayName
+        : null;
+  const metadata = isPlainObject(body.metadata) ? body.metadata : {};
+  const content = typeof body.content === 'string' ? body.content : '';
+  const tags = isStringArray(body.tags) ? body.tags : [];
+  return serializedPortfolioElementByteLength(
+    { name, displayName, metadata, content, tags },
+    resolvedType,
+  );
 }
 
 /**
@@ -305,10 +505,13 @@ async function computeStoreElementStorageBytes(
     const detail = await store.findByName(userId, item.type, item.canonicalName);
     store.assertOperationBinding?.();
     if (detail) {
-      total += estimatePortfolioElementPayloadBytes({
-        content: detail.content,
+      total += serializedPortfolioElementByteLength({
+        name: detail.name,
+        displayName: detail.displayName,
         metadata: detail.metadata,
-      });
+        content: detail.content,
+        tags: detail.tags,
+      }, detail.type);
     }
   }
   return total;
@@ -336,18 +539,87 @@ async function computePortfolioUpdateStorageDelta(
     return 0;
   }
 
-  const existingBytes = estimatePortfolioElementPayloadBytes({
-    content: existing.content,
+  const existingBytes = serializedPortfolioElementByteLength({
+    name: existing.name,
+    displayName: existing.displayName,
     metadata: existing.metadata,
-  });
+    content: existing.content,
+    tags: existing.tags,
+  }, type);
   const patch = isPlainObject(patchBody) ? patchBody : {};
+  let nextDisplayName = existing.displayName;
+  if (Object.hasOwn(patch, 'display_name')) {
+    if (patch.display_name === null) nextDisplayName = null;
+    else if (typeof patch.display_name === 'string') nextDisplayName = patch.display_name;
+  } else if (Object.hasOwn(patch, 'displayName')) {
+    if (patch.displayName === null) nextDisplayName = null;
+    else if (typeof patch.displayName === 'string') nextDisplayName = patch.displayName;
+  }
   const nextContent = typeof patch.content === 'string' ? patch.content : existing.content;
   const nextMetadata = isPlainObject(patch.metadata) ? patch.metadata : existing.metadata;
-  const replacementBytes = estimatePortfolioElementPayloadBytes({
-    content: nextContent,
+  const nextTags = isStringArray(patch.tags) ? patch.tags : existing.tags;
+  const replacementBytes = serializedPortfolioElementByteLength({
+    name: existing.name,
+    displayName: nextDisplayName,
     metadata: nextMetadata,
-  });
+    content: nextContent,
+    tags: nextTags,
+  }, type);
   return replacementBytes - existingBytes;
+}
+
+async function countActiveRuntimeSessions(
+  runtimeStore: IRuntimeSessionControlStore,
+  userId: string,
+  currentNow: Date,
+): Promise<number> {
+  if (typeof runtimeStore.countActivePresenceByUser === 'function') {
+    return runtimeStore.countActivePresenceByUser(userId, currentNow);
+  }
+  const currentTime = currentNow.getTime();
+  if (typeof runtimeStore.listOperationalPresence === 'function') {
+    let count = 0;
+    let after: RuntimeOperationalCursor | undefined;
+    for (;;) {
+      const page = await runtimeStore.listOperationalPresence({
+        userId,
+        status: 'active',
+        now: currentNow,
+        limit: SESSION_COUNT_QUERY_LIMIT,
+        after,
+      });
+      for (const session of page.items) {
+        if (
+          session.status === 'active'
+          && session.closedAt === null
+          && session.leaseUntil.getTime() > currentTime
+        ) {
+          count += 1;
+        }
+      }
+      if (!page.nextCursor || page.items.length === 0) {
+        break;
+      }
+      if (
+        after
+        && page.nextCursor.sessionId === after.sessionId
+        && page.nextCursor.lastActiveAt.getTime() === after.lastActiveAt.getTime()
+      ) {
+        throw new Error('Runtime operational presence pagination stalled without cursor progress');
+      }
+      after = page.nextCursor;
+    }
+    return count;
+  }
+  const sessions = await runtimeStore.listPresenceByUser(userId, {
+    limit: SESSION_COUNT_QUERY_LIMIT,
+    now: currentNow,
+  });
+  return sessions.filter(
+    session => session.status === 'active'
+      && session.closedAt === null
+      && session.leaseUntil.getTime() > currentTime,
+  ).length;
 }
 
 /**
@@ -391,15 +663,8 @@ export function createStoreBackedUsageProvider(
     } : {}),
     ...(getStorageBytes ? { getStorageBytes } : {}),
     ...(options.runtimeStore ? {
-      getActiveSessionCount: async (userId: string): Promise<number> => {
-        const currentTime = now().getTime();
-        const sessions = await options.runtimeStore!.listPresenceByUser(userId, { limit: SESSION_COUNT_QUERY_LIMIT });
-        return sessions.filter(
-          session => session.status === 'active'
-            && session.closedAt === null
-            && session.leaseUntil.getTime() > currentTime,
-        ).length;
-      },
+      getActiveSessionCount: (userId: string): Promise<number> =>
+        countActiveRuntimeSessions(options.runtimeStore!, userId, now()),
     } : {}),
   };
 }
@@ -487,5 +752,6 @@ export function resolveWebConsoleEntitlementEnforcement(
     database: input.database,
     now: input.options.now,
   });
-  return { enforcer, usageProvider };
+  const quotaLock = createPrincipalQuotaLock(input.database);
+  return { enforcer, usageProvider, quotaLock };
 }

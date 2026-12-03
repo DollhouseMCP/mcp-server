@@ -137,6 +137,23 @@ export class InMemoryRuntimeSessionControlStore implements IRuntimeSessionContro
       .map(item => cloneRuntimeSessionPresence(item));
   }
 
+  async countActivePresenceByUser(userId: string, now: Date = new Date()): Promise<number> {
+    await Promise.resolve();
+    assertUuid(userId, 'userId');
+    let count = 0;
+    for (const item of this.presence.values()) {
+      if (
+        item.userId === userId
+        && item.status === 'active'
+        && item.closedAt === null
+        && item.leaseUntil > now
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   async listOperationalPresence(query: RuntimeOperationalListQuery = {}): Promise<RuntimeOperationalPresencePage> {
     await Promise.resolve();
     const parsed = validateRuntimeOperationalListQuery(query);

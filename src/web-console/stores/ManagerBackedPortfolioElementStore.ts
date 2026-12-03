@@ -574,13 +574,18 @@ function validateGuardedMemoryTags(metadata: Readonly<Record<string, unknown>>):
   validatePortfolioElementTags(Object.hasOwn(metadata, 'tags') ? metadata.tags : []);
 }
 
-function rawContentFromInput(input: {
+export interface PortfolioElementRawContentInput {
   readonly name: string;
   readonly displayName: string | null;
   readonly metadata: Readonly<Record<string, unknown>>;
   readonly content: string;
   readonly tags: readonly string[];
-}, type: ConsolePortfolioElementType): string {
+}
+
+export function rawContentFromInput(
+  input: PortfolioElementRawContentInput,
+  type: ConsolePortfolioElementType,
+): string {
   // Memories are pure YAML (entries + config), NOT markdown-with-frontmatter.
   // Wrapping them in `---` frontmatter (as the other types use) buries the
   // entries in the body where MemoryManager never parses them, so emit a single

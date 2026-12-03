@@ -169,6 +169,11 @@ export interface IRuntimeSessionControlStore {
   sweepStalePresence(before?: Date): Promise<number>;
   findPresence(sessionId: string, now?: Date): Promise<RuntimeSessionPresence | null>;
   listPresenceByUser(userId: string, query?: RuntimeSessionListQuery): Promise<RuntimeSessionPresence[]>;
+  /**
+   * Count all active, unclosed, unexpired sessions for a user without applying
+   * a page/listing limit.
+   */
+  countActivePresenceByUser?(userId: string, now?: Date): Promise<number>;
   listOperationalPresence(query?: RuntimeOperationalListQuery): Promise<RuntimeOperationalPresencePage>;
   createTerminationCommand(input: RuntimeTerminationCommandInput): Promise<RuntimeTerminationCommand>;
   listPendingCommandsForReplica(

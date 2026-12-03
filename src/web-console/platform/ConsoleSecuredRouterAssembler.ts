@@ -7,7 +7,6 @@ import { ConsoleAdminAuditExecutionError } from '../stores/ConsoleStoreValidatio
 import type { IAdminAuditWriter } from '../audit/IAdminAuditWriter.js';
 import type { IConsoleIdentityResolver } from '../identity/IConsoleIdentityResolver.js';
 import {
-  assertConsoleRouteEntitled,
   createConsoleAuthenticationMiddleware,
   createConsoleAuthorizationMiddleware,
   createConsoleCsrfProtectionMiddleware,
@@ -15,6 +14,7 @@ import {
   createConsoleRateLimitMiddleware,
   createConsoleSecurityHeadersMiddleware,
   executeWithConsoleIdempotency,
+  executeWithConsoleRouteEntitlement,
   isConsoleEntitlementDeniedError,
   writeConsoleAdminAudit,
   type ConsoleEntitlementEnforcementOptions,
@@ -232,12 +232,16 @@ function createSecuredHandler(
           route,
           req,
           options.idempotencyStore,
-          async () => {
+          () =>
             // Check hosted entitlements inside the newly-claimed execution path
-            // so completed idempotent requests replay without re-checking quotas.
-            await assertConsoleRouteEntitled(route, req, options.entitlementEnforcement);
-            return executeAuditedConsoleRoute(route, req, options, occurredAt);
-          },
+            // so completed idempotent requests replay without re-checking quotas,
+            // and serialize quota admission with mutation per billing principal.
+            executeWithConsoleRouteEntitlement(
+              route,
+              req,
+              options.entitlementEnforcement,
+              () => executeAuditedConsoleRoute(route, req, options, occurredAt),
+            ),
           occurredAt,
         );
         if (execution.interceptedAuditResult) {
