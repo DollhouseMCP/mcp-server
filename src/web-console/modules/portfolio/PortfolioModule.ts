@@ -162,10 +162,17 @@ function writeRoutes(service: PortfolioService): ConsoleModuleDescriptor['routes
         module: 'dollhouse',
         operation: 'write',
         resource: 'storage_bytes',
-        resolveQuotaDeltas: () => [
-          { resource: 'elements', delta: 0 },
-          { resource: 'storage_bytes', delta: 0 },
-        ],
+        resolveQuotaDeltas: async (req, context) => {
+          const type = typeof req.params.type === 'string' ? req.params.type : '';
+          const name = typeof req.params.name === 'string' ? req.params.name : '';
+          const storageDelta = context?.resolvePortfolioElementUpdateDelta
+            ? await context.resolvePortfolioElementUpdateDelta(type, name, req.body)
+            : estimatePortfolioElementPayloadBytes(req.body);
+          return [
+            { resource: 'elements', delta: 0 },
+            { resource: 'storage_bytes', delta: storageDelta },
+          ];
+        },
       },
       privacyProjector: projectPortfolioElementDetail,
       pathParamValueNormalization: { name: 'nfc' },

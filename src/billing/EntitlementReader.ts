@@ -47,6 +47,10 @@ export class EntitlementReader {
 }
 
 /** Select before constructing any hosted store; local/file mode never opens a pool. */
-export function createEntitlementReader(mode: 'file' | 'postgres', store: () => EntitlementStore): LocalEntitlements | EntitlementReader {
-  return mode === 'file' ? new LocalEntitlements() : new EntitlementReader(store());
+export function createEntitlementReader(
+  mode: 'file' | 'postgres',
+  store: () => EntitlementStore,
+  clock?: () => Date,
+): LocalEntitlements | EntitlementReader {
+  return mode === 'file' ? new LocalEntitlements() : new EntitlementReader(store(), clock);
 }

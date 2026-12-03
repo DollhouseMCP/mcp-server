@@ -37,7 +37,8 @@ export type WebConsoleHttpBootstrapEnv = Pick<
   | 'DOLLHOUSE_INTEGRATION_GITHUB_CLIENT_ID'
   | 'DOLLHOUSE_INTEGRATION_GITHUB_CLIENT_SECRET'
   | 'DOLLHOUSE_INTEGRATION_DESCRIPTOR_SEED_DIR'
-> & Partial<PrivateBetaOnboardingEnv>;
+> & Partial<PrivateBetaOnboardingEnv>
+  & Partial<Pick<Env, 'DOLLHOUSE_BILLING_ENABLED' | 'DOLLHOUSE_BILLING_PORTAL_URL'>>;
 
 export async function bootstrapWebConsoleHttpApiV1(
   container: DiContainerFacade,
@@ -81,6 +82,8 @@ export function resolveWebConsoleHttpBootstrapOptions(
     enablePortfolioWriteRoutes: sourceEnv.DOLLHOUSE_WEB_CONSOLE_PORTFOLIO_WRITE_ROUTES_ENABLED,
     enableCollectionRoutes: sourceEnv.DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED,
     enableAccountAllowlistRoutes: sourceEnv.DOLLHOUSE_WEB_CONSOLE_ALLOWLIST_ROUTES_ENABLED,
+    billingEnabled: sourceEnv.DOLLHOUSE_BILLING_ENABLED ?? false,
+    ...(sourceEnv.DOLLHOUSE_BILLING_PORTAL_URL ? { billingPortalUrl: sourceEnv.DOLLHOUSE_BILLING_PORTAL_URL } : {}),
     canaryIntervalMs: sourceEnv.DOLLHOUSE_WEB_CONSOLE_CANARY_INTERVAL_MINUTES * 60_000,
     requireExplicitProductionAdapterMetadata: true,
     productionDatabaseVerification: resolveWebConsoleProductionDatabaseVerificationFromEnv(sourceEnv),

@@ -25,7 +25,11 @@ import type { IAdminAuditWriter } from './audit/IAdminAuditWriter.js';
 import type { IConsoleIdentityResolver } from './identity/IConsoleIdentityResolver.js';
 import { ConsoleModuleRegistry } from './platform/ConsoleModuleRegistry.js';
 import { assembleSecuredConsoleRouter } from './platform/ConsoleSecuredRouterAssembler.js';
-import type { ConsoleEntitlementEnforcementOptions } from './middleware/entitlementEnforcement.js';
+import {
+  resolveWebConsoleEntitlementEnforcement,
+  type ConsoleEntitlementEnforcementOptions,
+} from './middleware/entitlementEnforcement.js';
+import type { PlanCatalog } from '../billing/model.js';
 import type { IConsoleSessionStore } from './stores/IConsoleSessionStore.js';
 import { InMemoryConsoleSessionStore } from './stores/InMemoryConsoleSessionStore.js';
 import type { IIdempotencyStore } from './stores/IIdempotencyStore.js';
@@ -359,6 +363,9 @@ export interface WebConsoleRegistrarOptions {
   readonly operatorConfigStore?: IOperatorConfigStore | null;
   readonly signingKeyStore?: ISigningKeyStore | null;
   readonly authPolicyStore?: IConsoleAuthPolicyStore | null;
+  readonly billingEnabled?: boolean;
+  readonly billingPortalUrl?: string;
+  readonly billingPlanCatalog?: PlanCatalog;
   readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly adminAuditQuery?: IAdminAuditQuery | null;
   readonly approvalAuditQuery?: IApprovalAuditQuery | null;
@@ -918,6 +925,15 @@ export class WebConsoleRegistrar {
         authPolicyStore,
       },
     });
+    const entitlementEnforcement = resolveWebConsoleEntitlementEnforcement({
+      options: this.options,
+      container,
+      activationProfile,
+      storageBackend,
+      database,
+      portfolioStore: stores.portfolioStore,
+      runtimeStore: stores.runtimeSessionControlStore,
+    });
     const apiV1Mount = createApiV1Mount({
       memoryUpgradeLifecycle: this.resolveMemoryUpgradeLifecycle(container),
       activationProfile,
@@ -933,6 +949,7 @@ export class WebConsoleRegistrar {
       authPolicyStore,
       protectedCorrelationRateLimiter,
       collectionFetchRateLimiter,
+      entitlementEnforcement,
       apiV1MountState,
       userContext: resolveConsoleUserContext(container),
     });
@@ -1289,6 +1306,8 @@ function createApiV1MountState(): Pick<WebConsoleApiV1Mount, 'mounted' | 'markMo
   };
 }
 
+export { resolveWebConsoleEntitlementEnforcement };
+
 function createApiV1Mount(options: {
   readonly memoryUpgradeLifecycle?: import('../lifecycle/MemoryUpgradeLifecycle.js').MemoryUpgradeLifecycle;
   readonly activationProfile: WebConsoleActivationProfile;
@@ -1304,6 +1323,7 @@ function createApiV1Mount(options: {
   readonly authPolicyStore: IConsoleAuthPolicyStore;
   readonly protectedCorrelationRateLimiter: ConsoleProtectedCorrelationRateLimiter | null;
   readonly collectionFetchRateLimiter: ConsoleCollectionFetchRateLimiter | null;
+  readonly entitlementEnforcement: ConsoleEntitlementEnforcementOptions | null;
   readonly apiV1MountState: Pick<WebConsoleApiV1Mount, 'mounted' | 'markMounted'>;
   readonly userContext: ReturnType<typeof resolveConsoleUserContext>;
 }): WebConsoleApiV1Mount | null {
@@ -1324,7 +1344,7 @@ function createApiV1Mount(options: {
     authPolicyStore: options.authPolicyStore,
     protectedCorrelationRateLimiter: options.protectedCorrelationRateLimiter,
     collectionFetchRateLimiter: options.collectionFetchRateLimiter,
-    entitlementEnforcement: options.options.entitlementEnforcement,
+    entitlementEnforcement: options.entitlementEnforcement,
     idleTimeoutMs: options.options.consoleSessionIdleTimeoutMs ?? 30 * 60 * 1000,
     now: options.options.now,
     reportInternalError: options.options.reportApiV1InternalError,

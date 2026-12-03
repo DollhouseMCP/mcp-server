@@ -160,13 +160,25 @@ export interface ConsoleQuotaDelta {
   readonly delta: number;
 }
 
+export interface ConsoleQuotaDeltaContext {
+  readonly userId: string;
+  readonly resolvePortfolioElementUpdateDelta?: (
+    type: string,
+    name: string,
+    patchBody: unknown,
+  ) => Promise<number>;
+}
+
 export interface ConsoleRouteEntitlementPolicy {
   readonly module: Module;
   readonly operation: EntitlementOperation;
   readonly resource?: QuotaResource;
   readonly requirePaidModule?: boolean;
   readonly resolveOperation?: (req: ConsoleRequest) => EntitlementOperation;
-  readonly resolveQuotaDeltas?: (req: ConsoleRequest) => readonly ConsoleQuotaDelta[];
+  readonly resolveQuotaDeltas?: (
+    req: ConsoleRequest,
+    context?: ConsoleQuotaDeltaContext,
+  ) => readonly ConsoleQuotaDelta[] | Promise<readonly ConsoleQuotaDelta[]>;
 }
 
 export interface ConsoleRouteDefinition {

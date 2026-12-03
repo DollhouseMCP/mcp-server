@@ -23,8 +23,11 @@ import {
   createStoreBackedUsageProvider,
   estimatePortfolioElementPayloadBytes,
   isPortfolioExportSyncRequest,
+  resolveWebConsoleEntitlementEnforcement,
   type ConsoleUsageProvider,
 } from '../../../../src/web-console/middleware/entitlementEnforcement.js';
+import type { DiContainerFacade } from '../../../../src/di/DiContainerFacade.js';
+import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import { CONSOLE_CSRF_COOKIE, CONSOLE_SESSION_COOKIE } from '../../../../src/web-console/middleware/ConsoleCookies.js';
 import { ConsoleModuleRegistry } from '../../../../src/web-console/platform/ConsoleModuleRegistry.js';
 import { assembleSecuredConsoleRouter } from '../../../../src/web-console/platform/ConsoleSecuredRouterAssembler.js';
@@ -168,7 +171,7 @@ function decodeChunked(raw: string): string {
 
 async function buildConsoleHarness(options: {
   enforcer: EntitlementEnforcer;
-  usageProvider?: ConsoleUsageProvider;
+  usageProvider?: ConsoleUsageProvider | null;
   seedElementCount?: number;
 }) {
   const opaqueValues = new HmacConsoleOpaqueValueService(Buffer.alloc(32, 11));
@@ -296,11 +299,13 @@ async function buildConsoleHarness(options: {
     userAgent: 'test-agent',
   });
 
-  const usageProvider = options.usageProvider ?? createStoreBackedUsageProvider({
-    portfolioStore,
-    runtimeStore,
-    now: () => NOW,
-  });
+  const usageProvider = options.usageProvider === null
+    ? undefined
+    : (options.usageProvider ?? createStoreBackedUsageProvider({
+        portfolioStore,
+        runtimeStore,
+        now: () => NOW,
+      }));
 
   const app = express();
   app.use(assembleSecuredConsoleRouter(registry, {
@@ -639,5 +644,359 @@ describe('web-console entitlementEnforcement middleware', () => {
     expect(isPortfolioExportSyncRequest({ direction: 'pull' })).toBe(false);
     expect(isPortfolioExportSyncRequest({ direction: 'bidirectional' })).toBe(false);
     expect(isPortfolioExportSyncRequest(null)).toBe(false);
+  });
+
+  describe('P1 regression: fail closed when required usage measurements are missing', () => {
+    it('fails closed with HTTP 503 when usageProvider is omitted on a quota-enforced write', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      const { app, authHeaders } = await buildConsoleHarness({
+        enforcer,
+        usageProvider: null,
+      });
+
+      const res = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: { name: 'missing-provider', metadata: { description: 'desc' }, content: 'hello' },
+      });
+      expect(res.status).toBe(503);
+      expect(res.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_UNAVAILABLE',
+          module: 'dollhouse',
+          resource: 'elements',
+          portalUrl: PORTAL_URL,
+        },
+      });
+    });
+
+    it('fails closed with HTTP 503 when a partial usageProvider omits getStorageBytes', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      const partialProvider: ConsoleUsageProvider = {
+        getElementCount: async () => 0,
+        // getStorageBytes intentionally omitted
+      };
+      const { app, authHeaders } = await buildConsoleHarness({
+        enforcer,
+        usageProvider: partialProvider,
+      });
+
+      const res = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: { name: 'partial-provider', metadata: { description: 'desc' }, content: 'hello' },
+      });
+      expect(res.status).toBe(503);
+      expect(res.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_UNAVAILABLE',
+          module: 'dollhouse',
+          portalUrl: PORTAL_URL,
+        },
+      });
+    });
+
+    it('measures storage bytes from the canonical elements table when database is supplied', async () => {
+      const whereMock = jest.fn<() => Promise<Array<{ totalBytes: number }>>>()
+        .mockResolvedValue([{ totalBytes: 420 }]);
+      const fromMock = jest.fn(() => ({ where: whereMock }));
+      const selectMock = jest.fn(() => ({ from: fromMock }));
+      const executeMock = jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]);
+      const fakeDb = {
+        transaction: jest.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
+          callback({ execute: executeMock, select: selectMock })),
+      } as unknown as DatabaseInstance;
+
+      const provider = createStoreBackedUsageProvider({ database: fakeDb });
+      expect(provider.getStorageBytes).toBeDefined();
+      expect(await provider.getStorageBytes!(USER_ID)).toBe(420);
+      expect(selectMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('P1 regression: PATCH element update enforces net storage growth', () => {
+    it('blocks PATCH updates that expand an element past maxStorageBytes and allows in-limit or shrinking updates', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      // Free storage limit is 500 bytes. Create a small element first (~26 bytes).
+      const { app, authHeaders, portfolioStore } = await buildConsoleHarness({ enforcer });
+
+      const created = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: { name: 'tiny-persona', metadata: { description: 'tiny' }, content: 'hi' },
+      });
+      expect(created.status).toBe(201);
+      expect(created.etag).toBeDefined();
+
+      // Expanding via PATCH beyond 500 bytes -> HTTP 402 ENTITLEMENT_LIMIT_EXCEEDED!
+      const blockedExpand = await sendRequest(app, {
+        method: 'PATCH',
+        path: '/api/v1/me/portfolio/elements/personas/tiny-persona',
+        headers: {
+          ...authHeaders(true),
+          'If-Match': created.etag ?? '',
+        },
+        body: { content: 'A'.repeat(600) },
+      });
+      expect(blockedExpand.status).toBe(402);
+      expect(blockedExpand.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'storage_bytes',
+          limit: 500,
+          portalUrl: PORTAL_URL,
+        },
+      });
+      // Confirm the store was NOT mutated by the rejected PATCH.
+      const unchanged = await portfolioStore.findByName(USER_ID, 'personas', 'tiny-persona');
+      expect(unchanged?.content).toBe('hi');
+
+      // Updating within the 500-byte budget (400 bytes) succeeds.
+      const allowedGrow = await sendRequest(app, {
+        method: 'PATCH',
+        path: '/api/v1/me/portfolio/elements/personas/tiny-persona',
+        headers: {
+          ...authHeaders(true),
+          'If-Match': created.etag ?? '',
+        },
+        body: { content: 'B'.repeat(400) },
+      });
+      expect(allowedGrow.status).toBe(200);
+
+      // Same-size update (net delta 0 at 422 / 500 bytes) succeeds with no false positive!
+      const sameSize = await sendRequest(app, {
+        method: 'PATCH',
+        path: '/api/v1/me/portfolio/elements/personas/tiny-persona',
+        headers: {
+          ...authHeaders(true),
+          'If-Match': allowedGrow.etag ?? '',
+        },
+        body: { content: 'C'.repeat(400) },
+      });
+      expect(sameSize.status).toBe(200);
+
+      // Growing further by +100 bytes (projected ~522 > 500) -> blocked!
+      const overAfterGrow = await sendRequest(app, {
+        method: 'PATCH',
+        path: '/api/v1/me/portfolio/elements/personas/tiny-persona',
+        headers: {
+          ...authHeaders(true),
+          'If-Match': sameSize.etag ?? '',
+        },
+        body: { content: 'D'.repeat(500) },
+      });
+      expect(overAfterGrow.status).toBe(402);
+      expect(overAfterGrow.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'storage_bytes',
+          limit: 500,
+          portalUrl: PORTAL_URL,
+        },
+      });
+
+      // Shrinking back to 50 bytes succeeds.
+      const shrink = await sendRequest(app, {
+        method: 'PATCH',
+        path: '/api/v1/me/portfolio/elements/personas/tiny-persona',
+        headers: {
+          ...authHeaders(true),
+          'If-Match': sameSize.etag ?? '',
+        },
+        body: { content: 'E'.repeat(50) },
+      });
+      expect(shrink.status).toBe(200);
+    });
+
+    it('blocks PATCH storage growth above Free limits during GraceReadOnly with MODULE_IN_GRACE_READ_ONLY', async () => {
+      const graceSnapshot = deriveSnapshot(
+        CATALOG,
+        [makeGrant({ modules: ['dollhouse'], endedAt: NOW })],
+        [],
+        NOW,
+      );
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(graceSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      const { app, authHeaders } = await buildConsoleHarness({ enforcer, seedElementCount: 1 });
+      const detail = await sendRequest(app, {
+        method: 'GET',
+        path: '/api/v1/me/portfolio/elements/personas/seed-persona-0',
+        headers: authHeaders(),
+      });
+      expect(detail.status).toBe(200);
+
+      const blockedGraceExpand = await sendRequest(app, {
+        method: 'PATCH',
+        path: '/api/v1/me/portfolio/elements/personas/seed-persona-0',
+        headers: {
+          ...authHeaders(true),
+          'If-Match': detail.etag ?? '',
+        },
+        body: { content: 'Z'.repeat(600) },
+      });
+      expect(blockedGraceExpand.status).toBe(402);
+      expect(blockedGraceExpand.body).toMatchObject({
+        error: {
+          code: 'MODULE_IN_GRACE_READ_ONLY',
+          module: 'dollhouse',
+          resource: 'storage_bytes',
+          limit: 500,
+          portalUrl: PORTAL_URL,
+        },
+      });
+    });
+  });
+
+  describe('P1 regression: hosted bootstrap constructs enforcer and usageProvider automatically', () => {
+    function makeContainer(values: Record<string, unknown> = {}): DiContainerFacade {
+      const map = new Map(Object.entries(values));
+      return {
+        register(name, factory) { map.set(name, factory()); },
+        resolve<T>(name: string): T {
+          if (!map.has(name)) throw new Error(`Missing service: ${name}`);
+          return map.get(name) as T;
+        },
+        hasRegistration(name: string): boolean { return map.has(name); },
+      };
+    }
+
+    it('returns null when billing is disabled, uses LocalEntitlements in local mode, and wires hosted enforcement when enabled', async () => {
+      const portfolioStore = new InMemoryPortfolioElementStore();
+      const runtimeStore = new InMemoryRuntimeSessionControlStore();
+
+      // 1. DOLLHOUSE_BILLING_ENABLED=false -> clean pass-through (null)
+      expect(resolveWebConsoleEntitlementEnforcement({
+        options: { billingEnabled: false },
+        container: makeContainer(),
+        activationProfile: 'shared-hosted',
+        storageBackend: 'postgres',
+        database: undefined,
+        portfolioStore,
+        runtimeStore,
+      })).toBeNull();
+
+      // 2. Local mode -> LocalEntitlements (unlimited, zero DB dependency)
+      const localResolved = resolveWebConsoleEntitlementEnforcement({
+        options: { billingEnabled: true, billingPortalUrl: PORTAL_URL },
+        container: makeContainer(),
+        activationProfile: 'development',
+        storageBackend: 'memory',
+        database: undefined,
+        portfolioStore,
+        runtimeStore,
+      });
+      expect(localResolved).not.toBeNull();
+      expect(await localResolved!.enforcer.check({
+        principal: { userId: USER_ID },
+        module: 'adapters',
+        operation: 'write',
+        resource: 'module_access',
+        requirePaidModule: true,
+      })).toMatchObject({ allowed: true, reason: 'local_mode' });
+
+      // 3. Hosted Postgres mode with BillingEntitlementStore -> enforces quotas & measures storage
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const digest = catalogDigest(CATALOG);
+      const store: EntitlementStore = {
+        policyDigest: digest,
+        version: async () => ({ version: 1, dirty: false, policyDigest: digest }),
+        snapshot: async () => freeSnapshot,
+      };
+      const hostedResolved = resolveWebConsoleEntitlementEnforcement({
+        options: { billingEnabled: true, billingPortalUrl: PORTAL_URL, now: () => NOW },
+        container: makeContainer({ BillingEntitlementStore: store }),
+        activationProfile: 'shared-hosted',
+        storageBackend: 'postgres',
+        database: undefined,
+        portfolioStore,
+        runtimeStore,
+      });
+      expect(hostedResolved).not.toBeNull();
+      expect(hostedResolved!.enforcer.isEnabled()).toBe(true);
+      expect(hostedResolved!.enforcer.getPortalUrl()).toBe(PORTAL_URL);
+      expect(hostedResolved!.usageProvider?.getElementCount).toBeDefined();
+      expect(hostedResolved!.usageProvider?.getStorageBytes).toBeDefined();
+      expect(hostedResolved!.usageProvider?.getActiveSessionCount).toBeDefined();
+      expect(hostedResolved!.usageProvider?.getPortfolioElementStorageDelta).toBeDefined();
+
+      // End-to-end check: seed 2 elements in portfolioStore and verify hosted enforcement blocks the 3rd!
+      for (let i = 0; i < 2; i++) {
+        await portfolioStore.create({
+          userId: USER_ID,
+          type: 'personas',
+          name: `bootstrap-seed-${i}`,
+          displayName: `Bootstrap Seed ${i}`,
+          metadata: { description: 'seed' },
+          content: 'seed',
+          tags: [],
+          now: NOW,
+        });
+      }
+      const { app, authHeaders } = await buildConsoleHarness({
+        enforcer: hostedResolved!.enforcer,
+        usageProvider: hostedResolved!.usageProvider,
+      });
+      const blocked = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: { name: 'bootstrap-over-limit', metadata: { description: 'd' }, content: 'x' },
+      });
+      expect(blocked.status).toBe(402);
+      expect(blocked.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'elements',
+          limit: 2,
+          current: 2,
+          portalUrl: PORTAL_URL,
+        },
+      });
+
+      // 4. Hosted Postgres mode with billing enabled but NO store/database -> fails closed (503)
+      const failClosedResolved = resolveWebConsoleEntitlementEnforcement({
+        options: { billingEnabled: true, billingPortalUrl: PORTAL_URL, now: () => NOW },
+        container: makeContainer(),
+        activationProfile: 'shared-hosted',
+        storageBackend: 'postgres',
+        database: undefined,
+        portfolioStore,
+        runtimeStore,
+      });
+      expect(await failClosedResolved!.enforcer.check({
+        principal: { userId: USER_ID },
+        module: 'dollhouse',
+        operation: 'write',
+        resource: 'elements',
+      })).toMatchObject({
+        allowed: false,
+        status: 503,
+        payload: { error: { code: 'ENTITLEMENT_UNAVAILABLE', portalUrl: PORTAL_URL } },
+      });
+    });
   });
 });

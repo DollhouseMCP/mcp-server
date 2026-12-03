@@ -218,4 +218,17 @@ describe('WebConsoleHttpBootstrap', () => {
       expect(warn).not.toHaveBeenCalled();
     });
   });
+
+  it('forwards DOLLHOUSE_BILLING_ENABLED and DOLLHOUSE_BILLING_PORTAL_URL to registrar options', () => {
+    expect(resolveWebConsoleHttpBootstrapOptions(env())?.billingEnabled).toBe(false);
+
+    const enabled = resolveWebConsoleHttpBootstrapOptions(env({
+      DOLLHOUSE_BILLING_ENABLED: true,
+      DOLLHOUSE_BILLING_PORTAL_URL: 'https://console.example.test/billing',
+    }));
+    expect(enabled).toMatchObject({
+      billingEnabled: true,
+      billingPortalUrl: 'https://console.example.test/billing',
+    });
+  });
 });
