@@ -120,8 +120,7 @@ interface ThresholdAlertContext {
   readonly occurredAt: Date;
 }
 
-function validateRequestedCredits(requested: number | undefined): number {
-  const credits = requested ?? 1;
+function validateRequestedCredits(credits = 1): number {
   if (!Number.isSafeInteger(credits) || credits < 1 || credits > MAX_CREDITS_CAP) {
     throw new Error('Invalid credit amount');
   }
