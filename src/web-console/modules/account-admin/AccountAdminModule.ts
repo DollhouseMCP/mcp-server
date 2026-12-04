@@ -17,7 +17,7 @@ import type { IAccountAdminMutationTransactionRunner } from './AccountAdminMutat
 import { AccountAdminAllowlistService } from './AccountAdminAllowlistService.js';
 import { AccountAdminBootstrapService } from './AccountAdminBootstrapService.js';
 import { AccountAdminCredentialRevocationService } from './AccountAdminCredentialRevocationService.js';
-import { AccountAdminDeletionService } from './AccountAdminDeletionService.js';
+import { AccountAdminDeletionService, type AccountDeletionBillingOptions } from './AccountAdminDeletionService.js';
 import { AccountAdminIdentityService } from './AccountAdminIdentityService.js';
 import {
   AccountAdminInviteService,
@@ -86,6 +86,7 @@ export interface AccountAdminModuleOptions {
   readonly runtimeTerminationAcknowledgementTimeoutMs?: number;
   readonly accountAdminMutationTransactionRunner: IAccountAdminMutationTransactionRunner;
   readonly integrationStore?: IUserIntegrationStore | null;
+  readonly billing?: AccountDeletionBillingOptions;
   readonly enableAccountAllowlistRoutes?: boolean;
   readonly now?: () => Date;
 }
@@ -128,6 +129,7 @@ export function createAccountAdminModule(options: AccountAdminModuleOptions): Co
     transactionRunner,
     runtimeTerminationService,
     integrationStore: options.integrationStore,
+    billing: options.billing,
     now: options.now,
   });
   const identityService = new AccountAdminIdentityService({

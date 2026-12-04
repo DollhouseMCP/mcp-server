@@ -9,7 +9,7 @@ import {
   cloneDate,
 } from './ConsoleStoreValidation.js';
 
-export type ConsoleLoginFlowKind = 'login' | 'step_up' | 'integration_link';
+export type ConsoleLoginFlowKind = 'login' | 'step_up' | 'integration_link' | 'reauth';
 
 /** Maximum time a one-time-consumed callback may remain in flight before cleanup. */
 export const CONSUMED_TRANSACTION_COMPLETION_LEASE_MS = 5 * 60 * 1000;
@@ -104,7 +104,9 @@ export function validateLoginTransaction(transaction: ConsoleLoginTransaction): 
     }
     assertCapability(transaction.requestedCapability, 'requestedCapability');
   } else if (transaction.requestedCapability) {
-    throw new ConsoleStoreValidationError('integration_link transaction cannot request an administrative capability');
+    throw new ConsoleStoreValidationError(
+      `${transaction.flowKind} transaction cannot request an administrative capability`,
+    );
   }
 }
 

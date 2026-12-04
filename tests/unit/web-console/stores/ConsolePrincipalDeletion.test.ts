@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 import { eq } from 'drizzle-orm';
 
+import { WouldOrphanAccountsAdminError } from '../../../../src/web-console/stores/IConsoleAccountAdminStore.js';
 import { deleteConsolePrincipalWithTx } from '../../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
 import {
   accountAllowlistEntries,
@@ -28,7 +29,12 @@ interface SelectNode {
 
 // A tx where the hard `DELETE FROM users` raises a 23503 FK violation unless hardDelete is set,
 // forcing the anonymize-tombstone branch. Both selects (users, auth_accounts) are served.
-function txMock({ hardDelete = false, transactionError }: { hardDelete?: boolean; transactionError?: unknown } = {}) {
+function txMock({ hardDelete = false, transactionError, executeRows }: {
+  hardDelete?: boolean;
+  transactionError?: unknown;
+  executeRows?: unknown[][];
+} = {}) {
+  let executeCall = 0;
   const deletes: { readonly table: unknown; readonly predicate: unknown }[] = [];
   const inserts: { readonly table: unknown; readonly values: unknown }[] = [];
   const from = (table: unknown): SelectNode => {
@@ -47,7 +53,7 @@ function txMock({ hardDelete = false, transactionError }: { hardDelete?: boolean
     return node;
   };
   const tx = {
-    execute: () => Promise.resolve([]),
+    execute: () => Promise.resolve(executeRows?.[executeCall++] ?? []),
     select: () => ({ from }),
     delete: (table: unknown) => ({
       where: (predicate: unknown) => {
@@ -118,5 +124,53 @@ describe('deleteConsolePrincipalWithTx', () => {
       deletedAt: DELETED_AT,
     }))
       .rejects.toMatchObject({ code: '40001' });
+  });
+
+  it('keeps plaintext allowlist deny tombstones by default (admin deletion)', async () => {
+    const { tx, inserts } = txMock();
+    await deleteConsolePrincipalWithTx(tx, { userId: USER_ID, deletedByUserId: ADMIN_ID, deletedAt: DELETED_AT });
+    expect(inserts.filter(entry => entry.table === accountAllowlistEntries)).toHaveLength(1);
+  });
+
+  it('writes NO plaintext allowlist deny tombstone when createAllowlistDenyTombstone is false (self-serve GDPR Art. 17)', async () => {
+    const { tx, deletes, inserts } = txMock();
+    await deleteConsolePrincipalWithTx(tx, {
+      userId: USER_ID,
+      deletedByUserId: USER_ID,
+      deletedAt: DELETED_AT,
+      createAllowlistDenyTombstone: false,
+    });
+    expect(inserts.filter(entry => entry.table === accountAllowlistEntries)).toEqual([]);
+    expect(deletes.map(d => d.table)).toContain(accountAllowlistEntries);
+  });
+
+  it('enforces the atomic last-admin guard for every deletion mode and deletes nothing when it trips', async () => {
+    const { tx, deletes } = txMock({
+      executeRows: [
+        [{ disabled_at: null, is_account_admin: true }],
+        [{ id: USER_ID }],
+      ],
+    });
+    await expect(deleteConsolePrincipalWithTx(tx, {
+      userId: USER_ID,
+      deletedByUserId: USER_ID,
+      deletedAt: DELETED_AT,
+    })).rejects.toThrow(WouldOrphanAccountsAdminError);
+    expect(deletes).toHaveLength(0);
+  });
+
+  it('allows deleting an account administrator when another enabled administrator remains', async () => {
+    const { tx } = txMock({
+      hardDelete: true,
+      executeRows: [
+        [{ disabled_at: null, is_account_admin: true }],
+        [{ id: USER_ID }, { id: ADMIN_ID }],
+      ],
+    });
+    await expect(deleteConsolePrincipalWithTx(tx, {
+      userId: USER_ID,
+      deletedByUserId: ADMIN_ID,
+      deletedAt: DELETED_AT,
+    })).resolves.toMatchObject({ outcome: 'deleted' });
   });
 });

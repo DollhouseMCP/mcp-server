@@ -47,6 +47,9 @@ export const CONSOLE_RATE_LIMIT_POLICIES = [
   // drive server-funded outbound GitHub fetches, so one session must not be
   // able to exhaust the shared upstream budget.
   'collection_fetch',
+  // Per-user budget on the full-portfolio export route: each call reads every
+  // element, so repeated calls must not be able to drive unbounded storage load.
+  'portfolio_export',
 ] as const;
 
 export type ConsoleCapability = typeof CONSOLE_CAPABILITIES[number];
@@ -299,7 +302,6 @@ export interface ConsoleRouteManifestEntry {
 export interface ConsoleRouteManifest {
   readonly apiVersion: 'v1';
   readonly routes: readonly ConsoleRouteManifestEntry[];
-  readonly billingEnabled?: boolean;
 }
 
 /**

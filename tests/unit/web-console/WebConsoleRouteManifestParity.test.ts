@@ -44,6 +44,7 @@ const CONTRACT_ROUTES = [
   'GET /api/v1/auth/me',
   'GET /api/v1/auth/step-up',
   'GET /api/v1/auth/step-up/callback',
+  'GET /api/v1/auth/reauth',
   'POST /api/v1/auth/step-down',
   'GET /api/v1/me/profile',
   'PATCH /api/v1/me/profile',

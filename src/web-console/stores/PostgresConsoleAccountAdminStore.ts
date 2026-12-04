@@ -26,8 +26,6 @@ import type {
   PrincipalAuthzVersionBumpInput,
   PrincipalDeletionInput,
   PrincipalDeletionOutcome,
-  PrincipalSoftDeletionInput,
-  PrincipalSoftDeletionOutcome,
   PrincipalDirectoryPage,
   PrincipalDirectoryQuery,
   PrincipalDisableInput,
@@ -53,7 +51,6 @@ import {
   validatePrincipalEnableInput,
   validatePrincipalAuthzVersionBumpInput,
   validatePrincipalDeletionInput,
-  validatePrincipalSoftDeletionInput,
   validatePrincipalProfileUpdateInput,
   validateRoleGrantInput,
   validateRoleRevokeInput,
@@ -217,11 +214,6 @@ export class PostgresConsoleAccountAdminStore implements IConsoleAccountAdminSto
   async deletePrincipal(input: PrincipalDeletionInput): Promise<PrincipalDeletionOutcome | null> {
     if (isInternalUserId(input.userId)) return null;
     return withSystemContext(this.db, tx => deleteConsolePrincipalWithTx(tx, input, this.memoryDeletionBoundary));
-  }
-
-  async softDeletePrincipal(input: PrincipalSoftDeletionInput): Promise<PrincipalSoftDeletionOutcome | null> {
-    if (isInternalUserId(input.userId)) return null;
-    return withSystemContext(this.db, tx => softDeleteConsolePrincipalWithTx(tx, input, this.memoryDeletionBoundary));
   }
 
   async listLinkedIdentities(userId: string): Promise<LinkedIdentity[]> {
@@ -460,6 +452,44 @@ export async function bumpConsolePrincipalAuthzVersionWithTx(
   } : null;
 }
 
+/**
+ * Locks the target and (when it is an enabled account administrator) every live account
+ * administrator, then refuses the delete if it would leave zero enabled administrators.
+ */
+async function assertNotLastAccountAdminWithTx(tx: DrizzleTx, userId: string): Promise<void> {
+  const targetRows: Array<{ disabled_at: Date | string | null; is_account_admin: boolean }> = await tx.execute(sql`
+    SELECT u.disabled_at,
+           EXISTS (
+             SELECT 1
+             FROM user_admin_roles r
+             WHERE r.user_id = u.id
+               AND r.revoked_at IS NULL
+               AND r.role IN ('admin', 'account_admin')
+           ) AS is_account_admin
+    FROM users u
+    WHERE u.id = ${userId}
+      AND u.deleted_at IS NULL
+    FOR UPDATE
+  `);
+  const target = targetRows[0];
+  if (!target?.is_account_admin || target.disabled_at !== null) return;
+  const liveAdmins: Array<Record<string, unknown>> = await tx.execute(sql`
+    SELECT u.id
+    FROM users u
+    WHERE u.disabled_at IS NULL
+      AND u.deleted_at IS NULL
+      AND EXISTS (
+        SELECT 1
+        FROM user_admin_roles r
+        WHERE r.user_id = u.id
+          AND r.revoked_at IS NULL
+          AND r.role IN ('admin', 'account_admin')
+      )
+    FOR UPDATE OF u
+  `);
+  if (liveAdmins.length <= 1) throw new WouldOrphanAccountsAdminError();
+}
+
 export async function deleteConsolePrincipalWithTx(
   tx: DrizzleTx,
   input: PrincipalDeletionInput,
@@ -470,6 +500,9 @@ export async function deleteConsolePrincipalWithTx(
   const existing = await tx.select({ id: users.id, email: users.email }).from(users)
     .where(and(eq(users.id, input.userId), isNull(users.deletedAt))).limit(1).for('update');
   if (existing.length === 0) return null;
+  // Atomic last-admin guard (shared by admin and self-serve deletion): serializes against a
+  // concurrent deletion of the only other account administrator.
+  await assertNotLastAccountAdminWithTx(tx, input.userId);
 
   // Everything below runs in the caller's single `withSystemContext` transaction, so any thrown
   // error (the FK violation on the hard delete, or any other DB failure) rolls back every delete
@@ -494,6 +527,7 @@ export async function deleteConsolePrincipalWithTx(
     // remote grant and runtime revocation happen first. Tombstone precedence
     // must reflect when deletion actually reaches its serialized DB phase.
     new Date(),
+    { createAllowlistDenyTombstone: input.createAllowlistDenyTombstone ?? true },
   );
 
   // Detach the account's own identity/credential/role surface first, so the
@@ -539,119 +573,6 @@ export async function deleteConsolePrincipalWithTx(
       authzVersion: rows[0] ? Number(rows[0].authzVersion) : null,
     };
   }
-}
-
-type SoftDeleteTargetRow = Record<string, unknown> & {
-  id: string;
-  email: string | null;
-  disabled_at: Date | string | null;
-  is_account_admin: boolean;
-};
-
-/**
- * Self-serve account deletion inside a single system-context transaction:
- * 1. Atomically locks the target principal (and live account admins when the
- *    target holds an account-admin role) to prevent leaving zero enabled
- *    account administrators.
- * 2. Purges non-cascade identity records, detached logins/factors/roles,
- *    invitation recipient data, and all user-scoped personal data via
- *    {@link purgeUserScopedData} (which executes registered billing purge hooks).
- * 3. Scrubs PII on the `users` tombstone row, sets `deleted_at` and
- *    `disabled_at` (with ISO-serialized `::timestamptz`), and bumps `authz_version`.
- */
-export async function softDeleteConsolePrincipalWithTx(
-  tx: DrizzleTx,
-  input: PrincipalSoftDeletionInput,
-  memoryDeletionBoundary?: DatabaseMemoryAccountDeletionBoundary,
-): Promise<PrincipalSoftDeletionOutcome | null> {
-  validatePrincipalSoftDeletionInput(input);
-  await memoryDeletionBoundary?.requireLegacyBeforeDelete(tx, input.userId);
-
-  const targetRows: SoftDeleteTargetRow[] = await tx.execute(sql`
-    SELECT u.id,
-           u.email,
-           u.disabled_at,
-           EXISTS (
-             SELECT 1
-             FROM user_admin_roles r
-             WHERE r.user_id = u.id
-               AND r.revoked_at IS NULL
-               AND r.role IN ('admin', 'account_admin')
-           ) AS is_account_admin
-    FROM users u
-    WHERE u.id = ${input.userId}
-      AND u.deleted_at IS NULL
-    FOR UPDATE
-  `);
-  const target = targetRows[0];
-  if (!target) return null;
-
-  if (target.is_account_admin && target.disabled_at === null) {
-    const liveAdmins: Array<Record<string, unknown>> = await tx.execute(sql`
-      SELECT u.id
-      FROM users u
-      WHERE u.disabled_at IS NULL
-        AND u.deleted_at IS NULL
-        AND EXISTS (
-          SELECT 1
-          FROM user_admin_roles r
-          WHERE r.user_id = u.id
-            AND r.revoked_at IS NULL
-            AND r.role IN ('admin', 'account_admin')
-        )
-      FOR UPDATE OF u
-    `);
-    if (liveAdmins.length <= 1) {
-      throw new WouldOrphanAccountsAdminError();
-    }
-  }
-
-  const accounts = await tx.select({
-    sub: authAccounts.sub,
-    provider: authAccounts.provider,
-    externalSub: authAccounts.externalSub,
-    email: authAccounts.email,
-    rawProfile: authAccounts.rawProfile,
-  }).from(authAccounts).where(eq(authAccounts.userId, input.userId));
-  await purgeNonCascadeUserIdentity(
-    tx,
-    collectDeletionIdentity(target.email ?? null, accounts),
-    input.userId,
-    new Date(),
-    { createAllowlistDenyTombstone: input.createAllowlistDenyTombstone ?? false },
-  );
-
-  await tx.delete(authAccounts).where(eq(authAccounts.userId, input.userId));
-  await tx.delete(accountFactors).where(eq(accountFactors.userId, input.userId));
-  await tx.delete(userAdminRoles).where(eq(userAdminRoles.userId, input.userId));
-  await purgeInvitationRecipientData(tx, input.userId);
-  await purgeUserScopedData(tx, input.userId);
-
-  // Raw SQL fragments over postgres-js do not serialize JS Date params; pass
-  // an ISO string explicitly cast to timestamptz (matching disableConsolePrincipalWithTx).
-  const deletedAtIso = input.deletedAt.toISOString();
-  const rows = await tx.update(users)
-    .set({
-      username: `deleted-${input.userId}`,
-      email: null,
-      displayName: null,
-      externalId: null,
-      deletedAt: input.deletedAt,
-      disabledAt: sql`COALESCE(${users.disabledAt}, ${deletedAtIso}::timestamptz)`,
-      authzVersion: sql`${users.authzVersion} + 1`,
-      updatedAt: input.deletedAt,
-    })
-    .where(and(eq(users.id, input.userId), isNull(users.deletedAt)))
-    .returning({
-      deletedAt: users.deletedAt,
-      authzVersion: users.authzVersion,
-    });
-  if (!rows[0]?.deletedAt) return null;
-  return {
-    userId: input.userId,
-    deletedAt: new Date(rows[0].deletedAt),
-    authzVersion: Number(rows[0].authzVersion),
-  };
 }
 
 export async function linkConsoleIdentityWithTx(

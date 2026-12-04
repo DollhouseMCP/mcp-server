@@ -1,6 +1,7 @@
-import { describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 
-import { ElementReadError } from '../../../../src/elements/base/ElementReadError.js';
+import { ElementUnreadableError } from '../../../../src/elements/base/ElementReadError.js';
+import { logger } from '../../../../src/utils/logger.js';
 import { createPortfolioModule } from '../../../../src/web-console/modules/portfolio/PortfolioModule.js';
 import { InMemoryPortfolioElementStore } from '../../../../src/web-console/stores/InMemoryPortfolioElementStore.js';
 import { InMemoryPortfolioSyncJobStore } from '../../../../src/web-console/stores/InMemoryPortfolioSyncJobStore.js';
@@ -60,6 +61,10 @@ function findExportRoute(routes: readonly ConsoleRouteDefinition[]): ConsoleRout
   return route;
 }
 
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
 describe('Portfolio export (GET /api/v1/me/portfolio/export)', () => {
   it('registers GET /api/v1/me/portfolio/export even when portfolio write routes are disabled', () => {
     const module = createPortfolioModule({
@@ -80,6 +85,7 @@ describe('Portfolio export (GET /api/v1/me/portfolio/export)', () => {
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'not_applicable',
+      rateLimit: 'portfolio_export',
     });
   });
 
@@ -210,7 +216,7 @@ describe('Portfolio export (GET /api/v1/me/portfolio/export)', () => {
             {
               reference: 'skills/corrupt-skill.md',
               elementName: 'corrupt-skill',
-              error: new ElementReadError('Corrupt YAML frontmatter'),
+              error: new ElementUnreadableError('Corrupt YAML frontmatter at /var/lib/dollhouse/portfolio/skills/corrupt-skill.md'),
             },
           ],
         };
@@ -238,7 +244,7 @@ describe('Portfolio export (GET /api/v1/me/portfolio/export)', () => {
         {
           reference: 'skills/corrupt-skill.md',
           name: 'corrupt-skill',
-          reason: 'Corrupt YAML frontmatter',
+          reason: 'invalid_content',
         },
       ],
     });
@@ -284,9 +290,170 @@ describe('Portfolio export (GET /api/v1/me/portfolio/export)', () => {
         {
           reference: 'skills/broken-skill',
           name: 'broken-skill',
-          reason: 'Invalid element payload',
+          reason: 'invalid_content',
         },
       ],
+    });
+  });
+
+  describe('failure reason codes (no raw storage error leakage)', () => {
+    const RAW_SECRET = 'ENOENT: no such file /srv/dollhouse/portfolio/u1/skills/x.md; SELECT * FROM portfolio_elements';
+
+    function storeFailingWith(error: unknown): IPortfolioElementStore {
+      const baseStore = new InMemoryPortfolioElementStore([
+        elementRecord({ type: 'skills', name: 'broken-skill', canonicalName: 'broken-skill' }),
+      ]);
+      return {
+        summarizeByUser: userId => baseStore.summarizeByUser(userId),
+        listByUser: (userId, filters) => baseStore.listByUser(userId, filters),
+        findByName: async () => { throw error; },
+        create: input => baseStore.create(input),
+        update: input => baseStore.update(input),
+        delete: input => baseStore.delete(input),
+      };
+    }
+
+    async function exportWith(error: unknown) {
+      const module = createPortfolioModule({
+        portfolioStore: storeFailingWith(error),
+        integrationStore: new InMemoryUserIntegrationStore(),
+        syncJobStore: new InMemoryPortfolioSyncJobStore(),
+        now: () => NOW,
+      });
+      return findExportRoute(module.routes).handler(authenticatedRequest());
+    }
+
+    it.each([
+      ['generic storage error', new Error(RAW_SECRET), 'read_failed'],
+      ['decode failure', new PortfolioElementUnreadableError(new Error(RAW_SECRET)), 'invalid_content'],
+      ['connection refused', Object.assign(new Error(RAW_SECRET), { code: 'ECONNREFUSED' }), 'storage_unavailable'],
+      ['postgres connection class', Object.assign(new Error(RAW_SECRET), { code: '08006' }), 'storage_unavailable'],
+      ['non-Error throw', RAW_SECRET, 'read_failed'],
+    ])('maps %s to reason "%s" and never returns the raw message', async (_label, error, reason) => {
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      const result = await exportWith(error);
+
+      expect(result.status).toBe(503);
+      expect(result.body).toMatchObject({
+        code: 'portfolio_export_incomplete',
+        failures: [{ reference: 'skills/broken-skill', name: 'broken-skill', reason }],
+      });
+      const serialized = JSON.stringify(result.body);
+      expect(serialized).not.toContain('/srv/dollhouse');
+      expect(serialized).not.toContain('SELECT');
+      expect(serialized).not.toContain('ENOENT');
+      // Raw detail is retained server-side only.
+      expect(warn).toHaveBeenCalledWith(
+        '[PortfolioExport] element could not be exported',
+        expect.objectContaining({ reason }),
+      );
+    });
+
+    it('reports not_found when an element disappears between listing and read', async () => {
+      jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      const baseStore = new InMemoryPortfolioElementStore([elementRecord()]);
+      const vanishing: IPortfolioElementStore = {
+        summarizeByUser: userId => baseStore.summarizeByUser(userId),
+        listByUser: (userId, filters) => baseStore.listByUser(userId, filters),
+        findByName: async () => null,
+        create: input => baseStore.create(input),
+        update: input => baseStore.update(input),
+        delete: input => baseStore.delete(input),
+      };
+      const module = createPortfolioModule({
+        portfolioStore: vanishing,
+        integrationStore: new InMemoryUserIntegrationStore(),
+        syncJobStore: new InMemoryPortfolioSyncJobStore(),
+        now: () => NOW,
+      });
+      const result = await findExportRoute(module.routes).handler(authenticatedRequest());
+      expect(result.status).toBe(503);
+      expect(result.body).toMatchObject({
+        failures: [{ reference: 'personas/architect-helper', reason: 'not_found' }],
+      });
+    });
+  });
+
+  describe('bounded concurrency and size cap', () => {
+    function manyElements(count: number, content = 'x'): ConsolePortfolioElementDetailRecord[] {
+      return Array.from({ length: count }, (_unused, index) => elementRecord({
+        name: `element-${index}`,
+        canonicalName: `element-${index}`,
+        content,
+      }));
+    }
+
+    function instrumentedStore(records: ConsolePortfolioElementDetailRecord[]) {
+      const baseStore = new InMemoryPortfolioElementStore(records);
+      const state = { inFlight: 0, maxInFlight: 0, reads: 0 };
+      const store: IPortfolioElementStore = {
+        summarizeByUser: userId => baseStore.summarizeByUser(userId),
+        listByUser: (userId, filters) => baseStore.listByUser(userId, filters),
+        findByName: async (userId, type, name) => {
+          state.inFlight += 1;
+          state.reads += 1;
+          state.maxInFlight = Math.max(state.maxInFlight, state.inFlight);
+          await new Promise(resolve => setImmediate(resolve));
+          try {
+            return await baseStore.findByName(userId, type, name);
+          } finally {
+            state.inFlight -= 1;
+          }
+        },
+        create: input => baseStore.create(input),
+        update: input => baseStore.update(input),
+        delete: input => baseStore.delete(input),
+      };
+      return { store, state };
+    }
+
+    it('never has more than 4 element reads in flight and preserves all elements', async () => {
+      const { store, state } = instrumentedStore(manyElements(25));
+      const module = createPortfolioModule({
+        portfolioStore: store,
+        integrationStore: new InMemoryUserIntegrationStore(),
+        syncJobStore: new InMemoryPortfolioSyncJobStore(),
+        now: () => NOW,
+      });
+      const result = await findExportRoute(module.routes).handler(authenticatedRequest());
+
+      expect(result.status).toBe(200);
+      expect((result.body as { total_elements: number }).total_elements).toBe(25);
+      expect(state.reads).toBe(25);
+      expect(state.maxInFlight).toBeGreaterThan(1);
+      expect(state.maxInFlight).toBeLessThanOrEqual(4);
+    });
+
+    it('fails closed with 413 portfolio_export_too_large once the size cap is crossed and stops reading', async () => {
+      const { store, state } = instrumentedStore(manyElements(40, 'y'.repeat(1000)));
+      const module = createPortfolioModule({
+        portfolioStore: store,
+        integrationStore: new InMemoryUserIntegrationStore(),
+        syncJobStore: new InMemoryPortfolioSyncJobStore(),
+        now: () => NOW,
+        exportLimits: { maxBytes: 5_000 },
+      });
+      const result = await findExportRoute(module.routes).handler(authenticatedRequest());
+
+      expect(result.status).toBe(413);
+      expect(result.headers).toEqual({ 'Cache-Control': 'no-store' });
+      expect(result.body).toMatchObject({ status: 413, code: 'portfolio_export_too_large' });
+      expect(JSON.stringify(result.body)).not.toContain('yyyy');
+      // Aborted early: it did not read the whole portfolio into memory.
+      expect(state.reads).toBeLessThan(40);
+    });
+
+    it('allows an export that is exactly within the cap', async () => {
+      const { store } = instrumentedStore(manyElements(3, 'z'));
+      const module = createPortfolioModule({
+        portfolioStore: store,
+        integrationStore: new InMemoryUserIntegrationStore(),
+        syncJobStore: new InMemoryPortfolioSyncJobStore(),
+        now: () => NOW,
+        exportLimits: { maxBytes: 10_000 },
+      });
+      const result = await findExportRoute(module.routes).handler(authenticatedRequest());
+      expect(result.status).toBe(200);
     });
   });
 });

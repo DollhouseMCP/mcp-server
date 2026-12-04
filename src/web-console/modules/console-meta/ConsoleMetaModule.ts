@@ -35,8 +35,6 @@ export interface RoleCatalogDto {
 export interface ConsoleMetaModuleOptions {
   /** Resolved lazily at request time, after every module has registered. */
   readonly getRouteManifest: () => ConsoleRouteManifest;
-  /** Whether hosted billing & plan surfaces are enabled (`DOLLHOUSE_BILLING_ENABLED`). */
-  readonly billingEnabled?: boolean;
 }
 
 export function createConsoleMetaModule(options: ConsoleMetaModuleOptions): ConsoleModuleDescriptor {
@@ -55,16 +53,7 @@ export function createConsoleMetaModule(options: ConsoleMetaModuleOptions): Cons
         privacyClass: 'self_private',
         idempotency: 'not_applicable',
         privacyProjector: projectRouteManifest,
-        handler: () => {
-          const manifest = options.getRouteManifest();
-          return Promise.resolve({
-            status: 200,
-            body: {
-              ...manifest,
-              billingEnabled: options.billingEnabled ?? manifest.billingEnabled ?? false,
-            },
-          });
-        },
+        handler: () => Promise.resolve({ status: 200, body: options.getRouteManifest() }),
       },
       {
         method: 'GET',
@@ -97,7 +86,6 @@ export function projectRouteManifest(value: unknown): ConsoleRouteManifest {
   return {
     apiVersion: 'v1',
     routes: (Array.isArray(manifest.routes) ? manifest.routes : []).map(projectManifestEntry),
-    billingEnabled: manifest.billingEnabled === true,
   };
 }
 

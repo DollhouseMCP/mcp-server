@@ -165,6 +165,10 @@ export function computeTrialDaysRemaining(endsAt, nowMs = Date.now()) {
   return Math.max(0, Math.ceil((target - nowMs) / 86_400_000));
 }
 
+// Hosted Stripe surfaces the console may ever redirect to. Anything else (including other
+// https hosts or look-alike subdomains such as checkout.stripe.com.evil.example) is refused.
+const STRIPE_REDIRECT_HOSTS = Object.freeze(['checkout.stripe.com', 'billing.stripe.com']);
+
 export function safeBillingRedirectUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || rawUrl.trim() === '') return null;
   let parsed;
@@ -173,9 +177,10 @@ export function safeBillingRedirectUrl(rawUrl) {
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
     return null;
   }
+  if (!STRIPE_REDIRECT_HOSTS.includes(parsed.hostname)) return null;
   return parsed.toString();
 }
 
@@ -239,15 +244,28 @@ export async function submitAccountDeletion({
   toast,
   onStatus,
   onDeleted,
+  navigateTo = url => { globalThis.location.href = url; },
+  reauthDelayMs = 1200,
 } = {}) {
   if (confirmValue !== 'DELETE') {
     const msg = 'Type DELETE in all caps to confirm account deletion.';
     onStatus?.(msg, 'error');
     return { ok: false, status: 400 };
   }
-  onStatus?.('Cancelling active subscriptions and deleting account…', 'info');
+  onStatus?.('Deleting your account and scheduling any subscription cancellation…', 'info');
   try {
     const res = await post('/me/account/delete', { body: { confirm: 'DELETE' } });
+    const reauth = reauthGuidance(res);
+    if (reauth) {
+      onStatus?.(reauth.message, 'error');
+      toast?.(reauth.message, 'warn');
+      // Step-up is routed by the shell's `dh:step-up-required` listener; a stale
+      // sign-in sends the user back through login, then they retry the deletion.
+      if (reauth.loginUrl) {
+        setTimeout(() => navigateTo(reauth.loginUrl), reauthDelayMs);
+      }
+      return { ok: false, status: res.status, reauthRequired: reauth.kind };
+    }
     if (res.status !== 200 || !res.body?.deleted) {
       const msg = extractErrorDetail(res, 'Account deletion failed. Your account has not been deleted.');
       onStatus?.(msg, 'error');
@@ -266,6 +284,35 @@ export async function submitAccountDeletion({
     toast?.(msg, 'error');
     return { ok: false, status: 0 };
   }
+}
+
+const REAUTH_RETURN_PATH = '/ui';
+
+/**
+ * Re-authentication guidance for the irreversible self-delete: a TOTP-enrolled user needs a fresh
+ * one-time-code confirmation (`step_up_required`); everyone else needs a recent sign-in
+ * (`recent_login_required`). Returns null for any other response.
+ */
+export function reauthGuidance(res) {
+  if (res?.status !== 401) return null;
+  if (res.problemCode === 'step_up_required') {
+    return {
+      kind: 'step_up',
+      message: 'Deleting your account needs a fresh one-time-code (TOTP) confirmation. Confirm with your authenticator when prompted, then try again.',
+      loginUrl: null,
+    };
+  }
+  if (res.problemCode === 'recent_login_required') {
+    const loginUrl = typeof res.body?.extensions?.login_url === 'string' && res.body.extensions.login_url.startsWith('/')
+      ? `${res.body.extensions.login_url}?return_to=${encodeURIComponent(REAUTH_RETURN_PATH)}`
+      : null;
+    return {
+      kind: 'recent_login',
+      message: 'Deleting your account needs a recent sign-in. You will be sent to sign in again; afterwards, return here and retry within a few minutes.',
+      loginUrl,
+    };
+  }
+  return null;
 }
 
 function extractErrorDetail(res, fallback) {
@@ -625,7 +672,7 @@ function renderAccountActions(canExport, canDelete) {
       ${canDelete ? `
         <form class="billing-card billing-danger-card" id="billing-delete-form" aria-labelledby="billing-delete-heading">
           <h3 id="billing-delete-heading">Delete Account</h3>
-          <p class="billing-note">Permanently close your account. Active subscriptions are cancelled first (deletion aborts if cancellation fails), your account is soft-deleted, and all active console sessions, OAuth grants, and local hook credentials are revoked immediately. Export your portfolio before continuing.</p>
+          <p class="billing-note">Permanently close your account. Your account is removed, any active subscription is queued for cancellation in the same step, and all active console sessions, OAuth grants, and local hook credentials are revoked. You will be asked to confirm with your authenticator code (or sign in again) first. Export your portfolio before continuing.</p>
           <div class="billing-field-row">
             <label class="billing-field">
               <span>Type <code>DELETE</code> to confirm</span>

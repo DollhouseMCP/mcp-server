@@ -5,6 +5,13 @@ import { isLoopbackHost } from '../auth/oauth/url.js';
 import { logger } from '../utils/logger.js';
 import type { DiContainerFacade } from '../di/DiContainerFacade.js';
 import type { AuthMethodId } from '../auth/embedded-as/AuthMethodFactory.js';
+import {
+  BILLING_SERVICE_NAMES,
+  BillingServiceRegistrar,
+  defaultReportBillingCleanupError,
+  resolveBillingConfigFromEnv,
+  type BillingEnv,
+} from '../di/registrars/BillingServiceRegistrar.js';
 import { WebConsoleRegistrar, type WebConsoleRegistrarOptions, type WebConsoleComposition } from './WebConsoleRegistrar.js';
 import { resolveWebConsoleProductionDatabaseVerificationFromEnv } from './WebConsoleProductionDatabaseReadiness.js';
 
@@ -13,6 +20,8 @@ const API_V1_MOUNT_REQUIRES_PUBLIC_BASE_URL =
   'DOLLHOUSE_WEB_CONSOLE_API_V1_ENABLED=true requires DOLLHOUSE_PUBLIC_BASE_URL';
 const API_V1_REPLACEMENT_REFUSES_LEGACY_WEB_CONSOLE =
   'DOLLHOUSE_WEB_CONSOLE_API_V1_ENABLED=true replaces the legacy web console API; set DOLLHOUSE_HTTP_WEB_CONSOLE=false so legacy /api routes are not exposed';
+
+export type BillingHttpEnv = Omit<BillingEnv, 'DOLLHOUSE_PUBLIC_BASE_URL'>;
 
 export type WebConsoleHttpBootstrapEnv = Pick<
   Env,
@@ -37,7 +46,7 @@ export type WebConsoleHttpBootstrapEnv = Pick<
   | 'DOLLHOUSE_INTEGRATION_GITHUB_CLIENT_ID'
   | 'DOLLHOUSE_INTEGRATION_GITHUB_CLIENT_SECRET'
   | 'DOLLHOUSE_INTEGRATION_DESCRIPTOR_SEED_DIR'
-> & Partial<Pick<Env, 'DOLLHOUSE_BILLING_ENABLED'>> & Partial<PrivateBetaOnboardingEnv>;
+> & Partial<PrivateBetaOnboardingEnv> & Partial<BillingHttpEnv>;
 
 export async function bootstrapWebConsoleHttpApiV1(
   container: DiContainerFacade,
@@ -45,6 +54,12 @@ export async function bootstrapWebConsoleHttpApiV1(
 ): Promise<WebConsoleComposition | null> {
   const options = resolveWebConsoleHttpBootstrapOptions(sourceEnv);
   if (!options) return null;
+  if (!container.hasRegistration(BILLING_SERVICE_NAMES.enabled)) {
+    await new BillingServiceRegistrar().bootstrapAndRegister(container, {
+      sourceEnv,
+      reportCleanupError: options.reportBillingCleanupError,
+    });
+  }
   return await new WebConsoleRegistrar(options).bootstrapAndRegister(container);
 }
 
@@ -68,6 +83,7 @@ export function resolveWebConsoleHttpBootstrapOptions(
         clientSecret: sourceEnv.DOLLHOUSE_INTEGRATION_GITHUB_CLIENT_SECRET,
       }
     : undefined;
+  const billing = resolveBillingConfigFromEnv(sourceEnv);
   return {
     onboardingConfiguration,
     activationProfile: 'shared-hosted',
@@ -81,7 +97,9 @@ export function resolveWebConsoleHttpBootstrapOptions(
     enablePortfolioWriteRoutes: sourceEnv.DOLLHOUSE_WEB_CONSOLE_PORTFOLIO_WRITE_ROUTES_ENABLED,
     enableCollectionRoutes: sourceEnv.DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED,
     enableAccountAllowlistRoutes: sourceEnv.DOLLHOUSE_WEB_CONSOLE_ALLOWLIST_ROUTES_ENABLED,
-    billingEnabled: sourceEnv.DOLLHOUSE_BILLING_ENABLED === true,
+    enableBillingRoutes: billing.enabled,
+    billingConfig: billing.config,
+    reportBillingCleanupError: defaultReportBillingCleanupError,
     canaryIntervalMs: sourceEnv.DOLLHOUSE_WEB_CONSOLE_CANARY_INTERVAL_MINUTES * 60_000,
     requireExplicitProductionAdapterMetadata: true,
     productionDatabaseVerification: resolveWebConsoleProductionDatabaseVerificationFromEnv(sourceEnv),

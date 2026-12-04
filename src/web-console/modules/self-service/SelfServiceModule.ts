@@ -1,4 +1,3 @@
-import type { AuditSink } from '../../../security/auditSink.js';
 import type { DatabaseMemoryAccountDeletionBoundary } from '../../../storage/DatabaseMemoryAccountDeletionBoundary.js';
 import type { IUserConfigStore } from '../../../storage/userConfig/IUserConfigStore.js';
 import type {
@@ -9,16 +8,25 @@ import type {
 import type { IOAuthGrantRevocationService } from '../../services/oauth/IConsoleOAuthGrantRevocationService.js';
 import type { IRuntimeSessionControlStore } from '../../services/runtime/IRuntimeSessionControlStore.js';
 import type { IConsoleAccountAdminStore } from '../../stores/IConsoleAccountAdminStore.js';
+import type { IConsoleFactorStore } from '../../stores/IConsoleFactorStore.js';
 import type { IConsoleSessionStore } from '../../stores/IConsoleSessionStore.js';
 import type { IUserIntegrationStore } from '../../stores/IUserIntegrationStore.js';
-import { AccountAdminRuntimeTerminationService } from '../account-admin/AccountAdminRuntimeTerminationService.js';
+import {
+  AccountAdminDeletionService,
+  type AccountDeletionBillingOptions,
+} from '../account-admin/AccountAdminDeletionService.js';
+import type { IAccountAdminMutationTransactionRunner } from '../account-admin/AccountAdminMutationTransaction.js';
+import {
+  AccountAdminRuntimeTerminationService,
+  type AccountAdminRuntimeTerminationService as RuntimeTerminationService,
+} from '../account-admin/AccountAdminRuntimeTerminationService.js';
 import type { HookStore } from '../hooks/HookTypes.js';
 import {
   SelfServiceAccountDeletionService,
-  type CancelActiveSubscriptionsHook,
-  type PurgeUserDataHook,
+  createHookCredentialRevoker,
   type RevokeHookCredentialsHook,
 } from './SelfServiceAccountDeletionService.js';
+import { SelfDeletionReauthGuard } from './SelfServiceDeletionReauth.js';
 import { SelfServiceProfileService } from './SelfServiceProfileService.js';
 import { SelfServiceSettingsService } from './SelfServiceSettingsService.js';
 import {
@@ -33,18 +41,21 @@ const SELF_CAPABILITY = 'console:self';
 export interface SelfServiceModuleOptions {
   readonly accountAdminStore: IConsoleAccountAdminStore;
   readonly userConfigStore: IUserConfigStore;
-  readonly memoryDeletionBoundary?: Pick<DatabaseMemoryAccountDeletionBoundary, 'checkBeforeAuthMutation'> | null;
-  readonly integrationStore?: Pick<IUserIntegrationStore, 'hasBlockingCredentialMaterial'> | null;
-  readonly sessionStore?: IConsoleSessionStore | null;
+  readonly memoryDeletionBoundary?: DatabaseMemoryAccountDeletionBoundary;
+  readonly integrationStore?: IUserIntegrationStore | null;
+  readonly sessionStore: IConsoleSessionStore;
   readonly oauthGrantRevocationService?: IOAuthGrantRevocationService | null;
   readonly runtimeSessionControlStore?: IRuntimeSessionControlStore | null;
   readonly runtimeTerminationAcknowledgementTimeoutMs?: number;
-  readonly runtimeTerminationService?: Pick<AccountAdminRuntimeTerminationService, 'terminatePrincipalSessions'> | null;
+  readonly runtimeTerminationService?: Pick<RuntimeTerminationService, 'terminatePrincipalSessions'> | null;
   readonly hookStore?: Pick<HookStore, 'list' | 'revoke' | 'revokeAllForUser'> | null;
   readonly revokeHookCredentials?: RevokeHookCredentialsHook | null;
-  readonly purgeUserData?: PurgeUserDataHook | null;
-  readonly securityAuditSink?: AuditSink | null;
-  readonly cancelActiveSubscriptions?: CancelActiveSubscriptionsHook | null;
+  /** The shared mutation transaction runner also used by administrator deletion. */
+  readonly accountAdminMutationTransactionRunner: IAccountAdminMutationTransactionRunner;
+  /** TOTP enrolment lookup used to pick the re-authentication requirement for self-delete. */
+  readonly factorStore?: Pick<IConsoleFactorStore, 'getTotpStatus'> | null;
+  /** Billing guarantees from the #3396 DI core (cancellation hook presence, required flag, drain). */
+  readonly billing?: AccountDeletionBillingOptions;
   readonly now?: () => Date;
 }
 
@@ -60,19 +71,26 @@ export function createSelfServiceModule(options: SelfServiceModuleOptions): Cons
       })
       : null
   );
-  const accountDeletionService = new SelfServiceAccountDeletionService({
+  const deletionPipeline = new AccountAdminDeletionService({
     accountAdminStore: options.accountAdminStore,
     memoryDeletionBoundary: options.memoryDeletionBoundary,
-    integrationStore: options.integrationStore,
     sessionStore: options.sessionStore,
-    oauthGrantRevocationService: options.oauthGrantRevocationService,
+    oauthGrantRevocationService: options.oauthGrantRevocationService ?? null,
+    transactionRunner: options.accountAdminMutationTransactionRunner,
     runtimeTerminationService,
-    hookStore: options.hookStore,
-    revokeHookCredentials: options.revokeHookCredentials,
-    purgeUserData: options.purgeUserData,
-    securityAuditSink: options.securityAuditSink,
-    cancelActiveSubscriptions: options.cancelActiveSubscriptions,
+    integrationStore: options.integrationStore,
+    billing: options.billing,
+    revokeHookCredentials: options.revokeHookCredentials ?? createHookCredentialRevoker(options.hookStore),
     now: options.now,
+  });
+  const accountDeletionService = new SelfServiceAccountDeletionService({
+    deletionService: deletionPipeline,
+    reauthGuard: new SelfDeletionReauthGuard({
+      factorStore: options.factorStore,
+      sessionStore: options.sessionStore,
+      now: options.now,
+    }),
+    billingCancellationScheduled: options.billing?.required === true,
   });
   const routes: ConsoleModuleDescriptor['routes'] = [
     {

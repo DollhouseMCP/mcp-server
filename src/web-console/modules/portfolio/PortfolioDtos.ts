@@ -65,6 +65,22 @@ export interface PortfolioExportDto {
   readonly elements: readonly PortfolioElementDetailDto[];
 }
 
+/** Fixed client-safe failure reasons; raw storage error text is never exposed. */
+export const PORTFOLIO_EXPORT_FAILURE_REASONS = [
+  'read_failed',
+  'not_found',
+  'invalid_content',
+  'storage_unavailable',
+] as const;
+
+export type PortfolioExportFailureReason = typeof PORTFOLIO_EXPORT_FAILURE_REASONS[number];
+
+export interface PortfolioExportFailureDto {
+  readonly reference?: string;
+  readonly name?: string;
+  readonly reason: PortfolioExportFailureReason;
+}
+
 export interface PortfolioSyncJobDto {
   readonly job_id: string;
   readonly status: PortfolioSyncJobRecord['status'];

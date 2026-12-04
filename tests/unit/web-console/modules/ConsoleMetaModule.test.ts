@@ -39,28 +39,8 @@ describe('ConsoleMetaModule', () => {
     }).routes.find(candidate => candidate.path === '/api/v1/me/manifest');
     expect(calls).toBe(0);
     const result = await route?.handler(FAKE_REQUEST);
-    expect(result).toEqual({ status: 200, body: { ...EMPTY_MANIFEST, billingEnabled: false } });
+    expect(result).toEqual({ status: 200, body: EMPTY_MANIFEST });
     expect(calls).toBe(1);
-  });
-
-  it('exposes billingEnabled in the manifest only when explicitly enabled', async () => {
-    const disabledRoute = createConsoleMetaModule({
-      getRouteManifest: () => EMPTY_MANIFEST,
-      billingEnabled: false,
-    }).routes.find(candidate => candidate.path === '/api/v1/me/manifest');
-    const enabledRoute = createConsoleMetaModule({
-      getRouteManifest: () => EMPTY_MANIFEST,
-      billingEnabled: true,
-    }).routes.find(candidate => candidate.path === '/api/v1/me/manifest');
-
-    await expect(disabledRoute?.handler(FAKE_REQUEST)).resolves.toEqual({
-      status: 200,
-      body: { ...EMPTY_MANIFEST, billingEnabled: false },
-    });
-    await expect(enabledRoute?.handler(FAKE_REQUEST)).resolves.toEqual({
-      status: 200,
-      body: { ...EMPTY_MANIFEST, billingEnabled: true },
-    });
   });
 
   it('serves the role/capability catalog with the role→capability grant map', async () => {
@@ -93,9 +73,6 @@ describe('ConsoleMetaModule', () => {
     });
     expect(projected.routes[0]).not.toHaveProperty('leaked_secret');
     expect(projected.routes[0]).toMatchObject({ moduleId: 'x', method: 'GET', path: '/api/v1/x' });
-    expect(projected.billingEnabled).toBe(false);
-    expect(projectRouteManifest({ apiVersion: 'v1', routes: [], billingEnabled: true }).billingEnabled).toBe(true);
-    expect(projectRouteManifest({ apiVersion: 'v1', routes: [], billingEnabled: 'yes' }).billingEnabled).toBe(false);
   });
 
   it('role-catalog projector re-derives from the server-owned constants, ignoring foreign input', () => {

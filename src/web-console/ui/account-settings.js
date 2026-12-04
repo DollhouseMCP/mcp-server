@@ -123,7 +123,7 @@ function accountPanel() {
         </section>
         <form class="account-settings-section" id="account-delete-form" hidden>
           <h3>Delete account</h3>
-          <p class="account-settings-note">Cancels active subscriptions first, soft-deletes your account, and revokes active sessions, OAuth grants, and local hook credentials.</p>
+          <p class="account-settings-note">Permanently removes your account, queues any active subscription for cancellation, and revokes active sessions, OAuth grants, and local hook credentials. You will be asked to re-confirm with your authenticator code (or sign in again).</p>
           <label class="portfolio-field"><span>Type DELETE to confirm</span><input id="account-delete-confirm" name="confirm" autocomplete="off" placeholder="DELETE"></label>
           <div class="account-settings-feedback" data-delete-feedback aria-live="polite"></div>
           <div class="account-settings-actions"><button class="btn btn-danger" id="account-delete-submit" type="submit" disabled>Delete account</button></div>

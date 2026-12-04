@@ -18,8 +18,6 @@ import type {
   PrincipalAuthzVersionBumpInput,
   PrincipalDeletionInput,
   PrincipalDeletionOutcome,
-  PrincipalSoftDeletionInput,
-  PrincipalSoftDeletionOutcome,
   PrincipalDirectoryCursor,
   PrincipalDirectoryPage,
   PrincipalDirectoryQuery,
@@ -46,7 +44,6 @@ import {
   validatePrincipalEnableInput,
   validatePrincipalAuthzVersionBumpInput,
   validatePrincipalDeletionInput,
-  validatePrincipalSoftDeletionInput,
   validatePrincipalProfileUpdateInput,
   validateRoleGrantInput,
   validateRoleRevokeInput,
@@ -56,7 +53,6 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
   private readonly principals = new Map<string, ConsolePrincipalSummary>();
   private readonly roles = new Map<string, ConsoleRoleAssignment>();
   private readonly identities = new Map<string, LinkedIdentity>();
-  private readonly softDeletedAt = new Map<string, Date>();
 
   constructor(
     initialPrincipals: readonly ConsolePrincipalSummary[] = [],
@@ -94,7 +90,7 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
     const limit = query.limit ?? 100;
     const search = query.search?.toLowerCase();
     const filtered = [...this.principals.values()]
-      .filter(principal => !isInternalUserId(principal.userId) && !this.softDeletedAt.has(principal.userId))
+      .filter(principal => !isInternalUserId(principal.userId))
       .map(principal => this.withCurrentRoles(principal))
       .filter(p => !query.sub || p.primarySub === query.sub)
       .filter(p => query.enabled === undefined || (p.disabledAt === null) === query.enabled)
@@ -129,7 +125,7 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
   async findPrincipal(userId: string): Promise<ConsolePrincipalSummary | null> {
     await Promise.resolve();
     assertUuid(userId, 'userId');
-    if (isInternalUserId(userId) || this.softDeletedAt.has(userId)) return null;
+    if (isInternalUserId(userId)) return null;
     const principal = this.principals.get(userId);
     return principal ? this.withCurrentRoles(principal) : null;
   }
@@ -138,9 +134,7 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
     await Promise.resolve();
     assertUuid(accountCorrelationId, 'accountCorrelationId');
     const principal = [...this.principals.values()]
-      .find(candidate => candidate.accountCorrelationId === accountCorrelationId
-        && !isInternalUserId(candidate.userId)
-        && !this.softDeletedAt.has(candidate.userId));
+      .find(candidate => candidate.accountCorrelationId === accountCorrelationId && !isInternalUserId(candidate.userId));
     return principal ? this.withCurrentRoles(principal) : null;
   }
 
@@ -194,7 +188,7 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
     await Promise.resolve();
     let count = 0;
     for (const principal of this.principals.values()) {
-      if (!this.softDeletedAt.has(principal.userId) && !principal.disabledAt && this.hasAccountsAdminRole(principal.userId)) count += 1;
+      if (!principal.disabledAt && this.hasAccountsAdminRole(principal.userId)) count += 1;
     }
     return count;
   }
@@ -264,60 +258,18 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
     validatePrincipalDeletionInput(input);
     const principal = this.principals.get(input.userId);
     if (!principal) return null;
+    // Parity with the Postgres atomic last-admin guard shared by admin and self-serve deletion.
+    if (!principal.disabledAt && this.hasAccountsAdminRole(input.userId) && this.countEnabledAccountsAdminsSync() <= 1) {
+      throw new WouldOrphanAccountsAdminError();
+    }
     // The in-memory backend models no FK graph, so a delete always fully
     // removes the principal and its role assignments. The drop-vs-tombstone
     // distinction is a Postgres-FK behavior, exercised by the integration tests.
     this.principals.delete(input.userId);
-    this.softDeletedAt.delete(input.userId);
     for (const [id, assignment] of this.roles) {
       if (assignment.userId === input.userId) this.roles.delete(id);
     }
     return { userId: input.userId, outcome: 'deleted', authzVersion: null };
-  }
-
-  async softDeletePrincipal(input: PrincipalSoftDeletionInput): Promise<PrincipalSoftDeletionOutcome | null> {
-    if (isInternalUserId(input.userId)) return null;
-    await Promise.resolve();
-    validatePrincipalSoftDeletionInput(input);
-    const principal = this.principals.get(input.userId);
-    if (!principal || this.softDeletedAt.has(input.userId)) return null;
-    if (!principal.disabledAt && this.hasAccountsAdminRole(input.userId) && this.countEnabledAccountsAdminsSync() <= 1) {
-      throw new WouldOrphanAccountsAdminError();
-    }
-    const deletedAt = new Date(input.deletedAt);
-    // Parity with PostgresConsoleAccountAdminStore.softDeletePrincipal: scrub all
-    // PII on the principal and linked identities without creating plaintext
-    // allowlist deny tombstones (GDPR Art. 17 self-serve erasure).
-    const updated: ConsolePrincipalSummary = {
-      ...principal,
-      primarySub: null,
-      username: `deleted-${input.userId}`,
-      displayName: null,
-      email: null,
-      emailVerified: false,
-      authMethods: [],
-      roles: [],
-      disabledAt: principal.disabledAt ?? deletedAt,
-      authzVersion: principal.authzVersion + 1,
-    };
-    this.principals.set(input.userId, clonePrincipalSummary(updated));
-    for (const [id, assignment] of this.roles) {
-      if (assignment.userId === input.userId) this.roles.delete(id);
-    }
-    for (const [sub, identity] of this.identities) {
-      if (identity.linkedUserId === input.userId) this.identities.delete(sub);
-    }
-    this.softDeletedAt.set(input.userId, deletedAt);
-    return {
-      userId: input.userId,
-      deletedAt: new Date(deletedAt),
-      authzVersion: updated.authzVersion,
-    };
-  }
-
-  getDeletedAt(userId: string): Date | null {
-    const value = this.softDeletedAt.get(userId);
-    return value ? new Date(value) : null;
   }
 
   async listLinkedIdentities(userId: string): Promise<LinkedIdentity[]> {
@@ -394,7 +346,7 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
   private countEnabledAccountsAdminsSync(): number {
     let count = 0;
     for (const principal of this.principals.values()) {
-      if (!this.softDeletedAt.has(principal.userId) && !principal.disabledAt && this.hasAccountsAdminRole(principal.userId)) count += 1;
+      if (!principal.disabledAt && this.hasAccountsAdminRole(principal.userId)) count += 1;
     }
     return count;
   }

@@ -35,7 +35,8 @@ export interface SelfSettingsDto {
 export interface SelfAccountDeletionDto {
   readonly deleted: true;
   readonly deleted_at: string;
-  readonly subscriptions_cancelled: number;
+  /** True when hosted billing is enabled and Stripe cancellation was queued atomically with the deletion. */
+  readonly billing_cancellation_scheduled: boolean;
   readonly browser_sessions_revoked: number;
   readonly oauth_grants_revoked: number;
   readonly hook_credentials_revoked: number;
@@ -77,7 +78,7 @@ export function serializeSelfSettings(userId: string, config: UserConfig): SelfS
 
 export function serializeSelfAccountDeletion(input: {
   readonly deletedAt: Date;
-  readonly subscriptionsCancelled: number;
+  readonly billingCancellationScheduled: boolean;
   readonly browserSessionsRevoked: number;
   readonly oauthGrantsRevoked: number;
   readonly hookCredentialsRevoked: number;
@@ -86,7 +87,7 @@ export function serializeSelfAccountDeletion(input: {
   return {
     deleted: true,
     deleted_at: input.deletedAt.toISOString(),
-    subscriptions_cancelled: input.subscriptionsCancelled,
+    billing_cancellation_scheduled: input.billingCancellationScheduled,
     browser_sessions_revoked: input.browserSessionsRevoked,
     oauth_grants_revoked: input.oauthGrantsRevoked,
     hook_credentials_revoked: input.hookCredentialsRevoked,

@@ -1,5 +1,6 @@
 import type { DatabaseMemoryAccountDeletionBoundary } from '../../../storage/DatabaseMemoryAccountDeletionBoundary.js';
 import { withSystemContext } from '../../../database/admin.js';
+import { appendSecurityAuditEventWithTx, type AuditSink, type DurableAuditEvent } from '../../../security/auditSink.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import type { DrizzleTx } from '../../../database/db-utils.js';
 import type { ConsoleAdminAuditEvent , IAdminAuditWriter } from '../../audit/IAdminAuditWriter.js';
@@ -55,6 +56,12 @@ import type {
 export interface MutationTransactionBaseContext {
   appendSecurityInvalidationEvent(input: SecurityInvalidationEventInput): Promise<SecurityInvalidationEvent>;
   writeAdminAuditEvent(event: ConsoleAdminAuditEvent): Promise<void>;
+  /**
+   * Appends to the security audit stream inside the same transaction. Self-serve
+   * mutations (which cannot use the admin audit chain) satisfy the mandatory
+   * in-transaction audit requirement through this write.
+   */
+  writeSecurityAuditEvent(event: DurableAuditEvent): Promise<void>;
 }
 
 export interface AccountAdminMutationTransactionContext extends MutationTransactionBaseContext {
@@ -129,6 +136,10 @@ implements IAccountAdminMutationTransactionRunner {
         await appendConsoleAdminAuditEventWithTx(tx, event, this.options.hmacKeyResolver);
         markAuditWritten();
       },
+      writeSecurityAuditEvent: async event => {
+        await appendSecurityAuditEventWithTx(tx, event);
+        markAuditWritten();
+      },
     };
   }
 }
@@ -138,6 +149,8 @@ export interface InMemoryAccountAdminMutationTransactionRunnerOptions {
   readonly accountAllowlistStore: IConsoleAccountAllowlistStore;
   readonly securityInvalidationStore: IConsoleSecurityInvalidationStore;
   readonly adminAuditWriter: IAdminAuditWriter;
+  /** Receives in-transaction security audit events (self-serve mutations); optional for tests. */
+  readonly securityAuditSink?: AuditSink | null;
 }
 
 export class InMemoryAccountAdminMutationTransactionRunner
@@ -161,6 +174,10 @@ implements IAccountAdminMutationTransactionRunner {
       appendSecurityInvalidationEvent: input => this.options.securityInvalidationStore.appendEvent(input),
       writeAdminAuditEvent: async event => {
         await this.options.adminAuditWriter.write(event);
+        auditState.writes += 1;
+      },
+      writeSecurityAuditEvent: async event => {
+        await this.options.securityAuditSink?.write(event);
         auditState.writes += 1;
       },
     });

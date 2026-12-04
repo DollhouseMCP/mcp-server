@@ -106,27 +106,17 @@ export interface PrincipalDeletionInput {
   readonly userId: string;
   readonly deletedByUserId: string;
   readonly deletedAt: Date;
-}
-
-export interface PrincipalSoftDeletionInput {
-  readonly userId: string;
-  readonly deletedAt: Date;
   /**
-   * Whether to write revoked deny tombstones into `account_allowlist_entries`.
-   * Defaults to `false` for self-serve account deletion so GDPR Art. 17 erasure
-   * does not retain plaintext `email`, `github_id`, or `github_username` PII.
+   * Whether to retain revoked deny tombstones in `account_allowlist_entries` for the
+   * deleted user's plaintext identifiers. Defaults to `true` (admin deletion/bans so
+   * sign-in cannot silently recreate the account). Self-serve deletion passes `false`
+   * so GDPR Art. 17 erasure keeps no plaintext `email`, `github_id`, or `github_username`.
    */
   readonly createAllowlistDenyTombstone?: boolean;
 }
 
-export interface PrincipalSoftDeletionOutcome {
-  readonly userId: string;
-  readonly deletedAt: Date;
-  readonly authzVersion: number;
-}
-
 /**
- * Thrown when deleting or soft-deleting a principal would leave zero enabled
+ * Thrown when deleting a principal would leave zero enabled
  * account administrators (`admin` or `account_admin`).
  */
 export class WouldOrphanAccountsAdminError extends Error {
@@ -218,14 +208,6 @@ export interface IConsoleAccountAdminStore {
    * RESTRICT references block it. Returns null when the user does not exist.
    */
   deletePrincipal(input: PrincipalDeletionInput): Promise<PrincipalDeletionOutcome | null>;
-  /**
-   * Soft-delete an account by setting `users.deleted_at` and `disabled_at` and
-   * bumping `authz_version`. Used by self-serve account deletion so credentials
-   * invalidate immediately while keeping the row available for async purge sweeps
-   * (including registered billing purge hooks). Returns null when missing or
-   * already soft-deleted.
-   */
-  softDeletePrincipal?(input: PrincipalSoftDeletionInput): Promise<PrincipalSoftDeletionOutcome | null>;
   /** Provider logins (auth accounts) currently linked to this user. */
   listLinkedIdentities(userId: string): Promise<LinkedIdentity[]>;
   /** Logins not yet attached to any user (`user_id IS NULL`) — the link picker's source, keyset-paged. */
@@ -315,10 +297,6 @@ export function validatePrincipalAuthzVersionBumpInput(input: PrincipalAuthzVers
 export function validatePrincipalDeletionInput(input: PrincipalDeletionInput): void {
   assertUuid(input.userId, 'userId');
   assertUuid(input.deletedByUserId, 'deletedByUserId');
-}
-
-export function validatePrincipalSoftDeletionInput(input: PrincipalSoftDeletionInput): void {
-  assertUuid(input.userId, 'userId');
 }
 
 export function validateIdentitySub(sub: string, name = 'sub'): void {

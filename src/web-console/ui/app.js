@@ -77,7 +77,6 @@ const TAB_MODULES = {
   billing: {
     load: () => import('./billing.js'),
     requiredRoutes: [['GET', '/me/billing']],
-    requiresBillingEnabled: true,
   },
   users: {
     load: () => import('./users-admin.js'),
@@ -141,7 +140,6 @@ function ensureTabModule(name) {
       viewSessionLogs,
       manifest: consoleMetadata.manifest,
       roleCatalog: consoleMetadata.roleCatalog,
-      billingEnabled: consoleMetadata.billingEnabled === true,
       hasRoute: consoleMetadata.hasRoute,
     });
   })().catch(error => {
@@ -174,7 +172,6 @@ export function configureAvailableTabs(metadata) {
 
 export function tabDefinitionAvailable(definition, metadata) {
   if (!definition || !metadata?.hasRoutes(definition.requiredRoutes)) return false;
-  if (definition.requiresBillingEnabled && metadata.billingEnabled !== true) return false;
   if (!definition.requiredAnyRoutes) return true;
   return definition.requiredAnyRoutes.some(([method, path]) => metadata.hasRoute(method, path));
 }
@@ -277,9 +274,14 @@ function initStepUp() {
   // dedicated admin step-up UX lands. It surfaces the requirement and routes to
   // the embedded-AS step-up flow, returning to the console afterwards.
   globalThis.addEventListener('dh:step-up-required', (event) => {
-    const { capability, stepUpUrl } = event.detail || {};
+    const { capability, stepUpUrl, purpose } = event.detail || {};
     const capabilitySuffix = capability ? ` (${capability})` : '';
-    toast(`This action needs fresh admin elevation${capabilitySuffix}.`, 'warn');
+    toast(
+      purpose === 'self_account_deletion'
+        ? 'This action needs a fresh one-time-code (TOTP) confirmation.'
+        : `This action needs fresh admin elevation${capabilitySuffix}.`,
+      'warn',
+    );
     if (stepUpUrl) {
       const url = new URL(stepUpUrl, globalThis.location.origin);
       url.searchParams.set('return_to', '/ui');

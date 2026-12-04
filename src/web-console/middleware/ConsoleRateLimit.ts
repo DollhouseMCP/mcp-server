@@ -12,14 +12,21 @@ import type {
 import {
   ConsoleCollectionFetchRateLimitDependencyError,
 } from '../services/rate-limit/ConsoleCollectionFetchRateLimiter.js';
+import type {
+  ConsolePortfolioExportRateLimiter,
+} from '../services/rate-limit/ConsolePortfolioExportRateLimiter.js';
+import {
+  ConsolePortfolioExportRateLimitDependencyError,
+} from '../services/rate-limit/ConsolePortfolioExportRateLimiter.js';
 import { requireConsoleAuthentication } from './ConsoleAuthentication.js';
 import { requireConsoleRequestContext } from '../platform/ConsoleRequestContext.js';
-import { sendProblemResponse } from '../platform/ProblemResponses.js';
+import { sendProblemResponse, type ConsoleProblemInput } from '../platform/ProblemResponses.js';
 import type { ConsoleRateLimitPolicy, ConsoleRequest, ConsoleRouteDefinition } from '../platform/ConsolePlatformTypes.js';
 
 export interface ConsoleRateLimitOptions {
   readonly protectedCorrelationRateLimiter?: ConsoleProtectedCorrelationRateLimiter | null;
   readonly collectionFetchRateLimiter?: ConsoleCollectionFetchRateLimiter | null;
+  readonly portfolioExportRateLimiter?: ConsolePortfolioExportRateLimiter | null;
 }
 
 export function createConsoleRateLimitMiddleware(
@@ -38,7 +45,8 @@ export function createConsoleRateLimitMiddleware(
       } catch (error) {
         if (
           error instanceof ConsoleProtectedCorrelationRateLimitDependencyError ||
-          error instanceof ConsoleCollectionFetchRateLimitDependencyError
+          error instanceof ConsoleCollectionFetchRateLimitDependencyError ||
+          error instanceof ConsolePortfolioExportRateLimitDependencyError
         ) {
           sendProblemResponse(response, {
             status: 503,
@@ -73,6 +81,13 @@ function resolveEnforcer(
     }
     return (req, response) => enforceCollectionFetch(req, response, limiter);
   }
+  if (policy === 'portfolio_export') {
+    const limiter = options.portfolioExportRateLimiter;
+    if (!limiter) {
+      throw new Error('portfolio_export route requires a portfolio export rate limiter');
+    }
+    return (req, response) => enforcePortfolioExport(req, response, limiter);
+  }
   const limiter = options.protectedCorrelationRateLimiter;
   if (!limiter) {
     throw new Error('protected_correlation_resolution route requires a protected correlation rate limiter');
@@ -91,19 +106,49 @@ async function enforceCollectionFetch(
     ip: req.ip,
   });
   if (result.allowed) return;
+  sendRateLimited(req, response, {
+    detail: 'The collection fetch rate limit was exceeded.',
+    retryAfterSeconds: result.retryAfterSeconds,
+    extensions: {
+      window_resets_at: result.windowResetsAt.toISOString(),
+      exceeded_scopes: result.exceededScopes,
+    },
+  });
+}
 
-  if (result.retryAfterSeconds !== null) {
-    response.setHeader('Retry-After', String(result.retryAfterSeconds));
+async function enforcePortfolioExport(
+  req: ConsoleRequest,
+  response: Parameters<typeof sendProblemResponse>[0],
+  limiter: ConsolePortfolioExportRateLimiter,
+): Promise<void> {
+  const authentication = requireConsoleAuthentication(req);
+  const result = await limiter.consume({ userId: authentication.userId, ip: req.ip });
+  if (result.allowed) return;
+  sendRateLimited(req, response, {
+    detail: 'The portfolio export rate limit was exceeded.',
+    retryAfterSeconds: result.retryAfterSeconds,
+    extensions: { window_resets_at: result.windowResetsAt.toISOString() },
+  });
+}
+
+function sendRateLimited(
+  req: ConsoleRequest,
+  response: Parameters<typeof sendProblemResponse>[0],
+  input: {
+    readonly detail: string;
+    readonly retryAfterSeconds: number | null;
+    readonly extensions: NonNullable<ConsoleProblemInput['extensions']>;
+  },
+): void {
+  if (input.retryAfterSeconds !== null) {
+    response.setHeader('Retry-After', String(input.retryAfterSeconds));
   }
   sendProblemResponse(response, {
     status: 429,
     code: 'rate_limited',
     title: 'Rate limited',
-    detail: 'The collection fetch rate limit was exceeded.',
-    extensions: {
-      window_resets_at: result.windowResetsAt.toISOString(),
-      exceeded_scopes: result.exceededScopes,
-    },
+    detail: input.detail,
+    extensions: input.extensions,
   }, requireConsoleRequestContext(req).correlationId);
 }
 

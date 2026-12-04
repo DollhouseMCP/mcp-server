@@ -144,56 +144,31 @@ afterAll(() => {
   }
 });
 
-describe('Billing tab visibility via console-meta billingEnabled and route manifest', () => {
+describe('Billing tab visibility via the route manifest (single source of truth: billing module presence)', () => {
   const roleCatalog = { roles: [], capabilities: [], grants: {} };
 
-  it('keeps Billing & Plan tab hidden when billingEnabled is false even if GET /me/billing is present', async () => {
+  it('keeps Billing & Plan tab hidden when GET /me/billing is absent from the route manifest', async () => {
     get.mockResolvedValueOnce({
       status: 200,
       body: {
         apiVersion: 'v1',
-        billingEnabled: false,
-        routes: [
-          { method: 'GET', path: '/api/v1/me/sessions' },
-          { method: 'GET', path: '/api/v1/me/billing' },
-        ],
-      },
-    });
-    get.mockResolvedValueOnce({ status: 200, body: roleCatalog });
-
-    const disabledMeta = await consoleMeta.loadConsoleMetadata();
-    expect(disabledMeta.billingEnabled).toBe(false);
-    expect(disabledMeta.hasRoute('GET', '/me/billing')).toBe(true);
-    appShell.configureAvailableTabs(disabledMeta);
-    expect(document.querySelector<HTMLButtonElement>('[data-tab="connect"]')?.hidden).toBe(false);
-    expect(document.querySelector<HTMLButtonElement>('[data-tab="billing"]')?.hidden).toBe(true);
-  });
-
-  it('keeps Billing & Plan tab hidden when billingEnabled is true but GET /me/billing is absent from the route manifest', async () => {
-    get.mockResolvedValueOnce({
-      status: 200,
-      body: {
-        apiVersion: 'v1',
-        billingEnabled: true,
         routes: [{ method: 'GET', path: '/api/v1/me/sessions' }],
       },
     });
     get.mockResolvedValueOnce({ status: 200, body: roleCatalog });
 
-    const enabledWithoutRouteMeta = await consoleMeta.loadConsoleMetadata();
-    expect(enabledWithoutRouteMeta.billingEnabled).toBe(true);
-    expect(enabledWithoutRouteMeta.hasRoute('GET', '/me/billing')).toBe(false);
-    appShell.configureAvailableTabs(enabledWithoutRouteMeta);
+    const meta = await consoleMeta.loadConsoleMetadata();
+    expect(meta.hasRoute('GET', '/me/billing')).toBe(false);
+    appShell.configureAvailableTabs(meta);
     expect(document.querySelector<HTMLButtonElement>('[data-tab="connect"]')?.hidden).toBe(false);
     expect(document.querySelector<HTMLButtonElement>('[data-tab="billing"]')?.hidden).toBe(true);
   });
 
-  it('reveals Billing & Plan tab when billingEnabled is true and GET /me/billing is present in the route manifest', async () => {
+  it('reveals Billing & Plan tab when GET /me/billing is present in the route manifest', async () => {
     get.mockResolvedValueOnce({
       status: 200,
       body: {
         apiVersion: 'v1',
-        billingEnabled: true,
         routes: [
           { method: 'GET', path: '/api/v1/me/sessions' },
           { method: 'GET', path: '/api/v1/me/billing' },
@@ -202,10 +177,9 @@ describe('Billing tab visibility via console-meta billingEnabled and route manif
     });
     get.mockResolvedValueOnce({ status: 200, body: roleCatalog });
 
-    const enabledWithRouteMeta = await consoleMeta.loadConsoleMetadata();
-    expect(enabledWithRouteMeta.billingEnabled).toBe(true);
-    expect(enabledWithRouteMeta.hasRoute('GET', '/me/billing')).toBe(true);
-    appShell.configureAvailableTabs(enabledWithRouteMeta);
+    const meta = await consoleMeta.loadConsoleMetadata();
+    expect(meta.hasRoute('GET', '/me/billing')).toBe(true);
+    appShell.configureAvailableTabs(meta);
     expect(document.querySelector<HTMLButtonElement>('[data-tab="connect"]')?.hidden).toBe(false);
     expect(document.querySelector<HTMLButtonElement>('[data-tab="billing"]')?.hidden).toBe(false);
   });
@@ -438,6 +412,22 @@ describe('Billing & Plan UI', () => {
     expect(billingUi.safeBillingRedirectUrl('http://checkout.stripe.com/c/pay/1')).toBeNull();
     expect(billingUi.safeBillingRedirectUrl('javascript:alert(1)')).toBeNull();
     expect(billingUi.safeBillingRedirectUrl('https://checkout.stripe.com/c/pay/1')).toBe('https://checkout.stripe.com/c/pay/1');
+    expect(billingUi.safeBillingRedirectUrl('https://billing.stripe.com/p/session/bps_1')).toBe('https://billing.stripe.com/p/session/bps_1');
+    // Pin to Stripe-hosted checkout/portal hosts only.
+    for (const rejected of [
+      'https://evil.example/c/pay/1',
+      'https://stripe.com/c/pay/1',
+      'https://checkout.stripe.com.evil.example/c/pay/1',
+      'https://evilcheckout.stripe.com/c/pay/1',
+      'https://js.stripe.com/v3',
+      'https://user:pass@checkout.stripe.com/c/pay/1',
+      'https://checkout.stripe.com:8443/c/pay/1',
+      '//checkout.stripe.com/c/pay/1',
+      '',
+      null,
+    ]) {
+      expect(billingUi.safeBillingRedirectUrl(rejected as string)).toBeNull();
+    }
   });
 
   it('exports portfolio bundle even during GraceReadOnly / past-due states', async () => {
@@ -554,5 +544,54 @@ describe('Billing & Plan UI', () => {
 
     expect(post).toHaveBeenLastCalledWith('/me/account/delete', { body: { confirm: 'DELETE' } });
     expect(onAccountDeleted).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Self-delete re-authentication guidance', () => {
+  it('maps step_up_required and recent_login_required to clear guidance and ignores other responses', () => {
+    expect(billingUi.reauthGuidance({ status: 401, problemCode: 'step_up_required', body: {} })).toMatchObject({
+      kind: 'step_up',
+      loginUrl: null,
+    });
+    expect(billingUi.reauthGuidance({
+      status: 401,
+      problemCode: 'recent_login_required',
+      body: { extensions: { login_url: '/api/v1/auth/login' } },
+    })).toMatchObject({ kind: 'recent_login', loginUrl: '/api/v1/auth/login?return_to=%2Fui' });
+    // A hostile/absolute login_url is never followed.
+    expect(billingUi.reauthGuidance({
+      status: 401,
+      problemCode: 'recent_login_required',
+      body: { extensions: { login_url: 'https://evil.example/login' } },
+    })).toMatchObject({ kind: 'recent_login', loginUrl: null });
+    expect(billingUi.reauthGuidance({ status: 503, problemCode: 'billing_cancellation_unavailable', body: {} })).toBeNull();
+    expect(billingUi.reauthGuidance(undefined)).toBeNull();
+  });
+
+  it('surfaces re-auth guidance instead of a cryptic error, keeps the account, and routes a stale sign-in to login', async () => {
+    const onStatus = jest.fn();
+    const toast = jest.fn();
+    const navigateTo = jest.fn();
+
+    post.mockResolvedValueOnce({
+      status: 401,
+      problemCode: 'step_up_required',
+      body: { code: 'step_up_required', detail: 'x' },
+    });
+    const stepUp = await billingUi.submitAccountDeletion({ confirmValue: 'DELETE', onStatus, toast, navigateTo, reauthDelayMs: 0 });
+    expect(stepUp).toMatchObject({ ok: false, status: 401, reauthRequired: 'step_up' });
+    expect(onStatus).toHaveBeenLastCalledWith(expect.stringContaining('one-time-code'), 'error');
+    expect(navigateTo).not.toHaveBeenCalled();
+
+    post.mockResolvedValueOnce({
+      status: 401,
+      problemCode: 'recent_login_required',
+      body: { code: 'recent_login_required', extensions: { login_url: '/api/v1/auth/login' } },
+    });
+    const stale = await billingUi.submitAccountDeletion({ confirmValue: 'DELETE', onStatus, toast, navigateTo, reauthDelayMs: 0 });
+    expect(stale).toMatchObject({ ok: false, status: 401, reauthRequired: 'recent_login' });
+    expect(onStatus).toHaveBeenLastCalledWith(expect.stringContaining('recent sign-in'), 'error');
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(navigateTo).toHaveBeenCalledWith('/api/v1/auth/login?return_to=%2Fui');
   });
 });
