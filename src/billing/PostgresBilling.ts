@@ -144,11 +144,15 @@ export class PostgresBilling {
   async readFreshSnapshot(p: Principal, now = new Date()): Promise<Snapshot | null> {
     principalKey(p);
     return withSystemContext(this.db, async tx => {
-      const [row] = await tx.select().from(entitlements).where(principalWhere(entitlements, p));
+      // One joined statement reads entitlement + module rows from a single MVCC snapshot,
+      // so a concurrent `reconcile` commit can never produce a torn read. No lock taken.
+      const joined = await tx.select({ entitlement: entitlements, module: moduleEntitlements })
+        .from(entitlements)
+        .innerJoin(moduleEntitlements, eq(moduleEntitlements.entitlementId, entitlements.id))
+        .where(principalWhere(entitlements, p));
+      const row = joined[0]?.entitlement;
       if (!row || row.dirty || row.policyDigest !== this.policyDigest) return null;
-      const modules = sortModuleRows(
-        moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id))),
-      );
+      const modules = sortModuleRows(moduleRows(joined.map(j => j.module)));
       if (modules.length !== MODULES.length || snapshotExpired(modules, now)) return null;
       return snapshotValue(row, modules);
     });

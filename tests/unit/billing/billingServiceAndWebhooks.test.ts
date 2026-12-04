@@ -290,8 +290,7 @@ describe('StripeWebhookService & router permanent 4xx handling (#3396 Fix 2)', (
     { label: 'checkout.session.completed 404 resource_missing', type: 'checkout.session.completed', data: { id: 'cs_missing_1' }, status: 404, stripeCode: 'resource_missing' },
     { label: 'invoice.paid 404 resource_missing', type: 'invoice.paid', data: { customer: 'cus_1', subscription: 'sub_missing_1' }, status: 404, stripeCode: 'resource_missing' },
     { label: 'customer.subscription.updated 400 invalid_request', type: 'customer.subscription.updated', data: { id: 'sub_bad_1', customer: 'cus_1' }, status: 400, stripeCode: undefined },
-    { label: 'invoice.payment_failed 401 unauthorized', type: 'invoice.payment_failed', data: { customer: 'cus_1', subscription: 'sub_unauth_1' }, status: 401, stripeCode: 'account_invalid' },
-    { label: 'customer.subscription.deleted 403 forbidden', type: 'customer.subscription.deleted', data: { id: 'sub_forbidden_1', customer: 'cus_1' }, status: 403, stripeCode: 'forbidden' },
+    { label: 'customer.subscription.deleted 410 gone', type: 'customer.subscription.deleted', data: { id: 'sub_gone_1', customer: 'cus_1' }, status: 410, stripeCode: undefined },
   ])(
     'records ignored webhook + non-PII billing.webhook.ignored audit and returns HTTP 200 on permanent 4xx (%s)',
     async ({ type, data, status, stripeCode }) => {
@@ -338,6 +337,9 @@ describe('StripeWebhookService & router permanent 4xx handling (#3396 Fix 2)', (
     { label: '503 unavailable', err: new StripeApiError('Service unavailable', 503) },
     { label: '429 rate_limit', err: new StripeApiError('Rate limited', 429, 'rate_limit') },
     { label: '408 timeout', err: new StripeApiError('Request timeout', 408) },
+    { label: '401 account_invalid (key rotation)', err: new StripeApiError('Invalid API key', 401, 'account_invalid') },
+    { label: '403 forbidden (restricted key / WAF)', err: new StripeApiError('Forbidden', 403, 'forbidden') },
+    { label: '409 conflict', err: new StripeApiError('Conflict', 409) },
     { label: 'network TypeError', err: new TypeError('fetch failed') },
   ])(
     'keeps %s retryable by returning HTTP 500 without marking event ignored',
@@ -492,18 +494,21 @@ describe('BillingService.getBilling & PostgresBilling.readFreshSnapshot (#3396 F
         return [{ canBypassRls: true }];
       }),
       select: () => {
-        const callIndex = selectCounter++;
-        const rows = callIndex === 0 ? nextEntRows : nextModuleRows;
+        selectCounter++;
+        // Single joined statement: entitlement + module rows come from one MVCC snapshot.
+        const joinedRows = () => nextEntRows.flatMap(entitlement => nextModuleRows.map(module => ({ entitlement, module })));
         return {
           from: () => ({
-            where: () => {
-              const res = Promise.resolve(rows);
-              return Object.assign(res, {
-                for: () => {
-                  throw new Error('readFreshSnapshot must not acquire row share/update locks');
-                },
-              });
-            },
+            innerJoin: () => ({
+              where: () => {
+                const res = Promise.resolve(joinedRows());
+                return Object.assign(res, {
+                  for: () => {
+                    throw new Error('readFreshSnapshot must not acquire row share/update locks');
+                  },
+                });
+              },
+            }),
           }),
         };
       },
@@ -529,6 +534,8 @@ describe('BillingService.getBilling & PostgresBilling.readFreshSnapshot (#3396 F
     const fresh = await pgBilling.readFreshSnapshot({ userId }, now);
     expect(fresh).not.toBeNull();
     expect(fresh!.modules.map(m => m.module)).toEqual(['dollhouse', 'gateway', 'adapters']);
+    // Tear-free: exactly one SELECT (joined), not separate entitlement/module reads.
+    expect(selectCounter).toBe(1);
     expect(insertCalls).toHaveLength(0);
     expect(updateCalls).toHaveLength(0);
     // Only withSystemContext role check + actor reset; zero pg_advisory_xact_lock calls.

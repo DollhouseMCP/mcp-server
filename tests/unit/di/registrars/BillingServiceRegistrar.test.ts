@@ -11,6 +11,7 @@ import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../../src/billing/BillingCon
 import type { PlanCatalog } from '../../../../src/billing/model.js';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import { LifecycleService } from '../../../../src/lifecycle/LifecycleService.js';
+import { logger } from '../../../../src/utils/logger.js';
 import { WEB_CONSOLE_SERVICE_NAMES } from '../../../../src/web-console/WebConsoleServiceNames.js';
 
 function createStrictTestContainer(): DiContainerFacade {
@@ -145,6 +146,37 @@ describe('BillingServiceRegistrar (#3396 Fix 3)', () => {
     expect(container.hasRegistration(BILLING_SERVICE_NAMES.webhookService)).toBe(false);
     expect(container.hasRegistration(BILLING_SERVICE_NAMES.subscriptionCancellationHook)).toBe(false);
     expect(container.hasRegistration(BILLING_SERVICE_NAMES.cleanupScheduler)).toBe(false);
+  });
+
+  it('warns and boots cleanly with the default catalog when disabled billing has a malformed DOLLHOUSE_BILLING_PLAN_CATALOG', async () => {
+    const container = createStrictTestContainer();
+    const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      const active = await new BillingServiceRegistrar().bootstrapAndRegister(container, {
+        sourceEnv: {
+          DOLLHOUSE_BILLING_ENABLED: false,
+          DOLLHOUSE_BILLING_PLAN_CATALOG: '{not valid json',
+        },
+      });
+
+      expect(active).toBe(false);
+      expect(container.resolve<PlanCatalog>(BILLING_SERVICE_NAMES.planCatalog)).toBe(DEFAULT_BILLING_PLAN_CATALOG);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('DOLLHOUSE_BILLING_PLAN_CATALOG'));
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('still fails fast on a malformed DOLLHOUSE_BILLING_PLAN_CATALOG when billing is enabled', async () => {
+    const container = createStrictTestContainer();
+    await expect(
+      new BillingServiceRegistrar().bootstrapAndRegister(container, {
+        sourceEnv: {
+          DOLLHOUSE_BILLING_ENABLED: true,
+          DOLLHOUSE_BILLING_PLAN_CATALOG: '{not valid json',
+        },
+      }),
+    ).rejects.toThrow('DOLLHOUSE_BILLING_PLAN_CATALOG must be valid JSON');
   });
 
   it('registers single-owner billing services, parsed PlanCatalog, and cleanup scheduler even without WebConsoleRegistrar', async () => {

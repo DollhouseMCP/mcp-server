@@ -93,14 +93,20 @@ function sanitizeStripeCode(code: string | undefined): string | undefined {
 }
 
 /**
- * Classify permanent Stripe 4xx API errors (400-499 excluding retryable 408/429)
- * so stale/missing Stripe objects stop 3-day webhook retry storms.
+ * Only these Stripe statuses mean the referenced object can never be fetched:
+ * 400 (invalid request), 404 (resource_missing) and 410 (gone). Every other 4xx
+ * (401/403 key rotation, restricted key or WAF block, 409 conflict, 408, 429) is an
+ * operator- or transient-fixable condition and must stay retryable so paid webhooks
+ * are never permanently dropped.
+ */
+const PERMANENT_STRIPE_STATUSES: ReadonlySet<number> = new Set([400, 404, 410]);
+
+/**
+ * Classify permanent Stripe 4xx API errors so stale/missing Stripe objects stop
+ * 3-day webhook retry storms, without swallowing recoverable auth/conflict failures.
  */
 function classifyPermanentStripe4xx(error: unknown): BillingWebhookIgnoredAudit | null {
-  if (!(error instanceof StripeApiError)) {
-    return null;
-  }
-  if (error.status < 400 || error.status > 499 || error.status === 408 || error.status === 429) {
+  if (!(error instanceof StripeApiError) || !PERMANENT_STRIPE_STATUSES.has(error.status)) {
     return null;
   }
   return {

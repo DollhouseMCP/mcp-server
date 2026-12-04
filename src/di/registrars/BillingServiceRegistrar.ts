@@ -28,6 +28,7 @@ import { WEB_CONSOLE_SERVICE_NAMES } from '../../web-console/WebConsoleServiceNa
 import type { BillingBootstrapConfig } from '../../billing/BillingBootstrap.js';
 import type { BillingCleanupLifecycle, BillingCleanupScheduler } from '../../billing/BillingCleanup.js';
 import type { IStripeClient } from '../../billing/StripeClient.js';
+import type { PlanCatalog } from '../../billing/model.js';
 import type {
   BillingPortfolioElementReader,
   BillingRuntimeSessionReader,
@@ -108,6 +109,27 @@ function registerIfMissing<T>(container: DiContainerFacade, name: string, factor
   }
 }
 
+/**
+ * With billing disabled the feature must be truly inert: a malformed
+ * `DOLLHOUSE_BILLING_PLAN_CATALOG` warns and falls back to the default catalog
+ * instead of aborting startup. Enabled billing keeps strict validation.
+ */
+function parseDisabledPlanCatalog(
+  rawJson: string | undefined,
+  parse: (raw: string | undefined) => PlanCatalog,
+  fallback: PlanCatalog,
+): PlanCatalog {
+  try {
+    return parse(rawJson);
+  } catch {
+    logger.warn(
+      '[BillingServiceRegistrar] Ignoring invalid DOLLHOUSE_BILLING_PLAN_CATALOG while billing is disabled — ' +
+      'using the default plan catalog',
+    );
+    return fallback;
+  }
+}
+
 export class BillingServiceRegistrar {
   /**
    * Resolve billing configuration and register hosted billing services into DI.
@@ -126,11 +148,13 @@ export class BillingServiceRegistrar {
     const enabled = options.enabled ?? resolvedEnv.enabled;
     const config = options.config ?? (enabled ? resolvedEnv.config : undefined);
 
-    const { parsePlanCatalogFromJson, parseStripePriceMapFromJson } = await import(
+    const { DEFAULT_BILLING_PLAN_CATALOG, parsePlanCatalogFromJson, parseStripePriceMapFromJson } = await import(
       '../../billing/BillingConfig.js'
     );
     const planCatalogJson = config?.planCatalogJson ?? sourceEnv.DOLLHOUSE_BILLING_PLAN_CATALOG;
-    const planCatalog = parsePlanCatalogFromJson(planCatalogJson);
+    const planCatalog = enabled
+      ? parsePlanCatalogFromJson(planCatalogJson) // strict fail-fast when billing is enabled
+      : parseDisabledPlanCatalog(planCatalogJson, parsePlanCatalogFromJson, DEFAULT_BILLING_PLAN_CATALOG);
 
     registerIfMissing(container, BILLING_SERVICE_NAMES.enabled, () => enabled);
     registerIfMissing(container, BILLING_SERVICE_NAMES.planCatalog, () => planCatalog);
