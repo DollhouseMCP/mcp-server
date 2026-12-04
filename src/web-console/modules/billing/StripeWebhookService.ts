@@ -100,17 +100,100 @@ export class StripeWebhookService {
     rawBody: Buffer | undefined,
     signatureHeader: string | undefined,
   ): Promise<StripeWebhookResponse> {
-    if (!this.options.webhookSecret || this.options.webhookSecret.trim() === '') {
+    const validated = this.validateAndVerifyWebhook(rawBody, signatureHeader);
+    if (!validated.ok) {
+      return validated.response;
+    }
+    const { envelope, now } = validated;
+
+    // Fast-path idempotency check to avoid unnecessary Stripe API round-trips on retries.
+    // Authoritative atomic deduplication still happens inside applyStripeWebhookEvent.
+    if (await this.options.store.hasWebhookEvent(envelope.id)) {
+      return {
+        status: 200,
+        body: { received: true, status: 'duplicate' },
+      };
+    }
+
+    if (!HANDLED_STRIPE_WEBHOOK_EVENTS.has(envelope.type as never)) {
+      return this.recordIgnoredEvent(envelope, now);
+    }
+
+    // All handled lifecycle events require re-fetching authoritative Stripe state
+    // OUTSIDE the database transaction. Fail closed if Stripe client is absent.
+    const stripe = this.options.stripe;
+    if (!stripe) {
       return {
         status: 503,
-        body: { code: 'webhook_not_configured', detail: 'Stripe webhook secret is not configured.' },
+        body: { code: 'billing_provider_unavailable', detail: 'Stripe client is not configured.' },
+      };
+    }
+
+    const target = await this.resolveWebhookTarget(envelope, stripe);
+    if (!target) {
+      return this.recordIgnoredEvent(envelope, now);
+    }
+
+    // Capture the ordering timestamp BEFORE initiating the Stripe fetch so a slow
+    // earlier fetch can never stamp a newer `fetchedAt` than a faster later fetch.
+    const fetchStartedAt = this.now();
+    // Re-fetch authoritative subscription directly from Stripe outside any DB transaction.
+    const authoritativeSub = await stripe.retrieveSubscription(target.stripeSubscriptionId);
+    const verifiedSnapshot = mapStripeSubscriptionToSnapshot(
+      authoritativeSub,
+      this.options.priceCatalog,
+      fetchStartedAt,
+    );
+
+    const outcome = await this.options.store.applyStripeWebhookEvent(
+      verifiedSnapshot
+        ? {
+            eventId: envelope.id,
+            eventType: envelope.type,
+            stripeCustomerId: authoritativeSub.customer || target.stripeCustomerId,
+            fallbackUserId: target.fallbackUserId ?? authoritativeSub.metadata.userId ?? null,
+            verifiedSnapshot,
+            now: fetchStartedAt,
+          }
+        : {
+            eventId: envelope.id,
+            eventType: envelope.type,
+            stripeCustomerId: authoritativeSub.customer || target.stripeCustomerId,
+            verifiedSnapshot: null,
+            unmappedSubscription: extractUnmappedSubscriptionState(authoritativeSub),
+            now: fetchStartedAt,
+          },
+    );
+
+    return {
+      status: 200,
+      body: { received: true, status: outcome },
+    };
+  }
+
+  private validateAndVerifyWebhook(
+    rawBody: Buffer | undefined,
+    signatureHeader: string | undefined,
+  ):
+    | { readonly ok: true; readonly envelope: ParsedStripeEnvelope; readonly now: Date }
+    | { readonly ok: false; readonly response: StripeWebhookResponse } {
+    if (!this.options.webhookSecret || this.options.webhookSecret.trim() === '') {
+      return {
+        ok: false,
+        response: {
+          status: 503,
+          body: { code: 'webhook_not_configured', detail: 'Stripe webhook secret is not configured.' },
+        },
       };
     }
 
     if (!rawBody || !Buffer.isBuffer(rawBody) || rawBody.length === 0) {
       return {
-        status: 400,
-        body: { code: 'invalid_webhook_payload', detail: 'Raw JSON webhook body is required.' },
+        ok: false,
+        response: {
+          status: 400,
+          body: { code: 'invalid_webhook_payload', detail: 'Raw JSON webhook body is required.' },
+        },
       };
     }
 
@@ -126,150 +209,74 @@ export class StripeWebhookService {
     );
     if (!verification.valid) {
       return {
-        status: 400,
-        body: { code: 'invalid_signature', detail: 'Stripe webhook signature verification failed.' },
+        ok: false,
+        response: {
+          status: 400,
+          body: { code: 'invalid_signature', detail: 'Stripe webhook signature verification failed.' },
+        },
       };
     }
 
     const envelope = parseStripeEnvelope(rawBody);
     if (!envelope) {
       return {
-        status: 400,
-        body: { code: 'invalid_webhook_payload', detail: 'Malformed Stripe event envelope.' },
+        ok: false,
+        response: {
+          status: 400,
+          body: { code: 'invalid_webhook_payload', detail: 'Malformed Stripe event envelope.' },
+        },
       };
     }
 
-    // Fast-path idempotency check to avoid unnecessary Stripe API round-trips on retries.
-    // Authoritative atomic deduplication still happens inside applyStripeWebhookEvent.
-    if (await this.options.store.hasWebhookEvent(envelope.id)) {
-      return {
-        status: 200,
-        body: { received: true, status: 'duplicate' },
-      };
-    }
+    return { ok: true, envelope, now };
+  }
 
-    if (!HANDLED_STRIPE_WEBHOOK_EVENTS.has(envelope.type as never)) {
-      const outcome = await this.options.store.applyStripeWebhookEvent({
-        eventId: envelope.id,
-        eventType: envelope.type,
-        stripeCustomerId: null,
-        verifiedSnapshot: null,
-        now,
-      });
-      return {
-        status: 200,
-        body: { received: true, status: outcome },
-      };
-    }
+  private async recordIgnoredEvent(
+    envelope: ParsedStripeEnvelope,
+    now: Date,
+  ): Promise<StripeWebhookResponse> {
+    const outcome = await this.options.store.applyStripeWebhookEvent({
+      eventId: envelope.id,
+      eventType: envelope.type,
+      stripeCustomerId: null,
+      verifiedSnapshot: null,
+      now,
+    });
+    return { status: 200, body: { received: true, status: outcome } };
+  }
 
-    // All handled lifecycle events require re-fetching authoritative Stripe state
-    // OUTSIDE the database transaction. Fail closed if Stripe client is absent.
-    if (!this.options.stripe) {
-      return {
-        status: 503,
-        body: { code: 'billing_provider_unavailable', detail: 'Stripe client is not configured.' },
-      };
-    }
-
+  private async resolveWebhookTarget(
+    envelope: ParsedStripeEnvelope,
+    stripe: IStripeClient,
+  ): Promise<{
+    readonly stripeCustomerId: string | null;
+    readonly stripeSubscriptionId: string;
+    readonly fallbackUserId: string | null;
+  } | null> {
     let stripeCustomerId: string | null = null;
     let stripeSubscriptionId: string | null = null;
     let fallbackUserId: string | null = null;
 
     if (envelope.type === 'checkout.session.completed') {
       const sessionId = stringOrNestedId(envelope.dataObject.id);
-      if (!sessionId || !sessionId.startsWith('cs_')) {
-        const outcome = await this.options.store.applyStripeWebhookEvent({
-          eventId: envelope.id,
-          eventType: envelope.type,
-          stripeCustomerId: null,
-          verifiedSnapshot: null,
-          now,
-        });
-        return { status: 200, body: { received: true, status: outcome } };
-      }
-
-      const session = await this.options.stripe.retrieveCheckoutSession(sessionId);
+      if (!sessionId?.startsWith('cs_')) return null;
+      const session = await stripe.retrieveCheckoutSession(sessionId);
       stripeCustomerId = session.customer ?? null;
       stripeSubscriptionId = session.subscription ?? null;
       fallbackUserId = session.clientReferenceId ?? session.metadata?.userId ?? null;
-      if (session.mode !== 'subscription' || !stripeSubscriptionId) {
-        const outcome = await this.options.store.applyStripeWebhookEvent({
-          eventId: envelope.id,
-          eventType: envelope.type,
-          stripeCustomerId: null,
-          verifiedSnapshot: null,
-          now,
-        });
-        return { status: 200, body: { received: true, status: outcome } };
-      }
+      if (session.mode !== 'subscription') return null;
     } else if (envelope.type === 'invoice.paid' || envelope.type === 'invoice.payment_failed') {
       stripeSubscriptionId = extractInvoiceSubscriptionId(envelope.dataObject);
       stripeCustomerId = stringOrNestedId(envelope.dataObject.customer);
-      if (!stripeSubscriptionId) {
-        const outcome = await this.options.store.applyStripeWebhookEvent({
-          eventId: envelope.id,
-          eventType: envelope.type,
-          stripeCustomerId: null,
-          verifiedSnapshot: null,
-          now,
-        });
-        return { status: 200, body: { received: true, status: outcome } };
-      }
     } else {
       // customer.subscription.updated | customer.subscription.deleted
       stripeSubscriptionId = stringOrNestedId(envelope.dataObject.id);
       stripeCustomerId = stringOrNestedId(envelope.dataObject.customer);
     }
 
-    if (!stripeSubscriptionId || !stripeSubscriptionId.startsWith('sub_')) {
-      const outcome = await this.options.store.applyStripeWebhookEvent({
-        eventId: envelope.id,
-        eventType: envelope.type,
-        stripeCustomerId: null,
-        verifiedSnapshot: null,
-        now,
-      });
-      return { status: 200, body: { received: true, status: outcome } };
+    if (!stripeSubscriptionId?.startsWith('sub_')) {
+      return null;
     }
-
-    // Capture the ordering timestamp BEFORE initiating the Stripe fetch so a slow
-    // earlier fetch can never stamp a newer `fetchedAt` than a faster later fetch.
-    const fetchStartedAt = this.now();
-    // Re-fetch authoritative subscription directly from Stripe outside any DB transaction.
-    const authoritativeSub = await this.options.stripe.retrieveSubscription(stripeSubscriptionId);
-    const verifiedSnapshot = mapStripeSubscriptionToSnapshot(
-      authoritativeSub,
-      this.options.priceCatalog,
-      fetchStartedAt,
-    );
-
-    if (!verifiedSnapshot) {
-      const outcome = await this.options.store.applyStripeWebhookEvent({
-        eventId: envelope.id,
-        eventType: envelope.type,
-        stripeCustomerId: authoritativeSub.customer || stripeCustomerId,
-        verifiedSnapshot: null,
-        unmappedSubscription: extractUnmappedSubscriptionState(authoritativeSub),
-        now: fetchStartedAt,
-      });
-      return {
-        status: 200,
-        body: { received: true, status: outcome },
-      };
-    }
-
-    const outcome = await this.options.store.applyStripeWebhookEvent({
-      eventId: envelope.id,
-      eventType: envelope.type,
-      stripeCustomerId: authoritativeSub.customer || stripeCustomerId,
-      fallbackUserId: fallbackUserId ?? authoritativeSub.metadata.userId ?? null,
-      verifiedSnapshot,
-      now: fetchStartedAt,
-    });
-
-    return {
-      status: 200,
-      body: { received: true, status: outcome },
-    };
+    return { stripeCustomerId, stripeSubscriptionId, fallbackUserId };
   }
 }

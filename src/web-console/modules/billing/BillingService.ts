@@ -246,10 +246,10 @@ export class BillingService {
 
     const now = this.now();
     try {
-      let customer = await this.options.store.getCustomerByUserId(userId);
+      const customer = await this.options.store.getCustomerByUserId(userId);
       if (!customer) {
         if (this.options.stripe) {
-          customer = await this.ensureCustomer(userId);
+          await this.ensureCustomer(userId);
         } else if (
           parsed.value.overLimitPolicy === 'human_confirm_fallback' &&
           parsed.value.monthlySpendCapCents === 0

@@ -1,7 +1,7 @@
 import { and, eq, gt, isNull, lte, sql } from 'drizzle-orm';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import { withSystemContext } from '../../../database/admin.js';
-import { getErrorCode } from '../../../database/db-utils.js';
+import { getErrorCode, type DrizzleTx } from '../../../database/db-utils.js';
 import { users } from '../../../database/schema/users.js';
 import { elements } from '../../../database/schema/elements.js';
 import {
@@ -88,6 +88,8 @@ export interface IBillingConsoleStore {
   hasWebhookEvent(stripeEventId: string): Promise<boolean>;
   applyStripeWebhookEvent(input: BillingWebhookApplyInput): Promise<'duplicate' | 'processed' | 'ignored'>;
 }
+
+const FALLBACK_USER_UUID_PATTERN = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 
 function defaultCalendarMonthWindow(now: Date): { periodStart: Date; periodEnd: Date } {
   return {
@@ -329,127 +331,155 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
   async applyStripeWebhookEvent(
     input: BillingWebhookApplyInput,
   ): Promise<'duplicate' | 'processed' | 'ignored'> {
-    return applyBillingEvent(this.db, { id: input.eventId, type: input.eventType }, async tx => {
-      if (!input.stripeCustomerId) {
-        return 'ignored';
-      }
+    return applyBillingEvent(
+      this.db,
+      { id: input.eventId, type: input.eventType },
+      tx => this.applyWebhookEventWithTx(tx, input),
+    );
+  }
 
-      if (!input.verifiedSnapshot) {
-        if (!input.unmappedSubscription) {
-          return 'ignored';
-        }
-        const [customer] = await tx
-          .select()
-          .from(billingCustomers)
-          .where(eq(billingCustomers.stripeCustomerId, input.stripeCustomerId));
-        if (!customer) {
-          return 'ignored';
-        }
-        // Only clear module coverage when this subscription was previously tracked for this customer.
-        // Never-tracked Stripe products remain ignored and cannot invent paid grants.
-        const [existingSub] = await tx
-          .select()
-          .from(subscriptions)
-          .where(and(
-            eq(subscriptions.stripeSubscriptionId, input.unmappedSubscription.stripeSubscriptionId),
-            eq(subscriptions.billingCustomerId, customer.id),
-          ));
-        if (!existingSub) {
-          return 'ignored';
-        }
-        const principal: Principal = customer.userId
-          ? { userId: customer.userId }
-          : { orgId: customer.orgId! };
-        const clearedSnapshot: VerifiedSubscriptionSnapshot = {
-          subscription: {
-            stripeSubscriptionId: existingSub.stripeSubscriptionId,
-            tier: existingSub.tier as Tier,
-            billingInterval: existingSub.billingInterval as 'month' | 'year',
-            status: input.unmappedSubscription.status,
-            seatQuantity: existingSub.seatQuantity,
-            currency: existingSub.currency,
-            currentPeriodStart: input.unmappedSubscription.currentPeriodStart,
-            currentPeriodEnd: input.unmappedSubscription.currentPeriodEnd,
-            cancelAtPeriodEnd: input.unmappedSubscription.cancelAtPeriodEnd,
-            stripeUpdatedAt: null,
-          },
-          items: [],
-          fetchedAt: input.now,
-        };
-        const syncOutcome = await syncSubscriptionWithTx(tx, principal, clearedSnapshot);
-        await this.billing.reconcileWithTx(tx, principal, input.now);
-        await appendSecurityAuditEventWithTx(tx, {
-          eventType: 'billing.webhook.processed',
-          actorId: 'stripe:webhook',
-          targetId: customer.userId ?? customer.orgId ?? undefined,
-          metadata: {
-            stripeEventId: input.eventId,
-            stripeEventType: input.eventType,
-            stripeSubscriptionId: existingSub.stripeSubscriptionId,
-            subscriptionStatus: clearedSnapshot.subscription.status,
-            tier: clearedSnapshot.subscription.tier,
-            unmappedPricesCleared: true,
-            syncOutcome,
-          },
-          occurredAt: input.now.getTime(),
-        });
-        return 'processed';
-      }
+  private async applyWebhookEventWithTx(
+    tx: DrizzleTx,
+    input: BillingWebhookApplyInput,
+  ): Promise<'processed' | 'ignored'> {
+    if (!input.stripeCustomerId) {
+      return 'ignored';
+    }
+    if (!input.verifiedSnapshot) {
+      return this.applyUnmappedSubscriptionEventWithTx(tx, input, input.stripeCustomerId);
+    }
+    const customer = await this.resolveOrBindWebhookCustomerWithTx(
+      tx,
+      input.stripeCustomerId,
+      input.fallbackUserId,
+    );
+    if (!customer) {
+      return 'ignored';
+    }
+    await this.syncAndAuditWebhookSnapshotWithTx(tx, customer, input, input.verifiedSnapshot, false);
+    return 'processed';
+  }
 
-      let [customer] = await tx
-        .select()
-        .from(billingCustomers)
-        .where(eq(billingCustomers.stripeCustomerId, input.stripeCustomerId));
+  private async applyUnmappedSubscriptionEventWithTx(
+    tx: DrizzleTx,
+    input: BillingWebhookApplyInput,
+    stripeCustomerId: string,
+  ): Promise<'processed' | 'ignored'> {
+    if (!input.unmappedSubscription) {
+      return 'ignored';
+    }
+    const [customer] = await tx
+      .select()
+      .from(billingCustomers)
+      .where(eq(billingCustomers.stripeCustomerId, stripeCustomerId));
+    if (!customer) {
+      return 'ignored';
+    }
+    // Only clear module coverage when this subscription was previously tracked for this customer.
+    // Never-tracked Stripe products remain ignored and cannot invent paid grants.
+    const [existingSub] = await tx
+      .select()
+      .from(subscriptions)
+      .where(and(
+        eq(subscriptions.stripeSubscriptionId, input.unmappedSubscription.stripeSubscriptionId),
+        eq(subscriptions.billingCustomerId, customer.id),
+      ));
+    if (!existingSub) {
+      return 'ignored';
+    }
+    const clearedSnapshot: VerifiedSubscriptionSnapshot = {
+      subscription: {
+        stripeSubscriptionId: existingSub.stripeSubscriptionId,
+        tier: existingSub.tier as Tier,
+        billingInterval: existingSub.billingInterval as 'month' | 'year',
+        status: input.unmappedSubscription.status,
+        seatQuantity: existingSub.seatQuantity,
+        currency: existingSub.currency,
+        currentPeriodStart: input.unmappedSubscription.currentPeriodStart,
+        currentPeriodEnd: input.unmappedSubscription.currentPeriodEnd,
+        cancelAtPeriodEnd: input.unmappedSubscription.cancelAtPeriodEnd,
+        stripeUpdatedAt: null,
+      },
+      items: [],
+      fetchedAt: input.now,
+    };
+    await this.syncAndAuditWebhookSnapshotWithTx(tx, customer, input, clearedSnapshot, true);
+    return 'processed';
+  }
 
-      // On checkout.session.completed, if a customer row was not yet inserted locally,
-      // safely bind it only when fallbackUserId references a live user with no customer row.
-      if (!customer && input.fallbackUserId && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(input.fallbackUserId)) {
-        const [liveUser] = await tx
-          .select({ id: users.id })
-          .from(users)
-          .where(and(eq(users.id, input.fallbackUserId), isNull(users.deletedAt)));
-        if (liveUser) {
-          await lockBillingPrincipal(tx, { userId: liveUser.id });
-          await tx
-            .insert(billingCustomers)
-            .values({
-              userId: liveUser.id,
-              stripeCustomerId: input.stripeCustomerId,
-              monthlySpendCapCurrency: this.currency,
-            })
-            .onConflictDoNothing();
-          [customer] = await tx
-            .select()
-            .from(billingCustomers)
-            .where(eq(billingCustomers.stripeCustomerId, input.stripeCustomerId));
-        }
-      }
+  private async resolveOrBindWebhookCustomerWithTx(
+    tx: DrizzleTx,
+    stripeCustomerId: string,
+    fallbackUserId?: string | null,
+  ): Promise<typeof billingCustomers.$inferSelect | undefined> {
+    const [existing] = await tx
+      .select()
+      .from(billingCustomers)
+      .where(eq(billingCustomers.stripeCustomerId, stripeCustomerId));
+    if (existing) {
+      return existing;
+    }
 
-      if (!customer) {
-        return 'ignored';
-      }
+    // On checkout.session.completed, if a customer row was not yet inserted locally,
+    // safely bind it only when fallbackUserId references a live user with no customer row.
+    if (!fallbackUserId || !FALLBACK_USER_UUID_PATTERN.test(fallbackUserId)) {
+      return undefined;
+    }
+    const [liveUser] = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.id, fallbackUserId), isNull(users.deletedAt)));
+    if (!liveUser) {
+      return undefined;
+    }
 
-      const principal: Principal = customer.userId
-        ? { userId: customer.userId }
-        : { orgId: customer.orgId! };
+    await lockBillingPrincipal(tx, { userId: liveUser.id });
+    await tx
+      .insert(billingCustomers)
+      .values({
+        userId: liveUser.id,
+        stripeCustomerId,
+        monthlySpendCapCurrency: this.currency,
+      })
+      .onConflictDoNothing();
+    const [bound] = await tx
+      .select()
+      .from(billingCustomers)
+      .where(eq(billingCustomers.stripeCustomerId, stripeCustomerId));
+    return bound;
+  }
 
-      const syncOutcome = await syncSubscriptionWithTx(tx, principal, input.verifiedSnapshot);
-      await this.billing.reconcileWithTx(tx, principal, input.now);
-      await appendSecurityAuditEventWithTx(tx, {
-        eventType: 'billing.webhook.processed',
-        actorId: 'stripe:webhook',
-        targetId: customer.userId ?? customer.orgId ?? undefined,
-        metadata: {
-          stripeEventId: input.eventId,
-          stripeEventType: input.eventType,
-          stripeSubscriptionId: input.verifiedSnapshot.subscription.stripeSubscriptionId,
-          subscriptionStatus: input.verifiedSnapshot.subscription.status,
-          tier: input.verifiedSnapshot.subscription.tier,
-          syncOutcome,
-        },
-        occurredAt: input.now.getTime(),
-      });
-      return 'processed';
+  private async syncAndAuditWebhookSnapshotWithTx(
+    tx: DrizzleTx,
+    customer: typeof billingCustomers.$inferSelect,
+    input: BillingWebhookApplyInput,
+    snapshot: VerifiedSubscriptionSnapshot,
+    unmappedPricesCleared: boolean,
+  ): Promise<void> {
+    const principal: Principal = customer.userId
+      ? { userId: customer.userId }
+      : { orgId: customer.orgId! };
+    const syncOutcome = await syncSubscriptionWithTx(tx, principal, snapshot);
+    await this.billing.reconcileWithTx(tx, principal, input.now);
+
+    const metadata: Record<string, unknown> = {
+      stripeEventId: input.eventId,
+      stripeEventType: input.eventType,
+      stripeSubscriptionId: snapshot.subscription.stripeSubscriptionId,
+      subscriptionStatus: snapshot.subscription.status,
+      tier: snapshot.subscription.tier,
+      syncOutcome,
+    };
+    if (unmappedPricesCleared) {
+      metadata.unmappedPricesCleared = true;
+    }
+
+    await appendSecurityAuditEventWithTx(tx, {
+      eventType: 'billing.webhook.processed',
+      actorId: 'stripe:webhook',
+      targetId: customer.userId ?? customer.orgId ?? undefined,
+      metadata,
+      occurredAt: input.now.getTime(),
     });
   }
 }

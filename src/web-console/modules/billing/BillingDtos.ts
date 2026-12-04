@@ -114,6 +114,36 @@ export interface BillingUsageSnapshot {
   readonly supervisionCreditsPeriodEnd: Date;
 }
 
+function parseSafeBaseUrl(allowedBaseUrl: string): URL | null {
+  try {
+    return new URL(allowedBaseUrl);
+  } catch {
+    return null;
+  }
+}
+
+function resolveRelativeBillingUrl(path: string, base: URL): string | null {
+  if (!isSafeConsoleReturnPath(path)) return null;
+  try {
+    const resolved = new URL(path, base);
+    if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
+
+function resolveAbsoluteBillingUrl(rawUrl: string, base: URL): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.origin !== base.origin || parsed.username || parsed.password) return null;
+    if (parsed.protocol !== 'https:' && parsed.protocol !== base.protocol) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validate and resolve a billing redirect URL (`successUrl`, `cancelUrl`, `returnUrl`)
  * against the trusted console origin. Accepts only safe relative paths or exact same-origin URLs,
@@ -124,12 +154,8 @@ export function resolveValidatedBillingUrl(
   allowedBaseUrl: string,
   defaultPath?: string,
 ): string | null {
-  let base: URL;
-  try {
-    base = new URL(allowedBaseUrl);
-  } catch {
-    return null;
-  }
+  const base = parseSafeBaseUrl(allowedBaseUrl);
+  if (!base) return null;
 
   const candidate = rawUrl === undefined ? defaultPath : rawUrl;
   if (typeof candidate !== 'string') return null;
@@ -138,26 +164,30 @@ export function resolveValidatedBillingUrl(
   // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f\x7f]/.test(trimmed) || trimmed.includes('\\')) return null;
 
-  if (trimmed.startsWith('/')) {
-    if (!isSafeConsoleReturnPath(trimmed)) return null;
-    try {
-      const resolved = new URL(trimmed, base);
-      if (resolved.origin !== base.origin || resolved.username || resolved.password) return null;
-      return resolved.href;
-    } catch {
-      return null;
+  return trimmed.startsWith('/')
+    ? resolveRelativeBillingUrl(trimmed, base)
+    : resolveAbsoluteBillingUrl(trimmed, base);
+}
+
+function parseCheckoutModules(
+  rawModules: unknown,
+): { ok: true; value: Module[] } | { ok: false; code: string; detail: string } {
+  if (rawModules === undefined) {
+    return { ok: true, value: ['dollhouse'] };
+  }
+  if (!Array.isArray(rawModules) || rawModules.length === 0 || rawModules.length > MODULES.length) {
+    return { ok: false, code: 'invalid_modules', detail: 'modules must be a non-empty array of valid billing modules.' };
+  }
+  const parsedModules: Module[] = [];
+  for (const item of rawModules) {
+    if (typeof item !== 'string' || !MODULES.includes(item as Module)) {
+      return { ok: false, code: 'invalid_modules', detail: 'modules contains an unknown billing module.' };
+    }
+    if (!parsedModules.includes(item as Module)) {
+      parsedModules.push(item as Module);
     }
   }
-
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.origin !== base.origin) return null;
-    if (parsed.username || parsed.password) return null;
-    if (parsed.protocol !== 'https:' && parsed.protocol !== base.protocol) return null;
-    return parsed.href;
-  } catch {
-    return null;
-  }
+  return { ok: true, value: parsedModules };
 }
 
 export function parseCheckoutRequest(
@@ -176,21 +206,9 @@ export function parseCheckoutRequest(
     return { ok: false, code: 'invalid_interval', detail: 'interval must be month or year.' };
   }
 
-  let modules: Module[] = ['dollhouse'];
-  if (body.modules !== undefined) {
-    if (!Array.isArray(body.modules) || body.modules.length === 0 || body.modules.length > MODULES.length) {
-      return { ok: false, code: 'invalid_modules', detail: 'modules must be a non-empty array of valid billing modules.' };
-    }
-    const parsedModules: Module[] = [];
-    for (const item of body.modules) {
-      if (typeof item !== 'string' || !MODULES.includes(item as Module)) {
-        return { ok: false, code: 'invalid_modules', detail: 'modules contains an unknown billing module.' };
-      }
-      if (!parsedModules.includes(item as Module)) {
-        parsedModules.push(item as Module);
-      }
-    }
-    modules = parsedModules;
+  const parsedModules = parseCheckoutModules(body.modules);
+  if (!parsedModules.ok) {
+    return parsedModules;
   }
 
   const successUrl = resolveValidatedBillingUrl(
@@ -216,7 +234,7 @@ export function parseCheckoutRequest(
     value: {
       plan: body.plan as CheckoutPlan,
       interval: body.interval as BillingInterval,
-      modules,
+      modules: parsedModules.value,
       successUrl,
       cancelUrl,
     },

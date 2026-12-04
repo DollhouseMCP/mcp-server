@@ -56,16 +56,22 @@ export interface BootstrappedBilling {
   readonly cleanupScheduler: BillingCleanupScheduler | null;
 }
 
+function resolveStripeClient(
+  explicitClient: IStripeClient | null | undefined,
+  stripeSecretKey: string | undefined,
+): IStripeClient | null {
+  if (explicitClient !== undefined) {
+    return explicitClient;
+  }
+  return stripeSecretKey ? new StripeClient({ secretKey: stripeSecretKey }) : null;
+}
+
 export function bootstrapBilling(options: BootstrapBillingOptions): BootstrappedBilling {
   const config = options.config ?? {};
   const planCatalog = parsePlanCatalogFromJson(config.planCatalogJson);
   const priceCatalog = parseStripePriceMapFromJson(config.stripePriceMapJson);
 
-  const stripe: IStripeClient | null = options.stripeClient !== undefined
-    ? options.stripeClient
-    : config.stripeSecretKey
-      ? new StripeClient({ secretKey: config.stripeSecretKey })
-      : null;
+  const stripe = resolveStripeClient(options.stripeClient, config.stripeSecretKey);
 
   const promoLimiter = new PromoRateLimiter(new PostgresRateLimitStore(options.db));
   const store = new PostgresBillingConsoleStore(options.db, planCatalog, promoLimiter);

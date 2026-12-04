@@ -104,6 +104,48 @@ export function parsePlanCatalogFromJson(rawJson: string | undefined): PlanCatal
   return candidate;
 }
 
+const STRIPE_PRICE_ID_PATTERN = /^price_\w{1,200}$/;
+
+function parsePriceMapModules(rawModules: string | undefined, key: string): Module[] {
+  const moduleNames = rawModules ? rawModules.split('+').filter(Boolean) : ['dollhouse'];
+  if (moduleNames.length === 0) {
+    throw new Error(`Missing modules in price map key "${key}"`);
+  }
+  const modules: Module[] = [];
+  for (const mod of moduleNames) {
+    if (!MODULES.includes(mod as Module)) {
+      throw new Error(`Invalid module "${mod}" in price map key "${key}"`);
+    }
+    if (!modules.includes(mod as Module)) {
+      modules.push(mod as Module);
+    }
+  }
+  return modules;
+}
+
+function parseStripePriceEntry(key: string, value: unknown): BillingPriceEntry {
+  if (typeof value !== 'string' || !STRIPE_PRICE_ID_PATTERN.test(value.trim())) {
+    throw new Error(`Invalid Stripe price ID for "${key}"`);
+  }
+  const parts = key.split(':');
+  if (parts.length < 2 || parts.length > 3) {
+    throw new Error(`Invalid price map key "${key}"`);
+  }
+  const [rawTier, rawInterval, rawModules] = parts;
+  if (!TIERS.includes(rawTier as Tier) || rawTier === 'free') {
+    throw new Error(`Invalid billing tier in price map key "${key}"`);
+  }
+  if (!BILLING_INTERVALS.includes(rawInterval as BillingInterval)) {
+    throw new Error(`Invalid billing interval in price map key "${key}"`);
+  }
+  return {
+    stripePriceId: value.trim(),
+    tier: rawTier as Tier,
+    interval: rawInterval as BillingInterval,
+    modules: parsePriceMapModules(rawModules, key),
+  };
+}
+
 /**
  * Parse `DOLLHOUSE_STRIPE_PRICE_MAP` JSON into a validated `BillingPriceCatalog`.
  *
@@ -125,40 +167,9 @@ export function parseStripePriceMapFromJson(rawJson: string | undefined): Billin
     throw new Error('DOLLHOUSE_STRIPE_PRICE_MAP must be a JSON object');
   }
 
-  const entries: BillingPriceEntry[] = [];
-  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof value !== 'string' || !/^price_[A-Za-z0-9_]{1,200}$/.test(value.trim())) {
-      throw new Error(`Invalid Stripe price ID for "${key}"`);
-    }
-    const parts = key.split(':');
-    if (parts.length < 2 || parts.length > 3) {
-      throw new Error(`Invalid price map key "${key}"`);
-    }
-    const [rawTier, rawInterval, rawModules] = parts;
-    if (!TIERS.includes(rawTier as Tier) || rawTier === 'free') {
-      throw new Error(`Invalid billing tier in price map key "${key}"`);
-    }
-    if (!BILLING_INTERVALS.includes(rawInterval as BillingInterval)) {
-      throw new Error(`Invalid billing interval in price map key "${key}"`);
-    }
-    const moduleNames = rawModules ? rawModules.split('+').filter(Boolean) : ['dollhouse'];
-    if (moduleNames.length === 0) {
-      throw new Error(`Missing modules in price map key "${key}"`);
-    }
-    const modules: Module[] = [];
-    for (const mod of moduleNames) {
-      if (!MODULES.includes(mod as Module)) {
-        throw new Error(`Invalid module "${mod}" in price map key "${key}"`);
-      }
-      if (!modules.includes(mod as Module)) modules.push(mod as Module);
-    }
-    entries.push({
-      stripePriceId: value.trim(),
-      tier: rawTier as Tier,
-      interval: rawInterval as BillingInterval,
-      modules,
-    });
-  }
+  const entries = Object.entries(parsed as Record<string, unknown>).map(([key, value]) =>
+    parseStripePriceEntry(key, value),
+  );
 
   return { entries };
 }
@@ -217,6 +228,44 @@ export interface UnmappedStripeSubscriptionState {
   readonly cancelAtPeriodEnd: boolean;
 }
 
+function extractValidPeriod(subscription: StripeSubscription): {
+  readonly currentPeriodStart: Date | null;
+  readonly currentPeriodEnd: Date | null;
+} {
+  const start = subscription.currentPeriodStart
+    ? new Date(subscription.currentPeriodStart * 1000)
+    : null;
+  const end = subscription.currentPeriodEnd
+    ? new Date(subscription.currentPeriodEnd * 1000)
+    : null;
+  if (start && end && end > start) {
+    return { currentPeriodStart: start, currentPeriodEnd: end };
+  }
+  return { currentPeriodStart: null, currentPeriodEnd: null };
+}
+
+function selectHigherTier(current: Tier | null, candidate: Tier): Tier {
+  if (!current) return candidate;
+  return TIERS.indexOf(candidate) > TIERS.indexOf(current) ? candidate : current;
+}
+
+function appendUniqueModules(
+  mappedItems: { module: Module; stripeItemId: string; stripePriceId: string }[],
+  seenModules: Set<Module>,
+  catalogEntry: BillingPriceEntry,
+  item: StripeSubscription['items'][number],
+): void {
+  for (const mod of catalogEntry.modules) {
+    if (seenModules.has(mod)) continue;
+    seenModules.add(mod);
+    mappedItems.push({
+      module: mod,
+      stripeItemId: item.id,
+      stripePriceId: item.priceId,
+    });
+  }
+}
+
 /**
  * Extract non-granting status/period metadata for a Stripe subscription that currently has
  * no recognized catalog prices. Used exclusively to end module coverage on a previously
@@ -225,18 +274,12 @@ export interface UnmappedStripeSubscriptionState {
 export function extractUnmappedSubscriptionState(
   subscription: StripeSubscription,
 ): UnmappedStripeSubscriptionState {
-  const currentPeriodStart = subscription.currentPeriodStart
-    ? new Date(subscription.currentPeriodStart * 1000)
-    : null;
-  const currentPeriodEnd = subscription.currentPeriodEnd
-    ? new Date(subscription.currentPeriodEnd * 1000)
-    : null;
-  const validPeriod = currentPeriodStart && currentPeriodEnd && currentPeriodEnd > currentPeriodStart;
+  const period = extractValidPeriod(subscription);
   return {
     stripeSubscriptionId: subscription.id,
     status: normalizeStatus(subscription.status),
-    currentPeriodStart: validPeriod ? currentPeriodStart : null,
-    currentPeriodEnd: validPeriod ? currentPeriodEnd : null,
+    currentPeriodStart: period.currentPeriodStart,
+    currentPeriodEnd: period.currentPeriodEnd,
     cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
   };
 }
@@ -253,11 +296,7 @@ export function mapStripeSubscriptionToSnapshot(
   priceCatalog: BillingPriceCatalog,
   fetchedAt: Date,
 ): VerifiedSubscriptionSnapshot | null {
-  const priceById = new Map<string, BillingPriceEntry>();
-  for (const entry of priceCatalog.entries) {
-    priceById.set(entry.stripePriceId, entry);
-  }
-
+  const priceById = new Map(priceCatalog.entries.map(entry => [entry.stripePriceId, entry]));
   const mappedItems: { module: Module; stripeItemId: string; stripePriceId: string }[] = [];
   const seenModules = new Set<Module>();
   let resolvedTier: Tier | null = null;
@@ -268,22 +307,9 @@ export function mapStripeSubscriptionToSnapshot(
     const catalogEntry = priceById.get(item.priceId);
     if (!catalogEntry) continue;
     maxSeatQuantity = Math.max(maxSeatQuantity, item.quantity || 1);
-    if (!resolvedTier || TIERS.indexOf(catalogEntry.tier) > TIERS.indexOf(resolvedTier)) {
-      resolvedTier = catalogEntry.tier;
-    }
-    if (!resolvedInterval) {
-      resolvedInterval = catalogEntry.interval;
-    }
-    for (const mod of catalogEntry.modules) {
-      if (!seenModules.has(mod)) {
-        seenModules.add(mod);
-        mappedItems.push({
-          module: mod,
-          stripeItemId: item.id,
-          stripePriceId: item.priceId,
-        });
-      }
-    }
+    resolvedTier = selectHigherTier(resolvedTier, catalogEntry.tier);
+    resolvedInterval ??= catalogEntry.interval;
+    appendUniqueModules(mappedItems, seenModules, catalogEntry, item);
   }
 
   // Fail closed: require at least one recognized catalog price before granting entitlements.
@@ -291,13 +317,7 @@ export function mapStripeSubscriptionToSnapshot(
     return null;
   }
 
-  const currentPeriodStart = subscription.currentPeriodStart
-    ? new Date(subscription.currentPeriodStart * 1000)
-    : null;
-  const currentPeriodEnd = subscription.currentPeriodEnd
-    ? new Date(subscription.currentPeriodEnd * 1000)
-    : null;
-  const validPeriod = currentPeriodStart && currentPeriodEnd && currentPeriodEnd > currentPeriodStart;
+  const period = extractValidPeriod(subscription);
 
   return {
     subscription: {
@@ -307,8 +327,8 @@ export function mapStripeSubscriptionToSnapshot(
       status: normalizeStatus(subscription.status),
       seatQuantity: maxSeatQuantity,
       currency: /^[a-z]{3}$/.test(subscription.currency) ? subscription.currency : 'usd',
-      currentPeriodStart: validPeriod ? currentPeriodStart : null,
-      currentPeriodEnd: validPeriod ? currentPeriodEnd : null,
+      currentPeriodStart: period.currentPeriodStart,
+      currentPeriodEnd: period.currentPeriodEnd,
       cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
       // Stripe Subscription objects do not expose a mutable server-side updated timestamp;
       // pre-fetch `fetchedAt` enforces monotonic ordering via `subscriptions.last_synced_at`

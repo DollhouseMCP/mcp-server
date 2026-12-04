@@ -11,9 +11,9 @@ export const MAX_STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300;
 const DEFAULT_STRIPE_TIMEOUT_MS = 15_000;
 const MAX_SUBSCRIPTION_LIST_PAGES = 50;
 
-const STRIPE_CUSTOMER_ID_PATTERN = /^cus_[A-Za-z0-9_]{1,200}$/;
-const STRIPE_SUBSCRIPTION_ID_PATTERN = /^sub_[A-Za-z0-9_]{1,200}$/;
-const STRIPE_CHECKOUT_SESSION_ID_PATTERN = /^cs_[A-Za-z0-9_]{1,200}$/;
+const STRIPE_CUSTOMER_ID_PATTERN = /^cus_\w{1,200}$/;
+const STRIPE_SUBSCRIPTION_ID_PATTERN = /^sub_\w{1,200}$/;
+const STRIPE_CHECKOUT_SESSION_ID_PATTERN = /^cs_\w{1,200}$/;
 const CANCELABLE_SUBSCRIPTION_STATUSES = new Set([
   'active',
   'trialing',
@@ -55,7 +55,8 @@ export interface StripeSubscriptionItem {
   readonly id: string;
   readonly priceId: string;
   readonly quantity: number;
-  readonly interval?: 'month' | 'year' | string | null;
+  /** Stripe recurring interval (for example `'month'`, `'year'`, `'week'`, or `'day'`). */
+  readonly interval?: string | null;
   readonly currentPeriodStart?: number | null;
   readonly currentPeriodEnd?: number | null;
 }
@@ -173,6 +174,54 @@ export interface StripeWebhookSignatureResult {
   readonly reason?: 'missing_secret' | 'missing_header' | 'malformed_header' | 'timestamp_out_of_tolerance' | 'signature_mismatch';
 }
 
+function parseSignaturePair(part: string): { readonly key: string; readonly value: string } | null {
+  const eqIndex = part.indexOf('=');
+  if (eqIndex <= 0) return null;
+  const key = part.slice(0, eqIndex).trim();
+  const value = part.slice(eqIndex + 1).trim();
+  return value ? { key, value } : null;
+}
+
+function parseValidWebhookTimestamp(raw: string | null): number | null {
+  if (!raw || !/^\d{1,16}$/.test(raw)) return null;
+  const timestamp = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(timestamp) && timestamp > 0 ? timestamp : null;
+}
+
+function parseStripeSignatureHeader(
+  signatureHeader: string,
+): { readonly timestampRaw: string; readonly timestamp: number; readonly signatures: readonly string[] } | null {
+  const timestamps: string[] = [];
+  const signatures: string[] = [];
+
+  for (const rawPart of signatureHeader.split(',')) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const pair = parseSignaturePair(part);
+    if (!pair) return null;
+    if (pair.key === 't') {
+      timestamps.push(pair.value);
+    } else if (pair.key === 'v1') {
+      signatures.push(pair.value);
+    }
+  }
+
+  if (timestamps.length !== 1 || signatures.length === 0) return null;
+  const timestamp = parseValidWebhookTimestamp(timestamps[0]);
+  return timestamp === null ? null : { timestampRaw: timestamps[0], timestamp, signatures };
+}
+
+function hasMatchingSignature(signatures: readonly string[], expected: Buffer): boolean {
+  for (const candidateHex of signatures) {
+    if (!/^[0-9a-f]{64}$/i.test(candidateHex)) continue;
+    const candidate = Buffer.from(candidateHex, 'hex');
+    if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Verify Stripe's `stripe-signature` HMAC-SHA256 header over exact raw request bytes
  * using constant-time comparison and bounded replay tolerance (<= 300s).
@@ -190,54 +239,25 @@ export function verifyStripeWebhookSignature(
     return { valid: false, reason: 'missing_header' };
   }
 
-  let timestampRaw: string | null = null;
-  const signatures: string[] = [];
-
-  for (const rawPart of signatureHeader.split(',')) {
-    const part = rawPart.trim();
-    if (!part) continue;
-    const eqIndex = part.indexOf('=');
-    if (eqIndex <= 0) return { valid: false, reason: 'malformed_header' };
-    const key = part.slice(0, eqIndex).trim();
-    const value = part.slice(eqIndex + 1).trim();
-    if (!value) return { valid: false, reason: 'malformed_header' };
-    if (key === 't') {
-      if (timestampRaw !== null) return { valid: false, reason: 'malformed_header' };
-      timestampRaw = value;
-    } else if (key === 'v1') {
-      signatures.push(value);
-    }
-  }
-
-  if (!timestampRaw || !/^\d{1,16}$/.test(timestampRaw) || signatures.length === 0) {
-    return { valid: false, reason: 'malformed_header' };
-  }
-
-  const timestamp = Number.parseInt(timestampRaw, 10);
-  if (!Number.isSafeInteger(timestamp) || timestamp <= 0) {
+  const parsed = parseStripeSignatureHeader(signatureHeader);
+  if (!parsed) {
     return { valid: false, reason: 'malformed_header' };
   }
 
   const requestedTolerance = options?.toleranceSeconds ?? DEFAULT_STRIPE_WEBHOOK_TOLERANCE_SECONDS;
   const tolerance = Math.max(0, Math.min(MAX_STRIPE_WEBHOOK_TOLERANCE_SECONDS, Math.trunc(requestedTolerance)));
   const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
-  if (Math.abs(nowSeconds - timestamp) > tolerance) {
+  if (Math.abs(nowSeconds - parsed.timestamp) > tolerance) {
     return { valid: false, reason: 'timestamp_out_of_tolerance' };
   }
 
   const bodyBuf = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody);
-  const signedPayload = Buffer.concat([Buffer.from(`${timestampRaw}.`, 'utf8'), bodyBuf]);
+  const signedPayload = Buffer.concat([Buffer.from(`${parsed.timestampRaw}.`, 'utf8'), bodyBuf]);
   const expected = createHmac('sha256', webhookSecret).update(signedPayload).digest();
 
-  for (const candidateHex of signatures) {
-    if (!/^[0-9a-f]{64}$/i.test(candidateHex)) continue;
-    const candidate = Buffer.from(candidateHex, 'hex');
-    if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) {
-      return { valid: true, timestamp };
-    }
-  }
-
-  return { valid: false, reason: 'signature_mismatch' };
+  return hasMatchingSignature(parsed.signatures, expected)
+    ? { valid: true, timestamp: parsed.timestamp }
+    : { valid: false, reason: 'signature_mismatch' };
 }
 
 /** Generate a valid `stripe-signature` header for a payload (primarily for tests/fixtures). */
@@ -279,6 +299,28 @@ function normalizeMetadata(raw: unknown): Readonly<Record<string, string>> {
   return result;
 }
 
+function parseStripeSubscriptionItem(entry: unknown): StripeSubscriptionItem | null {
+  if (!entry || typeof entry !== 'object') return null;
+  const item = entry as Record<string, unknown>;
+  const itemId = stringOrNull(item.id);
+  const price = item.price as Record<string, unknown> | undefined;
+  const priceId = stringOrNull(price?.id ?? item.price);
+  if (!itemId || !priceId) return null;
+  const recurring = price?.recurring as Record<string, unknown> | undefined;
+  const quantity =
+    typeof item.quantity === 'number' && Number.isSafeInteger(item.quantity) && item.quantity >= 1
+      ? item.quantity
+      : 1;
+  return {
+    id: itemId,
+    priceId,
+    quantity,
+    interval: typeof recurring?.interval === 'string' ? recurring.interval : null,
+    currentPeriodStart: numberOrNull(item.current_period_start),
+    currentPeriodEnd: numberOrNull(item.current_period_end),
+  };
+}
+
 function parseStripeSubscription(raw: Record<string, unknown>): StripeSubscription {
   const id = stringOrNull(raw.id);
   const customer = stringOrNull(raw.customer);
@@ -290,26 +332,9 @@ function parseStripeSubscription(raw: Record<string, unknown>): StripeSubscripti
 
   const rawItemsContainer = raw.items as { data?: unknown } | undefined;
   const rawItems = Array.isArray(rawItemsContainer?.data) ? rawItemsContainer.data : [];
-  const items: StripeSubscriptionItem[] = [];
-  for (const entry of rawItems) {
-    if (!entry || typeof entry !== 'object') continue;
-    const item = entry as Record<string, unknown>;
-    const itemId = stringOrNull(item.id);
-    const price = item.price as Record<string, unknown> | undefined;
-    const priceId = stringOrNull(price?.id ?? item.price);
-    if (!itemId || !priceId) continue;
-    const recurring = price?.recurring as Record<string, unknown> | undefined;
-    items.push({
-      id: itemId,
-      priceId,
-      quantity: typeof item.quantity === 'number' && Number.isSafeInteger(item.quantity) && item.quantity >= 1
-        ? item.quantity
-        : 1,
-      interval: typeof recurring?.interval === 'string' ? recurring.interval : null,
-      currentPeriodStart: numberOrNull(item.current_period_start),
-      currentPeriodEnd: numberOrNull(item.current_period_end),
-    });
-  }
+  const items = rawItems
+    .map(parseStripeSubscriptionItem)
+    .filter((item): item is StripeSubscriptionItem => item !== null);
 
   const rootStart = numberOrNull(raw.current_period_start);
   const rootEnd = numberOrNull(raw.current_period_end);
@@ -347,6 +372,63 @@ function parseStripeCheckoutSession(raw: Record<string, unknown>): StripeCheckou
   };
 }
 
+function stripTrailingSlashes(url: string): string {
+  let end = url.length;
+  while (end > 0 && url.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === url.length ? url : url.slice(0, end);
+}
+
+function collectSubscriptionPage(
+  data: readonly unknown[],
+  seenIds: Set<string>,
+  results: StripeSubscription[],
+): string | undefined {
+  let lastId: string | undefined;
+  for (const entry of data) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sub = parseStripeSubscription(entry as Record<string, unknown>);
+    lastId = sub.id;
+    if (CANCELABLE_SUBSCRIPTION_STATUSES.has(sub.status) && !seenIds.has(sub.id)) {
+      seenIds.add(sub.id);
+      results.push(sub);
+    }
+  }
+  return lastId;
+}
+
+function createTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
+}
+
+function parseStripeJsonResponse(text: string, status: number): Record<string, unknown> {
+  if (!text) return {};
+  try {
+    const json = JSON.parse(text) as unknown;
+    return json && typeof json === 'object' && !Array.isArray(json)
+      ? (json as Record<string, unknown>)
+      : {};
+  } catch {
+    throw new StripeApiError(`Stripe API returned non-JSON response (${status})`, status);
+  }
+}
+
+function throwStripeResponseError(status: number, parsed: Record<string, unknown>): never {
+  const errObj = parsed.error as Record<string, unknown> | undefined;
+  const stripeCode = typeof errObj?.code === 'string' ? errObj.code : undefined;
+  const stripeType = typeof errObj?.type === 'string' ? errObj.type : undefined;
+  throw new StripeApiError(
+    `Stripe API request failed with status ${status}`,
+    status,
+    stripeCode,
+    stripeType,
+  );
+}
+
 /**
  * Lightweight zero-dependency Stripe REST API client using native `fetch` and `node:crypto`.
  * Also implements `StripeCleanup` for post-deletion cleanup workers.
@@ -362,7 +444,7 @@ export class StripeClient implements IStripeClient {
       throw new Error('Stripe secret key is required');
     }
     this.secretKey = options.secretKey.trim();
-    this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_STRIPE_API_BASE_URL).replace(/\/+$/, '');
+    this.apiBaseUrl = stripTrailingSlashes(options.apiBaseUrl ?? DEFAULT_STRIPE_API_BASE_URL);
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_STRIPE_TIMEOUT_MS;
   }
@@ -433,49 +515,47 @@ export class StripeClient implements IStripeClient {
   async listActiveSubscriptions(customerId: string): Promise<StripeSubscription[]> {
     assertStripeId(customerId, STRIPE_CUSTOMER_ID_PATTERN, 'customer ID');
     const results: StripeSubscription[] = [];
-    const seenIds = new Set<string>();
-    let startingAfter: string | undefined;
+    await this.fetchActiveSubscriptionPage(customerId, undefined, 0, new Set<string>(), results);
+    return results;
+  }
 
-    for (let page = 0; page < MAX_SUBSCRIPTION_LIST_PAGES; page += 1) {
-      const query = new URLSearchParams({
-        customer: customerId,
-        status: 'all',
-        limit: '100',
-      });
-      if (startingAfter) {
-        query.set('starting_after', startingAfter);
-      }
-
-      const raw = await this.request('GET', `/v1/subscriptions?${query.toString()}`);
-      const data = Array.isArray(raw.data) ? raw.data : [];
-      let lastId: string | undefined;
-
-      for (const entry of data) {
-        if (!entry || typeof entry !== 'object') continue;
-        const sub = parseStripeSubscription(entry as Record<string, unknown>);
-        lastId = sub.id;
-        if (CANCELABLE_SUBSCRIPTION_STATUSES.has(sub.status) && !seenIds.has(sub.id)) {
-          seenIds.add(sub.id);
-          results.push(sub);
-        }
-      }
-
-      if (raw.has_more !== true) {
-        return results;
-      }
-      if (!lastId || lastId === startingAfter) {
-        throw new StripeApiError(
-          'Stripe subscription listing reported has_more=true without advancing cursor',
-          502,
-        );
-      }
-      startingAfter = lastId;
+  private async fetchActiveSubscriptionPage(
+    customerId: string,
+    startingAfter: string | undefined,
+    page: number,
+    seenIds: Set<string>,
+    results: StripeSubscription[],
+  ): Promise<void> {
+    if (page >= MAX_SUBSCRIPTION_LIST_PAGES) {
+      throw new StripeApiError(
+        `Stripe subscription listing exceeded maximum pagination limit (${MAX_SUBSCRIPTION_LIST_PAGES} pages)`,
+        502,
+      );
     }
 
-    throw new StripeApiError(
-      `Stripe subscription listing exceeded maximum pagination limit (${MAX_SUBSCRIPTION_LIST_PAGES} pages)`,
-      502,
-    );
+    const query = new URLSearchParams({
+      customer: customerId,
+      status: 'all',
+      limit: '100',
+    });
+    if (startingAfter) {
+      query.set('starting_after', startingAfter);
+    }
+
+    const raw = await this.request('GET', `/v1/subscriptions?${query.toString()}`);
+    const data = Array.isArray(raw.data) ? raw.data : [];
+    const lastId = collectSubscriptionPage(data, seenIds, results);
+
+    if (raw.has_more !== true) {
+      return;
+    }
+    if (!lastId || lastId === startingAfter) {
+      throw new StripeApiError(
+        'Stripe subscription listing reported has_more=true without advancing cursor',
+        502,
+      );
+    }
+    await this.fetchActiveSubscriptionPage(customerId, lastId, page + 1, seenIds, results);
   }
 
   async cancelSubscription(
@@ -533,9 +613,11 @@ export class StripeClient implements IStripeClient {
         throw error;
       }
     }
-    for (const subId of ids) {
-      await this.cancelSubscription(subId, { idempotencyKey: `${input.idempotencyKey}:sub:${subId}` });
-    }
+    await Promise.all(
+      [...ids].map(subId =>
+        this.cancelSubscription(subId, { idempotencyKey: `${input.idempotencyKey}:sub:${subId}` }),
+      ),
+    );
     await this.deleteCustomer(input.customerId, { idempotencyKey: `${input.idempotencyKey}:cus` });
   }
 
@@ -558,40 +640,16 @@ export class StripeClient implements IStripeClient {
       body = encodeStripeForm(formParams).toString();
     }
 
-    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-      ? AbortSignal.timeout(this.timeoutMs)
-      : undefined;
-
     const response = await this.fetchFn(`${this.apiBaseUrl}${path}`, {
       method,
       headers,
       body,
-      signal,
+      signal: createTimeoutSignal(this.timeoutMs),
     });
 
-    const text = await response.text();
-    let parsed: Record<string, unknown> = {};
-    if (text) {
-      try {
-        const json = JSON.parse(text) as unknown;
-        if (json && typeof json === 'object' && !Array.isArray(json)) {
-          parsed = json as Record<string, unknown>;
-        }
-      } catch {
-        throw new StripeApiError(`Stripe API returned non-JSON response (${response.status})`, response.status);
-      }
-    }
-
+    const parsed = parseStripeJsonResponse(await response.text(), response.status);
     if (!response.ok) {
-      const errObj = parsed.error as Record<string, unknown> | undefined;
-      const stripeCode = typeof errObj?.code === 'string' ? errObj.code : undefined;
-      const stripeType = typeof errObj?.type === 'string' ? errObj.type : undefined;
-      throw new StripeApiError(
-        `Stripe API request failed with status ${response.status}`,
-        response.status,
-        stripeCode,
-        stripeType,
-      );
+      throwStripeResponseError(response.status, parsed);
     }
 
     return parsed;
@@ -601,6 +659,23 @@ export class StripeClient implements IStripeClient {
 export interface CancelActiveSubscriptionsDeps {
   readonly db: DatabaseInstance;
   readonly stripe: Pick<IStripeClient, 'listActiveSubscriptions' | 'cancelSubscription'> | null;
+}
+
+async function cancelSubscriptionIgnoringMissing(
+  stripe: Pick<IStripeClient, 'cancelSubscription'>,
+  userId: string,
+  subscriptionId: string,
+): Promise<string> {
+  try {
+    await stripe.cancelSubscription(subscriptionId, {
+      idempotencyKey: `account-delete-cancel:${userId}:${subscriptionId}`,
+    });
+  } catch (error) {
+    if (!isStripeResourceMissingError(error)) {
+      throw error;
+    }
+  }
+  return subscriptionId;
 }
 
 /**
@@ -634,7 +709,8 @@ export async function cancelActiveSubscriptionsForUser(
     return { canceledSubscriptionIds: [] };
   }
 
-  if (!deps.stripe) {
+  const stripe = deps.stripe;
+  if (!stripe) {
     if (local.localActiveSubIds.length > 0) {
       throw new Error('Cannot cancel active Stripe subscriptions because Stripe is not configured');
     }
@@ -643,7 +719,7 @@ export async function cancelActiveSubscriptionsForUser(
 
   const toCancel = new Set<string>(local.localActiveSubIds);
   try {
-    const remoteActive = await deps.stripe.listActiveSubscriptions(local.stripeCustomerId);
+    const remoteActive = await stripe.listActiveSubscriptions(local.stripeCustomerId);
     for (const sub of remoteActive) {
       toCancel.add(sub.id);
     }
@@ -653,19 +729,11 @@ export async function cancelActiveSubscriptionsForUser(
     }
   }
 
-  const canceledSubscriptionIds: string[] = [];
-  for (const subscriptionId of toCancel) {
-    try {
-      await deps.stripe.cancelSubscription(subscriptionId, {
-        idempotencyKey: `account-delete-cancel:${userId}:${subscriptionId}`,
-      });
-    } catch (error) {
-      if (!isStripeResourceMissingError(error)) {
-        throw error;
-      }
-    }
-    canceledSubscriptionIds.push(subscriptionId);
-  }
+  const canceledSubscriptionIds = await Promise.all(
+    [...toCancel].map(subscriptionId =>
+      cancelSubscriptionIgnoringMissing(stripe, userId, subscriptionId),
+    ),
+  );
 
   return { canceledSubscriptionIds };
 }
