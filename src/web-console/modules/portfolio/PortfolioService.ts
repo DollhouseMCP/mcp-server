@@ -106,27 +106,16 @@ export class PortfolioService {
       const evidence = collectionReportEvidence(summaries);
       return incompletePortfolioExport(evidence.failures);
     }
+    const outcomes = await Promise.all(
+      summaries.items.map(summary => readPortfolioExportElement(store, userId, summary)),
+    );
     const details: ConsolePortfolioElementDetailRecord[] = [];
     const readFailures: Array<Readonly<Record<string, unknown>>> = [];
-    for (const summary of summaries.items) {
-      try {
-        const detail = await store.findByName(userId, summary.type, summary.canonicalName);
-        store.assertOperationBinding?.();
-        if (!detail) {
-          readFailures.push({
-            reference: `${summary.type}/${summary.canonicalName}`,
-            name: summary.name,
-            reason: 'Element disappeared during export.',
-          });
-        } else {
-          details.push(detail);
-        }
-      } catch (error) {
-        readFailures.push({
-          reference: `${summary.type}/${summary.canonicalName}`,
-          name: summary.name,
-          reason: error instanceof Error ? error.message : 'Element could not be read.',
-        });
+    for (const outcome of outcomes) {
+      if (outcome.kind === 'ok') {
+        details.push(outcome.detail);
+      } else {
+        readFailures.push(outcome.failure);
       }
     }
     if (readFailures.length > 0) {
@@ -530,11 +519,51 @@ function invalidRequest(detail: string): ConsoleHandlerResult {
   return problem(400, 'invalid_request', 'Invalid request', detail);
 }
 
+type ExportElementReadOutcome =
+  | { readonly kind: 'ok'; readonly detail: ConsolePortfolioElementDetailRecord }
+  | { readonly kind: 'failure'; readonly failure: Readonly<Record<string, unknown>> };
+
+async function readPortfolioExportElement(
+  store: IPortfolioElementStore,
+  userId: string,
+  summary: ConsolePortfolioElementSummaryRecord,
+): Promise<ExportElementReadOutcome> {
+  try {
+    const detail = await store.findByName(userId, summary.type, summary.canonicalName);
+    store.assertOperationBinding?.();
+    if (!detail) {
+      return {
+        kind: 'failure',
+        failure: {
+          reference: `${summary.type}/${summary.canonicalName}`,
+          name: summary.name,
+          reason: 'Element disappeared during export.',
+        },
+      };
+    }
+    return { kind: 'ok', detail };
+  } catch (error) {
+    return {
+      kind: 'failure',
+      failure: {
+        reference: `${summary.type}/${summary.canonicalName}`,
+        name: summary.name,
+        reason: error instanceof Error ? error.message : 'Element could not be read.',
+      },
+    };
+  }
+}
+
+function formatFailureCountLabel(count: number): string {
+  if (count === 1) return '1 element';
+  if (count > 1) return `${count} elements`;
+  return 'one or more elements';
+}
+
 function incompletePortfolioExport(
   failures: readonly Readonly<Record<string, unknown>>[],
 ): ConsoleHandlerResult {
-  const count = failures.length;
-  const countLabel = count === 1 ? '1 element' : count > 1 ? `${count} elements` : 'one or more elements';
+  const countLabel = formatFailureCountLabel(failures.length);
   return {
     status: 503,
     headers: { 'Cache-Control': 'no-store' },

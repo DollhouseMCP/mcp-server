@@ -286,12 +286,7 @@ export class SelfServiceAccountDeletionService {
     // purge data, or revoke credentials while a recurring subscription could keep billing.
     try {
       const result = await this.options.cancelActiveSubscriptions(userId);
-      const count = Array.isArray(result?.canceledSubscriptionIds)
-        ? result.canceledSubscriptionIds.length
-        : (typeof result?.cancelledCount === 'number' ? result.cancelledCount : 0);
-      const subscriptionsCancelled = Number.isFinite(count)
-        ? Math.max(0, Math.trunc(count))
-        : 0;
+      const subscriptionsCancelled = extractCancelledSubscriptionCount(result);
       return { subscriptionsCancelled, failureResult: null };
     } catch {
       await this.writeAuditBestEffort({
@@ -450,14 +445,11 @@ export class SelfServiceAccountDeletionService {
       return store.revokeAllForUser(userId, revokedAt);
     }
     const credentials = await store.list(userId);
-    let revoked = 0;
-    for (const credential of credentials) {
-      if (credential.revokedAt === null) {
-        const ok = await store.revoke(userId, credential.id);
-        if (ok) revoked += 1;
-      }
-    }
-    return revoked;
+    const activeCredentials = credentials.filter(credential => credential.revokedAt === null);
+    const results = await Promise.all(
+      activeCredentials.map(credential => store.revoke(userId, credential.id)),
+    );
+    return results.filter(Boolean).length;
   }
 
   private async writeAuditBestEffort(event: Parameters<AuditSink['write']>[0]): Promise<void> {
@@ -472,6 +464,16 @@ export class SelfServiceAccountDeletionService {
   private now(): Date {
     return this.options.now?.() ?? new Date();
   }
+}
+
+function extractCancelledSubscriptionCount(result: SubscriptionCancellationResult | void): number {
+  let rawCount = 0;
+  if (Array.isArray(result?.canceledSubscriptionIds)) {
+    rawCount = result.canceledSubscriptionIds.length;
+  } else if (typeof result?.cancelledCount === 'number') {
+    rawCount = result.cancelledCount;
+  }
+  return Number.isFinite(rawCount) ? Math.max(0, Math.trunc(rawCount)) : 0;
 }
 
 function hasValidConfirmation(body: unknown): boolean {

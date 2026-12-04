@@ -326,15 +326,22 @@ function progressClass(used, max) {
   return 'billing-progress';
 }
 
+function formatTrialCountdown(days, dateText) {
+  if (days === null) {
+    return 'Your trial is currently active.';
+  }
+  if (days === 0) {
+    return `Your trial ends today (${dateText}).`;
+  }
+  const unit = days === 1 ? 'day' : 'days';
+  return `Your trial ends in ${days} ${unit} (${dateText}).`;
+}
+
 function renderTrialBanner(billing, nowMs) {
   if (!billing?.trial?.active) return '';
   const days = computeTrialDaysRemaining(billing.trial.endsAt, nowMs);
   const dateText = formatDate(billing.trial.endsAt);
-  const countdown = days === null
-    ? 'Your trial is currently active.'
-    : days === 0
-      ? `Your trial ends today (${dateText}).`
-      : `Your trial ends in ${days} ${days === 1 ? 'day' : 'days'} (${dateText}).`;
+  const countdown = formatTrialCountdown(days, dateText);
   return `
     <div class="billing-banner billing-banner--trial" id="billing-trial-banner" role="status">
       <p><strong>Free trial active:</strong> ${escapeHtml(countdown)} Upgrade anytime to keep your features, or export your portfolio anytime.</p>
@@ -821,7 +828,7 @@ export async function init(panelEl, deps = {}) {
       toast(msg, 'error');
       setFeedback('billing-checkout-feedback', msg, 'error');
     } finally {
-      if (btn) btn.disabled = !(state.billing?.portalAvailable === true);
+      if (btn) btn.disabled = state.billing?.portalAvailable !== true;
     }
   }
 
@@ -854,7 +861,7 @@ export async function init(panelEl, deps = {}) {
       setFeedback('billing-checkout-feedback', msg, 'error');
       toast(msg, 'error');
     } finally {
-      button.disabled = !(state.billing?.checkoutAvailable === true) || state.billing?.effectiveTier === plan;
+      button.disabled = state.billing?.checkoutAvailable !== true || state.billing?.effectiveTier === plan;
     }
   }
 
