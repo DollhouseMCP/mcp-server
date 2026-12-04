@@ -1178,6 +1178,78 @@ export async function createStreamableHttpRuntime(
     } finally { finishSessionPost(sessionId, existingSession); }
   };
 
+  const preRegisterPreparedSession = async (
+    preparedSession: PreparedSessionRecord,
+  ): Promise<string | undefined> => {
+    const control = options.runtimeSessionControl;
+    const runtimeSession = preparedSession.attachment.runtimeSession;
+    const candidateSessionId = preparedSession.attachment.contextSessionId;
+    if (!runtimeSession || !control?.enforceSessionAdmission?.() || !candidateSessionId) {
+      return undefined;
+    }
+    await control.registerSession({
+      sessionId: candidateSessionId,
+      userId: runtimeSession.userId,
+      accountCorrelationId: runtimeSession.accountCorrelationId,
+      clientInfo: runtimeSession.clientInfo ?? null,
+    });
+    preRegisteredSessions.add(candidateSessionId);
+    return candidateSessionId;
+  };
+
+  const cleanupUnusedPreparedSession = async (
+    preparedSession: PreparedSessionRecord,
+    preRegisteredSessionId: string | undefined,
+  ): Promise<void> => {
+    if (preRegisteredSessionId && preRegisteredSessions.delete(preRegisteredSessionId)) {
+      await closeRuntimePresence(options.runtimeSessionControl, preRegisteredSessionId);
+    }
+    await disposePreparedSession(preparedSession);
+  };
+
+  const finalizeInitializeAttempt = async (
+    preparedSession: PreparedSessionRecord,
+    preRegisteredSessionId: string | undefined,
+    alreadyDisposed: boolean,
+  ): Promise<void> => {
+    const initializedId = preparedSession.transport.sessionId;
+    const initializedSession = initializedId ? sessions.get(initializedId) : undefined;
+    if (initializedId && initializedSession) {
+      finishSessionPost(initializedId, initializedSession);
+      return;
+    }
+    if (!alreadyDisposed && preRegisteredSessionId && preRegisteredSessions.has(preRegisteredSessionId)) {
+      await cleanupUnusedPreparedSession(preparedSession, preRegisteredSessionId);
+    }
+  };
+
+  const dispatchInitializeSession = async (req: Request, res: Response): Promise<void> => {
+    if (!isInitializeRequest(req.body)) {
+      respondWithJsonRpcError(res, 400, 'Initialization request required before session use', getRequestId(req));
+      return;
+    }
+
+    const preparedSession = await getOrCreatePreparedSession(res.locals.authClaims, extractClientInfo(req.body));
+    let preRegisteredSessionId: string | undefined;
+    let preparedDisposed = false;
+
+    try {
+      preRegisteredSessionId = await preRegisterPreparedSession(preparedSession);
+      await preparedSession.transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      const initializedSessionId = preparedSession.transport.sessionId;
+      if (initializedSessionId && sessions.has(initializedSessionId)) {
+        await disposeSession(initializedSessionId);
+      } else {
+        preparedDisposed = true;
+        await cleanupUnusedPreparedSession(preparedSession, preRegisteredSessionId);
+      }
+      throw error;
+    } finally {
+      await finalizeInitializeAttempt(preparedSession, preRegisteredSessionId, preparedDisposed);
+    }
+  };
+
   app.post(mcpPath, async (req, res) => {
     if (isShuttingDown()) {
       respondWithJsonRpcError(res, 503, 'Server shutting down', getRequestId(req));
@@ -1196,59 +1268,7 @@ export async function createStreamableHttpRuntime(
         return;
       }
 
-      if (!isInitializeRequest(req.body)) {
-        respondWithJsonRpcError(res, 400, 'Initialization request required before session use', getRequestId(req));
-        return;
-      }
-
-      const preparedSession = await getOrCreatePreparedSession(res.locals.authClaims, extractClientInfo(req.body));
-      const control = options.runtimeSessionControl;
-      const runtimeSession = preparedSession.attachment.runtimeSession;
-      let preRegisteredSessionId: string | undefined;
-      let preparedDisposed = false;
-      const disposeUnusedPreparedSession = async (): Promise<void> => {
-        if (preRegisteredSessionId && preRegisteredSessions.delete(preRegisteredSessionId)) {
-          await closeRuntimePresence(control, preRegisteredSessionId);
-        }
-        if (!preparedDisposed) {
-          preparedDisposed = true;
-          await disposePreparedSession(preparedSession);
-        }
-      };
-
-      try {
-        if (runtimeSession && control?.enforceSessionAdmission?.() && preparedSession.attachment.contextSessionId) {
-          const candidateSessionId = preparedSession.attachment.contextSessionId;
-          await control.registerSession({
-            sessionId: candidateSessionId,
-            userId: runtimeSession.userId,
-            accountCorrelationId: runtimeSession.accountCorrelationId,
-            clientInfo: runtimeSession.clientInfo ?? null,
-          });
-          preRegisteredSessionId = candidateSessionId;
-          preRegisteredSessions.add(candidateSessionId);
-        }
-
-        await preparedSession.transport.handleRequest(req, res, req.body);
-      } catch (error) {
-        const initializedSessionId = preparedSession.transport.sessionId;
-
-        if (initializedSessionId && sessions.has(initializedSessionId)) {
-          await disposeSession(initializedSessionId);
-        } else {
-          await disposeUnusedPreparedSession();
-        }
-
-        throw error;
-      } finally {
-        const initializedId = preparedSession.transport.sessionId;
-        const initializedSession = initializedId ? sessions.get(initializedId) : undefined;
-        if (initializedId && initializedSession) {
-          finishSessionPost(initializedId, initializedSession);
-        } else if (preRegisteredSessionId && preRegisteredSessions.has(preRegisteredSessionId)) {
-          await disposeUnusedPreparedSession();
-        }
-      }
+      await dispatchInitializeSession(req, res);
     } catch (error) {
       if (sessionId) recordRuntimeActivity(sessionId, 'error');
       handleRequestFailure(req, res, 'POST', error, sessionId);

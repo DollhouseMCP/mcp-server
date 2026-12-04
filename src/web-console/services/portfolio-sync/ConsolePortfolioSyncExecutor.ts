@@ -266,7 +266,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
     storageDelta: number,
   ): Promise<void> {
     const enforcement = this.options.entitlementEnforcement;
-    if (!enforcement || !enforcement.enforcer.isEnabled()) {
+    if (!enforcement?.enforcer.isEnabled()) {
       return;
     }
     const decision = await enforcement.enforcer.check({

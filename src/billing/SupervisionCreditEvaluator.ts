@@ -1,5 +1,6 @@
 import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
+import { visitSequentially } from '../utils/visitSequentially.js';
 import {
   DETERMINISTIC_GATEKEEPER,
   unavailableAccess,
@@ -101,6 +102,48 @@ export type SupervisionCreditDecision =
 
 const MAX_CREDITS_CAP = 2_147_483_647;
 
+interface SupervisionCreditBudget {
+  readonly includedCreditsMonthly: number;
+  readonly overLimitPolicy: Snapshot['overLimitPolicy'];
+  readonly monthlySpendCapCents: number;
+  readonly overageCredits: number;
+  readonly totalCapCredits: number;
+}
+
+interface ThresholdAlertContext {
+  readonly creditsUsed: number;
+  readonly includedCreditsMonthly: number;
+  readonly totalCapCredits: number;
+  readonly overLimitPolicy: Snapshot['overLimitPolicy'];
+  readonly monthlySpendCapCents: number;
+  readonly inOverage: boolean;
+  readonly occurredAt: Date;
+}
+
+function validateRequestedCredits(requested: number | undefined): number {
+  const credits = requested ?? 1;
+  if (!Number.isSafeInteger(credits) || credits < 1 || credits > MAX_CREDITS_CAP) {
+    throw new Error('Invalid credit amount');
+  }
+  return credits;
+}
+
+function computeCrossedThresholds(
+  previousUsed: number,
+  creditsUsed: number,
+  includedCreditsMonthly: number,
+): readonly SupervisionUtilizationThreshold[] {
+  if (includedCreditsMonthly <= 0) return [];
+  const crossed: SupervisionUtilizationThreshold[] = [];
+  if (previousUsed * 100 < includedCreditsMonthly * 80 && creditsUsed * 100 >= includedCreditsMonthly * 80) {
+    crossed.push(80);
+  }
+  if (previousUsed < includedCreditsMonthly && creditsUsed >= includedCreditsMonthly) {
+    crossed.push(100);
+  }
+  return crossed;
+}
+
 function hasPaidGatewayModule(access: RuntimeAccess): { readonly entitled: boolean; readonly inGrace: boolean } {
   const gateway = access.modules?.find(entry => entry.module === 'gateway');
   if (gateway) {
@@ -154,144 +197,165 @@ export class SupervisionCreditEvaluator {
   }
 
   async evaluate(request: SupervisionCreditRequest): Promise<SupervisionCreditDecision> {
+    const bypass = this.resolveBypassDecision(request);
+    if (bypass) return bypass;
+
+    const credits = validateRequestedCredits(request.credits);
+    const access = await this.readAccess(request.principal);
+    const accessResult = this.resolveHostedBudget(access);
+    if (accessResult.kind === 'decision') {
+      return accessResult.decision;
+    }
+
+    const now = request.now ?? this.clock();
+    return this.evaluateHostedSpend(request, credits, accessResult.budget, now);
+  }
+
+  private resolveBypassDecision(request: SupervisionCreditRequest): SupervisionCreditAllowDecision | null {
     if (request.deterministic === true || request.kind === 'deterministic_gatekeeper') {
-      return {
-        decision: 'allow',
-        deterministic: true,
-        creditsCharged: 0,
-        inOverage: false,
-        alertsEmitted: [],
-        gatekeeper: DETERMINISTIC_GATEKEEPER,
-        reason: 'deterministic_gatekeeper_unlimited',
-      };
+      return this.allowBypass(true, 'deterministic_gatekeeper_unlimited');
     }
-
     if (!this.billingEnabled) {
-      return {
-        decision: 'allow',
-        deterministic: false,
-        creditsCharged: 0,
-        inOverage: false,
-        alertsEmitted: [],
-        gatekeeper: DETERMINISTIC_GATEKEEPER,
-        reason: 'billing_disabled',
-      };
+      return this.allowBypass(false, 'billing_disabled');
     }
+    return null;
+  }
 
-    const credits = request.credits ?? 1;
-    if (!Number.isSafeInteger(credits) || credits < 1 || credits > MAX_CREDITS_CAP) {
-      throw new Error('Invalid credit amount');
-    }
+  private allowBypass(
+    deterministic: boolean,
+    reason: 'deterministic_gatekeeper_unlimited' | 'billing_disabled' | 'local_mode',
+  ): SupervisionCreditAllowDecision {
+    return {
+      decision: 'allow',
+      deterministic,
+      creditsCharged: 0,
+      inOverage: false,
+      alertsEmitted: [],
+      gatekeeper: DETERMINISTIC_GATEKEEPER,
+      reason,
+    };
+  }
 
-    let access: RuntimeAccess;
+  private async readAccess(principal: Principal): Promise<RuntimeAccess> {
     try {
-      access = await this.reader.read(request.principal);
+      return await this.reader.read(principal);
     } catch {
-      access = unavailableAccess();
+      return unavailableAccess();
     }
+  }
 
+  private resolveHostedBudget(
+    access: RuntimeAccess,
+  ):
+    | { readonly kind: 'decision'; readonly decision: SupervisionCreditDecision }
+    | { readonly kind: 'budget'; readonly budget: SupervisionCreditBudget } {
     if (access.status === 'local' || access.limits === 'unlimited') {
-      return {
-        decision: 'allow',
-        deterministic: false,
-        creditsCharged: 0,
-        inOverage: false,
-        alertsEmitted: [],
-        gatekeeper: DETERMINISTIC_GATEKEEPER,
-        reason: 'local_mode',
-      };
+      return { kind: 'decision', decision: this.allowBypass(false, 'local_mode') };
     }
-
     if (access.status === 'unavailable') {
-      return this.escalate('entitlement_unavailable', []);
+      return { kind: 'decision', decision: this.escalate('entitlement_unavailable', []) };
     }
 
     const gateway = hasPaidGatewayModule(access);
     if (!gateway.entitled) {
-      return this.escalate(
-        gateway.inGrace ? 'module_in_grace_read_only' : 'module_not_entitled',
-        [],
-      );
+      return {
+        kind: 'decision',
+        decision: this.escalate(
+          gateway.inGrace ? 'module_in_grace_read_only' : 'module_not_entitled',
+          [],
+        ),
+      };
     }
 
-    const now = request.now ?? this.clock();
     const includedCreditsMonthly = access.limits.supervisionCreditsMonthly;
     const overLimitPolicy = access.overLimitPolicy ?? 'human_confirm_fallback';
     const monthlySpendCapCents = access.monthlySpendCapCents ?? 0;
     const overageCredits = overLimitPolicy === 'metered_cap'
       ? Math.floor(monthlySpendCapCents / this.creditPriceCents)
       : 0;
-    const totalCapCredits = Math.min(MAX_CREDITS_CAP, includedCreditsMonthly + overageCredits);
-
-    if (totalCapCredits === 0) {
-      const alerts = await this.emitThresholds(request.principal, [100], {
-        creditsUsed: 0,
+    return {
+      kind: 'budget',
+      budget: {
         includedCreditsMonthly,
-        totalCapCredits,
         overLimitPolicy,
         monthlySpendCapCents,
-        inOverage: false,
-        occurredAt: now,
-      });
-      return this.escalate('human_confirm_fallback', alerts, {
-        includedCreditsMonthly,
-        totalCapCredits,
-        overLimitPolicy,
-      });
-    }
+        overageCredits,
+        totalCapCredits: Math.min(MAX_CREDITS_CAP, includedCreditsMonthly + overageCredits),
+      },
+    };
+  }
 
-    let spendResult: { status: 'spent'; creditsUsed: number } | { status: 'human_confirmation_required' };
+  private async spendFromLedger(
+    request: SupervisionCreditRequest,
+    credits: number,
+    now: Date,
+  ): Promise<{ status: 'spent'; creditsUsed: number } | { status: 'human_confirmation_required' } | null> {
     try {
-      spendResult = await this.ledger.spend(
+      return await this.ledger.spend(
         request.principal,
         { idempotencyKey: request.idempotencyKey, credits, kind: request.kind },
         now,
       );
     } catch {
-      // Never silently downgrade security to allow on billing or ledger failure.
-      return this.escalate('billing_unavailable', [], {
-        includedCreditsMonthly,
-        totalCapCredits,
-        overLimitPolicy,
+      return null;
+    }
+  }
+
+  private async evaluateHostedSpend(
+    request: SupervisionCreditRequest,
+    credits: number,
+    budget: SupervisionCreditBudget,
+    now: Date,
+  ): Promise<SupervisionCreditDecision> {
+    if (budget.totalCapCredits === 0) {
+      const alerts = await this.emitThresholds(request.principal, [100], {
+        creditsUsed: 0,
+        includedCreditsMonthly: budget.includedCreditsMonthly,
+        totalCapCredits: budget.totalCapCredits,
+        overLimitPolicy: budget.overLimitPolicy,
+        monthlySpendCapCents: budget.monthlySpendCapCents,
+        inOverage: false,
+        occurredAt: now,
       });
+      return this.escalate('human_confirm_fallback', alerts, budget);
+    }
+
+    const spendResult = await this.spendFromLedger(request, credits, now);
+    if (!spendResult) {
+      // Never silently downgrade security to allow on billing or ledger failure.
+      return this.escalate('billing_unavailable', [], budget);
     }
 
     if (spendResult.status === 'human_confirmation_required') {
       const alerts = await this.emitThresholds(request.principal, [100], {
-        creditsUsed: totalCapCredits,
-        includedCreditsMonthly,
-        totalCapCredits,
-        overLimitPolicy,
-        monthlySpendCapCents,
-        inOverage: overLimitPolicy === 'metered_cap' && overageCredits > 0,
+        creditsUsed: budget.totalCapCredits,
+        includedCreditsMonthly: budget.includedCreditsMonthly,
+        totalCapCredits: budget.totalCapCredits,
+        overLimitPolicy: budget.overLimitPolicy,
+        monthlySpendCapCents: budget.monthlySpendCapCents,
+        inOverage: budget.overLimitPolicy === 'metered_cap' && budget.overageCredits > 0,
         occurredAt: now,
       });
-      return this.escalate(
-        overLimitPolicy === 'metered_cap' ? 'metered_spend_cap_reached' : 'human_confirm_fallback',
-        alerts,
-        { includedCreditsMonthly, totalCapCredits, overLimitPolicy },
-      );
+      const reason = budget.overLimitPolicy === 'metered_cap'
+        ? 'metered_spend_cap_reached'
+        : 'human_confirm_fallback';
+      return this.escalate(reason, alerts, budget);
     }
 
     const creditsUsed = spendResult.creditsUsed;
     const previousUsed = Math.max(0, creditsUsed - credits);
-    const crossedThresholds: SupervisionUtilizationThreshold[] = [];
-    if (includedCreditsMonthly > 0) {
-      if (previousUsed * 100 < includedCreditsMonthly * 80 && creditsUsed * 100 >= includedCreditsMonthly * 80) {
-        crossedThresholds.push(80);
-      }
-      if (previousUsed < includedCreditsMonthly && creditsUsed >= includedCreditsMonthly) {
-        crossedThresholds.push(100);
-      }
-    }
-
-    const inOverage = creditsUsed > includedCreditsMonthly;
+    const crossedThresholds = computeCrossedThresholds(
+      previousUsed,
+      creditsUsed,
+      budget.includedCreditsMonthly,
+    );
+    const inOverage = creditsUsed > budget.includedCreditsMonthly;
     const alerts = await this.emitThresholds(request.principal, crossedThresholds, {
       creditsUsed,
-      includedCreditsMonthly,
-      totalCapCredits,
-      overLimitPolicy,
-      monthlySpendCapCents,
+      includedCreditsMonthly: budget.includedCreditsMonthly,
+      totalCapCredits: budget.totalCapCredits,
+      overLimitPolicy: budget.overLimitPolicy,
+      monthlySpendCapCents: budget.monthlySpendCapCents,
       inOverage,
       occurredAt: now,
     });
@@ -301,10 +365,10 @@ export class SupervisionCreditEvaluator {
       deterministic: false,
       creditsCharged: credits,
       creditsUsed,
-      creditsRemaining: Math.max(0, totalCapCredits - creditsUsed),
-      includedCreditsMonthly,
-      totalCapCredits,
-      overLimitPolicy,
+      creditsRemaining: Math.max(0, budget.totalCapCredits - creditsUsed),
+      includedCreditsMonthly: budget.includedCreditsMonthly,
+      totalCapCredits: budget.totalCapCredits,
+      overLimitPolicy: budget.overLimitPolicy,
       inOverage,
       alertsEmitted: alerts,
       gatekeeper: DETERMINISTIC_GATEKEEPER,
@@ -315,47 +379,47 @@ export class SupervisionCreditEvaluator {
   private async emitThresholds(
     principal: Principal,
     thresholds: readonly SupervisionUtilizationThreshold[],
-    context: {
-      readonly creditsUsed: number;
-      readonly includedCreditsMonthly: number;
-      readonly totalCapCredits: number;
-      readonly overLimitPolicy: Snapshot['overLimitPolicy'];
-      readonly monthlySpendCapCents: number;
-      readonly inOverage: boolean;
-      readonly occurredAt: Date;
-    },
+    context: ThresholdAlertContext,
   ): Promise<readonly SupervisionUtilizationThreshold[]> {
     if (thresholds.length === 0) return [];
     const utilizationPercent = context.includedCreditsMonthly > 0
       ? Math.floor((context.creditsUsed / context.includedCreditsMonthly) * 100)
       : 100;
     const emitted: SupervisionUtilizationThreshold[] = [];
-    for (const thresholdPercent of thresholds) {
+    await visitSequentially(thresholds.values(), async thresholdPercent => {
       emitted.push(thresholdPercent);
-      if (this.onAlert) {
-        try {
-          await this.onAlert({
-            principal,
-            thresholdPercent,
-            utilizationPercent,
-            creditsUsed: context.creditsUsed,
-            includedCreditsMonthly: context.includedCreditsMonthly,
-            totalCapCredits: context.totalCapCredits,
-            overLimitPolicy: context.overLimitPolicy,
-            monthlySpendCapCents: context.monthlySpendCapCents,
-            inOverage: context.inOverage,
-            occurredAt: context.occurredAt,
-            portalUrl: this.portalUrl,
-          });
-        } catch (error) {
-          logger.warn('[SupervisionCreditEvaluator] Alert hook failed:', {
-            thresholdPercent,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-    }
+      await this.dispatchAlert(principal, thresholdPercent, utilizationPercent, context);
+    });
     return emitted;
+  }
+
+  private async dispatchAlert(
+    principal: Principal,
+    thresholdPercent: SupervisionUtilizationThreshold,
+    utilizationPercent: number,
+    context: ThresholdAlertContext,
+  ): Promise<void> {
+    if (!this.onAlert) return;
+    try {
+      await this.onAlert({
+        principal,
+        thresholdPercent,
+        utilizationPercent,
+        creditsUsed: context.creditsUsed,
+        includedCreditsMonthly: context.includedCreditsMonthly,
+        totalCapCredits: context.totalCapCredits,
+        overLimitPolicy: context.overLimitPolicy,
+        monthlySpendCapCents: context.monthlySpendCapCents,
+        inOverage: context.inOverage,
+        occurredAt: context.occurredAt,
+        portalUrl: this.portalUrl,
+      });
+    } catch (error) {
+      logger.warn('[SupervisionCreditEvaluator] Alert hook failed:', {
+        thresholdPercent,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private escalate(

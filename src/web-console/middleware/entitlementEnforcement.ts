@@ -27,6 +27,7 @@ import {
   requireCompleteCollection,
   type CollectionReport,
 } from '../../elements/base/CollectionReport.js';
+import { visitSequentially } from '../../utils/visitSequentially.js';
 import type { WebConsoleActivationProfile } from '../WebConsoleProductionActivation.js';
 import type {
   ConsoleQuotaDelta,
@@ -38,6 +39,8 @@ import type {
 import type {
   IRuntimeSessionControlStore,
   RuntimeOperationalCursor,
+  RuntimeOperationalPresencePage,
+  RuntimeSessionPresence,
 } from '../services/runtime/IRuntimeSessionControlStore.js';
 import {
   canonicalizePortfolioElementName,
@@ -288,7 +291,7 @@ export async function assertConsoleRouteEntitled(
   req: ConsoleRequest,
   options?: ConsoleEntitlementEnforcementOptions | null,
 ): Promise<void> {
-  if (!options || !options.enforcer.isEnabled() || !route.entitlement) {
+  if (!options?.enforcer.isEnabled() || !route.entitlement) {
     return;
   }
   const denial = await evaluateRouteEntitlementPolicy(route.entitlement, req, options);
@@ -312,7 +315,7 @@ export async function executeWithConsoleRouteEntitlement<T>(
   options: ConsoleEntitlementEnforcementOptions | null | undefined,
   execute: () => Promise<T>,
 ): Promise<T> {
-  if (!options || !options.enforcer.isEnabled() || !route.entitlement) {
+  if (!options?.enforcer.isEnabled() || !route.entitlement) {
     return execute();
   }
   const policy = route.entitlement;
@@ -382,7 +385,7 @@ export async function executeWithPrincipalQuotaAdmission<T>(
   policy: PrincipalQuotaAdmissionPolicy,
   work: () => Promise<T>,
 ): Promise<T> {
-  if (!options || !options.enforcer.isEnabled()) {
+  if (!options?.enforcer.isEnabled()) {
     return work();
   }
   const auth = requireConsoleAuthentication(req);
@@ -434,7 +437,7 @@ export async function withConsolePrincipalQuotaLock<T>(
   principal: Principal,
   work: () => Promise<T>,
 ): Promise<T> {
-  if (!options || !options.enforcer.isEnabled()) {
+  if (!options?.enforcer.isEnabled()) {
     return work();
   }
   const lock = resolveQuotaLock(options);
@@ -460,7 +463,7 @@ export function createConsoleEntitlementMiddleware(
   route: ConsoleRouteDefinition,
   options?: ConsoleEntitlementEnforcementOptions | null,
 ): RequestHandler {
-  if (!options || !options.enforcer.isEnabled() || !route.entitlement) {
+  if (!options?.enforcer.isEnabled() || !route.entitlement) {
     return PASS_THROUGH;
   }
   return createRouteEntitlementMiddleware(route.entitlement, options);
@@ -495,16 +498,13 @@ export async function measureConsoleQuotas(
   deltas: readonly ConsoleQuotaDelta[],
   usageProvider: ConsoleUsageProvider,
 ): Promise<readonly QuotaUsageCheck[]> {
-  const checks: QuotaUsageCheck[] = [];
-  for (const item of deltas) {
-    const current = await readRequiredUsage(userId, item.resource, usageProvider);
-    checks.push({
+  return Promise.all(
+    deltas.map(async item => ({
       resource: item.resource,
-      current,
+      current: await readRequiredUsage(userId, item.resource, usageProvider),
       delta: item.delta,
-    });
-  }
-  return checks;
+    })),
+  );
 }
 
 async function readRequiredUsage(
@@ -550,6 +550,12 @@ export function serializedPortfolioElementByteLength(
   return Buffer.byteLength(rawContentFromInput(input, type), 'utf8');
 }
 
+function extractDisplayName(body: Record<string, unknown>): string | null {
+  if (typeof body.display_name === 'string') return body.display_name;
+  if (typeof body.displayName === 'string') return body.displayName;
+  return null;
+}
+
 /**
  * Estimate UTF-8 byte size of a portfolio element mutation request payload
  * using the exact persisted `rawContent` representation (including element
@@ -560,12 +566,7 @@ export function estimatePortfolioElementPayloadBytes(body: unknown, type?: strin
   const resolvedType: ConsolePortfolioElementType =
     typeof type === 'string' && isConsolePortfolioElementType(type) ? type : 'personas';
   const name = typeof body.name === 'string' ? body.name : '';
-  const displayName =
-    typeof body.display_name === 'string'
-      ? body.display_name
-      : typeof body.displayName === 'string'
-        ? body.displayName
-        : null;
+  const displayName = extractDisplayName(body);
   const metadata = isPlainObject(body.metadata) ? body.metadata : {};
   const content = typeof body.content === 'string' ? body.content : '';
   const tags = isStringArray(body.tags) ? body.tags : [];
@@ -629,7 +630,7 @@ async function computeStoreElementStorageBytes(
   store.assertOperationBinding?.();
   const items = requireCompletePortfolioSummary(report);
   let total = 0;
-  for (const item of items) {
+  await visitSequentially(items.values(), async item => {
     const detail = await store.findByName(userId, item.type, item.canonicalName);
     store.assertOperationBinding?.();
     if (detail) {
@@ -641,8 +642,40 @@ async function computeStoreElementStorageBytes(
         tags: detail.tags,
       }, detail.type);
     }
-  }
+  });
   return total;
+}
+
+function parseNullableString(value: unknown, fallback: string | null): string | null {
+  if (value === null || typeof value === 'string') return value;
+  return fallback;
+}
+
+function resolvePatchedDisplayName(
+  patch: Record<string, unknown>,
+  current: string | null,
+): string | null {
+  if (Object.hasOwn(patch, 'display_name')) {
+    return parseNullableString(patch.display_name, current);
+  }
+  if (Object.hasOwn(patch, 'displayName')) {
+    return parseNullableString(patch.displayName, current);
+  }
+  return current;
+}
+
+function applyPortfolioElementPatch(
+  existing: PortfolioElementRawContentInput,
+  patchBody: unknown,
+): PortfolioElementRawContentInput {
+  const patch = isPlainObject(patchBody) ? patchBody : {};
+  return {
+    name: existing.name,
+    displayName: resolvePatchedDisplayName(patch, existing.displayName ?? null),
+    metadata: isPlainObject(patch.metadata) ? patch.metadata : existing.metadata,
+    content: typeof patch.content === 'string' ? patch.content : existing.content,
+    tags: isStringArray(patch.tags) ? patch.tags : existing.tags,
+  };
 }
 
 async function computePortfolioUpdateStorageDelta(
@@ -667,33 +700,54 @@ async function computePortfolioUpdateStorageDelta(
     return 0;
   }
 
-  const existingBytes = serializedPortfolioElementByteLength({
+  const existingInput: PortfolioElementRawContentInput = {
     name: existing.name,
     displayName: existing.displayName,
     metadata: existing.metadata,
     content: existing.content,
     tags: existing.tags,
-  }, type);
-  const patch = isPlainObject(patchBody) ? patchBody : {};
-  let nextDisplayName = existing.displayName;
-  if (Object.hasOwn(patch, 'display_name')) {
-    if (patch.display_name === null) nextDisplayName = null;
-    else if (typeof patch.display_name === 'string') nextDisplayName = patch.display_name;
-  } else if (Object.hasOwn(patch, 'displayName')) {
-    if (patch.displayName === null) nextDisplayName = null;
-    else if (typeof patch.displayName === 'string') nextDisplayName = patch.displayName;
-  }
-  const nextContent = typeof patch.content === 'string' ? patch.content : existing.content;
-  const nextMetadata = isPlainObject(patch.metadata) ? patch.metadata : existing.metadata;
-  const nextTags = isStringArray(patch.tags) ? patch.tags : existing.tags;
-  const replacementBytes = serializedPortfolioElementByteLength({
-    name: existing.name,
-    displayName: nextDisplayName,
-    metadata: nextMetadata,
-    content: nextContent,
-    tags: nextTags,
-  }, type);
+  };
+  const existingBytes = serializedPortfolioElementByteLength(existingInput, type);
+  const replacementBytes = serializedPortfolioElementByteLength(
+    applyPortfolioElementPatch(existingInput, patchBody),
+    type,
+  );
   return replacementBytes - existingBytes;
+}
+
+function isActiveRuntimePresence(
+  session: RuntimeSessionPresence,
+  currentTime: number,
+): boolean {
+  return session.status === 'active'
+    && session.closedAt === null
+    && session.leaseUntil.getTime() > currentTime;
+}
+
+function cursorsMatch(
+  nextCursor: RuntimeOperationalCursor,
+  previousCursor: RuntimeOperationalCursor | undefined,
+): boolean {
+  return previousCursor?.sessionId === nextCursor.sessionId
+    && previousCursor?.lastActiveAt.getTime() === nextCursor.lastActiveAt.getTime();
+}
+
+async function countOperationalPresencePages(
+  fetchPage: (after?: RuntimeOperationalCursor) => Promise<RuntimeOperationalPresencePage>,
+  currentTime: number,
+  after?: RuntimeOperationalCursor,
+  accumulated = 0,
+): Promise<number> {
+  const page = await fetchPage(after);
+  const pageActiveCount = page.items.filter(session => isActiveRuntimePresence(session, currentTime)).length;
+  const total = accumulated + pageActiveCount;
+  if (!page.nextCursor || page.items.length === 0) {
+    return total;
+  }
+  if (cursorsMatch(page.nextCursor, after)) {
+    throw new Error('Runtime operational presence pagination stalled without cursor progress');
+  }
+  return countOperationalPresencePages(fetchPage, currentTime, page.nextCursor, total);
 }
 
 export async function countActiveRuntimeSessions(
@@ -705,49 +759,24 @@ export async function countActiveRuntimeSessions(
     return runtimeStore.countActivePresenceByUser(userId, currentNow);
   }
   const currentTime = currentNow.getTime();
-  if (typeof runtimeStore.listOperationalPresence === 'function') {
-    let count = 0;
-    let after: RuntimeOperationalCursor | undefined;
-    for (;;) {
-      const page = await runtimeStore.listOperationalPresence({
+  const listOperationalPresence = runtimeStore.listOperationalPresence?.bind(runtimeStore);
+  if (listOperationalPresence) {
+    return countOperationalPresencePages(
+      after => listOperationalPresence({
         userId,
         status: 'active',
         now: currentNow,
         limit: SESSION_COUNT_QUERY_LIMIT,
         after,
-      });
-      for (const session of page.items) {
-        if (
-          session.status === 'active'
-          && session.closedAt === null
-          && session.leaseUntil.getTime() > currentTime
-        ) {
-          count += 1;
-        }
-      }
-      if (!page.nextCursor || page.items.length === 0) {
-        break;
-      }
-      if (
-        after
-        && page.nextCursor.sessionId === after.sessionId
-        && page.nextCursor.lastActiveAt.getTime() === after.lastActiveAt.getTime()
-      ) {
-        throw new Error('Runtime operational presence pagination stalled without cursor progress');
-      }
-      after = page.nextCursor;
-    }
-    return count;
+      }),
+      currentTime,
+    );
   }
   const sessions = await runtimeStore.listPresenceByUser(userId, {
     limit: SESSION_COUNT_QUERY_LIMIT,
     now: currentNow,
   });
-  return sessions.filter(
-    session => session.status === 'active'
-      && session.closedAt === null
-      && session.leaseUntil.getTime() > currentTime,
-  ).length;
+  return sessions.filter(session => isActiveRuntimePresence(session, currentTime)).length;
 }
 
 /**

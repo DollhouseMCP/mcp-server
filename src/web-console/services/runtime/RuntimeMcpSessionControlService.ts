@@ -56,6 +56,17 @@ export function runtimePresenceLeaseMsFor(idleTimeoutMs: number): number {
   return base + RUNTIME_PRESENCE_LEASE_GRACE_MS;
 }
 
+function isExistingSessionActive(
+  existing: RuntimeSessionPresence | null,
+  userId: string,
+  now: Date,
+): boolean {
+  return existing?.userId === userId
+    && existing.status === 'active'
+    && existing.closedAt === null
+    && existing.leaseUntil.getTime() > now.getTime();
+}
+
 export interface RuntimeMcpSessionRegistration {
   readonly sessionId: string;
   readonly userId: string;
@@ -181,13 +192,7 @@ export class RuntimeMcpSessionControlService {
           resource: 'sessions',
           resolveQuotas: async () => {
             const existing = await this.store.findPresence(input.sessionId, now);
-            const alreadyActive = Boolean(
-              existing
-              && existing.userId === input.userId
-              && existing.status === 'active'
-              && existing.closedAt === null
-              && existing.leaseUntil.getTime() > now.getTime(),
-            );
+            const alreadyActive = isExistingSessionActive(existing, input.userId, now);
             const current = enforcement.usageProvider?.getActiveSessionCount
               ? await enforcement.usageProvider.getActiveSessionCount(input.userId)
               : await countActiveRuntimeSessions(this.store, input.userId, now);

@@ -150,7 +150,7 @@ function projectedUsage(quota: QuotaUsageCheck): number {
   }
   const delta = quota.delta ?? 0;
   if (!Number.isFinite(delta)) {
-    throw new Error(`Invalid quota delta for ${quota.resource}`);
+    throw new TypeError(`Invalid quota delta for ${quota.resource}`);
   }
   return Math.max(0, quota.current + delta);
 }
