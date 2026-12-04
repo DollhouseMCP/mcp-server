@@ -3,6 +3,7 @@ import {
   resolveCheckoutLineItems,
   type BillingPriceCatalog,
 } from '../../../billing/BillingConfig.js';
+import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
 import type { IPortfolioElementStore } from '../../stores/IPortfolioElementStore.js';
 import type { IRuntimeSessionControlStore } from '../../services/runtime/IRuntimeSessionControlStore.js';
 import { requireConsoleAuthentication } from '../../middleware/ConsoleAuthentication.js';
@@ -21,6 +22,38 @@ import {
   type BillingCustomerRecord,
   type IBillingConsoleStore,
 } from './BillingStore.js';
+
+const MAX_BILLING_INPUT_DEPTH = 8;
+
+/**
+ * Recursively normalize user-supplied string fields and keys via UnicodeValidator.
+ * Strings that fail Unicode validation (control/zero-width/direction-override/confusable attacks)
+ * evaluate to `null` so downstream DTO validators reject them cleanly instead of silently stripping characters.
+ */
+function normalizeBillingInput(rawBody: unknown, depth = 0): unknown {
+  if (depth > MAX_BILLING_INPUT_DEPTH) {
+    return null;
+  }
+  if (typeof rawBody === 'string') {
+    const result = UnicodeValidator.normalize(rawBody);
+    return result.isValid ? result.normalizedContent : null;
+  }
+  if (Array.isArray(rawBody)) {
+    return rawBody.map(item => normalizeBillingInput(item, depth + 1));
+  }
+  if (rawBody !== null && typeof rawBody === 'object') {
+    const normalized: Record<string, unknown> = Object.create(null);
+    for (const [key, value] of Object.entries(rawBody as Record<string, unknown>)) {
+      const keyResult = UnicodeValidator.normalize(key);
+      if (!keyResult.isValid) {
+        return null;
+      }
+      normalized[keyResult.normalizedContent] = normalizeBillingInput(value, depth + 1);
+    }
+    return normalized;
+  }
+  return rawBody;
+}
 
 export interface BillingServiceOptions {
   readonly store: IBillingConsoleStore;
@@ -70,7 +103,7 @@ export class BillingService {
 
   async createCheckout(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
     const { userId } = requireConsoleAuthentication(req);
-    const parsed = parseCheckoutRequest(req.body, this.options.publicBaseUrl);
+    const parsed = parseCheckoutRequest(normalizeBillingInput(req.body), this.options.publicBaseUrl);
     if (!parsed.ok) {
       return problemResult(400, parsed.code, 'Invalid checkout request', parsed.detail);
     }
@@ -140,7 +173,7 @@ export class BillingService {
 
   async createPortal(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
     const { userId } = requireConsoleAuthentication(req);
-    const parsed = parsePortalRequest(req.body, this.options.publicBaseUrl);
+    const parsed = parsePortalRequest(normalizeBillingInput(req.body), this.options.publicBaseUrl);
     if (!parsed.ok) {
       return problemResult(400, parsed.code, 'Invalid portal request', parsed.detail);
     }
@@ -178,7 +211,7 @@ export class BillingService {
 
   async redeemPromo(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
     const { userId } = requireConsoleAuthentication(req);
-    const parsed = parseRedeemRequest(req.body);
+    const parsed = parseRedeemRequest(normalizeBillingInput(req.body));
     if (!parsed.ok) {
       return problemResult(400, parsed.code, 'Invalid promo code', parsed.detail);
     }
@@ -206,7 +239,7 @@ export class BillingService {
 
   async updatePolicy(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
     const { userId } = requireConsoleAuthentication(req);
-    const parsed = parsePolicyRequest(req.body);
+    const parsed = parsePolicyRequest(normalizeBillingInput(req.body));
     if (!parsed.ok) {
       return problemResult(400, parsed.code, 'Invalid billing policy', parsed.detail);
     }

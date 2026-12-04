@@ -1,8 +1,21 @@
 import { Router, raw, type ErrorRequestHandler } from 'express';
+import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
 import type { StripeWebhookService } from './StripeWebhookService.js';
 
 export const STRIPE_WEBHOOK_PATH = '/webhooks/stripe';
 const STRIPE_WEBHOOK_BODY_LIMIT = '512kb';
+
+/**
+ * Validate the opaque `stripe-signature` header via UnicodeValidator without
+ * rewriting tampered headers; reject any header containing disallowed Unicode.
+ */
+function validateSignatureHeader(header: unknown): string | undefined {
+  if (typeof header !== 'string') return undefined;
+  const checked = UnicodeValidator.normalize(header);
+  return checked.isValid && checked.normalizedContent === header
+    ? checked.normalizedContent
+    : undefined;
+}
 
 /**
  * Unauthenticated raw-body Express router for `POST /webhooks/stripe`.
@@ -18,9 +31,8 @@ export function createStripeWebhookRouter(service: StripeWebhookService): Router
     async (req, res) => {
       res.set('Cache-Control', 'no-store');
       try {
-        const signature = typeof req.headers['stripe-signature'] === 'string'
-          ? req.headers['stripe-signature']
-          : undefined;
+        const signature = validateSignatureHeader(req.headers['stripe-signature']);
+        // Raw request bytes MUST NOT be mutated or Unicode-normalized before HMAC verification.
         const rawBody = Buffer.isBuffer(req.body) ? req.body : undefined;
         const result = await service.handleWebhook(rawBody, signature);
         res.status(result.status).json(result.body);

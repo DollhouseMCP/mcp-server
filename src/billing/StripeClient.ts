@@ -9,6 +9,7 @@ export const DEFAULT_STRIPE_API_BASE_URL = 'https://api.stripe.com';
 export const DEFAULT_STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300;
 export const MAX_STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300;
 const DEFAULT_STRIPE_TIMEOUT_MS = 15_000;
+const MAX_SUBSCRIPTION_LIST_PAGES = 50;
 
 const STRIPE_CUSTOMER_ID_PATTERN = /^cus_[A-Za-z0-9_]{1,200}$/;
 const STRIPE_SUBSCRIPTION_ID_PATTERN = /^sub_[A-Za-z0-9_]{1,200}$/;
@@ -431,22 +432,50 @@ export class StripeClient implements IStripeClient {
 
   async listActiveSubscriptions(customerId: string): Promise<StripeSubscription[]> {
     assertStripeId(customerId, STRIPE_CUSTOMER_ID_PATTERN, 'customer ID');
-    const query = new URLSearchParams({
-      customer: customerId,
-      status: 'all',
-      limit: '100',
-    });
-    const raw = await this.request('GET', `/v1/subscriptions?${query.toString()}`);
-    const data = Array.isArray(raw.data) ? raw.data : [];
     const results: StripeSubscription[] = [];
-    for (const entry of data) {
-      if (!entry || typeof entry !== 'object') continue;
-      const sub = parseStripeSubscription(entry as Record<string, unknown>);
-      if (CANCELABLE_SUBSCRIPTION_STATUSES.has(sub.status)) {
-        results.push(sub);
+    const seenIds = new Set<string>();
+    let startingAfter: string | undefined;
+
+    for (let page = 0; page < MAX_SUBSCRIPTION_LIST_PAGES; page += 1) {
+      const query = new URLSearchParams({
+        customer: customerId,
+        status: 'all',
+        limit: '100',
+      });
+      if (startingAfter) {
+        query.set('starting_after', startingAfter);
       }
+
+      const raw = await this.request('GET', `/v1/subscriptions?${query.toString()}`);
+      const data = Array.isArray(raw.data) ? raw.data : [];
+      let lastId: string | undefined;
+
+      for (const entry of data) {
+        if (!entry || typeof entry !== 'object') continue;
+        const sub = parseStripeSubscription(entry as Record<string, unknown>);
+        lastId = sub.id;
+        if (CANCELABLE_SUBSCRIPTION_STATUSES.has(sub.status) && !seenIds.has(sub.id)) {
+          seenIds.add(sub.id);
+          results.push(sub);
+        }
+      }
+
+      if (raw.has_more !== true) {
+        return results;
+      }
+      if (!lastId || lastId === startingAfter) {
+        throw new StripeApiError(
+          'Stripe subscription listing reported has_more=true without advancing cursor',
+          502,
+        );
+      }
+      startingAfter = lastId;
     }
-    return results;
+
+    throw new StripeApiError(
+      `Stripe subscription listing exceeded maximum pagination limit (${MAX_SUBSCRIPTION_LIST_PAGES} pages)`,
+      502,
+    );
   }
 
   async cancelSubscription(

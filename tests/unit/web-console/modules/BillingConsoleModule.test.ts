@@ -760,6 +760,24 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       expect(limited.status).toBe(429);
       expect(limited.body.code).toBe('rate_limited');
     });
+
+    it('rejects disallowed Unicode direction-override and zero-width characters in billing inputs', async () => {
+      const app = await buildApp();
+
+      const badPromo = await request(app)
+        .post('/api/v1/me/billing/redeem')
+        .set(writeHeaders())
+        .send({ code: 'EVENT\u202EDEMO-2026' });
+      expect(badPromo.status).toBe(400);
+      expect(badPromo.body.code).toBe('invalid_promo_code');
+
+      const badRedirect = await request(app)
+        .post('/api/v1/me/billing/checkout')
+        .set(writeHeaders())
+        .send({ plan: 'pro', interval: 'month', successUrl: '/ui\u200B?tab=billing' });
+      expect(badRedirect.status).toBe(400);
+      expect(badRedirect.body.code).toBe('invalid_redirect_url');
+    });
   });
 
   describe('PATCH /api/v1/me/billing/policy', () => {
@@ -842,6 +860,25 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         .set('Content-Type', 'application/json')
         .set('stripe-signature', validSig)
         .send(tamperedBody)).status).toBe(400);
+
+      // Raw payload containing non-NFC Unicode bytes MUST be verified against exact raw bytes (never mutated).
+      const rawNfd = JSON.stringify({ id: 'evt_nfdbytes1', type: 'customer.created', data: { object: { note: 'cafe\u0301' } } });
+      const nfdSig = signStripeWebhookPayload(rawNfd, WEBHOOK_SECRET, nowSec);
+      const nfdRes = await request(app)
+        .post('/webhooks/stripe')
+        .set('Content-Type', 'application/json')
+        .set('stripe-signature', nfdSig)
+        .send(rawNfd);
+      expect(nfdRes.status).toBe(200);
+      expect(nfdRes.body).toEqual({ received: true, status: 'ignored' });
+
+      // Signature header containing suspicious Unicode escape patterns is rejected with 400.
+      const escapedSig = `${validSig},${'\\u0030'.repeat(11)}`;
+      expect((await request(app)
+        .post('/webhooks/stripe')
+        .set('Content-Type', 'application/json')
+        .set('stripe-signature', escapedSig)
+        .send(raw)).status).toBe(400);
     });
 
     it('ingests all 5 lifecycle events idempotently without session/CSRF and updates entitlements + security audit events', async () => {

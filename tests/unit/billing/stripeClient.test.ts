@@ -226,6 +226,97 @@ describe('StripeClient', () => {
     expect(methods).toContain('DELETE https://api.stripe.com/v1/customers/cus_1');
   });
 
+  it('paginates through all subscription pages via starting_after so active subscriptions past page 1 are canceled', async () => {
+    const requestedUrls: string[] = [];
+    const canceledSubIds: string[] = [];
+
+    const fetchFn: StripeFetchFn = async (input, init) => {
+      const url = String(input);
+      requestedUrls.push(`${init?.method ?? 'GET'} ${url}`);
+
+      if ((init?.method ?? 'GET') === 'GET' && url.includes('/v1/subscriptions?')) {
+        const parsedUrl = new URL(url);
+        const startingAfter = parsedUrl.searchParams.get('starting_after');
+        if (!startingAfter) {
+          return jsonResponse({
+            has_more: true,
+            data: [
+              { id: 'sub_hist_001', customer: 'cus_many', status: 'canceled', currency: 'usd', items: { data: [] } },
+              { id: 'sub_hist_100', customer: 'cus_many', status: 'incomplete_expired', currency: 'usd', items: { data: [] } },
+            ],
+          });
+        }
+        if (startingAfter === 'sub_hist_100') {
+          return jsonResponse({
+            has_more: false,
+            data: [
+              { id: 'sub_page2_active', customer: 'cus_many', status: 'active', currency: 'usd', items: { data: [] } },
+              { id: 'sub_page2_paused', customer: 'cus_many', status: 'paused', currency: 'usd', items: { data: [] } },
+              { id: 'sub_page2_canceled', customer: 'cus_many', status: 'canceled', currency: 'usd', items: { data: [] } },
+            ],
+          });
+        }
+        return jsonResponse({ error: { code: 'unexpected_cursor' } }, 400);
+      }
+
+      if (init?.method === 'DELETE' && url.includes('/v1/subscriptions/')) {
+        const subId = url.split('/v1/subscriptions/')[1];
+        canceledSubIds.push(subId);
+        return jsonResponse({ id: subId, customer: 'cus_many', status: 'canceled', currency: 'usd', items: { data: [] } });
+      }
+
+      if (init?.method === 'DELETE' && url.endsWith('/v1/customers/cus_many')) {
+        return jsonResponse({ id: 'cus_many', deleted: true });
+      }
+
+      return jsonResponse({ error: { code: 'unexpected' } }, 500);
+    };
+
+    const client = new StripeClient({ secretKey: 'sk_test_fixture', fetchFn });
+    const activeSubs = await client.listActiveSubscriptions('cus_many');
+    expect(activeSubs.map(sub => sub.id)).toEqual(['sub_page2_active', 'sub_page2_paused']);
+
+    const listCalls = requestedUrls.filter(entry => entry.startsWith('GET ') && entry.includes('/v1/subscriptions?'));
+    expect(listCalls).toHaveLength(2);
+    expect(new URL(listCalls[0].slice(4)).searchParams.get('starting_after')).toBeNull();
+    expect(new URL(listCalls[1].slice(4)).searchParams.get('starting_after')).toBe('sub_hist_100');
+
+    await client.cancelAndDelete({
+      customerId: 'cus_many',
+      subscriptionIds: [],
+      idempotencyKey: 'billing-delete:job-paged',
+    });
+    expect(canceledSubIds).toEqual(['sub_page2_active', 'sub_page2_paused']);
+  });
+
+  it('fails loudly if Stripe subscription pagination stalls or exceeds the safety page cap', async () => {
+    const stalledClient = new StripeClient({
+      secretKey: 'sk_test_fixture',
+      fetchFn: async () => jsonResponse({ has_more: true, data: [] }),
+    });
+    await expect(stalledClient.listActiveSubscriptions('cus_stalled')).rejects.toThrow(
+      'without advancing cursor',
+    );
+
+    let pageCounter = 0;
+    const runawayClient = new StripeClient({
+      secretKey: 'sk_test_fixture',
+      fetchFn: async () => {
+        pageCounter += 1;
+        return jsonResponse({
+          has_more: true,
+          data: [
+            { id: `sub_runaway_${pageCounter}`, customer: 'cus_runaway', status: 'canceled', currency: 'usd', items: { data: [] } },
+          ],
+        });
+      },
+    });
+    await expect(runawayClient.listActiveSubscriptions('cus_runaway')).rejects.toThrow(
+      'exceeded maximum pagination limit',
+    );
+    expect(pageCounter).toBe(50);
+  });
+
   it('rejects malformed Stripe IDs and throws StripeApiError on upstream failure', async () => {
     const fetchFn: StripeFetchFn = async () => jsonResponse({ error: { code: 'api_error', type: 'api_error' } }, 500);
     const client = new StripeClient({ secretKey: 'sk_test_fixture', fetchFn });
