@@ -1,6 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { resolveSelfSignupConfiguration } from '../../../../src/web-console/signup/SelfSignupConfiguration.js';
+import {
+  DEFAULT_SELF_SIGNUP_PRIVACY_URL,
+  DEFAULT_SELF_SIGNUP_TOS_URL,
+  DEFAULT_SELF_SIGNUP_TRIAL_DAYS,
+  resolveSelfSignupConfiguration,
+} from '../../../../src/web-console/signup/SelfSignupConfiguration.js';
 import { readReleaseMigrationsFromSource } from '../../../../src/database/releaseMigrations.js';
 import { users } from '../../../../src/database/schema/users.js';
 
@@ -12,10 +17,7 @@ describe('SelfSignupConfiguration & migration 0066', () => {
     DOLLHOUSE_AUTH_METHODS: ['github', 'magic-link'],
     DOLLHOUSE_TURNSTILE_SITE_KEY: '0x4AAAAAA_sitekey',
     DOLLHOUSE_TURNSTILE_SECRET_KEY: '0x4AAAAAA_secret',
-    DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS: 0,
     DOLLHOUSE_SELF_SIGNUP_TRIAL_TIER: 'pro' as const,
-    DOLLHOUSE_SELF_SIGNUP_TOS_URL: '/legal/terms',
-    DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL: '/legal/privacy',
     DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_WINDOW_MS: 900_000,
     DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_MAX_PER_IP: 10,
     DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_MAX_PER_EMAIL: 3,
@@ -57,6 +59,32 @@ describe('SelfSignupConfiguration & migration 0066', () => {
     })).toThrow(/github.*magic-link/);
   });
 
+  it('defaults to canonical legal URLs and a 30-day no-card Pro reverse trial, while allowing explicit 0-day and relative URL overrides', () => {
+    const defaultConfig = resolveSelfSignupConfiguration(baseProdEnv);
+    expect(defaultConfig).not.toBeNull();
+    expect(DEFAULT_SELF_SIGNUP_TRIAL_DAYS).toBe(30);
+    expect(DEFAULT_SELF_SIGNUP_TOS_URL).toBe('https://dollhousemcp.com/terms/');
+    expect(DEFAULT_SELF_SIGNUP_PRIVACY_URL).toBe('https://dollhousemcp.com/privacy/');
+    expect(defaultConfig!.tosUrl).toBe('https://dollhousemcp.com/terms/');
+    expect(defaultConfig!.privacyUrl).toBe('https://dollhousemcp.com/privacy/');
+    expect(defaultConfig!.trial).toEqual({
+      durationDays: 30,
+      tier: 'pro',
+      modules: ['dollhouse'],
+    });
+
+    const disabledTrialConfig = resolveSelfSignupConfiguration({
+      ...baseProdEnv,
+      DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS: 0,
+      DOLLHOUSE_SELF_SIGNUP_TOS_URL: '/legal/terms',
+      DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL: '/legal/privacy',
+    });
+    expect(disabledTrialConfig).not.toBeNull();
+    expect(disabledTrialConfig!.trial.durationDays).toBe(0);
+    expect(disabledTrialConfig!.tosUrl).toBe('/legal/terms');
+    expect(disabledTrialConfig!.privacyUrl).toBe('/legal/privacy');
+  });
+
   it('resolves valid production configuration with server-configured reverse trial duration', () => {
     const config = resolveSelfSignupConfiguration({
       ...baseProdEnv,
@@ -71,6 +99,8 @@ describe('SelfSignupConfiguration & migration 0066', () => {
     expect(config!.providers).toEqual(['github', 'magic-link']);
     expect(config!.turnstile.expectedHostnames).toEqual(['app.example.com']);
     expect(config!.turnstile.failClosedOnMissingSecret).toBe(true);
+    expect(config!.tosUrl).toBe('https://dollhousemcp.com/terms/');
+    expect(config!.privacyUrl).toBe('https://dollhousemcp.com/privacy/');
     expect(config!.trial).toEqual({
       durationDays: 14,
       tier: 'pro',
@@ -78,7 +108,7 @@ describe('SelfSignupConfiguration & migration 0066', () => {
     });
   });
 
-  it('rejects unsafe ToS/Privacy URLs (javascript:, protocol-relative, http)', () => {
+  it('rejects unsafe ToS/Privacy URLs (javascript:, protocol-relative, http, credentials)', () => {
     expect(() => resolveSelfSignupConfiguration({
       ...baseProdEnv,
       DOLLHOUSE_SELF_SIGNUP_TOS_URL: 'javascript:alert(1)',
@@ -87,6 +117,16 @@ describe('SelfSignupConfiguration & migration 0066', () => {
     expect(() => resolveSelfSignupConfiguration({
       ...baseProdEnv,
       DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL: '//evil.example/privacy',
+    })).toThrow(/DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL/);
+
+    expect(() => resolveSelfSignupConfiguration({
+      ...baseProdEnv,
+      DOLLHOUSE_SELF_SIGNUP_TOS_URL: 'http://dollhousemcp.com/terms/',
+    })).toThrow(/DOLLHOUSE_SELF_SIGNUP_TOS_URL/);
+
+    expect(() => resolveSelfSignupConfiguration({
+      ...baseProdEnv,
+      DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL: 'https://user:pass@dollhousemcp.com/privacy/',
     })).toThrow(/DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL/);
   });
 

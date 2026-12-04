@@ -18,7 +18,7 @@ import {
   type ITosConsentStore,
 } from '../../../../src/web-console/signup/SelfSignupAccountProvisioner.js';
 import { createSignupIntent } from '../../../../src/web-console/signup/SignupIntentStore.js';
-import { deriveSnapshot } from '../../../../src/billing/model.js';
+import { catalogDigest, deriveSnapshot } from '../../../../src/billing/model.js';
 
 const USER_ID = '11111111-1111-4111-8111-111111111111';
 
@@ -168,6 +168,50 @@ describe('PostgresStarterPortfolioProvisioner (RLS-isolated starter portfolio)',
 
 describe('PostgresSelfSignupBillingProvisioner (Free, reverse trial, and promo code without card)', () => {
   const fixedNow = new Date('2026-12-03T18:00:00.000Z');
+
+  it('exposes the canonical fallback PlanCatalog across all tiers', () => {
+    expect(catalogDigest(DEFAULT_SELF_SIGNUP_PLAN_CATALOG)).toMatch(/^[a-f0-9]{64}$/);
+    expect(DEFAULT_SELF_SIGNUP_PLAN_CATALOG).toEqual({
+      currency: 'usd',
+      tiers: {
+        free: {
+          maxElements: 50,
+          maxStorageBytes: 50 * 1024 * 1024,
+          maxSessions: 2,
+          retentionDays: 7,
+          supervisionCreditsMonthly: 0,
+        },
+        pro: {
+          maxElements: 500,
+          maxStorageBytes: 1024 * 1024 * 1024,
+          maxSessions: 5,
+          retentionDays: 30,
+          supervisionCreditsMonthly: 0,
+        },
+        team: {
+          maxElements: 2_500,
+          maxStorageBytes: 10 * 1024 * 1024 * 1024,
+          maxSessions: 10,
+          retentionDays: 30,
+          supervisionCreditsMonthly: 3_000,
+        },
+        business: {
+          maxElements: 10_000,
+          maxStorageBytes: 50 * 1024 * 1024 * 1024,
+          maxSessions: 25,
+          retentionDays: 90,
+          supervisionCreditsMonthly: 5_000,
+        },
+        enterprise: {
+          maxElements: 100_000,
+          maxStorageBytes: 500 * 1024 * 1024 * 1024,
+          maxSessions: 1_000,
+          retentionDays: 90,
+          supervisionCreditsMonthly: 5_000,
+        },
+      },
+    });
+  });
 
   it('provisions default Free tier without credit card when trialDays=0 and no promo code', async () => {
     const { db, insertedRedemptions } = createMockBillingDb();

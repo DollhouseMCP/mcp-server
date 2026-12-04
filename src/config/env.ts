@@ -237,17 +237,17 @@ const envSchema = z.object({
   /** Comma-separated allowlist of expected frontend hostnames returned by Turnstile siteverify. Defaults to DOLLHOUSE_PUBLIC_BASE_URL hostname. */
   DOLLHOUSE_TURNSTILE_HOSTNAMES: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : undefined),
-  /** Configurable no-card reverse trial duration in days for newly signed-up accounts (0 = default Free tier). */
-  DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS: z.coerce.number().int().min(0).max(365).default(0),
+  /** Configurable no-card reverse trial duration in days for newly signed-up accounts (default 30; 0 disables reverse trials and grants Free tier). */
+  DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS: z.coerce.number().int().min(0).max(365).default(30),
   /** Tier granted during a configured no-card reverse trial (used only when DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS > 0). */
   DOLLHOUSE_SELF_SIGNUP_TRIAL_TIER: z.enum(['free', 'pro', 'team', 'business']).default('pro'),
   /** Comma-separated modules granted during a configured no-card reverse trial (defaults to 'dollhouse'). */
   DOLLHOUSE_SELF_SIGNUP_TRIAL_MODULES: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : undefined),
   /** Terms of Service URL linked from the mandatory consent checkbox on /signup. */
-  DOLLHOUSE_SELF_SIGNUP_TOS_URL: z.string().trim().default('/legal/terms'),
+  DOLLHOUSE_SELF_SIGNUP_TOS_URL: z.string().trim().default('https://dollhousemcp.com/terms/'),
   /** Privacy Policy URL linked from the mandatory consent checkbox on /signup. */
-  DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL: z.string().trim().default('/legal/privacy'),
+  DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL: z.string().trim().default('https://dollhousemcp.com/privacy/'),
   /** Sliding/fixed rate-limit window in milliseconds for /signup submissions (default 15 minutes). */
   DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).max(86_400_000).default(900_000),
   /** Maximum /signup attempts per IP address per rate-limit window. */

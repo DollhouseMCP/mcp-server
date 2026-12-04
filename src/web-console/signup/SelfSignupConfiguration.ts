@@ -57,6 +57,10 @@ export interface SelfSignupConfiguration {
 const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 const VALID_SIGNUP_PROVIDERS: ReadonlySet<string> = new Set<SelfSignupProvider>(['github', 'magic-link']);
 
+export const DEFAULT_SELF_SIGNUP_TRIAL_DAYS = 30;
+export const DEFAULT_SELF_SIGNUP_TOS_URL = 'https://dollhousemcp.com/terms/';
+export const DEFAULT_SELF_SIGNUP_PRIVACY_URL = 'https://dollhousemcp.com/privacy/';
+
 /**
  * Pure validation and resolution of self-serve public signup configuration.
  *
@@ -118,15 +122,21 @@ export function resolveSelfSignupConfiguration(
     isProduction,
   );
 
-  const trialDays = source.DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS ?? 0;
+  const trialDays = source.DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS ?? DEFAULT_SELF_SIGNUP_TRIAL_DAYS;
   if (!Number.isInteger(trialDays) || trialDays < 0 || trialDays > 365) {
     throw new Error('DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS must be an integer between 0 and 365.');
   }
   const trialTier = source.DOLLHOUSE_SELF_SIGNUP_TRIAL_TIER ?? 'pro';
   const trialModules = resolveTrialModules(source.DOLLHOUSE_SELF_SIGNUP_TRIAL_MODULES);
 
-  const tosUrl = validateSafeLegalUrl(source.DOLLHOUSE_SELF_SIGNUP_TOS_URL ?? '/legal/terms', 'DOLLHOUSE_SELF_SIGNUP_TOS_URL');
-  const privacyUrl = validateSafeLegalUrl(source.DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL ?? '/legal/privacy', 'DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL');
+  const tosUrl = validateSafeLegalUrl(
+    source.DOLLHOUSE_SELF_SIGNUP_TOS_URL ?? DEFAULT_SELF_SIGNUP_TOS_URL,
+    'DOLLHOUSE_SELF_SIGNUP_TOS_URL',
+  );
+  const privacyUrl = validateSafeLegalUrl(
+    source.DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL ?? DEFAULT_SELF_SIGNUP_PRIVACY_URL,
+    'DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL',
+  );
 
   const windowMs = source.DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_WINDOW_MS ?? 900_000;
   const maxPerIp = source.DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_MAX_PER_IP ?? 10;
@@ -199,12 +209,15 @@ function resolveTrialModules(configured: readonly string[] | undefined): readonl
 
 function validateSafeLegalUrl(value: string, envName: string): string {
   const trimmed = value.trim();
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('\\') && !/[\r\n]/.test(trimmed)) {
+  if (trimmed.length === 0 || /[\r\n]/.test(trimmed)) {
+    throw new Error(`${envName} must be a safe relative path or https URL.`);
+  }
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('\\')) {
     return trimmed;
   }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:') {
+    if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
       return parsed.toString();
     }
   } catch {

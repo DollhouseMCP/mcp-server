@@ -176,6 +176,8 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
         expect(okGet.headers.get('cache-control')).toBe('no-store');
         const html = await okGet.text();
         expect(html).toContain('name="tos_accepted"');
+        expect(html).toContain('href="https://dollhousemcp.com/terms/"');
+        expect(html).toContain('href="https://dollhousemcp.com/privacy/"');
         expect(html).toContain('data-sitekey="test-site-key"');
         expect(html).toContain('Continue with GitHub');
         expect(html).toContain('Continue with email link');
