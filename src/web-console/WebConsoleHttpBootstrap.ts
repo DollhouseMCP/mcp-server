@@ -22,6 +22,7 @@ export type BillingHttpEnv = Pick<
   | 'DOLLHOUSE_STRIPE_PORTAL_CONFIGURATION_ID'
   | 'DOLLHOUSE_STRIPE_PRICE_MAP'
   | 'DOLLHOUSE_BILLING_PLAN_CATALOG'
+  | 'DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS'
 >;
 
 export type WebConsoleHttpBootstrapEnv = Pick<
@@ -98,7 +99,13 @@ export function resolveWebConsoleHttpBootstrapOptions(
       stripePortalConfigurationId: sourceEnv.DOLLHOUSE_STRIPE_PORTAL_CONFIGURATION_ID,
       stripePriceMapJson: sourceEnv.DOLLHOUSE_STRIPE_PRICE_MAP,
       planCatalogJson: sourceEnv.DOLLHOUSE_BILLING_PLAN_CATALOG,
+      cleanupIntervalMs: sourceEnv.DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS,
     } : undefined,
+    reportBillingCleanupError: error => {
+      logger.error('[BillingCleanup] Scheduled cleanup worker tick failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
     canaryIntervalMs: sourceEnv.DOLLHOUSE_WEB_CONSOLE_CANARY_INTERVAL_MINUTES * 60_000,
     requireExplicitProductionAdapterMetadata: true,
     productionDatabaseVerification: resolveWebConsoleProductionDatabaseVerificationFromEnv(sourceEnv),

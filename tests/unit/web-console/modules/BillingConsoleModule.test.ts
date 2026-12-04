@@ -504,9 +504,9 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         checkoutAvailable: true,
         trial: { active: false, endsAt: null },
         limits: {
-          maxElements: 25,
-          maxStorageBytes: 10_485_760,
-          maxSessions: 3,
+          maxElements: 50,
+          maxStorageBytes: 50 * 1024 * 1024,
+          maxSessions: 2,
           retentionDays: 7,
           supervisionCreditsMonthly: 0,
         },

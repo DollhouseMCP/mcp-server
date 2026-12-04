@@ -236,9 +236,49 @@ describe('StripeClient', () => {
 });
 
 describe('BillingConfig', () => {
-  it('validates DEFAULT_BILLING_PLAN_CATALOG and parses price maps and subscriptions', () => {
+  it('validates DEFAULT_BILLING_PLAN_CATALOG against canonical tier limits and parses price maps and subscriptions', () => {
     expect(catalogDigest(DEFAULT_BILLING_PLAN_CATALOG)).toMatch(/^[a-f0-9]{64}$/);
     expect(parsePlanCatalogFromJson(undefined)).toBe(DEFAULT_BILLING_PLAN_CATALOG);
+    expect(DEFAULT_BILLING_PLAN_CATALOG).toEqual({
+      currency: 'usd',
+      tiers: {
+        free: {
+          maxElements: 50,
+          maxStorageBytes: 50 * 1024 * 1024,
+          maxSessions: 2,
+          retentionDays: 7,
+          supervisionCreditsMonthly: 0,
+        },
+        pro: {
+          maxElements: 500,
+          maxStorageBytes: 1024 * 1024 * 1024,
+          maxSessions: 5,
+          retentionDays: 30,
+          supervisionCreditsMonthly: 0,
+        },
+        team: {
+          maxElements: 2_500,
+          maxStorageBytes: 10 * 1024 * 1024 * 1024,
+          maxSessions: 10,
+          retentionDays: 30,
+          supervisionCreditsMonthly: 3_000,
+        },
+        business: {
+          maxElements: 10_000,
+          maxStorageBytes: 50 * 1024 * 1024 * 1024,
+          maxSessions: 25,
+          retentionDays: 90,
+          supervisionCreditsMonthly: 5_000,
+        },
+        enterprise: {
+          maxElements: 100_000,
+          maxStorageBytes: 500 * 1024 * 1024 * 1024,
+          maxSessions: 1_000,
+          retentionDays: 90,
+          supervisionCreditsMonthly: 5_000,
+        },
+      },
+    });
 
     const priceCatalog = parseStripePriceMapFromJson(JSON.stringify({
       'pro:month:dollhouse': 'price_pro_dh_m',

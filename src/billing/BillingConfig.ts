@@ -30,45 +30,46 @@ type DbSubscriptionStatus = VerifiedSubscriptionSnapshot['subscription']['status
 
 /**
  * Default commercial plan catalog used when `DOLLHOUSE_BILLING_PLAN_CATALOG` is not supplied.
- * Free tier strictly grants 0 paid supervision credits (enforced by `catalogDigest`).
+ * Mirrors the canonical tier limits; Free tier strictly grants 0 paid supervision credits
+ * (enforced by `catalogDigest`).
  */
 export const DEFAULT_BILLING_PLAN_CATALOG: PlanCatalog = Object.freeze({
   currency: 'usd',
   tiers: Object.freeze({
     free: Object.freeze({
-      maxElements: 25,
-      maxStorageBytes: 10_485_760,
-      maxSessions: 3,
+      maxElements: 50,
+      maxStorageBytes: 50 * 1024 * 1024,
+      maxSessions: 2,
       retentionDays: 7,
       supervisionCreditsMonthly: 0,
     }),
     pro: Object.freeze({
-      maxElements: 250,
-      maxStorageBytes: 104_857_600,
-      maxSessions: 10,
+      maxElements: 500,
+      maxStorageBytes: 1024 * 1024 * 1024,
+      maxSessions: 5,
       retentionDays: 30,
-      supervisionCreditsMonthly: 500,
+      supervisionCreditsMonthly: 0,
     }),
     team: Object.freeze({
-      maxElements: 1_000,
-      maxStorageBytes: 524_288_000,
-      maxSessions: 25,
-      retentionDays: 90,
-      supervisionCreditsMonthly: 2_500,
+      maxElements: 2_500,
+      maxStorageBytes: 10 * 1024 * 1024 * 1024,
+      maxSessions: 10,
+      retentionDays: 30,
+      supervisionCreditsMonthly: 3_000,
     }),
     business: Object.freeze({
-      maxElements: 5_000,
-      maxStorageBytes: 2_147_483_648,
-      maxSessions: 100,
-      retentionDays: 180,
-      supervisionCreditsMonthly: 10_000,
+      maxElements: 10_000,
+      maxStorageBytes: 50 * 1024 * 1024 * 1024,
+      maxSessions: 25,
+      retentionDays: 90,
+      supervisionCreditsMonthly: 5_000,
     }),
     enterprise: Object.freeze({
-      maxElements: 50_000,
-      maxStorageBytes: 10_737_418_240,
-      maxSessions: 500,
-      retentionDays: 365,
-      supervisionCreditsMonthly: 50_000,
+      maxElements: 100_000,
+      maxStorageBytes: 500 * 1024 * 1024 * 1024,
+      maxSessions: 1_000,
+      retentionDays: 90,
+      supervisionCreditsMonthly: 5_000,
     }),
   }),
 });

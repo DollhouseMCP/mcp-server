@@ -1,5 +1,6 @@
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
 import { bootstrapBilling, type BillingBootstrapConfig } from './modules/billing/BillingBootstrap.js';
+import type { BillingCleanupScheduler } from '../billing/BillingCleanup.js';
 import { TenantMemoryOperationProvider } from '../storage/TenantMemoryOperationProvider.js';
 import { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryRegistry.js';
 import { DatabaseMemoryAccountDeletionBoundary } from '../storage/DatabaseMemoryAccountDeletionBoundary.js';
@@ -293,6 +294,7 @@ export const WEB_CONSOLE_SERVICE_NAMES = {
   portfolioSyncWorker: 'WebConsolePortfolioSyncWorker',
   apiV1Mount: 'WebConsoleApiV1Mount',
   cleanupScheduler: 'WebConsoleStoreCleanupScheduler',
+  billingCleanupScheduler: 'WebConsoleBillingCleanupScheduler',
 } as const;
 
 export { WEB_CONSOLE_OMITTABLE_ROUTE_MODULE_IDS } from './WebConsoleRouteModuleIds.js';
@@ -345,6 +347,7 @@ export interface WebConsoleRegistrarOptions {
    */
   readonly enableBillingRoutes?: boolean;
   readonly billingConfig?: BillingBootstrapConfig;
+  readonly reportBillingCleanupError?: (error: unknown) => void;
   readonly portfolioSyncJobStore?: IPortfolioSyncJobStore | null;
   readonly portfolioSyncWorker?: IConsolePortfolioSyncWorker | null;
   readonly portfolioSyncJobExecutor?: IPortfolioSyncJobExecutor | null;
@@ -449,6 +452,7 @@ export interface WebConsoleComposition {
   readonly portfolioSyncWorker: IConsolePortfolioSyncWorker | null;
   readonly apiV1Mount: WebConsoleApiV1Mount | null;
   readonly cleanupScheduler: ConsoleStoreCleanupScheduler | null;
+  readonly billingCleanupScheduler?: BillingCleanupScheduler | null;
   /** Null without a database: there are no per-session stores for the canary to exercise. */
   readonly canaryMonitor: CanaryMonitor | null;
   readonly storageBackend: 'memory' | 'postgres';
@@ -548,6 +552,7 @@ export class WebConsoleRegistrar {
       portfolioStore: stores.portfolioStore,
       runtimeStore: stores.runtimeSessionControlStore,
       now: this.options.now,
+      reportCleanupError: this.options.reportBillingCleanupError,
     });
     registry.register(billing.module);
     return billing;
@@ -993,6 +998,7 @@ export class WebConsoleRegistrar {
     });
     if (onboarding && !apiV1Mount) throw new Error('Private beta onboarding requires an activated console API mount.');
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
+    const billingCleanupScheduler = this.startBillingCleanupScheduler(billing, container);
     const composition: WebConsoleComposition = {
       ...this.hostedHookMount(hostedHooks),
       ...this.billingMount(billing),
@@ -1031,6 +1037,7 @@ export class WebConsoleRegistrar {
       portfolioSyncWorker,
       apiV1Mount,
       cleanupScheduler,
+      billingCleanupScheduler,
       canaryMonitor,
       storageBackend: storageBackend,
       get routesMounted() {
@@ -1071,6 +1078,22 @@ export class WebConsoleRegistrar {
       reportError,
     });
     scheduler.register(container.resolve('LifecycleService'));
+    return scheduler;
+  }
+
+  private startBillingCleanupScheduler(
+    billing: ReturnType<typeof bootstrapBilling> | undefined,
+    container: DiContainerFacade,
+  ): BillingCleanupScheduler | null {
+    const scheduler = billing?.cleanupScheduler ?? null;
+    if (!scheduler) return null;
+    if (this.options.registerCleanup === false) return null;
+    if (scheduler.intervalMs === 0) return null;
+    if (container.hasRegistration('LifecycleService')) {
+      scheduler.register(container.resolve('LifecycleService'));
+    } else {
+      scheduler.start();
+    }
     return scheduler;
   }
 }
@@ -1332,6 +1355,12 @@ function registerOptionalWebConsoleCompositionServices(
   }
   if (composition.cleanupScheduler) {
     container.register(WEB_CONSOLE_SERVICE_NAMES.cleanupScheduler, () => composition.cleanupScheduler);
+  }
+  if (composition.billingCleanupScheduler) {
+    container.register(
+      WEB_CONSOLE_SERVICE_NAMES.billingCleanupScheduler,
+      () => composition.billingCleanupScheduler,
+    );
   }
 }
 

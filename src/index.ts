@@ -1260,7 +1260,14 @@ export async function startStreamableHttpServer(
     sseStallWatcher: container.resolve<ISseStallWatcher>('SseStallWatcher'),
     registerSignalHandlers: true,
     memoryUpgradeLifecycle: container.resolve('MemoryUpgradeLifecycle'),
-    onShutdownComplete: memoryUpgradeOperator ? () => memoryUpgradeOperator!.closeAfterDrain() : undefined,
+    onShutdownComplete: async () => {
+      if (container.hasRegistration('WebConsoleComposition')) {
+        container.resolve<WebConsoleComposition>('WebConsoleComposition').billingCleanupScheduler?.stop();
+      }
+      if (memoryUpgradeOperator) {
+        await memoryUpgradeOperator.closeAfterDrain();
+      }
+    },
     onSessionCreated: (sessionId) => {
       ingestRoutes?.registerHttpSession(sessionId, Date.now());
     },

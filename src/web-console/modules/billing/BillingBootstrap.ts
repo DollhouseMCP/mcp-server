@@ -3,6 +3,10 @@ import type { DatabaseInstance } from '../../../database/connection.js';
 import { PostgresRateLimitStore } from '../../../auth/embedded-as/storage/PostgresRateLimitStore.js';
 import { PromoRateLimiter } from '../../../billing/PromoRateLimiter.js';
 import {
+  BillingCleanup,
+  BillingCleanupScheduler,
+} from '../../../billing/BillingCleanup.js';
+import {
   StripeClient,
   createCancelActiveSubscriptionsForUser,
   type IStripeClient,
@@ -25,6 +29,8 @@ export interface BillingBootstrapConfig {
   readonly stripePortalConfigurationId?: string;
   readonly stripePriceMapJson?: string;
   readonly planCatalogJson?: string;
+  readonly cleanupIntervalMs?: number;
+  readonly cleanupBatchSize?: number;
 }
 
 export interface BootstrapBillingOptions {
@@ -35,6 +41,8 @@ export interface BootstrapBillingOptions {
   readonly runtimeStore?: IRuntimeSessionControlStore | null;
   readonly stripeClient?: IStripeClient | null;
   readonly now?: () => Date;
+  readonly reportCleanupError?: (error: unknown) => void;
+  readonly onExpiredCleanupJob?: (count: number) => void;
 }
 
 export interface BootstrappedBilling {
@@ -45,6 +53,7 @@ export interface BootstrappedBilling {
   readonly cancelActiveSubscriptionsForUser: (
     userId: string,
   ) => Promise<{ readonly canceledSubscriptionIds: readonly string[] }>;
+  readonly cleanupScheduler: BillingCleanupScheduler | null;
 }
 
 export function bootstrapBilling(options: BootstrapBillingOptions): BootstrappedBilling {
@@ -85,6 +94,16 @@ export function bootstrapBilling(options: BootstrapBillingOptions): Bootstrapped
     db: options.db,
     stripe,
   });
+  const cleanupScheduler = stripe
+    ? new BillingCleanupScheduler({
+        worker: new BillingCleanup(options.db, stripe),
+        intervalMs: config.cleanupIntervalMs,
+        batchSize: config.cleanupBatchSize,
+        now: options.now,
+        reportError: options.reportCleanupError,
+        onExpired: options.onExpiredCleanupJob,
+      })
+    : null;
 
   return {
     store,
@@ -92,5 +111,6 @@ export function bootstrapBilling(options: BootstrapBillingOptions): Bootstrapped
     webhookService,
     webhookRouter,
     cancelActiveSubscriptionsForUser,
+    cleanupScheduler,
   };
 }

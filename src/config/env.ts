@@ -483,6 +483,18 @@ const envSchema = z.object({
   DOLLHOUSE_BILLING_PLAN_CATALOG: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
   /**
+   * Polling interval (in milliseconds) for the background `BillingCleanup` worker
+   * that drains `billing_cleanup_jobs` (post-deletion Stripe cancellations and customer
+   * erasures). Defaults to 60_000 ms; 0 disables scheduled execution. Minimum nonzero
+   * interval is 1000 ms.
+   */
+  DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS: z.coerce.number().int().min(0).max(MAX_TIMER_DELAY_MS)
+    .refine(
+      value => value === 0 || value >= 1000,
+      'DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS: 0 disables scheduled billing cleanup; minimum nonzero interval is 1000 ms',
+    )
+    .default(60_000),
+  /**
    * Enables the sign-in allowlist admin routes (/api/v1/admin/accounts/allowlist*)
    * on the replacement console. Defaults on: the console is the operator surface
    * for managing the sign-in allowlist, and the routes are admin-capability +
