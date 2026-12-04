@@ -26,6 +26,7 @@ import { assertSafePublicBaseUrl, isLoopbackHost } from '../auth/oauth/url.js';
 import { createHttpOrHttpsServer } from './createHttpOrHttpsServer.js';
 import { loadVersionedConsoleUi } from './consoleUiAssets.js';
 import { createConsoleUiSecurityHeadersMiddleware } from '../web-console/middleware/ConsoleSecurityHeaders.js';
+import { isConsoleEntitlementDeniedError } from '../web-console/middleware/entitlementEnforcement.js';
 import { TlsConfig } from './TlsConfig.js';
 
 export type RuntimeTransportName = 'stdio' | 'streamable-http';
@@ -175,6 +176,12 @@ export interface StreamableHttpRuntimeSessionControl {
       readonly version?: string;
     } | null;
   }): Promise<void>;
+  /**
+   * When true, `StreamableHttpServer` awaits `registerSession()` before
+   * completing MCP `initialize` so hosted session quotas and billing
+   * unavailability reject excess connections before session activation.
+   */
+  readonly enforceSessionAdmission?: () => boolean;
   recordActivity(sessionId: string, outcome?: 'ok' | 'error'): Promise<RuntimeSessionHeartbeatResult>;
   renewSessionLease(sessionId: string): Promise<RuntimeSessionHeartbeatResult>;
   getLeaseRenewalIntervalMs(): number;
@@ -638,6 +645,7 @@ export async function createStreamableHttpRuntime(
   // req.ip. Hosted deployments override via DOLLHOUSE_TRUSTED_PROXIES.
   app.set('trust proxy', env.DOLLHOUSE_TRUSTED_PROXIES ?? ['loopback']);
   const sessions = new Map<string, ActiveSessionRecord>();
+  const preRegisteredSessions = new Set<string>();
   const rateLimits = new Map<string, RateLimitRecord>();
   const pooledSessions: PreparedSessionRecord[] = [];
   const sessionTelemetry: SessionTelemetry = {
@@ -831,6 +839,28 @@ export async function createStreamableHttpRuntime(
     error: unknown,
     sessionId?: string,
   ): void => {
+    if (isConsoleEntitlementDeniedError(error)) {
+      logger.warn(`[StreamableHTTP] MCP ${methodName} rejected by entitlement policy`, {
+        sessionId,
+        status: error.decision.status,
+        code: error.decision.payload.error.code,
+        module: error.decision.payload.error.module,
+        resource: error.decision.payload.error.resource,
+      });
+      if (!res.headersSent) {
+        res.status(error.decision.status).json({
+          jsonrpc: '2.0',
+          error: {
+            code: -32000,
+            message: error.decision.payload.error.message,
+            data: error.decision.payload.error,
+          },
+          id: getRequestId(req),
+        });
+      }
+      return;
+    }
+
     logger.error(`[StreamableHTTP] Failed to handle MCP ${methodName} request`, {
       sessionId,
       error: errorMessage(error),
@@ -900,12 +930,15 @@ export async function createStreamableHttpRuntime(
         const runtimeSession = attachment.runtimeSession;
         if (runtimeSession && options.runtimeSessionControl) {
           const control = options.runtimeSessionControl;
-          const registered = control.registerSession({
-            sessionId,
-            userId: runtimeSession.userId,
-            accountCorrelationId: runtimeSession.accountCorrelationId,
-            clientInfo: runtimeSession.clientInfo ?? null,
-          });
+          const wasPreRegistered = preRegisteredSessions.delete(sessionId);
+          const registered = wasPreRegistered
+            ? Promise.resolve()
+            : control.registerSession({
+                sessionId,
+                userId: runtimeSession.userId,
+                accountCorrelationId: runtimeSession.accountCorrelationId,
+                clientInfo: runtimeSession.clientInfo ?? null,
+              });
           record.presence = new RuntimePresenceLease({
             intervalMs: control.getLeaseRenewalIntervalMs(),
             renewWhileIdle: sessionIdleTimeoutMs === 0,
@@ -923,9 +956,13 @@ export async function createStreamableHttpRuntime(
             },
           });
           record.presence.setPostActive(true);
-          void registered.then(() => record.presence?.activitySucceeded()).catch((error) => {
-            logger.warn('[StreamableHTTP] Failed to register runtime session presence', { sessionId, error: errorMessage(error) });
-          });
+          if (wasPreRegistered) {
+            record.presence.activitySucceeded();
+          } else {
+            void registered.then(() => record.presence?.activitySucceeded()).catch((error) => {
+              logger.warn('[StreamableHTTP] Failed to register runtime session presence', { sessionId, error: errorMessage(error) });
+            });
+          }
         }
         // Fire-and-forget: replenishPoolPromise guard inside maintainSessionPool()
         // prevents concurrent replenishment — safe to call without awaiting.
@@ -1165,23 +1202,52 @@ export async function createStreamableHttpRuntime(
       }
 
       const preparedSession = await getOrCreatePreparedSession(res.locals.authClaims, extractClientInfo(req.body));
+      const control = options.runtimeSessionControl;
+      const runtimeSession = preparedSession.attachment.runtimeSession;
+      let preRegisteredSessionId: string | undefined;
+      let preparedDisposed = false;
+      const disposeUnusedPreparedSession = async (): Promise<void> => {
+        if (preRegisteredSessionId && preRegisteredSessions.delete(preRegisteredSessionId)) {
+          await closeRuntimePresence(control, preRegisteredSessionId);
+        }
+        if (!preparedDisposed) {
+          preparedDisposed = true;
+          await disposePreparedSession(preparedSession);
+        }
+      };
 
       try {
+        if (runtimeSession && control?.enforceSessionAdmission?.() && preparedSession.attachment.contextSessionId) {
+          const candidateSessionId = preparedSession.attachment.contextSessionId;
+          await control.registerSession({
+            sessionId: candidateSessionId,
+            userId: runtimeSession.userId,
+            accountCorrelationId: runtimeSession.accountCorrelationId,
+            clientInfo: runtimeSession.clientInfo ?? null,
+          });
+          preRegisteredSessionId = candidateSessionId;
+          preRegisteredSessions.add(candidateSessionId);
+        }
+
         await preparedSession.transport.handleRequest(req, res, req.body);
       } catch (error) {
         const initializedSessionId = preparedSession.transport.sessionId;
 
-        if (initializedSessionId) {
+        if (initializedSessionId && sessions.has(initializedSessionId)) {
           await disposeSession(initializedSessionId);
         } else {
-          await disposePreparedSession(preparedSession);
+          await disposeUnusedPreparedSession();
         }
 
         throw error;
       } finally {
         const initializedId = preparedSession.transport.sessionId;
         const initializedSession = initializedId ? sessions.get(initializedId) : undefined;
-        if (initializedId && initializedSession) finishSessionPost(initializedId, initializedSession);
+        if (initializedId && initializedSession) {
+          finishSessionPost(initializedId, initializedSession);
+        } else if (preRegisteredSessionId && preRegisteredSessions.has(preRegisteredSessionId)) {
+          await disposeUnusedPreparedSession();
+        }
       }
     } catch (error) {
       if (sessionId) recordRuntimeActivity(sessionId, 'error');

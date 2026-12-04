@@ -65,9 +65,15 @@ import { ConsolePortfolioSyncExecutor } from '../../../../src/web-console/servic
 import { AeadSecretEncryptionService } from '../../../../src/web-console/security/SecretEncryption.js';
 import { integrationSecretContext } from '../../../../src/web-console/modules/integrations/IntegrationSecretContext.js';
 import { createPortfolioModule } from '../../../../src/web-console/modules/portfolio/PortfolioModule.js';
+import {
+  createCollectionModule,
+  type CollectionInstallPort,
+} from '../../../../src/web-console/modules/collection/index.js';
+import type { ConsoleCollectionFetchRateLimiter } from '../../../../src/web-console/services/rate-limit/ConsoleCollectionFetchRateLimiter.js';
 import { createHookConsoleModule } from '../../../../src/web-console/modules/hooks/HookConsoleModule.js';
 import type { HookStore } from '../../../../src/web-console/modules/hooks/HookTypes.js';
 import type { HostedHookService } from '../../../../src/web-console/modules/hooks/HostedHookService.js';
+import { ElementReadError } from '../../../../src/elements/base/ElementReadError.js';
 
 const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
 const CONSOLE_ORIGIN = 'https://console.example.test';
@@ -196,6 +202,7 @@ async function buildConsoleHarness(options: {
   runtimeStore?: IRuntimeSessionControlStore;
   quotaLock?: ConsoleQuotaAdmissionLock;
   additionalUsers?: readonly string[];
+  collectionInstaller?: CollectionInstallPort;
 }) {
   const opaqueValues = new HmacConsoleOpaqueValueService(Buffer.alloc(32, 11));
   const sessionStore = new InMemoryConsoleSessionStore();
@@ -278,6 +285,18 @@ async function buildConsoleHarness(options: {
     enablePortfolioWriteRoutes: true,
     now: () => NOW,
   }));
+  if (options.collectionInstaller) {
+    registry.register(createCollectionModule({
+      index: { getIndex: async () => ({ version: '2.0.0', generated: NOW.toISOString(), total_elements: 0, index: {}, metadata: { build_time_ms: 0, file_count: 0, skipped_files: 0 } }) },
+      search: { searchCollectionWithOptions: async query => ({ items: [], total: 0, page: 1, pageSize: 50, hasMore: false, query, searchTime: 0 }) },
+      details: { getCollectionContent: async () => ({ metadata: {}, content: '' }) },
+      install: {
+        installer: options.collectionInstaller,
+        portfolioStore,
+        now: () => NOW,
+      },
+    }));
+  }
   registry.register(createHookConsoleModule(hookStore, hookService, 'https://hooks.example.test/hooks/v1/evaluate'));
   registry.register({
     id: 'adapters-test',
@@ -368,6 +387,13 @@ async function buildConsoleHarness(options: {
     adminAuditWriter: new InMemoryAdminAuditWriter(),
     idempotencyStore: new InMemoryIdempotencyStore(),
     runtimeStore,
+    ...(options.collectionInstaller
+      ? {
+          collectionFetchRateLimiter: {
+            consume: async () => ({ allowed: true, scope: null, windowResetsAt: FUTURE, retryAfterSeconds: null }),
+          } as unknown as ConsoleCollectionFetchRateLimiter,
+        }
+      : {}),
     entitlementEnforcement: {
       enforcer: options.enforcer,
       usageProvider,
@@ -2204,6 +2230,327 @@ describe('web-console entitlementEnforcement middleware', () => {
       expect(stats.activeConnections).toBe(0);
       expect(stats.maxConcurrentConnections).toBe(1);
       expect(stats.totalTransactions).toBeGreaterThanOrEqual(10);
+    });
+  });
+
+  describe('P1 regression: collection installation enforces portfolio quotas and entitlements', () => {
+    it('allows collection install within quota and rejects installs exceeding element limit before outbound fetch', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      const fetchAndValidate = jest.fn<CollectionInstallPort['fetchAndValidate']>().mockImplementation(async path => ({
+        elementType: 'skills',
+        name: path.endsWith('first.md') ? 'catalog-first' : 'catalog-second',
+        metadata: { name: path.endsWith('first.md') ? 'Catalog First' : 'Catalog Second', description: 'Small skill', tags: [] },
+        content: 'Short body',
+      }));
+      const { app, authHeaders, portfolioStore } = await buildConsoleHarness({
+        enforcer,
+        seedElementCount: 1, // 1/2 Free elements used
+        collectionInstaller: { fetchAndValidate },
+      });
+
+      const first = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/from-collection',
+        headers: authHeaders(true),
+        body: { path: 'library/skills/first.md' },
+      });
+      expect(first.status).toBe(201);
+      expect(fetchAndValidate).toHaveBeenCalledTimes(1);
+      expect((await portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(2);
+
+      // Now at 2/2 Free elements: next catalog install must fail closed at preflight without fetching.
+      const second = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/from-collection',
+        headers: authHeaders(true),
+        body: { path: 'library/skills/second.md' },
+      });
+      expect(second.status).toBe(402);
+      expect(second.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'elements',
+          limit: 2,
+          current: 2,
+          portalUrl: PORTAL_URL,
+        },
+      });
+      expect(fetchAndValidate).toHaveBeenCalledTimes(1);
+      expect((await portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(2);
+    });
+
+    it('rejects collection install exceeding storage quota based on fetched serialized content size before mutating portfolio', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      const fetchAndValidate = jest.fn<CollectionInstallPort['fetchAndValidate']>().mockResolvedValue({
+        elementType: 'skills',
+        name: 'oversized-catalog-skill',
+        metadata: { name: 'Oversized Catalog Skill', description: 'Exceeds 500-byte Free storage cap', tags: ['large'] },
+        content: 'x'.repeat(600),
+      });
+      const { app, authHeaders, portfolioStore } = await buildConsoleHarness({
+        enforcer,
+        seedElementCount: 0, // 0/2 elements, 0/500 bytes
+        collectionInstaller: { fetchAndValidate },
+      });
+
+      const blocked = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/from-collection',
+        headers: authHeaders(true),
+        body: { path: 'library/skills/oversized.md' },
+      });
+      expect(blocked.status).toBe(402);
+      expect(blocked.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'storage_bytes',
+          limit: 500,
+          current: 0,
+          portalUrl: PORTAL_URL,
+        },
+      });
+      expect(fetchAndValidate).toHaveBeenCalledTimes(1);
+      expect((await portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(0);
+    });
+
+    it('enforces GraceReadOnly and billing unavailability on collection installation', async () => {
+      const graceSnapshot = deriveSnapshot(
+        CATALOG,
+        [makeGrant({ modules: ['dollhouse'], endedAt: NOW })],
+        [],
+        NOW,
+      );
+      const graceFetch = jest.fn<CollectionInstallPort['fetchAndValidate']>().mockResolvedValue({
+        elementType: 'skills',
+        name: 'grace-catalog-skill',
+        metadata: { name: 'Grace Skill', description: 'Too large for Free storage', tags: [] },
+        content: 'g'.repeat(550),
+      });
+      const graceHarness = await buildConsoleHarness({
+        enforcer: new EntitlementEnforcer({
+          reader: readerFor(graceSnapshot),
+          billingEnabled: true,
+          portalUrl: PORTAL_URL,
+        }),
+        seedElementCount: 3, // Above Free limit (2)
+        collectionInstaller: { fetchAndValidate: graceFetch },
+      });
+
+      const graceBlockedAtPreflight = await sendRequest(graceHarness.app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/from-collection',
+        headers: graceHarness.authHeaders(true),
+        body: { path: 'library/skills/grace.md' },
+      });
+      expect(graceBlockedAtPreflight.status).toBe(402);
+      expect(graceBlockedAtPreflight.body).toMatchObject({
+        error: {
+          code: 'MODULE_IN_GRACE_READ_ONLY',
+          module: 'dollhouse',
+          resource: 'elements',
+          limit: 2,
+          current: 3,
+          portalUrl: PORTAL_URL,
+        },
+      });
+      expect(graceFetch).not.toHaveBeenCalled();
+
+      // GraceReadOnly with 0 elements still enforces Free storage cap on the fetched element size.
+      const graceStorageHarness = await buildConsoleHarness({
+        enforcer: new EntitlementEnforcer({
+          reader: readerFor(graceSnapshot),
+          billingEnabled: true,
+          portalUrl: PORTAL_URL,
+        }),
+        seedElementCount: 0,
+        collectionInstaller: { fetchAndValidate: graceFetch },
+      });
+      const graceBlockedOnStorage = await sendRequest(graceStorageHarness.app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/from-collection',
+        headers: graceStorageHarness.authHeaders(true),
+        body: { path: 'library/skills/grace.md' },
+      });
+      expect(graceBlockedOnStorage.status).toBe(402);
+      expect(graceBlockedOnStorage.body).toMatchObject({
+        error: {
+          code: 'MODULE_IN_GRACE_READ_ONLY',
+          module: 'dollhouse',
+          resource: 'storage_bytes',
+          limit: 500,
+          current: 0,
+          portalUrl: PORTAL_URL,
+        },
+      });
+      expect((await graceStorageHarness.portfolioStore.summarizeByUser(USER_ID)).items).toHaveLength(0);
+
+      // Billing unavailability fails closed with HTTP 503 before fetching.
+      const outageFetch = jest.fn<CollectionInstallPort['fetchAndValidate']>();
+      const outageHarness = await buildConsoleHarness({
+        enforcer: new EntitlementEnforcer({
+          reader: readerFor(null, { outage: true }),
+          billingEnabled: true,
+          portalUrl: PORTAL_URL,
+        }),
+        collectionInstaller: { fetchAndValidate: outageFetch },
+      });
+      const outageBlocked = await sendRequest(outageHarness.app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/from-collection',
+        headers: outageHarness.authHeaders(true),
+        body: { path: 'library/skills/outage.md' },
+      });
+      expect(outageBlocked.status).toBe(503);
+      expect(outageBlocked.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_UNAVAILABLE',
+          module: 'dollhouse',
+          portalUrl: PORTAL_URL,
+        },
+      });
+      expect(outageFetch).not.toHaveBeenCalled();
+    });
+
+    it('serializes concurrent collection install and portfolio create under the same principal quota lock', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      const innerStore = new InMemoryPortfolioElementStore();
+      const slowStore: IPortfolioElementStore = {
+        summarizeByUser: userId => innerStore.summarizeByUser(userId),
+        listByUser: (userId, filters) => innerStore.listByUser(userId, filters),
+        findByName: (userId, type, canonicalName) => innerStore.findByName(userId, type, canonicalName),
+        create: async input => {
+          await new Promise(resolve => setTimeout(resolve, 20));
+          return innerStore.create(input);
+        },
+        update: input => innerStore.update(input),
+        delete: input => innerStore.delete(input),
+      };
+      const fetchAndValidate = jest.fn<CollectionInstallPort['fetchAndValidate']>().mockImplementation(async () => {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        return {
+          elementType: 'skills',
+          name: 'race-catalog-skill',
+          metadata: { name: 'Race Catalog Skill', description: 'Races create', tags: [] },
+          content: 'Small content',
+        };
+      });
+      const { app, authHeaders } = await buildConsoleHarness({
+        enforcer,
+        portfolioStore: slowStore,
+        seedElementCount: 1, // 1 slot remaining out of 2
+        collectionInstaller: { fetchAndValidate },
+      });
+
+      const [installRes, createRes] = await Promise.all([
+        sendRequest(app, {
+          method: 'POST',
+          path: '/api/v1/me/portfolio/from-collection',
+          headers: authHeaders(true),
+          body: { path: 'library/skills/race.md' },
+        }),
+        sendRequest(app, {
+          method: 'POST',
+          path: '/api/v1/me/portfolio/elements/personas',
+          headers: authHeaders(true),
+          body: { name: 'race-direct-persona', metadata: { description: 'Direct' }, content: 'Small' },
+        }),
+      ]);
+
+      expect([installRes.status, createRes.status].sort((a, b) => a - b)).toEqual([201, 402]);
+      expect((await innerStore.summarizeByUser(USER_ID)).items).toHaveLength(2);
+    });
+  });
+
+  describe('P2 regression: fail closed when portfolio summary report is incomplete', () => {
+    it('fails closed with HTTP 503 when summarizeByUser returns complete=false instead of treating partial items as authoritative', async () => {
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const enforcer = new EntitlementEnforcer({
+        reader: readerFor(freeSnapshot),
+        billingEnabled: true,
+        portalUrl: PORTAL_URL,
+      });
+      const innerStore = new InMemoryPortfolioElementStore();
+      const incompleteStore: IPortfolioElementStore = {
+        summarizeByUser: async () => ({
+          items: [],
+          failures: [{ reference: 'personas/broken.md', error: new ElementReadError('scan failed') }],
+          complete: false,
+        }),
+        listByUser: (userId, filters) => innerStore.listByUser(userId, filters),
+        findByName: (userId, type, canonicalName) => innerStore.findByName(userId, type, canonicalName),
+        create: input => innerStore.create(input),
+        update: input => innerStore.update(input),
+        delete: input => innerStore.delete(input),
+      };
+
+      const usageProvider = createStoreBackedUsageProvider({
+        portfolioStore: incompleteStore,
+        now: () => NOW,
+      });
+      await expect(usageProvider.getElementCount!(USER_ID)).rejects.toThrow(/could not be read completely/i);
+      await expect(usageProvider.getStorageBytes!(USER_ID)).rejects.toThrow(/could not be read completely/i);
+
+      const { app, authHeaders } = await buildConsoleHarness({
+        enforcer,
+        portfolioStore: incompleteStore,
+        usageProvider,
+      });
+      const blocked = await sendRequest(app, {
+        method: 'POST',
+        path: '/api/v1/me/portfolio/elements/personas',
+        headers: authHeaders(true),
+        body: { name: 'should-fail-closed', metadata: { description: 'desc' }, content: 'body' },
+      });
+      expect(blocked.status).toBe(503);
+      expect(blocked.body).toMatchObject({
+        error: {
+          code: 'ENTITLEMENT_UNAVAILABLE',
+          module: 'dollhouse',
+          portalUrl: PORTAL_URL,
+        },
+      });
+      expect((await innerStore.summarizeByUser(USER_ID)).items).toHaveLength(0);
+    });
+
+    it('fails closed when summarizeByUser reports authoritative=false', async () => {
+      const innerStore = new InMemoryPortfolioElementStore();
+      const nonAuthoritativeStore: IPortfolioElementStore = {
+        summarizeByUser: async () => ({
+          items: [],
+          failures: [],
+          complete: true,
+          authoritative: false,
+        }),
+        listByUser: (userId, filters) => innerStore.listByUser(userId, filters),
+        findByName: (userId, type, canonicalName) => innerStore.findByName(userId, type, canonicalName),
+        create: input => innerStore.create(input),
+        update: input => innerStore.update(input),
+        delete: input => innerStore.delete(input),
+      };
+
+      const usageProvider = createStoreBackedUsageProvider({
+        portfolioStore: nonAuthoritativeStore,
+        now: () => NOW,
+      });
+      await expect(usageProvider.getElementCount!(USER_ID)).rejects.toThrow(/not authoritative/i);
+      await expect(usageProvider.getStorageBytes!(USER_ID)).rejects.toThrow(/not authoritative/i);
     });
   });
 });

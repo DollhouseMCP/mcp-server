@@ -1220,9 +1220,19 @@ export async function startStreamableHttpServer(
       state.dbUserId = sessionUserId;
     }
 
-    const runtimeSession = runtimeSessionControl
-      ? await resolveRuntimeSessionRegistration(runtimeSessionControl.composition, sessionUserId, clientInfo)
-      : undefined;
+    let runtimeSession: Awaited<ReturnType<typeof resolveRuntimeSessionRegistration>>;
+    if (runtimeSessionControl) {
+      try {
+        runtimeSession = await resolveRuntimeSessionRegistration(
+          runtimeSessionControl.composition,
+          sessionUserId,
+          clientInfo,
+        );
+      } catch (error) {
+        await disposeServer();
+        throw error;
+      }
+    }
 
     logger.info('[HTTP] Session connected', {
       sessionId: sessionContext.sessionId,
@@ -1312,6 +1322,7 @@ async function resolveRuntimeMcpSessionControl(
       // alive that long even when idle). Otherwise idle-but-connected agents
       // blink out of `/me/sessions` between requests.
       leaseDurationMs: runtimePresenceLeaseMsFor(env.DOLLHOUSE_HTTP_SESSION_IDLE_TIMEOUT_MS),
+      entitlementEnforcement: composition.entitlementEnforcement,
     }),
   };
 }
@@ -1342,6 +1353,19 @@ async function resolveRuntimeSessionRegistration(
       userId,
       error: error instanceof Error ? error.message : String(error),
     });
+    if (
+      composition.activationProfile === 'shared-hosted'
+      && composition.entitlementEnforcement?.enforcer.isEnabled()
+    ) {
+      const { createEntitlementUnavailableError } =
+        await import('./web-console/middleware/entitlementEnforcement.js');
+      throw createEntitlementUnavailableError(
+        composition.entitlementEnforcement.enforcer,
+        'dollhouse',
+        'sessions',
+        'Session admission could not be verified because account metadata is temporarily unavailable.',
+      );
+    }
     return undefined;
   }
 }

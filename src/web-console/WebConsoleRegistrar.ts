@@ -445,6 +445,7 @@ export interface WebConsoleComposition {
   readonly securityInvalidationReadiness: IConsoleSecurityInvalidationReadiness;
   readonly securityInvalidationProcessor: IConsoleSecurityInvalidationProcessor | null;
   readonly portfolioSyncWorker: IConsolePortfolioSyncWorker | null;
+  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly apiV1Mount: WebConsoleApiV1Mount | null;
   readonly cleanupScheduler: ConsoleStoreCleanupScheduler | null;
   /** Null without a database: there are no per-session stores for the canary to exercise. */
@@ -852,6 +853,7 @@ export class WebConsoleRegistrar {
           ? {
               installer: resolveCollectionEngineService<CollectionInstallPort>(container, 'ElementInstaller'),
               portfolioStore: stores.portfolioStore,
+              entitlementEnforcement,
               now: this.options.now,
             }
           : undefined,
@@ -991,6 +993,7 @@ export class WebConsoleRegistrar {
       securityInvalidationReadiness,
       securityInvalidationProcessor: securityInvalidationRuntime.processor,
       portfolioSyncWorker,
+      entitlementEnforcement,
       apiV1Mount,
       cleanupScheduler,
       canaryMonitor,

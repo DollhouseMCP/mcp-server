@@ -136,9 +136,13 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     const types = filters.type ? [filters.type] : CONSOLE_PORTFOLIO_ELEMENT_TYPES;
     const records: ConsolePortfolioElementSummaryRecord[] = [];
     const failures: CollectionFailure[] = [];
+    let allComplete = true;
+    let authoritative = true;
     await visitSequentially(types.values(), async type => {
       const report = await this.manager(type).listReport();
       this.assertOperationBinding();
+      if (!report.complete) allComplete = false;
+      if (report.authoritative === false) authoritative = false;
       // A failed definition has no trustworthy tags; its candidate names cannot prove provider membership.
       failures.push(...report.failures);
       for (const element of report.items) {
@@ -158,7 +162,12 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     });
     this.assertOperationBinding();
     records.sort((left, right) => left.type.localeCompare(right.type) || left.name.localeCompare(right.name));
-    return { items: records.map(clonePortfolioElementSummaryRecord), failures, complete: failures.length === 0 };
+    return {
+      items: records.map(clonePortfolioElementSummaryRecord),
+      failures,
+      complete: allComplete && failures.length === 0,
+      ...(authoritative ? {} : { authoritative: false }),
+    };
   }
 
   async findByName(

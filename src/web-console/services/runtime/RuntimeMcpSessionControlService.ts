@@ -1,10 +1,19 @@
+import type { Principal } from '../../../billing/model.js';
 import { httpErrorMessage } from '../../../utils/HttpErrorSummary.js';
 import { presenceRetryDelay } from '../../../utils/PresenceRetry.js';
 import { logger } from '../../../utils/logger.js';
+import {
+  ConsoleEntitlementDeniedError,
+  countActiveRuntimeSessions,
+  createEntitlementUnavailableError,
+  withConsolePrincipalQuotaLock,
+  type ConsoleEntitlementEnforcementOptions,
+} from '../../middleware/entitlementEnforcement.js';
 import type {
   IRuntimeSessionControlStore,
   RuntimeClientInfo,
   RuntimeSessionHeartbeatResult,
+  RuntimeSessionPresence,
   RuntimeTerminationAckResult,
 } from './IRuntimeSessionControlStore.js';
 
@@ -66,6 +75,7 @@ export interface RuntimeMcpSessionControlServiceOptions {
   readonly now?: () => Date;
   readonly leaseDurationMs?: number;
   readonly commandBatchLimit?: number;
+  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
 }
 
 interface LocalRuntimeSession {
@@ -89,6 +99,7 @@ export class RuntimeMcpSessionControlService {
   private readonly now: () => Date;
   private readonly leaseDurationMs: number;
   private readonly commandBatchLimit: number;
+  private readonly entitlementEnforcement: ConsoleEntitlementEnforcementOptions | null;
   private readonly sessions = new Map<string, LocalRuntimeSession>();
 
   constructor(options: RuntimeMcpSessionControlServiceOptions) {
@@ -97,12 +108,17 @@ export class RuntimeMcpSessionControlService {
     this.now = options.now ?? (() => new Date());
     this.leaseDurationMs = options.leaseDurationMs ?? DEFAULT_RUNTIME_SESSION_LEASE_MS;
     this.commandBatchLimit = options.commandBatchLimit ?? DEFAULT_RUNTIME_COMMAND_BATCH_LIMIT;
+    this.entitlementEnforcement = options.entitlementEnforcement ?? null;
     if (!Number.isSafeInteger(this.leaseDurationMs) || this.leaseDurationMs <= 0) {
       throw new Error('Runtime session lease duration must be a positive integer number of milliseconds');
     }
     if (!Number.isInteger(this.commandBatchLimit) || this.commandBatchLimit < 1 || this.commandBatchLimit > 500) {
       throw new Error('Runtime command batch limit must be between 1 and 500');
     }
+  }
+
+  enforceSessionAdmission(): boolean {
+    return Boolean(this.entitlementEnforcement?.enforcer.isEnabled());
   }
 
   getReplicaId(): string {
@@ -122,8 +138,19 @@ export class RuntimeMcpSessionControlService {
   }
 
   async registerSession(input: RuntimeMcpSessionRegistration): Promise<void> {
+    if (this.entitlementEnforcement?.enforcer.isEnabled()) {
+      await this.registerEntitledSession(input, this.entitlementEnforcement);
+      return;
+    }
     const now = this.now();
-    const session: LocalRuntimeSession = {
+    const session = this.createLocalSession(input, now);
+    this.sessions.set(input.sessionId, session);
+    const deadline = Date.now() + this.leaseDurationMs;
+    await this.enqueue(session, () => this.registerWithRetry(session, deadline));
+  }
+
+  private createLocalSession(input: RuntimeMcpSessionRegistration, now: Date): LocalRuntimeSession {
+    return {
       sessionId: input.sessionId,
       userId: input.userId,
       accountCorrelationId: input.accountCorrelationId,
@@ -135,9 +162,98 @@ export class RuntimeMcpSessionControlService {
       disposed: false,
       pending: Promise.resolve(),
     };
-    this.sessions.set(input.sessionId, session);
-    const deadline = Date.now() + this.leaseDurationMs;
-    await this.enqueue(session, () => this.registerWithRetry(session, deadline));
+  }
+
+  private async registerEntitledSession(
+    input: RuntimeMcpSessionRegistration,
+    enforcement: ConsoleEntitlementEnforcementOptions,
+  ): Promise<void> {
+    const principal: Principal = { userId: input.userId };
+    let enteredWork = false;
+    try {
+      await withConsolePrincipalQuotaLock(enforcement, principal, async () => {
+        enteredWork = true;
+        const now = this.now();
+        const decision = await enforcement.enforcer.check({
+          principal,
+          module: 'dollhouse',
+          operation: 'write',
+          resource: 'sessions',
+          resolveQuotas: async () => {
+            const existing = await this.store.findPresence(input.sessionId, now);
+            const alreadyActive = Boolean(
+              existing
+              && existing.userId === input.userId
+              && existing.status === 'active'
+              && existing.closedAt === null
+              && existing.leaseUntil.getTime() > now.getTime(),
+            );
+            const current = enforcement.usageProvider?.getActiveSessionCount
+              ? await enforcement.usageProvider.getActiveSessionCount(input.userId)
+              : await countActiveRuntimeSessions(this.store, input.userId, now);
+            if (!Number.isFinite(current) || current < 0) {
+              throw new Error('Required usage metric "sessions" is unavailable');
+            }
+            return [{ resource: 'sessions', current, delta: alreadyActive ? 0 : 1 }];
+          },
+        });
+        if (!decision.allowed) {
+          throw new ConsoleEntitlementDeniedError(decision);
+        }
+
+        if (decision.reason === 'local_mode' || decision.reason === 'billing_disabled') {
+          const session = this.createLocalSession(input, now);
+          this.sessions.set(input.sessionId, session);
+          const deadline = Date.now() + this.leaseDurationMs;
+          await this.enqueue(session, () => this.registerWithRetry(session, deadline));
+          return;
+        }
+
+        let presence: RuntimeSessionPresence;
+        try {
+          presence = await this.store.registerPresence({
+            sessionId: input.sessionId,
+            userId: input.userId,
+            accountCorrelationId: input.accountCorrelationId,
+            replicaId: this.replicaId,
+            transport: 'streamable-http',
+            clientInfo: input.clientInfo ? { ...input.clientInfo } : null,
+            startedAt: now,
+            lastActiveAt: now,
+            requestCount: 0,
+            errorCount: 0,
+            leaseUntil: this.leaseUntil(now),
+          });
+        } catch {
+          throw createEntitlementUnavailableError(
+            enforcement.enforcer,
+            'dollhouse',
+            'sessions',
+            'Session admission could not be recorded. New sessions are temporarily paused until runtime presence storage is available.',
+          );
+        }
+
+        const existingLocal = this.sessions.get(input.sessionId);
+        if (existingLocal && !existingLocal.disposed) {
+          existingLocal.confirmedLeaseUntil = presence.leaseUntil;
+          existingLocal.lastActiveAt = now;
+        } else {
+          const session = this.createLocalSession(input, now);
+          session.confirmedLeaseUntil = presence.leaseUntil;
+          this.sessions.set(input.sessionId, session);
+        }
+      });
+    } catch (error) {
+      if (!enteredWork) {
+        throw createEntitlementUnavailableError(
+          enforcement.enforcer,
+          'dollhouse',
+          'sessions',
+          'Quota coordination is temporarily unavailable. New sessions are temporarily paused until billing state can be verified.',
+        );
+      }
+      throw error;
+    }
   }
 
   private async registerWithRetry(session: LocalRuntimeSession, deadline: number): Promise<void> {

@@ -175,6 +175,16 @@ describe('CollectionModule', () => {
       expect(install?.idempotency).toBe('required');
       expect(install?.rateLimit).toBe('collection_fetch');
       expect(install?.ownership).toBe('authenticated_user');
+      expect(install?.entitlement).toMatchObject({
+        module: 'dollhouse',
+        operation: 'write',
+        resource: 'elements',
+        deferQuotaSerializationToHandler: true,
+      });
+      expect(install?.entitlement?.resolveQuotaDeltas?.(consoleRequest())).toEqual([
+        { resource: 'elements', delta: 1 },
+        { resource: 'storage_bytes', delta: 0 },
+      ]);
     });
   });
 

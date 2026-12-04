@@ -4,6 +4,12 @@ import type {
 } from '../../platform/ConsolePlatformTypes.js';
 import { requireConsoleAuthentication } from '../../middleware/ConsoleAuthentication.js';
 import {
+  executeWithPrincipalQuotaAdmission,
+  getConsoleRequestEntitlementEnforcement,
+  serializedPortfolioElementByteLength,
+  type ConsoleEntitlementEnforcementOptions,
+} from '../../middleware/entitlementEnforcement.js';
+import {
   isConsolePortfolioElementType,
   PortfolioElementAlreadyExistsError,
   type ConsolePortfolioElementType,
@@ -40,6 +46,7 @@ export interface CollectionInstallPort {
 export interface CollectionInstallServiceOptions {
   readonly installer: CollectionInstallPort;
   readonly portfolioStore: IPortfolioElementStore;
+  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly now?: () => Date;
 }
 
@@ -118,18 +125,43 @@ export class CollectionInstallService {
       };
     }
 
+    const incomingBytes = serializedPortfolioElementByteLength({
+      name: validated.name,
+      displayName,
+      metadata: validated.metadata,
+      content: validated.content,
+      tags,
+    }, type);
+    const enforcement = this.options.entitlementEnforcement !== undefined
+      ? this.options.entitlementEnforcement
+      : getConsoleRequestEntitlementEnforcement(req);
+
     try {
-      store.assertOperationBinding?.();
-      const record = await store.create({
-        userId: auth.userId,
-        type,
-        name: validated.name,
-        displayName,
-        metadata: validated.metadata,
-        content: validated.content,
-        tags,
-        now: this.now(),
-      });
+      const record = await executeWithPrincipalQuotaAdmission(
+        enforcement,
+        req,
+        {
+          module: 'dollhouse',
+          resource: 'elements',
+          deltas: [
+            { resource: 'elements', delta: 1 },
+            { resource: 'storage_bytes', delta: incomingBytes },
+          ],
+        },
+        async () => {
+          store.assertOperationBinding?.();
+          return store.create({
+            userId: auth.userId,
+            type,
+            name: validated.name,
+            displayName,
+            metadata: validated.metadata,
+            content: validated.content,
+            tags,
+            now: this.now(),
+          });
+        },
+      );
       store.assertOperationBinding?.();
       const result = {
         status: 201,

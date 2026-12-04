@@ -174,6 +174,13 @@ export interface ConsoleRouteEntitlementPolicy {
   readonly operation: EntitlementOperation;
   readonly resource?: QuotaResource;
   readonly requirePaidModule?: boolean;
+  /**
+   * When true, the route-level check runs as a preflight gate without holding
+   * the per-principal quota admission lock across the handler (for example,
+   * when the handler performs outbound I/O before measuring the exact incoming
+   * payload size and acquiring the principal quota lock around the final write).
+   */
+  readonly deferQuotaSerializationToHandler?: boolean;
   readonly resolveOperation?: (req: ConsoleRequest) => EntitlementOperation;
   readonly resolveQuotaDeltas?: (
     req: ConsoleRequest,

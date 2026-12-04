@@ -5,6 +5,7 @@ import {
   DEFAULT_HOSTED_PLAN_CATALOG,
   DETERMINISTIC_GATEKEEPER,
   principalKey,
+  type Module,
   type PlanCatalog,
   type Principal,
 } from '../../billing/model.js';
@@ -13,6 +14,7 @@ import {
   EntitlementEnforcer,
   type EntitlementDenyDecision,
   type NumericQuotaResource,
+  type QuotaResource,
   type QuotaUsageCheck,
 } from '../../billing/EntitlementEnforcer.js';
 import { UserScopedPostgresBillingReader } from '../../billing/PostgresBilling.js';
@@ -21,6 +23,10 @@ import type { DatabaseInstance } from '../../database/connection.js';
 import { withUserRead } from '../../database/rls.js';
 import { elements } from '../../database/schema/elements.js';
 import type { DiContainerFacade } from '../../di/DiContainerFacade.js';
+import {
+  requireCompleteCollection,
+  type CollectionReport,
+} from '../../elements/base/CollectionReport.js';
 import type { WebConsoleActivationProfile } from '../WebConsoleProductionActivation.js';
 import type {
   ConsoleQuotaDelta,
@@ -36,6 +42,7 @@ import type {
 import {
   canonicalizePortfolioElementName,
   isConsolePortfolioElementType,
+  type ConsolePortfolioElementSummaryRecord,
   type ConsolePortfolioElementType,
   type IPortfolioElementStore,
 } from '../stores/IPortfolioElementStore.js';
@@ -182,6 +189,42 @@ export function isConsoleEntitlementDeniedError(error: unknown): error is Consol
   return error instanceof ConsoleEntitlementDeniedError;
 }
 
+export function createEntitlementUnavailableError(
+  enforcer: EntitlementEnforcer,
+  module: Module,
+  resource: QuotaResource,
+  message: string,
+): ConsoleEntitlementDeniedError {
+  return new ConsoleEntitlementDeniedError({
+    allowed: false,
+    status: 503,
+    payload: {
+      error: {
+        code: 'ENTITLEMENT_UNAVAILABLE',
+        module,
+        resource,
+        limit: null,
+        current: null,
+        portalUrl: enforcer.getPortalUrl(),
+        message,
+      },
+    },
+    gatekeeper: DETERMINISTIC_GATEKEEPER,
+  });
+}
+
+const REQUEST_ENTITLEMENT_ENFORCEMENT = new WeakMap<ConsoleRequest, ConsoleEntitlementEnforcementOptions>();
+
+/**
+ * Retrieve the active console entitlement enforcement options bound to a
+ * request while executing inside the secured console router.
+ */
+export function getConsoleRequestEntitlementEnforcement(
+  req: ConsoleRequest,
+): ConsoleEntitlementEnforcementOptions | undefined {
+  return REQUEST_ENTITLEMENT_ENFORCEMENT.get(req);
+}
+
 /**
  * Evaluate a single route entitlement policy for an authenticated console
  * request. Returns `null` when allowed, or the `EntitlementDenyDecision` when
@@ -278,10 +321,22 @@ export async function executeWithConsoleRouteEntitlement<T>(
     return execute();
   }
 
-  const requiresQuotaSerialization = operation === 'write' && policy.resolveQuotaDeltas !== undefined;
+  const runWithBoundEnforcement = async (): Promise<T> => {
+    REQUEST_ENTITLEMENT_ENFORCEMENT.set(req, options);
+    try {
+      return await execute();
+    } finally {
+      REQUEST_ENTITLEMENT_ENFORCEMENT.delete(req);
+    }
+  };
+
+  const requiresQuotaSerialization =
+    operation === 'write'
+    && policy.resolveQuotaDeltas !== undefined
+    && policy.deferQuotaSerializationToHandler !== true;
   if (!requiresQuotaSerialization) {
     await assertConsoleRouteEntitled(route, req, options);
-    return execute();
+    return runWithBoundEnforcement();
   }
 
   const auth = requireConsoleAuthentication(req);
@@ -293,26 +348,78 @@ export async function executeWithConsoleRouteEntitlement<T>(
     return await lock.withPrincipalLock(principal, async () => {
       enteredWork = true;
       await assertConsoleRouteEntitled(route, req, options);
-      return execute();
+      return runWithBoundEnforcement();
     });
   } catch (error) {
     if (!enteredWork) {
-      throw new ConsoleEntitlementDeniedError({
-        allowed: false,
-        status: 503,
-        payload: {
-          error: {
-            code: 'ENTITLEMENT_UNAVAILABLE',
-            module: policy.module,
-            resource: policy.resource ?? 'module_access',
-            limit: null,
-            current: null,
-            portalUrl: options.enforcer.getPortalUrl(),
-            message: 'Quota coordination is temporarily unavailable. Mutating writes are temporarily paused until billing state can be verified.',
-          },
+      throw createEntitlementUnavailableError(
+        options.enforcer,
+        policy.module,
+        policy.resource ?? 'module_access',
+        'Quota coordination is temporarily unavailable. Mutating writes are temporarily paused until billing state can be verified.',
+      );
+    }
+    throw error;
+  }
+}
+
+export interface PrincipalQuotaAdmissionPolicy {
+  readonly module: Module;
+  readonly resource?: QuotaResource;
+  readonly requirePaidModule?: boolean;
+  readonly deltas: readonly ConsoleQuotaDelta[];
+}
+
+/**
+ * Acquire the principal quota lock, enforce hosted entitlements and numeric
+ * quotas for the supplied deltas, and execute the mutation atomically inside
+ * the same lock. Used by handlers whose exact quota delta is only known after
+ * outbound I/O (such as catalog element installation).
+ */
+export async function executeWithPrincipalQuotaAdmission<T>(
+  options: ConsoleEntitlementEnforcementOptions | null | undefined,
+  req: ConsoleRequest,
+  policy: PrincipalQuotaAdmissionPolicy,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (!options || !options.enforcer.isEnabled()) {
+    return work();
+  }
+  const auth = requireConsoleAuthentication(req);
+  const principal = options.resolvePrincipal ? options.resolvePrincipal(req) : { userId: auth.userId };
+  const lock = resolveQuotaLock(options);
+
+  let enteredWork = false;
+  try {
+    return await lock.withPrincipalLock(principal, async () => {
+      enteredWork = true;
+      const decision = await options.enforcer.check({
+        principal,
+        module: policy.module,
+        operation: 'write',
+        resource: policy.resource ?? policy.deltas[0]?.resource ?? 'module_access',
+        requirePaidModule: policy.requirePaidModule,
+        resolveQuotas: async () => {
+          if (policy.deltas.length === 0) return [];
+          if (!options.usageProvider) {
+            throw new Error('Usage provider is unavailable for required quota check');
+          }
+          return await measureConsoleQuotas(auth.userId, policy.deltas, options.usageProvider);
         },
-        gatekeeper: DETERMINISTIC_GATEKEEPER,
       });
+      if (!decision.allowed) {
+        throw new ConsoleEntitlementDeniedError(decision);
+      }
+      return work();
+    });
+  } catch (error) {
+    if (!enteredWork) {
+      throw createEntitlementUnavailableError(
+        options.enforcer,
+        policy.module,
+        policy.resource ?? policy.deltas[0]?.resource ?? 'module_access',
+        'Quota coordination is temporarily unavailable. Mutating writes are temporarily paused until billing state can be verified.',
+      );
     }
     throw error;
   }
@@ -502,6 +609,16 @@ async function queryCanonicalElementStorageBytes(
   return Number(rows[0]?.totalBytes ?? 0);
 }
 
+function requireCompletePortfolioSummary(
+  report: CollectionReport<ConsolePortfolioElementSummaryRecord>,
+): readonly ConsolePortfolioElementSummaryRecord[] {
+  const items = requireCompleteCollection(report);
+  if (report.authoritative === false || report.failures.length > 0) {
+    throw new Error('Portfolio summary report is not authoritative; cannot verify quota usage');
+  }
+  return items;
+}
+
 async function computeStoreElementStorageBytes(
   baseStore: IPortfolioElementStore,
   userId: string,
@@ -510,8 +627,9 @@ async function computeStoreElementStorageBytes(
   store.assertOperationBinding?.();
   const report = await store.summarizeByUser(userId);
   store.assertOperationBinding?.();
+  const items = requireCompletePortfolioSummary(report);
   let total = 0;
-  for (const item of report.items) {
+  for (const item of items) {
     const detail = await store.findByName(userId, item.type, item.canonicalName);
     store.assertOperationBinding?.();
     if (detail) {
@@ -578,7 +696,7 @@ async function computePortfolioUpdateStorageDelta(
   return replacementBytes - existingBytes;
 }
 
-async function countActiveRuntimeSessions(
+export async function countActiveRuntimeSessions(
   runtimeStore: IRuntimeSessionControlStore,
   userId: string,
   currentNow: Date,
@@ -661,7 +779,7 @@ export function createStoreBackedUsageProvider(
         store.assertOperationBinding?.();
         const report = await store.summarizeByUser(userId);
         store.assertOperationBinding?.();
-        return report.items.length;
+        return requireCompletePortfolioSummary(report).length;
       },
       getPortfolioElementStorageDelta: (
         userId: string,
