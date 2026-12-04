@@ -1,6 +1,11 @@
 import { jest } from '@jest/globals';
+import { cp, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { InMemoryAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
+import { PackageResourceLocator } from '../../../../src/paths/PackageResourceLocator.js';
 import { CONSOLE_SIGNUP_INTENT_COOKIE } from '../../../../src/web-console/middleware/ConsoleCookies.js';
 import {
   DEFAULT_SELF_SIGNUP_PLAN_CATALOG,
@@ -383,4 +388,229 @@ describe('SelfSignupAccountProvisioner (atomic single-use intent + ToS persisten
     expect(replay.handled).toBe(false);
     expect(tosConsentStore.recordTosAcceptance).toHaveBeenCalledTimes(1);
   });
+});
+
+interface DockerfileCopyEntry {
+  readonly fromStage: string | null;
+  readonly source: string;
+  readonly destination: string;
+}
+
+function parseDockerfileStages(source: string): Map<string, string[]> {
+  const stages = new Map<string, string[]>();
+  let currentStage: string | null = null;
+  for (const rawLine of source.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    const fromMatch = /^FROM\s+\S+\s+AS\s+([A-Za-z0-9._-]+)$/iu.exec(line);
+    if (fromMatch) {
+      currentStage = fromMatch[1];
+      stages.set(currentStage, []);
+      continue;
+    }
+    if (currentStage) {
+      stages.get(currentStage)!.push(line);
+    }
+  }
+  return stages;
+}
+
+function normalizeAppRelativePath(rawPath: string): string {
+  return rawPath
+    .replace(/^\/app\//u, '')
+    .replace(/^\.\//u, '')
+    .replace(/\/+$/u, '');
+}
+
+function extractStageDataCopies(stageLines: readonly string[]): DockerfileCopyEntry[] {
+  const entries: DockerfileCopyEntry[] = [];
+  for (const line of stageLines) {
+    if (!line.startsWith('COPY ')) continue;
+    const tokens = line.slice('COPY '.length).trim().split(/\s+/u);
+    let fromStage: string | null = null;
+    const operands: string[] = [];
+    for (const token of tokens) {
+      if (token.startsWith('--from=')) {
+        fromStage = token.slice('--from='.length);
+      } else if (!token.startsWith('--')) {
+        operands.push(token);
+      }
+    }
+    if (operands.length < 2) continue;
+    const rawDest = operands.at(-1)!;
+    const destIsDirTarget = rawDest.endsWith('/');
+    const normalizedDest = normalizeAppRelativePath(rawDest);
+    for (const rawSrc of operands.slice(0, -1)) {
+      const src = normalizeAppRelativePath(rawSrc);
+      const dest = destIsDirTarget && path.posix.extname(src) !== ''
+        ? path.posix.join(normalizedDest, path.posix.basename(src))
+        : normalizedDest;
+      if (dest === 'data' || dest.startsWith('data/')) {
+        entries.push({ fromStage, source: src, destination: dest });
+      }
+    }
+  }
+  return entries;
+}
+
+function isAssetCoveredByCopies(copies: readonly DockerfileCopyEntry[], relativePath: string): boolean {
+  return copies.some((entry) => {
+    if (entry.destination === relativePath) return true;
+    return relativePath.startsWith(`${entry.destination}/`);
+  });
+}
+
+function matchGlobSegment(pattern: string, segment: string): boolean {
+  if (pattern === '*') return true;
+  if (!pattern.includes('*')) return pattern === segment;
+  const parts = pattern.split('*');
+  let cursor = 0;
+  if (parts[0] && !segment.startsWith(parts[0])) return false;
+  cursor = parts[0].length;
+  const lastPart = parts.at(-1)!;
+  if (lastPart && !segment.endsWith(lastPart)) return false;
+  const limit = segment.length - lastPart.length;
+  if (limit < cursor) return false;
+  for (let i = 1; i < parts.length - 1; i += 1) {
+    const part = parts[i];
+    if (!part) continue;
+    const found = segment.indexOf(part, cursor);
+    if (found === -1 || found + part.length > limit) return false;
+    cursor = found + part.length;
+  }
+  return true;
+}
+
+function matchGlobSegments(
+  patternParts: readonly string[],
+  pathParts: readonly string[],
+  pi = 0,
+  si = 0,
+): boolean {
+  if (pi === patternParts.length) return si === pathParts.length;
+  const token = patternParts[pi];
+  if (token === '**') {
+    if (matchGlobSegments(patternParts, pathParts, pi + 1, si)) return true;
+    return si < pathParts.length && matchGlobSegments(patternParts, pathParts, pi, si + 1);
+  }
+  if (si >= pathParts.length) return false;
+  return matchGlobSegment(token, pathParts[si]) && matchGlobSegments(patternParts, pathParts, pi + 1, si + 1);
+}
+
+function isCoveredByPackageFiles(filesEntries: readonly string[], relativePath: string): boolean {
+  let included = false;
+  const pathParts = relativePath.split('/');
+  for (const rawEntry of filesEntries) {
+    const isNegated = rawEntry.startsWith('!');
+    const entry = (isNegated ? rawEntry.slice(1) : rawEntry).replace(/^\.\//u, '').replace(/\/+$/u, '');
+    const matched = entry.includes('*')
+      ? matchGlobSegments(entry.split('/'), pathParts)
+      : entry === relativePath || relativePath.startsWith(`${entry}/`);
+    if (matched) {
+      included = !isNegated;
+    }
+  }
+  return included;
+}
+
+describe('Starter portfolio asset packaging parity', () => {
+  const repoRoot = process.cwd();
+
+  it('verifies every declared starter element exists on disk and is packaged in npm files', async () => {
+    const pkgJson = JSON.parse(await readFile(path.join(repoRoot, 'package.json'), 'utf8')) as {
+      files?: string[];
+    };
+    const packageFiles = pkgJson.files ?? [];
+    const verifyScript = await readFile(path.join(repoRoot, 'scripts', 'verify-npm-package-assets.mjs'), 'utf8');
+
+    for (const spec of DEFAULT_STARTER_ELEMENT_SPECS) {
+      const diskPath = path.resolve(repoRoot, spec.relativePath);
+      const info = await stat(diskPath);
+      expect(info.isFile()).toBe(true);
+      expect(info.size).toBeGreaterThan(0);
+      expect(isCoveredByPackageFiles(packageFiles, spec.relativePath)).toBe(true);
+      expect(verifyScript).toContain(`'${spec.relativePath}'`);
+    }
+  });
+
+  it.each([
+    {
+      dockerfile: 'docker/Dockerfile',
+      dockerignore: '.dockerignore',
+      requiresBuilderCopy: true,
+    },
+    {
+      dockerfile: 'docker/Dockerfile.prebuilt',
+      dockerignore: 'docker/Dockerfile.prebuilt.dockerignore',
+      requiresBuilderCopy: false,
+    },
+  ])(
+    'bundles and loads every starter asset in $dockerfile runtime-assets stage',
+    async ({ dockerfile, dockerignore, requiresBuilderCopy }) => {
+      const dockerfileSource = await readFile(path.join(repoRoot, dockerfile), 'utf8');
+      const dockerignoreSource = await readFile(path.join(repoRoot, dockerignore), 'utf8');
+      const stages = parseDockerfileStages(dockerfileSource);
+
+      // Ensure dockerignore does not exclude any starter asset directory or file.
+      const ignorePatterns = dockerignoreSource
+        .split(/\r?\n/u)
+        .map(line => line.trim())
+        .filter(line => line.length > 0 && !line.startsWith('#'));
+      for (const spec of DEFAULT_STARTER_ELEMENT_SPECS) {
+        const assetDir = path.posix.dirname(spec.relativePath);
+        expect(ignorePatterns).not.toContain('data/');
+        expect(ignorePatterns).not.toContain('data');
+        expect(ignorePatterns).not.toContain(`${assetDir}/`);
+        expect(ignorePatterns).not.toContain(assetDir);
+        expect(ignorePatterns).not.toContain(spec.relativePath);
+      }
+
+      if (requiresBuilderCopy) {
+        const builderLines = stages.get('builder') ?? [];
+        const builderDataCopies = extractStageDataCopies(builderLines);
+        for (const spec of DEFAULT_STARTER_ELEMENT_SPECS) {
+          expect(isAssetCoveredByCopies(builderDataCopies, spec.relativePath)).toBe(true);
+        }
+      }
+
+      const runtimeAssetsLines = stages.get('runtime-assets') ?? [];
+      const runtimeDataCopies = extractStageDataCopies(runtimeAssetsLines);
+      expect(runtimeDataCopies.length).toBeGreaterThan(0);
+      for (const spec of DEFAULT_STARTER_ELEMENT_SPECS) {
+        expect(isAssetCoveredByCopies(runtimeDataCopies, spec.relativePath)).toBe(true);
+      }
+
+      const productionLines = stages.get('production') ?? [];
+      expect(
+        productionLines.some(line => line.includes('COPY --from=runtime-assets') && line.endsWith(' /app /app')),
+      ).toBe(true);
+
+      // Simulate the distroless /app tree with ONLY the data/ paths copied by this Dockerfile's
+      // runtime-assets stage (and a dist/ locator tree with no src/ tree present).
+      const simulatedAppRoot = await mkdtemp(path.join(tmpdir(), 'starter-portfolio-docker-parity-'));
+      try {
+        await mkdir(path.join(simulatedAppRoot, 'dist', 'paths'), { recursive: true });
+        for (const copyEntry of runtimeDataCopies) {
+          const srcPath = path.resolve(repoRoot, copyEntry.source);
+          const dstPath = path.resolve(simulatedAppRoot, copyEntry.destination);
+          await mkdir(path.dirname(dstPath), { recursive: true });
+          await cp(srcPath, dstPath, { recursive: true });
+        }
+
+        const compiledLocatorUrl = pathToFileURL(
+          path.join(simulatedAppRoot, 'dist', 'paths', 'PackageResourceLocator.js'),
+        ).href;
+        const prodLocator = new PackageResourceLocator(compiledLocatorUrl);
+        const loaded = await loadBundledStarterElements(DEFAULT_STARTER_ELEMENT_SPECS, prodLocator);
+
+        expect(loaded).toHaveLength(DEFAULT_STARTER_ELEMENT_SPECS.length);
+        for (const spec of DEFAULT_STARTER_ELEMENT_SPECS) {
+          const match = loaded.find(item => item.elementType === spec.elementType && item.name === spec.name);
+          expect(match).toBeDefined();
+          expect(match!.rawContent.trim().length).toBeGreaterThan(50);
+        }
+      } finally {
+        await rm(simulatedAppRoot, { recursive: true, force: true });
+      }
+    },
+  );
 });

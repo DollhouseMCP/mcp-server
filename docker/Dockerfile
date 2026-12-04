@@ -52,6 +52,8 @@ RUN npm ci --ignore-scripts \
 # Copy source code
 COPY src/ ./src/
 COPY data/personas/ ./data/personas/
+COPY data/skills/ ./data/skills/
+COPY data/templates/ ./data/templates/
 COPY scripts/ ./scripts/
 COPY oauth-state-coordinator.mjs oauth-state-coordinator.d.mts ./
 
@@ -92,6 +94,8 @@ COPY --from=runtime-dependencies /app/node_modules ./node_modules
 COPY --from=runtime-dependencies /app/packages ./packages
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/data/personas ./data/personas
+COPY --from=builder /app/data/skills ./data/skills
+COPY --from=builder /app/data/templates ./data/templates
 COPY --from=builder /app/oauth-state-coordinator.mjs ./oauth-state-coordinator.mjs
 COPY oauth-helper.mjs ./oauth-helper.mjs
 COPY scripts/permission-hook-profile.mjs scripts/permission-hook-diagnostics.mjs scripts/recoverable-file-write-lock.mjs ./scripts/
