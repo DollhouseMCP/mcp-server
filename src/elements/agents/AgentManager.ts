@@ -1,3 +1,7 @@
+import { normalizeAgentAliases } from './agentFields.js';
+import { agentGoalShapeIssues, normalizeAgentGoalDefaults } from './agentGoalInput.js';
+import { markContentRejection } from '../../security/contentRejection.js';
+import { ElementRequestValidationError, refuseElementRequest } from '../../services/validation/ElementRequestValidationError.js';
 import { hasFrontmatterFraming, matchFrontmatterFrame } from '../../security/secureYamlParser.js';
 import type { DefinitionSourceFrame } from '../base/ElementPersister.js';
 import { certifyNamedReference } from '../base/ElementNameEvidence.js';
@@ -28,9 +32,6 @@ import {
   EXECUTION_FAILURE_ACTIONS,
   BACKOFF_STRATEGIES,
   isOneOf,
-  normalizeAutonomyKeys,
-  normalizeResilienceKeys,
-  normalizeGoalKeys,
 } from './constants.js';
 import type {
   AgentMetadata,
@@ -379,12 +380,14 @@ export class AgentManager extends BaseElementManager<Agent> {
   ): Promise<ElementCreationResult> {
     try {
       await this.initialize();
+      const goalIssues = agentGoalShapeIssues(metadata ?? {});
+      if (goalIssues.length) throw new ElementRequestValidationError(goalIssues.map(issue => issue.message), goalIssues);
       const preparedInput = this.prepareCreateInput(metadata);
       const validationFailure = await this.validateAgentCreateInput(
         name,
         description,
         content,
-        preparedInput
+        preparedInput, metadata
       );
       if (validationFailure) {
         return validationFailure;
@@ -393,7 +396,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       const sanitizedInput = this.sanitizeAgentCreateInput(name, description, content);
       if (!this.validateElementName(sanitizedInput.name)) {
         return AgentManager.createFailure(
-          'Invalid agent name. Use only letters, numbers, hyphens, and underscores.'
+          'Invalid agent name. Use only letters, numbers, hyphens, and underscores.', 'name'
         );
       }
 
@@ -427,6 +430,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       // In DB mode, the storage layer does a plain INSERT and converts the 23505 unique-
       // constraint violation into an "already exists" error. The duplicate-name refusal above
       // (duplicateNameRefusal) catches the common case; exclusive handles concurrent-create races.
+      await this.validatePreparedRequest(agent, this.getFilename(sanitizedInput.name), 'metadata.');
       await this.saveNewElement(agent, this.getFilename(sanitizedInput.name));
 
       SecurityMonitor.logSecurityEvent({
@@ -443,6 +447,7 @@ export class AgentManager extends BaseElementManager<Agent> {
         element: agent
       };
     } catch (error) {
+      if (error instanceof ElementRequestValidationError) throw error;
       logger.error('Failed to create agent', error);
       return {
         success: false,
@@ -451,8 +456,8 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
   }
 
-  private static createFailure(message: string): ElementCreationResult {
-    return { success: false, message };
+  private static createFailure(message: string, path = 'metadata'): never {
+    refuseElementRequest(path, message);
   }
 
   private prepareCreateInput(metadata?: AgentCreateMetadata): PreparedCreateInput {
@@ -462,8 +467,9 @@ export class AgentManager extends BaseElementManager<Agent> {
     const normalizedMetadata: Partial<AgentMetadataV2> = {
       ...metadataWithoutContent
     };
-    if (metadata?.goal !== undefined) {
-      normalizedMetadata.goal = this.normalizeGoalInput(metadata.goal);
+    normalizeAgentAliases(normalizedMetadata);
+    if (normalizedMetadata.goal !== undefined) {
+      normalizedMetadata.goal = this.normalizeGoalInput(normalizeAgentGoalDefaults(normalizedMetadata.goal) as AgentGoalConfig);
     }
     return { referenceContent, normalizedMetadata };
   }
@@ -472,7 +478,7 @@ export class AgentManager extends BaseElementManager<Agent> {
     name: string,
     description: string,
     content: string,
-    preparedInput: PreparedCreateInput
+    preparedInput: PreparedCreateInput, rawMetadata?: AgentCreateMetadata
   ): Promise<ElementCreationResult | null> {
     const validationInput: Record<string, unknown> = {
       name,
@@ -480,7 +486,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       ...preparedInput.normalizedMetadata,
       content: this.getPrimaryValidationText(content, preparedInput.referenceContent) ?? '',
     };
-    const validationResult = await this.validator.validateCreate(validationInput);
+    const validationResult = await this.validateAuthoredCreate({name, description, instructions: content, metadata: rawMetadata}, validationInput);
 
     if (!validationResult.isValid) {
       return AgentManager.createFailure(`Validation failed: ${validationResult.errors.join(', ')}`);
@@ -544,7 +550,8 @@ export class AgentManager extends BaseElementManager<Agent> {
     );
     if (!contentValidationResult.isValid) {
       return AgentManager.createFailure(
-        `Validation failed: ${(contentValidationResult.detectedPatterns || ['Content validation failed']).join(', ')}`
+        `Validation failed: ${(contentValidationResult.detectedPatterns || ['Content validation failed']).join(', ')}`,
+        'content'
       );
     }
     agent.content = contentValidationResult.sanitizedContent || '';
@@ -2700,11 +2707,17 @@ export class AgentManager extends BaseElementManager<Agent> {
     this.validateMetadataSpecializations(metadata);
     this.validateMetadataTriggersAndPolicy(metadata);
     const agentName = metadata.name || 'unknown';
+    const promoted = normalizeAgentAliases(metadata);
+    if (promoted.includes('goalRoot')) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': migrated 'goals' (plural) to 'goal'`);
+    }
+    if (promoted.includes('rootAutonomy')) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': promoted root-level autonomy fields into autonomy block`);
+    }
     this.normalizeAndValidateGoal(metadata, agentName);
     this.validateActivatesMetadata(metadata, agentName);
     this.validateToolsMetadata(metadata, agentName);
     this.normalizeAndValidateSystemPrompt(metadata, agentName);
-    this.promoteRootAutonomyFields(metadata, agentName);
     this.validateAutonomyMetadata(metadata, agentName);
     this.validateResilienceMetadata(metadata, agentName);
     this.validateTagsMetadata(metadata, agentName);
@@ -2717,7 +2730,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       metadata.type = ElementType.AGENT;
     }
     if (metadata.type && metadata.type !== ElementType.AGENT) {
-      throw new Error(`Invalid element type: expected '${ElementType.AGENT}', got '${metadata.type}'`);
+      throw markContentRejection(new Error(`Invalid element type: expected '${ElementType.AGENT}', got '${metadata.type}'`), 'type');
     }
   }
 
@@ -2728,7 +2741,7 @@ export class AgentManager extends BaseElementManager<Agent> {
         allowSpaces: true
       });
       if (!nameResult.isValid) {
-        throw new Error(`Invalid agent name: ${nameResult.errors?.join(', ')}`);
+        throw markContentRejection(new Error(`Invalid agent name: ${nameResult.errors?.join(', ')}`), 'name');
       }
       metadata.name = nameResult.sanitizedValue;
     }
@@ -2740,7 +2753,7 @@ export class AgentManager extends BaseElementManager<Agent> {
         fieldType: 'description'
       });
       if (!descResult.isValid) {
-        throw new Error(`Invalid agent description: ${descResult.errors?.join(', ')}`);
+        throw markContentRejection(new Error(`Invalid agent description: ${descResult.errors?.join(', ')}`), 'description');
       }
       metadata.description = descResult.sanitizedValue;
     }
@@ -2758,7 +2771,7 @@ export class AgentManager extends BaseElementManager<Agent> {
         allowSpaces: true
       });
       if (!result.isValid || result.sanitizedValue === undefined) {
-        throw new Error(`Invalid specialization "${value}": ${result.errors?.join(', ')}`);
+        throw markContentRejection(new Error(`Invalid specialization "${value}": ${result.errors?.join(', ')}`), 'specializations');
       }
       validatedSpecializations.push(result.sanitizedValue);
     }
@@ -2785,19 +2798,10 @@ export class AgentManager extends BaseElementManager<Agent> {
   }
 
   private normalizeAndValidateGoal(metadata: Record<string, any>, agentName: string): void {
-    if (metadata.goals !== undefined && metadata.goal === undefined) {
-      metadata.goal = metadata.goals;
-      delete metadata.goals;
-      logger.warn(`[parseMetadata] Agent '${agentName}': migrated 'goals' (plural) to 'goal'`);
-    } else if (metadata.goals !== undefined) {
-      delete metadata.goals;
-    }
-
     if (!metadata.goal) {
       return;
     }
     if (typeof metadata.goal === 'object' && typeof metadata.goal.template === 'string') {
-      normalizeGoalKeys(metadata.goal as unknown as Record<string, unknown>);
       this.stripMalformedGoalArrays(metadata.goal, agentName);
       return;
     }
@@ -2856,39 +2860,9 @@ export class AgentManager extends BaseElementManager<Agent> {
   }
 
   private normalizeAndValidateSystemPrompt(metadata: Record<string, any>, agentName: string): void {
-    if (metadata.system_prompt !== undefined && metadata.systemPrompt === undefined) {
-      metadata.systemPrompt = metadata.system_prompt;
-    }
-    delete metadata.system_prompt;
-
     if (metadata.systemPrompt !== undefined && typeof metadata.systemPrompt !== 'string') {
       logger.warn(`[parseMetadata] Agent '${agentName}': systemPrompt is not a string, stripping`);
       delete metadata.systemPrompt;
-    }
-  }
-
-  private promoteRootAutonomyFields(metadata: Record<string, any>, agentName: string): void {
-    const rootAutonomyFields: ReadonlyArray<readonly [string, string]> = [
-      ['riskTolerance', 'riskTolerance'],
-      ['risk_tolerance', 'riskTolerance'],
-      ['maxAutonomousSteps', 'maxAutonomousSteps'],
-      ['max_autonomous_steps', 'maxAutonomousSteps'],
-      ['maxSteps', 'maxAutonomousSteps'],
-    ] as const;
-    let promoted = false;
-    for (const [rootKey, autonomyKey] of rootAutonomyFields) {
-      if (metadata[rootKey] !== undefined) {
-        metadata.autonomy ??= {};
-        const aBlock = metadata.autonomy as Record<string, unknown>;
-        if (aBlock[autonomyKey] === undefined) {
-          aBlock[autonomyKey] = metadata[rootKey];
-          promoted = true;
-        }
-        delete metadata[rootKey];
-      }
-    }
-    if (promoted) {
-      logger.warn(`[parseMetadata] Agent '${agentName}': promoted root-level autonomy fields into autonomy block`);
     }
   }
 
@@ -2903,7 +2877,6 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
 
     const a = metadata.autonomy as Record<string, unknown>;
-    normalizeAutonomyKeys(a);
     this.stripInvalidEnumField(a, 'riskTolerance', RISK_TOLERANCE_LEVELS, `autonomy.riskTolerance`, agentName);
     this.stripInvalidTypedField(a, 'maxAutonomousSteps', 'number', `autonomy.maxAutonomousSteps`, agentName);
     this.stripInvalidArrayField(a, 'requiresApproval', `autonomy.requiresApproval`, agentName);
@@ -2921,7 +2894,6 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
 
     const r = metadata.resilience as Record<string, unknown>;
-    normalizeResilienceKeys(r);
     this.stripInvalidEnumField(r, 'onStepLimitReached', STEP_LIMIT_ACTIONS, `resilience.onStepLimitReached`, agentName);
     this.stripInvalidEnumField(r, 'onExecutionFailure', EXECUTION_FAILURE_ACTIONS, `resilience.onExecutionFailure`, agentName);
     this.stripInvalidTypedField(r, 'maxRetries', 'number', `resilience.maxRetries`, agentName);
@@ -3121,11 +3093,11 @@ export class AgentManager extends BaseElementManager<Agent> {
   /**
    * Issue #727: Validate V2 agent fields at write time.
    *
-   * Normalizes snake_case → camelCase (same as parseMetadata) and then validates
-   * structural constraints. Unlike parseMetadata (which silently strips for
+   * Validates structural constraints after prepareCreateInput normalizes aliases.
+   * Unlike parseMetadata (which silently strips for
    * backward compat), this returns errors so the caller can reject the create.
    *
-   * Mutates the metadata in place (normalization), returns validation errors.
+   * Returns validation errors without stripping fields.
    */
   private validateV2FieldsForCreate(metadata: Partial<AgentMetadataV2>): string[] {
     const errors: string[] = [];
@@ -3159,16 +3131,6 @@ export class AgentManager extends BaseElementManager<Agent> {
     if (metadata.systemPrompt !== undefined && typeof metadata.systemPrompt !== 'string') {
       errors.push('systemPrompt must be a string');
     }
-
-    const anyMeta: Record<string, unknown> = metadata;
-    if (anyMeta.system_prompt !== undefined && metadata.systemPrompt === undefined) {
-      if (typeof anyMeta.system_prompt === 'string') {
-        metadata.systemPrompt = anyMeta.system_prompt;
-      } else {
-        errors.push('system_prompt must be a string');
-      }
-      delete anyMeta.system_prompt;
-    }
   }
 
   private validateCreateAutonomy(metadata: Partial<AgentMetadataV2>, errors: string[]): void {
@@ -3182,7 +3144,6 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
 
     const a = autonomy as Record<string, unknown>;
-    normalizeAutonomyKeys(a);
     this.addEnumValidationError(a, 'riskTolerance', RISK_TOLERANCE_LEVELS, 'autonomy.riskTolerance', errors);
     this.addTypeValidationError(a, 'maxAutonomousSteps', 'number', 'autonomy.maxAutonomousSteps', errors);
     this.addArrayValidationError(a, 'requiresApproval', 'autonomy.requiresApproval', errors);
@@ -3200,7 +3161,6 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
 
     const r = resilience as Record<string, unknown>;
-    normalizeResilienceKeys(r);
     this.addEnumValidationError(r, 'onStepLimitReached', STEP_LIMIT_ACTIONS, 'resilience.onStepLimitReached', errors);
     this.addEnumValidationError(r, 'onExecutionFailure', EXECUTION_FAILURE_ACTIONS, 'resilience.onExecutionFailure', errors);
     this.addTypeValidationError(r, 'maxRetries', 'number', 'resilience.maxRetries', errors);
@@ -3278,9 +3238,6 @@ export class AgentManager extends BaseElementManager<Agent> {
 
     // If it's already an object with template, normalize parameters
     if (typeof goal === 'object' && 'template' in goal && typeof goal.template === 'string') {
-      // Issue #725: Normalize snake_case goal sub-fields before accessing
-      normalizeGoalKeys(goal as unknown as Record<string, unknown>);
-
       const validParamTypes = ['string', 'number', 'boolean'] as const;
       const validatedParams: AgentGoalParameter[] = (goal.parameters || []).map((p, index) => {
         const name = typeof p.name === 'string' ? p.name : `param_${index}`;

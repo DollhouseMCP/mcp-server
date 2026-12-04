@@ -1,3 +1,4 @@
+import {effectiveEnsembleMemberName} from './ensembleConfiguration.js';
 /**
  * Ensemble Element - Orchestrates multiple elements working together
  *
@@ -363,7 +364,7 @@ export class Ensemble extends BaseElement implements IElement {
 
       // Migrate legacy field names: name→element_name, type→element_type (mirrors
       // EnsembleManager.create() lines 586-602 to keep create and edit paths consistent)
-      const elementName = element.element_name || (element as any).name;
+      const elementName = effectiveEnsembleMemberName(element);
       const elementType = element.element_type || (element as any).type;
 
       // Issue #466: Require explicit element_type — callers must resolve via portfolio
@@ -377,7 +378,7 @@ export class Ensemble extends BaseElement implements IElement {
 
       // Validate and sanitize element, applying defaults for optional fields
       const sanitized: EnsembleElement = {
-        element_name: sanitizeInput(elementName, 100),
+        element_name: sanitizeInput(typeof elementName === 'string' ? elementName : '', 100),
         element_type: sanitizeInput(elementType, 50),
         role: element.role || ENSEMBLE_DEFAULTS.ELEMENT_ROLE,
         priority: element.priority ?? ENSEMBLE_DEFAULTS.PRIORITY,

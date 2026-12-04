@@ -831,6 +831,7 @@ export class ElementInstaller {
     this.assertMutationType(elementType);
 
     // STEP 2: PERFORM ALL VALIDATION BEFORE ANY DISK OPERATIONS
+    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(content, {kind: 'create'}, 'authoring');
     const { sanitizedContent, metadata } = this.validateCollectionElement(elementType, content);
 
     // STEP 3: PREPARE FILE PATH AND CHECK EXISTENCE
@@ -883,6 +884,8 @@ export class ElementInstaller {
     const elementType = this.resolveCollectionElementType(sanitizedPath);
     const raw = await this.fetchCollectionContent(sanitizedPath);
     this.assertMemoryOperation();
+
+    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(raw, {kind: 'create'}, 'authoring');
 
     if (elementType === ElementType.MEMORY) {
       return this.validateCollectionMemory(elementType, raw);
@@ -1186,6 +1189,7 @@ export class ElementInstaller {
     this.assertMutationType(elementType);
     const content = await this.fetchCollectionContent(sanitizedPath);
     this.assertMutationType(elementType);
+    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(content, {kind: 'create'}, 'authoring');
     const { sanitizedContent, metadata } = this.validateCollectionElement(elementType, content);
 
     const sourceUrl = `github://DollhouseMCP/collection/${sanitizedPath}`;

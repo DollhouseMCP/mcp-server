@@ -12,6 +12,37 @@ describe('Memory upgrade lifecycle', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
+  it('stops propagating drained lifecycle storage onto new promises', async () => {
+    // Node 22 represents enabled AsyncLocalStorage instances as Promise symbols.
+    // Count the actual propagation, without relying on GC timing or a heap limit.
+    const initial = Object.getOwnPropertySymbols(Promise.resolve()).length;
+    for (let index = 0; index < 64; index++) {
+      const lifecycle = new MemoryUpgradeLifecycle();
+      await lifecycle.runRequest(() => lifecycle.runTarget('fixture', async () => {}));
+      await lifecycle.quiesceAndDrain();
+    }
+    expect(Object.getOwnPropertySymbols(Promise.resolve())).toHaveLength(initial);
+  });
+
+  it('preserves the original drain context after a deadline until its work settles', async () => {
+    const lifecycle = new MemoryUpgradeLifecycle();
+    const resume = deferred<void>();
+    let retained = true;
+    lifecycle.registerOwner({
+      hasRetainedMemoryWork: () => retained,
+      flushPendingSaves: async () => {
+        await resume.promise;
+        await lifecycle.runWrite(async () => { retained = false; });
+      },
+    });
+    const first = expect(lifecycle.quiesceAndDrain(10)).rejects.toMatchObject({ code: 'EMEMORYDRAIN' });
+    await jest.advanceTimersByTimeAsync(10);
+    await first;
+    resume.resolve();
+    await lifecycle.quiesceAndDrain(100);
+    expect(lifecycle.getSummary()).toMatchObject({ state: 'drained', retainedOwners: 0 });
+  });
+
   it('closes admission synchronously and waits for every admitted original write', async () => {
     const lifecycle = new MemoryUpgradeLifecycle();
     const stored = deferred<void>();

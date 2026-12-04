@@ -1,3 +1,4 @@
+import { MEMORY_ENTRY_SYSTEM_FIELDS, indexMemoryEntries, memoryEntrySavedForm, authoredMemoryEntryFields, matchingMemoryEntry, matchesInitialMemoryEntryState, memoryEntryRecord, memorySavedForm, storedMemoryEntries } from '../../elements/memories/memoryEntryAuthoring.js';
 /**
  * MemoryElementValidator - Specialized validator for Memory elements
  *
@@ -8,6 +9,7 @@
  * - Entry size validation
  */
 
+import { memoryDurationDays, parseMemoryRetentionDays, resolveMemoryStorageBackend } from '../../elements/memories/memoryConfiguration.js';
 import { ElementType } from '../../portfolio/types.js';
 import { GenericElementValidator } from './GenericElementValidator.js';
 import { ValidationResult, ValidatorHelpers, ElementValidationOptions } from './ElementValidator.js';
@@ -21,6 +23,24 @@ const VALID_STORAGE_BACKENDS = ['file', 'memory', 'sqlite', 'hybrid'];
 const VALID_RETENTION_PATTERNS = /^(\d+)([dDwWmMyY])$/; // e.g., "30d", "1y", "6m"
 
 export class MemoryElementValidator extends GenericElementValidator {
+  protected override readonly typeControlFields = ['storageBackend', 'privacyLevel', 'privacy_level', 'onFull', 'on_full', 'retentionDays', 'retention_policy.default', 'retention_policy.byTag.*'];
+  protected override readonly rawTypeFields = ['entries'];
+  protected override readonly typeFieldAliases = {
+    "storage_backend": "storageBackend",
+    "retention_days": "retentionDays",
+    "retentionPolicy": "retention_policy",
+    "auto_load": "autoLoad",
+    "retention_policy.by_tag": "retention_policy.byTag"
+};
+  protected override readonly typeDependencyGroups = [["autoLoad", "priority"]];
+
+  protected override requestTypeVariants(changes: Record<string, unknown>): Record<string, unknown>[] {
+    if (!Object.hasOwn(changes, 'storageBackend') && !Object.hasOwn(changes, 'storage_backend')) return super.requestTypeVariants(changes);
+    const {storage_backend: _alias, ...canonical} = changes;
+    canonical.storageBackend = resolveMemoryStorageBackend(changes);
+    return super.requestTypeVariants(canonical);
+  }
+
   constructor(
     validationService: ValidationService,
     triggerValidationService: TriggerValidationService,
@@ -38,8 +58,6 @@ export class MemoryElementValidator extends GenericElementValidator {
   ): Promise<ValidationResult> {
     // First run generic validation
     const baseResult = await super.validateCreate(data, options);
-    const errors = [...baseResult.errors];
-    const warnings = [...baseResult.warnings];
     const suggestions = [...(baseResult.suggestions || [])];
 
     if (!data || typeof data !== 'object') {
@@ -47,55 +65,6 @@ export class MemoryElementValidator extends GenericElementValidator {
     }
 
     const record = data as Record<string, unknown>;
-
-    // Validate storage backend
-    if (record.storageBackend !== undefined || record.storage_backend !== undefined) {
-      const backend = record.storageBackend || record.storage_backend;
-      const backendResult = this.validateStorageBackend(backend);
-      if (!backendResult.isValid) {
-        errors.push(...backendResult.errors);
-      }
-      warnings.push(...backendResult.warnings);
-    }
-
-    // Validate retention policy
-    if (record.retentionDays !== undefined || record.retention_days !== undefined) {
-      const retention = record.retentionDays || record.retention_days;
-      const retentionResult = this.validateRetentionDays(retention);
-      if (!retentionResult.isValid) {
-        errors.push(...retentionResult.errors);
-      }
-      warnings.push(...retentionResult.warnings);
-    }
-
-    // Validate retention policy object format
-    if (record.retention_policy !== undefined) {
-      const policyResult = this.validateRetentionPolicy(record.retention_policy);
-      if (!policyResult.isValid) {
-        errors.push(...policyResult.errors);
-      }
-      warnings.push(...policyResult.warnings);
-    }
-
-    // Validate auto-load flag
-    if (record.autoLoad !== undefined || record.auto_load !== undefined) {
-      // Use ternary to properly handle false values (|| treats false as falsy)
-      const autoLoad = record.autoLoad !== undefined ? record.autoLoad : record.auto_load;
-      const autoLoadResult = this.validateAutoLoad(autoLoad);
-      if (!autoLoadResult.isValid) {
-        errors.push(...autoLoadResult.errors);
-      }
-      warnings.push(...autoLoadResult.warnings);
-    }
-
-    // Validate priority if autoLoad is true
-    if ((record.autoLoad === true || record.auto_load === true) && record.priority !== undefined) {
-      const priorityResult = this.validatePriority(record.priority);
-      if (!priorityResult.isValid) {
-        errors.push(...priorityResult.errors);
-      }
-      warnings.push(...priorityResult.warnings);
-    }
 
     // Memory-specific suggestions
     if (!record.storageBackend && !record.storage_backend) {
@@ -106,18 +75,54 @@ export class MemoryElementValidator extends GenericElementValidator {
       suggestions.push('Consider setting a retention policy for memory entries');
     }
 
-    return {
-      isValid: errors.length === 0,
-      errors,
-      warnings,
-      suggestions: suggestions.length > 0 ? suggestions : undefined
-    };
+    baseResult.suggestions = suggestions.length ? suggestions : undefined;
+    return baseResult;
+  }
+
+  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[], issues: {path: string; message: string}[] = [], element?: Record<string, unknown>, options?: ElementValidationOptions): void {
+    this.validateMemorySizes(record, errors, issues);
+    this.validateEntryContent(record.entries, errors, issues, storedMemoryEntries(element), options?.preparedMemoryEntries);
+    // Validate storage backend
+    if (record.storageBackend !== undefined || record.storage_backend !== undefined) {
+      const backend = record.storageBackend || record.storage_backend;
+      const backendResult = this.validateStorageBackend(backend);
+      this.appendValidationResult(backendResult, errors, warnings);
+    }
+
+    // Validate retention policy
+    if (record.retentionDays !== undefined || record.retention_days !== undefined) {
+      const retention = record.retentionDays || record.retention_days;
+      const retentionResult = this.validateRetentionDays(retention);
+      this.appendValidationResult(retentionResult, errors, warnings);
+    }
+
+    // Validate retention policy object format
+    if (record.retention_policy !== undefined) {
+      const policyResult = this.validateRetentionPolicy(record.retention_policy);
+      this.appendValidationResult(policyResult, errors, warnings);
+    }
+
+    // Validate auto-load flag
+    if (record.autoLoad !== undefined || record.auto_load !== undefined) {
+      // Use ternary to properly handle false values (|| treats false as falsy)
+      const autoLoad = record.autoLoad !== undefined ? record.autoLoad : record.auto_load;
+      const autoLoadResult = this.validateAutoLoad(autoLoad);
+      this.appendValidationResult(autoLoadResult, errors, warnings);
+    }
+
+    // Validate priority if autoLoad is true
+    if ((record.autoLoad === true || record.auto_load === true) && record.priority !== undefined) {
+      const priorityResult = this.validatePriority(record.priority);
+      this.appendValidationResult(priorityResult, errors, warnings);
+    }
+
   }
 
   /**
    * Validate storage backend
    */
   private validateStorageBackend(backend: unknown): ValidationResult {
+    if (backend === null || backend === undefined) return ValidatorHelpers.pass();
     if (typeof backend !== 'string') {
       return ValidatorHelpers.fail(['Storage backend must be a string']);
     }
@@ -144,7 +149,7 @@ export class MemoryElementValidator extends GenericElementValidator {
   /**
    * Validate retention days (number or string format like "30d")
    */
-  private validateRetentionDays(retention: unknown): ValidationResult {
+  private validateRetentionDays(retention: unknown, policy = false): ValidationResult {
     if (retention === null || retention === undefined) {
       return ValidatorHelpers.pass();
     }
@@ -161,7 +166,9 @@ export class MemoryElementValidator extends GenericElementValidator {
 
     // Handle string format (e.g., "30d", "1y")
     if (typeof retention === 'string') {
-      const match = retention.match(VALID_RETENTION_PATTERNS);
+      if (policy && memoryDurationDays(retention) !== undefined) return this.validateRetentionDays(parseMemoryRetentionDays(retention));
+      const numeric = retention.trim() !== '' && Number.isInteger(Number(retention)) && Number(retention) >= 0;
+      const match = numeric || VALID_RETENTION_PATTERNS.test(retention);
       if (!match) {
         return ValidatorHelpers.fail([
           'Invalid retention format. Use number of days or format like "30d", "6m", "1y"'
@@ -189,7 +196,7 @@ export class MemoryElementValidator extends GenericElementValidator {
 
     // Validate default retention
     if (policyObj.default !== undefined) {
-      const defaultResult = this.validateRetentionDays(policyObj.default);
+      const defaultResult = this.validateRetentionDays(policyObj.default, true);
       if (!defaultResult.isValid) {
         return ValidatorHelpers.fail([
           `Invalid default retention: ${defaultResult.errors.join(', ')}`
@@ -199,14 +206,14 @@ export class MemoryElementValidator extends GenericElementValidator {
     }
 
     // Validate tag-specific retentions
-    if (policyObj.byTag !== undefined && policyObj.by_tag !== undefined) {
+    if (policyObj.byTag !== undefined || policyObj.by_tag !== undefined) {
       const byTag = policyObj.byTag || policyObj.by_tag;
       if (typeof byTag !== 'object' || Array.isArray(byTag)) {
         return ValidatorHelpers.fail(['Retention policy byTag must be an object']);
       }
 
       for (const [tag, retention] of Object.entries(byTag as Record<string, unknown>)) {
-        const tagResult = this.validateRetentionDays(retention);
+        const tagResult = this.validateRetentionDays(retention, true);
         if (!tagResult.isValid) {
           return ValidatorHelpers.fail([
             `Invalid retention for tag '${tag}': ${tagResult.errors.join(', ')}`
@@ -257,15 +264,76 @@ export class MemoryElementValidator extends GenericElementValidator {
     return ValidatorHelpers.pass();
   }
 
-  /**
-   * Override validateContent for memory-specific size limits
-   */
-  protected override async validateContent(
-    content: unknown,
-    maxLength?: number
-  ): Promise<ValidationResult> {
-    // Use memory-specific max size
-    const maxSize = maxLength || MEMORY_CONSTANTS.MAX_ENTRY_SIZE || 100000;
-    return super.validateContent(content, maxSize);
+  /** Only supplied entries are authored; callers omit unchanged stored entries. */
+  private validateEntryContent(entries: unknown, errors: string[], issues: {path: string; message: string}[], stored: readonly Record<string, unknown>[], prepared = false): void {
+    if (!Array.isArray(entries)) return;
+    const storedIndex = indexMemoryEntries(stored);
+    entries.forEach((entry: unknown, index) => {
+      const path = `entries[${index}]`;
+      if (!memoryEntryRecord(entry)) {
+        this.validateEntryStrings(entry, path, errors, issues);
+        return;
+      }
+      const previous = matchingMemoryEntry(entry, storedIndex);
+      if (!prepared) this.validateEntryAuthority(entry, previous, path, errors, issues);
+      if (previous && memoryEntrySavedForm(previous) === memoryEntrySavedForm(entry)) return;
+      this.validateEntryStrings(authoredMemoryEntryFields(entry), path, errors, issues);
+    });
+  }
+
+  private validateEntryAuthority(entry: Record<string, unknown>, previous: Record<string, unknown> | undefined,
+    path: string, errors: string[], issues: {path: string; message: string}[]): void {
+    for (const field of MEMORY_ENTRY_SYSTEM_FIELDS) {
+      if (!Object.hasOwn(entry, field)) continue;
+      if (!previous && matchesInitialMemoryEntryState(field, entry[field])) continue;
+      if (previous && Object.hasOwn(previous, field) && memorySavedForm(entry[field]) === memorySavedForm(previous[field])) continue;
+      const message = `${path}.${field} is system-owned and cannot be authored`;
+      errors.push(message);
+      issues.push({path: `${path}.${field}`, message});
+    }
+  }
+
+  private validateEntryStrings(value: unknown, path: string, errors: string[], issues: {path: string; message: string}[]): void {
+    if (typeof value === 'string') {
+      // The existing size rule has already refused oversized entry content.
+      if (/^entries\[\d+\]\.content$/.test(path) && value.length > MEMORY_CONSTANTS.MAX_ENTRY_SIZE) return;
+      const result = this.validateTypeContent(value, path, {
+        maxLength: MEMORY_CONSTANTS.MAX_ENTRY_SIZE, contentContext: 'memory',
+      });
+      if (!result.isValid) for (const message of result.detectedPatterns ?? ['Invalid authored memory entry']) {
+        errors.push(message);
+        issues.push({path, message});
+      }
+    } else if (Array.isArray(value)) {
+      value.forEach((item, index) => this.validateEntryStrings(item, `${path}[${index}]`, errors, issues));
+    } else if (value && typeof value === 'object') {
+      for (const [key, item] of Object.entries(value)) {
+        const fieldPath = `${path}.${key}`;
+        this.validateEntryStrings(key, fieldPath, errors, issues);
+        this.validateEntryStrings(item, fieldPath, errors, issues);
+      }
+    }
+  }
+
+  /** Entry limits apply to entries; the serialized definition has its own save limit. */
+  private validateMemorySizes(record: Record<string, unknown>, errors: string[], issues: {path: string; message: string}[]): void {
+    const check = (size: unknown, max: number, path: string) => {
+      if (typeof size !== 'number' || size <= max) return;
+      const message = `${path} exceeds maximum length of ${max} characters (${size} provided)`;
+      errors.push(message);
+      issues.push({path, message});
+    };
+    // Manager-owned projection of the complete serialized candidate, even when
+    // console security validation scans only the entries that changed.
+    check(record.serializedDefinitionSize, this.getMaxContentLength(), 'content');
+    if (Array.isArray(record.entries)) record.entries.forEach((entry: unknown, index) => {
+      if (entry && typeof entry === 'object' && 'content' in entry && typeof entry.content === 'string') {
+        check(entry.content.length, MEMORY_CONSTANTS.MAX_ENTRY_SIZE, `entries[${index}].content`);
+      }
+    });
+  }
+
+  protected override getMaxContentLength(): number {
+    return MEMORY_CONSTANTS.MAX_YAML_SIZE;
   }
 }

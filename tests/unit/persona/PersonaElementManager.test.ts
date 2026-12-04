@@ -516,6 +516,8 @@ describe('PersonaElementManager Integration', () => {
       beforeEach(() => {
         jest.spyOn(personaManager['validator'], 'validateCreate')
           .mockResolvedValue({ isValid: true, errors: [], warnings: [] });
+        jest.spyOn(personaManager['validator'], 'validateEdit')
+          .mockResolvedValue({ isValid: true, errors: [], warnings: [] });
       });
 
       it.each([

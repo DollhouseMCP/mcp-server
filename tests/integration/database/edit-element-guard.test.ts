@@ -46,6 +46,39 @@ describe.each(['file', 'database'])('%s edited object guard', backend => {
   });
   afterEach(async () => { jest.restoreAllMocks(); await env.dispose(); await cleanupAllTestData(); });
 
+  it('rechecks stored validation dependencies after the fork window', async () => {
+    const memories = context.getManagerForType(ElementType.MEMORY);
+    await memories.create({name: 'fork-dependency', description: 'Fork dependency fixture', autoLoad: false, priority: 5});
+    context.forkOnEditStrategy = new ForkOnEditStrategy({save: jest.fn(), update: jest.fn()} as unknown as IProvenanceStore, path.join(env.portfolioDir, 'shared'));
+    jest.spyOn(context.forkOnEditStrategy, 'evaluateAndFork').mockImplementationOnce(async () => {
+      const current = (await memories.findForUpdate('fork-dependency'))!;
+      current.element.metadata.autoLoad = true;
+      await memories.replaceEditedElement(current.element, current);
+      return {forked: false};
+    });
+    await expect(editElement(context, {name: 'fork-dependency', type: 'memories', input: {priority: 999}})).rejects.toMatchObject({code: 'element_request_invalid'});
+    expect((await memories.findForUpdate('fork-dependency'))!.element.metadata).toMatchObject({autoLoad: true, priority: 5});
+  });
+
+  it('rebuilds a fork-path ensemble plan from the post-fork snapshot', async () => {
+    const ensembles = context.getManagerForType(ElementType.ENSEMBLE);
+    await ensembles.create({name: 'fork-plan', description: 'Fork plan fixture', elements: [{element_name: 'first', element_type: 'skill', role: 'support', priority: 10}]});
+    const store = {save: jest.fn(), update: jest.fn()} as unknown as IProvenanceStore;
+    context.forkOnEditStrategy = new ForkOnEditStrategy(store, path.join(env.portfolioDir, 'shared'));
+    jest.spyOn(context.forkOnEditStrategy, 'evaluateAndFork').mockImplementationOnce(async () => {
+      const current = (await ensembles.findForUpdate('fork-plan'))!;
+      current.element.metadata.elements.push({element_name: 'concurrent', element_type: 'skill', role: 'support', priority: 30});
+      current.element.syncElementsFromMetadata();
+      await ensembles.replaceEditedElement(current.element, current);
+      return {forked: false};
+    });
+    const result = await editElement(context, {name: 'fork-plan', type: 'ensembles', input: {elements: [{element_name: 'first', priority: 90}]}});
+    expect(result.content[0].text).toContain('✅');
+    expect((await ensembles.findForUpdate('fork-plan'))!.element.metadata.elements).toEqual(expect.arrayContaining([
+      expect.objectContaining({element_name: 'first', priority: 90}), expect.objectContaining({element_name: 'concurrent', priority: 30}),
+    ]));
+  });
+
   it.each(Object.values(ElementType))('%s keeps its persisted id through fresh load and edit', async type => {
     const typedManager = context.getManagerForType(type);
     const id = `${type}_persisted_123`;
@@ -163,8 +196,9 @@ describe.each(['file', 'database'])('%s edited object guard', backend => {
   it.each([{ name: 'Renamed Skill' }, { metadata: { name: 'Renamed Skill' } }])('refuses rename %j without changing storage or cache', async input => {
     const before = (await manager.findForUpdate('Guarded Skill'))!;
     const cached = (await manager.findByName('Guarded Skill'))!;
-    const result = await editElement(context, { name: 'Guarded Skill', type: ElementType.SKILL, input });
-    expect(result.content[0].text).toMatch(/renam.*not supported/i);
+    await expect(editElement(context, { name: 'Guarded Skill', type: ElementType.SKILL, input })).rejects.toMatchObject({
+      code:'element_request_invalid',issues:[{path:Object.hasOwn(input,'name')?'name':'metadata.name',message:expect.stringMatching(/renam.*not supported/i)}],
+    });
     const after = (await manager.findForUpdate('Guarded Skill'))!;
     expect(after.content).toBe(before.content);
     if (layer) {
@@ -279,7 +313,7 @@ describe.each(['file', 'database'])('%s edited object guard', backend => {
     const fork = jest.spyOn(context.forkOnEditStrategy, 'evaluateAndFork');
     const log = jest.spyOn(logger, 'info');
     const security = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
-    const shared = { id: 'shared_skill_id', metadata: { name: 'Forked Skill' }, getFilePath: () => sharedPath, rawContent: source };
+    const shared = Object.assign(await manager.importElement(source), {getFilePath: () => sharedPath, rawContent: source});
     jest.spyOn(manager, 'findByName').mockResolvedValueOnce(shared as any);
     const publish = jest.spyOn(manager, 'writeOrdinaryDefinitionContent');
     const replace = jest.spyOn(manager, 'replaceEditedElement');

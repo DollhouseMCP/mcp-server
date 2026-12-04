@@ -1,3 +1,4 @@
+import { ElementRequestValidationError } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 
 const { createElement } = await import('../../../../src/handlers/element-crud/createElement.js');
@@ -57,11 +58,11 @@ describe('createElement helper', () => {
 
   describe('type validation', () => {
     it('should return error for invalid element type', async () => {
-      const result = await createElement(mockContext, {
+      const result = await expectRequestRefusal(createElement(mockContext, {
         name: 'test',
         type: 'invalid-type',
         description: 'Test description',
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌ Invalid element type');
       expect(result.content[0].text).toContain('invalid-type');
@@ -142,15 +143,13 @@ describe('createElement helper', () => {
       expect(result.content[0].text).toContain('✅');
     });
 
-    it('should sanitize description input', async () => {
-      await createElement(mockContext, {
+    it('rejects raw description injection before sanitization', async () => {
+      await expect(createElement(mockContext, {
         name: 'test',
         type: ElementType.SKILL,
         description: '<script>alert("xss")</script>',
-      });
-
-      const call = (mockContext.skillManager.create as jest.Mock).mock.calls[0][0];
-      expect(call.description).not.toContain('<script>');
+      })).rejects.toMatchObject({code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({path: 'description'})])});
+      expect(mockContext.skillManager.create).not.toHaveBeenCalled();
     });
 
     it('should allow persona descriptions beyond the generic metadata field limit', async () => {
@@ -184,11 +183,11 @@ describe('createElement helper', () => {
     it('should reject persona descriptions that consume reserved frontmatter overhead', async () => {
       const oversizedDescription = 'a'.repeat(SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH + 1);
 
-      const result = await createElement(mockContext, {
+      const result = await expectRequestRefusal(createElement(mockContext, {
         name: 'test-persona',
         type: ElementType.PERSONA,
         description: oversizedDescription,
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌ Description too large');
       expect(result.content[0].text).toContain('input.description');
@@ -199,14 +198,14 @@ describe('createElement helper', () => {
     it('should reject nested descriptions that collectively exceed the frontmatter budget', async () => {
       const descriptionPart = 'a'.repeat(Math.floor(SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH / 2) + 1);
 
-      const result = await createElement(mockContext, {
+      const result = await expectRequestRefusal(createElement(mockContext, {
         name: 'test-template',
         type: ElementType.TEMPLATE,
         description: descriptionPart,
         metadata: {
           variables: [{ name: 'topic', description: descriptionPart }],
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌ Description too large');
       expect(result.content[0].text).toContain('aggregate frontmatter description budget');
@@ -237,7 +236,7 @@ describe('createElement helper', () => {
     });
 
     it('should reject top-level externalRestrictions during create', async () => {
-      const result = await createElement(mockContext, {
+      const result = await expectRequestRefusal(createElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         description: 'Test skill',
@@ -246,7 +245,7 @@ describe('createElement helper', () => {
           description: 'misnested',
           denyPatterns: ['Bash:rm *'],
         },
-      } as any);
+      } as any));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Gatekeeper policy validation failed');
@@ -255,7 +254,7 @@ describe('createElement helper', () => {
     });
 
     it('should reject gatekeeper.externalRestrictions without description during create', async () => {
-      const result = await createElement(mockContext, {
+      const result = await expectRequestRefusal(createElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         description: 'Test skill',
@@ -266,7 +265,7 @@ describe('createElement helper', () => {
             },
           },
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('externalRestrictions.description is required');
@@ -276,14 +275,12 @@ describe('createElement helper', () => {
     it('should reject content that is too large', async () => {
       const largeContent = 'a'.repeat(10 * 1024 * 1024 + 1); // > 10MB
 
-      const result = await createElement(mockContext, {
+      await expect(createElement(mockContext, {
         name: 'test',
         type: ElementType.SKILL,
         description: 'desc',
         content: largeContent,
-      });
-
-      expect(result.content[0].text).toContain('❌ Content too large');
+      })).rejects.toMatchObject({code: 'element_request_invalid', issues: [{path: 'content', message: expect.stringContaining('Content too large')}]});
       expect(mockContext.skillManager.create).not.toHaveBeenCalled();
     });
 
@@ -650,12 +647,12 @@ describe('createElement helper', () => {
         new Error("Persona instructions are required to create 'persona-name'."),
       );
 
-      const result = await createElement(mockContext, {
+      const result = await expectRequestRefusal(createElement(mockContext, {
         name: 'persona-name',
         type: ElementType.PERSONA,
         description: 'Persona description',
         content: '   ',
-      });
+      }));
 
       expect(result.content[0].text).toContain('Persona instructions are required');
     });
@@ -852,3 +849,12 @@ describe('createElement helper', () => {
     });
   });
 });
+
+/** Keep message coverage while asserting the actual typed rejection. */
+async function expectRequestRefusal(operation: Promise<unknown>) {
+  const refusal = await operation.then(() => undefined, (cause: unknown) => cause);
+  expect(refusal).toBeInstanceOf(ElementRequestValidationError);
+  expect(refusal).toMatchObject({code:'element_request_invalid', issues:expect.any(Array)});
+  const error = refusal as ElementRequestValidationError;
+  return {content:[{text: '❌ '+error.errors.join('\n')}]};
+}

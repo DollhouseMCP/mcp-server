@@ -507,7 +507,8 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       expect(mockPersonaImporter.importPersona).toHaveBeenCalledWith(
         'source-data',
         expect.any(Map),
-        false
+        false,
+        expect.any(Function)
       );
       expect(saveSpy).toHaveBeenCalled();
       // Issue #491: reload() intentionally removed from importPersona —
@@ -543,7 +544,8 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       expect(mockPersonaImporter.importPersona).toHaveBeenCalledWith(
         'source-data',
         expect.any(Map),
-        true
+        true,
+        expect.any(Function)
       );
       expect(saveSpy).toHaveBeenCalledWith(expect.any(String), { kind: 'replace', target });
     });

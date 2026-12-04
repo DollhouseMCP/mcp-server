@@ -7,6 +7,9 @@ import { isIntegrationApiHostAllowed } from '../../security/IntegrationApiHosts.
 import type { IIntegrationDescriptorStore, IntegrationDescriptorRecord } from '../../stores/IIntegrationDescriptorStore.js';
 import { IntegrationSpecWriteError, type IIntegrationOpenApiSpecStore } from '../../stores/IIntegrationOpenApiSpecStore.js';
 import {
+  PortfolioElementRequestValidationError,
+  type ConsolePortfolioElementCreateInput,
+  type ConsolePortfolioElementUpdateInput,
   PortfolioElementUnreadableError,
   type ConsolePortfolioElementSummaryRecord,
   PortfolioElementAlreadyExistsError,
@@ -179,6 +182,7 @@ export class IntegrationOperationCatalogError extends Error {
     readonly code: string,
     message: string,
     readonly status: number,
+    readonly issues?: readonly {path: string; message: string}[],
   ) {
     super(message);
     this.name = 'IntegrationOperationCatalogError';
@@ -257,13 +261,29 @@ export class IntegrationOperationCatalog {
       specHash, operationCount: operations.length, outcome: action === 'create' ? 'created' : 'updated' };
   }
 
+  private async createPortfolioElement(store: IPortfolioElementStore, input: ConsolePortfolioElementCreateInput) {
+    try { return await store.create(input); }
+    catch (error) { throw this.portfolioRequestFailure(error); }
+  }
+
+  private async updatePortfolioElement(store: IPortfolioElementStore, input: ConsolePortfolioElementUpdateInput) {
+    try { return await store.update(input); }
+    catch (error) { throw this.portfolioRequestFailure(error); }
+  }
+
+  private portfolioRequestFailure(error: unknown): unknown {
+    return error instanceof PortfolioElementRequestValidationError
+      ? new IntegrationOperationCatalogError('integration_skill_invalid', error.message, 400, error.issues)
+      : error;
+  }
+
   async createSkill(input: IntegrationSkillWriteInput): Promise<IntegrationSkillWriteResult> {
     const prepared = await this.prepareSkillWrite(input);
     const { store, userId, skill, descriptor, operationCount, canonicalName } = prepared;
     const metadata = generatedSkillMetadata(descriptor, skill, this.now());
     let contentHash: string | undefined;
     try {
-      const created = await store.create({ userId, type: 'skills', name: canonicalName, displayName: skill.name,
+      const created = await this.createPortfolioElement(store, { writeIntent: 'authoring', userId, type: 'skills', name: canonicalName, displayName: skill.name,
         metadata, content: generatedSkillBody(metadata),
         tags: [GENERATED_SKILL_TAG, `integration:${descriptor.provider}`], now: this.now() });
       contentHash = created.contentHash;
@@ -292,7 +312,7 @@ export class IntegrationOperationCatalog {
       return strictSkillResult(skill, operationCount, 'no-op', existing.contentHash);
     }
     try {
-      const updated = await store.update({ userId, type: 'skills', canonicalName,
+      const updated = await this.updatePortfolioElement(store, { writeIntent: 'authoring', userId, type: 'skills', canonicalName,
         expectedVersion: existing.version, expectedContentHash: existing.contentHash,
         displayName: skill.name, metadata, content: generatedSkillBody(metadata),
         tags: [GENERATED_SKILL_TAG, `integration:${descriptor.provider}`], now: this.now() });
@@ -523,7 +543,7 @@ export class IntegrationOperationCatalog {
     const metadata = generatedSkillMetadata(descriptor, skill, this.now());
     const tags = [GENERATED_SKILL_TAG, `integration:${descriptor.provider}`];
     if (!existing) {
-      await this.options.portfolioStore.create({
+      await this.createPortfolioElement(this.options.portfolioStore, { writeIntent: 'authoring',
         userId,
         type: 'skills',
         name: portfolioName,
@@ -546,7 +566,7 @@ export class IntegrationOperationCatalog {
     if (isCurrentGeneratedSkill(existing.metadata, metadata)) {
       return { ...skill, written: false, portfolioAction: 'skipped', portfolioName };
     }
-    const updated = await this.options.portfolioStore.update({
+    const updated = await this.updatePortfolioElement(this.options.portfolioStore, { writeIntent: 'authoring',
       userId,
       type: 'skills',
       canonicalName,
@@ -574,7 +594,7 @@ export class IntegrationOperationCatalog {
     const revisionName = `${skill.name}-${generatedSkillMetadata(descriptor, skill, this.now()).integration.generatedProjectionHash.slice(0, 12)}`;
     const revisionMetadata = generatedSkillMetadata(descriptor, { ...skill, name: revisionName }, this.now());
     try {
-      await this.options.portfolioStore.create({
+      await this.createPortfolioElement(this.options.portfolioStore, { writeIntent: 'authoring',
         userId,
         type: 'skills',
         name: revisionName,

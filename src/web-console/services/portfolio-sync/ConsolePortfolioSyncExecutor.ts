@@ -168,7 +168,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
           await this.applyRemoteUpdate(job, type, existing, parsed, counters);
           return;
         }
-        await this.options.portfolioStore.create({
+        await this.options.portfolioStore.create({ writeIntent: 'replication',
           userId: job.userId,
           type,
           name: parsed.name,
@@ -202,7 +202,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       counters.skipped += 1;
       return;
     }
-    await this.options.portfolioStore.update({
+    await this.options.portfolioStore.update({ writeIntent: 'replication',
       userId: job.userId,
       type,
       canonicalName: existing.canonicalName,

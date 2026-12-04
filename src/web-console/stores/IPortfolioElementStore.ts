@@ -67,6 +67,7 @@ export interface IPortfolioElementStore {
 }
 
 export interface ConsolePortfolioElementCreateInput {
+  readonly writeIntent?: 'authoring' | 'replication';
   readonly userId: string;
   readonly type: ConsolePortfolioElementType;
   readonly name: string;
@@ -78,6 +79,7 @@ export interface ConsolePortfolioElementCreateInput {
 }
 
 export interface ConsolePortfolioElementUpdateInput {
+  readonly writeIntent?: 'authoring' | 'replication';
   readonly userId: string;
   readonly type: ConsolePortfolioElementType;
   readonly canonicalName: string;
@@ -108,6 +110,8 @@ export class PortfolioElementUnreadableError extends Error {
     this.name = 'PortfolioElementUnreadableError';
   }
 }
+
+export { ElementRequestValidationError as PortfolioElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
 
 export class PortfolioElementAlreadyExistsError extends Error {
   constructor(message = 'portfolio element already exists') {

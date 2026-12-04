@@ -189,10 +189,13 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
           element_name: 'probe-skill-2',
           element_type: 'skills',
           description: 'Probe skill after elevation',
-          content: '# Probe 2',
+          content: '# Probe skill after elevation',
         },
       });
       expect(elevatedResult.success).toBe(true);
+      const stored = await mcpAqlHandler.handleRead({operation: 'get_element', params: {element_name: 'probe-skill-2', element_type: 'skills'}});
+      expect(stored).toMatchObject({success: true});
+      expect(JSON.stringify(stored)).toContain('Probe skill after elevation');
       if (elevatedResult.success) {
         expect(elevatedResult.data).toBeDefined();
       }

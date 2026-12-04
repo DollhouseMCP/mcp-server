@@ -83,6 +83,30 @@ describe('SkillElementValidator', () => {
     });
   });
 
+  it.each(['create', 'edit'])('refuses invisible characters in type fields before normalization on %s', async operation => {
+    const data = {
+      name: 'Normalized skill', description: 'A useful skill', content: 'Safe reference material',
+      complexity: 'beg\u200Binner'
+    };
+    const result = operation === 'create'
+      ? await validator.validateCreate(data)
+      : await validator.validateEdit({}, data);
+    expect(result.isValid).toBe(false);
+    expect(result.issues).toEqual([expect.objectContaining({path: 'complexity'})]);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('returns only raw text issues when create fails fast on Unicode', async () => {
+    const result = await validator.validateCreate({
+      name: 'Unsafe skill', description: 'A useful skill',
+      complexity: 'beg\u202Einner', proficiency_level: -1
+    });
+    expect(result.isValid).toBe(false);
+    expect(result.errors).toEqual(['Unicode: Direction override characters detected']);
+    expect(result.issues).toEqual([{path: 'complexity', message: 'Unicode: Direction override characters detected'}]);
+    expect(result.warnings).toEqual([]);
+  });
+
   describe('validateCreate', () => {
     it('passes the skill context to content validation', async () => {
       await validator.validateCreate(validSkillData);
@@ -457,7 +481,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('not valid semver'))).toBe(true);
+        expect(result.errors.some(e => e.includes('not a supported element version'))).toBe(true);
       });
 
       it('should reject non-string version', async () => {
@@ -766,13 +790,20 @@ describe('SkillElementValidator', () => {
         expect(result.errors.some(e => e.includes(MISSING_REQUIRED_FRAGMENT) && e.includes("'type'"))).toBe(true);
       });
 
+      it('accepts collection array declarations on create, edit and metadata validation', async () => {
+        const parameters = [{name: 'focus_areas', type: 'array', description: 'Specific areas to focus on', default: ['security', 'performance']}];
+        expect((await validator.validateCreate({...validMetadata, content: 'Safe skill instructions.', parameters})).isValid).toBe(true);
+        expect((await validator.validateEdit({metadata: validMetadata}, {parameters})).isValid).toBe(true);
+        expect((await validator.validateMetadata({...validMetadata, parameters})).isValid).toBe(true);
+      });
+
       it('should reject parameter with invalid type in metadata', async () => {
         const metadata = {
           ...validMetadata,
           parameters: [
             {
               name: 'param1',
-              type: 'array',
+              type: 'unsupported',
               description: 'Invalid type',
             },
           ],
@@ -897,7 +928,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateMetadata(metadata);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('not valid semver'))).toBe(true);
+        expect(result.errors.some(e => e.includes('not a supported element version'))).toBe(true);
       });
 
       it('should reject non-string version in metadata', async () => {

@@ -246,6 +246,38 @@ describe('database exact-reference repair deletion', () => {
 });
 
 describe.each(['file', 'database'] as const)('%s element read contract', backend => {
+  it.each(['agent', 'ensemble'] as const)('lists marked %s metadata refusals as contentRejected and permits exact-reference repair', async type => {
+    const root = await mkdtemp(path.join(tmpdir(), 'marked-read-repair-'));
+    const user = backend === 'database' ? fixedUserId(await ensureTestUser()) : undefined;
+    const suite = createRealManagerSuite(root, {storageLayerFactory: user ? new DatabaseStorageLayerFactory(getTestDb(), user) : undefined});
+    const manager = type === 'agent' ? suite.agentManager : suite.ensembleManager;
+    const collection = `${type}s` as 'agents' | 'ensembles';
+    const raw = `---\nname: marked-fixture\ndescription: Stored invalid metadata\n${type === 'agent' ? 'type: skill' : 'activationStrategy: invalid-value'}\n---\nSafe reference material`;
+    let reference = 'marked-fixture.md';
+    try {
+      if (user) {
+        const storage = new DatabaseStorageLayer(getTestDb(), user, collection);
+        reference = await storage.writeContent(collection, 'marked-fixture', buildSkillContent('marked-fixture'), {author: 'test', version: '1.0.0', description: 'Repair fixture', tags: []});
+        await withUserContext(getTestDb(), user(), tx => tx.update(elements).set({rawContent: raw, updatedAt: new Date()}).where(eq(elements.id, reference)));
+      } else {
+        await mkdir(path.join(root, collection), {recursive: true});
+        await writeFile(path.join(root, collection, reference), raw);
+      }
+      const report = await manager.listReport();
+      expect(report.complete).toBe(false);
+      expect(report.failures).toEqual(expect.arrayContaining([expect.objectContaining({reference, error: expect.objectContaining({failures: expect.arrayContaining([expect.objectContaining({contentRejected: true})])})})]));
+      const target = await manager.resolveDeletionTarget(reference);
+      expect(target).toMatchObject({kind: 'repair', repair: 'rejected-definition', storageIdentity: reference});
+      await manager.deleteResolved(target as never);
+      if (user) expect(await withUserContext(getTestDb(), user(), tx => tx.select().from(elements).where(eq(elements.id, reference)))).toHaveLength(0);
+      else await expect(readFile(path.join(root, collection, reference))).rejects.toMatchObject({code: 'ENOENT'});
+    } finally {
+      await Promise.all([suite.skillManager, suite.templateManager, suite.memoryManager, suite.ensembleManager, suite.agentManager, suite.personaManager].map(manager => manager.dispose()));
+      await rm(root, {recursive: true, force: true});
+      await cleanupAllTestData();
+    }
+  });
+
   it('refuses an ambiguous name identically on the warm and cold paths and selects only by filename tie-break', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'element-read-ambiguity-'));
     const user = backend === 'database' ? fixedUserId(await ensureTestUser()) : undefined;
@@ -340,11 +372,14 @@ describe.each(['file', 'database'] as const)('%s element read contract', backend
       await suite.skillManager.create({ name: 'Edit Me', description: 'd', content: 'Follow these detailed instructions.' });
       const context = { ...suite, ensureInitialized: async () => {}, getPersonaIndicator: () => '',
         getManagerForType: (type: string) => (type === 'skills' ? suite.skillManager : undefined) } as never;
-      const edited = await editElement(context, { name: 'Edit Me', type: 'skills', input: { name: raw } });
-      expect((edited as { content: Array<{ text: string }> }).content.map(part => part.text).join('\n')).toContain(canonical);
+      const edited = await editElement(context, { name: 'Edit Me', type: 'skills', input: { name: raw } }).then(
+        () => undefined, (cause: unknown) => cause,
+      );
+      expect(edited).toMatchObject({code:'element_request_invalid',issues:[expect.objectContaining({path:'name'})]});
+      expect((edited as Error).message).toContain(canonical);
       const instance = await suite.skillManager.findByName(canonical);
       expect(instance).toBeUndefined();
-      expect(edited.content[0].text).toContain('Renaming through edit is not supported');
+      expect((edited as Error).message).toContain('Renaming through edit is not supported');
       expect((await suite.skillManager.findByName('Edit Me'))?.metadata.name).toBe('Edit Me');
       const stored = user
         ? (await withUserContext(getTestDb(), user(), tx => tx.select({ name: elements.name, rawContent: elements.rawContent }).from(elements)

@@ -10,8 +10,10 @@
  * @see Plan: Dual-Field Element Architecture
  */
 
+import { ElementRequestValidationError, refuseElementRequest } from '../../services/validation/ElementRequestValidationError.js';
+import { normalizeEditText, formatRequestWarnings } from '../../services/validation/normalizeRequestText.js';
 import { elementUpdateErrorMessage, findElementUpdateTarget } from './elementUpdateErrors.js';
-import type { BaseElementManager } from '../../elements/base/BaseElementManager.js';
+import type { BaseElementManager, ElementUpdateTarget } from '../../elements/base/BaseElementManager.js';
 import { ElementType } from '../../portfolio/PortfolioManager.js';
 import { ElementCrudContext } from './types.js';
 import { logger } from '../../utils/logger.js';
@@ -24,6 +26,7 @@ import {
 } from './helpers.js';
 
 type ElementManagerWithPersistence<T> = ElementManagerOperations<T> & {
+  validateEditRequest: BaseElementManager<any>['validateEditRequest'];
   findForUpdate: BaseElementManager<any>['findForUpdate'];
   replaceEditedElement: BaseElementManager<any>['replaceEditedElement'];
 };
@@ -105,41 +108,46 @@ export async function upgradeElement(
 ) {
   const { type: guardedType } = normalizeElementTypeInput(args.type);
   if (guardedType === ElementType.MEMORY && context.memoryManager.isGuardedHeadUpdateEnabled?.()) {
-    return error('Guarded memory supports immediate append/clear and console UPDATE only');
+    refuseElementRequest('type', 'Guarded memory supports immediate append/clear and console UPDATE only');
   }
   await context.ensureInitialized();
 
-  const { name, type, dry_run, instructions_override, content_override } = args;
+  const { name, type, dry_run } = args;
 
   if (!name) {
-    return error('Missing required parameter: element_name');
+    refuseElementRequest('name', 'Missing required parameter: element_name');
   }
 
   const { type: normalizedType } = normalizeElementTypeInput(type);
   if (!normalizedType) {
-    return error(`Invalid element type '${type}'. Valid types: ${formatValidElementTypesList()}`);
+    refuseElementRequest('type', `Invalid element type '${type}'. Valid types: ${formatValidElementTypesList()}`);
   }
 
   const manager = getManagerForType(context, normalizedType);
   if (!manager) {
     const label = getElementTypeLabel(normalizedType, { plural: true });
-    return error(`Element type '${label}' is not yet supported for upgrade`);
+    refuseElementRequest('type', `Element type '${label}' is not yet supported for upgrade`);
   }
 
-  const { target, error: observationError } = await findElementUpdateTarget(manager, name);
+  const overrides = suppliedUpgradeOverrides(args);
+  const warnings: string[] = [];
+  const { target, error: observationError } = await findUpgradeTarget(manager, name, overrides, warnings, normalizedType);
   if (observationError) return error(observationError);
   if (!target) {
     const label = getElementTypeLabel(normalizedType);
     throw new ElementNotFoundError(label, name);
   }
 
+  const issues: {path:string;message:string}[] = [];
+  const normalizationError = normalizeEditText(overrides, normalizedType, issues);
+  if (normalizationError) throw new ElementRequestValidationError([normalizationError], issues.map(issue => ({...issue,path:`${issue.path}_override`})));
   const element = target.element;
   const displayName = (element as any).metadata?.name || name;
   const label = getElementTypeLabel(normalizedType);
   const current = { instructions: ((element as any).instructions || '').trim(), content: getElementContent(element) };
 
   // Check if already v2 format (and no overrides provided)
-  if (isV2Format(element, normalizedType) && !instructions_override && !content_override) {
+  if (isV2Format(element, normalizedType) && !args.instructions_override && !args.content_override) {
     return {
       content: [{
         type: 'text',
@@ -154,9 +162,13 @@ export async function upgradeElement(
   // assigned the body text to the correct field during load (per getV1BodyMapping). The upgrade
   // is the re-save itself: serializeElement() writes instructions to YAML frontmatter and content
   // as the markdown body, converting the on-disk format from v1 to v2.
-  const next = { instructions: instructions_override ?? current.instructions, content: content_override ?? current.content };
+  const next = { instructions: overrides.instructions as string ?? current.instructions, content: overrides.content as string ?? current.content };
 
-  if (dry_run) return previewUpgrade(label, displayName, current, next);
+  if (dry_run) {
+    const preview = previewUpgrade(label, displayName, current, next);
+    preview.content[0].text = formatRequestWarnings(warnings) + preview.content[0].text;
+    return preview;
+  }
 
   // Apply upgrade
   (element as any).instructions = next.instructions;
@@ -165,11 +177,8 @@ export async function upgradeElement(
     (element as any).content = next.content;
   }
 
-  try {
-    await manager.replaceEditedElement(element, target);
-  } catch (err) {
-    return error(elementUpdateErrorMessage(err) ?? `Failed to save upgraded element: ${err instanceof Error ? err.message : 'Unknown error'}`);
-  }
+  const saveError = await saveUpgradedElement(manager, element, target);
+  if (saveError) return error(saveError);
 
   logger.info(`[upgradeElement] Upgraded ${label} '${displayName}' to v2 dual-field format`, {
     elementType: normalizedType,
@@ -181,11 +190,41 @@ export async function upgradeElement(
   return {
     content: [{
       type: 'text',
-      text: `✅ Upgraded ${label} '${displayName}' to v2 dual-field format.\n\n` +
+      text: formatRequestWarnings(warnings) + `✅ Upgraded ${label} '${displayName}' to v2 dual-field format.\n\n` +
         `**instructions** (${next.instructions.length} chars): ${truncate(next.instructions, 150)}\n` +
         `**content** (${next.content.length} chars): ${truncate(next.content, 150)}`
     }]
   };
+}
+
+async function saveUpgradedElement(manager: ElementManagerWithPersistence<any>, element: any, target: ElementUpdateTarget<any>): Promise<string | undefined> {
+  try {
+    await manager.replaceEditedElement(element, target);
+  } catch (err) {
+    if (err instanceof ElementRequestValidationError) throw err;
+    return elementUpdateErrorMessage(err) ?? `Failed to save upgraded element: ${err instanceof Error ? err.message : 'Unknown error'}`;
+  }
+
+  return undefined;
+}
+
+function suppliedUpgradeOverrides(args: UpgradeElementArgs): Record<string, unknown> {
+  const overrides: Record<string, unknown> = {};
+  if (args.instructions_override !== undefined) overrides.instructions = args.instructions_override;
+  if (args.content_override !== undefined) overrides.content = args.content_override;
+  return overrides;
+}
+
+async function findUpgradeTarget(manager: ElementManagerWithPersistence<any>, name: string, overrides: Record<string, unknown>, warnings: string[], type: ElementType): ReturnType<typeof findElementUpdateTarget> {
+  const observed = await findElementUpdateTarget(manager, name);
+  // Empty overrides are absent for an already-v2 element; do not validate a discarded edit.
+  if (observed.target && isV2Format(observed.target.element, type) && Object.values(overrides).every(value => value === '')) return observed;
+  if (observed.target && Object.keys(overrides).length) {
+    const validation = await manager.validateEditRequest(observed.target.element, overrides);
+    if (!validation.isValid) throw new ElementRequestValidationError(validation.errors, validation.issues?.map(issue => ({...issue,path:Object.hasOwn(overrides,issue.path)?`${issue.path}_override`:issue.path})));
+    warnings.push(...validation.warnings);
+  }
+  return observed;
 }
 
 type UpgradeFields = { instructions: string; content: string };

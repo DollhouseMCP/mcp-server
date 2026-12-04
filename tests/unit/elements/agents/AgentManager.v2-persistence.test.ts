@@ -1,3 +1,4 @@
+import { normalizeAgentAliases } from '../../../../src/elements/agents/agentFields.js';
 /**
  * Unit tests for AgentManager v2 metadata persistence
  *
@@ -7,6 +8,7 @@
  * @see Issue #108 - CRIT-3: serializeElement drops v2 metadata fields
  */
 
+import { ElementRequestValidationError } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import * as path from 'path';
 import * as os from 'os';
@@ -38,31 +40,37 @@ import { ValidationRegistry } from '../../../../src/services/validation/Validati
 import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
 import { SerializationService } from '../../../../src/services/SerializationService.js';
-import { normalizeAutonomyKeys, normalizeResilienceKeys, normalizeGoalKeys, isOneOf } from '../../../../src/elements/agents/constants.js';
+import { isOneOf } from '../../../../src/elements/agents/constants.js';
 import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
 import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
 
 const metadataService: MetadataService = createTestMetadataService();
 
-// Issue #725: Unit tests for normalizeGoalKeys
-describe('normalizeGoalKeys', () => {
+// Issue #725: Unit tests for agent goal aliases
+describe('agent goal aliases', () => {
   it('should promote success_criteria to successCriteria', () => {
-    const obj: Record<string, unknown> = { template: 'Do X', success_criteria: ['done'] };
-    normalizeGoalKeys(obj);
+    let obj: Record<string, unknown> = { template: 'Do X', success_criteria: ['done'] };
+    const metadata = {goal: obj};
+    normalizeAgentAliases(metadata);
+    obj = metadata.goal;
     expect(obj.successCriteria).toEqual(['done']);
     expect(obj.success_criteria).toBeUndefined();
   });
 
   it('should not clobber existing successCriteria', () => {
-    const obj: Record<string, unknown> = { successCriteria: ['a'], success_criteria: ['b'] };
-    normalizeGoalKeys(obj);
+    let obj: Record<string, unknown> = { successCriteria: ['a'], success_criteria: ['b'] };
+    const metadata = {goal: obj};
+    normalizeAgentAliases(metadata);
+    obj = metadata.goal;
     expect(obj.successCriteria).toEqual(['a']);
     expect(obj.success_criteria).toBeUndefined();
   });
 
   it('should be safe on already-normalized objects', () => {
-    const obj: Record<string, unknown> = { successCriteria: ['x'] };
-    normalizeGoalKeys(obj);
+    let obj: Record<string, unknown> = { successCriteria: ['x'] };
+    const metadata = {goal: obj};
+    normalizeAgentAliases(metadata);
+    obj = metadata.goal;
     expect(obj.successCriteria).toEqual(['x']);
   });
 });
@@ -89,10 +97,12 @@ describe('isOneOf', () => {
 });
 
 // Issue #730: Unit tests for shared normalization helpers
-describe('normalizeAutonomyKeys', () => {
+describe('agent autonomy aliases', () => {
   it('should promote snake_case to camelCase', () => {
-    const obj: Record<string, unknown> = { risk_tolerance: 'conservative', max_autonomous_steps: 10 };
-    normalizeAutonomyKeys(obj);
+    let obj: Record<string, unknown> = { risk_tolerance: 'conservative', max_autonomous_steps: 10 };
+    const metadata = {autonomy: obj};
+    normalizeAgentAliases(metadata);
+    obj = metadata.autonomy;
     expect(obj.riskTolerance).toBe('conservative');
     expect(obj.maxAutonomousSteps).toBe(10);
     expect(obj.risk_tolerance).toBeUndefined();
@@ -100,18 +110,22 @@ describe('normalizeAutonomyKeys', () => {
   });
 
   it('should not clobber existing camelCase keys', () => {
-    const obj: Record<string, unknown> = { riskTolerance: 'aggressive', risk_tolerance: 'conservative' };
-    normalizeAutonomyKeys(obj);
+    let obj: Record<string, unknown> = { riskTolerance: 'aggressive', risk_tolerance: 'conservative' };
+    const metadata = {autonomy: obj};
+    normalizeAgentAliases(metadata);
+    obj = metadata.autonomy;
     expect(obj.riskTolerance).toBe('aggressive');
     expect(obj.risk_tolerance).toBeUndefined();
   });
 
   it('should handle all four autonomy keys', () => {
-    const obj: Record<string, unknown> = {
+    let obj: Record<string, unknown> = {
       risk_tolerance: 'moderate', max_autonomous_steps: 5,
       requires_approval: ['delete_*'], auto_approve: ['read_*'],
     };
-    normalizeAutonomyKeys(obj);
+    const metadata = {autonomy: obj};
+    normalizeAgentAliases(metadata);
+    obj = metadata.autonomy;
     expect(obj).toEqual({
       riskTolerance: 'moderate', maxAutonomousSteps: 5,
       requiresApproval: ['delete_*'], autoApprove: ['read_*'],
@@ -119,20 +133,24 @@ describe('normalizeAutonomyKeys', () => {
   });
 
   it('should be safe to call on already-normalized objects', () => {
-    const obj: Record<string, unknown> = { riskTolerance: 'conservative' };
-    normalizeAutonomyKeys(obj);
+    let obj: Record<string, unknown> = { riskTolerance: 'conservative' };
+    const metadata = {autonomy: obj};
+    normalizeAgentAliases(metadata);
+    obj = metadata.autonomy;
     expect(obj.riskTolerance).toBe('conservative');
   });
 });
 
-describe('normalizeResilienceKeys', () => {
+describe('agent resilience aliases', () => {
   it('should promote all six snake_case keys to camelCase', () => {
-    const obj: Record<string, unknown> = {
+    let obj: Record<string, unknown> = {
       on_step_limit_reached: 'pause', on_execution_failure: 'retry',
       max_retries: 3, max_continuations: 5,
       retry_backoff: 'exponential', preserve_state: true,
     };
-    normalizeResilienceKeys(obj);
+    const metadata = {resilience: obj};
+    normalizeAgentAliases(metadata);
+    obj = metadata.resilience;
     expect(obj).toEqual({
       onStepLimitReached: 'pause', onExecutionFailure: 'retry',
       maxRetries: 3, maxContinuations: 5,
@@ -141,8 +159,10 @@ describe('normalizeResilienceKeys', () => {
   });
 
   it('should not clobber existing camelCase keys', () => {
-    const obj: Record<string, unknown> = { onStepLimitReached: 'continue', on_step_limit_reached: 'pause' };
-    normalizeResilienceKeys(obj);
+    let obj: Record<string, unknown> = { onStepLimitReached: 'continue', on_step_limit_reached: 'pause' };
+    const metadata = {resilience: obj};
+    normalizeAgentAliases(metadata);
+    obj = metadata.resilience;
     expect(obj.onStepLimitReached).toBe('continue');
     expect(obj.on_step_limit_reached).toBeUndefined();
   });
@@ -1281,7 +1301,7 @@ describe('AgentManager v2 Metadata Persistence', () => {
     // regardless of which layer catches the error.
 
     it('should reject invalid autonomy.riskTolerance enum at create time', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-risk-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1289,13 +1309,14 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/risk.?tolerance/i);
       expect(result.message).toContain('yolo');
     });
 
     it('should reject invalid resilience.onStepLimitReached enum at create time', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-resilience-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1303,12 +1324,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/onStepLimitReached/i);
     });
 
     it('should reject invalid resilience.onExecutionFailure enum at create time', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-failure-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1316,12 +1338,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/onExecutionFailure/i);
     });
 
     it('should reject invalid resilience.retryBackoff enum at create time', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-backoff-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1329,12 +1352,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/retryBackoff/i);
     });
 
     it('should reject resilience.preserveState when not a boolean', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-preserve-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1342,12 +1366,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/preserveState/i);
     });
 
     it('should reject tools when not an object', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-tools-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1355,12 +1380,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/[Tt]ools.*object/);
     });
 
     it('should reject tools.allowed when not an array', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-tools-allowed-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1368,12 +1394,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/[Tt]ools.*allowed/);
     });
 
     it('should reject tools.denied when not an array', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-tools-denied-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1381,12 +1408,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/[Tt]ools.*denied/i);
     });
 
     it('should reject systemPrompt when not a string', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-prompt-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1394,12 +1422,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/[Ss]ystem.*[Pp]rompt.*string/);
     });
 
     it('should reject activates when passed as an array', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-activates-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1407,12 +1436,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/[Aa]ctivates.*object/);
     });
 
     it('should reject autonomy.maxAutonomousSteps when not a number', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'bad-steps-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1420,12 +1450,13 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/maxAutonomousSteps/i);
     });
 
     it('should collect multiple validation errors in one response', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'multi-error-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1435,7 +1466,8 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       // AgentElementValidator collects multiple errors, joined by ", "
       expect(result.message).toMatch(/[Tt]ools/);
       expect(result.message).toMatch(/risk.?tolerance|yolo/i);
@@ -1466,7 +1498,7 @@ describe('AgentManager v2 Metadata Persistence', () => {
 
     it('should normalize snake_case then reject invalid enum values', async () => {
       // risk_tolerance: 'yolo' → normalizes to riskTolerance: 'yolo' → fails enum check
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'snake-case-invalid-agent', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1474,13 +1506,14 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
-      expect(result.message).toMatch(/riskTolerance/i);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
+      expect(result.message).toMatch(/risk ?tolerance/i);
       expect(result.message).toContain('yolo');
     });
 
     it('should normalize resilience snake_case then reject invalid enum', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'snake-resilience-invalid', 'Test agent', 'Instructions',
         {
           goal: { template: 'Do {task}', parameters: [{ name: 'task', type: 'string', required: true }] },
@@ -1488,7 +1521,8 @@ describe('AgentManager v2 Metadata Persistence', () => {
         } as any
       );
 
-      expect(result.success).toBe(false);
+      await expect(failure).rejects.toBeInstanceOf(ElementRequestValidationError);
+      const result = await failure.catch(error => error as ElementRequestValidationError);
       expect(result.message).toMatch(/onStepLimitReached/i);
     });
 

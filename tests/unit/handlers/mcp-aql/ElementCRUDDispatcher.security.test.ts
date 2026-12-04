@@ -51,7 +51,7 @@ describe('ElementCRUDDispatcher YAML import boundary', () => {
       },
     })).resolves.toEqual({ success: true });
 
-    expect(createElement).toHaveBeenCalledWith(expect.objectContaining({ content }));
+    expect(createElement).toHaveBeenCalledWith(expect.objectContaining({ content }), 'typed');
   });
 });
 

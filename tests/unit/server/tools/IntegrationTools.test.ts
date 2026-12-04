@@ -734,9 +734,10 @@ describe('IntegrationTools', () => {
       listOperations: jest.fn<IntegrationOperationCatalog['listOperations']>(),
       describeOperation: jest.fn<IntegrationOperationCatalog['describeOperation']>()
         .mockRejectedValue(new IntegrationOperationCatalogError(
-          'integration_operation_not_found',
-          'Integration operation was not found in the stored OpenAPI spec.',
-          404,
+          'integration_skill_invalid',
+          'Generated content was refused.',
+          400,
+          [{path: 'content', message: 'Unsafe content'}],
         )),
     } as unknown as IntegrationOperationCatalog;
 
@@ -752,8 +753,9 @@ describe('IntegrationTools', () => {
     expect(JSON.parse(result.content[0].text)).toMatchObject({
       ok: false,
       error: {
-        code: 'integration_operation_not_found',
-        status: 404,
+        code: 'integration_skill_invalid',
+        status: 400,
+        issues: [{path: 'content', message: 'Unsafe content'}],
       },
     });
   });

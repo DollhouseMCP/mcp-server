@@ -27,7 +27,7 @@ export class ElementCRUDDispatcher {
           name: p.name as string,
           type: elementType || (p.type as string),
           input: p.input as Record<string, unknown>,
-        });
+        }, 'typed');
       case 'validate':
         return this.handlers.elementCRUD.validateElement({
           name: p.name as string,
@@ -62,7 +62,7 @@ export class ElementCRUDDispatcher {
       content: p.content as string | undefined,
       instructions: p.instructions as string | undefined,
       metadata: this.resolveCreateMetadata(resolvedType, p),
-    });
+    }, 'typed');
   }
 
   private resolveCreateMetadata(
@@ -99,7 +99,7 @@ export class ElementCRUDDispatcher {
       description,
       content: elementData.content as string | undefined,
       metadata: elementData.metadata as Record<string, unknown> | undefined,
-    });
+    }, 'typed');
   }
 
   private parseExportPackage(data: unknown): ExportPackage {

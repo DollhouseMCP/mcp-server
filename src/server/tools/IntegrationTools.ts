@@ -768,6 +768,7 @@ function catalogErrorResponse(error: IntegrationOperationCatalogError) {
       code: error.code,
       message: formatIntegrationGuidance(error.message),
       status: error.status,
+      ...(error.issues ? {issues: error.issues} : {}),
     },
   });
 }

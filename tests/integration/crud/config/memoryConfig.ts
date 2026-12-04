@@ -142,7 +142,7 @@ export const MEMORY_CONFIG: ElementTypeTestConfig = {
       required: false,
       validValues: [7, 30, 90, 365],
       invalidValues: [
-        { value: -1, expectedError: 'negative|invalid' },
+        { value: -1, expectedError: 'positive integer' },
         { value: 0, expectedError: 'minimum|invalid' }
       ]
     },

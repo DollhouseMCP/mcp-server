@@ -390,9 +390,9 @@ activates:
 
   describe('Self-referential activation', () => {
     it('should block agent that activates itself', async () => {
-      // Create the agent
+      // The fixture is supplied by the mocked storage read.
       const agentData = createSelfReferencingAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // Try to execute - should throw with circular detection error
       await expect(
@@ -402,7 +402,7 @@ activates:
 
     it('should provide clear error message with cycle path', async () => {
       const agentData = createSelfReferencingAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       try {
         await agentManager.executeAgent('recursive-agent', {});
@@ -420,8 +420,8 @@ activates:
     it('should detect circular activation between two agents', async () => {
       const agentAData = createAgentA();
       const agentBData = createAgentB();
-      await agentManager.create(agentAData.name, agentAData.content);
-      await agentManager.create(agentBData.name, agentBData.content);
+      await expect(agentManager.findForUpdate(agentAData.name)).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate(agentBData.name)).resolves.toBeDefined();
 
       // Static cycle detection should catch A→B→A before any activation occurs
       await expect(
@@ -445,9 +445,9 @@ activates:
       const agentCData = createAgentC();
       const agentDData = createAgentD();
       const agentEData = createAgentE();
-      await agentManager.create(agentCData.name, agentCData.content);
-      await agentManager.create(agentDData.name, agentDData.content);
-      await agentManager.create(agentEData.name, agentEData.content);
+      await expect(agentManager.findForUpdate(agentCData.name)).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate(agentDData.name)).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate(agentEData.name)).resolves.toBeDefined();
 
       // Static cycle detection should catch C→D→E→C
       await expect(
@@ -475,7 +475,7 @@ activates:
       // This test documents the design decision
 
       const agentData = createSelfReferencingAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // Should detect self-reference and throw error
       await expect(
@@ -488,7 +488,7 @@ activates:
     it('should allow agents that do not form cycles', async () => {
       // Create an agent that activates personas (no cycle)
       const agentData = createNormalAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // Should execute successfully
       const result = await agentManager.executeAgent('normal-agent', {});
@@ -499,7 +499,7 @@ activates:
 
     it('should track agent chain depth correctly', async () => {
       const agentData = createNormalAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       const result = await agentManager.executeAgent('normal-agent', {});
       expect(result.executionContext).toBeDefined();
@@ -511,7 +511,7 @@ activates:
   describe('Non-circular multi-agent chains', () => {
     it('should allow agents that activate non-agent elements only', async () => {
       const agentData = createNormalAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // normal-agent only activates personas, no cycles possible
       const result = await agentManager.executeAgent('normal-agent', {});
@@ -603,10 +603,10 @@ goal:
         return originalReadFile(filePath);
       });
 
-      await agentManager.create('diamond-a', '');
-      await agentManager.create('diamond-b', '');
-      await agentManager.create('diamond-c', '');
-      await agentManager.create('diamond-d', '');
+      await expect(agentManager.findForUpdate('diamond-a')).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate('diamond-b')).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate('diamond-c')).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate('diamond-d')).resolves.toBeDefined();
 
       // Diamond graph has no cycles, should execute successfully
       const result = await agentManager.executeAgent('diamond-a', {});
@@ -617,7 +617,7 @@ goal:
 
   describe('Edge cases', () => {
     it('should handle agents with no activates configuration', async () => {
-      await agentManager.create('minimal-agent', ''); // Content loaded from mock
+      await expect(agentManager.findForUpdate('minimal-agent')).resolves.toBeDefined(); // Content loaded from mock
 
       // Should execute without error
       const result = await agentManager.executeAgent('minimal-agent', {});
@@ -626,7 +626,7 @@ goal:
     });
 
     it('should handle empty activates.agents array', async () => {
-      await agentManager.create('empty-activates-agent', ''); // Content loaded from mock
+      await expect(agentManager.findForUpdate('empty-activates-agent')).resolves.toBeDefined(); // Content loaded from mock
 
       // Should execute without error
       const result = await agentManager.executeAgent('empty-activates-agent', {});
@@ -636,7 +636,7 @@ goal:
 
     it('should warn when an activated agent cannot be resolved', async () => {
       const agentData = createGhostActivatorAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // ghost-agent does not exist, so cycle detection should warn but not throw
       const result = await agentManager.executeAgent('ghost-activator', {});
@@ -651,7 +651,7 @@ goal:
 
     it('propagates a failed read of an activated agent instead of treating it as having no children', async () => {
       const agentData = createGhostActivatorAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
       const mockFileOps = (agentManager as any).fileOperations;
       const read = mockFileOps.readFile;
       mockFileOps.readFile = jest.fn().mockImplementation((filePath: string) => path.basename(filePath) === 'ghost-agent.md'
@@ -704,7 +704,7 @@ activates:
 
       // Create all 13 chain agents
       for (let i = 0; i <= 12; i++) {
-        await agentManager.create(`chain-${i}`, '');
+        await expect(agentManager.findForUpdate(`chain-${i}`)).resolves.toBeDefined();
       }
 
       // The cycle is at depth 13 but the DFS limit is 10, so no cycle should be detected

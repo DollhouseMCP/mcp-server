@@ -1317,10 +1317,14 @@ posix('guarded console computed metadata handoff', () => {
       if (label === 'sanitizer-empty tag') {
         expect(error).toBeInstanceOf(ConsoleStoreValidationError);
         expect(problemForConsoleError(error)).toMatchObject({status: 400, code: 'invalid_request'});
-      } else expect(error).toBeInstanceOf(Error);
-      expect(String(error)).toContain(label === 'sanitizer-empty tag' ? 'printable non-empty' : 'Invalid gatekeeper policy');
-      // Normalization reaches preparation, but source/tree/owner and reservation proofs remain strict.
-      await f.refused(true);
+        expect(String(error)).toContain('printable non-empty');
+      } else {
+        const prefix = mode === 'metadata' ? 'metadata' : mode === 'nested' ? 'content.metadata' : 'content';
+        expect(error).toMatchObject({status: 422, body: {code: 'validation_failed', issues: expect.arrayContaining([
+          expect.objectContaining({path: `${prefix}.gatekeeper.allow`})])}});
+      }
+      // Gatekeeper admission now precedes preparation; tag normalization still happens there.
+      await f.refused(label === 'sanitizer-empty tag');
     } finally {await f.cleanup();}
   });
 });
@@ -1570,7 +1574,9 @@ posix('guarded console finite replacement limits', () => {
     const f = await tagBoundaryFixture();
     try {
       const body = content ? {content: yaml.dump({metadata: {[field]: value}, entries: f.definition.entries})} : {metadata: {[field]: value}};
-      await expect(f.update(body)).rejects.toThrow('must be finite'); await f.refused(true);
+      if (field === 'retentionDays') await expect(f.update(body)).resolves.toMatchObject({status: 422, body: {code: 'validation_failed'}});
+      else await expect(f.update(body)).rejects.toThrow('must be finite');
+      await f.refused(true);
     } finally {await f.cleanup();}
   });
   it.each([false, true].flatMap(content => [
@@ -2610,4 +2616,43 @@ posix('guarded console existing-owner UPDATE', () => {
     } finally {await f.cleanup();}
   });
 
+});
+posix('guarded console effective gatekeeper policy', () => {
+  it.each(['metadata', 'nested', 'flat'].flatMap(mode => ['allowPatterns', 'approvalPolicy', 'deny', 'invalid'].map(field => ({mode, field}))))(
+    'merges $mode policy changes for $field', async ({mode, field}) => {
+      const gatekeeper = {deny: ['delete_element', 'edit_element'], externalRestrictions: {description: 'Stored restrictions',
+        allowPatterns: ['Read:old'], approvalPolicy: {requireApproval: ['dangerous'], defaultScope: 'single'}}};
+      const f = await fixture({gatekeeper} as Partial<MemoryMetadata>);
+      try {
+        const manager = f.makeManager().manager;
+        const store = consoleStore(manager);
+        const original = (await store.findByName(USER, 'memories', 'owned-memory'))!;
+        const policy = structuredClone(gatekeeper);
+        if (field === 'allowPatterns') policy.externalRestrictions.allowPatterns = ['Read:new'];
+        if (field === 'approvalPolicy') policy.externalRestrictions.approvalPolicy.defaultScope = 'tool_session';
+        if (field === 'deny') policy.deny[1] = 'create_element';
+        if (field === 'invalid') policy.externalRestrictions.description = '';
+        const document = yaml.load(original.content) as Record<string, unknown>;
+        const {metadata, ...rest} = document;
+        const patch = mode === 'metadata' ? {metadata: {gatekeeper: policy}}
+          : {content: yaml.dump(mode === 'nested' ? {...document, metadata: {...metadata as Record<string, unknown>, gatekeeper: policy}}
+            : {...rest, ...metadata as Record<string, unknown>, gatekeeper: policy})};
+        const before = await f.owners.readHeadSnapshot('head.yaml');
+        const prepare = jest.spyOn(manager, 'prepareGuardedMemoryReplacement');
+        const write = jest.spyOn(f.owners, 'updateOwnedHead');
+        const result = store.update({userId: USER, type: 'memories', canonicalName: original.canonicalName,
+          expectedVersion: original.version, expectedContentHash: original.contentHash, now: new Date(), ...patch});
+        if (field === 'invalid') {
+          const prefix = mode === 'metadata' ? 'metadata' : mode === 'nested' ? 'content.metadata' : 'content';
+          await expect(result).rejects.toMatchObject({issues: expect.arrayContaining([
+            expect.objectContaining({path: `${prefix}.gatekeeper.externalRestrictions.description`})])});
+          expect(prepare).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
+          expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(before);
+        } else {
+          expect((await result)!.metadata.gatekeeper).toEqual(policy);
+          const saved = yaml.load((await f.owners.readHeadSnapshot('head.yaml')).content) as {metadata: {gatekeeper: unknown}};
+          expect(saved.metadata.gatekeeper).toEqual(policy); expect(write).toHaveBeenCalledTimes(1);
+        }
+      } finally {await f.cleanup();}
+    });
 });

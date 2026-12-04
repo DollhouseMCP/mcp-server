@@ -17,7 +17,7 @@ describe('session activations', () => {
   const NAME = 'act-persona';
 
   it('activate -> list -> deactivate round-trip', async () => {
-    const created = await me().post(elBase, { body: { name: NAME, content: 'activatable', metadata: {} } });
+    const created = await me().post(elBase, { body: { name: NAME, content: 'activatable', metadata: { description: 'Console test fixture' } } });
     expect(created.status).toBe(201);
     try {
       const activate = await me().post(`${sess()}/activations`, { body: { type: 'personas', name: NAME } });

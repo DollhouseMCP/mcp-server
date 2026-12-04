@@ -5,6 +5,7 @@
  * appropriate backend handlers based on CRUD endpoints.
  */
 
+import { ElementRequestValidationError } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import type { HandlerRegistry } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import { MCPAQLHandler } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
@@ -142,6 +143,13 @@ describe('MCPAQLHandler', () => {
     handler = new MCPAQLHandler(mockRegistry);
   });
 
+  it('preserves typed request issues on MCP failures', async () => {
+    const issues = [{path: 'name', message: 'Name changes when loaded'}];
+    (mockRegistry.elementCRUD.createElement as jest.Mock).mockRejectedValue(new ElementRequestValidationError(['Invalid name'], issues));
+    const result = await handler.handleCreate({operation: 'create_element', params: {element_name: 'test', element_type: 'personas', description: 'Fixture', content: 'Valid content'}});
+    expect(result).toMatchObject({success: false, code: 'element_request_invalid', issues});
+  });
+
   it('fails closed when active element policies cannot be loaded', async () => {
     (mockRegistry.elementCRUD.getActiveElementsForPolicy as jest.Mock)
       .mockRejectedValue(new Error('policy store unavailable'));
@@ -186,7 +194,7 @@ describe('MCPAQLHandler', () => {
               description: 'Test description',
               content: TEST_CONTENT,
             })
-          );
+          , 'typed');
         }
       });
 
@@ -207,7 +215,7 @@ describe('MCPAQLHandler', () => {
           expect.objectContaining({
             elementType: 'skill',
           })
-        );
+        , 'typed');
       });
     });
 
@@ -348,7 +356,7 @@ describe('MCPAQLHandler', () => {
             description: 'A test persona for import',
             type: 'personas',
           })
-        );
+        , 'typed');
       });
     });
 
@@ -1190,7 +1198,7 @@ describe('MCPAQLHandler', () => {
             elementName: TEST_PERSONA_NAME,
             elementType: 'persona',
             input: { description: 'Updated description' },
-          })
+          }), 'typed'
         );
       });
 
@@ -1209,7 +1217,7 @@ describe('MCPAQLHandler', () => {
         expect(mockRegistry.elementCRUD.editElement).toHaveBeenCalledWith(
           expect.objectContaining({
             input: { metadata: { priority: 5 } },
-          })
+          }), 'typed'
         );
       });
     });
