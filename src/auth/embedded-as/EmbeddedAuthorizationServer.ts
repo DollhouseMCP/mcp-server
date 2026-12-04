@@ -284,6 +284,8 @@ export interface EmbeddedAuthorizationServerOptions {
   adminTotpRateLimitStore?: IRateLimitStore;
   /** Provider-level authorization outcome counters for /healthz. */
   performanceMonitor?: PerformanceMonitor;
+  /** Mirrors `DOLLHOUSE_SELF_SIGNUP_ENABLED`. Default false preserves invite/allowlist-only behavior. */
+  selfSignupEnabled?: boolean;
 }
 
 interface InitializedState {
@@ -318,6 +320,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
   private readonly consoleIdentityResolver: IConsoleIdentityResolver | null;
   private readonly adminTotpRateLimitStore: IRateLimitStore | null;
   private readonly performanceMonitor: PerformanceMonitor | null;
+  private readonly selfSignupEnabled: boolean;
 
   private publicBaseUrl: string;
   private issuer: string;
@@ -358,6 +361,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
     this.consoleIdentityResolver = options.consoleIdentityResolver ?? null;
     this.adminTotpRateLimitStore = options.adminTotpRateLimitStore ?? null;
     this.performanceMonitor = options.performanceMonitor ?? null;
+    this.selfSignupEnabled = options.selfSignupEnabled ?? false;
     this.bootstrap = new EmbeddedASBootstrap(
       this.methods,
       this.storage,
@@ -1166,6 +1170,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
           rateLimitStore: this.adminTotpRateLimitStore ?? undefined,
         }
         : undefined,
+      selfSignupEnabled: this.selfSignupEnabled,
     });
 
     return { provider, keyset, publicSigningKey, privateSigningKey, cookieKeys, interactionMiddleware };

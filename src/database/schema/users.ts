@@ -23,6 +23,9 @@ export const users = pgTable('users', {
   // anchor the tamper-evident audit chain (the row is scrubbed of PII). NULL is
   // a live account; deleted rows are excluded from the account directory.
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
+  // Explicit Terms of Service & Privacy Policy consent timestamp recorded during
+  // self-serve public signup. NULL for accounts created prior to or outside self-signup.
+  tosAcceptedAt: timestamp('tos_accepted_at', { withTimezone: true }),
   authzVersion: bigint('authz_version', { mode: 'number' }).notNull().default(1),
   accountCorrelationId: uuid('account_correlation_id').notNull().defaultRandom(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`NOW()`),

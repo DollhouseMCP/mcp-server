@@ -463,6 +463,13 @@
       "when": 1796169600001,
       "tag": "0065_billing_atomic_operations",
       "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1796256000000,
+      "tag": "0066_users_tos_accepted_at",
+      "breakpoints": true
     }
   ]
 }

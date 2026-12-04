@@ -1,4 +1,5 @@
 import { resolvePrivateBetaOnboardingConfiguration, type PrivateBetaOnboardingEnv } from '../invitations/onboarding/PrivateBetaOnboardingConfiguration.js';
+import { resolveSelfSignupConfiguration, type SelfSignupEnv } from './signup/SelfSignupConfiguration.js';
 
 import { env, type Env } from '../config/env.js';
 import { isLoopbackHost } from '../auth/oauth/url.js';
@@ -37,7 +38,7 @@ export type WebConsoleHttpBootstrapEnv = Pick<
   | 'DOLLHOUSE_INTEGRATION_GITHUB_CLIENT_ID'
   | 'DOLLHOUSE_INTEGRATION_GITHUB_CLIENT_SECRET'
   | 'DOLLHOUSE_INTEGRATION_DESCRIPTOR_SEED_DIR'
-> & Partial<PrivateBetaOnboardingEnv>;
+> & Partial<PrivateBetaOnboardingEnv> & Partial<SelfSignupEnv>;
 
 export async function bootstrapWebConsoleHttpApiV1(
   container: DiContainerFacade,
@@ -52,6 +53,7 @@ export function resolveWebConsoleHttpBootstrapOptions(
   sourceEnv: WebConsoleHttpBootstrapEnv,
 ): WebConsoleRegistrarOptions | null {
   const onboardingConfiguration = resolvePrivateBetaOnboardingConfiguration(sourceEnv as PrivateBetaOnboardingEnv);
+  const selfSignupConfiguration = resolveSelfSignupConfiguration(sourceEnv as Partial<SelfSignupEnv>);
   if (!sourceEnv.DOLLHOUSE_WEB_CONSOLE_API_V1_ENABLED) return null;
   if (sourceEnv.DOLLHOUSE_HTTP_WEB_CONSOLE) {
     throw new Error(API_V1_REPLACEMENT_REFUSES_LEGACY_WEB_CONSOLE);
@@ -70,6 +72,7 @@ export function resolveWebConsoleHttpBootstrapOptions(
     : undefined;
   return {
     onboardingConfiguration,
+    selfSignupConfiguration,
     activationProfile: 'shared-hosted',
     deploymentSignal: {
       sharedHosted: true,

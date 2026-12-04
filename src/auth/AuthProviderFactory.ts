@@ -115,6 +115,8 @@ export interface AuthConfig {
    * legacy auth storage still owns bootstrap/audit/OAuth state.
    */
   signInAllowlistAuthority?: SignInAllowlistAuthority;
+  /** Mirrors `DOLLHOUSE_SELF_SIGNUP_ENABLED`. Default false preserves invite/allowlist-only behavior. */
+  selfSignupEnabled?: boolean;
   /**
    * Optional PerformanceMonitor for instrumenting auth-flow timing.
    * When present, each method's beginInteraction / completeInteraction /
@@ -298,6 +300,7 @@ async function createEmbeddedProvider(
     consoleIdentityResolver: config.consoleIdentityResolver,
     adminTotpRateLimitStore: config.rateLimitStore,
     rateLimitStore: config.rateLimitStore,
+    selfSignupEnabled: config.selfSignupEnabled ?? env.DOLLHOUSE_SELF_SIGNUP_ENABLED,
   });
 }
 
@@ -516,6 +519,7 @@ async function buildAuthMethod(
         storage,
         allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
         signInAllowlistAuthority: config.signInAllowlistAuthority,
+        selfSignupEnabled: config.selfSignupEnabled ?? env.DOLLHOUSE_SELF_SIGNUP_ENABLED,
       });
     }
 
@@ -582,6 +586,7 @@ async function buildAuthMethod(
         allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
         signInAllowlistAuthority: config.signInAllowlistAuthority,
         rateLimitStore: config.rateLimitStore,
+        selfSignupEnabled: config.selfSignupEnabled ?? env.DOLLHOUSE_SELF_SIGNUP_ENABLED,
       });
     }
 

@@ -53,6 +53,8 @@ export interface StreamableHttpRuntimeOptions {
   allowedHosts?: string[];
   /** Internal, explicitly supplied routers; no environment or registrar enables them here. */
   onboarding?: OnboardingHttpRouters;
+  /** Public self-serve signup router mounted at /signup only when DOLLHOUSE_SELF_SIGNUP_ENABLED=true. */
+  selfSignupRouter?: Router;
   registerSignalHandlers?: boolean;
   memoryUpgradeLifecycle?: MemoryUpgradeLifecycle;
   /** Private hosted operator cleanup, invoked after successful runtime teardown. */
@@ -608,7 +610,13 @@ export async function createStreamableHttpRuntime(
   if (publicBaseUrl) {
     assertSafePublicBaseUrl(publicBaseUrl);
   }
-  const app = createStreamableHttpApp({ host, allowedHosts, onboarding: options.onboarding, hostedHookRouter: options.hostedHookRouter });
+  const app = createStreamableHttpApp({
+    host,
+    allowedHosts,
+    onboarding: options.onboarding,
+    selfSignupRouter: options.selfSignupRouter,
+    hostedHookRouter: options.hostedHookRouter,
+  });
   // Defense-in-depth: suppress Express's default `X-Powered-By` header on
   // every response. Doesn't change auth posture but avoids version-disclosing
   // fingerprinting via response headers.

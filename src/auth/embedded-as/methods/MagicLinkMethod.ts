@@ -49,6 +49,10 @@ import {
   type SignInAllowlistAuthority,
 } from '../allowlistGate.js';
 import { normalizeIp } from '../rateLimit.js';
+import {
+  claimSignupIntentForSubject,
+  verifySignupIntentForInteraction,
+} from '../../../web-console/signup/SignupIntentStore.js';
 
 const PROVIDER_NAME = 'magic-link' as const;
 const REQUEST_RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -111,6 +115,8 @@ export interface MagicLinkMethodOptions {
    * LocalLoginRateLimiter so per-method limits share a single backend.
    */
   rateLimitStore: IRateLimitStore;
+  /** Mirrors `DOLLHOUSE_SELF_SIGNUP_ENABLED`. Default false preserves invite/allowlist-only behavior. */
+  selfSignupEnabled?: boolean;
 }
 
 interface RequestRateBucket {
@@ -145,6 +151,22 @@ export class MagicLinkMethod implements IAuthMethod {
 
   beginInteraction(_ctx: InteractionContext): Promise<InteractionStep> {
     return Promise.resolve({ kind: 'render-html', html: renderRequestPage(), csrfToken: '' });
+  }
+
+  /**
+   * Dispatches a magic link directly for a pre-validated email captured on `/signup`
+   * so self-signup users do not have to enter their email a second time.
+   */
+  async beginSignupMagicLink(
+    interactionId: string,
+    email: string,
+    ip: string,
+  ): Promise<InteractionStep> {
+    const result = await this.handleRequestLink({ email }, ip, interactionId);
+    if (result.kind === 'next-step') {
+      return result.step;
+    }
+    return { kind: 'render-html', html: renderCheckEmailPage(), csrfToken: '' };
   }
 
   async completeInteraction(
@@ -243,9 +265,22 @@ export class MagicLinkMethod implements IAuthMethod {
             }
           }
 
+          const verifiedIntent = this.options.selfSignupEnabled === true
+            ? await verifySignupIntentForInteraction(
+              req.headers.cookie,
+              verified.interactionId,
+              PROVIDER_NAME,
+              this.options.storage,
+              { expectedEmail: verified.email },
+            )
+            : null;
+
           // Cookie matched (or token has no interactionId — CLI-issued
           // case below). Now mark consumed; subsequent replays fail.
-          const consume = await this.consumeMagicLink(token);
+          const consume = await this.consumeMagicLink(token, {
+            selfSignupVerified: Boolean(verifiedIntent),
+            signupIntentHash: verifiedIntent?.intentHash,
+          });
           if (consume.kind === 'error') {
             res.status(400).type('html').send(renderMagicLinkError(consume.reason));
             return;
@@ -301,13 +336,13 @@ export class MagicLinkMethod implements IAuthMethod {
    * the token signature was once valid — useful for credential-validation
    * oracles. Operators see the precise reason via logs (not exposed here).
    */
-  verifyMagicLink(token: string): { ok: true; interactionId?: string } | { ok: false; reason: string } {
+  verifyMagicLink(token: string): { ok: true; interactionId?: string; email?: string } | { ok: false; reason: string } {
     const verified = this.options.invites.verify(token);
     if (!verified.ok) return { ok: false, reason: GENERIC_LINK_INVALID };
     if (verified.payload.purpose !== PROVIDER_NAME) {
       return { ok: false, reason: GENERIC_LINK_INVALID };
     }
-    return { ok: true, interactionId: verified.payload.interactionId };
+    return { ok: true, interactionId: verified.payload.interactionId, email: verified.payload.email };
   }
 
   /**
@@ -316,7 +351,10 @@ export class MagicLinkMethod implements IAuthMethod {
    * matching oidc-provider interaction) plus the authenticated identity.
    * Used by the /auth/email/verify POST handler.
    */
-  async consumeMagicLink(token: string): Promise<
+  async consumeMagicLink(
+    token: string,
+    options?: { readonly selfSignupVerified?: boolean; readonly signupIntentHash?: string },
+  ): Promise<
     | { kind: 'ok'; interactionId: string | undefined; identity: AuthenticatedIdentity }
     | { kind: 'denied'; reason: string }
     | { kind: 'error'; reason: string }
@@ -351,12 +389,20 @@ export class MagicLinkMethod implements IAuthMethod {
       externalSub: hashEmail(email),
     };
     const existing = await this.options.storage.getAccount(sub);
+    const selfSignupVerified = this.options.selfSignupEnabled === true
+      && options?.selfSignupVerified === true
+      && (options.signupIntentHash
+        ? await claimSignupIntentForSubject(this.options.storage, options.signupIntentHash, sub)
+        : true);
     const gate = await provisionAccountThroughAllowlistGate(
       gateIdentity,
       {
         storage: this.options.storage,
         authority: this.options.signInAllowlistAuthority,
         required: this.options.allowlistRequired ?? false,
+        selfSignupEnabled: this.options.selfSignupEnabled,
+        selfSignupVerified,
+        existingAccount: Boolean(existing),
       },
       {
         sub,

@@ -105,8 +105,11 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
         ? true
         : await hasActiveAccountAllowlistEntriesWithTx(tx);
 
+      const selfSignupAllowed = input.selfSignupEnabled === true
+        && (input.selfSignupVerified === true || input.existingAccount === true);
+
       if (isBootstrapAdmin || (!decision.denied && (
-        decision.matched || (!input.required && !hasAnyEntries)
+        decision.matched || selfSignupAllowed || (!input.required && !hasAnyEntries)
       ))) {
         await upsertAuthAccountWithTx(tx, input.account);
         if (input.successAuditEvent) {

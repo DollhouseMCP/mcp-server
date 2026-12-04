@@ -224,6 +224,36 @@ const envSchema = z.object({
   DOLLHOUSE_BETA_ONBOARDING_ENABLED: envBool(false),
   /** Public support mailbox displayed by the private beta claim page and email. */
   DOLLHOUSE_ONBOARDING_SUPPORT_EMAIL: z.string().trim().optional().transform(v => v || undefined),
+
+  // ============================================================================
+  // Self-Serve Public Signup Configuration (Issue #3377)
+  // ============================================================================
+  /** Master feature flag for public self-serve signup mode (/signup). Default false preserves invite/allowlist-only behavior. */
+  DOLLHOUSE_SELF_SIGNUP_ENABLED: envBool(false),
+  /** Cloudflare Turnstile widget site key rendered on /signup. */
+  DOLLHOUSE_TURNSTILE_SITE_KEY: z.string().trim().optional().transform(v => (v && v.length > 0) ? v : undefined),
+  /** Cloudflare Turnstile secret key used for server-side siteverify. Required in production when self-signup is enabled. */
+  DOLLHOUSE_TURNSTILE_SECRET_KEY: z.string().trim().optional().transform(v => (v && v.length > 0) ? v : undefined),
+  /** Comma-separated allowlist of expected frontend hostnames returned by Turnstile siteverify. Defaults to DOLLHOUSE_PUBLIC_BASE_URL hostname. */
+  DOLLHOUSE_TURNSTILE_HOSTNAMES: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : undefined),
+  /** Configurable no-card reverse trial duration in days for newly signed-up accounts (default 30; 0 disables reverse trials and grants Free tier). */
+  DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS: z.coerce.number().int().min(0).max(365).default(30),
+  /** Tier granted during a configured no-card reverse trial (used only when DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS > 0). */
+  DOLLHOUSE_SELF_SIGNUP_TRIAL_TIER: z.enum(['free', 'pro', 'team', 'business']).default('pro'),
+  /** Comma-separated modules granted during a configured no-card reverse trial (defaults to 'dollhouse'). */
+  DOLLHOUSE_SELF_SIGNUP_TRIAL_MODULES: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : undefined),
+  /** Terms of Service URL linked from the mandatory consent checkbox on /signup. */
+  DOLLHOUSE_SELF_SIGNUP_TOS_URL: z.string().trim().default('https://dollhousemcp.com/terms/'),
+  /** Privacy Policy URL linked from the mandatory consent checkbox on /signup. */
+  DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL: z.string().trim().default('https://dollhousemcp.com/privacy/'),
+  /** Sliding/fixed rate-limit window in milliseconds for /signup submissions (default 15 minutes). */
+  DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).max(86_400_000).default(900_000),
+  /** Maximum /signup attempts per IP address per rate-limit window. */
+  DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_MAX_PER_IP: z.coerce.number().int().min(1).max(1000).default(10),
+  /** Maximum /signup magic-link attempts per normalized email address per rate-limit window. */
+  DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_MAX_PER_EMAIL: z.coerce.number().int().min(1).max(100).default(3),
   // SMTP for the magic-link auth method (must-fix #10 STARTTLS-mandatory).
   DOLLHOUSE_SMTP_HOST: z.string().trim().optional().transform(v => v || undefined),
   // The SMTP resolver applies the effective 587 default only after detecting
