@@ -149,6 +149,7 @@ export class PostgresRuntimeSessionControlStore implements IRuntimeSessionContro
         .where(and(
           eq(runtimeSessionPresence.userId, userId),
           eq(runtimeSessionPresence.status, 'active'),
+          isNull(runtimeSessionPresence.closedAt),
           gt(runtimeSessionPresence.leaseUntil, now),
         )),
     );

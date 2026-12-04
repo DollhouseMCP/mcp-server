@@ -6,6 +6,17 @@ import { billingCustomers, subscriptions } from '../database/schema/billing.js';
 import type { StripeCleanup } from './BillingCleanup.js';
 
 export const DEFAULT_STRIPE_API_BASE_URL = 'https://api.stripe.com';
+/**
+ * Pinned Stripe REST API version (`2025-03-31.basil`).
+ *
+ * Stripe's Basil release moved subscription billing period bounds onto
+ * `subscription.items.data[].current_period_start|end` and moved invoice
+ * subscription references to `invoice.parent.subscription_details.subscription`.
+ * Both `StripeClient` and `StripeWebhookService` support Basil natively while
+ * retaining pre-Basil Acacia field fallbacks for webhook endpoints pinned to
+ * earlier account API versions.
+ */
+export const STRIPE_API_VERSION = '2025-03-31.basil';
 export const DEFAULT_STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300;
 export const MAX_STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300;
 const DEFAULT_STRIPE_TIMEOUT_MS = 15_000;
@@ -630,9 +641,11 @@ export class StripeClient implements IStripeClient {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.secretKey}`,
       Accept: 'application/json',
+      'Stripe-Version': STRIPE_API_VERSION,
     };
-    if (idempotencyKey) {
-      headers['Idempotency-Key'] = idempotencyKey;
+    const trimmedIdempotencyKey = idempotencyKey?.trim();
+    if (trimmedIdempotencyKey) {
+      headers['Idempotency-Key'] = trimmedIdempotencyKey;
     }
     let body: string | undefined;
     if (method === 'POST' && formParams) {

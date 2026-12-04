@@ -240,7 +240,7 @@ function isAfterOperationalKey(item: RuntimeSessionPresence, after: RuntimeOpera
 }
 
 function isVisiblePresence(presence: RuntimeSessionPresence, now: Date): boolean {
-  return presence.status === 'active' && presence.leaseUntil > now;
+  return presence.status === 'active' && presence.closedAt === null && presence.leaseUntil > now;
 }
 
 function comparePresence(left: RuntimeSessionPresence, right: RuntimeSessionPresence): number {

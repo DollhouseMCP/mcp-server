@@ -6,6 +6,7 @@ import request from 'supertest';
 import {
   deriveSnapshot,
   principalKey,
+  snapshotExpired,
   type Grant,
   type Module,
   type Snapshot,
@@ -18,6 +19,7 @@ import {
   parseStripePriceMapFromJson,
 } from '../../../../src/billing/BillingConfig.js';
 import {
+  StripeApiError,
   StripeClient,
   createCancelActiveSubscriptionsForUser,
   signStripeWebhookPayload,
@@ -47,9 +49,11 @@ import { StripeWebhookService } from '../../../../src/web-console/modules/billin
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import { elements } from '../../../../src/database/schema/elements.js';
 import {
+  LIVE_CHECKOUT_BLOCKING_STATUSES,
   PostgresBillingConsoleStore,
   type BillingCustomerRecord,
   type BillingPromoRedemptionResult,
+  type BillingSubscriptionSummary,
   type BillingWebhookApplyInput,
   type IBillingConsoleStore,
 } from '../../../../src/web-console/modules/billing/BillingStore.js';
@@ -62,6 +66,8 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
   readonly customersByUser = new Map<string, BillingCustomerRecord>();
   readonly customersByStripe = new Map<string, BillingCustomerRecord>();
   readonly subscriptions = new Map<string, VerifiedSubscriptionSnapshot>();
+  readonly subscriptionCustomers = new Map<string, string>();
+  readonly snapshotCache = new Map<string, { snapshot: Snapshot; dirty: boolean }>();
   readonly webhookEvents = new Map<string, { type: string; status: 'processed' | 'ignored' }>();
   readonly auditEvents: { eventType: string; actorId?: string; targetId?: string; metadata: Record<string, unknown> }[] = [];
   readonly promoInventory = new Map<string, {
@@ -77,8 +83,25 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
   readonly promoGrantsByUser = new Map<string, Grant[]>();
   storageBytes = 42_000;
   creditsUsed = 0;
+  reconcileCalls = 0;
 
   constructor(private readonly limiter: PromoRateLimiter) {}
+
+  invalidateSnapshot(userId: string): void {
+    const existing = this.snapshotCache.get(userId);
+    if (existing) {
+      this.snapshotCache.set(userId, { ...existing, dirty: true });
+    }
+  }
+
+  seedSubscription(stripeCustomerId: string, snapshot: VerifiedSubscriptionSnapshot): void {
+    this.subscriptions.set(snapshot.subscription.stripeSubscriptionId, snapshot);
+    this.subscriptionCustomers.set(snapshot.subscription.stripeSubscriptionId, stripeCustomerId);
+    const customer = this.customersByStripe.get(stripeCustomerId);
+    if (customer?.userId) {
+      this.invalidateSnapshot(customer.userId);
+    }
+  }
 
   addPromo(
     rawCode: string,
@@ -103,12 +126,21 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
     });
   }
 
+  async readFreshSnapshot(userId: string, now = new Date()): Promise<Snapshot | null> {
+    const cached = this.snapshotCache.get(userId);
+    if (!cached || cached.dirty || snapshotExpired(cached.snapshot.modules, now)) {
+      return null;
+    }
+    return cached.snapshot;
+  }
+
   async reconcileUser(userId: string, now = new Date()): Promise<Snapshot> {
+    this.reconcileCalls += 1;
     const customer = this.customersByUser.get(userId);
     const grants: Grant[] = [...(this.promoGrantsByUser.get(userId) ?? [])];
     if (customer) {
       for (const snap of this.subscriptions.values()) {
-        if (snap.subscription.stripeSubscriptionId.startsWith('sub_')) {
+        if (this.subscriptionCustomers.get(snap.subscription.stripeSubscriptionId) === customer.stripeCustomerId) {
           const live = ['active', 'trialing'].includes(snap.subscription.status);
           for (const item of snap.items) {
             grants.push({
@@ -130,7 +162,26 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
           monthlySpendCapCurrency: customer.monthlySpendCapCurrency,
         }
       : undefined;
-    return deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, grants, [], now, budget);
+    const snapshot = deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, grants, [], now, budget);
+    this.snapshotCache.set(userId, { snapshot, dirty: false });
+    return snapshot;
+  }
+
+  async findLiveSubscriptionByUserId(userId: string): Promise<BillingSubscriptionSummary | null> {
+    const customer = this.customersByUser.get(userId);
+    if (!customer) return null;
+    for (const [subId, snap] of this.subscriptions.entries()) {
+      if (
+        this.subscriptionCustomers.get(subId) === customer.stripeCustomerId &&
+        (LIVE_CHECKOUT_BLOCKING_STATUSES as readonly string[]).includes(snap.subscription.status)
+      ) {
+        return {
+          stripeSubscriptionId: subId,
+          status: snap.subscription.status,
+        };
+      }
+    }
+    return null;
   }
 
   async getCustomerByUserId(userId: string): Promise<BillingCustomerRecord | null> {
@@ -175,6 +226,7 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
     };
     this.customersByUser.set(userId, updated);
     this.customersByStripe.set(updated.stripeCustomerId, updated);
+    this.invalidateSnapshot(userId);
     this.auditEvents.push({
       eventType: 'billing.policy.updated',
       actorId: userId,
@@ -214,6 +266,7 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
       activeUntil: grantExpiresAt,
     });
     this.promoGrantsByUser.set(userId, list);
+    this.invalidateSnapshot(userId);
     this.auditEvents.push({
       eventType: 'billing.promo.redeemed',
       actorId: userId,
@@ -255,6 +308,21 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
 
   async applyStripeWebhookEvent(input: BillingWebhookApplyInput): Promise<'duplicate' | 'processed' | 'ignored'> {
     if (this.webhookEvents.has(input.eventId)) return 'duplicate';
+    if (input.ignoredAudit) {
+      this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'ignored' });
+      this.auditEvents.push({
+        eventType: 'billing.webhook.ignored',
+        actorId: 'stripe:webhook',
+        metadata: {
+          stripeEventId: input.eventId,
+          stripeEventType: input.eventType,
+          reason: input.ignoredAudit.reason,
+          httpStatus: input.ignoredAudit.httpStatus,
+          ...(input.ignoredAudit.stripeCode ? { stripeCode: input.ignoredAudit.stripeCode } : {}),
+        },
+      });
+      return 'ignored';
+    }
     if (!input.stripeCustomerId) {
       this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'ignored' });
       return 'ignored';
@@ -272,7 +340,7 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
       }
       const isStale = input.now < existingSub.fetchedAt;
       if (!isStale) {
-        this.subscriptions.set(existingSub.subscription.stripeSubscriptionId, {
+        this.seedSubscription(input.stripeCustomerId, {
           subscription: {
             ...existingSub.subscription,
             status: input.unmappedSubscription.status,
@@ -313,7 +381,7 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
     const existingSub = this.subscriptions.get(input.verifiedSnapshot.subscription.stripeSubscriptionId);
     const isStale = Boolean(existingSub && input.verifiedSnapshot.fetchedAt < existingSub.fetchedAt);
     if (!isStale) {
-      this.subscriptions.set(input.verifiedSnapshot.subscription.stripeSubscriptionId, input.verifiedSnapshot);
+      this.seedSubscription(input.stripeCustomerId, input.verifiedSnapshot);
     }
     this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'processed' });
     this.auditEvents.push({
@@ -528,6 +596,24 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       expect(JSON.stringify(res.body)).not.toContain('cus_');
     });
 
+    it('reads cached fresh snapshot without write-locking reconcileUser on repeated polls, reconciling only when missing or dirty', async () => {
+      const app = await buildApp();
+      expect(store.reconcileCalls).toBe(0);
+
+      const first = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(first.status).toBe(200);
+      expect(store.reconcileCalls).toBe(1);
+
+      const second = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(second.status).toBe(200);
+      expect(store.reconcileCalls).toBe(1);
+
+      store.invalidateSnapshot(userId);
+      const third = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(third.status).toBe(200);
+      expect(store.reconcileCalls).toBe(2);
+    });
+
     it('requires authentication', async () => {
       const app = await buildApp();
       expect((await request(app).get('/api/v1/me/billing')).status).toBe(401);
@@ -706,12 +792,80 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         .send({ returnUrl: '/ui?tab=billing' });
       expect(portal503.status).toBe(503);
     });
+
+    it('rejects duplicate checkout with 409 Conflict and portal guidance for active/trialing/past_due subscriptions and allows canceled', async () => {
+      await store.ensureBillingCustomerRecord(userId, 'cus_live_guard_1');
+      const app = await buildApp();
+
+      for (const status of ['active', 'trialing', 'past_due'] as const) {
+        store.subscriptions.clear();
+        store.seedSubscription('cus_live_guard_1', {
+          subscription: {
+            stripeSubscriptionId: `sub_guard_${status}`,
+            tier: 'pro',
+            billingInterval: 'month',
+            status,
+            seatQuantity: 1,
+            currency: 'usd',
+            currentPeriodStart: new Date(clockMs - 3_600_000),
+            currentPeriodEnd: new Date(clockMs + 86_400_000),
+            cancelAtPeriodEnd: false,
+            stripeUpdatedAt: null,
+          },
+          items: [{ module: 'dollhouse', stripeItemId: 'si_1', stripePriceId: 'price_pro_dh_m' }],
+          fetchedAt: new Date(clockMs),
+        });
+
+        const blocked = await request(app)
+          .post('/api/v1/me/billing/checkout')
+          .set(writeHeaders())
+          .send({ plan: 'team', interval: 'month', modules: ['dollhouse'] });
+        expect(blocked.status).toBe(409);
+        expect(blocked.body.code).toBe('active_subscription_exists');
+        expect(blocked.body.detail).toContain('/api/v1/me/billing/portal');
+      }
+      expect(stripe.createCheckoutSession).not.toHaveBeenCalled();
+
+      // Canceled subscriptions do not block starting a fresh subscription checkout.
+      store.subscriptions.clear();
+      store.seedSubscription('cus_live_guard_1', {
+        subscription: {
+          stripeSubscriptionId: 'sub_guard_canceled',
+          tier: 'pro',
+          billingInterval: 'month',
+          status: 'canceled',
+          seatQuantity: 1,
+          currency: 'usd',
+          currentPeriodStart: new Date(clockMs - 3_600_000),
+          currentPeriodEnd: new Date(clockMs + 86_400_000),
+          cancelAtPeriodEnd: true,
+          stripeUpdatedAt: null,
+        },
+        items: [{ module: 'dollhouse', stripeItemId: 'si_old', stripePriceId: 'price_pro_dh_m' }],
+        fetchedAt: new Date(clockMs),
+      });
+
+      const allowed = await request(app)
+        .post('/api/v1/me/billing/checkout')
+        .set(writeHeaders())
+        .send({ plan: 'pro', interval: 'month', modules: ['dollhouse'] });
+      expect(allowed.status).toBe(200);
+      expect(stripe.createCheckoutSession).toHaveBeenCalledWith(expect.objectContaining({
+        idempotencyKey: expect.stringMatching(/^billing-checkout:user:/),
+      }));
+    });
   });
 
   describe('POST /api/v1/me/billing/redeem', () => {
+    const VALID_PROMO_CODE = 'EVENTDEMO2026PROMO00000000000001';
+    const EXPIRED_PROMO_CODE = 'EXPIREDCODE100000000000000000001';
+    const MISS_PROMO_1 = 'NOPE1111110000000000000000000001';
+    const MISS_PROMO_2 = 'NOPE2222220000000000000000000002';
+    const MISS_PROMO_3 = 'NOPE3333330000000000000000000003';
+
     it('atomically redeems valid promo codes and returns updated billing snapshot, rejecting replays and enforcing rate limits', async () => {
-      store.addPromo('EVENT-DEMO-2026', { tier: 'pro', modules: ['dollhouse', 'gateway'], durationDays: 30 });
-      store.addPromo('EXPIRED-CODE-1', {
+      store.addPromo(VALID_PROMO_CODE, { tier: 'pro', modules: ['dollhouse', 'gateway'], durationDays: 30 });
+      store.addPromo(EXPIRED_PROMO_CODE, {
         tier: 'pro',
         modules: ['dollhouse'],
         expiresAt: new Date(clockMs - 1_000),
@@ -721,7 +875,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       const ok = await request(app)
         .post('/api/v1/me/billing/redeem')
         .set(writeHeaders())
-        .send({ code: 'EVENT-DEMO-2026' });
+        .send({ code: VALID_PROMO_CODE });
       expect(ok.status).toBe(200);
       expect(ok.body).toMatchObject({
         redeemed: true,
@@ -738,7 +892,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       const duplicate = await request(app)
         .post('/api/v1/me/billing/redeem')
         .set(writeHeaders())
-        .send({ code: 'EVENT-DEMO-2026' });
+        .send({ code: VALID_PROMO_CODE });
       expect(duplicate.status).toBe(400);
       expect(duplicate.body.code).toBe('promo_already_redeemed');
 
@@ -746,19 +900,29 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       const expired = await request(app)
         .post('/api/v1/me/billing/redeem')
         .set(writeHeaders())
-        .send({ code: 'EXPIRED-CODE-1' });
+        .send({ code: EXPIRED_PROMO_CODE });
       expect(expired.status).toBe(400);
       expect(expired.body.code).toBe('promo_expired');
 
       // Exhaust remaining attempts in the 5/min PromoRateLimiter window (attempts 4 and 5 fail with 400, attempt 6 returns 429).
-      expect((await request(app).post('/api/v1/me/billing/redeem').set(writeHeaders()).send({ code: 'NOPE-111111' })).status).toBe(400);
-      expect((await request(app).post('/api/v1/me/billing/redeem').set(writeHeaders()).send({ code: 'NOPE-222222' })).status).toBe(400);
+      expect((await request(app).post('/api/v1/me/billing/redeem').set(writeHeaders()).send({ code: MISS_PROMO_1 })).status).toBe(400);
+      expect((await request(app).post('/api/v1/me/billing/redeem').set(writeHeaders()).send({ code: MISS_PROMO_2 })).status).toBe(400);
       const limited = await request(app)
         .post('/api/v1/me/billing/redeem')
         .set(writeHeaders())
-        .send({ code: 'NOPE-333333' });
+        .send({ code: MISS_PROMO_3 });
       expect(limited.status).toBe(429);
       expect(limited.body.code).toBe('rate_limited');
+    });
+
+    it('rejects short promo codes below the 32-character minimum to prevent enumeration', async () => {
+      const app = await buildApp();
+      const shortRes = await request(app)
+        .post('/api/v1/me/billing/redeem')
+        .set(writeHeaders())
+        .send({ code: 'SHORT-PROMO-2026' });
+      expect(shortRes.status).toBe(400);
+      expect(shortRes.body.code).toBe('invalid_promo_code');
     });
 
     it('rejects disallowed Unicode direction-override and zero-width characters in billing inputs', async () => {
@@ -1142,6 +1306,47 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       // Previously active Pro entitlement must end immediately instead of staying stuck active.
       const afterClear = await request(app).get('/api/v1/me/billing').set(readHeaders());
       expect(afterClear.body.effectiveTier).toBe('free');
+    });
+
+    it('records permanent Stripe 4xx re-fetches as ignored with audit and returns 200, while keeping 500/429 retryable', async () => {
+      const app = await buildApp();
+      const nowSec = Math.floor(clockMs / 1000);
+
+      stripe.retrieveCheckoutSession.mockRejectedValueOnce(
+        new StripeApiError('No such checkout session', 404, 'resource_missing'),
+      );
+      const raw404 = JSON.stringify({
+        id: 'evt_perm404http1',
+        type: 'checkout.session.completed',
+        data: { object: { id: 'cs_missing_http' } },
+      });
+      const res404 = await request(app)
+        .post('/webhooks/stripe')
+        .set('Content-Type', 'application/json')
+        .set('stripe-signature', signStripeWebhookPayload(raw404, WEBHOOK_SECRET, nowSec))
+        .send(raw404);
+      expect(res404.status).toBe(200);
+      expect(res404.body).toEqual({ received: true, status: 'ignored' });
+      expect(store.auditEvents.some(e => (
+        e.eventType === 'billing.webhook.ignored' &&
+        e.metadata.stripeEventId === 'evt_perm404http1' &&
+        e.metadata.httpStatus === 404 &&
+        e.metadata.stripeCode === 'resource_missing'
+      ))).toBe(true);
+
+      stripe.retrieveSubscription.mockRejectedValueOnce(new StripeApiError('Rate limited', 429, 'rate_limit'));
+      const raw429 = JSON.stringify({
+        id: 'evt_retry429http1',
+        type: 'invoice.paid',
+        data: { object: { customer: 'cus_webhook_1', subscription: 'sub_retry' } },
+      });
+      const res429 = await request(app)
+        .post('/webhooks/stripe')
+        .set('Content-Type', 'application/json')
+        .set('stripe-signature', signStripeWebhookPayload(raw429, WEBHOOK_SECRET, nowSec))
+        .send(raw429);
+      expect(res429.status).toBe(500);
+      expect(store.webhookEvents.has('evt_retry429http1')).toBe(false);
     });
   });
 

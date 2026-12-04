@@ -5,6 +5,13 @@ import { isLoopbackHost } from '../auth/oauth/url.js';
 import { logger } from '../utils/logger.js';
 import type { DiContainerFacade } from '../di/DiContainerFacade.js';
 import type { AuthMethodId } from '../auth/embedded-as/AuthMethodFactory.js';
+import {
+  BILLING_SERVICE_NAMES,
+  BillingServiceRegistrar,
+  defaultReportBillingCleanupError,
+  resolveBillingConfigFromEnv,
+  type BillingEnv,
+} from '../di/registrars/BillingServiceRegistrar.js';
 import { WebConsoleRegistrar, type WebConsoleRegistrarOptions, type WebConsoleComposition } from './WebConsoleRegistrar.js';
 import { resolveWebConsoleProductionDatabaseVerificationFromEnv } from './WebConsoleProductionDatabaseReadiness.js';
 
@@ -14,16 +21,7 @@ const API_V1_MOUNT_REQUIRES_PUBLIC_BASE_URL =
 const API_V1_REPLACEMENT_REFUSES_LEGACY_WEB_CONSOLE =
   'DOLLHOUSE_WEB_CONSOLE_API_V1_ENABLED=true replaces the legacy web console API; set DOLLHOUSE_HTTP_WEB_CONSOLE=false so legacy /api routes are not exposed';
 
-export type BillingHttpEnv = Pick<
-  Env,
-  | 'DOLLHOUSE_BILLING_ENABLED'
-  | 'DOLLHOUSE_STRIPE_SECRET_KEY'
-  | 'DOLLHOUSE_STRIPE_WEBHOOK_SECRET'
-  | 'DOLLHOUSE_STRIPE_PORTAL_CONFIGURATION_ID'
-  | 'DOLLHOUSE_STRIPE_PRICE_MAP'
-  | 'DOLLHOUSE_BILLING_PLAN_CATALOG'
-  | 'DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS'
->;
+export type BillingHttpEnv = Omit<BillingEnv, 'DOLLHOUSE_PUBLIC_BASE_URL'>;
 
 export type WebConsoleHttpBootstrapEnv = Pick<
   Env,
@@ -56,6 +54,12 @@ export async function bootstrapWebConsoleHttpApiV1(
 ): Promise<WebConsoleComposition | null> {
   const options = resolveWebConsoleHttpBootstrapOptions(sourceEnv);
   if (!options) return null;
+  if (!container.hasRegistration(BILLING_SERVICE_NAMES.enabled)) {
+    await new BillingServiceRegistrar().bootstrapAndRegister(container, {
+      sourceEnv,
+      reportCleanupError: options.reportBillingCleanupError,
+    });
+  }
   return await new WebConsoleRegistrar(options).bootstrapAndRegister(container);
 }
 
@@ -79,6 +83,7 @@ export function resolveWebConsoleHttpBootstrapOptions(
         clientSecret: sourceEnv.DOLLHOUSE_INTEGRATION_GITHUB_CLIENT_SECRET,
       }
     : undefined;
+  const billing = resolveBillingConfigFromEnv(sourceEnv);
   return {
     onboardingConfiguration,
     activationProfile: 'shared-hosted',
@@ -92,20 +97,9 @@ export function resolveWebConsoleHttpBootstrapOptions(
     enablePortfolioWriteRoutes: sourceEnv.DOLLHOUSE_WEB_CONSOLE_PORTFOLIO_WRITE_ROUTES_ENABLED,
     enableCollectionRoutes: sourceEnv.DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED,
     enableAccountAllowlistRoutes: sourceEnv.DOLLHOUSE_WEB_CONSOLE_ALLOWLIST_ROUTES_ENABLED,
-    enableBillingRoutes: sourceEnv.DOLLHOUSE_BILLING_ENABLED === true,
-    billingConfig: sourceEnv.DOLLHOUSE_BILLING_ENABLED === true ? {
-      stripeSecretKey: sourceEnv.DOLLHOUSE_STRIPE_SECRET_KEY,
-      stripeWebhookSecret: sourceEnv.DOLLHOUSE_STRIPE_WEBHOOK_SECRET,
-      stripePortalConfigurationId: sourceEnv.DOLLHOUSE_STRIPE_PORTAL_CONFIGURATION_ID,
-      stripePriceMapJson: sourceEnv.DOLLHOUSE_STRIPE_PRICE_MAP,
-      planCatalogJson: sourceEnv.DOLLHOUSE_BILLING_PLAN_CATALOG,
-      cleanupIntervalMs: sourceEnv.DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS,
-    } : undefined,
-    reportBillingCleanupError: error => {
-      logger.error('[BillingCleanup] Scheduled cleanup worker tick failed', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    },
+    enableBillingRoutes: billing.enabled,
+    billingConfig: billing.config,
+    reportBillingCleanupError: defaultReportBillingCleanupError,
     canaryIntervalMs: sourceEnv.DOLLHOUSE_WEB_CONSOLE_CANARY_INTERVAL_MINUTES * 60_000,
     requireExplicitProductionAdapterMetadata: true,
     productionDatabaseVerification: resolveWebConsoleProductionDatabaseVerificationFromEnv(sourceEnv),

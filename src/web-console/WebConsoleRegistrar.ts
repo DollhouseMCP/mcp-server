@@ -1,6 +1,17 @@
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
-import { bootstrapBilling, type BillingBootstrapConfig } from './modules/billing/BillingBootstrap.js';
+import { createBillingConsoleModule } from './modules/billing/BillingConsoleModule.js';
+import {
+  BILLING_SERVICE_NAMES,
+  BillingServiceRegistrar,
+} from '../di/registrars/BillingServiceRegistrar.js';
+import type {
+  BillingBootstrapConfig,
+  BillingSubscriptionCancellationHook,
+} from '../billing/BillingBootstrap.js';
+import type { BillingService } from '../billing/BillingService.js';
+import type { PostgresBillingConsoleStore } from '../billing/BillingStore.js';
 import type { BillingCleanupScheduler } from '../billing/BillingCleanup.js';
+import { WEB_CONSOLE_SERVICE_NAMES } from './WebConsoleServiceNames.js';
 import { TenantMemoryOperationProvider } from '../storage/TenantMemoryOperationProvider.js';
 import { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryRegistry.js';
 import { DatabaseMemoryAccountDeletionBoundary } from '../storage/DatabaseMemoryAccountDeletionBoundary.js';
@@ -243,59 +254,7 @@ import {
   type WebConsoleOmittableRouteModuleId,
 } from './WebConsoleRouteModuleIds.js';
 
-export const WEB_CONSOLE_SERVICE_NAMES = {
-  composition: 'WebConsoleComposition',
-  moduleRegistry: 'WebConsoleModuleRegistry',
-  sessionStore: 'WebConsoleSessionStore',
-  loginTransactionStore: 'WebConsoleLoginTransactionStore',
-  idempotencyStore: 'WebConsoleIdempotencyStore',
-  factorStore: 'WebConsoleFactorStore',
-  accountAdminStore: 'WebConsoleAccountAdminStore',
-  accountAllowlistStore: 'WebConsoleAccountAllowlistStore',
-  integrationStore: 'WebConsoleIntegrationStore',
-  integrationDescriptorStore: 'WebConsoleIntegrationDescriptorStore',
-  integrationOpenApiSpecStore: 'WebConsoleIntegrationOpenApiSpecStore',
-  portfolioStore: 'WebConsolePortfolioStore',
-  portfolioActivityEventSink: 'WebConsolePortfolioActivityEventSink',
-  portfolioSyncJobStore: 'WebConsolePortfolioSyncJobStore',
-  securityInvalidationStore: 'WebConsoleSecurityInvalidationStore',
-  runtimeSessionControlStore: 'WebConsoleRuntimeSessionControlStore',
-  identityResolver: 'WebConsoleIdentityResolver',
-  opaqueValues: 'WebConsoleOpaqueValueService',
-  secretEncryption: 'WebConsoleSecretEncryptionService',
-  adminAuditWriter: 'WebConsoleAdminAuditWriter',
-  adminAuditQuery: 'WebConsoleAdminAuditQuery',
-  approvalAuditQuery: 'WebConsoleApprovalAuditQuery',
-  authenticationAuditQuery: 'WebConsoleAuthenticationAuditQuery',
-  accountAdminMutationTransactionRunner: 'WebConsoleAccountAdminMutationTransactionRunner',
-  protectedCorrelationRateLimiter: 'WebConsoleProtectedCorrelationRateLimiter',
-  sessionActivationStateAdapter: 'WebConsoleSessionActivationStateAdapter',
-  sessionActivationEventSink: 'WebConsoleSessionActivationEventSink',
-  sessionApprovalStore: 'WebConsoleSessionApprovalStore',
-  sessionApprovalEventSink: 'WebConsoleSessionApprovalEventSink',
-  sessionExecutionReader: 'WebConsoleSessionExecutionReader',
-  sessionGatekeeperReader: 'WebConsoleSessionGatekeeperReader',
-  telemetryQuery: 'WebConsoleTelemetryQuery',
-  ownedActivityQuery: 'WebConsoleOwnedActivityQuery',
-  ownedMetricQuery: 'WebConsoleOwnedMetricQuery',
-  oauthGrantRevocationService: 'WebConsoleOAuthGrantRevocationService',
-  consoleOAuthClient: 'WebConsoleOAuthClient',
-  authStorage: 'WebConsoleAuthStorage',
-  accountInviteIssuer: 'WebConsoleAccountInviteIssuer',
-  githubIntegrationProvider: 'WebConsoleGitHubIntegrationProvider',
-  configuredIntegrationProviders: 'WebConsoleConfiguredIntegrationProviders',
-  productionDatabaseReadiness: 'WebConsoleProductionDatabaseReadiness',
-  operatorConfigStore: 'WebConsoleOperatorConfigStore',
-  signingKeyStore: 'WebConsoleSigningKeyStore',
-  authPolicyStore: 'WebConsoleAuthPolicyStore',
-  userConfigStore: 'WebConsoleUserConfigStore',
-  securityInvalidationReadiness: 'WebConsoleSecurityInvalidationReadiness',
-  securityInvalidationProcessor: 'WebConsoleSecurityInvalidationProcessor',
-  portfolioSyncWorker: 'WebConsolePortfolioSyncWorker',
-  apiV1Mount: 'WebConsoleApiV1Mount',
-  cleanupScheduler: 'WebConsoleStoreCleanupScheduler',
-  billingCleanupScheduler: 'WebConsoleBillingCleanupScheduler',
-} as const;
+export { WEB_CONSOLE_SERVICE_NAMES };
 
 export { WEB_CONSOLE_OMITTABLE_ROUTE_MODULE_IDS } from './WebConsoleRouteModuleIds.js';
 export type { WebConsoleOmittableRouteModuleId };
@@ -532,34 +491,79 @@ export class WebConsoleRegistrar {
     return hostedHooks ? { hostedHookRouter: hostedHooks.router } : {};
   }
 
-  private registerBilling(
+  private async registerBilling(
+    container: DiContainerFacade,
     registry: ConsoleModuleRegistry,
     database: DatabaseInstance | undefined,
     stores: Pick<ConsoleStoreSet, 'runtimeSessionControlStore' | 'portfolioStore'>,
-  ) {
+  ): Promise<{
+    readonly store?: PostgresBillingConsoleStore;
+    readonly moduleRegistered: boolean;
+    readonly webhookRouter?: Router;
+    readonly cancelActiveSubscriptionsForUser?: BillingSubscriptionCancellationHook;
+    readonly cleanupScheduler: BillingCleanupScheduler | null;
+  } | undefined> {
+    if (!container.hasRegistration(BILLING_SERVICE_NAMES.enabled) && this.options.enableBillingRoutes === true) {
+      await new BillingServiceRegistrar().bootstrapAndRegister(container, {
+        enabled: true,
+        config: this.options.billingConfig,
+        publicBaseUrl: this.options.publicBaseUrl,
+        portfolioStore: stores.portfolioStore,
+        runtimeStore: stores.runtimeSessionControlStore,
+        registerCleanup: this.options.registerCleanup,
+        now: this.options.now,
+        reportCleanupError: this.options.reportBillingCleanupError,
+      });
+    }
     if (
-      this.options.enableBillingRoutes !== true ||
-      !database ||
-      !this.options.publicBaseUrl ||
-      isRouteModuleOmitted(this.options, 'billing')
+      !container.hasRegistration(BILLING_SERVICE_NAMES.enabled) ||
+      !container.resolve<boolean>(BILLING_SERVICE_NAMES.enabled)
     ) {
       return undefined;
     }
-    const billing = bootstrapBilling({
-      db: database,
-      publicBaseUrl: this.options.publicBaseUrl,
-      config: this.options.billingConfig,
-      portfolioStore: stores.portfolioStore,
-      runtimeStore: stores.runtimeSessionControlStore,
-      now: this.options.now,
-      reportCleanupError: this.options.reportBillingCleanupError,
-    });
-    registry.register(billing.module);
-    return billing;
+
+    const store = container.hasRegistration(BILLING_SERVICE_NAMES.store)
+      ? container.resolve<PostgresBillingConsoleStore>(BILLING_SERVICE_NAMES.store)
+      : undefined;
+    const service = container.hasRegistration(BILLING_SERVICE_NAMES.service)
+      ? container.resolve<BillingService>(BILLING_SERVICE_NAMES.service)
+      : undefined;
+    const webhookRouter = container.hasRegistration(BILLING_SERVICE_NAMES.webhookRouter)
+      ? container.resolve<Router>(BILLING_SERVICE_NAMES.webhookRouter)
+      : undefined;
+    const cancelActiveSubscriptionsForUser = container.hasRegistration(BILLING_SERVICE_NAMES.subscriptionCancellationHook)
+      ? container.resolve<BillingSubscriptionCancellationHook>(BILLING_SERVICE_NAMES.subscriptionCancellationHook)
+      : undefined;
+    const cleanupScheduler =
+      this.options.registerCleanup !== false && container.hasRegistration(BILLING_SERVICE_NAMES.cleanupScheduler)
+        ? container.resolve<BillingCleanupScheduler>(BILLING_SERVICE_NAMES.cleanupScheduler)
+        : null;
+
+    const moduleRegistered =
+      this.options.enableBillingRoutes === true &&
+      Boolean(database) &&
+      Boolean(this.options.publicBaseUrl) &&
+      !isRouteModuleOmitted(this.options, 'billing') &&
+      Boolean(service) &&
+      Boolean(store);
+
+    if (moduleRegistered && service) {
+      registry.register(createBillingConsoleModule({ service }));
+    }
+
+    return {
+      store,
+      moduleRegistered,
+      webhookRouter,
+      cancelActiveSubscriptionsForUser,
+      cleanupScheduler,
+    };
   }
 
-  private billingRouteDependencies(billing: ReturnType<typeof bootstrapBilling> | undefined) {
-    return billing ? [
+  private billingRouteDependencies(
+    billing: Awaited<ReturnType<WebConsoleRegistrar['registerBilling']>>,
+  ) {
+    return billing?.moduleRegistered && billing.store ? [
       routeDependency(
         'billing',
         'billingStore',
@@ -569,11 +573,15 @@ export class WebConsoleRegistrar {
     ] : [];
   }
 
-  private billingMount(billing: ReturnType<typeof bootstrapBilling> | undefined) {
-    return billing ? {
-      billingWebhookRouter: billing.webhookRouter,
-      cancelActiveSubscriptionsForUser: billing.cancelActiveSubscriptionsForUser,
-    } : {};
+  private billingMount(
+    billing: Awaited<ReturnType<WebConsoleRegistrar['registerBilling']>>,
+  ) {
+    return {
+      ...(billing?.webhookRouter ? { billingWebhookRouter: billing.webhookRouter } : {}),
+      ...(billing?.cancelActiveSubscriptionsForUser
+        ? { cancelActiveSubscriptionsForUser: billing.cancelActiveSubscriptionsForUser }
+        : {}),
+    };
   }
 
   async bootstrapAndRegister(container: DiContainerFacade): Promise<WebConsoleComposition> {
@@ -632,7 +640,7 @@ export class WebConsoleRegistrar {
     const sessionExecutionReader = resolveSessionExecutionReader(container, database, this.options);
     const sessionGatekeeperReader = resolveSessionGatekeeperReader(container, database, this.options);
     const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader);
-    const billing = this.registerBilling(registry, database, stores);
+    const billing = await this.registerBilling(container, registry, database, stores);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
     const ownedActivityQuery = resolveOwnedActivityQuery(container, database, this.options);
     const ownedMetricQuery = resolveOwnedMetricQuery(container, database, this.options);
@@ -998,7 +1006,7 @@ export class WebConsoleRegistrar {
     });
     if (onboarding && !apiV1Mount) throw new Error('Private beta onboarding requires an activated console API mount.');
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
-    const billingCleanupScheduler = this.startBillingCleanupScheduler(billing, container);
+    const billingCleanupScheduler = billing?.cleanupScheduler ?? null;
     const composition: WebConsoleComposition = {
       ...this.hostedHookMount(hostedHooks),
       ...this.billingMount(billing),
@@ -1078,22 +1086,6 @@ export class WebConsoleRegistrar {
       reportError,
     });
     scheduler.register(container.resolve('LifecycleService'));
-    return scheduler;
-  }
-
-  private startBillingCleanupScheduler(
-    billing: ReturnType<typeof bootstrapBilling> | undefined,
-    container: DiContainerFacade,
-  ): BillingCleanupScheduler | null {
-    const scheduler = billing?.cleanupScheduler ?? null;
-    if (!scheduler) return null;
-    if (this.options.registerCleanup === false) return null;
-    if (scheduler.intervalMs === 0) return null;
-    if (container.hasRegistration('LifecycleService')) {
-      scheduler.register(container.resolve('LifecycleService'));
-    } else {
-      scheduler.start();
-    }
     return scheduler;
   }
 }

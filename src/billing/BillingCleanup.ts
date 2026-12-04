@@ -25,6 +25,8 @@ export interface BillingCleanupRunner {
 
 export interface BillingCleanupLifecycle {
   registerPeriodicTask(intervalMs: number, task: () => Promise<void>, label: string): unknown;
+  unregisterPeriodicTask?(timer: NodeJS.Timeout): void;
+  registerCleanup?(cleanup: () => void): void;
 }
 
 export interface BillingCleanupBatchResult {
@@ -95,6 +97,7 @@ export class BillingCleanupScheduler {
   private readonly reportError?: (error: unknown) => void;
   private readonly onExpired?: (count: number) => void;
   private timer: NodeJS.Timeout | null = null;
+  private lifecycle: BillingCleanupLifecycle | null = null;
   private started = false;
   private running = false;
 
@@ -134,6 +137,7 @@ export class BillingCleanupScheduler {
   register(lifecycle: BillingCleanupLifecycle): boolean {
     if (this.intervalMs === 0 || this.started) return false;
     this.started = true;
+    this.lifecycle = lifecycle;
     const handle = lifecycle.registerPeriodicTask(
       this.intervalMs,
       async () => {
@@ -145,6 +149,9 @@ export class BillingCleanupScheduler {
     if (handle !== undefined && handle !== null) {
       this.timer = handle as NodeJS.Timeout;
     }
+    lifecycle.registerCleanup?.(() => {
+      this.stop();
+    });
     return true;
   }
 
@@ -167,10 +174,13 @@ export class BillingCleanupScheduler {
   /** Clear any active periodic timer. Idempotent and safe to call on shutdown. */
   stop(): void {
     this.started = false;
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
+    const timer = this.timer;
+    this.timer = null;
+    if (timer !== null) {
+      clearInterval(timer);
+      this.lifecycle?.unregisterPeriodicTask?.(timer);
     }
+    this.lifecycle = null;
   }
 
   /** DI container disposal hook alias for `stop()`. */

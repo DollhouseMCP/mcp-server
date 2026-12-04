@@ -5,13 +5,15 @@ import {
   projectBillingPortal,
   projectBillingRedeem,
   projectBillingSnapshot,
-} from './BillingDtos.js';
-import { BillingService, type BillingServiceOptions } from './BillingService.js';
+} from '../../../billing/BillingDtos.js';
+import { BillingService, type BillingServiceOptions } from '../../../billing/BillingService.js';
 
 const SELF_CAPABILITY = 'console:self';
 
-export function createBillingConsoleModule(options: BillingServiceOptions): ConsoleModuleDescriptor {
-  const service = new BillingService(options);
+export function createBillingConsoleModule(
+  options: BillingServiceOptions | { readonly service: BillingService },
+): ConsoleModuleDescriptor {
+  const service = 'service' in options ? options.service : new BillingService(options);
   const common = {
     audience: 'self',
     requiredCapability: SELF_CAPABILITY,

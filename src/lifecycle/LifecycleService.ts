@@ -27,6 +27,7 @@ export class LifecycleService {
   private _httpModeActive = false;
   private _handlersInstalled = false;
   private readonly _periodicTimers = new Set<NodeJS.Timeout>();
+  private readonly _cleanupCallbacks = new Set<() => void>();
 
   /** Check if HTTP mode error handling is active. */
   isHttpModeActive(): boolean {
@@ -92,8 +93,8 @@ export class LifecycleService {
 
   /**
    * Phase 4.5 / Phase J: register a periodic background task. Used by
-   * the storage layer registrars to schedule sweepers — `sharedCacheStore.sweepExpired`
-   * (every 1h) and `signingKeyStore.pruneRotatedBefore` (every 6h).
+   * the storage and billing registrars to schedule sweepers — `sharedCacheStore.sweepExpired`
+   * (every 1h), `signingKeyStore.pruneRotatedBefore` (every 6h), and `billing.cleanupWorker`.
    *
    * The task is wrapped in try/catch so a single failure doesn't crash
    * the timer chain. All registered timers are cleared during `dispose()`
@@ -123,6 +124,17 @@ export class LifecycleService {
     return timer;
   }
 
+  /** Cancel and remove a previously registered periodic task timer. */
+  unregisterPeriodicTask(timer: NodeJS.Timeout): void {
+    clearInterval(timer);
+    this._periodicTimers.delete(timer);
+  }
+
+  /** Register an idempotent cleanup callback executed during `dispose()`. */
+  registerCleanup(cleanup: () => void): void {
+    this._cleanupCallbacks.add(cleanup);
+  }
+
   /**
    * Stop all periodic tasks. Called by container.dispose() so test
    * containers don't leak setInterval handles between suites.
@@ -132,5 +144,15 @@ export class LifecycleService {
       clearInterval(timer);
     }
     this._periodicTimers.clear();
+    for (const cleanup of this._cleanupCallbacks) {
+      try {
+        cleanup();
+      } catch (err) {
+        logger.warn('[LifecycleService] cleanup callback threw during dispose', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    this._cleanupCallbacks.clear();
   }
 }

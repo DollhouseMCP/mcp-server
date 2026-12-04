@@ -8,7 +8,7 @@ import { withSystemContext } from '../database/admin.js';
 import { users } from '../database/schema/users.js';
 import { organizations, billingCustomers, subscriptions, subscriptionItems, entitlements,
   moduleEntitlements, promoRedemptions, adminComps, promoCodes } from '../database/schema/billing.js';
-import { catalogDigest, deriveSnapshot, principalKey, TIERS, MODULES,
+import { catalogDigest, deriveSnapshot, principalKey, snapshotExpired, TIERS, MODULES,
   type Principal, type Grant, type PlanCatalog, type ModuleSnapshot, type Snapshot, type Tier, type Module } from './model.js';
 
 export function principalWhere(table: { userId: AnyPgColumn; orgId: AnyPgColumn }, p: Principal) {
@@ -32,6 +32,9 @@ function moduleRows(rows: typeof moduleEntitlements.$inferSelect[]): ModuleSnaps
   return rows.map(row => ({ module: row.module as Module, status: row.status as ModuleSnapshot['status'],
     sourceType: row.sourceType as ModuleSnapshot['sourceType'], sourceRef: row.sourceRef,
     grantedTier: row.grantedTier as Tier, activeUntil: row.activeUntil, graceUntil: row.graceUntil }));
+}
+function sortModuleRows(rows: readonly ModuleSnapshot[]): ModuleSnapshot[] {
+  return [...rows].sort((a, b) => MODULES.indexOf(a.module) - MODULES.indexOf(b.module));
 }
 function snapshotValue(row: typeof entitlements.$inferSelect, modules: ModuleSnapshot[]): Snapshot {
   return { effectiveTier: row.effectiveTier as Tier, maxElements: row.maxElements, maxStorageBytes: row.maxStorageBytes,
@@ -79,8 +82,7 @@ export class PostgresBilling {
     const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
     const { modules, ...fields } = next;
     // Stable module ordering and exact date serialization make repeated reconciliation a no-op.
-    const orderedPrevious = [...previous];
-    orderedPrevious.sort((a,b) => MODULES.indexOf(a.module)-MODULES.indexOf(b.module));
+    const orderedPrevious = sortModuleRows(previous);
     const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, orderedPrevious), next);
     if (unchanged) return { ...next, authzVersion: old.authzVersion };
     const version = old ? old.authzVersion + 1 : 1;
@@ -127,15 +129,35 @@ export class PostgresBilling {
     return withSystemContext(this.db, async tx => {
       const [row] = await tx.select().from(entitlements).where(principalWhere(entitlements, p)).for('share');
       if (!row || row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) return null;
-      const modules = moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id)));
+      const modules = sortModuleRows(
+        moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id))),
+      );
       return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
+    });
+  }
+
+  /**
+   * Read the persisted entitlement snapshot without acquiring `lockBillingPrincipal` or writing.
+   * Returns `null` when the snapshot is missing, dirty, built from a different policy catalog,
+   * incomplete, or has an expired grant/grace window requiring reconciliation.
+   */
+  async readFreshSnapshot(p: Principal, now = new Date()): Promise<Snapshot | null> {
+    principalKey(p);
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx.select().from(entitlements).where(principalWhere(entitlements, p));
+      if (!row || row.dirty || row.policyDigest !== this.policyDigest) return null;
+      const modules = sortModuleRows(
+        moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id))),
+      );
+      if (modules.length !== MODULES.length || snapshotExpired(modules, now)) return null;
+      return snapshotValue(row, modules);
     });
   }
 }
 
 export function normalizePromoCode(code: string): string {
   const normalized = code.trim().replaceAll('-', '').toUpperCase();
-  if (!/^[A-Z0-9]{6,64}$/.test(normalized)) throw new Error('Invalid promo code');
+  if (!/^[A-Z0-9]{32,64}$/.test(normalized)) throw new Error('Invalid promo code');
   return normalized;
 }
 export const hashPromoCode = (code: string): string => createHash('sha256').update(normalizePromoCode(code)).digest('hex');

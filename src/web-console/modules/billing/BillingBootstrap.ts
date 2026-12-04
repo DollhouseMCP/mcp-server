@@ -1,37 +1,20 @@
 import type { Router } from 'express';
 import type { DatabaseInstance } from '../../../database/connection.js';
-import { PostgresRateLimitStore } from '../../../auth/embedded-as/storage/PostgresRateLimitStore.js';
-import { PromoRateLimiter } from '../../../billing/PromoRateLimiter.js';
+import type { BillingCleanupScheduler } from '../../../billing/BillingCleanup.js';
+import type { IStripeClient } from '../../../billing/StripeClient.js';
 import {
-  BillingCleanup,
-  BillingCleanupScheduler,
-} from '../../../billing/BillingCleanup.js';
-import {
-  StripeClient,
-  createCancelActiveSubscriptionsForUser,
-  type IStripeClient,
-} from '../../../billing/StripeClient.js';
-import {
-  parsePlanCatalogFromJson,
-  parseStripePriceMapFromJson,
-} from '../../../billing/BillingConfig.js';
+  bootstrapBillingRuntime,
+  type BillingBootstrapConfig,
+  type BillingSubscriptionCancellationHook,
+} from '../../../billing/BillingBootstrap.js';
+import type { PostgresBillingConsoleStore } from '../../../billing/BillingStore.js';
+import type { StripeWebhookService } from '../../../billing/StripeWebhookService.js';
 import type { ConsoleModuleDescriptor } from '../../platform/ConsolePlatformTypes.js';
 import type { IPortfolioElementStore } from '../../stores/IPortfolioElementStore.js';
 import type { IRuntimeSessionControlStore } from '../../services/runtime/IRuntimeSessionControlStore.js';
-import { PostgresBillingConsoleStore } from './BillingStore.js';
 import { createBillingConsoleModule } from './BillingConsoleModule.js';
-import { StripeWebhookService } from './StripeWebhookService.js';
-import { createStripeWebhookRouter } from './StripeWebhookRouter.js';
 
-export interface BillingBootstrapConfig {
-  readonly stripeSecretKey?: string;
-  readonly stripeWebhookSecret?: string;
-  readonly stripePortalConfigurationId?: string;
-  readonly stripePriceMapJson?: string;
-  readonly planCatalogJson?: string;
-  readonly cleanupIntervalMs?: number;
-  readonly cleanupBatchSize?: number;
-}
+export type { BillingBootstrapConfig, BillingSubscriptionCancellationHook };
 
 export interface BootstrapBillingOptions {
   readonly db: DatabaseInstance;
@@ -50,73 +33,31 @@ export interface BootstrappedBilling {
   readonly module: ConsoleModuleDescriptor;
   readonly webhookService: StripeWebhookService;
   readonly webhookRouter: Router;
-  readonly cancelActiveSubscriptionsForUser: (
-    userId: string,
-  ) => Promise<{ readonly canceledSubscriptionIds: readonly string[] }>;
+  readonly cancelActiveSubscriptionsForUser: BillingSubscriptionCancellationHook;
   readonly cleanupScheduler: BillingCleanupScheduler | null;
 }
 
-function resolveStripeClient(
-  explicitClient: IStripeClient | null | undefined,
-  stripeSecretKey: string | undefined,
-): IStripeClient | null {
-  if (explicitClient !== undefined) {
-    return explicitClient;
-  }
-  return stripeSecretKey ? new StripeClient({ secretKey: stripeSecretKey }) : null;
-}
-
 export function bootstrapBilling(options: BootstrapBillingOptions): BootstrappedBilling {
-  const config = options.config ?? {};
-  const planCatalog = parsePlanCatalogFromJson(config.planCatalogJson);
-  const priceCatalog = parseStripePriceMapFromJson(config.stripePriceMapJson);
-
-  const stripe = resolveStripeClient(options.stripeClient, config.stripeSecretKey);
-
-  const promoLimiter = new PromoRateLimiter(new PostgresRateLimitStore(options.db));
-  const store = new PostgresBillingConsoleStore(options.db, planCatalog, promoLimiter);
-
-  const module = createBillingConsoleModule({
-    store,
-    stripe,
-    priceCatalog,
+  const runtime = bootstrapBillingRuntime({
+    db: options.db,
     publicBaseUrl: options.publicBaseUrl,
-    portalConfigurationId: config.stripePortalConfigurationId,
+    config: options.config,
     portfolioStore: options.portfolioStore,
     runtimeStore: options.runtimeStore,
+    stripeClient: options.stripeClient,
     now: options.now,
+    reportCleanupError: options.reportCleanupError,
+    onExpiredCleanupJob: options.onExpiredCleanupJob,
   });
 
-  const webhookService = new StripeWebhookService({
-    store,
-    stripe,
-    webhookSecret: config.stripeWebhookSecret,
-    priceCatalog,
-    now: options.now,
-  });
-
-  const webhookRouter = createStripeWebhookRouter(webhookService);
-  const cancelActiveSubscriptionsForUser = createCancelActiveSubscriptionsForUser({
-    db: options.db,
-    stripe,
-  });
-  const cleanupScheduler = stripe
-    ? new BillingCleanupScheduler({
-        worker: new BillingCleanup(options.db, stripe),
-        intervalMs: config.cleanupIntervalMs,
-        batchSize: config.cleanupBatchSize,
-        now: options.now,
-        reportError: options.reportCleanupError,
-        onExpired: options.onExpiredCleanupJob,
-      })
-    : null;
+  const module = createBillingConsoleModule({ service: runtime.billingService });
 
   return {
-    store,
+    store: runtime.store,
     module,
-    webhookService,
-    webhookRouter,
-    cancelActiveSubscriptionsForUser,
-    cleanupScheduler,
+    webhookService: runtime.webhookService,
+    webhookRouter: runtime.webhookRouter,
+    cancelActiveSubscriptionsForUser: runtime.cancelActiveSubscriptionsForUser,
+    cleanupScheduler: runtime.cleanupScheduler,
   };
 }

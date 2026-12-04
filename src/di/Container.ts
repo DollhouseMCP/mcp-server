@@ -91,7 +91,7 @@ import type { ContextTracker } from "../security/encryption/ContextTracker.js";
 import type { createStdioSession } from "../context/StdioSession.js";
 import type { SessionResolver , SessionContext } from "../context/SessionContext.js";
 import type { IRateLimitStore } from "../auth/embedded-as/storage/IRateLimitStore.js";
-import { WEB_CONSOLE_SERVICE_NAMES } from "../web-console/WebConsoleRegistrar.js";
+import { WEB_CONSOLE_SERVICE_NAMES } from "../web-console/WebConsoleServiceNames.js";
 import type {
   IIntegrationDescriptorStore,
   IIntegrationOpenApiSpecStore,
@@ -416,6 +416,7 @@ export class DollhouseContainer {
       await new DatabaseServiceRegistrar().qualifyRegisteredMemoryTenants(this);
     }
     await this.runDeploymentSeedLoaderIfEnabled();
+    await this.bootstrapBillingIfEnabled();
     await this.bootstrapWebConsoleApiV1IfEnabled();
     this.wireMemoryServiceRefs();
 
@@ -560,6 +561,11 @@ export class DollhouseContainer {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private async bootstrapBillingIfEnabled(): Promise<void> {
+    const { BillingServiceRegistrar } = await import('./registrars/BillingServiceRegistrar.js');
+    await new BillingServiceRegistrar().bootstrapAndRegister(this);
   }
 
   private async bootstrapWebConsoleApiV1IfEnabled(): Promise<void> {

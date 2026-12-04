@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createHmac } from 'node:crypto';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import type { ConsoleSessionRecord } from '../../../../src/web-console/stores/IConsoleSessionStore.js';
 import type { ConsoleLoginTransaction } from '../../../../src/web-console/stores/ILoginTransactionStore.js';
@@ -2696,6 +2698,9 @@ describe('PostgresRuntimeSessionControlStore', () => {
     await expect(store.countActivePresenceByUser(USER_ID, NOW)).resolves.toBe(2000);
     expect(countChain.where).toHaveBeenCalledTimes(1);
     expect(countChain.limit).not.toHaveBeenCalled();
+    const whereSql = new PgDialect().sqlToQuery(countChain.where.mock.calls[0][0] as SQL).sql;
+    expect(whereSql).toContain('"closed_at" is null');
+    expect(whereSql).toContain('"status" =');
   });
 
   it('reads recorded presence without hiding closed or expired ownership evidence', async () => {

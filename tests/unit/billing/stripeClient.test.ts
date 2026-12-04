@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import type { DatabaseInstance } from '../../../src/database/connection.js';
 import {
+  STRIPE_API_VERSION,
   StripeApiError,
   StripeClient,
   cancelActiveSubscriptionsForUser,
@@ -162,6 +163,7 @@ describe('StripeClient', () => {
     });
     expect(customer.id).toBe('cus_abc123');
     expect(calls[0].headers['Idempotency-Key']).toBe('idem-cust-1');
+    expect(calls[0].headers['Stripe-Version']).toBe(STRIPE_API_VERSION);
     expect(calls[0].headers.Authorization).toBe('Bearer sk_test_fixture');
 
     const checkout = await client.createCheckoutSession({
@@ -174,9 +176,12 @@ describe('StripeClient', () => {
       clientReferenceId: 'u1',
       metadata: { userId: 'u1', plan: 'pro' },
       subscriptionMetadata: { userId: 'u1', plan: 'pro' },
+      idempotencyKey: 'idem-checkout-1',
     });
     expect(checkout.id).toBe('cs_test_1');
     expect(checkout.url).toBe('https://checkout.stripe.com/c/pay/cs_test_1');
+    expect(calls[1].headers['Idempotency-Key']).toBe('idem-checkout-1');
+    expect(calls[1].headers['Stripe-Version']).toBe(STRIPE_API_VERSION);
     expect(calls[1].body).toContain('allow_promotion_codes=true');
     expect(calls[1].body).toContain('line_items%5B0%5D%5Bprice%5D=price_pro_month');
 
@@ -186,7 +191,52 @@ describe('StripeClient', () => {
       configurationId: 'bpc_123',
     });
     expect(portal.url).toBe('https://billing.stripe.com/p/session/bps_1');
+    expect(calls[2].headers['Stripe-Version']).toBe(STRIPE_API_VERSION);
     expect(calls[2].body).toContain('configuration=bpc_123');
+  });
+
+  it('pins the Stripe-Version header on every GET, POST, and DELETE Stripe API request', async () => {
+    const headerLog: { method: string; version: string | undefined; idempotencyKey: string | undefined }[] = [];
+    const fetchFn: StripeFetchFn = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      headerLog.push({
+        method,
+        version: headers['Stripe-Version'],
+        idempotencyKey: headers['Idempotency-Key'],
+      });
+      if (url.includes('/v1/subscriptions/sub_1')) {
+        return jsonResponse({ id: 'sub_1', customer: 'cus_1', status: 'active', currency: 'usd', items: { data: [] } });
+      }
+      if (url.includes('/v1/checkout/sessions')) {
+        return jsonResponse({ id: 'cs_1', url: 'https://checkout.stripe.com/c/pay/cs_1', mode: 'subscription' });
+      }
+      if (method === 'DELETE') {
+        return jsonResponse({ id: 'cus_1', deleted: true });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const client = new StripeClient({ secretKey: 'sk_test_fixture', fetchFn });
+    await client.retrieveSubscription('sub_1');
+    await client.createCheckoutSession({
+      customerId: 'cus_1',
+      lineItems: [{ price: 'price_1', quantity: 1 }],
+      successUrl: 'https://console.example.test/ok',
+      cancelUrl: 'https://console.example.test/cancel',
+      allowPromotionCodes: true,
+      mode: 'subscription',
+      idempotencyKey: '  idem-trimmed  ',
+    });
+    await client.deleteCustomer('cus_1', { idempotencyKey: 'idem-del-1' });
+
+    expect(STRIPE_API_VERSION).toBe('2025-03-31.basil');
+    expect(headerLog).toEqual([
+      { method: 'GET', version: STRIPE_API_VERSION, idempotencyKey: undefined },
+      { method: 'POST', version: STRIPE_API_VERSION, idempotencyKey: 'idem-trimmed' },
+      { method: 'DELETE', version: STRIPE_API_VERSION, idempotencyKey: 'idem-del-1' },
+    ]);
   });
 
   it('retrieves subscriptions, lists active subscriptions, and handles cancelAndDelete idempotently', async () => {
