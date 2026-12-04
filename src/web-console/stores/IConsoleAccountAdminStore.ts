@@ -111,6 +111,12 @@ export interface PrincipalDeletionInput {
 export interface PrincipalSoftDeletionInput {
   readonly userId: string;
   readonly deletedAt: Date;
+  /**
+   * Whether to write revoked deny tombstones into `account_allowlist_entries`.
+   * Defaults to `false` for self-serve account deletion so GDPR Art. 17 erasure
+   * does not retain plaintext `email`, `github_id`, or `github_username` PII.
+   */
+  readonly createAllowlistDenyTombstone?: boolean;
 }
 
 export interface PrincipalSoftDeletionOutcome {

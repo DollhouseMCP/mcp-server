@@ -437,7 +437,7 @@
 
 .billing-plans-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 0.9rem;
 }
 
@@ -461,6 +461,30 @@
   margin: 0;
   font-size: var(--step-1);
   color: var(--ink-950);
+}
+
+.billing-plan-price {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.45rem;
+  margin: 0.35rem 0 0.4rem;
+}
+
+.billing-plan-price strong {
+  font-family: var(--font-heading);
+  font-size: var(--step-2);
+  color: var(--ink-950);
+}
+
+.billing-plan-price-sub {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink-500);
+}
+
+.billing-plans-coming-soon {
+  margin-top: 0.1rem;
 }
 
 .billing-plan-list {

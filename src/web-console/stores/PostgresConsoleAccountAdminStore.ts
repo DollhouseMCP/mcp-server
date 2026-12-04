@@ -618,6 +618,7 @@ export async function softDeleteConsolePrincipalWithTx(
     collectDeletionIdentity(target.email ?? null, accounts),
     input.userId,
     new Date(),
+    { createAllowlistDenyTombstone: input.createAllowlistDenyTombstone ?? false },
   );
 
   await tx.delete(authAccounts).where(eq(authAccounts.userId, input.userId));

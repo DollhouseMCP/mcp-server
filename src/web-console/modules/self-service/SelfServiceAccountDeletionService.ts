@@ -29,6 +29,7 @@ import { serializeSelfAccountDeletion } from './SelfServiceDtos.js';
 export const SELF_DELETE_CONFIRMATION_VALUE = 'DELETE';
 
 export interface SubscriptionCancellationResult {
+  readonly canceledSubscriptionIds?: readonly string[];
   readonly cancelledCount?: number;
 }
 
@@ -285,8 +286,10 @@ export class SelfServiceAccountDeletionService {
     // purge data, or revoke credentials while a recurring subscription could keep billing.
     try {
       const result = await this.options.cancelActiveSubscriptions(userId);
-      const count = result?.cancelledCount;
-      const subscriptionsCancelled = typeof count === 'number' && Number.isFinite(count)
+      const count = Array.isArray(result?.canceledSubscriptionIds)
+        ? result.canceledSubscriptionIds.length
+        : (typeof result?.cancelledCount === 'number' ? result.cancelledCount : 0);
+      const subscriptionsCancelled = Number.isFinite(count)
         ? Math.max(0, Math.trunc(count))
         : 0;
       return { subscriptionsCancelled, failureResult: null };
@@ -401,6 +404,7 @@ export class SelfServiceAccountDeletionService {
       softDeleted = await this.options.accountAdminStore.softDeletePrincipal!({
         userId,
         deletedAt: occurredAt,
+        createAllowlistDenyTombstone: false,
       });
     } catch (error) {
       if (error instanceof WouldOrphanAccountsAdminError) {

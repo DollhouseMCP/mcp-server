@@ -29,38 +29,85 @@ const MODULE_CATALOG = Object.freeze([
   },
 ]);
 
-const UPGRADE_PLANS = Object.freeze([
-  {
+const PLAN_CATALOG = Object.freeze({
+  free: {
+    id: 'free',
+    name: 'Free Hosted',
+    tagline: 'For getting started with hosted portfolios and local-first MCP workflows.',
+    monthlyPrice: '$0',
+    monthlyDetail: 'Free forever',
+    annualPrice: '$0',
+    annualDetail: 'Free forever',
+    highlights: [
+      '50 portfolio elements',
+      '50 MB hosted storage',
+      '2 concurrent MCP sessions',
+      '7-day session & audit logs',
+      'Zero AI/LLM calls (Deterministic Gatekeeper unlimited)',
+    ],
+  },
+  pro: {
     id: 'pro',
     name: 'Pro',
     tagline: 'For individual builders shipping daily with hosted agents.',
+    monthlyPrice: '$9/mo',
+    monthlyDetail: 'USD, billed monthly (or $7/mo billed annually at $84/yr)',
+    annualPrice: '$7/mo',
+    annualDetail: 'USD, billed annually ($84/yr)',
     highlights: [
-      'Expanded portfolio element and storage limits',
-      'Higher concurrent MCP session limits',
-      'Monthly AI supervision credits',
+      '500 portfolio elements',
+      '1 GB hosted storage',
+      '5 concurrent MCP sessions',
+      '30-day session & audit logs',
+      'Deterministic Gatekeeper included (unlimited)',
     ],
   },
-  {
+  team: {
     id: 'team',
     name: 'Team',
-    tagline: 'For engineering teams sharing policies and supervision workflows.',
+    tagline: 'For engineering teams sharing policies and workflows.',
+    monthlyPrice: null,
+    monthlyDetail: 'Multi-user plan',
+    annualPrice: null,
+    annualDetail: 'Multi-user plan',
     highlights: [
       'Team-scale element, storage, and session quotas',
       'Extended session and audit retention window',
-      'Expanded monthly AI supervision credits',
+      'Shared team policy administration',
     ],
   },
-  {
+  business: {
     id: 'business',
     name: 'Business',
     tagline: 'For organizations running production MCP fleets at scale.',
+    monthlyPrice: null,
+    monthlyDetail: 'Organization plan',
+    annualPrice: null,
+    annualDetail: 'Organization plan',
     highlights: [
       'Maximum hosted quotas and retention',
-      'High-volume AI supervision credits',
+      'Organization-wide governance controls',
       'Priority hosted adapter capacity',
     ],
   },
-]);
+  enterprise: {
+    id: 'enterprise',
+    name: 'Enterprise',
+    tagline: 'Custom hosted deployment, quotas, and support agreement.',
+    monthlyPrice: null,
+    monthlyDetail: 'Custom agreement',
+    annualPrice: null,
+    annualDetail: 'Custom agreement',
+    highlights: [
+      'Custom element, storage, and session quotas',
+      'Custom audit retention and compliance controls',
+      'Dedicated deployment and support options',
+    ],
+  },
+});
+
+const DAY_ONE_CHECKOUT_PLANS = Object.freeze(['pro']);
+const PAID_CHECKOUT_PLAN_IDS = Object.freeze(['pro', 'team', 'business']);
 
 const TIER_LABELS = Object.freeze({
   free: 'Free',
@@ -466,17 +513,60 @@ function renderPolicyAndPromo(billing) {
     </div>`;
 }
 
+function resolveEnabledCheckoutPlans(billing) {
+  if (Array.isArray(billing?.availablePlans)) {
+    return billing.availablePlans.filter(id => PAID_CHECKOUT_PLAN_IDS.includes(id));
+  }
+  return [...DAY_ONE_CHECKOUT_PLANS];
+}
+
+function renderPlanPrice(plan, interval) {
+  const price = interval === 'year' ? plan.annualPrice : plan.monthlyPrice;
+  const detail = interval === 'year' ? plan.annualDetail : plan.monthlyDetail;
+  if (!price && !detail) return '';
+  return `
+    <p class="billing-plan-price" data-plan-price="${escapeHtml(plan.id)}">
+      ${price ? `<strong>${escapeHtml(price)}</strong>` : ''}
+      ${detail ? `<span class="billing-plan-price-sub">${escapeHtml(detail)}</span>` : ''}
+    </p>`;
+}
+
+function renderPlanAction(plan, { isCurrent, canCheckout, checkoutAvailable, effectiveTier }) {
+  if (isCurrent) {
+    return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
+  }
+  if (plan.id === 'free') {
+    return '<p class="billing-note">Manage downgrades anytime via Manage Billing &amp; Invoices.</p>';
+  }
+  if (!canCheckout) {
+    return '<button class="btn btn-ghost" type="button" disabled>Coming soon</button>';
+  }
+  return `
+    <button class="btn btn-primary" type="button" data-checkout-plan="${escapeHtml(plan.id)}"${!checkoutAvailable ? ' disabled' : ''}>
+      ${effectiveTier === 'free' ? `Upgrade to ${escapeHtml(plan.name)}` : `Switch to ${escapeHtml(plan.name)}`}
+    </button>`;
+}
+
 function renderUpgradePlans(billing, interval) {
   const effectiveTier = billing?.effectiveTier || 'free';
   const checkoutAvailable = billing?.checkoutAvailable === true;
+  const enabledCheckoutPlans = resolveEnabledCheckoutPlans(billing);
+  const visiblePlanIds = ['free', 'pro'];
+  for (const planId of enabledCheckoutPlans) {
+    if (!visiblePlanIds.includes(planId)) visiblePlanIds.push(planId);
+  }
+  if (PLAN_CATALOG[effectiveTier] && !visiblePlanIds.includes(effectiveTier)) {
+    visiblePlanIds.push(effectiveTier);
+  }
+  const hasUnlaunchedMultiUserPlans = !enabledCheckoutPlans.includes('team') || !enabledCheckoutPlans.includes('business');
 
   return `
     <section class="billing-card" aria-labelledby="billing-plans-heading">
       <div class="billing-card-head">
         <div>
-          <h3 id="billing-plans-heading">Upgrade or Switch Plan</h3>
+          <h3 id="billing-plans-heading">Plans &amp; Upgrades</h3>
           <p class="billing-note">${checkoutAvailable
-            ? 'Select a billing interval and plan to continue to hosted checkout.'
+            ? 'Review pricing and select a billing interval before continuing to hosted checkout.'
             : 'Self-serve checkout is not configured for this deployment.'}</p>
         </div>
         <div class="billing-interval-toggle" role="group" aria-label="Billing interval">
@@ -485,25 +575,29 @@ function renderUpgradePlans(billing, interval) {
         </div>
       </div>
       <div class="billing-plans-grid">
-        ${UPGRADE_PLANS.map(plan => {
+        ${visiblePlanIds.map(planId => {
+          const plan = PLAN_CATALOG[planId];
           const isCurrent = effectiveTier === plan.id;
+          const canCheckout = enabledCheckoutPlans.includes(plan.id);
           return `
             <article class="billing-plan-card${isCurrent ? ' billing-plan-card--current' : ''}" data-billing-plan="${escapeHtml(plan.id)}">
               <div>
                 <h4>${escapeHtml(plan.name)}</h4>
+                ${renderPlanPrice(plan, interval)}
                 <p class="billing-note">${escapeHtml(plan.tagline)}</p>
                 <ul class="billing-plan-list">
                   ${plan.highlights.map(item => `<li>${escapeHtml(item)}</li>`).join('')}
                 </ul>
               </div>
               <div>
-                <button class="btn ${isCurrent ? 'btn-ghost' : 'btn-primary'}" type="button" data-checkout-plan="${escapeHtml(plan.id)}"${!checkoutAvailable || isCurrent ? ' disabled' : ''}>
-                  ${isCurrent ? 'Current plan' : (effectiveTier === 'free' ? `Upgrade to ${escapeHtml(plan.name)}` : `Switch to ${escapeHtml(plan.name)}`)}
-                </button>
+                ${renderPlanAction(plan, { isCurrent, canCheckout, checkoutAvailable, effectiveTier })}
               </div>
             </article>`;
         }).join('')}
       </div>
+      ${hasUnlaunchedMultiUserPlans
+        ? '<p class="billing-note billing-plans-coming-soon" id="billing-plans-coming-soon">Team and Business multi-user plans are coming soon.</p>'
+        : ''}
       <div class="billing-feedback" id="billing-checkout-feedback" aria-live="polite"></div>
     </section>`;
 }

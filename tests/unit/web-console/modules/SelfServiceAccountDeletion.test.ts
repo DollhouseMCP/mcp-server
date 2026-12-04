@@ -8,6 +8,7 @@ import {
   registerUserScopedPurgeHook,
   unregisterUserScopedPurgeHook,
 } from '../../../../src/database/userDataPurge.js';
+import { accountAllowlistEntries, authAccounts } from '../../../../src/database/schema/index.js';
 import type { DrizzleTx } from '../../../../src/database/db-utils.js';
 import { createSelfServiceModule } from '../../../../src/web-console/modules/self-service/SelfServiceModule.js';
 import { InMemoryConsoleAccountAdminStore } from '../../../../src/web-console/stores/InMemoryConsoleAccountAdminStore.js';
@@ -415,6 +416,51 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
     expect(projected).toEqual(result.body);
   });
 
+  it('counts StripeClient canceledSubscriptionIds arrays accurately in response and audit metadata', async () => {
+    const accountAdminStore = new InMemoryConsoleAccountAdminStore([principalFixture()]);
+    const softDeleteSpy = jest.spyOn(accountAdminStore, 'softDeletePrincipal');
+    const auditEvents: DurableAuditEvent[] = [];
+    const securityAuditSink: AuditSink = {
+      write: async event => { auditEvents.push(event); },
+    };
+    const cancelActiveSubscriptions = jest.fn(async (userId: string) => {
+      expect(userId).toBe(USER_ID);
+      return { canceledSubscriptionIds: ['sub_1', 'sub_2'] };
+    });
+
+    const module = createSelfServiceModule({
+      accountAdminStore,
+      userConfigStore: new InMemoryUserConfigStore(),
+      securityAuditSink,
+      cancelActiveSubscriptions,
+      now: () => NOW,
+    });
+    const route = findDeleteRoute(module.routes);
+
+    const result = await route.handler(authenticatedRequest({ confirm: 'DELETE' }));
+
+    expect(result).toMatchObject({
+      status: 200,
+      body: {
+        deleted: true,
+        subscriptions_cancelled: 2,
+      },
+    });
+    expect(softDeleteSpy).toHaveBeenCalledWith({
+      userId: USER_ID,
+      deletedAt: NOW,
+      createAllowlistDenyTombstone: false,
+    });
+    expect(auditEvents).toEqual([
+      expect.objectContaining({
+        eventType: 'account.self_deleted',
+        metadata: expect.objectContaining({
+          subscriptionsCancelled: 2,
+        }),
+      }),
+    ]);
+  });
+
   it('fails closed (503) if subscription cancellation throws, leaving users.deleted_at unset and credentials active', async () => {
     const accountAdminStore = new InMemoryConsoleAccountAdminStore([principalFixture()]);
     const sessionStore = new InMemoryConsoleSessionStore();
@@ -607,9 +653,11 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
     });
   });
 
-  it('softDeleteConsolePrincipalWithTx serializes timestamps as ISO strings in SQL fragments, enforces atomic last-admin guard, and invokes user-scoped purge hooks', async () => {
+  it('softDeleteConsolePrincipalWithTx serializes timestamps as ISO strings in SQL fragments, enforces atomic last-admin guard, invokes user-scoped purge hooks, and writes zero plaintext PII allowlist tombstones', async () => {
     const executedSqlStrings: string[] = [];
     const deletedTables: unknown[] = [];
+    const insertedTables: Array<{ readonly table: unknown; readonly values: unknown }> = [];
+    const updatedTables: unknown[] = [];
     let capturedSetPayload: Record<string, unknown> | null = null;
     const purgeHookSpy = jest.fn(async (_tx: DrizzleTx, userId: string) => {
       expect(userId).toBe(USER_ID);
@@ -631,7 +679,11 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       }
     };
 
-    const createFakeTx = (target: Record<string, unknown>, liveAdminRows: Array<{ id: string }>) => {
+    const createFakeTx = (
+      target: Record<string, unknown>,
+      liveAdminRows: Array<{ id: string }>,
+      linkedAccounts: readonly Record<string, unknown>[] = [],
+    ) => {
       let executeIndex = 0;
       const tx = {
         execute: jest.fn(async (query: unknown) => {
@@ -644,8 +696,8 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
           return [];
         }),
         select: jest.fn(() => ({
-          from: () => ({
-            where: () => Promise.resolve([]),
+          from: (table: unknown) => ({
+            where: () => Promise.resolve(table === authAccounts ? linkedAccounts : []),
           }),
         })),
         delete: jest.fn((table: unknown) => {
@@ -654,14 +706,18 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
             where: () => Promise.resolve([]),
           };
         }),
-        insert: jest.fn(() => ({
-          values: () => ({
-            onConflictDoUpdate: () => Promise.resolve([]),
-            onConflictDoNothing: () => Promise.resolve([]),
-          }),
+        insert: jest.fn((table: unknown) => ({
+          values: (values: unknown) => {
+            insertedTables.push({ table, values });
+            return {
+              onConflictDoUpdate: () => Promise.resolve([]),
+              onConflictDoNothing: () => Promise.resolve([]),
+            };
+          },
         })),
-        update: jest.fn(() => ({
+        update: jest.fn((table: unknown) => ({
           set: (payload: Record<string, unknown>) => {
+            updatedTables.push(table);
             capturedSetPayload = payload;
             inspectSqlParams(payload.disabledAt);
             return {
@@ -685,13 +741,23 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
     expect(deletedTables).toHaveLength(0);
 
     // 2. Ordinary user soft-delete runs registered purge hooks (including #3386 billing hook),
-    // purges user-scoped tables, scrubs PII, and serializes timestamp in SQL fragment without raw Date.
+    // purges user-scoped tables, scrubs PII, leaves ZERO plaintext email/github_id/github_username
+    // tombstones in account_allowlist_entries, and serializes timestamp in SQL fragment without raw Date.
     expect(getRegisteredUserScopedPurgeHooks()).toContain('billing');
     registerUserScopedPurgeHook('test-self-delete-probe', purgeHookSpy);
     try {
       const okTx = createFakeTx(
         { id: USER_ID, email: 'alice@example.test', disabled_at: null, is_account_admin: false },
         [],
+        [
+          {
+            sub: PRIMARY_SUB,
+            provider: 'github',
+            externalSub: '98765',
+            email: 'alice@example.test',
+            rawProfile: { user: { login: 'alice-gh' } },
+          },
+        ],
       );
       const outcome = await softDeleteConsolePrincipalWithTx(okTx, { userId: USER_ID, deletedAt: NOW });
       expect(outcome).toEqual({
@@ -701,6 +767,11 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete)', () =>
       });
       expect(purgeHookSpy).toHaveBeenCalledTimes(1);
       expect(deletedTables.length).toBeGreaterThan(10);
+      // GDPR Art. 17: self-serve deletion deletes matching allowlist entries and NEVER inserts/updates
+      // plaintext email/github_id/github_username deny tombstones in account_allowlist_entries.
+      expect(deletedTables).toContain(accountAllowlistEntries);
+      expect(insertedTables.filter(entry => entry.table === accountAllowlistEntries)).toEqual([]);
+      expect(updatedTables).not.toContain(accountAllowlistEntries);
       expect(capturedSetPayload).toMatchObject({
         username: `deleted-${USER_ID}`,
         email: null,

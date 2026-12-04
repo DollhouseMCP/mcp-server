@@ -285,6 +285,9 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
       throw new WouldOrphanAccountsAdminError();
     }
     const deletedAt = new Date(input.deletedAt);
+    // Parity with PostgresConsoleAccountAdminStore.softDeletePrincipal: scrub all
+    // PII on the principal and linked identities without creating plaintext
+    // allowlist deny tombstones (GDPR Art. 17 self-serve erasure).
     const updated: ConsolePrincipalSummary = {
       ...principal,
       primarySub: null,

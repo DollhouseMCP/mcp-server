@@ -330,6 +330,69 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('#billing-promo-feedback')?.textContent).toContain('Team access granted');
   });
 
+  it('renders Day-1 Free Hosted and Pro cards with USD pricing, omits Pro AI supervision credits, and hides unlaunched Team/Business upgrade buttons', async () => {
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ effectiveTier: 'free' }) });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn() });
+
+    // Free Hosted card
+    const freeCard = panel.querySelector('[data-billing-plan="free"]')!;
+    expect(freeCard).not.toBeNull();
+    expect(freeCard.textContent).toContain('Free Hosted');
+    expect(freeCard.textContent).toContain('$0');
+    expect(freeCard.textContent).toContain('50 portfolio elements');
+    expect(freeCard.textContent).toContain('50 MB hosted storage');
+    expect(freeCard.textContent).toContain('2 concurrent MCP sessions');
+    expect(freeCard.textContent).toContain('7-day session & audit logs');
+    expect(freeCard.textContent).toContain('Zero AI/LLM calls');
+    expect(freeCard.textContent).toContain('Current plan');
+
+    // Pro card — monthly default USD price & Day-1 limits, NO supervision credits claim
+    const proCardMonthly = panel.querySelector('[data-billing-plan="pro"]')!;
+    expect(proCardMonthly).not.toBeNull();
+    expect(proCardMonthly.querySelector('[data-plan-price="pro"]')?.textContent).toContain('$9/mo');
+    expect(proCardMonthly.querySelector('[data-plan-price="pro"]')?.textContent).toContain('$7/mo billed annually at $84/yr');
+    expect(proCardMonthly.textContent).toContain('500 portfolio elements');
+    expect(proCardMonthly.textContent).toContain('1 GB hosted storage');
+    expect(proCardMonthly.textContent).toContain('5 concurrent MCP sessions');
+    expect(proCardMonthly.textContent).toContain('30-day session & audit logs');
+    expect(proCardMonthly.textContent?.toLowerCase()).not.toContain('supervision credits');
+    expect(panel.querySelector('[data-checkout-plan="pro"]')).not.toBeNull();
+
+    // Unlaunched Team & Business plans have NO live upgrade buttons on Day 1
+    expect(panel.querySelector('[data-billing-plan="team"]')).toBeNull();
+    expect(panel.querySelector('[data-billing-plan="business"]')).toBeNull();
+    expect(panel.querySelector('[data-checkout-plan="team"]')).toBeNull();
+    expect(panel.querySelector('[data-checkout-plan="business"]')).toBeNull();
+    expect(panel.querySelector('#billing-plans-coming-soon')?.textContent).toContain('Team and Business multi-user plans are coming soon.');
+
+    // Switching to Annual shows $7/mo billed annually ($84/yr) before Stripe Checkout redirect
+    panel.querySelector<HTMLButtonElement>('[data-billing-interval="year"]')!.click();
+    const proPriceAnnual = panel.querySelector('[data-plan-price="pro"]')?.textContent || '';
+    expect(proPriceAnnual).toContain('$7/mo');
+    expect(proPriceAnnual).toContain('$84/yr');
+  });
+
+  it('renders gracefully when a user is already on Team, Business, or Enterprise without exposing unlaunched upgrade buttons', async () => {
+    for (const [tier, expectedLabel] of [
+      ['team', 'Team'],
+      ['business', 'Business'],
+      ['enterprise', 'Enterprise'],
+    ] as const) {
+      get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ effectiveTier: tier }) });
+      const panel = document.querySelector<HTMLElement>('#panel')!;
+      await billingUi.init(panel, { toast: jest.fn() });
+
+      expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe(expectedLabel);
+      const currentCard = panel.querySelector(`[data-billing-plan="${tier}"]`);
+      expect(currentCard).not.toBeNull();
+      expect(currentCard?.classList.contains('billing-plan-card--current')).toBe(true);
+      expect(currentCard?.textContent).toContain('Current plan');
+      expect(panel.querySelector('[data-checkout-plan="team"]')).toBeNull();
+      expect(panel.querySelector('[data-checkout-plan="business"]')).toBeNull();
+    }
+  });
+
   it('starts checkout and billing portal sessions and rejects unsafe redirect URLs', async () => {
     const navigateTo = jest.fn();
     const toast = jest.fn();
@@ -337,18 +400,20 @@ describe('Billing & Plan UI', () => {
     const panel = document.querySelector<HTMLElement>('#panel')!;
     await billingUi.init(panel, { toast, navigateTo });
 
-    // Switch interval to annual
+    // Switch interval to annual and verify price is shown before redirecting to checkout
     panel.querySelector<HTMLButtonElement>('[data-billing-interval="year"]')!.click();
+    expect(panel.querySelector('[data-plan-price="pro"]')?.textContent).toContain('$7/mo');
+    expect(panel.querySelector('[data-plan-price="pro"]')?.textContent).toContain('$84/yr');
     post.mockResolvedValueOnce({
       status: 200,
       body: { url: 'https://checkout.stripe.com/c/pay/cs_test_123', sessionId: 'cs_test_123' },
     });
-    panel.querySelector<HTMLButtonElement>('[data-checkout-plan="team"]')!.click();
+    panel.querySelector<HTMLButtonElement>('[data-checkout-plan="pro"]')!.click();
     await flushMicrotasks();
 
     expect(post).toHaveBeenCalledWith('/me/billing/checkout', {
       body: {
-        plan: 'team',
+        plan: 'pro',
         interval: 'year',
         modules: ['dollhouse'],
         successUrl: '/ui/?tab=billing&checkout=success',

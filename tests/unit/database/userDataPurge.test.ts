@@ -311,6 +311,29 @@ describe('purgeNonCascadeUserIdentity', () => {
     expect(deletes.filter(d => d.table === authKv)).toHaveLength(4);
   });
 
+  it('deletes matching account_allowlist_entries and writes zero plaintext PII tombstones when createAllowlistDenyTombstone is false (GDPR Art. 17 self-serve erasure)', async () => {
+    const { tx, deletes, updates, inserts } = captureTx();
+
+    await purgeNonCascadeUserIdentity(tx, {
+      subs: ['sub-1'],
+      emails: ['alice@example.test'],
+      githubIds: ['42'],
+      githubLogins: ['octo'],
+      accountAllowlistIdentities: [
+        { kind: 'email', normalizedValue: 'alice@example.test' },
+        { kind: 'github_id', normalizedValue: '42' },
+        { kind: 'github_username', normalizedValue: 'octo' },
+      ],
+    }, USER_ID, DELETED_AT, { createAllowlistDenyTombstone: false });
+
+    expect(inserts).toEqual([]);
+    expect(updates).toEqual([]);
+    expect(deletes.filter(d => d.table === accountAllowlistEntries)).toHaveLength(1);
+    expect(deletes.filter(d => d.table === authAllowlist)).toHaveLength(1);
+    expect(deletes.filter(d => d.table === authIdentityEvents)).toHaveLength(1);
+    expect(deletes.filter(d => d.table === authKv)).toHaveLength(2);
+  });
+
   it('deletes nothing when the account has no resolvable identity', async () => {
     const { tx, deletes, updates, inserts, executes } = captureTx();
     await purgeNonCascadeUserIdentity(
