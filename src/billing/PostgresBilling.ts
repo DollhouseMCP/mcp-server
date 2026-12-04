@@ -8,7 +8,7 @@ import { withSystemContext } from '../database/admin.js';
 import { users } from '../database/schema/users.js';
 import { organizations, billingCustomers, subscriptions, subscriptionItems, entitlements,
   moduleEntitlements, promoRedemptions, adminComps, promoCodes } from '../database/schema/billing.js';
-import { catalogDigest, deriveSnapshot, principalKey, TIERS, MODULES,
+import { catalogDigest, deriveSnapshot, principalKey, snapshotExpired, TIERS, MODULES,
   type Principal, type Grant, type PlanCatalog, type ModuleSnapshot, type Snapshot, type Tier, type Module } from './model.js';
 
 export function principalWhere(table: { userId: AnyPgColumn; orgId: AnyPgColumn }, p: Principal) {
@@ -32,6 +32,9 @@ function moduleRows(rows: typeof moduleEntitlements.$inferSelect[]): ModuleSnaps
   return rows.map(row => ({ module: row.module as Module, status: row.status as ModuleSnapshot['status'],
     sourceType: row.sourceType as ModuleSnapshot['sourceType'], sourceRef: row.sourceRef,
     grantedTier: row.grantedTier as Tier, activeUntil: row.activeUntil, graceUntil: row.graceUntil }));
+}
+function sortModuleRows(rows: readonly ModuleSnapshot[]): ModuleSnapshot[] {
+  return [...rows].sort((a, b) => MODULES.indexOf(a.module) - MODULES.indexOf(b.module));
 }
 function snapshotValue(row: typeof entitlements.$inferSelect, modules: ModuleSnapshot[]): Snapshot {
   return { effectiveTier: row.effectiveTier as Tier, maxElements: row.maxElements, maxStorageBytes: row.maxStorageBytes,
@@ -61,36 +64,38 @@ export class PostgresBilling {
   }
 
   async reconcile(principal: Principal, now = new Date()): Promise<Snapshot & { authzVersion: number }> {
-    return withSystemContext(this.db, async tx => {
-      await lockBillingPrincipal(tx, principal);
-      const [old] = await tx.select().from(entitlements).where(principalWhere(entitlements, principal));
-      const previous = old ? moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, old.id))) : [];
-      const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, principal));
-      const grants = await this.grants(tx, principal, customer?.id, now);
-      const budget = customer ? {
-        overLimitPolicy: customer.overLimitPolicy as Snapshot['overLimitPolicy'],
-        monthlySpendCapCents: customer.monthlySpendCapCents,
-        monthlySpendCapCurrency: customer.monthlySpendCapCurrency,
-      } : undefined;
-      const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
-      const { modules, ...fields } = next;
-      // Stable module ordering and exact date serialization make repeated reconciliation a no-op.
-      const orderedPrevious = [...previous];
-      orderedPrevious.sort((a,b) => MODULES.indexOf(a.module)-MODULES.indexOf(b.module));
-      const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, orderedPrevious), next);
-      if (unchanged) return { ...next, authzVersion: old.authzVersion };
-      const version = old ? old.authzVersion + 1 : 1;
-      const [saved] = old
-        ? await tx.update(entitlements).set({ ...fields, dirty: false, reconciledAt: now, authzVersion: version }).where(eq(entitlements.id, old.id)).returning()
-        : await tx.insert(entitlements).values({ ...principal, ...fields, dirty: false, reconciledAt: now }).returning();
-      await modules.reduce<Promise<void>>(async (previousWrite, module) => {
-        await previousWrite;
-        await tx.insert(moduleEntitlements).values({ entitlementId: saved.id, ...module }).onConflictDoUpdate({
-          target: [moduleEntitlements.entitlementId, moduleEntitlements.module], set: module,
-        });
-      }, Promise.resolve());
-      return { ...next, authzVersion: version };
-    });
+    return withSystemContext(this.db, tx => this.reconcileWithTx(tx, principal, now));
+  }
+
+  /** Transaction-scoped reconciliation for atomic composition inside webhook/policy transactions. */
+  async reconcileWithTx(tx: DrizzleTx, principal: Principal, now = new Date()): Promise<Snapshot & { authzVersion: number }> {
+    await lockBillingPrincipal(tx, principal);
+    const [old] = await tx.select().from(entitlements).where(principalWhere(entitlements, principal));
+    const previous = old ? moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, old.id))) : [];
+    const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, principal));
+    const grants = await this.grants(tx, principal, customer?.id, now);
+    const budget = customer ? {
+      overLimitPolicy: customer.overLimitPolicy as Snapshot['overLimitPolicy'],
+      monthlySpendCapCents: customer.monthlySpendCapCents,
+      monthlySpendCapCurrency: customer.monthlySpendCapCurrency,
+    } : undefined;
+    const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
+    const { modules, ...fields } = next;
+    // Stable module ordering and exact date serialization make repeated reconciliation a no-op.
+    const orderedPrevious = sortModuleRows(previous);
+    const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, orderedPrevious), next);
+    if (unchanged) return { ...next, authzVersion: old.authzVersion };
+    const version = old ? old.authzVersion + 1 : 1;
+    const [saved] = old
+      ? await tx.update(entitlements).set({ ...fields, dirty: false, reconciledAt: now, authzVersion: version }).where(eq(entitlements.id, old.id)).returning()
+      : await tx.insert(entitlements).values({ ...principal, ...fields, dirty: false, reconciledAt: now }).returning();
+    await modules.reduce<Promise<void>>(async (previousWrite, module) => {
+      await previousWrite;
+      await tx.insert(moduleEntitlements).values({ entitlementId: saved.id, ...module }).onConflictDoUpdate({
+        target: [moduleEntitlements.entitlementId, moduleEntitlements.module], set: module,
+      });
+    }, Promise.resolve());
+    return { ...next, authzVersion: version };
   }
 
   private async grants(tx: DrizzleTx, p: Principal, customerId: string | undefined, now: Date): Promise<Grant[]> {
@@ -124,8 +129,32 @@ export class PostgresBilling {
     return withSystemContext(this.db, async tx => {
       const [row] = await tx.select().from(entitlements).where(principalWhere(entitlements, p)).for('share');
       if (!row || row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) return null;
-      const modules = moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id)));
+      const modules = sortModuleRows(
+        moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id))),
+      );
       return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
+    });
+  }
+
+  /**
+   * Read the persisted entitlement snapshot without acquiring `lockBillingPrincipal` or writing.
+   * Returns `null` when the snapshot is missing, dirty, built from a different policy catalog,
+   * incomplete, or has an expired grant/grace window requiring reconciliation.
+   */
+  async readFreshSnapshot(p: Principal, now = new Date()): Promise<Snapshot | null> {
+    principalKey(p);
+    return withSystemContext(this.db, async tx => {
+      // One joined statement reads entitlement + module rows from a single MVCC snapshot,
+      // so a concurrent `reconcile` commit can never produce a torn read. No lock taken.
+      const joined = await tx.select({ entitlement: entitlements, module: moduleEntitlements })
+        .from(entitlements)
+        .innerJoin(moduleEntitlements, eq(moduleEntitlements.entitlementId, entitlements.id))
+        .where(principalWhere(entitlements, p));
+      const row = joined[0]?.entitlement;
+      if (!row || row.dirty || row.policyDigest !== this.policyDigest) return null;
+      const modules = sortModuleRows(moduleRows(joined.map(j => j.module)));
+      if (modules.length !== MODULES.length || snapshotExpired(modules, now)) return null;
+      return snapshotValue(row, modules);
     });
   }
 }

@@ -26,6 +26,10 @@ export interface AccountAdminDeletionServiceOptions {
   readonly transactionRunner: IAccountAdminMutationTransactionRunner;
   readonly runtimeTerminationService?: AccountAdminRuntimeTerminationService | null;
   readonly integrationStore?: IUserIntegrationStore | null;
+  /** Optional billing hook to cancel active Stripe subscriptions before destructive deletion (fail-closed). */
+  readonly cancelActiveSubscriptionsForUser?: (
+    userId: string,
+  ) => Promise<{ readonly canceledSubscriptionIds: readonly string[] }>;
   readonly now?: () => Date;
 }
 
@@ -54,72 +58,192 @@ export class AccountAdminDeletionService {
     const actor = requireConsoleAuthentication(req);
     const occurredAt = this.now();
 
-    const before = await this.options.accountAdminStore.findPrincipal(userId);
-    if (!before) {
-      await this.writeAttemptAudit(req, route, 'failed', 'not_found', userId, {});
-      return problem(404, 'not_found', 'Not found', 'User principal was not found.');
-    }
-    if (userId === actor.userId) {
-      await this.writeAttemptAudit(req, route, 'rejected', 'cannot_delete_self', userId, {});
-      return problem(422, 'cannot_delete_self', 'Validation failed', 'You cannot delete the account you are signed in as.');
-    }
-    if (!this.options.oauthGrantRevocationService) {
-      await this.writeAttemptAudit(req, route, 'failed', 'service_unavailable', userId, {
-        dependency: 'oauth_grant_revocation',
-      });
-      return problem(503, 'service_unavailable', 'Service unavailable', 'OAuth grant revocation service is unavailable.');
-    }
-    const targetIsAccountsAdmin = before.roles.includes('admin') || before.roles.includes('account_admin');
-    if (targetIsAccountsAdmin && await this.options.accountAdminStore.countEnabledAccountsAdmins() <= 1) {
-      await this.writeAttemptAudit(req, route, 'rejected', 'would_orphan_accounts_admin', userId, {});
-      return problem(
-        422,
-        'would_orphan_accounts_admin',
-        'Validation failed',
-        'Deleting this principal would leave zero enabled account administrators.',
-      );
-    }
-    try {
-      await this.options.memoryDeletionBoundary?.checkBeforeAuthMutation(userId);
-    } catch (cause) {
-      // A failed refusal audit must not replace the original check/transport cause.
-      try { await this.writeAttemptAudit(req, route, this.memoryDeletionAuditResult(cause), 'memory_deletion_unavailable', userId, {}); }
-      catch { throw cause; }
-      if (!(cause instanceof DatabaseMemoryLegacyPermissionError)) throw cause;
-      return problem(409, 'memory_deletion_unavailable', 'Conflict', 'Account deletion is unavailable for this memory storage mode.');
-    }
+    const precondition = await this.validateDeletionPreconditions(req, route, userId, actor.userId);
+    if (!precondition.ok) return precondition.blockedResult;
+
+    const memoryBoundaryError = await this.checkMemoryDeletionBoundary(req, route, userId);
+    if (memoryBoundaryError) return memoryBoundaryError;
+
     const cleanupPreparation = await this.prepareIntegrationCredentialDeletion(req, route, userId);
     if (cleanupPreparation.blockedResult) return cleanupPreparation.blockedResult;
     const cleanupOverrideApplied = cleanupPreparation.overrideApplied;
 
+    const context: PrincipalDeletionContext = {
+      req,
+      route,
+      userId,
+      actorUserId: actor.userId,
+      occurredAt,
+      cleanupOverrideApplied,
+    };
+
+    const billingError = await this.cancelBillingSubscriptionsBeforeDeletion(context);
+    if (billingError) return billingError;
+
+    const revocation = await this.revokePrincipalCredentials(
+      context,
+      precondition.oauthGrantRevocationService,
+    );
+    if (!revocation.ok) return revocation.blockedResult;
+
+    const deletion = await this.executeDeletionTransaction(context);
+    if (!deletion.ok) return deletion.blockedResult;
+
+    return this.buildDeletionResult(
+      userId,
+      occurredAt,
+      deletion.outcome,
+      revocation.browserSessionsRevoked,
+      revocation.oauthGrantsRevoked,
+      revocation.runtimeSummary,
+    );
+  }
+
+  private async validateDeletionPreconditions(
+    req: ConsoleRequest,
+    route: ConsoleRouteDefinition,
+    userId: string,
+    actorUserId: string,
+  ): Promise<
+    | { readonly ok: true; readonly oauthGrantRevocationService: IOAuthGrantRevocationService }
+    | { readonly ok: false; readonly blockedResult: ConsoleHandlerResult }
+  > {
+    const before = await this.options.accountAdminStore.findPrincipal(userId);
+    if (!before) {
+      await this.writeAttemptAudit(req, route, 'failed', 'not_found', userId, {});
+      return { ok: false, blockedResult: problem(404, 'not_found', 'Not found', 'User principal was not found.') };
+    }
+    if (userId === actorUserId) {
+      await this.writeAttemptAudit(req, route, 'rejected', 'cannot_delete_self', userId, {});
+      return {
+        ok: false,
+        blockedResult: problem(422, 'cannot_delete_self', 'Validation failed', 'You cannot delete the account you are signed in as.'),
+      };
+    }
+    const oauthGrantRevocationService = this.options.oauthGrantRevocationService;
+    if (!oauthGrantRevocationService) {
+      await this.writeAttemptAudit(req, route, 'failed', 'service_unavailable', userId, {
+        dependency: 'oauth_grant_revocation',
+      });
+      return {
+        ok: false,
+        blockedResult: problem(503, 'service_unavailable', 'Service unavailable', 'OAuth grant revocation service is unavailable.'),
+      };
+    }
+    const targetIsAccountsAdmin = before.roles.includes('admin') || before.roles.includes('account_admin');
+    if (targetIsAccountsAdmin && await this.options.accountAdminStore.countEnabledAccountsAdmins() <= 1) {
+      await this.writeAttemptAudit(req, route, 'rejected', 'would_orphan_accounts_admin', userId, {});
+      return {
+        ok: false,
+        blockedResult: problem(
+          422,
+          'would_orphan_accounts_admin',
+          'Validation failed',
+          'Deleting this principal would leave zero enabled account administrators.',
+        ),
+      };
+    }
+    return { ok: true, oauthGrantRevocationService };
+  }
+
+  private async checkMemoryDeletionBoundary(
+    req: ConsoleRequest,
+    route: ConsoleRouteDefinition,
+    userId: string,
+  ): Promise<ConsoleHandlerResult | null> {
+    try {
+      await this.options.memoryDeletionBoundary?.checkBeforeAuthMutation(userId);
+      return null;
+    } catch (cause) {
+      // A failed refusal audit must not replace the original check/transport cause.
+      try {
+        await this.writeAttemptAudit(req, route, this.memoryDeletionAuditResult(cause), 'memory_deletion_unavailable', userId, {});
+      } catch {
+        throw cause;
+      }
+      if (!(cause instanceof DatabaseMemoryLegacyPermissionError)) throw cause;
+      return problem(409, 'memory_deletion_unavailable', 'Conflict', 'Account deletion is unavailable for this memory storage mode.');
+    }
+  }
+
+  private async cancelBillingSubscriptionsBeforeDeletion(
+    context: PrincipalDeletionContext,
+  ): Promise<ConsoleHandlerResult | null> {
+    // Cancel active Stripe subscriptions BEFORE revoking credentials or deleting
+    // the billing customer row. Fail closed so an active paying subscription is
+    // never orphaned if Stripe cancellation fails or Stripe is unavailable.
+    if (!this.options.cancelActiveSubscriptionsForUser) {
+      return null;
+    }
+    try {
+      await this.options.cancelActiveSubscriptionsForUser(context.userId);
+      return null;
+    } catch {
+      await this.writeAttemptAudit(context.req, context.route, 'failed', 'billing_cancellation_failed', context.userId, {
+        phase: 'pre_delete_billing_cancellation',
+        ...cleanupOverrideAuditArgs(context.cleanupOverrideApplied),
+      });
+      return problem(
+        503,
+        'billing_cancellation_failed',
+        'Service unavailable',
+        'Active billing subscriptions could not be canceled before deleting the account.',
+      );
+    }
+  }
+
+  private async revokePrincipalCredentials(
+    context: PrincipalDeletionContext,
+    oauthGrantRevocationService: IOAuthGrantRevocationService,
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly browserSessionsRevoked: number;
+        readonly oauthGrantsRevoked: number;
+        readonly runtimeSummary: AccountRuntimeTerminationSummary;
+      }
+    | { readonly ok: false; readonly blockedResult: ConsoleHandlerResult }
+  > {
     // Revoke sessions/grants/runtime BEFORE removing the identity: grant
     // revocation resolves the user's auth_accounts subjects, which the delete
     // then removes. A failure here aborts before any destructive write.
-    let browserSessionsRevoked = 0;
-    let oauthGrantsRevoked = 0;
-    let runtimeSummary: AccountRuntimeTerminationSummary;
     try {
-      browserSessionsRevoked = await this.options.sessionStore.revokeForUser(userId, occurredAt);
-      const oauthSummary = await this.options.oauthGrantRevocationService.revokePrincipalGrants({
-        userId,
-        revokedAt: occurredAt,
+      const browserSessionsRevoked = await this.options.sessionStore.revokeForUser(context.userId, context.occurredAt);
+      const oauthSummary = await oauthGrantRevocationService.revokePrincipalGrants({
+        userId: context.userId,
+        revokedAt: context.occurredAt,
       });
-      oauthGrantsRevoked = oauthSummary.oauthGrantFamiliesRevoked;
-      runtimeSummary = await this.terminateRuntimeSessions(userId, actor.userId);
+      const runtimeSummary = await this.terminateRuntimeSessions(context.userId, context.actorUserId);
+      return {
+        ok: true,
+        browserSessionsRevoked,
+        oauthGrantsRevoked: oauthSummary.oauthGrantFamiliesRevoked,
+        runtimeSummary,
+      };
     } catch {
-      await this.writeAttemptAudit(req, route, 'failed', 'service_unavailable', userId, {
+      await this.writeAttemptAudit(context.req, context.route, 'failed', 'service_unavailable', context.userId, {
         phase: 'pre_delete_revocation',
-        ...cleanupOverrideAuditArgs(cleanupOverrideApplied),
+        ...cleanupOverrideAuditArgs(context.cleanupOverrideApplied),
       });
-      return problem(503, 'service_unavailable', 'Service unavailable', 'Credential revocation failed before the account was removed.');
+      return {
+        ok: false,
+        blockedResult: problem(503, 'service_unavailable', 'Service unavailable', 'Credential revocation failed before the account was removed.'),
+      };
     }
+  }
 
-    let deletion: PrincipalDeletionOutcome;
+  private async executeDeletionTransaction(
+    context: PrincipalDeletionContext,
+  ): Promise<
+    | { readonly ok: true; readonly outcome: PrincipalDeletionOutcome }
+    | { readonly ok: false; readonly blockedResult: ConsoleHandlerResult }
+  > {
+    const { req, route, userId, actorUserId, occurredAt, cleanupOverrideApplied } = context;
     try {
-      deletion = await this.options.transactionRunner.run(async tx => {
+      const outcome = await this.options.transactionRunner.run(async tx => {
         const result = await tx.deletePrincipal({
           userId,
-          deletedByUserId: actor.userId,
+          deletedByUserId: actorUserId,
           deletedAt: occurredAt,
         });
         if (!result) throw new PrincipalVanishedError();
@@ -134,7 +258,7 @@ export class AccountAdminDeletionService {
             reason: 'account_admin_principal_deleted',
             payload: { revokedGrants: true, authzVersionBumped: true },
             createdAt: occurredAt,
-            createdByUserId: actor.userId,
+            createdByUserId: actorUserId,
           });
         }
         await tx.writeAdminAuditEvent(buildDeletionAuditEvent({
@@ -156,15 +280,14 @@ export class AccountAdminDeletionService {
         }));
         return result;
       });
+      return { ok: true, outcome };
     } catch (error) {
       if (error instanceof PrincipalVanishedError) {
         await this.writeAttemptAudit(req, route, 'failed', 'not_found', userId, {});
-        return problem(404, 'not_found', 'Not found', 'User principal was not found.');
+        return { ok: false, blockedResult: problem(404, 'not_found', 'Not found', 'User principal was not found.') };
       }
       throw error;
     }
-
-    return this.buildDeletionResult(userId, occurredAt, deletion, browserSessionsRevoked, oauthGrantsRevoked, runtimeSummary);
   }
 
   private memoryDeletionAuditResult(cause: unknown): ConsoleAdminAuditResult {
@@ -282,6 +405,15 @@ function requestsIntegrationCredentialCleanupOverride(req: ConsoleRequest): bool
 
 function cleanupOverrideAuditArgs(applied: boolean): Readonly<Record<string, unknown>> {
   return applied ? { integrationCredentialCleanupOverride: true } : {};
+}
+
+interface PrincipalDeletionContext {
+  readonly req: ConsoleRequest;
+  readonly route: ConsoleRouteDefinition;
+  readonly userId: string;
+  readonly actorUserId: string;
+  readonly occurredAt: Date;
+  readonly cleanupOverrideApplied: boolean;
 }
 
 interface DeletionAuditEventInput {

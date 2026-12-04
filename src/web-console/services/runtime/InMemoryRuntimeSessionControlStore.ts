@@ -137,6 +137,21 @@ export class InMemoryRuntimeSessionControlStore implements IRuntimeSessionContro
       .map(item => cloneRuntimeSessionPresence(item));
   }
 
+  async countActivePresenceByUser(
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<number> {
+    await Promise.resolve();
+    assertUuid(userId, 'userId');
+    let count = 0;
+    for (const item of this.presence.values()) {
+      if (item.userId === userId && isVisiblePresence(item, now)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   async listOperationalPresence(query: RuntimeOperationalListQuery = {}): Promise<RuntimeOperationalPresencePage> {
     await Promise.resolve();
     const parsed = validateRuntimeOperationalListQuery(query);
@@ -225,7 +240,7 @@ function isAfterOperationalKey(item: RuntimeSessionPresence, after: RuntimeOpera
 }
 
 function isVisiblePresence(presence: RuntimeSessionPresence, now: Date): boolean {
-  return presence.status === 'active' && presence.leaseUntil > now;
+  return presence.status === 'active' && presence.closedAt === null && presence.leaseUntil > now;
 }
 
 function comparePresence(left: RuntimeSessionPresence, right: RuntimeSessionPresence): number {

@@ -50,6 +50,27 @@ describe('WebConsoleHttpBootstrap', () => {
     }))?.canaryIntervalMs).toBe(30 * 60_000);
   });
 
+  it('passes billing configuration including cleanup interval only when billing is enabled', () => {
+    const disabled = resolveWebConsoleHttpBootstrapOptions(env({
+      DOLLHOUSE_BILLING_ENABLED: false,
+      DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS: 30_000,
+    }));
+    expect(disabled?.enableBillingRoutes).toBe(false);
+    expect(disabled?.billingConfig).toBeUndefined();
+
+    const enabled = resolveWebConsoleHttpBootstrapOptions(env({
+      DOLLHOUSE_BILLING_ENABLED: true,
+      DOLLHOUSE_STRIPE_SECRET_KEY: 'sk_test_fixture',
+      DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS: 45_000,
+    }));
+    expect(enabled?.enableBillingRoutes).toBe(true);
+    expect(enabled?.billingConfig).toMatchObject({
+      stripeSecretKey: 'sk_test_fixture',
+      cleanupIntervalMs: 45_000,
+    });
+    expect(typeof enabled?.reportBillingCleanupError).toBe('function');
+  });
+
   it('passes validated private beta configuration only on explicit opt-in', () => {
     expect(resolveWebConsoleHttpBootstrapOptions(env())?.onboardingConfiguration).toBeNull();
     const options = resolveWebConsoleHttpBootstrapOptions(env({

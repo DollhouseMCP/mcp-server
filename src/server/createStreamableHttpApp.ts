@@ -16,8 +16,11 @@ export function createStreamableHttpApp(options: {
   readonly allowedHosts?: string[];
   readonly onboarding?: OnboardingHttpRouters;
   readonly hostedHookRouter?: Router;
+  readonly billingWebhookRouter?: Router;
 }): Express {
-  if (!options.onboarding && !options.hostedHookRouter) return createMcpExpressApp(options);
+  if (!options.onboarding && !options.hostedHookRouter && !options.billingWebhookRouter) {
+    return createMcpExpressApp(options);
+  }
   const app = express();
   // SDK 1.27 host-selection parity, using its exported validators directly.
   // Its app factory installs express.json() first, so it cannot host these routes.
@@ -34,6 +37,9 @@ export function createStreamableHttpApp(options: {
   // Hooks own their size limit and fixed JSON parse-error response. The SDK's
   // earlier generic parser must never handle raw native tool_input errors.
   if (options.hostedHookRouter) app.use(options.hostedHookRouter);
+  // Stripe webhooks require exact raw request body bytes for HMAC-SHA256 verification
+  // before global express.json() consumes and re-serializes the stream.
+  if (options.billingWebhookRouter) app.use(options.billingWebhookRouter);
   app.use(express.json());
   return app;
 }

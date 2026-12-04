@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createHmac } from 'node:crypto';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import type { ConsoleSessionRecord } from '../../../../src/web-console/stores/IConsoleSessionStore.js';
 import type { ConsoleLoginTransaction } from '../../../../src/web-console/stores/ILoginTransactionStore.js';
@@ -2681,6 +2683,24 @@ describe('PostgresRuntimeSessionControlStore', () => {
     await expect(store.findPresence(RUNTIME_SESSION_ID, NOW)).resolves.toMatchObject({ sessionId: RUNTIME_SESSION_ID });
     await expect(store.listPresenceByUser(USER_ID, { now: NOW })).resolves.toHaveLength(1);
     expect((await store.listOperationalPresence({ now: NOW })).items).toHaveLength(1);
+  });
+
+  it('counts active runtime presence for a user via uncapped aggregate query', async () => {
+    const store = new PostgresRuntimeSessionControlStore({} as DatabaseInstance);
+    const countChain: Record<string, jest.Mock> = {};
+    countChain.from = jest.fn(() => countChain);
+    countChain.where = jest.fn(() => Promise.resolve([{ count: 2000 }]));
+    countChain.limit = jest.fn(() => {
+      throw new Error('countActivePresenceByUser must not apply a row limit');
+    });
+    transaction.select = jest.fn().mockReturnValueOnce(countChain);
+
+    await expect(store.countActivePresenceByUser(USER_ID, NOW)).resolves.toBe(2000);
+    expect(countChain.where).toHaveBeenCalledTimes(1);
+    expect(countChain.limit).not.toHaveBeenCalled();
+    const whereSql = new PgDialect().sqlToQuery(countChain.where.mock.calls[0][0] as SQL).sql;
+    expect(whereSql).toContain('"closed_at" is null');
+    expect(whereSql).toContain('"status" =');
   });
 
   it('reads recorded presence without hiding closed or expired ownership evidence', async () => {

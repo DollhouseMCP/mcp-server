@@ -47,6 +47,8 @@ export interface AttachTransportOptions {
 export interface StreamableHttpRuntimeOptions {
   /** Separate least-privilege hosted hook route; never part of cookie or MCP auth. */
   hostedHookRouter?: Router;
+  /** Separate unauthenticated raw-body Stripe webhook route; mounted before express.json(). */
+  billingWebhookRouter?: Router;
   host?: string;
   port?: number;
   mcpPath?: string;
@@ -608,7 +610,13 @@ export async function createStreamableHttpRuntime(
   if (publicBaseUrl) {
     assertSafePublicBaseUrl(publicBaseUrl);
   }
-  const app = createStreamableHttpApp({ host, allowedHosts, onboarding: options.onboarding, hostedHookRouter: options.hostedHookRouter });
+  const app = createStreamableHttpApp({
+    host,
+    allowedHosts,
+    onboarding: options.onboarding,
+    hostedHookRouter: options.hostedHookRouter,
+    billingWebhookRouter: options.billingWebhookRouter,
+  });
   // Defense-in-depth: suppress Express's default `X-Powered-By` header on
   // every response. Doesn't change auth posture but avoids version-disclosing
   // fingerprinting via response headers.
