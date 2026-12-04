@@ -374,7 +374,7 @@ function parseStripeCheckoutSession(raw: Record<string, unknown>): StripeCheckou
 
 function stripTrailingSlashes(url: string): string {
   let end = url.length;
-  while (end > 0 && url.charCodeAt(end - 1) === 47) {
+  while (end > 0 && url.codePointAt(end - 1) === 47) {
     end -= 1;
   }
   return end === url.length ? url : url.slice(0, end);
