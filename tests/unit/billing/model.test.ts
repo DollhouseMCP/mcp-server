@@ -1,5 +1,5 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { deriveSnapshot, catalogDigest, DETERMINISTIC_GATEKEEPER, LocalEntitlements, principalKey,
+import { DEFAULT_HOSTED_PLAN_CATALOG, deriveSnapshot, catalogDigest, DETERMINISTIC_GATEKEEPER, LocalEntitlements, principalKey,
   type PlanCatalog, type Grant, type Snapshot } from '../../../src/billing/model.js';
 import { createEntitlementReader, EntitlementReader, type EntitlementStore } from '../../../src/billing/EntitlementReader.js';
 import { generatePromoCode, hashPromoCode, normalizePromoCode } from '../../../src/billing/PostgresBilling.js';
@@ -80,6 +80,50 @@ describe('standalone entitlement derivation', () => {
     const forbidden=jest.fn<()=>EntitlementStore>(()=>{throw new Error('No DB in local mode');});
     expect(createEntitlementReader('file',forbidden).read(p)).toMatchObject({status:'local',limits:'unlimited'});
     expect(forbidden).not.toHaveBeenCalled();
+  });
+  it('aligns DEFAULT_HOSTED_PLAN_CATALOG with canonical tier limits and produces a valid digest', () => {
+    expect(Object.isFrozen(DEFAULT_HOSTED_PLAN_CATALOG)).toBe(true);
+    expect(DEFAULT_HOSTED_PLAN_CATALOG).toEqual({
+      currency: 'usd',
+      tiers: {
+        free: {
+          maxElements: 50,
+          maxStorageBytes: 50 * 1024 * 1024,
+          maxSessions: 2,
+          retentionDays: 7,
+          supervisionCreditsMonthly: 0,
+        },
+        pro: {
+          maxElements: 500,
+          maxStorageBytes: 1024 * 1024 * 1024,
+          maxSessions: 5,
+          retentionDays: 30,
+          supervisionCreditsMonthly: 0,
+        },
+        team: {
+          maxElements: 2_500,
+          maxStorageBytes: 10 * 1024 * 1024 * 1024,
+          maxSessions: 10,
+          retentionDays: 30,
+          supervisionCreditsMonthly: 3_000,
+        },
+        business: {
+          maxElements: 10_000,
+          maxStorageBytes: 50 * 1024 * 1024 * 1024,
+          maxSessions: 25,
+          retentionDays: 90,
+          supervisionCreditsMonthly: 5_000,
+        },
+        enterprise: {
+          maxElements: 100_000,
+          maxStorageBytes: 500 * 1024 * 1024 * 1024,
+          maxSessions: 1_000,
+          retentionDays: 90,
+          supervisionCreditsMonthly: 5_000,
+        },
+      },
+    });
+    expect(catalogDigest(DEFAULT_HOSTED_PLAN_CATALOG)).toMatch(/^[a-f0-9]{64}$/);
   });
 });
 
