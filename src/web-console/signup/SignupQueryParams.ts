@@ -85,51 +85,51 @@ export function parseSignupDeepLinkParams(
   }
 
   const invalidFields: string[] = [];
-  let plan: Tier | undefined;
-  let interval: SignupBillingInterval | undefined;
-  let code: string | undefined;
-  let client: string | undefined;
+  const plan = parseOptionalValidatedField(input.plan, 'plan', invalidFields, parsePlanParam);
+  const interval = parseOptionalValidatedField(input.interval, 'interval', invalidFields, parseIntervalParam);
+  const code = parseOptionalValidatedField(input.code, 'code', invalidFields, parsePromoCodeParam);
+  const client = parseOptionalValidatedField(input.client, 'client', invalidFields, parseClientParam);
 
-  if (input.plan !== undefined && input.plan !== '') {
-    const raw = readSingleNonEmptyString(input.plan);
-    const normalized = raw?.toLowerCase();
-    if (!normalized || !ALLOWED_SIGNUP_PLANS.has(normalized as Tier)) {
-      invalidFields.push('plan');
-    } else {
-      plan = normalized as Tier;
-    }
+  collectInvalidRedirectProbes(input, invalidFields);
+
+  if (invalidFields.length > 0) {
+    return { ok: false, invalidFields };
   }
 
-  if (input.interval !== undefined && input.interval !== '') {
-    const raw = readSingleNonEmptyString(input.interval);
-    const normalized = raw?.toLowerCase();
-    const mapped = normalized ? INTERVAL_MAP[normalized] : undefined;
-    if (!mapped) {
-      invalidFields.push('interval');
-    } else {
-      interval = mapped;
-    }
-  }
+  const params: {
+    plan?: Tier;
+    interval?: SignupBillingInterval;
+    code?: string;
+    client?: string;
+  } = {};
+  if (plan !== undefined) params.plan = plan;
+  if (interval !== undefined) params.interval = interval;
+  if (code !== undefined) params.code = code;
+  if (client !== undefined) params.client = client;
 
-  if (input.code !== undefined && input.code !== '') {
-    const raw = readSingleNonEmptyString(input.code);
-    if (!raw || !SIGNUP_PROMO_CODE_RE.test(raw)) {
-      invalidFields.push('code');
-    } else {
-      code = raw;
-    }
-  }
+  return { ok: true, params };
+}
 
-  if (input.client !== undefined && input.client !== '') {
-    const raw = readSingleNonEmptyString(input.client);
-    const normalized = raw?.toLowerCase();
-    if (!normalized || !ALLOWED_SIGNUP_CLIENTS.has(normalized)) {
-      invalidFields.push('client');
-    } else {
-      client = normalized;
-    }
+function parseOptionalValidatedField<T>(
+  value: unknown,
+  fieldName: string,
+  invalidFields: string[],
+  parse: (raw: string) => T | undefined,
+): T | undefined {
+  if (value === undefined || value === '') return undefined;
+  const raw = readSingleNonEmptyString(value);
+  const parsed = raw ? parse(raw) : undefined;
+  if (parsed === undefined) {
+    invalidFields.push(fieldName);
+    return undefined;
   }
+  return parsed;
+}
 
+function collectInvalidRedirectProbes(
+  input: Record<string, unknown>,
+  invalidFields: string[],
+): void {
   for (const key of REDIRECT_PROBE_KEYS) {
     const value = input[key];
     if (value === undefined || value === '') continue;
@@ -138,20 +138,24 @@ export function parseSignupDeepLinkParams(
       invalidFields.push(key);
     }
   }
+}
 
-  if (invalidFields.length > 0) {
-    return { ok: false, invalidFields };
-  }
+function parsePlanParam(raw: string): Tier | undefined {
+  const normalized = raw.toLowerCase();
+  return ALLOWED_SIGNUP_PLANS.has(normalized as Tier) ? (normalized as Tier) : undefined;
+}
 
-  return {
-    ok: true,
-    params: {
-      ...(plan !== undefined ? { plan } : {}),
-      ...(interval !== undefined ? { interval } : {}),
-      ...(code !== undefined ? { code } : {}),
-      ...(client !== undefined ? { client } : {}),
-    },
-  };
+function parseIntervalParam(raw: string): SignupBillingInterval | undefined {
+  return INTERVAL_MAP[raw.toLowerCase()];
+}
+
+function parsePromoCodeParam(raw: string): string | undefined {
+  return SIGNUP_PROMO_CODE_RE.test(raw) ? raw : undefined;
+}
+
+function parseClientParam(raw: string): string | undefined {
+  const normalized = raw.toLowerCase();
+  return ALLOWED_SIGNUP_CLIENTS.has(normalized) ? normalized : undefined;
 }
 
 /**

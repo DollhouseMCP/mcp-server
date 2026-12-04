@@ -529,6 +529,159 @@ export class WebConsoleRegistrar {
     return hostedHooks ? { hostedHookRouter: hostedHooks.router } : {};
   }
 
+  private resolveAuditHmacResolver(container: DiContainerFacade): AdminAuditHmacKeyResolver | undefined {
+    return container.hasRegistration('AuditHmacResolver')
+      ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver')
+      : undefined;
+  }
+
+  private resolveHttpMetricsSource(container: DiContainerFacade): () => unknown {
+    // The runtime registers its source after binding. Resolve lazily so this
+    // pre-start composition never caches an absent or stale metrics snapshot.
+    return () => (
+      container.hasRegistration('HttpRuntimeMetricsSource')
+        ? container.resolve<() => unknown>('HttpRuntimeMetricsSource')()
+        : { available: false }
+    );
+  }
+
+  private buildOperationsSetupStatus(
+    database: DatabaseInstance | undefined,
+    healthProbes: ReturnType<typeof createConsoleHealthProbes>,
+    invitationsOffered: boolean,
+  ) {
+    // Asked by one page, not polled, but bounded all the same: it runs several reads.
+    return cacheProbe(() => buildSetupStatusReport({
+      databaseMigrations: healthProbes.databaseMigrations,
+      hasRejectedBlockedAgentState: database ? () => DatabaseDangerZoneBlockStore.hasRejectedSnapshots(database) : undefined,
+      securityInvalidation: healthProbes.securityInvalidationReadiness,
+      allowlistParity: healthProbes.allowlistParity,
+      auditTelemetry: healthProbes.auditTelemetry,
+      canary: healthProbes.approvalExecutionProjection,
+      usage: database ? new PostgresSetupUsageRecords(database) : null,
+      invitationsOffered,
+    }, this.options.now), SETUP_STATUS_TTL_MS);
+  }
+
+  private resolveSecurityBlockRecovery(
+    container: DiContainerFacade,
+    database: DatabaseInstance | undefined,
+    adminAuditWriter: IAdminAuditWriter,
+    opaqueValues: IConsoleOpaqueValueService,
+  ) {
+    if (!database || !container.hasRegistration('AdminTotpService')) return undefined;
+    return {
+      database,
+      auditKeys: container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver'),
+      auditWriter: adminAuditWriter,
+      opaqueValues,
+      totp: container.resolve<AdminTotpService>('AdminTotpService'),
+      rateLimitStore: new PostgresRateLimitStore(database),
+      now: this.options.now,
+    };
+  }
+
+  private loadSeededIntegrationProviders(
+    secretEncryption: ISecretEncryptionService | null,
+    stores: Pick<ConsoleStoreSet, 'integrationDescriptorStore' | 'integrationStore'>,
+    opaqueValues: IConsoleOpaqueValueService,
+    outbound: ReturnType<WebConsoleRegistrar['resolveIntegrationProviderOutbound']>,
+  ) {
+    // Curated, data-driven providers: load descriptor seed files into the store and
+    // build their connect/callback providers so the generic /:provider routes activate.
+    // Requires secret encryption (to decrypt deployment OAuth client secrets); without
+    // it the console is not fully configured, so no curated providers are loaded.
+    if (!secretEncryption) return Promise.resolve([]);
+    return loadCuratedIntegrationProviders({
+      seedDir: this.options.integrationDescriptorSeedDir,
+      descriptorStore: stores.integrationDescriptorStore,
+      integrationStore: stores.integrationStore,
+      secretEncryption,
+      secretRevisionHasher: opaqueValues,
+      outbound,
+      ...(this.options.now ? { now: this.options.now } : {}),
+    });
+  }
+
+  private registerCollectionModuleIfEnabled(
+    container: DiContainerFacade,
+    registry: ConsoleModuleRegistry,
+    portfolioStore: IPortfolioElementStore,
+  ): void {
+    // Whole-module gate (not per-route like portfolio writes): when the flag is
+    // off, the catalog surface is absent from the manifest entirely. The install
+    // route additionally requires the portfolio write flag — install is a
+    // portfolio mutation sourced from the catalog.
+    if (this.options.enableCollectionRoutes !== true) return;
+    const enableInstall = this.options.enablePortfolioWriteRoutes === true;
+    registerRouteModule(registry, this.options, 'collection', () => createCollectionModule({
+      index: resolveCollectionEngineService<CollectionIndexPort>(container, 'CollectionIndexManager'),
+      search: resolveCollectionEngineService<CollectionSearchPort>(container, 'CollectionSearch'),
+      details: resolveCollectionEngineService<CollectionDetailPort>(container, 'PersonaDetails'),
+      install: enableInstall
+        ? {
+            installer: resolveCollectionEngineService<CollectionInstallPort>(container, 'ElementInstaller'),
+            portfolioStore,
+            now: this.options.now,
+          }
+        : undefined,
+    }));
+  }
+
+  private resolveCollectionFetchRateLimiterWithWarning(container: DiContainerFacade) {
+    if (this.options.enableCollectionRoutes !== true) return null;
+    if (env.DOLLHOUSE_RATE_LIMIT_BACKEND !== 'postgres') {
+      // The collection-fetch deployment budget lives in the rate-limit store.
+      // With the process-local (in-memory) backend each replica keeps its own
+      // budget, so a multi-replica deployment multiplies the shared GitHub
+      // budget it is meant to cap. Warn so operators set a shared backend.
+      logger.warn(
+        '[WebConsoleRegistrar] Collection browse is enabled but DOLLHOUSE_RATE_LIMIT_BACKEND is not "postgres". ' +
+        'The collection-fetch deployment budget is process-local, so a multi-replica deployment enforces one budget ' +
+        'per replica and multiplies the shared GitHub API budget it exists to protect. Set ' +
+        'DOLLHOUSE_RATE_LIMIT_BACKEND=postgres for a single cross-replica budget.',
+      );
+    }
+    return resolveCollectionFetchRateLimiter(container, this.options);
+  }
+
+  private onboardingRouteDependencies(
+    onboarding: Awaited<ReturnType<typeof bootstrapWebConsoleOnboarding>>,
+    rateLimits: ReturnType<typeof resolveRateLimitStore>,
+  ) {
+    return onboarding
+      ? [routeDependency(
+          onboarding.adminModule.id, 'onboardingRateLimits', rateLimits,
+          'Durable invitation routes require the shared PostgreSQL rate-limit adapter.',
+        )]
+      : [];
+  }
+
+  private assertInteractiveApiV1Mounts(
+    onboarding: Awaited<ReturnType<typeof bootstrapWebConsoleOnboarding>>,
+    selfSignup: ReturnType<typeof bootstrapWebConsoleSelfSignup>,
+    apiV1Mount: ReturnType<typeof createApiV1Mount>,
+  ): void {
+    if (onboarding && !apiV1Mount) {
+      throw new Error('Private beta onboarding requires an activated console API mount.');
+    }
+    if (selfSignup && !apiV1Mount) {
+      throw new Error('Self-serve public signup requires an activated console API mount.');
+    }
+  }
+
+  private optionalCompositionMounts(
+    hostedHooks: ReturnType<typeof bootstrapHostedHooks> | undefined,
+    onboarding: Awaited<ReturnType<typeof bootstrapWebConsoleOnboarding>>,
+    selfSignup: ReturnType<typeof bootstrapWebConsoleSelfSignup>,
+  ) {
+    return {
+      ...this.hostedHookMount(hostedHooks),
+      ...(onboarding ? { onboarding: { claimPageRouter: onboarding.claimPageRouter, apiRouter: onboarding.apiRouter } } : {}),
+      ...(selfSignup ? { selfSignupRouter: selfSignup.router } : {}),
+    };
+  }
+
   async bootstrapAndRegister(container: DiContainerFacade): Promise<WebConsoleComposition> {
     const onboardingConfiguration = this.cloneOnboardingConfiguration();
     const database = resolveConsoleDatabase(container);
@@ -631,8 +784,7 @@ export class WebConsoleRegistrar {
     const onboarding = await bootstrapWebConsoleOnboarding({
       configuration: onboardingConfiguration, database, authStorage,
       rateLimits: protectedCorrelationRateLimitStore, opaqueValues,
-      adminAuditKeys: container.hasRegistration('AuditHmacResolver')
-        ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined,
+      adminAuditKeys: this.resolveAuditHmacResolver(container),
       apiEnabled: this.options.enableApiV1Mount === true,
       sharedHosted: activationProfile === 'shared-hosted',
       accountAdminEnabled: !isRouteModuleOmitted(this.options, 'accountAdmin'),
@@ -704,23 +856,9 @@ export class WebConsoleRegistrar {
       telemetry: telemetryQuery,
       operatorConfigStore,
       systemMetrics: systemMetricsSource,
-      // The runtime registers its source after binding. Resolve lazily so this
-      // pre-start composition never caches an absent or stale metrics snapshot.
-      httpMetrics: () => container.hasRegistration('HttpRuntimeMetricsSource')
-        ? container.resolve<() => unknown>('HttpRuntimeMetricsSource')()
-        : { available: false },
+      httpMetrics: this.resolveHttpMetricsSource(container),
       ...(canaryMonitor ? { canary: canaryMonitor } : {}),
-      // Asked by one page, not polled, but bounded all the same: it runs several reads.
-      setupStatus: cacheProbe(() => buildSetupStatusReport({
-        databaseMigrations: healthProbes.databaseMigrations,
-        hasRejectedBlockedAgentState: database ? () => DatabaseDangerZoneBlockStore.hasRejectedSnapshots(database) : undefined,
-        securityInvalidation: healthProbes.securityInvalidationReadiness,
-        allowlistParity: healthProbes.allowlistParity,
-        auditTelemetry: healthProbes.auditTelemetry,
-        canary: healthProbes.approvalExecutionProjection,
-        usage: database ? new PostgresSetupUsageRecords(database) : null,
-        invitationsOffered: onboarding !== null,
-      }, this.options.now), SETUP_STATUS_TTL_MS),
+      setupStatus: this.buildOperationsSetupStatus(database, healthProbes, onboarding !== null),
       now: this.options.now,
     }));
     registerRouteModule(registry, this.options, SECURITY_ADMIN_MODULE_ID, () => createSecurityAdminModule({
@@ -728,15 +866,7 @@ export class WebConsoleRegistrar {
       factorStore: stores.factorStore,
       invalidationStore: stores.securityInvalidationStore,
       authPolicyStore,
-      blockRecovery: database && container.hasRegistration('AdminTotpService') ? {
-        database,
-        auditKeys: container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver'),
-        auditWriter: adminAuditWriter,
-        opaqueValues,
-        totp: container.resolve<AdminTotpService>('AdminTotpService'),
-        rateLimitStore: new PostgresRateLimitStore(database),
-        now: this.options.now,
-      } : undefined,
+      blockRecovery: this.resolveSecurityBlockRecovery(container, database, adminAuditWriter, opaqueValues),
       now: this.options.now,
     }));
     registerRouteModule(registry, this.options, 'accountAdmin', () => createAccountAdminModule({
@@ -795,21 +925,12 @@ export class WebConsoleRegistrar {
     // per-request-built provider OAuth token-endpoint calls share one guarded
     // transport (and wired tests can route them to a local upstream).
     const integrationProviderOutbound = this.resolveIntegrationProviderOutbound(container);
-    // Curated, data-driven providers: load descriptor seed files into the store and
-    // build their connect/callback providers so the generic /:provider routes activate.
-    // Requires secret encryption (to decrypt deployment OAuth client secrets); without
-    // it the console is not fully configured, so no curated providers are loaded.
-    const seededIntegrationProviders = secretEncryption
-      ? await loadCuratedIntegrationProviders({
-          seedDir: this.options.integrationDescriptorSeedDir,
-          descriptorStore: stores.integrationDescriptorStore,
-          integrationStore: stores.integrationStore,
-          secretEncryption,
-          secretRevisionHasher: opaqueValues,
-          outbound: integrationProviderOutbound,
-          ...(this.options.now ? { now: this.options.now } : {}),
-        })
-      : [];
+    const seededIntegrationProviders = await this.loadSeededIntegrationProviders(
+      secretEncryption,
+      stores,
+      opaqueValues,
+      integrationProviderOutbound,
+    );
     const configuredIntegrationProviders = [
       ...explicitIntegrationProviders,
       ...seededIntegrationProviders,
@@ -843,25 +964,7 @@ export class WebConsoleRegistrar {
       now: this.options.now,
       activityEventSink: resolvePortfolioActivityEventSink(container, database, this.options),
     }));
-    // Whole-module gate (not per-route like portfolio writes): when the flag is
-    // off, the catalog surface is absent from the manifest entirely. The install
-    // route additionally requires the portfolio write flag — install is a
-    // portfolio mutation sourced from the catalog.
-    if (this.options.enableCollectionRoutes === true) {
-      const enableInstall = this.options.enablePortfolioWriteRoutes === true;
-      registerRouteModule(registry, this.options, 'collection', () => createCollectionModule({
-        index: resolveCollectionEngineService<CollectionIndexPort>(container, 'CollectionIndexManager'),
-        search: resolveCollectionEngineService<CollectionSearchPort>(container, 'CollectionSearch'),
-        details: resolveCollectionEngineService<CollectionDetailPort>(container, 'PersonaDetails'),
-        install: enableInstall
-          ? {
-              installer: resolveCollectionEngineService<CollectionInstallPort>(container, 'ElementInstaller'),
-              portfolioStore: stores.portfolioStore,
-              now: this.options.now,
-            }
-          : undefined,
-      }));
-    }
+    this.registerCollectionModuleIfEnabled(container, registry, stores.portfolioStore);
     registerRouteModule(registry, this.options, 'selfService', () => createSelfServiceModule({
       accountAdminStore: stores.accountAdminStore,
       userConfigStore,
@@ -873,21 +976,7 @@ export class WebConsoleRegistrar {
       now: this.options.now,
     }));
     const protectedCorrelationRateLimiter = resolveProtectedCorrelationRateLimiter(container, this.options);
-    const collectionFetchRateLimiter = this.options.enableCollectionRoutes === true
-      ? resolveCollectionFetchRateLimiter(container, this.options)
-      : null;
-    if (this.options.enableCollectionRoutes === true && env.DOLLHOUSE_RATE_LIMIT_BACKEND !== 'postgres') {
-      // The collection-fetch deployment budget lives in the rate-limit store.
-      // With the process-local (in-memory) backend each replica keeps its own
-      // budget, so a multi-replica deployment multiplies the shared GitHub
-      // budget it is meant to cap. Warn so operators set a shared backend.
-      logger.warn(
-        '[WebConsoleRegistrar] Collection browse is enabled but DOLLHOUSE_RATE_LIMIT_BACKEND is not "postgres". ' +
-        'The collection-fetch deployment budget is process-local, so a multi-replica deployment enforces one budget ' +
-        'per replica and multiplies the shared GitHub API budget it exists to protect. Set ' +
-        'DOLLHOUSE_RATE_LIMIT_BACKEND=postgres for a single cross-replica budget.',
-      );
-    }
+    const collectionFetchRateLimiter = this.resolveCollectionFetchRateLimiterWithWarning(container);
     assertWebConsoleProductionActivation({
       activationProfile,
       storageBackend: storageBackend,
@@ -898,10 +987,7 @@ export class WebConsoleRegistrar {
       registeredRouteModuleIds: registeredRouteModuleIds(registry),
       routeDependencies: [
         ...this.hostedHookRouteDependencies(hostedHooks, stores, sessionActivationStateAdapter, sessionExecutionReader),
-        ...(onboarding ? [routeDependency(
-          onboarding.adminModule.id, 'onboardingRateLimits', protectedCorrelationRateLimitStore,
-          'Durable invitation routes require the shared PostgreSQL rate-limit adapter.',
-        )] : []),
+        ...this.onboardingRouteDependencies(onboarding, protectedCorrelationRateLimitStore),
         ...createProductionRouteDependencies({
           stores,
           services: {
@@ -958,13 +1044,10 @@ export class WebConsoleRegistrar {
       apiV1MountState,
       userContext: resolveConsoleUserContext(container),
     });
-    if (onboarding && !apiV1Mount) throw new Error('Private beta onboarding requires an activated console API mount.');
-    if (selfSignup && !apiV1Mount) throw new Error('Self-serve public signup requires an activated console API mount.');
+    this.assertInteractiveApiV1Mounts(onboarding, selfSignup, apiV1Mount);
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
     const composition: WebConsoleComposition = {
-      ...this.hostedHookMount(hostedHooks),
-      ...(onboarding ? { onboarding: { claimPageRouter: onboarding.claimPageRouter, apiRouter: onboarding.apiRouter } } : {}),
-      ...(selfSignup ? { selfSignupRouter: selfSignup.router } : {}),
+      ...this.optionalCompositionMounts(hostedHooks, onboarding, selfSignup),
       activationProfile,
       registry,
       ...stores,

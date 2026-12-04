@@ -90,16 +90,29 @@ export class CloudflareTurnstileVerifier implements ITurnstileVerifier {
       return { ok: false, reason: 'missing_or_invalid_token' };
     }
 
-    const expectedAction = input.expectedAction ?? this.defaultExpectedAction;
-    const formBody = new URLSearchParams({
-      secret: this.secretKey,
-      response: token,
-    });
-    if (input.remoteIp && input.remoteIp.trim().length > 0) {
-      formBody.set('remoteip', input.remoteIp.trim());
+    const body = await this.fetchSiteverifyBody(this.secretKey, token, input.remoteIp);
+    if (!body) {
+      return { ok: false, reason: 'siteverify_unavailable' };
     }
 
-    let body: SiteverifyResponseBody;
+    const expectedAction = input.expectedAction ?? this.defaultExpectedAction;
+    return this.validateSiteverifyBody(body, expectedAction);
+  }
+
+  private async fetchSiteverifyBody(
+    secretKey: string,
+    token: string,
+    remoteIp: string | undefined,
+  ): Promise<SiteverifyResponseBody | null> {
+    const formBody = new URLSearchParams({
+      secret: secretKey,
+      response: token,
+    });
+    const trimmedIp = remoteIp?.trim();
+    if (trimmedIp) {
+      formBody.set('remoteip', trimmedIp);
+    }
+
     try {
       const response = await this.fetchImpl(this.siteverifyUrl, {
         method: 'POST',
@@ -111,20 +124,25 @@ export class CloudflareTurnstileVerifier implements ITurnstileVerifier {
         logger.warn('[TurnstileVerifier] siteverify returned non-2xx status', {
           status: response.status,
         });
-        return { ok: false, reason: 'siteverify_unavailable' };
+        return null;
       }
       const parsed: unknown = await response.json();
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return { ok: false, reason: 'siteverify_unavailable' };
+        return null;
       }
-      body = parsed as SiteverifyResponseBody;
+      return parsed as SiteverifyResponseBody;
     } catch (error) {
       logger.warn('[TurnstileVerifier] siteverify request failed; failing closed', {
         error: error instanceof Error ? error.message : String(error),
       });
-      return { ok: false, reason: 'siteverify_unavailable' };
+      return null;
     }
+  }
 
+  private validateSiteverifyBody(
+    body: SiteverifyResponseBody,
+    expectedAction: string,
+  ): TurnstileVerificationResult {
     const errorCodes = Array.isArray(body['error-codes'])
       ? body['error-codes'].filter((entry): entry is string => typeof entry === 'string')
       : undefined;

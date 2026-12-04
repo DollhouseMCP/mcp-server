@@ -84,90 +84,129 @@ export class PostgresStarterPortfolioProvisioner implements IStarterPortfolioPro
         return { provisionedCount: 0, skippedExisting: true };
       }
 
-      let provisionedCount = 0;
-      for (const item of starterElements) {
-        const frontmatter = FrontmatterParser.extractMetadata(item.rawContent, item.elementType);
-        const elementName = canonicalElementName(item.name || frontmatter.name);
-        const contentHash = createHash('sha256').update(item.rawContent, 'utf8').digest('hex');
-        const byteSize = Buffer.byteLength(item.rawContent, 'utf8');
-        const bodyContent = extractBodyContent(item.rawContent);
-
-        const inserted = await tx
-          .insert(elements)
-          .values({
-            userId,
-            rawContent: item.rawContent,
-            bodyContent,
-            contentHash,
-            byteSize,
-            elementType: item.elementType,
-            name: elementName,
-            description: frontmatter.description || '',
-            version: frontmatter.version || '1.0.0',
-            author: frontmatter.author || 'DollhouseMCP',
-            elementCreated: typeof frontmatter.created === 'string' ? frontmatter.created : null,
-            metadata: frontmatter.extra ?? {},
-            visibility: 'private',
-            memoryType: null,
-            autoLoad: null,
-            priority: null,
-          })
-          .onConflictDoNothing()
-          .returning({ id: elements.id });
-
-        const row = inserted[0];
-        if (!row) continue;
-
-        provisionedCount += 1;
-        const uniqueTags = [...new Set(frontmatter.tags.map(tag => tag.trim()).filter(Boolean))];
-        if (uniqueTags.length > 0) {
-          await tx
-            .insert(elementTags)
-            .values(uniqueTags.map(tag => ({ elementId: row.id, userId, tag })))
-            .onConflictDoNothing();
-        }
-      }
+      const provisionedCount = await provisionStarterElementsSequentially(
+        tx,
+        userId,
+        starterElements,
+      );
 
       return { provisionedCount, skippedExisting: false };
     });
   }
 }
 
+type UserContextTx = Parameters<Parameters<typeof withUserContext>[2]>[0];
+
+async function provisionStarterElementsSequentially(
+  tx: UserContextTx,
+  userId: string,
+  starterElements: readonly StarterElementContent[],
+  index = 0,
+  provisionedCount = 0,
+): Promise<number> {
+  if (index >= starterElements.length) {
+    return provisionedCount;
+  }
+  const inserted = await provisionSingleStarterElement(tx, userId, starterElements[index]);
+  return provisionStarterElementsSequentially(
+    tx,
+    userId,
+    starterElements,
+    index + 1,
+    provisionedCount + (inserted ? 1 : 0),
+  );
+}
+
+async function provisionSingleStarterElement(
+  tx: UserContextTx,
+  userId: string,
+  item: StarterElementContent,
+): Promise<boolean> {
+  const frontmatter = FrontmatterParser.extractMetadata(item.rawContent, item.elementType);
+  const elementName = canonicalElementName(item.name || frontmatter.name);
+  const contentHash = createHash('sha256').update(item.rawContent, 'utf8').digest('hex');
+  const byteSize = Buffer.byteLength(item.rawContent, 'utf8');
+  const bodyContent = extractBodyContent(item.rawContent);
+
+  const inserted = await tx
+    .insert(elements)
+    .values({
+      userId,
+      rawContent: item.rawContent,
+      bodyContent,
+      contentHash,
+      byteSize,
+      elementType: item.elementType,
+      name: elementName,
+      description: frontmatter.description || '',
+      version: frontmatter.version || '1.0.0',
+      author: frontmatter.author || 'DollhouseMCP',
+      elementCreated: typeof frontmatter.created === 'string' ? frontmatter.created : null,
+      metadata: frontmatter.extra ?? {},
+      visibility: 'private',
+      memoryType: null,
+      autoLoad: null,
+      priority: null,
+    })
+    .onConflictDoNothing()
+    .returning({ id: elements.id });
+
+  const row = inserted[0];
+  if (!row) return false;
+
+  const uniqueTags = [...new Set(frontmatter.tags.map(tag => tag.trim()).filter(Boolean))];
+  if (uniqueTags.length > 0) {
+    await tx
+      .insert(elementTags)
+      .values(uniqueTags.map(tag => ({ elementId: row.id, userId, tag })))
+      .onConflictDoNothing();
+  }
+  return true;
+}
+
 export async function loadBundledStarterElements(
   specs: readonly StarterElementSpec[] = DEFAULT_STARTER_ELEMENT_SPECS,
   locator: Pick<PackageResourceLocator, 'locate' | 'getPackageRoot'> = new PackageResourceLocator(),
 ): Promise<StarterElementContent[]> {
-  const loaded: StarterElementContent[] = [];
   const packageRoot = locator.getPackageRoot();
-  for (const spec of specs) {
-    try {
-      // Bundled `data/` assets ship at the package root (alongside package.json),
-      // outside `src/` and `dist/`. Check package root first with strict containment,
-      // then fall back to locator.locate() for tree-relative or custom locators.
-      const locatedPath = await locatePackageRootAsset(packageRoot, spec.relativePath)
-        ?? await locator.locate(spec.relativePath);
-      if (!locatedPath) {
-        logger.warn('[StarterPortfolioProvisioner] Starter element asset not found; skipping', {
-          elementType: spec.elementType,
-          name: spec.name,
-        });
-        continue;
-      }
-      const rawContent = await readFile(locatedPath, 'utf8');
-      loaded.push({
+  const loaded = await Promise.all(
+    specs.map(spec => loadSingleBundledStarterElement(packageRoot, spec, locator)),
+  );
+  return loaded.filter((item): item is StarterElementContent => item !== null);
+}
+
+async function loadSingleBundledStarterElement(
+  packageRoot: string,
+  spec: StarterElementSpec,
+  locator: Pick<PackageResourceLocator, 'locate'>,
+): Promise<StarterElementContent | null> {
+  try {
+    // Bundled `data/` assets ship at the package root (alongside package.json),
+    // outside `src/` and `dist/`. Check package root first with strict containment,
+    // then fall back to locator.locate() for tree-relative or custom locators.
+    const locatedPath = await locatePackageRootAsset(packageRoot, spec.relativePath)
+      ?? await locator.locate(spec.relativePath);
+    if (!locatedPath) {
+      logger.warn('[StarterPortfolioProvisioner] Starter element asset not found; skipping', {
         elementType: spec.elementType,
         name: spec.name,
-        rawContent,
       });
-    } catch (error) {
-      logger.warn('[StarterPortfolioProvisioner] Failed to read starter element asset; skipping', {
-        elementType: spec.elementType,
-        name: spec.name,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      return null;
     }
+    const rawContent = await readFile(locatedPath, 'utf8');
+    return {
+      elementType: spec.elementType,
+      name: spec.name,
+      rawContent,
+    };
+  } catch (error) {
+    logger.warn('[StarterPortfolioProvisioner] Failed to read starter element asset; skipping', {
+      elementType: spec.elementType,
+      name: spec.name,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
   }
-  return loaded;
 }
 
 async function locatePackageRootAsset(

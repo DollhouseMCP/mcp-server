@@ -99,33 +99,8 @@ export class SelfSignupAccountProvisioner implements ISelfSignupCompletionHandle
     const tosAcceptedAt = new Date(consumed.intent.tosAcceptedAt);
     await this.tosConsentStore.recordTosAcceptance(input.userId, tosAcceptedAt);
 
-    let starterElementsProvisioned = 0;
-    if (this.starterPortfolio) {
-      try {
-        const seeded = await this.starterPortfolio.provisionForUser(input.userId);
-        starterElementsProvisioned = seeded.provisionedCount;
-      } catch (error) {
-        logger.warn('[SelfSignupAccountProvisioner] Starter portfolio provisioning failed', {
-          userId: input.userId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-
-    let billing: BillingProvisioningResult | undefined;
-    if (this.billingProvisioner) {
-      try {
-        billing = await this.billingProvisioner.provisionInitialEntitlement({
-          userId: input.userId,
-          promoCode: consumed.intent.params.code,
-        });
-      } catch (error) {
-        logger.warn('[SelfSignupAccountProvisioner] Initial billing provisioning failed', {
-          userId: input.userId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
+    const starterElementsProvisioned = await this.provisionStarterPortfolio(input.userId);
+    const billing = await this.provisionInitialBilling(input.userId, consumed.intent.params.code);
 
     let nextReturnTo = buildPostSignupReturnPath(consumed.intent.params, {
       ...(billing?.promoStatus ? { promoStatus: billing.promoStatus } : {}),
@@ -152,5 +127,38 @@ export class SelfSignupAccountProvisioner implements ISelfSignupCompletionHandle
       starterElementsProvisioned,
       billing,
     };
+  }
+
+  private async provisionStarterPortfolio(userId: string): Promise<number> {
+    if (!this.starterPortfolio) return 0;
+    try {
+      const seeded = await this.starterPortfolio.provisionForUser(userId);
+      return seeded.provisionedCount;
+    } catch (error) {
+      logger.warn('[SelfSignupAccountProvisioner] Starter portfolio provisioning failed', {
+        userId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return 0;
+    }
+  }
+
+  private async provisionInitialBilling(
+    userId: string,
+    promoCode: string | undefined,
+  ): Promise<BillingProvisioningResult | undefined> {
+    if (!this.billingProvisioner) return undefined;
+    try {
+      return await this.billingProvisioner.provisionInitialEntitlement({
+        userId,
+        promoCode,
+      });
+    } catch (error) {
+      logger.warn('[SelfSignupAccountProvisioner] Initial billing provisioning failed', {
+        userId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
   }
 }

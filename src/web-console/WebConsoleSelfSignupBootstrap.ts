@@ -83,7 +83,7 @@ export function bootstrapWebConsoleSelfSignup(
 
   const tosConsentStore = database
     ? new PostgresTosConsentStore(database)
-    : { recordTosAcceptance: async () => undefined };
+    : { recordTosAcceptance: () => Promise.resolve() };
   const starterPortfolio = options.starterPortfolio ?? (
     database ? new PostgresStarterPortfolioProvisioner({ db: database }) : undefined
   );

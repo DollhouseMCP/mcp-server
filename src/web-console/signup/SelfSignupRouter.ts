@@ -27,8 +27,18 @@ import {
 export const SIGNUP_CSRF_COOKIE = 'dh_signup_csrf';
 const SIGNUP_CSRF_MAX_AGE_SECONDS = 3600;
 const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_EMAIL_LENGTH = 254;
+const SIGNUP_DEEP_LINK_BODY_KEYS = [
+  'plan',
+  'interval',
+  'code',
+  'client',
+  'redirect',
+  'redirect_uri',
+  'return_to',
+  'next',
+  'url',
+] as const;
 
 export interface SelfSignupRouterOptions {
   readonly configuration: SelfSignupConfiguration;
@@ -132,6 +142,12 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
   return router;
 }
 
+interface ValidatedSignupPayload {
+  readonly provider: SelfSignupProvider;
+  readonly params: SignupDeepLinkParams;
+  readonly normalizedEmail?: string;
+}
+
 async function handleSignupPost(
   req: Request,
   res: Response,
@@ -149,28 +165,103 @@ async function handleSignupPost(
   res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce));
 
   // 1. Origin & CSRF boundary check.
-  const originHeader = req.headers.origin;
-  if (typeof originHeader === 'string' && originHeader !== configuration.trustedOrigin) {
-    sendSignupError(req, res, 403, 'invalid_origin', 'Cross-origin signup requests are not allowed.', styleNonce);
+  const body = validateSignupRequestBoundary(req, res, configuration.trustedOrigin, styleNonce);
+  if (!body) return;
+
+  // 2. Validate provider, mandatory ToS consent, deep-link params, and email.
+  const payload = validateSignupPayload(req, res, body, configuration, styleNonce);
+  if (!payload) return;
+
+  // 3. Per-IP and per-email rate limiting via PostgresRateLimitStore / IRateLimitStore.
+  const clientIp = normalizeIp(req.ip ?? 'unknown');
+  const rateLimitAllowed = await enforceSignupRateLimit(req, res, {
+    rateLimiter,
+    clientIp,
+    normalizedEmail: payload.normalizedEmail,
+    styleNonce,
+  });
+  if (!rateLimitAllowed) return;
+
+  // 4. Cloudflare Turnstile verification (fail closed).
+  const turnstileOk = await verifySignupTurnstile(req, res, {
+    turnstileVerifier,
+    body,
+    clientIp,
+    provider: payload.provider,
+    styleNonce,
+  });
+  if (!turnstileOk) return;
+
+  // 5. Persist durable single-use signup intent and hand off to existing Console BFF / Embedded AS flow.
+  const currentTime = now();
+  const handle = await createSignupIntent(authStorage, {
+    provider: payload.provider,
+    email: payload.normalizedEmail,
+    tosAcceptedAt: currentTime,
+    params: payload.params,
+    now: currentTime,
+  });
+
+  const postSignupReturnTo = buildPostSignupReturnPath(payload.params);
+  const loginRedirectUrl = `/api/v1/auth/login?return_to=${encodeURIComponent(postSignupReturnTo)}`;
+
+  res.append('Set-Cookie', serializeSignupCookie(CONSOLE_SIGNUP_INTENT_COOKIE, handle.cookieValue, {
+    path: '/',
+    maxAgeSeconds: SIGNUP_INTENT_TTL_SECONDS,
+    secure: isSecureOrigin,
+  }));
+  res.append('Set-Cookie', serializeSignupCookie(SIGNUP_CSRF_COOKIE, '', {
+    path: '/signup',
+    maxAgeSeconds: 0,
+    secure: isSecureOrigin,
+  }));
+
+  if (wantsJson(req)) {
+    res.status(200).json({
+      redirectTo: loginRedirectUrl,
+      provider: payload.provider,
+      returnTo: postSignupReturnTo,
+    });
     return;
   }
 
-  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body))
-    ? req.body as Record<string, unknown>
-    : {};
+  res.redirect(303, loginRedirectUrl);
+}
 
+function validateSignupRequestBoundary(
+  req: Request,
+  res: Response,
+  trustedOrigin: string,
+  styleNonce: string,
+): Record<string, unknown> | null {
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader !== trustedOrigin) {
+    sendSignupError(req, res, 403, 'invalid_origin', 'Cross-origin signup requests are not allowed.', styleNonce);
+    return null;
+  }
+
+  const body = isPlainRecord(req.body) ? req.body : {};
   const csrfCookie = readCookie(req.headers.cookie, SIGNUP_CSRF_COOKIE);
   const csrfSubmitted = readBodyString(body._csrf) ?? readHeaderString(req.headers['x-signup-csrf']);
   if (!csrfCookie || !csrfSubmitted || !constantTimeEquals(csrfCookie, csrfSubmitted)) {
     sendSignupError(req, res, 403, 'invalid_csrf', 'Your signup session expired. Reload the page and try again.', styleNonce);
-    return;
+    return null;
   }
 
-  // 2. Validate provider, mandatory ToS consent, deep-link params, and email.
+  return body;
+}
+
+function validateSignupPayload(
+  req: Request,
+  res: Response,
+  body: Record<string, unknown>,
+  configuration: SelfSignupConfiguration,
+  styleNonce: string,
+): ValidatedSignupPayload | null {
   const rawProvider = readBodyString(body.provider);
   if (!rawProvider || !configuration.providers.includes(rawProvider as SelfSignupProvider)) {
     sendSignupError(req, res, 400, 'invalid_provider', 'Select an enabled sign-up method.', styleNonce);
-    return;
+    return null;
   }
   const provider = rawProvider as SelfSignupProvider;
 
@@ -183,41 +274,73 @@ async function handleSignupPost(
       'You must agree to the Terms of Service and Privacy Policy to create an account.',
       styleNonce,
     );
-    return;
+    return null;
   }
 
   // Merge query + body deep-link params (body wins for form hidden inputs),
   // validating strictly against allowlists and rejecting open-redirect probes.
-  const mergedParams: Record<string, unknown> = normalizeRecordStrings({
-    ...(req.query as Record<string, unknown>),
-    ...(body.plan !== undefined ? { plan: body.plan } : {}),
-    ...(body.interval !== undefined ? { interval: body.interval } : {}),
-    ...(body.code !== undefined ? { code: body.code } : {}),
-    ...(body.client !== undefined ? { client: body.client } : {}),
-    ...(body.redirect !== undefined ? { redirect: body.redirect } : {}),
-    ...(body.redirect_uri !== undefined ? { redirect_uri: body.redirect_uri } : {}),
-    ...(body.return_to !== undefined ? { return_to: body.return_to } : {}),
-    ...(body.next !== undefined ? { next: body.next } : {}),
-    ...(body.url !== undefined ? { url: body.url } : {}),
-  });
+  const mergedParams = mergeDeepLinkParamInputs(req.query as Record<string, unknown>, body);
   const parsedParams = parseSignupDeepLinkParams(mergedParams);
   if (!parsedParams.ok) {
     sendSignupError(req, res, 400, 'invalid_signup_params', 'The signup request contains invalid parameters.', styleNonce);
-    return;
+    return null;
   }
 
-  let normalizedEmail: string | undefined;
-  if (provider === 'magic-link') {
-    const rawEmail = readBodyString(body.email);
-    if (!rawEmail || rawEmail.length > MAX_EMAIL_LENGTH || !EMAIL_PATTERN.test(rawEmail)) {
-      sendSignupError(req, res, 400, 'invalid_email', 'Enter a valid email address to continue.', styleNonce);
-      return;
+  if (provider !== 'magic-link') {
+    return { provider, params: parsedParams.params };
+  }
+
+  const rawEmail = readBodyString(body.email);
+  if (!rawEmail || !isValidEmailAddress(rawEmail)) {
+    sendSignupError(req, res, 400, 'invalid_email', 'Enter a valid email address to continue.', styleNonce);
+    return null;
+  }
+
+  return {
+    provider,
+    params: parsedParams.params,
+    normalizedEmail: rawEmail.toLowerCase(),
+  };
+}
+
+function mergeDeepLinkParamInputs(
+  query: Record<string, unknown>,
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...query };
+  for (const key of SIGNUP_DEEP_LINK_BODY_KEYS) {
+    if (body[key] !== undefined) {
+      merged[key] = body[key];
     }
-    normalizedEmail = rawEmail.toLowerCase();
   }
+  return normalizeRecordStrings(merged);
+}
 
-  // 3. Per-IP and per-email rate limiting via PostgresRateLimitStore / IRateLimitStore.
-  const clientIp = normalizeIp(req.ip ?? 'unknown');
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidEmailAddress(value: string): boolean {
+  if (value.length === 0 || value.length > MAX_EMAIL_LENGTH) return false;
+  if (/\s/.test(value)) return false;
+  const atIndex = value.indexOf('@');
+  if (atIndex <= 0 || atIndex !== value.lastIndexOf('@')) return false;
+  const domain = value.slice(atIndex + 1);
+  const dotIndex = domain.indexOf('.');
+  return dotIndex > 0 && dotIndex < domain.length - 1 && !domain.endsWith('.');
+}
+
+async function enforceSignupRateLimit(
+  req: Request,
+  res: Response,
+  options: {
+    readonly rateLimiter: SignupRateLimiter;
+    readonly clientIp: string;
+    readonly normalizedEmail: string | undefined;
+    readonly styleNonce: string;
+  },
+): Promise<boolean> {
+  const { rateLimiter, clientIp, normalizedEmail, styleNonce } = options;
   try {
     const limit = await rateLimiter.consume({ ip: clientIp, email: normalizedEmail });
     if (!limit.allowed) {
@@ -232,17 +355,30 @@ async function handleSignupPost(
         'Too many signup attempts. Please wait a moment and try again.',
         styleNonce,
       );
-      return;
+      return false;
     }
+    return true;
   } catch (error) {
     if (error instanceof SignupRateLimitDependencyError) {
       sendSignupError(req, res, 503, 'signup_unavailable', 'Signup is temporarily unavailable. Please try again shortly.', styleNonce);
-      return;
+      return false;
     }
     throw error;
   }
+}
 
-  // 4. Cloudflare Turnstile verification (fail closed).
+async function verifySignupTurnstile(
+  req: Request,
+  res: Response,
+  options: {
+    readonly turnstileVerifier: ITurnstileVerifier;
+    readonly body: Record<string, unknown>;
+    readonly clientIp: string;
+    readonly provider: SelfSignupProvider;
+    readonly styleNonce: string;
+  },
+): Promise<boolean> {
+  const { turnstileVerifier, body, clientIp, provider, styleNonce } = options;
   const turnstileToken = readBodyString(body['cf-turnstile-response']) ?? readBodyString(body.turnstileToken);
   const turnstileResult = await turnstileVerifier.verify({
     token: turnstileToken,
@@ -262,43 +398,9 @@ async function handleSignupPost(
       'Bot verification failed. Please complete the verification check and try again.',
       styleNonce,
     );
-    return;
+    return false;
   }
-
-  // 5. Persist durable single-use signup intent and hand off to existing Console BFF / Embedded AS flow.
-  const currentTime = now();
-  const handle = await createSignupIntent(authStorage, {
-    provider,
-    email: normalizedEmail,
-    tosAcceptedAt: currentTime,
-    params: parsedParams.params,
-    now: currentTime,
-  });
-
-  const postSignupReturnTo = buildPostSignupReturnPath(parsedParams.params);
-  const loginRedirectUrl = `/api/v1/auth/login?return_to=${encodeURIComponent(postSignupReturnTo)}`;
-
-  res.append('Set-Cookie', serializeSignupCookie(CONSOLE_SIGNUP_INTENT_COOKIE, handle.cookieValue, {
-    path: '/',
-    maxAgeSeconds: SIGNUP_INTENT_TTL_SECONDS,
-    secure: isSecureOrigin,
-  }));
-  res.append('Set-Cookie', serializeSignupCookie(SIGNUP_CSRF_COOKIE, '', {
-    path: '/signup',
-    maxAgeSeconds: 0,
-    secure: isSecureOrigin,
-  }));
-
-  if (wantsJson(req)) {
-    res.status(200).json({
-      redirectTo: loginRedirectUrl,
-      provider,
-      returnTo: postSignupReturnTo,
-    });
-    return;
-  }
-
-  res.redirect(303, loginRedirectUrl);
+  return true;
 }
 
 function buildSignupCsp(styleNonce: string): string {
@@ -396,6 +498,37 @@ function sendSignupError(
 </head><body><main><h1>Unable to continue</h1><p>${safeMessage}</p><p><a href="/signup">Return to sign up</a></p></main></body></html>`);
 }
 
+function renderHiddenInputs(csrfToken: string, params: SignupDeepLinkParams): string {
+  const fields: Array<readonly [string, string | undefined]> = [
+    ['_csrf', csrfToken],
+    ['plan', params.plan],
+    ['interval', params.interval],
+    ['code', params.code],
+    ['client', params.client],
+  ];
+  return fields
+    .filter((entry): entry is readonly [string, string] => Boolean(entry[1]))
+    .map(([name, value]) => `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`)
+    .join('\n');
+}
+
+function renderSignupSummary(params: SignupDeepLinkParams): string {
+  const summaryItems: string[] = [];
+  if (params.plan) {
+    const intervalSuffix = params.interval ? ` (${escapeHtml(params.interval)})` : '';
+    summaryItems.push(`Plan: <strong>${escapeHtml(params.plan)}</strong>${intervalSuffix}`);
+  }
+  if (params.client) {
+    summaryItems.push(`Client setup: <strong>${escapeHtml(params.client)}</strong>`);
+  }
+  if (params.code) {
+    summaryItems.push('Promo code will be applied after sign-in.');
+  }
+  if (summaryItems.length === 0) return '';
+  const paragraphs = summaryItems.map(item => `<p>${item}</p>`).join('');
+  return `<div class="summary">${paragraphs}</div>`;
+}
+
 function renderSignupPage(input: {
   readonly styleNonce: string;
   readonly csrfToken: string;
@@ -406,27 +539,8 @@ function renderSignupPage(input: {
   const hasGithub = configuration.providers.includes('github');
   const hasMagicLink = configuration.providers.includes('magic-link');
 
-  const hiddenInputs = [
-    `<input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">`,
-    params.plan ? `<input type="hidden" name="plan" value="${escapeHtml(params.plan)}">` : '',
-    params.interval ? `<input type="hidden" name="interval" value="${escapeHtml(params.interval)}">` : '',
-    params.code ? `<input type="hidden" name="code" value="${escapeHtml(params.code)}">` : '',
-    params.client ? `<input type="hidden" name="client" value="${escapeHtml(params.client)}">` : '',
-  ].filter(Boolean).join('\n');
-
-  const summaryItems: string[] = [];
-  if (params.plan) {
-    summaryItems.push(`Plan: <strong>${escapeHtml(params.plan)}</strong>${params.interval ? ` (${escapeHtml(params.interval)})` : ''}`);
-  }
-  if (params.client) {
-    summaryItems.push(`Client setup: <strong>${escapeHtml(params.client)}</strong>`);
-  }
-  if (params.code) {
-    summaryItems.push('Promo code will be applied after sign-in.');
-  }
-  const summaryHtml = summaryItems.length > 0
-    ? `<div class="summary">${summaryItems.map(item => `<p>${item}</p>`).join('')}</div>`
-    : '';
+  const hiddenInputs = renderHiddenInputs(csrfToken, params);
+  const summaryHtml = renderSignupSummary(params);
 
   const turnstileHtml = configuration.turnstile.siteKey
     ? `<div class="turnstile-wrap"><div class="cf-turnstile" data-sitekey="${escapeHtml(configuration.turnstile.siteKey)}" data-action="${DEFAULT_TURNSTILE_ACTION}"></div></div>`

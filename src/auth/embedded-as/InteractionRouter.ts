@@ -262,6 +262,62 @@ function supportsSignupMagicLink(method: IAuthMethod): method is SignupMagicLink
     && typeof (method as Partial<SignupMagicLinkCapableMethod>).beginSignupMagicLink === 'function';
 }
 
+interface SignupIntentMethodResolution {
+  readonly method: IAuthMethod;
+  readonly signupMagicLinkEmail?: string;
+}
+
+async function resolveSignupIntentMethod(
+  req: Request,
+  interactionUid: string,
+  methods: readonly IAuthMethod[],
+  storage: IAuthStorageLayer,
+): Promise<SignupIntentMethodResolution | null> {
+  const resolvedIntent = await readSignupIntentFromCookie(req.headers.cookie, storage);
+  if (!resolvedIntent) return null;
+
+  const matchedMethod = methods.find(m => m.id === resolvedIntent.intent.provider);
+  if (!matchedMethod) return null;
+
+  const claimed = await bindSignupIntentToInteraction(storage, interactionUid, resolvedIntent.intentHash);
+  if (!claimed) return null;
+
+  await storage.genericSet(
+    METHOD_CHOICE_MODEL,
+    interactionUid,
+    { methodId: matchedMethod.id },
+    METHOD_CHOICE_TTL_SECONDS,
+  );
+
+  const signupMagicLinkEmail = resolvedIntent.intent.provider === 'magic-link'
+    ? resolvedIntent.intent.email
+    : undefined;
+  return { method: matchedMethod, signupMagicLinkEmail };
+}
+
+async function startInteractionStep(
+  req: Request,
+  res: Response,
+  details: OidcInteractionDetails,
+  method: IAuthMethod,
+  signupMagicLinkEmail: string | undefined,
+): Promise<InteractionStep | null> {
+  try {
+    if (signupMagicLinkEmail && supportsSignupMagicLink(method)) {
+      return await method.beginSignupMagicLink(details.uid, signupMagicLinkEmail, req.ip ?? 'unknown');
+    }
+    return await method.beginInteraction(makeContext(details, req));
+  } catch (err) {
+    logger.error('[InteractionRouter] beginInteraction threw', {
+      methodId: method.id,
+      interactionId: details.uid,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    sendError(res, req, 500, 'server_error', 'method beginInteraction failed');
+    return null;
+  }
+}
+
 async function handleGet(
   req: Request,
   res: Response,
@@ -285,29 +341,10 @@ async function handleGet(
   // signup intent cookie, bind the OIDC interaction to the intent and route
   // directly into the chosen method without showing the LoginChooser or
   // asking for the magic-link email a second time.
-  let signupMagicLinkEmail: string | undefined;
-  let method: IAuthMethod | undefined;
-  if (selfSignupEnabled) {
-    const resolvedIntent = await readSignupIntentFromCookie(req.headers.cookie, storage);
-    if (resolvedIntent) {
-      const matchedMethod = methods.find(m => m.id === resolvedIntent.intent.provider);
-      if (matchedMethod) {
-        const claimed = await bindSignupIntentToInteraction(storage, details.uid, resolvedIntent.intentHash);
-        if (claimed) {
-          await storage.genericSet(
-            METHOD_CHOICE_MODEL,
-            details.uid,
-            { methodId: matchedMethod.id },
-            METHOD_CHOICE_TTL_SECONDS,
-          );
-          method = matchedMethod;
-          if (resolvedIntent.intent.provider === 'magic-link' && resolvedIntent.intent.email) {
-            signupMagicLinkEmail = resolvedIntent.intent.email;
-          }
-        }
-      }
-    }
-  }
+  const signupResolution = selfSignupEnabled
+    ? await resolveSignupIntentMethod(req, details.uid, methods, storage)
+    : null;
+  let method: IAuthMethod | undefined = signupResolution?.method;
 
   if (!method) {
     const resolution = await resolveMethodForRequest(req, details, methods, storage);
@@ -318,26 +355,10 @@ async function handleGet(
     method = resolution.method;
   }
 
-  const ctx = makeContext(details, req);
-
   // H8: catch beginInteraction throws so a method bug surfaces as a
   // structured 500 instead of a silent hang.
-  let step: InteractionStep;
-  try {
-    if (signupMagicLinkEmail && supportsSignupMagicLink(method)) {
-      step = await method.beginSignupMagicLink(details.uid, signupMagicLinkEmail, req.ip ?? 'unknown');
-    } else {
-      step = await method.beginInteraction(ctx);
-    }
-  } catch (err) {
-    logger.error('[InteractionRouter] beginInteraction threw', {
-      methodId: method.id,
-      interactionId: details.uid,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    sendError(res, req, 500, 'server_error', 'method beginInteraction failed');
-    return;
-  }
+  const step = await startInteractionStep(req, res, details, method, signupResolution?.signupMagicLinkEmail);
+  if (!step) return;
 
   if (step.kind === 'redirect') {
     res.redirect(303, step.url);
