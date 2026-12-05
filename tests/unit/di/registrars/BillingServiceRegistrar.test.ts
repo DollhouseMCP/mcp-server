@@ -317,4 +317,163 @@ describe('BillingServiceRegistrar (#3396 Fix 3)', () => {
     expect(container.resolve<ElementWriteAdmissionPort>(BILLING_SERVICE_NAMES.elementWriteAdmission)).toBe(NOOP_ELEMENT_WRITE_ADMISSION);
     expect(container.hasRegistration(BILLING_SERVICE_NAMES.entitlementEnforcer)).toBe(false);
   });
+
+  it('lazily reconciles a newly created user before first MCP/storage admission and fails closed on outages', async () => {
+    const userId = '00000000-0000-4000-8000-000000000077';
+    const fixedNow = new Date('2030-01-15T00:00:00Z');
+    let snapshotRow: {
+      id: string;
+      userId: string;
+      authzVersion: number;
+      dirty: boolean;
+      policyDigest: string;
+      effectiveTier: string;
+      maxElements: number;
+      maxStorageBytes: number;
+      maxSessions: number;
+      retentionDays: number;
+      supervisionCreditsMonthly: number;
+      overLimitPolicy: string;
+      monthlySpendCapCents: number;
+      currency: string;
+    } | null = null;
+    let moduleRows: Array<{
+      entitlementId: string;
+      module: string;
+      status: string;
+      sourceType: string;
+      sourceRef: string | null;
+      grantedTier: string;
+      activeUntil: Date | null;
+      graceUntil: Date | null;
+    }> = [];
+    let failReads = false;
+
+    const makeReadDb = (): DatabaseInstance => {
+      const tx = {
+        execute: jest.fn(async () => []),
+        select: jest.fn((projection: Record<string, unknown>) => {
+          const isJoinedSnapshot = 'entitlement' in projection && 'module' in projection;
+          const chain: Record<string, unknown> = {};
+          chain.from = () => chain;
+          chain.leftJoin = () => chain;
+          chain.where = async () => {
+            if (failReads) throw new Error('database unavailable');
+            if (!snapshotRow) return [];
+            if (isJoinedSnapshot) {
+              return moduleRows.map(module => ({ entitlement: snapshotRow, module }));
+            }
+            return [{
+              version: snapshotRow.authzVersion,
+              dirty: snapshotRow.dirty,
+              policyDigest: snapshotRow.policyDigest,
+            }];
+          };
+          return chain;
+        }),
+      };
+      return {
+        transaction: async (work: (t: unknown) => Promise<unknown>) => work(tx),
+      } as unknown as DatabaseInstance;
+    };
+
+    const container = createStrictTestContainer();
+    container.register('DatabaseInstance', () => makeReadDb());
+    container.register('SystemDatabaseInstance', () => createMockDatabase());
+    await new BillingServiceRegistrar().bootstrapAndRegister(container, {
+      sourceEnv: {
+        DOLLHOUSE_BILLING_ENABLED: true,
+        DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS: 0,
+      },
+      now: () => fixedNow,
+    });
+
+    const catalog = container.resolve<PlanCatalog>(BILLING_SERVICE_NAMES.planCatalog);
+    const { deriveSnapshot } = await import('../../../../src/billing/model.js');
+    const freeSnapshot = deriveSnapshot(catalog, [], [], fixedNow);
+    const billingStore = container.resolve<{ reconcileUser: jest.Mock }>(BILLING_SERVICE_NAMES.store);
+    const reconcileSpy = jest.fn(async (targetUserId: string) => {
+      snapshotRow = {
+        id: 'ent-1',
+        userId: targetUserId,
+        authzVersion: 1,
+        dirty: false,
+        policyDigest: freeSnapshot.policyDigest,
+        effectiveTier: freeSnapshot.effectiveTier,
+        maxElements: freeSnapshot.maxElements,
+        maxStorageBytes: freeSnapshot.maxStorageBytes,
+        maxSessions: freeSnapshot.maxSessions,
+        retentionDays: freeSnapshot.retentionDays,
+        supervisionCreditsMonthly: freeSnapshot.supervisionCreditsMonthly,
+        overLimitPolicy: freeSnapshot.overLimitPolicy,
+        monthlySpendCapCents: freeSnapshot.monthlySpendCapCents,
+        currency: freeSnapshot.currency,
+      };
+      moduleRows = freeSnapshot.modules.map(m => ({ entitlementId: 'ent-1', ...m }));
+      return freeSnapshot;
+    });
+    billingStore.reconcileUser = reconcileSpy;
+
+    const enforcer = container.resolve<EntitlementEnforcer>(BILLING_SERVICE_NAMES.entitlementEnforcer);
+
+    // 1. First-ever MCP session admission for a brand-new user reconciles FreeHosted instead of returning 503.
+    const admitted = await enforcer.check({
+      principal: { userId },
+      module: 'dollhouse',
+      operation: 'write',
+      resource: 'sessions',
+      quotas: [{ resource: 'sessions', current: 0, delta: 1 }],
+    });
+    expect(admitted).toMatchObject({ allowed: true, reason: 'entitled' });
+    expect(admitted.access).toMatchObject({ status: 'available', effectiveTier: 'free' });
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
+    expect(reconcileSpy).toHaveBeenCalledWith(userId, fixedNow);
+
+    // 2. Subsequent check with a fresh snapshot stays strictly on the read-only path (no extra reconcile).
+    const hotPath = await enforcer.check({
+      principal: { userId },
+      module: 'dollhouse',
+      operation: 'write',
+      resource: 'elements',
+      quotas: [{ resource: 'elements', current: 0, delta: 1 }],
+    });
+    expect(hotPath).toMatchObject({ allowed: true, reason: 'entitled' });
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Real database outage still fails closed with 503 without calling reconcileUser.
+    failReads = true;
+    const duringOutage = await enforcer.check({
+      principal: { userId },
+      module: 'dollhouse',
+      operation: 'write',
+      resource: 'sessions',
+      quotas: [{ resource: 'sessions', current: 0, delta: 1 }],
+    });
+    expect(duringOutage).toMatchObject({
+      allowed: false,
+      status: 503,
+      payload: { error: { code: 'ENTITLEMENT_UNAVAILABLE' } },
+    });
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
+
+    // 4. Failed reconciliation for a missing/deleted user still fails closed with 503.
+    failReads = false;
+    snapshotRow = null;
+    moduleRows = [];
+    billingStore.reconcileUser = jest.fn(async () => {
+      throw new Error('Billing principal unavailable');
+    });
+    const deletedUser = await enforcer.check({
+      principal: { userId: '00000000-0000-4000-8000-000000000099' },
+      module: 'dollhouse',
+      operation: 'write',
+      resource: 'elements',
+      quotas: [{ resource: 'elements', current: 0, delta: 1 }],
+    });
+    expect(deletedUser).toMatchObject({
+      allowed: false,
+      status: 503,
+      payload: { error: { code: 'ENTITLEMENT_UNAVAILABLE' } },
+    });
+  });
 });

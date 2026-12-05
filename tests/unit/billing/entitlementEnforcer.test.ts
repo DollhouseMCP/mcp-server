@@ -917,3 +917,115 @@ describe('SupervisionCreditEvaluator', () => {
     expect(ledger.calls).toBe(0);
   });
 });
+
+describe('EntitlementReader lazy snapshot provisioning', () => {
+  it('reconciles a brand-new user missing an entitlement row and grants FreeHosted access instead of 503', async () => {
+    const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+    const digest = catalogDigest(CATALOG);
+    let stored: Snapshot | null = null;
+    const ensureSnapshot = jest.fn(async () => {
+      stored = freeSnapshot;
+    });
+    const store: EntitlementStore = {
+      policyDigest: digest,
+      version: jest.fn<EntitlementStore['version']>().mockImplementation(async () => (
+        stored ? { version: 1, dirty: false, policyDigest: digest } : null
+      )),
+      snapshot: jest.fn<EntitlementStore['snapshot']>().mockImplementation(async () => stored),
+    };
+    const reader = new EntitlementReader(store, () => NOW, { ensureSnapshot });
+    const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true, portalUrl: PORTAL_URL });
+
+    const first = await enforcer.check({
+      principal: PRINCIPAL,
+      module: 'dollhouse',
+      operation: 'write',
+      resource: 'elements',
+      quotas: [{ resource: 'elements', current: 0, delta: 1 }],
+    });
+    expect(first).toMatchObject({ allowed: true, reason: 'entitled' });
+    expect(first.access).toMatchObject({ status: 'available', effectiveTier: 'free' });
+    expect(ensureSnapshot).toHaveBeenCalledTimes(1);
+    expect(ensureSnapshot).toHaveBeenCalledWith(PRINCIPAL, NOW);
+
+    // Hot-path follow-up read sees the fresh snapshot and never invokes reconciliation again.
+    const second = await enforcer.check({
+      principal: PRINCIPAL,
+      module: 'dollhouse',
+      operation: 'write',
+      resource: 'sessions',
+      quotas: [{ resource: 'sessions', current: 0, delta: 1 }],
+    });
+    expect(second).toMatchObject({ allowed: true, reason: 'entitled' });
+    expect(ensureSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps readWithTx strictly read-only without invoking ensureSnapshot inside a caller transaction', async () => {
+    const digest = catalogDigest(CATALOG);
+    const ensureSnapshot = jest.fn(async () => undefined);
+    const store: EntitlementStore = {
+      policyDigest: digest,
+      version: jest.fn<EntitlementStore['version']>().mockResolvedValue(null),
+      snapshot: jest.fn<EntitlementStore['snapshot']>().mockResolvedValue(null),
+      versionWithTx: jest.fn<NonNullable<EntitlementStore['versionWithTx']>>().mockResolvedValue(null),
+      snapshotWithTx: jest.fn<NonNullable<EntitlementStore['snapshotWithTx']>>().mockResolvedValue(null),
+    };
+    const reader = new EntitlementReader(store, () => NOW, { ensureSnapshot });
+
+    const access = await reader.readWithTx({} as never, PRINCIPAL);
+    expect(access.status).toBe('unavailable');
+    expect(ensureSnapshot).not.toHaveBeenCalled();
+    expect(store.versionWithTx).toHaveBeenCalledTimes(1);
+    expect(store.version).not.toHaveBeenCalled();
+  });
+
+  it('still fails closed with 503 on real database errors and failed reconciliations', async () => {
+    const digest = catalogDigest(CATALOG);
+
+    // Real DB outage on version read: fail closed immediately without invoking reconciliation.
+    const outageReconcile = jest.fn(async () => undefined);
+    const outageReader = new EntitlementReader({
+      policyDigest: digest,
+      version: jest.fn<EntitlementStore['version']>().mockRejectedValue(new Error('connection refused')),
+      snapshot: jest.fn<EntitlementStore['snapshot']>().mockResolvedValue(null),
+    }, () => NOW, { ensureSnapshot: outageReconcile });
+    const outageEnforcer = new EntitlementEnforcer({ reader: outageReader, billingEnabled: true, portalUrl: PORTAL_URL });
+    const outageDecision = await outageEnforcer.check({
+      principal: PRINCIPAL,
+      module: 'dollhouse',
+      operation: 'write',
+      resource: 'sessions',
+      quotas: [{ resource: 'sessions', current: 0, delta: 1 }],
+    });
+    expect(outageDecision).toMatchObject({
+      allowed: false,
+      status: 503,
+      payload: { error: { code: 'ENTITLEMENT_UNAVAILABLE' } },
+    });
+    expect(outageReconcile).not.toHaveBeenCalled();
+
+    // Missing/deleted principal or reconciliation error: fail closed with 503.
+    const failedReconcile = jest.fn(async () => {
+      throw new Error('Billing principal unavailable');
+    });
+    const failedReader = new EntitlementReader({
+      policyDigest: digest,
+      version: jest.fn<EntitlementStore['version']>().mockResolvedValue(null),
+      snapshot: jest.fn<EntitlementStore['snapshot']>().mockResolvedValue(null),
+    }, () => NOW, { ensureSnapshot: failedReconcile });
+    const failedEnforcer = new EntitlementEnforcer({ reader: failedReader, billingEnabled: true, portalUrl: PORTAL_URL });
+    const failedDecision = await failedEnforcer.check({
+      principal: PRINCIPAL,
+      module: 'dollhouse',
+      operation: 'write',
+      resource: 'elements',
+      quotas: [{ resource: 'elements', current: 0, delta: 1 }],
+    });
+    expect(failedDecision).toMatchObject({
+      allowed: false,
+      status: 503,
+      payload: { error: { code: 'ENTITLEMENT_UNAVAILABLE' } },
+    });
+    expect(failedReconcile).toHaveBeenCalledTimes(1);
+  });
+});
