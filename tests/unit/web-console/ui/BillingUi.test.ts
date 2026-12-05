@@ -367,6 +367,68 @@ describe('Billing & Plan UI', () => {
     }
   });
 
+  it('keeps Pro checkout enabled during trial or promo grants and disables it only for an active paid Pro subscription', async () => {
+    const navigateTo = jest.fn();
+
+    // 1. Pro trial user (effectiveTier === 'pro' via trial) can still click Upgrade to Pro
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot() });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn(), navigateTo });
+    const trialCheckoutBtn = panel.querySelector<HTMLButtonElement>('[data-checkout-plan="pro"]');
+    expect(trialCheckoutBtn).not.toBeNull();
+    expect(trialCheckoutBtn?.disabled).toBe(false);
+    expect(trialCheckoutBtn?.textContent).toContain('Upgrade to Pro');
+
+    // Failed checkout keeps button re-enabled for trial user (not locked out by effectiveTier === 'pro')
+    post.mockResolvedValueOnce({ status: 500, body: { detail: 'Transient Stripe error' } });
+    trialCheckoutBtn!.click();
+    await flushMicrotasks();
+    expect(trialCheckoutBtn?.disabled).toBe(false);
+
+    // 2. Pro promo user (effectiveTier === 'pro' via promo) can also upgrade to paid Pro
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        trial: { active: false, endsAt: null },
+        modules: [
+          {
+            module: 'dollhouse',
+            status: 'active',
+            sourceType: 'promo',
+            grantedTier: 'pro',
+            activeUntil: '2027-01-01T00:00:00.000Z',
+            graceUntil: null,
+          },
+        ],
+      }),
+    });
+    await billingUi.init(panel, { toast: jest.fn(), navigateTo });
+    const promoCheckoutBtn = panel.querySelector<HTMLButtonElement>('[data-checkout-plan="pro"]');
+    expect(promoCheckoutBtn).not.toBeNull();
+    expect(promoCheckoutBtn?.disabled).toBe(false);
+
+    // 3. Active paid Pro subscriber sees disabled "Current plan" instead of checkout
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        trial: { active: false, endsAt: null },
+        modules: [
+          {
+            module: 'dollhouse',
+            status: 'active',
+            sourceType: 'subscription',
+            grantedTier: 'pro',
+            activeUntil: '2027-01-01T00:00:00.000Z',
+            graceUntil: null,
+          },
+        ],
+      }),
+    });
+    await billingUi.init(panel, { toast: jest.fn(), navigateTo });
+    expect(panel.querySelector('[data-checkout-plan="pro"]')).toBeNull();
+    expect(panel.querySelector('[data-billing-plan="pro"]')?.textContent).toContain('Current plan');
+  });
+
   it('starts checkout and billing portal sessions and rejects unsafe redirect URLs', async () => {
     const navigateTo = jest.fn();
     const toast = jest.fn();

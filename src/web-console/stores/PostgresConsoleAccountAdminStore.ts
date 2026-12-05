@@ -452,6 +452,8 @@ export async function bumpConsolePrincipalAuthzVersionWithTx(
   } : null;
 }
 
+const ACCOUNT_ADMIN_DELETE_LOCK_KEY = 'console:account-admin:delete';
+
 /**
  * Locks the target and (when it is an enabled account administrator) every live account
  * administrator, then refuses the delete if it would leave zero enabled administrators.
@@ -485,6 +487,7 @@ async function assertNotLastAccountAdminWithTx(tx: DrizzleTx, userId: string): P
           AND r.revoked_at IS NULL
           AND r.role IN ('admin', 'account_admin')
       )
+    ORDER BY u.id
     FOR UPDATE OF u
   `);
   if (liveAdmins.length <= 1) throw new WouldOrphanAccountsAdminError();
@@ -497,6 +500,9 @@ export async function deleteConsolePrincipalWithTx(
 ): Promise<PrincipalDeletionOutcome | null> {
   validatePrincipalDeletionInput(input);
   await memoryDeletionBoundary?.requireLegacyBeforeDelete(tx, input.userId);
+  // Serialize account deletions before taking any `users` row lock so two concurrent
+  // administrator deletions cannot deadlock when locking their targets and all live admins.
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${ACCOUNT_ADMIN_DELETE_LOCK_KEY}, 0))`);
   const existing = await tx.select({ id: users.id, email: users.email }).from(users)
     .where(and(eq(users.id, input.userId), isNull(users.deletedAt))).limit(1).for('update');
   if (existing.length === 0) return null;

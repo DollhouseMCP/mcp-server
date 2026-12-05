@@ -585,19 +585,38 @@ function renderPlanPrice(plan, interval) {
     </p>`;
 }
 
-function renderPlanAction(plan, { isCurrent, canCheckout, checkoutAvailable, effectiveTier }) {
-  if (isCurrent) {
-    return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
-  }
+function hasPaidSubscriptionForPlan(billing, planId) {
+  if (!planId || planId === 'free') return false;
+  const modules = Array.isArray(billing?.modules) ? billing.modules : [];
+  return modules.some(
+    mod => mod?.sourceType === 'subscription'
+      && mod?.status === 'active'
+      && mod?.grantedTier === planId,
+  );
+}
+
+function renderPlanAction(plan, { isCurrent, isPaidCurrent, canCheckout, checkoutAvailable, effectiveTier }) {
   if (plan.id === 'free') {
+    if (isCurrent) {
+      return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
+    }
     return '<p class="billing-note">Manage downgrades anytime via Manage Billing &amp; Invoices.</p>';
   }
+  if (isPaidCurrent) {
+    return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
+  }
   if (!canCheckout) {
+    if (isCurrent) {
+      return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
+    }
     return '<button class="btn btn-ghost" type="button" disabled>Coming soon</button>';
   }
+  const actionLabel = effectiveTier === 'free' || effectiveTier === plan.id
+    ? `Upgrade to ${escapeHtml(plan.name)}`
+    : `Switch to ${escapeHtml(plan.name)}`;
   return `
     <button class="btn btn-primary" type="button" data-checkout-plan="${escapeHtml(plan.id)}"${!checkoutAvailable ? ' disabled' : ''}>
-      ${effectiveTier === 'free' ? `Upgrade to ${escapeHtml(plan.name)}` : `Switch to ${escapeHtml(plan.name)}`}
+      ${actionLabel}
     </button>`;
 }
 
@@ -632,6 +651,7 @@ function renderUpgradePlans(billing, interval) {
         ${visiblePlanIds.map(planId => {
           const plan = PLAN_CATALOG[planId];
           const isCurrent = effectiveTier === plan.id;
+          const isPaidCurrent = hasPaidSubscriptionForPlan(billing, plan.id);
           const canCheckout = enabledCheckoutPlans.includes(plan.id);
           return `
             <article class="billing-plan-card${isCurrent ? ' billing-plan-card--current' : ''}" data-billing-plan="${escapeHtml(plan.id)}">
@@ -644,7 +664,7 @@ function renderUpgradePlans(billing, interval) {
                 </ul>
               </div>
               <div>
-                ${renderPlanAction(plan, { isCurrent, canCheckout, checkoutAvailable, effectiveTier })}
+                ${renderPlanAction(plan, { isCurrent, isPaidCurrent, canCheckout, checkoutAvailable, effectiveTier })}
               </div>
             </article>`;
         }).join('')}
@@ -908,7 +928,7 @@ export async function init(panelEl, deps = {}) {
       setFeedback('billing-checkout-feedback', msg, 'error');
       toast(msg, 'error');
     } finally {
-      button.disabled = state.billing?.checkoutAvailable !== true || state.billing?.effectiveTier === plan;
+      button.disabled = state.billing?.checkoutAvailable !== true || hasPaidSubscriptionForPlan(state.billing, plan);
     }
   }
 

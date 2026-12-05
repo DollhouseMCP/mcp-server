@@ -35,6 +35,7 @@ function txMock({ hardDelete = false, transactionError, executeRows }: {
   executeRows?: unknown[][];
 } = {}) {
   let executeCall = 0;
+  const events: string[] = [];
   const deletes: { readonly table: unknown; readonly predicate: unknown }[] = [];
   const inserts: { readonly table: unknown; readonly values: unknown }[] = [];
   const from = (table: unknown): SelectNode => {
@@ -47,13 +48,21 @@ function txMock({ hardDelete = false, transactionError, executeRows }: {
     const node: SelectNode = {
       where: () => node,
       limit: () => node,
-      for: () => Promise.resolve(rows),
+      for: () => {
+        if (table === users) events.push('select:users:for_update');
+        return Promise.resolve(rows);
+      },
       then: (resolve, reject) => Promise.resolve(rows).then(resolve, reject),
     };
     return node;
   };
   const tx = {
-    execute: () => Promise.resolve(executeRows?.[executeCall++] ?? []),
+    execute: (query: unknown) => {
+      const chunks = (query as { queryChunks?: Array<{ value?: string[] }> } | undefined)?.queryChunks ?? [];
+      const sqlText = chunks.flatMap(chunk => chunk?.value ?? []).join('');
+      events.push(sqlText.includes('pg_advisory_xact_lock') ? 'execute:advisory_lock' : 'execute:query');
+      return Promise.resolve(executeRows?.[executeCall++] ?? []);
+    },
     select: () => ({ from }),
     delete: (table: unknown) => ({
       where: (predicate: unknown) => {
@@ -75,7 +84,7 @@ function txMock({ hardDelete = false, transactionError, executeRows }: {
       },
     }),
   };
-  return { tx: tx as unknown as DrizzleTx, deletes, inserts };
+  return { tx: tx as unknown as DrizzleTx, deletes, inserts, events };
 }
 
 describe('deleteConsolePrincipalWithTx', () => {
@@ -145,8 +154,9 @@ describe('deleteConsolePrincipalWithTx', () => {
   });
 
   it('enforces the atomic last-admin guard for every deletion mode and deletes nothing when it trips', async () => {
-    const { tx, deletes } = txMock({
+    const { tx, deletes, events } = txMock({
       executeRows: [
+        [], // pg_advisory_xact_lock
         [{ disabled_at: null, is_account_admin: true }],
         [{ id: USER_ID }],
       ],
@@ -157,12 +167,16 @@ describe('deleteConsolePrincipalWithTx', () => {
       deletedAt: DELETED_AT,
     })).rejects.toThrow(WouldOrphanAccountsAdminError);
     expect(deletes).toHaveLength(0);
+    // Advisory serialization lock must be acquired BEFORE locking any `users` row to prevent AB/BA deadlocks.
+    expect(events.indexOf('execute:advisory_lock')).toBe(0);
+    expect(events.indexOf('select:users:for_update')).toBeGreaterThan(0);
   });
 
   it('allows deleting an account administrator when another enabled administrator remains', async () => {
-    const { tx } = txMock({
+    const { tx, events } = txMock({
       hardDelete: true,
       executeRows: [
+        [], // pg_advisory_xact_lock
         [{ disabled_at: null, is_account_admin: true }],
         [{ id: USER_ID }, { id: ADMIN_ID }],
       ],
@@ -172,5 +186,6 @@ describe('deleteConsolePrincipalWithTx', () => {
       deletedByUserId: ADMIN_ID,
       deletedAt: DELETED_AT,
     })).resolves.toMatchObject({ outcome: 'deleted' });
+    expect(events.indexOf('execute:advisory_lock')).toBe(0);
   });
 });
