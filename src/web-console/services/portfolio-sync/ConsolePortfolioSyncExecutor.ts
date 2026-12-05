@@ -25,6 +25,8 @@ import {
   isBridgeOnlySessionActivationState,
   restoreSessionDbUserId,
 } from '../../platform/ConsoleSessionActivationBridgeState.js';
+import type { EntitlementErrorCode } from '../../../billing/EntitlementEnforcer.js';
+import { EntitlementDeniedError } from '../../../billing/EntitlementDeniedError.js';
 import type {
   IPortfolioSyncJobExecutor,
   PortfolioSyncWorkerOutcome,
@@ -135,6 +137,12 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       if (error instanceof PortfolioSyncConflictError) {
         return failed('portfolio_sync_conflict', summary(job, counters));
       }
+      if (error instanceof EntitlementDeniedError) {
+        return failed(mapEntitlementErrorToSyncCode(error.decision.payload.error.code), {
+          ...summary(job, counters),
+          error: error.decision.payload.error,
+        });
+      }
       if (error instanceof GitHubPortfolioSyncApiError) {
         return failed(error.operationalErrorCode, summary(job, counters));
       }
@@ -168,7 +176,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
           await this.applyRemoteUpdate(job, type, existing, parsed, counters);
           return;
         }
-        await this.options.portfolioStore.create({
+        await this.options.portfolioStore.create({ writeIntent: 'replication',
           userId: job.userId,
           type,
           name: parsed.name,
@@ -202,7 +210,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       counters.skipped += 1;
       return;
     }
-    await this.options.portfolioStore.update({
+    await this.options.portfolioStore.update({ writeIntent: 'replication',
       userId: job.userId,
       type,
       canonicalName: existing.canonicalName,
@@ -369,6 +377,19 @@ class GitHubPortfolioContentsClient {
 }
 
 class PortfolioSyncConflictError extends Error {}
+
+function mapEntitlementErrorToSyncCode(code: EntitlementErrorCode): string {
+  switch (code) {
+    case 'ENTITLEMENT_LIMIT_EXCEEDED':
+      return 'portfolio_sync_entitlement_limit_exceeded';
+    case 'MODULE_IN_GRACE_READ_ONLY':
+      return 'portfolio_sync_module_in_grace_read_only';
+    case 'MODULE_NOT_ENTITLED':
+      return 'portfolio_sync_module_not_entitled';
+    case 'ENTITLEMENT_UNAVAILABLE':
+      return 'portfolio_sync_entitlement_unavailable';
+  }
+}
 
 class GitHubPortfolioSyncApiError extends Error {
   constructor(readonly operationalErrorCode: string) {

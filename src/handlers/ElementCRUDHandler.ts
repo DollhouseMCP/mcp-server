@@ -1,3 +1,4 @@
+import { ElementRequestValidationError } from '../services/validation/ElementRequestValidationError.js';
 import type { PolicyReport, PolicyReadFailure } from '../services/policy/PolicyReport.js';
 import type { CollectionReport } from '../elements/base/CollectionReport.js';
 import { ElementIndeterminateError, ElementReadError, clientReadFailureReason, type ElementReadFailure } from '../elements/base/ElementReadError.js';
@@ -302,15 +303,26 @@ export class ElementCRUDHandler {
    * Create a new element
    * Extracted from index.ts:1492-1631 (140 lines - exact copy)
    */
-  async createElement(args: {name: string; type: string; description: string; content?: string; instructions?: string; metadata?: Record<string, any>}) {
-    if (!this.memoryProvider) {
-      this.operationCheck?.();
-      return this.performCreateElement(args);
+  async createElement(args: {name: string; type: string; description: string; content?: string; instructions?: string; metadata?: Record<string, any>}, errorFormat: 'text' | 'typed' = 'text') {
+    try {
+      if (!this.memoryProvider) {
+        this.operationCheck?.();
+        return await this.performCreateElement(args);
+      }
+      const bound = await this.bindMemoryOperation();
+      const result = await bound.performCreateElement(args);
+      bound.operationCheck?.();
+      return result;
+    } catch (error) {
+      return this.requestRefusal(error, errorFormat, 'Create');
     }
-    const bound = await this.bindMemoryOperation();
-    const result = await bound.performCreateElement(args);
-    bound.operationCheck?.();
-    return result;
+  }
+
+  private requestRefusal(error: unknown, errorFormat: 'text' | 'typed', operation: string) {
+    if (!(error instanceof ElementRequestValidationError) || errorFormat === 'typed') throw error;
+    return {isError: true, structuredContent: {success: false, code: error.code, issues: error.issues},
+      content: [{type: 'text' as const, text: `❌ ${operation} refused: ${error.message}`}],
+    };
   }
 
   private async performCreateElement(args: {name: string; type: string; description: string; content?: string; instructions?: string; metadata?: Record<string, any>}) {
@@ -330,15 +342,19 @@ export class ElementCRUDHandler {
    *   }
    * });
    */
-  async editElement(args: {name: string; type: string; input: Record<string, unknown>}) {
-    if (!this.memoryProvider) {
-      this.operationCheck?.();
-      return this.performEditElement(args);
+  async editElement(args: {name: string; type: string; input: Record<string, unknown>}, errorFormat: 'text' | 'typed' = 'text') {
+    try {
+      if (!this.memoryProvider) {
+        this.operationCheck?.();
+        return await this.performEditElement(args);
+      }
+      const bound = await this.bindMemoryOperation();
+      const result = await bound.performEditElement(args);
+      bound.operationCheck?.();
+      return result;
+    } catch (error) {
+      return this.requestRefusal(error, errorFormat, 'Edit');
     }
-    const bound = await this.bindMemoryOperation();
-    const result = await bound.performEditElement(args);
-    bound.operationCheck?.();
-    return result;
   }
 
   private async performEditElement(args: {name: string; type: string; input: Record<string, unknown>}) {
@@ -348,15 +364,19 @@ export class ElementCRUDHandler {
   /**
    * Upgrade element from v1 single-body to v2 dual-field format (instructions + content)
    */
-  async upgradeElement(args: {name: string; type: string; dry_run?: boolean; instructions_override?: string; content_override?: string}) {
-    if (!this.memoryProvider) {
-      this.operationCheck?.();
-      return this.performUpgradeElement(args);
+  async upgradeElement(args: {name: string; type: string; dry_run?: boolean; instructions_override?: string; content_override?: string}, errorFormat: 'text' | 'typed' = 'text') {
+    try {
+      if (!this.memoryProvider) {
+        this.operationCheck?.();
+        return await this.performUpgradeElement(args);
+      }
+      const bound = await this.bindMemoryOperation();
+      const result = await bound.performUpgradeElement(args);
+      bound.operationCheck?.();
+      return result;
+    } catch (error) {
+      return this.requestRefusal(error, errorFormat, 'Upgrade');
     }
-    const bound = await this.bindMemoryOperation();
-    const result = await bound.performUpgradeElement(args);
-    bound.operationCheck?.();
-    return result;
   }
 
   private async performUpgradeElement(args: {name: string; type: string; dry_run?: boolean; instructions_override?: string; content_override?: string}) {

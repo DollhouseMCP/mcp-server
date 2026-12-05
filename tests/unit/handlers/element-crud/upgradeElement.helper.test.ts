@@ -35,7 +35,8 @@ describe('upgradeElement helper', () => {
       list: jest.fn().mockResolvedValue(element ? [element] : []),
       findByName: jest.fn().mockResolvedValue(element),
       load: jest.fn().mockResolvedValue(element),
-      replaceEditedElement: jest.fn().mockResolvedValue(undefined),
+      validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
+        replaceEditedElement: jest.fn().mockResolvedValue(undefined),
     };
   }
 
@@ -55,6 +56,40 @@ describe('upgradeElement helper', () => {
       [ElementType.TEMPLATE]: mockContext.templateManager, [ElementType.AGENT]: mockContext.agentManager,
       [ElementType.MEMORY]: mockContext.memoryManager, [ElementType.ENSEMBLE]: mockContext.ensembleManager,
     } as Record<string, unknown>)[type];
+  });
+
+  it('clears a v1 override with an explicitly checked empty string', async () => {
+    const element = makeElement({instructions: 'Old instructions'});
+    const manager = makeManager(element);
+    mockContext.skillManager = manager as any;
+    const result = await upgradeElement(mockContext, {name: 'test-element', type: 'skills', instructions_override: ''});
+    expect(getText(result)).toContain('✅');
+    expect(element.instructions).toBe('');
+    expect(manager.validateEditRequest).toHaveBeenCalledWith(element, {instructions: ''});
+    expect(manager.replaceEditedElement).toHaveBeenCalled();
+  });
+  it('treats an empty v2 override as absent for the early return', async () => {
+    const element = makeElement({instructions: 'Old instructions', content: 'Existing reference'});
+    const manager = makeManager(element);
+    manager.validateEditRequest.mockImplementation(async (_element: unknown, fields: Record<string, unknown>) => ({
+      isValid: fields.instructions !== '', errors: fields.instructions === '' ? ['Empty instructions refused'] : [], warnings: [],
+    }));
+    mockContext.skillManager = manager as any;
+    expect(getText(await upgradeElement(mockContext, {name: 'test-element', type: 'skills', instructions_override: '', content_override: ''}))).toContain('already in v2');
+    expect(element.instructions).toBe('Old instructions');
+    expect(manager.validateEditRequest).not.toHaveBeenCalled();
+    expect(manager.replaceEditedElement).not.toHaveBeenCalled();
+  });
+
+  it.each([null, false, 0])('still validates a malformed v2 override: %j', async value => {
+    const element = makeElement({instructions: 'Old instructions', content: 'Existing reference'});
+    const manager = makeManager(element);
+    manager.validateEditRequest.mockResolvedValue({isValid: false, errors: ['Instructions must be text'], warnings: []});
+    mockContext.skillManager = manager as any;
+    await expect(upgradeElement(mockContext, {name: 'test-element', type: 'skills', instructions_override: value as unknown as string}))
+      .rejects.toMatchObject({code: 'element_request_invalid'});
+    expect(manager.validateEditRequest).toHaveBeenCalledWith(element, {instructions: value});
+    expect(manager.replaceEditedElement).not.toHaveBeenCalled();
   });
 
   describe('guard error mapping', () => {
@@ -78,19 +113,17 @@ describe('upgradeElement helper', () => {
 
   describe('input validation', () => {
     it('should return error when name is missing', async () => {
-      const result = await upgradeElement(mockContext, {
+      await expect(upgradeElement(mockContext, {
         name: '',
         type: 'persona',
-      });
-      expect(getText(result)).toContain('Missing required parameter');
+      })).rejects.toMatchObject({code:'element_request_invalid',issues:[{path:'name',message:expect.stringContaining('Missing required parameter')}]});
     });
 
     it('should return error for invalid element type', async () => {
-      const result = await upgradeElement(mockContext, {
+      await expect(upgradeElement(mockContext, {
         name: 'test',
         type: 'invalid-type',
-      });
-      expect(getText(result)).toContain('Invalid element type');
+      })).rejects.toMatchObject({code:'element_request_invalid',issues:[{path:'type',message:expect.stringContaining('Invalid element type')}]});
     });
 
     it('should throw when element is not found', async () => {

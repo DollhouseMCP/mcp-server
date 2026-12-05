@@ -219,6 +219,7 @@ function perRequestProviderRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'not_applicable',
+      entitlement: { module: 'adapters', operation: 'read' },
       privacyProjector: projectConfiguredIntegrationStatus,
       handler: withProvider((req, providerId) => service.getProvider(req, providerId)),
     },
@@ -231,6 +232,7 @@ function perRequestProviderRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'required',
+      entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
       // The strategy is unknown until the descriptor resolves, so the
       // projector accepts both connect shapes (OAuth authorize_url vs
       // static-key status).
@@ -246,6 +248,7 @@ function perRequestProviderRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'not_applicable',
+      entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
       handler: withProvider((req, providerId) => service.completeProviderCallback(req, providerId)),
     },
     {
@@ -257,6 +260,7 @@ function perRequestProviderRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'required',
+      entitlement: { module: 'adapters', operation: 'delete' },
       privacyProjector: projectConfiguredIntegrationStatus,
       handler: withProvider((req, providerId) => service.disconnectProvider(req, providerId)),
     },
@@ -293,6 +297,7 @@ function byoDescriptorRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'not_applicable',
+      entitlement: { module: 'adapters', operation: 'export' },
       privacyProjector: projectIntegrationDescriptorList,
       handler: req => authoring.list(req),
     },
@@ -305,6 +310,7 @@ function byoDescriptorRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'required',
+      entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
       privacyProjector: projectIntegrationDescriptor,
       handler: req => authoring.create(req),
     },
@@ -317,6 +323,7 @@ function byoDescriptorRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'not_applicable',
+      entitlement: { module: 'adapters', operation: 'export' },
       privacyProjector: projectIntegrationDescriptor,
       handler: req => authoring.get(req),
     },
@@ -329,6 +336,7 @@ function byoDescriptorRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'required',
+      entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
       privacyProjector: projectIntegrationDescriptor,
       handler: req => authoring.update(req),
     },
@@ -341,6 +349,7 @@ function byoDescriptorRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'required',
+      entitlement: { module: 'adapters', operation: 'delete' },
       handler: req => authoring.remove(req),
     },
     {
@@ -352,6 +361,7 @@ function byoDescriptorRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'required',
+      entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
       privacyProjector: projectIntegrationOpenApiSpecMetadata,
       handler: req => authoring.putSpec(req),
     },
@@ -364,6 +374,7 @@ function byoDescriptorRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'not_applicable',
+      entitlement: { module: 'adapters', operation: 'export' },
       privacyProjector: projectIntegrationOpenApiSpecMetadata,
       handler: req => authoring.getSpec(req),
     },
@@ -376,6 +387,7 @@ function byoDescriptorRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'not_applicable',
+      entitlement: { module: 'adapters', operation: 'read' },
       privacyProjector: projectIntegrationSpecOperations,
       handler: req => authoring.listSpecOperations(req),
     },
@@ -398,6 +410,7 @@ function configuredProviderRoutes(
         elevation: 'none',
         privacyClass: 'self_private',
         idempotency: 'not_applicable',
+        entitlement: { module: 'adapters', operation: 'read' },
         privacyProjector: projectConfiguredIntegrationStatus,
         handler: req => service.getProvider(req, provider.descriptor.id),
       },
@@ -412,6 +425,7 @@ function configuredProviderRoutes(
         idempotency: provider.credentialStrategy === 'oauth2_authorization_code'
           ? 'not_applicable'
           : 'required',
+        entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
         privacyProjector: provider.credentialStrategy === 'static_api_key'
           ? projectConfiguredIntegrationStatus
           : projectIntegrationConnect,
@@ -426,6 +440,7 @@ function configuredProviderRoutes(
         elevation: 'none',
         privacyClass: 'self_private',
         idempotency: 'required',
+        entitlement: { module: 'adapters', operation: 'delete' },
         privacyProjector: projectConfiguredIntegrationStatus,
         handler: req => service.disconnectProvider(req, provider.descriptor.id),
       },
@@ -440,6 +455,7 @@ function configuredProviderRoutes(
         elevation: 'none',
         privacyClass: 'self_private',
         idempotency: 'not_applicable',
+        entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
         handler: req => service.completeProviderCallback(req, provider.descriptor.id),
       });
     }

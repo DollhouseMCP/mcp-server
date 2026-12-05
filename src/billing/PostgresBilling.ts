@@ -5,10 +5,12 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
 import type { DrizzleTx } from '../database/db-utils.js';
 import { withSystemContext } from '../database/admin.js';
+import { withUserRead } from '../database/rls.js';
 import { users } from '../database/schema/users.js';
 import { organizations, billingCustomers, subscriptions, subscriptionItems, entitlements,
   moduleEntitlements, promoRedemptions, adminComps, promoCodes } from '../database/schema/billing.js';
-import { catalogDigest, deriveSnapshot, principalKey, TIERS, MODULES,
+import type { EntitlementStore } from './EntitlementReader.js';
+import { catalogDigest, deriveSnapshot, principalKey, snapshotExpired, TIERS, MODULES,
   type Principal, type Grant, type PlanCatalog, type ModuleSnapshot, type Snapshot, type Tier, type Module } from './model.js';
 
 export function principalWhere(table: { userId: AnyPgColumn; orgId: AnyPgColumn }, p: Principal) {
@@ -23,15 +25,28 @@ export async function lockBillingParent(tx: DrizzleTx, p: Principal): Promise<vo
     : await tx.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, p.orgId!)).for('key share');
   if (!parent[0]) throw new Error('Billing principal unavailable');
 }
-export async function lockBillingPrincipal(tx: DrizzleTx, p: Principal): Promise<void> {
-  await lockBillingParent(tx, p);
+/**
+ * Transaction-scoped advisory lock for one billing principal, without the
+ * `users` row lock. Element write admission runs under the application database
+ * role, which holds no UPDATE policy on `users`, so it takes only this lock. It
+ * is the same lock `lockBillingPrincipal` takes, so quota admission also
+ * serializes with entitlement reconciliation and across every replica.
+ */
+export async function lockBillingPrincipalAdvisory(tx: DrizzleTx, p: Principal): Promise<void> {
   const key = principalKey(p);
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key},0))`);
+}
+export async function lockBillingPrincipal(tx: DrizzleTx, p: Principal): Promise<void> {
+  await lockBillingParent(tx, p);
+  await lockBillingPrincipalAdvisory(tx, p);
 }
 function moduleRows(rows: typeof moduleEntitlements.$inferSelect[]): ModuleSnapshot[] {
   return rows.map(row => ({ module: row.module as Module, status: row.status as ModuleSnapshot['status'],
     sourceType: row.sourceType as ModuleSnapshot['sourceType'], sourceRef: row.sourceRef,
     grantedTier: row.grantedTier as Tier, activeUntil: row.activeUntil, graceUntil: row.graceUntil }));
+}
+function sortModuleRows(rows: readonly ModuleSnapshot[]): ModuleSnapshot[] {
+  return [...rows].sort((a, b) => MODULES.indexOf(a.module) - MODULES.indexOf(b.module));
 }
 function snapshotValue(row: typeof entitlements.$inferSelect, modules: ModuleSnapshot[]): Snapshot {
   return { effectiveTier: row.effectiveTier as Tier, maxElements: row.maxElements, maxStorageBytes: row.maxStorageBytes,
@@ -61,36 +76,38 @@ export class PostgresBilling {
   }
 
   async reconcile(principal: Principal, now = new Date()): Promise<Snapshot & { authzVersion: number }> {
-    return withSystemContext(this.db, async tx => {
-      await lockBillingPrincipal(tx, principal);
-      const [old] = await tx.select().from(entitlements).where(principalWhere(entitlements, principal));
-      const previous = old ? moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, old.id))) : [];
-      const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, principal));
-      const grants = await this.grants(tx, principal, customer?.id, now);
-      const budget = customer ? {
-        overLimitPolicy: customer.overLimitPolicy as Snapshot['overLimitPolicy'],
-        monthlySpendCapCents: customer.monthlySpendCapCents,
-        monthlySpendCapCurrency: customer.monthlySpendCapCurrency,
-      } : undefined;
-      const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
-      const { modules, ...fields } = next;
-      // Stable module ordering and exact date serialization make repeated reconciliation a no-op.
-      const orderedPrevious = [...previous];
-      orderedPrevious.sort((a,b) => MODULES.indexOf(a.module)-MODULES.indexOf(b.module));
-      const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, orderedPrevious), next);
-      if (unchanged) return { ...next, authzVersion: old.authzVersion };
-      const version = old ? old.authzVersion + 1 : 1;
-      const [saved] = old
-        ? await tx.update(entitlements).set({ ...fields, dirty: false, reconciledAt: now, authzVersion: version }).where(eq(entitlements.id, old.id)).returning()
-        : await tx.insert(entitlements).values({ ...principal, ...fields, dirty: false, reconciledAt: now }).returning();
-      await modules.reduce<Promise<void>>(async (previousWrite, module) => {
-        await previousWrite;
-        await tx.insert(moduleEntitlements).values({ entitlementId: saved.id, ...module }).onConflictDoUpdate({
-          target: [moduleEntitlements.entitlementId, moduleEntitlements.module], set: module,
-        });
-      }, Promise.resolve());
-      return { ...next, authzVersion: version };
-    });
+    return withSystemContext(this.db, tx => this.reconcileWithTx(tx, principal, now));
+  }
+
+  /** Transaction-scoped reconciliation for atomic composition inside webhook/policy transactions. */
+  async reconcileWithTx(tx: DrizzleTx, principal: Principal, now = new Date()): Promise<Snapshot & { authzVersion: number }> {
+    await lockBillingPrincipal(tx, principal);
+    const [old] = await tx.select().from(entitlements).where(principalWhere(entitlements, principal));
+    const previous = old ? moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, old.id))) : [];
+    const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, principal));
+    const grants = await this.grants(tx, principal, customer?.id, now);
+    const budget = customer ? {
+      overLimitPolicy: customer.overLimitPolicy as Snapshot['overLimitPolicy'],
+      monthlySpendCapCents: customer.monthlySpendCapCents,
+      monthlySpendCapCurrency: customer.monthlySpendCapCurrency,
+    } : undefined;
+    const next = deriveSnapshot(this.catalog, grants, previous, now, budget);
+    const { modules, ...fields } = next;
+    // Stable module ordering and exact date serialization make repeated reconciliation a no-op.
+    const orderedPrevious = sortModuleRows(previous);
+    const unchanged = old && !old.dirty && isDeepStrictEqual(snapshotValue(old, orderedPrevious), next);
+    if (unchanged) return { ...next, authzVersion: old.authzVersion };
+    const version = old ? old.authzVersion + 1 : 1;
+    const [saved] = old
+      ? await tx.update(entitlements).set({ ...fields, dirty: false, reconciledAt: now, authzVersion: version }).where(eq(entitlements.id, old.id)).returning()
+      : await tx.insert(entitlements).values({ ...principal, ...fields, dirty: false, reconciledAt: now }).returning();
+    await modules.reduce<Promise<void>>(async (previousWrite, module) => {
+      await previousWrite;
+      await tx.insert(moduleEntitlements).values({ entitlementId: saved.id, ...module }).onConflictDoUpdate({
+        target: [moduleEntitlements.entitlementId, moduleEntitlements.module], set: module,
+      });
+    }, Promise.resolve());
+    return { ...next, authzVersion: version };
   }
 
   private async grants(tx: DrizzleTx, p: Principal, customerId: string | undefined, now: Date): Promise<Grant[]> {
@@ -124,9 +141,119 @@ export class PostgresBilling {
     return withSystemContext(this.db, async tx => {
       const [row] = await tx.select().from(entitlements).where(principalWhere(entitlements, p)).for('share');
       if (!row || row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) return null;
-      const modules = moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id)));
+      const modules = sortModuleRows(
+        moduleRows(await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, row.id))),
+      );
       return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
     });
+  }
+
+  /**
+   * Read the persisted entitlement snapshot without acquiring `lockBillingPrincipal` or writing.
+   * Returns `null` when the snapshot is missing, dirty, built from a different policy catalog,
+   * incomplete, or has an expired grant/grace window requiring reconciliation.
+   */
+  async readFreshSnapshot(p: Principal, now = new Date()): Promise<Snapshot | null> {
+    principalKey(p);
+    return withSystemContext(this.db, async tx => {
+      // One joined statement reads entitlement + module rows from a single MVCC snapshot,
+      // so a concurrent `reconcile` commit can never produce a torn read. No lock taken.
+      const joined = await tx.select({ entitlement: entitlements, module: moduleEntitlements })
+        .from(entitlements)
+        .innerJoin(moduleEntitlements, eq(moduleEntitlements.entitlementId, entitlements.id))
+        .where(principalWhere(entitlements, p));
+      const row = joined[0]?.entitlement;
+      if (!row || row.dirty || row.policyDigest !== this.policyDigest) return null;
+      const modules = sortModuleRows(moduleRows(joined.map(j => j.module)));
+      if (modules.length !== MODULES.length || snapshotExpired(modules, now)) return null;
+      return snapshotValue(row, modules);
+    });
+  }
+}
+
+/**
+ * Narrowly scoped, RLS-compatible read-only `EntitlementStore` for the hosted
+ * application database role (`dollhouse_app`, `NOSUPERUSER NOBYPASSRLS`).
+ *
+ * Reads only the authenticated user's own `entitlements` and
+ * `module_entitlements` rows via `withUserRead` (`app.current_user_id` +
+ * `SET TRANSACTION READ ONLY`), matching the `billing_entitlement_read` and
+ * `billing_module_read` SELECT policies without requiring `withSystemContext`
+ * or elevating the application database connection.
+ */
+export class UserScopedPostgresBillingReader implements EntitlementStore {
+  readonly policyDigest: string;
+
+  constructor(private readonly db: DatabaseInstance, catalog: PlanCatalog) {
+    this.policyDigest = catalogDigest(structuredClone(catalog));
+  }
+
+  async version(p: Principal): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    principalKey(p);
+    // Org-scoped RLS SELECT policies are intentionally absent until Phase 4;
+    // fail closed (unavailable) rather than bypassing tenant isolation.
+    if (!p.userId) return null;
+    const userId = p.userId;
+    return withUserRead(this.db, userId, tx => this.readVersionWithTx(tx, userId));
+  }
+
+  async versionWithTx(tx: DrizzleTx, p: Principal): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    principalKey(p);
+    if (!p.userId) return null;
+    return this.readVersionWithTx(tx, p.userId);
+  }
+
+  async snapshot(p: Principal, expectedVersion: number): Promise<Snapshot | null> {
+    principalKey(p);
+    if (!p.userId) return null;
+    const userId = p.userId;
+    return withUserRead(this.db, userId, tx => this.readSnapshotWithTx(tx, userId, expectedVersion));
+  }
+
+  async snapshotWithTx(tx: DrizzleTx, p: Principal, expectedVersion: number): Promise<Snapshot | null> {
+    principalKey(p);
+    if (!p.userId) return null;
+    return this.readSnapshotWithTx(tx, p.userId, expectedVersion);
+  }
+
+  private async readVersionWithTx(
+    tx: DrizzleTx,
+    userId: string,
+  ): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    const [row] = await tx
+      .select({
+        version: entitlements.authzVersion,
+        dirty: entitlements.dirty,
+        policyDigest: entitlements.policyDigest,
+      })
+      .from(entitlements)
+      .where(eq(entitlements.userId, userId));
+    return row ?? null;
+  }
+
+  private async readSnapshotWithTx(
+    tx: DrizzleTx,
+    userId: string,
+    expectedVersion: number,
+  ): Promise<Snapshot | null> {
+    // Single-statement LEFT JOIN reads entitlements and module_entitlements
+    // from one consistent MVCC snapshot without acquiring row locks or risking
+    // torn reads across reconciliations.
+    const rows = await tx
+      .select({
+        entitlement: entitlements,
+        module: moduleEntitlements,
+      })
+      .from(entitlements)
+      .leftJoin(moduleEntitlements, eq(moduleEntitlements.entitlementId, entitlements.id))
+      .where(eq(entitlements.userId, userId));
+    if (rows.length === 0) return null;
+    const row = rows[0].entitlement;
+    if (row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) {
+      return null;
+    }
+    const modules = moduleRows(rows.flatMap(entry => (entry.module ? [entry.module] : [])));
+    return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
   }
 }
 

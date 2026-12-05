@@ -32,6 +32,7 @@ import type {
   UnlinkedIdentityQuery,
 } from './IConsoleAccountAdminStore.js';
 import {
+  WouldOrphanAccountsAdminError,
   clonePrincipalSummary,
   cloneRoleAssignment,
   validateIdentityLinkInput,
@@ -257,6 +258,10 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
     validatePrincipalDeletionInput(input);
     const principal = this.principals.get(input.userId);
     if (!principal) return null;
+    // Parity with the Postgres atomic last-admin guard shared by admin and self-serve deletion.
+    if (!principal.disabledAt && this.hasAccountsAdminRole(input.userId) && this.countEnabledAccountsAdminsSync() <= 1) {
+      throw new WouldOrphanAccountsAdminError();
+    }
     // The in-memory backend models no FK graph, so a delete always fully
     // removes the principal and its role assignments. The drop-vs-tombstone
     // distinction is a Postgres-FK behavior, exercised by the integration tests.

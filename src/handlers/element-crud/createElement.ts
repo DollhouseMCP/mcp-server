@@ -15,11 +15,11 @@ import {
   detectUnknownMetadataProperties,
   formatUnknownPropertyWarnings,
   formatElementResolutionWarnings,
-  collectGatekeeperAuthoringErrors,
-  findOversizedDescriptionFields,
+  collectGatekeeperAuthoringIssues,
+  findRequestDescriptionIssues,
+  resolveRequestElementTypes,
   formatGatekeeperValidationMessage,
 } from './helpers.js';
-import { resolveElementTypes } from '../../utils/elementTypeResolver.js';
 import type { ElementCrudContext } from './types.js';
 import { logger } from '../../utils/logger.js';
 // FIX: Issue #281 - SecurityMonitor import removed, persona logging now in PersonaManager.create()
@@ -30,6 +30,9 @@ import {
 } from './responseFormatter.js';
 import type { McpToolResponse } from './responseFormatter.js';
 import type { EnsembleElement } from '../../elements/ensembles/types.js';
+
+import { validateRawRequestTextFields } from '../../services/validation/GenericElementValidator.js';
+import { ElementRequestValidationError, refuseElementRequest, refuseElementRequestIssues } from '../../services/validation/ElementRequestValidationError.js';
 
 const DUPLICATE_ELEMENT_ERROR_FRAGMENT = 'already exists';
 const CATEGORY_TYPES = new Set([
@@ -186,7 +189,11 @@ function formatCreateError(
   elementType: ElementType,
   name: string
 ): McpToolResponse {
+  if (error instanceof ElementRequestValidationError) throw error;
   const message = error instanceof Error ? error.message : String(error);
+  if (elementType === ElementType.PERSONA && message.includes('instructions are required')) {
+    refuseElementRequest('instructions', message);
+  }
   const errorResponse = message.includes(DUPLICATE_ELEMENT_ERROR_FRAGMENT)
     ? formatDuplicateError(elementType, name)
     : formatExceptionError(error, 'create', elementType, name);
@@ -196,48 +203,44 @@ function formatCreateError(
 function validateCreateTextSize(
   value: string | undefined,
   label: 'Content' | 'Instructions'
-): McpToolResponse | undefined {
+): void {
   if (!value) {
-    return undefined;
+    return;
   }
   try {
     validateContentSize(value, SECURITY_LIMITS.MAX_CONTENT_LENGTH);
-    return undefined;
+    return;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const maximum = label === 'Content'
       ? `${SECURITY_LIMITS.MAX_CONTENT_LENGTH} characters (${Math.floor(SECURITY_LIMITS.MAX_CONTENT_LENGTH / 1024)}KB)`
       : `${SECURITY_LIMITS.MAX_CONTENT_LENGTH} characters`;
-    return {
-      content: [{
-        type: 'text',
-        text: `❌ ${label} too large: ${message}. Maximum allowed size is ${maximum}.`,
-      }],
-    };
+    const refusal = `${label} too large: ${message}. Maximum allowed size is ${maximum}.`;
+    throw new ElementRequestValidationError([refusal], [{path: label.toLowerCase(), message: refusal}]);
   }
 }
 
 function validateCreateTextFields(
   content: string | undefined,
   instructions: string | undefined
-): McpToolResponse | undefined {
-  return validateCreateTextSize(content, 'Content')
-    ?? validateCreateTextSize(instructions, 'Instructions');
+): void {
+  validateCreateTextSize(content, 'Content');
+  validateCreateTextSize(instructions, 'Instructions');
 }
 
 function validateCreateCategory(
   category: unknown,
   normalizedType: ElementType
-): McpToolResponse | undefined {
+): void {
   if (!category || !CATEGORY_TYPES.has(normalizedType)) {
-    return undefined;
+    return;
   }
   try {
     validateCategory(category as string);
-    return undefined;
+    return;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return formatSimpleErrorResponse(`Invalid category '${formatCategoryValue(category)}': ${message}`);
+    refuseElementRequest('metadata.category', `Invalid category '${formatCategoryValue(category)}': ${message}`);
   }
 }
 
@@ -301,10 +304,6 @@ async function createPersona(
       `Created persona '${persona.metadata.name}' successfully`
     );
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes('instructions are required')) {
-      return formatSimpleErrorResponse(message);
-    }
     return formatCreateError(context, error, ElementType.PERSONA, input.validatedName);
   }
 }
@@ -404,7 +403,11 @@ async function createEnsemble(
   input: ValidatedCreateInput
 ): Promise<McpToolResponse> {
   try {
-    const resolutionResult = await resolveElementTypes(input.sanitized.elements || [], context);
+    const members = input.sanitized.elements ?? [];
+    if (!Array.isArray(members)) refuseElementRequest('metadata.elements', 'Ensemble elements must be an array');
+    const rawMembers = validateRawRequestTextFields({metadata: {elements: members}}, ElementType.ENSEMBLE);
+    if (!rawMembers.isValid) throw new ElementRequestValidationError(rawMembers.errors, rawMembers.issues);
+    const resolutionResult = await resolveRequestElementTypes(members, context, ['metadata.elements']);
     const resolutionWarningText = formatElementResolutionWarnings(resolutionResult);
     const ensemble = await context.ensembleManager.create({
       ...input.sanitized,
@@ -444,12 +447,7 @@ function createNormalizedElement(
     case ElementType.ENSEMBLE:
       return createEnsemble(context, input);
     default:
-      return {
-        content: [{
-          type: 'text',
-          text: `❌ Element type '${originalType}' is not yet supported for creation`,
-        }],
-      };
+      refuseElementRequest('type', `Element type '${originalType}' is not yet supported for creation`);
   }
 }
 
@@ -462,46 +460,28 @@ export async function createElement(context: ElementCrudContext, args: CreateEle
     const { type: normalizedType } = normalizeElementTypeInput(type);
 
     if (!normalizedType) {
-      return {
-        content: [{
-          type: "text",
-          text: `❌ Invalid element type '${type}'. Valid types: ${formatValidElementTypesList()}`
-        }]
-      };
+      refuseElementRequest('type', `Invalid element type '${type}'. Valid types: ${formatValidElementTypesList()}`);
     }
 
-    const descriptionLengthErrors = findOversizedDescriptionFields({ description, metadata });
-    if (descriptionLengthErrors.length > 0) {
-      const formattedErrors = descriptionLengthErrors.map(error => `  • ${error}`).join('\n');
-      return {
-        content: [{
-          type: "text",
-          text: `❌ Description too large:\n${formattedErrors}`
-        }]
-      };
-    }
+    refuseElementRequestIssues(findRequestDescriptionIssues({description, metadata}), 'Description too large:');
 
+    const rawSecurity = validateRawRequestTextFields({name, description, category: metadata?.category}, normalizedType);
+    if (!rawSecurity.isValid) throw new ElementRequestValidationError(rawSecurity.errors, rawSecurity.issues?.map(issue => ({...issue,path:issue.path==='category'?'metadata.category':issue.path})));
     const validatedName = sanitizeInput(name, SECURITY_LIMITS.MAX_FILENAME_LENGTH);
     const validatedDescription = sanitizeInput(description, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH);
 
-    const textSizeError = validateCreateTextFields(content, instructions);
-    if (textSizeError) {
-      return textSizeError;
-    }
+    validateCreateTextFields(content, instructions);
 
     // Element-specific fields (ensemble elements, agent V2 fields) are merged into
     // metadata by the dispatcher (MCPAQLHandler). createElement just sanitizes and delegates.
     const sanitized = sanitizeMetadata(metadata);
 
-    const gatekeeperErrors = collectGatekeeperAuthoringErrors({ ...args }, sanitized);
-    if (gatekeeperErrors.length > 0) {
-      return formatSimpleErrorResponse(formatGatekeeperValidationMessage(gatekeeperErrors));
+    const gatekeeperIssues = collectGatekeeperAuthoringIssues({ ...args }, sanitized);
+    if (gatekeeperIssues.length > 0) {
+      throw new ElementRequestValidationError([formatGatekeeperValidationMessage(gatekeeperIssues.map(issue => issue.message))], gatekeeperIssues);
     }
 
-    const categoryError = validateCreateCategory(sanitized.category, normalizedType);
-    if (categoryError) {
-      return categoryError;
-    }
+    validateCreateCategory(sanitized.category, normalizedType);
 
     // Detect unknown metadata properties and generate warnings for LLM feedback
     const unknownPropertyWarnings = detectUnknownMetadataProperties(
@@ -511,7 +491,8 @@ export async function createElement(context: ElementCrudContext, args: CreateEle
     const warningText = formatUnknownPropertyWarnings(unknownPropertyWarnings);
 
     logUnknownCreateMetadata(normalizedType, name, unknownPropertyWarnings);
-    return await createNormalizedElement(context, normalizedType, {
+    // The dispatch owns manager error formatting; keep its typed refusals intact.
+    return createNormalizedElement(context, normalizedType, {
       validatedName,
       validatedDescription,
       content,
@@ -520,6 +501,7 @@ export async function createElement(context: ElementCrudContext, args: CreateEle
       warningText,
     }, type);
   } catch (error) {
+    if (error instanceof ElementRequestValidationError) throw error;
     logger.error('ElementCRUDHandler.createElement', error);
     const message = error instanceof Error ? error.message : 'Unknown error';
     const indicator = context.getPersonaIndicator();

@@ -130,14 +130,14 @@ describe('SelfSignupConfiguration & migration 0066', () => {
     })).toThrow(/DOLLHOUSE_SELF_SIGNUP_PRIVACY_URL/);
   });
 
-  it('ships migration 0066_users_tos_accepted_at.sql registered in journal and Drizzle users schema', async () => {
+  it('ships migration 0067_users_tos_accepted_at.sql registered in journal and Drizzle users schema', async () => {
     const migrationsDir = resolve(process.cwd(), 'src/database/migrations');
-    const sqlPath = resolve(migrationsDir, '0066_users_tos_accepted_at.sql');
+    const sqlPath = resolve(migrationsDir, '0067_users_tos_accepted_at.sql');
     const sqlText = readFileSync(sqlPath, 'utf8');
     expect(sqlText).toContain('ALTER TABLE users ADD COLUMN IF NOT EXISTS tos_accepted_at TIMESTAMPTZ');
 
     const releaseMigrations = await readReleaseMigrationsFromSource(migrationsDir);
-    const entry = releaseMigrations.find(m => m.tag === '0066_users_tos_accepted_at');
+    const entry = releaseMigrations.find(m => m.tag === '0067_users_tos_accepted_at');
     expect(entry).toBeDefined();
     expect(users.tosAcceptedAt.name).toBe('tos_accepted_at');
   });

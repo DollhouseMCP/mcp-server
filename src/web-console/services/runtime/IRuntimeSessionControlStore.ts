@@ -1,3 +1,4 @@
+import type { DrizzleTx } from '../../../database/db-utils.js';
 import type {
   RuntimeSessionStatus,
   RuntimeSessionTransport,
@@ -161,14 +162,43 @@ export interface RuntimeTerminationAckInput {
   readonly errorCode?: string | null;
 }
 
+/** Session usage observed under the user's admission lock, immediately before registration. */
+export interface RuntimeSessionAdmissionContext {
+  /** Active, unclosed, unexpired sessions the user already holds. */
+  readonly activeSessions: number;
+  /** True when this registration renews a session the user already holds (adds no usage). */
+  readonly sessionAlreadyActive: boolean;
+  /**
+   * Registration transaction holding the principal lock (Postgres store).
+   * Admission callbacks reuse it to revalidate entitlements without borrowing
+   * a second pooled database connection.
+   */
+  readonly tx?: DrizzleTx;
+}
+
+/**
+ * Quota admission for one session registration. The store invokes `admit`
+ * under a per-user lock (a Postgres advisory lock, so it spans every replica)
+ * after measuring usage and before writing the presence row. Throwing refuses
+ * the registration and nothing is written.
+ */
+export interface RuntimeSessionAdmission {
+  readonly now: Date;
+  admit(context: RuntimeSessionAdmissionContext): Promise<void>;
+}
+
 export interface IRuntimeSessionControlStore {
-  registerPresence(input: RuntimeSessionPresenceInput): Promise<RuntimeSessionPresence>;
+  registerPresence(
+    input: RuntimeSessionPresenceInput,
+    admission?: RuntimeSessionAdmission,
+  ): Promise<RuntimeSessionPresence>;
   heartbeatPresence(input: RuntimeSessionHeartbeatInput): Promise<RuntimeSessionHeartbeatResult>;
   renewSessionLease(input: RuntimeSessionLeaseInput): Promise<RuntimeSessionHeartbeatResult>;
   markPresenceClosing(sessionId: string, closedAt: Date, replicaId?: string): Promise<RuntimeSessionPresence | null>;
   sweepStalePresence(before?: Date): Promise<number>;
   findPresence(sessionId: string, now?: Date): Promise<RuntimeSessionPresence | null>;
   listPresenceByUser(userId: string, query?: RuntimeSessionListQuery): Promise<RuntimeSessionPresence[]>;
+  countActivePresenceByUser(userId: string, now?: Date): Promise<number>;
   listOperationalPresence(query?: RuntimeOperationalListQuery): Promise<RuntimeOperationalPresencePage>;
   createTerminationCommand(input: RuntimeTerminationCommandInput): Promise<RuntimeTerminationCommand>;
   listPendingCommandsForReplica(

@@ -10,11 +10,11 @@ FROM node@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1be
 RUN apt-get update && apt-get install -y --no-install-recommends \
     apt=3.0.4 \
     libapt-pkg7.0=3.0.4 \
-    libc-bin=2.41-12+deb13u4 \
-    libc6=2.41-12+deb13u4 \
-    libssl3t64=3.5.7-1~deb13u3 \
-    openssl-provider-legacy=3.5.7-1~deb13u3 \
-    openssl=3.5.7-1~deb13u3 \
+    libc-bin=2.41-12+deb13u5 \
+    libc6=2.41-12+deb13u5 \
+    libssl3t64=3.5.10-1~deb13u1 \
+    openssl-provider-legacy=3.5.10-1~deb13u1 \
+    openssl=3.5.10-1~deb13u1 \
     perl-base=5.40.1-6+deb13u1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*

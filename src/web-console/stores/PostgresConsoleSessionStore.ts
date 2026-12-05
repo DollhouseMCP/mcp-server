@@ -5,6 +5,7 @@ import type { DatabaseInstance } from '../../database/connection.js';
 import { consoleSessions } from '../../database/schema/index.js';
 import type {
   ConsoleSessionElevation,
+  ConsoleSessionReauthProof,
   ConsoleSessionRecord,
   ConsoleSessionTouch,
   IConsoleSessionStore,
@@ -110,6 +111,25 @@ export class PostgresConsoleSessionStore implements IConsoleSessionStore {
         gte(consoleSessions.absoluteExpiresAt, elevation.expiresAt),
         lte(consoleSessions.createdAt, elevation.authTime),
         or(isNull(consoleSessions.elevationExpiresAt), lte(consoleSessions.elevationExpiresAt, at)),
+      )).returning({ idHash: consoleSessions.idHash }),
+    );
+    return rows.length === 1;
+  }
+
+  async setReauthProof(idHash: Buffer, proof: ConsoleSessionReauthProof, at: Date = new Date()): Promise<boolean> {
+    assertHash(idHash, 'idHash');
+    if (proof.authTime > at || proof.acr.trim() === '') return false;
+    // Only the proof columns are written: granted/elevated capabilities stay exactly as they were.
+    const rows = await withSystemContext(this.db, tx =>
+      tx.update(consoleSessions).set({
+        reauthProofAcr: proof.acr,
+        reauthProofAmr: [...proof.amr],
+        reauthProofAuthTime: proof.authTime,
+      }).where(and(
+        eq(consoleSessions.idHash, idHash),
+        isNull(consoleSessions.revokedAt),
+        gt(consoleSessions.idleExpiresAt, at),
+        gt(consoleSessions.absoluteExpiresAt, at),
       )).returning({ idHash: consoleSessions.idHash }),
     );
     return rows.length === 1;
@@ -226,6 +246,10 @@ function toRow(record: ConsoleSessionRecord): typeof consoleSessions.$inferInser
     elevationAcr: record.elevation?.acr ?? null,
     elevationAmr: record.elevation ? [...record.elevation.amr] : null,
     elevationAuthTime: record.elevation?.authTime ?? null,
+    authTime: record.authTime ?? null,
+    reauthProofAcr: record.reauthProof?.acr ?? null,
+    reauthProofAmr: record.reauthProof ? [...record.reauthProof.amr] : null,
+    reauthProofAuthTime: record.reauthProof?.authTime ?? null,
     createdAt: record.createdAt,
     lastUsedAt: record.lastUsedAt,
     idleExpiresAt: record.idleExpiresAt,
@@ -252,6 +276,12 @@ function fromRow(row: typeof consoleSessions.$inferSelect): ConsoleSessionRecord
         amr: row.elevationAmr,
         authTime: row.elevationAuthTime,
       } : null,
+    authTime: row.authTime ?? null,
+    reauthProof: row.reauthProofAcr && row.reauthProofAmr && row.reauthProofAuthTime ? {
+      acr: row.reauthProofAcr,
+      amr: row.reauthProofAmr,
+      authTime: row.reauthProofAuthTime,
+    } : null,
     createdAt: row.createdAt,
     lastUsedAt: row.lastUsedAt,
     idleExpiresAt: row.idleExpiresAt,

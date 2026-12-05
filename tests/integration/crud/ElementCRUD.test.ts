@@ -75,14 +75,11 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 /* eslint-enable @typescript-eslint/no-unused-vars */
 
-// Known product bug #3300: edit_element does not run the element's validate(); remove .failing when fixed.
+// Remaining stored-element value rules outside request-validator coverage (#3300).
 const knownInvalidEditFields: Partial<Record<ElementType, readonly string[]>> = {
-  // #3300 also covers proficiency_level: the edit registry ignores this field,
-  // and edit_element does not run validate() to check its range.
-  [ElementType.SKILL]: ['metadata.complexity', 'metadata.proficiency_level'],
-  [ElementType.AGENT]: ['metadata.decisionFramework', 'metadata.riskTolerance', 'metadata.maxConcurrentGoals'],
-  [ElementType.MEMORY]: ['metadata.storageBackend', 'metadata.privacyLevel', 'metadata.maxEntries'],
-  [ElementType.ENSEMBLE]: ['metadata.activationStrategy', 'metadata.conflictResolution', 'metadata.maxNestingDepth'],
+  [ElementType.AGENT]: ['metadata.maxConcurrentGoals'],
+  [ElementType.MEMORY]: ['metadata.privacyLevel', 'metadata.maxEntries'],
+  [ElementType.ENSEMBLE]: ['metadata.maxNestingDepth'],
 };
 
 // ============================================================================

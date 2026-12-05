@@ -319,10 +319,14 @@ export function createDecisionFromPolicy(
   };
 }
 
+function policyFieldError<T extends Error>(path: string, error: T): T {
+  return Object.assign(error, {policyPath: path});
+}
+
 function parseScopeRestrictions(value: unknown): ElementGatekeeperPolicy['scopeRestrictions'] {
   if (!value) return undefined;
   if (typeof value !== 'object') {
-    throw new TypeError('Invalid gatekeeper policy: scopeRestrictions must be an object');
+    throw policyFieldError('scopeRestrictions', new TypeError('Invalid gatekeeper policy: scopeRestrictions must be an object'));
   }
 
   const restrictions = value as Record<string, unknown>;
@@ -335,13 +339,13 @@ function parseScopeRestrictions(value: unknown): ElementGatekeeperPolicy['scopeR
 function parseRequiredApproval(value: unknown): ('moderate' | 'dangerous')[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) {
-    throw new TypeError('Invalid gatekeeper policy: externalRestrictions.approvalPolicy.requireApproval must be an array');
+    throw policyFieldError('externalRestrictions.approvalPolicy.requireApproval', new TypeError('Invalid gatekeeper policy: externalRestrictions.approvalPolicy.requireApproval must be an array'));
   }
 
   const validLevels = new Set(['moderate', 'dangerous']);
-  for (const level of value) {
+  for (const [index, level] of value.entries()) {
     if (typeof level !== 'string' || !validLevels.has(level)) {
-      throw new Error(`Invalid gatekeeper policy: externalRestrictions.approvalPolicy.requireApproval contains invalid value "${level}". Must be "moderate" or "dangerous".`);
+      throw policyFieldError(`externalRestrictions.approvalPolicy.requireApproval[${index}]`, new Error(`Invalid gatekeeper policy: externalRestrictions.approvalPolicy.requireApproval contains invalid value "${level}". Must be "moderate" or "dangerous".`));
     }
   }
   return value as ('moderate' | 'dangerous')[];
@@ -350,10 +354,10 @@ function parseRequiredApproval(value: unknown): ('moderate' | 'dangerous')[] | u
 function parseDefaultApprovalScope(value: unknown): 'single' | 'tool_session' | undefined {
   if (value === undefined) return undefined;
   if (value !== 'single' && value !== 'tool_session') {
-    throw new Error(
+    throw policyFieldError('externalRestrictions.approvalPolicy.defaultScope', new Error(
       'Invalid gatekeeper policy: externalRestrictions.approvalPolicy.defaultScope must be ' +
       `"single" or "tool_session", got ${JSON.stringify(value)}`,
-    );
+    ));
   }
   return value;
 }
@@ -361,10 +365,10 @@ function parseDefaultApprovalScope(value: unknown): 'single' | 'tool_session' | 
 function parseApprovalTtl(value: unknown): number | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new TypeError('Invalid gatekeeper policy: externalRestrictions.approvalPolicy.ttlSeconds must be a number');
+    throw policyFieldError('externalRestrictions.approvalPolicy.ttlSeconds', new TypeError('Invalid gatekeeper policy: externalRestrictions.approvalPolicy.ttlSeconds must be a number'));
   }
   if (value < 30 || value > 3600) {
-    throw new Error(`Invalid gatekeeper policy: externalRestrictions.approvalPolicy.ttlSeconds must be between 30 and 3600, got ${value}`);
+    throw policyFieldError('externalRestrictions.approvalPolicy.ttlSeconds', new Error(`Invalid gatekeeper policy: externalRestrictions.approvalPolicy.ttlSeconds must be between 30 and 3600, got ${value}`));
   }
   return value;
 }
@@ -372,7 +376,7 @@ function parseApprovalTtl(value: unknown): number | undefined {
 function parseApprovalPolicy(value: unknown): CliApprovalPolicy | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'object' || value === null) {
-    throw new TypeError('Invalid gatekeeper policy: externalRestrictions.approvalPolicy must be an object');
+    throw policyFieldError('externalRestrictions.approvalPolicy', new TypeError('Invalid gatekeeper policy: externalRestrictions.approvalPolicy must be an object'));
   }
 
   const policy = value as Record<string, unknown>;
@@ -386,12 +390,12 @@ function parseApprovalPolicy(value: unknown): CliApprovalPolicy | undefined {
 function parseExternalRestrictions(value: unknown): ElementGatekeeperPolicy['externalRestrictions'] {
   if (!value) return undefined;
   if (typeof value !== 'object') {
-    throw new TypeError('Invalid gatekeeper policy: externalRestrictions must be an object');
+    throw policyFieldError('externalRestrictions', new TypeError('Invalid gatekeeper policy: externalRestrictions must be an object'));
   }
 
   const restrictions = value as Record<string, unknown>;
   if (!restrictions.description || typeof restrictions.description !== 'string') {
-    throw new TypeError('Invalid gatekeeper policy: externalRestrictions.description is required and must be a non-empty string');
+    throw policyFieldError('externalRestrictions.description', new TypeError('Invalid gatekeeper policy: externalRestrictions.description is required and must be a non-empty string'));
   }
 
   const denyPatterns = validateStringArray(restrictions.denyPatterns, 'externalRestrictions.denyPatterns');
@@ -436,7 +440,7 @@ export function parseElementPolicy(
   }
 
   if (typeof gatekeeper !== 'object' || gatekeeper === null) {
-    throw new TypeError('Invalid gatekeeper policy: must be an object');
+    throw policyFieldError('', new TypeError('Invalid gatekeeper policy: must be an object'));
   }
 
   const policy = gatekeeper as Record<string, unknown>;
@@ -462,30 +466,25 @@ export function parseElementPolicy(
  * reject misplaced policy blocks instead of silently saving an element that
  * later appears active but has non-enforceable external restrictions.
  */
-export function getGatekeeperAuthoringErrors(
-  record: Record<string, unknown> | undefined
-): string[] {
-  if (!record || typeof record !== 'object') {
-    return [];
-  }
+export function getGatekeeperAuthoringErrors(record: Record<string, unknown> | undefined): string[] {
+  return getGatekeeperAuthoringIssues(record).map(issue => issue.message);
+}
 
-  const errors: string[] = [];
-
-  if (Object.hasOwn(record, 'externalRestrictions')) {
-    errors.push(
-      'Invalid gatekeeper policy: externalRestrictions must be nested under gatekeeper.externalRestrictions'
-    );
-  }
-
+/** Retain parser-owned field locations for authored policy refusals. */
+export function getGatekeeperAuthoringIssues(record: Record<string, unknown> | undefined): {path: string; message: string}[] {
+  if (!record || typeof record !== 'object') return [];
+  const issues: {path: string; message: string}[] = [];
+  if (Object.hasOwn(record, 'externalRestrictions')) issues.push({path:'externalRestrictions',
+    message:'Invalid gatekeeper policy: externalRestrictions must be nested under gatekeeper.externalRestrictions'});
   if (record.gatekeeper !== undefined) {
     try {
-      parseElementPolicy({ gatekeeper: record.gatekeeper });
+      parseElementPolicy({gatekeeper:record.gatekeeper});
     } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
+      const field = error instanceof Error && 'policyPath' in error && typeof error.policyPath === 'string' ? error.policyPath : '';
+      issues.push({path:field ? `gatekeeper.${field}` : 'gatekeeper', message:error instanceof Error ? error.message : String(error)});
     }
   }
-
-  return errors;
+  return issues;
 }
 
 /**
@@ -504,11 +503,11 @@ function validateStringArray(
   }
 
   if (!Array.isArray(value)) {
-    throw new TypeError(`Invalid gatekeeper policy: ${fieldName} must be an array`);
+    throw policyFieldError(fieldName, new TypeError(`Invalid gatekeeper policy: ${fieldName} must be an array`));
   }
 
   if (!value.every((item): item is string => typeof item === 'string')) {
-    throw new TypeError(`Invalid gatekeeper policy: ${fieldName} must contain only strings`);
+    throw policyFieldError(fieldName, new TypeError(`Invalid gatekeeper policy: ${fieldName} must contain only strings`));
   }
 
   return value;
@@ -525,12 +524,12 @@ function validatePatternStrings(
   patterns: string[],
   fieldName: string
 ): void {
-  for (const pattern of patterns) {
+  for (const [index, pattern] of patterns.entries()) {
     if (!pattern) {
-      throw new Error(`Invalid gatekeeper policy: ${fieldName} contains an empty pattern string`);
+      throw policyFieldError(`${fieldName}[${index}]`, new Error(`Invalid gatekeeper policy: ${fieldName} contains an empty pattern string`));
     }
     if (pattern.length > MAX_GLOB_PATTERN_LENGTH) {
-      throw new Error(`Invalid gatekeeper policy: ${fieldName} pattern exceeds maximum length of ${MAX_GLOB_PATTERN_LENGTH} characters`);
+      throw policyFieldError(`${fieldName}[${index}]`, new Error(`Invalid gatekeeper policy: ${fieldName} pattern exceeds maximum length of ${MAX_GLOB_PATTERN_LENGTH} characters`));
     }
   }
 }

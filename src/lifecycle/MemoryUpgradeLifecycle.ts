@@ -206,6 +206,10 @@ export class MemoryUpgradeLifecycle {
       });
       await Promise.race([complete, deadline]);
       this.state = 'drained';
+      // Finished roots must leave Node's active AsyncLocalStorage registry.
+      // Keep both contexts alive on refusal: the original drain may still need them.
+      this.context.disable();
+      this.targetContext.disable();
       if (this.hold) clearInterval(this.hold);
       this.hold = undefined;
     } catch (error) {
@@ -220,8 +224,10 @@ export class MemoryUpgradeLifecycle {
     }
   }
 
-  private async settle(operations: Set<Promise<unknown>>): Promise<void> {
-    while (operations.size) await Promise.allSettled(operations);
+  private settle(operations: Set<Promise<unknown>>): Promise<void> {
+    if (operations.size === 0) return Promise.resolve();
+    // A settling operation can register more work; recheck after each batch.
+    return Promise.allSettled(operations).then(() => this.settle(operations));
   }
 
   private track<T>(set: Set<Promise<unknown>>, body: () => Promise<T>): Promise<T> {

@@ -265,9 +265,10 @@ it.each([null, [], 'scalar'])('rejects top-level extensions=%j before any edit m
   const element = await manager.importElement(document(ElementType.SKILL, {custom: 'kept'}));
   await manager.save(element, 'authored.md');
   const before = await readFile(path.join(root, 'skills', 'authored.md'), 'utf8');
-  const result = await editElement(editContext(), {name: element.metadata.name, type: ElementType.SKILL,
-    input: {instructions: 'Must not mutate', extensions}});
-  expect(result.content[0].text).toContain("Field 'extensions' expects object");
+  await expect(editElement(editContext(), {name: element.metadata.name, type: ElementType.SKILL,
+    input: {instructions: 'Must not mutate', extensions}})).rejects.toMatchObject({
+      code:'element_request_invalid', issues:[{path:'extensions',message:expect.stringContaining("Field 'extensions' expects object")}],
+    });
   expect(element.instructions).toBe('Root instructions');
   expect(element.persistedExtensionFields()).toEqual({extensions: {custom: 'kept'}});
   expect(await readFile(path.join(root, 'skills', 'authored.md'), 'utf8')).toBe(before);
@@ -439,4 +440,22 @@ it.each([ElementType.ENSEMBLE, ElementType.TEMPLATE])('%s JSON omits absent addi
   expect(data).not.toHaveProperty('instructions');
   if (type === ElementType.ENSEMBLE) expect(data).not.toHaveProperty('content');
   else expect(data.content).toBe(''); // Template beta JSON explicitly carried content.
+});
+
+
+it.each([undefined, {}, {custom: 'kept', instructions: 'Authored shadow'}])('agent instruction-only edit preserves authored extensions=%j', async extensions => {
+  const {editElement} = await import('../../../src/handlers/element-crud/editElement.js');
+  const manager = owners.lookup.managerFor(ElementType.AGENT) as any;
+  const agent = await manager.importElement(document(ElementType.AGENT, extensions));
+  await manager.save(agent, 'authored.md');
+  const result = await editElement(editContext(), {name: agent.metadata.name, type: ElementType.AGENT,
+    input: {instructions: 'Updated root instructions'}});
+  expect(result.content[0].text).not.toContain('❌');
+  const bytes = await readFile(path.join(root, 'agents', 'authored.md'), 'utf8');
+  const data = SecureYamlParser.safeMatter(bytes).data;
+  expect(data.instructions).toBe('Updated root instructions');
+  expect(data.extensions).toEqual(extensions);
+  const loaded = await manager.load('authored.md');
+  expect(loaded.instructions).toBe('Updated root instructions');
+  expect(loaded.extensions.instructions).toBe('Updated root instructions');
 });

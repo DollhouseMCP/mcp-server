@@ -1,3 +1,5 @@
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { parseMemoryRetentionDays, resolveMemoryStorageBackend } from './memoryConfiguration.js';
 import { notifyElementPublished } from '../base/notifyElementPublished.js';
 import type { DefinitionSourceFrame } from '../base/ElementPersister.js';
 import { storageReferenceFromPath } from '../../storage/StorageReference.js';
@@ -807,8 +809,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
     unacknowledgedAppend = false, verifyUnacknowledgedSource?: () => void,
     source?: { readonly content: string; readonly publish: (resolvedPath: string, options?: ElementSaveOptions) => Promise<void> }): Promise<void> {
     const attempt: MemoryWriteAttempt = { phase: 'not-started' };
-    // A fresh witness belongs to this definition save, never to caller-supplied evidence.
-    if (!this.guardedUpdateAdapter && !unacknowledgedAppend) {
+    // A fresh witness belongs to this write attempt, never to caller-supplied evidence.
+    if (!this.guardedUpdateAdapter) {
       attempt.saveAttempt = {};
       options = { ...options, saveAttempt: attempt.saveAttempt };
     }
@@ -850,9 +852,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
             });
           }
         } catch (cause) {
-          if (this.guardedUpdateAdapter || attempt.saveAttempt?.refusedBeforeWrite) throw cause;
+          if (this.guardedUpdateAdapter) throw cause;
+          if (attempt.saveAttempt?.refusedBeforeWrite && !unacknowledgedAppend) throw cause;
           let outcome: 'refused-before-write' | 'unknown' | 'known-committed' = 'unknown';
-          if (attempt.phase === 'not-started') outcome = 'refused-before-write';
+          if (attempt.phase === 'not-started' || attempt.saveAttempt?.refusedBeforeWrite) outcome = 'refused-before-write';
           else if (attempt.phase === 'known-committed') outcome = 'known-committed';
           throw new MemoryWriteOutcomeError(outcome, cause);
         }
@@ -1514,10 +1517,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
         details: `Memory exceeds maximum serialized size (${yamlContent.length} > ${MEMORY_CONSTANTS.MAX_YAML_SIZE})`,
         metadata: { contentLength: yamlContent.length, limit: MEMORY_CONSTANTS.MAX_YAML_SIZE }
       });
-      throw new Error(
+      throw markContentRejection(new Error(
         `Memory exceeds maximum serialized size (${yamlContent.length} > ${MEMORY_CONSTANTS.MAX_YAML_SIZE} bytes). ` +
         `This memory is full — start a new memory for additional entries.`
-      );
+      ), 'content');
     }
 
     // Bomb/injection detection + gatekeeper policy validation. Issue #2329 root
@@ -1535,9 +1538,9 @@ export class MemoryManager extends BaseElementManager<Memory> {
       contentPolicy: 'structure-only',
     });
     if (!validateMemoryControlFields(parsedYaml)) {
-      throw new Error(
+      throw markContentRejection(new Error(
         'Malicious YAML content detected in memory metadata, instructions, or auxiliary entry fields'
-      );
+      ));
     }
     const validationMs = Date.now() - validationStart;
     if (validationMs > 50) {
@@ -1552,9 +1555,9 @@ export class MemoryManager extends BaseElementManager<Memory> {
       ),
     ];
     if (gatekeeperErrors.length > 0) {
-      throw new Error(
+      throw markContentRejection(new Error(
         `Invalid gatekeeper policy in serialized memory YAML: ${[...new Set(gatekeeperErrors)].join('; ')}`
-      );
+      ));
     }
   }
 
@@ -2411,8 +2414,13 @@ export class MemoryManager extends BaseElementManager<Memory> {
    */
   async create(metadata: Partial<MemoryMetadata> & { content?: string; instructions?: string }): Promise<Memory> {
     if (this.guardedUpdateAdapter) throw new Error('Dormant memory adapter supports UPDATE only');
+    // This API creates one initial entry from content; entries belong to structured definitions.
+    if (Object.hasOwn(metadata, 'entries')) {
+      const message = 'Memory create does not support metadata.entries; supply content or author a structured memory definition';
+      throw new ElementRequestValidationError([message], [{path: 'entries', message}]);
+    }
     // Use specialized validator for input validation
-    const validationResult = await this.validator.validateCreate({
+    const validationResult = await this.validateAuthoredCreate({...metadata, entries: metadata.content === undefined ? [] : [{content: metadata.content}]}, {
       name: metadata.name,
       description: metadata.description
     });
@@ -2448,6 +2456,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
 
     // Save (moved from createElement handler)
+    await this.validatePreparedRequest(memory, '', 'metadata.');
     await this.save(memory);
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.
@@ -2637,8 +2646,22 @@ export class MemoryManager extends BaseElementManager<Memory> {
     return memory;
   }
 
+  /** Preserve entry identities in request projections instead of the human-readable content view. */
+  override definitionRequestFields(element: Memory): Record<string, unknown> {
+    const entries = element.getAllEntries();
+    const content = this.serializeMemoryDefinition(element);
+    return {...super.definitionRequestFields(element), entries, content, serializedDefinitionSize: content.length};
+  }
+
   protected override serializeElement(element: Memory): Promise<string> {
     try {
+      return Promise.resolve(this.serializeMemoryDefinition(element));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  private serializeMemoryDefinition(element: Memory): string {
     const stats = element.getStats();
     // Issue #755: Serialize type as singular and persist unique_id
     const metadata = { ...element.metadata };
@@ -2666,15 +2689,12 @@ export class MemoryManager extends BaseElementManager<Memory> {
 
     // FIX #1430: Use JSON_SCHEMA to preserve booleans (autoLoad) and numbers (priority)
     // JSON_SCHEMA = FAILSAFE + bool/int/float/null (safer than DEFAULT which adds timestamps)
-    return Promise.resolve(this.serializationService.dumpYaml(payload, {
+    return this.serializationService.dumpYaml(payload, {
       schema: 'json',
       noRefs: true,
       skipInvalid: true,
       sortKeys: true
-    }));
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    });
   }
   
   /**
@@ -2818,7 +2838,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // A refusal of the definition's own name or description is a content rejection.
     const nameInput = metadataSource.name || DEFAULT_MEMORY_NAME;
     const checkedName = this.validateMemoryName(nameInput);
-    if ('refusal' in checkedName) throw markContentRejection(checkedName.refusal);
+    if ('refusal' in checkedName) throw markContentRejection(checkedName.refusal, 'name');
     const sanitizedName = checkedName.name;
 
     // FIX: Must specify fieldType: 'description' to allow punctuation like colons, semicolons, etc.
@@ -2831,7 +2851,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       });
       const sanitizedDescriptionValue = descResult.sanitizedValue;
       if (!descResult.isValid || sanitizedDescriptionValue === undefined) {
-        throw markContentRejection(new Error(`Invalid memory description: ${descResult.errors?.join(', ')}`));
+        throw markContentRejection(new Error(`Invalid memory description: ${descResult.errors?.join(', ')}`), 'description');
       }
       sanitizedDescription = sanitizedDescriptionValue;
     }
@@ -2850,7 +2870,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       // FIX #1124: Extract triggers for Enhanced Index support
       // Enhanced trigger validation logging for Issue #1139
       triggers: [],  // Will be set below with enhanced logging
-      storageBackend: metadataSource.storage_backend || metadataSource.storageBackend || MEMORY_CONSTANTS.DEFAULT_STORAGE_BACKEND,
+      storageBackend: resolveMemoryStorageBackend<MemoryMetadata['storageBackend']>(metadataSource),
       retentionDays: metadataSource.retention_policy?.default ?
         this.parseRetentionDays(metadataSource.retention_policy.default) :
         (metadataSource.retentionDays || MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS),
@@ -2894,29 +2914,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * Helper to parse retention days from various formats
    */
   private parseRetentionDays(retention: string | number): number {
-    if (typeof retention === 'number') return retention;
-    if (typeof retention !== 'string') throw markContentRejection(new Error('Invalid memory retention policy'));
-    if (retention === 'permanent' || retention === 'perpetual') return 999999;
-    const normalized = retention.toLowerCase();
-    let cursor = 0;
-    while (cursor < normalized.length) {
-      if (normalized[cursor] < '0' || normalized[cursor] > '9') {
-        cursor++;
-        continue;
-      }
-      const digitStart = cursor;
-      while (cursor < normalized.length && normalized[cursor] >= '0' && normalized[cursor] <= '9') {
-        cursor++;
-      }
-      let suffixStart = cursor;
-      while (suffixStart < normalized.length && normalized[suffixStart].trim().length === 0) {
-        suffixStart++;
-      }
-      if (normalized.startsWith('day', suffixStart)) {
-        return Number.parseInt(normalized.slice(digitStart, cursor));
-      }
-    }
-    return MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS;
+    return parseMemoryRetentionDays(retention);
   }
 
   /**

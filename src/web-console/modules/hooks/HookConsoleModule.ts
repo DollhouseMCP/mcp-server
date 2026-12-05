@@ -41,17 +41,23 @@ export function createHookConsoleModule(store: HookStore, service: HostedHookSer
   const common = { audience: 'self', requiredCapability: 'console:self', ownership: 'authenticated_user',
     elevation: 'none', privacyClass: 'self_private' } as const;
   return { id: 'hooks', apiVersion: 'v1', capabilities: ['console:self'], routes: [
-    { ...common, method: 'GET', path: '/api/v1/me/hooks', idempotency: 'not_applicable', handler: async req => ({
+    { ...common, method: 'GET', path: '/api/v1/me/hooks', idempotency: 'not_applicable',
+      entitlement: { module: 'gateway', operation: 'read' }, handler: async req => ({
       status: 200, body: { installations: await store.list(requireConsoleAuthentication(req).userId), endpoint },
     }) },
-    { ...common, method: 'GET', path: '/api/v1/me/hooks/decisions', idempotency: 'not_applicable', handler: async req => ({
+    { ...common, method: 'GET', path: '/api/v1/me/hooks/decisions', idempotency: 'not_applicable',
+      entitlement: { module: 'gateway', operation: 'export' }, handler: async req => ({
       status: 200, body: { decisions: await store.decisions(requireConsoleAuthentication(req).userId) },
     }) },
     // Mint/rotate responses contain a one-time secret. They are deliberately
     // non-idempotent: the kernel must never persist these response bodies.
-    { ...common, method: 'POST', path: '/api/v1/me/hooks', idempotency: 'not_applicable', handler: req => mutate(req, 'mint') },
-    { ...common, method: 'POST', path: '/api/v1/me/hooks/:id/rotate', idempotency: 'not_applicable', handler: req => mutate(req, 'rotate') },
-    { ...common, method: 'PATCH', path: '/api/v1/me/hooks/:id', idempotency: 'required', handler: req => mutate(req, 'update') },
-    { ...common, method: 'DELETE', path: '/api/v1/me/hooks/:id', idempotency: 'required', handler: req => mutate(req, 'revoke') },
+    { ...common, method: 'POST', path: '/api/v1/me/hooks', idempotency: 'not_applicable',
+      entitlement: { module: 'gateway', operation: 'write', resource: 'module_access', requirePaidModule: true }, handler: req => mutate(req, 'mint') },
+    { ...common, method: 'POST', path: '/api/v1/me/hooks/:id/rotate', idempotency: 'not_applicable',
+      entitlement: { module: 'gateway', operation: 'write', resource: 'module_access', requirePaidModule: true }, handler: req => mutate(req, 'rotate') },
+    { ...common, method: 'PATCH', path: '/api/v1/me/hooks/:id', idempotency: 'required',
+      entitlement: { module: 'gateway', operation: 'write', resource: 'module_access', requirePaidModule: true }, handler: req => mutate(req, 'update') },
+    { ...common, method: 'DELETE', path: '/api/v1/me/hooks/:id', idempotency: 'required',
+      entitlement: { module: 'gateway', operation: 'delete' }, handler: req => mutate(req, 'revoke') },
   ] };
 }

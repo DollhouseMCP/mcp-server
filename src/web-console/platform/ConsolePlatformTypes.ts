@@ -1,4 +1,10 @@
 import type { Request } from 'express';
+import type { Module } from '../../billing/model.js';
+import type {
+  EntitlementOperation,
+  NumericQuotaResource,
+  QuotaResource,
+} from '../../billing/EntitlementEnforcer.js';
 import type { ConsoleCookieDirective } from '../middleware/ConsoleCookies.js';
 
 export const CONSOLE_API_PREFIX = '/api/v1' as const;
@@ -47,6 +53,9 @@ export const CONSOLE_RATE_LIMIT_POLICIES = [
   // drive server-funded outbound GitHub fetches, so one session must not be
   // able to exhaust the shared upstream budget.
   'collection_fetch',
+  // Per-user budget on the full-portfolio export route: each call reads every
+  // element, so repeated calls must not be able to drive unbounded storage load.
+  'portfolio_export',
 ] as const;
 
 export type ConsoleCapability = typeof CONSOLE_CAPABILITIES[number];
@@ -149,6 +158,23 @@ export type ConsoleHandler = (
 export type ConsolePrivacyProjector = (value: unknown) => unknown;
 export type ConsoleStreamEventProjectors = Readonly<Record<string, ConsolePrivacyProjector>>;
 
+export interface ConsoleQuotaDelta {
+  readonly resource: NumericQuotaResource;
+  readonly delta: number;
+}
+
+export interface ConsoleRouteEntitlementPolicy {
+  readonly module: Module;
+  readonly operation: EntitlementOperation;
+  readonly resource?: QuotaResource;
+  readonly requirePaidModule?: boolean;
+  readonly resolveOperation?: (req: ConsoleRequest) => EntitlementOperation;
+  /** Session-quota deltas only; element and storage quotas are admitted at the storage layer. */
+  readonly resolveQuotaDeltas?: (
+    req: ConsoleRequest,
+  ) => readonly ConsoleQuotaDelta[] | Promise<readonly ConsoleQuotaDelta[]>;
+}
+
 export interface ConsoleRouteDefinition {
   readonly method: ConsoleHttpMethod;
   readonly path: string;
@@ -165,6 +191,11 @@ export interface ConsoleRouteDefinition {
    * when the matching rate-limit middleware is installed.
    */
   readonly rateLimit?: ConsoleRateLimitPolicy;
+  /**
+   * Declarative hosted billing entitlement policy. Enforced by the secured
+   * router only when hosted billing enforcement is explicitly enabled.
+   */
+  readonly entitlement?: ConsoleRouteEntitlementPolicy;
   readonly auditOperation?: string;
   readonly auditExecution?: ConsoleAuditExecutionPolicy;
   readonly responseKind?: ConsoleResponseKind;

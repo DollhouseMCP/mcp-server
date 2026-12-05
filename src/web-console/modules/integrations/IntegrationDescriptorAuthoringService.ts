@@ -722,7 +722,8 @@ function specNotFound(): ConsoleHandlerResult {
 }
 
 function catalogError(error: IntegrationOperationCatalogError): ConsoleHandlerResult {
-  return consoleProblem(error.status, 'Invalid OpenAPI spec', error.code, error.message);
+  const result = consoleProblem(error.status, 'Invalid OpenAPI spec', error.code, error.message);
+  return error.issues ? {...result, body: {...result.body as object, issues: error.issues}} : result;
 }
 
 function conflict(detail: string): ConsoleHandlerResult {

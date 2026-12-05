@@ -18,6 +18,8 @@ import {
 import { ApplicationError, ErrorCategory } from '../../../../src/utils/ErrorHandler.js';
 import { ValidationErrorCodes } from '../../../../src/utils/errorCodes.js';
 
+import { PortfolioElementRequestValidationError } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
+
 const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
 const NOW = new Date('2026-07-03T12:00:00.000Z');
 const CODE_REVIEW_NAME = 'Code Review';
@@ -66,6 +68,15 @@ async function run(service: CollectionInstallService, body: unknown): Promise<Co
 }
 
 describe('CollectionInstallService', () => {
+  it('returns field issues with 422 for rejected authored content', async () => {
+    const store = new InMemoryPortfolioElementStore();
+    const issues = [{path: 'name', message: 'Name changes when loaded'}];
+    const create = jest.spyOn(store, 'create').mockRejectedValue(new PortfolioElementRequestValidationError(['Invalid name'], issues));
+    const result = await run(serviceWith(installerReturning(validatedSkill()), store), {path: 'library/skills/code-review.md'});
+    expect(result).toMatchObject({status: 422, body: {code: 'collection_element_invalid', issues}});
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({writeIntent: 'authoring'}));
+  });
+
   it('installs a validated element into the portfolio and returns 201', async () => {
     const store = new InMemoryPortfolioElementStore();
     const service = serviceWith(installerReturning(validatedSkill()), store);

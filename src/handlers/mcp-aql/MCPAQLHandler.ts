@@ -1,3 +1,4 @@
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
 import { clientReadFailureReason } from '../../elements/base/ElementReadError.js';
 import type { PolicyElement } from '../../services/policy/ActivePolicyCollector.js';
 import { requireCompletePolicyReport, type PolicyReport } from '../../services/policy/PolicyReport.js';
@@ -1073,8 +1074,13 @@ export class MCPAQLHandler {
       this.handlers.operationMetricsTracker?.record(operationName, endpoint, durationMs, false);
 
       this.logOperationFailure(endpoint, operationName, message, isSecurityViolation, error);
-      return this.failure(message, startTime);
+      return this.requestFailure(error, message, startTime);
     }
+  }
+
+  private requestFailure(cause: unknown, message: string, startTime: number): OperationFailure {
+    const failure = this.failure(message, startTime);
+    return cause instanceof ElementRequestValidationError ? {...failure, code: cause.code, issues: cause.issues} : failure;
   }
 
   private invalidInputFailure(input: unknown, startTime: number): OperationFailure {
@@ -1995,7 +2001,7 @@ export class MCPAQLHandler {
         'source',
         'URL or file path to import persona from'
       );
-      return handler.importPersona(source, params.overwrite as boolean | undefined);
+      return handler.importPersona(source, params.overwrite as boolean | undefined, 'typed');
     }
     throw new Error(`Unknown Persona method: ${method}`);
   }

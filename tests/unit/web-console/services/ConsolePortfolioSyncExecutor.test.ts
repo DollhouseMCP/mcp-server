@@ -79,12 +79,20 @@ describe('ConsolePortfolioSyncExecutor', () => {
       .resolves.toMatchObject({ status: 'succeeded', resultSummary: { pushed: 1 } });
     await portfolioStore.delete({ userId: USER_ID, type, canonicalName: created.canonicalName,
       expectedVersion: 1, expectedContentHash: created.contentHash, now: NOW });
+    for (const [key, value] of remote) remote.set(key, Buffer.from(Buffer.from(value, 'base64').toString('utf8').replace('description: Sync example', "description: ''")).toString('base64'));
+    const requestCheck = jest.spyOn(managers[type], 'validateCreateRequest');
     await expect(executor.execute(syncJob({ direction: 'pull', conflictPolicy: 'prefer_remote' })))
       .resolves.toMatchObject({ status: 'succeeded', resultSummary: { pulled: 1 } });
+    expect(requestCheck).not.toHaveBeenCalled();
+    const editCheck = jest.spyOn(managers[type], 'validateEditRequest');
+    for (const [key, value] of remote) remote.set(key, Buffer.from(Buffer.from(value, 'base64').toString('utf8').replace('Reference body', 'Restored reference body')).toString('base64'));
+    await expect(executor.execute(syncJob({ direction: 'pull', conflictPolicy: 'prefer_remote' })))
+      .resolves.toMatchObject({ status: 'succeeded', resultSummary: { updated: 1 } });
+    expect(editCheck).not.toHaveBeenCalled();
     const restored = await portfolioStore.findByName(USER_ID, type, created.canonicalName);
     expect(restored?.tags).toEqual(['sync']);
     expect(restored?.validationStatus).toBe('valid');
-    expect(restored?.content).toContain('Reference body');
+    expect(restored?.content).toContain('Restored reference body');
   });
 
   it('does not claim to have reached the repository when a push had nothing to push', async () => {

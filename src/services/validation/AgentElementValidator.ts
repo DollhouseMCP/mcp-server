@@ -10,6 +10,8 @@
  * @since v2.0.0 - Agentic Loop Redesign
  */
 
+import { AGENT_FIELDS, AGENT_FIELD_ALIASES } from '../../elements/agents/agentFields.js';
+import { agentGoalShapeIssues, normalizeAgentGoalDefaults } from '../../elements/agents/agentGoalInput.js';
 import { ElementType } from '../../portfolio/types.js';
 import { GenericElementValidator } from './GenericElementValidator.js';
 import { ValidationResult, ValidatorHelpers, ElementValidationOptions } from './ElementValidator.js';
@@ -58,6 +60,10 @@ const SYSTEM_PROMPT_MAX_LENGTH = 10000;
  * Specialized validator for Agent elements
  */
 export class AgentElementValidator extends GenericElementValidator {
+  protected override readonly typeControlFields = ['goal.parameters.*.type', 'decisionFramework', 'autonomy.riskTolerance', 'resilience.onStepLimitReached', 'resilience.onExecutionFailure', 'resilience.retryBackoff'];
+  protected override readonly typeFieldAliases = AGENT_FIELD_ALIASES;
+  protected override readonly typeDependencyGroups = [["goal"], ["tools"], ["autonomy", "riskTolerance"]];
+
   constructor(
     validationService: ValidationService,
     triggerValidationService: TriggerValidationService,
@@ -75,8 +81,6 @@ export class AgentElementValidator extends GenericElementValidator {
   ): Promise<ValidationResult> {
     // First run generic validation
     const baseResult = await super.validateCreate(data, options);
-    const errors = [...baseResult.errors];
-    const warnings = [...baseResult.warnings];
     const suggestions = [...(baseResult.suggestions || [])];
 
     if (!data || typeof data !== 'object') {
@@ -84,133 +88,6 @@ export class AgentElementValidator extends GenericElementValidator {
     }
 
     const record = data as Record<string, unknown>;
-
-    // V2.0 OPTIONAL FIELD: goal
-    // Note: V1 agents don't have goal - they use decisionFramework/specializations
-    // V2 agents should define goal, but we don't require it to maintain backward compatibility
-    if (record.goal !== undefined) {
-      const goalResult = this.validateGoal(record.goal);
-      if (!goalResult.isValid) {
-        errors.push(...goalResult.errors);
-      }
-      warnings.push(...goalResult.warnings);
-    }
-
-    // V2.0 OPTIONAL FIELDS
-
-    // Validate activates configuration
-    if (record.activates !== undefined) {
-      const activatesResult = this.validateActivates(record.activates);
-      if (!activatesResult.isValid) {
-        errors.push(...activatesResult.errors);
-      }
-      warnings.push(...activatesResult.warnings);
-    }
-
-    // Validate tools configuration
-    if (record.tools !== undefined) {
-      const toolsResult = this.validateTools(record.tools);
-      if (!toolsResult.isValid) {
-        errors.push(...toolsResult.errors);
-      }
-      warnings.push(...toolsResult.warnings);
-    }
-
-    // Validate system prompt
-    if (record.systemPrompt !== undefined) {
-      const promptResult = this.validateSystemPrompt(record.systemPrompt);
-      if (!promptResult.isValid) {
-        errors.push(...promptResult.errors);
-      }
-      warnings.push(...promptResult.warnings);
-    }
-
-    // Validate autonomy configuration
-    if (record.autonomy !== undefined) {
-      const autonomyResult = this.validateAutonomy(record.autonomy);
-      if (!autonomyResult.isValid) {
-        errors.push(...autonomyResult.errors);
-      }
-      warnings.push(...autonomyResult.warnings);
-    }
-
-    // Validate resilience configuration (Issue #526)
-    if (record.resilience !== undefined) {
-      const resilienceResult = this.validateResilience(record.resilience);
-      if (!resilienceResult.isValid) {
-        errors.push(...resilienceResult.errors);
-      }
-      warnings.push(...resilienceResult.warnings);
-    }
-
-    // Validate gatekeeper policy structure (Issue #449)
-    // Uses parseElementPolicy() which validates: object type, allow/confirm/deny
-    // are string arrays, and scopeRestrictions structure if present.
-    if (record.gatekeeper !== undefined) {
-      try {
-        const policy = parseElementPolicy({ gatekeeper: record.gatekeeper });
-        if (!policy) {
-          errors.push('Invalid gatekeeper policy: must be a non-null object with allow, confirm, or deny arrays');
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        errors.push(`Invalid gatekeeper policy: ${message}`);
-      }
-    }
-
-    // V1.X LEGACY FIELDS - Validate but emit warnings for deprecation
-
-    // decisionFramework (V1.x)
-    if (record.decisionFramework !== undefined) {
-      const frameworkResult = this.validateDecisionFramework(record.decisionFramework);
-      if (!frameworkResult.isValid) {
-        errors.push(...frameworkResult.errors);
-      }
-      warnings.push(...frameworkResult.warnings);
-      warnings.push("Field 'decisionFramework' is deprecated in V2.0. LLM judgment is now used instead.");
-    }
-
-    // specializations (V1.x)
-    if (record.specializations !== undefined) {
-      const specializationsResult = this.validateSpecializations(record.specializations);
-      if (!specializationsResult.isValid) {
-        warnings.push(...specializationsResult.errors);
-      }
-    }
-
-    // riskTolerance (V1.x)
-    if (record.riskTolerance !== undefined) {
-      const riskResult = this.validateRiskTolerance(record.riskTolerance);
-      if (!riskResult.isValid) {
-        errors.push(...riskResult.errors);
-      }
-      // Note: riskTolerance is also used in V2.0 autonomy config, so only warn if NOT in autonomy
-      if (!record.autonomy || !(record.autonomy as any)?.riskTolerance) {
-        warnings.push("Field 'riskTolerance' at root level is deprecated in V2.0. Use 'autonomy.riskTolerance' instead.");
-      }
-    }
-
-    // learningEnabled (V1.x)
-    if (record.learningEnabled !== undefined) {
-      if (typeof record.learningEnabled !== 'boolean') {
-        warnings.push("Field 'learningEnabled' must be a boolean");
-      }
-      warnings.push("Field 'learningEnabled' is deprecated in V2.0. LLM handles learning naturally.");
-    }
-
-    // maxConcurrentGoals (V1.x)
-    if (record.maxConcurrentGoals !== undefined) {
-      const concurrentResult = this.validateMaxConcurrentGoals(record.maxConcurrentGoals);
-      if (!concurrentResult.isValid) {
-        warnings.push(...concurrentResult.errors);
-      }
-      warnings.push("Field 'maxConcurrentGoals' is deprecated in V2.0.");
-    }
-
-    // ruleEngineConfig (V1.x)
-    if (record.ruleEngineConfig !== undefined) {
-      warnings.push("Field 'ruleEngineConfig' is deprecated in V2.0. Constraints are handled by evaluateConstraints().");
-    }
 
     // SUGGESTIONS
 
@@ -236,12 +113,110 @@ export class AgentElementValidator extends GenericElementValidator {
       suggestions.push("Consider adding 'autonomy' configuration to control continue/pause behavior.");
     }
 
-    return {
-      isValid: errors.length === 0,
-      errors,
-      warnings,
-      suggestions: suggestions.length > 0 ? suggestions : undefined
-    };
+    baseResult.suggestions = suggestions.length ? suggestions : undefined;
+    return baseResult;
+  }
+
+  protected override requestShapeIssues(record: Record<string, unknown>): {path: string; message: string}[] {
+    return agentGoalShapeIssues(record);
+  }
+
+  protected override async validateRequestTypeFields(
+    changes: Record<string, unknown>, errors: string[], warnings: string[], element?: Record<string, unknown>, issues: {path: string; message: string}[] = [],
+  ): Promise<void> {
+    const {target, keys} = AGENT_FIELDS.aliases.rootAutonomy;
+    const nested = changes[target] as Record<string, unknown> | undefined;
+    for (const [alias, canonical] of Object.entries(keys)) {
+      if (canonical !== 'riskTolerance' || !Object.hasOwn(changes, alias) || changes[alias] === undefined) continue;
+      const discarded = nested?.[canonical] !== undefined
+        ? ` The root value is ignored when '${target}.${canonical}' is set.` : '';
+      warnings.push(`Field '${alias}' at root level is deprecated in V2.0. Use '${target}.${canonical}' instead.${discarded}`);
+    }
+    await super.validateRequestTypeFields(changes, errors, warnings, element, issues);
+  }
+
+  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[], issues: {path: string; message: string}[] = []): void {
+    // V2.0 OPTIONAL FIELD: goal
+    // Note: V1 agents don't have goal - they use decisionFramework/specializations
+    // V2 agents should define goal, but we don't require it to maintain backward compatibility
+    if (record.goal !== undefined) {
+      const goalResult = this.validateGoal(record.goal);
+      this.appendValidationResult(goalResult, errors, warnings);
+      issues.push(...goalResult.issues ?? []);
+    }
+
+    // V2.0 OPTIONAL FIELDS
+
+    // Validate activates configuration
+    if (record.activates !== undefined) {
+      const activatesResult = this.validateActivates(record.activates);
+      this.appendValidationResult(activatesResult, errors, warnings);
+    }
+
+    // Validate tools configuration
+    if (record.tools !== undefined) {
+      const toolsResult = this.validateTools(record.tools);
+      this.appendValidationResult(toolsResult, errors, warnings);
+    }
+
+    // Validate system prompt
+    if (record.systemPrompt !== undefined) {
+      const promptResult = this.validateSystemPrompt(record.systemPrompt);
+      this.appendValidationResult(promptResult, errors, warnings);
+    }
+
+    this.validateAgentControls(record, errors, warnings);
+    this.validateLegacyFields(record, errors, warnings, issues);
+  }
+
+  private validateAgentControls(record: Record<string, unknown>, errors: string[], warnings: string[]): void {
+    // Validate autonomy configuration
+    if (record.autonomy !== undefined) {
+      const autonomyResult = this.validateAutonomy(record.autonomy);
+      this.appendValidationResult(autonomyResult, errors, warnings);
+    }
+
+    // Validate resilience configuration (Issue #526)
+    if (record.resilience !== undefined) {
+      const resilienceResult = this.validateResilience(record.resilience);
+      this.appendValidationResult(resilienceResult, errors, warnings);
+    }
+
+    // Validate gatekeeper policy structure (Issue #449)
+    // Uses parseElementPolicy() which validates: object type, allow/confirm/deny
+    // are string arrays, and scopeRestrictions structure if present.
+    if (record.gatekeeper !== undefined) {
+      try {
+        const policy = parseElementPolicy({ gatekeeper: record.gatekeeper });
+        if (!policy) {
+          errors.push('Invalid gatekeeper policy: must be a non-null object with allow, confirm, or deny arrays');
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        errors.push(`Invalid gatekeeper policy: ${message}`);
+      }
+    }
+  }
+
+  private validateLegacyFields(record: Record<string, unknown>, errors: string[], warnings: string[], issues: {path: string; message: string}[]): void {
+    // V1.X LEGACY FIELDS - Validate but emit warnings for deprecation
+
+    // decisionFramework (V1.x)
+    if (record.decisionFramework !== undefined) {
+      const frameworkResult = this.validateDecisionFramework(record.decisionFramework);
+      this.appendValidationResult(frameworkResult, errors, warnings);
+      warnings.push("Field 'decisionFramework' is deprecated in V2.0. LLM judgment is now used instead.");
+    }
+
+    // specializations (V1.x)
+    if (record.specializations !== undefined) {
+      const specializationsResult = this.validateSpecializations(record.specializations);
+      if (!specializationsResult.isValid) {
+        warnings.push(...specializationsResult.errors);
+      }
+    }
+
+    this.validateLegacyExecution(record, errors, warnings, issues);
   }
 
   /**
@@ -258,32 +233,24 @@ export class AgentElementValidator extends GenericElementValidator {
    * This validator receives pre-normalized data and validates business rules.
    */
   private validateGoal(goal: unknown): ValidationResult {
+    if (typeof goal === 'string') {
+      const errors: string[] = [];
+      this.validateGoalTemplate({ template: goal }, errors, 'goal');
+      return { isValid: errors.length === 0, errors, warnings: [] };
+    }
     if (!goal || typeof goal !== 'object' || Array.isArray(goal)) {
       return ValidatorHelpers.fail(['Goal must be an object with template and parameters']);
     }
 
-    const goalObj = goal as Record<string, unknown>;
+    const goalObj = normalizeAgentGoalDefaults(goal) as Record<string, unknown>;
+    if (!Object.hasOwn(goalObj, 'template')) {
+      const message = "Goal is missing required 'template' field";
+      return {isValid: false, errors: [message], warnings: [], issues: [{path: 'goal.template', message}]};
+    }
     const errors: string[] = [];
     const warnings: string[] = [];
 
-    // Validate template
-    // Note: Input is already normalized by GenericElementValidator
-    if (goalObj.template === undefined || goalObj.template === null) {
-      errors.push("Goal is missing required 'template' field");
-    } else if (typeof goalObj.template !== 'string') {
-      errors.push("Goal template must be a string");
-    } else {
-      // Validate length and content patterns (data is already normalized)
-      const contentResult = this.validationService.validateContent(goalObj.template, {
-        maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH
-      });
-
-      if (!contentResult.isValid) {
-        errors.push(...(contentResult.detectedPatterns || ['Goal template failed content validation']));
-      } else if (goalObj.template.trim().length === 0) {
-        errors.push("Goal template cannot be empty");
-      }
-    }
+    this.validateGoalTemplate(goalObj, errors);
 
     // Validate parameters
     if (!goalObj.parameters) {
@@ -292,40 +259,15 @@ export class AgentElementValidator extends GenericElementValidator {
       errors.push("Goal parameters must be an array");
     } else {
       // Validate each parameter
-      const template = String(goalObj.template || '');
+      const template = typeof goalObj.template === 'string' ? goalObj.template : '';
       const parametersResult = this.validateGoalParameters(
         goalObj.parameters,
         template
       );
-      if (!parametersResult.isValid) {
-        errors.push(...parametersResult.errors);
-      }
-      warnings.push(...parametersResult.warnings);
+      this.appendValidationResult(parametersResult, errors, warnings);
     }
 
-    // Validate successCriteria (optional)
-    if (goalObj.successCriteria !== undefined) {
-      if (!Array.isArray(goalObj.successCriteria)) {
-        errors.push("Goal successCriteria must be an array of strings");
-      } else {
-        for (let i = 0; i < goalObj.successCriteria.length; i++) {
-          const criterion = goalObj.successCriteria[i];
-          if (typeof criterion !== 'string') {
-            errors.push(`Success criterion at index ${i} must be a string`);
-          } else {
-            // Validate length and patterns (data is already normalized)
-            const contentResult = this.validationService.validateContent(criterion, {
-              maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH
-            });
-            if (!contentResult.isValid) {
-              errors.push(`Success criterion at index ${i} failed validation: ${contentResult.detectedPatterns?.join(', ') || 'invalid content'}`);
-            } else if (criterion.trim().length === 0) {
-              warnings.push(`Success criterion at index ${i} is empty`);
-            }
-          }
-        }
-      }
-    }
+    this.validateSuccessCriteria(goalObj.successCriteria, errors, warnings);
 
     return {
       isValid: errors.length === 0,
@@ -347,93 +289,7 @@ export class AgentElementValidator extends GenericElementValidator {
     const templatePlaceholders = this.extractTemplatePlaceholders(template);
 
     for (let i = 0; i < parameters.length; i++) {
-      const param = parameters[i];
-
-      if (!param || typeof param !== 'object') {
-        errors.push(`Parameter at index ${i} must be an object`);
-        continue;
-      }
-
-      const paramObj = param as Record<string, unknown>;
-
-      // Validate name
-      if (!paramObj.name) {
-        errors.push(`Parameter at index ${i} is missing required 'name' field`);
-        continue;
-      }
-
-      if (typeof paramObj.name !== 'string') {
-        errors.push(`Parameter name at index ${i} must be a string`);
-        continue;
-      }
-
-      // Validate parameter name (data is already normalized)
-      const nameResult = this.validationService.validateContent(paramObj.name, {
-        maxLength: AGENT_LIMITS.MAX_AGENT_NAME_LENGTH
-      });
-      if (!nameResult.isValid) {
-        errors.push(`Parameter name at index ${i} failed validation: ${nameResult.detectedPatterns?.join(', ') || 'invalid content'}`);
-        continue;
-      }
-      const paramName = paramObj.name as string;
-
-      // Check for duplicate parameter names
-      if (parameterNames.has(paramName)) {
-        errors.push(`Duplicate parameter name '${paramName}' at index ${i}`);
-      }
-      parameterNames.add(paramName);
-
-      // Validate type
-      if (!paramObj.type) {
-        errors.push(`Parameter '${paramName}' is missing required 'type' field`);
-      } else if (typeof paramObj.type !== 'string') {
-        errors.push(`Parameter '${paramName}' type must be a string`);
-      } else if (!VALID_PARAMETER_TYPES.includes(paramObj.type as ParameterType)) {
-        errors.push(
-          `Parameter '${paramName}' has invalid type '${paramObj.type}'. Valid types: ${VALID_PARAMETER_TYPES.join(', ')}`
-        );
-      }
-
-      // Validate required
-      if (!('required' in paramObj)) {
-        errors.push(`Parameter '${paramName}' is missing required 'required' field`);
-      } else if (typeof paramObj.required !== 'boolean') {
-        errors.push(`Parameter '${paramName}' required field must be a boolean`);
-      }
-
-      // Validate description (optional) - data is already normalized
-      if (paramObj.description !== undefined) {
-        if (typeof paramObj.description !== 'string') {
-          warnings.push(`Parameter '${paramName}' description must be a string`);
-        } else {
-          const descResult = this.validationService.validateContent(paramObj.description, {
-            maxLength: SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH
-          });
-          if (!descResult.isValid) {
-            warnings.push(`Parameter '${paramName}' description failed validation: ${descResult.detectedPatterns?.join(', ') || 'invalid content'}`);
-          }
-        }
-      }
-
-      // Validate default (optional) - data is already normalized
-      if (paramObj.default !== undefined) {
-        const defaultType = typeof paramObj.default;
-        if (paramObj.type === 'string' && defaultType !== 'string') {
-          warnings.push(`Parameter '${paramName}' default value type mismatch (expected string)`);
-        } else if (paramObj.type === 'string' && defaultType === 'string') {
-          // Validate string default values (already normalized)
-          const defaultResult = this.validationService.validateContent(paramObj.default as string, {
-            maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH
-          });
-          if (!defaultResult.isValid) {
-            warnings.push(`Parameter '${paramName}' default value failed validation: ${defaultResult.detectedPatterns?.join(', ') || 'invalid content'}`);
-          }
-        } else if (paramObj.type === 'number' && defaultType !== 'number') {
-          warnings.push(`Parameter '${paramName}' default value type mismatch (expected number)`);
-        } else if (paramObj.type === 'boolean' && defaultType !== 'boolean') {
-          warnings.push(`Parameter '${paramName}' default value type mismatch (expected boolean)`);
-        }
-      }
+      this.validateGoalParameter(parameters[i], i, parameterNames, errors, warnings);
     }
 
     // Check template/parameter consistency
@@ -468,7 +324,7 @@ export class AgentElementValidator extends GenericElementValidator {
    */
   private extractTemplatePlaceholders(template: string): Set<string> {
     const placeholders = new Set<string>();
-    const regex = /\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g;
+    const regex = /\{([a-zA-Z_]\w*)\}/g;
     let match;
 
     while ((match = regex.exec(template)) !== null) {
@@ -500,26 +356,9 @@ export class AgentElementValidator extends GenericElementValidator {
         );
       }
 
-      // Validate value is string array
-      if (!Array.isArray(value)) {
-        return ValidatorHelpers.fail([`Activates.${key} must be an array of strings`]);
-      }
-
-      for (let i = 0; i < value.length; i++) {
-        if (typeof value[i] !== 'string') {
-          return ValidatorHelpers.fail([`Activates.${key}[${i}] must be a string`]);
-        }
-        // Validate length and patterns (data is already normalized)
-        const contentResult = this.validationService.validateContent(value[i], {
-          maxLength: AGENT_LIMITS.MAX_AGENT_NAME_LENGTH
-        });
-        if (!contentResult.isValid) {
-          return ValidatorHelpers.fail([`Activates.${key}[${i}] failed validation: ${contentResult.detectedPatterns?.join(', ') || 'invalid content'}`]);
-        }
-        if (value[i].trim().length === 0) {
-          warnings.push(`Activates.${key}[${i}] is empty`);
-        }
-      }
+      const result = this.validateNamedStringList(value, `Activates.${key}`);
+      if (!result.isValid) return result;
+      warnings.push(...result.warnings);
     }
 
     return {
@@ -549,56 +388,16 @@ export class AgentElementValidator extends GenericElementValidator {
       return ValidatorHelpers.fail(["Tools configuration must include 'allowed' array"]);
     }
 
-    if (!Array.isArray(toolsObj.allowed)) {
-      return ValidatorHelpers.fail(["Tools.allowed must be an array of strings"]);
-    }
+    const allowedResult = this.validateNamedStringList(toolsObj.allowed, 'Tools.allowed');
+    if (!allowedResult.isValid) return allowedResult;
+    warnings.push(...allowedResult.warnings);
+    const allowedSet = new Set(toolsObj.allowed as string[]);
 
-    const allowedSet = new Set<string>();
-    for (let i = 0; i < toolsObj.allowed.length; i++) {
-      const tool = toolsObj.allowed[i];
-      if (typeof tool !== 'string') {
-        return ValidatorHelpers.fail([`Tools.allowed[${i}] must be a string`]);
-      }
-      // Validate length and patterns (data is already normalized)
-      const contentResult = this.validationService.validateContent(tool, {
-        maxLength: AGENT_LIMITS.MAX_AGENT_NAME_LENGTH
-      });
-      if (!contentResult.isValid) {
-        return ValidatorHelpers.fail([`Tools.allowed[${i}] failed validation: ${contentResult.detectedPatterns?.join(', ') || 'invalid content'}`]);
-      }
-      if (tool.trim().length === 0) {
-        warnings.push(`Tools.allowed[${i}] is empty`);
-      }
-      allowedSet.add(tool);
-    }
-
-    // Validate denied (optional)
     if (toolsObj.denied !== undefined) {
-      if (!Array.isArray(toolsObj.denied)) {
-        return ValidatorHelpers.fail(["Tools.denied must be an array of strings"]);
-      }
-
-      const deniedSet = new Set<string>();
-      for (let i = 0; i < toolsObj.denied.length; i++) {
-        const tool = toolsObj.denied[i];
-        if (typeof tool !== 'string') {
-          return ValidatorHelpers.fail([`Tools.denied[${i}] must be a string`]);
-        }
-        // Validate length and patterns (data is already normalized)
-        const contentResult = this.validationService.validateContent(tool, {
-          maxLength: AGENT_LIMITS.MAX_AGENT_NAME_LENGTH
-        });
-        if (!contentResult.isValid) {
-          return ValidatorHelpers.fail([`Tools.denied[${i}] failed validation: ${contentResult.detectedPatterns?.join(', ') || 'invalid content'}`]);
-        }
-        if (tool.trim().length === 0) {
-          warnings.push(`Tools.denied[${i}] is empty`);
-        }
-        deniedSet.add(tool);
-      }
-
-      // Warn if same tool is in both allowed and denied
-      for (const tool of deniedSet) {
+      const deniedResult = this.validateNamedStringList(toolsObj.denied, 'Tools.denied');
+      if (!deniedResult.isValid) return deniedResult;
+      warnings.push(...deniedResult.warnings);
+      for (const tool of new Set(toolsObj.denied as string[])) {
         if (allowedSet.has(tool)) {
           warnings.push(
             `Tool '${tool}' appears in both allowed and denied lists. Denied takes precedence.`
@@ -630,7 +429,7 @@ export class AgentElementValidator extends GenericElementValidator {
     }
 
     // Validate length and patterns (data is already normalized)
-    const contentResult = this.validationService.validateContent(systemPrompt, {
+    const contentResult = this.validateTypeContent(systemPrompt, 'systemPrompt', {
       maxLength: SYSTEM_PROMPT_MAX_LENGTH
     });
 
@@ -678,70 +477,16 @@ export class AgentElementValidator extends GenericElementValidator {
 
     // Validate riskTolerance (optional)
     if (autonomyObj.riskTolerance !== undefined) {
-      const riskResult = this.validateRiskTolerance(autonomyObj.riskTolerance);
+      const riskResult = this.validateRiskTolerance(autonomyObj.riskTolerance, 'autonomy.riskTolerance');
       if (!riskResult.isValid) {
         errors.push(...riskResult.errors);
       }
     }
 
-    // Validate maxAutonomousSteps (optional)
-    if (autonomyObj.maxAutonomousSteps !== undefined) {
-      if (typeof autonomyObj.maxAutonomousSteps !== 'number') {
-        errors.push('Autonomy.maxAutonomousSteps must be a number');
-      } else if (autonomyObj.maxAutonomousSteps < 0) {
-        errors.push('Autonomy.maxAutonomousSteps must be non-negative (0 = unlimited)');
-      } else if (!Number.isInteger(autonomyObj.maxAutonomousSteps)) {
-        errors.push('Autonomy.maxAutonomousSteps must be an integer');
-      }
-    }
+    this.validateAutonomousStepLimit(autonomyObj.maxAutonomousSteps, errors);
 
-    // Validate requiresApproval (optional) - data is already normalized
-    const requiresApprovalSet = new Set<string>();
-    if (autonomyObj.requiresApproval !== undefined) {
-      if (!Array.isArray(autonomyObj.requiresApproval)) {
-        errors.push('Autonomy.requiresApproval must be an array of strings');
-      } else {
-        for (let i = 0; i < autonomyObj.requiresApproval.length; i++) {
-          const pattern = autonomyObj.requiresApproval[i];
-          if (typeof pattern !== 'string') {
-            errors.push(`Autonomy.requiresApproval[${i}] must be a string`);
-          } else {
-            const contentResult = this.validationService.validateContent(pattern, {
-              maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH
-            });
-            if (!contentResult.isValid) {
-              errors.push(`Autonomy.requiresApproval[${i}] failed validation: ${contentResult.detectedPatterns?.join(', ') || 'invalid content'}`);
-            } else {
-              requiresApprovalSet.add(pattern);
-            }
-          }
-        }
-      }
-    }
-
-    // Validate autoApprove (optional) - data is already normalized
-    const autoApproveSet = new Set<string>();
-    if (autonomyObj.autoApprove !== undefined) {
-      if (!Array.isArray(autonomyObj.autoApprove)) {
-        errors.push('Autonomy.autoApprove must be an array of strings');
-      } else {
-        for (let i = 0; i < autonomyObj.autoApprove.length; i++) {
-          const pattern = autonomyObj.autoApprove[i];
-          if (typeof pattern !== 'string') {
-            errors.push(`Autonomy.autoApprove[${i}] must be a string`);
-          } else {
-            const contentResult = this.validationService.validateContent(pattern, {
-              maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH
-            });
-            if (!contentResult.isValid) {
-              errors.push(`Autonomy.autoApprove[${i}] failed validation: ${contentResult.detectedPatterns?.join(', ') || 'invalid content'}`);
-            } else {
-              autoApproveSet.add(pattern);
-            }
-          }
-        }
-      }
-    }
+    const requiresApprovalSet = this.validateApprovalPatterns(autonomyObj.requiresApproval, 'requiresApproval', errors);
+    const autoApproveSet = this.validateApprovalPatterns(autonomyObj.autoApprove, 'autoApprove', errors);
 
     // Detect conflicts between requiresApproval and autoApprove (including glob pattern conflicts)
     if (requiresApprovalSet.size > 0 && autoApproveSet.size > 0) {
@@ -802,19 +547,7 @@ export class AgentElementValidator extends GenericElementValidator {
       }
     }
 
-    if (obj.maxRetries !== undefined) {
-      if (typeof obj.maxRetries !== 'number' || !Number.isInteger(obj.maxRetries) || obj.maxRetries < 0) {
-        errors.push('Resilience.maxRetries must be a non-negative integer');
-      }
-    }
-
-    if (obj.maxContinuations !== undefined) {
-      if (typeof obj.maxContinuations !== 'number' || !Number.isInteger(obj.maxContinuations) || obj.maxContinuations < 0) {
-        errors.push('Resilience.maxContinuations must be a non-negative integer');
-      } else if (obj.maxContinuations === 0) {
-        warnings.push('Resilience.maxContinuations=0 means unlimited auto-continuations. Consider setting a safety limit.');
-      }
-    }
+    this.validateResilienceLimits(obj, errors, warnings);
 
     if (obj.retryBackoff !== undefined) {
       if (!isOneOf(obj.retryBackoff, BACKOFF_STRATEGIES)) {
@@ -847,7 +580,7 @@ export class AgentElementValidator extends GenericElementValidator {
     }
 
     // Validate length and patterns (data is already normalized)
-    const contentResult = this.validationService.validateContent(framework, {
+    const contentResult = this.validateTypeContent(framework, 'decisionFramework', {
       maxLength: AGENT_LIMITS.MAX_SPECIALIZATION_LENGTH
     });
     if (!contentResult.isValid) {
@@ -882,7 +615,7 @@ export class AgentElementValidator extends GenericElementValidator {
       const spec = specializations[i] as string;
 
       // Validate length and patterns (data is already normalized)
-      const contentResult = this.validationService.validateContent(spec, {
+      const contentResult = this.validateTypeContent(spec, `specializations[${i}]`, {
         maxLength: AGENT_LIMITS.MAX_SPECIALIZATION_LENGTH
       });
 
@@ -901,13 +634,13 @@ export class AgentElementValidator extends GenericElementValidator {
    * Used in both V1.x (deprecated) and V2.0 autonomy config
    * Data is already normalized by GenericElementValidator
    */
-  private validateRiskTolerance(riskTolerance: unknown): ValidationResult {
+  private validateRiskTolerance(riskTolerance: unknown, path = 'riskTolerance'): ValidationResult {
     if (typeof riskTolerance !== 'string') {
       return ValidatorHelpers.fail(['Risk tolerance must be a string']);
     }
 
     // Validate length and patterns (data is already normalized)
-    const contentResult = this.validationService.validateContent(riskTolerance, {
+    const contentResult = this.validateTypeContent(riskTolerance, path, {
       maxLength: AGENT_LIMITS.MAX_SPECIALIZATION_LENGTH
     });
     if (!contentResult.isValid) {
@@ -937,8 +670,8 @@ export class AgentElementValidator extends GenericElementValidator {
       return ValidatorHelpers.fail(['Max concurrent goals must be an integer']);
     }
 
-    if (maxConcurrentGoals < 1 || maxConcurrentGoals > 100) {
-      return ValidatorHelpers.fail(['Max concurrent goals must be between 1 and 100']);
+    if (maxConcurrentGoals < 1 || maxConcurrentGoals > AGENT_LIMITS.MAX_GOALS) {
+      return ValidatorHelpers.fail([`Max concurrent goals must be between 1 and ${AGENT_LIMITS.MAX_GOALS}`]);
     }
 
     return ValidatorHelpers.pass();
@@ -958,5 +691,240 @@ export class AgentElementValidator extends GenericElementValidator {
     const hasV2Goal = record.goal !== undefined;
 
     return hasV1Fields && !hasV2Goal;
+  }
+
+  private validateLegacyExecution(record: Record<string, unknown>, errors: string[], warnings: string[], issues: {path: string; message: string}[]): void {
+    // learningEnabled (V1.x)
+    if (record.learningEnabled !== undefined) {
+      if (typeof record.learningEnabled !== 'boolean') {
+        warnings.push("Field 'learningEnabled' must be a boolean");
+      }
+      warnings.push("Field 'learningEnabled' is deprecated in V2.0. LLM handles learning naturally.");
+    }
+
+    // maxConcurrentGoals (V1.x)
+    if (record.maxConcurrentGoals !== undefined) {
+      const concurrentResult = this.validateMaxConcurrentGoals(record.maxConcurrentGoals);
+      if (!concurrentResult.isValid) {
+        errors.push(...concurrentResult.errors);
+        issues.push(...concurrentResult.errors.map(message => ({path: 'maxConcurrentGoals', message})));
+      }
+      warnings.push("Field 'maxConcurrentGoals' is deprecated in V2.0.");
+    }
+
+    // ruleEngineConfig (V1.x)
+    if (record.ruleEngineConfig !== undefined) {
+      warnings.push("Field 'ruleEngineConfig' is deprecated in V2.0. Constraints are handled by evaluateConstraints().");
+    }
+  }
+
+  private validateGoalTemplate(goalObj: Record<string, unknown>, errors: string[], path = 'goal.template'): void {
+    // Validate template
+    // Note: Input is already normalized by GenericElementValidator
+    if (goalObj.template === undefined || goalObj.template === null) {
+      errors.push("Goal is missing required 'template' field");
+    } else if (typeof goalObj.template !== 'string') {
+      errors.push("Goal template must be a string");
+    } else {
+      // Validate length and content patterns (data is already normalized)
+      const contentResult = this.validateTypeContent(goalObj.template, path, {
+        maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH
+      });
+
+      if (!contentResult.isValid) {
+        errors.push(...(contentResult.detectedPatterns || ['Goal template failed content validation']));
+      } else if (goalObj.template.trim().length === 0) {
+        errors.push("Goal template cannot be empty");
+      }
+    }
+  }
+
+  private validateSuccessCriteria(successCriteria: unknown, errors: string[], warnings: string[]): void {
+    if (successCriteria === undefined) return;
+    if (!Array.isArray(successCriteria)) {
+      errors.push("Goal successCriteria must be an array of strings");
+      return;
+    }
+    for (let i = 0; i < successCriteria.length; i++) {
+      const criterion = successCriteria[i];
+      if (typeof criterion !== 'string') {
+        errors.push(`Success criterion at index ${i} must be a string`);
+        continue;
+      }
+      const contentResult = this.validateTypeContent(criterion, `goal.successCriteria[${i}]`, {
+        maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH
+      });
+      if (!contentResult.isValid) {
+        errors.push(`Success criterion at index ${i} failed validation: ${contentResult.detectedPatterns?.join(', ') || 'invalid content'}`);
+      } else if (criterion.trim().length === 0) {
+        warnings.push(`Success criterion at index ${i} is empty`);
+      }
+    }
+  }
+
+  private validateParameterDescription(paramObj: Record<string, unknown>, paramName: string, warnings: string[], path: string): void {
+    // Validate description (optional) - data is already normalized
+    if (paramObj.description !== undefined) {
+      if (typeof paramObj.description !== 'string') {
+        warnings.push(`Parameter '${paramName}' description must be a string`);
+      } else {
+        const descResult = this.validateTypeContent(paramObj.description, `${path}.description`, {
+          maxLength: SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH
+        });
+        if (!descResult.isValid) {
+          warnings.push(`Parameter '${paramName}' description failed validation: ${descResult.detectedPatterns?.join(', ') || 'invalid content'}`);
+        }
+      }
+    }
+  }
+
+  private validateParameterDefault(paramObj: Record<string, unknown>, paramName: string, warnings: string[], path: string): void {
+    // Validate default (optional) - data is already normalized
+    if (paramObj.default !== undefined) {
+      const defaultType = typeof paramObj.default;
+      if (paramObj.type === 'string' && defaultType !== 'string') {
+        warnings.push(`Parameter '${paramName}' default value type mismatch (expected string)`);
+      } else if (paramObj.type === 'string' && defaultType === 'string') {
+        // Validate string default values (already normalized)
+        const defaultResult = this.validateTypeContent(paramObj.default as string, `${path}.default`, {
+          maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH
+        });
+        if (!defaultResult.isValid) {
+          warnings.push(`Parameter '${paramName}' default value failed validation: ${defaultResult.detectedPatterns?.join(', ') || 'invalid content'}`);
+        }
+      } else if (paramObj.type === 'number' && defaultType !== 'number') {
+        warnings.push(`Parameter '${paramName}' default value type mismatch (expected number)`);
+      } else if (paramObj.type === 'boolean' && defaultType !== 'boolean') {
+        warnings.push(`Parameter '${paramName}' default value type mismatch (expected boolean)`);
+      }
+    }
+  }
+
+  private validateGoalParameter(param: unknown, i: number, parameterNames: Set<string>, errors: string[], warnings: string[]): void {
+
+    if (!param || typeof param !== 'object') {
+      errors.push(`Parameter at index ${i} must be an object`);
+      return;
+    }
+
+    const paramObj = param as Record<string, unknown>;
+
+    // Validate name
+    if (!paramObj.name) {
+      errors.push(`Parameter at index ${i} is missing required 'name' field`);
+      return;
+    }
+
+    if (typeof paramObj.name !== 'string') {
+      errors.push(`Parameter name at index ${i} must be a string`);
+      return;
+    }
+
+    // Validate parameter name (data is already normalized)
+    const nameResult = this.validateTypeContent(paramObj.name, `goal.parameters[${i}].name`, {
+      maxLength: AGENT_LIMITS.MAX_AGENT_NAME_LENGTH
+    });
+    if (!nameResult.isValid) {
+      errors.push(`Parameter name at index ${i} failed validation: ${nameResult.detectedPatterns?.join(', ') || 'invalid content'}`);
+      return;
+    }
+    const paramName = paramObj.name as string;
+
+    // Check for duplicate parameter names
+    if (parameterNames.has(paramName)) {
+      errors.push(`Duplicate parameter name '${paramName}' at index ${i}`);
+    }
+    parameterNames.add(paramName);
+
+    // Validate type
+    if (!paramObj.type) {
+      errors.push(`Parameter '${paramName}' is missing required 'type' field`);
+    } else if (typeof paramObj.type !== 'string') {
+      errors.push(`Parameter '${paramName}' type must be a string`);
+    } else if (!VALID_PARAMETER_TYPES.includes(paramObj.type as ParameterType)) {
+      errors.push(
+        `Parameter '${paramName}' has invalid type '${paramObj.type}'. Valid types: ${VALID_PARAMETER_TYPES.join(', ')}`
+      );
+    }
+
+    // Validate required
+    if (!('required' in paramObj)) {
+      errors.push(`Parameter '${paramName}' is missing required 'required' field`);
+    } else if (typeof paramObj.required !== 'boolean') {
+      errors.push(`Parameter '${paramName}' required field must be a boolean`);
+    }
+
+    this.validateParameterDescription(paramObj, paramName, warnings, `goal.parameters[${i}]`);
+
+    this.validateParameterDefault(paramObj, paramName, warnings, `goal.parameters[${i}]`);
+  }
+
+  private validateNamedStringList(value: unknown, field: string): ValidationResult {
+    if (!Array.isArray(value)) return ValidatorHelpers.fail([`${field} must be an array of strings`]);
+    const warnings: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      if (typeof item !== 'string') return ValidatorHelpers.fail([`${field}[${i}] must be a string`]);
+      const result = this.validateTypeContent(item, `${field[0].toLowerCase()}${field.slice(1)}[${i}]`, {
+        maxLength: AGENT_LIMITS.MAX_AGENT_NAME_LENGTH
+      });
+      if (!result.isValid) {
+        return ValidatorHelpers.fail([`${field}[${i}] failed validation: ${result.detectedPatterns?.join(', ') || 'invalid content'}`]);
+      }
+      if (item.trim().length === 0) warnings.push(`${field}[${i}] is empty`);
+    }
+    return { isValid: true, errors: [], warnings };
+  }
+
+  private validateAutonomousStepLimit(maxAutonomousSteps: unknown, errors: string[]): void {
+    // Validate maxAutonomousSteps (optional)
+    if (maxAutonomousSteps !== undefined) {
+      if (typeof maxAutonomousSteps !== 'number') {
+        errors.push('Autonomy.maxAutonomousSteps must be a number');
+      } else if (maxAutonomousSteps < 0) {
+        errors.push('Autonomy.maxAutonomousSteps must be non-negative (0 = unlimited)');
+      } else if (!Number.isInteger(maxAutonomousSteps)) {
+        errors.push('Autonomy.maxAutonomousSteps must be an integer');
+      }
+    }
+  }
+
+  private validateApprovalPatterns(value: unknown, field: string, errors: string[]): Set<string> {
+    const patterns = new Set<string>();
+    if (value === undefined) return patterns;
+    if (!Array.isArray(value)) {
+      errors.push(`Autonomy.${field} must be an array of strings`);
+      return patterns;
+    }
+    for (let i = 0; i < value.length; i++) {
+      const pattern = value[i];
+      if (typeof pattern !== 'string') {
+        errors.push(`Autonomy.${field}[${i}] must be a string`);
+        continue;
+      }
+      const result = this.validateTypeContent(pattern, `autonomy.${field}[${i}]`, { maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH });
+      if (!result.isValid) {
+        errors.push(`Autonomy.${field}[${i}] failed validation: ${result.detectedPatterns?.join(', ') || 'invalid content'}`);
+      } else {
+        patterns.add(pattern);
+      }
+    }
+    return patterns;
+  }
+
+  private validateResilienceLimits(obj: Record<string, unknown>, errors: string[], warnings: string[]): void {
+    if (obj.maxRetries !== undefined) {
+      if (typeof obj.maxRetries !== 'number' || !Number.isInteger(obj.maxRetries) || obj.maxRetries < 0) {
+        errors.push('Resilience.maxRetries must be a non-negative integer');
+      }
+    }
+
+    if (obj.maxContinuations !== undefined) {
+      if (typeof obj.maxContinuations !== 'number' || !Number.isInteger(obj.maxContinuations) || obj.maxContinuations < 0) {
+        errors.push('Resilience.maxContinuations must be a non-negative integer');
+      } else if (obj.maxContinuations === 0) {
+        warnings.push('Resilience.maxContinuations=0 means unlimited auto-continuations. Consider setting a safety limit.');
+      }
+    }
   }
 }

@@ -120,6 +120,10 @@ describe('promo privacy and bounded guessing', () => {
     expect(a.code).toHaveLength(40);expect(a.codeHash).toHaveLength(64);expect(a.code).not.toBe(b.code);
     expect(a.codePrefix).toHaveLength(6);
     expect(hashPromoCode('  '+a.code.toLowerCase().match(/.{1,8}/g)!.join('-')+'  ')).toBe(a.codeHash);
+    expect(normalizePromoCode('a'.repeat(32))).toBe('A'.repeat(32));
+    expect(normalizePromoCode('  abcd-efgh-ijkl-mnop-qrst-uvwx-yz23-4567  ')).toBe('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567');
+    expect(()=>normalizePromoCode('A'.repeat(31))).toThrow('Invalid promo code');
+    expect(()=>normalizePromoCode('EVENT-DEMO-2026')).toThrow('Invalid promo code');
     expect(()=>normalizePromoCode('../no')).toThrow();
   });
   it('limits attempts per principal, including failed guesses, and expires the bucket', async () => {

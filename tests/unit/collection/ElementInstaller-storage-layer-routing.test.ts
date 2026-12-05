@@ -15,7 +15,7 @@ describe('ElementInstaller manager-owned writes', () => {
 
   beforeEach(() => {
     writeDefinitionContent.mockReset().mockResolvedValue(undefined);
-    managerFor = jest.fn(() => ({ findByName: async () => undefined, findForUpdate: async () => undefined, writeDefinitionContent }));
+    managerFor = jest.fn(() => ({ validateDefinitionRequest: async () => {}, findByName: async () => undefined, findForUpdate: async () => undefined, writeDefinitionContent }));
     installer = new ElementInstaller({ fetchFromGitHub: async () => ({ type: 'file',
       content: Buffer.from(content).toString('base64'), size: content.length }) } as any, {
       portfolioManager: { getElementDir: (type: ElementType) => path.join(os.tmpdir(), 'installer-owner', type) } as any,

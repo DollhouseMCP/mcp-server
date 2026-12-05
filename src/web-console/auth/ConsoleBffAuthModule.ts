@@ -17,7 +17,8 @@ import type { IConsoleOpaqueValueService } from '../security/ConsoleOpaqueValues
 import type { ISecretEncryptionService } from '../security/SecretEncryption.js';
 import type { IConsoleAccountAdminStore } from '../stores/IConsoleAccountAdminStore.js';
 import type { IConsoleSessionStore } from '../stores/IConsoleSessionStore.js';
-import type { ILoginTransactionStore } from '../stores/ILoginTransactionStore.js';
+import type { IConsoleFactorStore } from '../stores/IConsoleFactorStore.js';
+import type { ConsoleLoginTransaction, ILoginTransactionStore } from '../stores/ILoginTransactionStore.js';
 import type {
   ConsoleAuthenticatedContext,
   ConsoleCapability,
@@ -42,6 +43,8 @@ const ADMIN_ACR = 'urn:dollhouse:acr:admin-stepup';
 const ELEVATION_TTL_MAX_MS = 30 * 60 * 1000;
 // The callback accepts only recent AS administrative proof before any route-specific freshness check runs later.
 const AUTH_TIME_FRESHNESS_MAX_MS = 30 * 60 * 1000;
+// A proof-only re-authentication is forced with `prompt=login` + `max_age=0`, so its `auth_time` must be effectively "now".
+const REAUTH_AUTH_TIME_MAX_MS = 5 * 60 * 1000;
 
 export interface ConsoleBffAuthModuleOptions {
   readonly oauthClient: IConsoleOAuthClient;
@@ -53,6 +56,8 @@ export interface ConsoleBffAuthModuleOptions {
   readonly opaqueValues: IConsoleOpaqueValueService;
   readonly secretEncryption: ISecretEncryptionService;
   readonly publicBaseUrl: string;
+  /** Decides whether a self re-authentication must also carry an OTP proof (TOTP enrolled). */
+  readonly factorStore?: Pick<IConsoleFactorStore, 'getTotpStatus'> | null;
   readonly now?: () => Date;
   readonly sessionIdleTtlMs?: number;
   readonly sessionAbsoluteTtlMs?: number;
@@ -106,6 +111,16 @@ export function createConsoleBffAuthModule(options: ConsoleBffAuthModuleOptions)
       privacyClass: 'self_security',
       idempotency: 'not_applicable',
       handler: req => service.completeStepUp(req),
+    }, {
+      method: 'GET',
+      path: `${AUTH_PATH}/reauth`,
+      audience: 'self',
+      requiredCapability: SELF_CAPABILITY,
+      ownership: 'authenticated_user',
+      elevation: 'none',
+      privacyClass: 'self_security',
+      idempotency: 'not_applicable',
+      handler: req => service.startReauth(req),
     }, {
       method: 'POST',
       path: `${AUTH_PATH}/step-down`,
@@ -253,6 +268,9 @@ class ConsoleBffAuthService {
       csrfTokenHash: this.options.opaqueValues.hashOpaqueValue(csrfValue),
       grantedCapabilities: [SELF_CAPABILITY],
       elevation: null,
+      // The AS's primary-authentication time (NOT the console session's creation time): a silent SSO
+      // redirect mints a new session instantly, so only `auth_time` proves when credentials were entered.
+      authTime: claims.authTime && claims.authTime <= now ? claims.authTime : null,
       createdAt: now,
       lastUsedAt: now,
       idleExpiresAt: new Date(now.getTime() + (this.options.sessionIdleTtlMs ?? SESSION_IDLE_TTL_MS)),
@@ -283,6 +301,16 @@ class ConsoleBffAuthService {
         userId: authentication.userId,
       });
       return invalidCapability();
+    }
+    // A step-up may only ever target a capability the principal's CURRENT roles entitle them to.
+    const entitledPrincipal = await this.options.identityResolver.resolveEnabledPrincipal(authentication.authSub);
+    if (entitledPrincipal?.userId !== authentication.userId ||
+        !capabilitiesForRoles(entitledPrincipal.roles ?? []).includes(capability)) {
+      logConsoleAuthEvent('OPERATION_FAILED', 'MEDIUM', 'Console step-up rejected: capability not entitled by roles', {
+        userId: authentication.userId,
+        requestedCapability: capability,
+      });
+      return stepUpForbidden();
     }
     const now = this.now();
     const transactionId = this.options.opaqueValues.createOpaqueValue();
@@ -341,6 +369,9 @@ class ConsoleBffAuthService {
       this.options.opaqueValues.hashOpaqueValue(state),
       this.now(),
     );
+    if (transaction?.flowKind === 'reauth') {
+      return this.completeReauth(authentication, transaction, transactionId, code);
+    }
     if (transaction?.flowKind !== 'step_up' ||
         !transaction.userId ||
         !transaction.consoleSessionIdHash ||
@@ -407,15 +438,18 @@ class ConsoleBffAuthService {
       });
       return failedCallback();
     }
-    // One step-up elevates the session to the principal's FULL role-entitled
-    // admin capability set (e.g. an `admin` gets operate + accounts + audit +
-    // security at once) instead of only the requested capability — so a single
-    // step-up unlocks all admin surfaces the role allows. Falls back to the
-    // requested capability when the principal carries no recognized roles.
-    const roleCapabilities = capabilitiesForRoles(principal.roles ?? []);
-    const elevationCapabilities = roleCapabilities.length > 0
-      ? roleCapabilities
-      : [transaction.requestedCapability];
+    // One step-up elevates the session to the principal's FULL role-entitled admin capability set
+    // (e.g. an `admin` gets operate + accounts + audit + security at once). There is deliberately NO
+    // fallback to the requested capability: a principal whose roles entitle them to nothing (or not to
+    // the requested capability) is refused and the session's granted capabilities are never touched.
+    const elevationCapabilities = capabilitiesForRoles(principal.roles ?? []);
+    if (!elevationCapabilities.includes(transaction.requestedCapability)) {
+      logConsoleAuthEvent('OPERATION_FAILED', 'MEDIUM', 'Console step-up rejected: roles do not entitle capability', {
+        userId: authentication.userId,
+        requestedCapability: transaction.requestedCapability,
+      });
+      return { ...stepUpForbidden(), cookies: [{ operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE }] };
+    }
     const attached = await this.options.sessionStore.setElevation(authentication.sessionIdHash, {
       capabilities: elevationCapabilities,
       expiresAt: new Date(now.getTime() + ELEVATION_TTL_MAX_MS),
@@ -438,6 +472,121 @@ class ConsoleBffAuthService {
       redirectTo: transaction.returnTo ?? '/',
       cookies: [{ operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE }],
     };
+  }
+
+  /**
+   * Proof-only re-authentication for irreversible self-serve actions (account deletion). Forces the AS to
+   * actively re-authenticate (`prompt=login`, `max_age=0`) — never a silent SSO completion — and, when a
+   * TOTP factor is enrolled, to require the OTP step. The result is recorded as a re-auth proof marker on
+   * the console session; it never grants, elevates, or alters any capability.
+   */
+  async startReauth(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
+    const authentication = requireAuthentication(req);
+    const requireOtp = await this.requiresOtp(authentication.userId);
+    const now = this.now();
+    const transactionId = this.options.opaqueValues.createOpaqueValue();
+    const state = this.options.opaqueValues.createOpaqueValue();
+    const pkceVerifier = createPkceVerifier();
+    const pkceVerifierEnc = this.options.secretEncryption.encrypt(
+      Buffer.from(pkceVerifier, 'utf8'),
+      pkceContext(transactionId),
+    );
+    await this.options.loginTransactions.create({
+      idHash: this.options.opaqueValues.hashOpaqueValue(transactionId),
+      flowKind: 'reauth',
+      stateHash: this.options.opaqueValues.hashOpaqueValue(state),
+      pkceVerifierEnc,
+      userId: authentication.userId,
+      consoleSessionIdHash: Buffer.from(authentication.sessionIdHash),
+      requestedCapability: null,
+      returnTo: readReturnTo(req),
+      createdAt: now,
+      expiresAt: new Date(now.getTime() + LOGIN_TRANSACTION_TTL_MS),
+      consumedAt: null,
+    });
+    return {
+      status: 302,
+      redirectTo: this.options.oauthClient.createAuthorizationUrl({
+        state,
+        codeChallenge: createPkceChallenge(pkceVerifier),
+        codeChallengeMethod: 'S256',
+        redirectUri: this.stepUpRedirectUri,
+        prompt: 'login',
+        maxAgeSeconds: 0,
+        ...(requireOtp ? { acrValues: ADMIN_ACR } : {}),
+      }),
+      cookies: [{ operation: 'set', name: CONSOLE_LOGIN_STATE_COOKIE, value: transactionId }],
+    };
+  }
+
+  private async completeReauth(
+    authentication: ConsoleAuthenticatedContext,
+    transaction: ConsoleLoginTransaction,
+    transactionId: string,
+    code: string,
+  ): Promise<ConsoleHandlerResult> {
+    if (transaction.userId !== authentication.userId ||
+        !transaction.consoleSessionIdHash ||
+        !buffersEqual(transaction.consoleSessionIdHash, authentication.sessionIdHash)) {
+      logConsoleAuthEvent('OPERATION_FAILED', 'MEDIUM', 'Console re-auth rejected: invalid transaction', {
+        userId: authentication.userId,
+      });
+      return failedCallback();
+    }
+    const pkceVerifier = this.options.secretEncryption.decrypt(
+      transaction.pkceVerifierEnc,
+      pkceContext(transactionId),
+    ).toString('utf8');
+    let claims;
+    try {
+      claims = await this.options.oauthClient.exchangeAuthorizationCode({
+        code,
+        codeVerifier: pkceVerifier,
+        redirectUri: this.stepUpRedirectUri,
+      });
+    } catch {
+      logConsoleAuthEvent('OPERATION_FAILED', 'MEDIUM', 'Console re-auth rejected: code exchange failed', {
+        userId: authentication.userId,
+      });
+      return failedCallback();
+    }
+    const principal = await this.options.identityResolver.resolveEnabledPrincipal(claims.sub);
+    const now = this.now();
+    const requireOtp = await this.requiresOtp(authentication.userId);
+    if (principal?.userId !== authentication.userId ||
+        !claims.authTime ||
+        claims.authTime > now ||
+        claims.authTime.getTime() + REAUTH_AUTH_TIME_MAX_MS <= now.getTime() ||
+        (requireOtp && (claims.acr !== ADMIN_ACR || !claims.amr?.includes('otp')))) {
+      logConsoleAuthEvent('OPERATION_FAILED', 'MEDIUM', 'Console re-auth rejected: claims check failed', {
+        userId: authentication.userId,
+        acr: claims.acr ?? null,
+      });
+      return failedCallback();
+    }
+    const recorded = await this.options.sessionStore.setReauthProof(authentication.sessionIdHash, {
+      acr: claims.acr ?? 'urn:dollhouse:acr:reauth',
+      amr: claims.amr ?? [],
+      authTime: claims.authTime,
+    }, now);
+    if (!recorded) {
+      logConsoleAuthEvent('OPERATION_FAILED', 'MEDIUM', 'Console re-auth rejected: session update failed', {
+        userId: authentication.userId,
+      });
+      return failedCallback();
+    }
+    logConsoleAuthEvent('OPERATION_COMPLETED', 'LOW', 'Console re-auth completed', { userId: authentication.userId });
+    return {
+      status: 302,
+      redirectTo: transaction.returnTo ?? '/',
+      cookies: [{ operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE }],
+    };
+  }
+
+  /** True when the user has an active TOTP factor, i.e. the re-auth must carry an OTP proof. */
+  private async requiresOtp(userId: string): Promise<boolean> {
+    const status = await this.options.factorStore?.getTotpStatus(userId);
+    return status?.enrolled === true;
   }
 
   async stepDown(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
@@ -554,6 +703,19 @@ function failedCallback(): ConsoleHandlerResult {
     status: 302,
     redirectTo: '/api/v1/auth/login',
     cookies: [{ operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE }],
+  };
+}
+
+function stepUpForbidden(): ConsoleHandlerResult {
+  return {
+    status: 403,
+    body: {
+      type: 'about:blank',
+      title: 'Forbidden',
+      status: 403,
+      code: 'forbidden',
+      detail: 'Your roles do not entitle you to the requested administrative capability.',
+    },
   };
 }
 

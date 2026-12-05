@@ -514,13 +514,7 @@ describe('MCP-AQL UPDATE Endpoint Integration', () => {
         },
       });
 
-      // Handler returns success:true but with error content (❌ in message)
-      expect(result.success).toBe(true);
-      if (result.success) {
-        const data = result.data as any;
-        expect(data.content[0].text).toMatch(/❌/);
-        expect(data.content[0].text).toMatch(/invalid element type/i);
-      }
+      expect(result).toMatchObject({success:false,code:'element_request_invalid',issues:[expect.objectContaining({path:'type'})],error:expect.stringMatching(/invalid element type/i)});
     });
 
     // TODO: Max length validation not enforced on edit (truncation happens silently)
@@ -558,13 +552,7 @@ describe('MCP-AQL UPDATE Endpoint Integration', () => {
         },
       });
 
-      // Handler returns success:true but with error content (❌ in message)
-      expect(result.success).toBe(true);
-      if (result.success) {
-        const data = result.data as any;
-        expect(data.content[0].text).toMatch(/❌/);
-        expect(data.content[0].text).toMatch(/invalid value/i);
-      }
+      expect(result).toMatchObject({success:false,code:'element_request_invalid',issues:expect.arrayContaining([expect.objectContaining({path:'description'})])});
     });
 
     // FIX: Issue #287 - Fixed by removing test-pattern filtering
@@ -592,10 +580,7 @@ describe('MCP-AQL UPDATE Endpoint Integration', () => {
         },
       });
 
-      // Note: Currently the system allows updating the name field even when too long
-      // This may be intentional as name is used for file lookup, not storage
-      // Validation may only apply to new names during creation
-      expect(result.success).toBe(true);
+      expect(result).toMatchObject({success:false,code:'element_request_invalid',issues:[expect.objectContaining({path:'name'})]});
     });
 
     // FIX: Issue #287 - Fixed by removing test-pattern filtering

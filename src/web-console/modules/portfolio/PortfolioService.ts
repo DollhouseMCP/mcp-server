@@ -10,6 +10,7 @@ import {
   canonicalizePortfolioElementName,
   isConsolePortfolioElementType,
   PortfolioElementAlreadyExistsError,
+  PortfolioElementRequestValidationError,
   PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES,
   PORTFOLIO_ELEMENT_METADATA_MAX_BYTES,
   PORTFOLIO_ELEMENT_TAGS_MAX,
@@ -31,11 +32,21 @@ import {
   type PortfolioSyncJobDirection,
 } from '../../stores/IPortfolioSyncJobStore.js';
 import {
+  DEFAULT_PORTFOLIO_EXPORT_LIMITS,
+  PortfolioExportTooLargeError,
+  readPortfolioExportElements,
+  toListingFailureDtos,
+  type PortfolioExportLimits,
+  type PortfolioExportReadResult,
+} from './PortfolioExportReader.js';
+import {
   portfolioElementEtag,
   type PortfolioElementValidationIssueDto,
+  type PortfolioExportFailureDto,
   serializePortfolioSyncJob,
   serializePortfolioElementDetail,
   serializePortfolioElementList,
+  serializePortfolioExport,
   serializePortfolioSummary,
   type PortfolioElementFields,
 } from './PortfolioDtos.js';
@@ -59,7 +70,21 @@ export class PortfolioService {
     private readonly syncJobStore: IPortfolioSyncJobStore,
     private readonly now: () => Date = () => new Date(),
     private readonly activityEventSink: IPortfolioActivityEventSink | null = null,
+    private readonly exportLimits: PortfolioExportLimits = DEFAULT_PORTFOLIO_EXPORT_LIMITS,
   ) {}
+
+  private async readExportElements(
+    store: IPortfolioElementStore,
+    userId: string,
+    items: readonly ConsolePortfolioElementSummaryRecord[],
+  ): Promise<PortfolioExportReadResult | 'too_large'> {
+    try {
+      return await readPortfolioExportElements(store, userId, items, this.exportLimits);
+    } catch (error) {
+      if (error instanceof PortfolioExportTooLargeError) return 'too_large';
+      throw error;
+    }
+  }
 
   private async findBoundElement(
     userId: string,
@@ -84,6 +109,36 @@ export class PortfolioService {
     return {
       status: 200,
       body: { ...serializePortfolioSummary(records.items), ...collectionReportEvidence(records) },
+    };
+  }
+
+  /**
+   * Portable full-portfolio export for data portability (#2241).
+   * Intentionally read-only and never gated on paid billing status so users can
+   * export in Active, Trialing, PastDue, GraceReadOnly, and FreeHosted states.
+   * Fails closed (503) if the listing is incomplete or any element cannot be
+   * read, so users never receive a silently truncated backup before account deletion.
+   * Element reads run through a bounded worker pool and the bundle size is tracked
+   * incrementally; exceeding the cap fails closed with 413 instead of buffering further.
+   */
+  async exportPortfolio(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
+    const auth = requireConsoleAuthentication(req);
+    const userId = auth.userId;
+    const store = this.store.bindForOperation ? await this.store.bindForOperation(userId) : this.store;
+    store.assertOperationBinding?.();
+    const summaries = await store.listByUser(userId);
+    store.assertOperationBinding?.();
+    if (!summaries.complete || summaries.failures.length > 0) {
+      return incompletePortfolioExport(toListingFailureDtos(summaries.failures));
+    }
+    const read = await this.readExportElements(store, userId, summaries.items);
+    if (read === 'too_large') return portfolioExportTooLarge(this.exportLimits.maxBytes);
+    if (read.failures.length > 0) return incompletePortfolioExport(read.failures);
+    const details = read.details;
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      body: serializePortfolioExport(details, this.now()),
     };
   }
 
@@ -162,7 +217,7 @@ export class PortfolioService {
     try {
       const store = this.store.bindForOperation ? await this.store.bindForOperation(userId) : this.store;
       store.assertOperationBinding?.();
-      const record = await store.create({
+      const record = await store.create({ writeIntent: 'authoring',
         userId,
         type,
         name: parsed.value.name ?? '',
@@ -179,6 +234,7 @@ export class PortfolioService {
         headers: { ETag: portfolioElementEtag(record) },
       };
     } catch (error) {
+      if (error instanceof PortfolioElementRequestValidationError) return requestValidationFailed(error);
       if (error instanceof PortfolioElementAlreadyExistsError) {
         return problem(409, 'portfolio_element_exists', 'Conflict', 'Portfolio element already exists.');
       }
@@ -217,7 +273,7 @@ export class PortfolioService {
     const issues = validateElementPayload(path.type, candidate);
     if (issues.length > 0) return validationFailed(issues);
     try {
-      const updated = await store.update({
+      const updated = await store.update({ writeIntent: 'authoring',
         userId,
         type: path.type,
         canonicalName: path.canonicalName,
@@ -244,13 +300,7 @@ export class PortfolioService {
       return store.completeUpdatePublication
         ? await store.completeUpdatePublication(updated, publish) : await publish();
     } catch (error) {
-      if (error instanceof PortfolioElementRenameUnsupportedError) {
-        return problem(422, 'portfolio_rename_unsupported', 'Rename not supported', error.message);
-      }
-      if (error instanceof PortfolioElementVersionConflictError) {
-        return problem(412, 'precondition_failed', 'Precondition failed', 'Portfolio element changed before the write completed.');
-      }
-      throw error;
+      return portfolioUpdateFailure(error);
     }
   }
 
@@ -476,6 +526,44 @@ function parseFields(value: unknown):
 
 function invalidRequest(detail: string): ConsoleHandlerResult {
   return problem(400, 'invalid_request', 'Invalid request', detail);
+}
+
+function formatFailureCountLabel(count: number): string {
+  if (count === 1) return '1 element';
+  if (count > 1) return `${count} elements`;
+  return 'one or more elements';
+}
+
+function portfolioExportTooLarge(maxBytes: number): ConsoleHandlerResult {
+  return {
+    status: 413,
+    headers: { 'Cache-Control': 'no-store' },
+    body: {
+      type: 'about:blank',
+      title: 'Portfolio export too large',
+      status: 413,
+      code: 'portfolio_export_too_large',
+      detail: `Portfolio export exceeds the maximum export size of ${maxBytes} bytes. Export fewer elements or contact support.`,
+    },
+  };
+}
+
+function incompletePortfolioExport(
+  failures: readonly PortfolioExportFailureDto[],
+): ConsoleHandlerResult {
+  const countLabel = formatFailureCountLabel(failures.length);
+  return {
+    status: 503,
+    headers: { 'Cache-Control': 'no-store' },
+    body: {
+      type: 'about:blank',
+      title: 'Portfolio export incomplete',
+      status: 503,
+      code: 'portfolio_export_incomplete',
+      detail: `Portfolio export could not be completed because ${countLabel} could not be read. Resolve unreadable elements or retry before deleting your account.`,
+      failures,
+    },
+  };
 }
 
 function parseElementPath(type: string, name: string):
@@ -759,4 +847,21 @@ function integrationContentsPermission(integration: UserIntegrationRecord): 'non
 
 function looksLikeUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value);
+}
+
+function requestValidationFailed(error: PortfolioElementRequestValidationError): ConsoleHandlerResult {
+  return validationFailed(error.issues.map(({path, message}) => issue(
+    ['name', 'content', 'tags', 'metadata'].includes(path) || path.startsWith('metadata.') || path.startsWith('content.') ? path : `metadata.${path}`,
+    'request_validation', message)));
+}
+
+function portfolioUpdateFailure(error: unknown): ConsoleHandlerResult {
+  if (error instanceof PortfolioElementRequestValidationError) return requestValidationFailed(error);
+  if (error instanceof PortfolioElementRenameUnsupportedError) {
+    return problem(422, 'portfolio_rename_unsupported', 'Rename not supported', error.message);
+  }
+  if (error instanceof PortfolioElementVersionConflictError) {
+    return problem(412, 'precondition_failed', 'Precondition failed', 'Portfolio element changed before the write completed.');
+  }
+  throw error;
 }

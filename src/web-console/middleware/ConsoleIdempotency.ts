@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import { requireConsoleAuthentication } from './ConsoleAuthentication.js';
+import { isEntitlementDeniedError } from '../../billing/EntitlementDeniedError.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import type { ConsoleAdminAuditResult } from '../audit/IAdminAuditWriter.js';
 import type {
@@ -116,9 +117,12 @@ async function completeConsoleIdempotencyClaim(
   let result: ConsoleHandlerResult;
   try { result = await execute(); }
   catch (error) {
-    // Only the explicit, confirmed-rollback invitation outcome is releasable.
+    // Only explicit, confirmed side-effect-free rejections (retryable
+    // invitation contention or pre-handler entitlement denials) release the claim.
     // Ambiguous failures and ordinary 503 responses retain existing semantics.
-    if (isRetryableInvitationContention(error)) await store.release(claim);
+    if (isRetryableInvitationContention(error) || isEntitlementDeniedError(error)) {
+      await store.release(claim);
+    }
     throw error;
   }
   await store.complete(claim, {

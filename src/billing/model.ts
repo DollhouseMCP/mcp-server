@@ -145,6 +145,11 @@ export interface RuntimeAccess {
   status: 'available' | 'unavailable' | 'local';
   paidModules: readonly Module[]; readExportModules: readonly Module[];
   limits: Limits | 'unlimited'; gatekeeper: typeof DETERMINISTIC_GATEKEEPER;
+  effectiveTier?: Tier;
+  modules?: readonly ModuleSnapshot[];
+  overLimitPolicy?: Snapshot['overLimitPolicy'];
+  monthlySpendCapCents?: number;
+  currency?: string;
 }
 export const unavailableAccess = (): RuntimeAccess => ({ status: 'unavailable', paidModules: [], readExportModules: [],
   limits: { maxElements: 0, maxStorageBytes: 0, maxSessions: 0, retentionDays: 0, supervisionCreditsMonthly: 0 },

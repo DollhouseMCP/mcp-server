@@ -26,6 +26,7 @@ import { assertSafePublicBaseUrl, isLoopbackHost } from '../auth/oauth/url.js';
 import { createHttpOrHttpsServer } from './createHttpOrHttpsServer.js';
 import { loadVersionedConsoleUi } from './consoleUiAssets.js';
 import { createConsoleUiSecurityHeadersMiddleware } from '../web-console/middleware/ConsoleSecurityHeaders.js';
+import { isEntitlementDeniedError } from '../billing/EntitlementDeniedError.js';
 import { TlsConfig } from './TlsConfig.js';
 
 export type RuntimeTransportName = 'stdio' | 'streamable-http';
@@ -47,6 +48,8 @@ export interface AttachTransportOptions {
 export interface StreamableHttpRuntimeOptions {
   /** Separate least-privilege hosted hook route; never part of cookie or MCP auth. */
   hostedHookRouter?: Router;
+  /** Separate unauthenticated raw-body Stripe webhook route; mounted before express.json(). */
+  billingWebhookRouter?: Router;
   host?: string;
   port?: number;
   mcpPath?: string;
@@ -177,6 +180,12 @@ export interface StreamableHttpRuntimeSessionControl {
       readonly version?: string;
     } | null;
   }): Promise<void>;
+  /**
+   * When true, `StreamableHttpServer` awaits `registerSession()` before
+   * completing MCP `initialize` so hosted session quotas and billing
+   * unavailability reject excess connections before session activation.
+   */
+  readonly enforceSessionAdmission?: () => boolean;
   recordActivity(sessionId: string, outcome?: 'ok' | 'error'): Promise<RuntimeSessionHeartbeatResult>;
   renewSessionLease(sessionId: string): Promise<RuntimeSessionHeartbeatResult>;
   getLeaseRenewalIntervalMs(): number;
@@ -616,6 +625,7 @@ export async function createStreamableHttpRuntime(
     onboarding: options.onboarding,
     selfSignupRouter: options.selfSignupRouter,
     hostedHookRouter: options.hostedHookRouter,
+    billingWebhookRouter: options.billingWebhookRouter,
   });
   // Defense-in-depth: suppress Express's default `X-Powered-By` header on
   // every response. Doesn't change auth posture but avoids version-disclosing
@@ -646,6 +656,7 @@ export async function createStreamableHttpRuntime(
   // req.ip. Hosted deployments override via DOLLHOUSE_TRUSTED_PROXIES.
   app.set('trust proxy', env.DOLLHOUSE_TRUSTED_PROXIES ?? ['loopback']);
   const sessions = new Map<string, ActiveSessionRecord>();
+  const preRegisteredSessions = new Set<string>();
   const rateLimits = new Map<string, RateLimitRecord>();
   const pooledSessions: PreparedSessionRecord[] = [];
   const sessionTelemetry: SessionTelemetry = {
@@ -839,6 +850,28 @@ export async function createStreamableHttpRuntime(
     error: unknown,
     sessionId?: string,
   ): void => {
+    if (isEntitlementDeniedError(error)) {
+      logger.warn(`[StreamableHTTP] MCP ${methodName} rejected by entitlement policy`, {
+        sessionId,
+        status: error.decision.status,
+        code: error.decision.payload.error.code,
+        module: error.decision.payload.error.module,
+        resource: error.decision.payload.error.resource,
+      });
+      if (!res.headersSent) {
+        res.status(error.decision.status).json({
+          jsonrpc: '2.0',
+          error: {
+            code: -32000,
+            message: error.decision.payload.error.message,
+            data: error.decision.payload.error,
+          },
+          id: getRequestId(req),
+        });
+      }
+      return;
+    }
+
     logger.error(`[StreamableHTTP] Failed to handle MCP ${methodName} request`, {
       sessionId,
       error: errorMessage(error),
@@ -908,12 +941,15 @@ export async function createStreamableHttpRuntime(
         const runtimeSession = attachment.runtimeSession;
         if (runtimeSession && options.runtimeSessionControl) {
           const control = options.runtimeSessionControl;
-          const registered = control.registerSession({
-            sessionId,
-            userId: runtimeSession.userId,
-            accountCorrelationId: runtimeSession.accountCorrelationId,
-            clientInfo: runtimeSession.clientInfo ?? null,
-          });
+          const wasPreRegistered = preRegisteredSessions.delete(sessionId);
+          const registered = wasPreRegistered
+            ? Promise.resolve()
+            : control.registerSession({
+                sessionId,
+                userId: runtimeSession.userId,
+                accountCorrelationId: runtimeSession.accountCorrelationId,
+                clientInfo: runtimeSession.clientInfo ?? null,
+              });
           record.presence = new RuntimePresenceLease({
             intervalMs: control.getLeaseRenewalIntervalMs(),
             renewWhileIdle: sessionIdleTimeoutMs === 0,
@@ -931,9 +967,13 @@ export async function createStreamableHttpRuntime(
             },
           });
           record.presence.setPostActive(true);
-          void registered.then(() => record.presence?.activitySucceeded()).catch((error) => {
-            logger.warn('[StreamableHTTP] Failed to register runtime session presence', { sessionId, error: errorMessage(error) });
-          });
+          if (wasPreRegistered) {
+            record.presence.activitySucceeded();
+          } else {
+            void registered.then(() => record.presence?.activitySucceeded()).catch((error) => {
+              logger.warn('[StreamableHTTP] Failed to register runtime session presence', { sessionId, error: errorMessage(error) });
+            });
+          }
         }
         // Fire-and-forget: replenishPoolPromise guard inside maintainSessionPool()
         // prevents concurrent replenishment — safe to call without awaiting.
@@ -1149,6 +1189,78 @@ export async function createStreamableHttpRuntime(
     } finally { finishSessionPost(sessionId, existingSession); }
   };
 
+  const preRegisterPreparedSession = async (
+    preparedSession: PreparedSessionRecord,
+  ): Promise<string | undefined> => {
+    const control = options.runtimeSessionControl;
+    const runtimeSession = preparedSession.attachment.runtimeSession;
+    const candidateSessionId = preparedSession.attachment.contextSessionId;
+    if (!runtimeSession || !control?.enforceSessionAdmission?.() || !candidateSessionId) {
+      return undefined;
+    }
+    await control.registerSession({
+      sessionId: candidateSessionId,
+      userId: runtimeSession.userId,
+      accountCorrelationId: runtimeSession.accountCorrelationId,
+      clientInfo: runtimeSession.clientInfo ?? null,
+    });
+    preRegisteredSessions.add(candidateSessionId);
+    return candidateSessionId;
+  };
+
+  const cleanupUnusedPreparedSession = async (
+    preparedSession: PreparedSessionRecord,
+    preRegisteredSessionId: string | undefined,
+  ): Promise<void> => {
+    if (preRegisteredSessionId && preRegisteredSessions.delete(preRegisteredSessionId)) {
+      await closeRuntimePresence(options.runtimeSessionControl, preRegisteredSessionId);
+    }
+    await disposePreparedSession(preparedSession);
+  };
+
+  const finalizeInitializeAttempt = async (
+    preparedSession: PreparedSessionRecord,
+    preRegisteredSessionId: string | undefined,
+    alreadyDisposed: boolean,
+  ): Promise<void> => {
+    const initializedId = preparedSession.transport.sessionId;
+    const initializedSession = initializedId ? sessions.get(initializedId) : undefined;
+    if (initializedId && initializedSession) {
+      finishSessionPost(initializedId, initializedSession);
+      return;
+    }
+    if (!alreadyDisposed && preRegisteredSessionId && preRegisteredSessions.has(preRegisteredSessionId)) {
+      await cleanupUnusedPreparedSession(preparedSession, preRegisteredSessionId);
+    }
+  };
+
+  const dispatchInitializeSession = async (req: Request, res: Response): Promise<void> => {
+    if (!isInitializeRequest(req.body)) {
+      respondWithJsonRpcError(res, 400, 'Initialization request required before session use', getRequestId(req));
+      return;
+    }
+
+    const preparedSession = await getOrCreatePreparedSession(res.locals.authClaims, extractClientInfo(req.body));
+    let preRegisteredSessionId: string | undefined;
+    let preparedDisposed = false;
+
+    try {
+      preRegisteredSessionId = await preRegisterPreparedSession(preparedSession);
+      await preparedSession.transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      const initializedSessionId = preparedSession.transport.sessionId;
+      if (initializedSessionId && sessions.has(initializedSessionId)) {
+        await disposeSession(initializedSessionId);
+      } else {
+        preparedDisposed = true;
+        await cleanupUnusedPreparedSession(preparedSession, preRegisteredSessionId);
+      }
+      throw error;
+    } finally {
+      await finalizeInitializeAttempt(preparedSession, preRegisteredSessionId, preparedDisposed);
+    }
+  };
+
   app.post(mcpPath, async (req, res) => {
     if (isShuttingDown()) {
       respondWithJsonRpcError(res, 503, 'Server shutting down', getRequestId(req));
@@ -1167,30 +1279,7 @@ export async function createStreamableHttpRuntime(
         return;
       }
 
-      if (!isInitializeRequest(req.body)) {
-        respondWithJsonRpcError(res, 400, 'Initialization request required before session use', getRequestId(req));
-        return;
-      }
-
-      const preparedSession = await getOrCreatePreparedSession(res.locals.authClaims, extractClientInfo(req.body));
-
-      try {
-        await preparedSession.transport.handleRequest(req, res, req.body);
-      } catch (error) {
-        const initializedSessionId = preparedSession.transport.sessionId;
-
-        if (initializedSessionId) {
-          await disposeSession(initializedSessionId);
-        } else {
-          await disposePreparedSession(preparedSession);
-        }
-
-        throw error;
-      } finally {
-        const initializedId = preparedSession.transport.sessionId;
-        const initializedSession = initializedId ? sessions.get(initializedId) : undefined;
-        if (initializedId && initializedSession) finishSessionPost(initializedId, initializedSession);
-      }
+      await dispatchInitializeSession(req, res);
     } catch (error) {
       if (sessionId) recordRuntimeActivity(sessionId, 'error');
       handleRequestFailure(req, res, 'POST', error, sessionId);

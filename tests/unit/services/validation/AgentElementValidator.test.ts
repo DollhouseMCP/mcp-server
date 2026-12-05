@@ -12,6 +12,8 @@
  * - V1 to V2 migration suggestions
  */
 
+import { ContentValidator } from '../../../../src/security/contentValidator.js';
+import { AGENT_LIMITS } from '../../../../src/elements/agents/constants.js';
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 import { AgentElementValidator } from '../../../../src/services/validation/AgentElementValidator.js';
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
@@ -69,6 +71,75 @@ describe('AgentElementValidator', () => {
       mockTriggerService,
       mockMetadataService
     );
+  });
+
+  const longGoal = 'a'.repeat(AGENT_LIMITS.MAX_GOAL_LENGTH + 1);
+  const longName = 'a'.repeat(AGENT_LIMITS.MAX_AGENT_NAME_LENGTH + 1);
+  const longEnum = 'a'.repeat(AGENT_LIMITS.MAX_SPECIALIZATION_LENGTH + 1);
+  const parameter = {name: 'item', type: 'string', required: false};
+  it.each([
+    {fields: {goal: longGoal}, path: 'goal'},
+    {fields: {goal: {template: longGoal, parameters: []}}, path: 'goal.template'},
+    {fields: {goal: {template: 'Safe goal', parameters: [], successCriteria: [longGoal]}}, path: 'goal.successCriteria[0]'},
+    ...['name', 'description', 'default'].map(field => ({fields: {goal: {template: 'Safe goal', parameters: [{...parameter, [field]: field === 'name' ? longName : field === 'description' ? 'a'.repeat(SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH + 1) : longGoal}]}}, path: `goal.parameters[0].${field}`})),
+    {fields: {systemPrompt: 'a'.repeat(10001)}, path: 'systemPrompt'},
+    {fields: {decisionFramework: longEnum}, path: 'decisionFramework'},
+    {fields: {specializations: [longEnum]}, path: 'specializations[0]'},
+    {fields: {riskTolerance: longEnum}, path: 'riskTolerance'},
+    {fields: {autonomy: {riskTolerance: longEnum}}, path: 'autonomy.riskTolerance'},
+    ...['requiresApproval', 'autoApprove'].map(field => ({fields: {autonomy: {[field]: [longGoal]}}, path: `autonomy.${field}[0]`})),
+    {fields: {activates: {skills: [longName]}}, path: 'activates.skills[0]'},
+    {fields: {tools: {allowed: [longName]}}, path: 'tools.allowed[0]'},
+    {fields: {tools: {allowed: [], denied: [longName]}}, path: 'tools.denied[0]'},
+  ])('returns marked type-rule length refusals at $path', async ({fields, path}) => {
+    mockValidationService.validateContent.mockImplementation((value, options) => ContentValidator.validateAndSanitize(value, options));
+    for (const result of [await validator.validateCreate({name: 'safe-agent', description: 'Safe description', content: 'Safe instructions', ...fields}), await validator.validateEdit({metadata: {}}, fields)]) {
+      expect(result).toMatchObject({isValid: false, issues: expect.arrayContaining([expect.objectContaining({path, message: expect.stringContaining('maximum length')})])});
+    }
+  });
+  it('propagates unmarked internal errors from type rules', async () => {
+    const error = new Error('internal type-rule failure');
+    mockValidationService.validateContent.mockImplementation(value => {
+      if (value === 'type-rule-trigger') throw error;
+      return {isValid: true, sanitizedContent: value, detectedPatterns: []};
+    });
+    await expect(validator.validateCreate({name: 'safe-agent', description: 'Safe description', content: 'Safe instructions', systemPrompt: 'type-rule-trigger'})).rejects.toBe(error);
+    await expect(validator.validateEdit({metadata: {}}, {systemPrompt: 'type-rule-trigger'})).rejects.toBe(error);
+  });
+
+  it.each([0, 1.5, AGENT_LIMITS.MAX_GOALS + 1])('refuses maxConcurrentGoals %s on create and edit', async maxConcurrentGoals => {
+    const input = {name: 'safe-agent', description: 'Safe description', content: 'Safe instructions', maxConcurrentGoals};
+    for (const result of [await validator.validateCreate(input), await validator.validateEdit({metadata: {}}, {maxConcurrentGoals})]) {
+      expect(result).toMatchObject({isValid: false, issues: expect.arrayContaining([expect.objectContaining({path: 'maxConcurrentGoals'})])});
+    }
+  });
+  it.each(['decisionFramework', 'riskTolerance'])('refuses the constructor enum %s before hydration', async field => {
+    expect(await validator.validateEdit({metadata: {}}, {[field]: 'invalid-value'})).toMatchObject({isValid: false});
+  });
+  it('preserves success-criterion errors and warnings in array order', async () => {
+    mockValidationService.validateContent.mockImplementation((value: string) => ({
+      isValid: value !== 'reject', sanitizedContent: value,
+      detectedPatterns: value === 'reject' ? ['policy rejected'] : []
+    }));
+    const result = await validator.validateEdit({}, {
+      goal: { template: 'Do work', parameters: [], successCriteria: [42, 'reject', '', false] }
+    });
+    expect(result.errors).toEqual([
+      'Success criterion at index 0 must be a string',
+      'Success criterion at index 1 failed validation: policy rejected',
+      'Success criterion at index 3 must be a string'
+    ]);
+    expect(result.warnings).toEqual(['Success criterion at index 2 is empty']);
+  });
+
+  it.each([
+    { tools: { allowed: [''], denied: [42] } },
+    { activates: { unknown: [''], skills: [42] } }
+  ])('discards accumulated list warnings on a later fail-fast error: %j', async changes => {
+    const result = await validator.validateEdit({}, changes);
+    expect(result.isValid).toBe(false);
+    expect(result.errors).toHaveLength(1);
+    expect(result.warnings).toEqual([]);
   });
 
   describe('Constructor', () => {
@@ -132,13 +203,13 @@ describe('AgentElementValidator', () => {
           name: 'Test Agent',
           description: 'A test agent',
           content: 'Agent instructions',
-          goal: 'invalid goal string'
+          goal: 42
         };
 
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('Goal must be an object'))).toBe(true);
+        expect(result.issues).toContainEqual({path: 'goal', message: 'goal must be a string or an object'});
       });
 
       it('should require goal.template', async () => {
@@ -154,7 +225,7 @@ describe('AgentElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required 'template' field"))).toBe(true);
+        expect(result.issues).toContainEqual({path: 'goal.template', message: "Goal is missing required 'template' field"});
       });
 
       it('should require goal.parameters', async () => {
@@ -323,7 +394,7 @@ describe('AgentElementValidator', () => {
     });
 
     describe('Goal Parameter Validation', () => {
-      it('should validate parameter has required fields', async () => {
+      it('should accept defaults for absent parameter fields', async () => {
         const data = {
           name: 'Test Agent',
           description: 'A test agent',
@@ -338,9 +409,7 @@ describe('AgentElementValidator', () => {
 
         const result = await validator.validateCreate(data);
 
-        expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required 'type' field"))).toBe(true);
-        expect(result.errors.some(e => e.includes("missing required 'required' field"))).toBe(true);
+        expect(result.isValid).toBe(true);
       });
 
       it('should validate parameter type is valid', async () => {
@@ -1072,7 +1141,7 @@ describe('AgentElementValidator', () => {
     });
 
     describe('V2.0 Suggestions', () => {
-      it('should suggest adding activates if missing', async () => {
+      it.each(['activates', 'tools', 'systemPrompt', 'autonomy'])('should suggest adding %s if missing', async field => {
         const data = {
           name: 'Test Agent',
           description: 'A test agent',
@@ -1086,58 +1155,7 @@ describe('AgentElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.suggestions).toBeDefined();
-        expect(result.suggestions!.some(s => s.includes('activates'))).toBe(true);
-      });
-
-      it('should suggest adding tools if missing', async () => {
-        const data = {
-          name: 'Test Agent',
-          description: 'A test agent',
-          content: 'Agent instructions',
-          goal: {
-            template: 'Complete task',
-            parameters: []
-          }
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.suggestions).toBeDefined();
-        expect(result.suggestions!.some(s => s.includes('tools'))).toBe(true);
-      });
-
-      it('should suggest adding systemPrompt if missing', async () => {
-        const data = {
-          name: 'Test Agent',
-          description: 'A test agent',
-          content: 'Agent instructions',
-          goal: {
-            template: 'Complete task',
-            parameters: []
-          }
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.suggestions).toBeDefined();
-        expect(result.suggestions!.some(s => s.includes('systemPrompt'))).toBe(true);
-      });
-
-      it('should suggest adding autonomy if missing', async () => {
-        const data = {
-          name: 'Test Agent',
-          description: 'A test agent',
-          content: 'Agent instructions',
-          goal: {
-            template: 'Complete task',
-            parameters: []
-          }
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.suggestions).toBeDefined();
-        expect(result.suggestions!.some(s => s.includes('autonomy'))).toBe(true);
+        expect(result.suggestions!.some(s => s.includes(field))).toBe(true);
       });
     });
 

@@ -1,4 +1,9 @@
-import { DefinitionIdentityChangeError } from './DefinitionIdentityChangeError.js';
+import { contentRejectionIssue } from '../../security/contentRejection.js';
+import { authoredDefinitionFields } from '../../services/validation/definitionRequestFields.js';
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
+import { ValidatorHelpers, type ElementValidationOptions, type ElementValidator } from '../../services/validation/ElementValidator.js';
+import { assertDefinitionIdentity } from './DefinitionIdentityChangeError.js';
 import { foldedNameKey, slugNameKey } from '../../storage/ElementNameKeys.js';
 import { storageReferenceFromPath } from '../../storage/StorageReference.js';
 /**
@@ -52,7 +57,6 @@ import type { ElementEventDispatcher, ElementEventPayload } from '../../events/E
 import type { FileWatchService } from '../../services/FileWatchService.js';
 import type { FileOperationsService } from '../../services/FileOperationsService.js';
 import type { ValidationRegistry } from '../../services/validation/ValidationRegistry.js';
-import { type ElementValidator } from '../../services/validation/ElementValidator.js';
 import {
   type IStorageLayer,
   type ElementSaveOptions,
@@ -238,6 +242,44 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return this.staticElementDir;
   }
 
+  private readonly replacementNames = new WeakMap<T, string>();
+
+  private async prepareElementForSave(element: T, filePath: string): Promise<void> {
+    await this.beforeSave?.(element, filePath);
+    const observedName = this.replacementNames.get(element);
+    if (observedName !== undefined) element.metadata.name = observedName;
+  }
+
+  /** Validate a caller's create request before authoring. */
+  validateCreateRequest(data: Record<string, unknown>, options?: ElementValidationOptions): Promise<import('../../services/validation/ElementValidator.js').ValidationResult> {
+    return this.validator.validateCreate(data, options);
+  }
+
+  /** Retain each manager's existing completeness rules, then check every authored representation. */
+  protected async validateAuthoredCreate(data: Record<string, unknown>, completeness: Record<string, unknown>) {
+    const base = await this.validator.validateCreate(completeness);
+    // Collect authored issues too: preparation may have canonicalized alias paths.
+    const {metadata, ...top} = data;
+    const nested = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata as Record<string, unknown> : {};
+    const results = [base];
+    await visitSequentially(requestRepresentations(nested, top).values(), async fields => {
+      results.push(await this.validator.validateEdit({metadata: {}}, fields));
+    });
+    const result = ValidatorHelpers.merge(...results);
+    if (!result.isValid) {
+      // Completeness and authored representations can report the same refusal.
+      const issues = [...new Map((result.issues ?? []).map(issue =>
+        [JSON.stringify([issue.path, issue.message]), issue])).values()];
+      throw new ElementRequestValidationError(issues.map(issue => issue.message), issues);
+    }
+    return result;
+  }
+
+  /** Validate a partial edit and the stored dependencies of touched fields. */
+  validateEditRequest(element: T, changes: Record<string, unknown>, options?: ElementValidationOptions): Promise<import('../../services/validation/ElementValidator.js').ValidationResult> {
+    return this.validator.validateEdit(element, changes, options);
+  }
+
   /** Specialized validator for this element type. */
   protected validator: ElementValidator;
 
@@ -421,7 +463,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       serializeElement: (el: T) => this.serializeElement(el),
       validateSerializedContent: (c: string) => this.validateSerializedContent(c),
       beforeSourceSave: (el: T, fp: string) => this.beforeSourceSave(el, fp),
-      beforeSave: (el: T, fp: string) => this.beforeSave ? this.beforeSave(el, fp) : Promise.resolve(),
+      beforeSave: (el: T, fp: string) => this.prepareElementForSave(el, fp),
       afterSave: (el: T, fp: string) => this.afterSave ? this.afterSave(el, fp) : Promise.resolve(),
       afterDelete: (fp: string, displayName?: string) => this.afterDelete ? this.afterDelete(fp, displayName) : Promise.resolve(),
       // Always dispatch dynamically so tests or subclasses can assign canDelete
@@ -636,6 +678,67 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return element;
   }
 
+  /** New-content writers share raw request checks and save-normalized name certification. */
+  async validateDefinitionRequest(content: string, write: ElementDefinitionWrite<T>, intent: 'authoring' | 'replication', requestedName?: string, shadowedFields: Record<string, unknown>[] = [], fieldPrefix = ''): Promise<void> {
+    if (intent === 'replication') return;
+    const representations = authoredDefinitionFields(content, this.elementType === ElementType.MEMORY, ELEMENT_TYPE_TO_CONTEXT[this.elementType]);
+    await visitSequentially([...representations, ...shadowedFields].values(), async fields => {
+      const validation = await this.validator.validateEdit({metadata: {}}, fields, {namePolicy: 'round-trip'});
+      if (!validation.isValid) throw new ElementRequestValidationError(validation.errors, validation.issues);
+    });
+    const name = requestedName ?? (typeof representations[0].name === 'string' ? representations[0].name : undefined);
+    const normalized = await this.normalizeDefinitionRequest(content, write, name, fieldPrefix);
+    const validation = await this.validateCreateRequest(normalized, {namePolicy: 'round-trip', preparedMemoryEntries: true});
+    if (!validation.isValid) throw new ElementRequestValidationError(validation.errors, validation.issues);
+  }
+
+  /** Judge the writer's normalized metadata without publishing the candidate. */
+  async validatePreparedRequest(element: T, reference = '', fieldPrefix = ''): Promise<void> {
+    await this.beforeSave?.(element, reference);
+    const serialized = await this.serializeElement(element);
+    try {
+      this.validateSerializedContent(serialized);
+    } catch (error) {
+      const issue = contentRejectionIssue(error);
+      if (!issue) throw error;
+      const path = issue.path === 'name' || issue.path === 'metadata' || issue.path === 'content'
+        ? issue.path : `${fieldPrefix}${issue.path}`;
+      throw new ElementRequestValidationError([issue.message], [{...issue, path}]);
+    }
+  }
+
+  /** Project a detached authoring candidate through the same hydration used by writes. */
+  async normalizeDefinitionRequest(content: string, write: ElementDefinitionWrite<T>, requestedName?: string, fieldPrefix = ''): Promise<Record<string, unknown>> {
+    let element: T;
+    try {
+      element = await this.prepareOrdinaryDefinition(content, write);
+      await this.validatePreparedRequest(element, write.kind === 'create' ? write.path ?? '' : write.target.path, fieldPrefix);
+    }
+    catch (cause) {
+      if (cause instanceof ElementRequestValidationError) throw cause;
+      const issue = contentRejectionIssue(cause);
+      if (!issue) throw cause;
+      throw new ElementRequestValidationError([issue.message], [{...issue, path: issue.path === 'name' ? issue.path : `${fieldPrefix}${issue.path}`}]);
+    }
+    if (requestedName !== undefined && element.metadata.name !== requestedName) {
+      throw new ElementRequestValidationError(['The requested name changes when loaded.'], [{path: 'name', message: 'The requested name changes when loaded.'}]);
+    }
+    return this.definitionRequestFields(element);
+  }
+
+  /** Request view of the actual candidate; loader-applied clears represent absent fields. */
+  definitionRequestFields(element: T): Record<string, unknown> {
+    const body = element as T & {content?: unknown; instructions?: unknown};
+    const fields: Record<string, unknown> = {...element.metadata, content: body.content, instructions: body.instructions};
+    for (const field of ['content', 'instructions']) {
+      if (typeof fields[field] === 'string' && fields[field].trim().length === 0) delete fields[field];
+    }
+    for (const field of ['description', 'triggers', 'gatekeeper']) {
+      if (fields[field] === null || fields[field] === undefined || fields[field] === '') delete fields[field];
+    }
+    return fields;
+  }
+
   /** Replace a fresh edited object using the identity and snapshot captured by findForUpdate. */
   async replaceEditedElement(element: T, target: ElementUpdateTarget<T>): Promise<void> {
     await this.saveAuthoredDefinition(element, { kind: 'replace', target });
@@ -651,9 +754,12 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     }
     element.metadata.unique_id = element.id;
     let publication: ElementPublication | undefined;
-    await this.writeGuardedDefinition(element, write, (filePath, options) => this.save(element, filePath, {
-      ...options, onPublished: written => { publication = written; },
-    }));
+    if (write.kind === 'replace') this.replacementNames.set(element, write.target.observed.name);
+    try {
+      await this.writeGuardedDefinition(element, write, (filePath, options) => this.save(element, filePath, {
+        ...options, onPublished: written => { publication = written; },
+      }));
+    } finally { this.replacementNames.delete(element); }
     if (!publication) throw new Error('Authoring save completed without a publication receipt');
     return publication;
   }
@@ -664,9 +770,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       return this.withNewElementClaim(element, () => publish(write.path ?? this.getElementFilename(element.metadata.name), { exclusive: true }));
     }
     const { target } = write;
-    if (element.metadata.name !== target.observed.name) {
-      throw new DefinitionIdentityChangeError(target.observed.name, element.metadata.name);
-    }
+    assertDefinitionIdentity(target.observed.name, element.metadata.name);
     if (!target.options.expectedFileSnapshot && !target.options.expectedIdentity) {
       throw new Error('Definition replacement requires an observed storage snapshot');
     }

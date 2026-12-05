@@ -1,3 +1,4 @@
+import { ElementRequestValidationError } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 
 const { editElement } = await import('../../../../src/handlers/element-crud/editElement.js');
@@ -29,26 +30,38 @@ describe('editElement helper', () => {
     mockContext = {
       skillManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       templateManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       agentManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       memoryManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       ensembleManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(),
       },
       personaManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(),
 
       },
@@ -109,55 +122,55 @@ describe('editElement helper', () => {
 
   describe('input validation', () => {
     it('should return error for invalid element type', async () => {
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: 'test',
         type: 'invalid-type',
         input: { description: 'test' },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌ Invalid element type');
       expect(result.content[0].text).toContain('invalid-type');
     });
 
     it('should return error when input is missing', async () => {
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: 'test',
         type: ElementType.SKILL,
         input: null as any,
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain(MISSING_OR_INVALID_INPUT);
     });
 
     it('should return error when input is undefined', async () => {
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: 'test',
         type: ElementType.SKILL,
         input: undefined as any,
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain(MISSING_OR_INVALID_INPUT);
     });
 
     it('should return error when input is not an object (string)', async () => {
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: 'test',
         type: ElementType.SKILL,
         input: 'not an object' as any,
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain(MISSING_OR_INVALID_INPUT);
     });
 
     it('should return error when input is not an object (number)', async () => {
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: 'test',
         type: ElementType.SKILL,
         input: 123 as any,
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain(MISSING_OR_INVALID_INPUT);
@@ -167,12 +180,12 @@ describe('editElement helper', () => {
     it('should require input wrapper - passing description directly should fail', async () => {
       // This simulates the old format where fields were passed directly
       // instead of wrapped in an input object
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: 'test',
         type: ElementType.SKILL,
         // Missing input wrapper - description passed at wrong level
         input: undefined as any,
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain(MISSING_OR_INVALID_INPUT);
@@ -264,11 +277,11 @@ describe('editElement helper', () => {
       await element.addEntry('Kept');
       mockContext.memoryManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_MEMORY_NAME,
         type: ElementType.MEMORY,
         input,
-      });
+      }));
 
       expect(result.content[0].text).toContain("Invalid onFull policy: use 'error' or 'evict_oldest'.");
       expect(mockContext.memoryManager.replaceEditedElement).not.toHaveBeenCalled();
@@ -285,11 +298,11 @@ describe('editElement helper', () => {
       const element = new Memory({ name: TEST_MEMORY_NAME, retentionDays: 30, maxEntries: 1 }, createTestMetadataService());
       mockContext.memoryManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_MEMORY_NAME,
         type: ElementType.MEMORY,
         input,
-      });
+      }));
 
       expect(result.content[0].text).toContain("Use 'onFull' when editing a memory policy");
       expect(mockContext.memoryManager.replaceEditedElement).not.toHaveBeenCalled();
@@ -301,11 +314,11 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_MEMORY_NAME);
       mockContext.memoryManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_MEMORY_NAME,
         type: ElementType.MEMORY,
         input: { content: 'Attempting to modify content directly' },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Memory content cannot be modified');
@@ -456,7 +469,7 @@ describe('editElement helper', () => {
       };
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(mockEnsemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         input: {
@@ -464,10 +477,23 @@ describe('editElement helper', () => {
             'bad-entry': { element_name: { nested: 'name' }, type: 42 },
           },
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('must use string');
+      expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
+    });
+
+    it('leaves cached ensemble state unchanged after preflight rejects a member', async () => {
+      const ensemble = new Ensemble({name: TEST_ENSEMBLE_NAME, description: 'Test ensemble'}, [], createTestMetadataService());
+      (ensemble.metadata as any).extensions = {kept: {value: true}};
+      const before = structuredClone(ensemble);
+      mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
+      mockContext.ensembleManager.replaceEditedElement = jest.fn();
+      const result = await expectRequestRefusal(editElement(mockContext, {name: TEST_ENSEMBLE_NAME, type: ElementType.ENSEMBLE,
+        input: {extensions: {newField: true}, elements: [{element_name: 'invalid/name', element_type: 'skill'}]}}));
+      expect(result.content[0].text).toContain('❌');
+      expect(structuredClone(ensemble)).toEqual(before);
       expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
@@ -542,11 +568,11 @@ describe('editElement helper', () => {
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
       mockContext.ensembleManager.replaceEditedElement = jest.fn().mockResolvedValue(ensemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         input: { metadata: { elements: null } },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌ Invalid');
       expect(result.content[0].text).toContain("'elements'");
@@ -715,11 +741,11 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME, { version: '1.0.0' });
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: { version: 'not-a-version' },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Invalid version format');
@@ -730,11 +756,11 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME, { version: '1.0.0' });
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: { version: { major: 2 } },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("expects string or number, got object");
@@ -1265,11 +1291,11 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: { tags: { key: 'value' } },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Field type validation failed');
@@ -1282,11 +1308,11 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: { triggers: 'not-an-array' },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'triggers'");
@@ -1298,11 +1324,11 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: { gatekeeper: ['not', 'an', 'object'] },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'gatekeeper'");
@@ -1314,7 +1340,7 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: {
@@ -1323,7 +1349,7 @@ describe('editElement helper', () => {
             denyPatterns: ['Bash:rm *'],
           },
         } as any,
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Gatekeeper policy validation failed');
@@ -1335,7 +1361,7 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: {
@@ -1347,7 +1373,7 @@ describe('editElement helper', () => {
             },
           },
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('externalRestrictions.description is required');
@@ -1379,7 +1405,7 @@ describe('editElement helper', () => {
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
       const oversizedDescription = 'a'.repeat(SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH + 1);
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: {
@@ -1387,7 +1413,7 @@ describe('editElement helper', () => {
             description: oversizedDescription,
           },
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Description length validation failed');
@@ -1400,7 +1426,7 @@ describe('editElement helper', () => {
       mockContext.templateManager.findByName = jest.fn().mockResolvedValue(element);
       const descriptionPart = 'a'.repeat(Math.floor(SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH / 2) + 1);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_TEMPLATE_NAME,
         type: ElementType.TEMPLATE,
         input: {
@@ -1409,7 +1435,7 @@ describe('editElement helper', () => {
             variables: [{ name: 'topic', description: descriptionPart }],
           },
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('aggregate frontmatter description budget');
@@ -1421,7 +1447,7 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_TEMPLATE_NAME, { description: descriptionPart });
       mockContext.templateManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_TEMPLATE_NAME,
         type: ElementType.TEMPLATE,
         input: {
@@ -1429,7 +1455,7 @@ describe('editElement helper', () => {
             variables: [{ name: 'topic', description: descriptionPart }],
           },
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('element.metadata description fields total');
@@ -1441,7 +1467,7 @@ describe('editElement helper', () => {
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
       const oversizedDescription = 'a'.repeat(SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH + 1);
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: {
@@ -1451,7 +1477,7 @@ describe('editElement helper', () => {
             },
           },
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('input.metadata[""].description');
@@ -1498,11 +1524,11 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: { description: 42 },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'description'");
@@ -1514,11 +1540,11 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: { priority: 'high' },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'priority'");
@@ -1530,7 +1556,7 @@ describe('editElement helper', () => {
       const element = createMockElement(TEST_SKILL_NAME);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         input: {
@@ -1538,7 +1564,7 @@ describe('editElement helper', () => {
           description: 123,
           gatekeeper: ['not-object'],
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'tags'");
@@ -1573,11 +1599,11 @@ describe('editElement helper', () => {
       };
       mockContext.agentManager.findByName = jest.fn().mockResolvedValue(agent);
 
-      const result = await editElement(mockContext, {
+      const result = await expectRequestRefusal(editElement(mockContext, {
         name: TEST_AGENT_NAME,
         type: ElementType.AGENT,
-        input: { goal: 'not-an-object' },
-      });
+        input: { goal: 42 },
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain("'goal'");
@@ -1651,3 +1677,12 @@ describe('editElement helper', () => {
     });
   });
 });
+
+/** Keep message coverage while asserting the actual typed rejection. */
+async function expectRequestRefusal(operation: Promise<unknown>) {
+  const refusal = await operation.then(() => undefined, (cause: unknown) => cause);
+  expect(refusal).toBeInstanceOf(ElementRequestValidationError);
+  expect(refusal).toMatchObject({code:'element_request_invalid', issues:expect.any(Array)});
+  const error = refusal as ElementRequestValidationError;
+  return {content:[{text: '❌ '+error.errors.join('\n')}]};
+}

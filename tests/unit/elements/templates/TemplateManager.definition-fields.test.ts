@@ -87,8 +87,14 @@ it.each([
   {root: '', metadata: 'X', expected: 'X'},
   {root: undefined, metadata: 5, expected: ''},
   {root: undefined, metadata: {unexpected: true}, expected: ''},
-])('create normalizes instructions $root / $metadata', async ({root, metadata, expected}) => {
+])('create checks supplied instructions $root / $metadata', async ({root, metadata, expected}) => {
   const manager = owners.lookup.managerFor(ElementType.TEMPLATE);
+  if (metadata !== undefined && typeof metadata !== 'string') {
+    await expect(manager.create({name: 'Created Template', description: 'Create fixture', content: 'Reference body',
+      instructions: root, metadata: {instructions: metadata as any}})).rejects.toThrow('Content must be a string');
+    expect(await manager.findForUpdate('Created Template')).toBeUndefined();
+    return;
+  }
   const template = await manager.create({name: 'Created Template', description: 'Create fixture', content: 'Reference body',
     instructions: root, metadata: {instructions: metadata as any}});
   expect(template.instructions).toBe(expected);

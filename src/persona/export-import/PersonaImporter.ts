@@ -2,7 +2,9 @@
  * Persona import functionality with validation
  */
 
-import * as path from 'path';
+import { visitSequentially } from '../../utils/visitSequentially.js';
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import * as path from 'node:path';
 import { Persona, PersonaMetadata } from '../../types/persona.js';
 import { ExportedPersona, ExportBundle } from './PersonaExporter.js';
 import { SecureYamlParser } from '../../security/secureYamlParser.js';
@@ -29,6 +31,8 @@ export interface ImportResult {
   conflicts?: string[];
 }
 
+export type ImportedDefinitionValidator = (content: string, shadowedMetadata?: Record<string, unknown>) => Promise<void>;
+
 type CurrentUserProvider = () => string | null;
 
 export class PersonaImporter {
@@ -52,32 +56,26 @@ export class PersonaImporter {
   /**
    * Import a persona from various sources
    */
-  async importPersona(source: string, existingPersonas: PersonaMap, overwrite = false): Promise<ImportResult> {
+  async importPersona(source: string, existingPersonas: PersonaMap, overwrite = false, validateDefinition?: ImportedDefinitionValidator): Promise<ImportResult> {
     try {
       // Determine source type
       let personaData: ExportedPersona | null = null;
+      const rawValidated = new Set<ExportedPersona>();
 
       // Check if it's a file path
       if (source.startsWith('/') || source.startsWith('./') || source.endsWith('.md') || source.endsWith('.json')) {
-        personaData = await this.importFromFile(source);
+        personaData = await this.importFromFile(source, validateDefinition, rawValidated);
       } 
       // Check if it's base64 encoded
       else if (this.isBase64(source)) {
-        personaData = await this.importFromBase64(source);
+        personaData = this.importFromBase64(source);
       }
       // Try parsing as JSON directly
       else {
-        try {
-          const parsed = JSON.parse(source);
-          if (this.isExportBundle(parsed)) {
-            return this.importBundle(parsed, existingPersonas, overwrite);
-          } else if (this.isExportedPersona(parsed)) {
-            personaData = parsed;
-          }
-        } catch {
-          // Not JSON, might be raw markdown
-          return this.importFromMarkdown(source, existingPersonas, overwrite);
-        }
+        const parsed = this.parseInlineJson(source);
+        if (parsed === undefined) return this.importFromMarkdown(source, existingPersonas, overwrite, validateDefinition);
+        if (this.isExportBundle(parsed)) return this.importBundle(parsed, existingPersonas, overwrite, validateDefinition);
+        if (this.isExportedPersona(parsed)) personaData = parsed;
       }
 
       if (!personaData) {
@@ -88,9 +86,10 @@ export class PersonaImporter {
       }
 
       // Validate and create persona
-      return await this.createPersonaFromExport(personaData, existingPersonas, overwrite);
+      return await this.createPersonaFromExport(personaData, existingPersonas, overwrite, validateDefinition, rawValidated.has(personaData));
 
     } catch (error) {
+      if (error instanceof ElementRequestValidationError) throw error;
       logger.error('Import error', error);
       return {
         success: false,
@@ -99,10 +98,15 @@ export class PersonaImporter {
     }
   }
 
+  private parseInlineJson(source: string): unknown {
+    try { return JSON.parse(source); }
+    catch { return undefined; }
+  }
+
   /**
    * Import from file path
    */
-  private async importFromFile(filePath: string): Promise<ExportedPersona | null> {
+  private async importFromFile(filePath: string, validateDefinition: ImportedDefinitionValidator | undefined, rawValidated: Set<ExportedPersona>): Promise<ExportedPersona | null> {
     try {
       // Validate path
       const validatedPath = validatePath(filePath);
@@ -116,17 +120,21 @@ export class PersonaImporter {
           throw new Error("This is a bundle file. It will be imported as multiple personas.");
         }
       } else if (filePath.endsWith('.md')) {
-        // Parse markdown file
+        // Check received text before the parser can sanitize it.
+        await validateDefinition?.(content);
         const { data, content: mdContent } = SecureYamlParser.safeMatter(content);
         const filename = path.basename(filePath);
-        return {
+        const exported: ExportedPersona = {
           metadata: data as PersonaMetadata,
           content: mdContent,
           filename: filename,
           exportedAt: new Date().toISOString()
         };
+        if (validateDefinition) rawValidated.add(exported);
+        return exported;
       }
     } catch (error) {
+      if (error instanceof ElementRequestValidationError) throw error;
       logger.error('File import error', error);
       throw error;
     }
@@ -136,7 +144,7 @@ export class PersonaImporter {
   /**
    * Import from base64 string
    */
-  private async importFromBase64(base64: string): Promise<ExportedPersona | null> {
+  private importFromBase64(base64: string): ExportedPersona | null {
     try {
       const json = Buffer.from(base64, 'base64').toString('utf-8');
       const parsed = JSON.parse(json);
@@ -147,6 +155,7 @@ export class PersonaImporter {
         throw new Error("This is a bundle. It will be imported as multiple personas.");
       }
     } catch (error) {
+      if (error instanceof ElementRequestValidationError) throw error;
       logger.error('Base64 import error', error);
     }
     return null;
@@ -155,12 +164,13 @@ export class PersonaImporter {
   /**
    * Import from raw markdown content
    */
-  private async importFromMarkdown(content: string, existingPersonas: PersonaMap, overwrite: boolean): Promise<ImportResult> {
+  private async importFromMarkdown(content: string, existingPersonas: PersonaMap, overwrite: boolean, validateDefinition?: ImportedDefinitionValidator): Promise<ImportResult> {
     try {
       // Validate content size
       validateContentSize(content, 100 * 1024); // 100KB limit
 
-      // Try to parse as markdown with frontmatter
+      // Check received text before the parser can sanitize it.
+      await validateDefinition?.(content);
       const { data, content: mdContent } = SecureYamlParser.safeMatter(content);
       
       if (!data.name || !data.description) {
@@ -181,8 +191,9 @@ export class PersonaImporter {
         exportedBy: this.getCurrentUser() || undefined
       };
 
-      return await this.createPersonaFromExport(exportedPersona, existingPersonas, overwrite);
+      return await this.createPersonaFromExport(exportedPersona, existingPersonas, overwrite, validateDefinition, !!validateDefinition);
     } catch (error) {
+      if (error instanceof ElementRequestValidationError) throw error;
       return {
         success: false,
         message: `Failed to parse markdown: ${error instanceof Error ? error.message : String(error)}`
@@ -193,7 +204,7 @@ export class PersonaImporter {
   /**
    * Import a bundle of personas
    */
-  private async importBundle(bundle: ExportBundle, existingPersonas: PersonaMap, overwrite: boolean): Promise<ImportResult> {
+  private async importBundle(bundle: ExportBundle, existingPersonas: PersonaMap, overwrite: boolean, validateDefinition?: ImportedDefinitionValidator): Promise<ImportResult> {
     const results = {
       success: true,
       imported: [] as string[],
@@ -201,8 +212,8 @@ export class PersonaImporter {
       conflicts: [] as string[]
     };
 
-    for (const personaData of bundle.personas) {
-      const result = await this.createPersonaFromExport(personaData, existingPersonas, overwrite);
+    await visitSequentially(bundle.personas.values(), async personaData => {
+      const result = await this.createPersonaFromExport(personaData, existingPersonas, overwrite, validateDefinition);
       
       if (result.success) {
         results.imported.push(personaData.metadata.name);
@@ -212,7 +223,7 @@ export class PersonaImporter {
           results.conflicts.push(...result.conflicts);
         }
       }
-    }
+    });
 
     return {
       success: results.failed.length === 0,
@@ -224,14 +235,24 @@ export class PersonaImporter {
   /**
    * Create persona from exported data
    */
+  private async validateExportDefinition(exportData: ExportedPersona, validateDefinition: ImportedDefinitionValidator | undefined, rawValidated: boolean): Promise<void> {
+    if (rawValidated || !validateDefinition) return;
+    await validateDefinition(matter.stringify(exportData.content, {
+      ...exportData.metadata, ...(exportData.instructions ? {instructions: exportData.instructions} : {}),
+    }), exportData.metadata as unknown as Record<string, unknown>);
+  }
+
   private async createPersonaFromExport(
     exportData: ExportedPersona,
     existingPersonas: PersonaMap,
-    overwrite: boolean
+    overwrite: boolean,
+    validateDefinition?: ImportedDefinitionValidator,
+    rawValidated = false
   ): Promise<ImportResult> {
     try {
+      await this.validateExportDefinition(exportData, validateDefinition, rawValidated);
       // Validate metadata
-      const metadata = await this.validateAndEnrichMetadata(exportData.metadata);
+      const metadata = this.validateAndEnrichMetadata(exportData.metadata);
       
       // Validate and normalize Unicode content first
       const unicodeResult = UnicodeValidator.normalize(exportData.content);
@@ -246,6 +267,9 @@ export class PersonaImporter {
         throw new Error(`Critical security threat detected: ${validationResult.detectedPatterns?.join(', ')}`);
       }
       const sanitizedContent = validationResult.sanitizedContent || unicodeNormalizedContent;
+      if (validateDefinition && sanitizedContent !== unicodeNormalizedContent) {
+        throw new ElementRequestValidationError(['Imported content would be changed by sanitization.'], [{path: 'content', message: 'Imported content would be changed by sanitization.'}]);
+      }
 
       // Generate safe filename
       let filename = validateFilename(exportData.filename || `${metadata.name.toLowerCase().replaceAll(/\s+/g, '-')}.md`);
@@ -287,6 +311,7 @@ export class PersonaImporter {
       };
 
     } catch (error) {
+      if (error instanceof ElementRequestValidationError) throw error;
       logger.error('Create persona error', error);
       return {
         success: false,
@@ -298,7 +323,7 @@ export class PersonaImporter {
   /**
    * Validate and enrich metadata
    */
-  private async validateAndEnrichMetadata(metadata: any): Promise<PersonaMetadata> {
+  private validateAndEnrichMetadata(metadata: any): PersonaMetadata {
     // Ensure required fields
     if (!metadata.name || !metadata.description) {
       throw new Error("Missing required fields: name and description");
@@ -332,7 +357,7 @@ export class PersonaImporter {
     metadata.created_date = metadata.created_date || new Date().toISOString();
 
     // Validate with YAML parser for security using normalized metadata
-    const validated = await SecureYamlParser.parse(matter.stringify('', metadata));
+    const validated = SecureYamlParser.parse(matter.stringify('', metadata));
 
     return validated.data as PersonaMetadata;
   }
@@ -393,12 +418,12 @@ export class PersonaImporter {
     message += `✅ Successfully imported: ${results.imported.length} personas\n`;
     
     if (results.imported.length > 0) {
-      message += `Imported:\n${results.imported.map((n: string) => `  - ${n}`).join('\n')}\n`;
+      message += 'Imported:\n' + results.imported.map((n: string) => `  - ${n}`).join('\n') + '\n';
     }
 
     if (results.failed.length > 0) {
       message += `\n❌ Failed: ${results.failed.length} personas\n`;
-      message += `Errors:\n${results.failed.map((e: string) => `  - ${e}`).join('\n')}`;
+      message += 'Errors:\n' + results.failed.map((e: string) => `  - ${e}`).join('\n');
     }
 
     return message;

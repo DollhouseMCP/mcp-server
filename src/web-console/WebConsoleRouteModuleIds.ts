@@ -25,6 +25,7 @@ export const WEB_CONSOLE_BASELINE_ROUTE_MODULE_IDS = [
 // part of the replacement baseline — a console without them is still a complete
 // replacement, so they must never be required for readiness.
 export const WEB_CONSOLE_OPTIONAL_ROUTE_MODULE_IDS = [
+  'billing',
   'collection',
   'hooks',
 ] as const;

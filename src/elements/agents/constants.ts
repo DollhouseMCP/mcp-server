@@ -112,54 +112,6 @@ export function isOneOf(value: unknown, options: readonly string[]): boolean {
   return typeof value === 'string' && options.includes(value);
 }
 
-/**
- * Promote a snake_case key to its camelCase equivalent on an object.
- * If the camelCase key already exists, the snake_case key is just deleted
- * (camelCase takes precedence, no clobber).
- */
-function promoteSnakeCase(obj: Record<string, unknown>, snake: string, camel: string): void {
-  if (obj[snake] !== undefined && obj[camel] === undefined) {
-    obj[camel] = obj[snake];
-  }
-  delete obj[snake];
-}
-
-/**
- * Normalize snake_case keys in an autonomy config object to camelCase.
- * Mutates the object in place. Safe to call on already-normalized objects.
- */
-export function normalizeAutonomyKeys(obj: Record<string, unknown>): void {
-  promoteSnakeCase(obj, 'risk_tolerance', 'riskTolerance');
-  // Order matters: max_autonomous_steps (canonical snake_case) takes precedence
-  // over maxSteps (short form) when both are present — promoteSnakeCase is no-clobber.
-  promoteSnakeCase(obj, 'max_autonomous_steps', 'maxAutonomousSteps');
-  // Issue #697: LLMs and older agents may use the shorter `maxSteps` form
-  promoteSnakeCase(obj, 'maxSteps', 'maxAutonomousSteps');
-  promoteSnakeCase(obj, 'requires_approval', 'requiresApproval');
-  promoteSnakeCase(obj, 'auto_approve', 'autoApprove');
-}
-
-/**
- * Normalize snake_case keys in a resilience config object to camelCase.
- * Mutates the object in place. Safe to call on already-normalized objects.
- */
-export function normalizeResilienceKeys(obj: Record<string, unknown>): void {
-  promoteSnakeCase(obj, 'on_step_limit_reached', 'onStepLimitReached');
-  promoteSnakeCase(obj, 'on_execution_failure', 'onExecutionFailure');
-  promoteSnakeCase(obj, 'max_retries', 'maxRetries');
-  promoteSnakeCase(obj, 'max_continuations', 'maxContinuations');
-  promoteSnakeCase(obj, 'retry_backoff', 'retryBackoff');
-  promoteSnakeCase(obj, 'preserve_state', 'preserveState');
-}
-
-/**
- * Normalize snake_case keys in a goal config object to camelCase.
- * Mutates the object in place. Safe to call on already-normalized objects.
- */
-export function normalizeGoalKeys(obj: Record<string, unknown>): void {
-  promoteSnakeCase(obj, 'success_criteria', 'successCriteria');
-}
-
 // Default values
 export const AGENT_DEFAULTS = {
   DECISION_FRAMEWORK: 'rule_based' as DecisionFramework,

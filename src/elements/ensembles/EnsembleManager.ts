@@ -17,6 +17,8 @@
  * - SecureYamlParser for safe YAML parsing
  */
 
+import { markContentRejection } from '../../security/contentRejection.js';
+import { effectiveEnsembleMemberName, normalizeEnsembleContextSharing } from './ensembleConfiguration.js';
 import { ELEMENT_FILE_EXTENSIONS, resolveNamedCandidate } from '../../storage/ElementNameKeys.js';
 import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
 import type { ActivationMetricsTracker } from '../../metrics/ActivationMetricsTracker.js';
@@ -259,7 +261,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     const contextSharing = this.parseContextSharing(data);
     const elements = this.parseElements(data, name);
     if (elements.length > ENSEMBLE_LIMITS.MAX_ELEMENTS) {
-      throw new Error(ENSEMBLE_ERRORS.TOO_MANY_ELEMENTS);
+      throw markContentRejection(new Error(ENSEMBLE_ERRORS.TOO_MANY_ELEMENTS), 'elements');
     }
 
     return Promise.resolve({
@@ -288,9 +290,9 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       required: true,
       maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH
     });
-    const name = this.requireSanitizedValue(nameResult, 'Validation failed');
+    const name = this.requireSanitizedValue(nameResult, 'Validation failed', 'name');
     if (!name) {
-      throw new Error('Ensemble metadata must include a name');
+      throw markContentRejection(new Error('Ensemble metadata must include a name'), 'name');
     }
     return name;
   }
@@ -304,14 +306,14 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       maxLength: SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH,
       pattern: VALIDATION_PATTERNS.SAFE_DESCRIPTION
     });
-    return this.requireSanitizedValue(result, 'Validation failed');
+    return this.requireSanitizedValue(result, 'Validation failed', 'description');
   }
 
   private parseActivationStrategy(data: any): ActivationStrategy {
     const raw = data.activation_strategy || data.activationStrategy || ENSEMBLE_DEFAULTS.ACTIVATION_STRATEGY;
     const activationStrategy = this.sanitizeEnumValue(raw, 'activation strategy');
     if (!ACTIVATION_STRATEGIES.includes(activationStrategy as any)) {
-      throw new Error(`${ENSEMBLE_ERRORS.INVALID_STRATEGY}: ${activationStrategy}`);
+      throw markContentRejection(new Error(`${ENSEMBLE_ERRORS.INVALID_STRATEGY}: ${activationStrategy}`), 'activationStrategy');
     }
     return activationStrategy as ActivationStrategy;
   }
@@ -320,20 +322,17 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     const raw = data.conflict_resolution || data.conflictResolution || ENSEMBLE_DEFAULTS.CONFLICT_RESOLUTION;
     const conflictResolution = this.sanitizeEnumValue(raw, 'conflict resolution strategy');
     if (!CONFLICT_STRATEGIES.includes(conflictResolution as any)) {
-      throw new Error(`${ENSEMBLE_ERRORS.INVALID_CONFLICT_RESOLUTION}: ${conflictResolution}`);
+      throw markContentRejection(new Error(`${ENSEMBLE_ERRORS.INVALID_CONFLICT_RESOLUTION}: ${conflictResolution}`), 'conflictResolution');
     }
     return conflictResolution as ConflictResolutionStrategy;
   }
 
   private parseContextSharing(data: any): 'none' | 'selective' | 'full' {
     const raw = data.context_sharing || data.contextSharing || ENSEMBLE_DEFAULTS.CONTEXT_SHARING;
-    let contextSharingValue = String(raw);
-    if (typeof raw === 'boolean') {
-      contextSharingValue = raw ? 'full' : 'none';
-    }
+    const contextSharingValue = String(normalizeEnsembleContextSharing(raw));
     const contextSharing = this.sanitizeEnumValue(contextSharingValue, 'context sharing mode');
     if (!['none', 'selective', 'full'].includes(contextSharing)) {
-      throw new Error(`Invalid context sharing mode: ${contextSharing}`);
+      throw markContentRejection(new Error(`Invalid context sharing mode: ${contextSharing}`), 'contextSharing');
     }
     return contextSharing as 'none' | 'selective' | 'full';
   }
@@ -361,7 +360,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
   private parseElements(data: any, ensembleName: string): EnsembleElement[] {
     const elementsRaw = data.elements || [];
     if (!Array.isArray(elementsRaw)) {
-      throw new TypeError('Ensemble elements must be an array');
+      throw markContentRejection(new TypeError('Ensemble elements must be an array'), 'elements');
     }
     return elementsRaw.map((element: any, index: number) =>
       this.parseElement(element, index, ensembleName));
@@ -384,9 +383,9 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
   }
 
   private parseElementName(element: any, index: number, ensembleName: string): string {
-    const rawName = element.element_name || element.name;
+    const rawName = effectiveEnsembleMemberName(element);
     if (!rawName) {
-      throw new Error(`Element at index ${index} must have element_name (or name for backwards compatibility)`);
+      throw markContentRejection(new Error(`Element at index ${index} must have element_name (or name for backwards compatibility)`), 'elements');
     }
     if (element.name && !element.element_name) {
       this.warnOnceForLegacyElementField(ensembleName, index, 'name');
@@ -418,7 +417,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       return replacement;
     }
     if (!ELEMENT_ROLES.includes(role as any)) {
-      throw new Error(`${ENSEMBLE_ERRORS.INVALID_ELEMENT_ROLE}: ${role}`);
+      throw markContentRejection(new Error(`${ENSEMBLE_ERRORS.INVALID_ELEMENT_ROLE}: ${role}`), 'elements');
     }
     return role as ElementRole;
   }
@@ -431,7 +430,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       `Invalid element activation at index ${index}`,
     );
     if (!ACTIVATION_MODES.includes(activation as any)) {
-      throw new Error(`${ENSEMBLE_ERRORS.INVALID_ACTIVATION_MODE}: ${activation}`);
+      throw markContentRejection(new Error(`${ENSEMBLE_ERRORS.INVALID_ACTIVATION_MODE}: ${activation}`), 'elements');
     }
     return activation as ActivationMode;
   }
@@ -488,9 +487,10 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
   private requireSanitizedValue(
     result: { isValid: boolean; sanitizedValue?: string; errors?: string[] },
     errorMessage: string,
+    fieldPath = 'metadata',
   ): string {
     if (!result.isValid || typeof result.sanitizedValue !== 'string') {
-      throw new Error(`${errorMessage}: ${result.errors?.join(', ')}`);
+      throw markContentRejection(new Error(`${errorMessage}: ${result.errors?.join(', ')}`), fieldPath);
     }
     return result.sanitizedValue;
   }
@@ -734,7 +734,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     // Use specialized validator for input validation
     // Note: element_type resolution is handled by the handler layer before calling create().
     // Elements should already have element_type set when they arrive here.
-    const validationResult = await this.validator.validateCreate({
+    const validationResult = await this.validateAuthoredCreate(metadata, {
       name: metadata.name,
       description: metadata.description,
       elements: metadata.elements || [],
@@ -763,8 +763,8 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     // This ensures backwards compatibility with API calls using old field names
     const migratedElements: EnsembleElement[] = rawElements.map((elem: any, index: number) => {
       // Support both element_name (new standard) and name (legacy)
-      const elementName = elem.element_name || elem.name;
-      if (!elementName) {
+      const elementName = effectiveEnsembleMemberName(elem);
+      if (typeof elementName !== 'string' || !elementName) {
         throw new Error(`Element at index ${index} must have element_name (or name for backwards compatibility)`);
       }
       // Log deprecation warning if using legacy 'name' field
@@ -837,6 +837,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     }
 
     // Save to disk
+    await this.validatePreparedRequest(ensemble, filename, 'metadata.');
     await this.save(ensemble, filename);
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.

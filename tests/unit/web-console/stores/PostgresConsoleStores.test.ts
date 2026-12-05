@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createHmac } from 'node:crypto';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import type { ConsoleSessionRecord } from '../../../../src/web-console/stores/IConsoleSessionStore.js';
 import type { ConsoleLoginTransaction } from '../../../../src/web-console/stores/ILoginTransactionStore.js';
@@ -2683,6 +2685,24 @@ describe('PostgresRuntimeSessionControlStore', () => {
     expect((await store.listOperationalPresence({ now: NOW })).items).toHaveLength(1);
   });
 
+  it('counts active runtime presence for a user via uncapped aggregate query', async () => {
+    const store = new PostgresRuntimeSessionControlStore({} as DatabaseInstance);
+    const countChain: Record<string, jest.Mock> = {};
+    countChain.from = jest.fn(() => countChain);
+    countChain.where = jest.fn(() => Promise.resolve([{ count: 2000 }]));
+    countChain.limit = jest.fn(() => {
+      throw new Error('countActivePresenceByUser must not apply a row limit');
+    });
+    transaction.select = jest.fn().mockReturnValueOnce(countChain);
+
+    await expect(store.countActivePresenceByUser(USER_ID, NOW)).resolves.toBe(2000);
+    expect(countChain.where).toHaveBeenCalledTimes(1);
+    expect(countChain.limit).not.toHaveBeenCalled();
+    const whereSql = new PgDialect().sqlToQuery(countChain.where.mock.calls[0][0] as SQL).sql;
+    expect(whereSql).toContain('"closed_at" is null');
+    expect(whereSql).toContain('"status" =');
+  });
+
   it('reads recorded presence without hiding closed or expired ownership evidence', async () => {
     const store = new PostgresRuntimeSessionControlStore({} as DatabaseInstance);
     transaction.select = jest.fn()
@@ -2784,6 +2804,71 @@ describe('PostgresRuntimeSessionControlStore', () => {
     await expect(store.heartbeatPresence(heartbeat)).resolves.toEqual({ kind: 'lost', reason: 'missing' });
     await expect(store.heartbeatPresence(heartbeat)).resolves.toEqual({ kind: 'lost', reason: 'replica_mismatch' });
     await expect(store.heartbeatPresence(heartbeat)).resolves.toEqual({ kind: 'lost', reason: 'closing' });
+  });
+
+  it('passes the registration tx into admission.admit after locking the billing principal', async () => {
+    const store = new PostgresRuntimeSessionControlStore({} as DatabaseInstance);
+    const events: string[] = [];
+
+    const parentLockChain: Record<string, jest.Mock> = {};
+    parentLockChain.from = jest.fn(() => parentLockChain);
+    parentLockChain.where = jest.fn(() => parentLockChain);
+    parentLockChain.for = jest.fn(() => {
+      events.push('lock:parent');
+      return Promise.resolve([{ id: USER_ID }]);
+    });
+
+    const countChain: Record<string, jest.Mock> = {};
+    countChain.from = jest.fn(() => countChain);
+    countChain.where = jest.fn(() => {
+      events.push('count');
+      return Promise.resolve([{ count: 1 }]);
+    });
+
+    const existingChain: Record<string, jest.Mock> = {};
+    existingChain.from = jest.fn(() => existingChain);
+    existingChain.where = jest.fn(() => existingChain);
+    existingChain.limit = jest.fn(() => {
+      events.push('existing');
+      return Promise.resolve([]);
+    });
+
+    transaction.select = jest.fn()
+      .mockReturnValueOnce(parentLockChain)
+      .mockReturnValueOnce(countChain)
+      .mockReturnValueOnce(existingChain);
+    transaction.execute = jest.fn(() => {
+      events.push('lock:advisory');
+      return Promise.resolve([]);
+    });
+    const registerChain = insertChain([presenceRow]);
+    transaction.insert = jest.fn(() => registerChain);
+
+    const refusal = new Error('quota denied');
+    const admit = jest.fn((context: { activeSessions: number; sessionAlreadyActive: boolean; tx?: unknown }) => {
+      events.push('admit');
+      expect(context).toEqual({
+        activeSessions: 1,
+        sessionAlreadyActive: false,
+        tx: transaction,
+      });
+      return Promise.reject(refusal);
+    });
+
+    await expect(store.registerPresence({
+      sessionId: RUNTIME_SESSION_ID,
+      userId: USER_ID,
+      accountCorrelationId: ACCOUNT_CORRELATION_ID,
+      replicaId: 'replica-a',
+      transport: 'streamable-http',
+      startedAt: NOW,
+      lastActiveAt: NOW,
+      leaseUntil: FIVE_MINUTES,
+    }, { now: NOW, admit })).rejects.toBe(refusal);
+
+    expect(events).toEqual(['lock:parent', 'lock:advisory', 'count', 'existing', 'admit']);
+    expect(admit).toHaveBeenCalledTimes(1);
+    expect(transaction.insert).not.toHaveBeenCalled();
   });
 });
 

@@ -15,6 +15,7 @@
  * @security-audit-suppress DMCP-SEC-006
  */
 
+import { ElementRequestValidationError } from '../services/validation/ElementRequestValidationError.js';
 import { PersonaExporter, PersonaImporter } from '../persona/export-import/index.js';
 import { SecureErrorHandler } from '../security/errorHandler.js';
 import { MCPInputValidator } from '../security/InputValidator.js';
@@ -406,7 +407,7 @@ export class PersonaHandler {
    * Import a persona from file path or JSON string
    * Extracted from index.ts:4701-4739
    */
-  async importPersona(source: string, overwrite = false) {
+  async importPersona(source: string, overwrite = false, errorFormat: 'text' | 'typed' = 'text') {
     try {
       if (!this.personaImporter) {
         return {
@@ -438,6 +439,11 @@ export class PersonaHandler {
         }]
       };
     } catch (error) {
+      if (error instanceof ElementRequestValidationError) {
+        if (errorFormat === 'typed') throw error;
+        return {isError: true, structuredContent: {code: error.code, issues: error.issues},
+          content: [{type: 'text', text: `❌ Import refused: ${error.message}`} ]};
+      }
       return {
         content: [{
           type: "text",
