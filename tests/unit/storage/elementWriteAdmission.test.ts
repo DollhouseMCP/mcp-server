@@ -1,6 +1,15 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
 import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.js';
 import { DatabaseMemoryStorageLayer } from '../../../src/storage/DatabaseMemoryStorageLayer.js';
+import {
+  DatabaseMemoryAdmissionGate,
+  DATABASE_MEMORY_ADMISSION_PROFILE,
+  type DatabaseMemoryAdmissionBinding,
+} from '../../../src/storage/DatabaseMemoryAdmissionGate.js';
+import { MemoryHeadUpdateAdapter } from '../../../src/storage/MemoryHeadUpdateAdapter.js';
+import type { MemoryHeadToken } from '../../../src/storage/IMemoryHeadStore.js';
 import { canonicalElementName } from '../../../src/storage/ElementNameKeys.js';
 import { DatabaseStorageLayerFactory } from '../../../src/storage/DatabaseStorageLayerFactory.js';
 import { DatabaseMemoryModeEnforcingStorageLayerFactory } from '../../../src/storage/DatabaseMemoryModeEnforcingStorageLayerFactory.js';
@@ -147,6 +156,148 @@ describe('element write admission at the storage layer', () => {
     await layer.writeContent('skills', 'Plain', '---\nname: "Plain"\n---\nBody', metadata);
 
     expect(events).toEqual(['tx-open', 'insert']);
+  });
+
+  async function createGuardedMemoryHarness(
+    events: string[],
+    port: ElementWriteAdmissionPort,
+    onTxState?: (openCount: number) => void,
+  ) {
+    const ownerId = '22222222-2222-4222-8222-222222222222';
+    const initialContent = 'metadata:\n  name: "Guarded Memory"\nentries: []';
+    let openTransactions = 0;
+
+    const chain = (rows: unknown[], onWrite?: () => void) => {
+      const value: Record<string, unknown> = {};
+      for (const name of ['from', 'where', 'limit', 'returning', 'onConflictDoUpdate', 'onConflictDoNothing', 'values']) {
+        value[name] = () => value;
+      }
+      value.set = () => {
+        onWrite?.();
+        return value;
+      };
+      value.then = (resolve: (result: unknown[]) => unknown, reject: (cause: unknown) => unknown) =>
+        Promise.resolve(rows).then(resolve, reject);
+      return value;
+    };
+
+    const tx = {
+      execute: jest.fn((query: SQL) => {
+        const statement = new PgDialect().sqlToQuery(query).sql;
+        if (statement.includes('pg_roles')) return Promise.resolve([{ rolsuper: false, rolbypassrls: false }]);
+        if (statement.includes('memory_backend_modes')) {
+          return Promise.resolve([{ protocol_version: 1, profile: DATABASE_MEMORY_ADMISSION_PROFILE, mode: 'guarded', generation: '1' }]);
+        }
+        return Promise.resolve([]);
+      }),
+      select: jest.fn(() => chain([{ revision: 2n }])),
+      insert: jest.fn(() => chain([{ id: ownerId }])),
+      update: jest.fn(() => chain([{ id: ownerId }], () => {
+        if (!events.includes('update')) events.push('update');
+      })),
+      delete: jest.fn(() => chain([])),
+    };
+    const transaction = jest.fn(async (work: (value: typeof tx) => Promise<unknown>) => {
+      openTransactions += 1;
+      onTxState?.(openTransactions);
+      events.push('tx-open');
+      try {
+        return await work(tx);
+      } finally {
+        openTransactions -= 1;
+        onTxState?.(openTransactions);
+      }
+    });
+    const db = { transaction } as never;
+
+    const store = new DatabaseMemoryStorageLayer(db, () => TEST_USER, undefined, () => port);
+    let gate!: DatabaseMemoryAdmissionGate;
+    const adapter = new MemoryHeadUpdateAdapter({ backend: 'database', store }, () => TEST_USER, () => gate);
+    const binding: DatabaseMemoryAdmissionBinding = {
+      tenant: TEST_USER,
+      backend: 'database',
+      db,
+      store,
+      adapter,
+      enabled: true,
+      profile: DATABASE_MEMORY_ADMISSION_PROFILE,
+    };
+    gate = new DatabaseMemoryAdmissionGate(db, store, () => binding);
+
+    const original: MemoryHeadToken = {
+      backend: 'database',
+      userId: TEST_USER,
+      ownerId,
+      locator: ownerId,
+      name: 'Guarded Memory',
+      revision: '1',
+    };
+    jest.spyOn(store, 'readHeadSnapshot').mockResolvedValue({ content: initialContent, token: original });
+
+    const memory = {};
+    const snapshot = await adapter.readBoundSnapshot(ownerId, TEST_USER, 'root');
+    adapter.bindLoaded(memory, snapshot, 'Guarded Memory', 'root');
+    adapter.beginUpdate(memory, TEST_USER, ownerId, 'Guarded Memory', 'root');
+    // Reset events recorded during gate.capture() so assertions inspect the write path alone.
+    events.length = 0;
+
+    return { adapter, memory, original, initialContent };
+  }
+
+  it('resolves entitlements before opening the gate transaction on guarded memory writes', async () => {
+    const events: string[] = [];
+    const admitted: ElementWriteDescriptor[] = [];
+    let openTransactions = 0;
+
+    const prepare = jest.fn((_userId: string) => {
+      // Must NEVER run while a gate transaction holds a pooled DB connection.
+      expect(openTransactions).toBe(0);
+      events.push('prepare');
+      const prepared: PreparedElementWriteAdmission = {
+        admit: (_tx, write) => {
+          expect(openTransactions).toBe(1);
+          events.push('admit');
+          admitted.push(write);
+          return Promise.resolve();
+        },
+      };
+      return Promise.resolve(prepared);
+    });
+
+    const { adapter, memory, original, initialContent } = await createGuardedMemoryHarness(
+      events,
+      { prepare },
+      count => { openTransactions = count; },
+    );
+
+    const outcome = await adapter.write(memory, TEST_USER, { name: 'Guarded Memory', content: initialContent, metadata });
+
+    expect(outcome).toMatchObject({ status: 'committed', token: { ...original, revision: '2' } });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledWith(TEST_USER);
+    expect(events).toEqual(['prepare', 'tx-open', 'admit', 'update']);
+    expect(admitted).toEqual([{
+      userId: TEST_USER,
+      elementType: 'memories',
+      elementName: 'Guarded Memory',
+      byteSize: Buffer.byteLength(initialContent, 'utf8'),
+    }]);
+  });
+
+  it('refuses a guarded memory write without opening a gate transaction when pre-tx admission preparation fails', async () => {
+    const events: string[] = [];
+    const cause = new Error('entitlement pre-read failed');
+    const prepare = jest.fn((_userId: string) => {
+      events.push('prepare');
+      return Promise.reject(cause);
+    });
+
+    const { adapter, memory, initialContent } = await createGuardedMemoryHarness(events, { prepare });
+
+    const outcome = await adapter.write(memory, TEST_USER, { name: 'Guarded Memory', content: initialContent, metadata });
+
+    expect(outcome).toEqual({ status: 'refused', cause });
+    expect(events).toEqual(['prepare']);
   });
 
   it('threads the admission provider through both factories to every layer they create', async () => {

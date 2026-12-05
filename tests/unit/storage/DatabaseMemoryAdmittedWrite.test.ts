@@ -67,8 +67,9 @@ describe('dormant same-transaction admitted UPDATE', () => {
     const token: MemoryHeadToken = { backend: 'database', userId, ownerId,
       locator: ownerId, name: candidate.name, revision: '1' };
     const capture = await f.gate.capture();
+    const writeAdmission = await f.store.prepareWriteAdmission();
     const outcome = await f.gate.withAdmittedWrite(capture, authority =>
-      f.store.prepareHeadWriteInAdmission(authority, token, candidate.name, 'entries: [', candidate.metadata));
+      f.store.prepareHeadWriteInAdmission(authority, token, candidate.name, 'entries: [', candidate.metadata, writeAdmission));
     expect(outcome).toMatchObject({ status: 'refused', cause: {
       code: 'EINVALIDHEAD', cause: { name: 'MemoryMetadataExtractionError' },
     } });

@@ -4,6 +4,7 @@ import type { FileMemoryOwnerSnapshots, OwnedFileMemoryToken } from './FileMemor
 import type { ElementWriteMetadata } from './IStorageLayer.js';
 import type { DatabaseMemoryAdmission, DatabaseMemoryAdmissionGate, DatabaseMemoryAdmittedWriteOutcome } from './DatabaseMemoryAdmissionGate.js';
 import type { DatabaseMemoryStorageLayer, PreparedDatabaseMemoryHeadWrite } from './DatabaseMemoryStorageLayer.js';
+import type { PreparedElementWriteAdmission } from '../billing/ElementWriteAdmissionPort.js';
 import type { DatabaseMemoryCandidateHandoff, MemoryCandidateHandoffReceipt } from './DatabaseMemoryCandidateHandoff.js';
 import { encodeMemoryCandidate, decodeMemoryCandidate } from './DatabaseMemoryCandidateEnvelope.js';
 
@@ -215,11 +216,19 @@ export class MemoryHeadUpdateAdapter {
     if (!admission?.gate || this.resolveDatabaseAdmission?.() !== admission.gate || this.port.backend !== 'database') {
       throw refusal('Original database admission gate required');
     }
+    this.requireTenant(originalToken.userId);
     const store = this.port.store as DatabaseMemoryStorageLayer;
+    let writeAdmission: PreparedElementWriteAdmission | null;
+    try {
+      // Resolve entitlements before opening the gate transaction so no pooled connection is held while waiting on another.
+      writeAdmission = await store.prepareWriteAdmission();
+    } catch (cause) {
+      return { status: 'refused', cause };
+    }
     return await admission.gate.withAdmittedWrite(admission.capture, async authority => {
       if (state.handoff) await state.handoff.store.requireBeforeDispatch(authority, state.handoff.receipt, captured);
       const prepared = await store.prepareHeadWriteInAdmission(authority,
-        originalToken as MemoryHeadToken, captured.name, captured.content, captured.metadata);
+        originalToken as MemoryHeadToken, captured.name, captured.content, captured.metadata, writeAdmission);
       // An invalid prospective receipt must roll back, never become a committed token.
       this.validateReceipt(prepared.token, originalToken);
       if (state.handoff) await state.handoff.store.recordCommitted(authority, state.handoff.receipt, captured, prepared.token);
