@@ -1296,11 +1296,12 @@ export async function startStreamableHttpServer(
 
 function resolveWebConsoleHttpMounts(
   container: DollhouseContainer,
-): Pick<StreamableHttpRuntimeOptions, 'webConsoleApiV1' | 'onboarding' | 'hostedHookRouter' | 'billingWebhookRouter'> {
+): Pick<StreamableHttpRuntimeOptions, 'webConsoleApiV1' | 'onboarding' | 'selfSignupRouter' | 'hostedHookRouter' | 'billingWebhookRouter'> {
   if (!container.hasRegistration('WebConsoleComposition')) return {};
   const composition = container.resolve<WebConsoleComposition>('WebConsoleComposition');
   if (!composition.apiV1Mount) {
     if (composition.onboarding) throw new Error('Onboarding requires an activated console API mount.');
+    if (composition.selfSignupRouter) throw new Error('Self-serve public signup requires an activated console API mount.');
     return {};
   }
   return {
@@ -1310,6 +1311,7 @@ function resolveWebConsoleHttpMounts(
       isSafeToServe: composition.isSafeToServe ?? undefined,
     },
     onboarding: composition.onboarding,
+    selfSignupRouter: composition.selfSignupRouter,
     hostedHookRouter: composition.hostedHookRouter,
     ...(composition.billingWebhookRouter ? { billingWebhookRouter: composition.billingWebhookRouter } : {}),
   };

@@ -79,6 +79,12 @@ export interface AllowlistGateOptions {
   authority?: SignInAllowlistAuthority;
   /** `DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED` env value. */
   required: boolean;
+  /** `DOLLHOUSE_SELF_SIGNUP_ENABLED` env value. Default false preserves existing invite/allowlist-only behavior. */
+  selfSignupEnabled?: boolean;
+  /** True when the current auth flow carries a verified `/signup` intent (Turnstile + rate limits + ToS). */
+  selfSignupVerified?: boolean;
+  /** True when the authenticating subject already has a live account row (returning self-signup user). */
+  existingAccount?: boolean;
 }
 
 export interface SignInAllowlistAuthority {
@@ -99,6 +105,12 @@ export interface AtomicAccountProvisioningInput {
   readonly identity: AllowlistGateIdentity;
   readonly account: StoredAccount;
   readonly required: boolean;
+  /** `DOLLHOUSE_SELF_SIGNUP_ENABLED` flag. Default false preserves invite/allowlist-only behavior. */
+  readonly selfSignupEnabled?: boolean;
+  /** True when the flow completed `/signup` anti-abuse + ToS verification. */
+  readonly selfSignupVerified?: boolean;
+  /** True when the subject already has a provisioned auth account (returning user). */
+  readonly existingAccount?: boolean;
   /** Audit event committed only when the account provisioning decision succeeds. */
   readonly successAuditEvent?: IdentityAuditEvent;
 }
@@ -160,6 +172,14 @@ export async function checkAllowlistGate(
     return { allowed: true };
   }
 
+  // Self-serve public signup mode: non-tombstoned identities that completed
+  // /signup (Turnstile + rate limits + ToS) or returning users with an
+  // existing account pass without requiring a pre-seeded allowlist entry.
+  // When selfSignupEnabled is false/unset, this branch never executes.
+  if (options.selfSignupEnabled === true && (options.selfSignupVerified === true || options.existingAccount === true)) {
+    return { allowed: true };
+  }
+
   // Rule 3: REQUIRED=true with no match → DENY.
   // Rule 4: REQUIRED=false with empty list → PASS (back-compat).
   // Rule 5: REQUIRED=false with populated list but no match → DENY.
@@ -192,6 +212,9 @@ export async function provisionAccountThroughAllowlistGate(
       identity,
       account,
       required: options.required,
+      selfSignupEnabled: options.selfSignupEnabled,
+      selfSignupVerified: options.selfSignupVerified,
+      existingAccount: options.existingAccount,
       successAuditEvent,
     });
   }

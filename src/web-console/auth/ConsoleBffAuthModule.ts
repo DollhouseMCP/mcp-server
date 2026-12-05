@@ -8,8 +8,14 @@ import {
   CONSOLE_CSRF_COOKIE,
   CONSOLE_LOGIN_STATE_COOKIE,
   CONSOLE_SESSION_COOKIE,
+  CONSOLE_SIGNUP_INTENT_COOKIE,
   readCookie,
+  type ConsoleCookieDirective,
 } from '../middleware/ConsoleCookies.js';
+import type {
+  ISelfSignupCompletionHandler,
+  SelfSignupCompletionOutcome,
+} from '../signup/SelfSignupAccountProvisioner.js';
 import type { IConsoleOpaqueValueService } from '../security/ConsoleOpaqueValues.js';
 import type { ISecretEncryptionService } from '../security/SecretEncryption.js';
 import type { IConsoleAccountAdminStore } from '../stores/IConsoleAccountAdminStore.js';
@@ -58,6 +64,8 @@ export interface ConsoleBffAuthModuleOptions {
   readonly now?: () => Date;
   readonly sessionIdleTtlMs?: number;
   readonly sessionAbsoluteTtlMs?: number;
+  /** Optional post-auth handler that completes self-serve public signup provisioning. */
+  readonly selfSignupCompletion?: ISelfSignupCompletionHandler;
 }
 
 export function createConsoleBffAuthModule(options: ConsoleBffAuthModuleOptions): ConsoleModuleDescriptor {
@@ -180,6 +188,8 @@ class ConsoleBffAuthService {
       consumedAt: null,
     });
 
+    const signupLogin = this.options.selfSignupCompletion
+      && readCookie(req.headers.cookie, CONSOLE_SIGNUP_INTENT_COOKIE);
     return {
       status: 302,
       redirectTo: this.options.oauthClient.createAuthorizationUrl({
@@ -187,6 +197,7 @@ class ConsoleBffAuthService {
         codeChallenge: createPkceChallenge(pkceVerifier),
         codeChallengeMethod: 'S256',
         redirectUri: this.redirectUri,
+        ...(signupLogin ? { prompt: 'login', maxAgeSeconds: 0 } : {}),
       }),
       cookies: [{ operation: 'set', name: CONSOLE_LOGIN_STATE_COOKIE, value: transactionId }],
     };
@@ -236,6 +247,26 @@ class ConsoleBffAuthService {
       return failedCallback();
     }
 
+    let redirectTo = transaction.returnTo ?? '/';
+    const cookies: ConsoleCookieDirective[] = [
+      { operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE },
+    ];
+    if (this.options.selfSignupCompletion) {
+      const hasSignupIntentCookie = Boolean(readCookie(req.headers.cookie, CONSOLE_SIGNUP_INTENT_COOKIE));
+      const completion = await this.options.selfSignupCompletion.completeIfPresent({
+        cookieHeader: req.headers.cookie,
+        userId: principal.userId,
+        sub: principal.sub,
+        returnTo: redirectTo,
+      });
+      if (shouldClearSignupIntentCookie(completion, hasSignupIntentCookie)) {
+        cookies.push({ operation: 'clear', name: CONSOLE_SIGNUP_INTENT_COOKIE });
+      }
+      if (completion.handled) {
+        redirectTo = normalizeConsoleReturnPath(completion.returnTo, '/ui/?welcome=1');
+      }
+    }
+
     const now = this.now();
     const sessionValue = this.options.opaqueValues.createOpaqueValue();
     const csrfValue = this.options.opaqueValues.createOpaqueValue();
@@ -259,14 +290,15 @@ class ConsoleBffAuthService {
     });
     logConsoleAuthEvent('OPERATION_COMPLETED', 'LOW', 'Console login completed', { userId: principal.userId });
 
+    cookies.push(
+      { operation: 'set', name: CONSOLE_SESSION_COOKIE, value: sessionValue },
+      { operation: 'set', name: CONSOLE_CSRF_COOKIE, value: csrfValue },
+    );
+
     return {
       status: 302,
-      redirectTo: transaction.returnTo ?? '/',
-      cookies: [
-        { operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE },
-        { operation: 'set', name: CONSOLE_SESSION_COOKIE, value: sessionValue },
-        { operation: 'set', name: CONSOLE_CSRF_COOKIE, value: csrfValue },
-      ],
+      redirectTo,
+      cookies,
     };
   }
 
@@ -729,6 +761,14 @@ function requireAuthentication(req: ConsoleRequest): ConsoleAuthenticatedContext
     throw new Error('Console authentication context is required');
   }
   return req.consoleAuthentication;
+}
+
+function shouldClearSignupIntentCookie(
+  completion: SelfSignupCompletionOutcome,
+  hasSignupIntentCookie: boolean,
+): boolean {
+  if (completion.clearIntentCookie === false) return false;
+  return completion.handled || completion.clearIntentCookie === true || hasSignupIntentCookie;
 }
 
 function buffersEqual(left: Buffer, right: Buffer): boolean {

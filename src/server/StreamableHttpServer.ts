@@ -56,6 +56,8 @@ export interface StreamableHttpRuntimeOptions {
   allowedHosts?: string[];
   /** Internal, explicitly supplied routers; no environment or registrar enables them here. */
   onboarding?: OnboardingHttpRouters;
+  /** Public self-serve signup router mounted at /signup only when DOLLHOUSE_SELF_SIGNUP_ENABLED=true. */
+  selfSignupRouter?: Router;
   registerSignalHandlers?: boolean;
   memoryUpgradeLifecycle?: MemoryUpgradeLifecycle;
   /** Private hosted operator cleanup, invoked after successful runtime teardown. */
@@ -621,6 +623,7 @@ export async function createStreamableHttpRuntime(
     host,
     allowedHosts,
     onboarding: options.onboarding,
+    selfSignupRouter: options.selfSignupRouter,
     hostedHookRouter: options.hostedHookRouter,
     billingWebhookRouter: options.billingWebhookRouter,
   });

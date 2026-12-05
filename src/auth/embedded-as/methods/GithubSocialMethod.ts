@@ -52,6 +52,12 @@ import {
   type SignInAllowlistAuthority,
 } from '../allowlistGate.js';
 import {
+  claimSignupIntentForSubject,
+  isSelfSignupActive,
+  type SignupActivation,
+  verifySignupIntentForInteraction,
+} from '../signupIntentStore.js';
+import {
   GITHUB_API_EMAILS_URL,
   GITHUB_AUTHORIZE_URL,
   MIN_AUTHCODE_SCOPES,
@@ -111,6 +117,8 @@ export interface GithubSocialMethodOptions {
   allowlistRequired?: boolean;
   /** Optional replacement sign-in allowlist authority for hosted console cutover. */
   signInAllowlistAuthority?: SignInAllowlistAuthority;
+  /** Reports whether the public signup routes are mounted. */
+  selfSignupEnabled?: SignupActivation;
 }
 
 interface GithubProfile {
@@ -291,7 +299,21 @@ export class GithubSocialMethod implements IAuthMethod {
       return;
     }
 
-    const result = await this.processCallback({ code, state });
+    const verifiedIntent = isSelfSignupActive(this.options.selfSignupEnabled)
+      ? await verifySignupIntentForInteraction(
+        req.headers.cookie,
+        state,
+        'github',
+        this.options.storage,
+      )
+      : null;
+
+    const result = await this.processCallback({
+      code,
+      state,
+      selfSignupVerified: Boolean(verifiedIntent),
+      signupIntentHash: verifiedIntent?.intentHash,
+    });
     if (result.kind === 'error') {
       sendAuthError(res, req, 400, 'github_callback_failed', result.reason);
       return;
@@ -347,7 +369,12 @@ export class GithubSocialMethod implements IAuthMethod {
    * email, persists the account, and returns the identity for the caller
    * to drive provider.interactionFinished with.
    */
-  async processCallback(input: { code: string; state: string }): Promise<GithubCallbackResult> {
+  async processCallback(input: {
+    code: string;
+    state: string;
+    selfSignupVerified?: boolean;
+    signupIntentHash?: string;
+  }): Promise<GithubCallbackResult> {
     if (!input.code || !input.state) {
       return { kind: 'error', reason: 'missing code or state' };
     }
@@ -387,6 +414,19 @@ export class GithubSocialMethod implements IAuthMethod {
       GITHUB_PROVIDER,
       String(profile.id),
     );
+    const selfSignupEnabled = isSelfSignupActive(this.options.selfSignupEnabled);
+    const selfSignupVerified = selfSignupEnabled
+      && input.selfSignupVerified === true
+      && input.signupIntentHash !== undefined
+      && await claimSignupIntentForSubject(this.options.storage, input.signupIntentHash, identity.sub, { isNewAccount: !existing });
+    const gateOptions = {
+      storage: this.options.storage,
+      authority: this.options.signInAllowlistAuthority,
+      required: this.options.allowlistRequired ?? false,
+      selfSignupEnabled,
+      selfSignupVerified,
+      existingAccount: Boolean(existing),
+    };
     const now = Date.now();
     let identityChangeEvent: IdentityAuditEvent | undefined;
     // must-fix #21: emit identity-change audit if the email mapping moved.
@@ -394,11 +434,7 @@ export class GithubSocialMethod implements IAuthMethod {
       // Check before revocation so a denied identity cannot trigger writes.
       // The atomic provisioning path below checks again after revocation to
       // close a concurrent deletion/revocation race.
-      const preliminaryGate = await checkAllowlistGate(gateIdentity, {
-        storage: this.options.storage,
-        authority: this.options.signInAllowlistAuthority,
-        required: this.options.allowlistRequired ?? false,
-      });
+      const preliminaryGate = await checkAllowlistGate(gateIdentity, gateOptions);
       if (!preliminaryGate.allowed) {
         return { kind: 'denied', reason: preliminaryGate.reason };
       }
@@ -409,14 +445,7 @@ export class GithubSocialMethod implements IAuthMethod {
       // account ride existing sessions long after the rebind. The
       // genericRevokeByGrantId flow deletes every K/V entry referencing
       // each grantId — Sessions, AccessTokens, RefreshTokens, etc.
-      const grants = await this.options.storage.findGrantsByAccountId(identity.sub);
-      let revoked = 0;
-      for (const grantId of grants) {
-        if (this.options.storage.genericRevokeByGrantId) {
-          await this.options.storage.genericRevokeByGrantId(grantId);
-          revoked += 1;
-        }
-      }
+      const revoked = await this.revokeExistingGrants(identity.sub);
       identityChangeEvent = {
         type: 'auth.social.identity_changed',
         sub: identity.sub,
@@ -433,11 +462,7 @@ export class GithubSocialMethod implements IAuthMethod {
 
     const gate = await provisionAccountThroughAllowlistGate(
       gateIdentity,
-      {
-        storage: this.options.storage,
-        authority: this.options.signInAllowlistAuthority,
-        required: this.options.allowlistRequired ?? false,
-      },
+      gateOptions,
       {
         sub: identity.sub,
         provider: GITHUB_PROVIDER,
@@ -465,6 +490,15 @@ export class GithubSocialMethod implements IAuthMethod {
     // Admin is provisioned per-user in `user_admin_roles` by the bootstrap CLI
     // (linked on first login), not stamped onto the auth account.
     return { kind: 'ok', interactionId: input.state, identity };
+  }
+
+  private async revokeExistingGrants(sub: string): Promise<number> {
+    const { storage } = this.options;
+    const grants = await storage.findGrantsByAccountId(sub);
+    const revokeByGrantId = storage.genericRevokeByGrantId;
+    if (!revokeByGrantId) return 0;
+    await Promise.all(grants.map(grantId => revokeByGrantId.call(storage, grantId)));
+    return grants.length;
   }
 
   /** A bounded client sanitizes every upstream failure before this boundary. */

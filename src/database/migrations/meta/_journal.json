@@ -470,6 +470,13 @@
       "when": 1796169600002,
       "tag": "0066_console_reauth_proof",
       "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1796256000000,
+      "tag": "0067_users_tos_accepted_at",
+      "breakpoints": true
     }
   ]
 }
