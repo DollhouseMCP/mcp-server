@@ -86,6 +86,14 @@ export class PostgresHookStore implements HookStore {
     return rows.length === 1;
   }
 
+  async revokeAllForUser(userId: string, revokedAt = new Date()): Promise<number> {
+    assertUuid(userId, 'userId');
+    const rows = await withUserContext(this.db, userId, tx => tx.update(hookCredentials).set({ revokedAt })
+      .where(and(eq(hookCredentials.userId, userId), isNull(hookCredentials.revokedAt)))
+      .returning({ id: hookCredentials.id }));
+    return rows.length;
+  }
+
   async audit(input: HookDecisionAudit): Promise<void> {
     await withUserContext(this.db, input.userId, async tx => { await tx.insert(hookDecisions).values(input); });
   }

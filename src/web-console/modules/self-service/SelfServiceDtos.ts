@@ -32,6 +32,17 @@ export interface SelfSettingsDto {
   readonly etag: string;
 }
 
+export interface SelfAccountDeletionDto {
+  readonly deleted: true;
+  readonly deleted_at: string;
+  /** True when hosted billing is enabled and Stripe cancellation was queued atomically with the deletion. */
+  readonly billing_cancellation_scheduled: boolean;
+  readonly browser_sessions_revoked: number;
+  readonly oauth_grants_revoked: number;
+  readonly hook_credentials_revoked: number;
+  readonly mcp_sessions_terminated: number;
+}
+
 export function serializeSelfProfile(principal: ConsolePrincipalSummary): SelfProfileDto {
   return {
     user_id: principal.userId,
@@ -62,6 +73,25 @@ export function serializeSelfSettings(userId: string, config: UserConfig): SelfS
     config_version: config.configVersion,
     updated_at: config.updatedAt,
     etag: settingsEtag(userId, config),
+  };
+}
+
+export function serializeSelfAccountDeletion(input: {
+  readonly deletedAt: Date;
+  readonly billingCancellationScheduled: boolean;
+  readonly browserSessionsRevoked: number;
+  readonly oauthGrantsRevoked: number;
+  readonly hookCredentialsRevoked: number;
+  readonly mcpSessionsTerminated?: number;
+}): SelfAccountDeletionDto {
+  return {
+    deleted: true,
+    deleted_at: input.deletedAt.toISOString(),
+    billing_cancellation_scheduled: input.billingCancellationScheduled,
+    browser_sessions_revoked: input.browserSessionsRevoked,
+    oauth_grants_revoked: input.oauthGrantsRevoked,
+    hook_credentials_revoked: input.hookCredentialsRevoked,
+    mcp_sessions_terminated: input.mcpSessionsTerminated ?? 0,
   };
 }
 

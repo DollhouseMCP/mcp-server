@@ -107,6 +107,11 @@ export const consoleSessions = pgTable('console_sessions', {
   elevationAcr: text('elevation_acr'),
   elevationAmr: text('elevation_amr').array(),
   elevationAuthTime: timestamp('elevation_auth_time', { withTimezone: true }),
+  // AS primary-authentication time at login, and a proof-only re-auth marker that carries NO capability.
+  authTime: timestamp('auth_time', { withTimezone: true }),
+  reauthProofAcr: text('reauth_proof_acr'),
+  reauthProofAmr: text('reauth_proof_amr').array(),
+  reauthProofAuthTime: timestamp('reauth_proof_auth_time', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`NOW()`),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }).notNull().default(sql`NOW()`),
   idleExpiresAt: timestamp('idle_expires_at', { withTimezone: true }).notNull(),
@@ -132,7 +137,7 @@ export const consoleAuthPolicy = pgTable('console_auth_policy', {
   `),
 ]);
 
-export type ConsoleLoginFlowKind = 'login' | 'step_up' | 'integration_link';
+export type ConsoleLoginFlowKind = 'login' | 'step_up' | 'integration_link' | 'reauth';
 
 export const consoleLoginTransactions = pgTable('console_login_transactions', {
   idHash: bytea('id_hash').primaryKey(),

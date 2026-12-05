@@ -74,6 +74,10 @@ const TAB_MODULES = {
     load: () => import('./integrations.js'),
     requiredRoutes: [['GET', '/me/integrations']],
   },
+  billing: {
+    load: () => import('./billing.js'),
+    requiredRoutes: [['GET', '/me/billing']],
+  },
   users: {
     load: () => import('./users-admin.js'),
     requiredRoutes: [['GET', '/admin/accounts/users']],
@@ -147,7 +151,7 @@ function ensureTabModule(name) {
   return loading;
 }
 
-function configureAvailableTabs(metadata) {
+export function configureAvailableTabs(metadata) {
   consoleMetadata = metadata;
   document.querySelectorAll('.console-tab').forEach(tab => {
     const definition = TAB_MODULES[tab.dataset.tab];
@@ -159,11 +163,14 @@ function configureAvailableTabs(metadata) {
   if (accountSecurity) accountSecurity.hidden = !metadata.hasRoute('GET', '/me/security/factors');
   const accountSettings = document.getElementById('account-settings');
   if (accountSettings) {
-    accountSettings.hidden = !metadata.hasRoute('GET', '/me/profile') && !metadata.hasRoute('GET', '/me/settings');
+    accountSettings.hidden = !metadata.hasRoute('GET', '/me/profile')
+      && !metadata.hasRoute('GET', '/me/settings')
+      && !metadata.hasRoute('GET', '/me/portfolio/export')
+      && !metadata.hasRoute('POST', '/me/account/delete');
   }
 }
 
-function tabDefinitionAvailable(definition, metadata) {
+export function tabDefinitionAvailable(definition, metadata) {
   if (!definition || !metadata?.hasRoutes(definition.requiredRoutes)) return false;
   if (!definition.requiredAnyRoutes) return true;
   return definition.requiredAnyRoutes.some(([method, path]) => metadata.hasRoute(method, path));
@@ -267,9 +274,14 @@ function initStepUp() {
   // dedicated admin step-up UX lands. It surfaces the requirement and routes to
   // the embedded-AS step-up flow, returning to the console afterwards.
   globalThis.addEventListener('dh:step-up-required', (event) => {
-    const { capability, stepUpUrl } = event.detail || {};
+    const { capability, stepUpUrl, purpose } = event.detail || {};
     const capabilitySuffix = capability ? ` (${capability})` : '';
-    toast(`This action needs fresh admin elevation${capabilitySuffix}.`, 'warn');
+    toast(
+      purpose === 'self_account_deletion'
+        ? 'This action needs a fresh one-time-code (TOTP) confirmation.'
+        : `This action needs fresh admin elevation${capabilitySuffix}.`,
+      'warn',
+    );
     if (stepUpUrl) {
       const url = new URL(stepUpUrl, globalThis.location.origin);
       url.searchParams.set('return_to', '/ui');

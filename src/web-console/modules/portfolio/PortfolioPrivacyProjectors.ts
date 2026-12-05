@@ -10,6 +10,7 @@ import type {
   PortfolioElementRenderDto,
   PortfolioElementSummaryDto,
   PortfolioElementValidationDto,
+  PortfolioExportDto,
   PortfolioSyncJobDto,
   PortfolioSummaryDto,
 } from './PortfolioDtos.js';
@@ -67,6 +68,27 @@ export function projectPortfolioElementDetail(value: unknown): PortfolioElementD
   if ('metadata' in input) projected.metadata = asRecord(input.metadata);
   if ('content' in input) projected.content = stringField(input.content);
   return projected as PortfolioElementDetailDto;
+}
+
+export function projectPortfolioExport(value: unknown): PortfolioExportDto {
+  const input = asRecord(value);
+  const countsInput = asRecord(input.counts_by_type);
+  const counts = Object.fromEntries(
+    CONSOLE_PORTFOLIO_ELEMENT_TYPES.map(type => [
+      type,
+      nonNegativeInteger(countsInput[type]),
+    ]),
+  ) as Record<ConsolePortfolioElementType, number>;
+  const elements = Array.isArray(input.elements)
+    ? input.elements.map(projectPortfolioElementDetail)
+    : [];
+  return {
+    format: 'dollhouse.portfolio.export.v1',
+    exported_at: stringField(input.exported_at),
+    total_elements: nonNegativeInteger(input.total_elements),
+    counts_by_type: counts,
+    elements,
+  };
 }
 
 export function projectPortfolioElementValidation(value: unknown): PortfolioElementValidationDto {

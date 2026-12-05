@@ -13,9 +13,11 @@ import {
   projectPortfolioElementList,
   projectPortfolioElementRender,
   projectPortfolioElementValidation,
+  projectPortfolioExport,
   projectPortfolioSyncJob,
   projectPortfolioSummary,
 } from './PortfolioPrivacyProjectors.js';
+import { DEFAULT_PORTFOLIO_EXPORT_LIMITS, type PortfolioExportLimits } from './PortfolioExportReader.js';
 import { PortfolioService } from './PortfolioService.js';
 
 const SELF_CAPABILITY = 'console:self';
@@ -27,6 +29,8 @@ export interface PortfolioModuleOptions {
   readonly enablePortfolioWriteRoutes?: boolean;
   readonly now?: () => Date;
   readonly activityEventSink?: IPortfolioActivityEventSink | null;
+  /** Overrides the export size cap / read concurrency (tests only; defaults are production values). */
+  readonly exportLimits?: Partial<PortfolioExportLimits>;
 }
 
 export function createPortfolioModule(options: PortfolioModuleOptions): ConsoleModuleDescriptor {
@@ -36,6 +40,7 @@ export function createPortfolioModule(options: PortfolioModuleOptions): ConsoleM
     options.syncJobStore,
     options.now,
     options.activityEventSink ?? null,
+    { ...DEFAULT_PORTFOLIO_EXPORT_LIMITS, ...options.exportLimits },
   );
   const routes: ConsoleModuleDescriptor['routes'] = [
     ...(options.enablePortfolioWriteRoutes === true ? writeRoutes(service) : []),
@@ -62,6 +67,20 @@ export function createPortfolioModule(options: PortfolioModuleOptions): ConsoleM
       idempotency: 'not_applicable',
       privacyProjector: projectPortfolioSummary,
       handler: req => service.getSummary(req),
+    },
+    {
+      method: 'GET',
+      path: '/api/v1/me/portfolio/export',
+      audience: 'self',
+      requiredCapability: SELF_CAPABILITY,
+      ownership: 'authenticated_user',
+      elevation: 'none',
+      privacyClass: 'self_private',
+      idempotency: 'not_applicable',
+      // Full-portfolio reads are expensive: per-user budget (see ConsolePortfolioExportRateLimiter).
+      rateLimit: 'portfolio_export',
+      privacyProjector: projectPortfolioExport,
+      handler: req => service.exportPortfolio(req),
     },
     {
       method: 'GET',

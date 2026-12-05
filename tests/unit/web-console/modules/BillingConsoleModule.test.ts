@@ -40,7 +40,7 @@ import { InMemoryRuntimeSessionControlStore } from '../../../../src/web-console/
 import { InMemoryConsoleAccountAdminStore } from '../../../../src/web-console/stores/InMemoryConsoleAccountAdminStore.js';
 import { InMemoryConsoleSecurityInvalidationStore } from '../../../../src/web-console/services/invalidation/InMemoryConsoleSecurityInvalidationStore.js';
 import { InMemoryAccountAdminMutationTransactionRunner } from '../../../../src/web-console/modules/account-admin/AccountAdminMutationTransaction.js';
-import { AccountAdminDeletionService } from '../../../../src/web-console/modules/account-admin/AccountAdminDeletionService.js';
+import { AccountAdminDeletionService, type AccountDeletionBillingOptions } from '../../../../src/web-console/modules/account-admin/AccountAdminDeletionService.js';
 import type { ConsoleRequest, ConsoleRouteDefinition } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 import { env } from '../../../../src/config/env.js';
 import { createBillingConsoleModule } from '../../../../src/web-console/modules/billing/BillingConsoleModule.js';
@@ -1350,10 +1350,8 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
     });
   });
 
-  describe('AccountAdminDeletionService billing cancellation hook', () => {
-    async function createDeletionFixture(
-      cancelActiveSubscriptionsForUser: (id: string) => Promise<{ readonly canceledSubscriptionIds: readonly string[] }>,
-    ) {
+  describe('AccountAdminDeletionService billing cancellation guarantees', () => {
+    async function createDeletionFixture(billing: AccountDeletionBillingOptions) {
       const adminId = randomUUID();
       const targetId = randomUUID();
       const now = new Date('2026-12-03T12:00:00.000Z');
@@ -1406,7 +1404,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         sessionStore,
         oauthGrantRevocationService: { revokePrincipalGrants: revokeGrants },
         transactionRunner,
-        cancelActiveSubscriptionsForUser,
+        billing,
         now: () => now,
       });
       const req = {
@@ -1442,28 +1440,24 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       return { service, req, route, targetId, accountAdminStore, revokeGrants, revokeSessionsSpy };
     }
 
-    it('fails closed before destructive writes when Stripe subscription cancellation fails', async () => {
-      const cancelHook = jest.fn(async () => {
-        throw new Error('Stripe cancellation failed');
-      });
-      const f = await createDeletionFixture(cancelHook);
+    it('fails closed before destructive writes when billing is enabled but no cancellation hook is wired', async () => {
+      const f = await createDeletionFixture({ required: true, cancellationHook: null });
 
       const res = await f.service.deletePrincipal(f.req, f.route, f.targetId);
       expect(res.status).toBe(503);
-      expect((res.body as { code?: string }).code).toBe('billing_cancellation_failed');
-      expect(cancelHook).toHaveBeenCalledWith(f.targetId);
+      expect((res.body as { code?: string }).code).toBe('billing_cancellation_unavailable');
       expect(f.revokeSessionsSpy).not.toHaveBeenCalled();
       expect(f.revokeGrants).not.toHaveBeenCalled();
       expect(await f.accountAdminStore.findPrincipal(f.targetId)).not.toBeNull();
     });
 
-    it('cancels active subscriptions before revoking credentials and deleting the account', async () => {
+    it('never touches Stripe before the delete commits: revokes credentials, deletes, then nudges the cleanup worker', async () => {
       const order: string[] = [];
-      const cancelHook = jest.fn(async () => {
-        order.push('cancel_billing');
-        return { canceledSubscriptionIds: ['sub_paid_1'] };
+      const cancellationHook = jest.fn(async () => ({ canceledSubscriptionIds: ['sub_paid_1'] }));
+      const drainCleanup = jest.fn(async () => {
+        order.push('drain_cleanup');
       });
-      const f = await createDeletionFixture(cancelHook);
+      const f = await createDeletionFixture({ required: true, cancellationHook, drainCleanup });
       f.revokeSessionsSpy.mockImplementation(async () => {
         order.push('revoke_sessions');
         return 1;
@@ -1475,8 +1469,23 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
 
       const res = await f.service.deletePrincipal(f.req, f.route, f.targetId);
       expect(res.status).toBe(200);
-      expect(order).toEqual(['cancel_billing', 'revoke_sessions', 'revoke_grants']);
+      expect(order).toEqual(['revoke_sessions', 'revoke_grants', 'drain_cleanup']);
+      expect(cancellationHook).not.toHaveBeenCalled();
       expect(await f.accountAdminStore.findPrincipal(f.targetId)).toBeNull();
+    });
+
+    it('does not nudge Stripe cleanup when the deletion transaction fails', async () => {
+      const drainCleanup = jest.fn(async () => undefined);
+      const f = await createDeletionFixture({
+        required: true,
+        cancellationHook: jest.fn(async () => ({ canceledSubscriptionIds: [] })),
+        drainCleanup,
+      });
+      jest.spyOn(f.accountAdminStore, 'deletePrincipal').mockRejectedValueOnce(new Error('db failure'));
+
+      await expect(f.service.deletePrincipal(f.req, f.route, f.targetId)).rejects.toThrow('db failure');
+      expect(drainCleanup).not.toHaveBeenCalled();
+      expect(await f.accountAdminStore.findPrincipal(f.targetId)).not.toBeNull();
     });
 
     it('proceeds with account deletion when the Stripe customer was already deleted remotely (404/resource_missing)', async () => {

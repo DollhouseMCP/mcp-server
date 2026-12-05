@@ -20,6 +20,7 @@
   <link rel="stylesheet" href="accounts-admin.css">
   <link rel="stylesheet" href="portfolio-actions.css">
   <link rel="stylesheet" href="connect.css">
+  <link rel="stylesheet" href="billing.css">
 </head>
 <body>
 
@@ -70,6 +71,7 @@
           <button class="console-tab" data-tab="sessions" hidden>Sessions</button>
           <button class="console-tab" data-tab="logs" hidden>Logs</button>
           <button class="console-tab" data-tab="integrations" hidden>Integrations</button>
+          <button class="console-tab" data-tab="billing" hidden>Billing &amp; Plan</button>
           <!-- Admin-only: each revealed by app.js only while elevated AND holding the matching capability. -->
           <button class="console-tab console-tab--admin" data-tab="users" data-admin-cap="console:admin:accounts" hidden>Users</button>
           <button class="console-tab console-tab--admin" data-tab="operations" data-admin-cap="console:admin:operate" hidden>Operations</button>
@@ -97,6 +99,9 @@
       </section>
       <section id="tab-integrations" class="tab-panel" hidden aria-label="Integrations">
         <div class="panel-placeholder">Loading integrations…</div>
+      </section>
+      <section id="tab-billing" class="tab-panel" hidden aria-label="Billing and plan">
+        <div class="panel-placeholder">Loading billing &amp; plan…</div>
       </section>
       <section id="tab-users" class="tab-panel" hidden aria-label="User administration">
         <div class="panel-placeholder">Loading users…</div>

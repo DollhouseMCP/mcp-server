@@ -24,6 +24,8 @@ import {
   type IConsoleOAuthClient,
   type ISecretEncryptionService,
 } from '../../../../src/web-console/index.js';
+import { SelfDeletionReauthGuard } from '../../../../src/web-console/modules/self-service/SelfServiceDeletionReauth.js';
+import type { ConsoleRequest } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 import {
   CONSOLE_CSRF_COOKIE,
   CONSOLE_LOGIN_STATE_COOKIE,
@@ -48,6 +50,7 @@ const SELF_CAPABILITY = 'console:self';
 const ADMIN_CAPABILITY = 'console:admin:accounts';
 const CSRF_HEADER = 'X-CSRF-Token';
 const ME_PATH = '/api/v1/auth/me';
+const REAUTH_PATH = '/api/v1/auth/reauth';
 
 class FakeConsoleOAuthClient implements IConsoleOAuthClient {
   readonly authorizationRequests: ConsoleAuthorizationUrlRequest[] = [];
@@ -81,6 +84,7 @@ class FakeConsoleOAuthClient implements IConsoleOAuthClient {
 
 interface FixtureOptions {
   readonly now?: () => Date;
+  readonly totpEnrolled?: boolean;
   readonly principals?: readonly ConsolePrincipalSecurityState[];
   readonly accountPrincipals?: readonly ConsolePrincipalSummary[];
   readonly secretEncryption?: ISecretEncryptionService;
@@ -106,12 +110,21 @@ function accountPrincipal(overrides: Partial<ConsolePrincipalSummary> = {}): Con
   };
 }
 
+/** A principal whose roles entitle it to `console:admin:accounts` (the only way a step-up may succeed). */
+function accountAdminFixture(): FixtureOptions {
+  return {
+    principals: [{ sub: AUTH_SUB, userId: USER_ID, disabledAt: null, authzVersion: 3, roles: ['account_admin'] }],
+    accountPrincipals: [accountPrincipal({ roles: ['account_admin'] })],
+  };
+}
+
 function buildFixture(options: FixtureOptions = {}): {
   readonly app: express.Express;
   readonly oauthClient: FakeConsoleOAuthClient;
   readonly sessionStore: InMemoryConsoleSessionStore;
   readonly loginTransactions: InMemoryLoginTransactionStore;
   readonly opaqueValues: HmacConsoleOpaqueValueService;
+  readonly identityResolver: InMemoryConsoleIdentityResolver;
 } {
   const oauthClient = new FakeConsoleOAuthClient();
   const opaqueValues = new HmacConsoleOpaqueValueService(OPAQUE_KEY);
@@ -141,6 +154,16 @@ function buildFixture(options: FixtureOptions = {}): {
     opaqueValues,
     secretEncryption,
     publicBaseUrl: ORIGIN,
+    factorStore: {
+      getTotpStatus: async () => ({
+        enrolled: options.totpEnrolled === true,
+        factorType: options.totpEnrolled ? 'totp' : null,
+        enrolledAt: null,
+        disabledAt: null,
+        lastUsedAt: null,
+        backupCodesRemaining: 0,
+      }),
+    },
     now: options.now ?? (() => NOW),
   }));
   const app = express();
@@ -155,7 +178,7 @@ function buildFixture(options: FixtureOptions = {}): {
     idleTimeoutMs: 60 * 60 * 1000,
     now: options.now ?? (() => NOW),
   }));
-  return { app, oauthClient, sessionStore, loginTransactions, opaqueValues };
+  return { app, oauthClient, sessionStore, loginTransactions, opaqueValues, identityResolver };
 }
 
 describe('ConsoleBffAuthModule', () => {
@@ -487,7 +510,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('starts a session-bound administrative step-up transaction with AS freshness parameters', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     const session = await loginSession(fixture);
 
     const response = await request(fixture.app)
@@ -505,7 +528,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('rejects an invalid step-up capability as an RFC 9457 problem document', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     const session = await loginSession(fixture);
 
     const response = await request(fixture.app)
@@ -522,7 +545,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('completes step-up once and attaches TOTP-backed elevation to the current session', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     fixture.oauthClient.claims = {
       sub: AUTH_SUB,
       acr: ADMIN_ACR,
@@ -556,7 +579,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('rejects step-up callback replay without extending elevation', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     fixture.oauthClient.claims = {
       sub: AUTH_SUB,
       acr: ADMIN_ACR,
@@ -600,7 +623,7 @@ describe('ConsoleBffAuthModule', () => {
     ['missing state', true, AUTH_CODE, null],
     ['tampered state', true, AUTH_CODE, 'tampered-state'],
   ])('rejects step-up callback with %s before exchanging the code', async (_label, includeCookie, code, stateOverride) => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     const session = await loginSession(fixture);
     const start = await request(fixture.app)
       .get(`${STEP_UP_PATH}?capability=${encodeURIComponent(ADMIN_CAPABILITY)}`)
@@ -625,7 +648,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('collapses step-up OAuth exchange failures to the same failed callback redirect', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     const session = await loginSession(fixture);
     fixture.oauthClient.rejectExchange = true;
     const start = await request(fixture.app)
@@ -643,7 +666,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('rejects step-up callback when elevation attachment loses the session race', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     fixture.oauthClient.claims = { sub: AUTH_SUB, acr: ADMIN_ACR, amr: ['otp'], authTime: NOW };
     const session = await loginSession(fixture);
     const start = await request(fixture.app)
@@ -689,6 +712,7 @@ describe('ConsoleBffAuthModule', () => {
         userId: USER_ID,
         disabledAt: null,
         authzVersion: 3,
+        roles: ['account_admin'],
       }, {
         sub: 'github_other',
         userId: '118f3d47-73ae-7f10-a0de-0742618d4fb1',
@@ -714,7 +738,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('rejects step-up callback bound to a different browser session', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     fixture.oauthClient.claims = { sub: AUTH_SUB, acr: ADMIN_ACR, amr: ['otp'], authTime: NOW };
     const first = await loginSession(fixture);
     const second = await loginSession(fixture);
@@ -732,7 +756,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('rejects invalid requested step-up capabilities before creating a transaction', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     const session = await loginSession(fixture);
 
     const response = await request(fixture.app)
@@ -753,7 +777,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('rejects missing requested step-up capability before creating a transaction', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     const session = await loginSession(fixture);
 
     const response = await request(fixture.app)
@@ -779,7 +803,7 @@ describe('ConsoleBffAuthModule', () => {
   });
 
   it('clears active elevation on step-down without revoking the session', async () => {
-    const fixture = buildFixture();
+    const fixture = buildFixture(accountAdminFixture());
     fixture.oauthClient.claims = { sub: AUTH_SUB, acr: ADMIN_ACR, amr: ['otp'], authTime: NOW };
     const session = await loginSession(fixture);
     const start = await request(fixture.app)
@@ -802,6 +826,197 @@ describe('ConsoleBffAuthModule', () => {
     expect(me.body.granted_capabilities).toEqual([SELF_CAPABILITY]);
     expect(me.body.elevation).toEqual({ active: false, expires_at: null, acr: null });
   });
+  describe('B1: administrative step-up is role-gated and never carries authority to a non-admin', () => {
+    it('refuses a no-role principal requesting console:admin:accounts (403) and never grants an admin capability', async () => {
+      const fixture = buildFixture();
+      const session = await loginSession(fixture);
+
+      const response = await request(fixture.app)
+        .get(`${STEP_UP_PATH}?capability=${encodeURIComponent(ADMIN_CAPABILITY)}`)
+        .set('Cookie', session.sessionCookie);
+
+      expect(response.status).toBe(403);
+      expect(response.body.code).toBe('forbidden');
+      expect(cookieValue(response.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE)).toBeFalsy();
+      const me = await request(fixture.app).get(ME_PATH).set('Cookie', session.sessionCookie);
+      expect(me.body.granted_capabilities).toEqual([SELF_CAPABILITY]);
+      expect(me.body.elevation).toEqual({ active: false, expires_at: null, acr: null });
+    });
+
+    it('refuses a step-up for a capability the roles do not entitle, even when another admin capability is held', async () => {
+      const fixture = buildFixture({
+        principals: [{ sub: AUTH_SUB, userId: USER_ID, disabledAt: null, authzVersion: 3, roles: ['operator'] }],
+      });
+      const session = await loginSession(fixture);
+      const response = await request(fixture.app)
+        .get(`${STEP_UP_PATH}?capability=${encodeURIComponent(ADMIN_CAPABILITY)}`)
+        .set('Cookie', session.sessionCookie);
+      expect(response.status).toBe(403);
+    });
+
+    it('fails closed (403, no elevation) when a step-up completes for a principal whose roles no longer entitle it', async () => {
+      // Roles entitled at start (role store), revoked before the callback resolves the principal.
+      const fixture = buildFixture(accountAdminFixture());
+      fixture.oauthClient.claims = { sub: AUTH_SUB, acr: ADMIN_ACR, amr: ['pwd', 'otp'], authTime: NOW };
+      const session = await loginSession(fixture);
+      const start = await request(fixture.app)
+        .get(`${STEP_UP_PATH}?capability=${encodeURIComponent(ADMIN_CAPABILITY)}`)
+        .set('Cookie', session.sessionCookie);
+      expect(start.status).toBe(302);
+      const state = new URL(start.headers.location).searchParams.get('state');
+      fixture.identityResolver.set({ sub: AUTH_SUB, userId: USER_ID, disabledAt: null, authzVersion: 3, roles: [] });
+
+      const callback = await request(fixture.app)
+        .get(`${STEP_UP_CALLBACK_PATH}?code=${AUTH_CODE}&state=${encodeURIComponent(state ?? '')}`)
+        .set('Cookie', `${session.sessionCookie}; ${cookieHeader(start.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE)}`);
+
+      expect(callback.status).toBe(403);
+      const me = await request(fixture.app).get(ME_PATH).set('Cookie', session.sessionCookie);
+      expect(me.body.granted_capabilities).toEqual([SELF_CAPABILITY]);
+      expect(me.body.elevation.active).toBe(false);
+    });
+  });
+
+  describe('proof-only self re-authentication (B1 flow, B2 forced login)', () => {
+    async function startReauth(
+      fixture: ReturnType<typeof buildFixture>,
+      session: Awaited<ReturnType<typeof loginSession>>,
+    ) {
+      const start = await request(fixture.app)
+        .get(`${REAUTH_PATH}?return_to=/ui`)
+        .set('Cookie', session.sessionCookie);
+      const state = new URL(start.headers.location).searchParams.get('state');
+      return {
+        start,
+        callbackPath: `${STEP_UP_CALLBACK_PATH}?code=${AUTH_CODE}&state=${encodeURIComponent(state ?? '')}`,
+        cookies: `${session.sessionCookie}; ${cookieHeader(start.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE)}`,
+      };
+    }
+
+    async function storedSession(fixture: ReturnType<typeof buildFixture>, session: Awaited<ReturnType<typeof loginSession>>) {
+      return fixture.sessionStore.findActiveByIdHash(fixture.opaqueValues.hashOpaqueValue(session.cookieValues.session), NOW);
+    }
+
+    it('persists the AS auth_time at login, not just the session creation time', async () => {
+      const fixture = buildFixture();
+      const staleAuthTime = new Date(NOW.getTime() - 10 * 60_000);
+      fixture.oauthClient.claims = { sub: AUTH_SUB, authTime: staleAuthTime };
+      const session = await loginSession(fixture);
+      const record = await storedSession(fixture, session);
+      expect(record?.createdAt).toEqual(NOW);
+      expect(record?.authTime).toEqual(staleAuthTime);
+    });
+
+    it('forces prompt=login and max_age=0 (never silent SSO) and requests no ACR when TOTP is not enrolled', async () => {
+      const fixture = buildFixture();
+      const session = await loginSession(fixture);
+      const { start } = await startReauth(fixture, session);
+      expect(start.status).toBe(302);
+      const redirect = new URL(start.headers.location);
+      expect(redirect.searchParams.get('prompt')).toBe('login');
+      expect(redirect.searchParams.get('max_age')).toBe('0');
+      expect(redirect.searchParams.get('acr_values')).toBeNull();
+      expect(redirect.searchParams.get('redirect_uri')).toBe(`${ORIGIN}${STEP_UP_CALLBACK_PATH}`);
+    });
+
+    it('records a proof-only marker on a fresh forced login and grants/elevates NOTHING', async () => {
+      const fixture = buildFixture();
+      const session = await loginSession(fixture);
+      const { callbackPath, cookies } = await startReauth(fixture, session);
+      fixture.oauthClient.claims = { sub: AUTH_SUB, amr: ['pwd'], authTime: NOW };
+
+      const callback = await request(fixture.app).get(callbackPath).set('Cookie', cookies);
+
+      expect(callback.status).toBe(302);
+      expect(callback.headers.location).toBe('/ui');
+      const record = await storedSession(fixture, session);
+      expect(record?.reauthProof).toMatchObject({ authTime: NOW });
+      expect(record?.grantedCapabilities).toEqual([SELF_CAPABILITY]);
+      expect(record?.elevation).toBeNull();
+      const me = await request(fixture.app).get(ME_PATH).set('Cookie', session.sessionCookie);
+      expect(me.body.granted_capabilities).toEqual([SELF_CAPABILITY]);
+      expect(me.body.elevation.active).toBe(false);
+    });
+
+    it('rejects a re-auth whose auth_time is stale (silent SSO) or missing, recording no proof', async () => {
+      for (const authTime of [new Date(NOW.getTime() - 10 * 60_000), undefined, new Date(NOW.getTime() + 60_000)]) {
+        const fixture = buildFixture();
+        const session = await loginSession(fixture);
+        const { callbackPath, cookies } = await startReauth(fixture, session);
+        fixture.oauthClient.claims = { sub: AUTH_SUB, ...(authTime ? { authTime } : {}) };
+        const callback = await request(fixture.app).get(callbackPath).set('Cookie', cookies);
+        expect(callback.headers.location).toBe(FAILED_CALLBACK_LOCATION);
+        expect((await storedSession(fixture, session))?.reauthProof).toBeNull();
+      }
+    });
+
+    it('requires the OTP step (ACR + otp AMR) when TOTP is enrolled, and rejects a password-only proof', async () => {
+      const fixture = buildFixture({ totpEnrolled: true });
+      const session = await loginSession(fixture);
+      const { start, callbackPath, cookies } = await startReauth(fixture, session);
+      expect(new URL(start.headers.location).searchParams.get('acr_values')).toBe(ADMIN_ACR);
+
+      fixture.oauthClient.claims = { sub: AUTH_SUB, acr: ADMIN_ACR, amr: ['pwd'], authTime: NOW };
+      const rejected = await request(fixture.app).get(callbackPath).set('Cookie', cookies);
+      expect(rejected.headers.location).toBe(FAILED_CALLBACK_LOCATION);
+      expect((await storedSession(fixture, session))?.reauthProof).toBeNull();
+
+      const retry = await startReauth(fixture, session);
+      fixture.oauthClient.claims = { sub: AUTH_SUB, acr: ADMIN_ACR, amr: ['pwd', 'otp'], authTime: NOW };
+      const accepted = await request(fixture.app).get(retry.callbackPath).set('Cookie', retry.cookies);
+      expect(accepted.headers.location).toBe('/ui');
+      const record = await storedSession(fixture, session);
+      expect(record?.reauthProof).toMatchObject({ acr: ADMIN_ACR, amr: ['pwd', 'otp'], authTime: NOW });
+      expect(record?.grantedCapabilities).toEqual([SELF_CAPABILITY]);
+      expect(record?.elevation).toBeNull();
+    });
+
+    it('a non-admin TOTP user completes the proof-only flow and then satisfies the self-delete re-auth gate, with no admin authority', async () => {
+      const fixture = buildFixture({ totpEnrolled: true });
+      const session = await loginSession(fixture);
+      const guard = new SelfDeletionReauthGuard({
+        factorStore: { getTotpStatus: async () => ({ enrolled: true, factorType: 'totp', enrolledAt: null, disabledAt: null, lastUsedAt: null, backupCodesRemaining: 0 }) },
+        sessionStore: fixture.sessionStore,
+        now: () => NOW,
+      });
+      const deleteRequest = {
+        body: { confirm: 'DELETE' },
+        consoleAuthentication: {
+          sessionIdHash: fixture.opaqueValues.hashOpaqueValue(session.cookieValues.session),
+          userId: USER_ID,
+          authSub: AUTH_SUB,
+          authzVersion: 3,
+          grantedCapabilities: [SELF_CAPABILITY],
+          elevation: null,
+        },
+      } as unknown as ConsoleRequest;
+      await expect(guard.check(deleteRequest)).resolves.toMatchObject({ status: 401, body: { code: 'step_up_required' } });
+
+      const { callbackPath, cookies } = await startReauth(fixture, session);
+      fixture.oauthClient.claims = { sub: AUTH_SUB, acr: ADMIN_ACR, amr: ['pwd', 'otp'], authTime: NOW };
+      await request(fixture.app).get(callbackPath).set('Cookie', cookies);
+
+      await expect(guard.check(deleteRequest)).resolves.toBeNull();
+      // Aborting the deletion afterwards leaves a plain self session: no admin capability, no elevation.
+      const me = await request(fixture.app).get(ME_PATH).set('Cookie', session.sessionCookie);
+      expect(me.body.granted_capabilities).toEqual([SELF_CAPABILITY]);
+      expect(me.body.elevation.active).toBe(false);
+    });
+
+    it('rejects a re-auth callback bound to a different browser session', async () => {
+      const fixture = buildFixture();
+      const session = await loginSession(fixture);
+      const other = await loginSession(fixture);
+      const { callbackPath, start } = await startReauth(fixture, session);
+      fixture.oauthClient.claims = { sub: AUTH_SUB, authTime: NOW };
+      const callback = await request(fixture.app)
+        .get(callbackPath)
+        .set('Cookie', `${other.sessionCookie}; ${cookieHeader(start.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE)}`);
+      expect(callback.headers.location).toBe(FAILED_CALLBACK_LOCATION);
+      expect((await storedSession(fixture, other))?.reauthProof).toBeNull();
+    });
+  });
+
 });
 
 async function loginSession(fixture: ReturnType<typeof buildFixture>): Promise<{

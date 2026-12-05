@@ -57,6 +57,30 @@ export interface PortfolioElementListDto {
   readonly elements: readonly Partial<PortfolioElementSummaryDto>[];
 }
 
+export interface PortfolioExportDto {
+  readonly format: 'dollhouse.portfolio.export.v1';
+  readonly exported_at: string;
+  readonly total_elements: number;
+  readonly counts_by_type: Readonly<Record<ConsolePortfolioElementType, number>>;
+  readonly elements: readonly PortfolioElementDetailDto[];
+}
+
+/** Fixed client-safe failure reasons; raw storage error text is never exposed. */
+export const PORTFOLIO_EXPORT_FAILURE_REASONS = [
+  'read_failed',
+  'not_found',
+  'invalid_content',
+  'storage_unavailable',
+] as const;
+
+export type PortfolioExportFailureReason = typeof PORTFOLIO_EXPORT_FAILURE_REASONS[number];
+
+export interface PortfolioExportFailureDto {
+  readonly reference?: string;
+  readonly name?: string;
+  readonly reason: PortfolioExportFailureReason;
+}
+
 export interface PortfolioSyncJobDto {
   readonly job_id: string;
   readonly status: PortfolioSyncJobRecord['status'];
@@ -122,6 +146,31 @@ export function serializePortfolioElementDetail(
     metadata: record.metadata,
     content: record.content,
   }, fields);
+}
+
+export function serializePortfolioExport(
+  records: readonly ConsolePortfolioElementDetailRecord[],
+  exportedAt: Date,
+): PortfolioExportDto {
+  const counts = Object.fromEntries(
+    CONSOLE_PORTFOLIO_ELEMENT_TYPES.map(type => [type, 0]),
+  ) as Record<ConsolePortfolioElementType, number>;
+  const elements: PortfolioElementDetailDto[] = [];
+  for (const record of records) {
+    counts[record.type] += 1;
+    elements.push({
+      ...serializePortfolioElementSummary(record),
+      metadata: record.metadata,
+      content: record.content,
+    });
+  }
+  return {
+    format: 'dollhouse.portfolio.export.v1',
+    exported_at: exportedAt.toISOString(),
+    total_elements: elements.length,
+    counts_by_type: counts,
+    elements,
+  };
 }
 
 export function portfolioElementEtag(record: ConsolePortfolioElementSummaryRecord): string {

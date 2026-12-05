@@ -142,6 +142,7 @@ export async function request(method, path, options = {}) {
       detail: {
         capability: ext.required_capability,
         stepUpUrl: ext.step_up_url,
+        purpose: ext.purpose,
         maxAuthAgeSeconds: ext.max_auth_age_seconds,
       },
     }));
