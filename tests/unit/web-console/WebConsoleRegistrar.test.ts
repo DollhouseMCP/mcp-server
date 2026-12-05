@@ -1959,4 +1959,112 @@ describe('WebConsoleRegistrar', () => {
       'the manager-backed portfolio store is disabled (enableManagerBackedPortfolioStore=false)',
     );
   });
+
+  it('schedules BillingCleanupScheduler via LifecycleService when billing, database, and Stripe are configured', async () => {
+    const { WebConsoleRegistrar, WEB_CONSOLE_SERVICE_NAMES } = await import('../../../src/web-console/index.js');
+
+    const makeContainer = () => {
+      const container = new TestContainer();
+      const lifecycle = { registerPeriodicTask: jest.fn() };
+      container.seed('SystemDatabaseInstance', { execute: jest.fn().mockResolvedValue([]) });
+      container.seed('AuditHmacResolver', { resolve: jest.fn() });
+      container.seed('UserConfigStore', new InMemoryUserConfigStore());
+      container.seed('SigningKeyStore', new InMemorySigningKeyStore());
+      container.seed('LifecycleService', lifecycle);
+      seedCanonicalPortfolioManagers(container);
+      return { container, lifecycle };
+    };
+
+    const enabled = makeContainer();
+    const composition = await new WebConsoleRegistrar({
+      publicBaseUrl: TEST_PUBLIC_BASE_URL,
+      opaqueValueHmacKey: Buffer.alloc(32, 20),
+      enableBillingRoutes: true,
+      billingConfig: {
+        stripeSecretKey: 'sk_test_fixture',
+        cleanupIntervalMs: 30_000,
+      },
+      reportCleanupError: jest.fn(),
+      reportBillingCleanupError: jest.fn(),
+    }).bootstrapAndRegister(enabled.container);
+
+    expect(composition.billingCleanupScheduler).not.toBeNull();
+    expect(composition.billingCleanupScheduler?.isStarted()).toBe(true);
+    expect(enabled.container.resolve(WEB_CONSOLE_SERVICE_NAMES.billingCleanupScheduler))
+      .toBe(composition.billingCleanupScheduler);
+    expect(enabled.lifecycle.registerPeriodicTask).toHaveBeenCalledWith(
+      30_000,
+      expect.any(Function),
+      'billing.cleanupWorker',
+    );
+    composition.billingCleanupScheduler?.stop();
+    expect(composition.billingCleanupScheduler?.isStarted()).toBe(false);
+
+    // Setting cleanupIntervalMs: 0 disables scheduled background cleanup.
+    const disabled = makeContainer();
+    const disabledComposition = await new WebConsoleRegistrar({
+      publicBaseUrl: TEST_PUBLIC_BASE_URL,
+      opaqueValueHmacKey: Buffer.alloc(32, 21),
+      enableBillingRoutes: true,
+      billingConfig: {
+        stripeSecretKey: 'sk_test_fixture',
+        cleanupIntervalMs: 0,
+      },
+      reportCleanupError: jest.fn(),
+      reportBillingCleanupError: jest.fn(),
+    }).bootstrapAndRegister(disabled.container);
+
+    expect(disabledComposition.billingCleanupScheduler).toBeNull();
+    expect(disabled.container.hasRegistration(WEB_CONSOLE_SERVICE_NAMES.billingCleanupScheduler)).toBe(false);
+    expect(disabled.lifecycle.registerPeriodicTask).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      'billing.cleanupWorker',
+    );
+  });
+
+  it('reuses single-owner BillingServiceRegistrar singletons without creating duplicate catalogs or schedulers', async () => {
+    const { BillingServiceRegistrar, BILLING_SERVICE_NAMES } = await import(
+      '../../../src/di/registrars/BillingServiceRegistrar.js'
+    );
+    const { WebConsoleRegistrar } = await import('../../../src/web-console/index.js');
+
+    const container = new TestContainer();
+    const lifecycle = { registerPeriodicTask: jest.fn(() => ({ timer: true })), registerCleanup: jest.fn() };
+    container.seed('SystemDatabaseInstance', { execute: jest.fn().mockResolvedValue([]) });
+    container.seed('AuditHmacResolver', { resolve: jest.fn() });
+    container.seed('UserConfigStore', new InMemoryUserConfigStore());
+    container.seed('SigningKeyStore', new InMemorySigningKeyStore());
+    container.seed('LifecycleService', lifecycle);
+    seedCanonicalPortfolioManagers(container);
+
+    const active = await new BillingServiceRegistrar().bootstrapAndRegister(container, {
+      enabled: true,
+      publicBaseUrl: TEST_PUBLIC_BASE_URL,
+      config: {
+        stripeSecretKey: 'sk_test_fixture',
+        cleanupIntervalMs: 30_000,
+      },
+      reportCleanupError: jest.fn(),
+    });
+    expect(active).toBe(true);
+
+    const diPlanCatalog = container.resolve(BILLING_SERVICE_NAMES.planCatalog);
+    const diScheduler = container.resolve(BILLING_SERVICE_NAMES.cleanupScheduler);
+    const diCancelHook = container.resolve(BILLING_SERVICE_NAMES.subscriptionCancellationHook);
+    const diWebhookRouter = container.resolve(BILLING_SERVICE_NAMES.webhookRouter);
+
+    const composition = await new WebConsoleRegistrar({
+      publicBaseUrl: TEST_PUBLIC_BASE_URL,
+      opaqueValueHmacKey: Buffer.alloc(32, 22),
+      enableBillingRoutes: true,
+      reportCleanupError: jest.fn(),
+    }).bootstrapAndRegister(container);
+
+    expect(container.resolve(BILLING_SERVICE_NAMES.planCatalog)).toBe(diPlanCatalog);
+    expect(composition.billingCleanupScheduler).toBe(diScheduler);
+    expect(composition.cancelActiveSubscriptionsForUser).toBe(diCancelHook);
+    expect(composition.billingWebhookRouter).toBe(diWebhookRouter);
+    expect(lifecycle.registerPeriodicTask).toHaveBeenCalledTimes(2); // 1 store cleanup + 1 billing.cleanupWorker (never 2x billing)
+  });
 });

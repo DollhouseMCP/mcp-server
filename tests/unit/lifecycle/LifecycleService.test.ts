@@ -83,6 +83,32 @@ describe('LifecycleService (Issue #1948)', () => {
       expect(task).not.toHaveBeenCalled();
       jest.useRealTimers();
     });
+
+    it('unregisterPeriodicTask cancels a specific timer and registerCleanup runs callbacks on dispose()', async () => {
+      jest.useFakeTimers();
+      const stoppedTask = jest.fn(async () => {});
+      const runningTask = jest.fn(async () => {});
+      const cleanupA = jest.fn();
+      const cleanupThrowing = jest.fn(() => {
+        throw new Error('cleanup failure');
+      });
+      const timer = service.registerPeriodicTask(1000, stoppedTask, 'stopped-task');
+      service.registerPeriodicTask(1000, runningTask, 'running-task');
+      service.registerCleanup(cleanupA);
+      service.registerCleanup(cleanupThrowing);
+
+      service.unregisterPeriodicTask(timer);
+      jest.advanceTimersByTime(2500);
+      expect(stoppedTask).not.toHaveBeenCalled();
+      expect(runningTask).toHaveBeenCalledTimes(2);
+
+      service.dispose();
+      expect(cleanupA).toHaveBeenCalledTimes(1);
+      expect(cleanupThrowing).toHaveBeenCalledTimes(1);
+      jest.advanceTimersByTime(2500);
+      expect(runningTask).toHaveBeenCalledTimes(2);
+      jest.useRealTimers();
+    });
   });
 
   describe('installErrorHandlers idempotency', () => {

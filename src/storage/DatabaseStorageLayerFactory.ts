@@ -29,6 +29,10 @@ import { MemoryHeadUpdateAdapter } from './MemoryHeadUpdateAdapter.js';
 import { DatabaseMemoryAdmissionGate, DATABASE_MEMORY_ADMISSION_PROFILE } from './DatabaseMemoryAdmissionGate.js';
 import { DatabaseMemoryBootQualification, type MemoryBootIdentity } from './DatabaseMemoryBootQualification.js';
 import { DatabaseMemoryCandidateHandoff, type MemoryHandoffAttribution } from './DatabaseMemoryCandidateHandoff.js';
+import {
+  NOOP_ELEMENT_WRITE_ADMISSION_PROVIDER,
+  type ElementWriteAdmissionProvider,
+} from '../billing/ElementWriteAdmissionPort.js';
 
 /** Server-internal dormant composition; never resolved from request fields. */
 export type AdmittedDatabaseMemoryManagerFactory = (deps: ElementManagerDeps) => MemoryManager;
@@ -43,6 +47,8 @@ export class DatabaseStorageLayerFactory implements IStorageLayerFactory {
   constructor(
     private readonly db: DatabaseInstance,
     private readonly getCurrentUserId: UserIdResolver,
+    /** Resolved per write, so hosted billing may register after the storage layer is composed. */
+    protected readonly writeAdmission: ElementWriteAdmissionProvider = NOOP_ELEMENT_WRITE_ADMISSION_PROVIDER,
   ) {}
 
   /**
@@ -111,8 +117,8 @@ export class DatabaseStorageLayerFactory implements IStorageLayerFactory {
 
   createForElement(elementType: string, _fileOptions: FileStorageOptions): IStorageLayer {
     if (elementType === 'memories') {
-      return new DatabaseMemoryStorageLayer(this.db, this.getCurrentUserId);
+      return new DatabaseMemoryStorageLayer(this.db, this.getCurrentUserId, undefined, this.writeAdmission);
     }
-    return new DatabaseStorageLayer(this.db, this.getCurrentUserId, elementType);
+    return new DatabaseStorageLayer(this.db, this.getCurrentUserId, elementType, this.writeAdmission);
   }
 }

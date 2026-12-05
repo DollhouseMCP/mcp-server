@@ -53,6 +53,9 @@ export const CONSOLE_RATE_LIMIT_POLICIES = [
   // drive server-funded outbound GitHub fetches, so one session must not be
   // able to exhaust the shared upstream budget.
   'collection_fetch',
+  // Per-user budget on the full-portfolio export route: each call reads every
+  // element, so repeated calls must not be able to drive unbounded storage load.
+  'portfolio_export',
 ] as const;
 
 export type ConsoleCapability = typeof CONSOLE_CAPABILITIES[number];
@@ -160,31 +163,15 @@ export interface ConsoleQuotaDelta {
   readonly delta: number;
 }
 
-export interface ConsoleQuotaDeltaContext {
-  readonly userId: string;
-  readonly resolvePortfolioElementUpdateDelta?: (
-    type: string,
-    name: string,
-    patchBody: unknown,
-  ) => Promise<number>;
-}
-
 export interface ConsoleRouteEntitlementPolicy {
   readonly module: Module;
   readonly operation: EntitlementOperation;
   readonly resource?: QuotaResource;
   readonly requirePaidModule?: boolean;
-  /**
-   * When true, the route-level check runs as a preflight gate without holding
-   * the per-principal quota admission lock across the handler (for example,
-   * when the handler performs outbound I/O before measuring the exact incoming
-   * payload size and acquiring the principal quota lock around the final write).
-   */
-  readonly deferQuotaSerializationToHandler?: boolean;
   readonly resolveOperation?: (req: ConsoleRequest) => EntitlementOperation;
+  /** Session-quota deltas only; element and storage quotas are admitted at the storage layer. */
   readonly resolveQuotaDeltas?: (
     req: ConsoleRequest,
-    context?: ConsoleQuotaDeltaContext,
   ) => readonly ConsoleQuotaDelta[] | Promise<readonly ConsoleQuotaDelta[]>;
 }
 

@@ -38,6 +38,7 @@ import type {
   UnlinkedIdentityQuery,
 } from './IConsoleAccountAdminStore.js';
 import {
+  WouldOrphanAccountsAdminError,
   assertAdminRole,
   clonePrincipalSummary,
   cloneRoleAssignment,
@@ -451,6 +452,47 @@ export async function bumpConsolePrincipalAuthzVersionWithTx(
   } : null;
 }
 
+const ACCOUNT_ADMIN_DELETE_LOCK_KEY = 'console:account-admin:delete';
+
+/**
+ * Locks the target and (when it is an enabled account administrator) every live account
+ * administrator, then refuses the delete if it would leave zero enabled administrators.
+ */
+async function assertNotLastAccountAdminWithTx(tx: DrizzleTx, userId: string): Promise<void> {
+  const targetRows: Array<{ disabled_at: Date | string | null; is_account_admin: boolean }> = await tx.execute(sql`
+    SELECT u.disabled_at,
+           EXISTS (
+             SELECT 1
+             FROM user_admin_roles r
+             WHERE r.user_id = u.id
+               AND r.revoked_at IS NULL
+               AND r.role IN ('admin', 'account_admin')
+           ) AS is_account_admin
+    FROM users u
+    WHERE u.id = ${userId}
+      AND u.deleted_at IS NULL
+    FOR UPDATE
+  `);
+  const target = targetRows[0];
+  if (!target?.is_account_admin || target.disabled_at !== null) return;
+  const liveAdmins: Array<Record<string, unknown>> = await tx.execute(sql`
+    SELECT u.id
+    FROM users u
+    WHERE u.disabled_at IS NULL
+      AND u.deleted_at IS NULL
+      AND EXISTS (
+        SELECT 1
+        FROM user_admin_roles r
+        WHERE r.user_id = u.id
+          AND r.revoked_at IS NULL
+          AND r.role IN ('admin', 'account_admin')
+      )
+    ORDER BY u.id
+    FOR UPDATE OF u
+  `);
+  if (liveAdmins.length <= 1) throw new WouldOrphanAccountsAdminError();
+}
+
 export async function deleteConsolePrincipalWithTx(
   tx: DrizzleTx,
   input: PrincipalDeletionInput,
@@ -458,9 +500,15 @@ export async function deleteConsolePrincipalWithTx(
 ): Promise<PrincipalDeletionOutcome | null> {
   validatePrincipalDeletionInput(input);
   await memoryDeletionBoundary?.requireLegacyBeforeDelete(tx, input.userId);
+  // Serialize account deletions before taking any `users` row lock so two concurrent
+  // administrator deletions cannot deadlock when locking their targets and all live admins.
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${ACCOUNT_ADMIN_DELETE_LOCK_KEY}, 0))`);
   const existing = await tx.select({ id: users.id, email: users.email }).from(users)
     .where(and(eq(users.id, input.userId), isNull(users.deletedAt))).limit(1).for('update');
   if (existing.length === 0) return null;
+  // Atomic last-admin guard (shared by admin and self-serve deletion): serializes against a
+  // concurrent deletion of the only other account administrator.
+  await assertNotLastAccountAdminWithTx(tx, input.userId);
 
   // Everything below runs in the caller's single `withSystemContext` transaction, so any thrown
   // error (the FK violation on the hard delete, or any other DB failure) rolls back every delete
@@ -485,6 +533,7 @@ export async function deleteConsolePrincipalWithTx(
     // remote grant and runtime revocation happen first. Tombstone precedence
     // must reflect when deletion actually reaches its serialized DB phase.
     new Date(),
+    { createAllowlistDenyTombstone: input.createAllowlistDenyTombstone ?? true },
   );
 
   // Detach the account's own identity/credential/role surface first, so the

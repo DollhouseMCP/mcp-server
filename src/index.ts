@@ -40,6 +40,8 @@ import type { SyncHandler } from "./handlers/SyncHandlerV2.js";
 import type { EnhancedIndexHandler } from "./handlers/EnhancedIndexHandler.js";
 import type { ResourceHandler } from './handlers/ResourceHandler.js';
 import type { WebConsoleComposition } from './web-console/WebConsoleRegistrar.js';
+import { BILLING_SERVICE_NAMES } from './billing/BillingServiceNames.js';
+import type { BillingCleanupScheduler } from './billing/BillingCleanup.js';
 import type { ISseStallWatcher } from './server/http/SseStallWatcher.js';
 import type { RuntimeMcpSessionControlService } from './web-console/services/runtime/index.js';
 import type { ServerSetup } from './server/ServerSetup.js';
@@ -1266,11 +1268,21 @@ export async function startStreamableHttpServer(
       ? container.resolve<PerformanceMonitor>('PerformanceMonitor')
       : undefined,
     ...resolveWebConsoleHttpMounts(container),
+    ...resolveBillingHttpMounts(container),
     runtimeSessionControl: runtimeSessionControl?.service,
     sseStallWatcher: container.resolve<ISseStallWatcher>('SseStallWatcher'),
     registerSignalHandlers: true,
     memoryUpgradeLifecycle: container.resolve('MemoryUpgradeLifecycle'),
-    onShutdownComplete: memoryUpgradeOperator ? () => memoryUpgradeOperator!.closeAfterDrain() : undefined,
+    onShutdownComplete: async () => {
+      if (container.hasRegistration(BILLING_SERVICE_NAMES.cleanupScheduler)) {
+        container.resolve<BillingCleanupScheduler>(BILLING_SERVICE_NAMES.cleanupScheduler).stop();
+      } else if (container.hasRegistration('WebConsoleComposition')) {
+        container.resolve<WebConsoleComposition>('WebConsoleComposition').billingCleanupScheduler?.stop();
+      }
+      if (memoryUpgradeOperator) {
+        await memoryUpgradeOperator.closeAfterDrain();
+      }
+    },
     onSessionCreated: (sessionId) => {
       ingestRoutes?.registerHttpSession(sessionId, Date.now());
     },
@@ -1284,7 +1296,7 @@ export async function startStreamableHttpServer(
 
 function resolveWebConsoleHttpMounts(
   container: DollhouseContainer,
-): Pick<StreamableHttpRuntimeOptions, 'webConsoleApiV1' | 'onboarding' | 'hostedHookRouter'> {
+): Pick<StreamableHttpRuntimeOptions, 'webConsoleApiV1' | 'onboarding' | 'hostedHookRouter' | 'billingWebhookRouter'> {
   if (!container.hasRegistration('WebConsoleComposition')) return {};
   const composition = container.resolve<WebConsoleComposition>('WebConsoleComposition');
   if (!composition.apiV1Mount) {
@@ -1299,6 +1311,18 @@ function resolveWebConsoleHttpMounts(
     },
     onboarding: composition.onboarding,
     hostedHookRouter: composition.hostedHookRouter,
+    ...(composition.billingWebhookRouter ? { billingWebhookRouter: composition.billingWebhookRouter } : {}),
+  };
+}
+
+function resolveBillingHttpMounts(
+  container: DollhouseContainer,
+): Pick<StreamableHttpRuntimeOptions, 'billingWebhookRouter'> {
+  if (!container.hasRegistration(BILLING_SERVICE_NAMES.webhookRouter)) {
+    return {};
+  }
+  return {
+    billingWebhookRouter: container.resolve<Router>(BILLING_SERVICE_NAMES.webhookRouter),
   };
 }
 
@@ -1358,9 +1382,9 @@ async function resolveRuntimeSessionRegistration(
       && composition.entitlementEnforcement?.enforcer.isEnabled()
     ) {
       const { createEntitlementUnavailableError } =
-        await import('./web-console/middleware/entitlementEnforcement.js');
+        await import('./billing/EntitlementDeniedError.js');
       throw createEntitlementUnavailableError(
-        composition.entitlementEnforcement.enforcer,
+        composition.entitlementEnforcement.enforcer.getPortalUrl(),
         'dollhouse',
         'sessions',
         'Session admission could not be verified because account metadata is temporarily unavailable.',

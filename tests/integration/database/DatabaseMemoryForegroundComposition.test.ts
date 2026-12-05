@@ -190,8 +190,14 @@ required('normal server dormant database foreground composition', () => {
     const ensureInitialized = jest.fn(async () => { throw new Error('Unsupported path initialized'); });
     const lookup = jest.spyOn(f.manager, 'findByName');
     const context = { memoryManager: f.manager, ensureInitialized } as unknown as ElementCrudContext;
-    expect(JSON.stringify(await editElement(context, { name: f.name, type: 'memory', input: { name: 'renamed' } }))).toContain('Guarded memory');
-    expect(JSON.stringify(await upgradeElement(context, { name: f.name, type: 'memories', dry_run: true }))).toContain('Guarded memory');
+    await expect(editElement(context, { name: f.name, type: 'memory', input: { name: 'renamed' } })).rejects.toMatchObject({
+      message: expect.stringContaining('Guarded memory supports immediate append/clear and console UPDATE only'),
+      code: 'element_request_invalid', issues: [{path: 'input', message: 'Guarded memory supports immediate append/clear and console UPDATE only'}],
+    });
+    await expect(upgradeElement(context, { name: f.name, type: 'memories', dry_run: true })).rejects.toMatchObject({
+      message: expect.stringContaining('Guarded memory supports immediate append/clear and console UPDATE only'),
+      code: 'element_request_invalid', issues: [{path: 'type', message: 'Guarded memory supports immediate append/clear and console UPDATE only'}],
+    });
     await expect(f.manager.importElement('not JSON', 'json')).rejects.toThrow('UPDATE only');
     await expect(f.manager.create({ name: 'new', description: 'Unsupported' })).rejects.toThrow('UPDATE only');
     await expect(f.manager.delete(f.name)).rejects.toThrow('UPDATE only');

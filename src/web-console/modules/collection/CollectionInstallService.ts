@@ -1,14 +1,9 @@
+import { PortfolioElementRequestValidationError } from '../../stores/IPortfolioElementStore.js';
 import type {
   ConsoleHandlerResult,
   ConsoleRequest,
 } from '../../platform/ConsolePlatformTypes.js';
 import { requireConsoleAuthentication } from '../../middleware/ConsoleAuthentication.js';
-import {
-  executeWithPrincipalQuotaAdmission,
-  getConsoleRequestEntitlementEnforcement,
-  serializedPortfolioElementByteLength,
-  type ConsoleEntitlementEnforcementOptions,
-} from '../../middleware/entitlementEnforcement.js';
 import {
   isConsolePortfolioElementType,
   PortfolioElementAlreadyExistsError,
@@ -46,7 +41,6 @@ export interface CollectionInstallPort {
 export interface CollectionInstallServiceOptions {
   readonly installer: CollectionInstallPort;
   readonly portfolioStore: IPortfolioElementStore;
-  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly now?: () => Date;
 }
 
@@ -125,43 +119,18 @@ export class CollectionInstallService {
       };
     }
 
-    const incomingBytes = serializedPortfolioElementByteLength({
-      name: validated.name,
-      displayName,
-      metadata: validated.metadata,
-      content: validated.content,
-      tags,
-    }, type);
-    const enforcement = this.options.entitlementEnforcement !== undefined
-      ? this.options.entitlementEnforcement
-      : getConsoleRequestEntitlementEnforcement(req);
-
     try {
-      const record = await executeWithPrincipalQuotaAdmission(
-        enforcement,
-        req,
-        {
-          module: 'dollhouse',
-          resource: 'elements',
-          deltas: [
-            { resource: 'elements', delta: 1 },
-            { resource: 'storage_bytes', delta: incomingBytes },
-          ],
-        },
-        async () => {
-          store.assertOperationBinding?.();
-          return store.create({
-            userId: auth.userId,
-            type,
-            name: validated.name,
-            displayName,
-            metadata: validated.metadata,
-            content: validated.content,
-            tags,
-            now: this.now(),
-          });
-        },
-      );
+      store.assertOperationBinding?.();
+      const record = await store.create({ writeIntent: 'authoring',
+        userId: auth.userId,
+        type,
+        name: validated.name,
+        displayName,
+        metadata: validated.metadata,
+        content: validated.content,
+        tags,
+        now: this.now(),
+      });
       store.assertOperationBinding?.();
       const result = {
         status: 201,
@@ -172,6 +141,9 @@ export class CollectionInstallService {
       return result;
     } catch (error) {
       store.assertOperationBinding?.();
+      if (error instanceof PortfolioElementRequestValidationError) {
+        return requestValidationProblem(error);
+      }
       if (error instanceof PortfolioElementAlreadyExistsError) {
         return problem(409, 'portfolio_element_exists', 'Conflict',
           'A portfolio element with that name already exists.');
@@ -202,7 +174,13 @@ function collectionPathFromBody(body: unknown):
   return { kind: 'valid', value: path };
 }
 
+function requestValidationProblem(error: PortfolioElementRequestValidationError): ConsoleHandlerResult {
+  return {status: 422, body: {type: 'about:blank', title: 'Unprocessable element', status: 422,
+    code: 'collection_element_invalid', detail: error.message, issues: error.issues}};
+}
+
 function classifyFetchError(error: unknown): ConsoleHandlerResult {
+  if (error instanceof PortfolioElementRequestValidationError) return requestValidationProblem(error);
   // Typed classification first — stable against message rewording, and
   // cause-chain-aware so a typed error survives the GitHub client's McpError
   // wrapper. The installer/GitHub client throw CollectionErrors for their own

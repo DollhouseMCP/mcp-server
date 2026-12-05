@@ -1102,7 +1102,7 @@ Content`);
     });
 
     it('should reject agent creation when both instructions and reference content are empty', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'empty-content-agent',
         'An invalid empty-content agent',
         '   ',
@@ -1111,15 +1111,14 @@ Content`);
         }
       );
 
-      expect(result.success).toBe(false);
-      expect(result.message).toContain('Validation failed');
-      expect(result.message).toMatch(/Content is required|Content is too short/);
+      await expect(failure).rejects.toMatchObject({code: 'element_request_invalid', issues: expect.any(Array)});
+      await expect(failure).rejects.toThrow(/Content is required|Content is too short/);
     });
 
     it('should reject content-only agent creation when reference content exceeds the maximum length', async () => {
       const oversizedReferenceContent = 'a'.repeat(SECURITY_LIMITS.MAX_CONTENT_LENGTH + 1);
 
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'oversized-content-agent',
         'An invalid oversized content-only agent',
         '',
@@ -1128,19 +1127,16 @@ Content`);
         }
       );
 
-      expect(result.success).toBe(false);
-      expect(result.message).toMatch(/maximum length|Content validation failed/);
+      await expect(failure).rejects.toMatchObject({code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({path: 'content'})])});
+      await expect(failure).rejects.toThrow(/maximum length|Content validation failed/);
     });
 
     it('should reject invalid agent names', async () => {
-      const result = await agentManager.create(
+      await expect(agentManager.create(
         'invalid name!',
         'Description',
         'Valid content for testing agent creation'
-      );
-
-      expect(result.success).toBe(false);
-      expect(result.message).toMatch(/Invalid|invalid characters/);
+      )).rejects.toMatchObject({code:'element_request_invalid',issues:[{path:'name',message:expect.stringMatching(/Invalid|invalid characters/)}]});
     });
 
     it('should detect existing agents', async () => {

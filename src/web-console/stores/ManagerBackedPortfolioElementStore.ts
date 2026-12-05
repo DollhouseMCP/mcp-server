@@ -1,3 +1,8 @@
+import { collectGatekeeperAuthoringIssues } from '../../services/validation/GenericElementValidator.js';
+import { normalizeAuthoredAgentGoals } from '../../elements/agents/agentGoalInput.js';
+import { indexMemoryEntries, memoryEntrySavedForm, memorySavedForm, prepareAuthoredMemoryEntry } from '../../elements/memories/memoryEntryAuthoring.js';
+import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
+import { isDeepStrictEqual } from 'node:util';
 import { DefinitionIdentityChangeError } from '../../elements/base/DefinitionIdentityChangeError.js';
 import { TenantMemoryOperationProvider } from '../../storage/TenantMemoryOperationProvider.js';
 import type { CollectionReport, CollectionFailure } from '../../elements/base/CollectionReport.js';
@@ -19,6 +24,7 @@ import {
   CONSOLE_PORTFOLIO_ELEMENT_TYPES,
   PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES,
   PortfolioElementAlreadyExistsError,
+  PortfolioElementRequestValidationError,
   PortfolioElementVersionConflictError,
   PortfolioElementRenameUnsupportedError,
   PortfolioElementUnreadableError,
@@ -35,6 +41,11 @@ import {
 } from './IPortfolioElementStore.js';
 
 type PortfolioElementManager = Pick<BaseElementManager<IElement>,
+  | 'validateDefinitionRequest'
+  | 'normalizeDefinitionRequest'
+  | 'definitionRequestFields'
+  | 'validateCreateRequest'
+  | 'validateEditRequest'
   | 'findByName'
   | 'findForUpdate'
   | 'writeOrdinaryDefinitionContent'
@@ -136,13 +147,9 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     const types = filters.type ? [filters.type] : CONSOLE_PORTFOLIO_ELEMENT_TYPES;
     const records: ConsolePortfolioElementSummaryRecord[] = [];
     const failures: CollectionFailure[] = [];
-    let allComplete = true;
-    let authoritative = true;
     await visitSequentially(types.values(), async type => {
       const report = await this.manager(type).listReport();
       this.assertOperationBinding();
-      if (!report.complete) allComplete = false;
-      if (report.authoritative === false) authoritative = false;
       // A failed definition has no trustworthy tags; its candidate names cannot prove provider membership.
       failures.push(...report.failures);
       for (const element of report.items) {
@@ -162,12 +169,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     });
     this.assertOperationBinding();
     records.sort((left, right) => left.type.localeCompare(right.type) || left.name.localeCompare(right.name));
-    return {
-      items: records.map(clonePortfolioElementSummaryRecord),
-      failures,
-      complete: allComplete && failures.length === 0,
-      ...(authoritative ? {} : { authoritative: false }),
-    };
+    return { items: records.map(clonePortfolioElementSummaryRecord), failures, complete: failures.length === 0 };
   }
 
   async findByName(
@@ -204,10 +206,23 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     if (await this.findElement(input.type, canonicalName)) {
       throw new PortfolioElementAlreadyExistsError();
     }
+    let raw = rawContentFromInput(input, input.type);
+    const write = {kind: 'create' as const, path: elementPath(manager, canonicalName)};
+    if (input.writeIntent !== 'replication') {
+      const request = consoleRequestFields(input, input.type);
+      if (!input.content) delete request.content;
+      await visitSequentially(consoleShadowedFields(input, input.type).entries(), async ([index, fields]) => {
+        await this.validateConsoleFields(manager, {metadata: {}} as IElement, fields, consoleFieldPrefix(index));
+      });
+      await this.validateConsoleFields(manager, {metadata: {}} as IElement, request);
+      await manager.validateDefinitionRequest(raw, write, input.writeIntent ?? 'authoring', input.displayName ?? input.name, [], 'metadata.');
+      raw = prepareConsoleAgentGoals(input.type, raw, input);
+      raw = prepareAuthoredConsoleContent(input.type, raw);
+    }
     let element: IElement;
     this.assertOperationBinding();
     try {
-      ({ element } = await manager.writeOrdinaryDefinitionContent(rawContentFromInput(input, input.type), { kind: 'create', path: elementPath(manager, canonicalName) }));
+      ({ element } = await manager.writeOrdinaryDefinitionContent(raw, write));
     } catch (error) {
       // Preserve the console's 409 contract when storage detects a collision
       // after the preflight findElement check.
@@ -250,13 +265,21 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     const editedName = input.displayName === undefined ? existing.metadata.name : input.displayName ?? input.canonicalName;
     if (editedName !== existing.metadata.name) throw new PortfolioElementRenameUnsupportedError();
 
-    const updatedRaw = rawContentFromInput({
+    const candidateInput = {
       name: existingRecord.name,
       displayName: input.displayName === undefined ? existingRecord.displayName : input.displayName,
       metadata: input.metadata ?? existingRecord.metadata,
       content: input.content ?? existingRecord.content,
       tags: input.tags ?? existingRecord.tags,
-    }, input.type);
+    };
+    let updatedRaw = rawContentFromInput(candidateInput, input.type);
+    if (input.writeIntent !== 'replication') {
+      await this.validateConsoleUpdate(manager, existing, existingRecord, candidateInput, input.type);
+      updatedRaw = prepareConsoleAgentGoals(input.type, updatedRaw, candidateInput, existingRecord.metadata);
+      updatedRaw = prepareAuthoredConsoleContent(input.type, updatedRaw, existingRecord.content);
+      const normalized = await manager.normalizeDefinitionRequest(updatedRaw, {kind: 'replace', target: target!}, undefined, 'metadata.');
+      await this.validateNormalizedConsoleUpdate(manager, existing, normalized);
+    }
     let updated: IElement;
     this.assertOperationBinding();
     try {
@@ -361,7 +384,19 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
       this.guardedOperations.set(targetKey, Object.freeze({status: 'preparing', manager}));
       const baseline = await this.toRecord(captured.userId, 'memories', target.memory, false, target.content);
       this.assertExpectedHash(captured.expectedContentHash, baseline);
-      candidate = await manager.prepareGuardedMemoryReplacement(target.memory, guardedMemoryYaml(captured, target.replacementBaseline));
+      // Scan submitted text before the structural YAML parser can reject or normalize it.
+      if (captured.writeIntent !== 'replication' && captured.content !== undefined) {
+        await this.validateConsoleFields(manager, target.memory, changedMemoryContent(baseline.content, captured.content));
+      }
+      let replacement = guardedMemoryYaml(captured, target.replacementBaseline);
+      if (captured.writeIntent !== 'replication') await this.validateConsoleUpdate(manager, target.memory, baseline, {
+        name: baseline.name, displayName: captured.displayName ?? baseline.displayName,
+        metadata: captured.metadata ?? baseline.metadata, content: captured.content ?? baseline.content,
+        tags: captured.tags ?? baseline.tags,
+      }, 'memories', replacement);
+      if (captured.writeIntent !== 'replication') replacement = prepareAuthoredConsoleContent('memories', replacement, target.replacementBaseline);
+      candidate = await manager.prepareGuardedMemoryReplacement(target.memory, replacement);
+      if (captured.writeIntent !== 'replication') await this.validateNormalizedConsoleUpdate(manager, target.memory, manager.definitionRequestFields(candidate));
       validateGuardedMemoryTags(candidate.metadata as unknown as Record<string, unknown>);
       const submitted = await this.rawContentFor('memories', candidate);
       const response = clonePortfolioElementDetailRecord(await this.toRecord(captured.userId, 'memories', candidate, false, submitted));
@@ -380,6 +415,31 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
         this.guardedOperations.delete(requestKey);
         if (targetKey) this.guardedOperations.delete(targetKey);
       }
+    }
+  }
+
+  private async validateConsoleUpdate(
+    manager: Pick<PortfolioElementManager, 'validateEditRequest'>, existing: IElement,
+    before: ConsoleRequestDefinition, after: ConsoleRequestDefinition, type: ConsolePortfolioElementType, configurationContent?: string,
+  ): Promise<void> {
+    const beforeVariants = [...consoleShadowedFields(before, type), consoleRequestFields(before, type)];
+    const afterVariants = [...consoleShadowedFields(after, type, configurationContent), consoleRequestFields(after, type, configurationContent)];
+    await visitSequentially(afterVariants.entries(), async ([index, fields]) => {
+      const changes = consoleChangedFields(beforeVariants[index], fields, type === 'memories');
+      await this.validateConsoleFields(manager, existing, changes, index < afterVariants.length - 1 ? consoleFieldPrefix(index) : undefined, false, beforeVariants[index]);
+    });
+  }
+
+  private async validateNormalizedConsoleUpdate(manager: Pick<PortfolioElementManager, 'definitionRequestFields' | 'validateEditRequest'>, existing: IElement, normalized: Record<string, unknown>): Promise<void> {
+    const baseline = manager.definitionRequestFields(existing);
+    await this.validateConsoleFields(manager, existing, consoleChangedFields(baseline, normalized, existing.type === 'memories'), undefined, true, baseline);
+  }
+
+  private async validateConsoleFields(manager: Pick<PortfolioElementManager, 'validateEditRequest'>, existing: IElement, changes: Record<string, unknown>, prefix?: string, preparedMemoryEntries = false, gatekeeperBaseline?: Record<string, unknown>): Promise<void> {
+    const validation = await manager.validateEditRequest(existing, changes, {namePolicy: 'round-trip', preparedMemoryEntries, gatekeeperBaseline});
+    if (!validation.isValid) {
+      const issues = validation.issues?.map(issue => ({...issue, path: prefix && issue.path !== prefix ? `${prefix}.${issue.path}` : issue.path}));
+      throw new PortfolioElementRequestValidationError(validation.errors, issues);
     }
   }
 
@@ -583,7 +643,7 @@ function validateGuardedMemoryTags(metadata: Readonly<Record<string, unknown>>):
   validatePortfolioElementTags(Object.hasOwn(metadata, 'tags') ? metadata.tags : []);
 }
 
-export interface PortfolioElementRawContentInput {
+interface ConsoleRequestDefinition {
   readonly name: string;
   readonly displayName: string | null;
   readonly metadata: Readonly<Record<string, unknown>>;
@@ -591,10 +651,116 @@ export interface PortfolioElementRawContentInput {
   readonly tags: readonly string[];
 }
 
-export function rawContentFromInput(
-  input: PortfolioElementRawContentInput,
-  type: ConsolePortfolioElementType,
-): string {
+/** Validate the submitted definition, before manager parsing can sanitize fields. */
+function consoleRequestFields(input: ConsoleRequestDefinition, type: ConsolePortfolioElementType, configurationContent = input.content): Record<string, unknown> {
+  let fields = { ...input.metadata };
+  if (type === 'memories') {
+    const parsed = safeYamlLoad(configurationContent);
+    if (isRecord(parsed)) fields = { ...fields, ...parsed, ...(isRecord(parsed.metadata) ? parsed.metadata : {}) };
+  }
+  return requestRepresentations(fields, {name: input.displayName ?? input.name, content: input.content, tags: [...input.tags]})[0];
+}
+
+/** Keep every serialized representation visible even when the effective projection shadows it. */
+function consoleShadowedFields(input: ConsoleRequestDefinition, type: ConsolePortfolioElementType, configurationContent = input.content): Record<string, unknown>[] {
+  if (type !== 'memories') return [shadowedMetadata(input.metadata)];
+  const parsed = safeYamlLoad(configurationContent);
+  const root = isRecord(parsed) ? parsed : {};
+  const {metadata: nested, ...fields} = root;
+  return [shadowedMetadata(input.metadata), shadowedMetadata(fields), shadowedMetadata(isRecord(nested) ? nested : {})];
+}
+
+function consoleFieldPrefix(index: number): string {
+  return ['metadata', 'content', 'content.metadata'][index];
+}
+
+function shadowedMetadata(fields: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  // Name ownership remains the existing effective console projection.
+  const {name: _name, ...rest} = fields;
+  return rest;
+}
+
+/** Metadata is replaced by the console: explicit undefined keeps removals in the diff. */
+function changedRequestFields(before: Record<string, unknown>, after: Record<string, unknown>, memoryEntries = false): Record<string, unknown> {
+  const changes: Record<string, unknown> = {};
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (memoryEntries ? memorySavedForm(before[key]) === memorySavedForm(after[key]) : isDeepStrictEqual(before[key], after[key])) continue;
+    if (memoryEntries && key === 'entries' && Array.isArray(after[key])) {
+      changes[key] = changedMemoryEntries(before[key], after[key]);
+    } else {
+      changes[key] = isRecord(before[key]) && isRecord(after[key])
+        ? changedRequestFields(before[key], after[key], memoryEntries) : after[key];
+    }
+  }
+  return changes;
+}
+
+function changedMemoryEntries(before: unknown, after: unknown[]): unknown[] {
+  const previous = new Map<string, unknown[]>();
+  for (const entry of Array.isArray(before) ? before : []) {
+    if (isRecord(entry) && typeof entry.id === 'string') {
+      previous.set(entry.id, [...(previous.get(entry.id) ?? []), entry]);
+    }
+  }
+  // This is a validation-only projection: retain submitted positions while skipping
+  // unchanged entries, so every issue still points into the caller's original array.
+  return after.map(entry => isRecord(entry) && typeof entry.id === 'string'
+    && previous.get(entry.id)?.some(old => isRecord(old) && memoryEntrySavedForm(old) === memoryEntrySavedForm(entry))
+    ? undefined : entry);
+}
+
+/** Console goal defaults apply only to authored parameter changes, never echoed stored fields. */
+function prepareConsoleAgentGoals(type: ConsolePortfolioElementType, raw: string,
+  input: Parameters<typeof rawContentFromInput>[0], stored: Readonly<Record<string, unknown>> = {}): string {
+  if (type !== 'agents') return raw;
+  return rawContentFromInput({...input, metadata: normalizeAuthoredAgentGoals({...input.metadata}, {...stored})}, type);
+}
+
+/** Raw authoring validation must finish before assigning manager-owned trust state. */
+function prepareAuthoredConsoleContent(type: ConsolePortfolioElementType, content: string, baseline?: unknown): string {
+  if (type !== 'memories') return content;
+  const parsed = SecureYamlParser.parseRawYaml(content, {
+    maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'structure-only',
+  });
+  // Use the same stored definition as the console diff, including entries hidden by load policy.
+  const previous = typeof baseline === 'string' ? safeYamlLoad(baseline) : baseline;
+  const stored = isRecord(previous) && Array.isArray(previous.entries) ? previous.entries.filter(isRecord) : [];
+  const storedIndex = indexMemoryEntries(stored);
+  if (Array.isArray(parsed.entries)) parsed.entries = parsed.entries.map(entry =>
+    isRecord(entry) ? prepareAuthoredMemoryEntry(entry, storedIndex) : entry);
+  return yaml.dump(parsed, {lineWidth: -1, noRefs: true});
+}
+
+/** Structure-only parsing preserves raw scalar text; only retained entry identities can be skipped. */
+function changedMemoryContent(before: unknown, after: string): Record<string, unknown> {
+  const previous = typeof before === 'string' ? safeYamlLoad(before) : undefined;
+  const next = safeYamlLoad(after);
+  if (!isRecord(next) || !Array.isArray(next.entries)) return {content: after};
+  const changes = changedRequestFields(isRecord(previous) ? previous : {}, next, true);
+  const policyIssues = collectGatekeeperAuthoringIssues(changes, changes.metadata, isRecord(previous) ? previous : {});
+  if (policyIssues.length) throw new PortfolioElementRequestValidationError(policyIssues.map(issue => issue.message),
+    policyIssues.map(issue => ({...issue, path: `content.${issue.path}`})));
+  // Every entry string belongs to the memory validator. A YAML dump escapes invisible
+  // characters, so scanning its text cannot enforce the raw entry policy.
+  const {entries, ...otherChanges} = changes;
+  return {content: yaml.dump(otherChanges, {lineWidth: -1, noRefs: true}), ...(entries === undefined ? {} : {entries})};
+}
+
+function consoleChangedFields(before: Record<string, unknown>, after: Record<string, unknown>, memory: boolean): Record<string, unknown> {
+  const changes = changedRequestFields(before, after, memory);
+  if (memory && typeof changes.content === 'string') {
+    return {...changes, ...changedMemoryContent(before.content, changes.content)};
+  }
+  return changes;
+}
+
+function rawContentFromInput(input: {
+  readonly name: string;
+  readonly displayName: string | null;
+  readonly metadata: Readonly<Record<string, unknown>>;
+  readonly content: string;
+  readonly tags: readonly string[];
+}, type: ConsolePortfolioElementType): string {
   // Memories are pure YAML (entries + config), NOT markdown-with-frontmatter.
   // Wrapping them in `---` frontmatter (as the other types use) buries the
   // entries in the body where MemoryManager never parses them, so emit a single

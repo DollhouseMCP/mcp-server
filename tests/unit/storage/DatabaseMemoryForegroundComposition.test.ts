@@ -65,10 +65,15 @@ describe('normal registrar dormant admitted foreground composition', () => {
     const ensureInitialized = jest.fn(async () => { throw new Error('Initialization must not run'); });
     const lookup = jest.spyOn(manager, 'findByName');
     const context = { memoryManager: manager, ensureInitialized } as unknown as ElementCrudContext;
-    const result = operation === 'edit'
-      ? await editElement(context, { name: 'owned', type: 'memory', input: { name: 'renamed' } })
-      : await upgradeElement(context, { name: 'owned', type: 'memories', dry_run: operation === 'upgrade-preview' });
-    expect(JSON.stringify(result)).toContain('Guarded memory');
+    if (operation === 'edit') {
+      await expect(editElement(context, {name:'owned',type:'memory',input:{name:'renamed'}})).rejects.toMatchObject({
+        code:'element_request_invalid',issues:[{path:'input',message:expect.stringContaining('Guarded memory')}],
+      });
+    } else {
+      await expect(upgradeElement(context, { name: 'owned', type: 'memories', dry_run: operation === 'upgrade-preview' })).rejects.toMatchObject({
+        code:'element_request_invalid',issues:[{path:'type',message:expect.stringContaining('Guarded memory')}],
+      });
+    }
     expect(ensureInitialized).not.toHaveBeenCalled(); expect(lookup).not.toHaveBeenCalled();
     expect(f.transaction).not.toHaveBeenCalled();
   });

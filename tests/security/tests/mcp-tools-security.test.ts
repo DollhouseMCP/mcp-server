@@ -277,17 +277,17 @@ describe('MCP Tools Security Tests', () => {
   });
   
   describe('Special Character Handling', () => {
-    // Characters that should be sanitized and allow creation
+    // Invisible security payloads are refused before sanitization; CRLF remains accepted.
     const sanitizableCharPayloads = [
-      { char: '\x00', name: 'null byte' },
-      { char: '\r\n', name: 'CRLF' },
-      { char: '\u202E', name: 'RTL override' },
-      { char: '\uFEFF', name: 'zero-width space' }
+      { char: '\x00', name: 'null byte', refused: true },
+      { char: '\r\n', name: 'CRLF', refused: false },
+      { char: '\u202E', name: 'RTL override', refused: true },
+      { char: '\uFEFF', name: 'zero-width space', refused: true }
     ];
 
     test.each(sanitizableCharPayloads)(
-      'should sanitize special character: $name',
-      async ({ char, name }) => {
+      'handles raw special character: $name',
+      async ({ char, name, refused }) => {
         const payload = `Test${char}Persona${name}`;  // Include name to make unique
 
         // v2: Use createElement instead of createPersona
@@ -302,8 +302,11 @@ describe('MCP Tools Security Tests', () => {
         const responseText = result.content[0].text;
         expect(responseText).not.toContain(char);
 
-        // Verify persona was created with sanitized name or already exists
-        expect(responseText).toMatch(/✅|Already Exists/i);
+        if (refused) {
+          expect(result).toMatchObject({isError: true, structuredContent: {code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({path: 'name'})])}});
+        } else {
+          expect(responseText).toMatch(/✅|Already Exists/i);
+        }
       }
     );
 
@@ -321,7 +324,8 @@ describe('MCP Tools Security Tests', () => {
 
       const responseText = result.content[0].text;
       // ANSI escapes are correctly blocked by validation
-      expect(responseText).toMatch(/Error|invalid characters/i);
+      expect(responseText).toContain('Create refused');
+      expect(result).toMatchObject({isError: true, structuredContent: {code: 'element_request_invalid'}});
     });
   });
   

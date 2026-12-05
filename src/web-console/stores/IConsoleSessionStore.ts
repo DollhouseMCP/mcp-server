@@ -16,6 +16,17 @@ export interface ConsoleSessionElevation {
   readonly authTime: Date;
 }
 
+/**
+ * Proof-only re-authentication marker. Recording one NEVER grants or elevates capabilities:
+ * it only evidences that the user recently re-proved who they are (forced login and, when a TOTP
+ * factor is enrolled, an OTP step) for irreversible self-serve actions such as account deletion.
+ */
+export interface ConsoleSessionReauthProof {
+  readonly acr: string;
+  readonly amr: readonly string[];
+  readonly authTime: Date;
+}
+
 export interface ConsoleSessionRecord {
   readonly idHash: Buffer;
   readonly userId: string;
@@ -23,6 +34,9 @@ export interface ConsoleSessionRecord {
   readonly csrfTokenHash: Buffer;
   readonly grantedCapabilities: readonly ConsoleCapability[];
   readonly elevation: ConsoleSessionElevation | null;
+  /** AS primary-authentication time (ID token `auth_time`) captured at login; null when unknown. */
+  readonly authTime?: Date | null;
+  readonly reauthProof?: ConsoleSessionReauthProof | null;
   readonly createdAt: Date;
   readonly lastUsedAt: Date;
   readonly idleExpiresAt: Date;
@@ -49,6 +63,8 @@ export interface IConsoleSessionStore {
   touch(idHash: Buffer, touch: ConsoleSessionTouch, at?: Date): Promise<boolean>;
   setElevation(idHash: Buffer, elevation: ConsoleSessionElevation, at?: Date): Promise<boolean>;
   clearElevation(idHash: Buffer, at?: Date): Promise<boolean>;
+  /** Records a proof-only re-authentication marker; never touches granted or elevated capabilities. */
+  setReauthProof(idHash: Buffer, proof: ConsoleSessionReauthProof, at?: Date): Promise<boolean>;
   /**
    * Clears active administrative elevations for every live browser console
    * session owned by `userId`. Security invalidation processors use this for
@@ -140,6 +156,12 @@ export function cloneConsoleSession(record: ConsoleSessionRecord): ConsoleSessio
       expiresAt: new Date(record.elevation.expiresAt),
       authTime: new Date(record.elevation.authTime),
       amr: [...record.elevation.amr],
+    } : null,
+    authTime: cloneDate(record.authTime ?? null),
+    reauthProof: record.reauthProof ? {
+      acr: record.reauthProof.acr,
+      amr: [...record.reauthProof.amr],
+      authTime: new Date(record.reauthProof.authTime),
     } : null,
     createdAt: new Date(record.createdAt),
     lastUsedAt: new Date(record.lastUsedAt),

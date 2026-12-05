@@ -129,7 +129,7 @@ export class TemplateManager extends BaseElementManager<Template> {
     metadata?: Partial<TemplateMetadata>;
   }): Promise<Template> {
     // Use specialized validator for input validation
-    const validationResult = await this.validator.validateCreate({
+    const validationResult = await this.validateAuthoredCreate(data, {
       name: data.name,
       description: data.description,
       content: data.content
@@ -174,6 +174,7 @@ export class TemplateManager extends BaseElementManager<Template> {
       : this.definitionMetadataFields(data.metadata ?? {}).instructions ?? '';
     delete template.metadata.instructions;
 
+    await this.validatePreparedRequest(template, filename, 'metadata.');
     await this.save(template, filename);
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.

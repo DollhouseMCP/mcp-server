@@ -57,9 +57,9 @@ function createMockUnifiedIndexManager(): UnifiedIndexManager {
   return {} as unknown as UnifiedIndexManager;
 }
 
-/** Shared-pool installs never consult a local manager; the lookup refuses if one is asked for. */
+/** Shared-pool installs use detached manager validation, never local publication. */
 function createMockManagerLookup(): ElementManagerLookup {
-  return { managerFor: () => { throw new Error('Local manager lookup is not part of a shared-pool install'); } };
+  return { managerFor: () => ({validateDefinitionRequest: async () => {}}) } as unknown as ElementManagerLookup;
 }
 
 function createMockFileOps(): IFileOperationsService {
@@ -217,7 +217,7 @@ describe('ElementInstaller shared-pool integration', () => {
 
       const installer = new ElementInstaller(createMockGitHubClient(), {
         portfolioManager: createMockPortfolioManager(),
-        managerLookup: { managerFor: () => ({ writeDefinitionContent }) } as unknown as ElementManagerLookup,
+        managerLookup: { managerFor: () => ({ validateDefinitionRequest: async () => {}, writeDefinitionContent }) } as unknown as ElementManagerLookup,
         unifiedIndexManager: createMockUnifiedIndexManager(),
         fileOperations: mockFileOps,
       });

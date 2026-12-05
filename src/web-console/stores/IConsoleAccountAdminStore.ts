@@ -106,6 +106,24 @@ export interface PrincipalDeletionInput {
   readonly userId: string;
   readonly deletedByUserId: string;
   readonly deletedAt: Date;
+  /**
+   * Whether to retain revoked deny tombstones in `account_allowlist_entries` for the
+   * deleted user's plaintext identifiers. Defaults to `true` (admin deletion/bans so
+   * sign-in cannot silently recreate the account). Self-serve deletion passes `false`
+   * so GDPR Art. 17 erasure keeps no plaintext `email`, `github_id`, or `github_username`.
+   */
+  readonly createAllowlistDenyTombstone?: boolean;
+}
+
+/**
+ * Thrown when deleting a principal would leave zero enabled
+ * account administrators (`admin` or `account_admin`).
+ */
+export class WouldOrphanAccountsAdminError extends Error {
+  constructor(message = 'Deleting this account would leave zero enabled account administrators.') {
+    super(message);
+    this.name = 'WouldOrphanAccountsAdminError';
+  }
 }
 
 /** One provider login (auth account). Several may resolve to one user. */

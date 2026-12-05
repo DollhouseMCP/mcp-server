@@ -25,13 +25,8 @@ import {
   isBridgeOnlySessionActivationState,
   restoreSessionDbUserId,
 } from '../../platform/ConsoleSessionActivationBridgeState.js';
-import type { EntitlementDenyDecision, EntitlementErrorCode } from '../../../billing/EntitlementEnforcer.js';
-import {
-  measureConsoleQuotas,
-  serializedPortfolioElementByteLength,
-  withConsolePrincipalQuotaLock,
-  type ConsoleEntitlementEnforcementOptions,
-} from '../../middleware/entitlementEnforcement.js';
+import type { EntitlementErrorCode } from '../../../billing/EntitlementEnforcer.js';
+import { EntitlementDeniedError } from '../../../billing/EntitlementDeniedError.js';
 import type {
   IPortfolioSyncJobExecutor,
   PortfolioSyncWorkerOutcome,
@@ -48,7 +43,6 @@ export interface ConsolePortfolioSyncExecutorOptions {
   readonly repositoryName?: string;
   readonly contextTracker?: ContextTracker;
   readonly sessionActivationRegistry?: SessionActivationRegistry;
-  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly fetch?: typeof fetch;
   readonly now?: () => Date;
 }
@@ -143,8 +137,8 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       if (error instanceof PortfolioSyncConflictError) {
         return failed('portfolio_sync_conflict', summary(job, counters));
       }
-      if (error instanceof PortfolioSyncEntitlementError) {
-        return failed(error.operationalErrorCode, {
+      if (error instanceof EntitlementDeniedError) {
+        return failed(mapEntitlementErrorToSyncCode(error.decision.payload.error.code), {
           ...summary(job, counters),
           error: error.decision.payload.error,
         });
@@ -177,36 +171,22 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       await visitSequentially(files.values(), async file => {
         const parsed = await client.readElementFile(file);
         if (!parsed) return;
-        await withConsolePrincipalQuotaLock(
-          this.options.entitlementEnforcement,
-          { userId: job.userId },
-          async () => {
-            const existing = await this.options.portfolioStore.findByName(job.userId, type, parsed.canonicalName);
-            if (existing) {
-              await this.applyRemoteUpdate(job, type, existing, parsed, counters);
-              return;
-            }
-            const incomingBytes = serializedPortfolioElementByteLength({
-              name: parsed.name,
-              displayName: parsed.displayName,
-              metadata: parsed.metadata,
-              content: parsed.content,
-              tags: parsed.tags,
-            }, type);
-            await this.assertImportEntitled(job.userId, 1, incomingBytes);
-            await this.options.portfolioStore.create({
-              userId: job.userId,
-              type,
-              name: parsed.name,
-              displayName: parsed.displayName,
-              metadata: parsed.metadata,
-              content: parsed.content,
-              tags: parsed.tags,
-              now: this.now(),
-            });
-            counters.pulled += 1;
-          },
-        );
+        const existing = await this.options.portfolioStore.findByName(job.userId, type, parsed.canonicalName);
+        if (existing) {
+          await this.applyRemoteUpdate(job, type, existing, parsed, counters);
+          return;
+        }
+        await this.options.portfolioStore.create({ writeIntent: 'replication',
+          userId: job.userId,
+          type,
+          name: parsed.name,
+          displayName: parsed.displayName,
+          metadata: parsed.metadata,
+          content: parsed.content,
+          tags: parsed.tags,
+          now: this.now(),
+        });
+        counters.pulled += 1;
       });
     });
   }
@@ -230,22 +210,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       counters.skipped += 1;
       return;
     }
-    const existingBytes = serializedPortfolioElementByteLength({
-      name: existing.name,
-      displayName: existing.displayName,
-      metadata: existing.metadata,
-      content: existing.content,
-      tags: existing.tags,
-    }, type);
-    const incomingBytes = serializedPortfolioElementByteLength({
-      name: existing.name,
-      displayName: parsed.displayName,
-      metadata: parsed.metadata,
-      content: parsed.content,
-      tags: parsed.tags,
-    }, type);
-    await this.assertImportEntitled(job.userId, 0, incomingBytes - existingBytes);
-    await this.options.portfolioStore.update({
+    await this.options.portfolioStore.update({ writeIntent: 'replication',
       userId: job.userId,
       type,
       canonicalName: existing.canonicalName,
@@ -258,39 +223,6 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       now: this.now(),
     });
     counters.updated += 1;
-  }
-
-  private async assertImportEntitled(
-    userId: string,
-    elementDelta: number,
-    storageDelta: number,
-  ): Promise<void> {
-    const enforcement = this.options.entitlementEnforcement;
-    if (!enforcement?.enforcer.isEnabled()) {
-      return;
-    }
-    const decision = await enforcement.enforcer.check({
-      principal: { userId },
-      module: 'dollhouse',
-      operation: 'write',
-      resource: elementDelta > 0 ? 'elements' : 'storage_bytes',
-      resolveQuotas: async () => {
-        if (!enforcement.usageProvider) {
-          throw new Error('Usage provider is unavailable for required quota check');
-        }
-        return await measureConsoleQuotas(
-          userId,
-          [
-            { resource: 'elements', delta: elementDelta },
-            { resource: 'storage_bytes', delta: storageDelta },
-          ],
-          enforcement.usageProvider,
-        );
-      },
-    });
-    if (!decision.allowed) {
-      throw new PortfolioSyncEntitlementError(decision);
-    }
   }
 
   private async pushToGitHub(
@@ -445,15 +377,6 @@ class GitHubPortfolioContentsClient {
 }
 
 class PortfolioSyncConflictError extends Error {}
-
-class PortfolioSyncEntitlementError extends Error {
-  readonly operationalErrorCode: string;
-
-  constructor(readonly decision: EntitlementDenyDecision) {
-    super(decision.payload.error.message);
-    this.operationalErrorCode = mapEntitlementErrorToSyncCode(decision.payload.error.code);
-  }
-}
 
 function mapEntitlementErrorToSyncCode(code: EntitlementErrorCode): string {
   switch (code) {

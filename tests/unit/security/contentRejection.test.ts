@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
-import { isContentRejection, markContentRejection } from '../../../src/security/contentRejection.js';
+import { contentRejectionIssue, isContentRejection, markContentRejection } from '../../../src/security/contentRejection.js';
 import { SecureYamlParser } from '../../../src/security/secureYamlParser.js';
 import { ContentValidator } from '../../../src/security/contentValidator.js';
 import { SecurityError } from '../../../src/errors/SecurityError.js';
@@ -23,6 +23,13 @@ describe('content rejection provenance', () => {
     const cyclic = new Error('cycle');
     cyclic.cause = cyclic;
     expect(isContentRejection(cyclic)).toBe(false);
+  });
+
+  it('retains field attribution and the original message through wrapping', () => {
+    const original = markContentRejection(new Error('Invalid retention policy'), 'retentionDays');
+    expect(contentRejectionIssue(new Error('Read failed', {cause: original}))).toEqual({path: 'retentionDays', message: original.message});
+    expect(contentRejectionIssue(markContentRejection(new Error('Malformed metadata')))).toEqual({path: 'metadata', message: 'Malformed metadata'});
+    expect(contentRejectionIssue(Object.assign(new Error('IO failure'), {code: 'EIO'}))).toBeUndefined();
   });
 
   it.each([

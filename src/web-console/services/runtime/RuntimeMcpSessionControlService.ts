@@ -3,12 +3,11 @@ import { httpErrorMessage } from '../../../utils/HttpErrorSummary.js';
 import { presenceRetryDelay } from '../../../utils/PresenceRetry.js';
 import { logger } from '../../../utils/logger.js';
 import {
-  ConsoleEntitlementDeniedError,
-  countActiveRuntimeSessions,
   createEntitlementUnavailableError,
-  withConsolePrincipalQuotaLock,
-  type ConsoleEntitlementEnforcementOptions,
-} from '../../middleware/entitlementEnforcement.js';
+  EntitlementDeniedError,
+  isEntitlementDeniedError,
+} from '../../../billing/EntitlementDeniedError.js';
+import type { ConsoleEntitlementEnforcementOptions } from '../../middleware/entitlementEnforcement.js';
 import type {
   IRuntimeSessionControlStore,
   RuntimeClientInfo,
@@ -54,17 +53,6 @@ export function runtimePresenceLeaseMsFor(idleTimeoutMs: number): number {
     ? idleTimeoutMs
     : DEFAULT_RUNTIME_SESSION_LEASE_MS;
   return base + RUNTIME_PRESENCE_LEASE_GRACE_MS;
-}
-
-function isExistingSessionActive(
-  existing: RuntimeSessionPresence | null,
-  userId: string,
-  now: Date,
-): boolean {
-  return existing?.userId === userId
-    && existing.status === 'active'
-    && existing.closedAt === null
-    && existing.leaseUntil.getTime() > now.getTime();
 }
 
 export interface RuntimeMcpSessionRegistration {
@@ -149,8 +137,8 @@ export class RuntimeMcpSessionControlService {
   }
 
   async registerSession(input: RuntimeMcpSessionRegistration): Promise<void> {
-    if (this.entitlementEnforcement?.enforcer.isEnabled()) {
-      await this.registerEntitledSession(input, this.entitlementEnforcement);
+    if (this.entitlementEnforcement?.enforcer.isEnabled()
+      && await this.registerEntitledSession(input, this.entitlementEnforcement)) {
       return;
     }
     const now = this.now();
@@ -175,90 +163,74 @@ export class RuntimeMcpSessionControlService {
     };
   }
 
+  /**
+   * Admit and register a session under the hosted session quota. The check runs
+   * inside the presence store's registration transaction, under the principal's
+   * advisory lock, so concurrent registrations on any replica cannot both take
+   * the last slot. Returns `false` when the principal is unmetered (local mode)
+   * and the caller should register normally.
+   */
   private async registerEntitledSession(
     input: RuntimeMcpSessionRegistration,
     enforcement: ConsoleEntitlementEnforcementOptions,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const principal: Principal = { userId: input.userId };
-    let enteredWork = false;
+    // Entitlements resolve before the store opens its transaction.
+    const access = await enforcement.enforcer.readAccess(principal);
+    if (access.status === 'local' || access.limits === 'unlimited') return false;
+
+    const now = this.now();
+    let presence: RuntimeSessionPresence;
     try {
-      await withConsolePrincipalQuotaLock(enforcement, principal, async () => {
-        enteredWork = true;
-        const now = this.now();
-        const decision = await enforcement.enforcer.check({
-          principal,
-          module: 'dollhouse',
-          operation: 'write',
-          resource: 'sessions',
-          resolveQuotas: async () => {
-            const existing = await this.store.findPresence(input.sessionId, now);
-            const alreadyActive = isExistingSessionActive(existing, input.userId, now);
-            const current = enforcement.usageProvider?.getActiveSessionCount
-              ? await enforcement.usageProvider.getActiveSessionCount(input.userId)
-              : await countActiveRuntimeSessions(this.store, input.userId, now);
-            if (!Number.isFinite(current) || current < 0) {
-              throw new Error('Required usage metric "sessions" is unavailable');
-            }
-            return [{ resource: 'sessions', current, delta: alreadyActive ? 0 : 1 }];
-          },
-        });
-        if (!decision.allowed) {
-          throw new ConsoleEntitlementDeniedError(decision);
-        }
-
-        if (decision.reason === 'local_mode' || decision.reason === 'billing_disabled') {
-          const session = this.createLocalSession(input, now);
-          this.sessions.set(input.sessionId, session);
-          const deadline = Date.now() + this.leaseDurationMs;
-          await this.enqueue(session, () => this.registerWithRetry(session, deadline));
-          return;
-        }
-
-        let presence: RuntimeSessionPresence;
-        try {
-          presence = await this.store.registerPresence({
-            sessionId: input.sessionId,
-            userId: input.userId,
-            accountCorrelationId: input.accountCorrelationId,
-            replicaId: this.replicaId,
-            transport: 'streamable-http',
-            clientInfo: input.clientInfo ? { ...input.clientInfo } : null,
-            startedAt: now,
-            lastActiveAt: now,
-            requestCount: 0,
-            errorCount: 0,
-            leaseUntil: this.leaseUntil(now),
-          });
-        } catch {
-          throw createEntitlementUnavailableError(
-            enforcement.enforcer,
-            'dollhouse',
-            'sessions',
-            'Session admission could not be recorded. New sessions are temporarily paused until runtime presence storage is available.',
-          );
-        }
-
-        const existingLocal = this.sessions.get(input.sessionId);
-        if (existingLocal && !existingLocal.disposed) {
-          existingLocal.confirmedLeaseUntil = presence.leaseUntil;
-          existingLocal.lastActiveAt = now;
-        } else {
-          const session = this.createLocalSession(input, now);
-          session.confirmedLeaseUntil = presence.leaseUntil;
-          this.sessions.set(input.sessionId, session);
-        }
+      presence = await this.store.registerPresence({
+        sessionId: input.sessionId,
+        userId: input.userId,
+        accountCorrelationId: input.accountCorrelationId,
+        replicaId: this.replicaId,
+        transport: 'streamable-http',
+        clientInfo: input.clientInfo ? { ...input.clientInfo } : null,
+        startedAt: now,
+        lastActiveAt: now,
+        requestCount: 0,
+        errorCount: 0,
+        leaseUntil: this.leaseUntil(now),
+      }, {
+        now,
+        admit: async context => {
+          const decision = await enforcement.enforcer.evaluateWithAccess({
+            principal,
+            module: 'dollhouse',
+            operation: 'write',
+            resource: 'sessions',
+            quotas: [{
+              resource: 'sessions',
+              current: context.activeSessions,
+              delta: context.sessionAlreadyActive ? 0 : 1,
+            }],
+          }, access);
+          if (!decision.allowed) throw new EntitlementDeniedError(decision);
+        },
       });
     } catch (error) {
-      if (!enteredWork) {
-        throw createEntitlementUnavailableError(
-          enforcement.enforcer,
-          'dollhouse',
-          'sessions',
-          'Quota coordination is temporarily unavailable. New sessions are temporarily paused until billing state can be verified.',
-        );
-      }
-      throw error;
+      if (isEntitlementDeniedError(error)) throw error;
+      throw createEntitlementUnavailableError(
+        enforcement.enforcer.getPortalUrl(),
+        'dollhouse',
+        'sessions',
+        'Session admission could not be verified. New sessions are temporarily paused until billing state and runtime presence storage are available.',
+      );
     }
+
+    const existingLocal = this.sessions.get(input.sessionId);
+    if (existingLocal && !existingLocal.disposed) {
+      existingLocal.confirmedLeaseUntil = presence.leaseUntil;
+      existingLocal.lastActiveAt = now;
+    } else {
+      const session = this.createLocalSession(input, now);
+      session.confirmedLeaseUntil = presence.leaseUntil;
+      this.sessions.set(input.sessionId, session);
+    }
+    return true;
   }
 
   private async registerWithRetry(session: LocalRuntimeSession, deadline: number): Promise<void> {

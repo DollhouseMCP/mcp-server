@@ -47,7 +47,7 @@ const TEST_ELEMENTS = [
     metadata: {
       author: 'CRUD Verification',
       version: '1.0.0',
-      variables: ['name', 'value']
+      variables: ['name', 'value'].map(name => ({ name, type: 'string' }))
     }
   },
   {
@@ -214,7 +214,7 @@ describeOrSkip('Automated CRUD Lifecycle Protocol', () => {
         });
 
         expect(result).toBeDefined();
-        if (result.isError) console.warn('Memory creation warning:', result);
+        expect(result.isError).not.toBe(true);
         
         // We can't easily guess the exact filename due to date/time,
         // but we can search the memories directory
@@ -266,13 +266,14 @@ console.log("Hello World");
         nested: { key: 'value', array: [1, 2, 3] }
       };
 
-      await server.createElement({
+      const created = await server.createElement({
         name: complexName,
         type: ElementType.PERSONA,
         description: "Testing sanitization",
         content: complexContent,
         metadata: complexMetadata
       });
+      expect(created.isError).not.toBe(true);
 
       const typeDir = path.join(tempPortfolioDir, ElementType.PERSONA);
       const filename = 'crudv-complex-content.md';
@@ -304,12 +305,13 @@ console.log("Hello World");
       // -> slugify -> "crudv-name-with-spaces---symbols-test" -> "crudv-name-with-spaces-symbols-test"
       const expectedFilename = 'crudv-name-with-spaces-symbols-test.md';
       
-      await server.createElement({
+      const created = await server.createElement({
         name: displayName,
         type: ElementType.SKILL,
         description: "Testing filename normalization",
         content: "# Content for testing normalization"
       });
+      expect(created.isError).not.toBe(true);
 
       const typeDir = path.join(tempPortfolioDir, ElementType.SKILL);
       const filePath = path.join(typeDir, expectedFilename);
@@ -350,12 +352,13 @@ console.log("Hello World");
       // Test slugification with ASCII special characters (not Unicode)
       const specialName = 'Test-Special_Name (With Symbols)';
 
-      await server.createElement({
+      const created = await server.createElement({
         name: specialName,
         type: ElementType.PERSONA,
         description: "Slugification test for ASCII special chars",
         content: "# Slugification Test\n\nThis persona tests ASCII special character handling."
       });
+      expect(created.isError).not.toBe(true);
 
       const typeDir = path.join(tempPortfolioDir, ElementType.PERSONA);
       const files = await fs.readdir(typeDir);
@@ -643,12 +646,13 @@ description: missing closing quote "
     it('8.2 should not return deleted element from cache', async () => {
       // Create a temporary element
       const tempName = 'CRUDV-Cache-Test-Temp';
-      await server.createElement({
+      const created = await server.createElement({
         name: tempName,
         type: ElementType.SKILL,
         description: 'Temporary for cache test',
         content: '# Temporary Skill\n\nThis is a temporary skill for cache testing.'
       });
+      expect(created.isError).not.toBe(true);
 
       // Verify it exists
       const details = await server.getElementDetails(tempName, ElementType.SKILL);
@@ -723,12 +727,13 @@ description: missing closing quote "
     it('9.2 should warn or fail when activating ensemble after member deletion', async () => {
       // Create a skill
       const skillName = 'CRUDV-Ensemble-Member-Skill';
-      await server.createElement({
+      const created = await server.createElement({
         name: skillName,
         type: ElementType.SKILL,
         description: 'Skill to be referenced',
         content: '# Member Skill\n\nThis is a member skill for ensemble reference testing.'
       });
+      expect(created.isError).not.toBe(true);
 
       // Create ensemble referencing the skill
       const ensembleName = 'CRUDV-Reference-Test-Ensemble';
@@ -912,12 +917,13 @@ This was added directly to the filesystem.
       const camelName = 'MyCamelCasePersona';
       const expectedFilename = 'my-camel-case-persona.md';
 
-      await server.createElement({
+      const created = await server.createElement({
         name: camelName,
         type: ElementType.PERSONA,
         description: 'CamelCase test',
         content: '# CamelCase Skill\n\nThis is a camel case skill for naming convention testing.'
       });
+      expect(created.isError).not.toBe(true);
 
       const typeDir = path.join(tempPortfolioDir, ElementType.PERSONA);
       const filePath = path.join(typeDir, expectedFilename);
@@ -986,12 +992,13 @@ This was added directly to the filesystem.
       const name2 = 'casesensitivetest';
 
       // Create first
-      await server.createElement({
+      const created = await server.createElement({
         name: name1,
         type: ElementType.SKILL,
         description: 'First case variant',
         content: '# First Case Variant\n\nThis is the first skill for case sensitivity testing.'
       });
+      expect(created.isError).not.toBe(true);
 
       // Try to create second - should detect as duplicate due to filename collision
       const result2 = await server.createElement({
@@ -1061,12 +1068,13 @@ This was added directly to the filesystem.
     it('13.3 should handle delete while element is active', async () => {
       // Create and activate
       const tempName = 'CRUDV-Active-Delete-Test';
-      await server.createElement({
+      const created = await server.createElement({
         name: tempName,
         type: ElementType.SKILL,
         description: 'To be deleted while active',
         content: '# Active Delete'
       });
+      expect(created.isError).not.toBe(true);
       await server.activateElement(tempName, ElementType.SKILL);
 
       // Delete while active

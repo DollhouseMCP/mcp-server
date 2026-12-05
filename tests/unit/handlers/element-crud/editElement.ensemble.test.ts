@@ -1,3 +1,4 @@
+import { ElementRequestValidationError } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 
 const { editElement } = await import('../../../../src/handlers/element-crud/editElement.js');
@@ -30,26 +31,38 @@ describe('editElement - ensemble elements (Issue #658)', () => {
     mockContext = {
       skillManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       templateManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       agentManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       memoryManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       ensembleManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       personaManager: {
         findByName: jest.fn().mockResolvedValue(null),
+        validatePreparedRequest: jest.fn().mockResolvedValue(undefined),
+        validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
         replaceEditedElement: jest.fn().mockResolvedValue(undefined),
       },
       ensureInitialized: jest.fn().mockResolvedValue(undefined),
@@ -119,7 +132,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       const ensemble = createMockEnsemble('test-ensemble');
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectEditRefusal(editElement(mockContext, {
         name: 'test-ensemble',
         type: ElementType.ENSEMBLE,
         input: {
@@ -127,10 +140,10 @@ describe('editElement - ensemble elements (Issue #658)', () => {
             'bad-entry': 'not an object',
           },
         },
-      });
+      }), 'elements');
 
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('Invalid');
+      expect(result.message).toContain('Invalid element request');
+      expect(result.message).toContain('Invalid');
       expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
   });
@@ -180,7 +193,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       const ensemble = createMockEnsemble('test-ensemble');
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectEditRefusal(editElement(mockContext, {
         name: 'test-ensemble',
         type: ElementType.ENSEMBLE,
         input: {
@@ -188,10 +201,10 @@ describe('editElement - ensemble elements (Issue #658)', () => {
             { element_type: 'skill', role: 'primary' },
           ],
         },
-      });
+      }), 'elements');
 
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('missing element_name');
+      expect(result.message).toContain('Invalid element request');
+      expect(result.message).toContain('missing element_name');
       expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
@@ -199,15 +212,15 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       const ensemble = createMockEnsemble('test-ensemble');
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectEditRefusal(editElement(mockContext, {
         name: 'test-ensemble',
         type: ElementType.ENSEMBLE,
         input: {
           elements: ['just-a-string'],
         },
-      });
+      }), 'elements[0]');
 
-      expect(result.content[0].text).toContain('❌');
+      expect(result.message).toContain('Invalid element request');
       expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
   });
@@ -443,16 +456,16 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       const ensemble = createMockEnsemble('test-ensemble');
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectEditRefusal(editElement(mockContext, {
         name: 'test-ensemble',
         type: ElementType.ENSEMBLE,
         input: {
           elements: 'not-valid' as any,
         },
-      });
+      }), 'elements');
 
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('Invalid');
+      expect(result.message).toContain('Invalid element request');
+      expect(result.message).toContain('Invalid');
       expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
@@ -460,16 +473,16 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       const ensemble = createMockEnsemble('test-ensemble');
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectEditRefusal(editElement(mockContext, {
         name: 'test-ensemble',
         type: ElementType.ENSEMBLE,
         input: {
           elements: 42 as any,
         },
-      });
+      }), 'elements');
 
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('Invalid');
+      expect(result.message).toContain('Invalid element request');
+      expect(result.message).toContain('Invalid');
       expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
@@ -477,16 +490,16 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       const ensemble = createMockEnsemble('test-ensemble');
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectEditRefusal(editElement(mockContext, {
         name: 'test-ensemble',
         type: ElementType.ENSEMBLE,
         input: {
           elements: null as any,
         },
-      });
+      }), 'elements');
 
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('Invalid');
+      expect(result.message).toContain('Invalid element request');
+      expect(result.message).toContain('Invalid');
       expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
@@ -496,7 +509,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       ]);
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectEditRefusal(editElement(mockContext, {
         name: 'test-ensemble',
         type: ElementType.ENSEMBLE,
         input: {
@@ -504,11 +517,11 @@ describe('editElement - ensemble elements (Issue #658)', () => {
             { element_name: 'skill-a', _remove: 'true' as any },
           ],
         },
-      });
+      }), 'elements');
 
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('_remove');
-      expect(result.content[0].text).toContain('boolean');
+      expect(result.message).toContain('Invalid element request');
+      expect(result.message).toContain('_remove');
+      expect(result.message).toContain('boolean');
       expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
 
@@ -518,7 +531,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
       ]);
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(ensemble);
 
-      const result = await editElement(mockContext, {
+      const result = await expectEditRefusal(editElement(mockContext, {
         name: 'test-ensemble',
         type: ElementType.ENSEMBLE,
         input: {
@@ -526,11 +539,11 @@ describe('editElement - ensemble elements (Issue #658)', () => {
             { element_name: 'skill-a', _remove: 1 as any },
           ],
         },
-      });
+      }), 'elements');
 
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('_remove');
-      expect(result.content[0].text).toContain('boolean');
+      expect(result.message).toContain('Invalid element request');
+      expect(result.message).toContain('_remove');
+      expect(result.message).toContain('boolean');
       expect(mockContext.ensembleManager.replaceEditedElement).not.toHaveBeenCalled();
     });
   });
@@ -569,7 +582,7 @@ describe('editElement - ensemble elements (Issue #658)', () => {
 
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue(existing);
 
-      const result = await editElement(mockContext, {
+      const result = await expectEditRefusal(editElement(mockContext, {
         name: 'MetaTest',
         type: ElementType.ENSEMBLE,
         input: {
@@ -577,10 +590,10 @@ describe('editElement - ensemble elements (Issue #658)', () => {
             elements: 'not-an-array'
           }
         },
-      });
+      }), 'metadata.elements');
 
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('Invalid');
+      expect(result.message).toContain('Invalid element request');
+      expect(result.message).toContain('Invalid');
     });
 
     it('should merge other metadata fields alongside elements', async () => {
@@ -609,3 +622,10 @@ describe('editElement - ensemble elements (Issue #658)', () => {
     });
   });
 });
+
+async function expectEditRefusal(operation: Promise<unknown>, path: string): Promise<Error> {
+  const refusal = await operation.then(() => undefined, (cause: unknown) => cause);
+  expect(refusal).toBeInstanceOf(ElementRequestValidationError);
+  expect(refusal).toMatchObject({code:'element_request_invalid',issues:[expect.objectContaining({path})]});
+  return refusal as Error;
+}

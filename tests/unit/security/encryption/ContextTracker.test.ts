@@ -7,7 +7,8 @@
  * DI REFACTOR: Adapted for instance-based architecture
  */
 
-import { describe, it, expect, beforeEach } from '@jest/globals';
+import { AsyncResource } from 'node:async_hooks';
+import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import { ContextTracker } from '../../../../src/security/encryption/ContextTracker.js';
 
 // FIX: Helpers to reduce nesting depth in tests (moved to module scope)
@@ -35,6 +36,20 @@ describe('ContextTracker', () => {
 
     // Clear any existing context
     tracker.clearContext();
+  });
+
+  afterEach(async () => { await tracker.dispose(); });
+
+  it('releases disposed context from retained asynchronous resources', async () => {
+    const context = tracker.createContext('test');
+    const resource = tracker.run(context, () => new AsyncResource('context-disposal-test'));
+    try {
+      expect(resource.runInAsyncScope(() => tracker.getContext())).toBe(context);
+      await tracker.dispose();
+      expect(resource.runInAsyncScope(() => tracker.getContext())).toBeUndefined();
+    } finally {
+      resource.emitDestroy();
+    }
   });
 
   describe('createContext', () => {

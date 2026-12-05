@@ -435,6 +435,50 @@ describe('EntitlementEnforcer', () => {
       });
     });
 
+    it('only refuses a write that grows usage: delta < 0 and delta === 0 stay allowed while over the limit, delta > 0 is refused', async () => {
+      // Downgraded / expired-trial account: usage already exceeds the Free limits.
+      const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
+      const { reader } = makeReader(freeSnapshot);
+      const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true, portalUrl: PORTAL_URL });
+      const overLimit = (delta: number, resource: 'elements' | 'storage_bytes' | 'sessions', current: number) =>
+        enforcer.checkQuota(PRINCIPAL, 'dollhouse', [{ resource, current, delta }]);
+
+      for (const [resource, current] of [['elements', 25], ['storage_bytes', 50_000], ['sessions', 5]] as const) {
+        expect(await overLimit(-1, resource, current)).toMatchObject({ allowed: true, reason: 'entitled' });
+        expect(await overLimit(0, resource, current)).toMatchObject({ allowed: true, reason: 'entitled' });
+        expect(await overLimit(1, resource, current)).toMatchObject({
+          allowed: false,
+          status: 402,
+          payload: { error: { code: 'ENTITLEMENT_LIMIT_EXCEEDED', resource, current } },
+        });
+      }
+
+      // A mixed write (new element, but smaller overall storage) is refused only for the growing resource.
+      expect(await enforcer.checkQuota(PRINCIPAL, 'dollhouse', [
+        { resource: 'elements', current: 25, delta: 0 },
+        { resource: 'storage_bytes', current: 50_000, delta: -2_000 },
+      ])).toMatchObject({ allowed: true, reason: 'entitled' });
+      expect(await enforcer.checkQuota(PRINCIPAL, 'dollhouse', [
+        { resource: 'elements', current: 25, delta: 0 },
+        { resource: 'storage_bytes', current: 50_000, delta: 10 },
+      ])).toMatchObject({ allowed: false, payload: { error: { resource: 'storage_bytes' } } });
+    });
+
+    it('answers reads, exports, and deletes without any billing database round-trip', async () => {
+      const read = jest.fn<() => Promise<never>>(async () => {
+        throw new Error('billing must not be consulted for reads, exports, or deletes');
+      });
+      const enforcer = new EntitlementEnforcer({ reader: { read }, billingEnabled: true, portalUrl: PORTAL_URL });
+
+      expect(await enforcer.check({ principal: PRINCIPAL, module: 'dollhouse', operation: 'read' }))
+        .toMatchObject({ allowed: true, reason: 'read_export_always_allowed' });
+      expect(await enforcer.check({ principal: PRINCIPAL, module: 'dollhouse', operation: 'export' }))
+        .toMatchObject({ allowed: true, reason: 'read_export_always_allowed' });
+      expect(await enforcer.check({ principal: PRINCIPAL, module: 'dollhouse', operation: 'delete' }))
+        .toMatchObject({ allowed: true, reason: 'delete_always_allowed' });
+      expect(read).not.toHaveBeenCalled();
+    });
+
     it('returns HTTP 403 MODULE_NOT_ENTITLED for unentitled paid module writes and module toggles', async () => {
       const freeSnapshot = deriveSnapshot(CATALOG, [], [], NOW);
       const { reader } = makeReader(freeSnapshot);
@@ -512,25 +556,14 @@ describe('EntitlementEnforcer', () => {
         },
       });
 
-      // Updating an element while still over Free limits (delta 0, current 25 > limit 10) -> blocked
-      const overLimitPatch = await enforcer.check({
+      // Editing in place while over Free limits (delta 0) stays allowed so the account can edit its way back under.
+      expect(await enforcer.check({
         principal: PRINCIPAL,
         module: 'dollhouse',
         operation: 'write',
         resource: 'elements',
         quotas: [{ resource: 'elements', current: 25, delta: 0 }],
-      });
-      expect(overLimitPatch).toMatchObject({
-        allowed: false,
-        status: 402,
-        payload: {
-          error: {
-            code: 'MODULE_IN_GRACE_READ_ONLY',
-            module: 'dollhouse',
-            portalUrl: PORTAL_URL,
-          },
-        },
-      });
+      })).toMatchObject({ allowed: true, reason: 'entitled' });
 
       // Reads, exports, and deletes (to free up space) all remain 100% accessible!
       expect(await enforcer.check({ principal: PRINCIPAL, module: 'dollhouse', operation: 'read' })).toMatchObject({

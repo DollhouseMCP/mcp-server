@@ -1,3 +1,4 @@
+import {effectiveEnsembleMemberName, ensembleMemberTypeIssues} from '../elements/ensembles/ensembleConfiguration.js';
 /**
  * Resolve missing element types and display-name references for composite elements.
  *
@@ -96,7 +97,7 @@ export async function resolveElementTypes(
       return;
     }
 
-    const elementName = elem.element_name || elem.name;
+    const elementName = requestMemberName(elem);
     const elementType = elem.element_type || elem.type;
 
     if (!elementName) {
@@ -159,7 +160,8 @@ function needsDisplayNameLookup(name: unknown): name is string {
   return typeof name === 'string' && !ENSEMBLE_PATTERNS.ELEMENT_NAME_PATTERN.test(name);
 }
 
-async function readDefinition(lookup: NameLookup, name: string): Promise<LookupDefinition | undefined> {
+async function readDefinition(lookup: NameLookup, name: unknown): Promise<LookupDefinition | undefined> {
+  if (typeof name !== 'string') throw new ValidationError('Ensemble member lookup name must be a string');
   try {
     return await lookup(name);
   } catch (cause) {
@@ -204,4 +206,14 @@ function recordResolution(elem: any, elementName: string, matches: string[], res
       `Provide element_type explicitly or ensure the element exists in the portfolio. Skipping element.`
     );
   }
+}
+
+/** Only the shared name projection may supply strings to resolution lookups. */
+function requestMemberName(member: Record<string, unknown>): string | undefined {
+  const issues = ensembleMemberTypeIssues([member]);
+  if (issues.length) throw new ValidationError(issues.map(issue => issue.message).join('; '));
+  const value = effectiveEnsembleMemberName(member);
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') throw new ValidationError('Ensemble member name must be a string or number');
+  return value;
 }

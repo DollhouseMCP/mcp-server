@@ -7,6 +7,11 @@ import {
   type ConsoleCollectionFetchRateLimiter,
   type ConsoleCollectionFetchRateLimitResult,
 } from '../../../../src/web-console/services/rate-limit/ConsoleCollectionFetchRateLimiter.js';
+import {
+  ConsolePortfolioExportRateLimitDependencyError,
+  type ConsolePortfolioExportRateLimiter,
+  type ConsolePortfolioExportRateLimitResult,
+} from '../../../../src/web-console/services/rate-limit/ConsolePortfolioExportRateLimiter.js';
 import type { ConsoleRequest, ConsoleRouteDefinition } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 
 const RESET_AT = new Date('2026-07-03T12:01:00.000Z');
@@ -170,5 +175,54 @@ describe('createConsoleRateLimitMiddleware (collection_fetch)', () => {
     const next = jest.fn();
     middleware(consoleRequest(), fakeResponse(), next);
     expect(next).toHaveBeenCalledTimes(1);
+  });
+});
+
+function exportLimiter(result: ConsolePortfolioExportRateLimitResult): ConsolePortfolioExportRateLimiter {
+  return { consume: jest.fn(() => Promise.resolve(result)) } as unknown as ConsolePortfolioExportRateLimiter;
+}
+
+describe('createConsoleRateLimitMiddleware (portfolio_export)', () => {
+  it('passes allowed requests through and keys the budget on the authenticated user', async () => {
+    const limiter = exportLimiter({ allowed: true, windowResetsAt: RESET_AT, retryAfterSeconds: null });
+    const middleware = createConsoleRateLimitMiddleware(collectionRoute('portfolio_export'), {
+      portfolioExportRateLimiter: limiter,
+    });
+    const outcome = await run(middleware, consoleRequest(), fakeResponse());
+    expect(outcome.nextCalled).toBe(true);
+    expect(limiter.consume).toHaveBeenCalledWith({
+      userId: '018f3d47-73ae-7f10-a0de-0742618d4fb1',
+      ip: TEST_IP,
+    });
+  });
+
+  it('sends 429 with Retry-After when the export budget is exceeded', async () => {
+    const middleware = createConsoleRateLimitMiddleware(collectionRoute('portfolio_export'), {
+      portfolioExportRateLimiter: exportLimiter({ allowed: false, windowResetsAt: RESET_AT, retryAfterSeconds: 30 }),
+    });
+    const res = fakeResponse();
+    const outcome = await run(middleware, consoleRequest(), res);
+    expect(outcome.nextCalled).toBe(false);
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['Retry-After']).toBe('30');
+    expect(res.jsonBody).toMatchObject({ code: 'rate_limited', window_resets_at: RESET_AT.toISOString() });
+  });
+
+  it('sends 503 when the rate-limit store is unavailable', async () => {
+    const failing = {
+      consume: () => Promise.reject(new ConsolePortfolioExportRateLimitDependencyError('store offline')),
+    } as unknown as ConsolePortfolioExportRateLimiter;
+    const middleware = createConsoleRateLimitMiddleware(collectionRoute('portfolio_export'), {
+      portfolioExportRateLimiter: failing,
+    });
+    const res = fakeResponse();
+    const outcome = await run(middleware, consoleRequest(), res);
+    expect(outcome.nextCalled).toBe(false);
+    expect(res.statusCode).toBe(503);
+  });
+
+  it('fails at construction when the limiter is missing', () => {
+    expect(() => createConsoleRateLimitMiddleware(collectionRoute('portfolio_export'), {}))
+      .toThrow(/portfolio export rate limiter/);
   });
 });

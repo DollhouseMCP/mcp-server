@@ -157,6 +157,8 @@ export interface OperationSuccess {
  */
 export interface OperationFailure {
   success: false;
+  code?: string;
+  issues?: readonly {path: string; message: string}[];
   /** Human-readable error message */
   error: string;
   /** Request correlation and timing metadata (Issue #301) */

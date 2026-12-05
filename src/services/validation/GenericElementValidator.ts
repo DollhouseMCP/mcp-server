@@ -1,3 +1,4 @@
+import { getGatekeeperAuthoringIssues } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 /**
  * GenericElementValidator - Default validator implementation for most element types
  *
@@ -9,6 +10,8 @@
  * extend this class or implement ElementValidator directly.
  */
 
+import { GATEKEEPER_CONTROL_FIELDS, suppliedTypeIssuePaths, canonicalTypeFields, effectiveTypeFields, requestControlNormalizationIssues, typeFieldVariants, type FieldAliases } from './requestTypeFields.js';
+import { visitSequentially } from '../../utils/visitSequentially.js';
 import { ElementType } from '../../portfolio/types.js';
 import type {
   ValidationResult as InputValidationResult,
@@ -17,7 +20,8 @@ import type {
 import type { TriggerValidationService } from './TriggerValidationService.js';
 import type { MetadataService } from '../MetadataService.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
-import type { ContentValidatorOptions } from '../../security/contentValidator.js';
+import { ContentValidator, type ContentValidatorOptions } from '../../security/contentValidator.js';
+import { contentRejectionIssue, markContentRejection } from '../../security/contentRejection.js';
 import { InputNormalizer } from '../../security/InputNormalizer.js';
 import type {
   ElementValidationOptions,
@@ -33,6 +37,12 @@ import { ValidatorHelpers } from './ElementValidator.js';
  */
 export class GenericElementValidator implements ElementValidator {
   readonly elementType: ElementType;
+  /** Control values must retain their exact authored spelling. */
+  protected readonly typeControlFields: readonly string[] = [];
+  /** Type-owned prose must be checked before normalization erases security evidence. */
+  protected readonly rawTypeFields: readonly string[] = [];
+  protected readonly typeFieldAliases: FieldAliases = {};
+  protected readonly typeDependencyGroups: readonly (readonly string[])[] = [];
 
   constructor(
     elementType: ElementType,
@@ -47,16 +57,99 @@ export class GenericElementValidator implements ElementValidator {
    * Validate data for element creation
    *
    * ARCHITECTURE: Input Normalization at Boundary
-   * Step 1: Normalize ALL string fields (Unicode, confusables, direction overrides)
-   * Step 2: Validate the normalized data (field rules, lengths, patterns)
-   *
-   * This ensures we can't forget to normalize a field - it happens once at entry.
+   * Step 1: Check raw request shape.
+   * Step 2: Scan received text and exact control values before normalization.
+   * Step 3: Normalize authored fields (Unicode and accepted confusables).
+   * Step 4: Apply scalar and type rules to the normalized candidate.
    */
-  async validateCreate(
+  validateCreate(data: unknown, options?: ElementValidationOptions): Promise<ValidationResult> {
+    return this.validateCreateFields(data, options);
+  }
+
+  /** Present-field rules shared by create and edit; required-create checks stay separate. */
+  protected validateTypeFields(_record: Record<string, unknown>, _errors: string[], _warnings: string[], _issues?: {path: string; message: string}[], _element?: Record<string, unknown>, _options?: ElementValidationOptions): void | Promise<void> {
+    // Generic types have no additional present-field rules.
+  }
+
+  protected requestShapeIssues(_record: Record<string, unknown>): {path: string; message: string}[] { return []; }
+
+  private validateRawText(record: Record<string, unknown>, gatekeeperBaseline?: Record<string, unknown>): ValidationResult {
+    const shapeIssues = this.requestShapeIssues(record);
+    if (shapeIssues.length) return {isValid: false, errors: shapeIssues.map(issue => issue.message), issues: shapeIssues, warnings: []};
+    // Memory entries have their own raw string/authority owner, including stored-echo rules.
+    const result = validateRawRequestTextFields(Object.fromEntries(Object.entries(record)
+      .filter(([field]) => !this.rawTypeFields.includes(field))), this.elementType, gatekeeperBaseline);
+    if (!result.isValid) return result;
+    const issues = requestControlNormalizationIssues(record, this.typeControlFields, this.typeFieldAliases);
+    return {...result, isValid: issues.length === 0, errors: issues.map(issue => issue.message), issues};
+  }
+
+  private normalizeRequestInput(record: Record<string, unknown>) {
+    // Raw type-owned fields are judged by their type rule, including stored-echo exemptions.
+    return InputNormalizer.normalize(Object.fromEntries(Object.entries(record)
+      .filter(([field]) => !this.rawTypeFields.includes(field))));
+  }
+
+  private requestTypeInput(normalized: Record<string, unknown>, raw: Record<string, unknown>): Record<string, unknown> {
+    return {...normalized, ...Object.fromEntries(this.rawTypeFields
+      .filter(field => Object.hasOwn(raw, field)).map(field => [field, raw[field]]))};
+  }
+
+  protected requestTypeVariants(changes: Record<string, unknown>): Record<string, unknown>[] {
+    return typeFieldVariants(changes, this.typeFieldAliases);
+  }
+
+  protected async validateRequestTypeFields(
+    changes: Record<string, unknown>, errors: string[], warnings: string[], element?: Record<string, unknown>, issues: {path: string; message: string}[] = [], options?: ElementValidationOptions,
+  ): Promise<void> {
+    await visitSequentially(this.requestTypeVariants(changes).values(), async variant => {
+      const effective = element
+        ? effectiveTypeFields(element, variant, this.typeFieldAliases, this.typeDependencyGroups)
+        : canonicalTypeFields(variant, this.typeFieldAliases);
+      const typeErrors: string[] = [];
+      const typeWarnings: string[] = [];
+      const typeIssues: {path: string; message: string}[] = [];
+      try {
+        await this.validateTypeFields(effective, typeErrors, typeWarnings, typeIssues, element, options);
+      } catch (error) {
+        const issue = contentRejectionIssue(error);
+        if (!issue) throw error;
+        typeErrors.push(issue.message);
+        typeIssues.push(issue);
+      }
+      this.appendTypeIssues(changes, effective, typeErrors, typeIssues, errors, issues);
+      warnings.push(...typeWarnings.filter(message => !warnings.includes(message)));
+    });
+  }
+
+  private appendTypeIssues(changes: Record<string, unknown>, effective: Record<string, unknown>, typeErrors: string[],
+    typeIssues: {path:string;message:string}[], errors: string[], issues: {path:string;message:string}[]): void {
+    for (const message of typeErrors) {
+      if (!errors.includes(message)) errors.push(message);
+      const issue = typeIssues.find(item => item.message === message) ?? {path:'metadata',message};
+      for (const path of suppliedTypeIssuePaths(issue.path, changes, effective, this.typeFieldAliases)) {
+        if (!issues.some(existing => existing.path === path && existing.message === message)) issues.push({path,message});
+      }
+    }
+  }
+
+  /** Attribute a known content refusal at its field owner; internal errors stay internal. */
+  protected validateTypeContent(content: string, path: string, options: Parameters<ValidationService['validateContent']>[1]) {
+    try {
+      return this.validationService.validateContent(content, options);
+    } catch (error) {
+      const issue = contentRejectionIssue(error);
+      if (!issue) throw error;
+      throw markContentRejection(new Error(issue.message, {cause: error}), path);
+    }
+  }
+
+  private async validateCreateFields(
     data: unknown,
     options?: ElementValidationOptions
   ): Promise<ValidationResult> {
     const errors: string[] = [];
+    const issues: {path: string; message: string}[] = [];
     const warnings: string[] = [];
     const suggestions: string[] = [];
 
@@ -64,25 +157,33 @@ export class GenericElementValidator implements ElementValidator {
       return ValidatorHelpers.fail(['Data must be a non-null object']);
     }
 
-    // STEP 1: NORMALIZE at the boundary (before any validation)
-    const normalized = InputNormalizer.normalize(data);
+    const rawSecurity = this.validateRawText(data as Record<string, unknown>);
+    if (!rawSecurity.isValid) return rawSecurity;
+
+    // STEP 3: NORMALIZE at the boundary (before value validation)
+    const normalized = this.normalizeRequestInput(data as Record<string, unknown>);
 
     // Fail fast if high or critical Unicode issues detected
     if (normalized.hasHighOrCriticalIssues) {
-      return ValidatorHelpers.fail(normalized.errors);
+      return {...ValidatorHelpers.fail(normalized.errors), issues: normalized.errors.map(message => ({path: message.split(':', 1)[0] || 'metadata', message}))};
     }
 
     // Add normalization warnings to results
     warnings.push(...normalized.warnings);
 
-    // STEP 2: VALIDATE the normalized data
+    // STEP 4: VALIDATE the normalized data
     const record = normalized.data as Record<string, unknown>;
 
-    this.appendValidationResult(this.validateName(record.name), errors, warnings);
-    this.appendValidationResult(this.validateDescription(record.description), errors, warnings);
+    this.appendRequestResult(await this.validateRequestName(record.name, options), 'name', errors, warnings, issues);
+    this.appendRequestResult(this.validateDescription(record.description), 'description', errors, warnings, issues);
 
-    // Fix #908: content and instructions use the same security validation boundary.
-    await this.validateContentFields(record, options, errors, warnings);
+    if (!options?.skipContentValidation && record.content === undefined && record.instructions === undefined
+      && this.elementType !== ElementType.MEMORY && this.elementType !== ElementType.ENSEMBLE) {
+      this.appendRequestResult(this.validateContentCompleteness(undefined), 'content', errors, warnings, issues);
+    }
+    await this.validateContentFields(record, options, errors, warnings,
+      content => this.validateCompleteContent(content, options?.maxContentLength,
+        ['content', 'instructions'].some(field => typeof record[field] === 'string' && record[field].trim().length > 0)), issues);
 
     // Validate triggers if present
     if (record.triggers !== undefined) {
@@ -91,15 +192,18 @@ export class GenericElementValidator implements ElementValidator {
         record.triggers,
         elementName
       );
-      this.appendValidationResult(triggerResult, errors, warnings);
+      this.appendRequestResult(triggerResult, 'triggers', errors, warnings, issues);
     }
 
     // Add suggestions for missing optional fields
     suggestions.push(...this.buildCreateSuggestions(record));
 
+    await this.validateRequestTypeFields(this.requestTypeInput(record, data as Record<string, unknown>), errors, warnings, undefined, issues, options);
+
     return {
       isValid: errors.length === 0,
       errors,
+      ...(errors.length ? {issues: issues.concat(errors.slice(issues.length).map(message => ({path: 'metadata', message})))} : {}),
       warnings,
       suggestions: suggestions.length > 0 ? suggestions : undefined
     };
@@ -109,8 +213,10 @@ export class GenericElementValidator implements ElementValidator {
    * Validate changes to an existing element
    *
    * ARCHITECTURE: Input Normalization at Boundary
-   * Step 1: Normalize ALL string fields in changes object
-   * Step 2: Validate the normalized changes
+   * Step 1: Check raw request shape.
+   * Step 2: Scan received text and exact control values before normalization.
+   * Step 3: Normalize authored changes and prepare the edit projection.
+   * Step 4: Apply scalar and type rules with the required stored dependencies.
    */
   async validateEdit(
     element: unknown,
@@ -118,6 +224,7 @@ export class GenericElementValidator implements ElementValidator {
     options?: ElementValidationOptions
   ): Promise<ValidationResult> {
     const errors: string[] = [];
+    const issues: {path: string; message: string}[] = [];
     const warnings: string[] = [];
 
     if (!element || typeof element !== 'object') {
@@ -128,34 +235,46 @@ export class GenericElementValidator implements ElementValidator {
       return ValidatorHelpers.fail(['Changes must be a non-null object']);
     }
 
-    // STEP 1: NORMALIZE changes at the boundary
-    const normalized = InputNormalizer.normalize(changes);
+    const requestChanges = {...changes as Record<string, unknown>};
+    // A repeated stored name is not authored input, including during Unicode normalization.
+    if (!isChangedRequestName(element as Record<string, unknown>, requestChanges.name)) delete requestChanges.name;
+    const rawSecurity = this.validateRawText(requestChanges, options?.gatekeeperBaseline);
+    if (!rawSecurity.isValid) return rawSecurity;
+
+    // STEP 3: NORMALIZE only authored changes at the boundary.
+    const normalized = this.normalizeRequestInput(requestChanges);
 
     // Fail fast if high or critical Unicode issues detected
     if (normalized.hasHighOrCriticalIssues) {
-      return ValidatorHelpers.fail(normalized.errors);
+      return {...ValidatorHelpers.fail(normalized.errors), issues: normalized.errors.map(message => ({path: message.split(':', 1)[0] || 'metadata', message}))};
     }
 
     // Add normalization warnings to results
     warnings.push(...normalized.warnings);
 
-    // STEP 2: VALIDATE the normalized changes
-    const changeRecord = normalized.data as Record<string, unknown>;
+    // Project partial collection edits after raw admission and normalization of authored fields.
+    // Untouched stored members participate only in structural/dependency validation.
+    const authoredChanges = normalized.data as Record<string, unknown>;
+    const changeRecord = options?.prepareEditFields ? await options.prepareEditFields(authoredChanges) : authoredChanges;
 
-    this.validateChangedScalarFields(changeRecord, errors, warnings);
-    await this.validateContentFields(changeRecord, options, errors, warnings);
+    // STEP 4: VALIDATE the projected changes
 
-    if (changeRecord.triggers !== undefined) {
+    await this.validateChangedScalarFields(changeRecord, errors, warnings, issues, element as Record<string, unknown>, options);
+    await this.validateContentFields(changeRecord, options, errors, warnings, undefined, issues);
+
+    if (changeRecord.triggers !== undefined && changeRecord.triggers !== null) {
       const triggerResult = this.validateTriggers(
         changeRecord.triggers,
         this.resolveElementName(element as Record<string, unknown>, changeRecord)
       );
-      this.appendValidationResult(triggerResult, errors, warnings);
+      this.appendRequestResult(triggerResult, 'triggers', errors, warnings, issues);
     }
 
+    await this.validateRequestTypeFields(this.requestTypeInput(changeRecord, requestChanges), errors, warnings, element as Record<string, unknown>, issues, options);
     return {
       isValid: errors.length === 0,
       errors,
+      ...(errors.length ? {issues: issues.concat(errors.slice(issues.length).map(message => ({path: 'metadata', message})))} : {}),
       warnings
     };
   }
@@ -196,7 +315,7 @@ export class GenericElementValidator implements ElementValidator {
     }
   }
 
-  private appendValidationResult(
+  protected appendValidationResult(
     result: ValidationResult,
     errors: string[],
     warnings: string[]
@@ -205,19 +324,36 @@ export class GenericElementValidator implements ElementValidator {
     warnings.push(...result.warnings);
   }
 
+  private appendRequestResult(result: ValidationResult, path: string, errors: string[], warnings: string[], issues: {path: string; message: string}[]): void {
+    this.appendValidationResult(result, errors, warnings);
+    if (!result.isValid) issues.push(...result.errors.map(message => ({path, message})));
+  }
+
   private async validateContentFields(
     record: Record<string, unknown>,
     options: ElementValidationOptions | undefined,
     errors: string[],
-    warnings: string[]
+    warnings: string[],
+    validateField: (content: unknown) => Promise<ValidationResult> =
+      content => this.validateContentSecurity(content, options?.maxContentLength),
+    issues: {path: string; message: string}[] = []
   ): Promise<void> {
     if (options?.skipContentValidation) return;
 
-    for (const field of ['content', 'instructions'] as const) {
-      if (record[field] === undefined) continue;
-      const result = await this.validateContent(record[field], options?.maxContentLength);
-      this.appendValidationResult(result, errors, warnings);
-    }
+    await visitSequentially(['content', 'instructions'].values(), async field => {
+      if (record[field] === undefined) return;
+      const result = await validateField(record[field]);
+      this.appendRequestResult(result, field, errors, warnings, issues);
+    });
+  }
+
+  private async validateCompleteContent(content: unknown, maxLength?: number, hasBody = false): Promise<ValidationResult> {
+    const complete = content === '' && hasBody ? ValidatorHelpers.pass() : this.validateContentCompleteness(content);
+    if (!complete.isValid) return complete;
+    const security = await this.validateContentSecurity(content, maxLength);
+    this.appendValidationResult(security, complete.errors, complete.warnings);
+    complete.isValid = complete.errors.length === 0;
+    return complete;
   }
 
   private buildCreateSuggestions(record: Record<string, unknown>): string[] {
@@ -230,16 +366,18 @@ export class GenericElementValidator implements ElementValidator {
     return suggestions;
   }
 
-  private validateChangedScalarFields(
+  private async validateChangedScalarFields(
     changes: Record<string, unknown>,
     errors: string[],
-    warnings: string[]
-  ): void {
-    if (changes.name !== undefined) {
-      this.appendValidationResult(this.validateName(changes.name), errors, warnings);
+    warnings: string[],
+    issues: {path: string; message: string}[],
+    element: Record<string, unknown>, options?: ElementValidationOptions
+  ): Promise<void> {
+    if (isChangedRequestName(element, changes.name)) {
+      this.appendRequestResult(await this.validateRequestName(changes.name, options), 'name', errors, warnings, issues);
     }
-    if (changes.description !== undefined) {
-      this.appendValidationResult(this.validateDescription(changes.description), errors, warnings);
+    if (changes.description !== undefined && changes.description !== null) {
+      this.appendRequestResult(this.validateDescription(changes.description), 'description', errors, warnings, issues);
     }
   }
 
@@ -291,6 +429,12 @@ export class GenericElementValidator implements ElementValidator {
     }
   }
 
+  /** Preserve content precedence while keeping malformed values out of text metrics. */
+  protected getContentText(record: Record<string, unknown>): string {
+    const content = record.content || record.instructions || '';
+    return typeof content === 'string' ? content : '';
+  }
+
   /**
    * Generate a comprehensive validation report
    */
@@ -310,7 +454,7 @@ export class GenericElementValidator implements ElementValidator {
     const record = element as Record<string, unknown>;
     const metadata = (record.metadata || record) as Record<string, unknown>;
     const rawContent = record.content || record.instructions || '';
-    const content = typeof rawContent === 'string' ? rawContent : '';
+    const content = this.getContentText(record);
 
     // Validate all fields
     const createResult = await this.validateCreate({
@@ -378,6 +522,12 @@ export class GenericElementValidator implements ElementValidator {
   /**
    * Validate element name
    */
+  private validateRequestName(name: unknown, options?: ElementValidationOptions): Promise<ValidationResult> {
+    return options?.namePolicy === 'round-trip'
+      ? this.validateContentSecurity(name)
+      : Promise.resolve(this.validateName(name));
+  }
+
   protected validateName(name: unknown): ValidationResult {
     if (!name || typeof name !== 'string') {
       return ValidatorHelpers.fail(["Name is required and must be a string"]);
@@ -454,31 +604,34 @@ export class GenericElementValidator implements ElementValidator {
   /**
    * Validate element content
    */
-  protected validateContent(
+  protected getMaxContentLength(): number {
+    return SECURITY_LIMITS.MAX_CONTENT_LENGTH;
+  }
+
+  protected validateContentCompleteness(content: unknown): ValidationResult {
+    if (!content) return ValidatorHelpers.fail(['Content is required']);
+    if (typeof content === 'string' && content.trim().length < 10) {
+      return ValidatorHelpers.fail(['Content is too short (minimum 10 characters)']);
+    }
+    return ValidatorHelpers.pass();
+  }
+
+  protected validateContentSecurity(
     content: unknown,
     maxLength?: number
   ): Promise<ValidationResult> {
     try {
       const warnings: string[] = [];
-      const max = maxLength || SECURITY_LIMITS.MAX_CONTENT_LENGTH;
-
-      if (!content) {
-        return Promise.resolve(ValidatorHelpers.fail(['Content is required']));
-      }
+      const max = maxLength || this.getMaxContentLength();
 
       if (typeof content !== 'string') {
         return Promise.resolve(ValidatorHelpers.fail(['Content must be a string']));
       }
 
-      // Check minimum length
-      if (content.trim().length < 10) {
-        return Promise.resolve(ValidatorHelpers.fail(['Content is too short (minimum 10 characters)']));
-      }
-
       // Use ValidationService for content validation
       const result = this.validationService.validateContent(content, {
         maxLength: max,
-        contentContext: this.contentValidationContext(),
+        contentContext: requestContentContext(this.elementType),
       });
 
       if (!result.isValid) {
@@ -498,26 +651,11 @@ export class GenericElementValidator implements ElementValidator {
         warnings
       });
     } catch (error) {
-      return Promise.reject(error);
+      const issue = contentRejectionIssue(error);
+      return issue ? Promise.resolve(ValidatorHelpers.fail([issue.message])) : Promise.reject(error);
     }
   }
 
-  private contentValidationContext(): ContentValidatorOptions['contentContext'] {
-    switch (this.elementType) {
-      case ElementType.PERSONA:
-        return 'persona';
-      case ElementType.SKILL:
-        return 'skill';
-      case ElementType.TEMPLATE:
-        return 'template';
-      case ElementType.AGENT:
-        return 'agent';
-      case ElementType.MEMORY:
-        return 'memory';
-      case ElementType.ENSEMBLE:
-        return undefined;
-    }
-  }
 
   /**
    * Validate triggers array
@@ -607,3 +745,82 @@ export class GenericElementValidator implements ElementValidator {
     return labels[this.elementType] || this.elementType;
   }
 }
+
+function isChangedRequestName(element: Record<string, unknown>, name: unknown): boolean {
+  const storedName = (element.metadata as Record<string, unknown> | undefined)?.name ?? element.name;
+  return name !== undefined && name !== storedName;
+}
+
+function asMetadataRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+export function collectGatekeeperAuthoringIssues(input: Record<string, unknown> | undefined, metadata?: unknown, baseline?: Record<string, unknown>): {path: string; message: string}[] {
+  return [
+    ...requestControlNormalizationIssues(input ?? {}, GATEKEEPER_CONTROL_FIELDS),
+    ...requestControlNormalizationIssues(asMetadataRecord(metadata) ?? {}, GATEKEEPER_CONTROL_FIELDS).map(issue => ({...issue, path: `metadata.${issue.path}`})),
+    ...getGatekeeperAuthoringIssues(baseline ? effectiveTypeFields(baseline, input ?? {}, {}, []) : input),
+    ...getGatekeeperAuthoringIssues(baseline ? effectiveTypeFields(baseline, asMetadataRecord(metadata) ?? {}, {}, []) : asMetadataRecord(metadata)).map(issue => ({...issue, path:`metadata.${issue.path}`})),
+  ].map(issue => ({...issue, message:issue.message.replace(/^Invalid gatekeeper policy:\s*/, '').trim()}));
+}
+
+/** Scan every received string key and value, excluding synthetic array index keys. */
+export function validateRawRequestTextFields(record: Record<string, unknown>, type: ElementType, gatekeeperBaseline?: Record<string, unknown>): ValidationResult {
+  const issues: {path: string; message: string}[] = [];
+  const seen = new WeakSet<object>();
+  const visit = (value: unknown, path: string): void => {
+    if (typeof value === 'string') {
+      issues.push(...rawTextIssues(value, path, type));
+    } else if (value && typeof value === 'object' && !seen.has(value)) {
+      seen.add(value);
+      const array = Array.isArray(value);
+      for (const [key, child] of Object.entries(value)) {
+        const propertyPath = path ? `${path}.${key}` : key;
+        const childPath = array ? `${path}[${key}]` : propertyPath;
+        if (!array) issues.push(...rawTextIssues(key, childPath, type));
+        visit(child, childPath);
+      }
+    }
+  };
+  visit(record, '');
+  if (issues.length === 0) {
+    issues.push(...requestControlNormalizationIssues(record, ['version']),
+      ...collectGatekeeperAuthoringIssues(record, record.metadata, gatekeeperBaseline));
+  }
+  return {isValid: issues.length === 0, errors: issues.map(issue => issue.message), warnings: [], ...(issues.length ? {issues} : {})};
+}
+
+function rawTextIssues(value: string, path: string, type: ElementType): {path: string; message: string}[] {
+  try {
+    const result = ContentValidator.validateAndSanitize(value, {contentContext: requestContentContext(type)});
+    // Keep accepted confusable normalization (Greek/fullwidth); invisible and threat evidence is refused.
+    const threats = result.detectedPatterns?.filter(pattern => pattern !== 'Unicode: Confusable Unicode characters detected and normalized');
+    if (!result.isValid && (threats === undefined || threats.length > 0)) {
+      return (threats ?? ['Invalid authored text']).map(message => ({path, message}));
+    }
+  } catch (cause) {
+    const issue = contentRejectionIssue(cause);
+    if (!issue) throw cause;
+    return [{...issue, path}];
+  }
+  return [];
+}
+
+export function requestContentContext(type: ElementType): ContentValidatorOptions['contentContext'] {
+    switch (type) {
+      case ElementType.PERSONA:
+        return 'persona';
+      case ElementType.SKILL:
+        return 'skill';
+      case ElementType.TEMPLATE:
+        return 'template';
+      case ElementType.AGENT:
+        return 'agent';
+      case ElementType.MEMORY:
+        return 'memory';
+      case ElementType.ENSEMBLE:
+        return undefined;
+    }
+  }

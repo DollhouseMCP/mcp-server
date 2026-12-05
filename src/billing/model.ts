@@ -26,46 +26,6 @@ export interface Snapshot extends Limits {
   modules: ModuleSnapshot[];
 }
 export const DETERMINISTIC_GATEKEEPER = Object.freeze({ required: true, unlimited: true, credits: 0 });
-export const DEFAULT_HOSTED_PLAN_CATALOG: PlanCatalog = Object.freeze({
-  currency: 'usd',
-  tiers: Object.freeze({
-    free: Object.freeze({
-      maxElements: 50,
-      maxStorageBytes: 50 * 1024 * 1024,
-      maxSessions: 2,
-      retentionDays: 7,
-      supervisionCreditsMonthly: 0,
-    }),
-    pro: Object.freeze({
-      maxElements: 500,
-      maxStorageBytes: 1024 * 1024 * 1024,
-      maxSessions: 5,
-      retentionDays: 30,
-      supervisionCreditsMonthly: 0,
-    }),
-    team: Object.freeze({
-      maxElements: 2_500,
-      maxStorageBytes: 10 * 1024 * 1024 * 1024,
-      maxSessions: 10,
-      retentionDays: 30,
-      supervisionCreditsMonthly: 3_000,
-    }),
-    business: Object.freeze({
-      maxElements: 10_000,
-      maxStorageBytes: 50 * 1024 * 1024 * 1024,
-      maxSessions: 25,
-      retentionDays: 90,
-      supervisionCreditsMonthly: 5_000,
-    }),
-    enterprise: Object.freeze({
-      maxElements: 100_000,
-      maxStorageBytes: 500 * 1024 * 1024 * 1024,
-      maxSessions: 1_000,
-      retentionDays: 90,
-      supervisionCreditsMonthly: 5_000,
-    }),
-  }),
-});
 const DAY = 86_400_000;
 
 export function principalKey(principal: Principal): string {

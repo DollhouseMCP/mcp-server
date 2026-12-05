@@ -1,3 +1,4 @@
+import { PortfolioElementRequestValidationError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
 import { SecureYamlParser } from '../../../src/security/secureYamlParser.js';
 import { problemForConsoleError } from '../../../src/web-console/platform/ProblemResponses.js';
 import fs from 'node:fs';
@@ -260,20 +261,15 @@ describe('ManagerBackedPortfolioElementStore', () => {
     ]));
   });
 
-  it('preserves structured memory entries containing code-like text', async () => {
+  it('refuses console creation of structured memory code-reference entries', async () => {
     const store = createRealStore(cleanupDirs);
     const codeLikeContent = "Explain require('./module'), eval(example), and file:// references.";
-    const structuredMemory = `metadata:\n  description: Code reference memory\nentries:\n  - id: mem_code_reference\n    content: ${JSON.stringify(codeLikeContent)}\n    timestamp: ${NOW.toISOString()}\n`;
-
-    const created = await store.create(elementInput(
-      'memories',
-      'Code Reference Memory',
-      structuredMemory,
-      { description: 'Code reference memory' },
-    ));
-
-    expect(created.content).toContain('mem_code_reference');
-    expect(created.content).toContain(codeLikeContent);
+    const content = yaml.dump({metadata: {description: 'Code reference memory'}, entries: [
+      {id: 'mem_code_reference', content: codeLikeContent, timestamp: NOW.toISOString()},
+    ]});
+    await expect(store.create(elementInput('memories', 'Code Reference Memory', content,
+      {description: 'Code reference memory'}))).rejects.toBeInstanceOf(PortfolioElementRequestValidationError);
+    expect(await store.findByName(USER_ID, 'memories', 'Code Reference Memory')).toBeNull();
   });
 
   it.each(['flat', 'nested'] as const)('separates %s memory config from complete editable body fields', async representation => {
@@ -456,6 +452,16 @@ function elementInput(
 }
 
 class FakeManager {
+  async validateDefinitionRequest(raw: string) {
+    await this.normalizeDefinitionRequest(raw);
+    await this.validateCreateRequest();
+  }
+  async normalizeDefinitionRequest(raw: string) { return this.definitionRequestFields(await this.importElement(raw)); }
+  definitionRequestFields(element: FakeElement) { return {...element.metadata}; }
+
+  validateCreateRequest() { return Promise.resolve({ isValid: true, errors: [], warnings: [] }); }
+  validateEditRequest() { return Promise.resolve({ isValid: true, errors: [], warnings: [] }); }
+
   private readonly elements = new Map<string, FakeElement>();
 
   constructor(readonly type: ConsolePortfolioElementType, elements: readonly FakeElementInput[] = []) {

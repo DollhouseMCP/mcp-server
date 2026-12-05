@@ -9,11 +9,8 @@ import {
 } from '../../../../src/billing/model.js';
 import { EntitlementReader, type EntitlementStore } from '../../../../src/billing/EntitlementReader.js';
 import { EntitlementEnforcer } from '../../../../src/billing/EntitlementEnforcer.js';
-import {
-  ConsoleEntitlementDeniedError,
-  createPrincipalQuotaLock,
-  createStoreBackedUsageProvider,
-} from '../../../../src/web-console/middleware/entitlementEnforcement.js';
+import { createStoreBackedUsageProvider } from '../../../../src/web-console/middleware/entitlementEnforcement.js';
+import { EntitlementDeniedError } from '../../../../src/billing/EntitlementDeniedError.js';
 import { createStreamableHttpRuntime } from '../../../../src/server/StreamableHttpServer.js';
 import { randomUUID } from 'node:crypto';
 
@@ -25,7 +22,7 @@ const {
   RUNTIME_PRESENCE_LEASE_GRACE_MS,
 } = await import('../../../../src/web-console/services/runtime/index.js');
 
-const PORTAL_URL = 'https://console.example.test/billing';
+const PORTAL_URL = '/ui?tab=billing';
 const FUTURE = new Date('2026-07-01T00:00:00.000Z');
 const SESSION_CATALOG: PlanCatalog = {
   currency: 'usd',
@@ -247,7 +244,6 @@ describe('RuntimeMcpSessionControlService', () => {
         entitlementEnforcement: {
           enforcer,
           usageProvider: createStoreBackedUsageProvider({ runtimeStore: store, now: () => T0 }),
-          quotaLock: createPrincipalQuotaLock(),
         },
       });
 
@@ -281,8 +277,8 @@ describe('RuntimeMcpSessionControlService', () => {
       } catch (error) {
         deniedError = error;
       }
-      expect(deniedError).toBeInstanceOf(ConsoleEntitlementDeniedError);
-      expect((deniedError as ConsoleEntitlementDeniedError).decision).toMatchObject({
+      expect(deniedError).toBeInstanceOf(EntitlementDeniedError);
+      expect((deniedError as EntitlementDeniedError).decision).toMatchObject({
         allowed: false,
         status: 402,
         payload: {
@@ -311,12 +307,12 @@ describe('RuntimeMcpSessionControlService', () => {
       expect(await store.countActivePresenceByUser(USER_ID, T0)).toBe(1);
     });
 
-    it('serializes concurrent session admission attempts atomically under the principal quota lock', async () => {
+    it('serializes concurrent session admission attempts atomically inside the presence store', async () => {
       const store = new InMemoryRuntimeSessionControlStore();
       const originalRegister = store.registerPresence.bind(store);
-      jest.spyOn(store, 'registerPresence').mockImplementation(async input => {
+      jest.spyOn(store, 'registerPresence').mockImplementation(async (input, admission) => {
         await new Promise(resolve => setTimeout(resolve, 15));
-        return originalRegister(input);
+        return originalRegister(input, admission);
       });
 
       const freeSnapshot = deriveSnapshot(SESSION_CATALOG, [], [], T0);
@@ -333,7 +329,6 @@ describe('RuntimeMcpSessionControlService', () => {
         entitlementEnforcement: {
           enforcer,
           usageProvider: createStoreBackedUsageProvider({ runtimeStore: store, now: () => T0 }),
-          quotaLock: createPrincipalQuotaLock(),
         },
       });
 
@@ -348,9 +343,9 @@ describe('RuntimeMcpSessionControlService', () => {
       expect(fulfilled).toHaveLength(1);
       expect(rejected).toHaveLength(2);
       for (const failure of rejected) {
-        expect(failure.reason).toBeInstanceOf(ConsoleEntitlementDeniedError);
-        expect((failure.reason as ConsoleEntitlementDeniedError).decision.status).toBe(402);
-        expect((failure.reason as ConsoleEntitlementDeniedError).decision.payload.error.code).toBe('ENTITLEMENT_LIMIT_EXCEEDED');
+        expect(failure.reason).toBeInstanceOf(EntitlementDeniedError);
+        expect((failure.reason as EntitlementDeniedError).decision.status).toBe(402);
+        expect((failure.reason as EntitlementDeniedError).decision.payload.error.code).toBe('ENTITLEMENT_LIMIT_EXCEEDED');
       }
       expect(service.getLocalSessionCount()).toBe(1);
       expect(await store.countActivePresenceByUser(USER_ID, T0)).toBe(1);
@@ -459,7 +454,6 @@ describe('RuntimeMcpSessionControlService', () => {
         entitlementEnforcement: {
           enforcer,
           usageProvider: createStoreBackedUsageProvider({ runtimeStore: store, now: () => T0 }),
-          quotaLock: createPrincipalQuotaLock(),
         },
       });
 

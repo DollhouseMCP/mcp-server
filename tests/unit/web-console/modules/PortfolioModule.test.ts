@@ -1,4 +1,4 @@
-import { PortfolioElementRenameUnsupportedError } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
+import { PortfolioElementRequestValidationError, PortfolioElementRenameUnsupportedError } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
 import { describe, expect, it } from '@jest/globals';
 
 import {
@@ -754,6 +754,19 @@ describe('PortfolioModule', () => {
       status: 404,
       body: { code: 'portfolio_element_not_found' },
     });
+  });
+
+  it.each(['POST', 'PATCH'].flatMap(method => ['name', 'content', 'instructions'].map(path => ({method, path}))))('maps manager request refusals to typed 422 on $method at $path', async ({method, path}) => {
+    class RequestRefusingStore extends InMemoryPortfolioElementStore {
+      override async create(): Promise<never> { throw new PortfolioElementRequestValidationError(['Unsafe request content'], [{path, message: 'Unsafe request content'}]); }
+      override async update(): Promise<never> { throw new PortfolioElementRequestValidationError(['Unsafe request content'], [{path, message: 'Unsafe request content'}]); }
+    }
+    const { module } = moduleFixtureWithStore(new RequestRefusingStore([portfolioElement()]));
+    const route = findRoute(module.routes, method === 'POST' ? `${ELEMENTS_PATH}/:type` : ELEMENT_DETAIL_PATH, method);
+    await expect(route.handler(consoleRequest({params: {type: 'skills', name: REVIEW_HELPER_NAME},
+      headers: {'if-match': REVIEW_HELPER_V3_ETAG}, body: {name: REVIEW_HELPER_NAME, metadata: {description: 'Request description'}, content: 'Submitted content'},
+    }))).resolves.toMatchObject({status: 422, body: {code: 'validation_failed',
+      issues: [{path: path === 'instructions' ? 'metadata.instructions' : path, code: 'request_validation', message: 'Unsafe request content'}]}});
   });
 
   it('maps rename refusal through the PATCH route to a distinct 422', async () => {

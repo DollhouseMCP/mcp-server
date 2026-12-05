@@ -26,7 +26,7 @@ import { assertSafePublicBaseUrl, isLoopbackHost } from '../auth/oauth/url.js';
 import { createHttpOrHttpsServer } from './createHttpOrHttpsServer.js';
 import { loadVersionedConsoleUi } from './consoleUiAssets.js';
 import { createConsoleUiSecurityHeadersMiddleware } from '../web-console/middleware/ConsoleSecurityHeaders.js';
-import { isConsoleEntitlementDeniedError } from '../web-console/middleware/entitlementEnforcement.js';
+import { isEntitlementDeniedError } from '../billing/EntitlementDeniedError.js';
 import { TlsConfig } from './TlsConfig.js';
 
 export type RuntimeTransportName = 'stdio' | 'streamable-http';
@@ -48,6 +48,8 @@ export interface AttachTransportOptions {
 export interface StreamableHttpRuntimeOptions {
   /** Separate least-privilege hosted hook route; never part of cookie or MCP auth. */
   hostedHookRouter?: Router;
+  /** Separate unauthenticated raw-body Stripe webhook route; mounted before express.json(). */
+  billingWebhookRouter?: Router;
   host?: string;
   port?: number;
   mcpPath?: string;
@@ -615,7 +617,13 @@ export async function createStreamableHttpRuntime(
   if (publicBaseUrl) {
     assertSafePublicBaseUrl(publicBaseUrl);
   }
-  const app = createStreamableHttpApp({ host, allowedHosts, onboarding: options.onboarding, hostedHookRouter: options.hostedHookRouter });
+  const app = createStreamableHttpApp({
+    host,
+    allowedHosts,
+    onboarding: options.onboarding,
+    hostedHookRouter: options.hostedHookRouter,
+    billingWebhookRouter: options.billingWebhookRouter,
+  });
   // Defense-in-depth: suppress Express's default `X-Powered-By` header on
   // every response. Doesn't change auth posture but avoids version-disclosing
   // fingerprinting via response headers.
@@ -839,7 +847,7 @@ export async function createStreamableHttpRuntime(
     error: unknown,
     sessionId?: string,
   ): void => {
-    if (isConsoleEntitlementDeniedError(error)) {
+    if (isEntitlementDeniedError(error)) {
       logger.warn(`[StreamableHTTP] MCP ${methodName} rejected by entitlement policy`, {
         sessionId,
         status: error.decision.status,

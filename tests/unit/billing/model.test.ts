@@ -1,5 +1,5 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { DEFAULT_HOSTED_PLAN_CATALOG, deriveSnapshot, catalogDigest, DETERMINISTIC_GATEKEEPER, LocalEntitlements, principalKey,
+import { deriveSnapshot, catalogDigest, DETERMINISTIC_GATEKEEPER, LocalEntitlements, principalKey,
   type PlanCatalog, type Grant, type Snapshot } from '../../../src/billing/model.js';
 import { createEntitlementReader, EntitlementReader, type EntitlementStore } from '../../../src/billing/EntitlementReader.js';
 import { generatePromoCode, hashPromoCode, normalizePromoCode } from '../../../src/billing/PostgresBilling.js';
@@ -81,50 +81,6 @@ describe('standalone entitlement derivation', () => {
     expect(createEntitlementReader('file',forbidden).read(p)).toMatchObject({status:'local',limits:'unlimited'});
     expect(forbidden).not.toHaveBeenCalled();
   });
-  it('aligns DEFAULT_HOSTED_PLAN_CATALOG with canonical tier limits and produces a valid digest', () => {
-    expect(Object.isFrozen(DEFAULT_HOSTED_PLAN_CATALOG)).toBe(true);
-    expect(DEFAULT_HOSTED_PLAN_CATALOG).toEqual({
-      currency: 'usd',
-      tiers: {
-        free: {
-          maxElements: 50,
-          maxStorageBytes: 50 * 1024 * 1024,
-          maxSessions: 2,
-          retentionDays: 7,
-          supervisionCreditsMonthly: 0,
-        },
-        pro: {
-          maxElements: 500,
-          maxStorageBytes: 1024 * 1024 * 1024,
-          maxSessions: 5,
-          retentionDays: 30,
-          supervisionCreditsMonthly: 0,
-        },
-        team: {
-          maxElements: 2_500,
-          maxStorageBytes: 10 * 1024 * 1024 * 1024,
-          maxSessions: 10,
-          retentionDays: 30,
-          supervisionCreditsMonthly: 3_000,
-        },
-        business: {
-          maxElements: 10_000,
-          maxStorageBytes: 50 * 1024 * 1024 * 1024,
-          maxSessions: 25,
-          retentionDays: 90,
-          supervisionCreditsMonthly: 5_000,
-        },
-        enterprise: {
-          maxElements: 100_000,
-          maxStorageBytes: 500 * 1024 * 1024 * 1024,
-          maxSessions: 1_000,
-          retentionDays: 90,
-          supervisionCreditsMonthly: 5_000,
-        },
-      },
-    });
-    expect(catalogDigest(DEFAULT_HOSTED_PLAN_CATALOG)).toMatch(/^[a-f0-9]{64}$/);
-  });
 });
 
 describe('runtime reader fail-safe', () => {
@@ -164,6 +120,10 @@ describe('promo privacy and bounded guessing', () => {
     expect(a.code).toHaveLength(40);expect(a.codeHash).toHaveLength(64);expect(a.code).not.toBe(b.code);
     expect(a.codePrefix).toHaveLength(6);
     expect(hashPromoCode('  '+a.code.toLowerCase().match(/.{1,8}/g)!.join('-')+'  ')).toBe(a.codeHash);
+    expect(normalizePromoCode('a'.repeat(32))).toBe('A'.repeat(32));
+    expect(normalizePromoCode('  abcd-efgh-ijkl-mnop-qrst-uvwx-yz23-4567  ')).toBe('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567');
+    expect(()=>normalizePromoCode('A'.repeat(31))).toThrow('Invalid promo code');
+    expect(()=>normalizePromoCode('EVENT-DEMO-2026')).toThrow('Invalid promo code');
     expect(()=>normalizePromoCode('../no')).toThrow();
   });
   it('limits attempts per principal, including failed guesses, and expires the bucket', async () => {

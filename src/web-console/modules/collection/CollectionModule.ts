@@ -79,16 +79,6 @@ export function createCollectionModule(options: CollectionModuleOptions): Consol
       privacyClass: 'self_private',
       idempotency: 'required',
       rateLimit: 'collection_fetch',
-      entitlement: {
-        module: 'dollhouse',
-        operation: 'write',
-        resource: 'elements',
-        deferQuotaSerializationToHandler: true,
-        resolveQuotaDeltas: () => [
-          { resource: 'elements', delta: 1 },
-          { resource: 'storage_bytes', delta: 0 },
-        ],
-      },
       privacyProjector: projectPortfolioElementDetail,
       handler: req => installService.install(req),
     });

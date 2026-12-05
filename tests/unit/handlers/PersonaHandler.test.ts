@@ -1,3 +1,4 @@
+import { ElementRequestValidationError } from '../../../src/services/validation/ElementRequestValidationError.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { promises as fs } from 'fs';
 import * as path from 'path';
@@ -358,6 +359,14 @@ This is a sample persona with enough instructional content to satisfy validation
   });
 
   describe('importPersona', () => {
+    it('keeps legacy refusal text and exposes typed issues to MCP-AQL', async () => {
+      const issues = [{path: 'content', message: 'Unsafe import'}];
+      const error = new ElementRequestValidationError(['Unsafe import'], issues);
+      mockPersonaManager.importPersona.mockRejectedValue(error);
+      expect(await handler.importPersona('source.json')).toMatchObject({isError: true, structuredContent: {code: 'element_request_invalid', issues}, content: [{text: expect.stringContaining('Import refused')}]});
+      await expect(handler.importPersona('source.json', false, 'typed')).rejects.toBe(error);
+    });
+
     it('reports a successful import with an incomplete post-import listing notice', async () => {
       mockPersonaManager.importPersona.mockResolvedValue({ success: true, persona: { metadata: { name: 'Imported' } } });
       mockPersonaManager.listReport.mockResolvedValue({ items: [], complete: false,

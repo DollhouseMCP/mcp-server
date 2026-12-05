@@ -48,7 +48,9 @@ describe('/me/portfolio element authoring (write routes enabled)', () => {
       { type: 'ensembles', name: 'alpha-all-types-ensemble', content: 'Alpha ensemble.', preserved: '"elements":[]', metadata: { description: 'Ensemble', elements: [] } },
     ] as const;
 
-    for (const fixture of fixtures) {
+    // Preserve fixture order: later ensembles can refer to earlier personas.
+    await fixtures.reduce(async (previous, fixture) => {
+      await previous;
       const typeBase = `/api/v1/me/portfolio/elements/${fixture.type}`;
       const created = await world.clients.userA.post(typeBase, {
         body: { name: fixture.name, content: fixture.content, metadata: fixture.metadata, tags: ['all-types'] },
@@ -68,7 +70,7 @@ describe('/me/portfolio element authoring (write routes enabled)', () => {
       expect(afterEdit.body.tags).toEqual(['edited-all-types']);
       const deleted = await world.clients.userA.delete(`${typeBase}/${fixture.name}`, { ifMatch: edited.etag });
       expect(deleted.status).toBe(200);
-    }
+    }, Promise.resolve());
   });
 
   it('persists guided metadata when reference content is optional', async () => {
@@ -122,7 +124,9 @@ describe('/me/portfolio element authoring (write routes enabled)', () => {
       },
     ] as const;
 
-    for (const fixture of fixtures) {
+    // Preserve fixture order: later ensembles can refer to earlier personas.
+    await fixtures.reduce(async (previous, fixture) => {
+      await previous;
       const typeBase = `/api/v1/me/portfolio/elements/${fixture.type}`;
       const created = await world.clients.userA.post(typeBase, {
         body: {
@@ -145,13 +149,13 @@ describe('/me/portfolio element authoring (write routes enabled)', () => {
 
       const deleted = await world.clients.userA.delete(`${typeBase}/${fixture.name}`, { ifMatch: read.etag });
       expect(deleted.status).toBe(200);
-    }
+    }, Promise.resolve());
   });
 
   it('full CRUD round-trip: create -> read -> validate -> render -> edit -> delete', async () => {
     // create
     const created = await world.clients.userA.post(base, {
-      body: { name: NAME, content: 'You are a helpful e2e test persona.', metadata: {}, tags: ['e2e'] },
+      body: { name: NAME, content: 'You are a helpful e2e test persona.', metadata: { description: 'Console test fixture' }, tags: ['e2e'] },
     });
     expect(created.status).toBe(201);
     expect(created.etag).toBeTruthy();
@@ -206,7 +210,7 @@ describe('/me/portfolio element authoring (write routes enabled)', () => {
     ].join('\n');
 
     const created = await world.clients.userA.post(memBase, {
-      body: { name: memName, content: memContent, metadata: {}, tags: ['e2e'] },
+      body: { name: memName, content: memContent, metadata: { description: 'Console test fixture' }, tags: ['e2e'] },
     });
     expect(created.status).toBe(201);
 
@@ -236,31 +240,42 @@ describe('/me/portfolio element authoring (write routes enabled)', () => {
 
   it('lists every created element (no silently-dropped rows)', async () => {
     const names = ['count-a', 'count-b', 'count-c'];
-    for (const name of names) {
-      const c = await world.clients.userA.post(base, { body: { name, content: `body ${name}`, metadata: {} } });
+    await names.reduce(async (previous, name) => {
+      await previous;
+      const c = await world.clients.userA.post(base, { body: { name, content: `body ${name}`, metadata: { description: 'Console test fixture' } } });
       expect(c.status).toBe(201);
-    }
+    }, Promise.resolve());
     try {
       const list = await world.clients.userA.get('/api/v1/me/portfolio/elements?type=personas');
       expect(list.status).toBe(200);
       const blob = JSON.stringify(list.body);
       for (const name of names) expect(blob).toContain(name);
     } finally {
-      for (const name of names) {
+      await names.reduce(async (previous, name) => {
+        await previous;
         const r = await world.clients.userA.get(`${base}/${name}`);
         if (r.status === 200) await world.clients.userA.delete(`${base}/${name}`, { ifMatch: r.etag });
-      }
+      }, Promise.resolve());
     }
   });
 
   it('rejects create without required content (422)', async () => {
-    const res = await world.clients.userA.post(base, { body: { name: 'bad-element', metadata: {} } });
+    const res = await world.clients.userA.post(base, { body: { name: 'bad-element', metadata: { description: 'Console test fixture' } } });
     expect(res.status).toBe(422);
+  });
+
+  it('refuses create without a description and writes nothing', async () => {
+    const name = 'missing-description-persona';
+    const refused = await world.clients.userA.post(base, {body: {name, content: 'Valid persona instructions.', metadata: {}}});
+    expect(refused.status).toBe(422);
+    expect(refused.body).toMatchObject({issues: expect.arrayContaining([expect.objectContaining({path: 'metadata.description'})])});
+    expect((await world.clients.userA.get(`${base}/${name}`)).status).toBe(404);
   });
 
   it('edit without If-Match is rejected', async () => {
     // seed one to edit
-    await world.clients.userA.post(base, { body: { name: 'precond-persona', content: 'x', metadata: {} } });
+    const created = await world.clients.userA.post(base, { body: { name: 'precond-persona', content: 'Initial persona instructions.', metadata: { description: 'Console test fixture' } } });
+    expect(created.status).toBe(201);
     const res = await world.clients.userA.patch(`${base}/precond-persona`, { body: { content: 'y' } });
     expect([412, 428]).toContain(res.status);
     // cleanup
@@ -270,7 +285,7 @@ describe('/me/portfolio element authoring (write routes enabled)', () => {
 
   it('rejects stale ETags for both update and hard delete', async () => {
     const name = 'stale-etag-persona';
-    const created = await world.clients.userA.post(base, { body: { name, content: 'first', metadata: {} } });
+    const created = await world.clients.userA.post(base, { body: { name, content: 'First persona instructions.', metadata: { description: 'Console test fixture' } } });
     expect(created.status).toBe(201);
     const updated = await world.clients.userA.patch(`${base}/${name}`, {
       body: { content: 'second' },

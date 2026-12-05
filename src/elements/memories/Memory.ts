@@ -1,3 +1,4 @@
+import { initialMemoryEntryTrust } from './memoryEntryAuthoring.js';
 /**
  * Memory Element - Persistent context storage for continuity and learning
  * 
@@ -469,7 +470,7 @@ export class Memory extends BaseElement implements IElement {
       metadata: this.sanitizeMetadata(metadata),
       privacyLevel: this.privacyLevel,
       expiresAt: this.calculateExpiryDate(),
-      trustLevel: TRUST_LEVELS.UNTRUSTED, // Always UNTRUSTED until background validation
+      ...initialMemoryEntryTrust(), // Always UNTRUSTED until background validation
       source: sanitizedSource
     };
 

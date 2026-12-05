@@ -24,6 +24,7 @@ import { sanitizeInput } from '../../security/InputValidator.js';
 import { ContentValidator } from '../../security/contentValidator.js';
 import { SecurityError, ValidationError } from '../../security/errors.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
+import { contentRejectionIssue, markContentRejection } from '../../security/contentRejection.js';
 import { SecureYamlParser } from '../../security/secureYamlParser.js';
 import type { FileOperationsService } from '../../services/FileOperationsService.js';
 import { ElementTransactionScope } from './ElementTransactionScope.js';
@@ -544,9 +545,9 @@ export class ElementPersister<T extends IElement> {
     const validateGatekeeperMetadata = (record: Record<string, unknown> | undefined, sourceLabel: string) => {
       const errors = getGatekeeperAuthoringErrors(record);
       if (errors.length > 0) {
-        throw new Error(
+        throw markContentRejection(new Error(
           `Invalid gatekeeper policy in serialized ${this.host.getElementLabel()} ${sourceLabel}: ${[...new Set(errors)].join('; ')}`,
-        );
+        ), 'gatekeeper');
       }
     };
 
@@ -562,7 +563,7 @@ export class ElementPersister<T extends IElement> {
         : 'strict';
 
       if (yamlContent.length > SECURITY_LIMITS.MAX_YAML_LENGTH) {
-        throw new SecurityError('YAML content exceeds maximum allowed size', 'medium');
+        throw markContentRejection(new SecurityError('YAML content exceeds maximum allowed size', 'medium'));
       }
 
       let frontmatterData: Record<string, unknown>;
@@ -573,7 +574,9 @@ export class ElementPersister<T extends IElement> {
           contentPolicy,
           contentContext,
         });
-      } catch {
+      } catch (error) {
+        const issue = contentRejectionIssue(error);
+        if (!issue) throw error;
         SecurityMonitor.logSecurityEvent({
           type: 'YAML_INJECTION_ATTEMPT',
           severity: 'CRITICAL',
@@ -581,11 +584,11 @@ export class ElementPersister<T extends IElement> {
           details: `Malicious YAML pattern detected in serialized output for ${this.host.getElementLabel()}`,
           metadata: { yamlLength: yamlContent.length },
         });
-        throw new SecurityError(
+        throw markContentRejection(new SecurityError(
           `Serialized ${this.host.getElementLabel()} contains malicious YAML patterns — write blocked. ` +
           `Review the element's metadata and instructions for suspicious anchor/alias patterns.`,
           'critical',
-        );
+        ), issue.path);
       }
 
       validateGatekeeperMetadata(frontmatterData, 'frontmatter');
@@ -594,10 +597,10 @@ export class ElementPersister<T extends IElement> {
 
       const bodyValidation = ContentValidator.validateAndSanitize(bodyContent, { contentContext });
       if (!bodyValidation.isValid && bodyValidation.severity === 'critical') {
-        throw new SecurityError(
+        throw markContentRejection(new SecurityError(
           `Critical security threat detected in serialized body content: ${bodyValidation.detectedPatterns?.join(', ')}`,
           'critical',
-        );
+        ), 'content');
       }
     }
   }

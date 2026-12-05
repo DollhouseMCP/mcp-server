@@ -1,3 +1,4 @@
+import { jest } from '@jest/globals';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 
@@ -379,7 +380,8 @@ describe('AgentManager integration', () => {
     });
 
     it('should reject agent with invalid autonomy configuration', async () => {
-      const result = await manager.create(
+      const save = jest.spyOn(manager, 'save');
+      await expect(manager.create(
         'Invalid-Autonomy-Agent',
         'Agent with invalid autonomy',
         'Instructions',
@@ -392,11 +394,11 @@ describe('AgentManager integration', () => {
             maxAutonomousSteps: -5 // Invalid: must be non-negative
           }
         }
-      );
-
-      // Should fail validation
-      expect(result.success).toBe(false);
-      expect(result.message).toContain('non-negative');
+      )).rejects.toMatchObject({code: 'element_request_invalid', message: expect.stringContaining('non-negative'),
+        issues: expect.arrayContaining([expect.objectContaining({path: expect.any(String), message: expect.stringContaining('non-negative')})])});
+      expect(save).not.toHaveBeenCalled();
+      expect(await manager.findForUpdate('Invalid-Autonomy-Agent')).toBeUndefined();
+      save.mockRestore();
     });
 
     it('should normalize string goal to V2 format', async () => {
@@ -421,8 +423,9 @@ describe('AgentManager integration', () => {
       expect(goal.parameters).toEqual([]);
     });
 
-    it('should sanitize parameter defaults during normalization', async () => {
-      const result = await manager.create(
+    it('should refuse unsafe raw parameter defaults before normalization', async () => {
+      const save = jest.spyOn(manager, 'save');
+      await expect(manager.create(
         'Sanitized-Defaults-Agent',
         'Agent with sanitized defaults',
         'Instructions',
@@ -439,16 +442,12 @@ describe('AgentManager integration', () => {
             ]
           }
         }
-      );
-
-      expect(result.success).toBe(true);
-
-      const loaded = await manager.read('Sanitized-Defaults-Agent');
-      const defaultValue = (loaded!.metadata as any).goal.parameters[0].default;
-
-      // Default should be sanitized (no script tags)
-      expect(defaultValue).not.toContain('<script>');
-      expect(defaultValue).not.toContain('</script>');
+      )).rejects.toMatchObject({code: 'element_request_invalid', issues: expect.arrayContaining([
+        expect.objectContaining({path: 'goal.parameters[0].default'}),
+      ])});
+      expect(save).not.toHaveBeenCalled();
+      expect(await manager.findForUpdate('Sanitized-Defaults-Agent')).toBeUndefined();
+      save.mockRestore();
     });
   });
 

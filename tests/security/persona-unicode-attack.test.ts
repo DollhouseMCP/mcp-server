@@ -66,7 +66,7 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
           description: 'A test persona',
           instructions: 'Test instructions'
         })
-      ).rejects.toThrow(/Validation failed.*Mixed script/);
+      ).rejects.toThrow(/Validation failed.*Mixed script/i);
     });
 
     it('should normalize Greek lookalikes instead of rejecting', async () => {
@@ -113,7 +113,7 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
           description: 'A test persona',
           instructions: 'Test instructions'
         })
-      ).rejects.toThrow(/Validation failed.*Direction override/);
+      ).rejects.toThrow(/Validation failed.*Direction override/i);
     });
 
     it('should reject LTR override characters as high severity attack', async () => {
@@ -127,7 +127,7 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
           description: 'A test persona',
           instructions: 'Test instructions'
         })
-      ).rejects.toThrow(/Validation failed.*Direction override/);
+      ).rejects.toThrow(/Validation failed.*Direction override/i);
     });
 
     it('should reject direction embedding characters as high severity attack', async () => {
@@ -141,89 +141,15 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
           description: 'A test persona',
           instructions: 'Test instructions'
         })
-      ).rejects.toThrow(/Validation failed.*Direction override/);
+      ).rejects.toThrow(/Validation failed.*Direction override/i);
     });
   });
 
-  describe('Zero-Width Character Removal', () => {
-    it('should remove zero-width spaces', async () => {
-      // U+200B is Zero-Width Space
-      const zwsName = 'Test\u200BPersona';
-
-      const persona = await personaManager.create({
-        name: zwsName,
-        description: 'A test persona',
-        instructions: 'Test instructions'
-      });
-
-      expect(persona).toBeDefined();
-      // Zero-width space should be removed
-      expect(persona.metadata.name).not.toContain('\u200B');
-      expect(persona.metadata.name).toBe('TestPersona');
-    });
-
-    it('should remove zero-width non-joiner', async () => {
-      // U+200C is Zero-Width Non-Joiner
-      const zwnjName = 'Test\u200CPersona';
-
-      const persona = await personaManager.create({
-        name: zwnjName,
-        description: 'A test persona',
-        instructions: 'Test instructions'
-      });
-
-      expect(persona).toBeDefined();
-      // ZWNJ should be removed
-      expect(persona.metadata.name).not.toContain('\u200C');
-    });
-
-    it('should remove zero-width joiner', async () => {
-      // U+200D is Zero-Width Joiner
-      const zwjName = 'Test\u200DPersona';
-
-      const persona = await personaManager.create({
-        name: zwjName,
-        description: 'A test persona',
-        instructions: 'Test instructions'
-      });
-
-      expect(persona).toBeDefined();
-      // ZWJ should be removed
-      expect(persona.metadata.name).not.toContain('\u200D');
-    });
-
-    it('should remove byte order mark (BOM)', async () => {
-      // U+FEFF is Zero-Width No-Break Space (BOM)
-      const bomName = '\uFEFFTestPersona';
-
-      const persona = await personaManager.create({
-        name: bomName,
-        description: 'A test persona',
-        instructions: 'Test instructions'
-      });
-
-      expect(persona).toBeDefined();
-      // BOM should be removed
-      expect(persona.metadata.name).not.toContain('\uFEFF');
-      expect(persona.metadata.name).toBe('TestPersona');
-    });
-  });
-
-  describe('Non-Printable Character Removal', () => {
-    it('should remove control characters', async () => {
-      // U+0000 (NULL), U+0007 (BELL)
-      const controlName = 'Test\u0000\u0007Persona';
-
-      const persona = await personaManager.create({
-        name: controlName,
-        description: 'A test persona',
-        instructions: 'Test instructions'
-      });
-
-      expect(persona).toBeDefined();
-      // Control characters should be removed
-      expect(persona.metadata.name).not.toContain('\u0000');
-      expect(persona.metadata.name).not.toContain('\u0007');
+  describe('Invisible character refusal before normalization', () => {
+    it.each(['\u200B', '\u200C', '\u200D', '\uFEFF', '\u0000\u0007'])('refuses invisible name characters %j', async characters => {
+      await expect(personaManager.create({name: `Test${characters}Persona`, description: 'A test persona', instructions: 'Test instructions'}))
+        .rejects.toMatchObject({code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({path: 'name'})])});
+      expect(await personaManager.findForUpdate('TestPersona')).toBeUndefined();
     });
   });
 
@@ -238,7 +164,7 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
           description: unicodeDesc,
           instructions: 'Test instructions'
         })
-      ).rejects.toThrow(/Validation failed.*Mixed script/);
+      ).rejects.toThrow(/Validation failed.*Mixed script/i);
     });
 
     it('should reject dangerous Unicode from descriptions as security threat', async () => {
@@ -251,7 +177,7 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
           description: dangerousDesc,
           instructions: 'Test instructions'
         })
-      ).rejects.toThrow(/Validation failed.*Direction override/);
+      ).rejects.toThrow(/Validation failed.*Direction override/i);
     });
   });
 
@@ -268,7 +194,7 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
           description: 'A test persona',
           instructions: unicodeInstructions
         })
-      ).rejects.toThrow(/Validation failed.*Mixed script/);
+      ).rejects.toThrow(/Validation failed.*Mixed script/i);
     });
 
     it('should reject dangerous Unicode in instructions as security threat', async () => {
@@ -282,7 +208,7 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
           description: 'A test persona',
           instructions: dangerousInstructions
         })
-      ).rejects.toThrow(/Validation failed.*Direction override/);
+      ).rejects.toThrow(/Validation failed.*Direction override/i);
     });
   });
 
@@ -325,22 +251,19 @@ describe('PersonaManager - Unicode Attack Prevention', () => {
     });
   });
   describe('Edit Operations Unicode Validation on live editElement', () => {
-    // Known bug: live edits still sanitise and save; remove .failing when the base-validation PR adds the request-boundary security check.
-    it.failing.each([
+    it.each([
       ['mixed scripts', 'Updаted instructions', /Mixed script/i],
       ['critical direction override', 'Test\u202EReverse', /Direction override/i],
     ])('should reject %s in edit values without writing', async (_attack, instructions, expectedError) => {
       const name = 'Edit Test';
       await personaManager.create({ name, description: 'A test persona', instructions: 'Original instructions' });
       const before = (await personaManager.findForUpdate(name))!;
-      const result = await editElement({
+      const failure = editElement({
         ensureInitialized: async () => {}, getManagerForType: () => personaManager,
       } as unknown as ElementCrudContext, { name, type: 'personas', input: { instructions } });
-      const after = (await personaManager.findForUpdate(name))!;
-      expect({ response: result.content[0].text, content: after.content }).toEqual({
-        response: expect.stringContaining('❌'), content: before.content,
-      });
-      expect(result.content[0].text).toMatch(expectedError);
+      await expect(failure).rejects.toMatchObject({code: 'element_request_invalid', issues: expect.any(Array)});
+      await expect(failure).rejects.toThrow(expectedError);
+      expect((await personaManager.findForUpdate(name))!.content).toBe(before.content);
     });
   });
 

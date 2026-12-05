@@ -202,7 +202,13 @@ export class EntitlementEnforcer {
     };
   }
 
-  async check(input: EntitlementCheckInput): Promise<EntitlementDecision> {
+  /**
+   * Decisions that never need a billing lookup: deterministic Gatekeeper
+   * evaluations, disabled billing, and reads/exports/deletes (always allowed in
+   * every billing state). Returns `null` when the operation is a metered write
+   * that needs the principal's entitlements.
+   */
+  private evaluateWithoutAccess(input: EntitlementCheckInput): EntitlementAllowDecision | null {
     if (input.operation === 'deterministic_gatekeeper' || input.resource === 'deterministic_gatekeeper') {
       return {
         allowed: true,
@@ -219,12 +225,48 @@ export class EntitlementEnforcer {
       };
     }
 
-    let access: RuntimeAccess;
-    try {
-      access = await this.reader.read(input.principal);
-    } catch {
-      access = unavailableAccess();
+    if (input.operation === 'read' || input.operation === 'export') {
+      return {
+        allowed: true,
+        reason: 'read_export_always_allowed',
+        gatekeeper: DETERMINISTIC_GATEKEEPER,
+      };
     }
+
+    if (input.operation === 'delete') {
+      return {
+        allowed: true,
+        reason: 'delete_always_allowed',
+        gatekeeper: DETERMINISTIC_GATEKEEPER,
+      };
+    }
+
+    return null;
+  }
+
+  /** Read the principal's runtime access; any reader failure fails closed as `unavailable`. */
+  async readAccess(principal: Principal): Promise<RuntimeAccess> {
+    try {
+      return await this.reader.read(principal);
+    } catch {
+      return unavailableAccess();
+    }
+  }
+
+  async check(input: EntitlementCheckInput): Promise<EntitlementDecision> {
+    const withoutAccess = this.evaluateWithoutAccess(input);
+    if (withoutAccess) return withoutAccess;
+    return this.evaluateWithAccess(input, await this.readAccess(input.principal));
+  }
+
+  /**
+   * Evaluate a check against an already-read `RuntimeAccess`. Lets a caller
+   * resolve entitlements before it holds a database connection and still run
+   * the quota decision later, inside its transaction.
+   */
+  async evaluateWithAccess(input: EntitlementCheckInput, access: RuntimeAccess): Promise<EntitlementDecision> {
+    const withoutAccess = this.evaluateWithoutAccess(input);
+    if (withoutAccess) return withoutAccess;
 
     if (access.status === 'local' || access.limits === 'unlimited') {
       return {
@@ -236,24 +278,6 @@ export class EntitlementEnforcer {
     }
 
     const limits = access.limits;
-
-    if (input.operation === 'read' || input.operation === 'export') {
-      return {
-        allowed: true,
-        reason: 'read_export_always_allowed',
-        gatekeeper: DETERMINISTIC_GATEKEEPER,
-        access,
-      };
-    }
-
-    if (input.operation === 'delete') {
-      return {
-        allowed: true,
-        reason: 'delete_always_allowed',
-        gatekeeper: DETERMINISTIC_GATEKEEPER,
-        access,
-      };
-    }
 
     const defaultResource: QuotaResource = input.resource ?? input.quotas?.[0]?.resource ?? 'module_access';
 
@@ -470,7 +494,10 @@ export class EntitlementEnforcer {
     for (const quota of quotas) {
       const limit = limitForResource(limits, quota.resource);
       const projected = projectedUsage(quota);
-      if (projected > limit) {
+      // Only a write that grows usage can be refused. Flat and usage-reducing
+      // writes stay allowed so a downgraded, expired-trial, or otherwise
+      // over-limit account can always edit its way back under the limit.
+      if (quota.delta !== undefined && quota.delta > 0 && projected > limit) {
         return { resource: quota.resource, limit, current: quota.current };
       }
     }

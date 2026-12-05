@@ -6,6 +6,7 @@ import {
 } from './ConsoleStoreValidation.js';
 import type {
   ConsoleSessionElevation,
+  ConsoleSessionReauthProof,
   ConsoleSessionRecord,
   ConsoleSessionTouch,
   IConsoleSessionStore,
@@ -84,6 +85,17 @@ export class InMemoryConsoleSessionStore implements IConsoleSessionStore {
     const updated = { ...record, grantedCapabilities, elevation };
     validateConsoleSessionRecord(updated);
     this.sessions.set(hashKey(idHash), cloneConsoleSession(updated));
+    return true;
+  }
+
+  async setReauthProof(idHash: Buffer, proof: ConsoleSessionReauthProof, at: Date = new Date()): Promise<boolean> {
+    const record = await this.findActiveByIdHash(idHash, at);
+    if (!record || proof.authTime > at || proof.acr.trim() === '') return false;
+    // Capabilities and elevation are deliberately left untouched: this marker carries no authority.
+    this.sessions.set(hashKey(idHash), cloneConsoleSession({
+      ...record,
+      reauthProof: { acr: proof.acr, amr: [...proof.amr], authTime: new Date(proof.authTime) },
+    }));
     return true;
   }
 

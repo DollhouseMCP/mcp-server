@@ -980,7 +980,7 @@ async function handleImportElement(
     content: elementData.content as string | undefined,
     instructions: elementData.instructions as string | undefined,
     metadata: elementData.metadata as Record<string, unknown> | undefined,
-  });
+  }, 'typed');
 }
 
 function applyOperationNormalizer(
@@ -1016,6 +1016,10 @@ function applyOperationNormalizer(
 // ============================================================================
 // Main Dispatcher
 // ============================================================================
+
+function requestErrorFormatArgs(operation: string, args: unknown[]): unknown[] {
+  return ['create_element', 'edit_element', 'upgrade_element'].includes(operation) ? [...args, 'typed'] : args;
+}
 
 /**
  * SchemaDispatcher - Dispatch operations using schema definitions
@@ -1124,7 +1128,7 @@ export class SchemaDispatcher {
 
     // Call the handler method
     // Note: Field selection is applied at MCPAQLHandler level (Issue #202)
-    return method(...args);
+    return method(...requestErrorFormatArgs(operation, args));
   }
 }
 

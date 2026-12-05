@@ -462,6 +462,42 @@ const envSchema = z.object({
    */
   DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED: envBool(false),
   /**
+   * Enables hosted billing routes (`/api/v1/me/billing*`), Stripe webhook ingestion
+   * (`POST /webhooks/stripe`), and hosted tier quota / per-module entitlement enforcement on
+   * mutating writes. Defaults off so local/self-hosted deployments never mount billing
+   * endpoints or meter anything unless operators explicitly opt in. Local open-source AGPL
+   * mode is never metered, gated, or locked regardless of this flag, and deterministic
+   * Gatekeeper permission evaluations are always unlimited (0 credits).
+   */
+  DOLLHOUSE_BILLING_ENABLED: envBool(false),
+  /** Stripe secret API key (`sk_test_...` / `sk_live_...`) for Checkout, Portal, and subscription verification. */
+  DOLLHOUSE_STRIPE_SECRET_KEY: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Stripe webhook signing secret (`whsec_...`) required by `POST /webhooks/stripe`. Fails closed (503) when absent. */
+  DOLLHOUSE_STRIPE_WEBHOOK_SECRET: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Optional Stripe Billing Portal configuration ID (`bpc_...`). */
+  DOLLHOUSE_STRIPE_PORTAL_CONFIGURATION_ID: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Optional JSON map from `tier:interval[:modules]` keys to Stripe Price IDs (`price_...`). */
+  DOLLHOUSE_STRIPE_PRICE_MAP: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Optional JSON override for the billing PlanCatalog limits and currency. */
+  DOLLHOUSE_BILLING_PLAN_CATALOG: z.string().trim().optional()
+    .transform(v => (v && v.length > 0) ? v : undefined),
+  /**
+   * Polling interval (in milliseconds) for the background `BillingCleanup` worker
+   * that drains `billing_cleanup_jobs` (post-deletion Stripe cancellations and customer
+   * erasures). Defaults to 60_000 ms; 0 disables scheduled execution. Minimum nonzero
+   * interval is 1000 ms.
+   */
+  DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS: z.coerce.number().int().min(0).max(MAX_TIMER_DELAY_MS)
+    .refine(
+      value => value === 0 || value >= 1000,
+      'DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS: 0 disables scheduled billing cleanup; minimum nonzero interval is 1000 ms',
+    )
+    .default(60_000),
+  /**
    * Enables the sign-in allowlist admin routes (/api/v1/admin/accounts/allowlist*)
    * on the replacement console. Defaults on: the console is the operator surface
    * for managing the sign-in allowlist, and the routes are admin-capability +
@@ -865,20 +901,14 @@ const envSchema = z.object({
   DOLLHOUSE_TOKEN_SECRET: z.string().min(32).optional(),
 
   // ============================================================================
-  // Hosted Billing & Entitlement Enforcement Configuration (Issue #3382)
+  // Hosted Billing Entitlement Enforcement Configuration (Issue #3382)
+  // `DOLLHOUSE_BILLING_ENABLED` is declared once, with the other billing settings above.
   // ============================================================================
   /**
-   * Enable hosted tier quota and per-module entitlement enforcement on mutating
-   * writes. Defaults to false (pass-through). Local open-source AGPL mode is
-   * never metered, gated, or locked regardless of this flag, and deterministic
-   * Gatekeeper permission evaluations are always unlimited (0 credits).
-   */
-  DOLLHOUSE_BILLING_ENABLED: envBool(false),
-  /**
    * Billing & Plan portal URL returned in structured entitlement upgrade and
-   * grace-period error payloads.
+   * grace-period error payloads. Defaults to the web console's billing tab.
    */
-  DOLLHOUSE_BILLING_PORTAL_URL: z.string().trim().min(1).default('/billing'),
+  DOLLHOUSE_BILLING_PORTAL_URL: z.string().trim().min(1).default('/ui?tab=billing'),
 });
 
 /**

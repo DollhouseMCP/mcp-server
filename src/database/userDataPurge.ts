@@ -260,23 +260,44 @@ export function collectDeletionIdentity(
   };
 }
 
+/** Options controlling non-cascade identity cleanup behavior. */
+export interface PurgeNonCascadeUserIdentityOptions {
+  /**
+   * Whether to retain/append revoked `account_allowlist_entries` deny tombstones
+   * for the deleted user's plaintext `email`, `github_id`, and `github_username`.
+   *
+   * - `true` (default): admin account deletion / bans — revokes active allowlist
+   *   rows and appends a deny tombstone so sign-in cannot recreate the account
+   *   without explicit admin re-approval.
+   * - `false`: self-serve account deletion (GDPR Art. 17 right to erasure) —
+   *   deletes matching `account_allowlist_entries` rows and writes zero plaintext
+   *   PII deny tombstones.
+   */
+  readonly createAllowlistDenyTombstone?: boolean;
+}
+
 /**
  * Purge the account's personal data from tables that have NO foreign key to `users` and are
  * therefore reached by neither the hard-delete cascade nor {@link purgeUserScopedData}. Called
  * on BOTH deletion paths. `auth_kv` holds the OIDC grants/tokens (email/profile in the payload,
  * keyed by the subject as `accountId`); `auth_identity_events` is the account's own auth-event
  * log; `auth_allowlist` is the legacy pre-approval entry (a direct identifier + re-onboarding
- * vector). Matching active `account_allowlist_entries` are revoked, not deleted, so the current
- * sign-in authority cannot recreate the account while its administrative history remains intact.
- * `security_audit_events` is intentionally NOT purged here — it is the operator security-audit
- * sink and is retained (see docs).
+ * vector). When `createAllowlistDenyTombstone` is `true` (default, for admin deletion/bans),
+ * matching active `account_allowlist_entries` are revoked and deny tombstones are appended so
+ * the current sign-in authority cannot recreate the account while its administrative history
+ * remains intact. When `createAllowlistDenyTombstone` is `false` (self-serve GDPR Art. 17
+ * erasure), matching `account_allowlist_entries` rows are deleted and NO plaintext PII
+ * tombstones are written. `security_audit_events` is intentionally NOT purged here — it is the
+ * operator security-audit sink and is retained (see docs).
  */
 export async function purgeNonCascadeUserIdentity(
   tx: DrizzleTx,
   identity: DeletionIdentity,
   revokedByUserId: string,
   revokedAt: Date,
+  options: PurgeNonCascadeUserIdentityOptions = {},
 ): Promise<void> {
+  const createAllowlistDenyTombstone = options.createAllowlistDenyTombstone ?? true;
   await lockAuthPrincipalsWithTx(tx, identity.subs);
   const tombstones = identity.accountAllowlistIdentities;
   await lockAuthAllowlistIdentitiesWithTx(tx, tombstones);
@@ -326,29 +347,35 @@ export async function purgeNonCascadeUserIdentity(
     eq(accountAllowlistEntries.normalizedValue, entry.normalizedValue),
   ));
   if (accountAllowlistMatches.length > 0) {
-    await tx.update(accountAllowlistEntries).set({
-      revokedByUserId,
-      revokedAt,
-      authorityOrder: sql`nextval('account_allowlist_authority_order_seq')`,
-    }).where(and(
-      isNull(accountAllowlistEntries.revokedAt),
-      or(...accountAllowlistMatches),
-    ));
-
-    // Always append a fresh revoked row. Historical revoked rows are
-    // intentionally non-unique. The shared identity lock above makes this
-    // tombstone and a concurrent explicit re-add commit in authority order.
-    if (tombstones.length > 0) {
-      await tx.insert(accountAllowlistEntries).values(tombstones.map(entry => ({
-        kind: entry.kind,
-        normalizedValue: entry.normalizedValue,
-        displayValue: entry.normalizedValue,
-        note: 'Deny tombstone created by account deletion',
-        createdByUserId: revokedByUserId,
-        createdAt: revokedAt,
+    if (createAllowlistDenyTombstone) {
+      await tx.update(accountAllowlistEntries).set({
         revokedByUserId,
         revokedAt,
-      })));
+        authorityOrder: sql`nextval('account_allowlist_authority_order_seq')`,
+      }).where(and(
+        isNull(accountAllowlistEntries.revokedAt),
+        or(...accountAllowlistMatches),
+      ));
+
+      // Always append a fresh revoked row. Historical revoked rows are
+      // intentionally non-unique. The shared identity lock above makes this
+      // tombstone and a concurrent explicit re-add commit in authority order.
+      if (tombstones.length > 0) {
+        await tx.insert(accountAllowlistEntries).values(tombstones.map(entry => ({
+          kind: entry.kind,
+          normalizedValue: entry.normalizedValue,
+          displayValue: entry.normalizedValue,
+          note: 'Deny tombstone created by account deletion',
+          createdByUserId: revokedByUserId,
+          createdAt: revokedAt,
+          revokedByUserId,
+          revokedAt,
+        })));
+      }
+    } else {
+      // Self-serve GDPR Art. 17 erasure: remove matching allowlist rows rather
+      // than retaining or appending plaintext PII deny tombstones.
+      await tx.delete(accountAllowlistEntries).where(or(...accountAllowlistMatches));
     }
   }
 }

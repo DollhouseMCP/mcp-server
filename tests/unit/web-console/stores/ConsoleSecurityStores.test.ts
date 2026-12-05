@@ -2283,6 +2283,7 @@ describe('InMemoryRuntimeSessionControlStore', () => {
       },
     });
     await expect(store.listPresenceByUser(USER_ID, { now: FIVE_MINUTES })).resolves.toHaveLength(1);
+    await expect(store.countActivePresenceByUser(USER_ID, FIVE_MINUTES)).resolves.toBe(1);
     expect((await store.listOperationalPresence({ now: FIVE_MINUTES })).items).toHaveLength(1);
     await expect(store.findPresence(RUNTIME_SESSION_ID, THIRTY_MINUTES)).resolves.toBeNull();
     await expect(store.findPresence(RUNTIME_SESSION_ID, ONE_HOUR)).resolves.toBeNull();
@@ -2298,6 +2299,7 @@ describe('InMemoryRuntimeSessionControlStore', () => {
       leaseUntil: ONE_HOUR,
     })).resolves.toEqual({ kind: 'lost', reason: 'closing' });
     await expect(store.listPresenceByUser(USER_ID, { now: FIVE_MINUTES })).resolves.toEqual([]);
+    await expect(store.countActivePresenceByUser(USER_ID, FIVE_MINUTES)).resolves.toBe(0);
     await expect(store.sweepStalePresence(ONE_HOUR)).resolves.toBe(1);
     await expect(store.heartbeatPresence({
       sessionId: RUNTIME_SESSION_ID,
@@ -2307,6 +2309,80 @@ describe('InMemoryRuntimeSessionControlStore', () => {
       errorCount: 1,
       leaseUntil: new Date(ONE_HOUR.getTime() + 1_000),
     })).resolves.toEqual({ kind: 'lost', reason: 'missing' });
+  });
+
+  it('counts active runtime presence without truncating at list limits', async () => {
+    const store = new InMemoryRuntimeSessionControlStore();
+    for (let i = 0; i < 2_000; i += 1) {
+      await store.registerPresence({
+        sessionId: `bulk-session-${i}`,
+        userId: USER_ID,
+        accountCorrelationId: ACCOUNT_CORRELATION_ID,
+        replicaId: 'replica-a',
+        transport: RUNTIME_TRANSPORT,
+        startedAt: NOW,
+        lastActiveAt: NOW,
+        leaseUntil: THIRTY_MINUTES,
+      });
+    }
+    await store.registerPresence({
+      sessionId: 'bulk-expired',
+      userId: USER_ID,
+      accountCorrelationId: ACCOUNT_CORRELATION_ID,
+      replicaId: 'replica-a',
+      transport: RUNTIME_TRANSPORT,
+      startedAt: NOW,
+      lastActiveAt: NOW,
+      leaseUntil: FIVE_MINUTES,
+    });
+    await store.registerPresence({
+      sessionId: 'bulk-closing',
+      userId: USER_ID,
+      accountCorrelationId: ACCOUNT_CORRELATION_ID,
+      replicaId: 'replica-a',
+      transport: RUNTIME_TRANSPORT,
+      startedAt: NOW,
+      lastActiveAt: NOW,
+      leaseUntil: THIRTY_MINUTES,
+    });
+    await store.markPresenceClosing('bulk-closing', FOUR_MINUTES);
+    await expect(store.listPresenceByUser(USER_ID, { now: FIVE_MINUTES })).resolves.toHaveLength(100);
+    await expect(store.countActivePresenceByUser(USER_ID, FIVE_MINUTES)).resolves.toBe(2_000);
+  });
+
+  it('excludes closed presence rows (closedAt !== null) from countActivePresenceByUser even when lease is still unexpired', async () => {
+    const store = new InMemoryRuntimeSessionControlStore();
+    await store.registerPresence({
+      sessionId: 'active-open-session',
+      userId: USER_ID,
+      accountCorrelationId: ACCOUNT_CORRELATION_ID,
+      replicaId: 'replica-a',
+      transport: RUNTIME_TRANSPORT,
+      startedAt: NOW,
+      lastActiveAt: NOW,
+      leaseUntil: ONE_HOUR,
+    });
+    await store.registerPresence({
+      sessionId: 'closed-future-lease-session',
+      userId: USER_ID,
+      accountCorrelationId: ACCOUNT_CORRELATION_ID,
+      replicaId: 'replica-a',
+      transport: RUNTIME_TRANSPORT,
+      startedAt: NOW,
+      lastActiveAt: NOW,
+      leaseUntil: ONE_HOUR,
+    });
+    await store.markPresenceClosing('closed-future-lease-session', FOUR_MINUTES);
+
+    // Even if a presence row has status='active' with closedAt set, closedAt !== null must exclude it.
+    const internalPresence = (store as unknown as {
+      presence: Map<string, { status: string; closedAt: Date | null }>;
+    }).presence;
+    const staleStatusRow = internalPresence.get('closed-future-lease-session')!;
+    staleStatusRow.status = 'active';
+    staleStatusRow.closedAt = FOUR_MINUTES;
+
+    await expect(store.countActivePresenceByUser(USER_ID, FIVE_MINUTES)).resolves.toBe(1);
   });
 
   it('uses last registration wins semantics and hides mixed invisible runtime presence rows', async () => {

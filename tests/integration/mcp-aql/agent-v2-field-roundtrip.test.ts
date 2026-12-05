@@ -403,12 +403,10 @@ describe('Agent V2 field round-trip (Issue #722)', () => {
       },
     });
 
-    // createElement returns {content, isError: true} which MCPAQLHandler wraps as success.
-    // The error is surfaced via isError flag and the text content.
-    const data = result.data as any;
-    expect(data?.isError).toBe(true);
-    const text = data?.content?.[0]?.text ?? '';
-    expect(text).toMatch(/yolo|risk.?tolerance|explode|onStepLimitReached/i);
+    expect(result).toMatchObject({success: false, code: 'element_request_invalid',
+      issues: expect.arrayContaining([expect.objectContaining({path: expect.any(String), message: expect.stringMatching(/yolo|risk.?tolerance|explode|onStepLimitReached/i)})])});
+    if (result.success) throw new Error('Invalid enum create unexpectedly succeeded');
+    expect(result.error).toMatch(/yolo|risk.?tolerance|explode|onStepLimitReached/i);
   });
 
   it('should normalize snake_case V2 fields and create successfully via MCP pipeline', async () => {
