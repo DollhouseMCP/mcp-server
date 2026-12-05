@@ -137,18 +137,20 @@ export async function readPortfolioExportElements(
   let aborted = false;
 
   const worker = async (): Promise<void> => {
-    while (!aborted && nextIndex < summaries.length) {
-      const index = nextIndex++;
-      const outcome = await readElement(store, userId, summaries[index]);
-      if (outcome.kind === 'ok') {
-        totalBytes += estimatePortfolioExportElementBytes(outcome.detail);
-        if (totalBytes > limits.maxBytes) {
-          aborted = true;
-          throw new PortfolioExportTooLargeError(limits.maxBytes);
-        }
-      }
-      slots[index] = outcome;
+    if (aborted || nextIndex >= summaries.length) {
+      return;
     }
+    const index = nextIndex++;
+    const outcome = await readElement(store, userId, summaries[index]);
+    if (outcome.kind === 'ok') {
+      totalBytes += estimatePortfolioExportElementBytes(outcome.detail);
+      if (totalBytes > limits.maxBytes) {
+        aborted = true;
+        throw new PortfolioExportTooLargeError(limits.maxBytes);
+      }
+    }
+    slots[index] = outcome;
+    return worker();
   };
 
   const poolSize = Math.max(1, Math.min(limits.concurrency, summaries.length));

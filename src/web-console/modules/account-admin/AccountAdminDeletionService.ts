@@ -469,11 +469,7 @@ export class AccountAdminDeletionService {
         error: error instanceof Error ? error.message : String(error),
       });
     };
-    try {
-      void drain().catch(report);
-    } catch (error) {
-      report(error);
-    }
+    void Promise.resolve().then(() => drain()).catch(report);
   }
 
   private memoryDeletionAuditResult(cause: unknown): ConsoleAdminAuditResult {
