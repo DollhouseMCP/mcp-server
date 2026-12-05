@@ -1,14 +1,15 @@
-import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { eq } from 'drizzle-orm';
-import type { DatabaseInstance } from '../../database/connection.js';
-import { withUserContext } from '../../database/rls.js';
-import { elements, elementTags } from '../../database/schema/elements.js';
 import { PackageResourceLocator } from '../../paths/PackageResourceLocator.js';
 import { FrontmatterParser } from '../../storage/FrontmatterParser.js';
-import { canonicalElementName } from '../../storage/ElementNameKeys.js';
 import { logger } from '../../utils/logger.js';
+
+import { visitSequentially } from '../../utils/visitSequentially.js';
+import {
+  PortfolioElementAlreadyExistsError,
+  type ConsolePortfolioElementCreateInput,
+  type IPortfolioElementStore,
+} from '../stores/IPortfolioElementStore.js';
 
 const FRONTMATTER_REGEX = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/;
 
@@ -36,132 +37,94 @@ export interface StarterPortfolioProvisionResult {
   readonly skippedExisting: boolean;
 }
 
-export interface IStarterPortfolioProvisioner {
-  provisionForUser(userId: string): Promise<StarterPortfolioProvisionResult>;
+interface StarterPortfolioProgress {
+  readonly resume: boolean;
+  readonly recordStarted: () => Promise<void>;
 }
 
-export interface PostgresStarterPortfolioProvisionerOptions {
-  readonly db: DatabaseInstance;
+export interface IStarterPortfolioProvisioner {
+  provisionForUser(userId: string, progress?: StarterPortfolioProgress): Promise<StarterPortfolioProvisionResult>;
+}
+
+export interface PortfolioStoreStarterPortfolioProvisionerOptions {
+  readonly portfolioStore: IPortfolioElementStore;
+  readonly withUserContext?: <T>(userId: string, work: () => Promise<T>) => Promise<T>;
   readonly loadStarterElements?: () => Promise<readonly StarterElementContent[]>;
   readonly specs?: readonly StarterElementSpec[];
   readonly resourceLocator?: Pick<PackageResourceLocator, 'locate' | 'getPackageRoot'>;
+  readonly now?: () => Date;
 }
 
-/**
- * Provisions a curated set of starter portfolio elements for a newly signed-up
- * user inside an RLS-scoped transaction (`withUserContext(db, userId, ...)`).
- *
- * Idempotent: if the user already has any elements, starter seeding is skipped
- * so returning users and retries never receive duplicates or overwritten edits.
- */
-export class PostgresStarterPortfolioProvisioner implements IStarterPortfolioProvisioner {
-  private readonly db: DatabaseInstance;
+/** Seeds an empty portfolio through the same authoring path as the console. */
+export class PortfolioStoreStarterPortfolioProvisioner implements IStarterPortfolioProvisioner {
   private readonly loadStarterElements: () => Promise<readonly StarterElementContent[]>;
+  private readonly now: () => Date;
 
-  constructor(options: PostgresStarterPortfolioProvisionerOptions) {
-    this.db = options.db;
-    const specs = options.specs ?? DEFAULT_STARTER_ELEMENT_SPECS;
-    const locator = options.resourceLocator ?? new PackageResourceLocator();
-    this.loadStarterElements = options.loadStarterElements ?? (() => loadBundledStarterElements(specs, locator));
+  constructor(private readonly options: PortfolioStoreStarterPortfolioProvisionerOptions) {
+    this.loadStarterElements = options.loadStarterElements
+      ?? (() => loadBundledStarterElements(options.specs, options.resourceLocator));
+    this.now = options.now ?? (() => new Date());
   }
 
-  async provisionForUser(userId: string): Promise<StarterPortfolioProvisionResult> {
-    const starterElements = await this.loadStarterElements();
-    if (starterElements.length === 0) {
-      return { provisionedCount: 0, skippedExisting: false };
+  async provisionForUser(userId: string, progress?: StarterPortfolioProgress): Promise<StarterPortfolioProvisionResult> {
+    const items = await this.loadStarterElements();
+    if (items.length === 0) return { provisionedCount: 0, skippedExisting: false };
+
+    const work = () => this.seedPortfolio(userId, items, progress);
+    return this.options.withUserContext ? this.options.withUserContext(userId, work) : work();
+  }
+
+  private async seedPortfolio(
+    userId: string,
+    items: readonly StarterElementContent[],
+    progress?: StarterPortfolioProgress,
+  ): Promise<StarterPortfolioProvisionResult> {
+    const { portfolioStore } = this.options;
+    const store = portfolioStore.bindForOperation ? await portfolioStore.bindForOperation(userId) : portfolioStore;
+    const existing = await store.listByUser(userId);
+    if (!progress?.resume && existing.items.length > 0) {
+      return { provisionedCount: 0, skippedExisting: true };
     }
+    if (!existing.complete) throw new Error('Could not list the starter portfolio');
 
-    // All writes execute inside withUserContext(db, userId, ...) so PostgreSQL
-    // Row-Level Security isolates every row strictly to the new user's tenant.
-    return withUserContext(this.db, userId, async (tx) => {
-      const existing = await tx
-        .select({ id: elements.id })
-        .from(elements)
-        .where(eq(elements.userId, userId))
-        .limit(1);
+    const now = this.now();
+    const creates = items.map(item => starterCreateInput(userId, item, now));
+    if (!progress?.resume) await progress?.recordStarted();
 
-      if (existing.length > 0) {
-        return { provisionedCount: 0, skippedExisting: true };
-      }
-
-      const provisionedCount = await provisionStarterElementsSequentially(
-        tx,
-        userId,
-        starterElements,
-      );
-
-      return { provisionedCount, skippedExisting: false };
+    let provisionedCount = 0;
+    await visitSequentially(creates.values(), async input => {
+      if (await createStarterElement(store, input)) provisionedCount += 1;
     });
+
+    store.assertOperationBinding?.();
+    return { provisionedCount, skippedExisting: false };
   }
 }
 
-type UserContextTx = Parameters<Parameters<typeof withUserContext>[2]>[0];
-
-async function provisionStarterElementsSequentially(
-  tx: UserContextTx,
-  userId: string,
-  starterElements: readonly StarterElementContent[],
-  index = 0,
-  provisionedCount = 0,
-): Promise<number> {
-  if (index >= starterElements.length) {
-    return provisionedCount;
-  }
-  const inserted = await provisionSingleStarterElement(tx, userId, starterElements[index]);
-  return provisionStarterElementsSequentially(
-    tx,
-    userId,
-    starterElements,
-    index + 1,
-    provisionedCount + (inserted ? 1 : 0),
-  );
-}
-
-async function provisionSingleStarterElement(
-  tx: UserContextTx,
-  userId: string,
-  item: StarterElementContent,
-): Promise<boolean> {
+function starterCreateInput(userId: string, item: StarterElementContent, now: Date): ConsolePortfolioElementCreateInput {
   const frontmatter = FrontmatterParser.extractMetadata(item.rawContent, item.elementType);
-  const elementName = canonicalElementName(item.name || frontmatter.name);
-  const contentHash = createHash('sha256').update(item.rawContent, 'utf8').digest('hex');
-  const byteSize = Buffer.byteLength(item.rawContent, 'utf8');
-  const bodyContent = extractBodyContent(item.rawContent);
+  const { name, tags, ...metadata } = frontmatter;
+  return {
+    userId,
+    writeIntent: 'authoring',
+    type: item.elementType,
+    name: item.name,
+    displayName: name,
+    metadata,
+    content: item.rawContent.replace(FRONTMATTER_REGEX, '').trim(),
+    tags: [...new Set(tags)],
+    now,
+  };
+}
 
-  const inserted = await tx
-    .insert(elements)
-    .values({
-      userId,
-      rawContent: item.rawContent,
-      bodyContent,
-      contentHash,
-      byteSize,
-      elementType: item.elementType,
-      name: elementName,
-      description: frontmatter.description || '',
-      version: frontmatter.version || '1.0.0',
-      author: frontmatter.author || 'DollhouseMCP',
-      elementCreated: typeof frontmatter.created === 'string' ? frontmatter.created : null,
-      metadata: frontmatter.extra ?? {},
-      visibility: 'private',
-      memoryType: null,
-      autoLoad: null,
-      priority: null,
-    })
-    .onConflictDoNothing()
-    .returning({ id: elements.id });
-
-  const row = inserted[0];
-  if (!row) return false;
-
-  const uniqueTags = [...new Set(frontmatter.tags.map(tag => tag.trim()).filter(Boolean))];
-  if (uniqueTags.length > 0) {
-    await tx
-      .insert(elementTags)
-      .values(uniqueTags.map(tag => ({ elementId: row.id, userId, tag })))
-      .onConflictDoNothing();
+async function createStarterElement(store: IPortfolioElementStore, input: ConsolePortfolioElementCreateInput): Promise<boolean> {
+  try {
+    await store.create(input);
+    return true;
+  } catch (error) {
+    if (error instanceof PortfolioElementAlreadyExistsError) return false;
+    throw error;
   }
-  return true;
 }
 
 export async function loadBundledStarterElements(
@@ -229,10 +192,4 @@ async function locatePackageRootAsset(
   } catch {
     return null;
   }
-}
-
-function extractBodyContent(rawContent: string): string | null {
-  const match = FRONTMATTER_REGEX.exec(rawContent);
-  if (!match) return rawContent;
-  return rawContent.slice(match[0].length);
 }

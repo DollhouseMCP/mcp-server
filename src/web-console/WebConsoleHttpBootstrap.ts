@@ -68,8 +68,8 @@ export function resolveWebConsoleHttpBootstrapOptions(
   sourceEnv: WebConsoleHttpBootstrapEnv,
 ): WebConsoleRegistrarOptions | null {
   const onboardingConfiguration = resolvePrivateBetaOnboardingConfiguration(sourceEnv as PrivateBetaOnboardingEnv);
-  const selfSignupConfiguration = resolveSelfSignupConfiguration(sourceEnv as Partial<SelfSignupEnv>);
   if (!sourceEnv.DOLLHOUSE_WEB_CONSOLE_API_V1_ENABLED) return null;
+  const selfSignupConfiguration = resolveSelfSignupConfiguration(sourceEnv);
   if (sourceEnv.DOLLHOUSE_HTTP_WEB_CONSOLE) {
     throw new Error(API_V1_REPLACEMENT_REFUSES_LEGACY_WEB_CONSOLE);
   }

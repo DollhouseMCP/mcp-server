@@ -1,7 +1,9 @@
 import type { Env } from '../../config/env.js';
 import { MODULES, type Module, type Tier } from '../../billing/model.js';
 
-export type SelfSignupProvider = 'github' | 'magic-link';
+import type { SignupIntentProvider } from '../../auth/embedded-as/signupIntentStore.js';
+
+export type SelfSignupProvider = SignupIntentProvider;
 
 export type SelfSignupEnv = Pick<
   Env,

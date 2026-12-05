@@ -1,3 +1,8 @@
+import express from 'express';
+import { sendExpressRequest } from '../../../helpers/sendExpressRequest.js';
+import { InMemoryAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
+import { resolveSelfSignupConfiguration } from '../../../../src/web-console/signup/SelfSignupConfiguration.js';
+import { createSelfSignupRouter, SIGNUP_CSRF_COOKIE } from '../../../../src/web-console/signup/SelfSignupRouter.js';
 import { jest } from '@jest/globals';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import type { IRateLimitStore } from '../../../../src/auth/embedded-as/storage/IRateLimitStore.js';
@@ -8,6 +13,7 @@ import {
 import {
   hashEmailKey,
   SIGNUP_EMAIL_RATE_LIMIT_SCOPE,
+  SIGNUP_IP_RATE_LIMIT_SCOPE,
   SignupRateLimitDependencyError,
   SignupRateLimiter,
 } from '../../../../src/web-console/signup/SignupRateLimiter.js';
@@ -159,3 +165,52 @@ describe('SignupRateLimiter', () => {
     );
   });
 });
+
+describe('Signup router rate-limit ordering', () => {
+  it('charges the IP bucket for failed bot checks while preserving the email bucket', async () => {
+    const store = new InMemoryRateLimitStore();
+    const configuration = resolveSelfSignupConfiguration({
+      NODE_ENV: 'test',
+      DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+      DOLLHOUSE_PUBLIC_BASE_URL: 'https://console.example.test',
+      DOLLHOUSE_AUTH_METHODS: ['magic-link'],
+    })!;
+    const limiter = new SignupRateLimiter({ store, windowMs: 60_000, maxPerIp: 5, maxPerEmail: 2 });
+    const app = express();
+    app.use(createSelfSignupRouter({
+      configuration,
+      authStorage: new InMemoryAuthStorageLayer(),
+      rateLimiter: limiter,
+      turnstileVerifier: {
+        verify: ({ token }) => Promise.resolve(token === 'valid-token'
+          ? { ok: true, hostname: 'console.example.test' }
+          : { ok: false, reason: 'challenge_failed' }),
+      },
+    }));
+    const email = 'victim@example.com';
+    const emailKey = hashEmailKey(email);
+
+    await expect(postSignup(app, email, 'failed-1')).resolves.toBe(403);
+    await expect(postSignup(app, email, 'failed-2')).resolves.toBe(403);
+    await expect(postSignup(app, email, 'failed-3')).resolves.toBe(403);
+    await expect(store.get(SIGNUP_EMAIL_RATE_LIMIT_SCOPE, emailKey)).resolves.toBeNull();
+    await expect(store.get(SIGNUP_IP_RATE_LIMIT_SCOPE, '192.0.2.5')).resolves.toMatchObject({ state: { count: 3 } });
+
+    await expect(postSignup(app, email, 'valid-token')).resolves.toBe(200);
+    await expect(store.get(SIGNUP_EMAIL_RATE_LIMIT_SCOPE, emailKey)).resolves.toMatchObject({ state: { count: 1 } });
+  });
+});
+
+function postSignup(app: express.Express, email: string, turnstileToken: string): Promise<number> {
+  const csrf = 'signup-csrf-token';
+  return sendExpressRequest(app, '/', {
+    method: 'POST',
+    ip: '192.0.2.5',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      cookie: `${SIGNUP_CSRF_COOKIE}=${csrf}`,
+    },
+    body: JSON.stringify({ _csrf: csrf, provider: 'magic-link', tos_accepted: true, email, turnstileToken }),
+  }).then(response => response.status);
+}

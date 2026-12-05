@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import express, { type Request, type Response, type Router } from 'express';
 import type { IAuthStorageLayer } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
 import { normalizeIp } from '../../auth/embedded-as/rateLimit.js';
@@ -12,12 +12,14 @@ import {
   type SignupDeepLinkParams,
 } from './SignupQueryParams.js';
 import {
+  constantTimeEquals,
   createSignupIntent,
   SIGNUP_INTENT_TTL_SECONDS,
-} from './SignupIntentStore.js';
+} from '../../auth/embedded-as/signupIntentStore.js';
 import {
   SignupRateLimitDependencyError,
   type SignupRateLimiter,
+  type SignupRateLimitDecision,
 } from './SignupRateLimiter.js';
 import {
   DEFAULT_TURNSTILE_ACTION,
@@ -113,7 +115,7 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
   });
 
   router.post('/', (req, res, next) => {
-    const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+    const contentType = normalizeUserString(req.headers['content-type'] ?? '').toLowerCase();
     if (contentType.includes('application/json')) {
       jsonParser(req, res, next);
       return;
@@ -127,10 +129,8 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
       turnstileVerifier,
       now,
       isSecureOrigin,
-    }).catch((error) => {
-      logger.error('[SelfSignupRouter] Signup handler failed', {
-        error: error instanceof Error ? error.message : String(error),
-      });
+    }).catch(() => {
+      logger.error('[SelfSignupRouter] Signup handler failed');
       if (!res.headersSent) {
         const styleNonce = randomBytes(16).toString('base64url');
         res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce));
@@ -172,15 +172,9 @@ async function handleSignupPost(
   const payload = validateSignupPayload(req, res, body, configuration, styleNonce);
   if (!payload) return;
 
-  // 3. Per-IP and per-email rate limiting via PostgresRateLimitStore / IRateLimitStore.
-  const clientIp = normalizeIp(req.ip ?? 'unknown');
-  const rateLimitAllowed = await enforceSignupRateLimit(req, res, {
-    rateLimiter,
-    clientIp,
-    normalizedEmail: payload.normalizedEmail,
-    styleNonce,
-  });
-  if (!rateLimitAllowed) return;
+  // 3. Charge the IP bucket before calling Turnstile.
+  const clientIp = normalizeIp(normalizeUserString(req.ip ?? 'unknown'));
+  if (!await enforceSignupRateLimit(req, res, () => rateLimiter.consumeIp(clientIp), styleNonce)) return;
 
   // 4. Cloudflare Turnstile verification (fail closed).
   const turnstileOk = await verifySignupTurnstile(req, res, {
@@ -192,7 +186,11 @@ async function handleSignupPost(
   });
   if (!turnstileOk) return;
 
-  // 5. Persist durable single-use signup intent and hand off to existing Console BFF / Embedded AS flow.
+  // 5. Charge the email bucket only after successful bot verification.
+  const { normalizedEmail } = payload;
+  if (normalizedEmail && !await enforceSignupRateLimit(req, res, () => rateLimiter.consumeEmail(normalizedEmail), styleNonce)) return;
+
+  // 6. Persist the intent and hand off to the console login route.
   const currentTime = now();
   const handle = await createSignupIntent(authStorage, {
     provider: payload.provider,
@@ -235,15 +233,16 @@ function validateSignupRequestBoundary(
   styleNonce: string,
 ): Record<string, unknown> | null {
   const originHeader = req.headers.origin;
-  if (typeof originHeader === 'string' && originHeader !== trustedOrigin) {
+  if (originHeader !== undefined && !isTrustedOrigin(originHeader, trustedOrigin)) {
     sendSignupError(req, res, 403, 'invalid_origin', 'Cross-origin signup requests are not allowed.', styleNonce);
     return null;
   }
 
   const body = isPlainRecord(req.body) ? req.body : {};
-  const csrfCookie = readCookie(req.headers.cookie, SIGNUP_CSRF_COOKIE);
+  const rawCsrfCookie = readCookie(req.headers.cookie, SIGNUP_CSRF_COOKIE);
+  const csrfCookie = rawCsrfCookie && normalizeUserString(rawCsrfCookie);
   const csrfSubmitted = readBodyString(body._csrf) ?? readHeaderString(req.headers['x-signup-csrf']);
-  if (!csrfCookie || !csrfSubmitted || !constantTimeEquals(csrfCookie, csrfSubmitted)) {
+  if (!csrfCookie || csrfCookie !== rawCsrfCookie || !csrfSubmitted || !constantTimeEquals(csrfCookie, csrfSubmitted)) {
     sendSignupError(req, res, 403, 'invalid_csrf', 'Your signup session expired. Reload the page and try again.', styleNonce);
     return null;
   }
@@ -333,16 +332,11 @@ function isValidEmailAddress(value: string): boolean {
 async function enforceSignupRateLimit(
   req: Request,
   res: Response,
-  options: {
-    readonly rateLimiter: SignupRateLimiter;
-    readonly clientIp: string;
-    readonly normalizedEmail: string | undefined;
-    readonly styleNonce: string;
-  },
+  consume: () => Promise<SignupRateLimitDecision>,
+  styleNonce: string,
 ): Promise<boolean> {
-  const { rateLimiter, clientIp, normalizedEmail, styleNonce } = options;
   try {
-    const limit = await rateLimiter.consume({ ip: clientIp, email: normalizedEmail });
+    const limit = await consume();
     if (!limit.allowed) {
       if (limit.retryAfterSeconds !== null) {
         res.setHeader('Retry-After', String(limit.retryAfterSeconds));
@@ -390,6 +384,10 @@ async function verifySignupTurnstile(
       reason: turnstileResult.reason,
       provider,
     });
+    if (['siteverify_unavailable', 'secret_missing', 'hostname_not_configured'].includes(turnstileResult.reason)) {
+      sendSignupError(req, res, 503, 'signup_unavailable', 'Signup is temporarily unavailable. Please try again shortly.', styleNonce);
+      return false;
+    }
     sendSignupError(
       req,
       res,
@@ -437,7 +435,7 @@ function serializeSignupCookie(
 function isTosAccepted(value: unknown): boolean {
   if (value === true) return true;
   if (typeof value !== 'string') return false;
-  const normalized = value.trim().toLowerCase();
+  const normalized = normalizeUserString(value).trim().toLowerCase();
   return normalized === '1' || normalized === 'true' || normalized === 'on' || normalized === 'yes';
 }
 
@@ -466,15 +464,13 @@ function readHeaderString(value: string | string[] | undefined): string | undefi
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function constantTimeEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
+function isTrustedOrigin(origin: string, trustedOrigin: string): boolean {
+  const normalized = normalizeUserString(origin);
+  return normalized === origin && normalized === trustedOrigin;
 }
 
 function wantsJson(req: Request): boolean {
-  const accept = String(req.headers.accept ?? '').toLowerCase();
+  const accept = normalizeUserString(req.headers.accept ?? '').toLowerCase();
   return accept.includes('application/json') && !accept.includes('text/html');
 }
 

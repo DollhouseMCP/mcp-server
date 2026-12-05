@@ -7,7 +7,9 @@ import { getErrorCode } from '../../../src/database/db-utils.js';
 import { users, userAdminRoles } from '../../../src/database/schema/index.js';
 import * as b from '../../../src/database/schema/billing.js';
 import { PostgresBilling, PromoService, generatePromoCode } from '../../../src/billing/PostgresBilling.js';
-import { type PlanCatalog } from '../../../src/billing/model.js';
+import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import { createPostgresSelfSignupBillingProvisioner } from '../../../src/web-console/signup/SelfSignupBillingProvisioner.js';
+import { catalogDigest, type PlanCatalog } from '../../../src/billing/model.js';
 import { EntitlementReader } from '../../../src/billing/EntitlementReader.js';
 import { UsageLedger } from '../../../src/billing/UsageLedger.js';
 import { syncSubscription, type VerifiedSubscriptionSnapshot } from '../../../src/billing/SubscriptionSync.js';
@@ -169,6 +171,39 @@ describe('atomic promo redemption', () => {
     await new PromoService(admin(), { consume: async () => true }).redeem({ userId: u }, p.code.code);
     await admin().update(b.promoCodes).set({ tier: 'enterprise', modules: ['adapters'], active: false }).where(eq(b.promoCodes.id, p.row.id));
     const snapshot = await service().reconcile({ userId: u }); expect(snapshot.effectiveTier).toBe('pro'); expect(snapshot.modules[1].sourceType).toBe('promo');
+  });
+});
+
+describe('self-signup billing', () => {
+  it('allows only one reverse trial per user across trial changes and reconciles the configured catalog', async () => {
+    if (!available) return;
+    const firstUser = await user();
+    const secondUser = await user();
+    const billing = {
+      db: admin(), rateLimitStore: new InMemoryRateLimitStore(), catalog,
+    };
+    const initial = createPostgresSelfSignupBillingProvisioner({
+      ...billing, trial: { durationDays: 30, tier: 'pro', modules: ['dollhouse'] }, now: () => now,
+    });
+    const updated = createPostgresSelfSignupBillingProvisioner({
+      ...billing, trial: { durationDays: 14, tier: 'team', modules: ['gateway'] },
+      now: () => new Date(now.getTime() + 45 * 86_400_000),
+    });
+
+    await expect(initial.provisionInitialEntitlement({ userId: firstUser })).resolves.toMatchObject({
+      effectiveTier: 'pro', grantKind: 'reverse_trial', snapshot: { policyDigest: catalogDigest(catalog) },
+    });
+    await expect(updated.provisionInitialEntitlement({ userId: firstUser })).resolves.toMatchObject({ grantKind: 'free' });
+    await expect(updated.provisionInitialEntitlement({ userId: secondUser })).resolves.toMatchObject({
+      effectiveTier: 'team', grantKind: 'reverse_trial',
+    });
+    const rows = await admin().select().from(b.promoRedemptions)
+      .where(inArray(b.promoRedemptions.userId, [firstUser, secondUser]));
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ userId: firstUser, grantedTier: 'pro', grantedModules: ['dollhouse'] }),
+      expect.objectContaining({ userId: secondUser, grantedTier: 'team', grantedModules: ['gateway'] }),
+    ]));
   });
 });
 

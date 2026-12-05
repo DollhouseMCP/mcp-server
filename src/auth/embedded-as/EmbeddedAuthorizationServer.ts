@@ -1,3 +1,4 @@
+import type { SignupActivation } from './signupIntentStore.js';
 import { offlineAccessConsentHandlers, offlineAccessParConsentHandlers } from './offlineAccessConsent.js';
 /**
  * EmbeddedAuthorizationServer
@@ -284,8 +285,8 @@ export interface EmbeddedAuthorizationServerOptions {
   adminTotpRateLimitStore?: IRateLimitStore;
   /** Provider-level authorization outcome counters for /healthz. */
   performanceMonitor?: PerformanceMonitor;
-  /** Mirrors `DOLLHOUSE_SELF_SIGNUP_ENABLED`. Default false preserves invite/allowlist-only behavior. */
-  selfSignupEnabled?: boolean;
+  /** Reports whether the public signup routes are mounted. */
+  selfSignupEnabled?: SignupActivation;
 }
 
 interface InitializedState {
@@ -320,7 +321,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
   private readonly consoleIdentityResolver: IConsoleIdentityResolver | null;
   private readonly adminTotpRateLimitStore: IRateLimitStore | null;
   private readonly performanceMonitor: PerformanceMonitor | null;
-  private readonly selfSignupEnabled: boolean;
+  private readonly selfSignupEnabled: SignupActivation;
 
   private publicBaseUrl: string;
   private issuer: string;

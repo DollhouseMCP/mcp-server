@@ -2,7 +2,15 @@ import { describe, expect, it, jest } from '@jest/globals';
 import express from 'express';
 import request from 'supertest';
 
-import type { DiContainerFacade } from '../../../src/di/DiContainerFacade.js';
+import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../src/billing/BillingConfig.js';
+import { PostgresBilling } from '../../../src/billing/PostgresBilling.js';
+import { catalogDigest, deriveSnapshot, type PlanCatalog } from '../../../src/billing/model.js';
+import { InMemoryAuthStorageLayer } from '../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
+import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import { claimSignupIntentForSubject, createSignupIntent, SIGNUP_INTENT_COOKIE_NAME } from '../../../src/auth/embedded-as/signupIntentStore.js';
+import { resolveSelfSignupConfiguration } from '../../../src/web-console/signup/SelfSignupConfiguration.js';
+import { bootstrapWebConsoleSelfSignup } from '../../../src/web-console/WebConsoleSelfSignupBootstrap.js';
+import type { DiContainerFacade, RegisterOptions } from '../../../src/di/DiContainerFacade.js';
 import { InMemorySigningKeyStore } from '../../../src/storage/signingKeys/InMemorySigningKeyStore.js';
 import { InMemoryUserConfigStore } from '../../../src/storage/userConfig/InMemoryUserConfigStore.js';
 
@@ -87,12 +95,28 @@ jest.unstable_mockModule('../../../src/web-console/identity/PostgresConsoleIdent
   },
 }));
 
+jest.unstable_mockModule('../../../src/web-console/WebConsoleSelfSignupBootstrap.js', () => ({
+  bootstrapWebConsoleSelfSignup: jest.fn(bootstrapWebConsoleSelfSignup),
+}));
+
+function publicSignupConfiguration() {
+  return resolveSelfSignupConfiguration({
+    NODE_ENV: 'test',
+    DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+    DOLLHOUSE_PUBLIC_BASE_URL: TEST_PUBLIC_BASE_URL,
+    DOLLHOUSE_AUTH_METHODS: ['github'],
+    DOLLHOUSE_SELF_SIGNUP_TRIAL_DAYS: 0,
+  })!;
+}
+
 class TestContainer implements DiContainerFacade {
   readonly factories = new Map<string, () => unknown>();
   readonly values = new Map<string, unknown>();
+  private readonly transient = new Set<string>();
 
-  register<T>(name: string, factory: () => T): void {
+  register<T>(name: string, factory: () => T, options?: RegisterOptions): void {
     this.factories.set(name, factory);
+    if (options?.singleton === false) this.transient.add(name);
   }
 
   resolve<T>(name: string): T {
@@ -100,7 +124,7 @@ class TestContainer implements DiContainerFacade {
     const factory = this.factories.get(name);
     if (!factory) throw new Error(`Service not registered: ${name}`);
     const value = factory();
-    this.values.set(name, value);
+    if (!this.transient.has(name)) this.values.set(name, value);
     return value as T;
   }
 
@@ -334,6 +358,19 @@ describe('WebConsoleRegistrar', () => {
       .toBe(composition.securityInvalidationReadiness);
     expect(container.resolve(WEB_CONSOLE_SERVICE_NAMES.userConfigStore)).toBe(composition.userConfigStore);
     expect(container.resolve(WEB_CONSOLE_SERVICE_NAMES.cleanupScheduler)).toBe(composition.cleanupScheduler);
+  });
+
+  it('keeps the signup bypass disabled when the API mount is disabled', async () => {
+    const { WebConsoleRegistrar, WEB_CONSOLE_SERVICE_NAMES } = await import('../../../src/web-console/index.js');
+    const container = new TestContainer();
+    const composition = await new WebConsoleRegistrar({
+      opaqueValueHmacKey: Buffer.alloc(32, 11),
+      registerCleanup: false,
+      selfSignupConfiguration: publicSignupConfiguration(),
+    }).bootstrapAndRegister(container);
+
+    expect(composition.selfSignupRouter).toBeUndefined();
+    expect(container.resolve<boolean>(WEB_CONSOLE_SERVICE_NAMES.selfSignupActive)).toBe(false);
   });
 
   it('uses a container-provided opaque HMAC key and can defer cleanup registration', async () => {
@@ -1089,6 +1126,109 @@ describe('WebConsoleRegistrar', () => {
       status: 401,
       body: expect.objectContaining({ code: 'unauthenticated' }),
     });
+  });
+
+  it.each([true, false])('mounts signup with the registered billing policy when billing enabled=%s', async billingEnabled => {
+    const container = new TestContainer();
+    const transaction = jest.fn();
+    container.seed('SystemDatabaseInstance', { execute: () => Promise.resolve([]), transaction });
+    container.seed('AuditHmacResolver', { resolve: jest.fn() });
+    container.seed('UserConfigStore', productionAdapter());
+    container.seed('SigningKeyStore', productionAdapter());
+    container.seed('RateLimitStore', productionAdapter());
+    container.seed('WebConsoleSessionActivationStateAdapter', productionAdapter());
+    container.seed('WebConsoleSessionActivationEventSink', productionAdapter());
+    container.seed('LifecycleService', { registerPeriodicTask: jest.fn() });
+    const { BILLING_SERVICE_NAMES } = await import('../../../src/di/registrars/BillingServiceRegistrar.js');
+    container.seed(BILLING_SERVICE_NAMES.enabled, billingEnabled);
+    const catalog: PlanCatalog = {
+      ...DEFAULT_BILLING_PLAN_CATALOG,
+      tiers: {
+        ...DEFAULT_BILLING_PLAN_CATALOG.tiers,
+        free: { ...DEFAULT_BILLING_PLAN_CATALOG.tiers.free, maxElements: 73 },
+      },
+    };
+    container.seed(BILLING_SERVICE_NAMES.planCatalog, catalog);
+    const authStorage = new InMemoryAuthStorageLayer();
+    const { WebConsoleRegistrar, WEB_CONSOLE_SERVICE_NAMES } = await import('../../../src/web-console/index.js');
+
+    const signupOptions = {
+      selfSignupConfiguration: publicSignupConfiguration(),
+      selfSignupStarterPortfolio: { provisionForUser: () => Promise.resolve({ provisionedCount: 4, skippedExisting: false }) },
+    };
+    const composition = await new WebConsoleRegistrar({
+      ...signupOptions,
+      activationProfile: SHARED_HOSTED_PROFILE,
+      enableApiV1Mount: true,
+      productionReadiness: {
+        databaseVerificationReady: true,
+        portfolioSyncWorkerReady: true,
+      },
+      securityInvalidationReplicaId: 'replica-a',
+      opaqueValueHmacKey: Buffer.alloc(32, 37),
+      protectedCorrelationSelectorHmacKey: Buffer.alloc(32, 38),
+      secretEncryptionKey: {
+        keyId: 'prod-key',
+        key: Buffer.alloc(32, 39),
+      },
+      authStorage: productionAdapter(),
+      oauthGrantRevocationService: productionAdapter(),
+      consoleOAuthClient: productionAdapter(),
+      accountInviteIssuer: productionAdapter(),
+      githubIntegrationProvider: productionAdapter(),
+      publicBaseUrl: TEST_PUBLIC_BASE_URL,
+      portfolioStore: productionAdapter(),
+      approvalStore: productionAdapter(),
+      approvalEventSink: productionAdapter(),
+      executionReader: productionAdapter(),
+      gatekeeperReader: productionAdapter(),
+      telemetryQuery: productionAdapter(),
+      ownedActivityQuery: productionAdapter(),
+      ownedMetricQuery: productionAdapter(),
+      approvalAuditQuery: productionAdapter(),
+      authenticationAuditQuery: productionAdapter(),
+      registerCleanup: false,
+      now: () => new Date(FIXED_NOW_ISO),
+    }).bootstrapAndRegister(container);
+
+    transaction.mockClear();
+    expect(composition.selfSignupRouter).toBeDefined();
+    expect(container.resolve(WEB_CONSOLE_SERVICE_NAMES.selfSignupActive)).toBe(false);
+    composition.apiV1Mount?.markMounted();
+    expect(container.resolve(WEB_CONSOLE_SERVICE_NAMES.selfSignupActive)).toBe(true);
+
+    const signupBootstrap = jest.mocked((await import('../../../src/web-console/WebConsoleSelfSignupBootstrap.js')).bootstrapWebConsoleSelfSignup);
+    const signupOptionsFromRegistrar = signupBootstrap.mock.lastCall![0];
+    expect(signupOptionsFromRegistrar.planCatalog).toBe(catalog);
+    expect(signupOptionsFromRegistrar.billingEnabled).toBe(billingEnabled);
+    const reconcile = jest.spyOn(PostgresBilling.prototype, 'reconcile').mockImplementation(function (this: PostgresBilling) {
+      expect(this.policyDigest).toBe(catalogDigest(catalog));
+      return Promise.resolve({ ...deriveSnapshot(catalog, [], [], new Date(FIXED_NOW_ISO)), authzVersion: 1 });
+    });
+    try {
+      const signup = bootstrapWebConsoleSelfSignup({
+        ...signupOptionsFromRegistrar,
+        authStorage,
+        rateLimits: new InMemoryRateLimitStore(),
+        tosConsentStore: { recordTosAcceptance: () => Promise.resolve() },
+      })!;
+      const sub = 'github_signup';
+      const userId = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
+      const handle = await createSignupIntent(authStorage, {
+        provider: 'github', tosAcceptedAt: new Date(FIXED_NOW_ISO), params: {}, now: new Date(FIXED_NOW_ISO),
+      });
+      await claimSignupIntentForSubject(authStorage, handle.intentHash, sub);
+
+      const result = await signup.completionHandler.completeIfPresent({
+        userId, sub, cookieHeader: `${SIGNUP_INTENT_COOKIE_NAME}=${handle.cookieValue}`, returnTo: '/ui/',
+      });
+      expect(result.pendingRetry).toBe(false);
+      expect(reconcile).toHaveBeenCalledTimes(billingEnabled ? 1 : 0);
+      expect(result.billing?.snapshot?.policyDigest).toBe(billingEnabled ? catalogDigest(catalog) : undefined);
+      if (!billingEnabled) expect(transaction).not.toHaveBeenCalled();
+    } finally {
+      reconcile.mockRestore();
+    }
   });
 
   it('reports readiness as degraded when the database liveness probe fails', async () => {

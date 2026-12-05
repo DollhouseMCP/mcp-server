@@ -53,6 +53,7 @@ export const WEB_CONSOLE_SERVICE_NAMES = {
   securityInvalidationProcessor: 'WebConsoleSecurityInvalidationProcessor',
   portfolioSyncWorker: 'WebConsolePortfolioSyncWorker',
   apiV1Mount: 'WebConsoleApiV1Mount',
+  selfSignupActive: 'WebConsoleSelfSignupActive',
   cleanupScheduler: 'WebConsoleStoreCleanupScheduler',
   billingCleanupScheduler: 'WebConsoleBillingCleanupScheduler',
 } as const;

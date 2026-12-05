@@ -24,6 +24,7 @@ import { consoleAllowlistIsSignInAuthority, type SignInAllowlistAuthority } from
 import type { IRateLimitStore } from '../../auth/embedded-as/storage/IRateLimitStore.js';
 import type { IAuthStorageLayer } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
 import type { AdminTotpService } from '../../auth/embedded-as/totp/AdminTotpService.js';
+import { WEB_CONSOLE_SERVICE_NAMES } from '../../web-console/WebConsoleServiceNames.js';
 import type { IConsoleIdentityResolver } from '../../web-console/identity/IConsoleIdentityResolver.js';
 
 interface ProtectedResourceMetadataProvider extends IAuthProvider {
@@ -156,7 +157,8 @@ export class AuthServiceRegistrar {
       adminTotpService: adminStepUp.adminTotpService,
       consoleIdentityResolver: adminStepUp.consoleIdentityResolver,
       signInAllowlistAuthority,
-      selfSignupEnabled: env.DOLLHOUSE_SELF_SIGNUP_ENABLED,
+      selfSignupEnabled: () => container.hasRegistration(WEB_CONSOLE_SERVICE_NAMES.selfSignupActive)
+        && container.resolve<boolean>(WEB_CONSOLE_SERVICE_NAMES.selfSignupActive),
       // PerformanceMonitor for auth-flow timing. Optional — when present,
       // each method's three IAuthMethod entry points (beginInteraction /
       // completeInteraction / findAccount) record per-call duration into

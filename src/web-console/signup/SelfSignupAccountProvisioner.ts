@@ -1,4 +1,11 @@
 import { eq, sql } from 'drizzle-orm';
+import {
+  constantTimeEquals,
+  consumeSignupIntentByHash,
+  getClaimedSignupIntentSubject,
+  readSignupIntentFromCookie,
+  type ResolvedSignupIntent,
+} from '../../auth/embedded-as/signupIntentStore.js';
 import type { IAuthStorageLayer } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
 import { withSystemContext } from '../../database/admin.js';
 import type { DatabaseInstance } from '../../database/connection.js';
@@ -9,11 +16,26 @@ import type {
   BillingProvisioningResult,
   ISelfSignupBillingProvisioner,
 } from './SelfSignupBillingProvisioner.js';
-import { consumeSignupIntentFromCookie } from './SignupIntentStore.js';
-import {
-  appendPromoStatusToReturnPath,
-  buildPostSignupReturnPath,
-} from './SignupQueryParams.js';
+import type { SelfSignupProvider } from './SelfSignupConfiguration.js';
+import { buildPostSignupReturnPath, type SignupDeepLinkParams } from './SignupQueryParams.js';
+
+export const SIGNUP_PENDING_PROVISIONING_MODEL = 'SelfSignupPendingProvisioning';
+const SIGNUP_PENDING_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+interface PendingSignupProvisioningState {
+  readonly userId: string;
+  readonly sub: string;
+  readonly intentHash?: string;
+  readonly provider: SelfSignupProvider;
+  readonly tosAcceptedAt: string;
+  readonly params: SignupDeepLinkParams;
+  readonly tosDone: boolean;
+  readonly billingDone: boolean;
+  readonly starterDone: boolean;
+  readonly starterStarted?: boolean;
+  readonly billingResult?: BillingProvisioningResult;
+  readonly starterElementsProvisioned?: number;
+}
 
 export interface ITosConsentStore {
   recordTosAcceptance(userId: string, acceptedAt: Date): Promise<void>;
@@ -44,6 +66,8 @@ export interface SelfSignupCompletionInput {
 
 export interface SelfSignupCompletionOutcome {
   readonly handled: boolean;
+  readonly clearIntentCookie?: boolean;
+  readonly pendingRetry?: boolean;
   readonly returnTo: string;
   readonly tosAcceptedAt?: Date;
   readonly starterElementsProvisioned?: number;
@@ -62,103 +86,142 @@ export interface SelfSignupAccountProvisionerOptions {
   readonly now?: () => Date;
 }
 
-/**
- * Completes a self-serve signup after OAuth / Magic-Link authentication
- * finishes in `ConsoleBffAuthModule.completeLogin`:
- *   1. Atomically consumes the single-use `SelfSignupIntent` bound to cookie.
- *   2. Persists `users.tos_accepted_at`.
- *   3. Auto-provisions RLS-isolated starter portfolio elements.
- *   4. Provisions initial billing entitlement (Free, reverse trial, or promo).
- *   5. Returns an open-redirect-safe destination path preserving validated params.
- */
+/** Completes or resumes provisioning after authentication and identity linking. */
 export class SelfSignupAccountProvisioner implements ISelfSignupCompletionHandler {
-  private readonly authStorage: IAuthStorageLayer;
-  private readonly tosConsentStore: ITosConsentStore;
-  private readonly starterPortfolio?: IStarterPortfolioProvisioner;
-  private readonly billingProvisioner?: ISelfSignupBillingProvisioner;
   private readonly now: () => Date;
 
-  constructor(options: SelfSignupAccountProvisionerOptions) {
-    this.authStorage = options.authStorage;
-    this.tosConsentStore = options.tosConsentStore;
-    this.starterPortfolio = options.starterPortfolio;
-    this.billingProvisioner = options.billingProvisioner;
+  constructor(private readonly options: SelfSignupAccountProvisionerOptions) {
     this.now = options.now ?? (() => new Date());
   }
 
   async completeIfPresent(input: SelfSignupCompletionInput): Promise<SelfSignupCompletionOutcome> {
-    const consumed = await consumeSignupIntentFromCookie(
-      input.cookieHeader,
-      this.authStorage,
-      this.now().getTime(),
-    );
-    if (!consumed) {
+    const { authStorage } = this.options;
+    const intent = await this.readClaimedCookieIntent(input);
+    if (!intent && !await this.readPending(input.userId)) {
       return { handled: false, returnTo: input.returnTo };
     }
 
-    const tosAcceptedAt = new Date(consumed.intent.tosAcceptedAt);
-    await this.tosConsentStore.recordTosAcceptance(input.userId, tosAcceptedAt);
+    // Serialize callbacks for this user across replicas. Re-read after locking
+    // because an earlier callback may already have finished and consumed the intent.
+    return authStorage.withGenericLock(SIGNUP_PENDING_PROVISIONING_MODEL, input.userId, () =>
+      this.completeUnderLock(input));
+  }
 
-    const starterElementsProvisioned = await this.provisionStarterPortfolio(input.userId);
-    const billing = await this.provisionInitialBilling(input.userId, consumed.intent.params.code);
+  private async completeUnderLock(input: SelfSignupCompletionInput): Promise<SelfSignupCompletionOutcome> {
+    const resolved = await this.readClaimedCookieIntent(input);
+    let pending = await this.readPending(input.userId);
+    if (pending && !constantTimeEquals(pending.sub, input.sub)) pending = null;
+    if (!pending && resolved) pending = await this.startPending(input, resolved);
+    if (!pending) return { handled: false, returnTo: input.returnTo };
 
-    let nextReturnTo = buildPostSignupReturnPath(consumed.intent.params, {
-      ...(billing?.promoStatus ? { promoStatus: billing.promoStatus } : {}),
-    });
-    if (billing?.promoStatus && input.returnTo.startsWith('/ui/')) {
-      nextReturnTo = appendPromoStatusToReturnPath(
-        buildPostSignupReturnPath(consumed.intent.params),
-        billing.promoStatus,
-      );
+    const { authStorage } = this.options;
+    const state = await this.provision(pending);
+    const pendingRetry = !state.tosDone || !state.billingDone || !state.starterDone;
+    if (!pendingRetry) {
+      if (state.intentHash) await consumeSignupIntentByHash(authStorage, state.intentHash, this.now().getTime());
+      await authStorage.genericDestroy(SIGNUP_PENDING_PROVISIONING_MODEL, state.userId);
     }
-
-    logger.info('[SelfSignupAccountProvisioner] Self-serve signup provisioned', {
-      userId: input.userId,
-      provider: consumed.intent.provider,
-      starterElementsProvisioned,
-      effectiveTier: billing?.effectiveTier ?? null,
-      grantKind: billing?.grantKind ?? null,
-    });
-
     return {
       handled: true,
-      returnTo: nextReturnTo,
-      tosAcceptedAt,
-      starterElementsProvisioned,
-      billing,
+      clearIntentCookie: !pendingRetry && resolved !== null && resolved.intentHash === state.intentHash,
+      pendingRetry,
+      returnTo: buildPostSignupReturnPath(state.params, { promoStatus: state.billingResult?.promoStatus }),
+      tosAcceptedAt: new Date(state.tosAcceptedAt),
+      starterElementsProvisioned: state.starterElementsProvisioned ?? 0,
+      billing: state.billingResult,
     };
   }
 
-  private async provisionStarterPortfolio(userId: string): Promise<number> {
-    if (!this.starterPortfolio) return 0;
-    try {
-      const seeded = await this.starterPortfolio.provisionForUser(userId);
-      return seeded.provisionedCount;
-    } catch (error) {
-      logger.warn('[SelfSignupAccountProvisioner] Starter portfolio provisioning failed', {
-        userId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return 0;
-    }
+  private async readClaimedCookieIntent(input: SelfSignupCompletionInput): Promise<ResolvedSignupIntent | null> {
+    const { authStorage } = this.options;
+    const resolved = await readSignupIntentFromCookie(input.cookieHeader, authStorage, this.now().getTime());
+    if (!resolved) return null;
+
+    const claimed = await getClaimedSignupIntentSubject(authStorage, resolved.intentHash);
+    return claimed?.isNewAccount === true && constantTimeEquals(claimed.sub, input.sub) ? resolved : null;
   }
 
-  private async provisionInitialBilling(
-    userId: string,
-    promoCode: string | undefined,
-  ): Promise<BillingProvisioningResult | undefined> {
-    if (!this.billingProvisioner) return undefined;
-    try {
-      return await this.billingProvisioner.provisionInitialEntitlement({
-        userId,
-        promoCode,
+  private async readPending(userId: string): Promise<PendingSignupProvisioningState | null> {
+    const record = await this.options.authStorage.genericGet(SIGNUP_PENDING_PROVISIONING_MODEL, userId);
+    const pending = record as PendingSignupProvisioningState | null;
+    return pending?.userId === userId && typeof pending.sub === 'string' ? pending : null;
+  }
+
+  private async startPending(
+    input: SelfSignupCompletionInput,
+    { intentHash, intent }: ResolvedSignupIntent,
+  ): Promise<PendingSignupProvisioningState> {
+    const pending: PendingSignupProvisioningState = {
+      userId: input.userId,
+      sub: input.sub,
+      intentHash,
+      provider: intent.provider,
+      tosAcceptedAt: intent.tosAcceptedAt,
+      params: intent.params,
+      tosDone: false,
+      billingDone: false,
+      starterDone: false,
+    };
+    await this.savePending(pending);
+    return pending;
+  }
+
+  private savePending(state: PendingSignupProvisioningState): Promise<void> {
+    const result = state.billingResult;
+    const billingResult = result && {
+      effectiveTier: result.effectiveTier,
+      grantKind: result.grantKind,
+      ...(result.promoStatus && { promoStatus: result.promoStatus }),
+    };
+    const payload = billingResult ? { ...state, billingResult } : state;
+    return this.options.authStorage.genericSet(
+      SIGNUP_PENDING_PROVISIONING_MODEL, state.userId, payload, SIGNUP_PENDING_TTL_SECONDS,
+    );
+  }
+
+  private async provision(initial: PendingSignupProvisioningState): Promise<PendingSignupProvisioningState> {
+    const { tosConsentStore, billingProvisioner, starterPortfolio } = this.options;
+    let state = initial;
+    if (!state.tosDone) {
+      state = await this.runStep(state, 'ToS consent', async () => {
+        await tosConsentStore.recordTosAcceptance(state.userId, new Date(state.tosAcceptedAt));
+        return { tosDone: true };
       });
-    } catch (error) {
-      logger.warn('[SelfSignupAccountProvisioner] Initial billing provisioning failed', {
-        userId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return undefined;
     }
+    if (!state.billingDone) {
+      state = await this.runStep(state, 'Billing', async () => {
+        const billingResult = await billingProvisioner?.provisionInitialEntitlement({
+          userId: state.userId, promoCode: state.params.code,
+        });
+        return { billingDone: true, ...(billingResult && { billingResult }) };
+      });
+    }
+    if (!state.starterDone) {
+      state = await this.runStep(state, 'Starter portfolio', async () => {
+        const seeded = await starterPortfolio?.provisionForUser(state.userId, {
+          resume: state.starterStarted === true,
+          recordStarted: () => this.savePending({ ...state, starterStarted: true }),
+        });
+        return { starterDone: true, starterElementsProvisioned: seeded?.provisionedCount ?? 0 };
+      });
+    }
+    return state;
+  }
+
+  private async runStep(
+    state: PendingSignupProvisioningState,
+    step: string,
+    work: () => Promise<Partial<PendingSignupProvisioningState>>,
+  ): Promise<PendingSignupProvisioningState> {
+    let updates: Partial<PendingSignupProvisioningState>;
+    try {
+      updates = await work();
+    } catch {
+      logger.warn('[SelfSignupAccountProvisioner] Signup provisioning step failed', { step });
+      return state;
+    }
+    const next = { ...state, ...updates };
+    await this.savePending(next);
+    return next;
   }
 }

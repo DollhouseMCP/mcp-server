@@ -131,10 +131,8 @@ export class CloudflareTurnstileVerifier implements ITurnstileVerifier {
         return null;
       }
       return parsed as SiteverifyResponseBody;
-    } catch (error) {
-      logger.warn('[TurnstileVerifier] siteverify request failed; failing closed', {
-        error: error instanceof Error ? error.message : String(error),
-      });
+    } catch {
+      logger.warn('[TurnstileVerifier] siteverify request failed; failing closed');
       return null;
     }
   }
@@ -155,18 +153,13 @@ export class CloudflareTurnstileVerifier implements ITurnstileVerifier {
       ? body.hostname.trim().toLowerCase()
       : '';
     if (!returnedHostname || !this.expectedHostnames.has(returnedHostname)) {
-      logger.warn('[TurnstileVerifier] Turnstile hostname mismatch', {
-        returnedHostname: returnedHostname || null,
-      });
+      logger.warn('[TurnstileVerifier] Turnstile hostname mismatch');
       return { ok: false, reason: 'hostname_mismatch' };
     }
 
     const returnedAction = typeof body.action === 'string' ? body.action.trim() : undefined;
     if (expectedAction && returnedAction !== expectedAction) {
-      logger.warn('[TurnstileVerifier] Turnstile action mismatch', {
-        expectedAction,
-        returnedAction: returnedAction ?? null,
-      });
+      logger.warn('[TurnstileVerifier] Turnstile action mismatch');
       return { ok: false, reason: 'action_mismatch' };
     }
 

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
+import { DEFAULT_BILLING_PLAN_CATALOG } from '../../billing/BillingConfig.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import { withSystemContext } from '../../database/admin.js';
 import { promoCodes, promoRedemptions } from '../../database/schema/billing.js';
@@ -19,51 +20,6 @@ import type { SignupPromoStatus } from './SignupQueryParams.js';
 const DAY_MS = 86_400_000;
 const REVERSE_TRIAL_CAMPAIGN_TAG = 'self_signup_reverse_trial';
 const REVERSE_TRIAL_CODE_PREFIX = 'TRIAL0';
-
-/**
- * Default plan catalog used when reconciling initial self-signup entitlements
- * if no deployment-specific catalog override is injected.
- */
-export const DEFAULT_SELF_SIGNUP_PLAN_CATALOG: PlanCatalog = Object.freeze({
-  currency: 'usd',
-  tiers: {
-    free: {
-      maxElements: 50,
-      maxStorageBytes: 50 * 1024 * 1024,
-      maxSessions: 2,
-      retentionDays: 7,
-      supervisionCreditsMonthly: 0,
-    },
-    pro: {
-      maxElements: 500,
-      maxStorageBytes: 1024 * 1024 * 1024,
-      maxSessions: 5,
-      retentionDays: 30,
-      supervisionCreditsMonthly: 0,
-    },
-    team: {
-      maxElements: 2_500,
-      maxStorageBytes: 10 * 1024 * 1024 * 1024,
-      maxSessions: 10,
-      retentionDays: 30,
-      supervisionCreditsMonthly: 3_000,
-    },
-    business: {
-      maxElements: 10_000,
-      maxStorageBytes: 50 * 1024 * 1024 * 1024,
-      maxSessions: 25,
-      retentionDays: 90,
-      supervisionCreditsMonthly: 5_000,
-    },
-    enterprise: {
-      maxElements: 100_000,
-      maxStorageBytes: 500 * 1024 * 1024 * 1024,
-      maxSessions: 1_000,
-      retentionDays: 90,
-      supervisionCreditsMonthly: 5_000,
-    },
-  },
-});
 
 export interface BillingProvisioningInput {
   readonly userId: string;
@@ -100,7 +56,7 @@ export interface CreatePostgresSelfSignupBillingProvisionerOptions {
 export function createPostgresSelfSignupBillingProvisioner(
   options: CreatePostgresSelfSignupBillingProvisionerOptions,
 ): PostgresSelfSignupBillingProvisioner {
-  const catalog = options.catalog ?? DEFAULT_SELF_SIGNUP_PLAN_CATALOG;
+  const catalog = options.catalog ?? DEFAULT_BILLING_PLAN_CATALOG;
   const billing = new PostgresBilling(options.db, catalog);
   const promoService = new PromoService(
     options.db,
@@ -156,8 +112,8 @@ export class PostgresSelfSignupBillingProvisioner implements ISelfSignupBillingP
       }
     }
 
-    if (grantKind !== 'promo' && this.trial.durationDays > 0 && this.trial.tier !== 'free') {
-      await this.grantReverseTrial(input.userId, now);
+    if (grantKind !== 'promo' && this.trial.durationDays > 0 && this.trial.tier !== 'free'
+      && await this.grantReverseTrial(input.userId, now)) {
       grantKind = 'reverse_trial';
     }
 
@@ -178,32 +134,41 @@ export class PostgresSelfSignupBillingProvisioner implements ISelfSignupBillingP
     } catch (error) {
       const pgCode = getErrorCode(error);
       const message = error instanceof Error ? error.message : '';
+      // PostgreSQL reports an existing redemption if the grant committed
+      // before a previous attempt failed to reconcile the entitlement.
+      if (pgCode === 'PB002') return 'applied';
       if (pgCode === 'PB006') {
         logger.info('[SelfSignupBilling] Promo code requires verified card; skipping at no-card signup', { userId });
         return 'card_required';
       }
-      if (message.includes('rate limited')) {
+      if (message === 'Promo redemption rate limited') {
         logger.warn('[SelfSignupBilling] Promo redemption rate limited during signup', { userId });
         return 'rate_limited';
       }
-      // Never log raw promo codes; record only sanitized failure category.
-      logger.info('[SelfSignupBilling] Promo code not applied during signup', {
-        userId,
-        code: pgCode ?? 'invalid_promo',
-      });
-      return 'invalid';
+      if (pgCode === 'PB001' || pgCode === 'PB003' || pgCode === 'PB004' || pgCode === 'PB005') {
+        return 'invalid';
+      }
+      throw error;
     }
   }
 
-  private async grantReverseTrial(userId: string, now: Date): Promise<void> {
+  private async grantReverseTrial(userId: string, now: Date): Promise<boolean> {
     const sortedModules = [...this.trial.modules].sort((a, b) => a.localeCompare(b));
     const codeHash = createHash('sha256')
       .update(`${REVERSE_TRIAL_CAMPAIGN_TAG}:${this.trial.tier}:${sortedModules.join(',')}:${this.trial.durationDays}`)
       .digest('hex');
     const grantExpiresAt = new Date(now.getTime() + this.trial.durationDays * DAY_MS);
 
-    await withSystemContext(this.db, async (tx) => {
+    return withSystemContext(this.db, async (tx) => {
       await lockBillingPrincipal(tx, { userId });
+
+      const priorGrant = await tx
+        .select({ id: promoRedemptions.id })
+        .from(promoRedemptions)
+        .innerJoin(promoCodes, eq(promoRedemptions.promoCodeId, promoCodes.id))
+        .where(and(eq(promoRedemptions.userId, userId), eq(promoCodes.campaignTag, REVERSE_TRIAL_CAMPAIGN_TAG)))
+        .limit(1);
+      if (priorGrant.length > 0) return false;
 
       const insertedCode = await tx
         .insert(promoCodes)
@@ -236,9 +201,7 @@ export class PostgresSelfSignupBillingProvisioner implements ISelfSignupBillingP
         throw new Error('Unable to resolve reverse-trial grant template');
       }
 
-      // Idempotent via unique (promo_code_id, user_id): each user receives the
-      // reverse trial at most once even across retries.
-      await tx
+      const inserted = await tx
         .insert(promoRedemptions)
         .values({
           userId,
@@ -248,7 +211,9 @@ export class PostgresSelfSignupBillingProvisioner implements ISelfSignupBillingP
           grantedTier: this.trial.tier,
           grantedModules: sortedModules,
         })
-        .onConflictDoNothing();
+        .onConflictDoNothing()
+        .returning({ id: promoRedemptions.id });
+      return inserted.length > 0;
     });
   }
 }

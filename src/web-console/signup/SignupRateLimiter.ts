@@ -54,40 +54,24 @@ export class SignupRateLimiter {
   }
 
   async consume(input: { readonly ip: string; readonly email?: string }): Promise<SignupRateLimitDecision> {
-    const normalizedIp = normalizeIp(input.ip || 'unknown');
-    const ipResult = await this.consumeBucket(SIGNUP_IP_RATE_LIMIT_SCOPE, normalizedIp, this.maxPerIp);
-    if (!ipResult.allowed) {
-      return {
-        allowed: false,
-        exceededScope: 'ip',
-        retryAfterSeconds: ipResult.retryAfterSeconds,
-      };
-    }
+    const decision = await this.consumeIp(input.ip);
+    return decision.allowed && input.email ? this.consumeEmail(input.email) : decision;
+  }
 
-    if (input.email) {
-      const emailKey = hashEmailKey(input.email);
-      const emailResult = await this.consumeBucket(
-        SIGNUP_EMAIL_RATE_LIMIT_SCOPE,
-        emailKey,
-        this.maxPerEmail,
-      );
-      if (!emailResult.allowed) {
-        return {
-          allowed: false,
-          exceededScope: 'email',
-          retryAfterSeconds: emailResult.retryAfterSeconds,
-        };
-      }
-    }
+  consumeIp(ip: string): Promise<SignupRateLimitDecision> {
+    return this.consumeBucket('ip', SIGNUP_IP_RATE_LIMIT_SCOPE, normalizeIp(ip || 'unknown'), this.maxPerIp);
+  }
 
-    return { allowed: true, retryAfterSeconds: null };
+  consumeEmail(email: string): Promise<SignupRateLimitDecision> {
+    return this.consumeBucket('email', SIGNUP_EMAIL_RATE_LIMIT_SCOPE, hashEmailKey(email), this.maxPerEmail);
   }
 
   private async consumeBucket(
+    bucket: 'ip' | 'email',
     scope: string,
     key: string,
     limit: number,
-  ): Promise<{ readonly allowed: boolean; readonly retryAfterSeconds: number | null }> {
+  ): Promise<SignupRateLimitDecision> {
     const at = this.now();
     try {
       const updated = await this.store.update<
@@ -118,6 +102,7 @@ export class SignupRateLimiter {
       const windowEndsAt = updated.result?.windowEndsAt ?? (at + this.windowMs);
       return {
         allowed: false,
+        exceededScope: bucket,
         retryAfterSeconds: Math.max(1, Math.ceil((windowEndsAt - at) / 1000)),
       };
     } catch (error) {

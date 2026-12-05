@@ -1,10 +1,11 @@
+import { SIGNUP_INTENT_COOKIE_NAME } from '../../auth/embedded-as/signupIntentStore.js';
 import { CONSOLE_API_PREFIX } from '../platform/ConsolePlatformTypes.js';
 
 export const CONSOLE_SESSION_COOKIE = 'dh_session';
 export const CONSOLE_CSRF_COOKIE = 'dh_csrf';
 export const CONSOLE_LOGIN_STATE_COOKIE = 'dh_login_state';
 export const CONSOLE_INTEGRATION_STATE_COOKIE = 'dh_integration_state';
-export const CONSOLE_SIGNUP_INTENT_COOKIE = 'dh_signup_intent';
+export const CONSOLE_SIGNUP_INTENT_COOKIE = SIGNUP_INTENT_COOKIE_NAME;
 const MAX_COOKIE_VALUE_BYTES = 3500;
 
 export type ConsoleCookieName =
@@ -26,24 +27,7 @@ export type ConsoleCookieDirective =
     readonly name: ConsoleCookieName;
   };
 
-export function readCookie(cookieHeader: string | undefined, name: string): string | undefined {
-  let found = false;
-  let decodedValue: string | undefined;
-  for (const segment of cookieHeader?.split(';') ?? []) {
-    const separator = segment.indexOf('=');
-    if (separator < 0 || segment.slice(0, separator).trim() !== name) continue;
-    if (found) return undefined;
-    found = true;
-    const value = segment.slice(separator + 1).trim();
-    if (value.startsWith('"') || value.endsWith('"')) return undefined;
-    try {
-      decodedValue = decodeURIComponent(value);
-    } catch {
-      return undefined;
-    }
-  }
-  return decodedValue;
-}
+export { readCookie } from '../../utils/httpCookies.js';
 
 export function serializeConsoleCookie(directive: ConsoleCookieDirective): string {
   validateCookieDirective(directive);

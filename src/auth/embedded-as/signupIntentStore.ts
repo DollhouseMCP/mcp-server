@@ -1,8 +1,23 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { IAuthStorageLayer } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
-import { CONSOLE_SIGNUP_INTENT_COOKIE, readCookie } from '../middleware/ConsoleCookies.js';
-import type { SelfSignupProvider } from './SelfSignupConfiguration.js';
-import type { SignupDeepLinkParams } from './SignupQueryParams.js';
+import type { Tier } from '../../billing/model.js';
+import { readCookie } from '../../utils/httpCookies.js';
+import type { IAuthStorageLayer } from './storage/IAuthStorageLayer.js';
+
+export const SIGNUP_INTENT_COOKIE_NAME = 'dh_signup_intent';
+
+export type SignupIntentProvider = 'github' | 'magic-link';
+export interface SignupIntentParams {
+  readonly plan?: Tier;
+  readonly interval?: 'month' | 'year';
+  readonly code?: string;
+  readonly client?: string;
+}
+
+export type SignupActivation = boolean | (() => boolean);
+
+export function isSelfSignupActive(enabled: SignupActivation | undefined): boolean {
+  return typeof enabled === 'function' ? enabled() : enabled === true;
+}
 
 export const SIGNUP_INTENT_MODEL = 'SelfSignupIntent';
 export const SIGNUP_INTENT_CONSUMED_MODEL = 'SelfSignupIntentConsumed';
@@ -13,10 +28,10 @@ export const SIGNUP_INTENT_TTL_SECONDS = 15 * 60; // 15 minutes (matches magic-l
 export const SIGNUP_INTERACTION_BINDING_TTL_SECONDS = 15 * 60;
 
 export interface StoredSignupIntent {
-  readonly provider: SelfSignupProvider;
+  readonly provider: SignupIntentProvider;
   readonly email?: string;
   readonly tosAcceptedAt: string;
-  readonly params: SignupDeepLinkParams;
+  readonly params: SignupIntentParams;
   readonly createdAt: number;
   readonly expiresAt: number;
 }
@@ -44,10 +59,10 @@ export function hashSignupIntentCookie(cookieValue: string): string {
 export async function createSignupIntent(
   storage: IAuthStorageLayer,
   input: {
-    readonly provider: SelfSignupProvider;
+    readonly provider: SignupIntentProvider;
     readonly email?: string;
     readonly tosAcceptedAt: Date;
-    readonly params: SignupDeepLinkParams;
+    readonly params: SignupIntentParams;
     readonly now?: Date;
   },
 ): Promise<SignupIntentHandle> {
@@ -77,12 +92,13 @@ export async function readSignupIntentFromCookie(
   storage: IAuthStorageLayer,
   nowMs = Date.now(),
 ): Promise<ResolvedSignupIntent | null> {
-  const raw = readCookie(cookieHeader, CONSOLE_SIGNUP_INTENT_COOKIE);
+  const raw = readCookie(cookieHeader, SIGNUP_INTENT_COOKIE_NAME);
   if (!raw || raw.length < 16 || raw.length > 256) return null;
   const intentHash = hashSignupIntentCookie(raw);
   const record = await storage.genericGet(SIGNUP_INTENT_MODEL, intentHash);
   const intent = parseStoredSignupIntent(record);
   if (!intent || intent.expiresAt <= nowMs) return null;
+  if (await storage.genericGet(SIGNUP_INTENT_CONSUMED_MODEL, intentHash)) return null;
   return { intentHash, intent };
 }
 
@@ -136,20 +152,30 @@ export async function claimSignupIntentForSubject(
   storage: IAuthStorageLayer,
   intentHash: string,
   sub: string,
+  options?: { readonly isNewAccount?: boolean },
 ): Promise<boolean> {
   const claimed = await storage.genericInsertIfAbsent(
     SIGNUP_INTENT_CLAIMED_SUBJECT_MODEL,
     intentHash,
-    { sub },
+    { sub, isNewAccount: options?.isNewAccount ?? true },
     SIGNUP_INTENT_TTL_SECONDS,
   );
   if (claimed) return true;
 
+  const existing = await getClaimedSignupIntentSubject(storage, intentHash);
+  return existing !== null && constantTimeEquals(existing.sub, sub);
+}
+
+export async function getClaimedSignupIntentSubject(
+  storage: IAuthStorageLayer,
+  intentHash: string,
+): Promise<{ readonly sub: string; readonly isNewAccount: boolean } | null> {
   const existing = await storage.genericGet(
     SIGNUP_INTENT_CLAIMED_SUBJECT_MODEL,
     intentHash,
-  ) as { sub?: unknown } | null;
-  return typeof existing?.sub === 'string' && constantTimeEquals(existing.sub, sub);
+  ) as { sub?: unknown; isNewAccount?: unknown } | null;
+  if (typeof existing?.sub !== 'string') return null;
+  return { sub: existing.sub, isNewAccount: existing.isNewAccount === true };
 }
 
 /**
@@ -160,7 +186,7 @@ export async function claimSignupIntentForSubject(
 export async function verifySignupIntentForInteraction(
   cookieHeader: string | undefined,
   interactionId: string | undefined,
-  expectedProvider: SelfSignupProvider,
+  expectedProvider: SignupIntentProvider,
   storage: IAuthStorageLayer,
   options?: { readonly expectedEmail?: string; readonly nowMs?: number },
 ): Promise<ResolvedSignupIntent | null> {
@@ -209,16 +235,22 @@ export async function consumeSignupIntentFromCookie(
   const resolved = await readSignupIntentFromCookie(cookieHeader, storage, nowMs);
   if (!resolved) return null;
 
+  return (await consumeSignupIntentByHash(storage, resolved.intentHash, nowMs)) ? resolved : null;
+}
+
+export async function consumeSignupIntentByHash(
+  storage: IAuthStorageLayer,
+  intentHash: string,
+  nowMs = Date.now(),
+): Promise<boolean> {
   const firstConsume = await storage.genericInsertIfAbsent(
     SIGNUP_INTENT_CONSUMED_MODEL,
-    resolved.intentHash,
+    intentHash,
     { consumedAt: nowMs },
     SIGNUP_INTENT_TTL_SECONDS,
   );
-  if (!firstConsume) return null;
-
-  await storage.genericDestroy(SIGNUP_INTENT_MODEL, resolved.intentHash);
-  return resolved;
+  await storage.genericDestroy(SIGNUP_INTENT_MODEL, intentHash);
+  return firstConsume;
 }
 
 function parseStoredSignupIntent(value: unknown): StoredSignupIntent | null {
@@ -229,7 +261,7 @@ function parseStoredSignupIntent(value: unknown): StoredSignupIntent | null {
   if (typeof record.createdAt !== 'number' || typeof record.expiresAt !== 'number') return null;
   if (record.email !== undefined && typeof record.email !== 'string') return null;
   const params = record.params && typeof record.params === 'object' && !Array.isArray(record.params)
-    ? record.params as SignupDeepLinkParams
+    ? record.params as SignupIntentParams
     : {};
   return {
     provider: record.provider,
@@ -241,7 +273,7 @@ function parseStoredSignupIntent(value: unknown): StoredSignupIntent | null {
   };
 }
 
-function constantTimeEquals(a: string, b: string): boolean {
+export function constantTimeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;

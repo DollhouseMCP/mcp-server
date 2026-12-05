@@ -51,8 +51,10 @@ import {
 import { normalizeIp } from '../rateLimit.js';
 import {
   claimSignupIntentForSubject,
+  isSelfSignupActive,
+  type SignupActivation,
   verifySignupIntentForInteraction,
-} from '../../../web-console/signup/SignupIntentStore.js';
+} from '../signupIntentStore.js';
 
 const PROVIDER_NAME = 'magic-link' as const;
 const REQUEST_RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -115,8 +117,8 @@ export interface MagicLinkMethodOptions {
    * LocalLoginRateLimiter so per-method limits share a single backend.
    */
   rateLimitStore: IRateLimitStore;
-  /** Mirrors `DOLLHOUSE_SELF_SIGNUP_ENABLED`. Default false preserves invite/allowlist-only behavior. */
-  selfSignupEnabled?: boolean;
+  /** Reports whether the public signup routes are mounted. */
+  selfSignupEnabled?: SignupActivation;
 }
 
 interface RequestRateBucket {
@@ -265,7 +267,7 @@ export class MagicLinkMethod implements IAuthMethod {
             }
           }
 
-          const verifiedIntent = this.options.selfSignupEnabled === true
+          const verifiedIntent = isSelfSignupActive(this.options.selfSignupEnabled)
             ? await verifySignupIntentForInteraction(
               req.headers.cookie,
               verified.interactionId,
@@ -389,18 +391,18 @@ export class MagicLinkMethod implements IAuthMethod {
       externalSub: hashEmail(email),
     };
     const existing = await this.options.storage.getAccount(sub);
-    const selfSignupVerified = this.options.selfSignupEnabled === true
+    const selfSignupEnabled = isSelfSignupActive(this.options.selfSignupEnabled);
+    const selfSignupVerified = selfSignupEnabled
       && options?.selfSignupVerified === true
-      && (options.signupIntentHash
-        ? await claimSignupIntentForSubject(this.options.storage, options.signupIntentHash, sub)
-        : true);
+      && options.signupIntentHash !== undefined
+      && await claimSignupIntentForSubject(this.options.storage, options.signupIntentHash, sub, { isNewAccount: !existing });
     const gate = await provisionAccountThroughAllowlistGate(
       gateIdentity,
       {
         storage: this.options.storage,
         authority: this.options.signInAllowlistAuthority,
         required: this.options.allowlistRequired ?? false,
-        selfSignupEnabled: this.options.selfSignupEnabled,
+        selfSignupEnabled,
         selfSignupVerified,
         existingAccount: Boolean(existing),
       },

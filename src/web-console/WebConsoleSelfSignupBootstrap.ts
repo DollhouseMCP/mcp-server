@@ -1,4 +1,6 @@
 import type { Router } from 'express';
+import type { PlanCatalog } from '../billing/model.js';
+import type { IPortfolioElementStore } from './stores/IPortfolioElementStore.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import type { IAuthStorageLayer } from '../auth/embedded-as/storage/IAuthStorageLayer.js';
 import type { IRateLimitStore } from '../auth/embedded-as/storage/IRateLimitStore.js';
@@ -6,13 +8,15 @@ import {
   CloudflareTurnstileVerifier,
   createPostgresSelfSignupBillingProvisioner,
   createSelfSignupRouter,
-  PostgresStarterPortfolioProvisioner,
+  PortfolioStoreStarterPortfolioProvisioner,
   PostgresTosConsentStore,
   SelfSignupAccountProvisioner,
   SignupRateLimiter,
   type ISelfSignupBillingProvisioner,
   type ISelfSignupCompletionHandler,
   type IStarterPortfolioProvisioner,
+  type ITosConsentStore,
+  type PortfolioStoreStarterPortfolioProvisionerOptions,
   type ITurnstileVerifier,
   type SelfSignupConfiguration,
 } from './signup/index.js';
@@ -20,6 +24,11 @@ import {
 export interface WebConsoleSelfSignupBootstrapOptions {
   readonly configuration?: SelfSignupConfiguration | null;
   readonly database?: DatabaseInstance;
+  readonly tosConsentStore?: ITosConsentStore;
+  readonly portfolioStore?: IPortfolioElementStore;
+  readonly withUserContext?: PortfolioStoreStarterPortfolioProvisionerOptions['withUserContext'];
+  readonly billingEnabled?: boolean;
+  readonly planCatalog?: PlanCatalog;
   readonly authStorage: IAuthStorageLayer | null;
   readonly rateLimits: IRateLimitStore | null;
   readonly apiEnabled: boolean;
@@ -54,12 +63,12 @@ export function bootstrapWebConsoleSelfSignup(
       'Self-serve public signup requires the web console API, auth storage, and rate-limit store.',
     );
   }
-  if (!database && (!options.starterPortfolio || !options.billingProvisioner)) {
-    throw new Error(
-      'Self-serve public signup requires a PostgreSQL database instance for ToS persistence, starter portfolio provisioning, and billing entitlements.',
-    );
+  const tosConsentStore = options.tosConsentStore ?? (database && new PostgresTosConsentStore(database));
+  if (!tosConsentStore) {
+    throw new Error('Self-serve public signup requires a ToS consent store.');
   }
 
+  const starterPortfolio = resolveStarterPortfolio(options);
   const turnstileVerifier = options.turnstileVerifier ?? new CloudflareTurnstileVerifier({
     secretKey: configuration.turnstile.secretKey,
     expectedHostnames: configuration.turnstile.expectedHostnames,
@@ -81,18 +90,13 @@ export function bootstrapWebConsoleSelfSignup(
     now: options.now,
   });
 
-  const tosConsentStore = database
-    ? new PostgresTosConsentStore(database)
-    : { recordTosAcceptance: () => Promise.resolve() };
-  const starterPortfolio = options.starterPortfolio ?? (
-    database ? new PostgresStarterPortfolioProvisioner({ db: database }) : undefined
-  );
   const billingProvisioner = options.billingProvisioner ?? (
-    database
+    options.billingEnabled === true && database
       ? createPostgresSelfSignupBillingProvisioner({
           db: database,
           rateLimitStore: rateLimits,
           trial: configuration.trial,
+          catalog: options.planCatalog,
           now: options.now,
         })
       : undefined
@@ -107,4 +111,16 @@ export function bootstrapWebConsoleSelfSignup(
   });
 
   return { router, completionHandler };
+}
+
+function resolveStarterPortfolio(options: WebConsoleSelfSignupBootstrapOptions): IStarterPortfolioProvisioner {
+  if (options.starterPortfolio) return options.starterPortfolio;
+  if (!options.portfolioStore) {
+    throw new Error('Self-serve public signup requires a portfolio store.');
+  }
+  return new PortfolioStoreStarterPortfolioProvisioner({
+    portfolioStore: options.portfolioStore,
+    withUserContext: options.withUserContext,
+    now: options.now,
+  });
 }

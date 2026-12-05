@@ -23,6 +23,7 @@
  * @module auth/AuthProviderFactory
  */
 
+import type { SignupActivation } from './embedded-as/signupIntentStore.js';
 import * as path from 'node:path';
 import os from 'node:os';
 import { logger } from '../utils/logger.js';
@@ -115,8 +116,8 @@ export interface AuthConfig {
    * legacy auth storage still owns bootstrap/audit/OAuth state.
    */
   signInAllowlistAuthority?: SignInAllowlistAuthority;
-  /** Mirrors `DOLLHOUSE_SELF_SIGNUP_ENABLED`. Default false preserves invite/allowlist-only behavior. */
-  selfSignupEnabled?: boolean;
+  /** Reports whether the public signup routes are mounted. */
+  selfSignupEnabled?: SignupActivation;
   /**
    * Optional PerformanceMonitor for instrumenting auth-flow timing.
    * When present, each method's beginInteraction / completeInteraction /
@@ -300,7 +301,7 @@ async function createEmbeddedProvider(
     consoleIdentityResolver: config.consoleIdentityResolver,
     adminTotpRateLimitStore: config.rateLimitStore,
     rateLimitStore: config.rateLimitStore,
-    selfSignupEnabled: config.selfSignupEnabled ?? env.DOLLHOUSE_SELF_SIGNUP_ENABLED,
+    selfSignupEnabled: config.selfSignupEnabled,
   });
 }
 
@@ -519,7 +520,7 @@ async function buildAuthMethod(
         storage,
         allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
         signInAllowlistAuthority: config.signInAllowlistAuthority,
-        selfSignupEnabled: config.selfSignupEnabled ?? env.DOLLHOUSE_SELF_SIGNUP_ENABLED,
+        selfSignupEnabled: config.selfSignupEnabled,
       });
     }
 
@@ -586,7 +587,7 @@ async function buildAuthMethod(
         allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
         signInAllowlistAuthority: config.signInAllowlistAuthority,
         rateLimitStore: config.rateLimitStore,
-        selfSignupEnabled: config.selfSignupEnabled ?? env.DOLLHOUSE_SELF_SIGNUP_ENABLED,
+        selfSignupEnabled: config.selfSignupEnabled,
       });
     }
 

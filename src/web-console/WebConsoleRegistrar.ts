@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
 import { createBillingConsoleModule } from './modules/billing/BillingConsoleModule.js';
 import {
@@ -9,6 +9,7 @@ import type {
   BillingBootstrapConfig,
   BillingSubscriptionCancellationHook,
 } from '../billing/BillingBootstrap.js';
+import type { PlanCatalog } from '../billing/model.js';
 import type { BillingService } from '../billing/BillingService.js';
 import type { PostgresBillingConsoleStore } from '../billing/BillingStore.js';
 import type { BillingCleanupScheduler } from '../billing/BillingCleanup.js';
@@ -636,17 +637,43 @@ export class WebConsoleRegistrar {
       : [];
   }
 
-  private assertInteractiveApiV1Mounts(
+  private assertOnboardingApiV1Mount(
     onboarding: Awaited<ReturnType<typeof bootstrapWebConsoleOnboarding>>,
-    selfSignup: ReturnType<typeof bootstrapWebConsoleSelfSignup>,
     apiV1Mount: ReturnType<typeof createApiV1Mount>,
   ): void {
     if (onboarding && !apiV1Mount) {
       throw new Error('Private beta onboarding requires an activated console API mount.');
     }
-    if (selfSignup && !apiV1Mount) {
-      throw new Error('Self-serve public signup requires an activated console API mount.');
-    }
+  }
+
+  private bootstrapSelfSignup(
+    container: DiContainerFacade,
+    database: DatabaseInstance | undefined,
+    authStorage: IAuthStorageLayer | null,
+    rateLimits: IRateLimitStore | null,
+    stores: Pick<ConsoleStoreSet, 'portfolioStore'>,
+  ): ReturnType<typeof bootstrapWebConsoleSelfSignup> {
+    if (!this.options.selfSignupConfiguration || this.options.enableApiV1Mount !== true) return null;
+    const billingEnabled = container.hasRegistration(BILLING_SERVICE_NAMES.enabled)
+      && container.resolve<boolean>(BILLING_SERVICE_NAMES.enabled);
+    const planCatalog = container.hasRegistration(BILLING_SERVICE_NAMES.planCatalog)
+      ? container.resolve<PlanCatalog>(BILLING_SERVICE_NAMES.planCatalog)
+      : undefined;
+    return bootstrapWebConsoleSelfSignup({
+      configuration: this.options.selfSignupConfiguration,
+      database,
+      authStorage,
+      rateLimits,
+      apiEnabled: true,
+      turnstileVerifier: this.options.selfSignupTurnstileVerifier,
+      starterPortfolio: this.options.selfSignupStarterPortfolio,
+      billingProvisioner: this.options.selfSignupBillingProvisioner,
+      billingEnabled,
+      planCatalog,
+      portfolioStore: stores.portfolioStore,
+      withUserContext: resolveSelfSignupUserContext(container, this.options.now ?? (() => new Date())),
+      now: this.options.now,
+    });
   }
 
   private optionalCompositionMounts(
@@ -897,17 +924,7 @@ export class WebConsoleRegistrar {
       accountAdminEnabled: !isRouteModuleOmitted(this.options, 'accountAdmin'),
       publicBaseUrl: this.options.publicBaseUrl,
     });
-    const selfSignup = bootstrapWebConsoleSelfSignup({
-      configuration: this.options.selfSignupConfiguration ?? null,
-      database,
-      authStorage,
-      rateLimits: protectedCorrelationRateLimitStore,
-      apiEnabled: this.options.enableApiV1Mount === true,
-      turnstileVerifier: this.options.selfSignupTurnstileVerifier,
-      starterPortfolio: this.options.selfSignupStarterPortfolio,
-      billingProvisioner: this.options.selfSignupBillingProvisioner,
-      now: this.options.now,
-    });
+    const selfSignup = this.bootstrapSelfSignup(container, database, authStorage, protectedCorrelationRateLimitStore, stores);
     const apiV1MountState = createApiV1MountState();
     const migrationLedgerMonitor = resolveMigrationLedgerMonitor(this.options, database);
     const canaryMonitor = createCanaryMonitor(container, this.options, database, {
@@ -1168,7 +1185,7 @@ export class WebConsoleRegistrar {
       apiV1MountState,
       userContext: resolveConsoleUserContext(container),
     });
-    this.assertInteractiveApiV1Mounts(onboarding, selfSignup, apiV1Mount);
+    this.assertOnboardingApiV1Mount(onboarding, apiV1Mount);
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
     const billingCleanupScheduler = billing?.cleanupScheduler ?? null;
     const composition: WebConsoleComposition = {
@@ -1461,6 +1478,11 @@ function registerWebConsoleCompositionServices(
   container.register(WEB_CONSOLE_SERVICE_NAMES.sessionExecutionReader, () => composition.sessionExecutionReader);
   container.register(WEB_CONSOLE_SERVICE_NAMES.sessionGatekeeperReader, () => composition.sessionGatekeeperReader);
   container.register(WEB_CONSOLE_SERVICE_NAMES.telemetryQuery, () => composition.telemetryQuery);
+  container.register(
+    WEB_CONSOLE_SERVICE_NAMES.selfSignupActive,
+    () => Boolean(composition.selfSignupRouter) && composition.apiV1Mount?.mounted() === true,
+    { singleton: false },
+  );
   registerOptionalWebConsoleCompositionServices(container, composition);
 }
 
@@ -2946,6 +2968,22 @@ function createManagerBackedPortfolioElementStore(
   return new ManagerBackedPortfolioElementStore({
     managers: { ...managers, memories: container.resolve<BaseElementManager<IElement>>('MemoryManager') }, getCurrentUserId,
   });
+}
+
+function resolveSelfSignupUserContext(container: DiContainerFacade, now: () => Date) {
+  if (!container.hasRegistration('ContextTracker')) return undefined;
+  const tracker = container.resolve<ContextTracker>('ContextTracker');
+  return <T>(userId: string, work: () => Promise<T>): Promise<T> => tracker.runAsync(
+    tracker.createSessionContext('llm-request', {
+      userId,
+      sessionId: 'self-signup-' + randomUUID(),
+      tenantId: userId,
+      transport: 'http',
+      createdAt: now().getTime(),
+      roles: [],
+    }, { source: 'self-signup' }),
+    work,
+  );
 }
 
 function resolveConsoleUserContext(container: DiContainerFacade) {

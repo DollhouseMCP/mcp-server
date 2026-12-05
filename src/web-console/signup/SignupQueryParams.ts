@@ -1,3 +1,4 @@
+import type { SignupIntentParams } from '../../auth/embedded-as/signupIntentStore.js';
 import { TIERS, type Tier } from '../../billing/model.js';
 import { isSafeConsoleReturnPath } from '../platform/ConsoleReturnPaths.js';
 
@@ -60,12 +61,7 @@ const SIGNUP_PROMO_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9-]{3,79}$/;
 /** Query parameter names commonly abused for open-redirect payloads. */
 const REDIRECT_PROBE_KEYS = ['redirect', 'redirect_uri', 'return_to', 'next', 'url'] as const;
 
-export interface SignupDeepLinkParams {
-  readonly plan?: Tier;
-  readonly interval?: SignupBillingInterval;
-  readonly code?: string;
-  readonly client?: string;
-}
+export type SignupDeepLinkParams = SignupIntentParams;
 
 export type SignupQueryValidationResult =
   | { readonly ok: true; readonly params: SignupDeepLinkParams }

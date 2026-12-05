@@ -185,6 +185,8 @@ class ConsoleBffAuthService {
       consumedAt: null,
     });
 
+    const signupLogin = this.options.selfSignupCompletion
+      && readCookie(req.headers.cookie, CONSOLE_SIGNUP_INTENT_COOKIE);
     return {
       status: 302,
       redirectTo: this.options.oauthClient.createAuthorizationUrl({
@@ -192,6 +194,7 @@ class ConsoleBffAuthService {
         codeChallenge: createPkceChallenge(pkceVerifier),
         codeChallengeMethod: 'S256',
         redirectUri: this.redirectUri,
+        ...(signupLogin ? { prompt: 'login', maxAgeSeconds: 0 } : {}),
       }),
       cookies: [{ operation: 'set', name: CONSOLE_LOGIN_STATE_COOKIE, value: transactionId }],
     };
@@ -253,7 +256,9 @@ class ConsoleBffAuthService {
         returnTo: redirectTo,
       });
       if (completion.handled) {
-        cookies.push({ operation: 'clear', name: CONSOLE_SIGNUP_INTENT_COOKIE });
+        if (completion.clearIntentCookie !== false) {
+          cookies.push({ operation: 'clear', name: CONSOLE_SIGNUP_INTENT_COOKIE });
+        }
         redirectTo = normalizeConsoleReturnPath(completion.returnTo, '/ui/?welcome=1');
       }
     }

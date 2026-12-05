@@ -2,7 +2,7 @@ export * from './SelfSignupConfiguration.js';
 export * from './SignupQueryParams.js';
 export * from './TurnstileVerifier.js';
 export * from './SignupRateLimiter.js';
-export * from './SignupIntentStore.js';
+export * from '../../auth/embedded-as/signupIntentStore.js';
 export * from './StarterPortfolioProvisioner.js';
 export * from './SelfSignupBillingProvisioner.js';
 export * from './SelfSignupAccountProvisioner.js';

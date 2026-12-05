@@ -49,8 +49,10 @@ import {
 import { allowCspFormActionOrigin } from './securityHeaders.js';
 import {
   bindSignupIntentToInteraction,
+  isSelfSignupActive,
+  type SignupActivation,
   readSignupIntentFromCookie,
-} from '../../web-console/signup/SignupIntentStore.js';
+} from './signupIntentStore.js';
 
 const CSRF_MODEL = 'InteractionCsrf';
 const CSRF_TTL_SECONDS = 600; // 10 min, matches oidc-provider's default interaction TTL.
@@ -151,8 +153,8 @@ export interface InteractionRouterDeps {
    */
   defaultResource: string;
   adminStepUp?: AdminStepUpInteractionDeps;
-  /** Mirrors `DOLLHOUSE_SELF_SIGNUP_ENABLED`. Default false preserves invite/allowlist-only behavior. */
-  selfSignupEnabled?: boolean;
+  /** Reports whether the public signup routes are mounted. */
+  selfSignupEnabled?: SignupActivation;
 }
 
 export interface AdminStepUpInteractionDeps {
@@ -192,7 +194,7 @@ export function createInteractionRouter(deps: InteractionRouterDeps): Router {
   // rejections in handleGet/handlePost surface as a real 500 instead of
   // a hung request (the prior `void` discard swallowed the rejection).
   router.get('/:uid', (req, res, next) => {
-    handleGet(req, res, provider, methods, storage, selfSignupEnabled === true).catch(next);
+    handleGet(req, res, provider, methods, storage, isSelfSignupActive(selfSignupEnabled)).catch(next);
   });
 
   router.post('/:uid', (req, res, next) => {

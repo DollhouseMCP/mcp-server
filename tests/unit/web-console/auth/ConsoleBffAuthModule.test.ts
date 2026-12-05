@@ -16,6 +16,7 @@ import {
   InMemoryLoginTransactionStore,
   InMemoryRuntimeSessionControlStore,
   type ConsoleLoginFlowKind,
+  type ConsoleModuleDescriptor,
   type ConsolePrincipalSecurityState,
   type ConsolePrincipalSummary,
   type ConsoleOAuthCodeExchangeRequest,
@@ -24,12 +25,14 @@ import {
   type IConsoleOAuthClient,
   type ISecretEncryptionService,
 } from '../../../../src/web-console/index.js';
+import type { ISelfSignupCompletionHandler } from '../../../../src/web-console/signup/SelfSignupAccountProvisioner.js';
 import { SelfDeletionReauthGuard } from '../../../../src/web-console/modules/self-service/SelfServiceDeletionReauth.js';
 import type { ConsoleRequest } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 import {
   CONSOLE_CSRF_COOKIE,
   CONSOLE_LOGIN_STATE_COOKIE,
   CONSOLE_SESSION_COOKIE,
+  CONSOLE_SIGNUP_INTENT_COOKIE,
 } from '../../../../src/web-console/middleware/ConsoleCookies.js';
 
 const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
@@ -88,6 +91,7 @@ interface FixtureOptions {
   readonly principals?: readonly ConsolePrincipalSecurityState[];
   readonly accountPrincipals?: readonly ConsolePrincipalSummary[];
   readonly secretEncryption?: ISecretEncryptionService;
+  readonly signupCompletion?: ISelfSignupCompletionHandler;
 }
 
 function accountPrincipal(overrides: Partial<ConsolePrincipalSummary> = {}): ConsolePrincipalSummary {
@@ -120,6 +124,7 @@ function accountAdminFixture(): FixtureOptions {
 
 function buildFixture(options: FixtureOptions = {}): {
   readonly app: express.Express;
+  readonly authModule: ConsoleModuleDescriptor;
   readonly oauthClient: FakeConsoleOAuthClient;
   readonly sessionStore: InMemoryConsoleSessionStore;
   readonly loginTransactions: InMemoryLoginTransactionStore;
@@ -145,7 +150,7 @@ function buildFixture(options: FixtureOptions = {}): {
     key: SECRET_KEY,
   });
   const registry = new ConsoleModuleRegistry();
-  registry.register(createConsoleBffAuthModule({
+  const authModule = createConsoleBffAuthModule({
     oauthClient,
     loginTransactions,
     sessionStore,
@@ -154,8 +159,9 @@ function buildFixture(options: FixtureOptions = {}): {
     opaqueValues,
     secretEncryption,
     publicBaseUrl: ORIGIN,
+    selfSignupCompletion: options.signupCompletion,
     factorStore: {
-      getTotpStatus: async () => ({
+      getTotpStatus: () => Promise.resolve({
         enrolled: options.totpEnrolled === true,
         factorType: options.totpEnrolled ? 'totp' : null,
         enrolledAt: null,
@@ -165,7 +171,8 @@ function buildFixture(options: FixtureOptions = {}): {
       }),
     },
     now: options.now ?? (() => NOW),
-  }));
+  });
+  registry.register(authModule);
   const app = express();
   app.use(assembleSecuredConsoleRouter(registry, {
     sessionStore,
@@ -178,7 +185,7 @@ function buildFixture(options: FixtureOptions = {}): {
     idleTimeoutMs: 60 * 60 * 1000,
     now: options.now ?? (() => NOW),
   }));
-  return { app, oauthClient, sessionStore, loginTransactions, opaqueValues, identityResolver };
+  return { app, authModule, oauthClient, sessionStore, loginTransactions, opaqueValues, identityResolver };
 }
 
 describe('ConsoleBffAuthModule', () => {
@@ -194,6 +201,47 @@ describe('ConsoleBffAuthModule', () => {
     expect(oauthClient.authorizationRequests[0].redirectUri).toBe('https://console.example.test/api/v1/auth/callback');
     expect(oauthClient.authorizationRequests[0].codeChallengeMethod).toBe('S256');
     expect(oauthClient.authorizationRequests[0].codeChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
+  it.each([
+    { signupEnabled: true, hasIntent: true, forcesLogin: true },
+    { signupEnabled: true, hasIntent: false, forcesLogin: false },
+    { signupEnabled: false, hasIntent: true, forcesLogin: false },
+  ])('requests fresh authentication only for an enabled signup with a cookie (%j)', async flags => {
+    const completion: ISelfSignupCompletionHandler = {
+      completeIfPresent: input => Promise.resolve({ handled: false, returnTo: input.returnTo }),
+    };
+    const { authModule } = buildFixture({ signupCompletion: flags.signupEnabled ? completion : undefined });
+    const login = authModule.routes.find(route => route.path === LOGIN_PATH)!;
+    const cookie = flags.hasIntent ? `${CONSOLE_SIGNUP_INTENT_COOKIE}=signup-test-cookie` : undefined;
+    const result = await login.handler({ query: {}, headers: { cookie } } as ConsoleRequest);
+    const url = new URL(result.redirectTo!);
+    expect(url.searchParams.get('prompt')).toBe(flags.forcesLogin ? 'login' : null);
+    expect(url.searchParams.get('max_age')).toBe(flags.forcesLogin ? '0' : null);
+  });
+
+  it.each([true, false])('establishes a session and retains the signup cookie only while pending=%s', async pendingRetry => {
+    const { authModule, oauthClient } = buildFixture({
+      signupCompletion: {
+        completeIfPresent: () => Promise.resolve({
+          handled: true, pendingRetry, clearIntentCookie: !pendingRetry, returnTo: '/ui/?welcome=1',
+        }),
+      },
+    });
+    const login = await authModule.routes.find(route => route.path === LOGIN_PATH)!
+      .handler({ query: {}, headers: {} } as ConsoleRequest);
+    const transaction = login.cookies?.find(cookie => cookie.name === CONSOLE_LOGIN_STATE_COOKIE);
+    if (transaction?.operation !== 'set') throw new Error('Missing login transaction');
+    const signupCookie = `${CONSOLE_SIGNUP_INTENT_COOKIE}=signup-test-cookie`;
+    const callback = await authModule.routes.find(route => route.path === CALLBACK_PATH)!.handler({
+      query: { code: AUTH_CODE, state: oauthClient.authorizationRequests[0].state },
+      headers: { cookie: `${CONSOLE_LOGIN_STATE_COOKIE}=${transaction.value}; ${signupCookie}` },
+    } as unknown as ConsoleRequest);
+
+    expect(callback).toMatchObject({ redirectTo: '/ui/?welcome=1' });
+    expect(callback.cookies).toContainEqual(expect.objectContaining({ name: CONSOLE_SESSION_COOKIE, operation: 'set' }));
+    expect(callback.cookies?.some(cookie => cookie.name === CONSOLE_SIGNUP_INTENT_COOKIE && cookie.operation === 'clear'))
+      .toBe(!pendingRetry);
   });
 
   it('consumes the callback transaction once and establishes opaque session and CSRF cookies', async () => {
@@ -975,7 +1023,7 @@ describe('ConsoleBffAuthModule', () => {
       const fixture = buildFixture({ totpEnrolled: true });
       const session = await loginSession(fixture);
       const guard = new SelfDeletionReauthGuard({
-        factorStore: { getTotpStatus: async () => ({ enrolled: true, factorType: 'totp', enrolledAt: null, disabledAt: null, lastUsedAt: null, backupCodesRemaining: 0 }) },
+        factorStore: { getTotpStatus: () => Promise.resolve({ enrolled: true, factorType: 'totp', enrolledAt: null, disabledAt: null, lastUsedAt: null, backupCodesRemaining: 0 }) },
         sessionStore: fixture.sessionStore,
         now: () => NOW,
       });
