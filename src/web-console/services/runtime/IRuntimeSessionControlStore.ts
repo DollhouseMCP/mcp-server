@@ -1,3 +1,4 @@
+import type { DrizzleTx } from '../../../database/db-utils.js';
 import type {
   RuntimeSessionStatus,
   RuntimeSessionTransport,
@@ -167,6 +168,12 @@ export interface RuntimeSessionAdmissionContext {
   readonly activeSessions: number;
   /** True when this registration renews a session the user already holds (adds no usage). */
   readonly sessionAlreadyActive: boolean;
+  /**
+   * Registration transaction holding the principal lock (Postgres store).
+   * Admission callbacks reuse it to revalidate entitlements without borrowing
+   * a second pooled database connection.
+   */
+  readonly tx?: DrizzleTx;
 }
 
 /**

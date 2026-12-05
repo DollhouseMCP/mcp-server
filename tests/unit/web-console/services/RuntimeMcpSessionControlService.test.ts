@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import type { DrizzleTx } from '../../../../src/database/db-utils.js';
 import {
   LocalEntitlements,
   catalogDigest,
@@ -521,6 +522,188 @@ describe('RuntimeMcpSessionControlService', () => {
       } finally {
         await runtime.close();
       }
+    });
+
+    it('revalidates entitlements via the registration tx after acquiring the lock so a mid-flight downgrade is enforced', async () => {
+      const store = new InMemoryRuntimeSessionControlStore();
+      const proGrant: Grant = {
+        id: 'pro-sub',
+        tier: 'pro',
+        modules: ['dollhouse'],
+        source: 'subscription',
+        activeUntil: FUTURE,
+      };
+      const proSnapshot = deriveSnapshot(SESSION_CATALOG, [proGrant], [], T0);
+      const freeSnapshot = deriveSnapshot(SESSION_CATALOG, [], [], T0);
+
+      let currentSnapshot: Snapshot = proSnapshot;
+      let currentVersion = 1;
+      const events: string[] = [];
+      const fakeTx = { tag: 'registration-tx' } as unknown as DrizzleTx;
+
+      const version = jest.fn<EntitlementStore['version']>(() => {
+        events.push('pool:version');
+        return Promise.resolve({ version: currentVersion, dirty: false, policyDigest: currentSnapshot.policyDigest });
+      });
+      const snapshot = jest.fn<EntitlementStore['snapshot']>((_p, expectedVersion) => {
+        events.push('pool:snapshot');
+        return Promise.resolve(expectedVersion === currentVersion ? currentSnapshot : null);
+      });
+      const versionWithTx = jest.fn<NonNullable<EntitlementStore['versionWithTx']>>((tx) => {
+        events.push('tx:version');
+        expect(tx).toBe(fakeTx);
+        return Promise.resolve({ version: currentVersion, dirty: false, policyDigest: currentSnapshot.policyDigest });
+      });
+      const snapshotWithTx = jest.fn<NonNullable<EntitlementStore['snapshotWithTx']>>((tx, _p, expectedVersion) => {
+        events.push('tx:snapshot');
+        expect(tx).toBe(fakeTx);
+        return Promise.resolve(expectedVersion === currentVersion ? currentSnapshot : null);
+      });
+      const ensureSnapshot = jest.fn(() => Promise.resolve(true));
+
+      const reader = new EntitlementReader(
+        { policyDigest: freeSnapshot.policyDigest, version, snapshot, versionWithTx, snapshotWithTx },
+        () => T0,
+        { ensureSnapshot },
+      );
+      const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true, portalUrl: PORTAL_URL });
+
+      // Seed 1 active session so Free (maxSessions=1) is already at capacity while Pro (maxSessions=3) has room.
+      const originalRegister = store.registerPresence.bind(store);
+      let simulateDowngradeOnLock = false;
+      jest.spyOn(store, 'registerPresence').mockImplementation((input, admission) => {
+        if (!admission) return originalRegister(input);
+        return originalRegister(input, {
+          now: admission.now,
+          admit: async context => {
+            events.push('lock');
+            if (simulateDowngradeOnLock) {
+              // Concurrent reconciliation commits a downgrade to Free before this transaction takes the lock.
+              currentSnapshot = freeSnapshot;
+              currentVersion = 2;
+            }
+            await admission.admit({ ...context, tx: fakeTx });
+          },
+        });
+      });
+
+      const service = new RuntimeMcpSessionControlService({
+        store,
+        replicaId: 'replica-a',
+        now: () => T0,
+        leaseDurationMs: 45_000,
+        entitlementEnforcement: {
+          enforcer,
+          usageProvider: createStoreBackedUsageProvider({ runtimeStore: store, now: () => T0 }),
+        },
+      });
+
+      await service.registerSession({
+        sessionId: 'mcp-session-1',
+        userId: USER_ID,
+        accountCorrelationId: ACCOUNT_CORRELATION_ID,
+      });
+
+      // Reset call tracking and trigger a mid-flight downgrade between pre-tx read (Pro) and post-lock admit (Free).
+      events.length = 0;
+      version.mockClear();
+      snapshot.mockClear();
+      versionWithTx.mockClear();
+      snapshotWithTx.mockClear();
+      ensureSnapshot.mockClear();
+      simulateDowngradeOnLock = true;
+
+      const denied = await service.registerSession({
+        sessionId: 'mcp-session-2',
+        userId: USER_ID,
+        accountCorrelationId: ACCOUNT_CORRELATION_ID,
+      }).catch((error: unknown) => error);
+
+      expect(denied).toBeInstanceOf(EntitlementDeniedError);
+      expect((denied as EntitlementDeniedError).decision).toMatchObject({
+        allowed: false,
+        status: 402,
+        payload: {
+          error: {
+            code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+            module: 'dollhouse',
+            resource: 'sessions',
+            limit: 1,
+            current: 1,
+            portalUrl: PORTAL_URL,
+          },
+        },
+      });
+      // Pre-tx read used the pool once; post-lock admission revalidated strictly on tx without borrowing another pooled connection.
+      expect(events).toEqual(['pool:version', 'lock', 'tx:version', 'tx:snapshot']);
+      expect(version).toHaveBeenCalledTimes(1);
+      expect(snapshot).not.toHaveBeenCalled();
+      expect(versionWithTx).toHaveBeenCalledTimes(1);
+      expect(snapshotWithTx).toHaveBeenCalledTimes(1);
+      expect(ensureSnapshot).not.toHaveBeenCalled();
+      expect(await store.findPresence('mcp-session-2', T0)).toBeNull();
+      expect(await store.countActivePresenceByUser(USER_ID, T0)).toBe(1);
+      expect(service.getLocalSessionCount()).toBe(1);
+    });
+
+    it('fails closed with 503 without in-tx reconciliation when post-lock tx snapshot is dirty or missing', async () => {
+      const store = new InMemoryRuntimeSessionControlStore();
+      const freeSnapshot = deriveSnapshot(SESSION_CATALOG, [], [], T0);
+      const fakeTx = { tag: 'registration-tx' } as unknown as DrizzleTx;
+      let dirty = false;
+
+      const ensureSnapshot = jest.fn(() => Promise.resolve(true));
+      const versionWithTx = jest.fn<NonNullable<EntitlementStore['versionWithTx']>>((tx) => {
+        expect(tx).toBe(fakeTx);
+        return Promise.resolve({ version: 1, dirty, policyDigest: freeSnapshot.policyDigest });
+      });
+      const snapshotWithTx = jest.fn<NonNullable<EntitlementStore['snapshotWithTx']>>(() => Promise.resolve(freeSnapshot));
+      const reader = new EntitlementReader(
+        {
+          policyDigest: freeSnapshot.policyDigest,
+          version: () => Promise.resolve({ version: 1, dirty, policyDigest: freeSnapshot.policyDigest }),
+          snapshot: () => Promise.resolve(freeSnapshot),
+          versionWithTx,
+          snapshotWithTx,
+        },
+        () => T0,
+        { ensureSnapshot },
+      );
+
+      const originalRegister = store.registerPresence.bind(store);
+      jest.spyOn(store, 'registerPresence').mockImplementation((input, admission) => {
+        if (!admission) return originalRegister(input);
+        return originalRegister(input, {
+          now: admission.now,
+          admit: async context => {
+            dirty = true;
+            await admission.admit({ ...context, tx: fakeTx });
+          },
+        });
+      });
+
+      const service = new RuntimeMcpSessionControlService({
+        store,
+        replicaId: 'replica-a',
+        now: () => T0,
+        entitlementEnforcement: {
+          enforcer: new EntitlementEnforcer({ reader, billingEnabled: true, portalUrl: PORTAL_URL }),
+        },
+      });
+
+      await expect(service.registerSession({
+        sessionId: 'dirty-post-lock-session',
+        userId: USER_ID,
+        accountCorrelationId: ACCOUNT_CORRELATION_ID,
+      })).rejects.toMatchObject({
+        decision: {
+          status: 503,
+          payload: { error: { code: 'ENTITLEMENT_UNAVAILABLE', resource: 'sessions' } },
+        },
+      });
+      expect(versionWithTx).toHaveBeenCalledTimes(1);
+      expect(ensureSnapshot).not.toHaveBeenCalled();
+      expect(await store.findPresence('dirty-post-lock-session', T0)).toBeNull();
     });
   });
 });

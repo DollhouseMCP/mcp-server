@@ -11,6 +11,7 @@ import type { ConsoleEntitlementEnforcementOptions } from '../../middleware/enti
 import type {
   IRuntimeSessionControlStore,
   RuntimeClientInfo,
+  RuntimeSessionAdmissionContext,
   RuntimeSessionHeartbeatResult,
   RuntimeSessionPresence,
   RuntimeTerminationAckResult,
@@ -175,9 +176,10 @@ export class RuntimeMcpSessionControlService {
     enforcement: ConsoleEntitlementEnforcementOptions,
   ): Promise<boolean> {
     const principal: Principal = { userId: input.userId };
-    // Entitlements resolve before the store opens its transaction.
-    const access = await enforcement.enforcer.readAccess(principal);
-    if (access.status === 'local' || access.limits === 'unlimited') return false;
+    // Resolve entitlements before opening the presence transaction so any lazy
+    // snapshot reconciliation runs outside the principal advisory lock.
+    const initial = await enforcement.enforcer.readAccess(principal);
+    if (initial.status === 'local' || initial.limits === 'unlimited') return false;
 
     const now = this.now();
     let presence: RuntimeSessionPresence;
@@ -196,20 +198,7 @@ export class RuntimeMcpSessionControlService {
         leaseUntil: this.leaseUntil(now),
       }, {
         now,
-        admit: async context => {
-          const decision = await enforcement.enforcer.evaluateWithAccess({
-            principal,
-            module: 'dollhouse',
-            operation: 'write',
-            resource: 'sessions',
-            quotas: [{
-              resource: 'sessions',
-              current: context.activeSessions,
-              delta: context.sessionAlreadyActive ? 0 : 1,
-            }],
-          }, access);
-          if (!decision.allowed) throw new EntitlementDeniedError(decision);
-        },
+        admit: context => this.admitEntitledSession(principal, enforcement, context),
       });
     } catch (error) {
       if (isEntitlementDeniedError(error)) throw error;
@@ -231,6 +220,33 @@ export class RuntimeMcpSessionControlService {
       this.sessions.set(input.sessionId, session);
     }
     return true;
+  }
+
+  private async admitEntitledSession(
+    principal: Principal,
+    enforcement: ConsoleEntitlementEnforcementOptions,
+    context: RuntimeSessionAdmissionContext,
+  ): Promise<void> {
+    // Revalidate entitlements after acquiring the principal lock, reusing the
+    // registration transaction when present so a queued registration observes
+    // any downgrade/revocation committed before the lock without borrowing a
+    // second pooled connection.
+    const access = context.tx
+      ? await enforcement.enforcer.readAccessWithTx(context.tx, principal)
+      : await enforcement.enforcer.readAccess(principal);
+    if (access.status === 'local' || access.limits === 'unlimited') return;
+    const decision = await enforcement.enforcer.evaluateWithAccess({
+      principal,
+      module: 'dollhouse',
+      operation: 'write',
+      resource: 'sessions',
+      quotas: [{
+        resource: 'sessions',
+        current: context.activeSessions,
+        delta: context.sessionAlreadyActive ? 0 : 1,
+      }],
+    }, access);
+    if (!decision.allowed) throw new EntitlementDeniedError(decision);
   }
 
   private async registerWithRetry(session: LocalRuntimeSession, deadline: number): Promise<void> {

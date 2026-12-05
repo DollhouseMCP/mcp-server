@@ -2805,6 +2805,71 @@ describe('PostgresRuntimeSessionControlStore', () => {
     await expect(store.heartbeatPresence(heartbeat)).resolves.toEqual({ kind: 'lost', reason: 'replica_mismatch' });
     await expect(store.heartbeatPresence(heartbeat)).resolves.toEqual({ kind: 'lost', reason: 'closing' });
   });
+
+  it('passes the registration tx into admission.admit after locking the billing principal', async () => {
+    const store = new PostgresRuntimeSessionControlStore({} as DatabaseInstance);
+    const events: string[] = [];
+
+    const parentLockChain: Record<string, jest.Mock> = {};
+    parentLockChain.from = jest.fn(() => parentLockChain);
+    parentLockChain.where = jest.fn(() => parentLockChain);
+    parentLockChain.for = jest.fn(() => {
+      events.push('lock:parent');
+      return Promise.resolve([{ id: USER_ID }]);
+    });
+
+    const countChain: Record<string, jest.Mock> = {};
+    countChain.from = jest.fn(() => countChain);
+    countChain.where = jest.fn(() => {
+      events.push('count');
+      return Promise.resolve([{ count: 1 }]);
+    });
+
+    const existingChain: Record<string, jest.Mock> = {};
+    existingChain.from = jest.fn(() => existingChain);
+    existingChain.where = jest.fn(() => existingChain);
+    existingChain.limit = jest.fn(() => {
+      events.push('existing');
+      return Promise.resolve([]);
+    });
+
+    transaction.select = jest.fn()
+      .mockReturnValueOnce(parentLockChain)
+      .mockReturnValueOnce(countChain)
+      .mockReturnValueOnce(existingChain);
+    transaction.execute = jest.fn(() => {
+      events.push('lock:advisory');
+      return Promise.resolve([]);
+    });
+    const registerChain = insertChain([presenceRow]);
+    transaction.insert = jest.fn(() => registerChain);
+
+    const refusal = new Error('quota denied');
+    const admit = jest.fn((context: { activeSessions: number; sessionAlreadyActive: boolean; tx?: unknown }) => {
+      events.push('admit');
+      expect(context).toEqual({
+        activeSessions: 1,
+        sessionAlreadyActive: false,
+        tx: transaction,
+      });
+      return Promise.reject(refusal);
+    });
+
+    await expect(store.registerPresence({
+      sessionId: RUNTIME_SESSION_ID,
+      userId: USER_ID,
+      accountCorrelationId: ACCOUNT_CORRELATION_ID,
+      replicaId: 'replica-a',
+      transport: 'streamable-http',
+      startedAt: NOW,
+      lastActiveAt: NOW,
+      leaseUntil: FIVE_MINUTES,
+    }, { now: NOW, admit })).rejects.toBe(refusal);
+
+    expect(events).toEqual(['lock:parent', 'lock:advisory', 'count', 'existing', 'admit']);
+    expect(admit).toHaveBeenCalledTimes(1);
+    expect(transaction.insert).not.toHaveBeenCalled();
+  });
 });
 
 describe('PostgresAdminAuditWriter', () => {

@@ -246,8 +246,9 @@ async function countActiveRuntimePresenceWithTx(tx: DrizzleTx, userId: string, n
 
 /**
  * Serialize session admission per billing principal across replicas: take the
- * billing advisory lock, measure usage inside the transaction, then let the
- * admission decide before the presence row is written.
+ * billing advisory lock, measure usage inside the transaction, then pass `tx`
+ * so the admission can revalidate entitlements and decide before the presence
+ * row is written without borrowing a second pooled connection.
  */
 async function admitRuntimeSessionWithTx(
   tx: DrizzleTx,
@@ -267,7 +268,7 @@ async function admitRuntimeSessionWithTx(
       gt(runtimeSessionPresence.leaseUntil, admission.now),
     ))
     .limit(1);
-  await admission.admit({ activeSessions, sessionAlreadyActive: existing.length > 0 });
+  await admission.admit({ activeSessions, sessionAlreadyActive: existing.length > 0, tx });
 }
 
 export async function registerRuntimePresenceWithTx(
