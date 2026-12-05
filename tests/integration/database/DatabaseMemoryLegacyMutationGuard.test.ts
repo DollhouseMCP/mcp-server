@@ -175,7 +175,8 @@ required('required PostgreSQL explicit legacy mutation permission', () => {
     const gate = new DatabaseMemoryAdmissionGate(f.db, f.store, () => ({ tenant: f.userId, backend: 'database', db: f.db,
       store: f.store, adapter, enabled: true, profile: protectedProfile }));
     const capture = await gate.capture(); const content = f.raw.replace('Preserved entry', 'Admitted edit');
-    const outcome = await gate.withAdmittedWrite(capture, authority => f.store.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, content, f.metadata));
+    const writeAdmission = await f.store.prepareWriteAdmission();
+    const outcome = await gate.withAdmittedWrite(capture, authority => f.store.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, content, f.metadata, writeAdmission));
     expect(outcome.status).toBe('committed');
     if (outcome.status !== 'committed') throw new Error('Expected known commit');
     outcome.value.publish();

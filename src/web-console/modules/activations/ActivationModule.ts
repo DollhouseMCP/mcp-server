@@ -44,6 +44,7 @@ export function createActivationModule(options: ActivationModuleOptions): Consol
         elevation: 'none',
         privacyClass: 'self_private',
         idempotency: 'not_applicable',
+        entitlement: { module: 'dollhouse', operation: 'read' },
         privacyProjector: projectSessionActivationList,
         handler: req => withSessionId(req, sessionId => service.list(req, sessionId)),
       },
@@ -56,6 +57,12 @@ export function createActivationModule(options: ActivationModuleOptions): Consol
         elevation: 'none',
         privacyClass: 'self_private',
         idempotency: 'required',
+        entitlement: {
+          module: 'dollhouse',
+          operation: 'write',
+          resource: 'sessions',
+          resolveQuotaDeltas: () => [{ resource: 'sessions', delta: 0 }],
+        },
         privacyProjector: projectSessionActivation,
         handler: req => withSessionId(req, sessionId => service.activate(req, sessionId)),
       },
@@ -68,6 +75,7 @@ export function createActivationModule(options: ActivationModuleOptions): Consol
         elevation: 'none',
         privacyClass: 'self_private',
         idempotency: 'required',
+        entitlement: { module: 'dollhouse', operation: 'delete' },
         privacyProjector: projectSessionDeactivation,
         pathParamValueNormalization: { name: 'nfc' },
         handler: req => withActivationParams(

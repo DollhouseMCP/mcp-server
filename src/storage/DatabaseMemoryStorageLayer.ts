@@ -31,6 +31,11 @@ import type { ElementWriteMetadata, WriteContentOptions } from './IStorageLayer.
 import type { IMemoryHeadStore, MemoryHeadSnapshot, MemoryHeadToken } from './IMemoryHeadStore.js';
 import type { DatabaseMemoryLegacyMutationGuard } from './DatabaseMemoryLegacyMutationGuard.js';
 import { DatabaseMemoryReconciliationInspector } from './DatabaseMemoryReconciliationInspector.js';
+import {
+  NOOP_ELEMENT_WRITE_ADMISSION_PROVIDER,
+  type ElementWriteAdmissionProvider,
+  type PreparedElementWriteAdmission,
+} from '../billing/ElementWriteAdmissionPort.js';
 
 // ── Constants ───────────────────────────────────────────────────────
 
@@ -93,7 +98,8 @@ export interface PreparedDatabaseMemoryHeadWrite {
 export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer implements IMemoryHeadStore {
   private guardedReadCheck?: (content: string, locator: string, name: string) => Promise<void>;
   constructor(db: DatabaseInstance, getCurrentUserId: UserIdResolver,
-    private readonly legacyMutationGuard?: DatabaseMemoryLegacyMutationGuard) {
+    private readonly legacyMutationGuard?: DatabaseMemoryLegacyMutationGuard,
+    private readonly writeAdmission: ElementWriteAdmissionProvider = NOOP_ELEMENT_WRITE_ADMISSION_PROVIDER) {
     super(db, getCurrentUserId, 'memories');
   }
 
@@ -255,10 +261,19 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       return cause;
   }
 
+  /**
+   * Resolve write admission before opening a gate-owned transaction so no
+   * pooled database connection is held while waiting on another.
+   */
+  prepareWriteAdmission(): Promise<PreparedElementWriteAdmission | null> {
+    return this.writeAdmission().prepare(this.userId);
+  }
+
   /** Dormant internal seam: all parent/tag/child writes use the gate-owned transaction. */
   async prepareHeadWriteInAdmission(
     authority: DatabaseMemoryWriteAuthority, expected: MemoryHeadToken, nextName: string,
     content: string, metadata: ElementWriteMetadata,
+    admission: PreparedElementWriteAdmission | null,
   ): Promise<PreparedDatabaseMemoryHeadWrite> {
     const userId = this.userId;
     const tx = requireDatabaseMemoryWriteAuthority(authority, this, userId);
@@ -273,7 +288,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     let prepared: ReturnType<DatabaseMemoryStorageLayer['prepareMemoryContent']>;
     let saved: { id: string; revision?: bigint };
     try {
-      prepared = this.prepareMemoryContent(userId, nextName, content, inputMetadata, undefined, expectedHead);
+      prepared = this.prepareMemoryContent(userId, nextName, content, inputMetadata, undefined, expectedHead, admission);
       saved = await prepared.write(tx);
     }
     catch (cause) { throw this.headWriteFailure(cause); }
@@ -320,7 +335,9 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     userId: string, name: string, content: string, metadata: ElementWriteMetadata,
     options?: WriteContentOptions, expectedHead?: ExpectedHeadWrite,
   ): Promise<{ id: string; revision?: bigint }> {
-    const prepared = this.prepareMemoryContent(userId, name, content, metadata, options, expectedHead);
+    // Entitlements resolve before the transaction opens so no connection is held while waiting on another.
+    const admission = await this.runPreWriteCheck(options, () => this.writeAdmission().prepare(userId));
+    const prepared = this.prepareMemoryContent(userId, name, content, metadata, options, expectedHead, admission);
     const saved = await this.withLegacyMutation(userId, prepared.write);
     this.publishMemoryContent(userId, prepared.elementName, saved, expectedHead);
     return saved;
@@ -328,7 +345,9 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
 
   private prepareMemoryContent(
     userId: string, name: string, content: string, metadata: ElementWriteMetadata,
-    options?: WriteContentOptions, expectedHead?: ExpectedHeadWrite,
+    options: WriteContentOptions | undefined, expectedHead: ExpectedHeadWrite | undefined,
+    // Always resolved before opening the transaction (`null`: unmetered).
+    admission: PreparedElementWriteAdmission | null,
   ) {
     const extracted = MemoryMetadataExtractor.extractMetadata(content, name);
     const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
@@ -338,6 +357,17 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     const elementName = name || extracted.name || DEFAULT_MEMORY_NAME;
 
     const write = async (tx: DrizzleTx): Promise<{ id: string; revision?: bigint }> => {
+      // Quota admission runs first, under the principal's advisory lock, shared with every element write.
+      if (admission) {
+        await this.runPreWriteCheck(options, () =>
+          admission.admit(tx, {
+            userId,
+            elementType: 'memories',
+            elementName,
+            byteSize,
+            ...(expectedHead ? { existingElementId: expectedHead.token.ownerId } : {}),
+          }));
+      }
       // Build the column values once; both insert and upsert-SET reuse the
       // same object so adding a column is a one-line change, not two.
       const values = {

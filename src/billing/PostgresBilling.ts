@@ -5,9 +5,11 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
 import type { DrizzleTx } from '../database/db-utils.js';
 import { withSystemContext } from '../database/admin.js';
+import { withUserRead } from '../database/rls.js';
 import { users } from '../database/schema/users.js';
 import { organizations, billingCustomers, subscriptions, subscriptionItems, entitlements,
   moduleEntitlements, promoRedemptions, adminComps, promoCodes } from '../database/schema/billing.js';
+import type { EntitlementStore } from './EntitlementReader.js';
 import { catalogDigest, deriveSnapshot, principalKey, snapshotExpired, TIERS, MODULES,
   type Principal, type Grant, type PlanCatalog, type ModuleSnapshot, type Snapshot, type Tier, type Module } from './model.js';
 
@@ -23,10 +25,20 @@ export async function lockBillingParent(tx: DrizzleTx, p: Principal): Promise<vo
     : await tx.select({ id: organizations.id }).from(organizations).where(eq(organizations.id, p.orgId!)).for('key share');
   if (!parent[0]) throw new Error('Billing principal unavailable');
 }
-export async function lockBillingPrincipal(tx: DrizzleTx, p: Principal): Promise<void> {
-  await lockBillingParent(tx, p);
+/**
+ * Transaction-scoped advisory lock for one billing principal, without the
+ * `users` row lock. Element write admission runs under the application database
+ * role, which holds no UPDATE policy on `users`, so it takes only this lock. It
+ * is the same lock `lockBillingPrincipal` takes, so quota admission also
+ * serializes with entitlement reconciliation and across every replica.
+ */
+export async function lockBillingPrincipalAdvisory(tx: DrizzleTx, p: Principal): Promise<void> {
   const key = principalKey(p);
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key},0))`);
+}
+export async function lockBillingPrincipal(tx: DrizzleTx, p: Principal): Promise<void> {
+  await lockBillingParent(tx, p);
+  await lockBillingPrincipalAdvisory(tx, p);
 }
 function moduleRows(rows: typeof moduleEntitlements.$inferSelect[]): ModuleSnapshot[] {
   return rows.map(row => ({ module: row.module as Module, status: row.status as ModuleSnapshot['status'],
@@ -156,6 +168,92 @@ export class PostgresBilling {
       if (modules.length !== MODULES.length || snapshotExpired(modules, now)) return null;
       return snapshotValue(row, modules);
     });
+  }
+}
+
+/**
+ * Narrowly scoped, RLS-compatible read-only `EntitlementStore` for the hosted
+ * application database role (`dollhouse_app`, `NOSUPERUSER NOBYPASSRLS`).
+ *
+ * Reads only the authenticated user's own `entitlements` and
+ * `module_entitlements` rows via `withUserRead` (`app.current_user_id` +
+ * `SET TRANSACTION READ ONLY`), matching the `billing_entitlement_read` and
+ * `billing_module_read` SELECT policies without requiring `withSystemContext`
+ * or elevating the application database connection.
+ */
+export class UserScopedPostgresBillingReader implements EntitlementStore {
+  readonly policyDigest: string;
+
+  constructor(private readonly db: DatabaseInstance, catalog: PlanCatalog) {
+    this.policyDigest = catalogDigest(structuredClone(catalog));
+  }
+
+  async version(p: Principal): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    principalKey(p);
+    // Org-scoped RLS SELECT policies are intentionally absent until Phase 4;
+    // fail closed (unavailable) rather than bypassing tenant isolation.
+    if (!p.userId) return null;
+    const userId = p.userId;
+    return withUserRead(this.db, userId, tx => this.readVersionWithTx(tx, userId));
+  }
+
+  async versionWithTx(tx: DrizzleTx, p: Principal): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    principalKey(p);
+    if (!p.userId) return null;
+    return this.readVersionWithTx(tx, p.userId);
+  }
+
+  async snapshot(p: Principal, expectedVersion: number): Promise<Snapshot | null> {
+    principalKey(p);
+    if (!p.userId) return null;
+    const userId = p.userId;
+    return withUserRead(this.db, userId, tx => this.readSnapshotWithTx(tx, userId, expectedVersion));
+  }
+
+  async snapshotWithTx(tx: DrizzleTx, p: Principal, expectedVersion: number): Promise<Snapshot | null> {
+    principalKey(p);
+    if (!p.userId) return null;
+    return this.readSnapshotWithTx(tx, p.userId, expectedVersion);
+  }
+
+  private async readVersionWithTx(
+    tx: DrizzleTx,
+    userId: string,
+  ): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    const [row] = await tx
+      .select({
+        version: entitlements.authzVersion,
+        dirty: entitlements.dirty,
+        policyDigest: entitlements.policyDigest,
+      })
+      .from(entitlements)
+      .where(eq(entitlements.userId, userId));
+    return row ?? null;
+  }
+
+  private async readSnapshotWithTx(
+    tx: DrizzleTx,
+    userId: string,
+    expectedVersion: number,
+  ): Promise<Snapshot | null> {
+    // Single-statement LEFT JOIN reads entitlements and module_entitlements
+    // from one consistent MVCC snapshot without acquiring row locks or risking
+    // torn reads across reconciliations.
+    const rows = await tx
+      .select({
+        entitlement: entitlements,
+        module: moduleEntitlements,
+      })
+      .from(entitlements)
+      .leftJoin(moduleEntitlements, eq(moduleEntitlements.entitlementId, entitlements.id))
+      .where(eq(entitlements.userId, userId));
+    if (rows.length === 0) return null;
+    const row = rows[0].entitlement;
+    if (row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) {
+      return null;
+    }
+    const modules = moduleRows(rows.flatMap(entry => (entry.module ? [entry.module] : [])));
+    return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
   }
 }
 

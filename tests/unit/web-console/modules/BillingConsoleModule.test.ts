@@ -1536,7 +1536,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
           from: (table: unknown) => {
             queriedTable = table;
             return {
-              where: async () => [{ totalBytes: '12345' }],
+              where: async () => [{ elementCount: '3', storageBytes: '12345' }],
             };
           },
         }),

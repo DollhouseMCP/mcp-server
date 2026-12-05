@@ -6,6 +6,7 @@ import type {
   RuntimeOperationalListQuery,
   RuntimeOperationalPresencePage,
   RuntimeSessionLeaseInput,
+  RuntimeSessionAdmission,
   RuntimeSessionHeartbeatInput,
   RuntimeSessionHeartbeatResult,
   RuntimeSessionListQuery,
@@ -37,7 +38,33 @@ export class InMemoryRuntimeSessionControlStore implements IRuntimeSessionContro
   private readonly commands = new Map<string, RuntimeTerminationCommand>();
   private readonly acknowledgements = new Map<string, RuntimeTerminationAck>();
 
-  async registerPresence(input: RuntimeSessionPresenceInput): Promise<RuntimeSessionPresence> {
+  /** Single-process stand-in for the Postgres advisory lock: one admission per user at a time. */
+  private readonly admissionTails = new Map<string, Promise<unknown>>();
+
+  async registerPresence(
+    input: RuntimeSessionPresenceInput,
+    admission?: RuntimeSessionAdmission,
+  ): Promise<RuntimeSessionPresence> {
+    if (!admission) return this.registerPresenceNow(input);
+    validateRuntimeSessionPresenceInput(input);
+    const previous = this.admissionTails.get(input.userId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(async () => {
+      const existing = this.presence.get(input.sessionId);
+      await admission.admit({
+        activeSessions: await this.countActivePresenceByUser(input.userId, admission.now),
+        sessionAlreadyActive: existing?.userId === input.userId && isVisiblePresence(existing, admission.now),
+      });
+      return this.registerPresenceNow(input);
+    });
+    this.admissionTails.set(input.userId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.admissionTails.get(input.userId) === run) this.admissionTails.delete(input.userId);
+    }
+  }
+
+  private async registerPresenceNow(input: RuntimeSessionPresenceInput): Promise<RuntimeSessionPresence> {
     await Promise.resolve();
     validateRuntimeSessionPresenceInput(input);
     const presence: RuntimeSessionPresence = {

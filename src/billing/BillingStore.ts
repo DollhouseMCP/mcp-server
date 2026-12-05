@@ -1,9 +1,9 @@
-import { and, eq, gt, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, lte } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
 import { withSystemContext } from '../database/admin.js';
 import { getErrorCode, type DrizzleTx } from '../database/db-utils.js';
 import { users } from '../database/schema/users.js';
-import { elements } from '../database/schema/elements.js';
+import { measureElementStorageUsage } from '../storage/ElementStorageUsageReporter.js';
 import {
   billingCustomers,
   billingWebhookEvents,
@@ -337,17 +337,9 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
   }
 
   async getUserPortfolioStorageBytes(userId: string): Promise<number> {
-    return withSystemContext(this.db, async tx => {
-      const [row] = await tx
-        .select({
-          totalBytes: sql<number>`COALESCE(SUM(octet_length(${elements.rawContent})), 0)::bigint`,
-        })
-        .from(elements)
-        .where(eq(elements.userId, userId));
-      const raw = row?.totalBytes;
-      const parsed = typeof raw === 'number' ? raw : Number(raw ?? 0);
-      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-    });
+    // The storage-layer reporter is the single measurement shared with write admission.
+    const usage = await withSystemContext(this.db, tx => measureElementStorageUsage(tx, userId));
+    return usage.storageBytes;
   }
 
   async recordSecurityAuditEvent(event: {

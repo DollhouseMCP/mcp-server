@@ -25,6 +25,8 @@ import {
   isBridgeOnlySessionActivationState,
   restoreSessionDbUserId,
 } from '../../platform/ConsoleSessionActivationBridgeState.js';
+import type { EntitlementErrorCode } from '../../../billing/EntitlementEnforcer.js';
+import { EntitlementDeniedError } from '../../../billing/EntitlementDeniedError.js';
 import type {
   IPortfolioSyncJobExecutor,
   PortfolioSyncWorkerOutcome,
@@ -134,6 +136,12 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
     } catch (error) {
       if (error instanceof PortfolioSyncConflictError) {
         return failed('portfolio_sync_conflict', summary(job, counters));
+      }
+      if (error instanceof EntitlementDeniedError) {
+        return failed(mapEntitlementErrorToSyncCode(error.decision.payload.error.code), {
+          ...summary(job, counters),
+          error: error.decision.payload.error,
+        });
       }
       if (error instanceof GitHubPortfolioSyncApiError) {
         return failed(error.operationalErrorCode, summary(job, counters));
@@ -369,6 +377,19 @@ class GitHubPortfolioContentsClient {
 }
 
 class PortfolioSyncConflictError extends Error {}
+
+function mapEntitlementErrorToSyncCode(code: EntitlementErrorCode): string {
+  switch (code) {
+    case 'ENTITLEMENT_LIMIT_EXCEEDED':
+      return 'portfolio_sync_entitlement_limit_exceeded';
+    case 'MODULE_IN_GRACE_READ_ONLY':
+      return 'portfolio_sync_module_in_grace_read_only';
+    case 'MODULE_NOT_ENTITLED':
+      return 'portfolio_sync_module_not_entitled';
+    case 'ENTITLEMENT_UNAVAILABLE':
+      return 'portfolio_sync_entitlement_unavailable';
+  }
+}
 
 class GitHubPortfolioSyncApiError extends Error {
   constructor(readonly operationalErrorCode: string) {

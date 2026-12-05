@@ -462,9 +462,12 @@ const envSchema = z.object({
    */
   DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED: envBool(false),
   /**
-   * Enables hosted billing routes (`/api/v1/me/billing*`) and Stripe webhook ingestion
-   * (`POST /webhooks/stripe`). Defaults off so local/self-hosted deployments never mount
-   * billing endpoints unless operators explicitly opt in.
+   * Enables hosted billing routes (`/api/v1/me/billing*`), Stripe webhook ingestion
+   * (`POST /webhooks/stripe`), and hosted tier quota / per-module entitlement enforcement on
+   * mutating writes. Defaults off so local/self-hosted deployments never mount billing
+   * endpoints or meter anything unless operators explicitly opt in. Local open-source AGPL
+   * mode is never metered, gated, or locked regardless of this flag, and deterministic
+   * Gatekeeper permission evaluations are always unlimited (0 credits).
    */
   DOLLHOUSE_BILLING_ENABLED: envBool(false),
   /** Stripe secret API key (`sk_test_...` / `sk_live_...`) for Checkout, Portal, and subscription verification. */
@@ -896,6 +899,16 @@ const envSchema = z.object({
   // Strongly recommended for any shared or multi-user environment.
   // Minimum 32 characters enforced to prevent weak passphrases.
   DOLLHOUSE_TOKEN_SECRET: z.string().min(32).optional(),
+
+  // ============================================================================
+  // Hosted Billing Entitlement Enforcement Configuration (Issue #3382)
+  // `DOLLHOUSE_BILLING_ENABLED` is declared once, with the other billing settings above.
+  // ============================================================================
+  /**
+   * Billing & Plan portal URL returned in structured entitlement upgrade and
+   * grace-period error payloads. Defaults to the web console's billing tab.
+   */
+  DOLLHOUSE_BILLING_PORTAL_URL: z.string().trim().min(1).default('/ui?tab=billing'),
 });
 
 /**

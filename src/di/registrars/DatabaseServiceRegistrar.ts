@@ -39,6 +39,12 @@ import type { SessionIdResolver, UserIdResolver } from '../../database/UserConte
 
 import type { SessionActivationRegistry } from '../../state/SessionActivationState.js';
 import type { DiContainerFacade } from '../DiContainerFacade.js';
+import { BILLING_SERVICE_NAMES } from '../../billing/BillingServiceNames.js';
+import {
+  NOOP_ELEMENT_WRITE_ADMISSION,
+  type ElementWriteAdmissionPort,
+  type ElementWriteAdmissionProvider,
+} from '../../billing/ElementWriteAdmissionPort.js';
 
 export type { DiContainerFacade } from '../DiContainerFacade.js';
 
@@ -163,6 +169,11 @@ export class DatabaseServiceRegistrar {
     // the DB-specific resolver (not the PathsServiceRegistrar fallback).
     const userIdResolver = container.resolve<UserIdResolver>('UserIdResolver');
     const sessionIdResolver = container.resolve<SessionIdResolver>('SessionIdResolver');
+    // Hosted billing registers its admission port later in startup; resolve it per write.
+    const writeAdmission: ElementWriteAdmissionProvider = () =>
+      container.hasRegistration(BILLING_SERVICE_NAMES.elementWriteAdmission)
+        ? container.resolve<ElementWriteAdmissionPort>(BILLING_SERVICE_NAMES.elementWriteAdmission)
+        : NOOP_ELEMENT_WRITE_ADMISSION;
     const { DatabaseTenantMemoryRegistry } = await import('../../storage/DatabaseTenantMemoryRegistry.js');
     const { requireDatabaseMemoryStartupAdmission } = await import('../../storage/DatabaseMemoryStartupAdmission.js');
     if (env.DOLLHOUSE_DATABASE_MEMORY_GUARDED && !container.hasRegistration('DatabaseTenantMemoryRegistry')) {
@@ -171,6 +182,7 @@ export class DatabaseServiceRegistrar {
         db: result.db, getEffectiveTenant: userIdResolver,
         createManagerDeps: (factory, resolver) => container.resolve<import('./ElementManagerServiceRegistrar.js').DatabaseMemoryManagerDepsFactory>(
           'DatabaseMemoryManagerDepsFactory')(factory, resolver),
+        writeAdmission,
         getAttribution: () => {
           const session = tracker.requireSessionContext('Durable memory attribution');
           return { contextRoot: container.resolve<PathService>('PathService').getUserPortfolioDir(userIdResolver()),
@@ -204,8 +216,8 @@ export class DatabaseServiceRegistrar {
     container.register(
       'StorageLayerFactory',
       () => memoryRegistry
-        ? new DatabaseMemoryModeEnforcingStorageLayerFactory(result.db, userIdResolver)
-        : new DatabaseStorageLayerFactory(result.db, userIdResolver),
+        ? new DatabaseMemoryModeEnforcingStorageLayerFactory(result.db, userIdResolver, writeAdmission)
+        : new DatabaseStorageLayerFactory(result.db, userIdResolver, writeAdmission),
       { override: true },
     );
     container.register(

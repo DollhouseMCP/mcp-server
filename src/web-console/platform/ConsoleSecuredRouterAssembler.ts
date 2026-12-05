@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { ErrorRequestHandler, RequestHandler } from 'express';
 
 import { logger } from '../../utils/logger.js';
+import { isEntitlementDeniedError } from '../../billing/EntitlementDeniedError.js';
 import { ConsoleAdminAuditExecutionError } from '../stores/ConsoleStoreValidation.js';
 
 import type { IAdminAuditWriter } from '../audit/IAdminAuditWriter.js';
@@ -14,7 +15,9 @@ import {
   createConsoleRateLimitMiddleware,
   createConsoleSecurityHeadersMiddleware,
   executeWithConsoleIdempotency,
+  executeWithConsoleRouteEntitlement,
   writeConsoleAdminAudit,
+  type ConsoleEntitlementEnforcementOptions,
 } from '../middleware/index.js';
 import type { IConsoleOpaqueValueService } from '../security/ConsoleOpaqueValues.js';
 import type { IConsoleSessionStore } from '../stores/IConsoleSessionStore.js';
@@ -50,6 +53,7 @@ export interface SecuredConsoleRouterOptions {
   readonly authPolicyStore?: IConsoleAuthPolicyStore;
   readonly protectedCorrelationRateLimiter?: ConsoleProtectedCorrelationRateLimiter | null;
   readonly collectionFetchRateLimiter?: ConsoleCollectionFetchRateLimiter | null;
+  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly portfolioExportRateLimiter?: ConsolePortfolioExportRateLimiter | null;
   readonly idleTimeoutMs: number;
   readonly now?: () => Date;
@@ -230,7 +234,15 @@ function createSecuredHandler(
           route,
           req,
           options.idempotencyStore,
-          () => executeAuditedConsoleRoute(route, req, options, occurredAt),
+          () =>
+            // Check hosted entitlements inside the newly-claimed execution path
+            // so completed idempotent requests replay without re-checking entitlements.
+            executeWithConsoleRouteEntitlement(
+              route,
+              req,
+              options.entitlementEnforcement,
+              () => executeAuditedConsoleRoute(route, req, options, occurredAt),
+            ),
           occurredAt,
         );
         if (execution.interceptedAuditResult) {
@@ -253,6 +265,10 @@ function createSecuredHandler(
         }
         sendConsoleHandlerResult(response, execution.result, req);
       } catch (error) {
+        if (isEntitlementDeniedError(error)) {
+          response.status(error.decision.status).json(error.decision.payload);
+          return;
+        }
         next(error);
       }
     };

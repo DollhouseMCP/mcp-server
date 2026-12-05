@@ -49,8 +49,9 @@ required('required PostgreSQL admitted conditional UPDATE seam', () => {
       document([{ id: 'numeric-date', content: 'Bad', timestamp: 123 }]),
       document([{ id: 'object-expiry', content: 'Bad', expiresAt: { unexpected: 'object' } }]),
     ]) {
+      const writeAdmission = await f.layer.prepareWriteAdmission();
       const outcome = await f.gate.withAdmittedWrite(capture, authority =>
-        f.layer.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, invalid, f.metadata));
+        f.layer.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, invalid, f.metadata, writeAdmission));
       expect(outcome).toMatchObject({ status: 'refused', cause: { code: 'EINVALIDHEAD' } });
       expect(await f.snapshot()).toEqual(before);
       expect(await f.layer.readHeadSnapshot(f.memoryId)).toEqual(snapshot);
@@ -63,8 +64,9 @@ required('required PostgreSQL admitted conditional UPDATE seam', () => {
     const observer = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
     const cause = new Error('controlled outer rollback');
     let prepared: PreparedDatabaseMemoryHeadWrite | undefined;
+    const writeAdmission = await f.layer.prepareWriteAdmission();
     const outcome = await f.gate.withAdmittedWrite(capture, async authority => {
-      prepared = await f.layer.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, f.content, f.metadata);
+      prepared = await f.layer.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, f.content, f.metadata, writeAdmission);
       expect(() => prepared!.publish()).toThrow();
       expect(await f.snapshot()).toEqual(before);
       expect(observer.mock.calls.some(([event]) => event.type === 'ELEMENT_EDITED')).toBe(false);
@@ -103,9 +105,10 @@ required('required PostgreSQL admitted conditional UPDATE seam', () => {
     const f = await fixture(`wrong-${kind}`); const before = await f.snapshot();
     const snapshot = await f.layer.readHeadSnapshot(f.memoryId); const c = await f.gate.capture();
     const other = new DatabaseMemoryStorageLayer(f.db, () => f.userId);
+    const writeAdmission = await (kind === 'store' ? other : f.layer).prepareWriteAdmission();
     const outcome = await f.gate.withAdmittedWrite(c, authority => kind === 'store'
-      ? other.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, f.content, f.metadata)
-      : f.layer.prepareHeadWriteInAdmission(authority, { ...snapshot.token, userId: f.foreignUserId }, f.name, f.content, f.metadata));
+      ? other.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, f.content, f.metadata, writeAdmission)
+      : f.layer.prepareHeadWriteInAdmission(authority, { ...snapshot.token, userId: f.foreignUserId }, f.name, f.content, f.metadata, writeAdmission));
     expect(outcome.status).toBe('refused');
     expect(await f.snapshot()).toEqual(before);
     phase(`wrong-${kind}`, 'assertions-complete');
@@ -115,8 +118,9 @@ required('required PostgreSQL admitted conditional UPDATE seam', () => {
     const f = await fixture('context-drift'); const before = await f.snapshot();
     const snapshot = await f.layer.readHeadSnapshot(f.memoryId); const c = await f.gate.capture();
     let prepared: PreparedDatabaseMemoryHeadWrite | undefined;
+    const writeAdmission = await f.layer.prepareWriteAdmission();
     const outcome = await f.gate.withAdmittedWrite(c, async authority => {
-      prepared = await f.layer.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, f.content, f.metadata);
+      prepared = await f.layer.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, f.content, f.metadata, writeAdmission);
       f.change({ enabled: false }); return prepared;
     });
     expect(outcome).toMatchObject({ status: 'refused', cause: { code: 'EMEMORYADMISSION' } });
@@ -131,8 +135,9 @@ required('required PostgreSQL admitted conditional UPDATE seam', () => {
     const [{ pid }] = await f.competitor`SELECT pg_backend_pid() AS pid`;
     let release!: () => void; const held = new Promise<void>(resolve => { release = resolve; });
     let enter!: () => void; const entered = new Promise<void>(resolve => { enter = resolve; });
+    const writeAdmission = await f.layer.prepareWriteAdmission();
     const operation = f.gate.withAdmittedWrite(c, async authority => {
-      const prepared = await f.layer.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, f.content, f.metadata);
+      const prepared = await f.layer.prepareHeadWriteInAdmission(authority, snapshot.token, f.name, f.content, f.metadata, writeAdmission);
       enter(); await held; return prepared;
     });
     let transition: PromiseLike<unknown> | undefined;

@@ -7,6 +7,7 @@ import {
   entitlements,
   subscriptions,
   moduleEntitlements,
+  supervisionUsageEvents,
   supervisionUsagePeriods,
 } from '../database/schema/billing.js';
 import { getErrorCode } from '../database/db-utils.js';
@@ -26,7 +27,11 @@ export class UsageLedger {
     this.policyDigest = catalogDigest(catalog);
     if (!Number.isSafeInteger(creditPriceCents) || creditPriceCents < 1) throw new Error('Positive integer credit price required');
   }
-  async spend(p: Principal, input: { idempotencyKey: string; credits: number; kind: string }, now = new Date()): Promise<{ status: 'spent'; creditsUsed: number } | { status: 'human_confirmation_required' }> {
+  async spend(
+    p: Principal,
+    input: { idempotencyKey: string; credits: number; kind: string },
+    now = new Date(),
+  ): Promise<{ status: 'spent'; creditsUsed: number; replayed?: boolean } | { status: 'human_confirmation_required' }> {
     if (!Number.isSafeInteger(input.credits) || input.credits < 1 || input.credits > 2_147_483_647) throw new Error('Invalid credit amount');
     try {
       return await withSystemContext(this.db, async tx => {
@@ -54,8 +59,21 @@ export class UsageLedger {
         const { start, end } = resolveNonOverlappingPeriod(desired, overlapping, now);
         const overage = snapshot.overLimitPolicy === 'metered_cap' ? Math.floor(snapshot.monthlySpendCapCents / this.creditPriceCents) : 0;
         const cap = Math.min(2_147_483_647, snapshot.supervisionCreditsMonthly + overage);
+        const principalScope = p.userId ? `user:${p.userId}` : `org:${p.orgId!}`;
+        const periodLockKey = `billing:usage-period:${principalScope}`;
+        const idempotencyLockKey = `billing:usage:${principalScope}:${input.idempotencyKey}`;
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${periodLockKey},0))`);
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${idempotencyLockKey},0))`);
+        const existingEvent = await tx
+          .select({ id: supervisionUsageEvents.id })
+          .from(supervisionUsageEvents)
+          .where(and(principalWhere(supervisionUsageEvents, p), eq(supervisionUsageEvents.idempotencyKey, input.idempotencyKey)))
+          .limit(1);
         const [row] = await tx.execute(sql`SELECT public.billing_spend_credits(${p.userId ?? null}::uuid,${p.orgId ?? null}::uuid,${input.idempotencyKey},${start.toISOString()}::timestamptz,${end.toISOString()}::timestamptz,${input.credits},${input.kind},${cap}) AS used`);
-        return { status: 'spent' as const, creditsUsed: Number(row.used) };
+        const creditsUsed = Number(row.used);
+        return existingEvent.length > 0
+          ? { status: 'spent' as const, creditsUsed, replayed: true }
+          : { status: 'spent' as const, creditsUsed };
       });
     } catch (error) {
       if (getErrorCode(error) === 'PB008') return { status: 'human_confirmation_required' };

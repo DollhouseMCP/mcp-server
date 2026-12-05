@@ -25,10 +25,12 @@ import type { DiContainerFacade } from '../DiContainerFacade.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import { BILLING_SERVICE_NAMES } from '../../billing/BillingServiceNames.js';
 import { WEB_CONSOLE_SERVICE_NAMES } from '../../web-console/WebConsoleServiceNames.js';
+import { NOOP_ELEMENT_WRITE_ADMISSION } from '../../billing/ElementWriteAdmissionPort.js';
 import type { BillingBootstrapConfig } from '../../billing/BillingBootstrap.js';
 import type { BillingCleanupLifecycle, BillingCleanupScheduler } from '../../billing/BillingCleanup.js';
 import type { IStripeClient } from '../../billing/StripeClient.js';
 import type { PlanCatalog } from '../../billing/model.js';
+import type { EntitlementSnapshotInitializer } from '../../billing/EntitlementReader.js';
 import type {
   BillingPortfolioElementReader,
   BillingRuntimeSessionReader,
@@ -46,6 +48,7 @@ export type BillingEnv = Pick<
   | 'DOLLHOUSE_STRIPE_PRICE_MAP'
   | 'DOLLHOUSE_BILLING_PLAN_CATALOG'
   | 'DOLLHOUSE_BILLING_CLEANUP_INTERVAL_MS'
+  | 'DOLLHOUSE_BILLING_PORTAL_URL'
   | 'DOLLHOUSE_PUBLIC_BASE_URL'
 >;
 
@@ -160,6 +163,8 @@ export class BillingServiceRegistrar {
     registerIfMissing(container, BILLING_SERVICE_NAMES.planCatalog, () => planCatalog);
 
     if (!enabled) {
+      // Unmetered admission: zero database or billing dependency.
+      registerIfMissing(container, BILLING_SERVICE_NAMES.elementWriteAdmission, () => NOOP_ELEMENT_WRITE_ADMISSION);
       logger.debug('[BillingServiceRegistrar] Billing disabled — skipping runtime wiring');
       return false;
     }
@@ -177,6 +182,8 @@ export class BillingServiceRegistrar {
 
     const database = resolveBillingDatabase(container);
     if (!database) {
+      // Local/file mode: nothing is metered and no billing database is opened.
+      registerIfMissing(container, BILLING_SERVICE_NAMES.elementWriteAdmission, () => NOOP_ELEMENT_WRITE_ADMISSION);
       logger.warn(
         '[BillingServiceRegistrar] DOLLHOUSE_BILLING_ENABLED=true without a DatabaseInstance — ' +
         'skipping DB-backed billing services',
@@ -199,11 +206,74 @@ export class BillingServiceRegistrar {
     });
 
     this.registerRuntimeServices(container, runtime, options.registerCleanup);
+    await this.registerEntitlementEnforcement(container, {
+      database,
+      planCatalog,
+      portalUrl: sourceEnv.DOLLHOUSE_BILLING_PORTAL_URL,
+      now: options.now,
+      ensureSnapshot: async (principal, now) => {
+        if (!principal.userId) return false;
+        await runtime.store.reconcileUser(principal.userId, now);
+        return true;
+      },
+    });
     logger.info('[BillingServiceRegistrar] Hosted billing services registered', {
       stripeConfigured: runtime.stripe !== null,
       cleanupScheduled: container.hasRegistration(BILLING_SERVICE_NAMES.cleanupScheduler),
     });
     return true;
+  }
+
+  /**
+   * Single owner of hosted entitlement enforcement: the entitlement reader, the
+   * enforcer, and the element write admission port that every storage-layer
+   * write consults. Hot-path reads run under the least-privilege application
+   * database role (`withUserRead`), while missing/stale snapshots reconcile
+   * lazily through the trusted billing store before retrying the user-scoped read.
+   */
+  private async registerEntitlementEnforcement(
+    container: DiContainerFacade,
+    options: {
+      readonly database: DatabaseInstance;
+      readonly planCatalog: PlanCatalog;
+      readonly portalUrl?: string;
+      readonly now?: () => Date;
+      readonly ensureSnapshot?: EntitlementSnapshotInitializer;
+    },
+  ): Promise<void> {
+    const [
+      { createEntitlementReader },
+      { EntitlementEnforcer },
+      { UserScopedPostgresBillingReader },
+      { EntitlementElementWriteAdmission },
+    ] = await Promise.all([
+      import('../../billing/EntitlementReader.js'),
+      import('../../billing/EntitlementEnforcer.js'),
+      import('../../billing/PostgresBilling.js'),
+      import('../../billing/EntitlementElementWriteAdmission.js'),
+    ]);
+    const entitlementDatabase = container.hasRegistration('DatabaseInstance')
+      ? container.resolve<DatabaseInstance>('DatabaseInstance')
+      : options.database;
+    const store = new UserScopedPostgresBillingReader(entitlementDatabase, options.planCatalog);
+    const reader = createEntitlementReader(
+      'postgres',
+      () => store,
+      options.now,
+      options.ensureSnapshot ? { ensureSnapshot: options.ensureSnapshot } : undefined,
+    );
+    const enforcer = new EntitlementEnforcer({
+      reader,
+      billingEnabled: true,
+      ...(options.portalUrl ? { portalUrl: options.portalUrl } : {}),
+    });
+    registerIfMissing(container, BILLING_SERVICE_NAMES.entitlementReader, () => reader);
+    registerIfMissing(container, BILLING_SERVICE_NAMES.entitlementEnforcer, () => enforcer);
+    registerIfMissing(
+      container,
+      BILLING_SERVICE_NAMES.elementWriteAdmission,
+      () => new EntitlementElementWriteAdmission(enforcer),
+    );
   }
 
   private createPortfolioStoreProvider(

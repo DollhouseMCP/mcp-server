@@ -39,6 +39,10 @@ import type { IAdminAuditWriter } from './audit/IAdminAuditWriter.js';
 import type { IConsoleIdentityResolver } from './identity/IConsoleIdentityResolver.js';
 import { ConsoleModuleRegistry } from './platform/ConsoleModuleRegistry.js';
 import { assembleSecuredConsoleRouter } from './platform/ConsoleSecuredRouterAssembler.js';
+import {
+  resolveWebConsoleEntitlementEnforcement,
+  type ConsoleEntitlementEnforcementOptions,
+} from './middleware/entitlementEnforcement.js';
 import type { IConsoleSessionStore } from './stores/IConsoleSessionStore.js';
 import { InMemoryConsoleSessionStore } from './stores/InMemoryConsoleSessionStore.js';
 import type { IIdempotencyStore } from './stores/IIdempotencyStore.js';
@@ -332,6 +336,7 @@ export interface WebConsoleRegistrarOptions {
   readonly operatorConfigStore?: IOperatorConfigStore | null;
   readonly signingKeyStore?: ISigningKeyStore | null;
   readonly authPolicyStore?: IConsoleAuthPolicyStore | null;
+  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly adminAuditQuery?: IAdminAuditQuery | null;
   readonly approvalAuditQuery?: IApprovalAuditQuery | null;
   readonly authenticationAuditQuery?: IAuthenticationAuditQuery | null;
@@ -414,6 +419,7 @@ export interface WebConsoleComposition {
   readonly securityInvalidationReadiness: IConsoleSecurityInvalidationReadiness;
   readonly securityInvalidationProcessor: IConsoleSecurityInvalidationProcessor | null;
   readonly portfolioSyncWorker: IConsolePortfolioSyncWorker | null;
+  readonly entitlementEnforcement?: ConsoleEntitlementEnforcementOptions | null;
   readonly apiV1Mount: WebConsoleApiV1Mount | null;
   readonly cleanupScheduler: ConsoleStoreCleanupScheduler | null;
   readonly billingCleanupScheduler?: BillingCleanupScheduler | null;
@@ -605,6 +611,20 @@ export class WebConsoleRegistrar {
     };
   }
 
+  private resolveEntitlementEnforcement(
+    container: DiContainerFacade,
+    runtimeStore: IRuntimeSessionControlStore,
+  ) {
+    if (this.options.entitlementEnforcement !== undefined) {
+      return this.options.entitlementEnforcement;
+    }
+    return resolveWebConsoleEntitlementEnforcement({
+      container,
+      runtimeStore,
+      now: this.options.now,
+    });
+  }
+
   async bootstrapAndRegister(container: DiContainerFacade): Promise<WebConsoleComposition> {
     const onboardingConfiguration = this.cloneOnboardingConfiguration();
     const database = resolveConsoleDatabase(container);
@@ -689,6 +709,8 @@ export class WebConsoleRegistrar {
       storageBackend: storageBackend,
     });
     const securityInvalidationReadiness = securityInvalidationRuntime.readiness;
+    // Single enforcer owned by BillingServiceRegistrar; null when billing is disabled or local mode.
+    const entitlementEnforcement = this.resolveEntitlementEnforcement(container, stores.runtimeSessionControlStore);
     const portfolioSyncWorker = resolvePortfolioSyncWorker({
       activationProfile,
       container,
@@ -709,8 +731,7 @@ export class WebConsoleRegistrar {
     const onboarding = await bootstrapWebConsoleOnboarding({
       configuration: onboardingConfiguration, database, authStorage,
       rateLimits: protectedCorrelationRateLimitStore, opaqueValues,
-      adminAuditKeys: container.hasRegistration('AuditHmacResolver')
-        ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined,
+      adminAuditKeys: resolveOptionalAuditHmacResolver(container),
       apiEnabled: this.options.enableApiV1Mount === true,
       sharedHosted: activationProfile === 'shared-hosted',
       accountAdminEnabled: !isRouteModuleOmitted(this.options, 'accountAdmin'),
@@ -1036,6 +1057,7 @@ export class WebConsoleRegistrar {
       authPolicyStore,
       protectedCorrelationRateLimiter,
       collectionFetchRateLimiter,
+      entitlementEnforcement,
       portfolioExportRateLimiter,
       apiV1MountState,
       userContext: resolveConsoleUserContext(container),
@@ -1079,6 +1101,7 @@ export class WebConsoleRegistrar {
       securityInvalidationReadiness,
       securityInvalidationProcessor: securityInvalidationRuntime.processor,
       portfolioSyncWorker,
+      entitlementEnforcement,
       apiV1Mount,
       cleanupScheduler,
       billingCleanupScheduler,
@@ -1418,6 +1441,7 @@ function createApiV1Mount(options: {
   readonly authPolicyStore: IConsoleAuthPolicyStore;
   readonly protectedCorrelationRateLimiter: ConsoleProtectedCorrelationRateLimiter | null;
   readonly collectionFetchRateLimiter: ConsoleCollectionFetchRateLimiter | null;
+  readonly entitlementEnforcement: ConsoleEntitlementEnforcementOptions | null;
   readonly portfolioExportRateLimiter: ConsolePortfolioExportRateLimiter;
   readonly apiV1MountState: Pick<WebConsoleApiV1Mount, 'mounted' | 'markMounted'>;
   readonly userContext: ReturnType<typeof resolveConsoleUserContext>;
@@ -1439,6 +1463,7 @@ function createApiV1Mount(options: {
     authPolicyStore: options.authPolicyStore,
     protectedCorrelationRateLimiter: options.protectedCorrelationRateLimiter,
     collectionFetchRateLimiter: options.collectionFetchRateLimiter,
+    entitlementEnforcement: options.entitlementEnforcement,
     portfolioExportRateLimiter: options.portfolioExportRateLimiter,
     idleTimeoutMs: options.options.consoleSessionIdleTimeoutMs ?? 30 * 60 * 1000,
     now: options.options.now,
@@ -2885,6 +2910,14 @@ function markResolvedProductionAdapter<T extends object>(
 ): T {
   if (hasKnownUnsafeAdapterName(adapter)) return adapter;
   return markProductionAdapter(adapter, adapterName);
+}
+
+function resolveOptionalAuditHmacResolver(
+  container: DiContainerFacade,
+): AdminAuditHmacKeyResolver | undefined {
+  return container.hasRegistration('AuditHmacResolver')
+    ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver')
+    : undefined;
 }
 
 function hasKnownUnsafeAdapterName(value: object): boolean {

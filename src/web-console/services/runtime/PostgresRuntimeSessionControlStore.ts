@@ -3,6 +3,7 @@ import { and, desc, eq, gt, isNull, lt, notExists, sql, type SQL } from 'drizzle
 import { withSystemContext } from '../../../database/admin.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import type { DrizzleTx } from '../../../database/db-utils.js';
+import { lockBillingPrincipal } from '../../../billing/PostgresBilling.js';
 import {
   runtimeControlAcks,
   runtimeControlCommands,
@@ -13,6 +14,7 @@ import type {
   IRuntimeSessionControlStore,
   RuntimeOperationalListQuery,
   RuntimeOperationalPresencePage,
+  RuntimeSessionAdmission,
   RuntimeSessionLeaseInput,
   RuntimeSessionHeartbeatInput,
   RuntimeSessionHeartbeatResult,
@@ -43,8 +45,14 @@ import { validateReplicaId } from '../invalidation/IConsoleSecurityInvalidationS
 export class PostgresRuntimeSessionControlStore implements IRuntimeSessionControlStore {
   constructor(private readonly db: DatabaseInstance) {}
 
-  async registerPresence(input: RuntimeSessionPresenceInput): Promise<RuntimeSessionPresence> {
-    return withSystemContext(this.db, tx => registerRuntimePresenceWithTx(tx, input));
+  async registerPresence(
+    input: RuntimeSessionPresenceInput,
+    admission?: RuntimeSessionAdmission,
+  ): Promise<RuntimeSessionPresence> {
+    return withSystemContext(this.db, async tx => {
+      if (admission) await admitRuntimeSessionWithTx(tx, input, admission);
+      return registerRuntimePresenceWithTx(tx, input);
+    });
   }
 
   async heartbeatPresence(input: RuntimeSessionHeartbeatInput): Promise<RuntimeSessionHeartbeatResult> {
@@ -141,19 +149,7 @@ export class PostgresRuntimeSessionControlStore implements IRuntimeSessionContro
     now: Date = new Date(),
   ): Promise<number> {
     assertUuid(userId, 'userId');
-    const rows = await withSystemContext(this.db, tx =>
-      tx.select({
-        count: sql<number>`count(*)::int`,
-      })
-        .from(runtimeSessionPresence)
-        .where(and(
-          eq(runtimeSessionPresence.userId, userId),
-          eq(runtimeSessionPresence.status, 'active'),
-          isNull(runtimeSessionPresence.closedAt),
-          gt(runtimeSessionPresence.leaseUntil, now),
-        )),
-    );
-    return Number(rows[0]?.count ?? 0);
+    return withSystemContext(this.db, tx => countActiveRuntimePresenceWithTx(tx, userId, now));
   }
 
   // Known limitation: the keyset sorts/cursors on last_active_at, which a heartbeat
@@ -232,6 +228,47 @@ export class PostgresRuntimeSessionControlStore implements IRuntimeSessionContro
     );
     return rows[0] ? fromCommandRow(rows[0]) : null;
   }
+}
+
+async function countActiveRuntimePresenceWithTx(tx: DrizzleTx, userId: string, now: Date): Promise<number> {
+  const rows = await tx.select({
+    count: sql<number>`count(*)::int`,
+  })
+    .from(runtimeSessionPresence)
+    .where(and(
+      eq(runtimeSessionPresence.userId, userId),
+      eq(runtimeSessionPresence.status, 'active'),
+      isNull(runtimeSessionPresence.closedAt),
+      gt(runtimeSessionPresence.leaseUntil, now),
+    ));
+  return Number(rows[0]?.count ?? 0);
+}
+
+/**
+ * Serialize session admission per billing principal across replicas: take the
+ * billing advisory lock, measure usage inside the transaction, then pass `tx`
+ * so the admission can revalidate entitlements and decide before the presence
+ * row is written without borrowing a second pooled connection.
+ */
+async function admitRuntimeSessionWithTx(
+  tx: DrizzleTx,
+  input: RuntimeSessionPresenceInput,
+  admission: RuntimeSessionAdmission,
+): Promise<void> {
+  validateRuntimeSessionPresenceInput(input);
+  await lockBillingPrincipal(tx, { userId: input.userId });
+  const activeSessions = await countActiveRuntimePresenceWithTx(tx, input.userId, admission.now);
+  const existing = await tx.select({ sessionId: runtimeSessionPresence.sessionId })
+    .from(runtimeSessionPresence)
+    .where(and(
+      eq(runtimeSessionPresence.sessionId, input.sessionId),
+      eq(runtimeSessionPresence.userId, input.userId),
+      eq(runtimeSessionPresence.status, 'active'),
+      isNull(runtimeSessionPresence.closedAt),
+      gt(runtimeSessionPresence.leaseUntil, admission.now),
+    ))
+    .limit(1);
+  await admission.admit({ activeSessions, sessionAlreadyActive: existing.length > 0, tx });
 }
 
 export async function registerRuntimePresenceWithTx(

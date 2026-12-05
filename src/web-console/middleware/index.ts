@@ -12,3 +12,4 @@ export * from './ConsoleIdempotency.js';
 export * from './ConsoleOwnership.js';
 export * from './ConsoleRateLimit.js';
 export * from './ConsoleSecurityHeaders.js';
+export * from './entitlementEnforcement.js';

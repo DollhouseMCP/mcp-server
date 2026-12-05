@@ -15,6 +15,7 @@ import { DATABASE_MEMORY_LEGACY_PROFILE } from './DatabaseMemoryLegacyMutationGu
 import type { DormantDurableMemoryComposition } from './DatabaseStorageLayerFactory.js';
 import type { MemoryBootIdentity } from './DatabaseMemoryBootQualification.js';
 import type { MemoryHandoffAttribution } from './DatabaseMemoryCandidateHandoff.js';
+import type { ElementWriteAdmissionProvider } from '../billing/ElementWriteAdmissionPort.js';
 
 export interface TenantMemoryCapture { readonly protocolVersion: 1 }
 interface Entry {
@@ -34,6 +35,8 @@ interface Dependencies {
   readonly createManagerDeps: (factory: DatabaseMemoryModeEnforcingStorageLayerFactory,
     resolver: UserIdResolver) => ElementManagerDeps;
   readonly getAttribution: () => MemoryHandoffAttribution;
+  /** Hosted quota admission shared with the main storage factory; omitted means unmetered. */
+  readonly writeAdmission?: ElementWriteAdmissionProvider;
 }
 
 export class DatabaseTenantMemoryRegistry {
@@ -155,7 +158,7 @@ export class DatabaseTenantMemoryRegistry {
     const guarded = (row.mode === 'guarded' || row.mode === 'read_only') && row.profile === DATABASE_MEMORY_ADMISSION_PROFILE;
     if (!legacy && !guarded) throw new Error('Unsupported tenant memory mode');
     const resolver = () => { this.requireTenant(tenant); return tenant; };
-    const factory = new DatabaseMemoryModeEnforcingStorageLayerFactory(this.deps.db, resolver);
+    const factory = new DatabaseMemoryModeEnforcingStorageLayerFactory(this.deps.db, resolver, this.deps.writeAdmission);
     const deps = this.deps.createManagerDeps(factory, resolver);
     if (deps.storageLayerFactory !== factory || deps.getCurrentUserId !== resolver) {
       throw new Error('Tenant memory dependencies must preserve actual factory and resolver');
