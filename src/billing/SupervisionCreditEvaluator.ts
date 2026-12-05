@@ -17,7 +17,7 @@ export interface SupervisionCreditLedger {
     principal: Principal,
     input: { idempotencyKey: string; credits: number; kind: string },
     now?: Date,
-  ): Promise<{ status: 'spent'; creditsUsed: number } | { status: 'human_confirmation_required' }>;
+  ): Promise<{ status: 'spent'; creditsUsed: number; replayed?: boolean } | { status: 'human_confirmation_required' }>;
 }
 
 export interface SupervisionCreditAlert {
@@ -288,7 +288,7 @@ export class SupervisionCreditEvaluator {
     request: SupervisionCreditRequest,
     credits: number,
     now: Date,
-  ): Promise<{ status: 'spent'; creditsUsed: number } | { status: 'human_confirmation_required' } | null> {
+  ): Promise<{ status: 'spent'; creditsUsed: number; replayed?: boolean } | { status: 'human_confirmation_required' } | null> {
     try {
       return await this.ledger.spend(
         request.principal,
@@ -342,22 +342,27 @@ export class SupervisionCreditEvaluator {
     }
 
     const creditsUsed = spendResult.creditsUsed;
-    const previousUsed = Math.max(0, creditsUsed - credits);
-    const crossedThresholds = computeCrossedThresholds(
-      previousUsed,
-      creditsUsed,
-      budget.includedCreditsMonthly,
-    );
+    const isReplay = spendResult.replayed === true;
+    const previousUsed = isReplay ? creditsUsed : Math.max(0, creditsUsed - credits);
+    const crossedThresholds = isReplay
+      ? []
+      : computeCrossedThresholds(
+        previousUsed,
+        creditsUsed,
+        budget.includedCreditsMonthly,
+      );
     const inOverage = creditsUsed > budget.includedCreditsMonthly;
-    const alerts = await this.emitThresholds(request.principal, crossedThresholds, {
-      creditsUsed,
-      includedCreditsMonthly: budget.includedCreditsMonthly,
-      totalCapCredits: budget.totalCapCredits,
-      overLimitPolicy: budget.overLimitPolicy,
-      monthlySpendCapCents: budget.monthlySpendCapCents,
-      inOverage,
-      occurredAt: now,
-    });
+    const alerts = crossedThresholds.length > 0
+      ? await this.emitThresholds(request.principal, crossedThresholds, {
+        creditsUsed,
+        includedCreditsMonthly: budget.includedCreditsMonthly,
+        totalCapCredits: budget.totalCapCredits,
+        overLimitPolicy: budget.overLimitPolicy,
+        monthlySpendCapCents: budget.monthlySpendCapCents,
+        inOverage,
+        occurredAt: now,
+      })
+      : [];
 
     return {
       decision: 'allow',

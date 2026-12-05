@@ -1,4 +1,5 @@
 import { env } from '../config/env.js';
+import type { DrizzleTx } from '../database/db-utils.js';
 import {
   DETERMINISTIC_GATEKEEPER,
   unavailableAccess,
@@ -92,6 +93,7 @@ export type EntitlementDecision = EntitlementAllowDecision | EntitlementDenyDeci
 
 export interface EntitlementReaderLike {
   read(principal: Principal): RuntimeAccess | Promise<RuntimeAccess>;
+  readWithTx?(tx: DrizzleTx, principal: Principal): RuntimeAccess | Promise<RuntimeAccess>;
 }
 
 export interface EntitlementEnforcerOptions {
@@ -247,6 +249,22 @@ export class EntitlementEnforcer {
   /** Read the principal's runtime access; any reader failure fails closed as `unavailable`. */
   async readAccess(principal: Principal): Promise<RuntimeAccess> {
     try {
+      return await this.reader.read(principal);
+    } catch {
+      return unavailableAccess();
+    }
+  }
+
+  /**
+   * Revalidate runtime access using an already-open transaction (when supported
+   * by the underlying reader) so post-lock quota admission never borrows a
+   * second pooled connection or evaluates a stale pre-lock snapshot.
+   */
+  async readAccessWithTx(tx: DrizzleTx, principal: Principal): Promise<RuntimeAccess> {
+    try {
+      if (this.reader.readWithTx) {
+        return await this.reader.readWithTx(tx, principal);
+      }
       return await this.reader.read(principal);
     } catch {
       return unavailableAccess();

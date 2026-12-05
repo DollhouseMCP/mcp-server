@@ -117,21 +117,21 @@ class InMemoryCreditLedger implements SupervisionCreditLedger {
   async spend(
     _principal: Principal,
     input: { idempotencyKey: string; credits: number; kind: string },
-  ): Promise<{ status: 'spent'; creditsUsed: number } | { status: 'human_confirmation_required' }> {
+  ): Promise<{ status: 'spent'; creditsUsed: number; replayed: boolean } | { status: 'human_confirmation_required' }> {
     this.calls += 1;
     if (this.shouldFail) {
       throw new Error('Billing unavailable');
     }
     const replayed = this.seenKeys.get(input.idempotencyKey);
     if (replayed !== undefined) {
-      return { status: 'spent', creditsUsed: replayed };
+      return { status: 'spent', creditsUsed: replayed, replayed: true };
     }
     if (this.used + input.credits > this.cap) {
       return { status: 'human_confirmation_required' };
     }
     this.used += input.credits;
     this.seenKeys.set(input.idempotencyKey, this.used);
-    return { status: 'spent', creditsUsed: this.used };
+    return { status: 'spent', creditsUsed: this.used, replayed: false };
   }
 }
 
@@ -743,6 +743,16 @@ describe('SupervisionCreditEvaluator', () => {
       inOverage: false,
       portalUrl: PORTAL_URL,
     });
+
+    // Replaying k2 (same idempotency key) must NOT re-emit the 80% alert or invoke onAlert again
+    const replayedSecond = await evaluator.evaluate({ principal: PRINCIPAL, idempotencyKey: 'k2', credits: 10, kind: 'llm' });
+    expect(replayedSecond).toMatchObject({
+      decision: 'allow',
+      creditsUsed: 80,
+      creditsRemaining: 20,
+      alertsEmitted: [],
+    });
+    expect(alerts).toHaveLength(1);
 
     // 90 / 100 (90%) -> allowed, does NOT re-emit 80% alert
     const third = await evaluator.evaluate({ principal: PRINCIPAL, idempotencyKey: 'k3', credits: 10, kind: 'llm' });

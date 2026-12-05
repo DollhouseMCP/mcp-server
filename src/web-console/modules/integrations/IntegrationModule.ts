@@ -248,7 +248,7 @@ function perRequestProviderRoutes(
       elevation: 'none',
       privacyClass: 'self_private',
       idempotency: 'not_applicable',
-      entitlement: { module: 'adapters', operation: 'read' },
+      entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
       handler: withProvider((req, providerId) => service.completeProviderCallback(req, providerId)),
     },
     {
@@ -455,6 +455,7 @@ function configuredProviderRoutes(
         elevation: 'none',
         privacyClass: 'self_private',
         idempotency: 'not_applicable',
+        entitlement: { module: 'adapters', operation: 'write', resource: 'module_access', requirePaidModule: true },
         handler: req => service.completeProviderCallback(req, provider.descriptor.id),
       });
     }

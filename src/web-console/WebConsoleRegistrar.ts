@@ -611,6 +611,20 @@ export class WebConsoleRegistrar {
     };
   }
 
+  private resolveEntitlementEnforcement(
+    container: DiContainerFacade,
+    runtimeStore: IRuntimeSessionControlStore,
+  ) {
+    if (this.options.entitlementEnforcement !== undefined) {
+      return this.options.entitlementEnforcement;
+    }
+    return resolveWebConsoleEntitlementEnforcement({
+      container,
+      runtimeStore,
+      now: this.options.now,
+    });
+  }
+
   async bootstrapAndRegister(container: DiContainerFacade): Promise<WebConsoleComposition> {
     const onboardingConfiguration = this.cloneOnboardingConfiguration();
     const database = resolveConsoleDatabase(container);
@@ -696,13 +710,7 @@ export class WebConsoleRegistrar {
     });
     const securityInvalidationReadiness = securityInvalidationRuntime.readiness;
     // Single enforcer owned by BillingServiceRegistrar; null when billing is disabled or local mode.
-    const entitlementEnforcement = this.options.entitlementEnforcement !== undefined
-      ? this.options.entitlementEnforcement
-      : resolveWebConsoleEntitlementEnforcement({
-        container,
-        runtimeStore: stores.runtimeSessionControlStore,
-        now: this.options.now,
-      });
+    const entitlementEnforcement = this.resolveEntitlementEnforcement(container, stores.runtimeSessionControlStore);
     const portfolioSyncWorker = resolvePortfolioSyncWorker({
       activationProfile,
       container,
@@ -723,8 +731,7 @@ export class WebConsoleRegistrar {
     const onboarding = await bootstrapWebConsoleOnboarding({
       configuration: onboardingConfiguration, database, authStorage,
       rateLimits: protectedCorrelationRateLimitStore, opaqueValues,
-      adminAuditKeys: container.hasRegistration('AuditHmacResolver')
-        ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined,
+      adminAuditKeys: resolveOptionalAuditHmacResolver(container),
       apiEnabled: this.options.enableApiV1Mount === true,
       sharedHosted: activationProfile === 'shared-hosted',
       accountAdminEnabled: !isRouteModuleOmitted(this.options, 'accountAdmin'),
@@ -2903,6 +2910,14 @@ function markResolvedProductionAdapter<T extends object>(
 ): T {
   if (hasKnownUnsafeAdapterName(adapter)) return adapter;
   return markProductionAdapter(adapter, adapterName);
+}
+
+function resolveOptionalAuditHmacResolver(
+  container: DiContainerFacade,
+): AdminAuditHmacKeyResolver | undefined {
+  return container.hasRegistration('AuditHmacResolver')
+    ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver')
+    : undefined;
 }
 
 function hasKnownUnsafeAdapterName(value: object): boolean {

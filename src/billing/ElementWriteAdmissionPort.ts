@@ -37,7 +37,7 @@ export interface ElementWriteAdmissionPort {
 
 /** Local/file-mode admission: zero database or billing dependency. */
 export const NOOP_ELEMENT_WRITE_ADMISSION: ElementWriteAdmissionPort = Object.freeze({
-  prepare: async (): Promise<null> => null,
+  prepare: (): Promise<null> => Promise.resolve(null),
 });
 
 export type ElementWriteAdmissionProvider = () => ElementWriteAdmissionPort;

@@ -25,12 +25,17 @@ export class EntitlementElementWriteAdmission implements ElementWriteAdmissionPo
   async prepare(userId: string): Promise<PreparedElementWriteAdmission | null> {
     if (!this.enforcer.isEnabled()) return null;
     const principal: Principal = { userId };
-    const access = await this.enforcer.readAccess(principal);
-    if (access.status === 'local' || access.limits === 'unlimited') return null;
+    const initial = await this.enforcer.readAccess(principal);
+    if (initial.status === 'local' || initial.limits === 'unlimited') return null;
 
     return {
       admit: async (tx, write) => {
         await this.lockPrincipal(tx, principal);
+        // Revalidate entitlements inside the write transaction AFTER acquiring
+        // the principal advisory lock so any downgrade/revocation committed
+        // before the lock is observed without borrowing a second DB connection.
+        const access = await this.enforcer.readAccessWithTx(tx, principal);
+        if (access.status === 'local' || access.limits === 'unlimited') return;
         const decision = await this.enforcer.evaluateWithAccess({
           principal,
           module: 'dollhouse',

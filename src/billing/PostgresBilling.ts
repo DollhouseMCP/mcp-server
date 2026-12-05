@@ -194,43 +194,66 @@ export class UserScopedPostgresBillingReader implements EntitlementStore {
     // fail closed (unavailable) rather than bypassing tenant isolation.
     if (!p.userId) return null;
     const userId = p.userId;
-    return withUserRead(this.db, userId, async tx => {
-      const [row] = await tx
-        .select({
-          version: entitlements.authzVersion,
-          dirty: entitlements.dirty,
-          policyDigest: entitlements.policyDigest,
-        })
-        .from(entitlements)
-        .where(eq(entitlements.userId, userId));
-      return row ?? null;
-    });
+    return withUserRead(this.db, userId, tx => this.readVersionWithTx(tx, userId));
+  }
+
+  async versionWithTx(tx: DrizzleTx, p: Principal): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    principalKey(p);
+    if (!p.userId) return null;
+    return this.readVersionWithTx(tx, p.userId);
   }
 
   async snapshot(p: Principal, expectedVersion: number): Promise<Snapshot | null> {
     principalKey(p);
     if (!p.userId) return null;
     const userId = p.userId;
-    return withUserRead(this.db, userId, async tx => {
-      // Single-statement LEFT JOIN reads entitlements and module_entitlements
-      // from one consistent MVCC snapshot inside a READ ONLY transaction
-      // without acquiring row locks or risking torn reads across reconciliations.
-      const rows = await tx
-        .select({
-          entitlement: entitlements,
-          module: moduleEntitlements,
-        })
-        .from(entitlements)
-        .leftJoin(moduleEntitlements, eq(moduleEntitlements.entitlementId, entitlements.id))
-        .where(eq(entitlements.userId, userId));
-      if (rows.length === 0) return null;
-      const row = rows[0].entitlement;
-      if (row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) {
-        return null;
-      }
-      const modules = moduleRows(rows.flatMap(entry => (entry.module ? [entry.module] : [])));
-      return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
-    });
+    return withUserRead(this.db, userId, tx => this.readSnapshotWithTx(tx, userId, expectedVersion));
+  }
+
+  async snapshotWithTx(tx: DrizzleTx, p: Principal, expectedVersion: number): Promise<Snapshot | null> {
+    principalKey(p);
+    if (!p.userId) return null;
+    return this.readSnapshotWithTx(tx, p.userId, expectedVersion);
+  }
+
+  private async readVersionWithTx(
+    tx: DrizzleTx,
+    userId: string,
+  ): Promise<{ version: number; dirty: boolean; policyDigest: string } | null> {
+    const [row] = await tx
+      .select({
+        version: entitlements.authzVersion,
+        dirty: entitlements.dirty,
+        policyDigest: entitlements.policyDigest,
+      })
+      .from(entitlements)
+      .where(eq(entitlements.userId, userId));
+    return row ?? null;
+  }
+
+  private async readSnapshotWithTx(
+    tx: DrizzleTx,
+    userId: string,
+    expectedVersion: number,
+  ): Promise<Snapshot | null> {
+    // Single-statement LEFT JOIN reads entitlements and module_entitlements
+    // from one consistent MVCC snapshot without acquiring row locks or risking
+    // torn reads across reconciliations.
+    const rows = await tx
+      .select({
+        entitlement: entitlements,
+        module: moduleEntitlements,
+      })
+      .from(entitlements)
+      .leftJoin(moduleEntitlements, eq(moduleEntitlements.entitlementId, entitlements.id))
+      .where(eq(entitlements.userId, userId));
+    if (rows.length === 0) return null;
+    const row = rows[0].entitlement;
+    if (row.dirty || row.authzVersion !== expectedVersion || row.policyDigest !== this.policyDigest) {
+      return null;
+    }
+    const modules = moduleRows(rows.flatMap(entry => (entry.module ? [entry.module] : [])));
+    return modules.length === MODULES.length ? snapshotValue(row, modules) : null;
   }
 }
 

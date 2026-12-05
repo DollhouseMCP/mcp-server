@@ -152,6 +152,49 @@ describe('EntitlementElementWriteAdmission', () => {
     await expect(prepared!.admit(tx, WRITE)).resolves.toBeUndefined();
   });
 
+  it('revalidates entitlements after acquiring the advisory lock so a mid-flight downgrade is enforced', async () => {
+    const pro = deriveSnapshot(CATALOG, [PRO_GRANT], [], NOW);
+    const events: string[] = [];
+    let current = pro;
+    let currentVersion = 1;
+    const reader = new EntitlementReader({
+      policyDigest: FREE.policyDigest,
+      version: async () => ({ version: currentVersion, dirty: false, policyDigest: current.policyDigest }),
+      snapshot: async (_p, expectedVersion) => (expectedVersion === currentVersion ? current : null),
+      versionWithTx: async () => {
+        events.push('readWithTx:version');
+        return { version: currentVersion, dirty: false, policyDigest: current.policyDigest };
+      },
+      snapshotWithTx: async (_tx, _p, expectedVersion) => {
+        events.push('readWithTx:snapshot');
+        return expectedVersion === currentVersion ? current : null;
+      },
+    }, () => NOW);
+    const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true, portalUrl: PORTAL_URL });
+
+    // prepare() reads Pro (limit 200 elements) before the write transaction opens.
+    const prepared = await new EntitlementElementWriteAdmission(enforcer).prepare(USER);
+
+    // Reconciliation downgrades the account to Free (limit 10 elements) before admit() acquires the lock.
+    current = FREE;
+    currentVersion = 2;
+
+    const tx = fakeTransaction(events, { usage: { elementCount: 10, storageBytes: 9_800 }, existing: null });
+    const denied = await prepared!.admit(tx, WRITE).catch((error: unknown) => error);
+
+    expect(denied).toBeInstanceOf(EntitlementDeniedError);
+    expect((denied as EntitlementDeniedError).decision.payload.error).toMatchObject({
+      code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+      resource: 'elements',
+      limit: 10,
+      current: 10,
+    });
+    // Lock MUST be taken before the transaction-scoped entitlement revalidation.
+    expect(events[0]).toBe('lock');
+    expect(events.indexOf('readWithTx:version')).toBeGreaterThan(0);
+    expect(events.indexOf('readWithTx:snapshot')).toBeGreaterThan(events.indexOf('readWithTx:version'));
+  });
+
   it('fails closed with 503 when entitlements cannot be read', async () => {
     const prepared = await new EntitlementElementWriteAdmission(enforcerFor(FREE, { outage: true })).prepare(USER);
     const tx = fakeTransaction([], { usage: { elementCount: 0, storageBytes: 0 }, existing: null });
