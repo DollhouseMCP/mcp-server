@@ -580,6 +580,23 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     return { content: row.content, identity: { id: row.id, name: row.name }, revision: row.revision.toString() };
   }
 
+  /**
+   * Run a precondition check strictly before any database mutation executes.
+   * Any throw proves this write attempt never modified storage, so the caller's
+   * save-attempt witness is marked `refusedBeforeWrite = true`.
+   */
+  protected async runPreWriteCheck<T>(
+    options: WriteContentOptions | undefined,
+    check: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await check();
+    } catch (cause) {
+      if (options?.saveAttempt) options.saveAttempt.refusedBeforeWrite = true;
+      throw cause;
+    }
+  }
+
   /** Shared precondition validation for both definition writers; head writes use their own contract. */
   protected validateConditionalWrite(options?: WriteContentOptions): void {
     const revision = options?.expectedStorageRevision;

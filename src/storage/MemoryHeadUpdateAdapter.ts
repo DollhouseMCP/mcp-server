@@ -5,6 +5,7 @@ import type { ElementWriteMetadata } from './IStorageLayer.js';
 import type { DatabaseMemoryAdmission, DatabaseMemoryAdmissionGate, DatabaseMemoryAdmittedWriteOutcome } from './DatabaseMemoryAdmissionGate.js';
 import type { DatabaseMemoryStorageLayer, PreparedDatabaseMemoryHeadWrite } from './DatabaseMemoryStorageLayer.js';
 import type { PreparedElementWriteAdmission } from '../billing/ElementWriteAdmissionPort.js';
+import { isEntitlementDeniedError } from '../billing/EntitlementDeniedError.js';
 import type { DatabaseMemoryCandidateHandoff, MemoryCandidateHandoffReceipt } from './DatabaseMemoryCandidateHandoff.js';
 import { encodeMemoryCandidate, decodeMemoryCandidate } from './DatabaseMemoryCandidateEnvelope.js';
 
@@ -207,7 +208,11 @@ export class MemoryHeadUpdateAdapter {
         originalToken, committedToken: state.token, cause });
       return { ...outcome, cause };
     }
-    const status = error?.residual !== true && refusalCodes.has(error?.code ?? '') ? 'refused' : 'unknown';
+    const isPreWriteRefusal = error?.residual !== true && (
+      refusalCodes.has(error?.code ?? '')
+      || (this.port.backend === 'database' && isEntitlementDeniedError(cause))
+    );
+    const status = isPreWriteRefusal ? 'refused' : 'unknown';
     return this.recordPending(state, captured, originalToken, { status, cause });
   }
   private async prepareAdmittedWrite(state: BoundState, captured: MemoryUpdateCandidate,

@@ -1,4 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.js';
@@ -10,10 +13,23 @@ import {
 } from '../../../src/storage/DatabaseMemoryAdmissionGate.js';
 import { MemoryHeadUpdateAdapter } from '../../../src/storage/MemoryHeadUpdateAdapter.js';
 import type { MemoryHeadToken } from '../../../src/storage/IMemoryHeadStore.js';
+import type { SaveAttemptWitness } from '../../../src/storage/IStorageLayer.js';
 import { canonicalElementName } from '../../../src/storage/ElementNameKeys.js';
 import { DatabaseStorageLayerFactory } from '../../../src/storage/DatabaseStorageLayerFactory.js';
 import { DatabaseMemoryModeEnforcingStorageLayerFactory } from '../../../src/storage/DatabaseMemoryModeEnforcingStorageLayerFactory.js';
-import { EntitlementDeniedError } from '../../../src/billing/EntitlementDeniedError.js';
+import { MemoryManager } from '../../../src/elements/memories/MemoryManager.js';
+import { Memory } from '../../../src/elements/memories/Memory.js';
+import { MemoryUpgradeLifecycle, MemoryWriteOutcomeError } from '../../../src/lifecycle/MemoryUpgradeLifecycle.js';
+import { PortfolioManager } from '../../../src/portfolio/PortfolioManager.js';
+import { FileLockManager } from '../../../src/security/fileLockManager.js';
+import { FileOperationsService } from '../../../src/services/FileOperationsService.js';
+import { SerializationService } from '../../../src/services/SerializationService.js';
+import { ValidationRegistry } from '../../../src/services/validation/ValidationRegistry.js';
+import { TriggerValidationService } from '../../../src/services/validation/TriggerValidationService.js';
+import { ValidationService } from '../../../src/services/validation/ValidationService.js';
+import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
+import { createTestMetadataService } from '../../helpers/di-mocks.js';
+import { createEntitlementUnavailableError, EntitlementDeniedError } from '../../../src/billing/EntitlementDeniedError.js';
 import { DETERMINISTIC_GATEKEEPER } from '../../../src/billing/model.js';
 import {
   NOOP_ELEMENT_WRITE_ADMISSION,
@@ -315,5 +331,256 @@ describe('element write admission at the storage layer', () => {
       await (factory.createForElement('skills', options) as DatabaseStorageLayer).writeContent('skills', 'Factory Skill', '---\nname: "Factory Skill"\n---\nBody', metadata);
       expect(events.slice(0, 3)).toEqual(['prepare', 'tx-open', 'admit']);
     }
+  });
+
+  function createQuotaLimitError(): EntitlementDeniedError {
+    return new EntitlementDeniedError({
+      allowed: false,
+      status: 402,
+      gatekeeper: DETERMINISTIC_GATEKEEPER,
+      payload: {
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          module: 'dollhouse',
+          resource: 'storage_bytes',
+          limit: 1024,
+          current: 1024,
+          portalUrl: '/ui?tab=billing',
+          message: 'Storage quota exceeded',
+        },
+      },
+    });
+  }
+
+  function createUnavailableError(): EntitlementDeniedError {
+    return createEntitlementUnavailableError(
+      '/ui?tab=billing',
+      'dollhouse',
+      'elements',
+      'Entitlement status is currently unavailable.',
+    );
+  }
+
+  it.each(['memory', 'generic'] as const)(
+    'marks saveAttempt.refusedBeforeWrite on pre-tx prepare and in-tx admit denials for %s storage, but not on post-admit insert failures',
+    async layerKind => {
+      const type = layerKind === 'memory' ? 'memories' : 'skills';
+      const content = layerKind === 'memory'
+        ? 'metadata:\n  name: "Witness Memory"\nentries: []'
+        : '---\nname: "Witness Skill"\n---\nBody';
+      const makeLayer = (db: never, port: ElementWriteAdmissionPort) => (
+        layerKind === 'memory'
+          ? new DatabaseMemoryStorageLayer(db, () => TEST_USER, undefined, () => port)
+          : new DatabaseStorageLayer(db, () => TEST_USER, type, () => port)
+      );
+
+      // 1. Pre-tx prepare() refusal marks refusedBeforeWrite without opening a transaction.
+      const prepareEvents: string[] = [];
+      const prepareDb = loggingDatabase(prepareEvents).db;
+      const prepareError = createUnavailableError();
+      const prepareWitness: SaveAttemptWitness = {};
+      const prepareLayer = makeLayer(prepareDb, {
+        prepare: () => {
+          prepareEvents.push('prepare');
+          return Promise.reject(prepareError);
+        },
+      });
+      await expect(prepareLayer.writeContent(type, 'Witness', content, metadata, { saveAttempt: prepareWitness }))
+        .rejects.toBe(prepareError);
+      expect(prepareWitness.refusedBeforeWrite).toBe(true);
+      expect(prepareEvents).toEqual(['prepare']);
+
+      // 2. In-tx admit() refusal marks refusedBeforeWrite before any DB write executes.
+      const admitEvents: string[] = [];
+      const admitDb = loggingDatabase(admitEvents).db;
+      const admitError = createQuotaLimitError();
+      const admitWitness: SaveAttemptWitness = {};
+      const admitLayer = makeLayer(admitDb, {
+        prepare: () => {
+          admitEvents.push('prepare');
+          return Promise.resolve({
+            admit: () => {
+              admitEvents.push('admit');
+              return Promise.reject(admitError);
+            },
+          });
+        },
+      });
+      await expect(admitLayer.writeContent(type, 'Witness', content, metadata, { saveAttempt: admitWitness }))
+        .rejects.toBe(admitError);
+      expect(admitWitness.refusedBeforeWrite).toBe(true);
+      expect(admitEvents).toEqual(['prepare', 'tx-open', 'admit']);
+
+      // 3. Post-admit DB write failure must NOT set refusedBeforeWrite.
+      const writeError = new Error('insert connection dropped');
+      const failingTx = {
+        execute: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
+        insert: jest.fn(() => { throw writeError; }),
+      };
+      const failingDb = {
+        transaction: jest.fn((work: (tx: typeof failingTx) => Promise<unknown>) => work(failingTx)),
+      } as never;
+      const postAdmitWitness: SaveAttemptWitness = {};
+      const postAdmitLayer = makeLayer(failingDb, {
+        prepare: () => Promise.resolve({ admit: () => Promise.resolve() }),
+      });
+      await expect(postAdmitLayer.writeContent(type, 'Witness', content, metadata, { saveAttempt: postAdmitWitness }))
+        .rejects.toBe(writeError);
+      expect(postAdmitWitness.refusedBeforeWrite).toBeUndefined();
+    },
+  );
+
+  async function createOrdinaryMemoryManagerFixture(
+    prefix: string,
+    db: never,
+    port: ElementWriteAdmissionPort,
+  ) {
+    const directory = await mkdtemp(path.join(os.tmpdir(), prefix));
+    const metadataService = createTestMetadataService();
+    const locks = new FileLockManager();
+    const files = new FileOperationsService(locks);
+    const lifecycle = new MemoryUpgradeLifecycle();
+    const factory = new DatabaseStorageLayerFactory(db, () => TEST_USER, () => port);
+    const manager = new MemoryManager({
+      portfolioManager: new PortfolioManager(files, { baseDir: directory }),
+      fileLockManager: locks,
+      fileOperationsService: files,
+      validationRegistry: new ValidationRegistry(new ValidationService(), new TriggerValidationService(), metadataService),
+      serializationService: new SerializationService(),
+      metadataService,
+      eventDispatcher: new ElementEventDispatcher(),
+      storageLayerFactory: factory,
+      memoryUpgradeLifecycle: lifecycle,
+      getCurrentUserId: () => TEST_USER,
+    });
+    return { directory, metadataService, lifecycle, manager };
+  }
+
+  it.each([
+    { label: 'in-tx 402 ENTITLEMENT_LIMIT_EXCEEDED', stage: 'admit' as const, makeError: createQuotaLimitError, expectedStatus: 402, expectedCode: 'ENTITLEMENT_LIMIT_EXCEEDED' },
+    { label: 'in-tx 503 ENTITLEMENT_UNAVAILABLE', stage: 'admit' as const, makeError: createUnavailableError, expectedStatus: 503, expectedCode: 'ENTITLEMENT_UNAVAILABLE' },
+    { label: 'pre-tx 503 ENTITLEMENT_UNAVAILABLE', stage: 'prepare' as const, makeError: createUnavailableError, expectedStatus: 503, expectedCode: 'ENTITLEMENT_UNAVAILABLE' },
+  ])(
+    'ordinary DB memory save denied by $label surfaces structured billing error without fencing MemoryUpgradeLifecycle',
+    async ({ stage, makeError, expectedStatus, expectedCode }) => {
+      const events: string[] = [];
+      const { db } = loggingDatabase(events);
+      let denial: EntitlementDeniedError | null = makeError();
+      const port: ElementWriteAdmissionPort = {
+        prepare: () => {
+          events.push('prepare');
+          if (stage === 'prepare' && denial) return Promise.reject(denial);
+          return Promise.resolve({
+            admit: () => {
+              events.push('admit');
+              if (stage === 'admit' && denial) return Promise.reject(denial);
+              return Promise.resolve();
+            },
+          });
+        },
+      };
+      const { directory, metadataService, lifecycle, manager } = await createOrdinaryMemoryManagerFixture(
+        'memory-quota-refusal-',
+        db,
+        port,
+      );
+
+      try {
+        const deniedMemory = new Memory({ name: 'Quota Denied Memory', description: 'Too large' }, metadataService);
+        const thrown = await manager.save(deniedMemory).then(() => undefined, cause => cause);
+
+        // Structured billing error surfaces directly (NOT wrapped as MemoryWriteOutcomeError).
+        expect(thrown).toBeInstanceOf(EntitlementDeniedError);
+        expect(thrown).not.toBeInstanceOf(MemoryWriteOutcomeError);
+        expect((thrown as EntitlementDeniedError).decision).toMatchObject({
+          status: expectedStatus,
+          payload: { error: { code: expectedCode } },
+        });
+        expect(events).not.toContain('insert');
+        expect(lifecycle.getSummary()).toMatchObject({ failedWrites: 0, retainedOwners: 0, writes: 0 });
+        expect(manager.hasRetainedMemoryWork()).toBe(false);
+
+        // Once quota is freed, a subsequent save in the same tenant scope succeeds and drains cleanly.
+        denial = null;
+        events.length = 0;
+        const allowedMemory = new Memory({ name: 'Smaller Allowed Memory', description: 'Fits quota' }, metadataService);
+        await manager.save(allowedMemory);
+        expect(events).toEqual(['prepare', 'tx-open', 'admit', 'insert']);
+        expect(lifecycle.getSummary()).toMatchObject({ failedWrites: 0, retainedOwners: 0, writes: 0 });
+
+        await lifecycle.quiesceAndDrain();
+        expect(lifecycle.getSummary().state).toBe('drained');
+        await manager.dispose();
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('unacknowledged DB memory append denied by quota reports refused-before-write without fencing subsequent saves', async () => {
+    const events: string[] = [];
+    const { db } = loggingDatabase(events);
+    let denial: EntitlementDeniedError | null = createQuotaLimitError();
+    const port: ElementWriteAdmissionPort = {
+      prepare: () => Promise.resolve({
+        admit: () => (denial ? Promise.reject(denial) : Promise.resolve()),
+      }),
+    };
+    const { directory, metadataService, lifecycle, manager } = await createOrdinaryMemoryManagerFixture(
+      'memory-append-quota-',
+      db,
+      port,
+    );
+
+    try {
+      const source = new Memory({ name: 'Append Quota Memory', description: 'Existing DB row' }, metadataService);
+      source.setFilePath('33333333-3333-4333-8333-333333333333');
+      const candidate = source.createAppendCandidate();
+      await candidate.addEntry('Oversized append entry');
+
+      const thrown = await manager.saveUnacknowledgedAppend(candidate, source).then(() => undefined, cause => cause);
+      expect(thrown).toBeInstanceOf(MemoryWriteOutcomeError);
+      expect((thrown as MemoryWriteOutcomeError).outcome).toBe('refused-before-write');
+      expect((thrown as MemoryWriteOutcomeError).cause).toBeInstanceOf(EntitlementDeniedError);
+      expect(lifecycle.getSummary()).toMatchObject({ failedWrites: 0, retainedOwners: 0, writes: 0 });
+
+      denial = null;
+      const followUp = new Memory({ name: 'Follow-Up Memory', description: 'Admitted after quota freed' }, metadataService);
+      await manager.save(followUp);
+      await lifecycle.quiesceAndDrain();
+      expect(lifecycle.getSummary().state).toBe('drained');
+      await manager.dispose();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies writeHeadIfCurrent entitlement denials as refused on MemoryHeadUpdateAdapter without a gate', async () => {
+    const events: string[] = [];
+    const { db } = loggingDatabase(events);
+    const denial = createQuotaLimitError();
+    const store = new DatabaseMemoryStorageLayer(db, () => TEST_USER, undefined, () => ({
+      prepare: () => Promise.resolve({ admit: () => Promise.reject(denial) }),
+    }));
+    const ownerId = '44444444-4444-4444-8444-444444444444';
+    const content = 'metadata:\n  name: "Head Quota Memory"\nentries: []';
+    const original: MemoryHeadToken = {
+      backend: 'database',
+      userId: TEST_USER,
+      ownerId,
+      locator: ownerId,
+      name: 'Head Quota Memory',
+      revision: '1',
+    };
+    jest.spyOn(store, 'readHeadSnapshot').mockResolvedValue({ content, token: original });
+    const adapter = new MemoryHeadUpdateAdapter({ backend: 'database', store }, () => TEST_USER);
+    const memory = {};
+    const snapshot = await adapter.readBoundSnapshot(ownerId, TEST_USER, 'root');
+    adapter.bindLoaded(memory, snapshot, 'Head Quota Memory', 'root');
+    adapter.beginUpdate(memory, TEST_USER, ownerId, 'Head Quota Memory', 'root');
+
+    const outcome = await adapter.write(memory, TEST_USER, { name: 'Head Quota Memory', content, metadata });
+    expect(outcome).toEqual({ status: 'refused', cause: denial });
+    expect(adapter.getPendingUpdate(memory)).toMatchObject({ status: 'refused', cause: denial });
   });
 });

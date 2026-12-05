@@ -106,7 +106,7 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
 
     const userId = this.userId;
     // Entitlements resolve before the transaction opens so no connection is held while waiting on another.
-    const admission = await this.writeAdmission().prepare(userId);
+    const admission = await this.runPreWriteCheck(options, () => this.writeAdmission().prepare(userId));
     let elementId: string;
     try {
       elementId = await withUserContext(this.db, userId, tx => this.persistContentInTransaction(
@@ -159,12 +159,14 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
   ): Promise<string> {
     // Quota admission runs first, under the principal's advisory lock, so every
     // element write shares one atomic check-then-write across replicas.
-    await admission?.admit(tx, {
-      userId: prepared.userId,
-      elementType: prepared.elementType,
-      elementName: prepared.elementName,
-      byteSize: prepared.byteSize,
-    });
+    if (admission) {
+      await this.runPreWriteCheck(options, () => admission.admit(tx, {
+        userId: prepared.userId,
+        elementType: prepared.elementType,
+        elementName: prepared.elementName,
+        byteSize: prepared.byteSize,
+      }));
+    }
     const values = this.buildElementWriteValues(prepared, metadata);
     const rows = await this.writeElementRow(tx, values, options);
     const row = rows[0];

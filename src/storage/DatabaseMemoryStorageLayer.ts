@@ -336,7 +336,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     options?: WriteContentOptions, expectedHead?: ExpectedHeadWrite,
   ): Promise<{ id: string; revision?: bigint }> {
     // Entitlements resolve before the transaction opens so no connection is held while waiting on another.
-    const admission = await this.writeAdmission().prepare(userId);
+    const admission = await this.runPreWriteCheck(options, () => this.writeAdmission().prepare(userId));
     const prepared = this.prepareMemoryContent(userId, name, content, metadata, options, expectedHead, admission);
     const saved = await this.withLegacyMutation(userId, prepared.write);
     this.publishMemoryContent(userId, prepared.elementName, saved, expectedHead);
@@ -358,7 +358,10 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
 
     const write = async (tx: DrizzleTx): Promise<{ id: string; revision?: bigint }> => {
       // Quota admission runs first, under the principal's advisory lock, shared with every element write.
-      await admission?.admit(tx, { userId, elementType: 'memories', elementName, byteSize });
+      if (admission) {
+        await this.runPreWriteCheck(options, () =>
+          admission.admit(tx, { userId, elementType: 'memories', elementName, byteSize }));
+      }
       // Build the column values once; both insert and upsert-SET reuse the
       // same object so adding a column is a one-line change, not two.
       const values = {

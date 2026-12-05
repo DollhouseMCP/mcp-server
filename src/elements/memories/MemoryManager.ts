@@ -809,8 +809,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
     unacknowledgedAppend = false, verifyUnacknowledgedSource?: () => void,
     source?: { readonly content: string; readonly publish: (resolvedPath: string, options?: ElementSaveOptions) => Promise<void> }): Promise<void> {
     const attempt: MemoryWriteAttempt = { phase: 'not-started' };
-    // A fresh witness belongs to this definition save, never to caller-supplied evidence.
-    if (!this.guardedUpdateAdapter && !unacknowledgedAppend) {
+    // A fresh witness belongs to this write attempt, never to caller-supplied evidence.
+    if (!this.guardedUpdateAdapter) {
       attempt.saveAttempt = {};
       options = { ...options, saveAttempt: attempt.saveAttempt };
     }
@@ -852,9 +852,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
             });
           }
         } catch (cause) {
-          if (this.guardedUpdateAdapter || attempt.saveAttempt?.refusedBeforeWrite) throw cause;
+          if (this.guardedUpdateAdapter) throw cause;
+          if (attempt.saveAttempt?.refusedBeforeWrite && !unacknowledgedAppend) throw cause;
           let outcome: 'refused-before-write' | 'unknown' | 'known-committed' = 'unknown';
-          if (attempt.phase === 'not-started') outcome = 'refused-before-write';
+          if (attempt.phase === 'not-started' || attempt.saveAttempt?.refusedBeforeWrite) outcome = 'refused-before-write';
           else if (attempt.phase === 'known-committed') outcome = 'known-committed';
           throw new MemoryWriteOutcomeError(outcome, cause);
         }
