@@ -4,12 +4,14 @@ import {
   consumeSignupIntentByHash,
   getClaimedSignupIntentSubject,
   readSignupIntentFromCookie,
+  SIGNUP_INTENT_COOKIE_NAME,
   type ResolvedSignupIntent,
 } from '../../auth/embedded-as/signupIntentStore.js';
 import type { IAuthStorageLayer } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
 import { withSystemContext } from '../../database/admin.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import { users } from '../../database/schema/users.js';
+import { readCookie } from '../../utils/httpCookies.js';
 import { logger } from '../../utils/logger.js';
 import type { IStarterPortfolioProvisioner } from './StarterPortfolioProvisioner.js';
 import type {
@@ -98,7 +100,7 @@ export class SelfSignupAccountProvisioner implements ISelfSignupCompletionHandle
     const { authStorage } = this.options;
     const intent = await this.readClaimedCookieIntent(input);
     if (!intent && !await this.readPending(input.userId)) {
-      return { handled: false, returnTo: input.returnTo };
+      return declinedOutcome(input);
     }
 
     // Serialize callbacks for this user across replicas. Re-read after locking
@@ -112,7 +114,7 @@ export class SelfSignupAccountProvisioner implements ISelfSignupCompletionHandle
     let pending = await this.readPending(input.userId);
     if (pending && !constantTimeEquals(pending.sub, input.sub)) pending = null;
     if (!pending && resolved) pending = await this.startPending(input, resolved);
-    if (!pending) return { handled: false, returnTo: input.returnTo };
+    if (!pending) return declinedOutcome(input);
 
     const { authStorage } = this.options;
     const state = await this.provision(pending);
@@ -173,7 +175,12 @@ export class SelfSignupAccountProvisioner implements ISelfSignupCompletionHandle
       grantKind: result.grantKind,
       ...(result.promoStatus && { promoStatus: result.promoStatus }),
     };
-    const payload = billingResult ? { ...state, billingResult } : state;
+    const sanitizedParams = state.billingDone ? scrubPromoCode(state.params) : state.params;
+    const payload: PendingSignupProvisioningState = {
+      ...state,
+      params: sanitizedParams,
+      ...(billingResult ? { billingResult } : {}),
+    };
     return this.options.authStorage.genericSet(
       SIGNUP_PENDING_PROVISIONING_MODEL, state.userId, payload, SIGNUP_PENDING_TTL_SECONDS,
     );
@@ -193,7 +200,11 @@ export class SelfSignupAccountProvisioner implements ISelfSignupCompletionHandle
         const billingResult = await billingProvisioner?.provisionInitialEntitlement({
           userId: state.userId, promoCode: state.params.code,
         });
-        return { billingDone: true, ...(billingResult && { billingResult }) };
+        return {
+          billingDone: true,
+          params: scrubPromoCode(state.params),
+          ...(billingResult && { billingResult }),
+        };
       });
     }
     if (!state.starterDone) {
@@ -224,4 +235,20 @@ export class SelfSignupAccountProvisioner implements ISelfSignupCompletionHandle
     await this.savePending(next);
     return next;
   }
+}
+
+function declinedOutcome(input: SelfSignupCompletionInput): SelfSignupCompletionOutcome {
+  const hasIntentCookie = Boolean(readCookie(input.cookieHeader, SIGNUP_INTENT_COOKIE_NAME));
+  return {
+    handled: false,
+    ...(hasIntentCookie ? { clearIntentCookie: true } : {}),
+    returnTo: input.returnTo,
+  };
+}
+
+function scrubPromoCode(params: SignupDeepLinkParams): SignupDeepLinkParams {
+  if (params.code === undefined) return params;
+  const scrubbed: { -readonly [K in keyof SignupDeepLinkParams]: SignupDeepLinkParams[K] } = { ...params };
+  delete scrubbed.code;
+  return scrubbed;
 }

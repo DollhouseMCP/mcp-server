@@ -16,7 +16,7 @@ import {
   type ISelfSignupCompletionHandler,
   type IStarterPortfolioProvisioner,
   type ITosConsentStore,
-  type PortfolioStoreStarterPortfolioProvisionerOptions,
+  type StarterPortfolioUserContextRunner,
   type ITurnstileVerifier,
   type SelfSignupConfiguration,
 } from './signup/index.js';
@@ -26,7 +26,7 @@ export interface WebConsoleSelfSignupBootstrapOptions {
   readonly database?: DatabaseInstance;
   readonly tosConsentStore?: ITosConsentStore;
   readonly portfolioStore?: IPortfolioElementStore;
-  readonly withUserContext?: PortfolioStoreStarterPortfolioProvisionerOptions['withUserContext'];
+  readonly withUserContext?: StarterPortfolioUserContextRunner;
   readonly billingEnabled?: boolean;
   readonly planCatalog?: PlanCatalog;
   readonly authStorage: IAuthStorageLayer | null;

@@ -12,7 +12,10 @@ import {
   readCookie,
   type ConsoleCookieDirective,
 } from '../middleware/ConsoleCookies.js';
-import type { ISelfSignupCompletionHandler } from '../signup/SelfSignupAccountProvisioner.js';
+import type {
+  ISelfSignupCompletionHandler,
+  SelfSignupCompletionOutcome,
+} from '../signup/SelfSignupAccountProvisioner.js';
 import type { IConsoleOpaqueValueService } from '../security/ConsoleOpaqueValues.js';
 import type { ISecretEncryptionService } from '../security/SecretEncryption.js';
 import type { IConsoleAccountAdminStore } from '../stores/IConsoleAccountAdminStore.js';
@@ -249,16 +252,17 @@ class ConsoleBffAuthService {
       { operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE },
     ];
     if (this.options.selfSignupCompletion) {
+      const hasSignupIntentCookie = Boolean(readCookie(req.headers.cookie, CONSOLE_SIGNUP_INTENT_COOKIE));
       const completion = await this.options.selfSignupCompletion.completeIfPresent({
         cookieHeader: req.headers.cookie,
         userId: principal.userId,
         sub: principal.sub,
         returnTo: redirectTo,
       });
+      if (shouldClearSignupIntentCookie(completion, hasSignupIntentCookie)) {
+        cookies.push({ operation: 'clear', name: CONSOLE_SIGNUP_INTENT_COOKIE });
+      }
       if (completion.handled) {
-        if (completion.clearIntentCookie !== false) {
-          cookies.push({ operation: 'clear', name: CONSOLE_SIGNUP_INTENT_COOKIE });
-        }
         redirectTo = normalizeConsoleReturnPath(completion.returnTo, '/ui/?welcome=1');
       }
     }
@@ -757,6 +761,14 @@ function requireAuthentication(req: ConsoleRequest): ConsoleAuthenticatedContext
     throw new Error('Console authentication context is required');
   }
   return req.consoleAuthentication;
+}
+
+function shouldClearSignupIntentCookie(
+  completion: SelfSignupCompletionOutcome,
+  hasSignupIntentCookie: boolean,
+): boolean {
+  if (completion.clearIntentCookie === false) return false;
+  return completion.handled || completion.clearIntentCookie === true || hasSignupIntentCookie;
 }
 
 function buffersEqual(left: Buffer, right: Buffer): boolean {

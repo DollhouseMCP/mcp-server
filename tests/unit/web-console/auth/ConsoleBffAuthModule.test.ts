@@ -244,6 +244,34 @@ describe('ConsoleBffAuthModule', () => {
       .toBe(!pendingRetry);
   });
 
+  it.each([true, false])('clears a stale signup intent cookie on declined completion only when cookie is present=%s', async hasStaleCookie => {
+    const { authModule, oauthClient } = buildFixture({
+      signupCompletion: {
+        completeIfPresent: input => Promise.resolve({
+          handled: false,
+          ...(hasStaleCookie ? { clearIntentCookie: true } : {}),
+          returnTo: input.returnTo,
+        }),
+      },
+    });
+    const login = await authModule.routes.find(route => route.path === LOGIN_PATH)!
+      .handler({ query: { return_to: '/ui/dashboard' }, headers: {} } as unknown as ConsoleRequest);
+    const transaction = login.cookies?.find(cookie => cookie.name === CONSOLE_LOGIN_STATE_COOKIE);
+    if (transaction?.operation !== 'set') throw new Error('Missing login transaction');
+    const cookieHeaderValue = hasStaleCookie
+      ? `${CONSOLE_LOGIN_STATE_COOKIE}=${transaction.value}; ${CONSOLE_SIGNUP_INTENT_COOKIE}=stale-existing-user-cookie`
+      : `${CONSOLE_LOGIN_STATE_COOKIE}=${transaction.value}`;
+    const callback = await authModule.routes.find(route => route.path === CALLBACK_PATH)!.handler({
+      query: { code: AUTH_CODE, state: oauthClient.authorizationRequests[0].state },
+      headers: { cookie: cookieHeaderValue },
+    } as unknown as ConsoleRequest);
+
+    expect(callback).toMatchObject({ status: 302, redirectTo: '/ui/dashboard' });
+    expect(callback.cookies).toContainEqual(expect.objectContaining({ name: CONSOLE_SESSION_COOKIE, operation: 'set' }));
+    expect(callback.cookies?.some(cookie => cookie.name === CONSOLE_SIGNUP_INTENT_COOKIE && cookie.operation === 'clear'))
+      .toBe(hasStaleCookie);
+  });
+
   it('consumes the callback transaction once and establishes opaque session and CSRF cookies', async () => {
     const { app, oauthClient, sessionStore } = buildFixture();
     const login = await request(app).get(`${LOGIN_PATH}?return_to=/console`);

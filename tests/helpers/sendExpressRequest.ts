@@ -35,8 +35,10 @@ export function sendExpressRequest(app: Express, url: string, options: TestExpre
         for (const [name, value] of Object.entries(response.getHeaders())) {
           if (Array.isArray(value)) {
             value.forEach(item => resultHeaders.append(name, item));
-          } else if (value !== undefined) {
-            resultHeaders.set(name, String(value));
+          } else if (typeof value === 'string') {
+            resultHeaders.set(name, value);
+          } else if (typeof value === 'number') {
+            resultHeaders.set(name, value.toString());
           }
         }
         const content = Buffer.isBuffer(body) ? new Uint8Array(body) : body;

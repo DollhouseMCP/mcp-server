@@ -46,9 +46,11 @@ export interface IStarterPortfolioProvisioner {
   provisionForUser(userId: string, progress?: StarterPortfolioProgress): Promise<StarterPortfolioProvisionResult>;
 }
 
+export type StarterPortfolioUserContextRunner = <T>(userId: string, work: () => Promise<T>) => Promise<T>;
+
 export interface PortfolioStoreStarterPortfolioProvisionerOptions {
   readonly portfolioStore: IPortfolioElementStore;
-  readonly withUserContext?: <T>(userId: string, work: () => Promise<T>) => Promise<T>;
+  readonly withUserContext?: StarterPortfolioUserContextRunner;
   readonly loadStarterElements?: () => Promise<readonly StarterElementContent[]>;
   readonly specs?: readonly StarterElementSpec[];
   readonly resourceLocator?: Pick<PackageResourceLocator, 'locate' | 'getPackageRoot'>;

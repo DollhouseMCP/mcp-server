@@ -2970,20 +2970,34 @@ function createManagerBackedPortfolioElementStore(
   });
 }
 
-function resolveSelfSignupUserContext(container: DiContainerFacade, now: () => Date) {
+export function resolveSelfSignupUserContext(container: DiContainerFacade, now: () => Date) {
   if (!container.hasRegistration('ContextTracker')) return undefined;
   const tracker = container.resolve<ContextTracker>('ContextTracker');
-  return <T>(userId: string, work: () => Promise<T>): Promise<T> => tracker.runAsync(
-    tracker.createSessionContext('llm-request', {
-      userId,
-      sessionId: 'self-signup-' + randomUUID(),
-      tenantId: userId,
-      transport: 'http',
-      createdAt: now().getTime(),
-      roles: [],
-    }, { source: 'self-signup' }),
-    work,
-  );
+  const sessionActivationRegistry = container.hasRegistration('SessionActivationRegistry')
+    ? container.resolve<SessionActivationRegistry>('SessionActivationRegistry')
+    : null;
+  return async <T>(userId: string, work: () => Promise<T>): Promise<T> => {
+    const sessionId = 'self-signup-' + randomUUID();
+    if (sessionActivationRegistry) {
+      const activationState = sessionActivationRegistry.getOrCreate(sessionId);
+      activationState.dbUserId = userId;
+    }
+    try {
+      return await tracker.runAsync(
+        tracker.createSessionContext('llm-request', {
+          userId,
+          sessionId,
+          tenantId: userId,
+          transport: 'http',
+          createdAt: now().getTime(),
+          roles: [],
+        }, { source: 'self-signup' }),
+        work,
+      );
+    } finally {
+      sessionActivationRegistry?.dispose(sessionId);
+    }
+  };
 }
 
 function resolveConsoleUserContext(container: DiContainerFacade) {

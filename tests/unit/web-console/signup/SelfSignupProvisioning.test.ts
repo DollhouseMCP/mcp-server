@@ -7,10 +7,16 @@ import { InMemoryAuthStorageLayer } from '../../../../src/auth/embedded-as/stora
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../../src/billing/BillingConfig.js';
+import { PromoService } from '../../../../src/billing/PostgresBilling.js';
 import { promoCodes, promoRedemptions } from '../../../../src/database/schema/billing.js';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
+import { createUserIdResolver } from '../../../../src/database/UserContext.js';
+import type { DiContainerFacade } from '../../../../src/di/DiContainerFacade.js';
 import { PackageResourceLocator } from '../../../../src/paths/PackageResourceLocator.js';
+import { ContextTracker } from '../../../../src/security/encryption/ContextTracker.js';
+import { SessionActivationRegistry } from '../../../../src/state/SessionActivationState.js';
 import { CONSOLE_SIGNUP_INTENT_COOKIE } from '../../../../src/web-console/middleware/ConsoleCookies.js';
+import { resolveSelfSignupUserContext } from '../../../../src/web-console/WebConsoleRegistrar.js';
 import {
   PostgresSelfSignupBillingProvisioner,
   type ISelfSignupBillingProvisioner,
@@ -179,6 +185,68 @@ describe('PortfolioStoreStarterPortfolioProvisioner', () => {
       await rm(portfolioDir, { recursive: true, force: true });
     }
   });
+
+  it('binds SessionActivationRegistry for hosted starter seeding when memory guard is off and DOLLHOUSE_USER is unset, cleaning up on success and failure', async () => {
+    const previousUser = process.env.DOLLHOUSE_USER;
+    delete process.env.DOLLHOUSE_USER;
+    try {
+      const tracker = new ContextTracker();
+      const registry = new SessionActivationRegistry('stdio-default');
+      const unguardedResolver = createUserIdResolver(tracker, registry, false);
+      const guardedResolver = createUserIdResolver(tracker, registry, true);
+      const services = new Map<string, unknown>([
+        ['ContextTracker', tracker],
+        ['SessionActivationRegistry', registry],
+      ]);
+      const container = {
+        hasRegistration: (name: string) => services.has(name),
+        resolve: <T>(name: string) => services.get(name) as T,
+      } as unknown as DiContainerFacade;
+
+      const withUserContext = resolveSelfSignupUserContext(container, () => ACCEPTED_AT);
+      expect(withUserContext).toBeDefined();
+
+      const backingStore = new InMemoryPortfolioElementStore();
+      const resolvedIds: string[] = [];
+      const originalList = backingStore.listByUser.bind(backingStore);
+      const originalCreate = backingStore.create.bind(backingStore);
+      jest.spyOn(backingStore, 'listByUser').mockImplementation(userId => {
+        resolvedIds.push(unguardedResolver(), guardedResolver());
+        return originalList(userId);
+      });
+      jest.spyOn(backingStore, 'create').mockImplementation(input => {
+        resolvedIds.push(unguardedResolver(), guardedResolver());
+        return originalCreate(input);
+      });
+
+      const provisioner = new PortfolioStoreStarterPortfolioProvisioner({
+        portfolioStore: backingStore,
+        withUserContext,
+        now: () => ACCEPTED_AT,
+      });
+
+      await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: 4, skippedExisting: false });
+      expect(resolvedIds.length).toBeGreaterThanOrEqual(10);
+      expect(resolvedIds.every(id => id === USER_ID)).toBe(true);
+      expect(registry.size).toBe(0);
+
+      // Failure path also disposes the temporary session activation entry without leaking.
+      await expect(
+        withUserContext!(USER_ID, () => {
+          expect(unguardedResolver()).toBe(USER_ID);
+          expect(registry.size).toBe(1);
+          return Promise.reject(new Error('Simulated seeding error'));
+        }),
+      ).rejects.toThrow('Simulated seeding error');
+      expect(registry.size).toBe(0);
+    } finally {
+      if (previousUser === undefined) {
+        delete process.env.DOLLHOUSE_USER;
+      } else {
+        process.env.DOLLHOUSE_USER = previousUser;
+      }
+    }
+  });
 });
 
 describe('PostgresSelfSignupBillingProvisioner (Free, reverse trial, and promo code without card)', () => {
@@ -316,6 +384,112 @@ describe('PostgresSelfSignupBillingProvisioner (Free, reverse trial, and promo c
     expect(cardRequired.grantKind).toBe('free');
     expect(cardRequired.promoStatus).toBe('card_required');
   });
+
+  it('classifies short/malformed ?code=WELCOME validation errors from PromoService as invalid and still grants reverse trial', async () => {
+    const { db, insertedRedemptions } = createMockBillingDb();
+    const expectedExpiry = new Date(fixedNow.getTime() + 14 * 86_400_000);
+    const proSnapshot = {
+      ...deriveSnapshot(
+        DEFAULT_BILLING_PLAN_CATALOG,
+        [{ id: 'rt-1', tier: 'pro', modules: ['dollhouse'], source: 'promo', activeUntil: expectedExpiry }],
+        [],
+        fixedNow,
+      ),
+      authzVersion: 1,
+    };
+    const billing = { reconcile: jest.fn(() => Promise.resolve(proSnapshot)) };
+    const realPromoService = new PromoService(db, { consume: () => Promise.resolve(true) });
+
+    const billingProvisioner = new PostgresSelfSignupBillingProvisioner({
+      db,
+      trial: { durationDays: 14, tier: 'pro', modules: ['dollhouse'] },
+      billing,
+      promoService: realPromoService,
+      now: () => fixedNow,
+    });
+
+    const result = await billingProvisioner.provisionInitialEntitlement({
+      userId: USER_ID,
+      promoCode: 'WELCOME',
+    });
+    expect(result.promoStatus).toBe('invalid');
+    expect(result.grantKind).toBe('reverse_trial');
+    expect(result.effectiveTier).toBe('pro');
+    expect(insertedRedemptions).toHaveLength(1);
+    expect(billing.reconcile).toHaveBeenCalledWith({ userId: USER_ID }, fixedNow);
+
+    // End-to-end through SelfSignupAccountProvisioner completes without pendingRetry.
+    const storage = new InMemoryAuthStorageLayer();
+    const handle = await createSignupIntent(storage, {
+      provider: 'github',
+      tosAcceptedAt: fixedNow,
+      params: { code: 'WELCOME' },
+      now: fixedNow,
+    });
+    await claimSignupIntentForSubject(storage, handle.intentHash, 'github_welcome', { isNewAccount: true });
+    const accountProvisioner = new SelfSignupAccountProvisioner({
+      authStorage: storage,
+      tosConsentStore: { recordTosAcceptance: () => Promise.resolve() },
+      starterPortfolio: { provisionForUser: () => Promise.resolve({ provisionedCount: 4, skippedExisting: false }) },
+      billingProvisioner,
+      now: () => fixedNow,
+    });
+    const outcome = await accountProvisioner.completeIfPresent({
+      cookieHeader: `${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(handle.cookieValue)}`,
+      userId: OTHER_USER_ID,
+      sub: 'github_welcome',
+      returnTo: '/ui/',
+    });
+    expect(outcome).toMatchObject({
+      handled: true,
+      pendingRetry: false,
+      clearIntentCookie: true,
+      returnTo: '/ui/?welcome=1&promo_status=invalid',
+      billing: expect.objectContaining({
+        effectiveTier: 'pro',
+        grantKind: 'reverse_trial',
+        promoStatus: 'invalid',
+      }),
+    });
+    await expect(storage.genericGet(SIGNUP_PENDING_PROVISIONING_MODEL, OTHER_USER_ID)).resolves.toBeNull();
+  });
+
+  it('reports grantKind=reverse_trial on retry after an earlier attempt committed the trial but failed to reconcile', async () => {
+    const { db, insertedRedemptions } = createMockBillingDb();
+    const expectedExpiry = new Date(fixedNow.getTime() + 14 * 86_400_000);
+    const proSnapshot = {
+      ...deriveSnapshot(
+        DEFAULT_BILLING_PLAN_CATALOG,
+        [{ id: 'rt-retry', tier: 'pro', modules: ['dollhouse'], source: 'promo', activeUntil: expectedExpiry }],
+        [],
+        fixedNow,
+      ),
+      authzVersion: 1,
+    };
+    const billing = {
+      reconcile: jest.fn<() => Promise<typeof proSnapshot>>()
+        .mockRejectedValueOnce(new Error('Reconcile transiently failed'))
+        .mockResolvedValueOnce(proSnapshot),
+    };
+    let currentTime = fixedNow;
+    const provisioner = new PostgresSelfSignupBillingProvisioner({
+      db,
+      trial: { durationDays: 14, tier: 'pro', modules: ['dollhouse'] },
+      billing,
+      promoService: { redeem: () => Promise.resolve('redemption-id') },
+      now: () => currentTime,
+    });
+
+    await expect(provisioner.provisionInitialEntitlement({ userId: USER_ID })).rejects.toThrow('Reconcile transiently failed');
+    expect(insertedRedemptions).toHaveLength(1);
+
+    currentTime = new Date(fixedNow.getTime() + 5_000);
+    const retryResult = await provisioner.provisionInitialEntitlement({ userId: USER_ID });
+    expect(retryResult.grantKind).toBe('reverse_trial');
+    expect(retryResult.effectiveTier).toBe('pro');
+    expect(insertedRedemptions).toHaveLength(1);
+    expect(billing.reconcile).toHaveBeenCalledTimes(2);
+  });
 });
 
 async function signupFixture(claim: 'new' | 'existing' | 'unclaimed' = 'new') {
@@ -368,7 +542,7 @@ describe('SelfSignupAccountProvisioner', () => {
       tosAcceptedAt: ACCEPTED_AT, starterElementsProvisioned: 4,
       returnTo: '/ui/?welcome=1&plan=pro&interval=year&client=claude-code&promo_status=applied',
     });
-    expect(replay).toEqual({ handled: false, returnTo: '/ui/' });
+    expect(replay).toEqual({ handled: false, clearIntentCookie: true, returnTo: '/ui/' });
     expect(fixture.recordTosAcceptance).toHaveBeenCalledWith(USER_ID, ACCEPTED_AT);
     expect(fixture.provisionInitialEntitlement).toHaveBeenCalledWith({ userId: USER_ID, promoCode: 'C'.repeat(40) });
     expect(fixture.provisionInitialEntitlement.mock.invocationCallOrder[0])
@@ -382,15 +556,50 @@ describe('SelfSignupAccountProvisioner', () => {
     { kind: 'subject mismatch', claim: 'new' as const, sub: 'github_99999' },
     { kind: 'unclaimed', claim: 'unclaimed' as const, sub: 'github_12345' },
     { kind: 'existing account', claim: 'existing' as const, sub: 'github_12345' },
-  ])('leaves a $kind intent unconsumed without provisioning', async ({ claim, sub }) => {
+  ])('leaves a $kind intent unconsumed without provisioning while clearing the browser cookie', async ({ claim, sub }) => {
     const fixture = await signupFixture(claim);
     await expect(fixture.provisioner.completeIfPresent({ ...fixture.input, sub }))
-      .resolves.toEqual({ handled: false, returnTo: fixture.input.returnTo });
+      .resolves.toEqual({ handled: false, clearIntentCookie: true, returnTo: fixture.input.returnTo });
     await expect(fixture.readIntent()).resolves.not.toBeNull();
     await expect(fixture.readPending()).resolves.toBeNull();
     expect(fixture.recordTosAcceptance).not.toHaveBeenCalled();
     expect(fixture.provisionInitialEntitlement).not.toHaveBeenCalled();
     expect(fixture.provisionForUser).not.toHaveBeenCalled();
+  });
+
+  it('does not request clearing the intent cookie when no signup intent cookie was sent', async () => {
+    const fixture = await signupFixture('existing');
+    await expect(fixture.provisioner.completeIfPresent({ ...fixture.input, cookieHeader: undefined }))
+      .resolves.toEqual({ handled: false, returnTo: fixture.input.returnTo });
+  });
+
+  it('scrubs plaintext promo code from persisted pending state once billingDone is true', async () => {
+    const fixture = await signupFixture();
+    fixture.provisionForUser.mockRejectedValueOnce(new Error('Starter seeding unavailable'));
+
+    await expect(fixture.provisioner.completeIfPresent(fixture.input))
+      .resolves.toMatchObject({ handled: true, pendingRetry: true, clearIntentCookie: false });
+
+    const savedPending = await fixture.readPending() as {
+      billingDone?: boolean;
+      starterDone?: boolean;
+      params?: Record<string, unknown>;
+      billingResult?: { promoStatus?: string };
+    } | null;
+    expect(savedPending).not.toBeNull();
+    expect(savedPending?.billingDone).toBe(true);
+    expect(savedPending?.starterDone).toBe(false);
+    expect(savedPending?.params).toEqual({ plan: 'pro', interval: 'year', client: 'claude-code' });
+    expect(savedPending?.params).not.toHaveProperty('code');
+    expect(savedPending?.billingResult?.promoStatus).toBe('applied');
+
+    // Retry still completes cleanly and preserves promo_status=applied in returnTo.
+    await expect(fixture.provisioner.completeIfPresent(fixture.input)).resolves.toMatchObject({
+      handled: true,
+      pendingRetry: false,
+      clearIntentCookie: true,
+      returnTo: '/ui/?welcome=1&plan=pro&interval=year&client=claude-code&promo_status=applied',
+    });
   });
 
   it.each([true, false])('retries only failed billing when the cookie is present=%s', async sendCookie => {

@@ -29,6 +29,7 @@ import {
 export const SIGNUP_CSRF_COOKIE = 'dh_signup_csrf';
 const SIGNUP_CSRF_MAX_AGE_SECONDS = 3600;
 const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
+const GITHUB_OAUTH_ORIGIN = 'https://github.com';
 const MAX_EMAIL_LENGTH = 254;
 const SIGNUP_DEEP_LINK_BODY_KEYS = [
   'plan',
@@ -78,7 +79,7 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
 
   router.get('/', (req, res) => {
     const styleNonce = randomBytes(16).toString('base64url');
-    res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce));
+    res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce, configuration.providers));
 
     const parsed = parseSignupDeepLinkParams(normalizeRecordStrings(req.query as Record<string, unknown>));
     if (!parsed.ok) {
@@ -133,7 +134,7 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
       logger.error('[SelfSignupRouter] Signup handler failed');
       if (!res.headersSent) {
         const styleNonce = randomBytes(16).toString('base64url');
-        res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce));
+        res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce, configuration.providers));
         sendSignupError(req, res, 503, 'signup_unavailable', 'Signup is temporarily unavailable. Please try again shortly.', styleNonce);
       }
     });
@@ -162,7 +163,7 @@ async function handleSignupPost(
 ): Promise<void> {
   const { configuration, authStorage, rateLimiter, turnstileVerifier, now, isSecureOrigin } = deps;
   const styleNonce = randomBytes(16).toString('base64url');
-  res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce));
+  res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce, configuration.providers));
 
   // 1. Origin & CSRF boundary check.
   const body = validateSignupRequestBoundary(req, res, configuration.trustedOrigin, styleNonce);
@@ -401,12 +402,15 @@ async function verifySignupTurnstile(
   return true;
 }
 
-function buildSignupCsp(styleNonce: string): string {
+function buildSignupCsp(styleNonce: string, providers: readonly SelfSignupProvider[]): string {
+  const formActionSources = providers.includes('github')
+    ? `'self' ${GITHUB_OAUTH_ORIGIN}`
+    : "'self'";
   return [
     "default-src 'none'",
     "base-uri 'none'",
     "frame-ancestors 'none'",
-    "form-action 'self'",
+    `form-action ${formActionSources}`,
     "img-src 'self' data:",
     "font-src 'self'",
     "connect-src 'self'",

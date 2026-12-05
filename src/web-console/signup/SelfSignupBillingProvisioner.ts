@@ -145,14 +145,20 @@ export class PostgresSelfSignupBillingProvisioner implements ISelfSignupBillingP
         logger.warn('[SelfSignupBilling] Promo redemption rate limited during signup', { userId });
         return 'rate_limited';
       }
-      if (pgCode === 'PB001' || pgCode === 'PB003' || pgCode === 'PB004' || pgCode === 'PB005') {
+      if (
+        message === 'Invalid promo code'
+        || pgCode === 'PB001'
+        || pgCode === 'PB003'
+        || pgCode === 'PB004'
+        || pgCode === 'PB005'
+      ) {
         return 'invalid';
       }
       throw error;
     }
   }
 
-  private async grantReverseTrial(userId: string, now: Date): Promise<boolean> {
+  private grantReverseTrial(userId: string, now: Date): Promise<boolean> {
     const sortedModules = [...this.trial.modules].sort((a, b) => a.localeCompare(b));
     const codeHash = createHash('sha256')
       .update(`${REVERSE_TRIAL_CAMPAIGN_TAG}:${this.trial.tier}:${sortedModules.join(',')}:${this.trial.durationDays}`)
@@ -163,12 +169,19 @@ export class PostgresSelfSignupBillingProvisioner implements ISelfSignupBillingP
       await lockBillingPrincipal(tx, { userId });
 
       const priorGrant = await tx
-        .select({ id: promoRedemptions.id })
+        .select({
+          id: promoRedemptions.id,
+          grantExpiresAt: promoRedemptions.grantExpiresAt,
+          revokedAt: promoRedemptions.revokedAt,
+        })
         .from(promoRedemptions)
         .innerJoin(promoCodes, eq(promoRedemptions.promoCodeId, promoCodes.id))
         .where(and(eq(promoRedemptions.userId, userId), eq(promoCodes.campaignTag, REVERSE_TRIAL_CAMPAIGN_TAG)))
         .limit(1);
-      if (priorGrant.length > 0) return false;
+      if (priorGrant.length > 0) {
+        const existing = priorGrant[0];
+        return existing.revokedAt == null && (existing.grantExpiresAt == null || existing.grantExpiresAt > now);
+      }
 
       const insertedCode = await tx
         .insert(promoCodes)

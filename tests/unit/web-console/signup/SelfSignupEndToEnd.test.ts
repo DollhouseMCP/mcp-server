@@ -241,6 +241,58 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       });
       expect(ipBlocked.status).toBe(429);
     });
+
+    it('includes https://github.com in CSP form-action when GitHub is enabled and keeps form-action self-only for magic-link-only', async () => {
+      const storage = new InMemoryAuthStorageLayer();
+      const rateLimitStore = new InMemoryRateLimitStore();
+      const turnstileVerifier: ITurnstileVerifier = {
+        verify: () => Promise.resolve({ ok: true, hostname: '127.0.0.1', action: 'signup' }),
+      };
+
+      const withGithubConfig = resolveSelfSignupConfiguration({
+        NODE_ENV: 'test',
+        DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+        DOLLHOUSE_PUBLIC_BASE_URL: 'http://127.0.0.1:3000',
+        DOLLHOUSE_AUTH_METHODS: ['github', 'magic-link'],
+        DOLLHOUSE_TURNSTILE_SITE_KEY: 'test-site-key',
+        DOLLHOUSE_TURNSTILE_SECRET_KEY: 'test-secret-key',
+      })!;
+      const withGithubApp = createStreamableHttpApp({
+        host: '127.0.0.1',
+        selfSignupRouter: createSelfSignupRouter({
+          configuration: withGithubConfig,
+          authStorage: storage,
+          rateLimiter: new SignupRateLimiter({ store: rateLimitStore, windowMs: 60_000, maxPerIp: 10, maxPerEmail: 3 }),
+          turnstileVerifier,
+        }),
+      });
+      const githubRes = await sendExpressRequest(withGithubApp, '/signup');
+      expect(githubRes.status).toBe(200);
+      expect(githubRes.headers.get('content-security-policy')).toContain("form-action 'self' https://github.com");
+
+      const magicOnlyConfig = resolveSelfSignupConfiguration({
+        NODE_ENV: 'test',
+        DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+        DOLLHOUSE_PUBLIC_BASE_URL: 'http://127.0.0.1:3000',
+        DOLLHOUSE_AUTH_METHODS: ['magic-link'],
+        DOLLHOUSE_TURNSTILE_SITE_KEY: 'test-site-key',
+        DOLLHOUSE_TURNSTILE_SECRET_KEY: 'test-secret-key',
+      })!;
+      const magicOnlyApp = createStreamableHttpApp({
+        host: '127.0.0.1',
+        selfSignupRouter: createSelfSignupRouter({
+          configuration: magicOnlyConfig,
+          authStorage: storage,
+          rateLimiter: new SignupRateLimiter({ store: rateLimitStore, windowMs: 60_000, maxPerIp: 10, maxPerEmail: 3 }),
+          turnstileVerifier,
+        }),
+      });
+      const magicOnlyRes = await sendExpressRequest(magicOnlyApp, '/signup');
+      expect(magicOnlyRes.status).toBe(200);
+      const magicOnlyCsp = magicOnlyRes.headers.get('content-security-policy')!;
+      expect(magicOnlyCsp).toContain("form-action 'self';");
+      expect(magicOnlyCsp).not.toContain('https://github.com');
+    });
   });
 
   describe('GitHub OAuth & Magic-Link full self-signup round-trips with query param preservation', () => {

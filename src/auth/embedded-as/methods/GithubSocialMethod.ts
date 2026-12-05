@@ -495,10 +495,9 @@ export class GithubSocialMethod implements IAuthMethod {
   private async revokeExistingGrants(sub: string): Promise<number> {
     const { storage } = this.options;
     const grants = await storage.findGrantsByAccountId(sub);
-    if (!storage.genericRevokeByGrantId) return 0;
-    for (const grantId of grants) {
-      await storage.genericRevokeByGrantId(grantId);
-    }
+    const revokeByGrantId = storage.genericRevokeByGrantId;
+    if (!revokeByGrantId) return 0;
+    await Promise.all(grants.map(grantId => revokeByGrantId.call(storage, grantId)));
     return grants.length;
   }
 
