@@ -360,7 +360,13 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       // Quota admission runs first, under the principal's advisory lock, shared with every element write.
       if (admission) {
         await this.runPreWriteCheck(options, () =>
-          admission.admit(tx, { userId, elementType: 'memories', elementName, byteSize }));
+          admission.admit(tx, {
+            userId,
+            elementType: 'memories',
+            elementName,
+            byteSize,
+            ...(expectedHead ? { existingElementId: expectedHead.token.ownerId } : {}),
+          }));
       }
       // Build the column values once; both insert and upsert-SET reuse the
       // same object so adding a column is a one-line change, not two.

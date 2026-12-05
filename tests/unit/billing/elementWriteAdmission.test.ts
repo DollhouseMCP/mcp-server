@@ -1,4 +1,6 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
 
 import {
   DETERMINISTIC_GATEKEEPER,
@@ -259,6 +261,54 @@ describe('ElementStorageUsageReporter', () => {
     expect(await measureElementWriteDelta(txReturning([]), target, 700)).toEqual({ elementDelta: 1, storageDeltaBytes: 700 });
     expect(await measureElementWriteDelta(txReturning([{ existingBytes: '300' }]), target, 700)).toEqual({ elementDelta: 0, storageDeltaBytes: 400 });
     expect(await measureElementWriteDelta(txReturning([{ existingBytes: '900' }]), target, 700)).toEqual({ elementDelta: 0, storageDeltaBytes: -200 });
+  });
+
+  it('queries by (id, userId, elementType) when existingElementId is provided and fails closed when no matching row exists', async () => {
+    const dialect = new PgDialect();
+    const capturedQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const txCapturingWhere = (...answers: unknown[][]) => {
+      const queue = [...answers];
+      return {
+        select: () => {
+          const chain: Record<string, unknown> = {};
+          chain.from = () => chain;
+          chain.where = (predicate: SQL) => {
+            capturedQueries.push(dialect.sqlToQuery(predicate));
+            return Promise.resolve(queue.shift() ?? []);
+          };
+          return chain;
+        },
+      } as never;
+    };
+
+    const existingId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const byIdTarget = {
+      userId: USER,
+      elementType: 'memories',
+      elementName: 'unused-new-name',
+      existingElementId: existingId,
+    };
+
+    // Matching existing row by ID yields elementDelta = 0 and signed byte delta.
+    expect(await measureElementWriteDelta(txCapturingWhere([{ existingBytes: '500' }]), byIdTarget, 350))
+      .toEqual({ elementDelta: 0, storageDeltaBytes: -150 });
+    expect(capturedQueries[0]?.sql).toContain('"elements"."user_id"');
+    expect(capturedQueries[0]?.sql).toContain('"elements"."element_type"');
+    expect(capturedQueries[0]?.sql).toContain('"elements"."id"');
+    expect(capturedQueries[0]?.sql).not.toContain('"elements"."name"');
+    expect(capturedQueries[0]?.params).toEqual([USER, 'memories', existingId]);
+
+    // Missing or wrong-tenant/wrong-type row fails closed (never under-charges).
+    expect(await measureElementWriteDelta(txCapturingWhere([]), byIdTarget, 350))
+      .toEqual({ elementDelta: 1, storageDeltaBytes: 350 });
+
+    // Without existingElementId, lookup continues by (userId, elementType, name).
+    const byNameTarget = { userId: USER, elementType: 'memories', elementName: 'lookup-by-name' };
+    expect(await measureElementWriteDelta(txCapturingWhere([{ existingBytes: '200' }]), byNameTarget, 250))
+      .toEqual({ elementDelta: 0, storageDeltaBytes: 50 });
+    expect(capturedQueries[2]?.sql).toContain('"elements"."name"');
+    expect(capturedQueries[2]?.sql).not.toContain('"elements"."id"');
+    expect(capturedQueries[2]?.params).toEqual([USER, 'memories', 'lookup-by-name']);
   });
 });
 

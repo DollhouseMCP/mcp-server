@@ -8,6 +8,13 @@ export interface ElementWriteDescriptor {
   readonly elementName: string;
   /** UTF-8 byte length of the exact `raw_content` that will be stored. */
   readonly byteSize: number;
+  /**
+   * Existing element row UUID when the write updates a specific row by ID
+   * (for example, a conditional memory-head replacement that may also rename
+   * the row). When set, usage deltas measure against that row rather than
+   * looking up `elementName`.
+   */
+  readonly existingElementId?: string;
 }
 
 /** Admission state resolved before a database connection is held for the write. */

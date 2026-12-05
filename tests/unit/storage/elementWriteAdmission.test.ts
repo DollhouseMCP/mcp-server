@@ -30,7 +30,15 @@ import { ValidationService } from '../../../src/services/validation/ValidationSe
 import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
 import { createTestMetadataService } from '../../helpers/di-mocks.js';
 import { createEntitlementUnavailableError, EntitlementDeniedError } from '../../../src/billing/EntitlementDeniedError.js';
-import { DETERMINISTIC_GATEKEEPER } from '../../../src/billing/model.js';
+import { EntitlementElementWriteAdmission } from '../../../src/billing/EntitlementElementWriteAdmission.js';
+import { EntitlementEnforcer } from '../../../src/billing/EntitlementEnforcer.js';
+import { EntitlementReader, type EntitlementStore } from '../../../src/billing/EntitlementReader.js';
+import {
+  DETERMINISTIC_GATEKEEPER,
+  catalogDigest,
+  deriveSnapshot,
+  type PlanCatalog,
+} from '../../../src/billing/model.js';
 import {
   NOOP_ELEMENT_WRITE_ADMISSION,
   type ElementWriteAdmissionPort,
@@ -297,6 +305,7 @@ describe('element write admission at the storage layer', () => {
       elementType: 'memories',
       elementName: 'Guarded Memory',
       byteSize: Buffer.byteLength(initialContent, 'utf8'),
+      existingElementId: original.ownerId,
     }]);
   });
 
@@ -582,5 +591,209 @@ describe('element write admission at the storage layer', () => {
     const outcome = await adapter.write(memory, TEST_USER, { name: 'Head Quota Memory', content, metadata });
     expect(outcome).toEqual({ status: 'refused', cause: denial });
     expect(adapter.getPendingUpdate(memory)).toMatchObject({ status: 'refused', cause: denial });
+  });
+
+  function createSingleElementQuotaAdmission(maxStorageBytes: number, admitted: ElementWriteDescriptor[]) {
+    const now = new Date('2030-01-15T00:00:00Z');
+    const catalog: PlanCatalog = {
+      currency: 'usd',
+      tiers: {
+        free: { maxElements: 1, maxStorageBytes, maxSessions: 1, retentionDays: 7, supervisionCreditsMonthly: 0 },
+        pro: { maxElements: 200, maxStorageBytes: 1_000_000, maxSessions: 10, retentionDays: 90, supervisionCreditsMonthly: 100 },
+        team: { maxElements: 1000, maxStorageBytes: 10_000_000, maxSessions: 50, retentionDays: 180, supervisionCreditsMonthly: 500 },
+        business: { maxElements: 5000, maxStorageBytes: 50_000_000, maxSessions: 200, retentionDays: 365, supervisionCreditsMonthly: 2000 },
+        enterprise: { maxElements: 50_000, maxStorageBytes: 500_000_000, maxSessions: 2000, retentionDays: 3650, supervisionCreditsMonthly: 10_000 },
+      },
+    };
+    const snapshot = deriveSnapshot(catalog, [], [], now);
+    const digest = catalogDigest(catalog);
+    const store: EntitlementStore = {
+      policyDigest: digest,
+      version: () => Promise.resolve({ version: 1, dirty: false, policyDigest: digest }),
+      snapshot: () => Promise.resolve(snapshot),
+      versionWithTx: () => Promise.resolve({ version: 1, dirty: false, policyDigest: digest }),
+      snapshotWithTx: () => Promise.resolve(snapshot),
+    };
+    const inner = new EntitlementElementWriteAdmission(new EntitlementEnforcer({
+      reader: new EntitlementReader(store, () => now),
+      billingEnabled: true,
+      portalUrl: '/ui?tab=billing',
+    }));
+    const port: ElementWriteAdmissionPort = {
+      prepare: async userId => {
+        const prepared = await inner.prepare(userId);
+        if (!prepared) return null;
+        return {
+          admit: (tx, write) => {
+            admitted.push(write);
+            return prepared.admit(tx, write);
+          },
+        };
+      },
+    };
+    return port;
+  }
+
+  function createRowAwareMemoryDatabase(
+    existingRow: { id: string; userId: string; elementType: string; name: string; rawContent: string },
+    events: string[],
+  ) {
+    const dialect = new PgDialect();
+    const resolveSelectRows = (selection: Record<string, unknown>, predicate?: SQL): unknown[] => {
+      if ('elementCount' in selection) {
+        return [{ elementCount: '1', storageBytes: String(Buffer.byteLength(existingRow.rawContent, 'utf8')) }];
+      }
+      if ('existingBytes' in selection && predicate) {
+        const compiled = dialect.sqlToQuery(predicate);
+        const matchesById = compiled.sql.includes('"elements"."id"')
+          && compiled.params.includes(existingRow.userId)
+          && compiled.params.includes(existingRow.elementType)
+          && compiled.params.includes(existingRow.id);
+        const matchesByName = compiled.sql.includes('"elements"."name"')
+          && compiled.params.includes(existingRow.userId)
+          && compiled.params.includes(existingRow.elementType)
+          && compiled.params.includes(existingRow.name);
+        if (matchesById || matchesByName) {
+          return [{ existingBytes: String(Buffer.byteLength(existingRow.rawContent, 'utf8')) }];
+        }
+        return [];
+      }
+      if ('revision' in selection) return [{ revision: 2n }];
+      return [];
+    };
+
+    const makeWriteChain = (rows: unknown[], onSet?: () => void) => {
+      const value: Record<string, unknown> = {};
+      for (const name of ['from', 'where', 'limit', 'returning', 'onConflictDoUpdate', 'onConflictDoNothing', 'values']) {
+        value[name] = () => value;
+      }
+      value.set = () => {
+        onSet?.();
+        return value;
+      };
+      value.then = (resolve: (result: unknown[]) => unknown, reject: (cause: unknown) => unknown) =>
+        Promise.resolve(rows).then(resolve, reject);
+      return value;
+    };
+
+    const tx = {
+      execute: jest.fn<() => Promise<unknown[]>>().mockResolvedValue([]),
+      select: jest.fn((selection: Record<string, unknown>) => {
+        let predicate: SQL | undefined;
+        const value: Record<string, unknown> = {};
+        value.from = () => value;
+        value.where = (sqlPredicate: SQL) => {
+          predicate = sqlPredicate;
+          return value;
+        };
+        value.limit = () => value;
+        value.then = (resolve: (result: unknown[]) => unknown, reject: (cause: unknown) => unknown) =>
+          Promise.resolve(resolveSelectRows(selection, predicate)).then(resolve, reject);
+        return value;
+      }),
+      insert: jest.fn(() => makeWriteChain([{ id: existingRow.id }])),
+      update: jest.fn(() => makeWriteChain([{ id: existingRow.id }], () => {
+        if (!events.includes('update')) events.push('update');
+      })),
+      delete: jest.fn(() => makeWriteChain([])),
+    };
+    const db = {
+      transaction: jest.fn((work: (value: typeof tx) => Promise<unknown>) => work(tx)),
+    } as never;
+    return { db };
+  }
+
+  it('allows a name-changing writeHeadIfCurrent at the 1/1 element limit by measuring delta against existingElementId', async () => {
+    const ownerId = '55555555-5555-4555-8555-555555555555';
+    const initialContent = 'metadata:\n  name: "Original Head Name"\n  description: "Longer original payload"\nentries: []';
+    const renamedContent = 'metadata:\n  name: "Unused Renamed Head"\nentries: []';
+    const events: string[] = [];
+    const admitted: ElementWriteDescriptor[] = [];
+    const { db } = createRowAwareMemoryDatabase(
+      { id: ownerId, userId: TEST_USER, elementType: 'memories', name: 'Original Head Name', rawContent: initialContent },
+      events,
+    );
+    // Account is AT its 1/1 element limit and tight on storage bytes.
+    const port = createSingleElementQuotaAdmission(Buffer.byteLength(initialContent, 'utf8'), admitted);
+    const store = new DatabaseMemoryStorageLayer(db, () => TEST_USER, undefined, () => port);
+    const original: MemoryHeadToken = {
+      backend: 'database',
+      userId: TEST_USER,
+      ownerId,
+      locator: ownerId,
+      name: 'Original Head Name',
+      revision: '1',
+    };
+
+    const next = await store.writeHeadIfCurrent(original, 'Unused Renamed Head', renamedContent, metadata);
+
+    expect(next).toEqual({
+      backend: 'database',
+      userId: TEST_USER,
+      ownerId,
+      locator: ownerId,
+      name: 'Unused Renamed Head',
+      revision: '2',
+    });
+    expect(events).toEqual(['update']);
+    expect(admitted).toEqual([{
+      userId: TEST_USER,
+      elementType: 'memories',
+      elementName: 'Unused Renamed Head',
+      byteSize: Buffer.byteLength(renamedContent, 'utf8'),
+      existingElementId: ownerId,
+    }]);
+  });
+
+  it('still refuses a name-changing writeHeadIfCurrent that exceeds storage quota with 402 and marks refused', async () => {
+    const ownerId = '66666666-6666-4666-8666-666666666666';
+    const initialContent = 'metadata:\n  name: "Small Head"\nentries: []';
+    const oversizedContent = `metadata:\n  name: "Unused Bigger Head"\n  description: "${'x'.repeat(200)}"\nentries: []`;
+    const events: string[] = [];
+    const admitted: ElementWriteDescriptor[] = [];
+    const { db } = createRowAwareMemoryDatabase(
+      { id: ownerId, userId: TEST_USER, elementType: 'memories', name: 'Small Head', rawContent: initialContent },
+      events,
+    );
+    const port = createSingleElementQuotaAdmission(Buffer.byteLength(initialContent, 'utf8') + 20, admitted);
+    const store = new DatabaseMemoryStorageLayer(db, () => TEST_USER, undefined, () => port);
+    const original: MemoryHeadToken = {
+      backend: 'database',
+      userId: TEST_USER,
+      ownerId,
+      locator: ownerId,
+      name: 'Small Head',
+      revision: '1',
+    };
+    jest.spyOn(store, 'readHeadSnapshot').mockResolvedValue({ content: initialContent, token: original });
+    const adapter = new MemoryHeadUpdateAdapter({ backend: 'database', store }, () => TEST_USER);
+    const memory = {};
+    const snapshot = await adapter.readBoundSnapshot(ownerId, TEST_USER, 'root');
+    adapter.bindLoaded(memory, snapshot, 'Small Head', 'root');
+    adapter.beginUpdate(memory, TEST_USER, ownerId, 'Small Head', 'root');
+
+    const outcome = await adapter.write(memory, TEST_USER, { name: 'Unused Bigger Head', content: oversizedContent, metadata });
+
+    expect(outcome.status).toBe('refused');
+    expect(outcome.cause).toBeInstanceOf(EntitlementDeniedError);
+    expect((outcome.cause as EntitlementDeniedError).decision).toMatchObject({
+      allowed: false,
+      status: 402,
+      payload: {
+        error: {
+          code: 'ENTITLEMENT_LIMIT_EXCEEDED',
+          resource: 'storage_bytes',
+        },
+      },
+    });
+    expect(adapter.getPendingUpdate(memory)).toMatchObject({ status: 'refused', cause: outcome.cause });
+    expect(events).toEqual([]);
+    expect(admitted).toEqual([{
+      userId: TEST_USER,
+      elementType: 'memories',
+      elementName: 'Unused Bigger Head',
+      byteSize: Buffer.byteLength(oversizedContent, 'utf8'),
+      existingElementId: ownerId,
+    }]);
   });
 });

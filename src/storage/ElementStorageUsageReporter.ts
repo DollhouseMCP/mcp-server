@@ -47,22 +47,33 @@ export async function measureElementStorageUsage(tx: DrizzleTx, userId: string):
   };
 }
 
+export interface ElementWriteDeltaTarget {
+  readonly userId: string;
+  readonly elementType: string;
+  readonly elementName: string;
+  /** Existing row UUID when the write replaces a specific row by ID (for example, a name-changing head replacement). */
+  readonly existingElementId?: string;
+}
+
 /**
  * Usage delta of writing `incomingBytes` to one element identity: compares the
  * incoming size with whatever the row currently stores, read inside `tx`.
  */
 export async function measureElementWriteDelta(
   tx: DrizzleTx,
-  target: { readonly userId: string; readonly elementType: string; readonly elementName: string },
+  target: ElementWriteDeltaTarget,
   incomingBytes: number,
 ): Promise<ElementWriteUsageDelta> {
+  const identityMatch = target.existingElementId === undefined
+    ? eq(elements.name, target.elementName)
+    : eq(elements.id, target.existingElementId);
   const [row] = await tx
     .select({ existingBytes: sql<number>`octet_length(${elements.rawContent})::bigint` })
     .from(elements)
     .where(and(
       eq(elements.userId, target.userId),
       eq(elements.elementType, target.elementType),
-      eq(elements.name, target.elementName),
+      identityMatch,
     ));
   if (!row) {
     return { elementDelta: 1, storageDeltaBytes: incomingBytes };
