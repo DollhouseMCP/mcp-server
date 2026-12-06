@@ -443,14 +443,26 @@ function renderModuleCards(billing) {
     </section>`;
 }
 
-// Free and Pro carry 0 AI Supervision Credits. Showing a "0 / 0" bar and an
-// over-limit policy form for an allowance the plan does not have is noise, so
-// hide both unless credits are (or were this period) actually in play. The
-// effective limit already folds in any credit grants.
+// Free and Pro carry 0 AI Supervision Credits. Showing a "0 / 0" bar for an
+// allowance the plan does not have is noise, so hide it unless credits are (or
+// were this period) actually in play. The effective limit already folds in any
+// credit grants.
 function hasSupervisionCredits(billing) {
   const maxCredits = Math.max(0, Number(billing?.limits?.supervisionCreditsMonthly ?? 0));
   const usedCredits = Math.max(0, Number(billing?.usage?.supervisionCreditsUsed ?? 0));
   return maxCredits > 0 || usedCredits > 0;
+}
+
+// A metered budget (metered_cap with a positive spend cap) can still be spent
+// when included credits are 0 (e.g. after a Team -> Pro downgrade), so the user
+// must always be able to see and change it, even with no credits bar.
+function hasActiveMeteredBudget(billing) {
+  return billing?.overLimitPolicy === 'metered_cap'
+    && Math.max(0, Number(billing?.monthlySpendCapCents ?? 0)) > 0;
+}
+
+function showOverLimitPolicy(billing) {
+  return hasSupervisionCredits(billing) || hasActiveMeteredBudget(billing);
 }
 
 function renderUsageSection(billing) {
@@ -529,7 +541,7 @@ function renderPolicyAndPromo(billing) {
   const capDollars = (capCents / 100).toFixed(2);
   const currency = String(billing?.currency || 'usd').toUpperCase();
 
-  const policyForm = hasSupervisionCredits(billing) ? `
+  const policyForm = showOverLimitPolicy(billing) ? `
       <form class="billing-card" id="billing-policy-form" aria-labelledby="billing-policy-heading">
         <div class="billing-card-head">
           <h3 id="billing-policy-heading">Supervision Over-Limit Policy</h3>
