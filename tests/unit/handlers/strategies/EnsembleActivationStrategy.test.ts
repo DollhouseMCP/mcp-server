@@ -6,14 +6,11 @@ import type { TemplateManager } from '../../../../src/elements/templates/Templat
 import type { AgentManager } from '../../../../src/elements/agents/AgentManager.js';
 import type { MemoryManager } from '../../../../src/elements/memories/MemoryManager.js';
 import type { PersonaManager } from '../../../../src/persona/PersonaManager.js';
-import type { PortfolioManager } from '../../../../src/portfolio/PortfolioManager.js';
-import { logger } from '../../../../src/utils/logger.js';
 
 describe('EnsembleActivationStrategy', () => {
   afterEach(() => jest.restoreAllMocks());
   let strategy: EnsembleActivationStrategy;
   let mockEnsembleManager: jest.Mocked<EnsembleManager>;
-  let mockPortfolioManager: jest.Mocked<PortfolioManager>;
   let mockSkillManager: jest.Mocked<SkillManager>;
   let mockTemplateManager: jest.Mocked<TemplateManager>;
   let mockAgentManager: jest.Mocked<AgentManager>;
@@ -31,7 +28,6 @@ describe('EnsembleActivationStrategy', () => {
       getActiveReferenceReport: jest.fn(async () => ({ items: await mockEnsembleManager.getActiveEnsembles(), failures: [], complete: true })),
     } as unknown as jest.Mocked<EnsembleManager>;
 
-    mockPortfolioManager = {} as jest.Mocked<PortfolioManager>;
     mockSkillManager = {
       deactivateSkill: jest.fn(),
     } as unknown as jest.Mocked<SkillManager>;
@@ -47,15 +43,18 @@ describe('EnsembleActivationStrategy', () => {
       deactivatePersona: jest.fn().mockReturnValue({ success: true, message: 'Deactivated' }),
     } as unknown as jest.Mocked<PersonaManager>;
 
-    strategy = new EnsembleActivationStrategy(
-      mockEnsembleManager,
-      mockPortfolioManager,
-      mockSkillManager,
-      mockTemplateManager,
-      mockAgentManager,
-      mockMemoryManager,
-      mockPersonaManager
-    );
+    strategy = new EnsembleActivationStrategy(mockEnsembleManager, {managerFor: type => ({
+      skills: mockSkillManager, templates: mockTemplateManager, agents: mockAgentManager,
+      memories: mockMemoryManager, personas: mockPersonaManager, ensembles: mockEnsembleManager,
+    })[type]});
+  });
+
+  it('reports partial cleanup without not-found recovery', async () => {
+    mockEnsembleManager.deactivateEnsemble.mockResolvedValue({success: true, incomplete: true,
+      message: 'Member X deactivation did not complete', notices: ['Member X failed']});
+    const response = await strategy.deactivate('outer');
+    expect(response.content[0].text).toContain('⚠️ Member X deactivation did not complete');
+    expect(response.content[0].text).not.toContain('retry');
   });
 
   describe('activate', () => {
@@ -71,12 +70,12 @@ describe('EnsembleActivationStrategy', () => {
     it('includes manager notices in the activation response', async () => {
       const ensemble = {
         metadata: { name: 'notice-ensemble', activationStrategy: 'sequential' },
-        activateEnsemble: jest.fn().mockResolvedValue({
+        activation: {
           success: true, activatedElements: [], failedElements: [], elementResults: [], totalDuration: 0,
-        }),
+        },
       };
       mockEnsembleManager.activateEnsemble.mockResolvedValue({
-        success: true, message: 'Activated', ensemble, notices: ['N1'],
+        success: true, message: 'Activated', ensemble, activation: ensemble.activation, notices: ['N1'],
       });
       const response = await strategy.activate('notice-ensemble');
       expect(response.content[0].text).toContain('N1');
@@ -93,20 +92,20 @@ describe('EnsembleActivationStrategy', () => {
             { element_name: 'template1', element_type: 'template' }
           ]
         },
-        activateEnsemble: jest.fn().mockResolvedValue({
+        activation: {
           success: true,
           activatedElements: ['skill1', 'template1'],
           failedElements: [],
           elementResults: [],
           totalDuration: 150
-        }),
+        },
         getStatus: jest.fn()
       };
 
       mockEnsembleManager.activateEnsemble.mockResolvedValue({
         success: true,
         message: 'Activated',
-        ensemble: mockEnsemble
+        ensemble: mockEnsemble, activation: mockEnsemble.activation
       });
 
       const result = await strategy.activate('test-ensemble');
@@ -119,17 +118,7 @@ describe('EnsembleActivationStrategy', () => {
       expect(result.content[0].text).toContain('150ms');
       expect(result.content[0].text).toContain('skill1');
       expect(result.content[0].text).toContain('template1');
-      expect(mockEnsemble.activateEnsemble).toHaveBeenCalledWith(
-        mockPortfolioManager,
-        {
-          skillManager: mockSkillManager,
-          templateManager: mockTemplateManager,
-          agentManager: mockAgentManager,
-          memoryManager: mockMemoryManager,
-          personaManager: mockPersonaManager,
-          ensembleManager: mockEnsembleManager
-        }
-      );
+      expect(mockEnsembleManager.activateEnsemble).toHaveBeenCalledWith('test-ensemble', expect.objectContaining({managerFor: expect.any(Function)}));
     });
 
     it('should handle partial activation with failures', async () => {
@@ -142,7 +131,7 @@ describe('EnsembleActivationStrategy', () => {
             { name: 'failed1', element_type: 'agent' }
           ]
         },
-        activateEnsemble: jest.fn().mockResolvedValue({
+        activation: {
           success: false,
           activatedElements: ['success1'],
           failedElements: ['failed1'],
@@ -151,14 +140,14 @@ describe('EnsembleActivationStrategy', () => {
             { elementName: 'failed1', success: false, error: new Error('Agent not found') }
           ],
           totalDuration: 200
-        }),
+        },
         getStatus: jest.fn()
       };
 
       mockEnsembleManager.activateEnsemble.mockResolvedValue({
         success: true,
         message: 'Activated',
-        ensemble: mockEnsemble
+        ensemble: mockEnsemble, activation: mockEnsemble.activation
       });
 
       const result = await strategy.activate('partial-ensemble');
@@ -178,20 +167,20 @@ describe('EnsembleActivationStrategy', () => {
           name: 'perfect-ensemble',
           activationStrategy: 'sequential'
         },
-        activateEnsemble: jest.fn().mockResolvedValue({
+        activation: {
           success: true,
           activatedElements: ['elem1', 'elem2', 'elem3'],
           failedElements: [],
           elementResults: [],
           totalDuration: 300
-        }),
+        },
         getStatus: jest.fn()
       };
 
       mockEnsembleManager.activateEnsemble.mockResolvedValue({
         success: true,
         message: 'Activated',
-        ensemble: mockEnsemble
+        ensemble: mockEnsemble, activation: mockEnsemble.activation
       });
 
       const result = await strategy.activate('perfect-ensemble');
@@ -215,18 +204,30 @@ describe('EnsembleActivationStrategy', () => {
       expect(result.content[0].text).toContain('missing-ensemble');
     });
 
-    it('should handle ensemble activation throwing error', async () => {
-      const mockEnsemble = {
-        metadata: { name: 'error-ensemble' },
-        activateEnsemble: jest.fn().mockRejectedValue(new Error('Activation error')),
-        getStatus: jest.fn()
-      };
+    it('shows failed rollback members alongside the orchestration error', async () => {
+      mockEnsembleManager.activateEnsemble.mockResolvedValue({success: false, message: 'Ensemble orchestration failed',
+        orchestrationError: new Error('timeout'), notices: ["Failed to deactivate skill 'member-x': unavailable"]});
+      const response = await strategy.activate('outer');
+      expect(response.content[0].text).toContain('Failed to activate ensemble: timeout');
+      expect(response.content[0].text).toContain("Failed to deactivate skill 'member-x': unavailable");
+    });
 
-      mockEnsembleManager.activateEnsemble.mockResolvedValue({
-        success: true,
-        message: 'Activated',
-        ensemble: mockEnsemble
-      });
+    it('shows the cancellation reason for an ensemble found during activation', async () => {
+      mockEnsembleManager.activateEnsemble.mockResolvedValue({success: false,
+        message: 'Ensemble was deactivated during activation', ensemble: {metadata: {name: 'outer'}}});
+      const result = await strategy.activate('outer');
+      expect(result.content[0].text).toBe('❌ Ensemble was deactivated during activation');
+      expect(result.content[0].text).not.toContain('not found');
+    });
+
+    it('propagates manager lookup and storage errors for handler classification', async () => {
+      const error = new Error('storage unavailable');
+      mockEnsembleManager.activateEnsemble.mockRejectedValue(error);
+      await expect(strategy.activate('outer')).rejects.toBe(error);
+    });
+
+    it('should handle ensemble activation throwing error', async () => {
+      mockEnsembleManager.activateEnsemble.mockResolvedValue({success: false, orchestrationError: new Error('Activation error')});
 
       const result = await strategy.activate('error-ensemble');
 
@@ -236,17 +237,7 @@ describe('EnsembleActivationStrategy', () => {
     });
 
     it('should handle non-Error exceptions', async () => {
-      const mockEnsemble = {
-        metadata: { name: 'string-error-ensemble' },
-        activateEnsemble: jest.fn().mockRejectedValue('String error'),
-        getStatus: jest.fn()
-      };
-
-      mockEnsembleManager.activateEnsemble.mockResolvedValue({
-        success: true,
-        message: 'Activated',
-        ensemble: mockEnsemble
-      });
+      mockEnsembleManager.activateEnsemble.mockResolvedValue({success: false, orchestrationError: 'String error'});
 
       const result = await strategy.activate('string-error-ensemble');
 
@@ -257,7 +248,7 @@ describe('EnsembleActivationStrategy', () => {
     it('should handle failed elements with missing error message', async () => {
       const mockEnsemble = {
         metadata: { name: 'partial' },
-        activateEnsemble: jest.fn().mockResolvedValue({
+        activation: {
           success: false,
           activatedElements: [],
           failedElements: ['elem1'],
@@ -265,14 +256,14 @@ describe('EnsembleActivationStrategy', () => {
             { elementName: 'elem1', success: false } // no error object
           ],
           totalDuration: 100
-        }),
+        },
         getStatus: jest.fn()
       };
 
       mockEnsembleManager.activateEnsemble.mockResolvedValue({
         success: true,
         message: 'Activated',
-        ensemble: mockEnsemble
+        ensemble: mockEnsemble, activation: mockEnsemble.activation
       });
 
       const result = await strategy.activate('partial');
@@ -301,7 +292,7 @@ describe('EnsembleActivationStrategy', () => {
       expect(result.content[0].text).toContain('deactivated');
     });
 
-    it('should deactivate ensemble members via their type managers', async () => {
+    it('delegates cleanup only to the ensemble manager', async () => {
       mockEnsembleManager.deactivateEnsemble.mockResolvedValue({
         success: true,
         message: '✅ Ensemble active-ensemble deactivated',
@@ -322,28 +313,19 @@ describe('EnsembleActivationStrategy', () => {
 
       await strategy.deactivate('active-ensemble');
 
-      expect(mockPersonaManager.deactivatePersona).toHaveBeenCalledWith('persona-member');
-      expect(mockSkillManager.deactivateSkill).toHaveBeenCalledWith('skill-member');
-      expect(mockAgentManager.deactivateAgent).toHaveBeenCalledWith('agent-member');
-      expect(mockMemoryManager.deactivateMemory).toHaveBeenCalledWith('memory-member');
-      expect(mockEnsembleManager.deactivateEnsemble).toHaveBeenCalledWith('nested-ensemble');
+      expect(mockPersonaManager.deactivatePersona).not.toHaveBeenCalled();
+      expect(mockSkillManager.deactivateSkill).not.toHaveBeenCalled();
+      expect(mockAgentManager.deactivateAgent).not.toHaveBeenCalled();
+      expect(mockMemoryManager.deactivateMemory).not.toHaveBeenCalled();
+      expect(mockEnsembleManager.deactivateEnsemble).toHaveBeenCalledTimes(1);
+      expect(mockEnsembleManager.deactivateEnsemble).toHaveBeenCalledWith('active-ensemble', expect.objectContaining({managerFor: expect.any(Function)}));
     });
 
-    it.each(['persona', 'personas'])('warns and continues after an unsuccessful %s member deactivation', async (elementType) => {
-      const warning = jest.spyOn(logger, 'warn').mockImplementation(() => {});
-      mockEnsembleManager.deactivateEnsemble.mockResolvedValue({
-        success: true,
-        ensemble: { metadata: { elements: [{ element_name: 'persona-member', element_type: elementType }] } },
-      } as any);
-      mockPersonaManager.deactivatePersona.mockReturnValue({ success: false, message: 'Persona member deactivation refused' });
-
-      await expect(strategy.deactivate('active-ensemble')).resolves.toEqual({
-        content: [{ type: 'text', text: "✅ Ensemble 'active-ensemble' deactivated" }],
-      });
-      expect(warning).toHaveBeenCalledWith(
-        'Persona member deactivation failed; continuing ensemble deactivation',
-        { memberName: 'persona-member', message: 'Persona member deactivation refused' },
-      );
+    it('surfaces manager cleanup notices', async () => {
+      mockEnsembleManager.deactivateEnsemble.mockResolvedValue({success: true,
+        message: "Ensemble deactivated; no activation receipt, used current definition"});
+      const response = await strategy.deactivate('active-ensemble');
+      expect(response.content[0].text).toContain('no activation receipt');
     });
 
     // Issue #275: Now throws error instead of returning error content

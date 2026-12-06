@@ -1,3 +1,4 @@
+import {withMemoryManager, type ElementManagerLookup} from '../elements/ElementManagerLookup.js';
 import { ElementRequestValidationError } from '../services/validation/ElementRequestValidationError.js';
 import type { PolicyReport, PolicyReadFailure } from '../services/policy/PolicyReport.js';
 import type { CollectionReport } from '../elements/base/CollectionReport.js';
@@ -89,6 +90,7 @@ type DeadlockReliefElement = {
 };
 
 export interface ElementCRUDHandlerOptions {
+  readonly managerLookup: ElementManagerLookup;
   readonly policyCollectorFactory?: ActivePolicyCollectorFactory;
   readonly activationStore?: IActivationStateStore;
   readonly backupService?: BackupService;
@@ -100,6 +102,7 @@ export interface ElementCRUDHandlerOptions {
 }
 
 export class ElementCRUDHandler {
+  private readonly managerLookup: ElementManagerLookup;
   private readonly policyCollector: ActivePolicyCollector;
   private readonly policyCollectorFactory: ActivePolicyCollectorFactory;
   private readonly strategies: Map<string, ElementActivationStrategy>;
@@ -137,8 +140,9 @@ export class ElementCRUDHandler {
     private readonly elementQueryService: ElementQueryService,
     private readonly validationRegistry: ValidationRegistry,
     private readonly activationMetricsTracker: ActivationMetricsTracker,
-    options: ElementCRUDHandlerOptions = {},
+    options: ElementCRUDHandlerOptions,
   ) {
+    this.managerLookup = options.managerLookup;
     this.policyCollectorFactory = options.policyCollectorFactory ?? createActivePolicyCollector;
     this.policyCollector = this.policyCollectorFactory({
       personaManager, skillManager, agentManager, ensembleManager,
@@ -171,8 +175,7 @@ export class ElementCRUDHandler {
     if (fixedMemoryManager && !this.memoryProvider) {
       this.strategies.set(ElementType.MEMORY, new MemoryActivationStrategy(fixedMemoryManager));
       this.strategies.set(ElementType.ENSEMBLE, new EnsembleActivationStrategy(
-        ensembleManager, portfolioManager, skillManager, templateManager, agentManager,
-        fixedMemoryManager, personaManager));
+        ensembleManager, withMemoryManager(this.managerLookup, () => this.memoryManager)));
     }
   }
 
@@ -202,6 +205,7 @@ export class ElementCRUDHandler {
       this.agentManager, operation.manager, this.ensembleManager, this.personaManager,
       this.portfolioManager, this.initService, this.indicatorService, this.fileOperations,
       this.elementQueryService, this.validationRegistry, this.activationMetricsTracker, {
+        managerLookup: this.managerLookup,
         policyCollectorFactory: this.policyCollectorFactory,
         activationStore: this.activationStore,
         backupService: this.backupService,
@@ -1224,7 +1228,10 @@ export class ElementCRUDHandler {
   private prepareRepairDeletedActivation(type: string, filename: string): DeletionCleanup {
     return atDeletionCommit(() => {
       this.operationCheck?.();
-      this.getManagerForType(type)?.releaseActivationReference(filename);
+      const manager = this.getManagerForType(type);
+      const clear = manager?.prepareDeletedActivation(filename, filename);
+      if (clear) clear();
+      else manager?.releaseActivationReference(filename);
       const store = this.getSessionActivationStore();
       for (const record of store?.getActivations(type) ?? []) {
         if ((record.identity?.value ?? record.filename ?? record.name) !== filename) continue;

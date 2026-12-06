@@ -2,6 +2,19 @@ import { describe, expect, it } from '@jest/globals';
 import { ActivationSet } from '../../../src/state/ActivationSet.js';
 
 describe('ActivationSet deletion lifetime', () => {
+  it('deletes only an owned lifetime and distinguishes absent from superseded', () => {
+    const active = new ActivationSet(['P']);
+    const first = active.lifetimeOf('P')!;
+    active.add('P');
+    const second = active.lifetimeOf('P')!;
+    expect(second).not.toBe(first);
+    expect(active.deleteIfCurrent('P', first)).toBe('superseded');
+    expect(active.lifetimeOf('P')).toBe(second);
+    expect(active.deleteIfCurrent('P', second)).toBe('released');
+    expect(active.deleteIfCurrent('P', second)).toBe('absent');
+    expect(active.lifetimeOf('P')).toBeUndefined();
+  });
+
   it('preserves a newer activation, including reactivation of an existing key', () => {
     const active = new ActivationSet();
     active.add('P');

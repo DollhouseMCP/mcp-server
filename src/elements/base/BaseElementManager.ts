@@ -1,11 +1,3 @@
-import { contentRejectionIssue } from '../../security/contentRejection.js';
-import { authoredDefinitionFields } from '../../services/validation/definitionRequestFields.js';
-import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
-import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
-import { ValidatorHelpers, type ElementValidationOptions, type ElementValidator } from '../../services/validation/ElementValidator.js';
-import { assertDefinitionIdentity } from './DefinitionIdentityChangeError.js';
-import { foldedNameKey, slugNameKey } from '../../storage/ElementNameKeys.js';
-import { storageReferenceFromPath } from '../../storage/StorageReference.js';
 /**
  * BaseElementManager - Abstract base class for all element managers
  *
@@ -30,6 +22,15 @@ import { storageReferenceFromPath } from '../../storage/StorageReference.js';
  * 4. MEDIUM: Input validation and sanitization throughout
  */
 
+import {toSingularLabel} from '../../utils/elementTypeNormalization.js';
+import { contentRejectionIssue } from '../../security/contentRejection.js';
+import { authoredDefinitionFields } from '../../services/validation/definitionRequestFields.js';
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
+import { ValidatorHelpers, type ElementValidationOptions, type ElementValidator } from '../../services/validation/ElementValidator.js';
+import { assertDefinitionIdentity } from './DefinitionIdentityChangeError.js';
+import { foldedNameKey, slugNameKey } from '../../storage/ElementNameKeys.js';
+import { storageReferenceFromPath } from '../../storage/StorageReference.js';
 import { ACTIVE_LIMIT_ENV_VARS, getActiveElementLimitConfig, type ActiveLimitElementType } from '../../config/active-element-limits.js';
 import { ValidationError } from '../../security/errors.js';
 import { normalizeElementFilename } from '../../utils/filesystem.js';
@@ -39,6 +40,7 @@ import { visitSequentially } from '../../utils/visitSequentially.js';
 import type { ActivationMetricsTracker } from '../../metrics/ActivationMetricsTracker.js';
 import { PendingActivationDeletions, resolvedActivationLocator, type ResolvedActivationTarget, type PendingActivationDeletion } from '../../state/PendingActivationDeletions.js';
 import type { PersistedActivation, PersistedActivationIdentity } from '../../state/IActivationStateStore.js';
+import {createSessionActivationState, type SessionActivationState} from '../../state/SessionActivationState.js';
 import { ActivationSet } from '../../state/ActivationSet.js';
 import type { IElementManager } from '../../types/elements/IElementManager.js';
 import type { IElement, ElementValidationResult } from '../../types/elements/IElement.js';
@@ -206,6 +208,26 @@ export interface InvalidElementRecord {
   contentRejected: boolean;
 }
 
+type ActivationReleaseOutcome = 'released' | 'absent' | 'superseded';
+export interface MemberReleaseResult {
+  outcome: ActivationReleaseOutcome | 'failed';
+  success: boolean;
+  message: string;
+  notices?: string[];
+  identity?: PersistedActivationIdentity;
+}
+export interface ActivationPublication {
+  introduced: boolean;
+  lifetime: symbol;
+  previous: symbol | undefined;
+}
+export interface ActivationReleaseContext { identity?: PersistedActivationIdentity; name?: string; details?: unknown; }
+interface PendingDeactivationFinish { name?: string; identity?: PersistedActivationIdentity; lifetime: symbol; running?: Promise<MemberReleaseResult>; }
+export interface MemberActivationFence {
+  assertCurrent(): void;
+  onPublished?(publication: ActivationPublication): void;
+}
+
 /**
  * Abstract base class implementing common element management operations.
  * Subclasses must implement element-specific logic via abstract methods.
@@ -215,6 +237,7 @@ export interface InvalidElementRecord {
  * subclasses and callers depend on.
  */
 export abstract class BaseElementManager<T extends IElement> implements IElementManager<T> {
+  private readonly pendingDeactivationFinishes = new WeakMap<Set<string>, Map<string, PendingDeactivationFinish>>();
   protected portfolioManager: PortfolioManager;
   protected fileLockManager: FileLockManager;
   protected fileOperations: FileOperationsService;
@@ -348,7 +371,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
 
   private _activationFallbackWarned = false;
   private readonly pendingActivationDeletions = new PendingActivationDeletions();
-  private readonly localActivationSets = new Map<string, ActivationSet>();
+  private localActivationState?: SessionActivationState;
 
   constructor(
     elementType: ElementType,
@@ -866,7 +889,16 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   async deleteResolved(target: ElementDeletionTarget<T>, onCommitted?: () => void): Promise<DeletionReport> {
     // A target carries the caller's text it was resolved from; that text meets the shared classifier here too.
     if (target.kind === 'element' && target.requestedReference !== undefined) await this.classifyCallerText(target.requestedReference);
-    await this._persister.deleteResolved(target, onCommitted);
+    await this._persister.deleteResolved(target, () => {
+      try {
+        const setKey = this.activationSetKey;
+        if (setKey) {
+          const active = this.resolveActivationSet(setKey);
+          const name = target.kind === 'element' ? target.element.metadata.name : target.storageIdentity;
+          this.pendingDeactivationFinishes.get(active)?.delete(this.deletedActivationKey(target.storageIdentity, name));
+        }
+      } finally { onCommitted?.(); }
+    });
     return { storageIdentity: target.storageIdentity, notices: target.kind === 'repair'
       ? [`Definition could not be read: ${target.reason}. Removed by storage reference '${target.storageIdentity}'.`] : [] };
   }
@@ -1291,30 +1323,23 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
 
   /**
    * Resolve the current session's activation Set for the given element type key.
-   * Returns the Set from SessionActivationRegistry if available, or the provided
-   * manager-owned fallback Set when the registry is not injected.
+   * Sets and receipt state use the same registry session or manager-local fallback.
    */
-  protected resolveActivationSet(
-    setKey: 'personas' | 'skills' | 'agents' | 'memories' | 'ensembles',
-  ): ActivationSet {
+  protected resolveSessionState(): SessionActivationState {
     if (!this.activationRegistry) {
       if (!this._activationFallbackWarned && process.env.NODE_ENV !== 'test') {
         this._activationFallbackWarned = true;
-        logger.warn(
-          `[${this.constructor.name}] SessionActivationRegistry not injected — using local fallback Set. ` +
-          `This indicates a DI configuration issue. Activation state will not be session-scoped.`
-        );
+        logger.warn(`[${this.constructor.name}] SessionActivationRegistry not injected — using local fallback state.`);
       }
-      let active = this.localActivationSets.get(setKey);
-      if (!active) {
-        active = new ActivationSet();
-        this.localActivationSets.set(setKey, active);
-      }
-      return active;
+      this.localActivationState ??= createSessionActivationState('manager-local');
+      return this.localActivationState;
     }
-    const sessionId = this.contextTracker?.getSessionContext()?.sessionId
-      ?? this.activationRegistry.getDefaultSessionId();
-    return this.activationRegistry.getOrCreate(sessionId)[setKey];
+    const sessionId = this.contextTracker?.getSessionContext()?.sessionId ?? this.activationRegistry.getDefaultSessionId();
+    return this.activationRegistry.getOrCreate(sessionId);
+  }
+
+  protected resolveActivationSet(setKey: 'personas' | 'skills' | 'agents' | 'memories' | 'ensembles'): ActivationSet {
+    return this.resolveSessionState()[setKey];
   }
 
   /** Failed reads must not prevent explicit deactivation of an exact live reference. */
@@ -1385,10 +1410,178 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return type === ElementType.TEMPLATE ? undefined : type;
   }
 
-  /** Release only an exact live key; recovery must never read its definition. */
-  releaseActivationReference(key: string): { released: boolean; identity?: PersistedActivationIdentity; message?: string } {
+  /** Polymorphic member lifecycle used by ensemble orchestration. */
+  resolveForEnsemble(identifier: string): Promise<T | undefined> { return this.findByName(identifier); }
+  activationKeyOf(element: T): string { return element.metadata.name; }
+  activationReferenceOf(element: T): string { return this.storageReferenceOf(element); }
+  isActivationKeyActive(key: string): boolean {
+    return this.activationSetKey !== undefined && this.resolveActivationSet(this.activationSetKey).has(key);
+  }
+  /** Check assertCurrent after preflight, before mutating the element, and before publishing live state.
+   * Do not undo advisory status on a shared definition when cancellation fires: other sessions
+   * may own it. Durable session effects belong after live-key publication. */
+  activateForEnsemble(_element: T, _fence: MemberActivationFence): Promise<{success: boolean; message: string; notices?: string[]}> {
+    throw new Error(`Ensemble activation is unsupported for ${this.elementType}`);
+  }
+  /** All activation paths share the fence, preparation and synchronous publication order. */
+  protected async activateResolved(element: T, fence: Partial<MemberActivationFence> = {},
+    preflight?: () => boolean | void | Promise<boolean | void>, afterPublished?: (publication: ActivationPublication) => void): Promise<boolean> {
+    if (await preflight?.() === false) return false;
+    fence.assertCurrent?.();
+    await this.prepareElementActivation(element);
+    fence.assertCurrent?.();
+    if (this.activationSetKey === undefined) return true;
+    const key = this.activationKeyOf(element);
+    const publication = this.publishActivation(key, fence.onPublished);
+    if (publication) afterPublished?.(publication);
+    this.recordPendingActivation(element, undefined, {liveKey: key});
+    return true;
+  }
+
+  protected prepareElementActivation(element: T): void | Promise<void> { return element.activate?.(); }
+
+  async deactivateByActivationKey(key: string, expected?: symbol): Promise<MemberReleaseResult> {
+    try { return await this.releaseThenFinish(key, undefined, undefined, expected); }
+    catch (error) {
+      const label = toSingularLabel(this.elementType);
+      let state = 'deactivation did not complete';
+      let name = key;
+      try {
+        const active = this.activationSetKey ? this.resolveActivationSet(this.activationSetKey) : undefined;
+        const pending = active && this.pendingDeactivationFinishes.get(active)?.get(key);
+        if (pending) { state = 'was released but its deactivation did not complete'; name = pending.name ?? key; }
+        else if (active?.has(key)) state = 'is still active';
+      } catch (diagnosticError) {
+        logger.debug('Could not inspect activation state after deactivation failure', {diagnosticError});
+      }
+      return {outcome: 'failed', success: false, message: `${label.charAt(0).toUpperCase() + label.slice(1)} '${name}' ${state}: ${error instanceof Error ? error.message : String(error)}.`};
+    }
+  }
+
+  /** One release/finisher transaction for direct and ensemble cleanup. */
+  protected releaseThenFinish(key: string, element: T | undefined, finish: () => void): MemberReleaseResult;
+  protected releaseThenFinish(key: string, element?: T, finish?: undefined, expected?: symbol): Promise<MemberReleaseResult>;
+  protected releaseThenFinish(key: string, element: T | undefined = undefined, finish?: () => void, expected?: symbol): MemberReleaseResult | Promise<MemberReleaseResult> {
     const setKey = this.activationSetKey;
-    return { released: setKey !== undefined && this.resolveActivationSet(setKey).delete(key) };
+    if (setKey === undefined) return this.finishWithoutActivationSet(key, element, finish, expected);
+    const active = this.resolveActivationSet(setKey);
+    const pending = this.pendingDeactivationFinishes.get(active) ?? new Map<string, PendingDeactivationFinish>();
+    this.pendingDeactivationFinishes.set(active, pending);
+    const lifetime = active.lifetimeOf(key);
+    const context = this.beforeActivationRelease(key);
+    const release = this.deleteActivationReference(key, expected);
+    const outcome = release.outcome ?? (release.released ? 'released' : 'absent');
+    if (release.released) {
+      const attempt = {lifetime: lifetime!, identity: context.identity, name: context.name ?? element?.metadata.name ?? key};
+      pending.set(key, attempt);
+    }
+    this.afterActivationReleased(key, release, context, expected);
+    const attempt = pending.get(key);
+    const eligible = outcome !== 'superseded' && attempt && (expected === undefined || attempt.lifetime === expected);
+    if (!eligible) {
+      const result = this.memberReleaseResult(key, outcome);
+      return finish ? result : Promise.resolve(result);
+    }
+    element ??= this.cachedActivationElement(key);
+    attempt.name = element?.metadata.name ?? attempt.name;
+    return this.finishReleasedActivation(key, element, active, pending, attempt, finish);
+  }
+
+  private finishWithoutActivationSet(key: string, element: T | undefined, finish?: () => void,
+    expected?: symbol): MemberReleaseResult | Promise<MemberReleaseResult> {
+    element ??= this.cachedActivationElement(key);
+    const eligible = expected === undefined && element;
+    const result = this.memberReleaseResult(key, eligible ? 'released' : 'absent');
+    if (finish) {
+      if (eligible) finish();
+      return result;
+    }
+    return Promise.resolve(eligible ? this.finishDeactivation(key, element) : undefined).then(() => result);
+  }
+
+  private finishReleasedActivation(key: string, element: T | undefined, active: ActivationSet,
+    pending: Map<string, PendingDeactivationFinish>, attempt: PendingDeactivationFinish, finish?: () => void): MemberReleaseResult | Promise<MemberReleaseResult> {
+    if (attempt.running) return finish ? {...this.memberReleaseResult(key, 'released'), identity: attempt.identity} : attempt.running;
+    const isCurrent = () => pending.get(key) === attempt && active.lifetimeOf(key) === undefined;
+    const complete = () => {
+      let outcome: ActivationReleaseOutcome = 'released';
+      if (!isCurrent()) outcome = active.has(key) ? 'superseded' : 'absent';
+      const result = {...this.memberReleaseResult(key, outcome), identity: attempt.identity};
+      if (pending.get(key) === attempt) pending.delete(key);
+      return result;
+    };
+    if (finish) {
+      if (isCurrent()) finish();
+      return complete();
+    }
+    // Start cleanup without an added microtask. Finishers check again after any deferred work.
+    const running = Promise.resolve(this.finishDeactivation(key, element, isCurrent)).then(complete);
+    attempt.running = running;
+    return running.finally(() => { if (attempt.running === running) attempt.running = undefined; });
+  }
+
+  private memberReleaseResult(key: string, outcome: ActivationReleaseOutcome): MemberReleaseResult {
+    const action = outcome === 'released' ? 'Deactivated' : 'No active';
+    const message = outcome === 'superseded'
+      ? `${this.elementType} '${key}' left active: re-activated after this ensemble published it`
+      : `${action} ${this.elementType} reference: ${JSON.stringify(key)}`;
+    return {outcome, success: outcome === 'released', message,
+      ...(outcome === 'superseded' ? {notices: [message]} : {})};
+  }
+
+  /** Publish and attribute ownership synchronously, before any post-publication hook can throw. */
+  protected publishActivation(key: string, onPublished?: (publication: ActivationPublication) => void): ActivationPublication | undefined {
+    const setKey = this.activationSetKey;
+    if (setKey === undefined) return;
+    const active = this.resolveActivationSet(setKey);
+    const previous = active.lifetimeOf(key);
+    active.add(key);
+    this.pendingDeactivationFinishes.get(active)?.delete(key);
+    const publication = {introduced: previous === undefined, previous, lifetime: active.lifetimeOf(key)!};
+    onPublished?.(publication);
+    return publication;
+  }
+
+  private cachedActivationElement(key: string): T | undefined {
+    return this.getCachedElementsForCurrentNamespace().find(item => this.activationKeyOf(item) === key);
+  }
+
+  protected finishDeactivation(key: string, element: T | undefined = this.cachedActivationElement(key), isCurrent: () => boolean = () => true): void | Promise<void> {
+    if (isCurrent()) return this.finishElementDeactivation(key, element, isCurrent);
+  }
+
+  protected finishElementDeactivation(key: string, element?: T, isCurrent: () => boolean = () => true): void | Promise<void> {
+    if (!isCurrent()) return;
+    const finished = this.deactivateElement(element);
+    const after = () => { if (isCurrent()) this.afterElementDeactivated(key, element); };
+    if (finished) return finished.then(after);
+    after();
+  }
+
+  protected deactivateElement(element?: T): void | Promise<void> { return element?.deactivate?.(); }
+  protected afterElementDeactivated(_key: string, _element?: T): void { /* Type-specific effects. */ }
+
+  /** Release only an exact live key; recovery must never read its definition. */
+  releaseActivationReference(key: string): { released: boolean; outcome?: ActivationReleaseOutcome; identity?: PersistedActivationIdentity; message?: string } {
+    const context = this.beforeActivationRelease(key);
+    const result = this.deleteActivationReference(key);
+    return this.afterActivationReleased(key, result, context);
+  }
+
+  protected beforeActivationRelease(_key: string): ActivationReleaseContext { return {}; }
+  protected afterActivationReleased(_key: string, result: ReturnType<BaseElementManager<T>['releaseActivationReference']>,
+    _context: ActivationReleaseContext, _expected?: symbol): ReturnType<BaseElementManager<T>['releaseActivationReference']> {
+    return result;
+  }
+
+  private deleteActivationReference(key: string, expected?: symbol): {released: boolean; outcome: ActivationReleaseOutcome} {
+    const setKey = this.activationSetKey;
+    if (setKey === undefined) return {released: false, outcome: 'absent'};
+    const active = this.resolveActivationSet(setKey);
+    let outcome: ActivationReleaseOutcome;
+    if (expected === undefined) outcome = active.delete(key) ? 'released' : 'absent';
+    else outcome = active.deleteIfCurrent(key, expected);
+    return {released: outcome === 'released', outcome};
   }
 
   beginActivationDeletion(locator: string): PendingActivationDeletion | undefined {
@@ -1428,7 +1621,14 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const setKey = this.activationSetKey;
     if (!setKey) return undefined;
     const active = this.resolveActivationSet(setKey);
-    return active.captureDeletion(this.deletedActivationKey(locator, name));
+    const key = this.deletedActivationKey(locator, name);
+    const clear = active.captureDeletion(key);
+    const pending = this.pendingDeactivationFinishes.get(active)?.get(key);
+    return () => {
+      if (!clear()) return false;
+      if (this.pendingDeactivationFinishes.get(active)?.get(key) === pending) this.pendingDeactivationFinishes.get(active)?.delete(key);
+      return true;
+    };
   }
 
   // ============================================

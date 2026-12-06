@@ -243,6 +243,7 @@ describe('Ensemble Activation Registration (Issue #1769)', () => {
     const response = await handler.deactivateElement('deactivation-ensemble', 'ensembles');
 
     expect(response.content[0].text).toContain("✅ Ensemble 'deactivation-ensemble' deactivated");
+    expect(personaManager.getActivePersonaIds()).not.toContain('ensemble-deactivate-persona.md');
     expect(await container.resolve<EnsembleManager>('EnsembleManager').getActiveEnsembles()).toHaveLength(0);
     expect(await container.resolve<SkillManager>('SkillManager').getActiveSkills()).toHaveLength(0);
     expect(recordDeactivation).toHaveBeenCalledWith('ensembles', 'deactivation-ensemble', undefined, undefined);

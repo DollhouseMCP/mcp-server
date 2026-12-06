@@ -62,7 +62,7 @@ import {
   createDangerZoneOperation,
   createExecutionContext,
 } from './safetyTierService.js';
-import { BaseElementManager, type ElementManagerDeps } from '../base/BaseElementManager.js';
+import { BaseElementManager, type ElementManagerDeps, type MemberActivationFence, type ActivationPublication } from '../base/BaseElementManager.js';
 import { isWritableStorageLayer, type DatabaseStorageIdentity, type ElementSaveOptions, type IWritableStorageLayer, type StorageScanOptions } from '../../storage/IStorageLayer.js';
 import {
   AGENT_STATE_MAX_YAML_SIZE,
@@ -310,6 +310,11 @@ export class AgentManager extends BaseElementManager<Agent> {
   }
 
   /** Issue #1946: Per-session activation state via base class helper. */
+  override activationKeyOf(agent: Agent): string { return this.getActivationIdentity(agent)?.value ?? agent.metadata.name; }
+  override activationReferenceOf(agent: Agent): string { return this.activationKeyOf(agent); }
+  override activateForEnsemble(agent: Agent, fence: MemberActivationFence) { return this.activateResolvedAgent(agent, agent.metadata.name, fence.assertCurrent, fence.onPublished); }
+
+
   private getActivationSet(): Set<string> {
     return this.resolveActivationSet('agents');
   }
@@ -986,6 +991,8 @@ export class AgentManager extends BaseElementManager<Agent> {
   private async activateResolvedAgent(
     agent: Agent | undefined,
     activationName: string,
+    assertCurrent?: () => void,
+    onPublished?: (publication: ActivationPublication) => void,
   ): Promise<AgentActivationResult> {
     if (!agent) {
       return {
@@ -995,21 +1002,12 @@ export class AgentManager extends BaseElementManager<Agent> {
       };
     }
 
-    // MEMORY LEAK FIX: Check if cleanup is needed before adding
-    this.checkAndCleanupActiveSet();
-
-    const identity = this.getActivationIdentity(agent);
-    if (identity) {
-      this.getActivationSet().add(identity.value);
-      this.getActivationNameMap().set(identity.value, agent.metadata.name);
-    } else {
-      this.getActivationSet().add(agent.metadata.name);
-    }
-
-    this.recordPendingActivation(agent, undefined, { liveKey: identity?.value ?? agent.metadata.name });
-
-    // Update agent status in memory
-    await agent.activate();
+    let identity: PersistedActivationIdentity | undefined;
+    await this.activateResolved(agent, {assertCurrent, onPublished}, () => this.checkAndCleanupActiveSet(), () => {
+      identity = this.getActivationIdentity(agent);
+      if (identity) this.getActivationNameMap().set(identity.value, agent.metadata.name);
+      agent.recordSession();
+    });
 
     SecurityMonitor.logSecurityEvent({
       type: 'AGENT_ACTIVATED',
@@ -1183,26 +1181,7 @@ export class AgentManager extends BaseElementManager<Agent> {
 
     const identity = this.getActivationIdentity(agent);
     const key = activeKey ?? identity?.value ?? agent.metadata.name;
-    this.getActivationSet().delete(key);
-    this.getActivationNameMap().delete(key);
-
-    // Update agent status in memory
-    await agent.deactivate();
-
-    SecurityMonitor.logSecurityEvent({
-      type: 'AGENT_DEACTIVATED',
-      severity: 'LOW',
-      source: 'AgentManager.deactivateAgent',
-      details: `Agent deactivated: ${agent.metadata.name} v${agent.metadata.version || 'unknown'}`,
-      additionalData: {
-        agentId: agent.id,
-        agentName: agent.metadata.name,
-        version: agent.metadata.version,
-        author: agent.metadata.author,
-      }
-    });
-
-    logger.info(`Agent deactivated: ${agent.metadata.name}`);
+    await this.releaseThenFinish(key, agent);
 
     return {
       success: true,
@@ -1213,19 +1192,33 @@ export class AgentManager extends BaseElementManager<Agent> {
     };
   }
 
-  override releaseActivationReference(key: string): ReturnType<BaseElementManager<Agent>['releaseActivationReference']> {
-    const identity: PersistedActivationIdentity | undefined = this.getActivationNameMap().has(key)
-      ? { kind: isWritableStorageLayer(this.storageLayer) ? 'database' : 'file', value: key }
-      : undefined;
-    const result = super.releaseActivationReference(key);
-    if (result.released) this.getActivationNameMap().delete(key);
-    return { ...result, identity };
+  protected override afterElementDeactivated(key: string, agent?: Agent): void {
+    SecurityMonitor.logSecurityEvent({
+      type: 'AGENT_DEACTIVATED', severity: 'LOW', source: 'AgentManager.deactivateAgent',
+      details: agent ? `Agent deactivated: ${agent.metadata.name} v${agent.metadata.version || 'unknown'}` : `Agent reference deactivated: ${key}`,
+      additionalData: agent ? {agentId: agent.id, agentName: agent.metadata.name, version: agent.metadata.version, author: agent.metadata.author} : {reference: key}
+    });
+    logger.info(`Agent deactivated: ${agent?.metadata.name ?? key}`);
   }
 
-  private deactivateMissingAgent(identifier: string): AgentActivationResult {
-    const { released, identity } = this.releaseActivationReference(identifier);
-    if (released) {
-      return { success: true, message: ElementMessages.deactivated(ElementType.AGENT, identifier), identity };
+  protected override beforeActivationRelease(key: string) {
+    const names = this.getActivationNameMap();
+    const identity: PersistedActivationIdentity | undefined = names.has(key)
+      ? { kind: isWritableStorageLayer(this.storageLayer) ? 'database' : 'file', value: key }
+      : undefined;
+    return {identity, name: names.get(key), details: names};
+  }
+
+  protected override afterActivationReleased(key: string, result: ReturnType<BaseElementManager<Agent>['releaseActivationReference']>,
+    context: ReturnType<AgentManager['beforeActivationRelease']>): ReturnType<BaseElementManager<Agent>['releaseActivationReference']> {
+    if (result.released) context.details.delete(key);
+    return {...result, identity: context.identity};
+  }
+
+  private async deactivateMissingAgent(identifier: string): Promise<AgentActivationResult> {
+    const release = await this.releaseThenFinish(identifier);
+    if (release.success) {
+      return { success: true, message: ElementMessages.deactivated(ElementType.AGENT, identifier), identity: release.identity };
     }
     return {
       success: false,

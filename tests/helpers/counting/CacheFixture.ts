@@ -17,7 +17,7 @@ import { ElementType } from '../../../src/portfolio/types.js';
 import type { PersonaManager } from '../../../src/persona/PersonaManager.js';
 import type { SkillManager } from '../../../src/elements/skills/SkillManager.js';
 import type { EnsembleManager } from '../../../src/elements/ensembles/EnsembleManager.js';
-import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler} from '../TestElementCRUDHandler.js';
 import { createIntegrationContainer } from '../integration-container.js';
 import { OperationCounter } from './OperationCounter.js';
 
@@ -99,7 +99,7 @@ async function buildCacheFixture(mode: Backend, dbOptions?: { url: string; userI
       [ElementType.ENSEMBLE]: ensembles,
     };
     // The original fixture retains its three DB types; extended cases opt into all six.
-    const handler = new ElementCRUDHandler(skills, env.container.resolve('TemplateManager'),
+    const handler = new TestElementCRUDHandler(skills, env.container.resolve('TemplateManager'),
       env.container.resolve('TemplateRenderer'), env.container.resolve('AgentManager'),
       env.container.resolve('MemoryManager'), ensembles, personas, env.portfolioManager,
       env.container.resolve('InitializationService'), env.container.resolve('PersonaIndicatorService'),

@@ -7,9 +7,6 @@ import type { ElementManagerLookup } from '../../../src/elements/ElementManagerL
 import type { EnsembleManager } from '../../../src/elements/ensembles/EnsembleManager.js';
 import type { SkillManager } from '../../../src/elements/skills/SkillManager.js';
 import type { MemoryManager } from '../../../src/elements/memories/MemoryManager.js';
-import type { TemplateManager } from '../../../src/elements/templates/TemplateManager.js';
-import type { AgentManager } from '../../../src/elements/agents/AgentManager.js';
-import type { PersonaManager } from '../../../src/persona/PersonaManager.js';
 import { EnsembleActivationStrategy } from '../../../src/handlers/strategies/EnsembleActivationStrategy.js';
 import { editElement } from '../../../src/handlers/element-crud/editElement.js';
 import { upgradeElement } from '../../../src/handlers/element-crud/upgradeElement.js';
@@ -55,12 +52,7 @@ describe.each(['file', 'database'])('%s ensemble cleanup after guarded replaceme
       '---\nLegacy ensemble reference material\n',
       { kind: 'create', path: 'cleanup-ensemble.md' },
     );
-    const strategy = new EnsembleActivationStrategy(
-      ensembles, env.portfolioManager, skills,
-      lookup.managerFor(ElementType.TEMPLATE) as TemplateManager,
-      lookup.managerFor(ElementType.AGENT) as AgentManager, memories,
-      lookup.managerFor(ElementType.PERSONA) as PersonaManager,
-    );
+    const strategy = new EnsembleActivationStrategy(ensembles, lookup);
     const activated = await strategy.activate('Cleanup Ensemble');
     expect(activated.content[0].text).toContain('**Failed**: 0 elements');
     expect((await skills.getActiveSkills()).map(member => member.metadata.name)).toContain('cleanup-skill');

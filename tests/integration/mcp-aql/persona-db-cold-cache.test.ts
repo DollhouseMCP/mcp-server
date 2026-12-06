@@ -6,7 +6,7 @@ import type { IStorageLayerFactory } from '../../../src/storage/IStorageLayerFac
 import { DatabaseActivationStateStore } from '../../../src/state/DatabaseActivationStateStore.js';
 import { ElementType } from '../../../src/portfolio/types.js';
 import type { PersonaManager } from '../../../src/persona/PersonaManager.js';
-import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler, ElementCRUDHandler} from '../../helpers/TestElementCRUDHandler.js';
 import { MCPAQLHandler, type HandlerRegistry } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import { Gatekeeper } from '../../../src/handlers/mcp-aql/Gatekeeper.js';
 import { createIntegrationContainer } from '../../helpers/integration-container.js';
@@ -49,7 +49,7 @@ databaseSuite('Database persona policy recovery after refresh', () => {
     store = new DatabaseActivationStateStore(getTestDb(), userId, sessionId);
     await store.initialize();
     manager = container.resolve<PersonaManager>('PersonaManager');
-    handler = new ElementCRUDHandler(container.resolve('SkillManager'), container.resolve('TemplateManager'),
+    handler = new TestElementCRUDHandler(container.resolve('SkillManager'), container.resolve('TemplateManager'),
       container.resolve('TemplateRenderer'), container.resolve('AgentManager'), container.resolve('MemoryManager'),
       container.resolve('EnsembleManager'), manager, env.portfolioManager,
       container.resolve('InitializationService'), container.resolve('PersonaIndicatorService'),

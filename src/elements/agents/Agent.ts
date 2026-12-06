@@ -1142,7 +1142,10 @@ export class Agent extends BaseElement implements IElement {
    */
   public override async activate(): Promise<void> {
     await super.activate();
+  }
 
+  /** Record a session only after the manager has committed activation. */
+  public recordSession(): void {
     // Update session tracking
     this.state.sessionCount++;
     this.state.lastActive = new Date();

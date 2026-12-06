@@ -17,6 +17,10 @@
  * - SecureYamlParser for safe YAML parsing
  */
 
+import type {ActivationStrategy, ConflictResolutionStrategy, ElementRole, ActivationMode} from './types.js';
+import {EnsembleMemberLifecycle} from './EnsembleMemberLifecycle.js';
+
+import type { ElementManagerLookup } from '../ElementManagerLookup.js';
 import { markContentRejection } from '../../security/contentRejection.js';
 import { effectiveEnsembleMemberName, normalizeEnsembleContextSharing } from './ensembleConfiguration.js';
 import { ELEMENT_FILE_EXTENSIONS, resolveNamedCandidate } from '../../storage/ElementNameKeys.js';
@@ -43,11 +47,9 @@ import {
   ELEMENT_ROLES,
   ACTIVATION_MODES
 } from './constants.js';
-import type { ActivationStrategy, ConflictResolutionStrategy, ElementRole, ActivationMode } from './types.js';
 import type { ValidationService } from '../../services/validation/ValidationService.js';
 import type { SerializationService } from '../../services/SerializationService.js';
 import type { MetadataService } from '../../services/MetadataService.js';
-import { ElementMessages } from '../../utils/elementMessages.js';
 import { VALIDATION_PATTERNS, SECURITY_LIMITS } from '../../security/constants.js';
 import { sanitizeGatekeeperPolicy } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 import { SecureYamlParser } from '../../security/secureYamlParser.js';
@@ -88,6 +90,7 @@ export const MAX_LEGACY_FIELD_WARNINGS = 1024;
  * - Import/export in multiple formats
  */
 export class EnsembleManager extends BaseElementManager<Ensemble> {
+  private readonly lifecycle: EnsembleMemberLifecycle;
   private readonly validationService: ValidationService;
   private readonly serializationService: SerializationService;
   private readonly metadataService: MetadataService;
@@ -114,6 +117,11 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       deps.fileOperationsService,
       deps.validationRegistry,
     );
+    this.lifecycle = new EnsembleMemberLifecycle({manager: this, refresh: () => this.scanAndEvict(),
+      findForDeactivation: identifier => this.findForDeactivation(identifier),
+      isActive: name => this.getActivationSet().has(name), activeNames: () => this.getActivationSet().values(),
+      publish: name => this.getActivationSet().add(name), release: name => this.getActivationSet().delete(name),
+      pressure: () => this.reportActiveSetPressure(), metrics: deps.activationMetricsTracker}, () => this.resolveSessionState());
     this.activationMetricsTracker = deps.activationMetricsTracker;
     this.metadataService = deps.metadataService;
     this.validationService = deps.validationRegistry.getValidationService();
@@ -909,63 +917,22 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     });
   }
 
-  /**
-   * Activate an ensemble by name or identifier
-   *
-   * Issue #24 (LOW PRIORITY): Performance optimization using findByName()
-   * Issue #24 (LOW PRIORITY): Consistent error messages using ElementMessages
-   * Issue #24 (LOW PRIORITY): Report pressure and retained references at the activation threshold
-   *
-   * @param identifier - Ensemble name or identifier
-   * @returns Activation result with success status and message
-   */
-  async activateEnsemble(identifier: string): Promise<{ success: boolean; message: string; ensemble?: Ensemble; notices?: string[] }> {
-    // Evict stale cache before lookup so external file edits are picked up (#1895): activation
-    // ingests the full member list, so it refreshes the collection rather than rely on the
-    // per-lookup currency check alone.
-    await this.scanAndEvict();
+  activateEnsemble(identifier: string, lookup: ElementManagerLookup) { return this.lifecycle.activate(identifier, lookup); }
+  deactivateEnsemble(identifier: string, lookup: ElementManagerLookup) { return this.lifecycle.deactivate(identifier, lookup); }
+  restoreEnsemble(identifier: string) { return this.lifecycle.restore(identifier); }
+  rebuildRestoredReceipts(lookup: ElementManagerLookup) { return this.lifecycle.rebuild(lookup); }
 
-    // PERFORMANCE FIX: Use findByName() instead of list()
-    const notices = await this.reportActiveSetPressure();
-    const ensemble = await this.findByName(identifier);
-
-    if (!ensemble) {
-      return {
-        success: false,
-        // CONSISTENCY FIX: Use standardized error message format
-        message: ElementMessages.notFound(ElementType.ENSEMBLE, identifier)
-      };
-    }
-
-    this.getActivationSet().add(ensemble.metadata.name);
-
-    this.recordPendingActivation(ensemble);
-
-    // Set ensemble status to active
-    await ensemble.activate();
-
-    SecurityMonitor.logSecurityEvent({
-      type: 'ELEMENT_CREATED',
-      severity: 'LOW',
-      source: 'EnsembleManager.activateEnsemble',
-      details: `Ensemble activated: ${ensemble.metadata.name}`
-    });
-
-    return {
-      success: true,
-      // CONSISTENCY FIX: Use standardized success message format
-      message: [ElementMessages.activated(ElementType.ENSEMBLE, ensemble.metadata.name), ...notices].join("\n"),
-      notices,
-      ensemble
+  override prepareDeletedActivation(locator: string, name: string): (() => boolean) | undefined {
+    const clear = super.prepareDeletedActivation(locator, this.lifecycle.getReceipt(locator)?.name ?? name);
+    const drop = this.lifecycle.captureReceiptDeletion(locator);
+    return () => {
+      const released = clear?.() ?? true;
+      if (released) drop();
+      return released;
     };
   }
 
-  /**
-   * Clear an ensemble reference whose definition could not be loaded, and say that its members
-   * stay active, naming them when a cached definition is known.
-   */
-  override releaseActivationReference(key: string): ReturnType<BaseElementManager<Ensemble>['releaseActivationReference']> {
-    const result = super.releaseActivationReference(key);
+  protected override afterActivationReleased(key: string, result: ReturnType<BaseElementManager<Ensemble>['releaseActivationReference']>): ReturnType<BaseElementManager<Ensemble>['releaseActivationReference']> {
     // The shared selector names the cached definition the key refers to; an ambiguous key gives no advice.
     const cached = this.getCachedElementsForCurrentNamespace().map(item => ({ reference: item.id, name: item.metadata.name, item }));
     const members = resolveNamedCandidate(key, cached).selected?.item.metadata.elements;
@@ -973,64 +940,6 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     const memberAdvice = memberNames ? ` Known members: ${memberNames}.` : '';
     return { ...result, message: `Ensemble ${JSON.stringify(key)} reference cleared, but its definition could not be loaded or no longer exists; ` +
       `its members were NOT deactivated. Deactivate any you no longer need individually.${memberAdvice}` };
-  }
-
-  /**
-   * Deactivate an ensemble by name or identifier
-   *
-   * Issue #24 (LOW PRIORITY): Performance optimization using findByName()
-   * Issue #24 (LOW PRIORITY): Consistent error messages using ElementMessages
-   *
-   * @param identifier - Ensemble name or identifier
-   * @returns Deactivation result with success status and message
-   */
-  async deactivateEnsemble(identifier: string): Promise<{ success: boolean; message: string; lookupFailed?: boolean; ensemble?: Ensemble }> {
-    // No scanAndEvict() here — intentional. Deactivation only needs the ensemble's
-    // name (to remove from the per-session activation set) and calls deactivate() which sets
-    // a status flag. It does not consume the elements list, so stale cached element
-    // data has no effect on correctness. Compare with activateEnsemble(), which
-    // ingests the full element list to orchestrate sub-element loading and must
-    // therefore see the latest on-disk definition. (#1895)
-
-    // PERFORMANCE FIX: Use findByName() instead of list()
-    const { element: ensemble, lookupFailed } = await this.findForDeactivation(identifier);
-
-    if (!ensemble) {
-      // Clear only the exact live key when the definition is unavailable.
-      const release = this.releaseActivationReference(identifier);
-      if (release.released) {
-        this.activationMetricsTracker.forget('ensemble', identifier);
-        return { success: true, message: release.message! };
-      }
-      return {
-        success: false, lookupFailed,
-        // CONSISTENCY FIX: Use standardized error message format
-        message: lookupFailed ? `${JSON.stringify(identifier)} could not be loaded (storage or definition error)`
-          : ElementMessages.notFound(ElementType.ENSEMBLE, identifier)
-      };
-    }
-
-    if (this.getActivationSet().delete(ensemble.metadata.name)) {
-      this.activationMetricsTracker.forget('ensemble', ensemble.metadata.name);
-      if (identifier !== ensemble.metadata.name) this.activationMetricsTracker.forget('ensemble', identifier);
-    }
-
-    // Set ensemble status to inactive
-    await ensemble.deactivate();
-
-    SecurityMonitor.logSecurityEvent({
-      type: 'ELEMENT_CREATED',
-      severity: 'LOW',
-      source: 'EnsembleManager.deactivateEnsemble',
-      details: `Ensemble deactivated: ${ensemble.metadata.name}`
-    });
-
-    return {
-      success: true,
-      // CONSISTENCY FIX: Use standardized success message format
-      message: ElementMessages.deactivated(ElementType.ENSEMBLE, ensemble.metadata.name),
-      ensemble
-    };
   }
 
   /**

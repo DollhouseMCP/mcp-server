@@ -30,7 +30,7 @@ import { generateUniqueId } from '../utils/filesystem.js';
 import { logger } from '../utils/logger.js';
 import { isDefaultPersona } from '../constants/defaultPersonas.js';
 import type { PersonaImporter, ImportResult } from './export-import/PersonaImporter.js';
-import { BaseElementManager, type ElementManagerDeps } from '../elements/base/BaseElementManager.js';
+import { BaseElementManager, type ElementManagerDeps, type MemberActivationFence, type ActivationPublication } from '../elements/base/BaseElementManager.js';
 import { requireCompleteCollection } from '../elements/base/CollectionReport.js';
 import { VALIDATION_CONSTANTS } from '../elements/base/ElementValidation.js';
 import type { TriggerValidationService } from '../services/validation/TriggerValidationService.js';
@@ -162,10 +162,16 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
   }
 
   // Weak session-set keys avoid retaining disconnected sessions; entries exist only during deletion.
-  private readonly pendingDeletes = new WeakMap<Set<string>, Map<string, { count: number; restore: boolean }>>();
+  private readonly pendingDeletes = new WeakMap<Set<string>, Map<string, { count: number; restore: boolean; lifetime?: symbol }>>();
 
   protected override deletedActivationKey(locator: string, _name: string): string {
     return locator;
+  }
+
+  override resolveForEnsemble(identifier: string) { return this.findPersonaAsync(identifier); }
+  override activationKeyOf(persona: PersonaElement): string { return persona.filename; }
+  override activateForEnsemble(persona: PersonaElement, fence: MemberActivationFence) {
+    return this.activateResolvedPersona(persona, fence.assertCurrent, undefined, fence.onPublished);
   }
 
   /** Issue #1946: Per-session activation state via base class helper. */
@@ -256,7 +262,6 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
 
     return base.endsWith('.md') ? base : `${base}.md`;
   }
-
 
   private clonePersona(basePersona: PersonaElement, options: { writableCopy?: boolean } = {}): PersonaElement {
     const metadata: PersonaMetadata = {
@@ -497,7 +502,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
    * Issue #281: Now supports multiple active personas (adds to set instead of replacing)
    * Issue #843: Now async — uses findPersonaAsync() to recover from cache eviction
    */
-  async activatePersona(identifier: string): Promise<{ success: boolean; message: string; persona?: Persona; notices?: string[] }> {
+  async activatePersona(identifier: string, assertCurrent?: () => void): Promise<{ success: boolean; message: string; persona?: Persona; notices?: string[] }> {
     const notices = await this.reportActiveSetPressure();
     const persona = await this.findPersonaAsync(identifier);
 
@@ -508,21 +513,16 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       };
     }
 
-    // Issue #281: Add to set instead of replacing
-    const wasAlreadyActive = this.getActivationSet().has(persona.filename);
-    if (wasAlreadyActive) {
-      this.getActivationSet().add(persona.filename);
-      this.recordPendingActivation(persona);
-      return {
-        success: true,
-        message: `Persona '${persona.metadata.name}' is already active`,
-        persona
-      };
-    }
+    return this.activateResolvedPersona(persona, assertCurrent, notices);
+  }
 
-    this.getActivationSet().add(persona.filename);
+  private async activateResolvedPersona(persona: PersonaElement, assertCurrent?: () => void, notices?: string[], onPublished?: (publication: ActivationPublication) => void) {
+    let wasAlreadyActive = false;
+    await this.activateResolved(persona, {assertCurrent, onPublished}, async () => {
+      notices ??= await this.reportActiveSetPressure();
+    }, publication => { wasAlreadyActive = !publication.introduced; });
+    if (wasAlreadyActive) return {success: true, message: `Persona '${persona.metadata.name}' is already active`, persona};
 
-    this.recordPendingActivation(persona);
     this.notifyPersonaChange('persona-activated', null, persona.filename);
 
     // SECURITY: Phase 4.4 - Log persona activation event
@@ -549,17 +549,21 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
 
     return {
       success: true,
-      message: [`Activated persona: ${persona.metadata.name}`, ...notices].join("\n"),
+      message: [`Activated persona: ${persona.metadata.name}`, ...notices ?? []].join("\n"),
       notices,
       persona
     };
   }
   
   /** Clear explicit recovery intent without reading a possibly unavailable definition. */
-  override releaseActivationReference(key: string): ReturnType<BaseElementManager<PersonaElement>['releaseActivationReference']> {
-    const rollback = this.pendingDeletes.get(this.getActivationSet())?.get(key);
-    if (rollback) rollback.restore = false;
-    const result = super.releaseActivationReference(key);
+  protected override beforeActivationRelease(key: string) {
+    return {details: this.pendingDeletes.get(this.getActivationSet())?.get(key)};
+  }
+
+  protected override afterActivationReleased(key: string, result: ReturnType<BaseElementManager<PersonaElement>['releaseActivationReference']>,
+    context: ReturnType<PersonaManager['beforeActivationRelease']>, expected?: symbol): ReturnType<BaseElementManager<PersonaElement>['releaseActivationReference']> {
+    const rollback = context.details;
+    if (rollback && (expected === undefined || expected === rollback.lifetime) && result.outcome !== 'superseded') rollback.restore = false;
     if (result.released) {
       this.activationMetricsTracker.forget('persona', key);
       this.notifyPersonaChange('persona-deactivated', key, null);
@@ -591,44 +595,41 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     const rollback = pending?.get(persona?.filename ?? identifier);
     if (rollback) rollback.restore = false;
     if (!persona) {
-      if (!this.getActivationSet().delete(identifier)) {
+      if (!this.releaseThenFinish(identifier, undefined, () => this.afterElementDeactivated(identifier)).success) {
         return { success: false, message: `Persona not found: "${identifier}"` };
       }
-      this.activationMetricsTracker.forget('persona', identifier);
-      this.notifyPersonaChange('persona-deactivated', identifier, null);
       return { success: true, message: `Deactivated persona reference: ${JSON.stringify(identifier)}`, storedReference: identifier };
     }
     this.activationMetricsTracker.forget('persona', persona.filename);
     this.activationMetricsTracker.forget('persona', identifier);
 
-    const reference = this.getActivationSet().has(persona.filename) ? persona.filename : identifier;
+    const reference = this.getActivationSet().has(identifier) ? identifier : persona.filename;
+    const release = this.releaseThenFinish(reference, persona, () => this.afterElementDeactivated(reference, persona));
     // Issue #281: Return success=true for idempotent behavior (persona already inactive)
-    if (!this.getActivationSet().has(reference)) {
+    if (!release.success) {
       return {
         success: true,
         message: `Persona '${persona.metadata.name}' is already inactive`
       };
     }
 
-    const deleted = this.getActivationSet().delete(reference);
-    logger.debug(`[PersonaManager.deactivatePersona] deleted: ${deleted}, new size: ${this.getActivationSet().size}`);
-    this.notifyPersonaChange('persona-deactivated', persona.filename, null);
-
-    // Emit deactivation event for subscribers
-    this.dispatcher.emit(
-      'element:deactivate',
-      this.createEventPayload({
-        correlationId: randomUUID(),
-        element: persona,
-        filePath: persona.filename
-      })
-    );
 
     return {
       success: true,
       message: `Deactivated persona: ${persona.metadata.name}`,
       storedReference: reference
     };
+  }
+
+  // Persona activation is represented by the session set and events, not advisory element status.
+  protected override prepareElementActivation(_persona: PersonaElement): void { /* Persona status lives in the session set. */ }
+  protected override deactivateElement(_persona?: PersonaElement): void { /* Release updates the session; the after hook emits the event. */ }
+
+  protected override afterElementDeactivated(_key: string, persona?: PersonaElement): void {
+    if (!persona) return;
+    this.dispatcher.emit('element:deactivate', this.createEventPayload({
+      correlationId: randomUUID(), element: persona, filePath: persona.filename
+    }));
   }
 
   /**
@@ -1298,7 +1299,8 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     const filePath = target.storageIdentity;
     // Issue #281: Auto-deactivate before deletion
     // This allows deleting active personas without requiring explicit deactivation
-    const active = this.getActivationSet();
+    const active = this.resolveActivationSet('personas');
+    const lifetime = active.lifetimeOf(filePath);
     // Automatic removal must preserve another pending delete's rollback obligation.
     // Only explicit recovery/deactivation cancels that intent before commit.
     const wasActive = active.delete(filePath);
@@ -1307,9 +1309,10 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       pending = new Map();
       this.pendingDeletes.set(active, pending);
     }
-    const obligation = pending.get(filePath) ?? { count: 0, restore: false };
+    const obligation = pending.get(filePath) ?? { count: 0, restore: false, lifetime };
     obligation.count++;
     obligation.restore ||= wasActive;
+    if (wasActive) obligation.lifetime = lifetime;
     pending.set(filePath, obligation);
 
     let report: DeletionReport;
@@ -1323,7 +1326,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     } finally {
       obligation.count--;
       if (obligation.count === 0) {
-        if (obligation.restore) active.add(filePath);
+        if (obligation.restore) this.publishActivation(filePath);
         pending.delete(filePath);
       }
     }

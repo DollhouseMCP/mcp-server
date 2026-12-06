@@ -26,8 +26,7 @@ import type { MemoryHeadUpdateAdapter, MemoryUpdateCandidate, PendingMemoryUpdat
 import type { ElementValidationResult } from '../../types/elements/IElement.js';
 import { ElementType } from '../../portfolio/types.js';
 import { toSingularLabel } from '../../utils/elementTypeNormalization.js';
-import type { ElementManagerDeps, ElementUpdateTarget } from '../base/BaseElementManager.js';
-import { BaseElementManager } from '../base/BaseElementManager.js';
+import { BaseElementManager, type MemberActivationFence, type ActivationPublication, type ElementManagerDeps, type ElementUpdateTarget } from '../base/BaseElementManager.js';
 import {
   STORAGE_LAYER_CONFIG
 } from '../../config/performance-constants.js';
@@ -212,6 +211,12 @@ export class MemoryManager extends BaseElementManager<Memory> {
   /** Issue #1948: Set retention policy service (called by Container after registration). */
   setRetentionPolicyService(service: { shouldEnforceOnLoad(): boolean; isEnabled(): boolean }): void {
     this._retentionPolicyService = service;
+  }
+
+  override activateForEnsemble(element: Memory, fence: MemberActivationFence) { return this.activateResolvedMemory(element, fence.assertCurrent, fence.onPublished); }
+
+  protected override afterElementDeactivated(key: string, memory?: Memory): void {
+    logger.info(`Memory deactivated: ${memory?.metadata.name ?? key}`);
   }
 
   /** Issue #1946: Per-session activation state via base class helper. */
@@ -1705,16 +1710,11 @@ export class MemoryManager extends BaseElementManager<Memory> {
       };
     }
 
-    // Warn at the configured limit without treating discovery omissions as absence.
-    this.checkActiveSetLimit();
+    return this.activateResolvedMemory(memory, assertCurrent);
+  }
 
-    // Add to active set (by name, which is stable across reloads)
-    this.getActivationSet().add(memory.metadata.name);
-    this.recordPendingActivation(memory);
-
-    // Update memory status in memory
-    await memory.activate();
-    assertCurrent?.();
+  private async activateResolvedMemory(memory: Memory, assertCurrent?: () => void, onPublished?: (publication: ActivationPublication) => void) {
+    await this.activateResolved(memory, {assertCurrent, onPublished}, () => this.checkActiveSetLimit());
 
     // Routine activation — debug only (was flooding security buffer)
     logger.debug(`[MemoryManager] Memory activated: ${memory.metadata.name}`);
@@ -1742,8 +1742,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     if (!memory) {
       // Explicit removal needs only the exact current-session reference, not a
       // readable definition. Never infer aliases or prune from discovery.
-      if (this.getActivationSet().delete(identifier)) {
-        logger.info(`Memory deactivated: ${identifier}`);
+      if ((await this.releaseThenFinish(identifier)).success) {
         return { success: true, message: ElementMessages.deactivated(ElementType.MEMORY, identifier) };
       }
       return {
@@ -1754,12 +1753,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
 
     // Remove from active set
-    this.getActivationSet().delete(memory.metadata.name);
-
-    // Update memory status in memory
-    await memory.deactivate();
-
-    logger.info(`Memory deactivated: ${memory.metadata.name}`);
+    await this.releaseThenFinish(memory.metadata.name, memory);
 
     return {
       success: true,
@@ -2937,26 +2931,19 @@ export class MemoryManager extends BaseElementManager<Memory> {
         try {
           const memoryName = memory.metadata.name || 'unknown';
 
-          // Validate memory before loading
-          const validation = memory.validate();
-          if (!validation.valid) {
-            const errorMsg = `Validation failed for '${memoryName}': ${validation.errors?.map(e => e.message).join(', ')}`;
-            errors.push(errorMsg);
-            logger.warn(`[MemoryManager] ${errorMsg}`);
-            counts.skipped++;
-            return;
-          }
-
-          // Estimate tokens
-          const estimatedTokens = this.estimateTokens(memory.content || '');
-
-          // Activate the memory
-          // FIX Issue #35: Add to activeMemoryNames set so getActiveMemories() returns it
-          assertCurrent?.();
-          this.getActivationSet().add(memoryName);
-          this.recordPendingActivation(memory);
-          await memory.activate();
-          assertCurrent?.();
+          let estimatedTokens = 0;
+          const activated = await this.activateResolved(memory, {assertCurrent}, () => {
+            const validation = memory.validate();
+            if (!validation.valid) {
+              const errorMsg = `Validation failed for '${memoryName}': ${validation.errors?.map(e => e.message).join(', ')}`;
+              errors.push(errorMsg);
+              logger.warn(`[MemoryManager] ${errorMsg}`);
+              return false;
+            }
+            estimatedTokens = this.estimateTokens(memory.content || '');
+            return true;
+          });
+          if (!activated) { counts.skipped++; return; }
           counts.loaded++;
           counts.totalTokens += estimatedTokens;
 

@@ -237,7 +237,7 @@ describe('Activation Persistence Integration (Issue #598)', () => {
     try {
       const activating = type === 'persona' ? (manager as PersonaManager).activatePersona('race-target')
         : type === 'skill' ? (manager as SkillManager).activateSkill('race-target')
-          : (manager as EnsembleManager).activateEnsemble('race-target');
+          : (manager as EnsembleManager).activateEnsemble('race-target', container.resolve('ElementManagerLookup'));
       await started;
       await manager.delete('race-target.md');
       release();
@@ -278,6 +278,7 @@ describe('Activation Persistence Integration (Issue #598)', () => {
     const name = 'saved-only';
     const { handler, manager } = await createActive(type, name);
     manager['getActivationSet']().clear();
+    if (type === 'ensemble') (manager as EnsembleManager)['resolveSessionState']().ensembleReceipts.clear(); // Simulate restart, not just record removal.
     manager.clearCache();
     await fs.writeFile(path.join(env.testDir, `${type}s`, `${name}.md`), '---\nname: [invalid\n---');
     await container['restoreActivations'](activationStore);
@@ -487,8 +488,9 @@ describe('Activation Persistence Integration (Issue #598)', () => {
     }
   });
 
-  it.each([[false, false], [true, false], [false, true], [true, true]])(
-    'warns that ensemble members remain active (cached: %s, missing: %s)', async (cached, missing) => {
+  it.each([[false, false], [true, false], [false, true], [true, true]].flatMap(([cached, missing]) =>
+    [false, true].map(receipt => ({cached, missing, receipt}))))(
+    'uses receipts for unavailable ensembles (cached: $cached, missing: $missing, receipt: $receipt)', async ({cached, missing, receipt}) => {
     const { handler, manager: skill } = await createActive('skill', 'member-skill');
     const ensemble = container.resolve<EnsembleManager>('EnsembleManager');
     const created = await mcpAqlHandler.handleCreate({ operation: 'create_element', element_type: 'ensemble',
@@ -497,6 +499,7 @@ describe('Activation Persistence Integration (Issue #598)', () => {
     expect(created.data).not.toHaveProperty('isError', true);
     await handler.activateElement('member-group', 'ensemble');
     expect(ensemble['getActivationSet']().has('member-group')).toBe(true);
+    if (!receipt) ensemble['resolveSessionState']().ensembleReceipts.clear();
     if (!cached) ensemble.clearCache();
     // Refuse authoritative lookup while retaining cached member metadata for disclosure.
     const read = jest.spyOn(ensemble, 'findByName').mockRejectedValue(new Error('storage unavailable'));
@@ -505,9 +508,12 @@ describe('Activation Persistence Integration (Issue #598)', () => {
     if (!missing) expect(read).toHaveBeenCalled();
     expect(ensemble['getActivationSet']().has('member-group')).toBe(false);
     expect(activationStore.getActivations('ensemble')).toHaveLength(0);
-    expect(skill['getActivationSet']().has('member-skill')).toBe(true);
-    expect(response.content[0].text).toContain('members were NOT deactivated');
-    expect(response.content[0].text).toContain(cached ? 'Known members: skill "member-skill"' : 'Deactivate any you no longer need individually');
+    expect(skill['getActivationSet']().has('member-skill')).toBe(!receipt);
+    if (receipt) expect(response.content[0].text).toContain('deactivated using its activation receipt');
+    else {
+      expect(response.content[0].text).toContain('members were NOT deactivated');
+      expect(response.content[0].text).toContain(cached ? 'Known members: skill "member-skill"' : 'Deactivate any you no longer need individually');
+    }
   });
 
   it.each(['removed', 'outside symlink', 'outside symlink to file'])('MCP-AQL deactivation clears live and saved skill state after file is %s', async state => {

@@ -17,7 +17,7 @@ import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import { logger } from '../../../src/utils/logger.js';
 import { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
 import { TenantMemoryOperationProvider } from '../../../src/storage/TenantMemoryOperationProvider.js';
-import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler, ElementCRUDHandler} from '../../helpers/TestElementCRUDHandler.js';
 import { Memory } from '../../../src/elements/memories/Memory.js';
 import type { SessionActivationRegistry } from '../../../src/state/SessionActivationState.js';
 import type { PersonaManager } from '../../../src/persona/PersonaManager.js';
@@ -186,7 +186,7 @@ describe('attributed database memory startup reads (controlled DB transport)', (
       f.container.replace('PersonaManager',()=>({activatePersona:async()=>({success:true})}));
       f.container.replace('SkillManager',()=>({activateSkill:async()=>({success:true})}));
       f.container.replace('AgentManager',()=>({activateAgent:async()=>({success:true})}));
-      f.container.replace('EnsembleManager',()=>({activateEnsemble:async()=>({success:true})}));
+      f.container.replace('EnsembleManager',()=>({restoreEnsemble:async()=>({success:true}),rebuildRestoredReceipts:async()=>{}}));
       const container=f.container as unknown as {
         deferredMemoryAutoload():Promise<void>;
         restoreActivations(store:import('../../../src/state/IActivationStateStore.js').IActivationStateStore):Promise<void>;
@@ -319,7 +319,7 @@ function crud(f: Awaited<ReturnType<typeof fixture>>, provider: TenantMemoryOper
   }
   const initialization = c.resolve<{ensureInitialized:()=>Promise<void>}>('InitializationService');
   jest.spyOn(initialization, 'ensureInitialized').mockResolvedValue(undefined);
-  return new ElementCRUDHandler(c.resolve('SkillManager'),c.resolve('TemplateManager'),c.resolve('TemplateRenderer'),
+  return new TestElementCRUDHandler(c.resolve('SkillManager'),c.resolve('TemplateManager'),c.resolve('TemplateRenderer'),
     agent ?? c.resolve('AgentManager'),fixed,c.resolve('EnsembleManager'),c.resolve('PersonaManager'),c.resolve('PortfolioManager'),
     c.resolve('InitializationService'),c.resolve('PersonaIndicatorService'),c.resolve('FileOperationsService'),
     c.resolve('ElementQueryService'),c.resolve('ValidationRegistry'),new ActivationMetricsTracker(() => 'local-user'), {
@@ -388,12 +388,13 @@ describe('actual CRUD and activation caller plumbing (transport reads controlled
     const provider = new TenantMemoryOperationProvider(f.registry,tracker);
     const manager = await f.registry.resolve(f.registry.capture());
     const ensemble = new Ensemble({name:'selected-ensemble'},[],f.container.resolve('MetadataService'));
-    const activate = jest.spyOn(ensemble,'activateEnsemble').mockImplementation(async (_portfolio, managers) => {
-      expect(managers.memoryManager).toBe(manager);
-      return {success:true,activatedElements:[],failedElements:[],elementResults:[],conflicts:[],totalDuration:0};
-    });
-    jest.spyOn(f.container.resolve<EnsembleManager>('EnsembleManager'),'activateEnsemble')
-      .mockResolvedValue({success:true,ensemble,message:'activated'});
+    const activate = jest.spyOn(f.container.resolve<EnsembleManager>('EnsembleManager'),'activateEnsemble')
+      .mockImplementation(async (_name, lookup) => {
+        expect(lookup!.managerFor(ElementType.MEMORY)).toBe(manager);
+        return {success:true,ensemble,message:'activated', activation: {
+          success:true,activatedElements:[],failedElements:[],elementResults:[],conflicts:[],totalDuration:0,
+        }};
+      });
     const handler = crud(f,provider,tracker);
     await tracker.runAsync(invocation(tracker,f.first), async () => {
       const result = await handler.activateElement('selected-ensemble','ensemble');
