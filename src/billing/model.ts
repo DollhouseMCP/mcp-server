@@ -48,6 +48,16 @@ export function principalKey(principal: Principal): string {
   return `billing:${userId ? 'user' : 'org'}:${id!.toLowerCase()}`;
 }
 
+/**
+ * Version of the rules that turn grants/subscriptions into an entitlement snapshot. It is folded
+ * into `catalogDigest`, so bumping it makes every persisted snapshot derived under older rules
+ * stale: readers reject it and reconcile it lazily, with no manual database step.
+ * Bump it whenever `deriveSnapshot`/grant-mapping semantics change for already-persisted state.
+ *   1 - original rules (a past_due subscription dropped to read-only grace immediately)
+ *   2 - past_due is a live status during Stripe dunning (#3405)
+ */
+export const ENTITLEMENT_POLICY_VERSION = 2;
+
 export function catalogDigest(catalog: PlanCatalog): string {
   if (!/^[a-z]{3}$/.test(catalog.currency)) throw new Error('Invalid billing currency');
   const canonical = TIERS.map(tier => {
@@ -60,7 +70,7 @@ export function catalogDigest(catalog: PlanCatalog): string {
     })];
   });
   if (catalog.tiers.free.supervisionCreditsMonthly !== 0) throw new Error('Free plan cannot grant paid supervision');
-  return createHash('sha256').update(JSON.stringify([catalog.currency, canonical])).digest('hex');
+  return createHash('sha256').update(JSON.stringify([ENTITLEMENT_POLICY_VERSION, catalog.currency, canonical])).digest('hex');
 }
 
 function rank(grant: Grant): number {

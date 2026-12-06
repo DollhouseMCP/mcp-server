@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { eq, inArray, sql } from 'drizzle-orm';
 import { withSystemContext } from '../../../src/database/admin.js';
@@ -365,6 +365,32 @@ describe('idempotent reconciliation, invalidation and source sync', () => {
     expect(recovered.effectiveTier).toBe('pro');
     expect(recovered.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
     expect(await inactiveSince()).toBeNull();
+  });
+  it('reconciles a past_due subscriber whose snapshot was persisted under the previous policy (old digest, read-only grace)', async () => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'past_due' }, fetchedAt: at(1) });
+    const s = service(); await s.reconcile({ userId: u }, at(1));
+    expect((await s.readFreshSnapshot({ userId: u }, at(1)))?.effectiveTier).toBe('pro');
+
+    // Emulate the row an older build persisted for this subscriber: policy-version-1 digest, free tier, modules in grace.
+    const legacyDigest = createHash('sha256').update(JSON.stringify(['usd', (['free', 'pro', 'team', 'business', 'enterprise'] as const).map(tier => [tier, ...[
+      catalog.tiers[tier].maxElements, catalog.tiers[tier].maxStorageBytes, catalog.tiers[tier].maxSessions, catalog.tiers[tier].retentionDays, catalog.tiers[tier].supervisionCreditsMonthly]])])).digest('hex');
+    const [ent] = await admin().select().from(b.entitlements).where(eq(b.entitlements.userId, u));
+    await admin().update(b.entitlements).set({ policyDigest: legacyDigest, effectiveTier: 'free' }).where(eq(b.entitlements.id, ent.id));
+    await admin().update(b.moduleEntitlements).set({ status: 'grace', sourceType: 'subscription', graceUntil: at(30 * 86_400_000) })
+      .where(eq(b.moduleEntitlements.entitlementId, ent.id));
+
+    // The stale row is not served as fresh and the version probe shows the digest mismatch, so readers reconcile.
+    expect(await s.readFreshSnapshot({ userId: u }, at(2))).toBeNull();
+    expect((await s.version({ userId: u }))?.policyDigest).toBe(legacyDigest);
+    expect(legacyDigest).not.toBe(s.policyDigest);
+
+    const healed = await s.reconcile({ userId: u }, at(2));
+    expect(healed.effectiveTier).toBe('pro');
+    expect(healed.policyDigest).toBe(s.policyDigest);
+    expect(healed.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
+    expect((await s.readFreshSnapshot({ userId: u }, at(2)))?.effectiveTier).toBe('pro');
   });
   it.each(['canceled', 'unpaid', 'incomplete_expired'] as const)('enters 30-day read-only grace only when past_due moves to %s, anchored at that transition', async terminal => {
     if (!available) return; const u = await user(); const { input } = await subscription(u);
