@@ -1,3 +1,6 @@
+import {TemplateManager} from '../../../../src/elements/templates/TemplateManager.js';
+import { SessionActivationRegistry } from '../../../../src/state/SessionActivationState.js';
+import type { ElementManagerLookup } from '../../../../src/elements/ElementManagerLookup.js';
 /**
  * Unit tests for EnsembleManager implementation
  */
@@ -73,6 +76,7 @@ describe('EnsembleManager', () => {
       metadataService
     );
     ensembleManager = new EnsembleManager({
+      activationRegistry: new SessionActivationRegistry('unit-session'),
       activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
       portfolioManager: mockPortfolioManager as any,
       fileLockManager,
@@ -100,6 +104,13 @@ describe('EnsembleManager', () => {
   afterEach(async () => {
     // Clean up test directory
     await fs.rm(testDir, { recursive: true, force: true });
+  });
+
+  it('shares manager-local state between receipts and live keys', () => {
+    Object.assign(ensembleManager, {activationRegistry: undefined});
+    const first = ensembleManager['resolveSessionState']();
+    expect(ensembleManager['resolveSessionState']()).toBe(first);
+    expect(ensembleManager['getActivationSet']()).toBe(first.ensembles);
   });
 
   describe('Create', () => {
@@ -1091,7 +1102,7 @@ elements:
       atomicReadFileMock(fileLockManager).mockResolvedValue(updatedContent);
 
       // activateEnsemble must call scanAndEvict() so the LRU entry is flushed
-      const result = await ensembleManager.activateEnsemble('DQM Stack');
+      const result = await ensembleManager.activateEnsemble('DQM Stack', {managerFor: () => { throw new Error('No fixture members'); }});
 
       expect(result.success).toBe(true);
       // Without the fix, this returns 2 (stale cache). With the fix, it returns 3.
@@ -1112,10 +1123,10 @@ elements:
       await ensembleManager.list();
 
       // First activation: should get v1 (1 element)
-      const r1 = await ensembleManager.activateEnsemble('Cycle Ensemble');
+      const r1 = await ensembleManager.activateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
       expect(r1.ensemble?.metadata.elements).toHaveLength(1);
 
-      await ensembleManager.deactivateEnsemble('Cycle Ensemble');
+      await ensembleManager.deactivateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
 
       // External edit between cycles
       await fs.writeFile(filePath, v2, 'utf-8');
@@ -1124,7 +1135,7 @@ elements:
       atomicReadFileMock(fileLockManager).mockResolvedValue(v2);
 
       // Second activation: must NOT serve stale 1-element cache
-      const r2 = await ensembleManager.activateEnsemble('Cycle Ensemble');
+      const r2 = await ensembleManager.activateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
       expect(r2.ensemble?.metadata.elements).toHaveLength(2);
     });
   });
@@ -1264,4 +1275,249 @@ elements:
       expect(loaded.metadata.description).toContain('—');
     });
   });
+  describe('receipt orchestration', () => {
+    async function receiptFixture(failed = false) {
+      const ensemble = new Ensemble({name: 'outer'}, [{element_name: 'member-x', element_type: 'skills',
+        role: 'primary', priority: 50, activation: 'always'}], createTestMetadataService());
+      jest.spyOn(ensembleManager, 'scanAndEvict').mockResolvedValue(undefined);
+      jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(ensemble);
+      jest.spyOn(ensembleManager, 'storageReferenceOf').mockReturnValue('outer.md');
+      const skills = {
+        findByName: jest.fn(async (_name: string) => ({metadata: {name: 'member-x'}})),
+        storageReferenceOf: jest.fn((_item: {metadata: {name: string}}) => 'member-x.md'),
+        activateSkill: jest.fn(async () => ({success: !failed, message: failed ? 'Member refused' : 'Activated'})),
+        deactivateSkill: jest.fn(async () => ({success: true, message: 'Deactivated'})),
+      };
+      Object.assign(skills, {
+        resolveForEnsemble: (name: string) => skills.findByName(name),
+        activationReferenceOf: (element: {metadata: {name: string}}) => skills.storageReferenceOf(element),
+        activationKeyOf: (element: {metadata: {name: string}}) => element.metadata.name,
+        activateForEnsemble: async (_element: unknown, fence: import('../../../../src/elements/base/BaseElementManager.js').MemberActivationFence) => {
+          const result = await skills.activateSkill();
+          if (result.success) {
+            const active = ensembleManager['resolveSessionState']().skills;
+            const previous = active.lifetimeOf('member-x');
+            active.add('member-x');
+            fence.onPublished?.({introduced: previous === undefined, previous, lifetime: active.lifetimeOf('member-x')!});
+          }
+          return result;
+        },
+        deactivateByActivationKey: async (key: string) => {
+          const result = await (skills.deactivateSkill as any)(key);
+          if (result.success) ensembleManager['resolveSessionState']().skills.delete(key);
+          return {...result, outcome: result.success ? 'released' : 'failed'};
+        },
+        isActivationKeyActive: (key: string) => ensembleManager['resolveSessionState']().skills.has(key),
+      });
+      const lookup = {managerFor: () => skills} as unknown as ElementManagerLookup;
+      const result = await ensembleManager.activateEnsemble('outer', lookup);
+      return {ensemble, skills, lookup, result};
+    }
+
+    it('restores own status without orchestration or pending activation records', async () => {
+      const {ensemble, lookup} = await receiptFixture();
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      const pending = jest.spyOn(ensembleManager, 'recordPendingActivation');
+      const run = jest.spyOn(ensemble, 'runActivation');
+      expect(await ensembleManager.restoreEnsemble('outer')).toEqual({success: true});
+      expect(ensemble.getStatus()).toBe('active');
+      expect(ensembleManager['getActivationSet']().has('outer')).toBe(true);
+      expect(pending).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.size).toBe(0);
+    });
+
+    it('lists available members only when resolution fails', async () => {
+      const {skills, lookup} = await receiptFixture();
+      const list = jest.fn(async () => [{metadata: {name: 'available-skill'}}]);
+      Object.assign(skills, {list});
+      await ensembleManager.activateEnsemble('outer', lookup);
+      expect(list).not.toHaveBeenCalled();
+      skills.findByName.mockResolvedValue(undefined as any);
+      const result = await ensembleManager.activateEnsemble('outer', lookup);
+      expect(result.activation!.elementResults[0].error?.message).toContain('Available skills: available-skill');
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it('lists available ensembles for a missing nested member', async () => {
+      const {ensemble, skills} = await receiptFixture();
+      ensemble.metadata.elements[0].element_name = 'missing-inner';
+      ensemble.metadata.elements[0].element_type = 'ensemble';
+      jest.spyOn(ensembleManager, 'findByName').mockImplementation(async name => name === 'outer' ? ensemble : undefined);
+      const list = jest.spyOn(ensembleManager, 'list').mockResolvedValue([ensemble]);
+      const lookup = {managerFor: (type: ElementType) => type === ElementType.ENSEMBLE ? ensembleManager : skills} as unknown as ElementManagerLookup;
+      const result = await ensembleManager.activateEnsemble('outer', lookup);
+      expect(result.activation!.elementResults[0].error?.message).toContain('Available ensembles: outer');
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([false, true])('preserves template preparation, including failures (%s)', async fails => {
+      const prepare = jest.fn(async () => { if (fails) throw new Error('Invalid template'); });
+      const template = {metadata: {name: 'template'}, activate: prepare, deactivate: jest.fn(async () => {})};
+      const action = TemplateManager.prototype.activateForEnsemble.call({activateResolved: async (element: typeof template) => element.activate()} as any, template as any, {assertCurrent() {}});
+      if (fails) await expect(action).rejects.toThrow('Invalid template');
+      else await expect(action).resolves.toMatchObject({success: true});
+      expect(prepare).toHaveBeenCalledTimes(1);
+    });
+
+    it('cleans receipts even after an activation record was removed externally', async () => {
+      const {skills, lookup, result} = await receiptFixture();
+      expect(result.receipt!.members.size).toBe(1);
+      ensembleManager['getActivationSet']().delete('outer');
+      expect((await ensembleManager.deactivateEnsemble('outer', lookup)).success).toBe(true);
+      expect(skills.deactivateSkill).toHaveBeenCalledTimes(1);
+      expect(skills.deactivateSkill).toHaveBeenCalledWith('member-x');
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.size).toBe(0);
+    });
+
+    it('records cleanup authority before an unsuccessful member activation', async () => {
+      const {skills, lookup, result} = await receiptFixture(true);
+      expect(result.activation!.failedElements).toEqual(['member-x']);
+      expect(result.receipt!.members.size).toBe(1);
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      expect(skills.deactivateSkill).toHaveBeenCalledWith('member-x');
+    });
+
+    it('cleans a member that throws after adding live state', async () => {
+      const {skills, lookup} = await receiptFixture();
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      const live = new Set<string>();
+      skills.activateSkill.mockImplementation(async () => { live.add('member-x'); throw new Error('after add'); });
+      skills.deactivateSkill.mockImplementation(async () => { live.delete('member-x'); return {success: true, message: 'Removed'}; });
+      const result = await ensembleManager.activateEnsemble('outer', lookup);
+      expect(result.activation!.failedElements).toEqual(['member-x']);
+      expect(live.size).toBe(1);
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      expect(live.size).toBe(0);
+    });
+
+
+    it('passes the parent lock for identifier-only cleanup', async () => {
+      const {lookup} = await receiptFixture();
+      jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(undefined);
+      const queue = jest.spyOn(ensembleManager['resolveSessionState']().ensembleOperations, 'run');
+      await ensembleManager['lifecycle']['deactivateNested']('unknown-reference', lookup, new Set(), undefined, 'parent-reference');
+      expect(queue).toHaveBeenCalledWith('unknown-reference', 'parent-reference', expect.any(Function));
+    });
+
+
+    it('preserves a newer activation that completes during an older cleanup walk', async () => {
+      const {ensemble, skills, lookup, result: first} = await receiptFixture();
+      const live = new Set(['member-x']);
+      let finishCleanup!: () => void;
+      let started!: () => void;
+      const blocked = new Promise<void>(resolve => { finishCleanup = resolve; });
+      const entered = new Promise<void>(resolve => { started = resolve; });
+      skills.deactivateSkill.mockImplementation(async () => { live.delete('member-x'); return {success: true, message: 'Removed'}; });
+      skills.deactivateSkill.mockImplementationOnce(async () => {
+        live.delete('member-x'); started(); await blocked; return {success: true, message: 'Removed'};
+      });
+      skills.activateSkill.mockImplementation(async () => { live.add('member-x'); return {success: true, message: 'Activated'}; });
+      const deactivate = jest.spyOn(ensemble, 'deactivate');
+      const forget = jest.spyOn(ensembleManager['activationMetricsTracker'], 'forget');
+      const cleanup = ensembleManager.deactivateEnsemble('outer', lookup);
+      await entered;
+      const pending = ensembleManager.activateEnsemble('outer', lookup);
+      finishCleanup();
+      expect((await cleanup).success).toBe(true);
+      const newer = await pending;
+      expect(newer.activation!.success).toBe(true);
+      expect(newer.receipt).not.toBe(first.receipt);
+      expect(ensembleManager['getActivationSet']().has('outer')).toBe(true);
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.get('outer.md')).toBe(newer.receipt);
+      expect(live.has('member-x')).toBe(true);
+      expect(ensemble.getStatus()).toBe('active');
+      expect(deactivate).toHaveBeenCalledTimes(1);
+      expect(forget).toHaveBeenCalled();
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      expect(live.size).toBe(0);
+      expect(ensembleManager['getActivationSet']().size).toBe(0);
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.size).toBe(0);
+      expect(deactivate).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['findByName', 'storageReferenceOf'])('contains restore %s failures per ensemble and member', async failure => {
+      const {ensemble, skills, lookup} = await receiptFixture();
+      jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      const unreadable = new Ensemble({name: 'unreadable'}, [], createTestMetadataService());
+      const healthy = new Ensemble({name: 'healthy'}, ensemble.metadata.elements, createTestMetadataService());
+      ensemble.metadata.elements.unshift({...ensemble.metadata.elements[0], element_name: 'unreadable-member'});
+      const state = ensembleManager['resolveSessionState']();
+      state.ensembleReceipts.clear();
+      state.ensembles.clear();
+      ['unreadable', 'outer', 'healthy'].forEach(name => state.ensembles.add(name));
+      state.skills.add('member-x');
+      state.skills.add('unreadable-member');
+      jest.spyOn(ensembleManager, 'findByName').mockImplementation(async name => {
+        if (name === 'unreadable' && failure === 'findByName') throw new Error('ensemble unreadable');
+        return name === 'outer' ? ensemble : name === 'healthy' ? healthy : unreadable;
+      });
+      jest.spyOn(ensembleManager, 'storageReferenceOf').mockImplementation(item => {
+        if (item.metadata.name === 'unreadable') throw new Error('ensemble identity missing');
+        return `${item.metadata.name}.md`;
+      });
+      skills.findByName.mockImplementation(async name => {
+        if (name === 'unreadable-member' && failure === 'findByName') throw new Error('member unreadable');
+        return {metadata: {name}};
+      });
+      skills.storageReferenceOf.mockImplementation(item => {
+        if (item.metadata.name === 'unreadable-member') throw new Error('member identity missing');
+        return `${item.metadata.name}.md`;
+      });
+      await expect(ensembleManager.rebuildRestoredReceipts(lookup)).resolves.toBeUndefined();
+      expect(state.ensembleReceipts.has('unreadable.md')).toBe(false);
+      expect(state.ensembleReceipts.has('outer.md')).toBe(false);
+      expect([...state.ensembleReceipts.get('healthy.md')!.members.values()].map(member => member.name)).toEqual(['member-x']);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("ensemble 'unreadable'"), expect.any(Error));
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("member 'unreadable-member'"), expect.any(Error));
+    });
+
+    it('returns timeout with rollback notices for a never-settling member and releases the lock', async () => {
+      const {ensemble, skills, lookup} = await receiptFixture();
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      skills.activateSkill.mockImplementationOnce(() => new Promise(() => {}));
+
+      jest.spyOn(ensemble as any, 'getEffectiveLimits').mockReturnValue({...ensemble['getEffectiveLimits'](), MAX_ACTIVATION_TIME: 20});
+      const bounded = <T>(work: Promise<T>) => Promise.race([work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Call hung')), 200))]);
+      const result = await bounded(ensembleManager.activateEnsemble('outer', lookup));
+      expect(result.orchestrationError).toEqual(new Error('Ensemble activation timeout after 20ms'));
+      expect(result.notices).toEqual([]);
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.size).toBe(0);
+      expect((await bounded(ensembleManager.activateEnsemble('outer', lookup))).success).toBe(true);
+      expect((await bounded(ensembleManager.deactivateEnsemble('outer', lookup))).success).toBe(true);
+      expect(ensembleManager['getActivationSet']().size).toBe(0);
+    });
+
+
+    it('reports a nested rollback lock failure and still cleans the outer additions', async () => {
+      const {ensemble, skills, result} = await receiptFixture();
+      const receipts = ensembleManager['resolveSessionState']().ensembleReceipts;
+      const receipt = result.receipt!;
+      const child = {...receipt, reference: 'inner.md', name: 'inner'};
+      const queue = ensembleManager['resolveSessionState']().ensembleOperations;
+      jest.spyOn(queue, 'run').mockRejectedValueOnce(new Error('Ensemble operation cycle'));
+      const invocation = {changes: [] as any[], activeBefore: new Set<string>(), owned: new Map()};
+      const change = {ensemble, receipt, alreadyActive: false, rolledBack: false, invocation};
+      const member = [...receipt.members.values()][0];
+      invocation.owned.set('skills/member-x', {manager: skills, member,
+        lifetime: ensembleManager['resolveSessionState']().skills.lifetimeOf('member-x'), touchers: new Set([change])});
+      invocation.changes.push(change, {ensemble, receipt: child, alreadyActive: false, invocation, parent: change});
+      const notices: string[] = [];
+      await ensembleManager['lifecycle']['rollback'](change, notices);
+      expect(notices).toEqual(["Failed to roll back ensemble 'inner': Ensemble operation cycle"]);
+      expect(skills.deactivateSkill).toHaveBeenCalledWith('member-x');
+      expect(receipts.size).toBe(0);
+    });
+
+    it('cleans receipt members after the ensemble definition disappears', async () => {
+      const {skills, lookup} = await receiptFixture();
+      jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(undefined);
+      const result = await ensembleManager.deactivateEnsemble('outer', lookup);
+      expect(result.success).toBe(true);
+      expect(result.message).toContain('activation receipt');
+      expect(skills.deactivateSkill).toHaveBeenCalledWith('member-x');
+      expect(ensembleManager['getActivationSet']().size).toBe(0);
+    });
+  });
+
 });

@@ -7,8 +7,7 @@
 import type { ActivationMetricsTracker } from '../../metrics/ActivationMetricsTracker.js';
 import { ELEMENT_FILE_EXTENSIONS } from '../../storage/ElementNameKeys.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
-import { BaseElementManager } from '../base/BaseElementManager.js';
-import type { ElementManagerDeps } from '../base/BaseElementManager.js';
+import { BaseElementManager, type MemberActivationFence, type ActivationPublication, type ElementManagerDeps } from '../base/BaseElementManager.js';
 import { Skill } from './Skill.js';
 import type { SkillMetadata } from './Skill.js';
 import { ElementType } from '../../portfolio/types.js';
@@ -65,6 +64,14 @@ export class SkillManager extends BaseElementManager<Skill> {
     this.triggerValidationService = deps.validationRegistry.getTriggerValidationService();
     this.validationService = deps.validationRegistry.getValidationService();
     this.serializationService = deps.serializationService;
+  }
+
+  override activateForEnsemble(element: Skill, fence: MemberActivationFence) { return this.activateResolvedSkill(element, fence.assertCurrent, undefined, fence.onPublished); }
+
+  protected override afterElementDeactivated(key: string, skill?: Skill): void {
+    this.activationMetricsTracker.forget('skill', key);
+    if (skill && skill.metadata.name !== key) this.activationMetricsTracker.forget('skill', skill.metadata.name);
+    logger.info(`Skill deactivated: ${skill?.metadata.name ?? key}`);
   }
 
   /** Issue #1946: Per-session activation state via base class helper. */
@@ -359,7 +366,7 @@ export class SkillManager extends BaseElementManager<Skill> {
    * Issue #24 (LOW PRIORITY): Consistent error messages using ElementMessages
    * Issue #24 (LOW PRIORITY): Report pressure and retained references at the activation threshold
    */
-  async activateSkill(identifier: string): Promise<{ success: boolean; message: string; skill?: Skill; notices?: string[] }> {
+  async activateSkill(identifier: string, assertCurrent?: () => void): Promise<{ success: boolean; message: string; skill?: Skill; notices?: string[] }> {
     // PERFORMANCE FIX: Use findByName() instead of list() to avoid loading all skills
     // This provides O(1) or O(log n) lookup instead of O(n) for large portfolios
     const notices = await this.reportActiveSetPressure();
@@ -373,12 +380,13 @@ export class SkillManager extends BaseElementManager<Skill> {
       };
     }
 
-    // Add to active set (by name, which is stable across reloads)
-    this.getActivationSet().add(skill.metadata.name);
-    this.recordPendingActivation(skill);
+    return this.activateResolvedSkill(skill, assertCurrent, notices);
+  }
 
-    // Update skill status in memory
-    await skill.activate();
+  private async activateResolvedSkill(skill: Skill, assertCurrent?: () => void, notices?: string[], onPublished?: (publication: ActivationPublication) => void) {
+    await this.activateResolved(skill, {assertCurrent, onPublished}, async () => {
+      notices ??= await this.reportActiveSetPressure();
+    });
 
     SecurityMonitor.logSecurityEvent({
       type: 'ELEMENT_CREATED',
@@ -392,7 +400,7 @@ export class SkillManager extends BaseElementManager<Skill> {
     return {
       success: true,
       // CONSISTENCY FIX: Use standardized success message format
-      message: [ElementMessages.activated(ElementType.SKILL, skill.metadata.name), ...notices].join("\n"),
+      message: [ElementMessages.activated(ElementType.SKILL, skill.metadata.name), ...notices ?? []].join("\n"),
       notices,
       skill
     };
@@ -409,8 +417,7 @@ export class SkillManager extends BaseElementManager<Skill> {
     const { element: skill, lookupFailed } = await this.findForDeactivation(identifier);
 
     if (!skill) {
-      if (this.releaseActivationReference(identifier).released) {
-        this.activationMetricsTracker.forget('skill', identifier);
+      if ((await this.releaseThenFinish(identifier)).success) {
         return { success: true, message: ElementMessages.deactivated(ElementType.SKILL, identifier) };
       }
       return {
@@ -421,16 +428,7 @@ export class SkillManager extends BaseElementManager<Skill> {
       };
     }
 
-    // Remove from active set
-    if (this.getActivationSet().delete(skill.metadata.name)) {
-      this.activationMetricsTracker.forget('skill', skill.metadata.name);
-      if (identifier !== skill.metadata.name) this.activationMetricsTracker.forget('skill', identifier);
-    }
-
-    // Update skill status in memory
-    await skill.deactivate();
-
-    logger.info(`Skill deactivated: ${skill.metadata.name}`);
+    await this.releaseThenFinish(skill.metadata.name, skill);
 
     return {
       success: true,

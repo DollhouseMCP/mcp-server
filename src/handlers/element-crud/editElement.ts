@@ -940,7 +940,7 @@ async function preflightEnsembleEdit(element: any, plan: EditUpdatePlan, input: 
   if (!(element instanceof Ensemble) || !hasEnsembleElementsUpdate(input)) return;
   // Preflight needs definition state, not active instance caches or method overrides.
   const state = Object.fromEntries(Object.entries(element).filter(([key, value]) =>
-    typeof value !== 'function' && !['elementInstances', 'instanceAccessTimes', 'sharedContext', 'lastActivationResult'].includes(key)));
+    typeof value !== 'function' && !['sharedContext', 'lastActivationResult'].includes(key)));
   const candidate = Object.assign(Object.create(Object.getPrototypeOf(element)), structuredClone(state));
   applyMergedElementUpdate(candidate, plan.updateObject, ElementType.ENSEMBLE);
   // Resolve storage-backed references separately from the pure member parser.

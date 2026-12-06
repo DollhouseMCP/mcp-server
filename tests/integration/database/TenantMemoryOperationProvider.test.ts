@@ -16,7 +16,7 @@ import { DatabaseTenantMemoryRegistry } from '../../../src/storage/DatabaseTenan
 import { DATABASE_MEMORY_LEGACY_PROFILE } from '../../../src/storage/DatabaseMemoryLegacyMutationGuard.js';
 import { TenantMemoryOperationProvider } from '../../../src/storage/TenantMemoryOperationProvider.js';
 import { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
-import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler} from '../../helpers/TestElementCRUDHandler.js';
 import type { Memory } from '../../../src/elements/memories/Memory.js';
 
 const required = process.env.DOLLHOUSE_REQUIRE_TEST_DATABASE === '1' ? describe : describe.skip;
@@ -55,7 +55,7 @@ required('required PostgreSQL trusted CRUD and activation caller', () => {
       const c=root.container;
       // This caller-only slice starts with already initialized infrastructure. Full boot wiring is a separate prerequisite.
       jest.spyOn(c.resolve<{ensureInitialized:()=>Promise<void>}>('InitializationService'),'ensureInitialized').mockResolvedValue(undefined);
-      const handler=new ElementCRUDHandler(c.resolve('SkillManager'),c.resolve('TemplateManager'),c.resolve('TemplateRenderer'),
+      const handler=new TestElementCRUDHandler(c.resolve('SkillManager'),c.resolve('TemplateManager'),c.resolve('TemplateRenderer'),
         c.resolve('AgentManager'),fixed,c.resolve('EnsembleManager'),c.resolve('PersonaManager'),c.resolve('PortfolioManager'),
         c.resolve('InitializationService'),c.resolve('PersonaIndicatorService'),c.resolve('FileOperationsService'),
         c.resolve('ElementQueryService'),c.resolve('ValidationRegistry'),new ActivationMetricsTracker(() => 'local-user'), {

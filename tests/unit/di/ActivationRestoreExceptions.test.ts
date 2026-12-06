@@ -28,7 +28,7 @@ function createContainer(failedType?: string) {
   container.replace('SkillManager', () => ({ activateSkill: callbacks.get('skill') }));
   container.replace('AgentManager', () => ({ activateAgentByStorageIdentity: callbacks.get('agent') }));
   container.replace('MemoryManager', () => ({ activateMemory: callbacks.get('memory'), getActiveMemories: async () => [] }));
-  container.replace('EnsembleManager', () => ({ activateEnsemble: callbacks.get('ensemble') }));
+  container.replace('EnsembleManager', () => ({ restoreEnsemble: callbacks.get('ensemble'), rebuildRestoredReceipts: async () => {} }));
   return { container: container as unknown as RestoreContainer, callbacks, tracker };
 }
 

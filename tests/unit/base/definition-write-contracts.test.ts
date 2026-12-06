@@ -168,7 +168,7 @@ it('does not persist ensemble activation fields or overwrite computed counts', a
   try {
     await manager.save(element, 'stable.md');
     const before = await readFile(path.join(directory, ElementType.ENSEMBLE, 'stable.md'), 'utf8');
-    await (element as any).activateEnsemble({}, {});
+    await (element as any).runActivation(async () => {});
     expect(element.extensions.lastActivation).not.toBe('stale');
     await manager.save(element, 'stable.md');
     expect(await readFile(path.join(directory, ElementType.ENSEMBLE, 'stable.md'), 'utf8')).toBe(before);

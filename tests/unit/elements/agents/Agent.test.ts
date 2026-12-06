@@ -556,12 +556,15 @@ describe('Agent Element', () => {
   });
 
   describe('Lifecycle', () => {
-    it('should handle activation', async () => {
+    it('records session state only after explicit activation commit', async () => {
       const initialCount = agent.getState().sessionCount;
       await agent.activate();
-      
+      expect(agent.getState().sessionCount).toBe(initialCount);
+      expect(agent.needsStatePersistence()).toBe(false);
+      agent.recordSession();
       const state = agent.getState();
       expect(state.sessionCount).toBe(initialCount + 1);
+      expect(agent.needsStatePersistence()).toBe(true);
       expect(state.lastActive).toBeDefined();
       expect(agent.getStatus()).toBe('active');
     });

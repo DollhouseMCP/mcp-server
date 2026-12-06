@@ -14,7 +14,7 @@ import { sanitizeInput } from '../../security/InputValidator.js';
 import { ELEMENT_FILE_EXTENSIONS, canonicalElementName, defaultElementName } from '../../storage/ElementNameKeys.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { logger } from '../../utils/logger.js';
-import { BaseElementManager, ElementManagerDeps } from '../base/BaseElementManager.js';
+import { BaseElementManager, ElementManagerDeps, type MemberActivationFence } from '../base/BaseElementManager.js';
 import { Template, TemplateMetadata } from './Template.js';
 import { TriggerValidationService } from '../../services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../services/validation/ValidationService.js';
@@ -30,6 +30,12 @@ export class TemplateManager extends BaseElementManager<Template> {
   private readonly validationService: ValidationService;
   private readonly serializationService: SerializationService;
   private readonly metadataService: MetadataService;
+
+  // Preparation has no session activation state to publish.
+  override async activateForEnsemble(template: Template, fence: MemberActivationFence) {
+    await this.activateResolved(template, fence);
+    return {success: true, message: 'Template prepared'};
+  }
 
   constructor(deps: ElementManagerDeps) {
     super(

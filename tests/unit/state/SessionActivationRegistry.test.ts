@@ -42,6 +42,20 @@ describe('createSessionActivationState', () => {
   });
 });
 
+describe('ensemble receipts', () => {
+  it('owns independent receipt maps and releases them with their session', () => {
+    const registry = new SessionActivationRegistry('default');
+    const first = registry.getOrCreate('first');
+    const second = registry.getOrCreate('second');
+    const receipt = {name: 'outer', reference: 'outer.md', members: new Map()};
+    first.ensembleReceipts.set(receipt.reference, receipt);
+    expect(second.ensembleReceipts.size).toBe(0);
+    expect(registry.getOrCreate('first').ensembleReceipts.get('outer.md')).toBe(receipt);
+    registry.dispose('first');
+    expect(registry.getOrCreate('first').ensembleReceipts.size).toBe(0);
+  });
+});
+
 describe('SessionActivationRegistry', () => {
   let registry: InstanceType<typeof SessionActivationRegistry>;
 

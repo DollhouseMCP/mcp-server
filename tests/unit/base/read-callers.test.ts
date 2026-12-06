@@ -1,9 +1,11 @@
+import {createSessionActivationState} from '../../../src/state/SessionActivationState.js';
+import {ActivationSet} from '../../../src/state/ActivationSet.js';
+import {EnsembleMemberLifecycle} from '../../../src/elements/ensembles/EnsembleMemberLifecycle.js';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { ElementUnreadableError } from '../../../src/elements/base/ElementReadError.js';
 import { ElementResolver } from '../../../src/elements/base/ElementResolver.js';
 import { MemoryManager } from '../../../src/elements/memories/MemoryManager.js';
 import { Memory } from '../../../src/elements/memories/Memory.js';
-import { Ensemble } from '../../../src/elements/ensembles/Ensemble.js';
 import { TemplateManager } from '../../../src/elements/templates/TemplateManager.js';
 import { resolveElementTypes } from '../../../src/utils/elementTypeResolver.js';
 import { SkillManager } from '../../../src/elements/skills/SkillManager.js';
@@ -110,12 +112,19 @@ describe('caller read dispositions', () => {
     await expect(invoke.call(host as any, 'unreadable', 'description', 'Changed description')).rejects.toBe(failure);
   });
 
-  it('ensemble member deactivation preserves persona lookup failure', async () => {
-    const deactivatePersona = jest.fn();
-    const host = { personaManager: { findPersonaAsync: async () => { throw failure; }, deactivatePersona } };
-    await expect(EnsembleActivationStrategy.prototype['deactivateMember'].call(host as any,
-      { element_type: 'persona', element_name: 'unreadable' } as any)).rejects.toBe(failure);
-    expect(deactivatePersona).not.toHaveBeenCalled();
+  it('ensemble persona cleanup removes the live key without a definition read', async () => {
+    const findPersonaAsync = jest.fn(async () => { throw failure; });
+    const active = new ActivationSet(['live.md']);
+    const releaseActivationReference = jest.fn(() => ({released: active.delete('live.md')}));
+    const manager = Object.assign(Object.create(PersonaManager.prototype), {elementType: ElementType.PERSONA,
+      resolveActivationSet: () => active, findPersonaAsync, releaseActivationReference,
+      pendingDeletes: new WeakMap(), activationMetricsTracker: {forget: jest.fn()}, notifyPersonaChange: jest.fn(),
+      cachedActivationElement: jest.fn(), pendingDeactivationFinishes: new WeakMap(), finishDeactivation: jest.fn()});
+    await expect(PersonaManager.prototype.deactivateByActivationKey.call(manager as any, 'live.md'))
+      .resolves.toMatchObject({success: true});
+    expect(active.has('live.md')).toBe(false);
+    expect(releaseActivationReference).not.toHaveBeenCalled();
+    expect(findPersonaAsync).not.toHaveBeenCalled();
   });
 
   it('agent activation content refuses failed inventory before formatting a missing element', async () => {
@@ -152,7 +161,12 @@ describe('caller read dispositions', () => {
   });
 
   it.each([
-    ['skill', SkillManager.prototype.activateSkill], ['ensemble', EnsembleManager.prototype.activateEnsemble],
+    ['skill', SkillManager.prototype.activateSkill], ['ensemble', function(this: any, name: string) {
+      const session = createSessionActivationState('failed-read');
+      const lookup = {managerFor: () => this};
+      return new EnsembleMemberLifecycle({manager: this, refresh: () => this.scanAndEvict(), pressure: async () => []} as any,
+        () => session).activate(name, lookup);
+    }],
     ['agent', AgentManager.prototype.activateAgent], ['memory', MemoryManager.prototype.activateMemory],
     ['persona', PersonaManager.prototype.activatePersona],
   ] as const)('%s activation propagates a failed definition lookup without activating anything', async (_type, activate) => {
@@ -184,9 +198,10 @@ describe('caller read dispositions', () => {
   });
 
   it.each(['skill', 'persona'])('ensemble %s lookup never maps a failed read to not found', async type => {
-    const manager = { list: async () => { throw failure; }, findPersonaAsync: async () => { throw failure; } };
-    await expect(Ensemble.prototype['findElementInManager'].call({} as any, manager, 'member', type))
-      .rejects.toBe(failure);
+    const manager = {resolveForEnsemble: async () => { throw failure; }};
+    await expect(EnsembleMemberLifecycle.prototype['activateMember'].call({} as any,
+      {element_type: type, element_name: 'member'} as any, {managerFor: () => manager} as any,
+      {} as any, [], new Set(), [], {signal: new AbortController().signal, assertCurrent() {}})).rejects.toBe(failure);
   });
 
   it.each(['skillManager', 'personaManager'] as const)('type inference refuses failed %s discovery', async key => {

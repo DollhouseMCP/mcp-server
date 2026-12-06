@@ -23,7 +23,7 @@ describe.each(['skill', 'ensemble'] as const)('%s DB activation reporting', type
     const writer = new DatabaseStorageLayer(getTestDb(), user, `${type}s`);
     const manager = (type === 'skill' ? createRealSkillManager : createRealEnsembleManager)(dir,
       { storageLayerFactory: new DatabaseStorageLayerFactory(getTestDb(), user) });
-    const activate = (name: string) => manager instanceof SkillManager ? manager.activateSkill(name) : manager.activateEnsemble(name);
+    const activate = (name: string) => manager instanceof SkillManager ? manager.activateSkill(name) : manager.activateEnsemble(name, {managerFor: () => { throw new Error('No fixture members'); }});
     try {
       for (let i = 0; i < 5; i++) {
         const name = `report-${i}`;

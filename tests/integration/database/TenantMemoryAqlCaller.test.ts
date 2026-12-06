@@ -13,7 +13,7 @@ import { DatabaseTenantMemoryRegistry } from '../../../src/storage/DatabaseTenan
 import { DATABASE_MEMORY_ADMISSION_PROFILE } from '../../../src/storage/DatabaseMemoryAdmissionGate.js';
 import { TenantMemoryOperationProvider } from '../../../src/storage/TenantMemoryOperationProvider.js';
 import { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
-import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler} from '../../helpers/TestElementCRUDHandler.js';
 import { MCPAQLHandler, type HandlerRegistry } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import { Gatekeeper } from '../../../src/handlers/mcp-aql/Gatekeeper.js';
 import { PermissionLevel } from '../../../src/handlers/mcp-aql/GatekeeperTypes.js';
@@ -50,7 +50,7 @@ required('actual AQL selected DB manager and admission transaction', () => {
       const provider=new TenantMemoryOperationProvider(registry,tracker);
       // Existing non-memory infrastructure is already initialized for this caller-only proof.
       jest.spyOn(c.resolve<{ensureInitialized:()=>Promise<void>}>('InitializationService'),'ensureInitialized').mockResolvedValue(undefined);
-      const crud=new ElementCRUDHandler(c.resolve('SkillManager'),c.resolve('TemplateManager'),c.resolve('TemplateRenderer'),
+      const crud=new TestElementCRUDHandler(c.resolve('SkillManager'),c.resolve('TemplateManager'),c.resolve('TemplateRenderer'),
         c.resolve('AgentManager'),undefined,c.resolve('EnsembleManager'),c.resolve('PersonaManager'),c.resolve('PortfolioManager'),
         c.resolve('InitializationService'),c.resolve('PersonaIndicatorService'),c.resolve('FileOperationsService'),
         c.resolve('ElementQueryService'),c.resolve('ValidationRegistry'),new ActivationMetricsTracker(() => 'local-user'), {

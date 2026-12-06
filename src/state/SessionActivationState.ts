@@ -13,9 +13,29 @@
  * @since v2.1.0 — Issue #1946
  */
 
+import type { ElementType } from '../portfolio/types.js';
+
+import { EnsembleOperationQueue } from './EnsembleOperationQueue.js';
 import { ActivationSet } from './ActivationSet.js';
 import { logger } from '../utils/logger.js';
 import type { IActivationStateStore } from './IActivationStateStore.js';
+
+/** Successful member activation identity, never a cached element object. */
+export interface EnsembleMemberReceipt {
+  readonly type: ElementType;
+  readonly name: string;
+  readonly reference: string;
+  /** Type manager live key when it differs from both display name and storage identity. */
+  readonly activationReference?: string;
+  readonly nested?: EnsembleActivationReceipt;
+}
+
+/** The members activated by an ensemble, retained until session-local cleanup. */
+export interface EnsembleActivationReceipt {
+  readonly reference: string;
+  readonly name: string;
+  readonly members: Map<string, EnsembleMemberReceipt>;
+}
 
 /**
  * Per-session identity override.
@@ -46,6 +66,8 @@ export interface SessionActivationState {
   readonly agentNamesByIdentity: Map<string, string>;
   readonly memories: ActivationSet;
   readonly ensembles: ActivationSet;
+  readonly ensembleReceipts: Map<string, EnsembleActivationReceipt>;
+  readonly ensembleOperations: EnsembleOperationQueue;
 
   /** Per-session identity override from set_user_identity. */
   userIdentity?: SessionUserIdentity;
@@ -74,6 +96,8 @@ export function createSessionActivationState(sessionId: string): SessionActivati
     agentNamesByIdentity: new Map(),
     memories: new ActivationSet(),
     ensembles: new ActivationSet(),
+    ensembleReceipts: new Map(),
+    ensembleOperations: new EnsembleOperationQueue(),
     userIdentity: undefined,
   };
 }

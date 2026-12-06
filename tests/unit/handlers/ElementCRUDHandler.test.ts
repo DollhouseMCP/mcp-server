@@ -21,7 +21,7 @@ import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import { ActivationMetricsTracker } from '../../../src/metrics/ActivationMetricsTracker.js';
 import { logger } from '../../../src/utils/logger.js';
 
-import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler, ElementCRUDHandler} from '../../helpers/TestElementCRUDHandler.js';
 import { ElementType } from '../../../src/portfolio/PortfolioManager.js';
 import type { SkillManager } from '../../../src/elements/skills/SkillManager.js';
 import type { TemplateManager } from '../../../src/elements/templates/TemplateManager.js';
@@ -157,7 +157,7 @@ describe('ElementCRUDHandler (DI)', () => {
       createFileExclusive: jest.fn(),
     } as unknown as jest.Mocked<IFileOperationsService>;
 
-    handler = new ElementCRUDHandler(
+    handler = new TestElementCRUDHandler(
       skillManager,
       templateManager,
       templateRenderer,
@@ -214,13 +214,13 @@ describe('ElementCRUDHandler (DI)', () => {
         (handler as any).activationStore = { recordActivation, getSessionId: () => 'test-session' };
         const element = { metadata: { name: 'Display Name', activationStrategy: 'sequential' },
           instructions: 'Instructions', getStats: () => ({ totalEntries: 0, totalSize: 0 }),
-          activateEnsemble: async () => ({ success: true, activatedElements: [], failedElements: [],
-            elementResults: [], totalDuration: 0 }),
+          activation: { success: true, activatedElements: [], failedElements: [],
+            elementResults: [], totalDuration: 0 },
         };
         skillManager.activateSkill = jest.fn().mockResolvedValue({ success, skill: success ? element : undefined } as any);
         templateManager.list = jest.fn().mockResolvedValue(success ? [element] as any : []);
         memoryManager.activateMemory = jest.fn().mockResolvedValue({ success, memory: success ? element : undefined } as any);
-        ensembleManager.activateEnsemble = jest.fn().mockResolvedValue({ success, ensemble: success ? element : undefined } as any);
+        ensembleManager.activateEnsemble = jest.fn().mockResolvedValue({ success, ensemble: success ? element : undefined, activation: element.activation } as any);
         return recordActivation;
       }
 
@@ -710,7 +710,7 @@ describe('ElementCRUDHandler (DI)', () => {
       const contextTracker = {
         getSessionContext: jest.fn(() => ({ sessionId: currentSession })),
       };
-      const scopedHandler = new ElementCRUDHandler(
+      const scopedHandler = new TestElementCRUDHandler(
         skillManager,
         templateManager,
         templateRenderer,
@@ -806,7 +806,7 @@ describe('ElementCRUDHandler (DI)', () => {
         },
       } as any);
 
-      const reportHandler = new ElementCRUDHandler(
+      const reportHandler = new TestElementCRUDHandler(
         skillManager,
         templateManager,
         templateRenderer,
@@ -865,7 +865,7 @@ describe('ElementCRUDHandler (DI)', () => {
       agentManager.refreshForFreshness.mockResolvedValue(undefined);
       agentManager.findByStorageIdentity = jest.fn().mockResolvedValue(policyAgent);
 
-      const reportHandler = new ElementCRUDHandler(
+      const reportHandler = new TestElementCRUDHandler(
         skillManager,
         templateManager,
         templateRenderer,
@@ -941,7 +941,7 @@ describe('ElementCRUDHandler (DI)', () => {
         identifier === 'policy-persona.md' ? persistedPersona : undefined
       );
 
-      const reportHandler = new ElementCRUDHandler(
+      const reportHandler = new TestElementCRUDHandler(
         skillManager, templateManager, templateRenderer, agentManager, memoryManager,
         ensembleManager, personaHandler, portfolioManager, initService, indicatorService,
         fileOperations, elementQueryService, validationRegistry, new ActivationMetricsTracker(() => 'local-user'), {
@@ -991,7 +991,7 @@ describe('ElementCRUDHandler (DI)', () => {
         identifier === 'policy-persona.md' ? policyPersona : undefined
       );
 
-      const reportHandler = new ElementCRUDHandler(
+      const reportHandler = new TestElementCRUDHandler(
         skillManager, templateManager, templateRenderer, agentManager, memoryManager,
         ensembleManager, personaHandler, portfolioManager, initService, indicatorService,
         fileOperations, elementQueryService, validationRegistry, new ActivationMetricsTracker(() => 'local-user'), {
@@ -1050,7 +1050,7 @@ describe('ElementCRUDHandler (DI)', () => {
         } as any;
       });
 
-      const reportHandler = new ElementCRUDHandler(
+      const reportHandler = new TestElementCRUDHandler(
         skillManager,
         templateManager,
         templateRenderer,
@@ -1137,7 +1137,7 @@ describe('ElementCRUDHandler (DI)', () => {
         return elements.find((element) => element.metadata.name === name) as any;
       });
 
-      const reportHandler = new ElementCRUDHandler(
+      const reportHandler = new TestElementCRUDHandler(
         skillManager,
         templateManager,
         templateRenderer,
@@ -1195,7 +1195,7 @@ describe('ElementCRUDHandler (DI)', () => {
         { metadata: { name: 'locked-ensemble' } } as any,
       ]);
 
-      const handlerWithPersistence = new ElementCRUDHandler(
+      const handlerWithPersistence = new TestElementCRUDHandler(
         skillManager,
         templateManager,
         templateRenderer,
@@ -1241,7 +1241,7 @@ describe('ElementCRUDHandler (DI)', () => {
       expect(skillManager.deactivateSkill).toHaveBeenCalledWith('locked-skill');
       expect(agentManager.deactivateAgent).toHaveBeenCalledWith('locked-agent');
       expect(memoryManager.deactivateMemory).toHaveBeenCalledWith('locked-memory');
-      expect(ensembleManager.deactivateEnsemble).toHaveBeenCalledWith('locked-ensemble');
+      expect(ensembleManager.deactivateEnsemble).toHaveBeenCalledWith('locked-ensemble', expect.objectContaining({managerFor: expect.any(Function)}));
       expect(activationStore.clearAll).toHaveBeenCalled();
       expect(fileOperations.createDirectory).toHaveBeenCalled();
       expect(fileOperations.writeFile).toHaveBeenCalled();
@@ -1281,7 +1281,7 @@ describe('ElementCRUDHandler (DI)', () => {
 
   describe('policy collector factory injection', () => {
     function construct(options: ElementCRUDHandlerOptions) {
-      return new ElementCRUDHandler(
+      return new TestElementCRUDHandler(
         skillManager, templateManager, templateRenderer, agentManager, memoryManager,
         ensembleManager, personaHandler, portfolioManager, initService, indicatorService,
         fileOperations, elementQueryService, validationRegistry,

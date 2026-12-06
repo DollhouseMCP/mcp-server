@@ -1,3 +1,4 @@
+import { scheduleWithManagers } from '../../../helpers/ensembleScheduler.js';
 /**
  * Unit tests for Ensemble element implementation
  */
@@ -55,7 +56,25 @@ describe('Ensemble Element', () => {
     ensemble = new Ensemble(mockMetadata, mockElements, metadataService);
   });
 
+  it('keeps cachedInstances conditions equal to this activation count', () => {
+    const result = {success: true, activatedElements: ['one', 'two', 'three'], failedElements: [],
+      totalDuration: 0, elementResults: []};
+    const started = Date.now();
+    const context = ensemble['buildConditionContext'](mockElements[0], started, result).context;
+    expect(context.resources.cachedInstances).toBe(3);
+    expect(context.resources.cachedInstances).toBe(context.state.activatedCount);
+    expect(context.resources).not.toHaveProperty('activatedElements');
+    expect(ensemble['evaluateCondition']('resources.cachedInstances < 10', mockElements[0], started, result)).toBe(true);
+    expect(ensemble['evaluateCondition']('resources.cachedInstances < 3', mockElements[0], started, result)).toBe(false);
+  });
+
   describe('Constructor', () => {
+    it.each(['alpha.md', '../alpha.md', '/alpha.md', 'nested/alpha.md', 'alpha.txt'])('rejects unsafe or unsupported persona reference %s', name => {
+      const member = {...mockElements[1], element_name: name};
+      expect(() => new Ensemble(mockMetadata, [member], metadataService)).toThrow();
+      expect(() => ensemble.addElement(member)).toThrow();
+    });
+
     it('should create ensemble with default values', () => {
       const minimalEnsemble = new Ensemble({ name: 'Minimal' }, [], metadataService);
       expect(minimalEnsemble.metadata.name).toBe('Minimal');
@@ -779,38 +798,14 @@ describe('Ensemble Element', () => {
       expect(retrieved?.dependencies?.length || 0).toBeLessThanOrEqual(ENSEMBLE_LIMITS.MAX_DEPENDENCIES);
     });
 
-    it('should prevent removing elements during activation', async () => {
-      // Start activation (which sets activationInProgress flag)
-      const activationPromise = ensemble.activateEnsemble(
-        {} as any, // Mock PortfolioManager
-        {} as any  // Mock ElementManagers
-      );
-
-      // During activation, try to remove an element
-      // Note: We need to catch the activation error too since we're using mocks
-      await expect(async () => {
-        // Try to remove element while activation is in progress
-        ensemble.removeElement('primary-skill');
-      }).rejects.toThrow('Cannot remove elements while ensemble activation is in progress');
-
-      // Wait for activation to complete (will fail due to mocks, but that's OK)
-      await activationPromise.catch(() => {});
-    });
-
-    it('should prevent updating elements during activation', async () => {
-      // Start activation
-      const activationPromise = ensemble.activateEnsemble(
-        {} as any,
-        {} as any
-      );
-
-      // Try to update during activation
-      await expect(async () => {
-        ensemble.updateElement('primary-skill', { priority: 90 });
-      }).rejects.toThrow('Cannot update elements while ensemble activation is in progress');
-
-      // Wait for activation to complete
-      await activationPromise.catch(() => {});
+    it('allows concurrent scheduler invocations without shared activation state', async () => {
+      const first = jest.fn(async () => {});
+      const second = jest.fn(async () => {});
+      const results = await Promise.all([ensemble.runActivation(first), ensemble.runActivation(second)]);
+      expect(results.every(result => result.success)).toBe(true);
+      expect(first).toHaveBeenCalled();
+      expect(second).toHaveBeenCalledTimes(first.mock.calls.length);
+      expect(Object.hasOwn(ensemble, 'elementInstances')).toBe(false);
     });
 
     it('should validate context owner exists in ensemble', () => {
@@ -892,16 +887,9 @@ describe('Ensemble Element', () => {
   });
 
   describe('Activation Strategy Execution', () => {
-    let mockPortfolioManager: any;
     let mockManagers: any;
 
     beforeEach(() => {
-      // Mock PortfolioManager
-      mockPortfolioManager = {
-        getBaseDir: jest.fn().mockReturnValue('/mock/portfolio'),
-        getElement: jest.fn()
-      };
-
       // Mock element managers with proper structure.
       // Each manager needs both the generic methods (list, get) AND the
       // type-specific activation method (activateSkill, activatePersona, etc.)
@@ -987,7 +975,7 @@ describe('Ensemble Element', () => {
       });
 
       // Activate ensemble
-      const result = await allEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await allEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       // Verify all elements were activated
       expect(result.success).toBe(true);
@@ -1084,7 +1072,7 @@ describe('Ensemble Element', () => {
       });
 
       // Activate ensemble
-      const result = await seqEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await seqEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       // Verify elements activated in dependency order: A -> B -> C
       expect(result.success).toBe(true);
@@ -1161,7 +1149,7 @@ describe('Ensemble Element', () => {
       });
 
       // Activate ensemble
-      const result = await priorityEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await priorityEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       // Verify activation order: elem1 (100) -> elem3 (75) -> elem2 (50)
       expect(result.success).toBe(true);
@@ -1212,7 +1200,7 @@ describe('Ensemble Element', () => {
       });
 
       // Activate ensemble
-      const result = await conditionalEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await conditionalEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       // With actual VM evaluation:
       // - 'always' activation: always activates
@@ -1248,7 +1236,7 @@ describe('Ensemble Element', () => {
       ], metadataService);
 
       // Call activateEnsemble()
-      const result = await lazyEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await lazyEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       // Verify no elements are loaded
       expect(result.success).toBe(true);
@@ -1304,7 +1292,7 @@ describe('Ensemble Element', () => {
       });
 
       // Activate ensemble
-      const result = await mixedEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await mixedEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       // Note: Current implementation activates ALL elements regardless of activation type
       // The sequential strategy doesn't filter by activation type, it just respects dependencies
@@ -1359,7 +1347,7 @@ describe('Ensemble Element', () => {
       });
 
       // Activate ensemble
-      const result = await failureEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await failureEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       // Verify result.success is false
       expect(result.success).toBe(false);
@@ -1387,7 +1375,7 @@ describe('Ensemble Element', () => {
       }, [], metadataService);
 
       // Call activateEnsemble()
-      const result = await emptyEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await emptyEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       // Verify success: true
       expect(result.success).toBe(true);
@@ -1423,7 +1411,7 @@ describe('Ensemble Element', () => {
       mockManagers.agentManager.list.mockResolvedValue([mkElement('my-agent')]);
       mockManagers.memoryManager.list.mockResolvedValue([mkElement('my-memory')]);
 
-      const result = await multiTypeEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await multiTypeEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       expect(result.success).toBe(true);
       expect(result.activatedElements).toHaveLength(4);
@@ -1453,7 +1441,7 @@ describe('Ensemble Element', () => {
         { metadata: { name: 'my-template' }, id: 'my-template', activate: mockActivate }
       ]);
 
-      const result = await fallbackEnsemble.activateEnsemble(mockPortfolioManager, mockManagers);
+      const result = await fallbackEnsemble.runActivation(scheduleWithManagers(mockManagers));
 
       expect(result.success).toBe(true);
       expect(result.activatedElements).toContain('my-template');

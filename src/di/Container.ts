@@ -1,3 +1,4 @@
+import { withMemoryManager, type ElementManagerLookup } from '../elements/ElementManagerLookup.js';
 import { DangerZoneBlockMigrationError, reportBlockMigrationFailure } from '../storage/migration/DangerZoneBlockMigrationError.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
 import type { ActivationMetricsTracker } from '../metrics/ActivationMetricsTracker.js';
@@ -1125,7 +1126,9 @@ export class DollhouseContainer {
       ? memoryManager.activateMemory(a.name, operation.assertCurrent)
       : memoryManager.activateMemory(a.name), activeMemoryNames);
 
-    await restoreType('ensemble', (a) => ensembleManager.activateEnsemble(a.name));
+    const ensembleManagers = withMemoryManager(this.resolve<ElementManagerLookup>('ElementManagerLookup'), () => memoryManager);
+    await restoreType('ensemble', (a) => ensembleManager.restoreEnsemble(a.name));
+    await ensembleManager.rebuildRestoredReceipts(ensembleManagers);
     operation?.assertCurrent();
 
     if (restoredCount > 0 || skippedCount > 0) {
@@ -1211,6 +1214,7 @@ export class DollhouseContainer {
       this.resolve('ValidationRegistry'),
       this.resolve('ActivationMetricsTracker'),
       {
+        managerLookup: this.resolve<ElementManagerLookup>('ElementManagerLookup'),
         activationStore: this.resolve<IActivationStateStore>('ActivationStore'),
         backupService: this.resolve('BackupService'),
         policyExportService: this.resolve('PolicyExportService'),
@@ -1843,6 +1847,7 @@ export class DollhouseContainer {
       this.resolve('ValidationRegistry'),
       this.resolve('ActivationMetricsTracker'),
       {
+        managerLookup: this.resolve<ElementManagerLookup>('ElementManagerLookup'),
         activationStore: child.resolve<IActivationStateStore>('ActivationStore'),
         backupService: child.resolve('BackupService'),
         policyExportService: this.resolve('PolicyExportService'),

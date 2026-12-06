@@ -16,7 +16,7 @@ import { FileStorageLayerFactory } from '../../../src/storage/FileStorageLayerFa
 import { DatabaseStorageLayerFactory } from '../../../src/storage/DatabaseStorageLayerFactory.js';
 import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.js';
 import { ActivationMetricsTracker } from '../../../src/metrics/ActivationMetricsTracker.js';
-import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler, ElementCRUDHandler} from '../../helpers/TestElementCRUDHandler.js';
 import { ElementNotFoundError } from '../../../src/utils/ErrorHandler.js';
 import { elements } from '../../../src/database/schema/elements.js';
 import { withUserContext } from '../../../src/database/rls.js';
@@ -107,7 +107,7 @@ for (const mode of ['filesystem', 'database'] as const) {
           : new FileStorageLayerFactory(fileOperationsService, {},
             type => () => paths.getUserElementDir(type as ElementType)),
       });
-      handler = new ElementCRUDHandler(
+      handler = new TestElementCRUDHandler(
         manager,
         container.resolve('TemplateManager'),
         container.resolve('TemplateRenderer'),

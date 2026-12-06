@@ -1,3 +1,4 @@
+import { scheduleWithManagers } from '../../helpers/ensembleScheduler.js';
 /**
  * Integration tests for Ensemble activation with real components
  *
@@ -244,7 +245,7 @@ describe('Ensemble Activation Integration Tests', () => {
         personaManager
       };
 
-      const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Verify activation succeeded
       expect(result.success).toBe(true);
@@ -345,7 +346,7 @@ describe('Ensemble Activation Integration Tests', () => {
         skillManager
       };
 
-      const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Verify activation succeeded
       expect(result.success).toBe(true);
@@ -423,7 +424,7 @@ describe('Ensemble Activation Integration Tests', () => {
           skillManager
         };
 
-        const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+        const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
         expect(result.success).toBe(true);
         expect(result.activatedElements).toHaveLength(2);
@@ -472,7 +473,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       const ensemble = new Ensemble(ensembleMetadata, ensembleMetadata.elements, metadataService);
-      await ensemble.activateEnsemble(env.portfolioManager, { skillManager });
+      await ensemble.runActivation(scheduleWithManagers({skillManager}));
 
       // Both elements set the same context key
       ensemble.setContextValue('shared-key', 'value-from-skill-1', 'Conflict-Skill-1');
@@ -512,7 +513,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       const ensemble = new Ensemble(ensembleMetadata, ensembleMetadata.elements, metadataService);
-      await ensemble.activateEnsemble(env.portfolioManager, { skillManager });
+      await ensemble.runActivation(scheduleWithManagers({skillManager}));
 
       ensemble.setContextValue('shared-key', 'value-from-first', 'First-Skill');
       ensemble.setContextValue('shared-key', 'value-from-second', 'Second-Skill');
@@ -551,7 +552,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       const ensemble = new Ensemble(ensembleMetadata, ensembleMetadata.elements, metadataService);
-      await ensemble.activateEnsemble(env.portfolioManager, { skillManager });
+      await ensemble.runActivation(scheduleWithManagers({skillManager}));
 
       // Low priority sets first
       ensemble.setContextValue('priority-key', 'low-value', 'Low-Skill');
@@ -597,7 +598,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       const ensemble = new Ensemble(ensembleMetadata, ensembleMetadata.elements, metadataService);
-      await ensemble.activateEnsemble(env.portfolioManager, { skillManager });
+      await ensemble.runActivation(scheduleWithManagers({skillManager}));
 
       // Set object values that can be merged
       ensemble.setContextValue('merge-key', { a: 1, b: 2 }, 'Merge-Skill-1');
@@ -656,7 +657,7 @@ describe('Ensemble Activation Integration Tests', () => {
 
       // Should timeout with 1ms for 5 sequential activations
       await expect(
-        ensemble.activateEnsemble(env.portfolioManager, managers)
+        ensemble.runActivation(scheduleWithManagers(managers))
       ).rejects.toThrow(/timeout/i);
 
       // Verify ensemble is in error state
@@ -664,8 +665,8 @@ describe('Ensemble Activation Integration Tests', () => {
     });
   });
 
-  describe('Element instance caching across activations', () => {
-    it('should cache element instances across multiple activations', async () => {
+  describe('Independent scheduler invocations', () => {
+    it('should schedule members afresh across multiple invocations', async () => {
       // Create real skill
       const skill = new Skill(
         {
@@ -699,7 +700,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       // First activation
-      const result1 = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result1 = await ensemble.runActivation(scheduleWithManagers(managers));
       expect(result1.success).toBe(true);
       const duration1 = result1.elementResults[0].duration;
 
@@ -708,7 +709,7 @@ describe('Ensemble Activation Integration Tests', () => {
       expect(ensemble.status).toBe(ElementStatus.INACTIVE);
 
       // Second activation - should use cached instance (potentially faster)
-      const result2 = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result2 = await ensemble.runActivation(scheduleWithManagers(managers));
       expect(result2.success).toBe(true);
       const duration2 = result2.elementResults[0].duration;
 
@@ -724,10 +725,10 @@ describe('Ensemble Activation Integration Tests', () => {
       expect(result2.success).toBe(true);
 
       // Test cache clearing
-      ensemble.clearInstanceCache();
+      expect(Object.hasOwn(ensemble, 'elementInstances')).toBe(false);
 
       // Third activation after cache clear
-      const result3 = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result3 = await ensemble.runActivation(scheduleWithManagers(managers));
       expect(result3.success).toBe(true);
     });
   });
@@ -791,7 +792,7 @@ describe('Ensemble Activation Integration Tests', () => {
         personaManager
       };
 
-      const result = await loaded.activateEnsemble(env.portfolioManager, managers);
+      const result = await loaded.runActivation(scheduleWithManagers(managers));
 
       // Verify all elements active
       expect(result.success).toBe(true);
@@ -854,7 +855,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       // Attempt activation
-      const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Verify detailed error messages
       expect(result.success).toBe(false);
@@ -898,7 +899,7 @@ describe('Ensemble Activation Integration Tests', () => {
         // templateManager missing
       };
 
-      const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Should fail with helpful error
       expect(result.success).toBe(false);

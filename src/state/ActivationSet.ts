@@ -17,6 +17,17 @@ export class ActivationSet extends Set<string> {
     return super.delete(key);
   }
 
+  lifetimeOf(key: string): symbol | undefined { return this.#lifetimes.get(key); }
+
+  /** Compare and delete are one synchronous operation, shared by cleanup callers. */
+  deleteIfCurrent(key: string, expected: symbol): 'released' | 'absent' | 'superseded' {
+    const current = this.lifetimeOf(key);
+    if (current === undefined) return 'absent';
+    if (current !== expected) return 'superseded';
+    this.delete(key);
+    return 'released';
+  }
+
   override clear(): void {
     this.#lifetimes.clear();
     super.clear();

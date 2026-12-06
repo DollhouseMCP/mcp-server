@@ -30,7 +30,7 @@ import { Memory } from '../../../src/elements/memories/Memory.js';
 import type { TenantMemoryIndexDependencies } from '../../../src/portfolio/TenantMemoryIndexView.js';
 import { bindTenantMemoryIndexView } from '../../../src/portfolio/TenantMemoryIndexView.js';
 import { EnhancedIndexHandler } from '../../../src/handlers/EnhancedIndexHandler.js';
-import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler} from '../../helpers/TestElementCRUDHandler.js';
 import { MCPAQLHandler, type HandlerRegistry } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import { Gatekeeper } from '../../../src/handlers/mcp-aql/Gatekeeper.js';
 import { PermissionLevel } from '../../../src/handlers/mcp-aql/GatekeeperTypes.js';
@@ -90,7 +90,7 @@ function indexAql(f:Awaited<ReturnType<typeof fixture>>,enhanced:EnhancedIndexHa
   for (const name of ['SkillManager', 'AgentManager', 'EnsembleManager', 'PersonaManager']) {
     jest.spyOn(c.resolve<any>(name), 'getActiveReferenceReport').mockResolvedValue({items:[],failures:[],complete:true});
   }
-  const elementCRUD=new ElementCRUDHandler(c.resolve('SkillManager'),c.resolve('TemplateManager'),c.resolve('TemplateRenderer'),
+  const elementCRUD=new TestElementCRUDHandler(c.resolve('SkillManager'),c.resolve('TemplateManager'),c.resolve('TemplateRenderer'),
     c.resolve('AgentManager'),undefined,c.resolve('EnsembleManager'),c.resolve('PersonaManager'),f.deps.portfolioManager,
     c.resolve('InitializationService'),c.resolve('PersonaIndicatorService'),c.resolve('FileOperationsService'),
     c.resolve('ElementQueryService'),c.resolve('ValidationRegistry'),new ActivationMetricsTracker(() => 'local-user'), {

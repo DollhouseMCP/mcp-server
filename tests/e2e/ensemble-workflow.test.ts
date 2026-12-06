@@ -17,7 +17,7 @@
 import { ActivationMetricsTracker } from '../../src/metrics/ActivationMetricsTracker.js';
 import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from '@jest/globals';
 import { createIntegrationContainer, IntegrationContainer } from '../helpers/integration-container.js';
-import { ElementCRUDHandler } from '../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler, ElementCRUDHandler} from '../helpers/TestElementCRUDHandler.js';
 import { PersonaManager } from '../../src/persona/PersonaManager.js';
 import { SkillManager } from '../../src/elements/skills/index.js';
 import { TemplateManager } from '../../src/elements/templates/TemplateManager.js';
@@ -75,7 +75,7 @@ describe('Ensemble Workflow E2E Tests', () => {
     const elementQueryService = integrationContext.container.resolve('ElementQueryService');
     const validationRegistry = integrationContext.container.resolve('ValidationRegistry');
 
-    elementCrudHandler = new ElementCRUDHandler(
+    elementCrudHandler = new TestElementCRUDHandler(
       skillManager,
       templateManager,
       templateRenderer,

@@ -7,27 +7,14 @@
 
 import { ActivationLookupError } from './ActivationLookupError.js';
 import { EnsembleManager } from '../../elements/ensembles/EnsembleManager.js';
-import { SkillManager } from '../../elements/skills/index.js';
-import { TemplateManager } from '../../elements/templates/TemplateManager.js';
-import { AgentManager } from '../../elements/agents/AgentManager.js';
-import { MemoryManager } from '../../elements/memories/MemoryManager.js';
-import { PersonaManager } from '../../persona/PersonaManager.js';
-import { PortfolioManager } from '../../portfolio/PortfolioManager.js';
 import { BaseActivationStrategy } from './BaseActivationStrategy.js';
 import { ElementActivationStrategy, MCPResponse } from './ElementActivationStrategy.js';
-import type { Ensemble } from '../../elements/ensembles/Ensemble.js';
-import type { ElementManagers, EnsembleElement } from '../../elements/ensembles/types.js';
-import { logger } from '../../utils/logger.js';
+import type { ElementManagerLookup } from '../../elements/ElementManagerLookup.js';
 
 export class EnsembleActivationStrategy extends BaseActivationStrategy implements ElementActivationStrategy {
   constructor(
     private readonly ensembleManager: EnsembleManager,
-    private readonly portfolioManager: PortfolioManager,
-    private readonly skillManager: SkillManager,
-    private readonly templateManager: TemplateManager,
-    private readonly agentManager: AgentManager,
-    private readonly memoryManager: MemoryManager,
-    private readonly personaManager: PersonaManager
+    private readonly managerLookup: ElementManagerLookup
   ) {
     super();
   }
@@ -38,17 +25,18 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
    */
   async activate(name: string): Promise<MCPResponse> {
     // Activate via manager (which handles name tracking)
-    const activationResult = await this.ensembleManager.activateEnsemble(name);
-
-    if (!activationResult.success) {
-      return this.createErrorResponse(`❌ Ensemble '${name}' not found`);
-    }
-
-    const ensemble = activationResult.ensemble!;
-
-    // Activate the ensemble with all managers (orchestration)
+    const activationResult = await this.ensembleManager.activateEnsemble(name, this.getManagers());
     try {
-      const result = await ensemble.activateEnsemble(this.portfolioManager, this.getManagers());
+      if (activationResult.orchestrationError) throw activationResult.orchestrationError;
+
+      if (!activationResult.success) {
+        return this.createErrorResponse(activationResult.ensemble
+          ? `❌ ${activationResult.message}` : `❌ Ensemble '${name}' not found`);
+      }
+
+      const ensemble = activationResult.ensemble!;
+
+      const result = activationResult.activation!;
 
       const statusEmoji = result.success ? '✅' : '⚠️';
       const details = [
@@ -102,7 +90,8 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
       return {
         content: [{
           type: "text",
-          text: `❌ Failed to activate ensemble: ${activationError instanceof Error ? activationError.message : 'Unknown error'}`
+          text: [`❌ Failed to activate ensemble: ${activationError instanceof Error ? activationError.message : 'Unknown error'}`,
+            ...activationResult.notices ?? []].join('\n')
         }]
       };
     }
@@ -117,78 +106,21 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
    */
   async deactivate(name: string): Promise<MCPResponse> {
     // Deactivate via manager (which handles name tracking)
-    const deactivationResult = await this.ensembleManager.deactivateEnsemble(name);
+    const deactivationResult = await this.ensembleManager.deactivateEnsemble(name, this.getManagers());
 
+    if (deactivationResult.incomplete) {
+      return this.createErrorResponse(`⚠️ ${deactivationResult.message}`);
+    }
     if (!deactivationResult.success) {
       if (deactivationResult.lookupFailed) throw new ActivationLookupError(deactivationResult.message);
       this.throwNotFoundError(name, 'Ensemble');
     }
 
-    if (deactivationResult.ensemble) {
-      await this.deactivateMembers(deactivationResult.ensemble);
-    }
-
-    return this.createSuccessResponse(deactivationResult.ensemble
-      ? `✅ Ensemble '${name}' deactivated` : deactivationResult.message);
+    return this.createSuccessResponse(deactivationResult.ensemble ? `✅ ${deactivationResult.message}` : deactivationResult.message);
   }
 
-  private getManagers(): ElementManagers {
-    return {
-      skillManager: this.skillManager,
-      templateManager: this.templateManager,
-      agentManager: this.agentManager,
-      memoryManager: this.memoryManager,
-      personaManager: this.personaManager,
-      ensembleManager: this.ensembleManager
-    };
-  }
-
-  private async deactivateMembers(ensemble: Ensemble): Promise<void> {
-    const deactivationPromises = (ensemble.metadata.elements || []).map((element) =>
-      this.deactivateMember(element)
-    );
-    await Promise.all(deactivationPromises);
-  }
-
-  private async deactivateMember(element: EnsembleElement): Promise<void> {
-    const normalizedType = element.element_type.toLowerCase();
-
-    switch (normalizedType) {
-      case 'skill':
-      case 'skills':
-        await this.skillManager.deactivateSkill(element.element_name);
-        return;
-      case 'persona':
-      case 'personas': {
-        await this.personaManager.findPersonaAsync(element.element_name);
-        const result = this.personaManager.deactivatePersona(element.element_name);
-        if (!result.success) {
-          // The ensemble is already inactive. Let the handler finish persistence
-          // and policy invalidation even when a member has disappeared.
-          logger.warn('Persona member deactivation failed; continuing ensemble deactivation', {
-            memberName: element.element_name,
-            message: result.message,
-          });
-        }
-        return;
-      }
-      case 'agent':
-      case 'agents':
-        await this.agentManager.deactivateAgent(element.element_name);
-        return;
-      case 'memory':
-      case 'memories':
-        await this.memoryManager.deactivateMemory(element.element_name);
-        return;
-      case 'ensemble':
-      case 'ensembles':
-        await this.ensembleManager.deactivateEnsemble(element.element_name);
-        return;
-      case 'template':
-      case 'templates':
-      default:
-        return;
-    }
+  private getManagers(): ElementManagerLookup {
+    return this.managerLookup;
   }
 
   /**
