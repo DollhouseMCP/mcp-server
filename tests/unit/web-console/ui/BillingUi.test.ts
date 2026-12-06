@@ -429,6 +429,36 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('[data-billing-plan="pro"]')?.textContent).toContain('Current plan');
   });
 
+  it('shows the countdown banner for a no-card reverse trial and still starts Pro checkout mid-trial', async () => {
+    const navigateTo = jest.fn();
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        effectiveTier: 'pro',
+        trial: { active: true, endsAt: '2026-12-17T00:00:00.000Z' },
+        subscriptionStatus: null,
+        modules: [
+          { module: 'dollhouse', status: 'trialing', sourceType: 'trial', grantedTier: 'pro', activeUntil: '2026-12-17T00:00:00.000Z', graceUntil: null },
+          { module: 'gateway', status: 'trialing', sourceType: 'trial', grantedTier: 'pro', activeUntil: '2026-12-17T00:00:00.000Z', graceUntil: null },
+          { module: 'adapters', status: 'inactive', sourceType: 'free', grantedTier: 'free', activeUntil: null, graceUntil: null },
+        ],
+      }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn(), navigateTo, now: () => Date.parse('2026-12-10T00:00:00.000Z') });
+
+    expect(panel.querySelector('#billing-trial-banner')?.textContent).toContain('Your trial ends in 7 days (Dec 17, 2026).');
+    expect(panel.querySelector('[data-billing-module="dollhouse"]')?.textContent).toContain('Free trial');
+    const upgrade = panel.querySelector<HTMLButtonElement>('[data-checkout-plan="pro"]')!;
+    expect(upgrade.disabled).toBe(false);
+
+    post.mockResolvedValueOnce({ status: 200, body: { url: 'https://checkout.stripe.com/c/pay/cs_trial', sessionId: 'cs_trial' } });
+    upgrade.click();
+    await flushMicrotasks();
+    expect(post).toHaveBeenCalledWith('/me/billing/checkout', expect.objectContaining({ body: expect.objectContaining({ plan: 'pro' }) }));
+    expect(navigateTo).toHaveBeenCalledWith('https://checkout.stripe.com/c/pay/cs_trial');
+  });
+
   it('starts checkout and billing portal sessions and rejects unsafe redirect URLs', async () => {
     const navigateTo = jest.fn();
     const toast = jest.fn();
