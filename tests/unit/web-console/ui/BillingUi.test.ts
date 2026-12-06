@@ -223,6 +223,39 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('#billing-gatekeeper-note')?.textContent).toContain('unlimited');
   });
 
+  it('hides the 0 / 0 AI Supervision Credits bar and over-limit policy form when the plan has no credits', async () => {
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        effectiveTier: 'free',
+        limits: { maxElements: 50, maxStorageBytes: 52_428_800, maxSessions: 2, retentionDays: 7, supervisionCreditsMonthly: 0 },
+        usage: { elements: 1, storageBytes: 1024, sessions: 1, supervisionCreditsUsed: 0, supervisionCreditsPeriodStart: null, supervisionCreditsPeriodEnd: null },
+      }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn() });
+
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')).toBeNull();
+    expect(panel.querySelector('#billing-policy-form')).toBeNull();
+    expect(panel.textContent).not.toContain('0 / 0 credits');
+    expect(panel.textContent).not.toContain('Supervision Over-Limit Policy');
+    // Other quotas, the Gatekeeper note, and promo redemption stay.
+    expect(panel.querySelector('[data-quota="elements"]')).not.toBeNull();
+    expect(panel.querySelector('#billing-gatekeeper-note')).not.toBeNull();
+    expect(panel.querySelector('#billing-promo-form')).not.toBeNull();
+  });
+
+  it('still shows the credits bar and policy form when credits are granted or were used this period', async () => {
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({ limits: { maxElements: 50, maxStorageBytes: 52_428_800, maxSessions: 2, retentionDays: 7, supervisionCreditsMonthly: 0 }, usage: { supervisionCreditsUsed: 12 } }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn() });
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')).not.toBeNull();
+    expect(panel.querySelector('#billing-policy-form')).not.toBeNull();
+  });
+
   it('hides the trial countdown banner when trial.active is false', async () => {
     get.mockResolvedValueOnce({
       status: 200,

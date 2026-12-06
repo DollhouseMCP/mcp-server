@@ -31,7 +31,7 @@ import type {
 } from '../platform/ConsolePlatformTypes.js';
 import { CONSOLE_CAPABILITIES } from '../platform/ConsolePlatformTypes.js';
 import { capabilitiesForRoles } from '../modules/account-admin/AccountAdminRoleAuthority.js';
-import { normalizeConsoleReturnPath } from '../platform/ConsoleReturnPaths.js';
+import { DEFAULT_CONSOLE_RETURN_PATH, normalizeConsoleReturnPath } from '../platform/ConsoleReturnPaths.js';
 import type { IConsoleOAuthClient } from './IConsoleOAuthClient.js';
 
 const LOGIN_TRANSACTION_TTL_MS = 10 * 60 * 1000;
@@ -247,7 +247,7 @@ class ConsoleBffAuthService {
       return failedCallback();
     }
 
-    let redirectTo = transaction.returnTo ?? '/';
+    let redirectTo = transaction.returnTo ?? DEFAULT_CONSOLE_RETURN_PATH;
     const cookies: ConsoleCookieDirective[] = [
       { operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE },
     ];
@@ -478,7 +478,7 @@ class ConsoleBffAuthService {
     });
     return {
       status: 302,
-      redirectTo: transaction.returnTo ?? '/',
+      redirectTo: transaction.returnTo ?? DEFAULT_CONSOLE_RETURN_PATH,
       cookies: [{ operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE }],
     };
   }
@@ -587,7 +587,7 @@ class ConsoleBffAuthService {
     logConsoleAuthEvent('OPERATION_COMPLETED', 'LOW', 'Console re-auth completed', { userId: authentication.userId });
     return {
       status: 302,
-      redirectTo: transaction.returnTo ?? '/',
+      redirectTo: transaction.returnTo ?? DEFAULT_CONSOLE_RETURN_PATH,
       cookies: [{ operation: 'clear', name: CONSOLE_LOGIN_STATE_COOKIE }],
     };
   }
