@@ -120,6 +120,7 @@ const TIER_LABELS = Object.freeze({
 const STATUS_LABELS = Object.freeze({
   active: 'Active',
   trialing: 'Trialing',
+  past_due: 'Past Due',
   grace: 'Grace (Read/Export)',
   expired: 'Expired',
   inactive: 'Inactive',
@@ -395,6 +396,22 @@ function renderTrialBanner(billing, nowMs) {
     </div>`;
 }
 
+function isPastDue(billing) {
+  return billing?.subscriptionStatus === 'past_due';
+}
+
+// A failed renewal keeps paid access while Stripe retries the card; ask the user
+// to fix the payment method before the retries run out.
+function renderPastDueBanner(billing) {
+  if (!isPastDue(billing)) return '';
+  const portalAvailable = billing.portalAvailable === true;
+  return `
+    <div class="billing-banner billing-banner--past-due" id="billing-past-due-banner" role="alert">
+      <p><strong>Payment failed:</strong> We could not charge your payment method for your latest renewal. Your plan stays active while we retry, but if the payment is not fixed your subscription will be canceled and your account will become read-only.</p>
+      <button class="btn btn-primary" id="billing-past-due-portal-btn" type="button"${portalAvailable ? '' : ' disabled'}>Update payment method</button>
+    </div>`;
+}
+
 function renderCheckoutBanner(checkoutParam) {
   if (checkoutParam === 'success') {
     return `
@@ -421,9 +438,13 @@ function renderModuleCards(billing) {
       </div>
       <div class="billing-modules-grid">
         ${modules.map(mod => {
-          const safeStatus = ['active', 'trialing', 'grace', 'expired', 'inactive'].includes(mod.status)
+          let safeStatus = ['active', 'trialing', 'grace', 'expired', 'inactive'].includes(mod.status)
             ? mod.status
             : 'inactive';
+          // Module status stays 'active' during dunning; the badge shows the payment problem.
+          if (safeStatus === 'active' && mod.sourceType === 'subscription' && isPastDue(billing)) {
+            safeStatus = 'past_due';
+          }
           return `
             <article class="billing-module-card" data-billing-module="${escapeHtml(mod.id)}" data-module-status="${escapeHtml(safeStatus)}">
               <div class="billing-module-head">
@@ -751,6 +772,7 @@ export async function init(panelEl, deps = {}) {
           </div>
         </header>
         ${renderCheckoutBanner(state.checkoutParam)}
+        ${renderPastDueBanner(state.billing)}
         ${state.loadError ? `<div class="billing-banner billing-banner--error" id="billing-load-error" role="alert"><p>${escapeHtml(state.loadError)}</p></div>` : ''}
         ${billing ? `
           ${renderTrialBanner(billing, now())}
@@ -771,6 +793,9 @@ export async function init(panelEl, deps = {}) {
     });
 
     panelEl.querySelector('#billing-portal-btn')?.addEventListener('click', () => {
+      void openBillingPortal();
+    });
+    panelEl.querySelector('#billing-past-due-portal-btn')?.addEventListener('click', () => {
       void openBillingPortal();
     });
 
@@ -873,8 +898,8 @@ export async function init(panelEl, deps = {}) {
   }
 
   async function openBillingPortal() {
-    const btn = panelEl.querySelector('#billing-portal-btn');
-    if (btn) btn.disabled = true;
+    const btns = panelEl.querySelectorAll('#billing-portal-btn, #billing-past-due-portal-btn');
+    btns.forEach(btn => { btn.disabled = true; });
     const base = safeReturnBasePath();
     try {
       const res = await post('/me/billing/portal', {
@@ -895,7 +920,7 @@ export async function init(panelEl, deps = {}) {
       toast(msg, 'error');
       setFeedback('billing-checkout-feedback', msg, 'error');
     } finally {
-      if (btn) btn.disabled = state.billing?.portalAvailable !== true;
+      btns.forEach(btn => { btn.disabled = state.billing?.portalAvailable !== true; });
     }
   }
 

@@ -411,10 +411,12 @@ export class BillingService {
   }
 
   private async buildSnapshotForUser(userId: string, now: Date): Promise<BillingSnapshotDto> {
-    const [snapshot, customer, usage] = await Promise.all([
+    const [snapshot, customer, usage, liveSubscription] = await Promise.all([
       this.resolveSnapshotForUser(userId, now),
       this.options.store.getCustomerByUserId(userId),
       this.collectUsage(userId, now),
+      // Display-only (past_due banner). Never let it fail the billing page.
+      this.options.store.findLiveSubscriptionByUserId(userId).catch(() => null),
     ]);
     const stripeConfigured = this.options.stripe !== null;
     const checkoutAvailable = stripeConfigured && this.options.priceCatalog.entries.length > 0;
@@ -424,6 +426,7 @@ export class BillingService {
       usage,
       portalAvailable,
       checkoutAvailable,
+      subscriptionStatus: liveSubscription?.status ?? null,
     });
   }
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { deriveSnapshot, catalogDigest, DETERMINISTIC_GATEKEEPER, LocalEntitlements, principalKey,
+import { deriveSnapshot, catalogDigest, isLiveSubscriptionStatus, LIVE_SUBSCRIPTION_STATUSES, DETERMINISTIC_GATEKEEPER, LocalEntitlements, principalKey,
   type PlanCatalog, type Grant, type Snapshot } from '../../../src/billing/model.js';
 import { createEntitlementReader, EntitlementReader, type EntitlementStore } from '../../../src/billing/EntitlementReader.js';
 import { generatePromoCode, hashPromoCode, normalizePromoCode } from '../../../src/billing/PostgresBilling.js';
@@ -80,6 +80,14 @@ describe('standalone entitlement derivation', () => {
     const forbidden=jest.fn<()=>EntitlementStore>(()=>{throw new Error('No DB in local mode');});
     expect(createEntitlementReader('file',forbidden).read(p)).toMatchObject({status:'local',limits:'unlimited'});
     expect(forbidden).not.toHaveBeenCalled();
+  });
+});
+
+describe('live subscription statuses (dunning)', () => {
+  it('treats active, trialing and past_due as live and everything else as not live', () => {
+    expect([...LIVE_SUBSCRIPTION_STATUSES]).toEqual(['active', 'trialing', 'past_due']);
+    for (const status of ['active', 'trialing', 'past_due']) expect(isLiveSubscriptionStatus(status)).toBe(true);
+    for (const status of ['canceled', 'unpaid', 'incomplete', 'incomplete_expired', 'paused']) expect(isLiveSubscriptionStatus(status)).toBe(false);
   });
 });
 

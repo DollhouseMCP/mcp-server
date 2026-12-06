@@ -5,7 +5,7 @@ import type { DatabaseInstance } from '../database/connection.js';
 import type { DrizzleTx } from '../database/db-utils.js';
 import { billingCustomers, subscriptions, subscriptionItems } from '../database/schema/billing.js';
 import { lockBillingPrincipal, principalWhere } from './PostgresBilling.js';
-import type { Principal, Module, Tier } from './model.js';
+import { isLiveSubscriptionStatus, type Principal, type Module, type Tier } from './model.js';
 
 interface SubscriptionInput {
   stripeSubscriptionId: string;
@@ -26,9 +26,11 @@ export interface VerifiedSubscriptionSnapshot {
 }
 
 function inactiveBoundary(old: typeof subscriptions.$inferSelect | undefined, status: string, fetchedAt: Date): Date | null {
-  if (['active', 'trialing'].includes(status)) return null;
-  if (old?.inactiveSince) return old.inactiveSince;
-  return old && ['active', 'trialing'].includes(old.status) ? fetchedAt : null;
+  if (isLiveSubscriptionStatus(status)) return null;
+  // Leaving the live set (active/trialing/past_due) anchors read-only grace now. This also
+  // re-anchors rows that an older build stamped on entering past_due.
+  if (old && isLiveSubscriptionStatus(old.status)) return fetchedAt;
+  return old?.inactiveSince ?? null;
 }
 
 /** #3380 must re-fetch from Stripe BEFORE calling this trusted system-only writer.

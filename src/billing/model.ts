@@ -28,6 +28,18 @@ export interface Snapshot extends Limits {
 export const DETERMINISTIC_GATEKEEPER = Object.freeze({ required: true, unlimited: true, credits: 0 });
 const DAY = 86_400_000;
 
+/**
+ * Stripe subscription statuses that keep paid entitlements live. `past_due` is
+ * included on purpose: a failed renewal enters Stripe Smart Retries (dunning)
+ * and the subscriber must keep access while it runs. Read-only grace starts
+ * only when Stripe moves the subscription to canceled / unpaid /
+ * incomplete_expired. Access stays bounded by the Stripe `currentPeriodEnd`.
+ */
+export const LIVE_SUBSCRIPTION_STATUSES = ['active', 'trialing', 'past_due'] as const;
+export function isLiveSubscriptionStatus(status: string): boolean {
+  return (LIVE_SUBSCRIPTION_STATUSES as readonly string[]).includes(status);
+}
+
 export function principalKey(principal: Principal): string {
   const { userId, orgId } = principal;
   if (Boolean(userId) === Boolean(orgId)) throw new Error('Exactly one billing principal is required');

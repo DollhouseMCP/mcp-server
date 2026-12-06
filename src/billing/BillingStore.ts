@@ -21,10 +21,10 @@ import {
 } from './PostgresBilling.js';
 import { syncSubscriptionWithTx, type VerifiedSubscriptionSnapshot } from './SubscriptionSync.js';
 import { applyBillingEvent } from './WebhookLedger.js';
-import type { Module, PlanCatalog, Principal, Snapshot, Tier } from './model.js';
+import { LIVE_SUBSCRIPTION_STATUSES, type Module, type PlanCatalog, type Principal, type Snapshot, type Tier } from './model.js';
 import { appendSecurityAuditEventWithTx } from '../security/auditSink.js';
 
-export const LIVE_CHECKOUT_BLOCKING_STATUSES = ['active', 'trialing', 'past_due'] as const;
+export const LIVE_CHECKOUT_BLOCKING_STATUSES = LIVE_SUBSCRIPTION_STATUSES;
 
 export interface BillingSubscriptionSummary {
   readonly stripeSubscriptionId: string;
