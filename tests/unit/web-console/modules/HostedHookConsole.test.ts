@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { logger } from '../../../../src/utils/logger.js';
 import { hostedHookFixture } from '../../../helpers/hostedHookFixture.js';
 import { createHookConsoleModule } from '../../../../src/web-console/modules/hooks/HookConsoleModule.js';
 import { createHostedHookRouter } from '../../../../src/web-console/modules/hooks/HostedHookRouter.js';
@@ -55,5 +56,23 @@ describe('hosted hook credentials cross the Console cookie/CSRF boundary only', 
     const other = await f.connect(randomUUID(), 'codex');
     const r = await request(app).post('/api/v1/me/hooks').set(headers()).send({ hostPlatform: 'codex', pinnedSessionId: other });
     expect(r.status).toBe(400); expect(r.body.code).toBe('invalid_pin');
+  });
+  it('logs an allowlisted failure summary without the error message or request data', async () => {
+    const log = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    const error = Object.assign(new Error('query details include a private token'), { code: '42P01' });
+    jest.spyOn(f.store, 'issue').mockRejectedValueOnce(error);
+
+    const failed = await request(app).post('/api/v1/me/hooks').set(headers()).send({
+      hostPlatform: 'codex',
+      zeroSessionPolicy: 'baseline',
+      baselineElements: [{ type: 'skills', name: 'private baseline name' }],
+    });
+
+    expect(failed.status).toBe(503);
+    expect(failed.body).toEqual({ code: 'hook_management_unavailable' });
+    expect(log).toHaveBeenCalledWith('Local Hooks management failed', {
+      action: 'mint', errorName: 'Error', errorCode: '42P01',
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/private (?:token|baseline name)/);
   });
 });
