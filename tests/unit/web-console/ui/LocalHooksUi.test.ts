@@ -4,6 +4,7 @@ import { JSDOM } from 'jsdom';
 import { randomUUID } from 'node:crypto';
 const get = jest.fn<(...args: any[]) => Promise<any>>(), post = jest.fn<(...args: any[]) => Promise<any>>();
 const patch = jest.fn<(...args: any[]) => Promise<any>>(), del = jest.fn<(...args: any[]) => Promise<any>>();
+const writeClipboard = jest.fn<(_value: string) => Promise<void>>();
 jest.unstable_mockModule('../../../../src/web-console/ui/api', () => ({ get, post, patch, del }));
 let dom: JSDOM, ui: typeof import('../../../../src/web-console/ui/local-hooks.js');
 const credential = { id: randomUUID(), installationId: randomUUID(), hostPlatform: 'claude_code', bindingMode: 'host-strictest-union', pinnedSessionId: null,
@@ -13,14 +14,32 @@ beforeAll(async () => {
   dom = new JSDOM('<!doctype html><body><main></main></body>', { url: 'https://hooks.example.test/ui/' });
   Object.defineProperties(globalThis, { document: { configurable: true, value: dom.window.document }, navigator: { configurable: true, value: dom.window.navigator },
     location: { configurable: true, value: dom.window.location }, FormData: { configurable: true, value: dom.window.FormData } });
+  Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: writeClipboard } });
   ui = await import(new URL('../../../../src/web-console/ui/local-hooks.js', import.meta.url).href);
 });
 beforeEach(() => {
-  document.body.innerHTML = '<main></main>'; jest.clearAllMocks();
+  document.body.innerHTML = '<main></main>'; jest.resetAllMocks();
   get.mockImplementation(async path => ({ status: 200, body: path.endsWith('decisions') ? { decisions: [] } : path.endsWith('sessions') ? { sessions: [] } : { installations: [credential] } }));
   post.mockResolvedValue({ status: 201, body: { credential, token: profile.token, profile } });
+  writeClipboard.mockResolvedValue(undefined);
 });
 afterAll(() => { dom.window.close(); for (const key of ['document', 'navigator', 'location', 'FormData']) Reflect.deleteProperty(globalThis, key); });
+
+async function render() {
+  const root = document.querySelector('main')!;
+  await ui.initLocalHooks(root);
+  return root;
+}
+
+async function submit(root: HTMLElement) {
+  root.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+  await settle();
+}
+
+function settle() {
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
 describe('Connect Local Hooks private owner workflow', () => {
   it('generates a token-free one-command installer and refuses another origin or plaintext remote target', () => {
     const command = ui.hookInstallerCommand(profile, 'claude_code', 'https://hooks.example.test');
@@ -28,34 +47,75 @@ describe('Connect Local Hooks private owner workflow', () => {
     expect(() => ui.hookInstallerCommand({ ...profile, endpoint: 'http://hooks.example.test/hooks/v1/evaluate' }, 'codex', 'http://hooks.example.test')).toThrow();
     expect(() => ui.hookInstallerCommand(profile, 'codex', 'https://other.test')).toThrow();
   });
-  it('shows a token only after explicit mint; native settings require a second explicit reveal; dismiss removes the secret', async () => {
-    const root = document.querySelector('main')!; await ui.initLocalHooks(root);
-    expect(root.querySelector('.connect-hooks-form .connect-hooks-grid')).not.toBeNull();
-    expect(root.querySelectorAll('.connect-hooks-check')).toHaveLength(2);
+  it('presents a three-step quick start and submits the defaults with advanced options collapsed', async () => {
+    const root = await render();
+    const steps = root.querySelectorAll('ol.connect-hooks-steps li');
+    expect([...steps].map(step => step.querySelector('strong')?.textContent)).toEqual([
+      'Pick your AI tool.', 'Generate a one-time setup token & install command', 'Run the command in your terminal',
+    ]);
+    expect(root.querySelector('.connect-hooks-head')?.textContent).toContain('free and unlimited on every plan');
+    const advanced = root.querySelector<HTMLDetailsElement>('details.connect-hooks-advanced')!;
+    expect(advanced.open).toBe(false);
+    expect(advanced.querySelector('summary')?.textContent).toBe('Advanced options (recommended defaults active)');
+    expect(advanced.querySelectorAll('.connect-hooks-hint')).toHaveLength(6);
+    expect(advanced.querySelector<HTMLInputElement>('[name="days"]')).toMatchObject({ value: '30', min: '1', max: '90' });
+    expect(advanced.querySelector<HTMLInputElement>('[name="highRisk"]')?.checked).toBe(false);
+    expect(root.querySelector('.connect-hooks-primary select[name="hostPlatform"]')).not.toBeNull();
+    expect(root.querySelector('.connect-hooks-primary button[type="submit"]')?.textContent).toBe('Generate Setup Token & Command');
+    expect(root.querySelector('#connect-hooks-setup-note')?.textContent).toContain('Nothing is installed automatically.');
+    expect(root.querySelector('.connect-hooks-privacy')).toBeNull();
+    expect(root.querySelector('[style], [onclick]')).toBeNull();
     expect(root.querySelector('[data-hook-row]')?.classList.contains('connect-hooks-row')).toBe(true);
+    expect(post).not.toHaveBeenCalled();
+
+    await submit(root);
+    expect(post).toHaveBeenCalledWith('/me/hooks', {
+      body: { hostPlatform: 'claude_code', expiresInDays: 30, bindingMode: 'host-strictest-union',
+        zeroSessionPolicy: 'unavailable', baselineElements: [] },
+    });
+    expect(root.querySelector('.connect-hooks-command')?.textContent).not.toContain('--high-risk-only');
+    expect(advanced.open).toBe(false);
+  });
+  it('shows a token only after explicit mint, gates native settings on reveal, and removes the secret on dismiss', async () => {
+    const root = await render();
+    const secret = root.querySelector<HTMLElement>('[data-hook-secret]')!;
+    expect(secret.hidden).toBe(true);
     expect(root.textContent).not.toContain(profile.token);
-    root.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(post).toHaveBeenCalledWith(
-      '/me/hooks',
-      expect.objectContaining({ body: expect.objectContaining({ hostPlatform: 'claude_code', zeroSessionPolicy: 'unavailable' }) }),
-    );
-    expect(root.querySelector<HTMLInputElement>('input[aria-label="New one-time Hook Token"]')!.value).toBe(profile.token);
+    await submit(root);
+
+    const token = root.querySelector<HTMLInputElement>('input[aria-label="New one-time Hook Token"]')!;
+    expect(token).toMatchObject({ type: 'password', readOnly: true, autocomplete: 'off', value: profile.token });
+    const command = root.querySelector('.connect-hooks-command')?.textContent;
+    expect(command).not.toContain(profile.token);
+    expect(secret.querySelector('.connect-hooks-privacy')?.textContent).toContain('Shell wrappers remove file contents');
     expect(root.querySelector('pre')).toBeNull();
+    expect(secret.textContent).not.toContain(profile.token);
     const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('button'));
+    expect(writeClipboard).not.toHaveBeenCalled();
+    buttons.find(button => button.textContent === 'Copy install command')!.click();
+    expect(writeClipboard).toHaveBeenCalledWith(command);
     buttons.find(b => b.textContent!.startsWith('Show native'))!.click();
     expect(root.querySelector('pre')!.textContent).toContain('"onFailure": "block"');
+    expect(root.querySelector('pre')!.textContent).toContain(profile.token);
     buttons.find(b => b.textContent === 'Dismiss secret')!.click();
-    expect(root.querySelector('pre')).toBeNull(); expect(root.querySelector('input[aria-label="New one-time Hook Token"]')).toBeNull();
+    expect(secret.hidden).toBe(true);
+    expect(secret.childElementCount).toBe(0);
+  });
+  it('opens advanced options when a collapsed field fails validation', async () => {
+    const root = await render();
+    const advanced = root.querySelector<HTMLDetailsElement>('details.connect-hooks-advanced')!;
+    advanced.querySelector<HTMLInputElement>('[name="days"]')!.value = '91';
+    await submit(root);
+    expect(advanced.open).toBe(true);
+    expect(post).not.toHaveBeenCalled();
   });
   it('renders plain-English option guidance, friendly host names, and toggles baseline fields with the fallback checkbox', async () => {
-    const root = document.querySelector('main')!; await ui.initLocalHooks(root);
+    const root = await render();
     const hostSelect = root.querySelector<HTMLSelectElement>('select[name="hostPlatform"]')!;
     const hostOptions = Array.from(hostSelect.options);
     expect(hostOptions.find(option => option.value === 'claude_code')?.textContent).toBe('Claude Code');
     expect(hostOptions.find(option => option.value === 'codex')?.textContent).toBe('Codex CLI');
     expect(root.querySelector('[data-hook-row] strong')?.textContent).toBe('Claude Code');
-    expect(root.querySelectorAll('.connect-hooks-form .connect-hooks-hint')).toHaveLength(7);
     expect(root.querySelectorAll('[data-hook-row] .connect-hooks-hint')).toHaveLength(2);
 
     const baselineToggle = root.querySelector<HTMLInputElement>('input[name="baseline"]')!;
@@ -71,8 +131,7 @@ describe('Connect Local Hooks private owner workflow', () => {
 
     baselineType.value = 'personas';
     baselineName.value = 'safe-coder';
-    root.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await submit(root);
     expect(post).toHaveBeenCalledWith(
       '/me/hooks',
       expect.objectContaining({
@@ -82,5 +141,85 @@ describe('Connect Local Hooks private owner workflow', () => {
         }),
       }),
     );
+
+    baselineToggle.checked = false;
+    baselineToggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    expect(baselineType.disabled).toBe(true);
+    expect(baselineName.disabled).toBe(true);
+  });
+
+  it('includes the high-risk matcher only for supported tools when selected', async () => {
+    const root = await render();
+    const host = root.querySelector<HTMLSelectElement>('[name="hostPlatform"]')!;
+    root.querySelector<HTMLInputElement>('[name="highRisk"]')!.checked = true;
+    host.value = 'codex';
+    await submit(root);
+    expect(post).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-hook-error]')?.textContent).toContain('supported by Claude Code and VS Code');
+
+    host.value = 'claude_code';
+    await submit(root);
+    expect(root.querySelector('.connect-hooks-command')?.textContent).toContain('--high-risk-only');
+  });
+
+  it.each([
+    { status: 403, body: { error: { message: 'Renew access <strong>in Billing</strong>.' }, detail: 'Lower priority' },
+      message: 'Renew access <strong>in Billing</strong>.' },
+    { status: 400, body: { detail: 'Choose a valid expiration date.', message: 'Lower priority', code: 'invalid_hook_configuration' },
+      message: 'Choose a valid expiration date.' },
+    { status: 503, body: { message: 'Try again after maintenance.', code: 'hook_management_unavailable' },
+      message: 'Try again after maintenance.' },
+    { status: 400, body: { code: 'invalid_hook_configuration' }, message: 'token expiry (1–90 days)' },
+    { status: 503, body: { code: 'hook_management_unavailable' }, message: 'Hook management is temporarily unavailable' },
+    { status: 403, body: { code: 'csrf_invalid' }, message: 'Reload the page to refresh your security token' },
+    { status: 401, body: { code: 'unauthorized' }, message: 'Sign in to the Console again' },
+    { status: 502, body: undefined, message: 'Could not generate the setup token and command (HTTP 502).' },
+  ])('shows the HTTP $status reason as text: $message', async ({ status, body, message }) => {
+    const root = await render();
+    post.mockResolvedValueOnce({ status, body });
+    await submit(root);
+    const feedback = root.querySelector('[data-hook-error]')!;
+    expect(feedback.textContent).toContain(message);
+    expect(feedback.childElementCount).toBe(0);
+    expect(root.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
+  });
+
+  it.each([
+    { reason: 'network failure', rejected: true, message: 'Failed to fetch' },
+    { reason: 'unsafe install endpoint', rejected: false, message: 'Unsafe hook setup target' },
+  ])('shows the client-side reason for $reason and advises refreshing before retrying', async ({ rejected, message }) => {
+    const root = await render();
+    if (rejected) post.mockRejectedValueOnce(new TypeError(message));
+    else post.mockResolvedValueOnce({ status: 201, body: { credential, token: profile.token,
+      profile: { ...profile, endpoint: 'https://other.test/hooks/v1/evaluate' } } });
+    await submit(root);
+    expect(root.querySelector('[data-hook-error]')?.textContent).toContain(message);
+    expect(root.querySelector('[data-hook-error]')?.textContent).toContain('Refresh installations before retrying.');
+    expect(root.querySelector<HTMLElement>('[data-hook-secret]')?.hidden).toBe(true);
+  });
+
+  it('surfaces installation action errors and clears revealed secrets on successful revoke', async () => {
+    const root = await render();
+    await submit(root);
+    const secret = root.querySelector<HTMLElement>('[data-hook-secret]')!;
+    Array.from(secret.querySelectorAll('button')).find(button => button.textContent?.startsWith('Show native'))!.click();
+    expect(secret.querySelector('pre')?.textContent).toContain(profile.token);
+
+    patch.mockResolvedValueOnce({ status: 400, body: { code: 'invalid_pin' } });
+    root.querySelector<HTMLButtonElement>('[data-hook-action="bind"]')!.click();
+    await settle();
+    expect(root.querySelector('[data-hook-error]')?.textContent).toContain('Choose an active session for this AI tool');
+
+    post.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    root.querySelector<HTMLButtonElement>('[data-hook-action="rotate"]')!.click();
+    await settle();
+    expect(root.querySelector('[data-hook-error]')?.textContent).toContain('Failed to fetch');
+
+    del.mockResolvedValueOnce({ status: 204 });
+    root.querySelector<HTMLButtonElement>('[data-hook-action="revoke"]')!.click();
+    await settle();
+    expect(root.querySelector('[data-hook-error]')?.textContent).toBe('');
+    expect(secret.hidden).toBe(true);
+    expect(secret.childElementCount).toBe(0);
   });
 });

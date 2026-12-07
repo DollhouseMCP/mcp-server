@@ -52,8 +52,8 @@ import {
 import type { ConsolePortfolioExportRateLimiter } from '../../../../src/web-console/services/rate-limit/ConsolePortfolioExportRateLimiter.js';
 import type { ConsoleCollectionFetchRateLimiter } from '../../../../src/web-console/services/rate-limit/ConsoleCollectionFetchRateLimiter.js';
 import { createHookConsoleModule } from '../../../../src/web-console/modules/hooks/HookConsoleModule.js';
-import type { HookStore } from '../../../../src/web-console/modules/hooks/HookTypes.js';
 import type { HostedHookService } from '../../../../src/web-console/modules/hooks/HostedHookService.js';
+import { FixtureHookStore } from '../../../helpers/hostedHookFixture.js';
 
 const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
 const CONSOLE_ORIGIN = 'https://console.example.test';
@@ -227,34 +227,7 @@ async function buildConsoleHarness(options: {
     });
   }
 
-  const hookStore: HookStore = {
-    list: async () => [],
-    decisions: async () => [],
-    issue: async () => ({
-      token: 'dhk_test_secret_token',
-      credential: {
-        id: '018f3d47-73ae-7f10-a0de-0742618d4fb9',
-        userId: USER_ID,
-        installationId: 'inst-1',
-        hostPlatform: 'claude_code',
-        scope: 'permission:evaluate',
-        version: 1,
-        pinnedSessionId: null,
-        bindingMode: 'host-strictest-union',
-        zeroSessionPolicy: 'unavailable',
-        baselineElements: [],
-        createdAt: NOW,
-        expiresAt: FUTURE,
-        revokedAt: null,
-        lastUsedAt: null,
-      },
-    }),
-    update: async () => null,
-    revoke: async () => true,
-    verify: async () => null,
-    audit: async () => undefined,
-    claimApprovals: async () => true,
-  };
+  const hookStore = new FixtureHookStore();
   const hookService = { presence: async () => [] } as unknown as HostedHookService;
 
   const registry = new ConsoleModuleRegistry();
@@ -278,6 +251,31 @@ async function buildConsoleHarness(options: {
     }));
   }
   registry.register(createHookConsoleModule(hookStore, hookService, 'https://hooks.example.test/hooks/v1/evaluate'));
+  const gatewayTestRoute = {
+    audience: 'self', requiredCapability: 'console:self', ownership: 'authenticated_user',
+    elevation: 'none', privacyClass: 'self_private', idempotency: 'not_applicable',
+  } as const;
+  registry.register({
+    id: 'gateway-test',
+    apiVersion: 'v1',
+    capabilities: ['console:self'],
+    routes: [
+      {
+        ...gatewayTestRoute,
+        method: 'GET',
+        path: '/api/v1/me/gateway/export',
+        entitlement: { module: 'gateway', operation: 'export' },
+        handler: () => ({ status: 200, body: { exported: true } }),
+      },
+      {
+        ...gatewayTestRoute,
+        method: 'POST',
+        path: '/api/v1/me/gateway/settings',
+        entitlement: { module: 'gateway', operation: 'write', resource: 'module_access', requirePaidModule: true },
+        handler: () => ({ status: 201, body: { created: true } }),
+      },
+    ],
+  });
   registry.register({
     id: 'adapters-test',
     apiVersion: 'v1',
@@ -548,14 +546,14 @@ describe('web-console entitlementEnforcement middleware', () => {
       ], [], NOW);
       const { app, authHeaders } = await buildConsoleHarness({ enforcer: enforcerFor(grace) });
 
-      const hookMint = await sendRequest(app, {
+      const gatewayWrite = await sendRequest(app, {
         method: 'POST',
-        path: '/api/v1/me/hooks',
+        path: '/api/v1/me/gateway/settings',
         headers: authHeaders(),
-        body: { installationId: 'inst-1' },
+        body: {},
       });
-      expect(hookMint.status).toBe(402);
-      expect(hookMint.body).toMatchObject({ error: { code: 'MODULE_IN_GRACE_READ_ONLY', module: 'gateway' } });
+      expect(gatewayWrite.status).toBe(402);
+      expect(gatewayWrite.body).toMatchObject({ error: { code: 'MODULE_IN_GRACE_READ_ONLY', module: 'gateway' } });
 
       const adapterWrite = await sendRequest(app, {
         method: 'POST',
@@ -565,8 +563,51 @@ describe('web-console entitlementEnforcement middleware', () => {
       });
       expect(adapterWrite.status).toBe(201);
 
-      const hookList = await sendRequest(app, { method: 'GET', path: '/api/v1/me/hooks', headers: authHeaders() });
-      expect(hookList.status).toBe(200);
+      const gatewayExport = await sendRequest(app, { method: 'GET', path: '/api/v1/me/gateway/export', headers: authHeaders() });
+      expect(gatewayExport.status).toBe(200);
+    });
+
+    const paidHookGrant = { modules: ['dollhouse'] } as const;
+    it.each<{ plan: string; grants: Grant[]; state: string }>([
+      { plan: 'Free Hosted', grants: [], state: 'active' },
+      { plan: 'Pro trial', grants: [makeGrant({ ...paidHookGrant, source: 'promo', reverseTrial: true })], state: 'trialing' },
+      { plan: 'paid Pro', grants: [makeGrant(paidHookGrant)], state: 'active' },
+      { plan: 'Team', grants: [makeGrant({ ...paidHookGrant, tier: 'team' })], state: 'active' },
+      { plan: 'Business', grants: [makeGrant({ ...paidHookGrant, tier: 'business' })], state: 'active' },
+      { plan: 'Enterprise', grants: [makeGrant({ ...paidHookGrant, tier: 'enterprise' })], state: 'active' },
+      { plan: 'Dollhouse grace-read-only', grants: [makeGrant({ ...paidHookGrant, endedAt: NOW })], state: 'grace' },
+    ])('allows all Local Hook operations without a billing lookup for $plan', async ({ grants, state }) => {
+      const snapshot = deriveSnapshot(CATALOG, grants, [], NOW);
+      expect(snapshot.modules).toEqual(expect.arrayContaining([
+        expect.objectContaining({ module: 'dollhouse', status: state }),
+        expect.objectContaining({ module: 'gateway', status: 'inactive' }),
+      ]));
+      const reader = readerFor(snapshot);
+      const read = jest.spyOn(reader, 'read');
+      const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true, portalUrl: PORTAL_URL });
+      const { app, authHeaders } = await buildConsoleHarness({ enforcer });
+      const path = '/api/v1/me/hooks';
+      const configuration = { hostPlatform: 'claude_code' };
+
+      const minted = await sendRequest(app, { method: 'POST', path, headers: authHeaders(), body: configuration });
+      expect(minted.status).toBe(201);
+      expect(minted.body).toMatchObject({ token: expect.stringMatching(/^dhk_/), credential: { id: expect.any(String) } });
+      const first = minted.body as { credential: { id: string }; token: string };
+      const installation = `${path}/${first.credential.id}`;
+      const rotated = await sendRequest(app, { method: 'POST', path: `${installation}/rotate`, headers: authHeaders(), body: configuration });
+      expect(rotated.status).toBe(200);
+      expect(rotated.body).toMatchObject({ token: expect.stringMatching(/^dhk_/) });
+      expect(rotated.body).not.toHaveProperty('token', first.token);
+      const updated = await sendRequest(app, {
+        method: 'PATCH', path: installation, headers: authHeaders(true), body: { ...configuration, bindingMode: 'strict-single' },
+      });
+      expect(updated.status).toBe(200);
+      expect(updated.body).toMatchObject({ credential: { bindingMode: 'strict-single' } });
+      expect(updated.body).not.toHaveProperty('token');
+      expect((await sendRequest(app, { method: 'GET', path, headers: authHeaders() })).status).toBe(200);
+      expect((await sendRequest(app, { method: 'GET', path: `${path}/decisions`, headers: authHeaders() })).status).toBe(200);
+      expect((await sendRequest(app, { method: 'DELETE', path: installation, headers: authHeaders(true) })).status).toBe(204);
+      expect(read).not.toHaveBeenCalled();
     });
 
     it('fails paid-module writes closed with 503 during a billing outage, while reads are unaffected', async () => {
