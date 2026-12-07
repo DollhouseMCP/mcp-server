@@ -351,6 +351,10 @@
   align-items: start;
 }
 
+.billing-two-col--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .billing-policy-options {
   display: grid;
   gap: 0.65rem;

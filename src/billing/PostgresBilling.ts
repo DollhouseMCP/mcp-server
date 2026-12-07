@@ -10,7 +10,7 @@ import { users } from '../database/schema/users.js';
 import { organizations, billingCustomers, subscriptions, subscriptionItems, entitlements,
   moduleEntitlements, promoRedemptions, adminComps, promoCodes } from '../database/schema/billing.js';
 import type { EntitlementStore } from './EntitlementReader.js';
-import { catalogDigest, deriveSnapshot, isLiveSubscriptionStatus, principalKey, snapshotExpired, TIERS, MODULES,
+import { catalogDigest, deriveSnapshot, isLiveSubscriptionStatus, principalKey, REVERSE_TRIAL_CAMPAIGN_TAG, snapshotExpired, TIERS, MODULES,
   type Principal, type Grant, type PlanCatalog, type ModuleSnapshot, type Snapshot, type Tier, type Module } from './model.js';
 
 export function principalWhere(table: { userId: AnyPgColumn; orgId: AnyPgColumn }, p: Principal) {
@@ -118,9 +118,12 @@ export class PostgresBilling {
         .where(eq(subscriptions.billingCustomerId, customerId));
       grants.push(...rows.flatMap(({ sub, item }) => subscriptionGrant(sub, item, this.catalog.currency, now)));
     }
-    const promos = await tx.select().from(promoRedemptions).where(principalWhere(promoRedemptions, p));
-    for (const promo of promos) grants.push({ id: promo.id, tier: promo.grantedTier as Tier, modules: promo.grantedModules as Module[],
-      source: 'promo', activeUntil: promo.grantExpiresAt, revokedAt: promo.revokedAt });
+    const promos = await tx.select({ redemption: promoRedemptions, campaignTag: promoCodes.campaignTag }).from(promoRedemptions)
+      .innerJoin(promoCodes, eq(promoCodes.id, promoRedemptions.promoCodeId))
+      .where(principalWhere(promoRedemptions, p));
+    for (const { redemption: promo, campaignTag } of promos) grants.push({ id: promo.id, tier: promo.grantedTier as Tier, modules: promo.grantedModules as Module[],
+      source: 'promo', activeUntil: promo.grantExpiresAt, revokedAt: promo.revokedAt,
+      ...(campaignTag === REVERSE_TRIAL_CAMPAIGN_TAG ? { reverseTrial: true } : {}) });
     const comps = await tx.select().from(adminComps).where(principalWhere(adminComps, p));
     for (const comp of comps) grants.push({ id: comp.id, tier: comp.tier as Tier, modules: comp.modules as Module[],
       source: 'admin_comp', activeUntil: comp.expiresAt, revokedAt: comp.revokedAt });

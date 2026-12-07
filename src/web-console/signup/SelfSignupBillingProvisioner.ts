@@ -12,13 +12,12 @@ import {
   PromoService,
 } from '../../billing/PostgresBilling.js';
 import { PromoRateLimiter } from '../../billing/PromoRateLimiter.js';
-import type { PlanCatalog, Snapshot, Tier } from '../../billing/model.js';
+import { REVERSE_TRIAL_CAMPAIGN_TAG, type PlanCatalog, type Snapshot, type Tier } from '../../billing/model.js';
 import { logger } from '../../utils/logger.js';
 import type { SelfSignupTrialConfiguration } from './SelfSignupConfiguration.js';
 import type { SignupPromoStatus } from './SignupQueryParams.js';
 
 const DAY_MS = 86_400_000;
-const REVERSE_TRIAL_CAMPAIGN_TAG = 'self_signup_reverse_trial';
 const REVERSE_TRIAL_CODE_PREFIX = 'TRIAL0';
 
 export interface BillingProvisioningInput {

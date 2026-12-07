@@ -464,6 +464,28 @@ function renderModuleCards(billing) {
     </section>`;
 }
 
+// Free and Pro carry 0 AI Supervision Credits. Showing a "0 / 0" bar for an
+// allowance the plan does not have is noise, so hide it unless credits are (or
+// were this period) actually in play. The effective limit already folds in any
+// credit grants.
+function hasSupervisionCredits(billing) {
+  const maxCredits = Math.max(0, Number(billing?.limits?.supervisionCreditsMonthly ?? 0));
+  const usedCredits = Math.max(0, Number(billing?.usage?.supervisionCreditsUsed ?? 0));
+  return maxCredits > 0 || usedCredits > 0;
+}
+
+// A metered budget (metered_cap with a positive spend cap) can still be spent
+// when included credits are 0 (e.g. after a Team -> Pro downgrade), so the user
+// must always be able to see and change it, even with no credits bar.
+function hasActiveMeteredBudget(billing) {
+  return billing?.overLimitPolicy === 'metered_cap'
+    && Math.max(0, Number(billing?.monthlySpendCapCents ?? 0)) > 0;
+}
+
+function showOverLimitPolicy(billing) {
+  return hasSupervisionCredits(billing) || hasActiveMeteredBudget(billing);
+}
+
 function renderUsageSection(billing) {
   const limits = billing?.limits || {};
   const usage = billing?.usage || {};
@@ -517,6 +539,7 @@ function renderUsageSection(billing) {
           </div>
           <p class="billing-note">History retained according to your effective plan tier.</p>
         </div>
+        ${hasSupervisionCredits(billing) ? `
         <div class="billing-quota-item" data-quota="supervisionCredits">
           <div class="billing-quota-row">
             <span class="billing-quota-label">AI Supervision Credits</span>
@@ -525,6 +548,7 @@ function renderUsageSection(billing) {
           <progress class="${progressClass(usedCredits, maxCredits)}" value="${Math.min(usedCredits, maxCredits || 1)}" max="${maxCredits || 1}" aria-label="AI supervision credits used"></progress>
           <p class="billing-note">${escapeHtml(periodText)}</p>
         </div>
+        ` : ''}
       </div>
       <div class="billing-gatekeeper-note" id="billing-gatekeeper-note">
         <strong>Deterministic Gatekeeper:</strong> Always required, unlimited, and uses <strong>0 credits</strong> regardless of plan or over-limit policy.
@@ -538,8 +562,7 @@ function renderPolicyAndPromo(billing) {
   const capDollars = (capCents / 100).toFixed(2);
   const currency = String(billing?.currency || 'usd').toUpperCase();
 
-  return `
-    <div class="billing-two-col">
+  const policyForm = showOverLimitPolicy(billing) ? `
       <form class="billing-card" id="billing-policy-form" aria-labelledby="billing-policy-heading">
         <div class="billing-card-head">
           <h3 id="billing-policy-heading">Supervision Over-Limit Policy</h3>
@@ -570,7 +593,10 @@ function renderPolicyAndPromo(billing) {
         </div>
         <div class="billing-feedback" id="billing-policy-feedback" aria-live="polite"></div>
       </form>
+      ` : '';
 
+  return `
+    <div class="billing-two-col${policyForm ? '' : ' billing-two-col--single'}">${policyForm}
       <form class="billing-card" id="billing-promo-form" aria-labelledby="billing-promo-heading">
         <div class="billing-card-head">
           <h3 id="billing-promo-heading">Redeem Promo / Event Code</h3>

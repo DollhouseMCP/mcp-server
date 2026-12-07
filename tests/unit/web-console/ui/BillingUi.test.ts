@@ -223,6 +223,67 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('#billing-gatekeeper-note')?.textContent).toContain('unlimited');
   });
 
+  it('hides the 0 / 0 AI Supervision Credits bar and over-limit policy form when the plan has no credits', async () => {
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        effectiveTier: 'free',
+        limits: { maxElements: 50, maxStorageBytes: 52_428_800, maxSessions: 2, retentionDays: 7, supervisionCreditsMonthly: 0 },
+        usage: { elements: 1, storageBytes: 1024, sessions: 1, supervisionCreditsUsed: 0, supervisionCreditsPeriodStart: null, supervisionCreditsPeriodEnd: null },
+      }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn() });
+
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')).toBeNull();
+    expect(panel.querySelector('#billing-policy-form')).toBeNull();
+    expect(panel.textContent).not.toContain('0 / 0 credits');
+    expect(panel.textContent).not.toContain('Supervision Over-Limit Policy');
+    // Other quotas, the Gatekeeper note, and promo redemption stay.
+    expect(panel.querySelector('[data-quota="elements"]')).not.toBeNull();
+    expect(panel.querySelector('#billing-gatekeeper-note')).not.toBeNull();
+    expect(panel.querySelector('#billing-promo-form')).not.toBeNull();
+  });
+
+  it('keeps the over-limit policy form (but not the empty credits bar) for an active metered budget with 0 included credits', async () => {
+    const noCredits = {
+      limits: { maxElements: 500, maxStorageBytes: 1_073_741_824, maxSessions: 5, retentionDays: 30, supervisionCreditsMonthly: 0 },
+      usage: { elements: 1, storageBytes: 1024, sessions: 1, supervisionCreditsUsed: 0, supervisionCreditsPeriodStart: null, supervisionCreditsPeriodEnd: null },
+    };
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+
+    // (a) Standard Pro, no metered budget: both hidden. Also hidden for metered_cap with a $0 cap.
+    for (const budget of [
+      { overLimitPolicy: 'human_confirm_fallback', monthlySpendCapCents: 0 },
+      { overLimitPolicy: 'human_confirm_fallback', monthlySpendCapCents: 2500 },
+      { overLimitPolicy: 'metered_cap', monthlySpendCapCents: 0 },
+    ]) {
+      get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ ...noCredits, ...budget }) });
+      await billingUi.init(panel, { toast: jest.fn() });
+      expect(panel.querySelector('#billing-policy-form')).toBeNull();
+      expect(panel.querySelector('[data-quota="supervisionCredits"]')).toBeNull();
+    }
+
+    // (b) Active metered budget: the policy form stays so it can be viewed and disabled; the 0 / 0 bar stays hidden.
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ ...noCredits, overLimitPolicy: 'metered_cap', monthlySpendCapCents: 2500 }) });
+    await billingUi.init(panel, { toast: jest.fn() });
+    expect(panel.querySelector('#billing-policy-form')).not.toBeNull();
+    expect(panel.querySelector<HTMLInputElement>('input[name="overLimitPolicy"][value="metered_cap"]')?.checked).toBe(true);
+    expect(panel.querySelector<HTMLInputElement>('#billing-spend-cap-dollars')?.value).toBe('25.00');
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')).toBeNull();
+  });
+
+  it('still shows the credits bar and policy form when credits are granted or were used this period', async () => {
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({ limits: { maxElements: 50, maxStorageBytes: 52_428_800, maxSessions: 2, retentionDays: 7, supervisionCreditsMonthly: 0 }, usage: { supervisionCreditsUsed: 12 } }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn() });
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')).not.toBeNull();
+    expect(panel.querySelector('#billing-policy-form')).not.toBeNull();
+  });
+
   it('hides the trial countdown banner when trial.active is false', async () => {
     get.mockResolvedValueOnce({
       status: 200,
@@ -474,6 +535,36 @@ describe('Billing & Plan UI', () => {
       expect(panel.querySelector('#billing-past-due-banner')).toBeNull();
       expect(panel.querySelector('[data-module-status="past_due"]')).toBeNull();
     }
+  });
+
+  it('shows the countdown banner for a no-card reverse trial and still starts Pro checkout mid-trial', async () => {
+    const navigateTo = jest.fn();
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        effectiveTier: 'pro',
+        trial: { active: true, endsAt: '2026-12-17T00:00:00.000Z' },
+        subscriptionStatus: null,
+        modules: [
+          { module: 'dollhouse', status: 'trialing', sourceType: 'trial', grantedTier: 'pro', activeUntil: '2026-12-17T00:00:00.000Z', graceUntil: null },
+          { module: 'gateway', status: 'trialing', sourceType: 'trial', grantedTier: 'pro', activeUntil: '2026-12-17T00:00:00.000Z', graceUntil: null },
+          { module: 'adapters', status: 'inactive', sourceType: 'free', grantedTier: 'free', activeUntil: null, graceUntil: null },
+        ],
+      }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn(), navigateTo, now: () => Date.parse('2026-12-10T00:00:00.000Z') });
+
+    expect(panel.querySelector('#billing-trial-banner')?.textContent).toContain('Your trial ends in 7 days (Dec 17, 2026).');
+    expect(panel.querySelector('[data-billing-module="dollhouse"]')?.textContent).toContain('Free trial');
+    const upgrade = panel.querySelector<HTMLButtonElement>('[data-checkout-plan="pro"]')!;
+    expect(upgrade.disabled).toBe(false);
+
+    post.mockResolvedValueOnce({ status: 200, body: { url: 'https://checkout.stripe.com/c/pay/cs_trial', sessionId: 'cs_trial' } });
+    upgrade.click();
+    await flushMicrotasks();
+    expect(post).toHaveBeenCalledWith('/me/billing/checkout', expect.objectContaining({ body: expect.objectContaining({ plan: 'pro' }) }));
+    expect(navigateTo).toHaveBeenCalledWith('https://checkout.stripe.com/c/pay/cs_trial');
   });
 
   it('starts checkout and billing portal sessions and rejects unsafe redirect URLs', async () => {

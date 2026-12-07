@@ -1127,6 +1127,13 @@ export async function createStreamableHttpRuntime(
       }
       res.type('html').send(html);
     });
+    // The marketing site links "Sign in" to /console, but the console lives at
+    // /ui/. Redirect (preserving the query string) rather than 404.
+    app.get(['/console', '/console/'], (req, res) => {
+      const queryIndex = req.originalUrl.indexOf('?');
+      res.setHeader('Cache-Control', 'no-store, max-age=0, must-revalidate');
+      res.redirect(301, `/ui/${queryIndex < 0 ? '' : req.originalUrl.slice(queryIndex)}`);
+    });
     app.use(assetBasePath, (req, res, next) => {
       let assetPath: string;
       try { assetPath = decodeURIComponent(req.path); }
