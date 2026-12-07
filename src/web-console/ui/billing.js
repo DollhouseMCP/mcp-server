@@ -686,6 +686,24 @@ function resolveWaitlistPlans(billing) {
     : [];
 }
 
+function renderComingSoonPlanAction(plan, { isCurrent, canJoinWaitlist, onWaitlist, isJoiningWaitlist }) {
+  if (isCurrent) {
+    return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
+  }
+  if (!WAITLIST_PLAN_IDS.includes(plan.id)) {
+    return '<button class="btn btn-ghost" type="button" disabled>Coming soon</button>';
+  }
+  if (onWaitlist) {
+    return `<button class="btn btn-ghost billing-waitlist-btn billing-waitlist-btn--joined" type="button" data-waitlist-plan="${escapeHtml(plan.id)}" data-waitlist-joined="true" disabled>On Waitlist ✓</button>`;
+  }
+  if (!canJoinWaitlist) {
+    return '<button class="btn btn-ghost" type="button" disabled>Coming soon</button>';
+  }
+  const disabledAttr = isJoiningWaitlist ? ' disabled' : '';
+  const label = isJoiningWaitlist ? 'Joining…' : 'Join Waitlist';
+  return `<button class="btn btn-ghost billing-waitlist-btn" type="button" data-waitlist-plan="${escapeHtml(plan.id)}" data-waitlist-joined="false"${disabledAttr}>${label}</button>`;
+}
+
 function renderPlanAction(
   plan,
   {
@@ -700,33 +718,21 @@ function renderPlanAction(
   },
 ) {
   if (plan.id === 'free') {
-    if (isCurrent) {
-      return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
-    }
-    return '<p class="billing-note">Manage downgrades anytime via Manage Billing &amp; Invoices.</p>';
+    return isCurrent
+      ? '<button class="btn btn-ghost" type="button" disabled>Current plan</button>'
+      : '<p class="billing-note">Manage downgrades anytime via Manage Billing &amp; Invoices.</p>';
   }
   if (isPaidCurrent) {
     return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
   }
   if (!canCheckout) {
-    if (isCurrent) {
-      return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
-    }
-    if (WAITLIST_PLAN_IDS.includes(plan.id)) {
-      if (onWaitlist) {
-        return `<button class="btn btn-ghost billing-waitlist-btn billing-waitlist-btn--joined" type="button" data-waitlist-plan="${escapeHtml(plan.id)}" data-waitlist-joined="true" disabled>On Waitlist ✓</button>`;
-      }
-      if (canJoinWaitlist) {
-        return `<button class="btn btn-ghost billing-waitlist-btn" type="button" data-waitlist-plan="${escapeHtml(plan.id)}" data-waitlist-joined="false"${isJoiningWaitlist ? ' disabled' : ''}>${isJoiningWaitlist ? 'Joining…' : 'Join Waitlist'}</button>`;
-      }
-    }
-    return '<button class="btn btn-ghost" type="button" disabled>Coming soon</button>';
+    return renderComingSoonPlanAction(plan, { isCurrent, canJoinWaitlist, onWaitlist, isJoiningWaitlist });
   }
   const actionLabel = effectiveTier === 'free' || effectiveTier === plan.id
     ? `Upgrade to ${escapeHtml(plan.name)}`
     : `Switch to ${escapeHtml(plan.name)}`;
   return `
-    <button class="btn btn-primary" type="button" data-checkout-plan="${escapeHtml(plan.id)}"${!checkoutAvailable ? ' disabled' : ''}>
+    <button class="btn btn-primary" type="button" data-checkout-plan="${escapeHtml(plan.id)}"${checkoutAvailable ? '' : ' disabled'}>
       ${actionLabel}
     </button>`;
 }
@@ -1095,7 +1101,7 @@ export async function init(panelEl, deps = {}) {
           ? res.body.waitlistPlans.filter(id => typeof id === 'string')
           : [];
         const updatedWaitlist = [...new Set([...current, ...serverPlans, plan])];
-        state.billing = { ...(state.billing || {}), waitlistPlans: updatedWaitlist };
+        state.billing = { ...state.billing, waitlistPlans: updatedWaitlist };
         const planName = PLAN_CATALOG[plan]?.name || tierLabel(plan);
         const msg = `You’re on the ${planName} waitlist. We’ll notify you as soon as it opens.`;
         render();
