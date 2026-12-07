@@ -48,4 +48,39 @@ describe('Connect Local Hooks private owner workflow', () => {
     buttons.find(b => b.textContent === 'Dismiss secret')!.click();
     expect(root.querySelector('pre')).toBeNull(); expect(root.querySelector('input[aria-label="New one-time Hook Token"]')).toBeNull();
   });
+  it('renders plain-English option guidance, friendly host names, and toggles baseline fields with the fallback checkbox', async () => {
+    const root = document.querySelector('main')!; await ui.initLocalHooks(root);
+    const hostSelect = root.querySelector<HTMLSelectElement>('select[name="hostPlatform"]')!;
+    const hostOptions = Array.from(hostSelect.options);
+    expect(hostOptions.find(option => option.value === 'claude_code')?.textContent).toBe('Claude Code');
+    expect(hostOptions.find(option => option.value === 'codex')?.textContent).toBe('Codex CLI');
+    expect(root.querySelector('[data-hook-row] strong')?.textContent).toBe('Claude Code');
+    expect(root.querySelectorAll('.connect-hooks-form .connect-hooks-hint')).toHaveLength(7);
+    expect(root.querySelectorAll('[data-hook-row] .connect-hooks-hint')).toHaveLength(2);
+
+    const baselineToggle = root.querySelector<HTMLInputElement>('input[name="baseline"]')!;
+    const baselineType = root.querySelector<HTMLSelectElement>('select[name="baselineType"]')!;
+    const baselineName = root.querySelector<HTMLInputElement>('input[name="baselineName"]')!;
+    expect(baselineType.disabled).toBe(true);
+    expect(baselineName.disabled).toBe(true);
+
+    baselineToggle.checked = true;
+    baselineToggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    expect(baselineType.disabled).toBe(false);
+    expect(baselineName.disabled).toBe(false);
+
+    baselineType.value = 'personas';
+    baselineName.value = 'safe-coder';
+    root.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(post).toHaveBeenCalledWith(
+      '/me/hooks',
+      expect.objectContaining({
+        body: expect.objectContaining({
+          zeroSessionPolicy: 'baseline',
+          baselineElements: [{ type: 'personas', name: 'safe-coder' }],
+        }),
+      }),
+    );
+  });
 });
