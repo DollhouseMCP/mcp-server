@@ -223,6 +223,67 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('#billing-gatekeeper-note')?.textContent).toContain('unlimited');
   });
 
+  it('hides the 0 / 0 AI Supervision Credits bar and over-limit policy form when the plan has no credits', async () => {
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        effectiveTier: 'free',
+        limits: { maxElements: 50, maxStorageBytes: 52_428_800, maxSessions: 2, retentionDays: 7, supervisionCreditsMonthly: 0 },
+        usage: { elements: 1, storageBytes: 1024, sessions: 1, supervisionCreditsUsed: 0, supervisionCreditsPeriodStart: null, supervisionCreditsPeriodEnd: null },
+      }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn() });
+
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')).toBeNull();
+    expect(panel.querySelector('#billing-policy-form')).toBeNull();
+    expect(panel.textContent).not.toContain('0 / 0 credits');
+    expect(panel.textContent).not.toContain('Supervision Over-Limit Policy');
+    // Other quotas, the Gatekeeper note, and promo redemption stay.
+    expect(panel.querySelector('[data-quota="elements"]')).not.toBeNull();
+    expect(panel.querySelector('#billing-gatekeeper-note')).not.toBeNull();
+    expect(panel.querySelector('#billing-promo-form')).not.toBeNull();
+  });
+
+  it('keeps the over-limit policy form (but not the empty credits bar) for an active metered budget with 0 included credits', async () => {
+    const noCredits = {
+      limits: { maxElements: 500, maxStorageBytes: 1_073_741_824, maxSessions: 5, retentionDays: 30, supervisionCreditsMonthly: 0 },
+      usage: { elements: 1, storageBytes: 1024, sessions: 1, supervisionCreditsUsed: 0, supervisionCreditsPeriodStart: null, supervisionCreditsPeriodEnd: null },
+    };
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+
+    // (a) Standard Pro, no metered budget: both hidden. Also hidden for metered_cap with a $0 cap.
+    for (const budget of [
+      { overLimitPolicy: 'human_confirm_fallback', monthlySpendCapCents: 0 },
+      { overLimitPolicy: 'human_confirm_fallback', monthlySpendCapCents: 2500 },
+      { overLimitPolicy: 'metered_cap', monthlySpendCapCents: 0 },
+    ]) {
+      get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ ...noCredits, ...budget }) });
+      await billingUi.init(panel, { toast: jest.fn() });
+      expect(panel.querySelector('#billing-policy-form')).toBeNull();
+      expect(panel.querySelector('[data-quota="supervisionCredits"]')).toBeNull();
+    }
+
+    // (b) Active metered budget: the policy form stays so it can be viewed and disabled; the 0 / 0 bar stays hidden.
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ ...noCredits, overLimitPolicy: 'metered_cap', monthlySpendCapCents: 2500 }) });
+    await billingUi.init(panel, { toast: jest.fn() });
+    expect(panel.querySelector('#billing-policy-form')).not.toBeNull();
+    expect(panel.querySelector<HTMLInputElement>('input[name="overLimitPolicy"][value="metered_cap"]')?.checked).toBe(true);
+    expect(panel.querySelector<HTMLInputElement>('#billing-spend-cap-dollars')?.value).toBe('25.00');
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')).toBeNull();
+  });
+
+  it('still shows the credits bar and policy form when credits are granted or were used this period', async () => {
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({ limits: { maxElements: 50, maxStorageBytes: 52_428_800, maxSessions: 2, retentionDays: 7, supervisionCreditsMonthly: 0 }, usage: { supervisionCreditsUsed: 12 } }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn() });
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')).not.toBeNull();
+    expect(panel.querySelector('#billing-policy-form')).not.toBeNull();
+  });
+
   it('hides the trial countdown banner when trial.active is false', async () => {
     get.mockResolvedValueOnce({
       status: 200,

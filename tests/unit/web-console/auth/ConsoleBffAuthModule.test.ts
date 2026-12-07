@@ -523,7 +523,31 @@ describe('ConsoleBffAuthModule', () => {
     await expect(sessionStore.findActiveByIdHash(sessionHash, NOW)).resolves.toBeNull();
   });
 
-  it('normalizes unsafe login return paths to the application root', async () => {
+  it('lands a bare login (no return_to) on the console UI rather than the root JSON', async () => {
+    const { app } = buildFixture();
+    const login = await request(app).get(LOGIN_PATH);
+    const state = new URL(login.headers.location).searchParams.get('state');
+    const callback = await request(app)
+      .get(`${CALLBACK_PATH}?code=${AUTH_CODE}&state=${encodeURIComponent(state ?? '')}`)
+      .set('Cookie', cookieHeader(login.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE));
+
+    expect(callback.status).toBe(302);
+    expect(callback.headers.location).toBe('/ui/');
+  });
+
+  it.each(['/signup', '/ui/?welcome=1', '/ui/dashboard'])('keeps an explicit safe return_to (%s)', async returnTo => {
+    const { app } = buildFixture();
+    const login = await request(app).get(`${LOGIN_PATH}?return_to=${encodeURIComponent(returnTo)}`);
+    const state = new URL(login.headers.location).searchParams.get('state');
+    const callback = await request(app)
+      .get(`${CALLBACK_PATH}?code=${AUTH_CODE}&state=${encodeURIComponent(state ?? '')}`)
+      .set('Cookie', cookieHeader(login.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE));
+
+    expect(callback.status).toBe(302);
+    expect(callback.headers.location).toBe(returnTo);
+  });
+
+  it('normalizes unsafe login return paths to the console UI', async () => {
     const { app } = buildFixture();
     const login = await request(app).get(String.raw`${LOGIN_PATH}?return_to=/\evil.example`);
     const state = new URL(login.headers.location).searchParams.get('state');
@@ -532,10 +556,10 @@ describe('ConsoleBffAuthModule', () => {
       .set('Cookie', cookieHeader(login.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE));
 
     expect(callback.status).toBe(302);
-    expect(callback.headers.location).toBe('/');
+    expect(callback.headers.location).toBe('/ui/');
   });
 
-  it('normalizes protocol-relative login return paths to the application root', async () => {
+  it('normalizes protocol-relative login return paths to the console UI', async () => {
     const { app } = buildFixture();
     const login = await request(app).get(`${LOGIN_PATH}?return_to=//evil.example`);
     const state = new URL(login.headers.location).searchParams.get('state');
@@ -544,7 +568,7 @@ describe('ConsoleBffAuthModule', () => {
       .set('Cookie', cookieHeader(login.headers['set-cookie'], CONSOLE_LOGIN_STATE_COOKIE));
 
     expect(callback.status).toBe(302);
-    expect(callback.headers.location).toBe('/');
+    expect(callback.headers.location).toBe('/ui/');
   });
 
   it('serializes a non-null elevation in the current-session projection', async () => {
