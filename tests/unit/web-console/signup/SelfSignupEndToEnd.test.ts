@@ -153,6 +153,7 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       expect(okGet.headers.get('content-security-policy')).toContain('script-src https://challenges.cloudflare.com');
       expect(okGet.headers.get('x-frame-options')).toBe('DENY');
       expect(okGet.headers.get('cache-control')).toBe('no-store');
+      expect(okGet.headers.get('referrer-policy')).toBe('same-origin');
       const html = await okGet.text();
       expect(html).toContain('name="tos_accepted"');
       expect(html).toContain('href="https://dollhousemcp.com/terms/"');
@@ -292,6 +293,86 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       const magicOnlyCsp = magicOnlyRes.headers.get('content-security-policy')!;
       expect(magicOnlyCsp).toContain("form-action 'self';");
       expect(magicOnlyCsp).not.toContain('https://github.com');
+    });
+
+    it('emits Referrer-Policy: same-origin and accepts same-origin form POST while rejecting null and cross-origin Origins (#3416)', async () => {
+      const storage = new InMemoryAuthStorageLayer();
+      const rateLimitStore = new InMemoryRateLimitStore();
+      const turnstileVerifier: ITurnstileVerifier = {
+        verify: () => Promise.resolve({ ok: true, hostname: '127.0.0.1', action: 'signup' }),
+      };
+
+      const config = resolveSelfSignupConfiguration({
+        NODE_ENV: 'test',
+        DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+        DOLLHOUSE_PUBLIC_BASE_URL: 'http://127.0.0.1:3000',
+        DOLLHOUSE_AUTH_METHODS: ['github', 'magic-link'],
+        DOLLHOUSE_TURNSTILE_SITE_KEY: 'test-site-key',
+        DOLLHOUSE_TURNSTILE_SECRET_KEY: 'test-secret-key',
+      })!;
+
+      const app = createStreamableHttpApp({
+        host: '127.0.0.1',
+        selfSignupRouter: createSelfSignupRouter({
+          configuration: config,
+          authStorage: storage,
+          rateLimiter: new SignupRateLimiter({ store: rateLimitStore, windowMs: 60_000, maxPerIp: 10, maxPerEmail: 3 }),
+          turnstileVerifier,
+        }),
+      });
+
+      const getRes = await sendExpressRequest(app, '/signup');
+      expect(getRes.status).toBe(200);
+      expect(getRes.headers.get('referrer-policy')).toBe('same-origin');
+      const csrf = extractCookieValue(getRes.headers.getSetCookie(), SIGNUP_CSRF_COOKIE)!;
+      expect(csrf).toBeTruthy();
+
+      const formBody = new URLSearchParams({
+        _csrf: csrf,
+        tos_accepted: '1',
+        provider: 'github',
+        'cf-turnstile-response': 'good-token',
+      }).toString();
+
+      const nullOriginRes = await sendExpressRequest(app, '/signup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+          Origin: 'null',
+          Cookie: `${SIGNUP_CSRF_COOKIE}=${encodeURIComponent(csrf)}`,
+        },
+        body: formBody,
+      });
+      expect(nullOriginRes.status).toBe(403);
+      expect(nullOriginRes.headers.get('referrer-policy')).toBe('same-origin');
+      expect((await nullOriginRes.json() as { error: string }).error).toBe('invalid_origin');
+
+      const crossOriginRes = await sendExpressRequest(app, '/signup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+          Origin: 'https://evil.example',
+          Cookie: `${SIGNUP_CSRF_COOKIE}=${encodeURIComponent(csrf)}`,
+        },
+        body: formBody,
+      });
+      expect(crossOriginRes.status).toBe(403);
+      expect((await crossOriginRes.json() as { error: string }).error).toBe('invalid_origin');
+
+      const sameOriginRes = await sendExpressRequest(app, '/signup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'http://127.0.0.1:3000',
+          Cookie: `${SIGNUP_CSRF_COOKIE}=${encodeURIComponent(csrf)}`,
+        },
+        body: formBody,
+      });
+      expect(sameOriginRes.status).toBe(303);
+      expect(sameOriginRes.headers.get('referrer-policy')).toBe('same-origin');
+      expect(sameOriginRes.headers.get('location')).toBe('/api/v1/auth/login?return_to=%2Fui%2F%3Fwelcome%3D1');
     });
   });
 
