@@ -634,4 +634,57 @@ describe('BillingService.joinWaitlist', () => {
     }
     expect(store.joinPlanWaitlist).not.toHaveBeenCalled();
   });
+
+  it('PostgresBillingConsoleStore.joinPlanWaitlist locks the billing principal before inserting and rejects tombstoned/missing users', async () => {
+    const dialect = new PgDialect();
+    const events: string[] = [];
+    let parentRows: Array<{ id: string }> = [{ id: userId }];
+
+    const tx = {
+      execute: jest.fn(async (query: SQL) => {
+        const sqlText = dialect.sqlToQuery(query).sql;
+        if (sqlText.includes('pg_advisory_xact_lock')) {
+          events.push('advisory_lock');
+        }
+        return [{ canBypassRls: true }];
+      }),
+      select: () => ({
+        from: () => ({
+          where: () => {
+            const rowsPromise = Promise.resolve([{ plan: 'team' }]);
+            return Object.assign(rowsPromise, {
+              for: async (mode: string) => {
+                events.push(`parent_lock:${mode}`);
+                return parentRows;
+              },
+            });
+          },
+        }),
+      }),
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: async () => {
+            events.push('insert_waitlist');
+          },
+        }),
+      }),
+    };
+    const db = {
+      transaction: async (work: (t: unknown) => Promise<unknown>) => work(tx),
+    } as unknown as DatabaseInstance;
+    const pgStore = new PostgresBillingConsoleStore(
+      db,
+      DEFAULT_BILLING_PLAN_CATALOG,
+      new PromoRateLimiter(new InMemoryRateLimitStore()),
+    );
+
+    await expect(pgStore.joinPlanWaitlist(userId, 'team')).resolves.toEqual(['team']);
+    expect(events).toEqual(['parent_lock:key share', 'advisory_lock', 'insert_waitlist']);
+
+    // Deleted / tombstoned user must fail before advisory lock or insert.
+    events.length = 0;
+    parentRows = [];
+    await expect(pgStore.joinPlanWaitlist(userId, 'business')).rejects.toThrow('Billing principal unavailable');
+    expect(events).toEqual(['parent_lock:key share']);
+  });
 });

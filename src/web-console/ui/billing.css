@@ -522,7 +522,8 @@
   width: 100%;
 }
 
-.billing-waitlist-btn--joined {
+.billing-waitlist-btn--joined,
+.btn.billing-waitlist-btn--joined:disabled {
   border-color: color-mix(in srgb, var(--teal) 45%, var(--line));
   background: color-mix(in srgb, var(--teal) 12%, var(--paper-strong));
   color: var(--teal);

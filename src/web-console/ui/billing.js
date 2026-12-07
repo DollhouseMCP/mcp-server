@@ -110,6 +110,7 @@ const PLAN_CATALOG = Object.freeze({
 
 const DAY_ONE_CHECKOUT_PLANS = Object.freeze(['pro']);
 const PAID_CHECKOUT_PLAN_IDS = Object.freeze(['pro', 'team', 'business']);
+const WAITLIST_PLAN_IDS = Object.freeze(['team', 'business', 'enterprise']);
 const ALL_PLAN_IDS = Object.freeze(['free', 'pro', 'team', 'business', 'enterprise']);
 
 const TIER_LABELS = Object.freeze({
@@ -687,7 +688,16 @@ function resolveWaitlistPlans(billing) {
 
 function renderPlanAction(
   plan,
-  { isCurrent, isPaidCurrent, canCheckout, checkoutAvailable, effectiveTier, canJoinWaitlist, onWaitlist },
+  {
+    isCurrent,
+    isPaidCurrent,
+    canCheckout,
+    checkoutAvailable,
+    effectiveTier,
+    canJoinWaitlist,
+    onWaitlist,
+    isJoiningWaitlist,
+  },
 ) {
   if (plan.id === 'free') {
     if (isCurrent) {
@@ -702,11 +712,13 @@ function renderPlanAction(
     if (isCurrent) {
       return '<button class="btn btn-ghost" type="button" disabled>Current plan</button>';
     }
-    if (onWaitlist) {
-      return `<button class="btn btn-ghost billing-waitlist-btn billing-waitlist-btn--joined" type="button" data-waitlist-plan="${escapeHtml(plan.id)}" data-waitlist-joined="true" disabled>On Waitlist ✓</button>`;
-    }
-    if (canJoinWaitlist) {
-      return `<button class="btn btn-ghost billing-waitlist-btn" type="button" data-waitlist-plan="${escapeHtml(plan.id)}" data-waitlist-joined="false">Join Waitlist</button>`;
+    if (WAITLIST_PLAN_IDS.includes(plan.id)) {
+      if (onWaitlist) {
+        return `<button class="btn btn-ghost billing-waitlist-btn billing-waitlist-btn--joined" type="button" data-waitlist-plan="${escapeHtml(plan.id)}" data-waitlist-joined="true" disabled>On Waitlist ✓</button>`;
+      }
+      if (canJoinWaitlist) {
+        return `<button class="btn btn-ghost billing-waitlist-btn" type="button" data-waitlist-plan="${escapeHtml(plan.id)}" data-waitlist-joined="false"${isJoiningWaitlist ? ' disabled' : ''}>${isJoiningWaitlist ? 'Joining…' : 'Join Waitlist'}</button>`;
+      }
     }
     return '<button class="btn btn-ghost" type="button" disabled>Coming soon</button>';
   }
@@ -719,7 +731,7 @@ function renderPlanAction(
     </button>`;
 }
 
-function renderUpgradePlans(billing, interval, canJoinWaitlist) {
+function renderUpgradePlans(billing, interval, canJoinWaitlist, pendingWaitlistPlans) {
   const effectiveTier = billing?.effectiveTier || 'free';
   const checkoutAvailable = billing?.checkoutAvailable === true;
   const enabledCheckoutPlans = resolveEnabledCheckoutPlans(billing);
@@ -778,6 +790,7 @@ function renderUpgradePlans(billing, interval, canJoinWaitlist) {
                   effectiveTier,
                   canJoinWaitlist,
                   onWaitlist: waitlistPlans.includes(plan.id),
+                  isJoiningWaitlist: pendingWaitlistPlans?.has(plan.id) === true,
                 })}
               </div>
             </article>`;
@@ -832,6 +845,7 @@ export async function init(panelEl, deps = {}) {
     loadError: null,
     interval: 'month',
     checkoutParam: new URLSearchParams(globalThis.location?.search || '').get('checkout'),
+    pendingWaitlistPlans: new Set(),
   };
 
   function setFeedback(id, message, kind = 'info') {
@@ -874,7 +888,7 @@ export async function init(panelEl, deps = {}) {
           ${renderModuleCards(billing)}
           ${renderUsageSection(billing)}
           ${renderPolicyAndPromo(billing)}
-          ${renderUpgradePlans(billing, state.interval, canJoinWaitlist)}
+          ${renderUpgradePlans(billing, state.interval, canJoinWaitlist, state.pendingWaitlistPlans)}
         ` : ''}
         ${renderAccountActions(canExport, canDelete)}
       </div>`;
@@ -1061,17 +1075,26 @@ export async function init(panelEl, deps = {}) {
     }
   }
 
+  function findWaitlistButton(plan, fallbackButton) {
+    if (fallbackButton?.isConnected) return fallbackButton;
+    return [...panelEl.querySelectorAll('[data-waitlist-plan]')].find(el => el.dataset.waitlistPlan === plan) || null;
+  }
+
   async function joinPlanWaitlist(plan, button) {
+    if (state.pendingWaitlistPlans.has(plan)) return;
+    state.pendingWaitlistPlans.add(plan);
     button.disabled = true;
     button.textContent = 'Joining…';
     setFeedback('billing-checkout-feedback', 'Adding you to the waitlist…', 'info');
     try {
       const res = await post('/me/billing/waitlist', { body: { plan } });
       if (res.status === 200 && res.body?.joined === true) {
+        state.pendingWaitlistPlans.delete(plan);
         const current = resolveWaitlistPlans(state.billing);
-        const updatedWaitlist = Array.isArray(res.body.waitlistPlans)
-          ? res.body.waitlistPlans
-          : [...new Set([...current, plan])];
+        const serverPlans = Array.isArray(res.body.waitlistPlans)
+          ? res.body.waitlistPlans.filter(id => typeof id === 'string')
+          : [];
+        const updatedWaitlist = [...new Set([...current, ...serverPlans, plan])];
         state.billing = { ...(state.billing || {}), waitlistPlans: updatedWaitlist };
         const planName = PLAN_CATALOG[plan]?.name || tierLabel(plan);
         const msg = `You’re on the ${planName} waitlist. We’ll notify you as soon as it opens.`;
@@ -1080,15 +1103,23 @@ export async function init(panelEl, deps = {}) {
         toast(msg, 'success');
         return;
       }
+      state.pendingWaitlistPlans.delete(plan);
       const msg = extractErrorDetail(res, 'Could not join the waitlist.');
-      button.disabled = false;
-      button.textContent = 'Join Waitlist';
+      const liveBtn = findWaitlistButton(plan, button);
+      if (liveBtn && liveBtn.dataset.waitlistJoined !== 'true') {
+        liveBtn.disabled = false;
+        liveBtn.textContent = 'Join Waitlist';
+      }
       setFeedback('billing-checkout-feedback', msg, 'error');
       toast(msg, 'error');
     } catch {
+      state.pendingWaitlistPlans.delete(plan);
       const msg = 'Could not reach the billing service.';
-      button.disabled = false;
-      button.textContent = 'Join Waitlist';
+      const liveBtn = findWaitlistButton(plan, button);
+      if (liveBtn && liveBtn.dataset.waitlistJoined !== 'true') {
+        liveBtn.disabled = false;
+        liveBtn.textContent = 'Join Waitlist';
+      }
       setFeedback('billing-checkout-feedback', msg, 'error');
       toast(msg, 'error');
     }

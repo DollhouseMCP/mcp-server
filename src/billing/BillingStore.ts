@@ -548,6 +548,7 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
 
   async joinPlanWaitlist(userId: string, plan: WaitlistPlan): Promise<readonly WaitlistPlan[]> {
     return withSystemContext(this.db, async tx => {
+      await lockBillingPrincipal(tx, { userId });
       await tx
         .insert(billingPlanWaitlist)
         .values({ userId, plan })
