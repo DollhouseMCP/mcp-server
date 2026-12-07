@@ -395,7 +395,7 @@ describe('Billing & Plan UI', () => {
     expect(proCardMonthly.textContent?.toLowerCase()).not.toContain('supervision credits');
     expect(panel.querySelector('[data-checkout-plan="pro"]')).not.toBeNull();
 
-    // Unlaunched Team, Business & Enterprise plans render with Coming soon availability and NO live upgrade buttons on Day 1
+    // Unlaunched Team, Business & Enterprise plans render with Coming soon availability, a Join Waitlist button, and NO live upgrade buttons on Day 1
     for (const planId of ['team', 'business', 'enterprise']) {
       const card = panel.querySelector(`[data-billing-plan="${planId}"]`);
       expect(card).not.toBeNull();
@@ -403,7 +403,11 @@ describe('Billing & Plan UI', () => {
       expect(card?.getAttribute('data-plan-availability')).toBe('coming_soon');
       expect(card?.getAttribute('data-plan-current')).toBe('false');
       expect(card?.textContent).toContain('Coming soon');
-      expect(card?.querySelector<HTMLButtonElement>('button')?.disabled).toBe(true);
+      const waitlistBtn = card?.querySelector<HTMLButtonElement>(`[data-waitlist-plan="${planId}"]`);
+      expect(waitlistBtn).not.toBeNull();
+      expect(waitlistBtn?.disabled).toBe(false);
+      expect(waitlistBtn?.textContent).toBe('Join Waitlist');
+      expect(waitlistBtn?.getAttribute('data-waitlist-joined')).toBe('false');
       expect(panel.querySelector(`[data-checkout-plan="${planId}"]`)).toBeNull();
     }
     expect(panel.querySelector('#billing-plans-coming-soon')?.textContent).toContain('Team, Business, and Enterprise plans are coming soon.');
@@ -414,6 +418,114 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('[data-plan-price="pro"] strong')?.textContent).toContain('$7/mo ($84/yr)');
     expect(proPriceAnnual).toContain('$7/mo');
     expect(proPriceAnnual).toContain('$84/yr');
+  });
+
+  it('handles 1-click Join Waitlist, persists On Waitlist state, recovers on error, and falls back when route is absent', async () => {
+    const toast = jest.fn();
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({ effectiveTier: 'free', waitlistPlans: ['enterprise'] }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast });
+
+    // Enterprise already joined on initial load
+    const enterpriseBtn = panel.querySelector<HTMLButtonElement>('[data-waitlist-plan="enterprise"]')!;
+    expect(enterpriseBtn.disabled).toBe(true);
+    expect(enterpriseBtn.getAttribute('data-waitlist-joined')).toBe('true');
+    expect(enterpriseBtn.textContent).toBe('On Waitlist ✓');
+
+    // Error on Team re-enables button cleanly
+    post.mockResolvedValueOnce({ status: 503, body: { detail: 'Waitlist temporarily unavailable.' } });
+    const teamBtn = panel.querySelector<HTMLButtonElement>('[data-waitlist-plan="team"]')!;
+    teamBtn.click();
+    await flushMicrotasks();
+    expect(post).toHaveBeenLastCalledWith('/me/billing/waitlist', { body: { plan: 'team' } });
+    expect(teamBtn.disabled).toBe(false);
+    expect(teamBtn.textContent).toBe('Join Waitlist');
+    expect(toast).toHaveBeenCalledWith('Waitlist temporarily unavailable.', 'error');
+
+    // Successful join flips Team to disabled On Waitlist ✓ and keeps Enterprise joined
+    post.mockResolvedValueOnce({
+      status: 200,
+      body: { joined: true, plan: 'team', alreadyJoined: false, waitlistPlans: ['team', 'enterprise'] },
+    });
+    teamBtn.click();
+    await flushMicrotasks();
+    const updatedTeamBtn = panel.querySelector<HTMLButtonElement>('[data-waitlist-plan="team"]')!;
+    expect(updatedTeamBtn.disabled).toBe(true);
+    expect(updatedTeamBtn.getAttribute('data-waitlist-joined')).toBe('true');
+    expect(updatedTeamBtn.textContent).toBe('On Waitlist ✓');
+    expect(panel.querySelector<HTMLButtonElement>('[data-waitlist-plan="enterprise"]')?.disabled).toBe(true);
+    expect(panel.querySelector('#billing-checkout-feedback')?.textContent).toContain('Team waitlist');
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining('Team waitlist'), 'success');
+
+    // When POST /me/billing/waitlist is not advertised by manifest, falls back to disabled Coming soon button
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ effectiveTier: 'free', waitlistPlans: [] }) });
+    await billingUi.init(panel, {
+      toast,
+      hasRoute: (method: string, path: string) => !(method === 'POST' && path === '/me/billing/waitlist'),
+    });
+    const fallbackBtn = panel.querySelector<HTMLButtonElement>('[data-billing-plan="business"] button')!;
+    expect(fallbackBtn.disabled).toBe(true);
+    expect(fallbackBtn.textContent).toBe('Coming soon');
+    expect(panel.querySelector('[data-waitlist-plan="business"]')).toBeNull();
+  });
+
+  it('never renders a Join Waitlist button for Pro when availablePlans is empty and merges concurrent out-of-order waitlist responses', async () => {
+    const toast = jest.fn();
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({ effectiveTier: 'free', availablePlans: [], waitlistPlans: [] }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast });
+
+    // Pro is not a waitlist plan — falls back to disabled Coming soon with no data-waitlist-plan
+    const proCard = panel.querySelector('[data-billing-plan="pro"]')!;
+    expect(proCard.querySelector('[data-waitlist-plan]')).toBeNull();
+    expect(proCard.querySelector('[data-checkout-plan]')).toBeNull();
+    const proBtn = proCard.querySelector<HTMLButtonElement>('button')!;
+    expect(proBtn.disabled).toBe(true);
+    expect(proBtn.textContent).toBe('Coming soon');
+
+    // Concurrent clicks on Team and Business where Business resolves first with ['team', 'business']
+    // and Team's earlier response resolves second with only ['team'] must keep BOTH joined.
+    let resolveTeam!: (value: unknown) => void;
+    let resolveBusiness!: (value: unknown) => void;
+    post
+      .mockImplementationOnce(() => new Promise(resolve => { resolveTeam = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveBusiness = resolve; }));
+
+    const teamBtn = panel.querySelector<HTMLButtonElement>('[data-waitlist-plan="team"]')!;
+    const businessBtn = panel.querySelector<HTMLButtonElement>('[data-waitlist-plan="business"]')!;
+    teamBtn.click();
+    businessBtn.click();
+    expect(teamBtn.disabled).toBe(true);
+    expect(businessBtn.disabled).toBe(true);
+
+    resolveBusiness({
+      status: 200,
+      body: { joined: true, plan: 'business', waitlistPlans: ['team', 'business'] },
+    });
+    await flushMicrotasks();
+
+    expect(panel.querySelector<HTMLButtonElement>('[data-waitlist-plan="business"]')?.getAttribute('data-waitlist-joined')).toBe('true');
+
+    resolveTeam({
+      status: 200,
+      body: { joined: true, plan: 'team', waitlistPlans: ['team'] },
+    });
+    await flushMicrotasks();
+
+    const finalTeamBtn = panel.querySelector<HTMLButtonElement>('[data-waitlist-plan="team"]')!;
+    const finalBusinessBtn = panel.querySelector<HTMLButtonElement>('[data-waitlist-plan="business"]')!;
+    expect(finalTeamBtn.disabled).toBe(true);
+    expect(finalTeamBtn.getAttribute('data-waitlist-joined')).toBe('true');
+    expect(finalTeamBtn.textContent).toBe('On Waitlist ✓');
+    expect(finalBusinessBtn.disabled).toBe(true);
+    expect(finalBusinessBtn.getAttribute('data-waitlist-joined')).toBe('true');
+    expect(finalBusinessBtn.textContent).toBe('On Waitlist ✓');
   });
 
   it('tracks product availability (available vs coming_soon) independently of account status (active vs inactive) and shows Active Promo banner (#3418)', async () => {
@@ -910,5 +1022,7 @@ describe('Billing plans 5-card grid stylesheet', () => {
     const narrowMediaIndex = css.indexOf('@media (max-width: 860px)');
     expect(narrowMediaIndex).toBeGreaterThan(-1);
     expect(css.slice(narrowMediaIndex)).toContain('grid-column: auto;');
+    expect(css).toContain('.btn.billing-waitlist-btn--joined:disabled');
+    expect(css).toMatch(/\.btn\.billing-waitlist-btn--joined:disabled\s*\{[^}]*opacity:\s*1;/);
   });
 });

@@ -11,6 +11,7 @@ import {
   parsePolicyRequest,
   parsePortalRequest,
   parseRedeemRequest,
+  parseWaitlistRequest,
   type BillingCheckoutRequestDto,
   type BillingSnapshotDto,
   type BillingUsageSnapshot,
@@ -280,6 +281,41 @@ export class BillingService {
     }
   }
 
+  async joinWaitlist(req: BillingConsoleRequest): Promise<BillingConsoleResponse> {
+    const userId = requireAuthenticatedUserId(req);
+    const parsed = parseWaitlistRequest(normalizeBillingInput(req.body));
+    if (!parsed.ok) {
+      return problemResult(400, parsed.code, 'Invalid waitlist request', parsed.detail);
+    }
+
+    const now = this.now();
+    try {
+      const waitlistPlans = await this.options.store.joinPlanWaitlist(userId, parsed.value.plan);
+      try {
+        await this.options.store.recordSecurityAuditEvent({
+          eventType: 'billing.waitlist.joined',
+          actorId: userId,
+          targetId: userId,
+          metadata: { plan: parsed.value.plan },
+          occurredAt: now.getTime(),
+        });
+      } catch {
+        // Waitlist row is already durably recorded; do not fail response on best-effort audit write.
+      }
+      return {
+        status: 200,
+        headers: { 'Cache-Control': 'no-store' },
+        body: {
+          joined: true,
+          plan: parsed.value.plan,
+          waitlistPlans,
+        },
+      };
+    } catch {
+      return problemResult(503, 'billing_unavailable', 'Billing unavailable', 'Unable to join the plan waitlist right now.');
+    }
+  }
+
   private async checkLiveSubscription(userId: string): Promise<BillingConsoleResponse | null> {
     let liveSubscription: BillingSubscriptionSummary | null;
     try {
@@ -411,12 +447,14 @@ export class BillingService {
   }
 
   private async buildSnapshotForUser(userId: string, now: Date): Promise<BillingSnapshotDto> {
-    const [snapshot, customer, usage, liveSubscription] = await Promise.all([
+    const [snapshot, customer, usage, liveSubscription, waitlistPlans] = await Promise.all([
       this.resolveSnapshotForUser(userId, now),
       this.options.store.getCustomerByUserId(userId),
       this.collectUsage(userId, now),
       // Display-only (past_due banner). Never let it fail the billing page.
       this.options.store.findLiveSubscriptionByUserId(userId).catch(() => null),
+      // Display-only (Join Waitlist vs On Waitlist button state). Never fail the billing page.
+      this.options.store.listWaitlistPlansByUser(userId).catch(() => []),
     ]);
     const stripeConfigured = this.options.stripe !== null;
     const checkoutAvailable = stripeConfigured && this.options.priceCatalog.entries.length > 0;
@@ -427,6 +465,7 @@ export class BillingService {
       portalAvailable,
       checkoutAvailable,
       subscriptionStatus: liveSubscription?.status ?? null,
+      waitlistPlans,
     });
   }
 

@@ -102,6 +102,7 @@ export async function purgeUserScopedData(
 /** Physical table names purged directly by {@link purgeUserScopedData}. */
 export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
   'billing_customers',
+  'billing_plan_waitlist',
   'entitlements',
   'promo_redemptions',
   'admin_comps',

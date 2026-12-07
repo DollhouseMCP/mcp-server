@@ -5,6 +5,7 @@ import {
   projectBillingPortal,
   projectBillingRedeem,
   projectBillingSnapshot,
+  projectBillingWaitlist,
 } from '../../../billing/BillingDtos.js';
 import { BillingService, type BillingServiceOptions } from '../../../billing/BillingService.js';
 
@@ -69,6 +70,15 @@ export function createBillingConsoleModule(
         idempotency: 'required',
         privacyProjector: projectBillingPolicy,
         handler: req => service.updatePolicy(req),
+      },
+      {
+        // Idempotent by unique (user_id, plan) constraint; safe to invoke directly from the console UI.
+        ...common,
+        method: 'POST',
+        path: '/api/v1/me/billing/waitlist',
+        idempotency: 'not_applicable',
+        privacyProjector: projectBillingWaitlist,
+        handler: req => service.joinWaitlist(req),
       },
     ],
   };

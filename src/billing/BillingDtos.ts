@@ -17,6 +17,19 @@ export const MAX_MONTHLY_SPEND_CAP_CENTS = 10_000_000;
 const MAX_REDIRECT_URL_LENGTH = 2048;
 const MAX_PROMO_CODE_LENGTH = 128;
 
+export const WAITLIST_PLANS = ['team', 'business', 'enterprise'] as const;
+export type WaitlistPlan = (typeof WAITLIST_PLANS)[number];
+
+export function isWaitlistPlan(value: unknown): value is WaitlistPlan {
+  return typeof value === 'string' && WAITLIST_PLANS.includes(value as WaitlistPlan);
+}
+
+export function normalizeWaitlistPlans(raw: unknown): WaitlistPlan[] {
+  if (!Array.isArray(raw)) return [];
+  const joined = new Set(raw.filter(isWaitlistPlan));
+  return WAITLIST_PLANS.filter(plan => joined.has(plan));
+}
+
 export type BillingSubscriptionStatus = 'active' | 'trialing' | 'past_due';
 
 const SURFACED_SUBSCRIPTION_STATUSES: readonly BillingSubscriptionStatus[] = ['active', 'trialing', 'past_due'];
@@ -68,6 +81,7 @@ export interface BillingSnapshotDto {
     readonly supervisionCreditsPeriodEnd: string;
   };
   readonly modules: readonly BillingModuleDto[];
+  readonly waitlistPlans: readonly WaitlistPlan[];
   readonly deterministicGatekeeper: {
     readonly required: true;
     readonly unlimited: true;
@@ -116,6 +130,16 @@ export interface BillingPolicyRequestDto {
 export interface BillingPolicyResponseDto {
   readonly overLimitPolicy: Snapshot['overLimitPolicy'];
   readonly monthlySpendCapCents: number;
+}
+
+export interface BillingWaitlistRequestDto {
+  readonly plan: WaitlistPlan;
+}
+
+export interface BillingWaitlistResponseDto {
+  readonly joined: true;
+  readonly plan: WaitlistPlan;
+  readonly waitlistPlans: readonly WaitlistPlan[];
 }
 
 export interface BillingUsageSnapshot {
@@ -340,12 +364,30 @@ export function parsePolicyRequest(
   };
 }
 
+export function parseWaitlistRequest(
+  rawBody: unknown,
+): { ok: true; value: BillingWaitlistRequestDto } | { ok: false; code: string; detail: string } {
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return { ok: false, code: 'invalid_request', detail: 'Request body must be a JSON object.' };
+  }
+  const body = rawBody as Record<string, unknown>;
+  if (!isWaitlistPlan(body.plan)) {
+    return {
+      ok: false,
+      code: 'invalid_waitlist_plan',
+      detail: 'plan must be one of team, business, or enterprise.',
+    };
+  }
+  return { ok: true, value: { plan: body.plan } };
+}
+
 export function buildBillingSnapshotDto(input: {
   readonly snapshot: Snapshot;
   readonly usage: BillingUsageSnapshot;
   readonly portalAvailable: boolean;
   readonly checkoutAvailable: boolean;
   readonly subscriptionStatus?: string | null;
+  readonly waitlistPlans?: readonly WaitlistPlan[];
 }): BillingSnapshotDto {
   const trialModules = input.snapshot.modules.filter(m => m.status === 'trialing');
   const trialEndTimes = trialModules
@@ -389,6 +431,7 @@ export function buildBillingSnapshotDto(input: {
       activeUntil: m.activeUntil ? m.activeUntil.toISOString() : null,
       graceUntil: m.graceUntil ? m.graceUntil.toISOString() : null,
     })),
+    waitlistPlans: normalizeWaitlistPlans(input.waitlistPlans),
     deterministicGatekeeper: {
       required: DETERMINISTIC_GATEKEEPER.required,
       unlimited: DETERMINISTIC_GATEKEEPER.unlimited,
@@ -436,6 +479,7 @@ export function projectBillingSnapshot(value: unknown): BillingSnapshotDto {
       activeUntil: m.activeUntil ?? null,
       graceUntil: m.graceUntil ?? null,
     })),
+    waitlistPlans: normalizeWaitlistPlans(dto.waitlistPlans),
     deterministicGatekeeper: {
       required: true,
       unlimited: true,
@@ -470,5 +514,14 @@ export function projectBillingPolicy(value: unknown): BillingPolicyResponseDto {
   return {
     overLimitPolicy: dto.overLimitPolicy,
     monthlySpendCapCents: dto.monthlySpendCapCents,
+  };
+}
+
+export function projectBillingWaitlist(value: unknown): BillingWaitlistResponseDto {
+  const dto = value as BillingWaitlistResponseDto;
+  return {
+    joined: true,
+    plan: dto.plan,
+    waitlistPlans: normalizeWaitlistPlans(dto.waitlistPlans),
   };
 }

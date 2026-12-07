@@ -142,6 +142,19 @@ describe('billing migrations and real tenant role', () => {
     const u = await user(); expect(await withUserContext(getTestDb(), u, tx => tx.select().from(b.entitlements))).toHaveLength(0);
     await sqlCode(admin().insert(b.billingCustomers).values({ orgId: randomUUID(), stripeCustomerId: 'cus_missing_org' }), '23503');
   });
+  it('enforces forced RLS, own-row SELECT only, and unique (user_id, plan) on billing_plan_waitlist', async () => {
+    if (!available) return;
+    const [tbl] = await admin().execute(sql`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='billing_plan_waitlist'`);
+    expect(tbl).toMatchObject({ relrowsecurity: true, relforcerowsecurity: true });
+    const a = await user(), other = await user();
+    await admin().insert(b.billingPlanWaitlist).values([{ userId: a, plan: 'team' }, { userId: other, plan: 'enterprise' }]);
+    const rowsA = await withUserContext(getTestDb(), a, tx => tx.select().from(b.billingPlanWaitlist));
+    expect(rowsA).toHaveLength(1);
+    expect(rowsA[0].plan).toBe('team');
+    expect(await withUserContext(getTestDb(), a, tx => tx.delete(b.billingPlanWaitlist).returning())).toHaveLength(0);
+    await sqlCode(withUserContext(getTestDb(), a, tx => tx.insert(b.billingPlanWaitlist).values({ userId: a, plan: 'business' })), '42501');
+    await sqlCode(admin().insert(b.billingPlanWaitlist).values({ userId: a, plan: 'team' }), '23505');
+  });
 });
 
 describe('atomic promo redemption', () => {

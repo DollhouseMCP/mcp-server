@@ -1,13 +1,14 @@
 import { eq, sql } from 'drizzle-orm';
 import type { DrizzleTx } from '../database/db-utils.js';
 import { registerUserScopedPurgeHook } from '../database/userDataPurge.js';
-import { billingCustomers, entitlements, promoRedemptions, adminComps, supervisionUsageEvents, supervisionUsagePeriods } from '../database/schema/billing.js';
+import { billingCustomers, billingPlanWaitlist, entitlements, promoRedemptions, adminComps, supervisionUsageEvents, supervisionUsagePeriods } from '../database/schema/billing.js';
 
 export const BILLING_USER_PURGE_HOOK_NAME = 'billing';
 
 /** Billing tables directly deleted by {@link purgeBillingUserDataWithTx} for a deleted user. */
 export const BILLING_USER_PURGE_TABLES: readonly string[] = [
   'billing_customers',
+  'billing_plan_waitlist',
   'entitlements',
   'promo_redemptions',
   'admin_comps',
@@ -55,6 +56,7 @@ export async function purgeBillingUserDataWithTx(tx: DrizzleTx, userId: string):
   await tx.delete(promoRedemptions).where(eq(promoRedemptions.userId, userId));
   await tx.delete(adminComps).where(eq(adminComps.userId, userId));
   await tx.delete(entitlements).where(eq(entitlements.userId, userId));
+  await tx.delete(billingPlanWaitlist).where(eq(billingPlanWaitlist.userId, userId));
   await tx.delete(billingCustomers).where(eq(billingCustomers.userId, userId));
 }
 
