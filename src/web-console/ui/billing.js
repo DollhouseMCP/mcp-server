@@ -29,6 +29,8 @@ const MODULE_CATALOG = Object.freeze([
   },
 ]);
 
+const DAY_ONE_AVAILABLE_MODULES = Object.freeze(['dollhouse']);
+
 const PLAN_CATALOG = Object.freeze({
   free: {
     id: 'free',
@@ -50,10 +52,10 @@ const PLAN_CATALOG = Object.freeze({
     id: 'pro',
     name: 'Pro',
     tagline: 'For individual builders shipping daily with hosted agents.',
-    monthlyPrice: '$9/mo',
+    monthlyPrice: '$9/mo ($108/yr)',
     monthlyDetail: 'USD, billed monthly (or $7/mo billed annually at $84/yr)',
-    annualPrice: '$7/mo',
-    annualDetail: 'USD, billed annually ($84/yr)',
+    annualPrice: '$7/mo ($84/yr)',
+    annualDetail: 'USD, billed annually — save 22% vs $9/mo',
     highlights: [
       '500 portfolio elements',
       '1 GB hosted storage',
@@ -108,6 +110,7 @@ const PLAN_CATALOG = Object.freeze({
 
 const DAY_ONE_CHECKOUT_PLANS = Object.freeze(['pro']);
 const PAID_CHECKOUT_PLAN_IDS = Object.freeze(['pro', 'team', 'business']);
+const ALL_PLAN_IDS = Object.freeze(['free', 'pro', 'team', 'business', 'enterprise']);
 
 const TIER_LABELS = Object.freeze({
   free: 'Free',
@@ -396,6 +399,21 @@ function renderTrialBanner(billing, nowMs) {
     </div>`;
 }
 
+function renderActivePromoBanner(billing) {
+  const promoModules = normalizeModules(billing?.modules).filter(
+    mod => mod.sourceType === 'promo' && mod.status === 'active',
+  );
+  if (promoModules.length === 0) return '';
+  const summary = promoModules.map(mod => {
+    const expiry = mod.activeUntil ? ` (valid until ${formatDate(mod.activeUntil)})` : '';
+    return `${tierLabel(mod.grantedTier)} on ${mod.name}${expiry}`;
+  }).join('; ');
+  return `
+    <div class="billing-banner billing-banner--promo" id="billing-promo-banner" role="status">
+      <p><strong>Active promo grant:</strong> ${escapeHtml(summary)}.</p>
+    </div>`;
+}
+
 function isPastDue(billing) {
   return billing?.subscriptionStatus === 'past_due';
 }
@@ -428,8 +446,16 @@ function renderCheckoutBanner(checkoutParam) {
   return '';
 }
 
+function resolveAvailableModules(billing) {
+  if (Array.isArray(billing?.availableModules)) {
+    return billing.availableModules.filter(id => typeof id === 'string');
+  }
+  return [...DAY_ONE_AVAILABLE_MODULES];
+}
+
 function renderModuleCards(billing) {
   const modules = normalizeModules(billing?.modules);
+  const availableModules = resolveAvailableModules(billing);
   return `
     <section class="billing-card" aria-labelledby="billing-modules-heading">
       <div class="billing-card-head">
@@ -445,11 +471,22 @@ function renderModuleCards(billing) {
           if (safeStatus === 'active' && mod.sourceType === 'subscription' && isPastDue(billing)) {
             safeStatus = 'past_due';
           }
+          // Product availability ("available" vs "coming_soon") is strictly separate from
+          // per-account entitlement status ("active", "trialing", "inactive", etc.).
+          const isAvailable = availableModules.includes(mod.id);
+          const availability = isAvailable ? 'available' : 'coming_soon';
+          const cardClasses = [
+            'billing-module-card',
+            !isAvailable ? 'billing-module-card--coming-soon' : '',
+          ].filter(Boolean).join(' ');
           return `
-            <article class="billing-module-card" data-billing-module="${escapeHtml(mod.id)}" data-module-status="${escapeHtml(safeStatus)}">
+            <article class="${cardClasses}" data-billing-module="${escapeHtml(mod.id)}" data-module-availability="${availability}" data-module-status="${escapeHtml(safeStatus)}">
               <div class="billing-module-head">
                 <h4>${escapeHtml(mod.name)}</h4>
-                <span class="billing-status-badge billing-status-badge--${safeStatus}">${escapeHtml(statusLabel(safeStatus))}</span>
+                <div class="billing-module-badges">
+                  ${isAvailable ? '' : '<span class="billing-availability-badge billing-availability-badge--coming-soon">Coming soon</span>'}
+                  <span class="billing-status-badge billing-status-badge--${safeStatus}">${escapeHtml(statusLabel(safeStatus))}</span>
+                </div>
               </div>
               <p class="billing-module-desc">${escapeHtml(mod.description)}</p>
               <dl class="billing-module-meta">
@@ -671,13 +708,7 @@ function renderUpgradePlans(billing, interval) {
   const effectiveTier = billing?.effectiveTier || 'free';
   const checkoutAvailable = billing?.checkoutAvailable === true;
   const enabledCheckoutPlans = resolveEnabledCheckoutPlans(billing);
-  const visiblePlanIds = ['free', 'pro'];
-  for (const planId of enabledCheckoutPlans) {
-    if (!visiblePlanIds.includes(planId)) visiblePlanIds.push(planId);
-  }
-  if (PLAN_CATALOG[effectiveTier] && !visiblePlanIds.includes(effectiveTier)) {
-    visiblePlanIds.push(effectiveTier);
-  }
+  const visiblePlanIds = [...ALL_PLAN_IDS];
   const hasUnlaunchedMultiUserPlans = !enabledCheckoutPlans.includes('team') || !enabledCheckoutPlans.includes('business');
 
   return `
@@ -700,10 +731,22 @@ function renderUpgradePlans(billing, interval) {
           const isCurrent = effectiveTier === plan.id;
           const isPaidCurrent = hasPaidSubscriptionForPlan(billing, plan.id);
           const canCheckout = enabledCheckoutPlans.includes(plan.id);
+          // Deployment availability ("available" vs "coming_soon") is strictly separate from
+          // whether this account currently holds the tier (e.g. via promo or comp).
+          const isAvailable = plan.id === 'free' || canCheckout;
+          const availability = isAvailable ? 'available' : 'coming_soon';
+          const cardClasses = [
+            'billing-plan-card',
+            isCurrent ? 'billing-plan-card--current' : '',
+            !isAvailable ? 'billing-plan-card--coming-soon' : '',
+          ].filter(Boolean).join(' ');
           return `
-            <article class="billing-plan-card${isCurrent ? ' billing-plan-card--current' : ''}" data-billing-plan="${escapeHtml(plan.id)}">
+            <article class="${cardClasses}" data-billing-plan="${escapeHtml(plan.id)}" data-plan-availability="${availability}" data-plan-current="${isCurrent ? 'true' : 'false'}">
               <div>
-                <h4>${escapeHtml(plan.name)}</h4>
+                <div class="billing-plan-head">
+                  <h4>${escapeHtml(plan.name)}</h4>
+                  ${isAvailable ? '' : '<span class="billing-availability-badge billing-availability-badge--coming-soon">Coming soon</span>'}
+                </div>
                 ${renderPlanPrice(plan, interval)}
                 <p class="billing-note">${escapeHtml(plan.tagline)}</p>
                 <ul class="billing-plan-list">
@@ -717,7 +760,7 @@ function renderUpgradePlans(billing, interval) {
         }).join('')}
       </div>
       ${hasUnlaunchedMultiUserPlans
-        ? '<p class="billing-note billing-plans-coming-soon" id="billing-plans-coming-soon">Team and Business multi-user plans are coming soon.</p>'
+        ? '<p class="billing-note billing-plans-coming-soon" id="billing-plans-coming-soon">Team, Business, and Enterprise plans are coming soon.</p>'
         : ''}
       <div class="billing-feedback" id="billing-checkout-feedback" aria-live="polite"></div>
     </section>`;
@@ -802,6 +845,7 @@ export async function init(panelEl, deps = {}) {
         ${state.loadError ? `<div class="billing-banner billing-banner--error" id="billing-load-error" role="alert"><p>${escapeHtml(state.loadError)}</p></div>` : ''}
         ${billing ? `
           ${renderTrialBanner(billing, now())}
+          ${renderActivePromoBanner(billing)}
           ${renderModuleCards(billing)}
           ${renderUsageSection(billing)}
           ${renderPolicyAndPromo(billing)}
