@@ -70,7 +70,10 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Referrer-Policy', 'no-referrer');
+    // Use same-origin (not no-referrer): per WHATWG Fetch, HTML form POSTs from a
+    // no-referrer document serialize `Origin: null`, which fails validateSignupRequestBoundary.
+    // `same-origin` still strips Referer on all cross-origin requests (GitHub, Turnstile, legal links).
+    res.setHeader('Referrer-Policy', 'same-origin');
     next();
   });
 
