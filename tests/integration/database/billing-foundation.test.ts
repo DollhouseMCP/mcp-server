@@ -207,6 +207,53 @@ describe('self-signup billing', () => {
   });
 });
 
+describe('self-signup reverse trial presentation (#3406)', () => {
+  const provisioner = () => createPostgresSelfSignupBillingProvisioner({
+    db: admin(), rateLimitStore: new InMemoryRateLimitStore(), catalog,
+    trial: { durationDays: 14, tier: 'pro', modules: ['dollhouse', 'gateway'] }, now: () => now,
+  });
+  const at = (days: number) => new Date(now.getTime() + days * 86_400_000);
+
+  it('reconciles a no-card reverse trial as trialing/trial with the grant expiry as the countdown end', async () => {
+    if (!available) return; const u = await user();
+    await provisioner().provisionInitialEntitlement({ userId: u });
+    const state = await service().reconcile({ userId: u }, at(1));
+    expect(state.effectiveTier).toBe('pro');
+    expect(state.modules.map(m => [m.status, m.sourceType])).toEqual([['trialing', 'trial'], ['trialing', 'trial'], ['inactive', 'free']]);
+    expect(state.modules[0].activeUntil).toEqual(at(14));
+  });
+
+  it('lets a paid subscription take over mid-trial and keeps the user on it after the trial would have ended', async () => {
+    if (!available) return; const u = await user();
+    await provisioner().provisionInitialEntitlement({ userId: u });
+    expect((await service().reconcile({ userId: u }, at(1))).modules[1].sourceType).toBe('trial');
+    await customer(u);
+    await syncSubscription(admin(), { userId: u }, {
+      subscription: { stripeSubscriptionId: `sub_${randomUUID()}`, tier: 'pro', billingInterval: 'month', status: 'active', seatQuantity: 1, currency: 'usd', currentPeriodStart: now, currentPeriodEnd: at(30) },
+      items: (['dollhouse', 'gateway'] as const).map(module => ({ module, stripeItemId: 'si_bundle', stripePriceId: 'price_bundle' })), fetchedAt: at(2),
+    });
+    const mid = await service().reconcile({ userId: u }, at(2));
+    expect(mid.modules[0]).toMatchObject({ status: 'active', sourceType: 'subscription' });
+    expect(mid.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription' });
+    const afterTrial = await service().reconcile({ userId: u }, at(20));
+    expect(afterTrial.effectiveTier).toBe('pro');
+    expect(afterTrial.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription' });
+  });
+  it('returns an expired no-card trial to Free with no grace, no subscription and no billing customer', async () => {
+    if (!available) return; const u = await user();
+    await provisioner().provisionInitialEntitlement({ userId: u });
+    await service().reconcile({ userId: u }, at(1));
+    const expired = await service().reconcile({ userId: u }, at(15));
+    expect(expired.effectiveTier).toBe('free');
+    expect(expired.modules.map(m => [m.status, m.sourceType, m.graceUntil])).toEqual([
+      ['active', 'free', null], ['inactive', 'free', null], ['inactive', 'free', null],
+    ]);
+    const later = await service().reconcile({ userId: u }, at(60));
+    expect(later.modules.map(m => m.status)).toEqual(['active', 'inactive', 'inactive']);
+    expect(await admin().select().from(b.billingCustomers).where(eq(b.billingCustomers.userId, u))).toHaveLength(0);
+  });
+});
+
 describe('usage cap and append-only ledger', () => {
   async function spend(userId: string, k: string, n = 1, cap = 3) { return admin().execute(sql`SELECT public.billing_spend_credits(${userId}::uuid,NULL,${k},${prior.toISOString()}::timestamptz,${later.toISOString()}::timestamptz,${n},'supervision',${cap}) AS used`); }
   it('enforces a cap under concurrency, scopes idempotency keys per principal, and keeps events append-only', async () => {

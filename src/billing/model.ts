@@ -10,10 +10,19 @@ export interface Limits {
   retentionDays: number; supervisionCreditsMonthly: number;
 }
 export interface PlanCatalog { currency: string; tiers: Record<Tier, Limits> }
+/** `promo_codes.campaign_tag` of the no-card reverse trial that self-serve signup grants. */
+export const REVERSE_TRIAL_CAMPAIGN_TAG = 'self_signup_reverse_trial';
 export interface Grant {
   id: string; tier: Tier; modules: readonly Module[];
   source: 'trial' | 'subscription' | 'promo' | 'admin_comp';
   activeUntil: Date | null; endedAt?: Date | null; revokedAt?: Date | null;
+  /**
+   * No-card reverse trial (a time-boxed promo grant, `REVERSE_TRIAL_CAMPAIGN_TAG`). It is
+   * presented as a trial (status `trialing`, source `trial`) but keeps `source: 'promo'` for
+   * ranking and expiry: a paid subscription still outranks it, stacking with other promos is
+   * unchanged, and its expiry returns to Free with no read-only grace (no charge was ever made).
+   */
+  reverseTrial?: boolean;
 }
 export interface ModuleSnapshot {
   module: Module; status: 'inactive' | 'trialing' | 'active' | 'grace' | 'expired';
@@ -88,7 +97,8 @@ function deriveModule(module: Module, grants: readonly Grant[], previous: readon
   const active = relevant.filter(g => activeGrant(g, now))
     .sort((a, b) => rank(b) - rank(a) || a.id.localeCompare(b.id))[0];
   if (active) return {
-    module, status: active.source === 'trial' ? 'trialing' : 'active', sourceType: active.source,
+    module, status: active.source === 'trial' || active.reverseTrial ? 'trialing' : 'active',
+    sourceType: active.reverseTrial ? 'trial' : active.source,
     sourceRef: active.id, grantedTier: active.tier, activeUntil: earliestEnd(active.activeUntil, active.endedAt), graceUntil: null,
   };
   const old = previous.find(m => m.module === module);
