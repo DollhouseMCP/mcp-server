@@ -1,4 +1,5 @@
 /* global document */
+import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { JSDOM } from 'jsdom';
 
@@ -407,5 +408,18 @@ describe('hosted connection UI', () => {
     input.value = 'bad name';
     input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
     expect(panel.querySelector('[href^="lmstudio:"]')).toBeNull();
+  });
+
+  it('matches the AI client picker column height to the right-hand client box on desktop and restores mobile scroll cap', () => {
+    const css = readFileSync(new URL('../../../../src/web-console/ui/connect.css', import.meta.url), 'utf8');
+    expect(css).toContain('.connect-setup-layout { display: grid; grid-template-columns: clamp(230px, 28%, 310px) minmax(0, 1fr); gap: 1rem; align-items: stretch; }');
+    expect(css).toContain('.connect-picker { contain: size; display: flex; flex-direction: column; gap: .65rem; min-height: 0; height: 100%; }');
+    expect(css).toContain('#connect-client-panel { display: flex; flex-direction: column; min-width: 0; min-height: 440px; }');
+    expect(css).toContain('flex: 1 1 0; min-height: 0; overflow: auto;');
+    const mobileIdx = css.indexOf('@media (max-width: 700px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const mobileBlock = css.slice(mobileIdx);
+    expect(mobileBlock).toContain('.connect-picker { contain: none; height: auto; }');
+    expect(mobileBlock).toContain('.connect-client-list { flex: none; max-height: 260px; }');
   });
 });

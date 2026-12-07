@@ -482,11 +482,12 @@
 
 .billing-plans-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 0.9rem;
 }
 
 .billing-plan-card {
+  grid-column: span 2;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -495,6 +496,12 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface-2);
+}
+
+/* When 5 tiers render (3 on row 1 + 2 on row 2), split row 2 evenly 50/50. */
+.billing-plan-card:nth-child(4):nth-last-child(2),
+.billing-plan-card:nth-child(5):nth-last-child(1) {
+  grid-column: span 3;
 }
 
 .billing-plan-card--current {
@@ -617,6 +624,12 @@
   .billing-two-col,
   .billing-account-grid {
     grid-template-columns: 1fr;
+  }
+
+  .billing-plan-card,
+  .billing-plan-card:nth-child(4):nth-last-child(2),
+  .billing-plan-card:nth-child(5):nth-last-child(1) {
+    grid-column: auto;
   }
 }
 

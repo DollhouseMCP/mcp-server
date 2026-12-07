@@ -1,4 +1,5 @@
 /* global document */
+import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { JSDOM } from 'jsdom';
 
@@ -895,5 +896,19 @@ describe('Self-delete re-authentication guidance', () => {
     expect(onStatus).toHaveBeenLastCalledWith(expect.stringContaining('recent sign-in'), 'error');
     await new Promise(resolve => setTimeout(resolve, 5));
     expect(navigateTo).toHaveBeenCalledWith('/api/v1/auth/login?return_to=%2Fui');
+  });
+});
+
+describe('Billing plans 5-card grid stylesheet', () => {
+  it('uses a 6-column desktop grid where row 2 cards split 50/50 and collapse to 1 column on narrow viewports', () => {
+    const css = readFileSync(new URL('../../../../src/web-console/ui/billing.css', import.meta.url), 'utf8');
+    expect(css).toContain('grid-template-columns: repeat(6, minmax(0, 1fr));');
+    expect(css).toContain('grid-column: span 2;');
+    expect(css).toContain('.billing-plan-card:nth-child(4):nth-last-child(2)');
+    expect(css).toContain('.billing-plan-card:nth-child(5):nth-last-child(1)');
+    expect(css).toContain('grid-column: span 3;');
+    const narrowMediaIndex = css.indexOf('@media (max-width: 860px)');
+    expect(narrowMediaIndex).toBeGreaterThan(-1);
+    expect(css.slice(narrowMediaIndex)).toContain('grid-column: auto;');
   });
 });
