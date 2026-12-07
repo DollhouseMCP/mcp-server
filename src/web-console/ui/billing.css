@@ -115,7 +115,8 @@
   border: 1px solid color-mix(in srgb, #b42318 40%, var(--line));
 }
 
-.billing-status-badge--inactive {
+.billing-status-badge--inactive,
+.billing-status-badge--coming-soon {
   background: var(--surface-1);
   color: var(--ink-500);
   border: 1px solid var(--line);
@@ -141,6 +142,12 @@
 .billing-banner--trial {
   background: color-mix(in srgb, var(--signal-2) 10%, var(--paper-strong));
   border-color: color-mix(in srgb, var(--signal-2) 45%, var(--line));
+  color: var(--ink-900);
+}
+
+.billing-banner--promo {
+  background: color-mix(in srgb, var(--teal) 10%, var(--paper-strong));
+  border-color: color-mix(in srgb, var(--teal) 45%, var(--line));
   color: var(--ink-900);
 }
 
@@ -215,6 +222,21 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface-2);
+}
+
+.billing-module-card--coming-soon {
+  opacity: 0.72;
+  border-style: dashed;
+  background: var(--surface-1);
+}
+
+.billing-module-coming-soon-note {
+  margin: 0.25rem 0 0;
+  padding-top: 0.5rem;
+  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink-500);
 }
 
 .billing-module-head {
@@ -471,6 +493,20 @@
 .billing-plan-card--current {
   border-color: var(--signal-2);
   box-shadow: inset 0 0 0 1px var(--signal-2);
+}
+
+.billing-plan-card--coming-soon {
+  opacity: 0.68;
+  border-style: dashed;
+  background: var(--surface-1);
+}
+
+.billing-plan-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
 }
 
 .billing-plan-card h4 {

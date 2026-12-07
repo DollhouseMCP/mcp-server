@@ -25,23 +25,40 @@ export function nativeHttpSettings(profile, highRisk = false) {
 
 /** No local/session storage, secret-bearing command, or automatic clipboard write. */
 export async function initLocalHooks(root, { toast = () => {} } = {}) {
-  root.innerHTML = `<h3>Local Hooks</h3>
-    <p>Evaluate local tool calls against your hosted policy without running a local server. Hook tokens can only evaluate permission.</p>
-    <p>Shell wrappers remove file bodies before sending. Native Claude HTTP sends full tool input over TLS into server memory. Neither mode stores raw commands or file contents in the decision feed.</p>
-    <form data-hook-create>
-      <label>AI host <select name="hostPlatform">${HOSTS.map(h => '<option>' + h + '</option>').join('')}</select></label>
-      <label>Expires in days <input name="days" type="number" min="1" max="90" value="30"></label>
-      <label>Unpinned sessions <select name="bindingMode"><option value="host-strictest-union">Use strictest policy across this host’s sessions</option><option value="strict-single">Require exactly one session</option></select></label>
-      <label><input name="baseline" type="checkbox">When no session is connected, use this explicit baseline instead of blocking</label>
-      <label>Baseline type <select name="baselineType"><option>skills</option><option>personas</option><option>agents</option><option>memories</option><option>ensembles</option></select></label>
-      <label>Baseline element name <input name="baselineName" maxlength="200" autocomplete="off"></label>
-      <label><input name="highRisk" type="checkbox">High-risk matcher only (Claude Code / VS Code; use only when read tools are unrestricted)</label>
-      <button class="btn" type="submit">Create Hook Token</button>
+  root.innerHTML = `<div class="connect-hooks-head">
+      <div>
+        <h3>Local Hooks</h3>
+        <p class="connect-status-note">Evaluate local tool calls against your hosted policy without running a local server. Hook tokens can only evaluate permission.</p>
+      </div>
+      <button class="btn btn-ghost" data-hook-refresh type="button">Refresh installations and decisions</button>
+    </div>
+    <p class="connect-hooks-privacy">Shell wrappers remove file bodies before sending. Native Claude HTTP sends full tool input over TLS into server memory. Neither mode stores raw commands or file contents in the decision feed.</p>
+    <form class="connect-hooks-form" data-hook-create>
+      <div class="connect-hooks-grid">
+        <label class="connect-hooks-field"><span>AI host</span><select name="hostPlatform">${HOSTS.map(h => '<option>' + h + '</option>').join('')}</select></label>
+        <label class="connect-hooks-field"><span>Expires in days</span><input name="days" type="number" min="1" max="90" value="30"></label>
+        <label class="connect-hooks-field connect-hooks-field--wide"><span>Unpinned sessions</span><select name="bindingMode"><option value="host-strictest-union">Use strictest policy across this host’s sessions</option><option value="strict-single">Require exactly one session</option></select></label>
+        <label class="connect-hooks-field"><span>Baseline type</span><select name="baselineType"><option>skills</option><option>personas</option><option>agents</option><option>memories</option><option>ensembles</option></select></label>
+        <label class="connect-hooks-field"><span>Baseline element name</span><input name="baselineName" maxlength="200" autocomplete="off" placeholder="Optional baseline element"></label>
+      </div>
+      <div class="connect-hooks-checks">
+        <label class="connect-hooks-check"><input name="baseline" type="checkbox"><span>When no session is connected, use this explicit baseline instead of blocking</span></label>
+        <label class="connect-hooks-check"><input name="highRisk" type="checkbox"><span>High-risk matcher only (Claude Code / VS Code; use only when read tools are unrestricted)</span></label>
+      </div>
+      <div class="connect-hooks-actions">
+        <button class="btn btn-primary" type="submit">Create Hook Token</button>
+      </div>
     </form>
-    <div data-hook-secret hidden aria-live="polite"></div>
-    <p data-hook-error role="status"></p>
-    <button class="btn btn-ghost" data-hook-refresh type="button">Refresh installations and decisions</button>
-    <div data-hook-installations></div><h4>Recent decisions (redacted)</h4><div data-hook-decisions></div>`;
+    <div class="connect-hooks-secret" data-hook-secret hidden aria-live="polite"></div>
+    <p class="connect-hooks-error" data-hook-error role="status"></p>
+    <div class="connect-hooks-subsection">
+      <h4>Authorized installations</h4>
+      <div class="connect-hooks-list" data-hook-installations></div>
+    </div>
+    <div class="connect-hooks-subsection">
+      <h4>Recent decisions (redacted)</h4>
+      <div class="connect-hooks-decisions" data-hook-decisions></div>
+    </div>`;
   const form = root.querySelector('[data-hook-create]');
   let installations = [], sessions = [];
   const error = message => { root.querySelector('[data-hook-error]').textContent = message; };
@@ -51,23 +68,25 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     const profile = result.profile;
     const command = hookInstallerCommand(profile, result.credential.hostPlatform, globalThis.location.origin, highRisk);
     box.innerHTML = '<h4>Save this token now; it is shown only once</h4><p>The installer asks for the token privately. It is absent from the command and your tool environment.</p>';
+    const tokenRow = document.createElement('div'); tokenRow.className = 'connect-hooks-token-row';
     const token = document.createElement('input'); token.type = 'password'; token.readOnly = true;
     token.autocomplete = 'off'; token.setAttribute('aria-label', 'New one-time Hook Token'); token.value = result.token;
-    const copy = document.createElement('button'); copy.type = 'button'; copy.textContent = 'Copy token';
+    const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'btn btn-primary'; copy.textContent = 'Copy token';
     copy.addEventListener('click', () => { void navigator.clipboard.writeText(result.token).then(() => toast('Token copied; paste only into the installer prompt.')).catch(() => error('Copy was unavailable; select the token field in your private terminal workflow.')); });
-    const code = document.createElement('code'); code.textContent = command;
-    box.append(token, copy, code);
+    tokenRow.append(token, copy);
+    const code = document.createElement('code'); code.className = 'connect-hooks-command'; code.textContent = command;
+    box.append(tokenRow, code);
     if (result.credential.hostPlatform === 'claude_code') {
-      const warning = document.createElement('p');
+      const warning = document.createElement('p'); warning.className = 'connect-hooks-privacy';
       warning.textContent = 'Optional native HTTP: sends raw file bodies into server RAM. Its configuration contains a token: deploy as private (0600) managed-settings.json through your administrator, never in Git or an environment variable. Requires Claude Code support for onFailure: block.';
-      const reveal = document.createElement('button'); reveal.type = 'button'; reveal.textContent = 'Show native HTTP configuration (contains token)';
+      const reveal = document.createElement('button'); reveal.type = 'button'; reveal.className = 'btn btn-ghost'; reveal.textContent = 'Show native HTTP configuration (contains token)';
       reveal.addEventListener('click', () => {
-        const pre = document.createElement('pre'); pre.textContent = JSON.stringify(nativeHttpSettings(profile, highRisk), null, 2);
+        const pre = document.createElement('pre'); pre.className = 'connect-hooks-native-json'; pre.textContent = JSON.stringify(nativeHttpSettings(profile, highRisk), null, 2);
         reveal.replaceWith(pre);
       });
       box.append(warning, reveal);
     }
-    const hide = document.createElement('button'); hide.type = 'button'; hide.textContent = 'Dismiss secret';
+    const hide = document.createElement('button'); hide.type = 'button'; hide.className = 'btn btn-ghost'; hide.textContent = 'Dismiss secret';
     hide.addEventListener('click', () => { box.replaceChildren(); box.hidden = true; }); box.append(hide); box.hidden = false;
   }
 
@@ -77,13 +96,18 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     installations = list.body.installations; sessions = connected.status === 200 ? connected.body.sessions ?? [] : [];
     root.querySelector('[data-hook-installations]').innerHTML = installations.map(c => {
       const status = credentialStatus(c);
-      return '<section data-hook-row="' + escapeHtml(c.id) + '"><strong>' + escapeHtml(c.hostPlatform) + '</strong> · ' + status +
-        '<p>Installation ' + escapeHtml(c.installationId) + ' · expires ' + escapeHtml(c.expiresAt) + ' · last used ' + escapeHtml(c.lastUsedAt || 'never') + '</p>' +
-        '<p>Binding: ' + escapeHtml(c.pinnedSessionId || c.bindingMode) + '</p>' +
-        '<select data-hook-pin aria-label="Pin to an owned session"><option value="">Unpinned: strictest union</option>' + (c.pinnedSessionId && !sessions.some(s => s.session_id === c.pinnedSessionId) ? '<option selected value="' + escapeHtml(c.pinnedSessionId) + '">Disconnected pin · ' + escapeHtml(c.pinnedSessionId) + '</option>' : '') + sessions.map(s => '<option value="' + escapeHtml(s.session_id) + '"' + (s.session_id === c.pinnedSessionId ? ' selected' : '') + '>' + escapeHtml((s.client_info?.name || 'MCP') + ' · ' + s.session_id) + '</option>').join('') + '</select>' +
-        '<label>When unpinned <select data-hook-mode><option value="host-strictest-union">Strictest union</option><option value="strict-single"' + (c.bindingMode === 'strict-single' ? ' selected' : '') + '>Exactly one session</option></select></label><button type="button" data-hook-action="bind">Save pin / unpin</button><button type="button" data-hook-action="rotate">Rotate token (30 days)</button><button type="button" data-hook-action="revoke">Revoke token</button></section>';
-    }).join('') || '<p>No Hook Tokens. No hosted hook installation is authorized yet.</p>';
-    root.querySelector('[data-hook-decisions]').innerHTML = feed.body.decisions.map(d => '<p>' + escapeHtml(d.createdAt) + ' · ' + escapeHtml(d.toolName) + ' · ' + escapeHtml(d.decision) + ' · ' + escapeHtml(d.reasonCode) + ' · HMAC ' + escapeHtml(d.inputHash) + '</p>').join('') || '<p>No recorded hook decisions.</p>';
+      const statusSlug = status.toLowerCase();
+      return '<section class="connect-hooks-row" data-hook-row="' + escapeHtml(c.id) + '">' +
+        '<div class="connect-hooks-row-head"><strong>' + escapeHtml(c.hostPlatform) + '</strong><span class="connect-hooks-badge connect-hooks-badge--' + statusSlug + '">' + status + '</span></div>' +
+        '<p class="connect-hooks-meta">Installation <code>' + escapeHtml(c.installationId) + '</code> · expires ' + escapeHtml(c.expiresAt) + ' · last used ' + escapeHtml(c.lastUsedAt || 'never') + '</p>' +
+        '<p class="connect-hooks-meta">Binding: <code>' + escapeHtml(c.pinnedSessionId || c.bindingMode) + '</code></p>' +
+        '<div class="connect-hooks-controls">' +
+        '<label class="connect-hooks-field"><span>Session pin</span><select data-hook-pin aria-label="Pin to an owned session"><option value="">Unpinned: strictest union</option>' + (c.pinnedSessionId && !sessions.some(s => s.session_id === c.pinnedSessionId) ? '<option selected value="' + escapeHtml(c.pinnedSessionId) + '">Disconnected pin · ' + escapeHtml(c.pinnedSessionId) + '</option>' : '') + sessions.map(s => '<option value="' + escapeHtml(s.session_id) + '"' + (s.session_id === c.pinnedSessionId ? ' selected' : '') + '>' + escapeHtml((s.client_info?.name || 'MCP') + ' · ' + s.session_id) + '</option>').join('') + '</select></label>' +
+        '<label class="connect-hooks-field"><span>When unpinned</span><select data-hook-mode><option value="host-strictest-union">Strictest union</option><option value="strict-single"' + (c.bindingMode === 'strict-single' ? ' selected' : '') + '>Exactly one session</option></select></label>' +
+        '</div>' +
+        '<div class="connect-hooks-row-actions"><button class="btn btn-ghost" type="button" data-hook-action="bind">Save pin / unpin</button><button class="btn btn-ghost" type="button" data-hook-action="rotate">Rotate token (30 days)</button><button class="btn btn-ghost connect-hooks-revoke" type="button" data-hook-action="revoke">Revoke token</button></div></section>';
+    }).join('') || '<p class="connect-hooks-empty">No Hook Tokens. No hosted hook installation is authorized yet.</p>';
+    root.querySelector('[data-hook-decisions]').innerHTML = feed.body.decisions.map(d => '<p class="connect-hooks-decision">' + escapeHtml(d.createdAt) + ' · <strong>' + escapeHtml(d.toolName) + '</strong> · ' + escapeHtml(d.decision) + ' · ' + escapeHtml(d.reasonCode) + ' · HMAC ' + escapeHtml(d.inputHash) + '</p>').join('') || '<p class="connect-hooks-empty">No recorded hook decisions.</p>';
   }
 
   form.addEventListener('submit', event => {

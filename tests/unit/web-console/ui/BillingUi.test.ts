@@ -365,7 +365,7 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('#billing-promo-feedback')?.textContent).toContain('Team access granted');
   });
 
-  it('renders Day-1 Free Hosted and Pro cards with USD pricing, omits Pro AI supervision credits, and hides unlaunched Team/Business upgrade buttons', async () => {
+  it('renders all tier cards with bold monthly/yearly Pro pricing, grays out unlaunched Team/Business/Enterprise plans, and hides unlaunched upgrade buttons', async () => {
     get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ effectiveTier: 'free' }) });
     const panel = document.querySelector<HTMLElement>('#panel')!;
     await billingUi.init(panel, { toast: jest.fn() });
@@ -382,10 +382,10 @@ describe('Billing & Plan UI', () => {
     expect(freeCard.textContent).toContain('Zero AI/LLM calls');
     expect(freeCard.textContent).toContain('Current plan');
 
-    // Pro card — monthly default USD price & Day-1 limits, NO supervision credits claim
+    // Pro card — monthly default USD price (with bold yearly total) & Day-1 limits, NO supervision credits claim
     const proCardMonthly = panel.querySelector('[data-billing-plan="pro"]')!;
     expect(proCardMonthly).not.toBeNull();
-    expect(proCardMonthly.querySelector('[data-plan-price="pro"]')?.textContent).toContain('$9/mo');
+    expect(proCardMonthly.querySelector('[data-plan-price="pro"] strong')?.textContent).toContain('$9/mo ($108/yr)');
     expect(proCardMonthly.querySelector('[data-plan-price="pro"]')?.textContent).toContain('$7/mo billed annually at $84/yr');
     expect(proCardMonthly.textContent).toContain('500 portfolio elements');
     expect(proCardMonthly.textContent).toContain('1 GB hosted storage');
@@ -394,18 +394,83 @@ describe('Billing & Plan UI', () => {
     expect(proCardMonthly.textContent?.toLowerCase()).not.toContain('supervision credits');
     expect(panel.querySelector('[data-checkout-plan="pro"]')).not.toBeNull();
 
-    // Unlaunched Team & Business plans have NO live upgrade buttons on Day 1
-    expect(panel.querySelector('[data-billing-plan="team"]')).toBeNull();
-    expect(panel.querySelector('[data-billing-plan="business"]')).toBeNull();
-    expect(panel.querySelector('[data-checkout-plan="team"]')).toBeNull();
-    expect(panel.querySelector('[data-checkout-plan="business"]')).toBeNull();
-    expect(panel.querySelector('#billing-plans-coming-soon')?.textContent).toContain('Team and Business multi-user plans are coming soon.');
+    // Unlaunched Team, Business & Enterprise plans render grayed out as Coming soon with NO live upgrade buttons on Day 1
+    for (const planId of ['team', 'business', 'enterprise']) {
+      const card = panel.querySelector(`[data-billing-plan="${planId}"]`);
+      expect(card).not.toBeNull();
+      expect(card?.classList.contains('billing-plan-card--coming-soon')).toBe(true);
+      expect(card?.getAttribute('data-plan-coming-soon')).toBe('true');
+      expect(card?.textContent).toContain('Coming soon');
+      expect(card?.querySelector<HTMLButtonElement>('button')?.disabled).toBe(true);
+      expect(panel.querySelector(`[data-checkout-plan="${planId}"]`)).toBeNull();
+    }
+    expect(panel.querySelector('#billing-plans-coming-soon')?.textContent).toContain('Team, Business, and Enterprise plans are coming soon.');
 
-    // Switching to Annual shows $7/mo billed annually ($84/yr) before Stripe Checkout redirect
+    // Switching to Annual shows bold $7/mo ($84/yr) before Stripe Checkout redirect
     panel.querySelector<HTMLButtonElement>('[data-billing-interval="year"]')!.click();
     const proPriceAnnual = panel.querySelector('[data-plan-price="pro"]')?.textContent || '';
+    expect(panel.querySelector('[data-plan-price="pro"] strong')?.textContent).toContain('$7/mo ($84/yr)');
     expect(proPriceAnnual).toContain('$7/mo');
     expect(proPriceAnnual).toContain('$84/yr');
+  });
+
+  it('shows Coming soon styling for inactive gateway and adapters module cards, and shows persistent Active Promo banner for promo grants (#3418)', async () => {
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        effectiveTier: 'team',
+        trial: { active: false, endsAt: null },
+        modules: [
+          {
+            module: 'dollhouse',
+            status: 'active',
+            sourceType: 'promo',
+            grantedTier: 'team',
+            activeUntil: '2027-01-06T00:00:00.000Z',
+            graceUntil: null,
+          },
+          {
+            module: 'gateway',
+            status: 'inactive',
+            sourceType: 'free',
+            grantedTier: 'free',
+            activeUntil: null,
+            graceUntil: null,
+          },
+          {
+            module: 'adapters',
+            status: 'inactive',
+            sourceType: 'free',
+            grantedTier: 'free',
+            activeUntil: null,
+            graceUntil: null,
+          },
+        ],
+      }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn() });
+
+    const promoBanner = panel.querySelector('#billing-promo-banner');
+    expect(promoBanner).not.toBeNull();
+    expect(promoBanner?.textContent).toContain('Active promo grant:');
+    expect(promoBanner?.textContent).toContain('Team on DollhouseMCP Hosted');
+    expect(promoBanner?.textContent).toContain('Jan 6, 2027');
+
+    for (const modId of ['gateway', 'adapters']) {
+      const card = panel.querySelector(`[data-billing-module="${modId}"]`);
+      expect(card?.getAttribute('data-module-status')).toBe('inactive');
+      expect(card?.getAttribute('data-module-coming-soon')).toBe('true');
+      expect(card?.classList.contains('billing-module-card--coming-soon')).toBe(true);
+      expect(card?.textContent).toContain('Coming soon');
+    }
+
+    // Active Team promo marks Team plan card as current (NOT coming soon) while Business/Enterprise stay grayed out.
+    const teamCard = panel.querySelector('[data-billing-plan="team"]');
+    expect(teamCard?.classList.contains('billing-plan-card--current')).toBe(true);
+    expect(teamCard?.classList.contains('billing-plan-card--coming-soon')).toBe(false);
+    expect(panel.querySelector('[data-billing-plan="business"]')?.classList.contains('billing-plan-card--coming-soon')).toBe(true);
+    expect(panel.querySelector('[data-billing-plan="enterprise"]')?.classList.contains('billing-plan-card--coming-soon')).toBe(true);
   });
 
   it('renders gracefully when a user is already on Team, Business, or Enterprise without exposing unlaunched upgrade buttons', async () => {
