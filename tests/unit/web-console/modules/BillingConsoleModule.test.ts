@@ -50,6 +50,10 @@ import { StripeWebhookService } from '../../../../src/web-console/modules/billin
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import { elements } from '../../../../src/database/schema/elements.js';
 import {
+  normalizeWaitlistPlans,
+  type WaitlistPlan,
+} from '../../../../src/billing/BillingDtos.js';
+import {
   LIVE_CHECKOUT_BLOCKING_STATUSES,
   PostgresBillingConsoleStore,
   type BillingCustomerRecord,
@@ -82,6 +86,7 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
     redeemedBy: Set<string>;
   }>();
   readonly promoGrantsByUser = new Map<string, Grant[]>();
+  readonly waitlistByUser = new Map<string, Set<WaitlistPlan>>();
   storageBytes = 42_000;
   creditsUsed = 0;
   reconcileCalls = 0;
@@ -292,6 +297,20 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
 
   async getUserPortfolioStorageBytes(): Promise<number> {
     return this.storageBytes;
+  }
+
+  async listWaitlistPlansByUser(userId: string): Promise<readonly WaitlistPlan[]> {
+    return normalizeWaitlistPlans([...(this.waitlistByUser.get(userId) ?? [])]);
+  }
+
+  async joinPlanWaitlist(userId: string, plan: WaitlistPlan): Promise<readonly WaitlistPlan[]> {
+    let set = this.waitlistByUser.get(userId);
+    if (!set) {
+      set = new Set<WaitlistPlan>();
+      this.waitlistByUser.set(userId, set);
+    }
+    set.add(plan);
+    return normalizeWaitlistPlans([...set]);
   }
 
   async recordSecurityAuditEvent(event: {
@@ -594,6 +613,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
           { module: 'adapters', status: 'inactive', sourceType: 'free', grantedTier: 'free', activeUntil: null, graceUntil: null },
         ],
         deterministicGatekeeper: { required: true, unlimited: true, credits: 0 },
+        waitlistPlans: [],
       });
       expect(JSON.stringify(res.body)).not.toContain('cus_');
     });
@@ -1615,6 +1635,68 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         new PromoRateLimiter(new InMemoryRateLimitStore()),
       );
       await expect(failingStore.getUserPortfolioStorageBytes(userId)).rejects.toThrow('relation "elements" does not exist');
+    });
+  });
+
+  describe('POST /api/v1/me/billing/waitlist', () => {
+    it('persists 1-click plan waitlist joins idempotently, reflects them in GET /api/v1/me/billing, and validates plan + auth', async () => {
+      const app = await buildApp();
+
+      // Unauthenticated request rejected with 401
+      const unauth = await request(app)
+        .post('/api/v1/me/billing/waitlist')
+        .set({ Origin: CONSOLE_ORIGIN, 'X-Console-Request': '1' })
+        .send({ plan: 'team' });
+      expect(unauth.status).toBe(401);
+
+      // First join for Team succeeds
+      const first = await request(app)
+        .post('/api/v1/me/billing/waitlist')
+        .set(writeHeaders())
+        .send({ plan: 'team' });
+      expect(first.status).toBe(200);
+      expect(first.body).toEqual({
+        joined: true,
+        plan: 'team',
+        waitlistPlans: ['team'],
+      });
+
+      // Repeat join for Team is idempotent
+      const repeat = await request(app)
+        .post('/api/v1/me/billing/waitlist')
+        .set(writeHeaders())
+        .send({ plan: 'team' });
+      expect(repeat.status).toBe(200);
+      expect(repeat.body).toEqual({
+        joined: true,
+        plan: 'team',
+        waitlistPlans: ['team'],
+      });
+
+      // Join Enterprise too -> canonical order ['team', 'enterprise']
+      const second = await request(app)
+        .post('/api/v1/me/billing/waitlist')
+        .set(writeHeaders())
+        .send({ plan: 'enterprise' });
+      expect(second.status).toBe(200);
+      expect(second.body).toEqual({
+        joined: true,
+        plan: 'enterprise',
+        waitlistPlans: ['team', 'enterprise'],
+      });
+
+      // GET /api/v1/me/billing includes persisted waitlistPlans
+      const snapshot = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(snapshot.status).toBe(200);
+      expect(snapshot.body.waitlistPlans).toEqual(['team', 'enterprise']);
+
+      // Invalid / already-launched plan rejected with 400
+      const invalid = await request(app)
+        .post('/api/v1/me/billing/waitlist')
+        .set(writeHeaders())
+        .send({ plan: 'pro' });
+      expect(invalid.status).toBe(400);
+      expect(invalid.body.code).toBe('invalid_waitlist_plan');
     });
   });
 });

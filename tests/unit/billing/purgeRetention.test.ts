@@ -31,9 +31,14 @@ function billingTableConfigs() {
 }
 
 function sqlCreatedTables(): string[] {
-  const migrationPath = resolve(process.cwd(), 'src/database/migrations/0064_billing_foundation.sql');
-  const sqlText = readFileSync(migrationPath, 'utf8');
-  return [...sqlText.matchAll(/CREATE TABLE IF NOT EXISTS\s+([a-z_]+)\s*\(/g)].map(match => match[1]);
+  const migrationFiles = [
+    'src/database/migrations/0064_billing_foundation.sql',
+    'src/database/migrations/0068_billing_plan_waitlist.sql',
+  ];
+  return migrationFiles.flatMap(relPath => {
+    const sqlText = readFileSync(resolve(process.cwd(), relPath), 'utf8');
+    return [...sqlText.matchAll(/CREATE TABLE IF NOT EXISTS\s+([a-z_]+)\s*\(/g)].map(match => match[1]);
+  });
 }
 
 describe('billing account-deletion purged vs retained table pin', () => {
@@ -57,6 +62,7 @@ describe('billing account-deletion purged vs retained table pin', () => {
     expect([...direct].sort((a, b) => a.localeCompare(b))).toEqual([
       'admin_comps',
       'billing_customers',
+      'billing_plan_waitlist',
       'entitlements',
       'promo_redemptions',
       'supervision_usage_events',

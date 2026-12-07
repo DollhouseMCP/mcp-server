@@ -247,3 +247,14 @@ export const billingCleanupJobs = pgTable('billing_cleanup_jobs', {
   check('billing_cleanup_jobs_attempts_chk', sql`attempts >= 0`),
   uniqueIndex('billing_cleanup_jobs_stripe_customer_id_uidx').on(t.stripeCustomerId),
 ]);
+
+export const billingPlanWaitlist = pgTable('billing_plan_waitlist', {
+  id: uuid('id').primaryKey().default(sql`gen_random_uuid()`),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  plan: text('plan').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`NOW()`),
+}, t => [
+  check('billing_plan_waitlist_plan_chk', sql`plan IN ('team','business','enterprise')`),
+  uniqueIndex('billing_plan_waitlist_user_plan_uidx').on(t.userId, t.plan),
+  index('billing_plan_waitlist_plan_created_at_idx').on(t.plan, t.createdAt),
+]);

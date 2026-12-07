@@ -6,11 +6,13 @@ import { users } from '../database/schema/users.js';
 import { measureElementStorageUsage } from '../storage/ElementStorageUsageReporter.js';
 import {
   billingCustomers,
+  billingPlanWaitlist,
   billingWebhookEvents,
   promoRedemptions,
   subscriptions,
   supervisionUsagePeriods,
 } from '../database/schema/billing.js';
+import { normalizeWaitlistPlans, type WaitlistPlan } from './BillingDtos.js';
 import type { UnmappedStripeSubscriptionState } from './BillingConfig.js';
 import {
   PostgresBilling,
@@ -103,6 +105,8 @@ export interface IBillingConsoleStore {
   }): Promise<void>;
   hasWebhookEvent(stripeEventId: string): Promise<boolean>;
   applyStripeWebhookEvent(input: BillingWebhookApplyInput): Promise<'duplicate' | 'processed' | 'ignored'>;
+  listWaitlistPlansByUser(userId: string): Promise<readonly WaitlistPlan[]>;
+  joinPlanWaitlist(userId: string, plan: WaitlistPlan): Promise<readonly WaitlistPlan[]>;
 }
 
 const FALLBACK_USER_UUID_PATTERN = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
@@ -529,6 +533,32 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
       targetId: customer.userId ?? customer.orgId ?? undefined,
       metadata,
       occurredAt: input.now.getTime(),
+    });
+  }
+
+  async listWaitlistPlansByUser(userId: string): Promise<readonly WaitlistPlan[]> {
+    return withSystemContext(this.db, async tx => {
+      const rows = await tx
+        .select({ plan: billingPlanWaitlist.plan })
+        .from(billingPlanWaitlist)
+        .where(eq(billingPlanWaitlist.userId, userId));
+      return normalizeWaitlistPlans(rows.map(row => row.plan));
+    });
+  }
+
+  async joinPlanWaitlist(userId: string, plan: WaitlistPlan): Promise<readonly WaitlistPlan[]> {
+    return withSystemContext(this.db, async tx => {
+      await tx
+        .insert(billingPlanWaitlist)
+        .values({ userId, plan })
+        .onConflictDoNothing({
+          target: [billingPlanWaitlist.userId, billingPlanWaitlist.plan],
+        });
+      const rows = await tx
+        .select({ plan: billingPlanWaitlist.plan })
+        .from(billingPlanWaitlist)
+        .where(eq(billingPlanWaitlist.userId, userId));
+      return normalizeWaitlistPlans(rows.map(row => row.plan));
     });
   }
 }

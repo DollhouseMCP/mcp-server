@@ -99,6 +99,8 @@ function createStubStore(overrides: Partial<IBillingConsoleStore> = {}): IBillin
       periodEnd: new Date('2027-01-01T00:00:00.000Z'),
     }),
     getUserPortfolioStorageBytes: jest.fn<IBillingConsoleStore['getUserPortfolioStorageBytes']>().mockResolvedValue(0),
+    listWaitlistPlansByUser: jest.fn<IBillingConsoleStore['listWaitlistPlansByUser']>().mockResolvedValue([]),
+    joinPlanWaitlist: jest.fn<IBillingConsoleStore['joinPlanWaitlist']>().mockImplementation(async (_uid, plan) => [plan]),
     recordSecurityAuditEvent: jest.fn<IBillingConsoleStore['recordSecurityAuditEvent']>().mockResolvedValue(undefined),
     hasWebhookEvent: jest.fn<IBillingConsoleStore['hasWebhookEvent']>().mockResolvedValue(false),
     applyStripeWebhookEvent: jest.fn<IBillingConsoleStore['applyStripeWebhookEvent']>().mockResolvedValue('ignored'),
@@ -566,5 +568,70 @@ describe('BillingService.getBilling & PostgresBilling.readFreshSnapshot (#3396 F
         : m
     ));
     await expect(pgBilling.readFreshSnapshot({ userId }, now)).resolves.toBeNull();
+  });
+});
+
+describe('BillingService.joinWaitlist', () => {
+  const userId = '00000000-0000-4000-8000-000000000001';
+
+  it.each(['team', 'business', 'enterprise'] as const)(
+    'records 1-click waitlist signup for %s and emits non-PII audit event',
+    async plan => {
+      const store = createStubStore({
+        joinPlanWaitlist: jest.fn<IBillingConsoleStore['joinPlanWaitlist']>().mockResolvedValue([plan]),
+      });
+      const service = new BillingService({
+        store,
+        stripe: createMockStripe(),
+        priceCatalog: createPriceCatalog(),
+        publicBaseUrl: CONSOLE_ORIGIN,
+      });
+
+      const res = await service.joinWaitlist({
+        consoleAuthentication: { userId },
+        body: { plan },
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        joined: true,
+        plan,
+        waitlistPlans: [plan],
+      });
+      expect(store.joinPlanWaitlist).toHaveBeenCalledWith(userId, plan);
+      expect(store.recordSecurityAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
+        eventType: 'billing.waitlist.joined',
+        actorId: userId,
+        targetId: userId,
+        metadata: { plan },
+      }));
+    },
+  );
+
+  it('rejects non-waitlist plans with 400 and propagates waitlistPlans in getBilling', async () => {
+    const store = createStubStore({
+      listWaitlistPlansByUser: jest.fn<IBillingConsoleStore['listWaitlistPlansByUser']>()
+        .mockResolvedValue(['team', 'enterprise']),
+    });
+    const service = new BillingService({
+      store,
+      stripe: createMockStripe(),
+      priceCatalog: createPriceCatalog(),
+      publicBaseUrl: CONSOLE_ORIGIN,
+    });
+
+    const snapshot = await service.getBilling({ consoleAuthentication: { userId } });
+    expect(snapshot.status).toBe(200);
+    expect((snapshot.body as { waitlistPlans?: string[] }).waitlistPlans).toEqual(['team', 'enterprise']);
+
+    for (const invalidPlan of ['free', 'pro', 'invalid', '', null]) {
+      const bad = await service.joinWaitlist({
+        consoleAuthentication: { userId },
+        body: { plan: invalidPlan },
+      });
+      expect(bad.status).toBe(400);
+      expect((bad.body as { code?: string }).code).toBe('invalid_waitlist_plan');
+    }
+    expect(store.joinPlanWaitlist).not.toHaveBeenCalled();
   });
 });
