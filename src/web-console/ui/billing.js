@@ -16,21 +16,20 @@ const MODULE_CATALOG = Object.freeze([
     id: 'dollhouse',
     name: 'DollhouseMCP Hosted',
     description: 'Hosted portfolio storage, sync, and MCP runtime sessions.',
-    comingSoon: false,
   },
   {
     id: 'gateway',
     name: 'Dollhouse AI Supervision Gateway',
     description: 'AI-assisted policy supervision, escalation, and approval guidance.',
-    comingSoon: true,
   },
   {
     id: 'adapters',
     name: 'MCP-AQL Hosted Adapters',
     description: 'Managed MCP-AQL integration adapters and policy connectors.',
-    comingSoon: true,
   },
 ]);
+
+const DAY_ONE_AVAILABLE_MODULES = Object.freeze(['dollhouse']);
 
 const PLAN_CATALOG = Object.freeze({
   free: {
@@ -447,8 +446,16 @@ function renderCheckoutBanner(checkoutParam) {
   return '';
 }
 
+function resolveAvailableModules(billing) {
+  if (Array.isArray(billing?.availableModules)) {
+    return billing.availableModules.filter(id => typeof id === 'string');
+  }
+  return [...DAY_ONE_AVAILABLE_MODULES];
+}
+
 function renderModuleCards(billing) {
   const modules = normalizeModules(billing?.modules);
+  const availableModules = resolveAvailableModules(billing);
   return `
     <section class="billing-card" aria-labelledby="billing-modules-heading">
       <div class="billing-card-head">
@@ -464,24 +471,30 @@ function renderModuleCards(billing) {
           if (safeStatus === 'active' && mod.sourceType === 'subscription' && isPastDue(billing)) {
             safeStatus = 'past_due';
           }
-          const isComingSoon = safeStatus === 'inactive' && mod.comingSoon === true;
-          const badgeClass = isComingSoon ? 'coming-soon' : safeStatus;
-          const badgeText = isComingSoon ? 'Coming soon' : statusLabel(safeStatus);
+          // Product availability ("available" vs "coming_soon") is strictly separate from
+          // per-account entitlement status ("active", "trialing", "inactive", etc.).
+          const isAvailable = availableModules.includes(mod.id);
+          const availability = isAvailable ? 'available' : 'coming_soon';
+          const cardClasses = [
+            'billing-module-card',
+            !isAvailable ? 'billing-module-card--coming-soon' : '',
+          ].filter(Boolean).join(' ');
           return `
-            <article class="billing-module-card${isComingSoon ? ' billing-module-card--coming-soon' : ''}" data-billing-module="${escapeHtml(mod.id)}" data-module-status="${escapeHtml(safeStatus)}"${isComingSoon ? ' data-module-coming-soon="true"' : ''}>
+            <article class="${cardClasses}" data-billing-module="${escapeHtml(mod.id)}" data-module-availability="${availability}" data-module-status="${escapeHtml(safeStatus)}">
               <div class="billing-module-head">
                 <h4>${escapeHtml(mod.name)}</h4>
-                <span class="billing-status-badge billing-status-badge--${badgeClass}">${escapeHtml(badgeText)}</span>
+                <div class="billing-module-badges">
+                  ${isAvailable ? '' : '<span class="billing-availability-badge billing-availability-badge--coming-soon">Coming soon</span>'}
+                  <span class="billing-status-badge billing-status-badge--${safeStatus}">${escapeHtml(statusLabel(safeStatus))}</span>
+                </div>
               </div>
               <p class="billing-module-desc">${escapeHtml(mod.description)}</p>
-              ${isComingSoon
-                ? '<p class="billing-module-coming-soon-note">Coming soon — upcoming hosted module.</p>'
-                : `<dl class="billing-module-meta">
+              <dl class="billing-module-meta">
                 <div><dt>Tier</dt><dd>${escapeHtml(tierLabel(mod.grantedTier))}</dd></div>
                 <div><dt>Source</dt><dd>${escapeHtml(sourceLabel(mod.sourceType))}</dd></div>
                 ${mod.activeUntil ? `<div><dt>Active until</dt><dd>${escapeHtml(formatDate(mod.activeUntil))}</dd></div>` : ''}
                 ${mod.graceUntil ? `<div><dt>Grace until</dt><dd>${escapeHtml(formatDate(mod.graceUntil))}</dd></div>` : ''}
-              </dl>`}
+              </dl>
             </article>`;
         }).join('')}
       </div>
@@ -718,18 +731,21 @@ function renderUpgradePlans(billing, interval) {
           const isCurrent = effectiveTier === plan.id;
           const isPaidCurrent = hasPaidSubscriptionForPlan(billing, plan.id);
           const canCheckout = enabledCheckoutPlans.includes(plan.id);
-          const isComingSoon = plan.id !== 'free' && !canCheckout && !isCurrent;
+          // Deployment availability ("available" vs "coming_soon") is strictly separate from
+          // whether this account currently holds the tier (e.g. via promo or comp).
+          const isAvailable = plan.id === 'free' || canCheckout;
+          const availability = isAvailable ? 'available' : 'coming_soon';
           const cardClasses = [
             'billing-plan-card',
             isCurrent ? 'billing-plan-card--current' : '',
-            isComingSoon ? 'billing-plan-card--coming-soon' : '',
+            !isAvailable ? 'billing-plan-card--coming-soon' : '',
           ].filter(Boolean).join(' ');
           return `
-            <article class="${cardClasses}" data-billing-plan="${escapeHtml(plan.id)}"${isComingSoon ? ' data-plan-coming-soon="true"' : ''}>
+            <article class="${cardClasses}" data-billing-plan="${escapeHtml(plan.id)}" data-plan-availability="${availability}" data-plan-current="${isCurrent ? 'true' : 'false'}">
               <div>
                 <div class="billing-plan-head">
                   <h4>${escapeHtml(plan.name)}</h4>
-                  ${isComingSoon ? '<span class="billing-status-badge billing-status-badge--coming-soon">Coming soon</span>' : ''}
+                  ${isAvailable ? '' : '<span class="billing-availability-badge billing-availability-badge--coming-soon">Coming soon</span>'}
                 </div>
                 ${renderPlanPrice(plan, interval)}
                 <p class="billing-note">${escapeHtml(plan.tagline)}</p>

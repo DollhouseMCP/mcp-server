@@ -67,7 +67,8 @@
 
 /* Badges */
 .billing-tier-badge,
-.billing-status-badge {
+.billing-status-badge,
+.billing-availability-badge {
   display: inline-flex;
   align-items: center;
   padding: 0.22rem 0.65rem;
@@ -115,11 +116,16 @@
   border: 1px solid color-mix(in srgb, #b42318 40%, var(--line));
 }
 
-.billing-status-badge--inactive,
-.billing-status-badge--coming-soon {
+.billing-status-badge--inactive {
   background: var(--surface-1);
   color: var(--ink-500);
   border: 1px solid var(--line);
+}
+
+.billing-availability-badge--coming-soon {
+  background: var(--surface-1);
+  color: var(--ink-500);
+  border: 1px dashed var(--line);
 }
 
 /* Banners */
@@ -225,18 +231,19 @@
 }
 
 .billing-module-card--coming-soon {
-  opacity: 0.72;
   border-style: dashed;
   background: var(--surface-1);
 }
 
-.billing-module-coming-soon-note {
-  margin: 0.25rem 0 0;
-  padding-top: 0.5rem;
-  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  color: var(--ink-500);
+.billing-module-card--coming-soon[data-module-status="inactive"] {
+  opacity: 0.75;
+}
+
+.billing-module-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.35rem;
 }
 
 .billing-module-head {
@@ -496,9 +503,12 @@
 }
 
 .billing-plan-card--coming-soon {
-  opacity: 0.68;
   border-style: dashed;
   background: var(--surface-1);
+}
+
+.billing-plan-card--coming-soon:not(.billing-plan-card--current) {
+  opacity: 0.72;
 }
 
 .billing-plan-head {

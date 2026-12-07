@@ -394,12 +394,13 @@ describe('Billing & Plan UI', () => {
     expect(proCardMonthly.textContent?.toLowerCase()).not.toContain('supervision credits');
     expect(panel.querySelector('[data-checkout-plan="pro"]')).not.toBeNull();
 
-    // Unlaunched Team, Business & Enterprise plans render grayed out as Coming soon with NO live upgrade buttons on Day 1
+    // Unlaunched Team, Business & Enterprise plans render with Coming soon availability and NO live upgrade buttons on Day 1
     for (const planId of ['team', 'business', 'enterprise']) {
       const card = panel.querySelector(`[data-billing-plan="${planId}"]`);
       expect(card).not.toBeNull();
       expect(card?.classList.contains('billing-plan-card--coming-soon')).toBe(true);
-      expect(card?.getAttribute('data-plan-coming-soon')).toBe('true');
+      expect(card?.getAttribute('data-plan-availability')).toBe('coming_soon');
+      expect(card?.getAttribute('data-plan-current')).toBe('false');
       expect(card?.textContent).toContain('Coming soon');
       expect(card?.querySelector<HTMLButtonElement>('button')?.disabled).toBe(true);
       expect(panel.querySelector(`[data-checkout-plan="${planId}"]`)).toBeNull();
@@ -414,7 +415,7 @@ describe('Billing & Plan UI', () => {
     expect(proPriceAnnual).toContain('$84/yr');
   });
 
-  it('shows Coming soon styling for inactive gateway and adapters module cards, and shows persistent Active Promo banner for promo grants (#3418)', async () => {
+  it('tracks product availability (available vs coming_soon) independently of account status (active vs inactive) and shows Active Promo banner (#3418)', async () => {
     get.mockResolvedValueOnce({
       status: 200,
       body: billingSnapshot({
@@ -431,10 +432,10 @@ describe('Billing & Plan UI', () => {
           },
           {
             module: 'gateway',
-            status: 'inactive',
-            sourceType: 'free',
-            grantedTier: 'free',
-            activeUntil: null,
+            status: 'active',
+            sourceType: 'promo',
+            grantedTier: 'pro',
+            activeUntil: '2027-01-06T00:00:00.000Z',
             graceUntil: null,
           },
           {
@@ -455,22 +456,58 @@ describe('Billing & Plan UI', () => {
     expect(promoBanner).not.toBeNull();
     expect(promoBanner?.textContent).toContain('Active promo grant:');
     expect(promoBanner?.textContent).toContain('Team on DollhouseMCP Hosted');
+    expect(promoBanner?.textContent).toContain('Pro on Dollhouse AI Supervision Gateway');
     expect(promoBanner?.textContent).toContain('Jan 6, 2027');
 
-    for (const modId of ['gateway', 'adapters']) {
-      const card = panel.querySelector(`[data-billing-module="${modId}"]`);
-      expect(card?.getAttribute('data-module-status')).toBe('inactive');
-      expect(card?.getAttribute('data-module-coming-soon')).toBe('true');
-      expect(card?.classList.contains('billing-module-card--coming-soon')).toBe(true);
-      expect(card?.textContent).toContain('Coming soon');
-    }
+    // Launched module: available (no Coming soon badge)
+    const dollhouseCard = panel.querySelector('[data-billing-module="dollhouse"]')!;
+    expect(dollhouseCard.getAttribute('data-module-availability')).toBe('available');
+    expect(dollhouseCard.getAttribute('data-module-status')).toBe('active');
+    expect(dollhouseCard.querySelector('.billing-availability-badge')).toBeNull();
 
-    // Active Team promo marks Team plan card as current (NOT coming soon) while Business/Enterprise stay grayed out.
-    const teamCard = panel.querySelector('[data-billing-plan="team"]');
-    expect(teamCard?.classList.contains('billing-plan-card--current')).toBe(true);
-    expect(teamCard?.classList.contains('billing-plan-card--coming-soon')).toBe(false);
-    expect(panel.querySelector('[data-billing-plan="business"]')?.classList.contains('billing-plan-card--coming-soon')).toBe(true);
-    expect(panel.querySelector('[data-billing-plan="enterprise"]')?.classList.contains('billing-plan-card--coming-soon')).toBe(true);
+    // Unlaunched module active on account: BOTH Coming soon availability AND Active account status
+    const gatewayCard = panel.querySelector('[data-billing-module="gateway"]')!;
+    expect(gatewayCard.getAttribute('data-module-availability')).toBe('coming_soon');
+    expect(gatewayCard.getAttribute('data-module-status')).toBe('active');
+    expect(gatewayCard.querySelector('.billing-availability-badge')?.textContent).toBe('Coming soon');
+    expect(gatewayCard.querySelector('.billing-status-badge')?.textContent).toBe('Active');
+
+    // Unlaunched module inactive on account: BOTH Coming soon availability AND Inactive account status
+    const adaptersCard = panel.querySelector('[data-billing-module="adapters"]')!;
+    expect(adaptersCard.getAttribute('data-module-availability')).toBe('coming_soon');
+    expect(adaptersCard.getAttribute('data-module-status')).toBe('inactive');
+    expect(adaptersCard.querySelector('.billing-availability-badge')?.textContent).toBe('Coming soon');
+    expect(adaptersCard.querySelector('.billing-status-badge')?.textContent).toBe('Inactive');
+
+    // Unlaunched Team plan held via promo shows BOTH coming_soon availability AND current plan state
+    const teamCard = panel.querySelector('[data-billing-plan="team"]')!;
+    expect(teamCard.getAttribute('data-plan-availability')).toBe('coming_soon');
+    expect(teamCard.getAttribute('data-plan-current')).toBe('true');
+    expect(teamCard.classList.contains('billing-plan-card--current')).toBe(true);
+    expect(teamCard.querySelector('.billing-availability-badge')?.textContent).toBe('Coming soon');
+    expect(teamCard.textContent).toContain('Current plan');
+
+    // Launched module that is inactive on account is NOT marked Coming soon
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        effectiveTier: 'free',
+        trial: { active: false, endsAt: null },
+        availableModules: ['dollhouse', 'gateway'],
+        modules: [
+          { module: 'dollhouse', status: 'inactive', sourceType: 'free', grantedTier: 'free', activeUntil: null, graceUntil: null },
+          { module: 'gateway', status: 'inactive', sourceType: 'free', grantedTier: 'free', activeUntil: null, graceUntil: null },
+          { module: 'adapters', status: 'inactive', sourceType: 'free', grantedTier: 'free', activeUntil: null, graceUntil: null },
+        ],
+      }),
+    });
+    await billingUi.init(panel, { toast: jest.fn() });
+    expect(panel.querySelector('[data-billing-module="dollhouse"]')?.getAttribute('data-module-availability')).toBe('available');
+    expect(panel.querySelector('[data-billing-module="dollhouse"] .billing-availability-badge')).toBeNull();
+    expect(panel.querySelector('[data-billing-module="gateway"]')?.getAttribute('data-module-availability')).toBe('available');
+    expect(panel.querySelector('[data-billing-module="gateway"] .billing-availability-badge')).toBeNull();
+    expect(panel.querySelector('[data-billing-module="adapters"]')?.getAttribute('data-module-availability')).toBe('coming_soon');
+    expect(panel.querySelector('[data-billing-module="adapters"] .billing-status-badge')?.textContent).toBe('Inactive');
   });
 
   it('renders gracefully when a user is already on Team, Business, or Enterprise without exposing unlaunched upgrade buttons', async () => {

@@ -31,7 +31,7 @@ describe('Connect Local Hooks private owner workflow', () => {
   it('shows a token only after explicit mint; native settings require a second explicit reveal; dismiss removes the secret', async () => {
     const root = document.querySelector('main')!; await ui.initLocalHooks(root);
     expect(root.querySelector('.connect-hooks-form .connect-hooks-grid')).not.toBeNull();
-    expect(root.querySelectorAll('.connect-hooks-check').length).toBe(2);
+    expect(root.querySelectorAll('.connect-hooks-check')).toHaveLength(2);
     expect(root.querySelector('[data-hook-row]')?.classList.contains('connect-hooks-row')).toBe(true);
     expect(root.textContent).not.toContain(profile.token);
     root.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
