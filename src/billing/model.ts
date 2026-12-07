@@ -37,6 +37,18 @@ export interface Snapshot extends Limits {
 export const DETERMINISTIC_GATEKEEPER = Object.freeze({ required: true, unlimited: true, credits: 0 });
 const DAY = 86_400_000;
 
+/**
+ * Stripe subscription statuses that keep paid entitlements live. `past_due` is
+ * included on purpose: a failed renewal enters Stripe Smart Retries (dunning)
+ * and the subscriber must keep access while it runs. Read-only grace starts
+ * only when Stripe moves the subscription to canceled / unpaid /
+ * incomplete_expired. Access stays bounded by the Stripe `currentPeriodEnd`.
+ */
+export const LIVE_SUBSCRIPTION_STATUSES = ['active', 'trialing', 'past_due'] as const;
+export function isLiveSubscriptionStatus(status: string): boolean {
+  return (LIVE_SUBSCRIPTION_STATUSES as readonly string[]).includes(status);
+}
+
 export function principalKey(principal: Principal): string {
   const { userId, orgId } = principal;
   if (Boolean(userId) === Boolean(orgId)) throw new Error('Exactly one billing principal is required');
@@ -44,6 +56,16 @@ export function principalKey(principal: Principal): string {
   if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(id!)) throw new Error('Invalid billing principal');
   return `billing:${userId ? 'user' : 'org'}:${id!.toLowerCase()}`;
 }
+
+/**
+ * Version of the rules that turn grants/subscriptions into an entitlement snapshot. It is folded
+ * into `catalogDigest`, so bumping it makes every persisted snapshot derived under older rules
+ * stale: readers reject it and reconcile it lazily, with no manual database step.
+ * Bump it whenever `deriveSnapshot`/grant-mapping semantics change for already-persisted state.
+ *   1 - original rules (a past_due subscription dropped to read-only grace immediately)
+ *   2 - past_due is a live status during Stripe dunning (#3405)
+ */
+export const ENTITLEMENT_POLICY_VERSION = 2;
 
 export function catalogDigest(catalog: PlanCatalog): string {
   if (!/^[a-z]{3}$/.test(catalog.currency)) throw new Error('Invalid billing currency');
@@ -57,7 +79,7 @@ export function catalogDigest(catalog: PlanCatalog): string {
     })];
   });
   if (catalog.tiers.free.supervisionCreditsMonthly !== 0) throw new Error('Free plan cannot grant paid supervision');
-  return createHash('sha256').update(JSON.stringify([catalog.currency, canonical])).digest('hex');
+  return createHash('sha256').update(JSON.stringify([ENTITLEMENT_POLICY_VERSION, catalog.currency, canonical])).digest('hex');
 }
 
 function rank(grant: Grant): number {

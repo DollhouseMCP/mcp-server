@@ -109,6 +109,12 @@
   border: 1px solid color-mix(in srgb, #b42318 40%, var(--line));
 }
 
+.billing-status-badge--past_due {
+  background: color-mix(in srgb, #b42318 12%, var(--paper-strong));
+  color: #b42318;
+  border: 1px solid color-mix(in srgb, #b42318 40%, var(--line));
+}
+
 .billing-status-badge--inactive {
   background: var(--surface-1);
   color: var(--ink-500);
@@ -147,6 +153,12 @@
 .billing-banner--warn {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  color: var(--ink-900);
+}
+
+.billing-banner--past-due {
+  background: color-mix(in srgb, #b42318 10%, var(--paper-strong));
+  border-color: color-mix(in srgb, #b42318 45%, var(--line));
   color: var(--ink-900);
 }
 

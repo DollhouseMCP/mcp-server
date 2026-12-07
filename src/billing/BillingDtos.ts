@@ -17,6 +17,14 @@ export const MAX_MONTHLY_SPEND_CAP_CENTS = 10_000_000;
 const MAX_REDIRECT_URL_LENGTH = 2048;
 const MAX_PROMO_CODE_LENGTH = 128;
 
+export type BillingSubscriptionStatus = 'active' | 'trialing' | 'past_due';
+
+const SURFACED_SUBSCRIPTION_STATUSES: readonly BillingSubscriptionStatus[] = ['active', 'trialing', 'past_due'];
+
+export function toBillingSubscriptionStatus(value: unknown): BillingSubscriptionStatus | null {
+  return SURFACED_SUBSCRIPTION_STATUSES.find(status => status === value) ?? null;
+}
+
 export interface BillingModuleDto {
   readonly module: Module;
   readonly status: ModuleSnapshot['status'];
@@ -38,6 +46,12 @@ export interface BillingSnapshotDto {
     readonly active: boolean;
     readonly endsAt: string | null;
   };
+  /**
+   * Status of the user's live Stripe subscription, or null when there is none.
+   * `past_due` means a renewal payment failed and Stripe is retrying: paid
+   * access continues, and the portal asks the user to update their card.
+   */
+  readonly subscriptionStatus: BillingSubscriptionStatus | null;
   readonly limits: {
     readonly maxElements: number;
     readonly maxStorageBytes: number;
@@ -331,6 +345,7 @@ export function buildBillingSnapshotDto(input: {
   readonly usage: BillingUsageSnapshot;
   readonly portalAvailable: boolean;
   readonly checkoutAvailable: boolean;
+  readonly subscriptionStatus?: string | null;
 }): BillingSnapshotDto {
   const trialModules = input.snapshot.modules.filter(m => m.status === 'trialing');
   const trialEndTimes = trialModules
@@ -350,6 +365,7 @@ export function buildBillingSnapshotDto(input: {
       active: trialModules.length > 0,
       endsAt: trialEndTimes[0] ? trialEndTimes[0].toISOString() : null,
     },
+    subscriptionStatus: toBillingSubscriptionStatus(input.subscriptionStatus),
     limits: {
       maxElements: input.snapshot.maxElements,
       maxStorageBytes: input.snapshot.maxStorageBytes,
@@ -396,6 +412,7 @@ export function projectBillingSnapshot(value: unknown): BillingSnapshotDto {
       active: Boolean(dto.trial?.active),
       endsAt: dto.trial?.endsAt ?? null,
     },
+    subscriptionStatus: toBillingSubscriptionStatus(dto.subscriptionStatus),
     limits: {
       maxElements: dto.limits.maxElements,
       maxStorageBytes: dto.limits.maxStorageBytes,

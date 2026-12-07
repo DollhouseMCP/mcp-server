@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { eq, inArray, sql } from 'drizzle-orm';
 import { withSystemContext } from '../../../src/database/admin.js';
@@ -390,10 +390,77 @@ describe('idempotent reconciliation, invalidation and source sync', () => {
     await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, currentPeriodStart: undefined, currentPeriodEnd: undefined }, fetchedAt: new Date(now.getTime() + 2) });
     expect((await s.reconcile({ userId: u })).effectiveTier).toBe('free');
   });
-  it.each(['incomplete', 'past_due', 'unpaid', 'paused'] as const)('does not grant first-time %s accounts paid-module grace', async status => {
+  it.each(['incomplete', 'unpaid', 'paused'] as const)('does not grant first-time %s accounts paid-module grace', async status => {
     if (!available) return; const u = await user(); await customer(u);
     await syncSubscription(admin(), { userId: u }, { subscription: { stripeSubscriptionId: `sub_${randomUUID()}`, tier: 'pro', billingInterval: 'month', status, seatQuantity: 1, currency: 'usd', currentPeriodStart: prior, currentPeriodEnd: later }, items: [{ module: 'gateway', stripeItemId: 'si_test', stripePriceId: 'price_test' }], fetchedAt: now });
     const state = await service().reconcile({ userId: u }); expect(state.effectiveTier).toBe('free'); expect(state.modules[1].status).toBe('inactive');
+  });
+  it('keeps a past_due subscription fully entitled through Stripe dunning and recovers to active without ever entering grace', async () => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    const status = (value: 'active' | 'past_due', ms: number) => syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: value }, fetchedAt: at(ms) });
+    const inactiveSince = async () => (await admin().select().from(b.subscriptions).where(eq(b.subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId)))[0].inactiveSince;
+
+    expect(await status('past_due', 1)).toBe('applied');
+    const dunning = await service().reconcile({ userId: u }, at(1));
+    expect(dunning.effectiveTier).toBe('pro');
+    expect(dunning.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
+    expect(await inactiveSince()).toBeNull();
+
+    expect(await status('active', 2)).toBe('applied');
+    const recovered = await service().reconcile({ userId: u }, at(2));
+    expect(recovered.effectiveTier).toBe('pro');
+    expect(recovered.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
+    expect(await inactiveSince()).toBeNull();
+  });
+  it('reconciles a past_due subscriber whose snapshot was persisted under the previous policy (old digest, read-only grace)', async () => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'past_due' }, fetchedAt: at(1) });
+    const s = service(); await s.reconcile({ userId: u }, at(1));
+    expect((await s.readFreshSnapshot({ userId: u }, at(1)))?.effectiveTier).toBe('pro');
+
+    // Emulate the row an older build persisted for this subscriber: policy-version-1 digest, free tier, modules in grace.
+    const legacyDigest = createHash('sha256').update(JSON.stringify(['usd', (['free', 'pro', 'team', 'business', 'enterprise'] as const).map(tier => [tier, ...[
+      catalog.tiers[tier].maxElements, catalog.tiers[tier].maxStorageBytes, catalog.tiers[tier].maxSessions, catalog.tiers[tier].retentionDays, catalog.tiers[tier].supervisionCreditsMonthly]])])).digest('hex');
+    const [ent] = await admin().select().from(b.entitlements).where(eq(b.entitlements.userId, u));
+    await admin().update(b.entitlements).set({ policyDigest: legacyDigest, effectiveTier: 'free' }).where(eq(b.entitlements.id, ent.id));
+    await admin().update(b.moduleEntitlements).set({ status: 'grace', sourceType: 'subscription', graceUntil: at(30 * 86_400_000) })
+      .where(eq(b.moduleEntitlements.entitlementId, ent.id));
+
+    // The stale row is not served as fresh and the version probe shows the digest mismatch, so readers reconcile.
+    expect(await s.readFreshSnapshot({ userId: u }, at(2))).toBeNull();
+    expect((await s.version({ userId: u }))?.policyDigest).toBe(legacyDigest);
+    expect(legacyDigest).not.toBe(s.policyDigest);
+
+    const healed = await s.reconcile({ userId: u }, at(2));
+    expect(healed.effectiveTier).toBe('pro');
+    expect(healed.policyDigest).toBe(s.policyDigest);
+    expect(healed.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
+    expect((await s.readFreshSnapshot({ userId: u }, at(2)))?.effectiveTier).toBe('pro');
+  });
+  it.each(['canceled', 'unpaid', 'incomplete_expired'] as const)('enters 30-day read-only grace only when past_due moves to %s, anchored at that transition', async terminal => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    const sync = (value: 'past_due' | typeof terminal, ms: number) => syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: value }, fetchedAt: at(ms) });
+
+    await sync('past_due', 1);
+    expect((await service().reconcile({ userId: u }, at(1))).modules[1].status).toBe('active');
+    await sync(terminal, 1000);
+    const grace = await service().reconcile({ userId: u }, at(1000));
+    expect(grace.effectiveTier).toBe('free');
+    expect(grace.modules[1]).toMatchObject({ status: 'grace', graceUntil: new Date(at(1000).getTime() + 30 * 86_400_000) });
+    // Grace is read/export only and expires 30 days after the transition, not after the first failed payment.
+    expect((await service().reconcile({ userId: u }, new Date(at(1000).getTime() + 31 * 86_400_000))).modules[1].status).toBe('expired');
+  });
+  it('re-anchors grace at the real cancellation for a row an older build stamped when it entered past_due', async () => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'past_due' }, fetchedAt: at(1) });
+    await admin().update(b.subscriptions).set({ inactiveSince: prior }).where(eq(b.subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId));
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'canceled' }, fetchedAt: at(2) });
+    const [row] = await admin().select().from(b.subscriptions).where(eq(b.subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId));
+    expect(row.inactiveSince).toEqual(at(2));
   });
   it('handles trial and paused subscriptions, and refuses subscription or spend-cap currency ambiguity', async () => {
     if (!available) return; const u = await user(); const { c, input } = await subscription(u);

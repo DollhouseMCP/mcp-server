@@ -11,6 +11,7 @@ import {
   type Module,
   type Snapshot,
   type Tier,
+  isLiveSubscriptionStatus,
 } from '../../../../src/billing/model.js';
 import { PromoRateLimiter } from '../../../../src/billing/PromoRateLimiter.js';
 import { hashPromoCode } from '../../../../src/billing/PostgresBilling.js';
@@ -141,7 +142,7 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
     if (customer) {
       for (const snap of this.subscriptions.values()) {
         if (this.subscriptionCustomers.get(snap.subscription.stripeSubscriptionId) === customer.stripeCustomerId) {
-          const live = ['active', 'trialing'].includes(snap.subscription.status);
+          const live = isLiveSubscriptionStatus(snap.subscription.status);
           for (const item of snap.items) {
             grants.push({
               id: item.stripeItemId,
@@ -571,6 +572,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         portalAvailable: false,
         checkoutAvailable: true,
         trial: { active: false, endsAt: null },
+        subscriptionStatus: null,
         limits: {
           maxElements: 50,
           maxStorageBytes: 50 * 1024 * 1024,
@@ -594,6 +596,37 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         deterministicGatekeeper: { required: true, unlimited: true, credits: 0 },
       });
       expect(JSON.stringify(res.body)).not.toContain('cus_');
+    });
+
+    it('keeps paid entitlements and surfaces subscriptionStatus past_due during Stripe dunning, then clears it on recovery', async () => {
+      await store.ensureBillingCustomerRecord(userId, 'cus_dunning_1');
+      const app = await buildApp();
+      const seed = (status: 'active' | 'past_due' | 'canceled') => store.seedSubscription('cus_dunning_1', {
+        subscription: {
+          stripeSubscriptionId: 'sub_dunning_1', tier: 'pro', billingInterval: 'month', status, seatQuantity: 1, currency: 'usd',
+          currentPeriodStart: new Date(clockMs - 3_600_000), currentPeriodEnd: new Date(clockMs + 86_400_000),
+          cancelAtPeriodEnd: false, stripeUpdatedAt: null,
+        },
+        items: [{ module: 'dollhouse', stripeItemId: 'si_1', stripePriceId: 'price_pro_dh_m' }],
+        fetchedAt: new Date(clockMs),
+      });
+
+      seed('past_due');
+      const dunning = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(dunning.status).toBe(200);
+      expect(dunning.body.subscriptionStatus).toBe('past_due');
+      expect(dunning.body.effectiveTier).toBe('pro');
+      expect(dunning.body.modules[0]).toMatchObject({ module: 'dollhouse', status: 'active', sourceType: 'subscription' });
+
+      seed('active');
+      const recovered = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(recovered.body.subscriptionStatus).toBe('active');
+      expect(recovered.body.effectiveTier).toBe('pro');
+
+      // A terminal status is no longer "live": nothing is reported as past_due.
+      seed('canceled');
+      const canceled = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(canceled.body.subscriptionStatus).toBeNull();
     });
 
     it('reads cached fresh snapshot without write-locking reconcileUser on repeated polls, reconciling only when missing or dirty', async () => {
@@ -1118,8 +1151,11 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       const afterUpgrade = await request(app).get('/api/v1/me/billing').set(readHeaders());
       expect(afterUpgrade.body.effectiveTier).toBe('team');
 
-      // 4. invoice.payment_failed -> syncs past_due (reverts paid execution access)
-      stripe.retrieveSubscription.mockResolvedValueOnce(makeStripeSub({ status: 'past_due' }));
+      // 4. invoice.payment_failed -> syncs past_due (Stripe Smart Retries: paid access stays live)
+      stripe.retrieveSubscription.mockResolvedValueOnce(makeStripeSub({
+        status: 'past_due',
+        items: [{ id: 'si_team', priceId: 'price_team_dh_m', quantity: 2, interval: 'month' }],
+      }));
       const r4 = await sendSignedEvent({
         id: 'evt_invfail1',
         type: 'invoice.payment_failed',
@@ -1127,7 +1163,8 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       });
       expect(r4.status).toBe(200);
       const afterPastDue = await request(app).get('/api/v1/me/billing').set(readHeaders());
-      expect(afterPastDue.body.effectiveTier).toBe('free');
+      expect(afterPastDue.body.effectiveTier).toBe('team');
+      expect(afterPastDue.body.subscriptionStatus).toBe('past_due');
 
       // 5. customer.subscription.deleted -> syncs canceled
       stripe.retrieveSubscription.mockResolvedValueOnce(makeStripeSub({ status: 'canceled' }));
@@ -1138,6 +1175,10 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       });
       expect(r5.status).toBe(200);
       expect(r5.body).toEqual({ received: true, status: 'processed' });
+      // Only a terminal status drops paid access (read-only grace).
+      const afterCanceled = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(afterCanceled.body.effectiveTier).toBe('free');
+      expect(afterCanceled.body.subscriptionStatus).toBeNull();
 
       // Unhandled Stripe event -> recorded as ignored
       const ignored = await sendSignedEvent({

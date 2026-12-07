@@ -1,5 +1,6 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { deriveSnapshot, catalogDigest, DETERMINISTIC_GATEKEEPER, LocalEntitlements, principalKey,
+import { createHash } from 'node:crypto';
+import { deriveSnapshot, catalogDigest, ENTITLEMENT_POLICY_VERSION, isLiveSubscriptionStatus, LIVE_SUBSCRIPTION_STATUSES, DETERMINISTIC_GATEKEEPER, LocalEntitlements, principalKey,
   type PlanCatalog, type Grant, type Snapshot } from '../../../src/billing/model.js';
 import { createEntitlementReader, EntitlementReader, type EntitlementStore } from '../../../src/billing/EntitlementReader.js';
 import { generatePromoCode, hashPromoCode, normalizePromoCode } from '../../../src/billing/PostgresBilling.js';
@@ -80,6 +81,54 @@ describe('standalone entitlement derivation', () => {
     const forbidden=jest.fn<()=>EntitlementStore>(()=>{throw new Error('No DB in local mode');});
     expect(createEntitlementReader('file',forbidden).read(p)).toMatchObject({status:'local',limits:'unlimited'});
     expect(forbidden).not.toHaveBeenCalled();
+  });
+});
+
+describe('entitlement policy version', () => {
+  // Digest as computed before the policy version existed (policy version 1).
+  const legacyDigest = (c: PlanCatalog) => createHash('sha256').update(JSON.stringify([c.currency,
+    (['free', 'pro', 'team', 'business', 'enterprise'] as const).map(tier => [tier, c.tiers[tier].maxElements, c.tiers[tier].maxStorageBytes,
+      c.tiers[tier].maxSessions, c.tiers[tier].retentionDays, c.tiers[tier].supervisionCreditsMonthly])])).digest('hex');
+
+  it('folds the policy version into the digest so snapshots from older rules are never fresh', () => {
+    expect(ENTITLEMENT_POLICY_VERSION).toBeGreaterThanOrEqual(2);
+    expect(catalogDigest(catalog)).not.toBe(legacyDigest(catalog));
+    expect(catalogDigest(catalog)).toBe(catalogDigest(structuredClone(catalog)));
+    expect(deriveSnapshot(catalog, [], [], now).policyDigest).toBe(catalogDigest(catalog));
+  });
+
+  it('treats a snapshot persisted under the previous policy as stale and reconciles it on read', async () => {
+    const stale = deriveSnapshot(catalog, [], [], now); // what the old rules persisted for a past_due subscriber (free)
+    const fresh = deriveSnapshot(catalog, [grant()], [], now); // what the new rules derive
+    let reconciled = false;
+    const version = jest.fn<EntitlementStore['version']>().mockImplementation(async () => ({
+      version: reconciled ? 2 : 1, dirty: false, policyDigest: reconciled ? catalogDigest(catalog) : legacyDigest(catalog),
+    }));
+    const store: EntitlementStore = {
+      policyDigest: catalogDigest(catalog), version,
+      snapshot: jest.fn<EntitlementStore['snapshot']>().mockImplementation(async () => (reconciled ? fresh : stale)),
+    };
+    const ensureSnapshot = jest.fn(async () => { reconciled = true; });
+
+    // Without a reconcile hook, the legacy-digest row fails closed instead of serving the stale snapshot.
+    const noHook = new EntitlementReader(store, () => now);
+    expect(await noHook.read(p)).toMatchObject({ status: 'unavailable', paidModules: [] });
+    expect(store.snapshot).not.toHaveBeenCalled();
+
+    // With the hook, the stale row is reconciled once and paid access is restored.
+    const reader = new EntitlementReader(store, () => now, { ensureSnapshot });
+    const access = await reader.read(p);
+    expect(ensureSnapshot).toHaveBeenCalledTimes(1);
+    expect(access.status).toBe('available');
+    expect(access.paidModules).toContain('gateway');
+  });
+});
+
+describe('live subscription statuses (dunning)', () => {
+  it('treats active, trialing and past_due as live and everything else as not live', () => {
+    expect([...LIVE_SUBSCRIPTION_STATUSES]).toEqual(['active', 'trialing', 'past_due']);
+    for (const status of ['active', 'trialing', 'past_due']) expect(isLiveSubscriptionStatus(status)).toBe(true);
+    for (const status of ['canceled', 'unpaid', 'incomplete', 'incomplete_expired', 'paused']) expect(isLiveSubscriptionStatus(status)).toBe(false);
   });
 });
 

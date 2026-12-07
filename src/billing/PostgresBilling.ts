@@ -10,7 +10,7 @@ import { users } from '../database/schema/users.js';
 import { organizations, billingCustomers, subscriptions, subscriptionItems, entitlements,
   moduleEntitlements, promoRedemptions, adminComps, promoCodes } from '../database/schema/billing.js';
 import type { EntitlementStore } from './EntitlementReader.js';
-import { catalogDigest, deriveSnapshot, principalKey, REVERSE_TRIAL_CAMPAIGN_TAG, snapshotExpired, TIERS, MODULES,
+import { catalogDigest, deriveSnapshot, isLiveSubscriptionStatus, principalKey, REVERSE_TRIAL_CAMPAIGN_TAG, snapshotExpired, TIERS, MODULES,
   type Principal, type Grant, type PlanCatalog, type ModuleSnapshot, type Snapshot, type Tier, type Module } from './model.js';
 
 export function principalWhere(table: { userId: AnyPgColumn; orgId: AnyPgColumn }, p: Principal) {
@@ -57,7 +57,7 @@ function snapshotValue(row: typeof entitlements.$inferSelect, modules: ModuleSna
 
 function subscriptionGrant(sub: typeof subscriptions.$inferSelect, item: typeof subscriptionItems.$inferSelect, currency: string, now: Date): Grant[] {
   if (sub.currency !== currency) throw new Error('Billing currency mismatch');
-  const live = ['active', 'trialing'].includes(sub.status);
+  const live = isLiveSubscriptionStatus(sub.status);
   if (!live && !sub.inactiveSince) return [];
   // Missing/future Stripe periods never become perpetual access or fabricated grace.
   if (!sub.currentPeriodStart || sub.currentPeriodStart > now || !sub.currentPeriodEnd || !TIERS.includes(sub.tier as Tier)) return [];

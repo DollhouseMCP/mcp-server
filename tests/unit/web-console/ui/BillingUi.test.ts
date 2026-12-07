@@ -490,6 +490,53 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('[data-billing-plan="pro"]')?.textContent).toContain('Current plan');
   });
 
+  it('shows a Past Due badge and payment-failed banner with an Update payment method portal CTA, and keeps Pro checkout blocked', async () => {
+    const navigateTo = jest.fn();
+    get.mockResolvedValueOnce({
+      status: 200,
+      body: billingSnapshot({
+        effectiveTier: 'pro',
+        trial: { active: false, endsAt: null },
+        subscriptionStatus: 'past_due',
+        modules: [
+          { module: 'dollhouse', status: 'active', sourceType: 'subscription', grantedTier: 'pro', activeUntil: '2026-12-31T00:00:00.000Z', graceUntil: null },
+          { module: 'gateway', status: 'inactive', sourceType: 'free', grantedTier: 'free', activeUntil: null, graceUntil: null },
+          { module: 'adapters', status: 'inactive', sourceType: 'free', grantedTier: 'free', activeUntil: null, graceUntil: null },
+        ],
+      }),
+    });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn(), navigateTo });
+
+    const banner = panel.querySelector('#billing-past-due-banner')!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain('Payment failed');
+    expect(banner.textContent).toContain('Update payment method');
+    const dollhouseCard = panel.querySelector('[data-billing-module="dollhouse"]')!;
+    expect(dollhouseCard.getAttribute('data-module-status')).toBe('past_due');
+    expect(dollhouseCard.textContent).toContain('Past Due');
+    // Modules that are not on the failing subscription are unaffected.
+    expect(panel.querySelector('[data-billing-module="gateway"]')?.getAttribute('data-module-status')).toBe('inactive');
+    // The paying subscriber still cannot start a second Pro checkout.
+    expect(panel.querySelector<HTMLButtonElement>('[data-checkout-plan="pro"]')?.disabled ?? true).toBe(true);
+
+    post.mockResolvedValueOnce({ status: 200, body: { url: 'https://billing.stripe.com/p/session/bps_past_due' } });
+    panel.querySelector<HTMLButtonElement>('#billing-past-due-portal-btn')!.click();
+    await flushMicrotasks();
+    expect(post).toHaveBeenCalledWith('/me/billing/portal', { body: { returnUrl: '/ui/?tab=billing' } });
+    expect(navigateTo).toHaveBeenCalledWith('https://billing.stripe.com/p/session/bps_past_due');
+  });
+
+  it('shows no Past Due banner or badge for active, trialing, or no subscription', async () => {
+    for (const subscriptionStatus of ['active', 'trialing', null]) {
+      get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ subscriptionStatus }) });
+      const panel = document.querySelector<HTMLElement>('#panel')!;
+      await billingUi.init(panel, { toast: jest.fn() });
+      expect(panel.querySelector('#billing-past-due-banner')).toBeNull();
+      expect(panel.querySelector('[data-module-status="past_due"]')).toBeNull();
+    }
+  });
+
   it('shows the countdown banner for a no-card reverse trial and still starts Pro checkout mid-trial', async () => {
     const navigateTo = jest.fn();
     get.mockResolvedValueOnce({
