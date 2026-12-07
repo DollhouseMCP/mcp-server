@@ -255,8 +255,8 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
         .map(c => buildInstallationRowMarkup(c, sessions))
         .join('') || '<p class="connect-hooks-empty">No Hook Tokens. No hosted hook installation is authorized yet.</p>';
       root.querySelector('[data-hook-decisions]').innerHTML = feed.body.decisions.map(d => '<p class="connect-hooks-decision">' + escapeHtml(d.createdAt) + ' · <strong>' + escapeHtml(d.toolName) + '</strong> · ' + escapeHtml(d.decision) + ' · ' + escapeHtml(d.reasonCode) + ' · HMAC ' + escapeHtml(d.inputHash) + '</p>').join('') || '<p class="connect-hooks-empty">No recorded hook decisions.</p>';
-    } catch (failure) {
-      error(clientHookError(failure, 'Could not load Local Hooks', 'Use Refresh to try again.'));
+    } catch (error_) {
+      error(clientHookError(error_, 'Could not load Local Hooks', 'Use Refresh to try again.'));
     }
   }
 
@@ -272,8 +272,8 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       if (expectedStatus === 204) clearIssued();
       if (response.body?.token) showIssued(response.body, highRisk);
       await refresh();
-    } catch (failure) {
-      error(clientHookError(failure, fallback, 'Refresh installations before retrying.'));
+    } catch (error_) {
+      error(clientHookError(error_, fallback, 'Refresh installations before retrying.'));
     } finally {
       button.disabled = false;
     }
