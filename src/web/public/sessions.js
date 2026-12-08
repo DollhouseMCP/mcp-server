@@ -483,7 +483,6 @@
       var filtered = selectable.find(function(s) { return s.sessionId === filterSessionId; });
       if (filtered) {
         countEl.textContent = displayName(filtered);
-        if (filtered.color) countEl.style.color = filtered.color;
         labelEl.textContent = isPolicyOnlySession(filtered) ? 'policy only' : ('1/' + active.length);
         return;
       }
@@ -491,13 +490,10 @@
 
     if (active.length === 1) {
       countEl.textContent = displayName(active[0]);
-      if (active[0].color) countEl.style.color = active[0].color;
       labelEl.textContent = formatUptime(active[0].startedAt);
       return;
     }
 
-    // Reset color when showing count
-    countEl.style.color = '';
     countEl.textContent = String(active.length);
     labelEl.textContent = active.length === 1 ? 'session' : 'sessions';
   }
@@ -651,7 +647,6 @@
       var nameEl = document.createElement('span');
       nameEl.className = 'session-dropdown-name';
       nameEl.textContent = displayName(s);
-      if (s.color) nameEl.style.color = s.color;
       nameWrap.appendChild(nameEl);
 
       var versionText = displayVersion(s);
