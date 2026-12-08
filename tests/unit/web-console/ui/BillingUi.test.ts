@@ -46,8 +46,8 @@ function billingSnapshot(overrides: Record<string, unknown> = {}) {
       endsAt: '2026-12-17T00:00:00.000Z',
     },
     limits: {
-      maxElements: 250,
-      maxStorageBytes: 104_857_600,
+      maxElements: null,
+      maxStorageBytes: 1024 ** 3,
       maxSessions: 10,
       retentionDays: 30,
       supervisionCreditsMonthly: 500,
@@ -215,8 +215,10 @@ describe('Billing & Plan UI', () => {
     expect(adaptersCard.getAttribute('data-module-status')).toBe('expired');
 
     // Usage vs quota bars
-    expect(panel.querySelector('[data-quota="elements"]')?.textContent).toContain('42 / 250');
-    expect(panel.querySelector('[data-quota="storage"]')?.textContent).toContain('1.5 MB / 100.0 MB');
+    const elements = panel.querySelector('[data-quota="elements"]');
+    expect(elements?.querySelector('.billing-quota-value')?.textContent).toBe('42');
+    expect(elements?.querySelector('progress')).toBeNull();
+    expect(panel.querySelector('[data-quota="storage"]')?.textContent).toContain('1.5 MB / 1 GB');
     expect(panel.querySelector('[data-quota="sessions"]')?.textContent).toContain('3 / 10');
     expect(panel.querySelector('[data-quota="retention"]')?.textContent).toContain('30 days');
     expect(panel.querySelector('[data-quota="supervisionCredits"]')?.textContent).toContain('120 / 500 credits');
@@ -366,6 +368,26 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('#billing-promo-feedback')?.textContent).toContain('Team access granted');
   });
 
+  it.each([
+    ['free', 50 * 1024 ** 2, '50 MB'],
+    ['team', 10 * 1024 ** 3, '10 GB'],
+    ['business', 10 * 1024 ** 3, '10 GB'],
+  ])('renders the %s storage quota from the billing response', async (effectiveTier, maxStorageBytes, label) => {
+    const snapshot = billingSnapshot();
+    get.mockResolvedValueOnce({ status: 200, body: {
+      ...snapshot,
+      effectiveTier,
+      limits: { ...snapshot.limits, maxStorageBytes },
+    } });
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    await billingUi.init(panel, { toast: jest.fn() });
+
+    const storage = panel.querySelector('[data-quota="storage"]');
+    expect(storage?.textContent).toContain(`1.5 MB / ${label}`);
+    expect(storage?.querySelector('progress')?.getAttribute('max')).toBe(String(maxStorageBytes));
+    expect(panel.querySelector('[data-quota="elements"] progress')).toBeNull();
+  });
+
   it('renders all tier cards with bold monthly/yearly Pro pricing, grays out unlaunched Team/Business/Enterprise plans, and hides unlaunched upgrade buttons', async () => {
     get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ effectiveTier: 'free' }) });
     const panel = document.querySelector<HTMLElement>('#panel')!;
@@ -376,8 +398,8 @@ describe('Billing & Plan UI', () => {
     expect(freeCard).not.toBeNull();
     expect(freeCard.textContent).toContain('Free Hosted');
     expect(freeCard.textContent).toContain('$0');
-    expect(freeCard.textContent).toContain('50 portfolio elements');
-    expect(freeCard.textContent).toContain('50 MB hosted storage');
+    expect(freeCard.textContent).toContain('50 MB hosted portfolio storage');
+    expect(freeCard.textContent).not.toContain('50 portfolio elements');
     expect(freeCard.textContent).toContain('2 concurrent MCP sessions');
     expect(freeCard.textContent).toContain('7-day session & audit logs');
     expect(freeCard.textContent).toContain('Zero AI/LLM calls');
@@ -388,8 +410,8 @@ describe('Billing & Plan UI', () => {
     expect(proCardMonthly).not.toBeNull();
     expect(proCardMonthly.querySelector('[data-plan-price="pro"] strong')?.textContent).toContain('$9/mo ($108/yr)');
     expect(proCardMonthly.querySelector('[data-plan-price="pro"]')?.textContent).toContain('$7/mo billed annually at $84/yr');
-    expect(proCardMonthly.textContent).toContain('500 portfolio elements');
-    expect(proCardMonthly.textContent).toContain('1 GB hosted storage');
+    expect(proCardMonthly.textContent).toContain('1 GB hosted portfolio storage');
+    expect(proCardMonthly.textContent).not.toContain('500 portfolio elements');
     expect(proCardMonthly.textContent).toContain('5 concurrent MCP sessions');
     expect(proCardMonthly.textContent).toContain('30-day session & audit logs');
     expect(proCardMonthly.textContent?.toLowerCase()).not.toContain('supervision credits');
@@ -410,6 +432,12 @@ describe('Billing & Plan UI', () => {
       expect(waitlistBtn?.getAttribute('data-waitlist-joined')).toBe('false');
       expect(panel.querySelector(`[data-checkout-plan="${planId}"]`)).toBeNull();
     }
+    for (const planId of ['team', 'business']) {
+      expect(panel.querySelector(`[data-billing-plan="${planId}"]`)?.textContent)
+        .toContain('10 GB shared workspace storage');
+    }
+    expect(panel.querySelector('[data-billing-plan="enterprise"]')?.textContent)
+      .toContain('Custom storage and retention');
     expect(panel.querySelector('#billing-plans-coming-soon')?.textContent).toContain('Team, Business, and Enterprise plans are coming soon.');
 
     // Switching to Annual shows bold $7/mo ($84/yr) before Stripe Checkout redirect

@@ -135,7 +135,7 @@ function resolveModuleState(access: RuntimeAccess, module: Module): ResolvedModu
   return { status: 'inactive', grantedTier: 'free', graceUntil: null };
 }
 
-function limitForResource(limits: Limits, resource: NumericQuotaResource): number {
+function limitForResource(limits: Limits, resource: NumericQuotaResource): number | null {
   switch (resource) {
     case 'elements':
       return limits.maxElements;
@@ -515,7 +515,7 @@ export class EntitlementEnforcer {
       // Only a write that grows usage can be refused. Flat and usage-reducing
       // writes stay allowed so a downgraded, expired-trial, or otherwise
       // over-limit account can always edit its way back under the limit.
-      if (quota.delta !== undefined && quota.delta > 0 && projected > limit) {
+      if (limit !== null && quota.delta !== undefined && quota.delta > 0 && projected > limit) {
         return { resource: quota.resource, limit, current: quota.current };
       }
     }

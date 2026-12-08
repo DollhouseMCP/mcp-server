@@ -512,7 +512,10 @@ const envSchema = z.object({
   /** Optional JSON map from `tier:interval[:modules]` keys to Stripe Price IDs (`price_...`). */
   DOLLHOUSE_STRIPE_PRICE_MAP: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
-  /** Optional JSON override for the billing PlanCatalog limits and currency. */
+  /**
+   * Optional JSON override for plan limits and currency. Portfolio quotas for
+   * Free, Pro, Team, and Business follow the published catalog.
+   */
   DOLLHOUSE_BILLING_PLAN_CATALOG: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
   /**

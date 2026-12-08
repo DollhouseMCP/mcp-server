@@ -6,11 +6,16 @@ import { withUserContext } from '../../../src/database/rls.js';
 import { getErrorCode } from '../../../src/database/db-utils.js';
 import { users, userAdminRoles } from '../../../src/database/schema/index.js';
 import * as b from '../../../src/database/schema/billing.js';
-import { PostgresBilling, PromoService, generatePromoCode } from '../../../src/billing/PostgresBilling.js';
+import { PostgresBilling, PromoService, UserScopedPostgresBillingReader, generatePromoCode } from '../../../src/billing/PostgresBilling.js';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { createPostgresSelfSignupBillingProvisioner } from '../../../src/web-console/signup/SelfSignupBillingProvisioner.js';
 import { catalogDigest, type PlanCatalog } from '../../../src/billing/model.js';
 import { EntitlementReader } from '../../../src/billing/EntitlementReader.js';
+import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../src/billing/BillingConfig.js';
+import { EntitlementEnforcer } from '../../../src/billing/EntitlementEnforcer.js';
+import { EntitlementElementWriteAdmission } from '../../../src/billing/EntitlementElementWriteAdmission.js';
+import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.js';
+import { measureElementStorageUsage } from '../../../src/storage/ElementStorageUsageReporter.js';
 import { UsageLedger } from '../../../src/billing/UsageLedger.js';
 import { syncSubscription, type VerifiedSubscriptionSnapshot } from '../../../src/billing/SubscriptionSync.js';
 import { AdminComps, type AdminCompAuditContext } from '../../../src/billing/AdminComps.js';
@@ -22,7 +27,7 @@ import { PostgresAdminAuditWriter } from '../../../src/web-console/audit/Postgre
 import { verifyAdminAuditRow } from '../../../src/web-console/audit/AdminAuditChain.js';
 import type { ConsoleAdminActorRole, ConsoleAdminAuditResult } from '../../../src/web-console/audit/IAdminAuditWriter.js';
 import type { ConsoleCapability } from '../../../src/web-console/platform/ConsolePlatformTypes.js';
-import { closeTestDb, getTestAdminDb, getTestDb, isDatabaseAvailable } from './test-db-helpers.js';
+import { buildSkillContent, closeTestDb, fixedUserId, getTestAdminDb, getTestDb, isDatabaseAvailable } from './test-db-helpers.js';
 
 const limits = (n: number) => ({ maxElements: n, maxStorageBytes: n * 1000, maxSessions: n, retentionDays: n, supervisionCreditsMonthly: n });
 const catalog: PlanCatalog = { currency: 'usd', tiers: { free: { ...limits(1), supervisionCreditsMonthly: 0 }, pro: limits(10), team: limits(20), business: limits(30), enterprise: limits(40) } };
@@ -84,6 +89,67 @@ afterAll(async () => {
   await ownedCustomers.reduce<Promise<void>>(async (prev, id) => { await prev; await admin().delete(b.billingCleanupJobs).where(eq(b.billingCleanupJobs.stripeCustomerId, id)); }, Promise.resolve());
   await ownedEvents.reduce<Promise<void>>(async (prev, id) => { await prev; await admin().delete(b.billingWebhookEvents).where(eq(b.billingWebhookEvents.stripeEventId, id)); }, Promise.resolve());
   await closeTestDb();
+});
+
+describe('hosted portfolio storage quotas', () => {
+  const planCatalog = DEFAULT_BILLING_PLAN_CATALOG;
+  const metadata = { author: 'test-author', version: '1.0.0', description: 'Storage quota fixture', tags: [] };
+
+  function admittedSkills(userId: string) {
+    const billing = new PostgresBilling(admin(), planCatalog);
+    const reader = new EntitlementReader(new UserScopedPostgresBillingReader(getTestDb(), planCatalog), undefined, {
+      ensureSnapshot: async principal => { await billing.reconcile(principal); },
+    });
+    const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true });
+    return new DatabaseStorageLayer(getTestDb(), fixedUserId(userId), 'skills', () => new EntitlementElementWriteAdmission(enforcer));
+  }
+
+  it('accepts a Free write at 50 MB and rolls back one byte of additional growth', async () => {
+    if (!available) return;
+    const userId = await user();
+    const content = buildSkillContent('last-skill');
+    const limit = 50 * 1024 ** 2;
+    const fillerBytes = 400 * 1024;
+    // Seed 128 existing rows whose combined size leaves room for the final write.
+    await admin().execute(sql`
+      INSERT INTO elements (user_id, element_type, name, raw_content, content_hash, byte_size)
+      SELECT ${userId}, 'skills', 'filler-' || row_no, repeat('a', bytes), repeat('a', 64), bytes
+      FROM generate_series(1, 128) AS row_no
+      CROSS JOIN LATERAL (
+        SELECT ${fillerBytes}::int - CASE WHEN row_no = 128 THEN ${Buffer.byteLength(content)}::int ELSE 0 END AS bytes
+      ) AS sizes
+    `);
+
+    const skills = admittedSkills(userId);
+    const elementId = await skills.writeContent('skills', 'last-skill', content, metadata);
+    await expect(skills.writeContent('skills', 'last-skill', content + 'x', metadata)).rejects.toMatchObject({
+      decision: { status: 402, payload: {
+        error: { code: 'ENTITLEMENT_LIMIT_EXCEEDED', resource: 'storage_bytes', limit, current: limit },
+      } },
+    });
+    await expect(skills.readContent(elementId)).resolves.toBe(content);
+  });
+
+  it('refreshes a legacy Pro snapshot and persists new elements above the previous count cap', async () => {
+    if (!available) return;
+    const userId = await user();
+    await subscription(userId, ['dollhouse']);
+    const legacyCatalog = structuredClone(planCatalog);
+    legacyCatalog.tiers.pro.maxElements = 500;
+    await new PostgresBilling(admin(), legacyCatalog).reconcile({ userId });
+    await admin().execute(sql`
+      INSERT INTO elements (user_id, element_type, name, raw_content, content_hash, byte_size)
+      SELECT ${userId}, 'skills', 'prior-' || row_no, 'a', repeat('a', 64), 1
+      FROM generate_series(1, 500) AS row_no
+    `);
+
+    const content = buildSkillContent('new-skill');
+    await expect(admittedSkills(userId).writeContent('skills', 'new-skill', content, metadata)).resolves.toEqual(expect.any(String));
+    const [snapshot] = await admin().select().from(b.entitlements).where(eq(b.entitlements.userId, userId));
+    expect(snapshot).toMatchObject({ effectiveTier: 'pro', maxElements: null, maxStorageBytes: 1024 ** 3 });
+    await expect(withUserContext(getTestDb(), userId, tx => measureElementStorageUsage(tx, userId)))
+      .resolves.toEqual({ elementCount: 501, storageBytes: 500 + Buffer.byteLength(content) });
+  });
 });
 
 describe('billing migrations and real tenant role', () => {

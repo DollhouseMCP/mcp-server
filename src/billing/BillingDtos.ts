@@ -66,7 +66,7 @@ export interface BillingSnapshotDto {
    */
   readonly subscriptionStatus: BillingSubscriptionStatus | null;
   readonly limits: {
-    readonly maxElements: number;
+    readonly maxElements: number | null;
     readonly maxStorageBytes: number;
     readonly maxSessions: number;
     readonly retentionDays: number;

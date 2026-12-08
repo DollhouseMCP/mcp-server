@@ -593,7 +593,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         trial: { active: false, endsAt: null },
         subscriptionStatus: null,
         limits: {
-          maxElements: 50,
+          maxElements: null,
           maxStorageBytes: 50 * 1024 * 1024,
           maxSessions: 2,
           retentionDays: 7,
@@ -636,6 +636,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       expect(dunning.status).toBe(200);
       expect(dunning.body.subscriptionStatus).toBe('past_due');
       expect(dunning.body.effectiveTier).toBe('pro');
+      expect(dunning.body.limits).toMatchObject({ maxElements: null, maxStorageBytes: 1024 ** 3 });
       expect(dunning.body.modules[0]).toMatchObject({ module: 'dollhouse', status: 'active', sourceType: 'subscription' });
 
       seed('active');

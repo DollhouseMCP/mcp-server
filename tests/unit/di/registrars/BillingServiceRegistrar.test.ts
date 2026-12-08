@@ -233,7 +233,8 @@ describe('BillingServiceRegistrar (#3396 Fix 3)', () => {
 
     // Single resolved PlanCatalog honoring DOLLHOUSE_BILLING_PLAN_CATALOG.
     const resolvedCatalog = container.resolve<PlanCatalog>(BILLING_SERVICE_NAMES.planCatalog);
-    expect(resolvedCatalog.tiers.pro.maxElements).toBe(100);
+    expect(resolvedCatalog.tiers.pro).toMatchObject({ maxElements: null, maxStorageBytes: 1024 ** 3 });
+    expect(resolvedCatalog.tiers.enterprise.maxElements).toBe(20_000);
     expect(container.resolve<PlanCatalog>(BILLING_SERVICE_NAMES.planCatalog)).toBe(resolvedCatalog);
 
     // Cleanup scheduler is scheduled on LifecycleService and stops cleanly on dispose().

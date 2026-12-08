@@ -29,43 +29,42 @@ const SUBSCRIPTION_STATUSES = new Set([
 type DbSubscriptionStatus = VerifiedSubscriptionSnapshot['subscription']['status'];
 
 /**
- * Default commercial plan catalog used when `DOLLHOUSE_BILLING_PLAN_CATALOG` is not supplied.
- * Mirrors the canonical tier limits; Free tier strictly grants 0 paid supervision credits
- * (enforced by `catalogDigest`).
+ * Default commercial plan catalog. Free through Business use fixed storage
+ * allowances. Enterprise limits and other plan settings may be configured.
  */
 export const DEFAULT_BILLING_PLAN_CATALOG: PlanCatalog = Object.freeze({
   currency: 'usd',
   tiers: Object.freeze({
     free: Object.freeze({
-      maxElements: 50,
+      maxElements: null,
       maxStorageBytes: 50 * 1024 * 1024,
       maxSessions: 2,
       retentionDays: 7,
       supervisionCreditsMonthly: 0,
     }),
     pro: Object.freeze({
-      maxElements: 500,
+      maxElements: null,
       maxStorageBytes: 1024 * 1024 * 1024,
       maxSessions: 5,
       retentionDays: 30,
       supervisionCreditsMonthly: 0,
     }),
     team: Object.freeze({
-      maxElements: 2_500,
+      maxElements: null,
       maxStorageBytes: 10 * 1024 * 1024 * 1024,
       maxSessions: 10,
       retentionDays: 30,
       supervisionCreditsMonthly: 3_000,
     }),
     business: Object.freeze({
-      maxElements: 10_000,
-      maxStorageBytes: 50 * 1024 * 1024 * 1024,
+      maxElements: null,
+      maxStorageBytes: 10 * 1024 * 1024 * 1024,
       maxSessions: 25,
       retentionDays: 90,
       supervisionCreditsMonthly: 5_000,
     }),
     enterprise: Object.freeze({
-      maxElements: 100_000,
+      maxElements: null,
       maxStorageBytes: 500 * 1024 * 1024 * 1024,
       maxSessions: 1_000,
       retentionDays: 90,
@@ -99,8 +98,12 @@ export function parsePlanCatalogFromJson(rawJson: string | undefined): PlanCatal
     throw new Error('DOLLHOUSE_BILLING_PLAN_CATALOG must be a JSON object');
   }
   const candidate = parsed as PlanCatalog;
-  // Validate via canonical catalogDigest invariant.
   catalogDigest(candidate);
+  for (const tier of TIERS) {
+    if (tier === 'enterprise') continue;
+    const { maxElements, maxStorageBytes } = DEFAULT_BILLING_PLAN_CATALOG.tiers[tier];
+    candidate.tiers[tier] = { ...candidate.tiers[tier], maxElements, maxStorageBytes };
+  }
   return candidate;
 }
 

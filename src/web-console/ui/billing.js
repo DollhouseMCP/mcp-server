@@ -41,8 +41,7 @@ const PLAN_CATALOG = Object.freeze({
     annualPrice: '$0',
     annualDetail: 'Free forever',
     highlights: [
-      '50 portfolio elements',
-      '50 MB hosted storage',
+      '50 MB hosted portfolio storage',
       '2 concurrent MCP sessions',
       '7-day session & audit logs',
       'Zero AI/LLM calls (Deterministic Gatekeeper unlimited)',
@@ -57,8 +56,7 @@ const PLAN_CATALOG = Object.freeze({
     annualPrice: '$7/mo ($84/yr)',
     annualDetail: 'USD, billed annually — save 22% vs $9/mo',
     highlights: [
-      '500 portfolio elements',
-      '1 GB hosted storage',
+      '1 GB hosted portfolio storage',
       '5 concurrent MCP sessions',
       '30-day session & audit logs',
       'Deterministic Gatekeeper included (unlimited)',
@@ -73,7 +71,7 @@ const PLAN_CATALOG = Object.freeze({
     annualPrice: null,
     annualDetail: 'Multi-user plan',
     highlights: [
-      'Team-scale element, storage, and session quotas',
+      '10 GB shared workspace storage',
       'Extended session and audit retention window',
       'Shared team policy administration',
     ],
@@ -87,7 +85,8 @@ const PLAN_CATALOG = Object.freeze({
     annualPrice: null,
     annualDetail: 'Organization plan',
     highlights: [
-      'Maximum hosted quotas and retention',
+      '10 GB shared workspace storage',
+      'Extended session and audit retention window',
       'Organization-wide governance controls',
       'Priority hosted adapter capacity',
     ],
@@ -101,8 +100,8 @@ const PLAN_CATALOG = Object.freeze({
     annualPrice: null,
     annualDetail: 'Custom agreement',
     highlights: [
-      'Custom element, storage, and session quotas',
-      'Custom audit retention and compliance controls',
+      'Custom storage and retention',
+      'Custom session quotas and compliance controls',
       'Dedicated deployment and support options',
     ],
   },
@@ -148,7 +147,7 @@ export function formatBytes(bytes) {
     value /= 1024;
     index += 1;
   }
-  return index === 0 ? `${Math.round(value)} B` : `${value.toFixed(1)} ${units[index]}`;
+  return index === 0 ? `${Math.round(value)} B` : `${Number(value.toFixed(1))} ${units[index]}`;
 }
 
 export function formatDate(iso) {
@@ -527,7 +526,7 @@ function showOverLimitPolicy(billing) {
 function renderUsageSection(billing) {
   const limits = billing?.limits || {};
   const usage = billing?.usage || {};
-  const maxElements = Math.max(0, Number(limits.maxElements ?? 0));
+  const maxElements = limits.maxElements == null ? null : Math.max(0, Number(limits.maxElements));
   const usedElements = Math.max(0, Number(usage.elements ?? 0));
   const maxStorage = Math.max(0, Number(limits.maxStorageBytes ?? 0));
   const usedStorage = Math.max(0, Number(usage.storageBytes ?? 0));
@@ -549,19 +548,19 @@ function renderUsageSection(billing) {
         <span class="billing-note">Live usage against your current plan limits.</span>
       </div>
       <div class="billing-quota-grid">
-        <div class="billing-quota-item" data-quota="elements">
-          <div class="billing-quota-row">
-            <span class="billing-quota-label">Portfolio Elements</span>
-            <span class="billing-quota-value">${usedElements} / ${maxElements}</span>
-          </div>
-          <progress class="${progressClass(usedElements, maxElements)}" value="${Math.min(usedElements, maxElements || 1)}" max="${maxElements || 1}" aria-label="Portfolio elements used"></progress>
-        </div>
         <div class="billing-quota-item" data-quota="storage">
           <div class="billing-quota-row">
             <span class="billing-quota-label">Storage</span>
             <span class="billing-quota-value">${escapeHtml(formatBytes(usedStorage))} / ${escapeHtml(formatBytes(maxStorage))}</span>
           </div>
           <progress class="${progressClass(usedStorage, maxStorage)}" value="${Math.min(usedStorage, maxStorage || 1)}" max="${maxStorage || 1}" aria-label="Storage used"></progress>
+        </div>
+        <div class="billing-quota-item" data-quota="elements">
+          <div class="billing-quota-row">
+            <span class="billing-quota-label">Portfolio Elements</span>
+            <span class="billing-quota-value">${usedElements}${maxElements == null ? '' : ` / ${maxElements}`}</span>
+          </div>
+          ${maxElements == null ? '' : `<progress class="${progressClass(usedElements, maxElements)}" value="${Math.min(usedElements, maxElements || 1)}" max="${maxElements || 1}" aria-label="Portfolio elements used"></progress>`}
         </div>
         <div class="billing-quota-item" data-quota="sessions">
           <div class="billing-quota-row">
