@@ -581,10 +581,14 @@
   color: var(--ink-900, #0f172a);
 }
 
-.perm-stat-value--allow { color: var(--success-ink); }
-[data-theme="dark"] .perm-stat-value--allow { color: #22c55e; }
-.perm-stat-value--deny { color: var(--danger-ink); }
-[data-theme="dark"] .perm-stat-value--deny { color: #ef4444; }
+/* The larger summary counters retain their existing dark-mode colors. */
+[data-theme="dark"] .perm-stat-grid {
+  --perm-stat-allow-ink: #22c55e;
+  --perm-stat-deny-ink: #ef4444;
+}
+
+.perm-stat-value--allow { color: var(--perm-stat-allow-ink, var(--success-ink)); }
+.perm-stat-value--deny { color: var(--perm-stat-deny-ink, var(--danger-ink)); }
 .perm-stat-value--ask { color: var(--accent-ink); }
 .perm-stat-value--active { color: var(--signal-2, #3b82f6); }
 
