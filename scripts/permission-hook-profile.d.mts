@@ -11,6 +11,7 @@ export interface HookTargetProfile {
 export const HOOK_PLATFORMS: Readonly<Record<string, string>>;
 export function hookProfilePath(runDir: string, platform?: string): string;
 export function isOpaqueHookToken(token: unknown): token is string;
+export function validateHookInstallationId(value: unknown): string;
 export function validateHookProfile(value: unknown): HookTargetProfile;
 export function validateRemoteHookEndpoint(value: unknown): string;
 export function readHookProfile(runDir: string, platform?: string): Promise<HookTargetProfile | null>;

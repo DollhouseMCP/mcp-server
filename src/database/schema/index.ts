@@ -98,5 +98,6 @@ export type {
 export { dangerZoneBlocks, dangerZoneBlockEvidence } from './dangerZoneBlocks.js';
 
 export { hookCredentials, hookDecisions, hookApprovalConsumptions } from './hookCredentials.js';
+export { hookDeviceAuthorizations } from './hookDeviceAuthorizations.js';
 
 export * from './billing.js';

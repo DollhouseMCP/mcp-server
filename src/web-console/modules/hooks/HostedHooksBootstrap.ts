@@ -1,3 +1,7 @@
+import { createHmac } from 'node:crypto';
+import { AeadSecretEncryptionService } from '../../security/SecretEncryption.js';
+import { PostgresHookDeviceStore } from './PostgresHookDeviceStore.js';
+import { createHookDeviceRouter } from './HookDeviceRouter.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import { DatabaseConfirmationStore } from '../../../state/DatabaseConfirmationStore.js';
 import type { DiContainerFacade } from '../../../di/DiContainerFacade.js';
@@ -21,7 +25,7 @@ import { createHookConsoleModule } from './HookConsoleModule.js';
 import { isLoopbackHost } from '../../../auth/oauth/url.js';
 
 export function bootstrapHostedHooks(options: {
-  db: DatabaseInstance; container: DiContainerFacade; publicBaseUrl: string;
+  db: DatabaseInstance; container: DiContainerFacade; publicBaseUrl: string; opaqueValueHmacKey: Buffer;
   runtime: IRuntimeSessionControlStore; activations: ISessionActivationStateAdapter;
   executions: SessionExecutionReader; portfolio: IPortfolioElementStore;
 }) {
@@ -49,7 +53,13 @@ export function bootstrapHostedHooks(options: {
   });
   const approvals = new HostedHookApprovals({ auditHmac,
     confirmationStore: (userId, sessionId) => new DatabaseConfirmationStore(options.db, userId, sessionId, auditHmac) });
-  const limiter = new HookRateLimiter(new PostgresHookWindowStore(options.db));
+  const windows = new PostgresHookWindowStore(options.db);
+  const limiter = new HookRateLimiter(windows);
   const service = new HostedHookService({ store, runtime: options.runtime, policy, approvals, limiter, auditHmac });
-  return { store, service, router: createHostedHookRouter(store, service), module: createHookConsoleModule(store, service, endpoint.href) };
+  const key = createHmac('sha256', options.opaqueValueHmacKey).update('hook-device-handoff:v1').digest();
+  const devices = new PostgresHookDeviceStore(options.db, store,
+    new AeadSecretEncryptionService({ keyId: 'hook-device-v1', key }), endpoint.href);
+  const router = createHostedHookRouter(store, service);
+  router.use(createHookDeviceRouter(devices, windows, endpoint.origin));
+  return { store, service, router, module: createHookConsoleModule(store, service, endpoint.href, { store: devices, limits: windows }) };
 }

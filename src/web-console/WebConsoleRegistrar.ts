@@ -491,9 +491,9 @@ export class WebConsoleRegistrar {
 
   private registerHostedHooks(container: DiContainerFacade, registry: ConsoleModuleRegistry, database: DatabaseInstance | undefined,
     stores: Pick<ConsoleStoreSet, 'runtimeSessionControlStore' | 'portfolioStore'>,
-    activations: ISessionActivationStateAdapter, executions: SessionExecutionReader) {
+    activations: ISessionActivationStateAdapter, executions: SessionExecutionReader, opaqueValueHmacKey: Buffer) {
     if (!database || this.options.enableApiV1Mount !== true || !this.options.publicBaseUrl || isRouteModuleOmitted(this.options, 'hooks')) return undefined;
-    const hosted = bootstrapHostedHooks({ db: database, container, publicBaseUrl: this.options.publicBaseUrl,
+    const hosted = bootstrapHostedHooks({ db: database, container, publicBaseUrl: this.options.publicBaseUrl, opaqueValueHmacKey,
       runtime: stores.runtimeSessionControlStore, activations, executions, portfolio: stores.portfolioStore });
     registry.register(hosted.module);
     return hosted;
@@ -868,7 +868,7 @@ export class WebConsoleRegistrar {
     const sessionApprovalEventSink = resolveSessionApprovalEventSink(container, database, this.options);
     const sessionExecutionReader = resolveSessionExecutionReader(container, database, this.options);
     const sessionGatekeeperReader = resolveSessionGatekeeperReader(container, database, this.options);
-    const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader);
+    const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader, opaqueValueHmacKey);
     const billing = await this.registerBilling(container, registry, database, stores);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
     const ownedActivityQuery = resolveOwnedActivityQuery(container, database, this.options);

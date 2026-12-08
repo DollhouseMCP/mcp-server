@@ -3,11 +3,8 @@ import { access, chmod, copyFile, mkdir, readFile, readdir, writeFile } from 'no
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
-import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
-import { logger } from './logger.js';
-import { ensureHookProfile, readHookProfile } from './permissionHookCredentials.js';
-import { HOOK_PLATFORMS } from '../../scripts/permission-hook-profile.mjs';
+import { HOOK_PLATFORMS, ensureHookProfile, readHookProfile } from '../../scripts/permission-hook-profile.mjs';
 import {
   getPermissionDiagnosticPath, readLatestPermissionDiagnostic, type PermissionHookDiagnosticRecord,
 } from '../../scripts/permission-hook-diagnostics.mjs';
@@ -166,7 +163,7 @@ export function getPermissionHookDiagnosticsPath(homeDir = homedir()): string {
 }
 
 export function normalizeHookHost(host: string): string {
-  return UnicodeValidator.normalize(host).normalizedContent.trim().toLowerCase();
+  return host.normalize('NFKC').trim().toLowerCase();
 }
 
 function isHookMarkerFilename(entry: string): boolean {
@@ -459,7 +456,7 @@ function readMarkerStatus(markerPath: string): PermissionHookStatus {
     return toPermissionHookStatus(JSON.parse(raw) as PermissionHookMarker);
   } catch (error) {
     if (!isMissingFileError(error)) {
-      logger.warn(`[Permissions] Failed to read hook marker at ${markerPath}: ${String(error)}`);
+      process.emitWarning('A Dollhouse permission hook marker could not be read.');
     }
     return { installed: false };
   }

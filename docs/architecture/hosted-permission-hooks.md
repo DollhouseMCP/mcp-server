@@ -58,18 +58,42 @@ hosted route never constructs a `GhOwnershipResolver` or runs `gh` remotely.
 
 ## Owner setup and lifecycle
 
-In Console, open **Connect → Local Hooks**. Create a credential for one of the
-seven hosts: Claude Code, Codex, Cursor, VS Code, Gemini CLI, Windsurf/Devin
-Desktop or Google Antigravity. The page lists installations, expiry, last use,
-pins and a redacted decision feed. Pin/unpin, strict-single, rotate and revoke
-are cookie/CSRF-protected owner actions. Hook Tokens cannot call those APIs.
-Mint/rotate return a token once and explicitly bypass the persisted response
-idempotency cache so plaintext credentials are not saved there.
-
-Use the generated command with the matching package version installed:
+Run the following command to detect and configure the AI coding tools on your
+device. Select the tools you want and approve the setup request in your signed-in
+browser. The installer receives credentials directly over HTTPS.
 
 ```bash
-dollhouse-hooks install --platform claude-code \
+npx -y @dollhousemcp/hooks setup
+```
+
+In Console, **Connect → Local Hooks** shows the command for the current deployment,
+including `--endpoint 'https://beta.dollhousemcp.com'` on Beta. On a remote
+terminal, add `--no-open` and open the printed URL on a device where you can
+sign in. Use `dollhouse-hooks status` to inspect settings and profiles after
+installation. Local Hooks are available on every plan.
+
+The public device API issues a ten-minute request with a short browser setup
+code and a separate random device code. The database holds the SHA-256 digest
+of the device code. The browser verifies your Console session and shows the
+device name and tools before approval. Approval creates 30-day credentials
+through the same store as manual setup. It records the approving account and
+seals the CLI response using AES-GCM with a key derived from the deployment's
+Console secret. PostgreSQL commits credential issuance with approval and
+atomically deletes the handoff on the first successful poll. The browser
+receives installation metadata. The device code and tokens stay in HTTPS
+response or request bodies until the CLI writes the private profiles.
+
+The Console lists installations, expiration, last use, session pins and a
+redacted decision feed. Pinning, binding, rotation and revocation are
+cookie/CSRF-protected owner actions. Hook Tokens grant permission evaluation
+only. Manual mint and rotation return a token once and bypass the persisted
+response idempotency cache.
+
+For managed or headless setups, expand **Advanced / Manual Setup** and use the
+generated command:
+
+```bash
+npx -y @dollhousemcp/hooks install --platform claude-code \
   --endpoint 'https://hooks.example.test/hooks/v1/evaluate' \
   --installation-id '<installation UUID from Console>'
 ```

@@ -1,5 +1,6 @@
 import { get, post, patch, del } from './api.js';
 import { escapeHtml } from './ui-utils.js';
+import { hookApprovalMarkup, initHookDeviceApproval } from './hook-device.js';
 
 const HOSTS = ['claude_code', 'codex', 'cursor', 'vscode', 'gemini', 'windsurf', 'antigravity'];
 const HOST_LABELS = {
@@ -57,55 +58,52 @@ function buildCreateFormMarkup() {
         </label>
         <button class="btn btn-primary" type="submit" aria-describedby="connect-hooks-setup-note">Generate Setup Token &amp; Command</button>
       </div>
-      <p class="connect-hooks-hint" id="connect-hooks-setup-note">This generates a one-time token and a copyable install command. Nothing is installed automatically.</p>
-      <details class="connect-hooks-advanced">
-        <summary>Advanced options (recommended defaults active)</summary>
-        <div class="connect-hooks-advanced-fields">
-          <div class="connect-hooks-grid">
-            <label class="connect-hooks-field">
-              <span>Expires in days</span>
-              <input name="days" type="number" min="1" max="90" value="30">
-              <small class="connect-hooks-hint">Choose how long the token works before you need to rotate it (1–90 days).</small>
-            </label>
-            <label class="connect-hooks-field">
-              <span>When the hook is unpinned</span>
-              <select name="bindingMode">
-                <option value="host-strictest-union">Strictest policy across this tool’s sessions (Recommended)</option>
-                <option value="strict-single">Require exactly one active session</option>
-              </select>
-              <small class="connect-hooks-hint">Apply the strictest rules across open sessions for this tool, or block when more than one session is open.</small>
-            </label>
-          </div>
-          <div class="connect-hooks-group">
-            <label class="connect-hooks-check">
-              <input name="baseline" type="checkbox">
-              <span class="connect-hooks-check-body">
-                <span class="connect-hooks-check-title">Use fallback rules when no session is connected</span>
-                <span class="connect-hooks-hint">By default, tool calls are blocked when no live MCP session is connected. Enable this to apply rules from a portfolio element instead.</span>
-              </span>
-            </label>
-            <div class="connect-hooks-grid" data-hook-baseline-fields>
-              <label class="connect-hooks-field">
-                <span>Baseline element type</span>
-                <select name="baselineType" disabled>${baselineTypeOptions}</select>
-                <small class="connect-hooks-hint">Choose the portfolio category for your fallback rules.</small>
-              </label>
-              <label class="connect-hooks-field">
-                <span>Baseline element name</span>
-                <input name="baselineName" maxlength="200" autocomplete="off" placeholder="Optional baseline element" disabled>
-                <small class="connect-hooks-hint">Enter the exact name of the element in your portfolio.</small>
-              </label>
-            </div>
-          </div>
-          <label class="connect-hooks-check connect-hooks-check--card">
-            <input name="highRisk" type="checkbox">
-            <span class="connect-hooks-check-body">
-              <span class="connect-hooks-check-title">Evaluate high-risk tools only (Claude Code / VS Code)</span>
-              <span class="connect-hooks-hint">By default, every tool call is checked. Enable this to check only shell, file-write, web, and MCP calls.</span>
-            </span>
+      <p class="connect-hooks-hint" id="connect-hooks-setup-note">Use a one-time token for manual installation on a headless or managed device.</p>
+      <div class="connect-hooks-advanced-fields">
+        <div class="connect-hooks-grid">
+          <label class="connect-hooks-field">
+            <span>Expires in days</span>
+            <input name="days" type="number" min="1" max="90" value="30">
+            <small class="connect-hooks-hint">Choose how long the token works before you need to rotate it (1–90 days).</small>
+          </label>
+          <label class="connect-hooks-field">
+            <span>When the hook is unpinned</span>
+            <select name="bindingMode">
+              <option value="host-strictest-union">Strictest policy across this tool’s sessions (Recommended)</option>
+              <option value="strict-single">Require exactly one active session</option>
+            </select>
+            <small class="connect-hooks-hint">Apply the strictest rules across open sessions for this tool, or block when more than one session is open.</small>
           </label>
         </div>
-      </details>
+        <div class="connect-hooks-group">
+          <label class="connect-hooks-check">
+            <input name="baseline" type="checkbox">
+            <span class="connect-hooks-check-body">
+              <span class="connect-hooks-check-title">Use fallback rules when no session is connected</span>
+              <span class="connect-hooks-hint">By default, tool calls are blocked when no live MCP session is connected. Enable this to apply rules from a portfolio element instead.</span>
+            </span>
+          </label>
+          <div class="connect-hooks-grid" data-hook-baseline-fields>
+            <label class="connect-hooks-field">
+              <span>Baseline element type</span>
+              <select name="baselineType" disabled>${baselineTypeOptions}</select>
+              <small class="connect-hooks-hint">Choose the portfolio category for your fallback rules.</small>
+            </label>
+            <label class="connect-hooks-field">
+              <span>Baseline element name</span>
+              <input name="baselineName" maxlength="200" autocomplete="off" placeholder="Optional baseline element" disabled>
+              <small class="connect-hooks-hint">Enter the exact name of the element in your portfolio.</small>
+            </label>
+          </div>
+        </div>
+        <label class="connect-hooks-check connect-hooks-check--card">
+          <input name="highRisk" type="checkbox">
+          <span class="connect-hooks-check-body">
+            <span class="connect-hooks-check-title">Evaluate high-risk tools only (Claude Code / VS Code)</span>
+            <span class="connect-hooks-hint">By default, every tool call is checked. Enable this to check only shell, file-write, web, and MCP calls.</span>
+          </span>
+        </label>
+      </div>
     </form>`;
 }
 
@@ -132,14 +130,22 @@ function buildInstallationRowMarkup(c, sessions) {
 
 export function hookInstallerCommand(profile, platform, origin, highRisk = false) {
   const endpoint = new URL(profile.endpoint);
-  if (!HOSTS.includes(platform) || endpoint.origin !== origin || endpoint.pathname !== '/hooks/v1/evaluate' ||
-      endpoint.search || endpoint.hash || endpoint.username || endpoint.password ||
+  if (!HOSTS.includes(platform) || endpoint.href !== origin + '/hooks/v1/evaluate' ||
       (endpoint.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname)) ||
-      !/^[a-f0-9-]{36}$/iu.test(profile.installationId)) throw new Error('Unsafe hook setup target');
-  const quote = value => "'" + value.replaceAll("'", String.raw`'\''`) + "'";
-  return 'dollhouse-hooks install --platform ' + quote(INSTALL_NAMES[platform] || platform) +
-    ' --endpoint ' + quote(endpoint.href) + ' --installation-id ' + quote(profile.installationId) +
+      typeof profile.installationId !== 'string' || profile.installationId.length !== 36 ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(profile.installationId)) throw new Error('Unsafe hook setup target');
+  return 'npx -y @dollhousemcp/hooks install --platform ' + shellQuote(INSTALL_NAMES[platform] || platform) +
+    ' --endpoint ' + shellQuote(endpoint.href) + ' --installation-id ' + shellQuote(profile.installationId) +
     (highRisk ? ' --high-risk-only' : '');
+}
+
+function shellQuote(value) {
+  return "'" + value.replaceAll("'", String.raw`'\''`) + "'";
+}
+
+export function hookSetupCommand(origin) {
+  const command = 'npx -y @dollhousemcp/hooks setup';
+  return origin === 'https://mcp.dollhousemcp.com' ? command : command + ' --endpoint ' + shellQuote(origin);
 }
 
 export function nativeHttpSettings(profile, highRisk = false) {
@@ -154,14 +160,23 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       <h3>Local Hooks</h3>
       <p class="connect-status-note">Guard local shell commands and file edits in your AI coding tool using your hosted DollhouseMCP rules — free and unlimited on every plan.</p>
     </div>
-    <ol class="connect-hooks-steps" aria-label="Local Hooks quick start">
-      <li><strong>Pick your AI tool.</strong> Choose Claude Code, Codex CLI, Cursor, VS Code, or another supported tool.</li>
-      <li><strong>Generate a one-time setup token &amp; install command</strong> below.</li>
-      <li><strong>Run the command in your terminal</strong> and paste the token when prompted.</li>
-    </ol>
-    ${buildCreateFormMarkup()}
+    ${hookApprovalMarkup()}
+    <div class="connect-hooks-quickstart">
+      <ol class="connect-hooks-steps" aria-label="Local Hooks quick start">
+        <li>
+          <strong>Run this command in your terminal.</strong>
+          <div class="connect-hooks-token-row" data-hook-setup-command></div>
+          <small class="connect-hooks-hint">Or install once with <code>npm i -g @dollhousemcp/hooks</code>.</small>
+        </li>
+        <li><strong>Approve in your browser when it opens.</strong> The CLI configures your selected AI coding tools.</li>
+      </ol>
+    </div>
     <p class="connect-hooks-error" data-hook-error role="status"></p>
-    <div class="connect-hooks-secret" data-hook-secret hidden aria-live="polite"></div>
+    <details class="connect-hooks-advanced">
+      <summary>Advanced / Manual Setup</summary>
+      ${buildCreateFormMarkup()}
+      <div class="connect-hooks-secret" data-hook-secret hidden aria-live="polite"></div>
+    </details>
     <div class="connect-hooks-subsection">
       <div class="connect-hooks-row-head">
         <h4>Authorized installations</h4>
@@ -191,6 +206,7 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
   let installations = [];
   const status = root.querySelector('[data-hook-error]');
   const box = root.querySelector('[data-hook-secret]');
+  const advanced = root.querySelector('.connect-hooks-advanced');
   const error = message => { status.textContent = message; };
 
   function clearIssued() {
@@ -214,6 +230,28 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     return button;
   }
 
+  const setupCommand = hookSetupCommand(globalThis.location.origin);
+  const setupCode = document.createElement('code');
+  setupCode.className = 'connect-hooks-command';
+  setupCode.textContent = setupCommand;
+  root.querySelector('[data-hook-setup-command]').append(setupCode, copyHookValue('Copy setup command', setupCommand,
+    'Setup command copied.', 'Select the setup command to copy it manually.'));
+
+  function tokenVisibilityButton(token) {
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'btn btn-ghost';
+    toggle.textContent = 'Show';
+    toggle.setAttribute('aria-label', 'Show Hook Token');
+    toggle.addEventListener('click', () => {
+      const show = token.type === 'password';
+      token.type = show ? 'text' : 'password';
+      toggle.textContent = show ? 'Hide' : 'Show';
+      toggle.setAttribute('aria-label', toggle.textContent + ' Hook Token');
+    });
+    return toggle;
+  }
+
   function showIssued(result, highRisk) {
     const profile = result.profile;
     const command = hookInstallerCommand(profile, result.credential.hostPlatform, globalThis.location.origin, highRisk);
@@ -221,7 +259,7 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     const tokenRow = document.createElement('div'); tokenRow.className = 'connect-hooks-token-row';
     const token = document.createElement('input'); token.type = 'password'; token.readOnly = true;
     token.autocomplete = 'off'; token.setAttribute('aria-label', 'New one-time Hook Token'); token.value = result.token;
-    tokenRow.append(token, copyHookValue('Copy token', result.token,
+    tokenRow.append(token, tokenVisibilityButton(token), copyHookValue('Copy token', result.token,
       'Token copied. Paste it into the installer prompt only.', 'Copy was unavailable. Select the token field to copy it manually.'));
     const commandRow = document.createElement('div'); commandRow.className = 'connect-hooks-token-row';
     const code = document.createElement('code'); code.className = 'connect-hooks-command'; code.textContent = command;
@@ -236,12 +274,15 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       const reveal = document.createElement('button'); reveal.type = 'button'; reveal.className = 'btn btn-ghost'; reveal.textContent = 'Show native HTTP configuration (contains token)';
       reveal.addEventListener('click', () => {
         const pre = document.createElement('pre'); pre.className = 'connect-hooks-native-json'; pre.textContent = JSON.stringify(nativeHttpSettings(profile, highRisk), null, 2);
-        reveal.replaceWith(pre);
+        const json = document.createElement('div'); json.className = 'connect-hooks-native-row';
+        json.append(pre, copyHookValue('Copy JSON', pre.textContent,
+          'Native HTTP configuration copied.', 'Select the JSON to copy it manually.'));
+        reveal.replaceWith(json);
       });
       box.append(warning, reveal);
     }
     const hide = document.createElement('button'); hide.type = 'button'; hide.className = 'btn btn-ghost'; hide.textContent = 'Dismiss secret';
-    hide.addEventListener('click', clearIssued); box.append(hide); box.hidden = false;
+    hide.addEventListener('click', clearIssued); box.append(hide); box.hidden = false; advanced.open = true;
   }
 
   async function refresh() {
@@ -253,7 +294,7 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       const sessions = connected.status === 200 ? connected.body.sessions ?? [] : [];
       root.querySelector('[data-hook-installations]').innerHTML = installations
         .map(c => buildInstallationRowMarkup(c, sessions))
-        .join('') || '<p class="connect-hooks-empty">No Hook Tokens. No hosted hook installation is authorized yet.</p>';
+        .join('') || '<p class="connect-hooks-empty">No hook installations are authorized yet.</p>';
       root.querySelector('[data-hook-decisions]').innerHTML = feed.body.decisions.map(d => '<p class="connect-hooks-decision">' + escapeHtml(d.createdAt) + ' · <strong>' + escapeHtml(d.toolName) + '</strong> · ' + escapeHtml(d.decision) + ' · ' + escapeHtml(d.reasonCode) + ' · HMAC ' + escapeHtml(d.inputHash) + '</p>').join('') || '<p class="connect-hooks-empty">No recorded hook decisions.</p>';
     } catch (error_) {
       error(clientHookError(error_, 'Could not load Local Hooks', 'Use Refresh to try again.'));
@@ -308,7 +349,7 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     });
   });
   root.querySelector('[data-hook-refresh]').addEventListener('click', () => { error(''); void refresh(); });
-  await refresh();
+  await Promise.all([refresh(), initHookDeviceApproval(root, { hostLabel, onApproved: refresh, formatError: extractHookError })]);
 }
 
 function clientHookError(failure, fallback, guidance) {

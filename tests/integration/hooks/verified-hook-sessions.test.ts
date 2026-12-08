@@ -150,7 +150,7 @@ describeShell('installed hooks through production route, MCP initialization and 
   }
   async function post(platform: string, extra: Record<string, unknown> = {}, url = '/api/evaluate_permission', token?: string) {
     const profile = await readHookProfile(runDir, platform);
-    return request(app).post(url).set('Authorization', `Bearer ${token ?? profile!.token}`).send({ tool_name: 'Bash', input: { command: 'make deploy' }, platform, ...extra });
+    return request(server).post(url).set('Authorization', `Bearer ${token ?? profile!.token}`).send({ tool_name: 'Bash', input: { command: 'make deploy' }, platform, ...extra });
   }
 
   it.each(platforms)('%s evaluates only its verified session and returns native decisions', async platform => {
@@ -240,7 +240,7 @@ process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr ||
   it('rejects zero sessions, missing/invalid/revoked credentials and mismatched session claims', async () => {
     expect((await post('claude_code')).body.code).toBe('session_unavailable');
     await connect('claude_code', 'allow');
-    const missing = await request(app).post('/api/evaluate_permission').send({ tool_name: 'Read' });
+    const missing = await request(server).post('/api/evaluate_permission').send({ tool_name: 'Read' });
     expect(missing.body.code).toBe('session_unavailable');
     expect((await post('claude_code', {}, '/api/evaluate_permission', 'invalid')).body.code).toBe('session_unavailable');
     for (const field of ['session_id', 'sessionId']) {
@@ -248,7 +248,7 @@ process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr ||
       expect((await post('claude_code', {}, `/api/evaluate_permission?${field}=spoofed`)).body.code).toBe('session_unavailable');
     }
     const profile = (await readHookProfile(runDir, 'claude_code'))!;
-    expect((await request(app).post('/api/evaluate_permission').set('Authorization', `Bearer ${profile.token}`)
+    expect((await request(server).post('/api/evaluate_permission').set('Authorization', `Bearer ${profile.token}`)
       .set('X-Session-Id', 'spoofed').send({ tool_name: 'Bash' })).body.code).toBe('session_unavailable');
     expect((await post('claude_code', { platform: 'codex' })).body.code).toBe('session_unavailable');
     await updateHookProfile(runDir, 'claude_code', p => ({ ...p, revoked: true }));
@@ -268,7 +268,7 @@ process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr ||
   it('rejects unauthenticated floods before charging the authenticated installation quota', async () => {
     await connect('claude_code', 'deny');
     await visitSequentially(Array.from({ length: 121 }).values(), async () => {
-      const response = await request(app).post('/api/evaluate_permission').send({ tool_name: 'Bash' });
+      const response = await request(server).post('/api/evaluate_permission').send({ tool_name: 'Bash' });
       expect(response.body).toMatchObject({ status: 'outage', code: 'session_unavailable' });
     });
     expect(received).toHaveLength(0);
@@ -288,9 +288,9 @@ process.stdout.write(result.stdout || ''); process.stderr.write(result.stderr ||
   it('never grants console or policy mutation access to a read-only hook credential', async () => {
     const profile = (await readHookProfile(runDir, 'claude_code'))!;
     for (const endpoint of ['/api/permissions/status', '/api/permissions/authority']) {
-      expect((await request(app).get(endpoint).set('Authorization', `Bearer ${profile.token}`)).status).toBe(401);
+      expect((await request(server).get(endpoint).set('Authorization', `Bearer ${profile.token}`)).status).toBe(401);
     }
-    expect((await request(app).post('/api/permissions/authority').set('Authorization', `Bearer ${profile.token}`)
+    expect((await request(server).post('/api/permissions/authority').set('Authorization', `Bearer ${profile.token}`)
       .send({ mode: 'off' })).status).toBe(401);
   });
   it('keeps owner hand-off separate, still evaluates, and clears it only on authenticated recovery', async () => {

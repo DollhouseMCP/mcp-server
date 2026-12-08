@@ -20,13 +20,21 @@ export class PostgresHookStore implements HookStore {
   constructor(private readonly db: DatabaseInstance) {}
 
   async issue(userId: string, input: HookCredentialInput) {
+    const [issued] = await withSystemContext(this.db, tx => this.issueInTransaction(tx, userId, [input]));
+    return issued;
+  }
+
+  /** Issue a batch in the caller's system transaction, alongside its handoff. */
+  async issueInTransaction(tx: Parameters<Parameters<DatabaseInstance['transaction']>[0]>[0],
+    userId: string, inputs: HookCredentialInput[]) {
     assertUuid(userId, 'userId');
-    const user = await withSystemContext(this.db, tx => tx.select({ version: users.authzVersion }).from(users)
-      .where(and(eq(users.id, userId), isNull(users.disabledAt), isNull(users.deletedAt), eq(users.activationState, 'active'))).limit(1));
-    if (!user[0]) throw new Error('Active account required');
-    const { credential, token } = createHookCredential(userId, input, user[0].version);
-    await withUserContext(this.db, userId, async tx => { await tx.insert(hookCredentials).values(credential); });
-    return { credential: publicHookCredential(credential), token };
+    const [user] = await tx.select({ version: users.authzVersion }).from(users)
+      .where(and(eq(users.id, userId), isNull(users.disabledAt), isNull(users.deletedAt),
+        eq(users.activationState, 'active'))).limit(1).for('share');
+    if (!user) throw new Error('Active account required');
+    const issued = inputs.map(input => createHookCredential(userId, input, user.version));
+    await tx.insert(hookCredentials).values(issued.map(entry => entry.credential));
+    return issued.map(({ credential, token }) => ({ credential: publicHookCredential(credential), token }));
   }
 
   async verify(authorization: unknown): Promise<HookCredential | null> {

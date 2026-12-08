@@ -1,0 +1,29 @@
+{
+  "name": "@dollhousemcp/hooks",
+  "version": "0.1.0",
+  "description": "Install and inspect DollhouseMCP permission hooks for local AI coding tools",
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "author": "DollhouseMCP",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DollhouseMCP/mcp-server.git",
+    "directory": "packages/hooks"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "dollhouse-hooks": "./dist/cli.js"
+  },
+  "files": ["dist", "LICENSE"],
+  "dependencies": {},
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "npm run build",
+    "test": "node --test test/*.test.mjs"
+  }
+}

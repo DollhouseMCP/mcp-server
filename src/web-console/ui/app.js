@@ -7,6 +7,7 @@
  */
 
 import { whoami, login, logout, get } from './api.js';
+import { hookDeviceCodeFromLocation, hookDeviceReturnPath } from './hook-device.js';
 import { loadConsoleMetadata } from './console-meta.js';
 import { initElevation } from './elevation.js';
 import { openSecurityPanel } from './security.js';
@@ -325,6 +326,7 @@ function showConsole(principal, metadata) {
 function initialTab() {
   const requested = new URLSearchParams(globalThis.location.search).get('tab');
   const available = [...document.querySelectorAll('.console-tab:not([hidden])')].map(t => t.dataset.tab);
+  if (hookDeviceCodeFromLocation() && available.includes('connect')) return 'connect';
   if (available.includes(requested)) return requested;
   return available.includes('connect') ? 'connect' : available[0];
 }
@@ -381,7 +383,9 @@ function init() {
     localStorage.setItem(THEME_KEY, theme);
     applyTheme(theme);
   });
-  document.getElementById('auth-gate-signin')?.addEventListener('click', () => login('/ui'));
+  const hookSignIn = document.getElementById('auth-gate-hook-setup');
+  if (hookSignIn) hookSignIn.hidden = !hookDeviceCodeFromLocation();
+  document.getElementById('auth-gate-signin')?.addEventListener('click', () => login(hookDeviceReturnPath()));
   document.getElementById('logout-btn')?.addEventListener('click', () => logout());
   runAuthGate();
 }
