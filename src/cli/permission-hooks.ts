@@ -10,6 +10,7 @@ import { authorizeHookDevice, DEFAULT_HOOK_ORIGIN, getSetupOrigin, HookCliError 
 import { detectHookPlatforms, getHookCliStatus } from '../utils/hookCliStatus.js';
 import { HIGH_RISK_HOOK_PLATFORMS, HOOK_PLATFORM_LABELS, normalizeHookPlatform, type HookPlatform } from '../utils/hookPlatforms.js';
 import { installRemotePermissionHook } from '../utils/remotePermissionHooks.js';
+import { visitSequentially } from '../utils/visitSequentially.js';
 
 const runFile = promisify(execFile);
 const USAGE = `Usage
@@ -59,7 +60,7 @@ async function checkDependencies() {
 
 function selectedPlatforms(raw: string): HookPlatform[] {
   const requested = raw.split(',').map(normalizeHookPlatform);
-  if (requested.some(id => id === null)) throw new HookCliError('Choose supported tool names with --platform, separated by commas.');
+  if (requested.includes(null)) throw new HookCliError('Choose supported tool names with --platform, separated by commas.');
   return [...new Set(requested.filter(id => id !== null))];
 }
 
@@ -112,13 +113,13 @@ async function setup(values: Map<string, string>, flags: Set<string>) {
   const handoff = await authorizeHookDevice(origin, { platforms, deviceLabel, highRiskOnly }, !flags.has('--no-open'));
   stdout.write('AI coding tool    Installed\n');
   let failed = false;
-  for (const { platform, profile } of handoff) {
-    // The installers share runtime assets. Finish each write before starting the next host.
+  // The installers share runtime assets. Finish each write before starting the next host.
+  await visitSequentially(handoff.values(), async ({ platform, profile }) => {
     const result = await installRemotePermissionHook(HOOK_PLATFORMS[platform], profile, { highRiskOnly }).catch(() => null);
     const installed = result?.installed === true && result.configured;
     stdout.write(HOOK_PLATFORM_LABELS[platform].padEnd(18) + (installed ? '✓' : '✗') + '\n');
-    if (!installed) failed = true;
-  }
+    failed ||= !installed;
+  });
   if (failed) {
     throw new HookCliError('Some hooks could not be installed. Check dollhouse-hooks status and your tool settings before retrying.');
   }

@@ -107,10 +107,11 @@ function readInstallations(raw: unknown, origin: string, options: SetupRequest) 
   return (raw.installations as HandoffEntry[]).map(entry => {
     const profile = validateHookProfile({ version: 1, mode: 'remote', endpoint: entry?.endpoint,
       token: entry?.token, installationId: entry?.installationId });
+    const expiresAt = Date.parse(entry.expiresAt);
     if (!expected.delete(entry.platform) || entry.highRiskOnly !== options.highRiskOnly ||
         installationIds.has(profile.installationId.toLowerCase()) ||
         validateRemoteHookEndpoint(entry.endpoint) !== origin + '/hooks/v1/evaluate' ||
-        !(Date.parse(entry.expiresAt) > Date.now())) {
+        Number.isNaN(expiresAt) || expiresAt <= Date.now()) {
       throw new HookCliError('The server returned an invalid hook installation.');
     }
     installationIds.add(profile.installationId.toLowerCase());
