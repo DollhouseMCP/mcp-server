@@ -24,18 +24,19 @@ function clearHookDeviceUrl() {
 }
 
 export function hookApprovalMarkup() {
-  return `<div class="connect-hooks-device">
-    <form class="connect-hooks-device-form" data-hook-device-form>
-      <label class="connect-hooks-field">
-        <span>Have a setup code?</span>
-        <input name="userCode" maxlength="9" placeholder="ABCD-2345" aria-label="Hook setup code" autocomplete="off" spellcheck="false" required>
-      </label>
-      <button class="btn btn-ghost" type="submit">Look up code</button>
-    </form>
-    <section class="connect-hooks-approval" data-hook-approval aria-labelledby="hook-device-heading" hidden></section>
+  return `<section class="connect-hooks-approval" data-hook-approval aria-labelledby="hook-device-heading" hidden></section>
     <p class="connect-hooks-error" data-hook-device-error role="status"></p>
-    <p class="connect-hooks-device-result" data-hook-device-result role="status" hidden></p>
-  </div>`;
+    <p class="connect-hooks-device-result" data-hook-device-result role="status" hidden></p>`;
+}
+
+export function hookPairingFormMarkup() {
+  return `<form class="connect-hooks-device-form" data-hook-device-form>
+      <label class="connect-hooks-field">
+        <span>Pairing code</span>
+        <input name="userCode" maxlength="9" placeholder="e.g. ABCD-2345" aria-describedby="hook-pairing-help" autocomplete="off" spellcheck="false" required>
+      </label>
+      <button class="btn btn-ghost" type="submit">Look up pairing code</button>
+    </form>`;
 }
 
 export async function initHookDeviceApproval(root, { hostLabel, onApproved, formatError }) {
@@ -83,7 +84,7 @@ export async function initHookDeviceApproval(root, { hostLabel, onApproved, form
     card.replaceChildren();
     result.hidden = true;
     feedback.textContent = '';
-    if (!userCode) { feedback.textContent = 'Enter the setup code shown in your terminal.'; return; }
+    if (!userCode) { feedback.textContent = 'Enter the pairing code shown in your terminal.'; return; }
     setBusy(true);
     try {
       const response = await get('/me/hooks/device/' + encodeURIComponent(userCode));
@@ -109,7 +110,9 @@ export async function initHookDeviceApproval(root, { hostLabel, onApproved, form
 
   form.addEventListener('submit', event => {
     event.preventDefault();
-    if (!lookup.disabled) void preview(normalizeSetupCode(input.value));
+    if (lookup.disabled) return;
+    if (form.nextElementSibling !== card) form.after(card, feedback, result);
+    void preview(normalizeSetupCode(input.value));
   });
   const code = hookDeviceCodeFromLocation();
   if (code) {
@@ -122,7 +125,7 @@ function renderApproval(card, request, hostLabel) {
   card.innerHTML = `
     <h4 id="hook-device-heading" tabindex="-1">Approve Hooks on ${escapeHtml(request.deviceLabel || 'this device')}</h4>
     <p>Confirm this code matches the one displayed in your terminal.</p>
-    <p>Setup code <code class="connect-hooks-user-code">${escapeHtml(request.userCode)}</code></p>
+    <p>Pairing code <code class="connect-hooks-user-code">${escapeHtml(request.userCode)}</code></p>
     <ul class="connect-hooks-device-tools">${request.platforms.map(platform => '<li>' + escapeHtml(hostLabel(platform)) + '</li>').join('')}</ul>
     ${request.highRiskOnly ? '<p>Only high-risk tool calls will be checked.</p>' : ''}
     <div class="connect-hooks-row-actions">

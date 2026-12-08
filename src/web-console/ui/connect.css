@@ -63,16 +63,14 @@
 .connect-hooks { --connect-hooks-danger: #b42318; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; padding: 1.25rem 1.35rem; }
 [data-theme="dark"] .connect-hooks { --connect-hooks-danger: #fda29b; }
 .connect-hooks-head h3 { margin: 0 0 .25rem; font-family: var(--font-heading); }
-.connect-hooks-steps { display: grid; grid-template-columns: minmax(0, 1fr); gap: .85rem; margin: 0; padding: 0; list-style-position: inside; }
+.connect-hooks-quickstart, .connect-hooks-pairing { display: grid; grid-template-columns: minmax(0, 1fr); gap: .55rem; }
 .connect-hooks-quickstart { padding: 1rem 1.1rem; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2, var(--surface-1)); }
-.connect-hooks-steps li { color: var(--ink-700); font-size: .85rem; line-height: 1.45; }
-.connect-hooks-steps li::marker { color: var(--signal); font-weight: 700; font-family: var(--font-mono); }
-.connect-hooks-steps strong { color: var(--ink-950); }
-.connect-hooks-steps .connect-hooks-token-row { margin: .55rem 0 .35rem; }
-.connect-hooks-device { display: grid; min-width: 0; gap: .65rem; }
+.connect-hooks-quickstart h4, .connect-hooks-pairing h4 { margin: 0; font-size: .95rem; }
+.connect-hooks-step-description { margin: 0; color: var(--ink-700); font-size: .85rem; line-height: 1.45; }
+.connect-hooks-quickstart .connect-hooks-token-row { margin-top: .15rem; }
 .connect-hooks-device-form { display: flex; flex-wrap: wrap; gap: .55rem; align-items: end; }
 .connect-hooks-device-form input { max-width: 12rem; font-family: var(--font-mono); }
-.connect-hooks-approval { order: -1; padding: 1rem 1.1rem; border: 1px solid var(--teal); border-radius: 12px; background: color-mix(in srgb, var(--teal) 8%, var(--paper)); }
+.connect-hooks-approval { padding: 1rem 1.1rem; border: 1px solid var(--teal); border-radius: 12px; background: color-mix(in srgb, var(--teal) 8%, var(--paper)); }
 .connect-hooks-approval:not([hidden]) { display: grid; gap: .6rem; }
 .connect-hooks-approval h4, .connect-hooks-approval p { margin: 0; }
 .connect-hooks-approval p { color: var(--ink-700); font-size: .86rem; }
@@ -87,6 +85,7 @@
 .connect-hooks-primary { display: grid; grid-template-columns: minmax(0, 18rem) auto; gap: .65rem; justify-content: start; align-items: end; }
 .connect-hooks-advanced { padding-top: .65rem; border-top: 1px solid var(--line); }
 .connect-hooks-advanced summary { width: fit-content; color: var(--ink-700); font-size: .85rem; font-weight: 700; cursor: pointer; }
+.connect-hooks-advanced summary .connect-hooks-hint { margin-top: .25rem; }
 .connect-hooks-advanced summary:focus-visible { outline: 3px solid var(--signal); outline-offset: 2px; }
 .connect-hooks-advanced-fields { display: grid; gap: .75rem; margin-top: .75rem; }
 .connect-hooks-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem 1rem; align-items: start; }

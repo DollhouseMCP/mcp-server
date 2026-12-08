@@ -56,21 +56,40 @@ describe('Connect Local Hooks private owner workflow', () => {
     expect(() => ui.hookInstallerCommand({ ...profile, endpoint: 'http://hooks.example.test/hooks/v1/evaluate' }, 'codex', 'http://hooks.example.test')).toThrow();
     expect(() => ui.hookInstallerCommand(profile, 'codex', 'https://other.test')).toThrow();
   });
-  it('offers a two-step token-free quick start and keeps manual defaults collapsed', async () => {
+  it('offers CLI setup first, optional manual pairing next, and advanced token setup last', async () => {
     const root = await render();
-    const steps = root.querySelectorAll('ol.connect-hooks-steps li');
-    expect([...steps].map(step => step.querySelector('strong')?.textContent)).toEqual([
-      'Run this command in your terminal.', 'Approve in your browser when it opens.',
-    ]);
-    expect(root.querySelector('.connect-hooks-head')?.textContent).toContain('free and unlimited on every plan');
-    const command = "npx -y @dollhousemcp/hooks setup --endpoint 'https://hooks.example.test'";
-    expect(root.querySelector('[data-hook-setup-command] code')?.textContent).toBe(command);
-    expect(ui.hookSetupCommand('https://mcp.dollhousemcp.com')).toBe('npx -y @dollhousemcp/hooks setup');
-    Array.from(root.querySelectorAll('button')).find(button => button.textContent === 'Copy setup command')!.click();
-    expect(writeClipboard).toHaveBeenCalledWith(command);
+    const commandRow = root.querySelector('[data-hook-setup-command]')!;
+    const pairingForm = root.querySelector<HTMLFormElement>('[data-hook-device-form]')!;
+    const installations = root.querySelector('[data-hook-installations]')!;
     const advanced = root.querySelector<HTMLDetailsElement>('details.connect-hooks-advanced')!;
+    expect([...root.querySelectorAll('[data-hook-setup-command], [data-hook-device-form], [data-hook-installations], details.connect-hooks-advanced')]).toEqual([
+      commandRow, pairingForm, installations, advanced,
+    ]);
+    expect(root.querySelector('#hook-quickstart-heading')?.textContent).toBe('Step 1 — Quick setup (recommended)');
+    expect(commandRow.parentElement?.textContent).toContain('prints a one-time pairing code, and opens this page automatically');
+    expect(root.querySelector('#hook-pairing-heading')?.textContent).toBe('Step 2 — Enter a pairing code manually (optional)');
+    const pairingHelp = root.querySelector('#hook-pairing-help')!;
+    expect(pairingHelp.textContent).toContain('over SSH or on another computer and your browser didn’t open automatically');
+    expect(pairingHelp.textContent).toContain('If the browser opened on its own, skip this step.');
+    const pairingInput = pairingForm.querySelector('input')!;
+    expect(pairingInput.labels?.[0]?.textContent?.trim()).toBe('Pairing code');
+    expect(pairingInput.placeholder).toBe('e.g. ABCD-2345');
+    expect(pairingInput.getAttribute('aria-describedby')).toBe(pairingHelp.id);
+    expect(pairingForm.querySelector('button')?.textContent).toBe('Look up pairing code');
+    expect(pairingForm.closest('details')).toBeNull();
+    expect(root.querySelector<HTMLElement>('[data-hook-approval]')?.hidden).toBe(true);
+    expect(root.querySelector('.connect-hooks-head')?.textContent).toContain('free and unlimited on every plan');
+    const command = "npx @dollhousemcp/hooks --endpoint 'https://hooks.example.test'";
+    expect(commandRow.querySelector('code')?.textContent).toBe(command);
+    expect(ui.hookSetupCommand('https://mcp.dollhousemcp.com')).toBe('npx @dollhousemcp/hooks');
+    expect(writeClipboard).not.toHaveBeenCalled();
+    commandRow.querySelector('button')!.click();
+    expect(writeClipboard).toHaveBeenCalledWith(command);
     expect(advanced.open).toBe(false);
-    expect(advanced.querySelector('summary')?.textContent).toBe('Advanced / Manual Setup');
+    expect(advanced.querySelector('summary')?.textContent).toContain('Step 3 — Advanced: Manual token setup');
+    expect(advanced.querySelector('summary #connect-hooks-setup-note')?.textContent).toBe(
+      'Only needed for headless CI, containers, or editing tool config files by hand. Most users should use Step 1 instead.',
+    );
     expect(advanced.querySelector<HTMLInputElement>('[name="days"]')).toMatchObject({ value: '30', min: '1', max: '90' });
     expect(advanced.querySelector<HTMLInputElement>('[name="highRisk"]')?.checked).toBe(false);
     expect(root.querySelector('.connect-hooks-primary select[name="hostPlatform"]')).not.toBeNull();
@@ -98,6 +117,10 @@ describe('Connect Local Hooks private owner workflow', () => {
     const root = await render();
     const card = root.querySelector<HTMLElement>('[data-hook-approval]')!;
     expect(card.hidden).toBe(false);
+    expect(card.nextElementSibling?.matches('[data-hook-device-error]')).toBe(true);
+    expect(card.compareDocumentPosition(root.querySelector('[data-hook-setup-command]')!))
+      .toBe(dom.window.Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(document.activeElement).toBe(card.querySelector('h4'));
     expect(card.textContent).toContain(label);
     expect(card.querySelector('img')).toBeNull();
     expect(Array.from(card.querySelectorAll('li')).map(li => li.textContent)).toEqual(['Claude Code', 'Codex CLI', 'Grok Build (Cursor)']);
@@ -121,13 +144,36 @@ describe('Connect Local Hooks private owner workflow', () => {
       platforms: ['vscode'], highRiskOnly: true } });
     form.querySelector('button')!.click();
     await settle();
-    expect(root.querySelector('[data-hook-approval]')?.textContent).toContain('Only high-risk tool calls');
+    const card = root.querySelector('[data-hook-approval]')!;
+    expect(form.nextElementSibling).toBe(card);
+    expect(document.activeElement).toBe(card.querySelector('h4'));
+    expect(card.textContent).toContain('Only high-risk tool calls');
     expect(post).not.toHaveBeenCalled();
     post.mockResolvedValueOnce({ status: 200, body: { status: 'denied' } });
     root.querySelector<HTMLButtonElement>('[data-hook-device-deny]')!.click();
     await settle();
     expect(post).toHaveBeenCalledWith('/me/hooks/device/approve', { body: { userCode: 'ABCD-2345', action: 'deny' } });
     expect(root.querySelector('[data-hook-device-result]')?.textContent).toContain('Setup denied');
+    expect(get.mock.calls.filter(([path]) => path === '/me/hooks')).toHaveLength(1);
+  });
+  it('shows failed manual lookups beside the form without approving, denying, or minting', async () => {
+    const root = await render();
+    const form = root.querySelector<HTMLFormElement>('[data-hook-device-form]')!;
+    const input = form.querySelector('input')!;
+    input.value = 'invalid';
+    form.querySelector('button')!.click();
+    const feedback = form.parentElement!.querySelector('[data-hook-device-error]')!;
+    expect(feedback.textContent).toBe('Enter the pairing code shown in your terminal.');
+    expect(get.mock.calls.some(([path]) => path.startsWith('/me/hooks/device/'))).toBe(false);
+
+    input.value = 'ABCD-2345';
+    get.mockResolvedValueOnce({ status: 404, body: { message: 'This pairing code has expired.' } });
+    form.querySelector('button')!.click();
+    await settle();
+    expect(feedback.textContent).toBe('This pairing code has expired.');
+    expect(root.querySelector<HTMLElement>('[data-hook-approval]')?.hidden).toBe(true);
+    expect(root.querySelector<HTMLElement>('[data-hook-secret]')?.hidden).toBe(true);
+    expect(post).not.toHaveBeenCalled();
   });
   it('shows a token only after explicit mint, gates native settings on reveal, and removes the secret on dismiss', async () => {
     const root = await render();
