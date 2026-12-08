@@ -116,6 +116,10 @@
 .connect-hooks-subsection { display: grid; gap: .65rem; padding-top: .35rem; border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent); }
 .connect-hooks-subsection h4 { margin: 0; font-size: .92rem; color: var(--ink-950); }
 .connect-hooks-list { display: grid; gap: .75rem; }
+.connect-hooks-inactive { padding: .7rem 1rem; border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+.connect-hooks-inactive summary { color: var(--ink-700); font-size: .86rem; font-weight: 700; cursor: pointer; overflow-wrap: anywhere; }
+.connect-hooks-inactive-content { display: grid; gap: .75rem; margin-top: .75rem; }
+.connect-hooks-inactive .btn { max-width: 100%; white-space: normal; text-align: left; }
 .connect-hooks-row { display: grid; gap: .55rem; padding: .9rem 1rem; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2, var(--surface-1)); }
 .connect-hooks-row-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
 .connect-hooks-badge { display: inline-flex; align-items: center; padding: .18rem .55rem; border-radius: 999px; font-family: var(--font-mono); font-size: .74rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; border: 1px solid var(--line); background: var(--surface-1); color: var(--ink-700); }

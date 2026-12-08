@@ -15,6 +15,8 @@ import {
   getCodexConfigPath,
   getCodexHookSettingsPath,
   getCursorHookSettingsPath,
+  getGrokHookCommand,
+  getGrokHookSettingsPath,
   getGeminiHookSettingsPath,
   getHookWrapperBasename,
   getHookWrapperPath,
@@ -25,6 +27,7 @@ import {
   getWindsurfHookSettingsPaths,
   installHookAssetsForHost,
   normalizeHookHost,
+  hasGrokHome,
   readOptionalUtf8,
   writeHookMarker,
   writeBackupIfPresent,
@@ -520,10 +523,17 @@ async function installCursorPermissionHook(
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getCursorHookSettingsPath(homeDir);
   const settingsResult = await mergeCursorHooks(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
+  let additionalPaths: string[] | undefined;
+  if (hasGrokHome(homeDir)) {
+    const grokSettings = getGrokHookSettingsPath(homeDir);
+    await mergeClaudeSettings(grokSettings, getGrokHookCommand(homeDir));
+    additionalPaths = [grokSettings];
+  }
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
     settingsPath,
+    additionalPaths,
     configured: true,
     assetsPrepared: true,
     installedAt,
@@ -537,9 +547,10 @@ async function installCursorPermissionHook(
     host,
     scriptPath,
     settingsPath,
+    additionalPaths,
     markerPath,
     backupPath: settingsResult.backupPath,
-    message: 'Installed Cursor permission hook and updated hooks.json.',
+    message: 'Installed Grok Build (Cursor) permission hooks.',
   };
 }
 

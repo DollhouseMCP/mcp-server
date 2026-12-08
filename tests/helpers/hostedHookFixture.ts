@@ -51,6 +51,17 @@ export class FixtureHookStore implements HookStore {
     c.revokedAt = new Date();
     return true;
   }
+  async purgeInactive(userId: string, id: string): Promise<'deleted' | 'active' | 'not_found'> {
+    const row = this.rows.get(id);
+    if (row?.userId !== userId) return 'not_found';
+    if (!row.revokedAt && row.expiresAt.getTime() > Date.now()) return 'active';
+    this.rows.delete(id);
+    return 'deleted';
+  }
+  async clearInactive(userId: string): Promise<number> {
+    const deleted = await Promise.all([...this.rows.keys()].map(id => this.purgeInactive(userId, id)));
+    return deleted.filter(result => result === 'deleted').length;
+  }
   async audit(input: HookDecisionAudit) { this.audits.push(structuredClone(input)); }
   async decisions(userId: string) { return this.audits.filter(a => a.userId === userId); }
   confirmationStore!: (user: string, session: string) => IConfirmationStore;

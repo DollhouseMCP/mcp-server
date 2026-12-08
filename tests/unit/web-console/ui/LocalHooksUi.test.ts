@@ -94,7 +94,7 @@ describe('Connect Local Hooks private owner workflow', () => {
     expect(card.hidden).toBe(false);
     expect(card.textContent).toContain(label);
     expect(card.querySelector('img')).toBeNull();
-    expect(Array.from(card.querySelectorAll('li')).map(li => li.textContent)).toEqual(['Claude Code', 'Codex CLI', 'Cursor']);
+    expect(Array.from(card.querySelectorAll('li')).map(li => li.textContent)).toEqual(['Claude Code', 'Codex CLI', 'Grok Build (Cursor)']);
     expect(get).toHaveBeenCalledWith('/me/hooks/device/ABCD-2345');
     expect(post).not.toHaveBeenCalled();
     post.mockResolvedValueOnce({ status: 200, body: { status: 'approved' } });
@@ -170,6 +170,7 @@ describe('Connect Local Hooks private owner workflow', () => {
     const hostOptions = Array.from(hostSelect.options);
     expect(hostOptions.find(option => option.value === 'claude_code')?.textContent).toBe('Claude Code');
     expect(hostOptions.find(option => option.value === 'codex')?.textContent).toBe('Codex CLI');
+    expect(hostOptions.find(option => option.value === 'cursor')?.textContent).toBe('Grok Build (Cursor)');
     expect(root.querySelector('[data-hook-row] strong')?.textContent).toBe('Claude Code');
     expect(root.querySelectorAll('[data-hook-row] .connect-hooks-hint')).toHaveLength(2);
 
@@ -270,11 +271,63 @@ describe('Connect Local Hooks private owner workflow', () => {
     await settle();
     expect(root.querySelector('[data-hook-error]')?.textContent).toContain('Failed to fetch');
 
+    const revokedAt = '2026-01-02';
+    const refreshed = Promise.withResolvers<{ status: number; body: { installations: unknown[] } }>();
+    get.mockReturnValueOnce(refreshed.promise);
     del.mockResolvedValueOnce({ status: 204 });
     root.querySelector<HTMLButtonElement>('[data-hook-action="revoke"]')!.click();
     await settle();
+    expect(del).toHaveBeenCalledWith('/me/hooks/' + credential.id);
+    expect(root.querySelector('[data-hook-installations] [data-hook-row]')).toBeNull();
+    const drawer = root.querySelector<HTMLDetailsElement>('details.connect-hooks-inactive')!;
+    expect(drawer).toMatchObject({ hidden: false, open: false });
+    expect(drawer.querySelector('summary')?.textContent).toBe('Revoked & expired installations (1)');
+    expect(drawer.querySelector('[data-hook-row] .connect-hooks-badge')?.textContent).toBe('Revoked');
     expect(root.querySelector('[data-hook-error]')?.textContent).toBe('');
     expect(secret.hidden).toBe(true);
     expect(secret.childElementCount).toBe(0);
+    refreshed.resolve({ status: 200, body: { installations: [{ ...credential, revokedAt }] } });
+    await settle();
+  });
+
+  it('shows only Delete on inactive rows, safely renders metadata and clears both kinds of inactive installations', async () => {
+    const expired = { ...credential, id: randomUUID(), hostPlatform: 'cursor', expiresAt: '2026-01-01',
+      installationId: '<img src=x onerror=alert(1)>' };
+    const revoked = { ...credential, id: randomUUID(), revokedAt: '2026-01-02' };
+    let installations = [credential, expired, revoked];
+    const defaultGet = get.getMockImplementation()!;
+    get.mockImplementation(path => path === '/me/hooks' ? Promise.resolve({ status: 200, body: { installations } }) : defaultGet(path));
+    const root = await render();
+    expect(root.querySelectorAll('[data-hook-installations] [data-hook-row]')).toHaveLength(1);
+    const drawer = root.querySelector<HTMLDetailsElement>('details.connect-hooks-inactive')!;
+    expect(drawer.open).toBe(false);
+    expect(drawer.querySelector('summary')?.textContent).toBe('Revoked & expired installations (2)');
+    expect([...drawer.querySelectorAll('[data-hook-row] button')].map(button => button.textContent)).toEqual(['Delete', 'Delete']);
+    expect(drawer.querySelector('select, img, [style], [onclick]')).toBeNull();
+    expect(drawer.textContent).toContain(expired.installationId);
+    expect(drawer.textContent).toContain('Grok Build (Cursor)');
+    expect(drawer.querySelector('.connect-hooks-badge--expired')?.textContent).toBe('Expired');
+
+    drawer.open = true;
+    del.mockImplementationOnce(async () => {
+      installations = [credential, revoked];
+      return { status: 204 };
+    });
+    drawer.querySelector<HTMLButtonElement>('[data-hook-action="purge"]')!.click();
+    await settle();
+    expect(del).toHaveBeenCalledWith('/me/hooks/' + expired.id + '/purge');
+    expect(drawer.open).toBe(true);
+    expect(drawer.querySelector('summary')?.textContent).toBe('Revoked & expired installations (1)');
+    del.mockImplementationOnce(async () => {
+      installations = [credential];
+      return { status: 200, body: { deletedCount: 1 } };
+    });
+    const clear = drawer.querySelector<HTMLButtonElement>('[data-hook-clear-inactive]')!;
+    expect(clear.textContent).toBe('Clear all revoked & expired');
+    clear.click();
+    await settle();
+    expect(del).toHaveBeenCalledWith('/me/hooks/inactive');
+    expect(drawer).toMatchObject({ hidden: true, open: false });
+    expect(root.querySelector('[data-hook-installations] [data-hook-row]')?.getAttribute('data-hook-row')).toBe(credential.id);
   });
 });

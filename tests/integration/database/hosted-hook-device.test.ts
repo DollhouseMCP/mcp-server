@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import { createServer, type Server } from 'node:http';
 import request from 'supertest';
@@ -16,6 +17,7 @@ import { hashHookDeviceCode } from '../../../src/web-console/modules/hooks/HookD
 import { createHookConsoleModule } from '../../../src/web-console/modules/hooks/HookConsoleModule.js';
 import { PostgresHookDeviceStore } from '../../../src/web-console/modules/hooks/PostgresHookDeviceStore.js';
 import { PostgresHookStore } from '../../../src/web-console/modules/hooks/PostgresHookStore.js';
+import { parseHookCredentialInput } from '../../../src/web-console/modules/hooks/HookTypes.js';
 import { PostgresHookWindowStore } from '../../../src/web-console/modules/hooks/PostgresHookWindowStore.js';
 import { logger } from '../../../src/utils/logger.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
@@ -104,6 +106,50 @@ describe('Hosted hook device authorization with PostgreSQL', () => {
     expect(response.headers['cache-control']).toBe('no-store');
     return response.body as { userCode: string; deviceCode: string; verificationUrl: string; expiresIn: number; interval: number };
   }
+
+  it('authorizes both Grok aliases as one canonical cursor installation', async () => {
+    if (!available) return;
+    const device = await start(['grok-build', 'grok', 'cursor']);
+    const preview = await request(primary).get('/api/v1/me/hooks/device/' + device.userCode).set('Cookie', browser.Cookie);
+    expect(preview.body.platforms).toEqual(['cursor']);
+    expect((await request(primary).post(approvePath).set(browser).send({ userCode: device.userCode })).status).toBe(200);
+    const poll = await request(primary).post(pollPath).send({ deviceCode: device.deviceCode });
+    expect(poll.status).toBe(200);
+    expect(poll.body.installations.map((installation: { platform: string }) => installation.platform)).toEqual(['cursor']);
+    expect((await credentials.list(user)).map(installation => installation.hostPlatform)).toEqual(['cursor']);
+  });
+
+  it.each(['revoked', 'expired'])('only purges a credential after it is %s through the Console API', async state => {
+    if (!available) return;
+    const issued = await credentials.issue(user, parseHookCredentialInput({ hostPlatform: 'cursor' }));
+    const path = '/api/v1/me/hooks/' + issued.credential.id;
+    const headers = () => ({ ...browser, 'Idempotency-Key': randomUUID() });
+    const purge = () => request(primary).delete(path + '/purge').set(headers());
+    expect((await purge()).status).toBe(409);
+    if (state === 'revoked') expect((await request(primary).delete(path).set(headers())).status).toBe(204);
+    else await getTestAdminDb().update(hookCredentials).set({ createdAt: new Date(0), expiresAt: new Date(1) })
+      .where(eq(hookCredentials.id, issued.credential.id));
+    expect((await purge()).status).toBe(204);
+    expect((await purge()).status).toBe(404);
+    expect(await credentials.list(user)).toEqual([]);
+  });
+
+  it('clears revoked and expired installations through the static Console route while preserving active tokens', async () => {
+    if (!available) return;
+    const input = parseHookCredentialInput({ hostPlatform: 'cursor' });
+    const active = await credentials.issue(user, input);
+    const revoked = await credentials.issue(user, input);
+    const expired = await credentials.issue(user, input);
+    await credentials.revoke(user, revoked.credential.id);
+    await getTestAdminDb().update(hookCredentials).set({ createdAt: new Date(0), expiresAt: new Date(1) })
+      .where(eq(hookCredentials.id, expired.credential.id));
+    const result = await request(primary).delete('/api/v1/me/hooks/inactive')
+      .set({ ...browser, 'Idempotency-Key': randomUUID() });
+    expect(result.status).toBe(200);
+    expect(result.body).toEqual({ deletedCount: 2 });
+    expect((await credentials.list(user)).map(row => row.id)).toEqual([active.credential.id]);
+    expect(await credentials.verify('Bearer ' + active.token)).not.toBeNull();
+  });
 
   it('authorizes each host once and atomically consumes the encrypted handoff across replicas', async () => {
     if (!available) return;

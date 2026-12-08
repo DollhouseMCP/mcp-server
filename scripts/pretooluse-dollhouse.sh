@@ -33,6 +33,10 @@ source "$SCRIPT_DIR/permission-hook-config.sh"
 PORT_FILE="$RUN_DIR/permission-server.port"
 AUTHORITY_FILE="$RUN_DIR/permission-authority.json"
 HOOK_PLATFORM="${DOLLHOUSE_HOOK_PLATFORM:-claude_code}"
+HOOK_RESPONSE_PLATFORM="$HOOK_PLATFORM"
+if [[ "$HOOK_PLATFORM" == "cursor" && "${DOLLHOUSE_HOOK_RESPONSE_FORMAT:-}" == "claude" ]]; then
+  HOOK_RESPONSE_PLATFORM="claude_code"
+fi
 readonly ANTIGRAVITY_PLATFORM="antigravity"
 permission_hook_load_runtime_config
 if [[ "$HOOK_PLATFORM" == "$ANTIGRAVITY_PLATFORM" ]]; then
@@ -194,7 +198,7 @@ handle_outage() {
   fi
 
   # These installed hooks cannot request a native prompt.
-  case "$HOOK_PLATFORM" in
+  case "$HOOK_RESPONSE_PLATFORM" in
     codex|gemini|windsurf) decision="deny" ;;
     cursor)
       case "$HOOK_EVENT" in
@@ -315,7 +319,7 @@ cache_file_age_seconds() {
 format_host_decision() {
   local decision="$1"
   local reason="$2"
-  jq -cn --arg platform "$HOOK_PLATFORM" --arg decision "$decision" --arg reason "$reason" --arg antigravity "$ANTIGRAVITY_PLATFORM" '
+  jq -cn --arg platform "$HOOK_RESPONSE_PLATFORM" --arg decision "$decision" --arg reason "$reason" --arg antigravity "$ANTIGRAVITY_PLATFORM" '
     if $platform == $antigravity then {decision: $decision, reason: $reason}
     elif $platform == "cursor" then {permission: $decision, user_message: $reason}
     elif $platform == "gemini" then {decision: $decision, reason: $reason}
@@ -339,7 +343,7 @@ read_hook_response() {
     IFS= read -r -d '' RESPONSE_BLOCKED &&
     IFS= read -r -d '' RESPONSE_REASON &&
     IFS= read -r -d '' NORMALIZED_RESPONSE
-  } < <(jq -Rjs --arg platform "$HOOK_PLATFORM" --arg installation_id "$HOOK_INSTALLATION_ID" \
+  } < <(jq -Rjs --arg platform "$HOOK_PLATFORM" --arg response_platform "$HOOK_RESPONSE_PLATFORM" --arg installation_id "$HOOK_INSTALLATION_ID" \
     -f "$SCRIPT_DIR/permission-hook-response.jq" <<< "$RESPONSE" 2>/dev/null)
 }
 

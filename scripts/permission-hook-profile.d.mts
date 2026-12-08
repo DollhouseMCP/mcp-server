@@ -9,6 +9,7 @@ export interface HookTargetProfile {
   revoked?: boolean;
 }
 export const HOOK_PLATFORMS: Readonly<Record<string, string>>;
+export function resolveHookPlatformAlias(platform: string): string;
 export function hookProfilePath(runDir: string, platform?: string): string;
 export function isOpaqueHookToken(token: unknown): token is string;
 export function validateHookInstallationId(value: unknown): string;

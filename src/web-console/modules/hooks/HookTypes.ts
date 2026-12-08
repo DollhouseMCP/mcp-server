@@ -25,6 +25,8 @@ export interface HookStore {
   list(userId: string): Promise<PublicHookCredential[]>;
   update(userId: string, id: string, input: HookCredentialInput, rotate: boolean): Promise<{ credential: PublicHookCredential; token?: string } | null>;
   revoke(userId: string, id: string): Promise<boolean>;
+  purgeInactive(userId: string, id: string): Promise<'deleted' | 'active' | 'not_found'>;
+  clearInactive(userId: string): Promise<number>;
   revokeAllForUser?(userId: string, revokedAt?: Date): Promise<number>;
   audit(input: HookDecisionAudit): Promise<void>;
   decisions(userId: string): Promise<HookDecisionAudit[]>;

@@ -88,13 +88,14 @@ test('default setup uses TLS and installs every platform with a private profile,
     issued = approval(devices, origin + '/hooks/v1/evaluate');
     return { status: 200, body: issued };
   });
-  const args = ['--endpoint', fixture.origin, '--platform', 'claude-code,codex,cursor,copilot,gemini-cli,devin,antigravity',
+  const args = ['--endpoint', fixture.origin, '--platform', 'claude-code,codex,grok-build,grok,cursor,copilot,gemini-cli,devin,antigravity',
     '--device-label', 'Fixture laptop', '--no-open'];
   const result = await cli(home, run, args, fixture.env);
   assert.match(result.stderr, /ABCD-2345/u);
   assert.match(result.stderr, /Waiting for browser approval/u);
   assert.match(result.stdout, /Claude Code\s+✓/u);
   assert.match(result.stdout, /Codex CLI\s+✓/u);
+  assert.match(result.stdout, /Grok Build \(Cursor\)\s+✓/u);
   assert.equal([...result.stdout.matchAll(/✓/gu)].length, 7);
   assert.deepEqual(fixture.requests[0].body, { platforms: devices, deviceLabel: 'Fixture laptop', highRiskOnly: false });
   assert.deepEqual(fixture.requests.slice(1).map(req => req.body), Array(2).fill({ deviceCode: fixture.deviceCode }));
@@ -105,6 +106,7 @@ test('default setup uses TLS and installs every platform with a private profile,
   assert.ok(!(result.stderr + result.stdout).includes(fixture.deviceCode));
   const status = await cli(home, run, ['status']);
   assert.equal([...status.stdout.matchAll(/✓/gu)].length, 7);
+  await assert.rejects(stat(join(home, '.grok')), { code: 'ENOENT' });
   for (const install of issued.installations) {
     const path = hookProfilePath(run, install.platform);
     assert.equal((await stat(path)).mode & 0o777, 0o600);
@@ -118,6 +120,30 @@ test('default setup uses TLS and installs every platform with a private profile,
   const disabled = await cli(home, run, ['status']);
   assert.match(disabled.stdout, /Codex CLI.*✗/u);
   assert.match(disabled.stdout, /Cursor.*✗/u);
+});
+
+test('auto-detects Grok from .grok alone, installs both registrations and verifies the native hook', async t => {
+  const { home, run } = await privateHome(t);
+  await mkdir(join(home, '.grok'));
+  assert.deepEqual(await detectHookPlatforms(home), ['cursor']);
+  const fixture = await deviceServer(t, home, origin => ({
+    status: 200, body: approval(['cursor'], origin + '/hooks/v1/evaluate'),
+  }));
+  const setup = await cli(home, run, ['setup', '--endpoint', fixture.origin, '--no-open'], fixture.env);
+  assert.match(setup.stdout, /Grok Build \(Cursor\)\s+✓/u);
+  assert.deepEqual(fixture.requests[0].body.platforms, ['cursor']);
+  const settingsPath = join(home, '.grok', 'hooks', 'dollhouse-gatekeeper.json');
+  const native = JSON.parse(await readFile(settingsPath, 'utf8'));
+  const agents = JSON.parse(await readFile(join(home, '.cursor', 'hooks.json'), 'utf8'));
+  assert.equal(native.hooks.PreToolUse[0].matcher, '*');
+  assert.equal(native.hooks.PreToolUse[0].hooks[0].type, 'command');
+  assert.match(native.hooks.PreToolUse[0].hooks[0].command, /pretooluse-dollhouse\.sh/u);
+  assert.match(agents.hooks.preToolUse[0].command, /pretooluse-cursor\.sh/u);
+  assert.equal(hookProfilePath(run, 'grok-build'), hookProfilePath(run, 'cursor'));
+  assert.equal(hookProfilePath(run, 'grok'), hookProfilePath(run, 'cursor'));
+  assert.match((await cli(home, run, ['status'])).stdout, /Grok Build \(Cursor\).*✓/u);
+  await rm(settingsPath);
+  assert.match((await cli(home, run, ['status'])).stdout, /Grok Build \(Cursor\).*✗/u);
 });
 
 test('refuses a mismatched installation endpoint before writing a profile', async t => {

@@ -11,7 +11,8 @@ import {
 } from './permissionHookInstallers.js';
 import {
   getAntigravityHookSettingsPath, getClaudeHookSettingsPath, getCodexConfigPath, getCodexHookSettingsPath, getCursorHookSettingsPath,
-  getGeminiHookSettingsPath, getInstalledHookCommand, getPermissionHookRunDir, getPrimaryHookScriptPath,
+  getGeminiHookSettingsPath, getGrokHomePath, getGrokHookCommand, getGrokHookSettingsPath, getInstalledHookCommand,
+  getPermissionHookRunDir, getPermissionHookScriptPath, getPrimaryHookScriptPath, hasGrokHome,
   getVsCodeHookSettingsPath, getVsCodeUserSettingsPath, getWindsurfHookSettingsPaths,
 } from './permissionHookShared.js';
 
@@ -19,7 +20,7 @@ export async function detectHookPlatforms(home: string): Promise<HookPlatform[]>
   const paths: Record<HookPlatform, string[]> = {
     claude_code: [join(home, '.claude')],
     codex: [join(home, '.codex')],
-    cursor: [join(home, '.cursor')],
+    cursor: [join(home, '.cursor'), getGrokHomePath(home)],
     vscode: [join(home, '.copilot'), dirname(getVsCodeUserSettingsPath(home))],
     windsurf: getWindsurfHookSettingsPaths(home).map(path => dirname(path)),
     gemini: [join(home, '.gemini')],
@@ -68,6 +69,11 @@ async function hostHookEnabled(platform: HookPlatform, home: string): Promise<bo
   if (platform === 'vscode') {
     const settings = JSON.parse(await readFile(getVsCodeUserSettingsPath(home), 'utf8')) as Record<string, unknown>;
     return hasVsCodeHookLocation(settings);
+  }
+  if (platform === 'cursor' && hasGrokHome(home)) {
+    await access(getPermissionHookScriptPath(home), constants.X_OK);
+    const settings = JSON.parse(await readFile(getGrokHookSettingsPath(home), 'utf8')) as Record<string, unknown>;
+    return !ensureClaudePreToolUseHook(settings, getGrokHookCommand(home)).changed;
   }
   return true;
 }

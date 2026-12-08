@@ -13,10 +13,19 @@ const MAX_PROFILE_BYTES = 16 * 1024;
 export const HOOK_PLATFORMS = Object.freeze({ claude_code: 'claude-code', codex: 'codex', cursor: 'cursor',
   vscode: 'vscode', gemini: 'gemini-cli', windsurf: 'windsurf', antigravity: 'antigravity' });
 
+export function resolveHookPlatformAlias(platform) {
+  return platform === 'grok-build' || platform === 'grok' ? 'cursor' : platform;
+}
+
+function hookPlatformFileSuffix(platform) {
+  const canonical = resolveHookPlatformAlias(platform);
+  if (!Object.hasOwn(HOOK_PLATFORMS, canonical)) throw new Error('Unsupported permission hook platform');
+  return HOOK_PLATFORMS[canonical];
+}
+
 export function hookProfilePath(runDir, platform) {
   if (platform === undefined) return join(runDir, 'hook-config.json');
-  if (!Object.hasOwn(HOOK_PLATFORMS, platform)) throw new Error('Unsupported permission hook platform');
-  return join(runDir, `hook-config-${HOOK_PLATFORMS[platform]}.json`);
+  return join(runDir, `hook-config-${hookPlatformFileSuffix(platform)}.json`);
 }
 
 export function isOpaqueHookToken(token) {
@@ -230,8 +239,7 @@ export function localHookCurlConfig(profile) {
 }
 
 function cooldownPath(runDir, platform) {
-  if (!Object.hasOwn(HOOK_PLATFORMS, platform)) throw new Error('Unknown hook platform');
-  return join(runDir, 'hook-connect-cooldown-' + HOOK_PLATFORMS[platform] + '.json');
+  return join(runDir, 'hook-connect-cooldown-' + hookPlatformFileSuffix(platform) + '.json');
 }
 function targetHash(profile) {
   return createHash('sha256').update(profile.installationId).update('\0').update(profile.endpoint ?? '').update('\0').update(profile.token).digest('hex');

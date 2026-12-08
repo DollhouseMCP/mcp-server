@@ -174,7 +174,7 @@ also avoid adding request-body logging outside this route.
 
 ## Confirmation and outages
 
-Claude Code, VS Code, Cursor and Antigravity preserve native `ask`. Deny-only
+Claude Code, VS Code, Grok Build (Cursor) and Antigravity preserve native `ask`. Deny-only
 Codex, Gemini and Windsurf/Devin get a denial naming an ordinary Console session
 approval request. The owner reviews the original call locally, approves the
 **single-use** request in Console Sessions and retries; no long-poll runs inside
@@ -187,6 +187,13 @@ and outages spend none. Durable unique consumption receipts prevent concurrent
 or replayed spending. Session confirmation persistence merges per-record deltas
 under a row lock and refuses overlapping stale changes, preserving independent
 requests, Console decisions and live MCP prompt/confirmation state.
+
+Grok Build (Cursor) uses the canonical platform ID `cursor` for credentials,
+verified sessions and local profile filenames. Setup accepts `grok-build` and
+`grok` aliases and detects either `~/.grok` or `~/.cursor`. The Agents Window
+uses `~/.cursor/hooks.json`. When `~/.grok` exists, setup also registers
+`~/.grok/hooks/dollhouse-gatekeeper.json`. Its command uses the `cursor`
+credential and emits Claude-compatible PreToolUse decisions.
 
 For wrappers, "exact input" means the minimized evaluated input: stripped file
 bodies are deliberately not available for approval binding. Native HTTP binds

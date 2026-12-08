@@ -4,7 +4,8 @@ import { homedir } from 'node:os';
 import { HOOK_PLATFORMS, validateHookProfile, configureRemoteHookProfile, type HookTargetProfile } from '../../scripts/permission-hook-profile.mjs';
 import { installPermissionHook } from './permissionHookInstallers.js';
 import { getPermissionHookRunDir, getClaudeHookSettingsPath, getVsCodeHookSettingsPath, normalizeHookHost, getPrimaryHookScriptPath,
-  getGeminiHookSettingsPath, getCursorHookSettingsPath, getCodexHookSettingsPath, getWindsurfHookSettingsPaths, getAntigravityHookSettingsPath } from './permissionHookShared.js';
+  getGeminiHookSettingsPath, getCursorHookSettingsPath, getGrokHookSettingsPath, getCodexHookSettingsPath,
+  getWindsurfHookSettingsPaths, getAntigravityHookSettingsPath } from './permissionHookShared.js';
 
 export const HOSTED_HIGH_RISK_MATCHER = 'Bash|Write|Edit|MultiEdit|NotebookEdit|WebFetch|mcp__.*';
 
@@ -22,7 +23,7 @@ export async function installRemotePermissionHook(platform: string, rawProfile: 
   const quotedCommand = "bash '" + script.replaceAll("'", String.raw`'\''`) + "'";
   const existingPaths: Record<string, string[]> = {
     'claude-code': [getClaudeHookSettingsPath(home)], vscode: [getVsCodeHookSettingsPath(home)],
-    'gemini-cli': [getGeminiHookSettingsPath(home)], cursor: [getCursorHookSettingsPath(home)],
+    'gemini-cli': [getGeminiHookSettingsPath(home)], cursor: [getCursorHookSettingsPath(home), getGrokHookSettingsPath(home)],
     codex: [getCodexHookSettingsPath(home)], windsurf: getWindsurfHookSettingsPaths(home),
     antigravity: [getAntigravityHookSettingsPath(home)],
   };
@@ -46,9 +47,9 @@ async function readOwnedSettings(path: string): Promise<unknown> {
 async function upgradeRegistration(path: string, script: string, quotedCommand: string, optional: boolean): Promise<void> {
   let settings: unknown;
   try { settings = await readOwnedSettings(path); }
-  catch (error) {
-    if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw error;
+  catch (error_) {
+    if (optional && (error_ as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error_;
   }
   if (quoteManagedCommand(settings, script, quotedCommand)) await writeFile(path, JSON.stringify(settings, null, 2) + '\n');
 }

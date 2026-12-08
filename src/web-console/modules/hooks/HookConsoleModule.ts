@@ -35,6 +35,8 @@ function logHookManagementFailure(action: string, error: unknown): void {
 const common = { audience: 'self', requiredCapability: 'console:self', ownership: 'authenticated_user',
   elevation: 'none', privacyClass: 'self_private' } as const;
 const noStore = { 'Cache-Control': 'no-store' } as const;
+const deleteRoute = { ...common, method: 'DELETE', idempotency: 'required',
+  entitlement: { module: 'dollhouse', operation: 'delete' } } as const;
 
 function normalizeBaseline<T extends HookCredentialPolicyInput>(input: T): T {
   return { ...input, baselineElements: input.baselineElements.map(element => ({ ...element,
@@ -68,11 +70,11 @@ async function handleDeviceRequest(req: ConsoleRequest, limits: DeviceSetup['lim
     const result = await work(userId);
     return result ? { status: 200, headers: noStore, body: result }
       : { status: 404, headers: noStore, body: { message: 'This setup code was not found or has expired.' } };
-  } catch (error) {
-    if (error instanceof InvalidDeviceDecision) {
+  } catch (error_) {
+    if (error_ instanceof InvalidDeviceDecision) {
       return { status: 400, headers: noStore, body: { code: 'invalid_hook_configuration' } };
     }
-    logHookManagementFailure(action, error);
+    logHookManagementFailure(action, error_);
     return { status: 503, headers: noStore, body: { code: 'hook_management_unavailable' } };
   }
 }
@@ -91,6 +93,34 @@ function decideHookDevice(body: unknown, store: HookDeviceStore, userId: string)
     }));
   } catch { throw new InvalidDeviceDecision(); }
   return code ? store.decide(code, userId, input) : Promise.resolve(null);
+}
+
+async function clearInactive(req: ConsoleRequest, store: HookStore): Promise<ConsoleHandlerResult> {
+  const { userId } = requireConsoleAuthentication(req);
+  try {
+    return { status: 200, body: { deletedCount: await store.clearInactive(userId) } };
+  } catch (error_) {
+    logHookManagementFailure('clear_inactive', error_);
+    return { status: 503, body: { code: 'hook_management_unavailable' } };
+  }
+}
+
+async function purgeInactive(req: ConsoleRequest, store: HookStore): Promise<ConsoleHandlerResult> {
+  const { userId } = requireConsoleAuthentication(req);
+  const id = typeof req.params.id === 'string' ? req.params.id : '';
+  try { assertUuid(id, 'credentialId'); }
+  catch { return { status: 400, body: { code: 'invalid_hook_configuration' } }; }
+  try {
+    const result = await store.purgeInactive(userId, id);
+    if (result === 'deleted') return { status: 204 };
+    if (result === 'active') return { status: 409, body: {
+      code: 'hook_still_active', message: 'Revoke this installation before removing it.',
+    } };
+    return { status: 404 };
+  } catch (error_) {
+    logHookManagementFailure('purge_inactive', error_);
+    return { status: 503, body: { code: 'hook_management_unavailable' } };
+  }
 }
 
 export function createHookConsoleModule(store: HookStore, service: HostedHookService, endpoint: string,
@@ -120,8 +150,8 @@ export function createHookConsoleModule(store: HookStore, service: HostedHookSer
         ...issued,
         ...(issued.token ? { profile: { version: 1, mode: 'remote', endpoint, token: issued.token, installationId: issued.credential.installationId } } : {}),
       } };
-    } catch (error) {
-      logHookManagementFailure(action, error);
+    } catch (error_) {
+      logHookManagementFailure(action, error_);
       return { status: 503, body: { code: 'hook_management_unavailable' } };
     }
   }
@@ -142,8 +172,9 @@ export function createHookConsoleModule(store: HookStore, service: HostedHookSer
       entitlement: gatekeeperEntitlement, handler: req => mutate(req, 'rotate') },
     { ...common, method: 'PATCH', path: '/api/v1/me/hooks/:id', idempotency: 'required',
       entitlement: gatekeeperEntitlement, handler: req => mutate(req, 'update') },
-    { ...common, method: 'DELETE', path: '/api/v1/me/hooks/:id', idempotency: 'required',
-      entitlement: { module: 'dollhouse', operation: 'delete' }, handler: req => mutate(req, 'revoke') },
+    { ...deleteRoute, path: '/api/v1/me/hooks/inactive', handler: req => clearInactive(req, store) },
+    { ...deleteRoute, path: '/api/v1/me/hooks/:id/purge', handler: req => purgeInactive(req, store) },
+    { ...deleteRoute, path: '/api/v1/me/hooks/:id', handler: req => mutate(req, 'revoke') },
     ...(deviceSetup ? hookDeviceRoutes(deviceSetup) : []),
   ] };
 }

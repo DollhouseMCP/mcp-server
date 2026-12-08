@@ -13,10 +13,13 @@ import { installRemotePermissionHook } from '../utils/remotePermissionHooks.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
 
 const runFile = promisify(execFile);
+const PLATFORM_COLUMN = 'AI coding tool'.padEnd(Math.max(...Object.values(HOOK_PLATFORM_LABELS).map(label => label.length)) + 2);
 const USAGE = `Usage
   dollhouse-hooks setup [--endpoint HTTPS_ORIGIN] [--platform HOSTS] [--high-risk-only] [--no-open] [--device-label LABEL]
   dollhouse-hooks status
-  dollhouse-hooks install --platform HOST --endpoint HTTPS_URL --installation-id UUID [--high-risk-only]`;
+  dollhouse-hooks install --platform HOST --endpoint HTTPS_URL --installation-id UUID [--high-risk-only]
+
+  Grok Build (Cursor) accepts --platform cursor, grok-build, or grok.`;
 
 const commandOptions = {
   setup: { text: ['--endpoint', '--platform', '--device-label'], flags: ['--high-risk-only', '--no-open'] },
@@ -111,13 +114,13 @@ async function setup(values: Map<string, string>, flags: Set<string>) {
   const highRiskOnly = flags.has('--high-risk-only');
   const platforms = await choosePlatforms(values.get('--platform'), highRiskOnly);
   const handoff = await authorizeHookDevice(origin, { platforms, deviceLabel, highRiskOnly }, !flags.has('--no-open'));
-  stdout.write('AI coding tool    Installed\n');
+  stdout.write(PLATFORM_COLUMN + 'Installed\n');
   let failed = false;
   // The installers share runtime assets. Finish each write before starting the next host.
   await visitSequentially(handoff.values(), async ({ platform, profile }) => {
     const result = await installRemotePermissionHook(HOOK_PLATFORMS[platform], profile, { highRiskOnly }).catch(() => null);
     const installed = result?.installed === true && result.configured;
-    stdout.write(HOOK_PLATFORM_LABELS[platform].padEnd(18) + (installed ? '✓' : '✗') + '\n');
+    stdout.write(HOOK_PLATFORM_LABELS[platform].padEnd(PLATFORM_COLUMN.length) + (installed ? '✓' : '✗') + '\n');
     failed ||= !installed;
   });
   if (failed) {
@@ -151,9 +154,9 @@ async function manualInstall(values: Map<string, string>, highRiskOnly: boolean)
 async function status() {
   const rows = await getHookCliStatus(homedir());
   const width = Math.max(8, ...rows.map(row => row.endpoint.length)) + 2;
-  stdout.write('AI coding tool    Mode    ' + 'Endpoint'.padEnd(width) + 'Installation ID                       Installed\n');
+  stdout.write(PLATFORM_COLUMN + 'Mode    ' + 'Endpoint'.padEnd(width) + 'Installation ID                       Installed\n');
   for (const row of rows) {
-    stdout.write(row.platform.padEnd(18) + row.mode.padEnd(8) + row.endpoint.padEnd(width) +
+    stdout.write(row.platform.padEnd(PLATFORM_COLUMN.length) + row.mode.padEnd(8) + row.endpoint.padEnd(width) +
       row.installationId.padEnd(38) + row.installed + '\n');
   }
 }
@@ -167,8 +170,8 @@ try {
     else if (command === 'status') await status();
     else await manualInstall(values, flags.has('--high-risk-only'));
   }
-} catch (error) {
-  stderr.write((error instanceof HookCliError ? error.message :
+} catch (error_) {
+  stderr.write((error_ instanceof HookCliError ? error_.message :
     'Hook setup did not complete. Check the endpoint and your tool settings before retrying.') + '\n');
   process.exitCode = 1;
 }

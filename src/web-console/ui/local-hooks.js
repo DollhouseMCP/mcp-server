@@ -6,7 +6,7 @@ const HOSTS = ['claude_code', 'codex', 'cursor', 'vscode', 'gemini', 'windsurf',
 const HOST_LABELS = {
   claude_code: 'Claude Code',
   codex: 'Codex CLI',
-  cursor: 'Cursor',
+  cursor: 'Grok Build (Cursor)',
   vscode: 'VS Code',
   gemini: 'Gemini CLI',
   windsurf: 'Windsurf',
@@ -107,9 +107,22 @@ function buildCreateFormMarkup() {
     </form>`;
 }
 
+function installationRowStart(c, status) {
+  return '<section class="connect-hooks-row" data-hook-row="' + escapeHtml(c.id) + '">' +
+    '<div class="connect-hooks-row-head"><strong>' + escapeHtml(hostLabel(c.hostPlatform)) + '</strong><span class="connect-hooks-badge connect-hooks-badge--' + status.toLowerCase() + '">' + status + '</span></div>' +
+    '<p class="connect-hooks-meta">Installation <code>' + escapeHtml(c.installationId) + '</code> · expires ' + escapeHtml(c.expiresAt) + ' · last used ' + escapeHtml(c.lastUsedAt || 'never') + '</p>';
+}
+
+function buildInactiveRowMarkup(c, status) {
+  const revoked = c.revokedAt ? ` · revoked ${escapeHtml(c.revokedAt)}` : '';
+  return `${installationRowStart(c, status)}
+    <p class="connect-hooks-meta">Created ${escapeHtml(c.createdAt)}${revoked}</p>
+    <div class="connect-hooks-row-actions">
+      <button class="btn btn-ghost connect-hooks-revoke" type="button" data-hook-action="purge">Delete</button>
+    </div></section>`;
+}
+
 function buildInstallationRowMarkup(c, sessions) {
-  const status = credentialStatus(c);
-  const statusSlug = status.toLowerCase();
   const disconnectedPin = c.pinnedSessionId && !sessions.some(s => s.session_id === c.pinnedSessionId)
     ? '<option selected value="' + escapeHtml(c.pinnedSessionId) + '">Disconnected pin · ' + escapeHtml(c.pinnedSessionId) + '</option>'
     : '';
@@ -117,15 +130,30 @@ function buildInstallationRowMarkup(c, sessions) {
     .map(s => '<option value="' + escapeHtml(s.session_id) + '"' + (s.session_id === c.pinnedSessionId ? ' selected' : '') + '>' + escapeHtml((s.client_info?.name || 'MCP') + ' · ' + s.session_id) + '</option>')
     .join('');
 
-  return '<section class="connect-hooks-row" data-hook-row="' + escapeHtml(c.id) + '">' +
-    '<div class="connect-hooks-row-head"><strong>' + escapeHtml(hostLabel(c.hostPlatform)) + '</strong><span class="connect-hooks-badge connect-hooks-badge--' + statusSlug + '">' + status + '</span></div>' +
-    '<p class="connect-hooks-meta">Installation <code>' + escapeHtml(c.installationId) + '</code> · expires ' + escapeHtml(c.expiresAt) + ' · last used ' + escapeHtml(c.lastUsedAt || 'never') + '</p>' +
+  return installationRowStart(c, 'Active') +
     '<p class="connect-hooks-meta">Binding: <code>' + escapeHtml(c.pinnedSessionId || c.bindingMode) + '</code></p>' +
     '<div class="connect-hooks-controls">' +
     '<label class="connect-hooks-field"><span>Session pin</span><select data-hook-pin aria-label="Pin to an owned session"><option value="">Unpinned: follow multi-session rule</option>' + disconnectedPin + sessionOptions + '</select><small class="connect-hooks-hint">Lock this hook to one specific open session, or leave unpinned to follow the rule on the right.</small></label>' +
     '<label class="connect-hooks-field"><span>When unpinned</span><select data-hook-mode><option value="host-strictest-union">Strictest union</option><option value="strict-single"' + (c.bindingMode === 'strict-single' ? ' selected' : '') + '>Exactly one session</option></select><small class="connect-hooks-hint">Strictest union merges all open sessions for this host; Exactly one session blocks if more than one is active.</small></label>' +
     '</div>' +
     '<div class="connect-hooks-row-actions"><button class="btn btn-ghost" type="button" data-hook-action="bind">Save pin / unpin</button><button class="btn btn-ghost" type="button" data-hook-action="rotate">Rotate token (30 days)</button><button class="btn btn-ghost connect-hooks-revoke" type="button" data-hook-action="revoke">Revoke token</button></div></section>';
+}
+
+function renderInstallations(root, installations, sessions) {
+  const active = [], inactive = [];
+  const now = Date.now();
+  for (const credential of installations) {
+    const status = credentialStatus(credential, now);
+    if (status === 'Active') active.push(buildInstallationRowMarkup(credential, sessions));
+    else inactive.push(buildInactiveRowMarkup(credential, status));
+  }
+  root.querySelector('[data-hook-installations]').innerHTML = active.join('') ||
+    '<p class="connect-hooks-empty">No hook installations are authorized yet.</p>';
+  const drawer = root.querySelector('[data-hook-inactive]');
+  drawer.hidden = inactive.length === 0;
+  if (drawer.hidden) drawer.open = false;
+  drawer.querySelector('summary').textContent = 'Revoked & expired installations (' + inactive.length + ')';
+  drawer.querySelector('.connect-hooks-list').innerHTML = inactive.join('');
 }
 
 export function hookInstallerCommand(profile, platform, origin, highRisk = false) {
@@ -183,6 +211,15 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
         <button class="btn btn-ghost" data-hook-refresh type="button">Refresh installations and decisions</button>
       </div>
       <div class="connect-hooks-list" data-hook-installations></div>
+      <details class="connect-hooks-inactive" data-hook-inactive hidden>
+        <summary>Revoked &amp; expired installations</summary>
+        <div class="connect-hooks-inactive-content">
+          <div class="connect-hooks-row-head">
+            <button class="btn btn-ghost connect-hooks-revoke" type="button" data-hook-clear-inactive>Clear all revoked &amp; expired</button>
+          </div>
+          <div class="connect-hooks-list"></div>
+        </div>
+      </details>
     </div>
     <div class="connect-hooks-subsection">
       <h4>Recent decisions (redacted)</h4>
@@ -204,6 +241,8 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
   }, true);
 
   let installations = [];
+  let sessions = [];
+  let refreshId = 0;
   const status = root.querySelector('[data-hook-error]');
   const box = root.querySelector('[data-hook-secret]');
   const advanced = root.querySelector('.connect-hooks-advanced');
@@ -286,22 +325,22 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
   }
 
   async function refresh() {
+    const id = ++refreshId;
     try {
       const [list, feed, connected] = await Promise.all([get('/me/hooks'), get('/me/hooks/decisions'), get('/me/sessions')]);
+      if (id !== refreshId) return;
       if (list.status !== 200) { error(extractHookError(list, 'Could not load hook installations')); return; }
-      if (feed.status !== 200) { error(extractHookError(feed, 'Could not load hook decisions')); return; }
       installations = list.body.installations;
-      const sessions = connected.status === 200 ? connected.body.sessions ?? [] : [];
-      root.querySelector('[data-hook-installations]').innerHTML = installations
-        .map(c => buildInstallationRowMarkup(c, sessions))
-        .join('') || '<p class="connect-hooks-empty">No hook installations are authorized yet.</p>';
+      sessions = connected.status === 200 ? connected.body.sessions ?? [] : [];
+      renderInstallations(root, installations, sessions);
+      if (feed.status !== 200) { error(extractHookError(feed, 'Could not load hook decisions')); return; }
       root.querySelector('[data-hook-decisions]').innerHTML = feed.body.decisions.map(d => '<p class="connect-hooks-decision">' + escapeHtml(d.createdAt) + ' · <strong>' + escapeHtml(d.toolName) + '</strong> · ' + escapeHtml(d.decision) + ' · ' + escapeHtml(d.reasonCode) + ' · HMAC ' + escapeHtml(d.inputHash) + '</p>').join('') || '<p class="connect-hooks-empty">No recorded hook decisions.</p>';
     } catch (error_) {
-      error(clientHookError(error_, 'Could not load Local Hooks', 'Use Refresh to try again.'));
+      if (id === refreshId) error(clientHookError(error_, 'Could not load Local Hooks', 'Use Refresh to try again.'));
     }
   }
 
-  async function submitHookChange(button, request, { expectedStatus, fallback, highRisk = false }) {
+  async function submitHookChange(button, request, { expectedStatus, fallback, highRisk = false, onSuccess }) {
     button.disabled = true;
     error('');
     try {
@@ -310,8 +349,8 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
         error(extractHookError(response, fallback));
         return;
       }
-      if (expectedStatus === 204) clearIssued();
       if (response.body?.token) showIssued(response.body, highRisk);
+      onSuccess?.();
       await refresh();
     } catch (error_) {
       error(clientHookError(error_, fallback, 'Refresh installations before retrying.'));
@@ -339,13 +378,31 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     const row = button.closest('[data-hook-row]'), c = installations.find(i => i.id === row.dataset.hookRow);
     if (!c) return;
     const action = button.dataset.hookAction, path = '/me/hooks/' + encodeURIComponent(c.id);
-    const pin = action === 'rotate' ? c.pinnedSessionId : row.querySelector('[data-hook-pin]').value;
-    let mode = c.bindingMode;
-    if (action !== 'rotate') { mode = row.querySelector('[data-hook-mode]').value; if (pin) mode = 'pinned'; }
-    const body = { hostPlatform: c.hostPlatform, pinnedSessionId: pin || null, bindingMode: mode,
-      zeroSessionPolicy: c.zeroSessionPolicy, baselineElements: c.baselineElements, expiresInDays: 30 };
-    void submitHookChange(button, () => updateHook(action, path, body), {
-      expectedStatus: action === 'revoke' ? 204 : 200, fallback: 'Could not update the hook installation',
+    if (action === 'purge' || action === 'revoke') {
+      const purging = action === 'purge';
+      void submitHookChange(button, () => del(purging ? path + '/purge' : path), {
+        expectedStatus: 204, fallback: purging ? 'Could not delete the hook installation' : 'Could not revoke the token',
+        onSuccess: () => {
+          if (!purging) clearIssued();
+          installations = purging ? installations.filter(i => i.id !== c.id)
+            : installations.map(i => i.id === c.id ? { ...i, revokedAt: new Date().toISOString() } : i);
+          renderInstallations(root, installations, sessions);
+        },
+      });
+      return;
+    }
+    void submitHookChange(button, () => updateHook(action, path, bindingBody(action, row, c)), {
+      expectedStatus: 200, fallback: 'Could not update the hook installation',
+    });
+  });
+  root.querySelector('[data-hook-clear-inactive]').addEventListener('click', event => {
+    void submitHookChange(event.currentTarget, () => del('/me/hooks/inactive'), {
+      expectedStatus: 200, fallback: 'Could not clear revoked and expired installations',
+      onSuccess: () => {
+        const now = Date.now();
+        installations = installations.filter(c => credentialStatus(c, now) === 'Active');
+        renderInstallations(root, installations, sessions);
+      },
     });
   });
   root.querySelector('[data-hook-refresh]').addEventListener('click', () => { error(''); void refresh(); });
@@ -361,12 +418,18 @@ function formText(values, key) {
   const value = values.get(key);
   return typeof value === 'string' ? value : '';
 }
-function credentialStatus(c) {
+function credentialStatus(c, now) {
   if (c.revokedAt) return 'Revoked';
-  return Date.parse(c.expiresAt) <= Date.now() ? 'Expired' : 'Active';
+  return Date.parse(c.expiresAt) <= now ? 'Expired' : 'Active';
+}
+function bindingBody(action, row, c) {
+  const rotating = action === 'rotate';
+  const pin = rotating ? c.pinnedSessionId : row.querySelector('[data-hook-pin]').value;
+  const mode = rotating ? c.bindingMode : row.querySelector('[data-hook-mode]').value;
+  return { hostPlatform: c.hostPlatform, pinnedSessionId: pin || null, bindingMode: pin ? 'pinned' : mode,
+    zeroSessionPolicy: c.zeroSessionPolicy, baselineElements: c.baselineElements, expiresInDays: 30 };
 }
 function updateHook(action, path, body) {
-  if (action === 'revoke') return del(path);
   if (action === 'rotate') return post(path + '/rotate', { body });
   return patch(path, { body });
 }

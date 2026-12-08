@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
 import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
-import { HOOK_PLATFORMS, ensureHookProfile, readHookProfile } from '../../scripts/permission-hook-profile.mjs';
+import { HOOK_PLATFORMS, ensureHookProfile, readHookProfile, resolveHookPlatformAlias } from '../../scripts/permission-hook-profile.mjs';
 import {
   getPermissionDiagnosticPath, readLatestPermissionDiagnostic, type PermissionHookDiagnosticRecord,
 } from '../../scripts/permission-hook-diagnostics.mjs';
@@ -163,7 +163,7 @@ export function getPermissionHookDiagnosticsPath(homeDir = homedir()): string {
 }
 
 export function normalizeHookHost(host: string): string {
-  return host.normalize('NFKC').trim().toLowerCase();
+  return resolveHookPlatformAlias(host.normalize('NFKC').trim().toLowerCase());
 }
 
 function isHookMarkerFilename(entry: string): boolean {
@@ -251,7 +251,16 @@ export function getPrimaryHookScriptPath(host: string, homeDir = homedir()): str
 export async function getInstalledHookCommand(host: string, homeDir: string, scriptPath: string): Promise<string> {
   const id = Object.keys(HOOK_PLATFORMS).find(key => HOOK_PLATFORMS[key] === normalizeHookHost(host));
   const profile = id ? await readHookProfile(getPermissionHookRunDir(homeDir), id) : null;
-  return profile?.mode === 'remote' ? "bash '" + scriptPath.replaceAll("'", String.raw`'\''`) + "'" : `bash ${scriptPath}`;
+  return profile?.mode === 'remote' ? quotedHookCommand(scriptPath) : `bash ${scriptPath}`;
+}
+
+function quotedHookCommand(scriptPath: string): string {
+  return "bash '" + scriptPath.replaceAll("'", String.raw`'\''`) + "'";
+}
+
+export function getGrokHookCommand(homeDir: string): string {
+  return 'DOLLHOUSE_HOOK_PLATFORM=cursor DOLLHOUSE_HOOK_RESPONSE_FORMAT=claude ' +
+    quotedHookCommand(getPermissionHookScriptPath(homeDir));
 }
 
 export async function readLastPermissionHookDiagnostic(
@@ -399,6 +408,18 @@ export function getGeminiHookSettingsPath(homeDir = homedir()): string {
 
 export function getCursorHookSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.cursor', 'hooks.json');
+}
+
+export function getGrokHomePath(homeDir: string): string {
+  return join(homeDir, '.grok');
+}
+
+export function getGrokHookSettingsPath(homeDir: string): string {
+  return join(getGrokHomePath(homeDir), 'hooks', 'dollhouse-gatekeeper.json');
+}
+
+export function hasGrokHome(homeDir: string): boolean {
+  return existsSync(getGrokHomePath(homeDir));
 }
 
 export function getWindsurfHookSettingsPath(homeDir = homedir()): string {

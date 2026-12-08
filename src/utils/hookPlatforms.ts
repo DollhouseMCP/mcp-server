@@ -1,8 +1,10 @@
+import { resolveHookPlatformAlias } from '../../scripts/permission-hook-profile.mjs';
+
 /** Exact client-name aliases shared by local presence and hosted setup. */
 export const HOOK_PLATFORM_LABELS = {
   claude_code: 'Claude Code',
   codex: 'Codex CLI',
-  cursor: 'Cursor',
+  cursor: 'Grok Build (Cursor)',
   vscode: 'VS Code',
   windsurf: 'Windsurf',
   gemini: 'Gemini CLI',
@@ -22,6 +24,6 @@ const aliases = new Map<string, HookPlatform>([
 
 export function normalizeHookPlatform(value: unknown): HookPlatform | null {
   if (typeof value !== 'string') return null;
-  const name = value.trim().toLowerCase();
+  const name = resolveHookPlatformAlias(value.trim().toLowerCase());
   return Object.hasOwn(HOOK_PLATFORM_LABELS, name) ? name as HookPlatform : aliases.get(name) ?? null;
 }
