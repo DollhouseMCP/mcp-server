@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { HOOK_PLATFORMS } from '../../scripts/permission-hook-profile.mjs';
+import { normalizeHookPlatform } from './hookPlatforms.js';
 import { visitSequentially } from './visitSequentially.js';
 import { SESSION_ID_PATTERN } from '../services/sessionIdentity.js';
 import { evaluateHookPeer, startHookPeer } from './permissionHookPeer.js';
@@ -121,11 +122,7 @@ export class LocalHookSessionDirectory implements HookSessionDirectory {
 
 /** Authenticated MCP initialization metadata or explicit owner process configuration only. */
 export function verifiedHookHost(clientName: string | undefined, configuredHost?: string): string | null {
-  const aliases: Readonly<Record<string, string>> = {
-    'claude-code': 'claude_code', claude_code: 'claude_code', codex: 'codex', 'codex-mcp-client': 'codex',
-    cursor: 'cursor', vscode: 'vscode', 'visual-studio-code': 'vscode', 'visual studio code': 'vscode', 'visual studio code - insiders': 'vscode', 'code - oss': 'vscode', 'gemini-cli': 'gemini', 'gemini-cli-mcp-client': 'gemini', gemini: 'gemini',
-    windsurf: 'windsurf', devin: 'windsurf', 'devin-desktop': 'windsurf', antigravity: 'antigravity',
-  };
   const source = configuredHost ?? clientName;
-  return typeof source === 'string' ? aliases[source.trim().toLowerCase()] ?? null : null;
+  const name = typeof source === 'string' ? source.trim().toLowerCase() : undefined;
+  return name === 'copilot' || name === 'codex-cli' ? null : normalizeHookPlatform(name);
 }

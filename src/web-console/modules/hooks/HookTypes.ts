@@ -25,20 +25,27 @@ export interface HookStore {
   list(userId: string): Promise<PublicHookCredential[]>;
   update(userId: string, id: string, input: HookCredentialInput, rotate: boolean): Promise<{ credential: PublicHookCredential; token?: string } | null>;
   revoke(userId: string, id: string): Promise<boolean>;
+  purgeInactive(userId: string, id: string): Promise<'deleted' | 'active' | 'not_found'>;
+  clearInactive(userId: string): Promise<number>;
   revokeAllForUser?(userId: string, revokedAt?: Date): Promise<number>;
   audit(input: HookDecisionAudit): Promise<void>;
   decisions(userId: string): Promise<HookDecisionAudit[]>;
   claimApprovals(credential: HookCredential, grants: HookApprovalGrant[], audit?: HookDecisionAudit): Promise<boolean>;
 }
-export interface HookCredentialInput {
-  hostPlatform: string; pinnedSessionId: string | null; bindingMode: HookBindingMode;
+export interface HookCredentialPolicyInput { pinnedSessionId: string | null; bindingMode: HookBindingMode;
   zeroSessionPolicy: 'unavailable' | 'baseline'; baselineElements: HookBaselineElement[];
   expiresInDays: number;
+}
+export interface HookCredentialInput extends HookCredentialPolicyInput {
+  hostPlatform: string;
 }
 export function parseHookCredentialInput(raw: unknown): HookCredentialInput {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid hook configuration');
   const v = raw as Record<string, unknown>;
   if (typeof v.hostPlatform !== 'string' || !SUPPORTED_PLATFORMS.includes(v.hostPlatform)) throw new Error('Unknown hook platform');
+  return { hostPlatform: v.hostPlatform, ...parseHookCredentialPolicy(v) };
+}
+export function parseHookCredentialPolicy(v: Record<string, unknown>): HookCredentialPolicyInput {
   const pin = v.pinnedSessionId ?? null;
   if (pin !== null && (typeof pin !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/u.test(pin))) throw new Error('Invalid session pin');
   const mode = pin ? 'pinned' : v.bindingMode ?? 'host-strictest-union';
@@ -49,7 +56,7 @@ export function parseHookCredentialInput(raw: unknown): HookCredentialInput {
   if (zero === 'baseline' && !baselineElements.length) throw new Error('An explicit nonempty baseline is required');
   const days = v.expiresInDays ?? 30;
   if (typeof days !== 'number' || !Number.isSafeInteger(days) || days < 1 || days > 90) throw new Error('Expiry must be 1 to 90 days');
-  return { hostPlatform: v.hostPlatform, pinnedSessionId: pin as string | null, bindingMode: mode,
+  return { pinnedSessionId: pin as string | null, bindingMode: mode,
     zeroSessionPolicy: zero, baselineElements, expiresInDays: days };
 }
 function parseBaseline(baseline: unknown): HookBaselineElement[] {

@@ -1,11 +1,12 @@
 import { get, post, patch, del } from './api.js';
 import { escapeHtml } from './ui-utils.js';
+import { hookApprovalMarkup, initHookDeviceApproval } from './hook-device.js';
 
 const HOSTS = ['claude_code', 'codex', 'cursor', 'vscode', 'gemini', 'windsurf', 'antigravity'];
 const HOST_LABELS = {
   claude_code: 'Claude Code',
   codex: 'Codex CLI',
-  cursor: 'Cursor',
+  cursor: 'Grok Build (Cursor)',
   vscode: 'VS Code',
   gemini: 'Gemini CLI',
   windsurf: 'Windsurf',
@@ -57,61 +58,71 @@ function buildCreateFormMarkup() {
         </label>
         <button class="btn btn-primary" type="submit" aria-describedby="connect-hooks-setup-note">Generate Setup Token &amp; Command</button>
       </div>
-      <p class="connect-hooks-hint" id="connect-hooks-setup-note">This generates a one-time token and a copyable install command. Nothing is installed automatically.</p>
-      <details class="connect-hooks-advanced">
-        <summary>Advanced options (recommended defaults active)</summary>
-        <div class="connect-hooks-advanced-fields">
-          <div class="connect-hooks-grid">
-            <label class="connect-hooks-field">
-              <span>Expires in days</span>
-              <input name="days" type="number" min="1" max="90" value="30">
-              <small class="connect-hooks-hint">Choose how long the token works before you need to rotate it (1–90 days).</small>
-            </label>
-            <label class="connect-hooks-field">
-              <span>When the hook is unpinned</span>
-              <select name="bindingMode">
-                <option value="host-strictest-union">Strictest policy across this tool’s sessions (Recommended)</option>
-                <option value="strict-single">Require exactly one active session</option>
-              </select>
-              <small class="connect-hooks-hint">Apply the strictest rules across open sessions for this tool, or block when more than one session is open.</small>
-            </label>
-          </div>
-          <div class="connect-hooks-group">
-            <label class="connect-hooks-check">
-              <input name="baseline" type="checkbox">
-              <span class="connect-hooks-check-body">
-                <span class="connect-hooks-check-title">Use fallback rules when no session is connected</span>
-                <span class="connect-hooks-hint">By default, tool calls are blocked when no live MCP session is connected. Enable this to apply rules from a portfolio element instead.</span>
-              </span>
-            </label>
-            <div class="connect-hooks-grid" data-hook-baseline-fields>
-              <label class="connect-hooks-field">
-                <span>Baseline element type</span>
-                <select name="baselineType" disabled>${baselineTypeOptions}</select>
-                <small class="connect-hooks-hint">Choose the portfolio category for your fallback rules.</small>
-              </label>
-              <label class="connect-hooks-field">
-                <span>Baseline element name</span>
-                <input name="baselineName" maxlength="200" autocomplete="off" placeholder="Optional baseline element" disabled>
-                <small class="connect-hooks-hint">Enter the exact name of the element in your portfolio.</small>
-              </label>
-            </div>
-          </div>
-          <label class="connect-hooks-check connect-hooks-check--card">
-            <input name="highRisk" type="checkbox">
-            <span class="connect-hooks-check-body">
-              <span class="connect-hooks-check-title">Evaluate high-risk tools only (Claude Code / VS Code)</span>
-              <span class="connect-hooks-hint">By default, every tool call is checked. Enable this to check only shell, file-write, web, and MCP calls.</span>
-            </span>
+      <p class="connect-hooks-hint" id="connect-hooks-setup-note">Use a one-time token for manual installation on a headless or managed device.</p>
+      <div class="connect-hooks-advanced-fields">
+        <div class="connect-hooks-grid">
+          <label class="connect-hooks-field">
+            <span>Expires in days</span>
+            <input name="days" type="number" min="1" max="90" value="30">
+            <small class="connect-hooks-hint">Choose how long the token works before you need to rotate it (1–90 days).</small>
+          </label>
+          <label class="connect-hooks-field">
+            <span>When the hook is unpinned</span>
+            <select name="bindingMode">
+              <option value="host-strictest-union">Strictest policy across this tool’s sessions (Recommended)</option>
+              <option value="strict-single">Require exactly one active session</option>
+            </select>
+            <small class="connect-hooks-hint">Apply the strictest rules across open sessions for this tool, or block when more than one session is open.</small>
           </label>
         </div>
-      </details>
+        <div class="connect-hooks-group">
+          <label class="connect-hooks-check">
+            <input name="baseline" type="checkbox">
+            <span class="connect-hooks-check-body">
+              <span class="connect-hooks-check-title">Use fallback rules when no session is connected</span>
+              <span class="connect-hooks-hint">By default, tool calls are blocked when no live MCP session is connected. Enable this to apply rules from a portfolio element instead.</span>
+            </span>
+          </label>
+          <div class="connect-hooks-grid" data-hook-baseline-fields>
+            <label class="connect-hooks-field">
+              <span>Baseline element type</span>
+              <select name="baselineType" disabled>${baselineTypeOptions}</select>
+              <small class="connect-hooks-hint">Choose the portfolio category for your fallback rules.</small>
+            </label>
+            <label class="connect-hooks-field">
+              <span>Baseline element name</span>
+              <input name="baselineName" maxlength="200" autocomplete="off" placeholder="Optional baseline element" disabled>
+              <small class="connect-hooks-hint">Enter the exact name of the element in your portfolio.</small>
+            </label>
+          </div>
+        </div>
+        <label class="connect-hooks-check connect-hooks-check--card">
+          <input name="highRisk" type="checkbox">
+          <span class="connect-hooks-check-body">
+            <span class="connect-hooks-check-title">Evaluate high-risk tools only (Claude Code / VS Code)</span>
+            <span class="connect-hooks-hint">By default, every tool call is checked. Enable this to check only shell, file-write, web, and MCP calls.</span>
+          </span>
+        </label>
+      </div>
     </form>`;
 }
 
+function installationRowStart(c, status) {
+  return '<section class="connect-hooks-row" data-hook-row="' + escapeHtml(c.id) + '">' +
+    '<div class="connect-hooks-row-head"><strong>' + escapeHtml(hostLabel(c.hostPlatform)) + '</strong><span class="connect-hooks-badge connect-hooks-badge--' + status.toLowerCase() + '">' + status + '</span></div>' +
+    '<p class="connect-hooks-meta">Installation <code>' + escapeHtml(c.installationId) + '</code> · expires ' + escapeHtml(c.expiresAt) + ' · last used ' + escapeHtml(c.lastUsedAt || 'never') + '</p>';
+}
+
+function buildInactiveRowMarkup(c, status) {
+  const revoked = c.revokedAt ? ` · revoked ${escapeHtml(c.revokedAt)}` : '';
+  return `${installationRowStart(c, status)}
+    <p class="connect-hooks-meta">Created ${escapeHtml(c.createdAt)}${revoked}</p>
+    <div class="connect-hooks-row-actions">
+      <button class="btn btn-ghost connect-hooks-revoke" type="button" data-hook-action="purge">Delete</button>
+    </div></section>`;
+}
+
 function buildInstallationRowMarkup(c, sessions) {
-  const status = credentialStatus(c);
-  const statusSlug = status.toLowerCase();
   const disconnectedPin = c.pinnedSessionId && !sessions.some(s => s.session_id === c.pinnedSessionId)
     ? '<option selected value="' + escapeHtml(c.pinnedSessionId) + '">Disconnected pin · ' + escapeHtml(c.pinnedSessionId) + '</option>'
     : '';
@@ -119,9 +130,7 @@ function buildInstallationRowMarkup(c, sessions) {
     .map(s => '<option value="' + escapeHtml(s.session_id) + '"' + (s.session_id === c.pinnedSessionId ? ' selected' : '') + '>' + escapeHtml((s.client_info?.name || 'MCP') + ' · ' + s.session_id) + '</option>')
     .join('');
 
-  return '<section class="connect-hooks-row" data-hook-row="' + escapeHtml(c.id) + '">' +
-    '<div class="connect-hooks-row-head"><strong>' + escapeHtml(hostLabel(c.hostPlatform)) + '</strong><span class="connect-hooks-badge connect-hooks-badge--' + statusSlug + '">' + status + '</span></div>' +
-    '<p class="connect-hooks-meta">Installation <code>' + escapeHtml(c.installationId) + '</code> · expires ' + escapeHtml(c.expiresAt) + ' · last used ' + escapeHtml(c.lastUsedAt || 'never') + '</p>' +
+  return installationRowStart(c, 'Active') +
     '<p class="connect-hooks-meta">Binding: <code>' + escapeHtml(c.pinnedSessionId || c.bindingMode) + '</code></p>' +
     '<div class="connect-hooks-controls">' +
     '<label class="connect-hooks-field"><span>Session pin</span><select data-hook-pin aria-label="Pin to an owned session"><option value="">Unpinned: follow multi-session rule</option>' + disconnectedPin + sessionOptions + '</select><small class="connect-hooks-hint">Lock this hook to one specific open session, or leave unpinned to follow the rule on the right.</small></label>' +
@@ -130,16 +139,41 @@ function buildInstallationRowMarkup(c, sessions) {
     '<div class="connect-hooks-row-actions"><button class="btn btn-ghost" type="button" data-hook-action="bind">Save pin / unpin</button><button class="btn btn-ghost" type="button" data-hook-action="rotate">Rotate token (30 days)</button><button class="btn btn-ghost connect-hooks-revoke" type="button" data-hook-action="revoke">Revoke token</button></div></section>';
 }
 
+function renderInstallations(root, installations, sessions) {
+  const active = [], inactive = [];
+  const now = Date.now();
+  for (const credential of installations) {
+    const status = credentialStatus(credential, now);
+    if (status === 'Active') active.push(buildInstallationRowMarkup(credential, sessions));
+    else inactive.push(buildInactiveRowMarkup(credential, status));
+  }
+  root.querySelector('[data-hook-installations]').innerHTML = active.join('') ||
+    '<p class="connect-hooks-empty">No hook installations are authorized yet.</p>';
+  const drawer = root.querySelector('[data-hook-inactive]');
+  drawer.hidden = inactive.length === 0;
+  if (drawer.hidden) drawer.open = false;
+  drawer.querySelector('summary').textContent = 'Revoked & expired installations (' + inactive.length + ')';
+  drawer.querySelector('.connect-hooks-list').innerHTML = inactive.join('');
+}
+
 export function hookInstallerCommand(profile, platform, origin, highRisk = false) {
   const endpoint = new URL(profile.endpoint);
-  if (!HOSTS.includes(platform) || endpoint.origin !== origin || endpoint.pathname !== '/hooks/v1/evaluate' ||
-      endpoint.search || endpoint.hash || endpoint.username || endpoint.password ||
+  if (!HOSTS.includes(platform) || endpoint.href !== origin + '/hooks/v1/evaluate' ||
       (endpoint.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname)) ||
-      !/^[a-f0-9-]{36}$/iu.test(profile.installationId)) throw new Error('Unsafe hook setup target');
-  const quote = value => "'" + value.replaceAll("'", String.raw`'\''`) + "'";
-  return 'dollhouse-hooks install --platform ' + quote(INSTALL_NAMES[platform] || platform) +
-    ' --endpoint ' + quote(endpoint.href) + ' --installation-id ' + quote(profile.installationId) +
+      typeof profile.installationId !== 'string' || profile.installationId.length !== 36 ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(profile.installationId)) throw new Error('Unsafe hook setup target');
+  return 'npx -y @dollhousemcp/hooks install --platform ' + shellQuote(INSTALL_NAMES[platform] || platform) +
+    ' --endpoint ' + shellQuote(endpoint.href) + ' --installation-id ' + shellQuote(profile.installationId) +
     (highRisk ? ' --high-risk-only' : '');
+}
+
+function shellQuote(value) {
+  return "'" + value.replaceAll("'", String.raw`'\''`) + "'";
+}
+
+export function hookSetupCommand(origin) {
+  const command = 'npx -y @dollhousemcp/hooks setup';
+  return origin === 'https://mcp.dollhousemcp.com' ? command : command + ' --endpoint ' + shellQuote(origin);
 }
 
 export function nativeHttpSettings(profile, highRisk = false) {
@@ -154,20 +188,38 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       <h3>Local Hooks</h3>
       <p class="connect-status-note">Guard local shell commands and file edits in your AI coding tool using your hosted DollhouseMCP rules — free and unlimited on every plan.</p>
     </div>
-    <ol class="connect-hooks-steps" aria-label="Local Hooks quick start">
-      <li><strong>Pick your AI tool.</strong> Choose Claude Code, Codex CLI, Cursor, VS Code, or another supported tool.</li>
-      <li><strong>Generate a one-time setup token &amp; install command</strong> below.</li>
-      <li><strong>Run the command in your terminal</strong> and paste the token when prompted.</li>
-    </ol>
-    ${buildCreateFormMarkup()}
+    ${hookApprovalMarkup()}
+    <div class="connect-hooks-quickstart">
+      <ol class="connect-hooks-steps" aria-label="Local Hooks quick start">
+        <li>
+          <strong>Run this command in your terminal.</strong>
+          <div class="connect-hooks-token-row" data-hook-setup-command></div>
+          <small class="connect-hooks-hint">Or install once with <code>npm i -g @dollhousemcp/hooks</code>.</small>
+        </li>
+        <li><strong>Approve in your browser when it opens.</strong> The CLI configures your selected AI coding tools.</li>
+      </ol>
+    </div>
     <p class="connect-hooks-error" data-hook-error role="status"></p>
-    <div class="connect-hooks-secret" data-hook-secret hidden aria-live="polite"></div>
+    <details class="connect-hooks-advanced">
+      <summary>Advanced / Manual Setup</summary>
+      ${buildCreateFormMarkup()}
+      <div class="connect-hooks-secret" data-hook-secret hidden aria-live="polite"></div>
+    </details>
     <div class="connect-hooks-subsection">
       <div class="connect-hooks-row-head">
         <h4>Authorized installations</h4>
         <button class="btn btn-ghost" data-hook-refresh type="button">Refresh installations and decisions</button>
       </div>
       <div class="connect-hooks-list" data-hook-installations></div>
+      <details class="connect-hooks-inactive" data-hook-inactive hidden>
+        <summary>Revoked &amp; expired installations</summary>
+        <div class="connect-hooks-inactive-content">
+          <div class="connect-hooks-row-head">
+            <button class="btn btn-ghost connect-hooks-revoke" type="button" data-hook-clear-inactive>Clear all revoked &amp; expired</button>
+          </div>
+          <div class="connect-hooks-list"></div>
+        </div>
+      </details>
     </div>
     <div class="connect-hooks-subsection">
       <h4>Recent decisions (redacted)</h4>
@@ -189,8 +241,11 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
   }, true);
 
   let installations = [];
+  let sessions = [];
+  let refreshId = 0;
   const status = root.querySelector('[data-hook-error]');
   const box = root.querySelector('[data-hook-secret]');
+  const advanced = root.querySelector('.connect-hooks-advanced');
   const error = message => { status.textContent = message; };
 
   function clearIssued() {
@@ -214,6 +269,28 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     return button;
   }
 
+  const setupCommand = hookSetupCommand(globalThis.location.origin);
+  const setupCode = document.createElement('code');
+  setupCode.className = 'connect-hooks-command';
+  setupCode.textContent = setupCommand;
+  root.querySelector('[data-hook-setup-command]').append(setupCode, copyHookValue('Copy setup command', setupCommand,
+    'Setup command copied.', 'Select the setup command to copy it manually.'));
+
+  function tokenVisibilityButton(token) {
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'btn btn-ghost';
+    toggle.textContent = 'Show';
+    toggle.setAttribute('aria-label', 'Show Hook Token');
+    toggle.addEventListener('click', () => {
+      const show = token.type === 'password';
+      token.type = show ? 'text' : 'password';
+      toggle.textContent = show ? 'Hide' : 'Show';
+      toggle.setAttribute('aria-label', toggle.textContent + ' Hook Token');
+    });
+    return toggle;
+  }
+
   function showIssued(result, highRisk) {
     const profile = result.profile;
     const command = hookInstallerCommand(profile, result.credential.hostPlatform, globalThis.location.origin, highRisk);
@@ -221,7 +298,7 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     const tokenRow = document.createElement('div'); tokenRow.className = 'connect-hooks-token-row';
     const token = document.createElement('input'); token.type = 'password'; token.readOnly = true;
     token.autocomplete = 'off'; token.setAttribute('aria-label', 'New one-time Hook Token'); token.value = result.token;
-    tokenRow.append(token, copyHookValue('Copy token', result.token,
+    tokenRow.append(token, tokenVisibilityButton(token), copyHookValue('Copy token', result.token,
       'Token copied. Paste it into the installer prompt only.', 'Copy was unavailable. Select the token field to copy it manually.'));
     const commandRow = document.createElement('div'); commandRow.className = 'connect-hooks-token-row';
     const code = document.createElement('code'); code.className = 'connect-hooks-command'; code.textContent = command;
@@ -236,31 +313,34 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       const reveal = document.createElement('button'); reveal.type = 'button'; reveal.className = 'btn btn-ghost'; reveal.textContent = 'Show native HTTP configuration (contains token)';
       reveal.addEventListener('click', () => {
         const pre = document.createElement('pre'); pre.className = 'connect-hooks-native-json'; pre.textContent = JSON.stringify(nativeHttpSettings(profile, highRisk), null, 2);
-        reveal.replaceWith(pre);
+        const json = document.createElement('div'); json.className = 'connect-hooks-native-row';
+        json.append(pre, copyHookValue('Copy JSON', pre.textContent,
+          'Native HTTP configuration copied.', 'Select the JSON to copy it manually.'));
+        reveal.replaceWith(json);
       });
       box.append(warning, reveal);
     }
     const hide = document.createElement('button'); hide.type = 'button'; hide.className = 'btn btn-ghost'; hide.textContent = 'Dismiss secret';
-    hide.addEventListener('click', clearIssued); box.append(hide); box.hidden = false;
+    hide.addEventListener('click', clearIssued); box.append(hide); box.hidden = false; advanced.open = true;
   }
 
   async function refresh() {
+    const id = ++refreshId;
     try {
       const [list, feed, connected] = await Promise.all([get('/me/hooks'), get('/me/hooks/decisions'), get('/me/sessions')]);
+      if (id !== refreshId) return;
       if (list.status !== 200) { error(extractHookError(list, 'Could not load hook installations')); return; }
-      if (feed.status !== 200) { error(extractHookError(feed, 'Could not load hook decisions')); return; }
       installations = list.body.installations;
-      const sessions = connected.status === 200 ? connected.body.sessions ?? [] : [];
-      root.querySelector('[data-hook-installations]').innerHTML = installations
-        .map(c => buildInstallationRowMarkup(c, sessions))
-        .join('') || '<p class="connect-hooks-empty">No Hook Tokens. No hosted hook installation is authorized yet.</p>';
+      sessions = connected.status === 200 ? connected.body.sessions ?? [] : [];
+      renderInstallations(root, installations, sessions);
+      if (feed.status !== 200) { error(extractHookError(feed, 'Could not load hook decisions')); return; }
       root.querySelector('[data-hook-decisions]').innerHTML = feed.body.decisions.map(d => '<p class="connect-hooks-decision">' + escapeHtml(d.createdAt) + ' · <strong>' + escapeHtml(d.toolName) + '</strong> · ' + escapeHtml(d.decision) + ' · ' + escapeHtml(d.reasonCode) + ' · HMAC ' + escapeHtml(d.inputHash) + '</p>').join('') || '<p class="connect-hooks-empty">No recorded hook decisions.</p>';
     } catch (error_) {
-      error(clientHookError(error_, 'Could not load Local Hooks', 'Use Refresh to try again.'));
+      if (id === refreshId) error(clientHookError(error_, 'Could not load Local Hooks', 'Use Refresh to try again.'));
     }
   }
 
-  async function submitHookChange(button, request, { expectedStatus, fallback, highRisk = false }) {
+  async function submitHookChange(button, request, { expectedStatus, fallback, highRisk = false, onSuccess }) {
     button.disabled = true;
     error('');
     try {
@@ -269,8 +349,8 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
         error(extractHookError(response, fallback));
         return;
       }
-      if (expectedStatus === 204) clearIssued();
       if (response.body?.token) showIssued(response.body, highRisk);
+      onSuccess?.();
       await refresh();
     } catch (error_) {
       error(clientHookError(error_, fallback, 'Refresh installations before retrying.'));
@@ -298,17 +378,35 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     const row = button.closest('[data-hook-row]'), c = installations.find(i => i.id === row.dataset.hookRow);
     if (!c) return;
     const action = button.dataset.hookAction, path = '/me/hooks/' + encodeURIComponent(c.id);
-    const pin = action === 'rotate' ? c.pinnedSessionId : row.querySelector('[data-hook-pin]').value;
-    let mode = c.bindingMode;
-    if (action !== 'rotate') { mode = row.querySelector('[data-hook-mode]').value; if (pin) mode = 'pinned'; }
-    const body = { hostPlatform: c.hostPlatform, pinnedSessionId: pin || null, bindingMode: mode,
-      zeroSessionPolicy: c.zeroSessionPolicy, baselineElements: c.baselineElements, expiresInDays: 30 };
-    void submitHookChange(button, () => updateHook(action, path, body), {
-      expectedStatus: action === 'revoke' ? 204 : 200, fallback: 'Could not update the hook installation',
+    if (action === 'purge' || action === 'revoke') {
+      const purging = action === 'purge';
+      void submitHookChange(button, () => del(purging ? path + '/purge' : path), {
+        expectedStatus: 204, fallback: purging ? 'Could not delete the hook installation' : 'Could not revoke the token',
+        onSuccess: () => {
+          if (!purging) clearIssued();
+          installations = purging ? installations.filter(i => i.id !== c.id)
+            : installations.map(i => i.id === c.id ? { ...i, revokedAt: new Date().toISOString() } : i);
+          renderInstallations(root, installations, sessions);
+        },
+      });
+      return;
+    }
+    void submitHookChange(button, () => updateHook(action, path, bindingBody(action, row, c)), {
+      expectedStatus: 200, fallback: 'Could not update the hook installation',
+    });
+  });
+  root.querySelector('[data-hook-clear-inactive]').addEventListener('click', event => {
+    void submitHookChange(event.currentTarget, () => del('/me/hooks/inactive'), {
+      expectedStatus: 200, fallback: 'Could not clear revoked and expired installations',
+      onSuccess: () => {
+        const now = Date.now();
+        installations = installations.filter(c => credentialStatus(c, now) === 'Active');
+        renderInstallations(root, installations, sessions);
+      },
     });
   });
   root.querySelector('[data-hook-refresh]').addEventListener('click', () => { error(''); void refresh(); });
-  await refresh();
+  await Promise.all([refresh(), initHookDeviceApproval(root, { hostLabel, onApproved: refresh, formatError: extractHookError })]);
 }
 
 function clientHookError(failure, fallback, guidance) {
@@ -320,12 +418,18 @@ function formText(values, key) {
   const value = values.get(key);
   return typeof value === 'string' ? value : '';
 }
-function credentialStatus(c) {
+function credentialStatus(c, now) {
   if (c.revokedAt) return 'Revoked';
-  return Date.parse(c.expiresAt) <= Date.now() ? 'Expired' : 'Active';
+  return Date.parse(c.expiresAt) <= now ? 'Expired' : 'Active';
+}
+function bindingBody(action, row, c) {
+  const rotating = action === 'rotate';
+  const pin = rotating ? c.pinnedSessionId : row.querySelector('[data-hook-pin]').value;
+  const mode = rotating ? c.bindingMode : row.querySelector('[data-hook-mode]').value;
+  return { hostPlatform: c.hostPlatform, pinnedSessionId: pin || null, bindingMode: pin ? 'pinned' : mode,
+    zeroSessionPolicy: c.zeroSessionPolicy, baselineElements: c.baselineElements, expiresInDays: 30 };
 }
 function updateHook(action, path, body) {
-  if (action === 'revoke') return del(path);
   if (action === 'rotate') return post(path + '/rotate', { body });
   return patch(path, { body });
 }

@@ -7,23 +7,26 @@ const patch = jest.fn<(...args: any[]) => Promise<any>>(), del = jest.fn<(...arg
 const writeClipboard = jest.fn<(_value: string) => Promise<void>>();
 jest.unstable_mockModule('../../../../src/web-console/ui/api', () => ({ get, post, patch, del }));
 let dom: JSDOM, ui: typeof import('../../../../src/web-console/ui/local-hooks.js');
+let deviceUi: typeof import('../../../../src/web-console/ui/hook-device.js');
 const credential = { id: randomUUID(), installationId: randomUUID(), hostPlatform: 'claude_code', bindingMode: 'host-strictest-union', pinnedSessionId: null,
   zeroSessionPolicy: 'unavailable', baselineElements: [], expiresAt: '2099-01-01', createdAt: '2026-01-01' };
 const profile = { version: 1, mode: 'remote', endpoint: 'https://hooks.example.test/hooks/v1/evaluate', token: 'ONE_TIME_PRIVATE_TOKEN', installationId: credential.installationId };
 beforeAll(async () => {
   dom = new JSDOM('<!doctype html><body><main></main></body>', { url: 'https://hooks.example.test/ui/' });
   Object.defineProperties(globalThis, { document: { configurable: true, value: dom.window.document }, navigator: { configurable: true, value: dom.window.navigator },
-    location: { configurable: true, value: dom.window.location }, FormData: { configurable: true, value: dom.window.FormData } });
+    location: { configurable: true, value: dom.window.location }, history: { configurable: true, value: dom.window.history }, FormData: { configurable: true, value: dom.window.FormData } });
   Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: writeClipboard } });
   ui = await import(new URL('../../../../src/web-console/ui/local-hooks.js', import.meta.url).href);
+  deviceUi = await import(new URL('../../../../src/web-console/ui/hook-device.js', import.meta.url).href);
 });
 beforeEach(() => {
   document.body.innerHTML = '<main></main>'; jest.resetAllMocks();
+  dom.window.history.replaceState(null, '', '/ui/');
   get.mockImplementation(async path => ({ status: 200, body: path.endsWith('decisions') ? { decisions: [] } : path.endsWith('sessions') ? { sessions: [] } : { installations: [credential] } }));
   post.mockResolvedValue({ status: 201, body: { credential, token: profile.token, profile } });
   writeClipboard.mockResolvedValue(undefined);
 });
-afterAll(() => { dom.window.close(); for (const key of ['document', 'navigator', 'location', 'FormData']) Reflect.deleteProperty(globalThis, key); });
+afterAll(() => { dom.window.close(); for (const key of ['document', 'navigator', 'location', 'history', 'FormData']) Reflect.deleteProperty(globalThis, key); });
 
 async function render() {
   const root = document.querySelector('main')!;
@@ -32,7 +35,7 @@ async function render() {
 }
 
 async function submit(root: HTMLElement) {
-  root.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+  root.querySelector<HTMLButtonElement>('[data-hook-create] button[type="submit"]')!.click();
   await settle();
 }
 
@@ -40,32 +43,39 @@ function settle() {
   return new Promise(resolve => setTimeout(resolve, 0));
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(accept => { resolve = accept; });
+  return { promise, resolve };
+}
+
 describe('Connect Local Hooks private owner workflow', () => {
   it('generates a token-free one-command installer and refuses another origin or plaintext remote target', () => {
     const command = ui.hookInstallerCommand(profile, 'claude_code', 'https://hooks.example.test');
-    expect(command).toContain('dollhouse-hooks install'); expect(command).not.toContain(profile.token);
+    expect(command).toContain('npx -y @dollhousemcp/hooks install'); expect(command).not.toContain(profile.token);
     expect(() => ui.hookInstallerCommand({ ...profile, endpoint: 'http://hooks.example.test/hooks/v1/evaluate' }, 'codex', 'http://hooks.example.test')).toThrow();
     expect(() => ui.hookInstallerCommand(profile, 'codex', 'https://other.test')).toThrow();
   });
-  it('presents a three-step quick start and submits the defaults with advanced options collapsed', async () => {
+  it('offers a two-step token-free quick start and keeps manual defaults collapsed', async () => {
     const root = await render();
     const steps = root.querySelectorAll('ol.connect-hooks-steps li');
     expect([...steps].map(step => step.querySelector('strong')?.textContent)).toEqual([
-      'Pick your AI tool.', 'Generate a one-time setup token & install command', 'Run the command in your terminal',
+      'Run this command in your terminal.', 'Approve in your browser when it opens.',
     ]);
     expect(root.querySelector('.connect-hooks-head')?.textContent).toContain('free and unlimited on every plan');
+    const command = "npx -y @dollhousemcp/hooks setup --endpoint 'https://hooks.example.test'";
+    expect(root.querySelector('[data-hook-setup-command] code')?.textContent).toBe(command);
+    expect(ui.hookSetupCommand('https://mcp.dollhousemcp.com')).toBe('npx -y @dollhousemcp/hooks setup');
+    Array.from(root.querySelectorAll('button')).find(button => button.textContent === 'Copy setup command')!.click();
+    expect(writeClipboard).toHaveBeenCalledWith(command);
     const advanced = root.querySelector<HTMLDetailsElement>('details.connect-hooks-advanced')!;
     expect(advanced.open).toBe(false);
-    expect(advanced.querySelector('summary')?.textContent).toBe('Advanced options (recommended defaults active)');
-    expect(advanced.querySelectorAll('.connect-hooks-hint')).toHaveLength(6);
+    expect(advanced.querySelector('summary')?.textContent).toBe('Advanced / Manual Setup');
     expect(advanced.querySelector<HTMLInputElement>('[name="days"]')).toMatchObject({ value: '30', min: '1', max: '90' });
     expect(advanced.querySelector<HTMLInputElement>('[name="highRisk"]')?.checked).toBe(false);
     expect(root.querySelector('.connect-hooks-primary select[name="hostPlatform"]')).not.toBeNull();
     expect(root.querySelector('.connect-hooks-primary button[type="submit"]')?.textContent).toBe('Generate Setup Token & Command');
-    expect(root.querySelector('#connect-hooks-setup-note')?.textContent).toContain('Nothing is installed automatically.');
-    expect(root.querySelector('.connect-hooks-privacy')).toBeNull();
     expect(root.querySelector('[style], [onclick]')).toBeNull();
-    expect(root.querySelector('[data-hook-row]')?.classList.contains('connect-hooks-row')).toBe(true);
     expect(post).not.toHaveBeenCalled();
 
     await submit(root);
@@ -73,8 +83,51 @@ describe('Connect Local Hooks private owner workflow', () => {
       body: { hostPlatform: 'claude_code', expiresInDays: 30, bindingMode: 'host-strictest-union',
         zeroSessionPolicy: 'unavailable', baselineElements: [] },
     });
-    expect(root.querySelector('.connect-hooks-command')?.textContent).not.toContain('--high-risk-only');
-    expect(advanced.open).toBe(false);
+    expect(advanced.querySelector('.connect-hooks-command')?.textContent).not.toContain('--high-risk-only');
+    expect(advanced.open).toBe(true);
+  });
+  it('preserves a safe login return path, renders the exact tools and device, and refreshes on approval', async () => {
+    dom.window.history.replaceState(null, '', '/ui/?tab=connect&hook_device=abcd-2345#tools');
+    expect(deviceUi.hookDeviceReturnPath()).toBe('/ui/?hook_device=ABCD-2345');
+    const label = '<img src=x onerror=alert(1)> Mick’s MacBook Pro';
+    const defaultGet = get.getMockImplementation()!;
+    get.mockImplementation(path => path.startsWith('/me/hooks/device/')
+      ? Promise.resolve({ status: 200, body: { userCode: 'ABCD-2345', status: 'pending',
+        deviceLabel: label, platforms: ['claude_code', 'codex', 'cursor'], highRiskOnly: false } })
+      : defaultGet(path));
+    const root = await render();
+    const card = root.querySelector<HTMLElement>('[data-hook-approval]')!;
+    expect(card.hidden).toBe(false);
+    expect(card.textContent).toContain(label);
+    expect(card.querySelector('img')).toBeNull();
+    expect(Array.from(card.querySelectorAll('li')).map(li => li.textContent)).toEqual(['Claude Code', 'Codex CLI', 'Grok Build (Cursor)']);
+    expect(get).toHaveBeenCalledWith('/me/hooks/device/ABCD-2345');
+    expect(post).not.toHaveBeenCalled();
+    post.mockResolvedValueOnce({ status: 200, body: { status: 'approved' } });
+    card.querySelector<HTMLButtonElement>('[data-hook-device-approve]')!.click();
+    await settle();
+    expect(post).toHaveBeenCalledWith('/me/hooks/device/approve', { body: { userCode: 'ABCD-2345', action: 'approve' } });
+    expect(root.querySelector('[data-hook-device-result]')?.textContent).toContain('Approved! Return to your terminal');
+    expect(dom.window.location.href).toBe('https://hooks.example.test/ui/?tab=connect#tools');
+    expect(get.mock.calls.filter(([path]) => path === '/me/hooks')).toHaveLength(2);
+    expect(card.hidden).toBe(true);
+    expect(writeClipboard).not.toHaveBeenCalled();
+  });
+  it('looks up a typed code and sends a denial only when clicked', async () => {
+    const root = await render();
+    const form = root.querySelector<HTMLFormElement>('[data-hook-device-form]')!;
+    form.querySelector('input')!.value = 'abcd2345';
+    get.mockResolvedValueOnce({ status: 200, body: { userCode: 'ABCD-2345', status: 'pending',
+      platforms: ['vscode'], highRiskOnly: true } });
+    form.querySelector('button')!.click();
+    await settle();
+    expect(root.querySelector('[data-hook-approval]')?.textContent).toContain('Only high-risk tool calls');
+    expect(post).not.toHaveBeenCalled();
+    post.mockResolvedValueOnce({ status: 200, body: { status: 'denied' } });
+    root.querySelector<HTMLButtonElement>('[data-hook-device-deny]')!.click();
+    await settle();
+    expect(post).toHaveBeenCalledWith('/me/hooks/device/approve', { body: { userCode: 'ABCD-2345', action: 'deny' } });
+    expect(root.querySelector('[data-hook-device-result]')?.textContent).toContain('Setup denied');
   });
   it('shows a token only after explicit mint, gates native settings on reveal, and removes the secret on dismiss', async () => {
     const root = await render();
@@ -85,7 +138,13 @@ describe('Connect Local Hooks private owner workflow', () => {
 
     const token = root.querySelector<HTMLInputElement>('input[aria-label="New one-time Hook Token"]')!;
     expect(token).toMatchObject({ type: 'password', readOnly: true, autocomplete: 'off', value: profile.token });
-    const command = root.querySelector('.connect-hooks-command')?.textContent;
+    const revealToken = secret.querySelector<HTMLButtonElement>('[aria-label="Show Hook Token"]')!;
+    revealToken.click();
+    expect(token.type).toBe('text');
+    expect(revealToken.textContent).toBe('Hide');
+    revealToken.click();
+    expect(token.type).toBe('password');
+    const command = secret.querySelector('.connect-hooks-command')?.textContent;
     expect(command).not.toContain(profile.token);
     expect(secret.querySelector('.connect-hooks-privacy')?.textContent).toContain('Shell wrappers remove file contents');
     expect(root.querySelector('pre')).toBeNull();
@@ -97,6 +156,8 @@ describe('Connect Local Hooks private owner workflow', () => {
     buttons.find(b => b.textContent!.startsWith('Show native'))!.click();
     expect(root.querySelector('pre')!.textContent).toContain('"onFailure": "block"');
     expect(root.querySelector('pre')!.textContent).toContain(profile.token);
+    Array.from(secret.querySelectorAll('button')).find(button => button.textContent === 'Copy JSON')!.click();
+    expect(writeClipboard).toHaveBeenCalledWith(root.querySelector('pre')!.textContent);
     buttons.find(b => b.textContent === 'Dismiss secret')!.click();
     expect(secret.hidden).toBe(true);
     expect(secret.childElementCount).toBe(0);
@@ -115,6 +176,7 @@ describe('Connect Local Hooks private owner workflow', () => {
     const hostOptions = Array.from(hostSelect.options);
     expect(hostOptions.find(option => option.value === 'claude_code')?.textContent).toBe('Claude Code');
     expect(hostOptions.find(option => option.value === 'codex')?.textContent).toBe('Codex CLI');
+    expect(hostOptions.find(option => option.value === 'cursor')?.textContent).toBe('Grok Build (Cursor)');
     expect(root.querySelector('[data-hook-row] strong')?.textContent).toBe('Claude Code');
     expect(root.querySelectorAll('[data-hook-row] .connect-hooks-hint')).toHaveLength(2);
 
@@ -159,7 +221,7 @@ describe('Connect Local Hooks private owner workflow', () => {
 
     host.value = 'claude_code';
     await submit(root);
-    expect(root.querySelector('.connect-hooks-command')?.textContent).toContain('--high-risk-only');
+    expect(root.querySelector('[data-hook-secret] .connect-hooks-command')?.textContent).toContain('--high-risk-only');
   });
 
   it.each([
@@ -181,7 +243,7 @@ describe('Connect Local Hooks private owner workflow', () => {
     const feedback = root.querySelector('[data-hook-error]')!;
     expect(feedback.textContent).toContain(message);
     expect(feedback.childElementCount).toBe(0);
-    expect(root.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
+    expect(root.querySelector<HTMLButtonElement>('[data-hook-create] button[type="submit"]')?.disabled).toBe(false);
   });
 
   it.each([
@@ -215,11 +277,63 @@ describe('Connect Local Hooks private owner workflow', () => {
     await settle();
     expect(root.querySelector('[data-hook-error]')?.textContent).toContain('Failed to fetch');
 
+    const revokedAt = '2026-01-02';
+    const refreshed = deferred<{ status: number; body: { installations: unknown[] } }>();
+    get.mockReturnValueOnce(refreshed.promise);
     del.mockResolvedValueOnce({ status: 204 });
     root.querySelector<HTMLButtonElement>('[data-hook-action="revoke"]')!.click();
     await settle();
+    expect(del).toHaveBeenCalledWith('/me/hooks/' + credential.id);
+    expect(root.querySelector('[data-hook-installations] [data-hook-row]')).toBeNull();
+    const drawer = root.querySelector<HTMLDetailsElement>('details.connect-hooks-inactive')!;
+    expect(drawer).toMatchObject({ hidden: false, open: false });
+    expect(drawer.querySelector('summary')?.textContent).toBe('Revoked & expired installations (1)');
+    expect(drawer.querySelector('[data-hook-row] .connect-hooks-badge')?.textContent).toBe('Revoked');
     expect(root.querySelector('[data-hook-error]')?.textContent).toBe('');
     expect(secret.hidden).toBe(true);
     expect(secret.childElementCount).toBe(0);
+    refreshed.resolve({ status: 200, body: { installations: [{ ...credential, revokedAt }] } });
+    await settle();
+  });
+
+  it('shows only Delete on inactive rows, safely renders metadata and clears both kinds of inactive installations', async () => {
+    const expired = { ...credential, id: randomUUID(), hostPlatform: 'cursor', expiresAt: '2026-01-01',
+      installationId: '<img src=x onerror=alert(1)>' };
+    const revoked = { ...credential, id: randomUUID(), revokedAt: '2026-01-02' };
+    let installations = [credential, expired, revoked];
+    const defaultGet = get.getMockImplementation()!;
+    get.mockImplementation(path => path === '/me/hooks' ? Promise.resolve({ status: 200, body: { installations } }) : defaultGet(path));
+    const root = await render();
+    expect(root.querySelectorAll('[data-hook-installations] [data-hook-row]')).toHaveLength(1);
+    const drawer = root.querySelector<HTMLDetailsElement>('details.connect-hooks-inactive')!;
+    expect(drawer.open).toBe(false);
+    expect(drawer.querySelector('summary')?.textContent).toBe('Revoked & expired installations (2)');
+    expect([...drawer.querySelectorAll('[data-hook-row] button')].map(button => button.textContent)).toEqual(['Delete', 'Delete']);
+    expect(drawer.querySelector('select, img, [style], [onclick]')).toBeNull();
+    expect(drawer.textContent).toContain(expired.installationId);
+    expect(drawer.textContent).toContain('Grok Build (Cursor)');
+    expect(drawer.querySelector('.connect-hooks-badge--expired')?.textContent).toBe('Expired');
+
+    drawer.open = true;
+    del.mockImplementationOnce(async () => {
+      installations = [credential, revoked];
+      return { status: 204 };
+    });
+    drawer.querySelector<HTMLButtonElement>('[data-hook-action="purge"]')!.click();
+    await settle();
+    expect(del).toHaveBeenCalledWith('/me/hooks/' + expired.id + '/purge');
+    expect(drawer.open).toBe(true);
+    expect(drawer.querySelector('summary')?.textContent).toBe('Revoked & expired installations (1)');
+    del.mockImplementationOnce(async () => {
+      installations = [credential];
+      return { status: 200, body: { deletedCount: 1 } };
+    });
+    const clear = drawer.querySelector<HTMLButtonElement>('[data-hook-clear-inactive]')!;
+    expect(clear.textContent).toBe('Clear all revoked & expired');
+    clear.click();
+    await settle();
+    expect(del).toHaveBeenCalledWith('/me/hooks/inactive');
+    expect(drawer).toMatchObject({ hidden: true, open: false });
+    expect(root.querySelector('[data-hook-installations] [data-hook-row]')?.getAttribute('data-hook-row')).toBe(credential.id);
   });
 });

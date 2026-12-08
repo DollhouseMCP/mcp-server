@@ -1,5 +1,5 @@
 import { visitSequentially } from '../../../utils/visitSequentially.js';
-import { and, asc, desc, eq, gt, inArray, isNull, lt, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, or, sql } from 'drizzle-orm';
 import { sessions } from '../../../database/schema/sessions.js';
 import type { CliApprovalRecord } from '../../../handlers/mcp-aql/GatekeeperTypes.js';
 import { usableHookApproval, type HookApprovalGrant } from './HookApprovalGrant.js';
@@ -10,23 +10,34 @@ import { withUserContext } from '../../../database/rls.js';
 import { users } from '../../../database/schema/users.js';
 import { hookCredentials, hookDecisions, hookApprovalConsumptions } from '../../../database/schema/hookCredentials.js';
 import { assertUuid } from '../../stores/ConsoleStoreValidation.js';
+import { SecurityMonitor } from '../../../security/securityMonitor.js';
 import { createHookCredential, hookTokenHash, hookTokenId, newHookToken, publicHookCredential,
   type HookCredential, type HookCredentialInput, type HookDecisionAudit, type HookStore } from './HookTypes.js';
 
 const LAST_USED_REFRESH_MS = 60_000;
+const INACTIVE_LIST_LIMIT = 200;
+const inactiveCredential = or(isNotNull(hookCredentials.revokedAt), lte(hookCredentials.expiresAt, sql`now()`))!;
 
 /** Authentication is the only unscoped read; every management/audit operation is tenant-bound. */
 export class PostgresHookStore implements HookStore {
   constructor(private readonly db: DatabaseInstance) {}
 
   async issue(userId: string, input: HookCredentialInput) {
+    const [issued] = await withSystemContext(this.db, tx => this.issueInTransaction(tx, userId, [input]));
+    return issued;
+  }
+
+  /** Issue a batch in the caller's system transaction, alongside its handoff. */
+  async issueInTransaction(tx: Parameters<Parameters<DatabaseInstance['transaction']>[0]>[0],
+    userId: string, inputs: HookCredentialInput[]) {
     assertUuid(userId, 'userId');
-    const user = await withSystemContext(this.db, tx => tx.select({ version: users.authzVersion }).from(users)
-      .where(and(eq(users.id, userId), isNull(users.disabledAt), isNull(users.deletedAt), eq(users.activationState, 'active'))).limit(1));
-    if (!user[0]) throw new Error('Active account required');
-    const { credential, token } = createHookCredential(userId, input, user[0].version);
-    await withUserContext(this.db, userId, async tx => { await tx.insert(hookCredentials).values(credential); });
-    return { credential: publicHookCredential(credential), token };
+    const [user] = await tx.select({ version: users.authzVersion }).from(users)
+      .where(and(eq(users.id, userId), isNull(users.disabledAt), isNull(users.deletedAt),
+        eq(users.activationState, 'active'))).limit(1).for('share');
+    if (!user) throw new Error('Active account required');
+    const issued = inputs.map(input => createHookCredential(userId, input, user.version));
+    await tx.insert(hookCredentials).values(issued.map(entry => entry.credential));
+    return issued.map(({ credential, token }) => ({ credential: publicHookCredential(credential), token }));
   }
 
   async verify(authorization: unknown): Promise<HookCredential | null> {
@@ -57,8 +68,15 @@ export class PostgresHookStore implements HookStore {
 
   async list(userId: string) {
     assertUuid(userId, 'userId');
-    const rows = await withUserContext(this.db, userId, tx => tx.select().from(hookCredentials)
-      .where(eq(hookCredentials.userId, userId)).orderBy(desc(hookCredentials.createdAt)).limit(200));
+    const owned = eq(hookCredentials.userId, userId);
+    const newestFirst = [desc(hookCredentials.createdAt), asc(hookCredentials.id)];
+    const rows = await withUserContext(this.db, userId, tx => {
+      const recentInactive = tx.select({ id: hookCredentials.id }).from(hookCredentials)
+        .where(and(owned, inactiveCredential)).orderBy(...newestFirst).limit(INACTIVE_LIST_LIMIT);
+      return tx.select().from(hookCredentials)
+        .where(and(owned, or(not(inactiveCredential), inArray(hookCredentials.id, recentInactive))))
+        .orderBy(asc(inactiveCredential), ...newestFirst);
+    });
     return rows.map(row => publicHookCredential(fromRow(row)));
   }
 
@@ -92,6 +110,36 @@ export class PostgresHookStore implements HookStore {
       .where(and(eq(hookCredentials.userId, userId), isNull(hookCredentials.revokedAt)))
       .returning({ id: hookCredentials.id }));
     return rows.length;
+  }
+
+  async purgeInactive(userId: string, id: string): Promise<'deleted' | 'active' | 'not_found'> {
+    assertUuid(userId, 'userId'); assertUuid(id, 'credentialId');
+    const owned = and(eq(hookCredentials.userId, userId), eq(hookCredentials.id, id));
+    const result = await withUserContext(this.db, userId, async tx => {
+      // Keep rotation or revocation from changing eligibility between lookup and delete.
+      const [row] = await tx.select({ id: hookCredentials.id }).from(hookCredentials).where(owned).for('update');
+      if (!row) return 'not_found';
+      const { count } = await tx.delete(hookCredentials).where(and(owned, inactiveCredential));
+      return count === 1 ? 'deleted' : 'active';
+    });
+    if (result === 'deleted') {
+      SecurityMonitor.logSecurityEvent({
+        type: 'OPERATION_COMPLETED', severity: 'LOW', source: 'PostgresHookStore',
+        details: 'Inactive hook installation deleted', additionalData: { userId, id },
+      });
+    }
+    return result;
+  }
+
+  async clearInactive(userId: string): Promise<number> {
+    assertUuid(userId, 'userId');
+    const { count } = await withUserContext(this.db, userId, tx => tx.delete(hookCredentials)
+      .where(and(eq(hookCredentials.userId, userId), inactiveCredential)));
+    SecurityMonitor.logSecurityEvent({
+      type: 'OPERATION_COMPLETED', severity: 'LOW', source: 'PostgresHookStore',
+      details: 'Inactive hook installations cleared', additionalData: { userId, count },
+    });
+    return count;
   }
 
   async audit(input: HookDecisionAudit): Promise<void> {
@@ -130,9 +178,9 @@ export class PostgresHookStore implements HookStore {
         if (audit) await tx.insert(hookDecisions).values(audit);
         return true;
       });
-    } catch (error) {
-      if (error instanceof GrantUnavailable) return false;
-      throw error;
+    } catch (error_) {
+      if (error_ instanceof GrantUnavailable) return false;
+      throw error_;
     }
   }
 

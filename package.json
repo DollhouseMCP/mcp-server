@@ -284,7 +284,8 @@
     "typescript": "^5.9.3"
   },
   "workspaces": [
-    "packages/safety"
+    "packages/safety",
+    "packages/hooks"
   ],
   "engines": {
     "node": ">=20.0.0",

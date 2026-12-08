@@ -15,6 +15,8 @@ import {
   getCodexConfigPath,
   getCodexHookSettingsPath,
   getCursorHookSettingsPath,
+  getGrokHookCommand,
+  getGrokHookSettingsPath,
   getGeminiHookSettingsPath,
   getHookWrapperBasename,
   getHookWrapperPath,
@@ -25,16 +27,11 @@ import {
   getWindsurfHookSettingsPaths,
   installHookAssetsForHost,
   normalizeHookHost,
+  hasGrokHome,
   readOptionalUtf8,
   writeHookMarker,
   writeBackupIfPresent,
 } from './permissionHookShared.js';
-import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
-
-function normalizePermissionHookClient(client: string): string {
-  const normalizedClient = UnicodeValidator.normalize(client).normalizedContent;
-  return normalizeHookHost(normalizedClient);
-}
 
 export function ensureClaudePreToolUseHook(
   parsed: Record<string, unknown>,
@@ -165,6 +162,12 @@ async function mergeVsCodeHookSettings(settingsPath: string, command: string): P
   return { changed: true, backupPath };
 }
 
+export function hasVsCodeHookLocation(settings: Record<string, unknown>): boolean {
+  const locations = settings['chat.hookFilesLocations'];
+  return Boolean(locations && typeof locations === 'object' && '~/.copilot/hooks' in locations &&
+    locations['~/.copilot/hooks'] === true);
+}
+
 async function mergeVsCodeUserSettings(settingsPath: string): Promise<{ changed: boolean; backupPath?: string }> {
   await mkdir(dirname(settingsPath), { recursive: true });
 
@@ -176,7 +179,7 @@ async function mergeVsCodeUserSettings(settingsPath: string): Promise<{ changed:
     ? { ...(current as Record<string, unknown>) }
     : {};
 
-  if (locations['~/.copilot/hooks'] === true) {
+  if (hasVsCodeHookLocation(parsed)) {
     return { changed: false };
   }
 
@@ -302,7 +305,7 @@ function stripTrailingNewlines(value: string): string {
   return value.slice(0, end);
 }
 
-function ensureCodexHooksEnabled(raw: string): { changed: boolean; content: string } {
+export function ensureCodexHooksEnabled(raw: string): { changed: boolean; content: string } {
   const lines = raw.length > 0 ? raw.split('\n') : [];
   const dottedIndex = lines.findIndex((line) => parseTomlBooleanAssignment(line, 'features.codex_hooks') !== null);
   if (dottedIndex >= 0) {
@@ -520,10 +523,17 @@ async function installCursorPermissionHook(
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getCursorHookSettingsPath(homeDir);
   const settingsResult = await mergeCursorHooks(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
+  let additionalPaths: string[] | undefined;
+  if (hasGrokHome(homeDir)) {
+    const grokSettings = getGrokHookSettingsPath(homeDir);
+    await mergeClaudeSettings(grokSettings, getGrokHookCommand(homeDir));
+    additionalPaths = [grokSettings];
+  }
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
     settingsPath,
+    additionalPaths,
     configured: true,
     assetsPrepared: true,
     installedAt,
@@ -537,9 +547,10 @@ async function installCursorPermissionHook(
     host,
     scriptPath,
     settingsPath,
+    additionalPaths,
     markerPath,
     backupPath: settingsResult.backupPath,
-    message: 'Installed Cursor permission hook and updated hooks.json.',
+    message: 'Installed Grok Build (Cursor) permission hooks.',
   };
 }
 
@@ -658,7 +669,7 @@ export async function installPermissionHook(
   client: string,
   options: InstallPermissionHookOptions = {},
 ): Promise<InstallPermissionHookResult> {
-  const normalizedClient = normalizePermissionHookClient(client);
+  const normalizedClient = normalizeHookHost(client);
   const homeDir = options.homeDir ?? homedir();
   const installedAt = (options.now ?? new Date()).toISOString();
 

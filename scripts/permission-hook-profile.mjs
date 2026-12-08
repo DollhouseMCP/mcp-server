@@ -13,10 +13,19 @@ const MAX_PROFILE_BYTES = 16 * 1024;
 export const HOOK_PLATFORMS = Object.freeze({ claude_code: 'claude-code', codex: 'codex', cursor: 'cursor',
   vscode: 'vscode', gemini: 'gemini-cli', windsurf: 'windsurf', antigravity: 'antigravity' });
 
+export function resolveHookPlatformAlias(platform) {
+  return platform === 'grok-build' || platform === 'grok' ? 'cursor' : platform;
+}
+
+function hookPlatformFileSuffix(platform) {
+  const canonical = resolveHookPlatformAlias(platform);
+  if (!Object.hasOwn(HOOK_PLATFORMS, canonical)) throw new Error('Unsupported permission hook platform');
+  return HOOK_PLATFORMS[canonical];
+}
+
 export function hookProfilePath(runDir, platform) {
   if (platform === undefined) return join(runDir, 'hook-config.json');
-  if (!Object.hasOwn(HOOK_PLATFORMS, platform)) throw new Error('Unsupported permission hook platform');
-  return join(runDir, `hook-config-${HOOK_PLATFORMS[platform]}.json`);
+  return join(runDir, `hook-config-${hookPlatformFileSuffix(platform)}.json`);
 }
 
 export function isOpaqueHookToken(token) {
@@ -48,22 +57,32 @@ export function validateRemoteHookEndpoint(raw) {
     if (typeof raw !== 'string') throw new Error('Invalid endpoint');
     const endpoint = new URL(raw);
     const secure = endpoint.protocol === 'https:' || endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname);
-    if (secure && !endpoint.username && !endpoint.password && !endpoint.hash && !endpoint.search && endpoint.pathname === '/hooks/v1/evaluate') return endpoint.href;
+    if (secure && !endpoint.username && !endpoint.password && endpoint.href === endpoint.origin + '/hooks/v1/evaluate') {
+      return endpoint.href;
+    }
   } catch { /* Only the fixed error below may escape target validation. */ }
   throw new Error('Invalid permission hook target');
 }
 
+export function validateHookInstallationId(value) {
+  if (typeof value !== 'string' || value.length !== 36 || !UUID.test(value)) {
+    throw new Error('Invalid permission hook installation ID');
+  }
+  return value;
+}
+
 export function validateHookProfile(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || value.version !== 1 ||
-      !isOpaqueHookToken(value.token) || typeof value.installationId !== 'string' || !UUID.test(value.installationId)) {
+      !isOpaqueHookToken(value.token)) {
     throw new Error('Invalid permission hook profile');
   }
+  const installationId = validateHookInstallationId(value.installationId);
   const binding = readHookBinding(value);
   if (value.mode === 'local' && value.endpoint === null) {
-    return { version: 1, mode: 'local', endpoint: null, token: value.token, installationId: value.installationId, ...binding };
+    return { version: 1, mode: 'local', endpoint: null, token: value.token, installationId, ...binding };
   }
   if (value.mode === 'remote' && typeof value.endpoint === 'string') {
-    return { version: 1, mode: 'remote', endpoint: validateRemoteHookEndpoint(value.endpoint), token: value.token, installationId: value.installationId, ...binding };
+    return { version: 1, mode: 'remote', endpoint: validateRemoteHookEndpoint(value.endpoint), token: value.token, installationId, ...binding };
   }
   throw new Error('Invalid permission hook target');
 }
@@ -220,8 +239,7 @@ export function localHookCurlConfig(profile) {
 }
 
 function cooldownPath(runDir, platform) {
-  if (!Object.hasOwn(HOOK_PLATFORMS, platform)) throw new Error('Unknown hook platform');
-  return join(runDir, 'hook-connect-cooldown-' + HOOK_PLATFORMS[platform] + '.json');
+  return join(runDir, 'hook-connect-cooldown-' + hookPlatformFileSuffix(platform) + '.json');
 }
 function targetHash(profile) {
   return createHash('sha256').update(profile.installationId).update('\0').update(profile.endpoint ?? '').update('\0').update(profile.token).digest('hex');

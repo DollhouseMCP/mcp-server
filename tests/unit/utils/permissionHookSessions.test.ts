@@ -90,6 +90,8 @@ describe('verified hook selection and strictest union', () => {
     expect(verifiedHookHost('gemini-cli-mcp-client')).toBe('gemini');
     expect(verifiedHookHost('Visual Studio Code')).toBe('vscode');
     expect(verifiedHookHost('Code - OSS')).toBe('vscode');
+    expect(verifiedHookHost('grok-build')).toBe('cursor');
+    expect(verifiedHookHost('Grok')).toBe('cursor');
     expect(verifiedHookHost('Devin')).toBe('windsurf');
     expect(verifiedHookHost('not-claude-code')).toBeNull();
     expect(verifiedHookHost('unknown', 'claude-code')).toBe('claude_code');

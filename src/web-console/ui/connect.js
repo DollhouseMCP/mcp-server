@@ -1,6 +1,7 @@
 /** Guided setup for connecting remote MCP clients to this deployment. */
 
 import { get } from './api.js';
+import { hookDeviceCodeFromLocation } from './hook-device.js';
 import { escapeHtml, relAgo } from './ui-utils.js';
 import { connectionArtifacts, DEFAULT_CONNECTION_NAME, validateConnectionName, validateHostedMcpEndpoint } from './connect-config.js';
 import { coreConnectionClients } from './connect-catalog.js';
@@ -44,15 +45,20 @@ export async function init(panelEl, ctx = {}) {
     && ctx.hasRoute?.('GET', '/me/security/sessions') === true;
   host.innerHTML = pageShell();
   bindStaticActions();
-  await Promise.all([loadEndpoint(), refreshSessions()]);
-  if (ctx.hasRoute?.('GET', '/me/hooks') === true) {
-    const section = document.createElement('section'); section.className = 'connect-status connect-hooks';
-    (host.querySelector('.connect-page') || host).append(section);
-    const { initLocalHooks } = await import('./local-hooks.js');
-    await initLocalHooks(section, ctx);
-    const notice = host.querySelector('.connect-notice');
-    if (notice) notice.textContent = 'Hosted permission hooks are available below under Local Hooks. OAuth tool access and hook evaluation use separate credentials.';
-  }
+  await Promise.all([loadEndpoint(), refreshSessions(), mountLocalHooks(ctx)]);
+}
+
+async function mountLocalHooks(ctx) {
+  if (ctx.hasRoute?.('GET', '/me/hooks') !== true) return;
+  const page = host.querySelector('.connect-page') || host;
+  const section = document.createElement('section');
+  section.className = 'connect-status connect-hooks';
+  if (hookDeviceCodeFromLocation()) page.prepend(section);
+  else page.append(section);
+  const { initLocalHooks } = await import('./local-hooks.js');
+  await initLocalHooks(section, ctx);
+  const notice = host.querySelector('.connect-notice');
+  if (notice) notice.textContent = 'Use Local Hooks to apply your hosted Gatekeeper rules to local tool calls.';
 }
 
 function pageShell() {

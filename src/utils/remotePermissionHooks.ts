@@ -4,7 +4,8 @@ import { homedir } from 'node:os';
 import { HOOK_PLATFORMS, validateHookProfile, configureRemoteHookProfile, type HookTargetProfile } from '../../scripts/permission-hook-profile.mjs';
 import { installPermissionHook } from './permissionHookInstallers.js';
 import { getPermissionHookRunDir, getClaudeHookSettingsPath, getVsCodeHookSettingsPath, normalizeHookHost, getPrimaryHookScriptPath,
-  getGeminiHookSettingsPath, getCursorHookSettingsPath, getCodexHookSettingsPath, getWindsurfHookSettingsPaths, getAntigravityHookSettingsPath } from './permissionHookShared.js';
+  getGeminiHookSettingsPath, getCursorHookSettingsPath, getGrokHookSettingsPath, getCodexHookSettingsPath,
+  getWindsurfHookSettingsPaths, getAntigravityHookSettingsPath } from './permissionHookShared.js';
 
 export const HOSTED_HIGH_RISK_MATCHER = 'Bash|Write|Edit|MultiEdit|NotebookEdit|WebFetch|mcp__.*';
 
@@ -22,7 +23,7 @@ export async function installRemotePermissionHook(platform: string, rawProfile: 
   const quotedCommand = "bash '" + script.replaceAll("'", String.raw`'\''`) + "'";
   const existingPaths: Record<string, string[]> = {
     'claude-code': [getClaudeHookSettingsPath(home)], vscode: [getVsCodeHookSettingsPath(home)],
-    'gemini-cli': [getGeminiHookSettingsPath(home)], cursor: [getCursorHookSettingsPath(home)],
+    'gemini-cli': [getGeminiHookSettingsPath(home)], cursor: [getCursorHookSettingsPath(home), getGrokHookSettingsPath(home)],
     codex: [getCodexHookSettingsPath(home)], windsurf: getWindsurfHookSettingsPaths(home),
     antigravity: [getAntigravityHookSettingsPath(home)],
   };
@@ -32,7 +33,9 @@ export async function installRemotePermissionHook(platform: string, rawProfile: 
   const result = await installPermissionHook(host, { homeDir: home });
   const paths = [result.settingsPath, ...(result.additionalPaths ?? [])].filter((p): p is string => Boolean(p?.endsWith('.json')));
   await visitSequentially(new Set(paths).values(), path => upgradeRegistration(path, script, quotedCommand, false));
-  if (options.highRiskOnly) await applyHighRiskMatcher(home, host, quotedCommand);
+  if (options.highRiskOnly !== undefined && (host === 'claude-code' || host === 'vscode')) {
+    await applyHighRiskMatcher(home, host, quotedCommand, options.highRiskOnly);
+  }
   return result;
 }
 
@@ -44,24 +47,32 @@ async function readOwnedSettings(path: string): Promise<unknown> {
 async function upgradeRegistration(path: string, script: string, quotedCommand: string, optional: boolean): Promise<void> {
   let settings: unknown;
   try { settings = await readOwnedSettings(path); }
-  catch (error) {
-    if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw error;
+  catch (error_) {
+    if (optional && (error_ as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error_;
   }
   if (quoteManagedCommand(settings, script, quotedCommand)) await writeFile(path, JSON.stringify(settings, null, 2) + '\n');
 }
-async function applyHighRiskMatcher(home: string, host: string, quotedCommand: string): Promise<void> {
+async function applyHighRiskMatcher(home: string, host: string, quotedCommand: string, highRiskOnly: boolean): Promise<void> {
   const path = host === 'claude-code' ? getClaudeHookSettingsPath(home) : getVsCodeHookSettingsPath(home);
   const settings = await readOwnedSettings(path) as { hooks?: { PreToolUse?: Array<{ matcher?: string; hooks?: Array<{ command?: string }> }> } };
   const entries = settings.hooks?.PreToolUse ?? [], updated: typeof entries = [];
+  const matcher = highRiskOnly ? HOSTED_HIGH_RISK_MATCHER : '*';
+  let changed = false;
   for (const entry of entries) {
+    if (entry.matcher === matcher || !highRiskOnly && entry.matcher !== HOSTED_HIGH_RISK_MATCHER) {
+      updated.push(entry);
+      continue;
+    }
     const managed = (entry.hooks ?? []).filter(h => h.command === quotedCommand);
     if (!managed.length) { updated.push(entry); continue; }
     const unrelated = (entry.hooks ?? []).filter(h => !managed.includes(h));
     if (unrelated.length) updated.push({ ...entry, hooks: unrelated });
-    updated.push({ ...entry, matcher: HOSTED_HIGH_RISK_MATCHER, hooks: managed });
+    updated.push({ ...entry, matcher, hooks: managed });
+    changed = true;
   }
-  if (settings.hooks) settings.hooks.PreToolUse = updated;
+  if (!changed || !settings.hooks) return;
+  settings.hooks.PreToolUse = updated;
   await writeFile(path, JSON.stringify(settings, null, 2) + '\n');
 }
 

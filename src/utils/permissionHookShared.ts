@@ -3,11 +3,8 @@ import { access, chmod, copyFile, mkdir, readFile, readdir, writeFile } from 'no
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
-import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
-import { logger } from './logger.js';
-import { ensureHookProfile, readHookProfile } from './permissionHookCredentials.js';
-import { HOOK_PLATFORMS } from '../../scripts/permission-hook-profile.mjs';
+import { HOOK_PLATFORMS, ensureHookProfile, readHookProfile, resolveHookPlatformAlias } from '../../scripts/permission-hook-profile.mjs';
 import {
   getPermissionDiagnosticPath, readLatestPermissionDiagnostic, type PermissionHookDiagnosticRecord,
 } from '../../scripts/permission-hook-diagnostics.mjs';
@@ -166,7 +163,7 @@ export function getPermissionHookDiagnosticsPath(homeDir = homedir()): string {
 }
 
 export function normalizeHookHost(host: string): string {
-  return UnicodeValidator.normalize(host).normalizedContent.trim().toLowerCase();
+  return resolveHookPlatformAlias(host.normalize('NFKC').trim().toLowerCase());
 }
 
 function isHookMarkerFilename(entry: string): boolean {
@@ -254,7 +251,16 @@ export function getPrimaryHookScriptPath(host: string, homeDir = homedir()): str
 export async function getInstalledHookCommand(host: string, homeDir: string, scriptPath: string): Promise<string> {
   const id = Object.keys(HOOK_PLATFORMS).find(key => HOOK_PLATFORMS[key] === normalizeHookHost(host));
   const profile = id ? await readHookProfile(getPermissionHookRunDir(homeDir), id) : null;
-  return profile?.mode === 'remote' ? "bash '" + scriptPath.replaceAll("'", String.raw`'\''`) + "'" : `bash ${scriptPath}`;
+  return profile?.mode === 'remote' ? quotedHookCommand(scriptPath) : `bash ${scriptPath}`;
+}
+
+function quotedHookCommand(scriptPath: string): string {
+  return "bash '" + scriptPath.replaceAll("'", String.raw`'\''`) + "'";
+}
+
+export function getGrokHookCommand(homeDir: string): string {
+  return 'DOLLHOUSE_HOOK_PLATFORM=cursor DOLLHOUSE_HOOK_RESPONSE_FORMAT=claude ' +
+    quotedHookCommand(getPermissionHookScriptPath(homeDir));
 }
 
 export async function readLastPermissionHookDiagnostic(
@@ -404,6 +410,18 @@ export function getCursorHookSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.cursor', 'hooks.json');
 }
 
+export function getGrokHomePath(homeDir: string): string {
+  return join(homeDir, '.grok');
+}
+
+export function getGrokHookSettingsPath(homeDir: string): string {
+  return join(getGrokHomePath(homeDir), 'hooks', 'dollhouse-gatekeeper.json');
+}
+
+export function hasGrokHome(homeDir: string): boolean {
+  return existsSync(getGrokHomePath(homeDir));
+}
+
 export function getWindsurfHookSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.codeium', 'windsurf', 'hooks.json');
 }
@@ -459,7 +477,7 @@ function readMarkerStatus(markerPath: string): PermissionHookStatus {
     return toPermissionHookStatus(JSON.parse(raw) as PermissionHookMarker);
   } catch (error) {
     if (!isMissingFileError(error)) {
-      logger.warn(`[Permissions] Failed to read hook marker at ${markerPath}: ${String(error)}`);
+      process.emitWarning('A Dollhouse permission hook marker could not be read.');
     }
     return { installed: false };
   }

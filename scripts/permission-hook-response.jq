@@ -1,5 +1,6 @@
 # Decode and validate the response in one process; never echo a raw outage reason.
 # Framing is internal and contains no unescaped NULs from the response.
+def response_platform: $ARGS.named.response_platform // $platform;
 def normalized:
 def valid_decision: IN("allow", "deny", "ask") or ($platform == "antigravity" and . == "force_ask");
 def optional_reason: . == null or type == "string";
@@ -20,7 +21,8 @@ else
      .decision // (if (.allowed | type) == "boolean" then (if .allowed then "allow" else "deny" end) else null end)
    else .decision
    end) as $decision
-  | (.hookSpecificOutput.permissionDecisionReason // .hookSpecificOutput.reason // .reason // .message) as $reason
+  | (.hookSpecificOutput.permissionDecisionReason // .hookSpecificOutput.reason // .reason // .message
+     // (if $platform == "cursor" and response_platform == "claude_code" then .user_message else null end)) as $reason
   | select(($decision | valid_decision) and ($reason | optional_reason))
   | if $platform == "windsurf" then
       {status: "success", blocked: ($decision != "allow"), reason: $reason}
@@ -28,9 +30,9 @@ else
       {status: "success"}
     elif $platform == "codex" and $decision == "ask" then
       empty
-    elif $platform == "cursor" and has("permission") then
+    elif response_platform == "cursor" and has("permission") then
       {status: "success", output: .}
-    elif $platform == "cursor" then
+    elif response_platform == "cursor" then
       {status: "success", output: ({permission: $decision} + (if $reason then {reason: $reason} else {} end))}
     elif $platform == "antigravity" then
       {status: "success", output: ({decision: $decision} + (if $reason then {reason: $reason} else {} end))}
@@ -44,7 +46,7 @@ else
           hookEventName: "PreToolUse",
           permissionDecision: $decision
         }
-        + (if $platform == "claude_code" or $platform == "codex" or $reason
+        + (if response_platform == "claude_code" or $platform == "codex" or $reason
            then {permissionDecisionReason: ($reason // "")}
            else {} end))
       }}

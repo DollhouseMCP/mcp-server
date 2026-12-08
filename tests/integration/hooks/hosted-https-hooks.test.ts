@@ -59,10 +59,11 @@ describeShell('installed hosted hooks over verified HTTPS', () => {
       token: issued.token, installationId: issued.bound.installationId }, { homeDir: home });
     return issued;
   }
-  async function run(host: string, payload: unknown = envelope(host), extra: NodeJS.ProcessEnv = {}) {
+  async function run(host: string, payload: unknown = envelope(host), extra: NodeJS.ProcessEnv = {}, command?: string) {
     const basename = host === 'claude_code' ? 'pretooluse-dollhouse.sh' : `pretooluse-${host}.sh`;
+    const args = command ? ['-c', command] : [join(home, '.dollhouse', 'hooks', basename)];
     return new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve, reject) => {
-      const child = spawn(process.platform === 'win32' ? 'bash' : '/bin/bash', [join(home, '.dollhouse', 'hooks', basename)], { env: { ...process.env, HOME: home,
+      const child = spawn(process.platform === 'win32' ? 'bash' : '/bin/bash', args, { env: { ...process.env, HOME: home,
         CURL_CA_BUNDLE: join(tls, 'ca.pem'), DOLLHOUSE_SESSION_ID: 'UNTRUSTED_ENV', DOLLHOUSE_HOOK_MAX_RETRIES: '0', ...extra }, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = '', stderr = '';
       const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Owned HTTPS hook exceeded deadline')); }, 15000);
@@ -87,6 +88,25 @@ describeShell('installed hosted hooks over verified HTTPS', () => {
     expect(diagnostics).not.toContain('UNTRUSTED');
     expect((await readHookProfile(join(home, '.dollhouse', 'run'), host))?.mode).toBe('remote');
     if (process.platform !== 'win32') expect((await stat(getPermissionHookDiagnosticsPath(home))).mode & 0o777).toBe(0o600);
+  });
+  it('runs the installed native Grok command with cursor authority and Claude-compatible responses', async () => {
+    await mkdir(join(home, '.grok'));
+    const issued = await install('cursor');
+    const path = join(home, '.grok', 'hooks', 'dollhouse-gatekeeper.json');
+    const settings = JSON.parse(await readFile(path, 'utf8'));
+    const command: string = settings.hooks.PreToolUse[0].hooks[0].command;
+    const payload = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'make deploy' } };
+    const denied = await run('cursor', payload, {}, command);
+    expect(denied.code).toBe(0);
+    expect(JSON.parse(denied.stdout)).toMatchObject({
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
+    });
+    expect(seen).toEqual([{ tool_name: 'Bash', input: { command: 'make deploy' }, platform: 'cursor' }]);
+    await f.store.revoke(issued.bound.userId, issued.bound.id);
+    const outage = await run('cursor', payload, {}, command);
+    expect(JSON.parse(outage.stdout)).toMatchObject({
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' },
+    });
   });
   it.each(['Write', 'Edit', 'NotebookEdit'])('%s strips file bodies before TLS transport and audit', async tool => {
     const a = await install('claude_code', 'allow');

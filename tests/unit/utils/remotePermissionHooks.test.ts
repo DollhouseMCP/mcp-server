@@ -42,6 +42,13 @@ describe('remote hook owner provisioning and connection cooldown', () => {
     expect(managed.hooks[0].command).toContain(String.raw`'\''`);
     expect(JSON.stringify(parsed)).not.toContain(next.token);
     expect((await readHookProfile(run, 'claude_code'))?.mode).toBe('remote');
+    await installRemotePermissionHook('claude-code', profile(), { homeDir: home, highRiskOnly: false });
+    const reset = JSON.parse(await readFile(settings, 'utf8'));
+    expect(reset.hooks.PreToolUse).toHaveLength(2);
+    expect(reset.hooks.PreToolUse).toContainEqual({
+      matcher: 'Read', hooks: [{ type: 'command', command: 'user-owned-hook' }],
+    });
+    expect(reset.hooks.PreToolUse).not.toContainEqual(expect.objectContaining({ matcher: HOSTED_HIGH_RISK_MATCHER }));
   });
   it('makes native HTTP configuration an explicit credential-bearing private fragment with exact URL allowlist and block-on-failure', () => {
     const p = profile(), native = nativeClaudeHttpHookSettings(p, true);

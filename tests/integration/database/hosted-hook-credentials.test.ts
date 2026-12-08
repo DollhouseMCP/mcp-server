@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
-import { and, eq, sql } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { sessions } from '../../../src/database/schema/sessions.js';
 import { DatabaseConfirmationStore } from '../../../src/state/DatabaseConfirmationStore.js';
 import { PermissionLevel, type CliApprovalRecord } from '../../../src/handlers/mcp-aql/GatekeeperTypes.js';
@@ -13,7 +13,8 @@ import { hookCredentials, hookDecisions } from '../../../src/database/schema/hoo
 import { PostgresHookStore } from '../../../src/web-console/modules/hooks/PostgresHookStore.js';
 import { PostgresHookWindowStore } from '../../../src/web-console/modules/hooks/PostgresHookWindowStore.js';
 import { HookRateLimiter } from '../../../src/web-console/modules/hooks/HookRateLimiter.js';
-import { parseHookCredentialInput } from '../../../src/web-console/modules/hooks/HookTypes.js';
+import { createHookCredential, parseHookCredentialInput } from '../../../src/web-console/modules/hooks/HookTypes.js';
+import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 
 describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
   let available = false, a: string, b: string, store: PostgresHookStore;
@@ -32,9 +33,47 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
     a = await ensureTestUser(); b = await ensureTestUserB(); store = new PostgresHookStore(getTestAdminDb());
   });
   afterAll(async () => {
-    if (available) for (const id of owned) await getTestAdminDb().delete(hookCredentials).where(eq(hookCredentials.id, id));
+    if (available && owned.length) await getTestAdminDb().delete(hookCredentials).where(inArray(hookCredentials.id, owned));
     if (available) await Promise.all(ownedSessions.map(id => getTestAdminDb().delete(sessions).where(eq(sessions.sessionId, id))));
     await closeTestDb();
+  });
+  it('lists older active credentials ahead of a full inactive page and clears every owned inactive row under RLS', async () => {
+    if (!available) return;
+    const admin = getTestAdminDb(), ownerStore = new PostgresHookStore(getTestDb());
+    const input = parseHookCredentialInput({ hostPlatform: 'cursor' });
+    const now = Date.now();
+    const { credential: active, token } = createHookCredential(a, input, 1, new Date(now - 86_400_000));
+    const { credential: expired } = createHookCredential(a, input, 1, new Date(now - 31 * 86_400_000));
+    const revokedAt = new Date(now);
+    const revoked = Array.from({ length: 201 }, () => ({ ...createHookCredential(a, input, 1).credential, revokedAt }));
+    const foreign = { ...createHookCredential(b, input, 1).credential, revokedAt };
+    const rows = [active, expired, ...revoked, foreign];
+    owned.push(...rows.map(row => row.id));
+    await admin.insert(hookCredentials).values(rows);
+
+    const listed = await ownerStore.list(a);
+    expect(listed[0].id).toBe(active.id);
+    expect(listed).toHaveLength(201);
+    expect(listed.map(row => row.id)).not.toContain(foreign.id);
+    expect(await ownerStore.purgeInactive(a, foreign.id)).toBe('not_found');
+    expect(await ownerStore.purgeInactive(a, active.id)).toBe('active');
+
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    try {
+      expect(await ownerStore.purgeInactive(a, expired.id)).toBe('deleted');
+      expect(await ownerStore.clearInactive(a)).toBe(revoked.length);
+      expect(audit.mock.calls.map(([event]) => event)).toEqual([
+        expect.objectContaining({ type: 'OPERATION_COMPLETED', severity: 'LOW', additionalData: { userId: a, id: expired.id } }),
+        expect.objectContaining({ type: 'OPERATION_COMPLETED', severity: 'LOW', additionalData: { userId: a, count: revoked.length } }),
+      ]);
+      expect(JSON.stringify(audit.mock.calls)).not.toContain(token);
+    } finally {
+      audit.mockRestore();
+    }
+    expect((await ownerStore.list(a)).map(row => row.id)).toEqual([active.id]);
+    expect((await ownerStore.list(b)).map(row => row.id)).toContain(foreign.id);
+    expect(await ownerStore.purgeInactive(a, expired.id)).toBe('not_found');
+    expect(await store.verify('Bearer ' + token)).not.toBeNull();
   });
   it('stores hashes only, enforces tenant RLS and composite tenant foreign keys', async () => {
     if (!available) return;
