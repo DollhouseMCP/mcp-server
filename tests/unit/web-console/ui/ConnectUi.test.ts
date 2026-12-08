@@ -4,7 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@je
 import { JSDOM } from 'jsdom';
 
 const get = jest.fn<(...args: any[]) => Promise<any>>();
-jest.unstable_mockModule('../../../../src/web-console/ui/api', () => ({ get }));
+jest.unstable_mockModule('../../../../src/web-console/ui/api', () => ({ get, post: jest.fn() }));
 
 let dom: JSDOM;
 let connect: typeof import('../../../../src/web-console/ui/connect');
