@@ -10,6 +10,7 @@ import {
   type PlanCatalog,
   type Snapshot,
 } from '../../../src/billing/model.js';
+import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../src/billing/BillingConfig.js';
 import { EntitlementReader, type EntitlementStore } from '../../../src/billing/EntitlementReader.js';
 import { EntitlementEnforcer } from '../../../src/billing/EntitlementEnforcer.js';
 import { EntitlementElementWriteAdmission } from '../../../src/billing/EntitlementElementWriteAdmission.js';
@@ -34,7 +35,7 @@ const CATALOG: PlanCatalog = {
 };
 
 function enforcerFor(snapshot: Snapshot | null, options: { outage?: boolean } = {}) {
-  const digest = catalogDigest(CATALOG);
+  const digest = snapshot?.policyDigest ?? catalogDigest(CATALOG);
   const store: EntitlementStore = {
     policyDigest: digest,
     version: jest.fn<EntitlementStore['version']>().mockImplementation(async () => {
@@ -80,6 +81,32 @@ function fakeTransaction(
 const WRITE = { userId: USER, elementType: 'skills', elementName: 'quota skill', byteSize: 500 };
 
 describe('EntitlementElementWriteAdmission', () => {
+  it.each([
+    { tier: 'free', bytes: 50 * 1024 ** 2, elementCount: 5_001 },
+    { tier: 'pro', bytes: 1024 ** 3, elementCount: 100_001 },
+    { tier: 'team', bytes: 10 * 1024 ** 3, elementCount: 1_000_001 },
+    { tier: 'business', bytes: 10 * 1024 ** 3, elementCount: 1_000_001 },
+  ] as const)('admits $tier writes by storage bytes at any element count', async ({ tier, bytes, elementCount }) => {
+    const grants = tier === 'free' ? [] : [{ ...PRO_GRANT, tier }];
+    const snapshot = deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, grants, [], NOW);
+    const prepared = await new EntitlementElementWriteAdmission(enforcerFor(snapshot)).prepare(USER);
+    const storageBytes = bytes - WRITE.byteSize;
+
+    await expect(prepared!.admit(fakeTransaction([], {
+      usage: { elementCount, storageBytes },
+      existing: null,
+    }), WRITE)).resolves.toBeUndefined();
+
+    await expect(prepared!.admit(fakeTransaction([], {
+      usage: { elementCount, storageBytes: storageBytes + 1 },
+      existing: null,
+    }), WRITE)).rejects.toMatchObject({
+      decision: { status: 402, payload: {
+        error: { code: 'ENTITLEMENT_LIMIT_EXCEEDED', resource: 'storage_bytes', limit: bytes, current: storageBytes + 1 },
+      } },
+    });
+  });
+
   it('is unmetered (null) when billing is disabled or the principal is local', async () => {
     const disabled = new EntitlementEnforcer({ reader: { read: jest.fn() as never }, billingEnabled: false });
     expect(await new EntitlementElementWriteAdmission(disabled).prepare(USER)).toBeNull();

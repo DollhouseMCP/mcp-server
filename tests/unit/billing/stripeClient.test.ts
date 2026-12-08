@@ -377,6 +377,28 @@ describe('StripeClient', () => {
 });
 
 describe('BillingConfig', () => {
+  it('applies published portfolio quotas to a legacy catalog and accepts custom Enterprise limits', () => {
+    const catalog = structuredClone(DEFAULT_BILLING_PLAN_CATALOG);
+    for (const tier of ['free', 'pro', 'team', 'business'] as const) {
+      catalog.tiers[tier].maxElements = 50;
+      catalog.tiers[tier].maxStorageBytes = 100;
+      catalog.tiers[tier].maxSessions = 75;
+    }
+    catalog.tiers.enterprise.maxElements = 250_000;
+    catalog.tiers.enterprise.maxStorageBytes = 2 * 1024 ** 4;
+    catalog.tiers.enterprise.retentionDays = 365;
+
+    const resolved = parsePlanCatalogFromJson(JSON.stringify(catalog));
+
+    for (const tier of ['free', 'pro', 'team', 'business'] as const) {
+      expect(resolved.tiers[tier]).toEqual({
+        ...DEFAULT_BILLING_PLAN_CATALOG.tiers[tier],
+        maxSessions: 75,
+      });
+    }
+    expect(resolved.tiers.enterprise).toEqual(catalog.tiers.enterprise);
+  });
+
   it('validates DEFAULT_BILLING_PLAN_CATALOG against canonical tier limits and parses price maps and subscriptions', () => {
     expect(catalogDigest(DEFAULT_BILLING_PLAN_CATALOG)).toMatch(/^[a-f0-9]{64}$/);
     expect(parsePlanCatalogFromJson(undefined)).toBe(DEFAULT_BILLING_PLAN_CATALOG);
@@ -384,35 +406,35 @@ describe('BillingConfig', () => {
       currency: 'usd',
       tiers: {
         free: {
-          maxElements: 50,
+          maxElements: null,
           maxStorageBytes: 50 * 1024 * 1024,
           maxSessions: 2,
           retentionDays: 7,
           supervisionCreditsMonthly: 0,
         },
         pro: {
-          maxElements: 500,
+          maxElements: null,
           maxStorageBytes: 1024 * 1024 * 1024,
           maxSessions: 5,
           retentionDays: 30,
           supervisionCreditsMonthly: 0,
         },
         team: {
-          maxElements: 2_500,
+          maxElements: null,
           maxStorageBytes: 10 * 1024 * 1024 * 1024,
           maxSessions: 10,
           retentionDays: 30,
           supervisionCreditsMonthly: 3_000,
         },
         business: {
-          maxElements: 10_000,
-          maxStorageBytes: 50 * 1024 * 1024 * 1024,
+          maxElements: null,
+          maxStorageBytes: 10 * 1024 * 1024 * 1024,
           maxSessions: 25,
           retentionDays: 90,
           supervisionCreditsMonthly: 5_000,
         },
         enterprise: {
-          maxElements: 100_000,
+          maxElements: null,
           maxStorageBytes: 500 * 1024 * 1024 * 1024,
           maxSessions: 1_000,
           retentionDays: 90,

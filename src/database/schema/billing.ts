@@ -73,7 +73,7 @@ export const entitlements = pgTable('entitlements', {
   userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
   orgId: uuid('org_id').references(() => organizations.id, { onDelete: 'cascade' }),
   effectiveTier: text('effective_tier').notNull(),
-  maxElements: integer('max_elements').notNull(),
+  maxElements: integer('max_elements'),
   maxStorageBytes: bigint('max_storage_bytes', { mode: 'number' }).notNull(),
   maxSessions: integer('max_sessions').notNull(),
   retentionDays: integer('retention_days').notNull(),

@@ -6,7 +6,9 @@ export type Module = typeof MODULES[number];
 export type Tier = typeof TIERS[number];
 export type Principal = { userId: string; orgId?: never } | { orgId: string; userId?: never };
 export interface Limits {
-  maxElements: number; maxStorageBytes: number; maxSessions: number;
+  /** Null means portfolio writes are limited by storage bytes alone. */
+  maxElements: number | null;
+  maxStorageBytes: number; maxSessions: number;
   retentionDays: number; supervisionCreditsMonthly: number;
 }
 export interface PlanCatalog { currency: string; tiers: Record<Tier, Limits> }
@@ -74,7 +76,11 @@ export function catalogDigest(catalog: PlanCatalog): string {
     const values = ['maxElements', 'maxStorageBytes', 'maxSessions', 'retentionDays', 'supervisionCreditsMonthly'] as const;
     return [tier, ...values.map(key => {
       const value = limits?.[key];
-      if (!Number.isSafeInteger(value) || value < 0 || value > (key === 'maxStorageBytes' ? Number.MAX_SAFE_INTEGER : 2_147_483_647)) throw new Error('Invalid billing limits');
+      if (value === null && key === 'maxElements') return null;
+      const max = key === 'maxStorageBytes' ? Number.MAX_SAFE_INTEGER : 2_147_483_647;
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) {
+        throw new Error('Invalid billing limits');
+      }
       return value;
     })];
   });
