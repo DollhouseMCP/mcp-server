@@ -43,6 +43,12 @@ function settle() {
   return new Promise(resolve => setTimeout(resolve, 0));
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(accept => { resolve = accept; });
+  return { promise, resolve };
+}
+
 describe('Connect Local Hooks private owner workflow', () => {
   it('generates a token-free one-command installer and refuses another origin or plaintext remote target', () => {
     const command = ui.hookInstallerCommand(profile, 'claude_code', 'https://hooks.example.test');
@@ -272,7 +278,7 @@ describe('Connect Local Hooks private owner workflow', () => {
     expect(root.querySelector('[data-hook-error]')?.textContent).toContain('Failed to fetch');
 
     const revokedAt = '2026-01-02';
-    const refreshed = Promise.withResolvers<{ status: number; body: { installations: unknown[] } }>();
+    const refreshed = deferred<{ status: number; body: { installations: unknown[] } }>();
     get.mockReturnValueOnce(refreshed.promise);
     del.mockResolvedValueOnce({ status: 204 });
     root.querySelector<HTMLButtonElement>('[data-hook-action="revoke"]')!.click();
