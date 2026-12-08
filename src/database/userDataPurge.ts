@@ -1,4 +1,5 @@
 import { hookCredentials } from './schema/hookCredentials.js';
+import { hookDeviceAuthorizations } from './schema/hookDeviceAuthorizations.js';
 import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import {
   accountAllowlistEntries,
@@ -92,6 +93,7 @@ export async function purgeUserScopedData(
   await tx.delete(dangerZoneBlocks).where(eq(dangerZoneBlocks.userId, userId));
   await tx.delete(dangerZoneBlockEvidence).where(eq(dangerZoneBlockEvidence.userId, userId));
   await tx.delete(hookCredentials).where(eq(hookCredentials.userId, userId));
+  await tx.delete(hookDeviceAuthorizations).where(eq(hookDeviceAuthorizations.userId, userId));
   await tx.delete(sessions).where(eq(sessions.userId, userId));
   await tx.delete(userSettings).where(eq(userSettings.userId, userId));
   // elements last: cascades element_tags, element_relationships, memory_entries,
@@ -122,6 +124,7 @@ export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
   'danger_zone_blocks',
   'danger_zone_block_evidence',
   'hook_credentials',
+  'hook_device_authorizations',
   'sessions',
   'user_settings',
   'elements',

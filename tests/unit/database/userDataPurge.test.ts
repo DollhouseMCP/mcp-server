@@ -20,6 +20,7 @@ import {
   dangerZoneBlocks,
   dangerZoneBlockEvidence,
   elements,
+  hookDeviceAuthorizations,
   integrationProviderDescriptors,
   portfolioSyncJobs,
   runtimeSessionPresence,
@@ -177,12 +178,14 @@ describe('purgeUserScopedData', () => {
       sessionActivityEvents, portfolioSyncJobs, userIntegrations, userOauthTokens,
       integrationProviderDescriptors, securityInvalidationEvents, runtimeSessionPresence,
       sessionActivationEvents, approvalAuditEvents, consoleLoginTransactions, consoleSessions,
-      sessions, userSettings, elements, dangerZoneBlocks, dangerZoneBlockEvidence,
+      hookDeviceAuthorizations, sessions, userSettings, elements, dangerZoneBlocks, dangerZoneBlockEvidence,
     ]) {
       expect(tables).toContain(table);
     }
     // Scope: each purge targets exactly this user.
     expect(deletes.find(d => d.table === elements)?.predicate).toEqual(eq(elements.userId, USER_ID));
+    expect(deletes.find(d => d.table === hookDeviceAuthorizations)?.predicate)
+      .toEqual(eq(hookDeviceAuthorizations.userId, USER_ID));
     expect(deletes.find(d => d.table === integrationProviderDescriptors)?.predicate)
       .toEqual(eq(integrationProviderDescriptors.ownerUserId, USER_ID));
     // Ordering: RESTRICT dependency.
