@@ -1,6 +1,6 @@
 import { get, post, patch, del } from './api.js';
 import { escapeHtml } from './ui-utils.js';
-import { hookApprovalMarkup, initHookDeviceApproval } from './hook-device.js';
+import { hookApprovalMarkup, hookPairingFormMarkup, initHookDeviceApproval } from './hook-device.js';
 
 const HOSTS = ['claude_code', 'codex', 'cursor', 'vscode', 'gemini', 'windsurf', 'antigravity'];
 const HOST_LABELS = {
@@ -58,7 +58,6 @@ function buildCreateFormMarkup() {
         </label>
         <button class="btn btn-primary" type="submit" aria-describedby="connect-hooks-setup-note">Generate Setup Token &amp; Command</button>
       </div>
-      <p class="connect-hooks-hint" id="connect-hooks-setup-note">Use a one-time token for manual installation on a headless or managed device.</p>
       <div class="connect-hooks-advanced-fields">
         <div class="connect-hooks-grid">
           <label class="connect-hooks-field">
@@ -172,7 +171,7 @@ function shellQuote(value) {
 }
 
 export function hookSetupCommand(origin) {
-  const command = 'npx -y @dollhousemcp/hooks setup';
+  const command = 'npx @dollhousemcp/hooks';
   return origin === 'https://mcp.dollhousemcp.com' ? command : command + ' --endpoint ' + shellQuote(origin);
 }
 
@@ -189,25 +188,20 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       <p class="connect-status-note">Guard local shell commands and file edits in your AI coding tool using your hosted DollhouseMCP rules — free and unlimited on every plan.</p>
     </div>
     ${hookApprovalMarkup()}
-    <div class="connect-hooks-quickstart">
-      <ol class="connect-hooks-steps" aria-label="Local Hooks quick start">
-        <li>
-          <strong>Run this command in your terminal.</strong>
-          <div class="connect-hooks-token-row" data-hook-setup-command></div>
-          <small class="connect-hooks-hint">Or install once with <code>npm i -g @dollhousemcp/hooks</code>.</small>
-        </li>
-        <li><strong>Approve in your browser when it opens.</strong> The CLI configures your selected AI coding tools.</li>
-      </ol>
-    </div>
+    <section class="connect-hooks-quickstart" aria-labelledby="hook-quickstart-heading">
+      <h4 id="hook-quickstart-heading">Step 1 — Quick setup (recommended)</h4>
+      <p class="connect-hooks-step-description">Run this in your terminal on the computer where you use Claude Code, Codex, Cursor, VS Code, or Gemini CLI. It detects your AI tools, prints a one-time pairing code, and opens this page automatically. Approve the request in your browser to finish normal setup.</p>
+      <div class="connect-hooks-token-row" data-hook-setup-command></div>
+    </section>
+    <section class="connect-hooks-pairing" aria-labelledby="hook-pairing-heading">
+      <h4 id="hook-pairing-heading">Step 2 — Enter a pairing code manually (optional)</h4>
+      <p class="connect-hooks-step-description" id="hook-pairing-help">Only needed if you ran <code>npx @dollhousemcp/hooks</code> over SSH or on another computer and your browser didn’t open automatically. If the browser opened on its own, skip this step.</p>
+      ${hookPairingFormMarkup()}
+    </section>
     <p class="connect-hooks-error" data-hook-error role="status"></p>
-    <details class="connect-hooks-advanced">
-      <summary>Advanced / Manual Setup</summary>
-      ${buildCreateFormMarkup()}
-      <div class="connect-hooks-secret" data-hook-secret hidden aria-live="polite"></div>
-    </details>
     <div class="connect-hooks-subsection">
       <div class="connect-hooks-row-head">
-        <h4>Authorized installations</h4>
+        <h4>Connected devices and hook installations</h4>
         <button class="btn btn-ghost" data-hook-refresh type="button">Refresh installations and decisions</button>
       </div>
       <div class="connect-hooks-list" data-hook-installations></div>
@@ -224,7 +218,15 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
     <div class="connect-hooks-subsection">
       <h4>Recent decisions (redacted)</h4>
       <div class="connect-hooks-decisions" data-hook-decisions></div>
-    </div>`;
+    </div>
+    <details class="connect-hooks-advanced">
+      <summary>
+        Step 3 — Advanced: Manual token setup
+        <span class="connect-hooks-hint" id="connect-hooks-setup-note">Only needed for headless CI, containers, or editing tool config files by hand. Most users should use Step 1 instead.</span>
+      </summary>
+      ${buildCreateFormMarkup()}
+      <div class="connect-hooks-secret" data-hook-secret hidden aria-live="polite"></div>
+    </details>`;
   const form = root.querySelector('[data-hook-create]');
   const baselineToggle = form.querySelector('input[name="baseline"]');
   const baselineTypeInput = form.querySelector('select[name="baselineType"]');
