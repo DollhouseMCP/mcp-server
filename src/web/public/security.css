@@ -246,7 +246,7 @@
 
 .sec-btn--primary {
   background: var(--signal, #1e40af);
-  color: #ffffff;
+  color: var(--on-signal);
   border-color: var(--signal, #1e40af);
 }
 

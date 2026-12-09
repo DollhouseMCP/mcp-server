@@ -35,7 +35,7 @@
 .log-controls input {
   background: var(--paper-strong);
   color: var(--ink-900);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-line);
   border-radius: var(--radius-sm);
   padding: 4px 8px;
   font-family: var(--font-mono);
@@ -85,8 +85,8 @@
   background: #888;
 }
 
-.log-status-dot.connected { background: #22c55e; }
-.log-status-dot.disconnected { background: #ef4444; }
+.log-status-dot.connected { background: var(--success-ink); }
+.log-status-dot.disconnected { background: var(--danger-ink); }
 .log-status-dot.reconnecting { background: #f59e0b; animation: pulse-dot 1s infinite; }
 
 @keyframes pulse-dot {
@@ -108,13 +108,13 @@
 
 .log-action-btn:hover {
   background: var(--signal-2);
-  color: #fff;
+  color: var(--on-signal);
   border-color: var(--signal-2);
 }
 
 .log-action-btn.active {
   background: var(--signal);
-  color: #fff;
+  color: var(--on-signal);
   border-color: var(--signal);
 }
 
@@ -170,7 +170,7 @@
   width: 14px;
   height: 14px;
   flex-shrink: 0;
-  border: 1.5px solid var(--line);
+  border: 1.5px solid var(--control-line);
   border-radius: 3px;
   display: inline-flex;
   align-items: center;
@@ -191,7 +191,7 @@
   content: '';
   width: 5px;
   height: 8px;
-  border: solid #fff;
+  border: solid var(--on-signal);
   border-width: 0 2px 2px 0;
   transform: rotate(45deg) translate(-1px, -1px);
 }
@@ -217,9 +217,10 @@
 }
 
 .log-level.debug { color: var(--ink-500); background: transparent; }
-.log-level.info  { color: #2563eb; background: rgba(59, 130, 246, 0.1); } /* NOSONAR — contrast computed against page bg, not rgba tint */
-.log-level.warn  { color: #b45309; background: rgba(245, 158, 11, 0.1); } /* NOSONAR */
-.log-level.error { color: #dc2626; background: rgba(239, 68, 68, 0.1); } /* NOSONAR */
+.log-level.info  { color: var(--signal); background: rgba(59, 130, 246, 0.1); }
+.log-level.warn  { color: var(--accent-ink); background: rgba(245, 158, 11, 0.1); }
+.log-level.error,
+.log-level.fatal { color: var(--danger-ink); background: rgba(239, 68, 68, 0.1); }
 
 .log-category {
   color: var(--ink-500);
@@ -229,7 +230,7 @@
 }
 
 .log-source {
-  color: var(--violet);
+  color: var(--violet-ink);
   font-size: 11px;
   flex-shrink: 0;
   max-width: 150px;
@@ -244,8 +245,9 @@
   flex: 1;
 }
 
-.log-entry.level-error .log-message { color: #ef4444; }
-.log-entry.level-warn .log-message { color: #f59e0b; }
+.log-entry.level-error .log-message,
+.log-entry.level-fatal .log-message { color: var(--danger-ink); }
+.log-entry.level-warn .log-message { color: var(--accent-ink); }
 
 /* ── Correlation ID badge (per-row) ───────────────────────────── */
 .log-corr-badge {
@@ -451,7 +453,7 @@
   bottom: 16px;
   right: 24px;
   background: var(--signal);
-  color: #fff;
+  color: var(--on-signal);
   border: none;
   border-radius: 20px;
   padding: 6px 16px;
