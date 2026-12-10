@@ -275,8 +275,16 @@ describe('PortfolioImportUi', () => {
     expect(dialog().textContent).not.toContain(UNTRUSTED);
   });
 
-  it('invalidates preview when the source changes and displays a bounded list of local issue paths', async () => {
-    const { importCalls } = routeFixture(true, () => Response.json(importReport(1)));
+  it('maps rejected chunk indexes to local paths and caps the combined text-only issue list', async () => {
+    const { importCalls } = routeFixture(true, body => {
+      if (!body.items) return Response.json(importReport(1));
+      const report = importReport(body.items.length);
+      return Response.json({ ...report, items: [
+        { index: 2, outcome: 'invalid', reason: 'security_content_rejected' },
+        { index: 0, outcome: 'invalid', reason: 'missing_content' },
+        { index: 1, outcome: 'created' },
+      ] });
+    });
     await initPortfolio(doc.querySelector(PORTFOLIO), await loadConsoleMetadata());
     trigger();
     selectBundle(1);
@@ -284,29 +292,47 @@ describe('PortfolioImportUi', () => {
     await settle();
     expect(commit().disabled).toBe(false);
 
-    const valid = { webkitRelativePath: 'portfolio/skills/valid.md', text: () => Promise.resolve('---\nname: Example\n---\n') };
-    const unreadable = { webkitRelativePath: `portfolio/personas/${UNTRUSTED}.md`, text: () => Promise.resolve('Missing frontmatter') };
-    const oversized = Array.from({ length: 11 }, (_, index) => ({
+    const payload = '<img src=x onerror=alert(1)>';
+    const read = () => Promise.resolve('---\nname: Example\n---\nGuide.');
+    const paths = ['skills/missing.md', 'skills/valid.md', `skills/${payload}.md`];
+    const sendable = paths.map(path => ({ webkitRelativePath: `portfolio/${path}`, text: read }));
+    const unreadable = { webkitRelativePath: 'portfolio/personas/unreadable.md', text: () => Promise.resolve('Missing frontmatter') };
+    const oversized = Array.from({ length: 19 }, (_, index) => ({
       webkitRelativePath: `portfolio/personas/large-${index}.md`, size: 2_000_000, text: jest.fn<() => Promise<string>>(),
     }));
-    selectFolder([valid, unreadable, ...oversized]);
-    expect(dialog().textContent).toContain('Selected folder: portfolio (13 files)');
-    expect(dialog().textContent).not.toContain('Selected export:');
+    const setText = jest.spyOn(dom.window.Node.prototype, 'textContent', 'set');
+    selectFolder([...sendable, unreadable, ...oversized]);
+    expect(dialog().textContent).toContain('Selected folder: portfolio (23 files)');
     expect(dialog().querySelector('h3')).toBeNull();
     expect(commit().disabled).toBe(true);
     expect(importCalls()).toHaveLength(1);
     previewButton().click();
     await settle();
 
-    const issues = dialog().querySelectorAll('[aria-label="Local files with import issues"] li');
-    expect(issues).toHaveLength(11);
-    expect(issues[0].textContent).toBe(`personas/${UNTRUSTED}.md`);
-    expect(issues[1].textContent).toBe('personas/large-0.md');
-    expect(issues[10].textContent).toBe('and 2 more');
-    expect(dialog().querySelector('img, [style], [onclick]')).toBeNull();
-    const body = String(importCalls()[1].body);
-    expect(body).not.toContain('personas/');
-    expect(body).not.toContain(UNTRUSTED);
+    const rows = dialog().querySelectorAll('[aria-label="Local files with import issues"] li');
+    expect(rows).toHaveLength(21);
+    expect(rows[0].textContent).toBe('personas/unreadable.md — unreadable or unparseable');
+    expect(rows[1].textContent).toBe('personas/large-0.md — over upload limits');
+    expect(rows[20].textContent).toBe('and 2 more');
+    expect(dialog().textContent).toContain('19 over upload limits');
+    expect(dialog().textContent).toContain('1 missing content');
+    expect(dialog().textContent).toContain('1 blocked by security scan');
     expect(commit().disabled).toBe(false);
+
+    selectFolder([...sendable, unreadable, oversized[0]]);
+    previewButton().click();
+    await settle();
+    const details = [...dialog().querySelectorAll('.portfolio-import-issue-paths li')].map(row => row.textContent);
+    expect(details).toContain('skills/missing.md — missing content');
+    expect(details).toContain(`skills/${payload}.md — blocked by security scan`);
+    expect(setText).toHaveBeenCalledWith(`skills/${payload}.md — blocked by security scan`);
+    expect(dialog().querySelector('img, [style], [onclick], [onerror]')).toBeNull();
+    commit().click();
+    await settle();
+    for (const { body } of importCalls().slice(1)) {
+      for (const path of paths) expect(String(body)).not.toContain(path);
+      expect(String(body)).not.toContain('personas/');
+      expect(String(body)).not.toContain(payload);
+    }
   });
 });

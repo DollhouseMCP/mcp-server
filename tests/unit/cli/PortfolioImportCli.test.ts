@@ -159,6 +159,23 @@ describe('dollhouse-portfolio import', () => {
     expect(JSON.stringify(deps.write.mock.calls)).not.toContain(SESSION);
   });
 
+  it('groups server rejection reasons without printing unrecognized reasons or source filenames', async () => {
+    const deps = dependencies();
+    await writeFile(bundle, JSON.stringify(exportBundle(4, PRIVATE)));
+    deps.fetcher.mockResolvedValueOnce(Response.json({
+      ...importReport(4),
+      items: ['missing_content', 'security_content_rejected', 'missing_content', PRIVATE]
+        .map((reason, index) => ({ index, outcome: 'invalid', reason })),
+    }));
+    expect(await runPortfolioCli([...BASE, '--bundle', bundle, '--commit'], deps)).toBe(1);
+    expect(deps.write).toHaveBeenCalledWith(
+      'Validation issues: 2 missing content, 1 blocked by security scan, 1 invalid definition',
+    );
+    const output = JSON.stringify(deps.write.mock.calls);
+    expect(output).not.toContain(PRIVATE);
+    expect(output).not.toContain(bundle);
+  });
+
   it('stops after two Retry-After waits and retains one idempotency key for the chunk', async () => {
     const deps = dependencies();
     deps.fetcher.mockImplementation(() => Promise.resolve(

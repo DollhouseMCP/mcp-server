@@ -74,7 +74,7 @@ describe('MemoryElementValidator', () => {
     }));
     const result = await validator.validateEdit({metadata: {name: 'Fixture'}}, {entries: [{content: 'Raw \uFEFF entry'}]});
     expect(result.isValid).toBe(false);
-    expect(result.issues).toContainEqual({path: 'entries[0].content', message: 'Invisible entry character'});
+    expect(result.issues).toContainEqual({path: 'entries[0].content', message: 'Invisible entry character', reason: 'security_content_rejected'});
     expect(mockValidationService.validateContent).toHaveBeenCalledWith('Raw \uFEFF entry', {
       maxLength: MEMORY_CONSTANTS.MAX_ENTRY_SIZE, contentContext: 'memory',
     });

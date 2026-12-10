@@ -169,7 +169,7 @@ export class SecureYamlParser {
 
     // 1. Size validation
     if (input.length > maxContentSize) {
-      throw markContentRejection(new SecurityError('Content exceeds maximum allowed size', 'medium'));
+      throw markContentRejection(new SecurityError('Content exceeds maximum allowed size', 'medium'), 'metadata', 'content_too_large');
     }
 
     // 2. Extract frontmatter boundaries
@@ -188,7 +188,7 @@ export class SecureYamlParser {
 
     // 3. Validate YAML size
     if (yamlContent.length > maxYamlSize) {
-      throw markContentRejection(new SecurityError('YAML frontmatter exceeds maximum allowed size', 'medium'));
+      throw markContentRejection(new SecurityError('YAML frontmatter exceeds maximum allowed size', 'medium'), 'metadata', 'metadata_too_large');
     }
 
     // 4. Pre-parse security validation
@@ -492,7 +492,7 @@ export class SecureYamlParser {
 
     // Size validation
     if (yamlContent.length > options.maxSize) {
-      throw markContentRejection(new SecurityError('YAML content exceeds maximum allowed size', 'medium'));
+      throw markContentRejection(new SecurityError('YAML content exceeds maximum allowed size', 'medium'), 'metadata', 'content_too_large');
     }
 
     // Fix #908: YAML bomb detection — previously skipped, allowing bomb payloads

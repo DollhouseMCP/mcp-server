@@ -1080,7 +1080,8 @@ export class MCPAQLHandler {
 
   private requestFailure(cause: unknown, message: string, startTime: number): OperationFailure {
     const failure = this.failure(message, startTime);
-    return cause instanceof ElementRequestValidationError ? {...failure, code: cause.code, issues: cause.issues} : failure;
+    if (!(cause instanceof ElementRequestValidationError)) return failure;
+    return {...failure, code: cause.code, issues: cause.issues.map(({path, message}) => ({path, message}))};
   }
 
   private invalidInputFailure(input: unknown, startTime: number): OperationFailure {

@@ -3,7 +3,7 @@ import {
   chunkPortfolio, classifyPortfolioFile, parsePortfolioBundle, PORTFOLIO_IMPORT_PATH, readPortfolioFolder,
 } from './portfolio-import-source.js';
 import {
-  importIssueMessages, outcomeText, projectedQuotaWarning, quotaText, runPortfolioImport,
+  importIssueMessages, outcomeText, projectedQuotaWarning, quotaText, runPortfolioImport, validationIssueText,
 } from './portfolio-import-runner.js';
 
 const POLICIES = {
@@ -11,7 +11,7 @@ const POLICIES = {
   overwrite: ['Overwrite existing', 'Replace matching elements in your hosted portfolio.'],
   rename: ['Keep both', 'Import matching elements as copies with new names.'],
 };
-const ISSUE_PATH_LIMIT = 10;
+const ISSUE_PATH_LIMIT = 20;
 const CHOOSE_SOURCE = 'Choose a source to preview your import.';
 
 function element(doc, tag, text = '') {
@@ -102,14 +102,16 @@ function addBreakdown(section, byType) {
 }
 
 function addIssuePaths(section, issues) {
-  const paths = [...new Set(issues.flatMap(issue => issue.path ? [issue.path] : []))];
-  if (!paths.length) return;
+  const files = issues.filter(issue => issue.path);
+  if (!files.length) return;
   const doc = section.ownerDocument;
   const list = element(doc, 'ul');
   list.className = 'portfolio-import-issue-paths';
   list.setAttribute('aria-label', 'Local files with import issues');
-  for (const path of paths.slice(0, ISSUE_PATH_LIMIT)) list.append(element(doc, 'li', path));
-  const remaining = paths.length - ISSUE_PATH_LIMIT;
+  for (const { path, label } of files.slice(0, ISSUE_PATH_LIMIT)) {
+    list.append(element(doc, 'li', `${path} — ${label}`));
+  }
+  const remaining = files.length - ISSUE_PATH_LIMIT;
   if (remaining > 0) list.append(element(doc, 'li', `and ${remaining.toLocaleString()} more`));
   section.append(list);
 }
@@ -132,7 +134,8 @@ function renderSummary(section, summary, mode, plan) {
     section.append(element(doc, 'p', 'Each chunk is previewed against your current portfolio. The final counts may change as earlier chunks use quota or add matching names.'));
   }
   for (const note of importIssueMessages(summary)) section.append(element(doc, 'p', note));
-  addIssuePaths(section, plan.issues);
+  if (summary.totals.invalid) section.append(element(doc, 'p', validationIssueText(summary)));
+  addIssuePaths(section, summary.issues);
 }
 
 function summaryStatus(summary, mode, totalChunks) {

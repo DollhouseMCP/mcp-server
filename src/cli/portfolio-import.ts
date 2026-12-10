@@ -16,7 +16,7 @@ import {
   PORTFOLIO_IMPORT_PATH, PORTFOLIO_TYPES, readPortfolioFolder,
 } from '../web-console/ui/portfolio-import-source.js';
 import {
-  importIssueMessages, type ImportTransport, outcomeText, projectedQuotaWarning, quotaText, runPortfolioImport,
+  importIssueMessages, type ImportTransport, outcomeText, projectedQuotaWarning, quotaText, runPortfolioImport, validationIssueText,
 } from '../web-console/ui/portfolio-import-runner.js';
 
 export const PORTFOLIO_USAGE = `Usage
@@ -197,6 +197,7 @@ function reportImport(
 ): number {
   reportCounts(write, summary, commit);
   for (const note of importIssueMessages(summary)) write(note);
+  if (summary.totals.invalid) write(validationIssueText(summary));
   if (!commit && chunkCount > 1) reportChunkPreview(write, summary);
   if (summary.failure) write(summary.failure);
   if (!chunkCount) write('No elements are ready to send. Check your source directory or export.');

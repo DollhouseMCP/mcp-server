@@ -39,6 +39,45 @@ describe('portfolio import sources', () => {
     expect(JSON.parse(result.items[4].content)).toMatchObject({ entries: [{ content: 'Remember this' }] });
   });
 
+  it('retains bounded local validation history without mutating parsed entries', async () => {
+    const entry = Object.freeze({
+      id: 'mem_local', content: 'Remember this', timestamp: '2026-12-10T12:00:00Z',
+      trustLevel: 'VALIDATED', sanitizedContent: 'A prior sanitized copy',
+      sanitizedPatterns: [42, ...Array.from({ length: 51 }, (_, index) => `pattern-${index}`)],
+      metadata: Object.freeze({ note: 'Keep me', imported_local_validation: { prior_trust_level: 'FLAGGED' } }),
+    });
+    const record = { name: 'Local memory', entries: [entry, { content: 'Unchanged' }] };
+    const source = await readPortfolioFolder([local('memories/local.yaml', yaml.dump(record))], {
+      ...yaml, load: () => record,
+    });
+    expect(JSON.parse(source.items[0].content).entries).toEqual([
+      {
+        id: entry.id, content: entry.content, timestamp: entry.timestamp,
+        metadata: {
+          note: 'Keep me',
+          imported_local_validation: {
+            authoritative: false, prior_trust_level: 'VALIDATED', had_sanitized_content: true,
+            prior_sanitized_patterns: entry.sanitizedPatterns.slice(1, 51),
+            previous_provenance: entry.metadata.imported_local_validation,
+          },
+        },
+      },
+      { content: 'Unchanged' },
+    ]);
+    expect(source.items[0].content).not.toContain(entry.sanitizedContent);
+  });
+
+  it('converts numeric and boolean YAML tags while leaving malformed tags for validation', async () => {
+    const result = await readPortfolioFolder([
+      local('skills/review.yaml', "name: Review\ntags: [2026, true, '', {}, []]"),
+      local('memories/review.yaml', 'name: Review\ntags: [2026]\nentries: []'),
+    ], yaml);
+    expect(result.items[0]).toMatchObject({
+      tags: ['2026', 'true', '', {}, []], metadata: { tags: ['2026', 'true', '', {}, []] },
+    });
+    expect(JSON.parse(result.items[1].content)).toMatchObject({ metadata: { tags: ['2026'] } });
+  });
+
   it.each(['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'])(
     'skips backup directories and generated indexes under %s without reading them', async type => {
       const text = jest.fn<() => Promise<string>>();

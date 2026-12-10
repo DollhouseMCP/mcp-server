@@ -21,6 +21,7 @@ import type { TriggerValidationService } from './TriggerValidationService.js';
 import type { MetadataService } from '../MetadataService.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { ContentValidator, type ContentValidatorOptions } from '../../security/contentValidator.js';
+import type { ElementRequestIssue } from './ElementRequestValidationError.js';
 import { contentRejectionIssue, markContentRejection } from '../../security/contentRejection.js';
 import { InputNormalizer } from '../../security/InputNormalizer.js';
 import type {
@@ -67,7 +68,7 @@ export class GenericElementValidator implements ElementValidator {
   }
 
   /** Present-field rules shared by create and edit; required-create checks stay separate. */
-  protected validateTypeFields(_record: Record<string, unknown>, _errors: string[], _warnings: string[], _issues?: {path: string; message: string}[], _element?: Record<string, unknown>, _options?: ElementValidationOptions): void | Promise<void> {
+  protected validateTypeFields(_record: Record<string, unknown>, _errors: string[], _warnings: string[], _issues?: ElementRequestIssue[], _element?: Record<string, unknown>, _options?: ElementValidationOptions): void | Promise<void> {
     // Generic types have no additional present-field rules.
   }
 
@@ -100,7 +101,7 @@ export class GenericElementValidator implements ElementValidator {
   }
 
   protected async validateRequestTypeFields(
-    changes: Record<string, unknown>, errors: string[], warnings: string[], element?: Record<string, unknown>, issues: {path: string; message: string}[] = [], options?: ElementValidationOptions,
+    changes: Record<string, unknown>, errors: string[], warnings: string[], element?: Record<string, unknown>, issues: ElementRequestIssue[] = [], options?: ElementValidationOptions,
   ): Promise<void> {
     await visitSequentially(this.requestTypeVariants(changes).values(), async variant => {
       const effective = element
@@ -108,14 +109,14 @@ export class GenericElementValidator implements ElementValidator {
         : canonicalTypeFields(variant, this.typeFieldAliases);
       const typeErrors: string[] = [];
       const typeWarnings: string[] = [];
-      const typeIssues: {path: string; message: string}[] = [];
+      const typeIssues: ElementRequestIssue[] = [];
       try {
         await this.validateTypeFields(effective, typeErrors, typeWarnings, typeIssues, element, options);
       } catch (error) {
         const issue = contentRejectionIssue(error);
         if (!issue) throw error;
         typeErrors.push(issue.message);
-        typeIssues.push(issue);
+        typeIssues.push({...issue, reason: issue.reason ?? 'security_content_rejected'});
       }
       this.appendTypeIssues(changes, effective, typeErrors, typeIssues, errors, issues);
       warnings.push(...typeWarnings.filter(message => !warnings.includes(message)));
@@ -123,12 +124,12 @@ export class GenericElementValidator implements ElementValidator {
   }
 
   private appendTypeIssues(changes: Record<string, unknown>, effective: Record<string, unknown>, typeErrors: string[],
-    typeIssues: {path:string;message:string}[], errors: string[], issues: {path:string;message:string}[]): void {
+    typeIssues: ElementRequestIssue[], errors: string[], issues: ElementRequestIssue[]): void {
     for (const message of typeErrors) {
       if (!errors.includes(message)) errors.push(message);
       const issue = typeIssues.find(item => item.message === message) ?? {path:'metadata',message};
       for (const path of suppliedTypeIssuePaths(issue.path, changes, effective, this.typeFieldAliases)) {
-        if (!issues.some(existing => existing.path === path && existing.message === message)) issues.push({path,message});
+        if (!issues.some(existing => existing.path === path && existing.message === message)) issues.push({...issue, path});
       }
     }
   }
@@ -140,7 +141,7 @@ export class GenericElementValidator implements ElementValidator {
     } catch (error) {
       const issue = contentRejectionIssue(error);
       if (!issue) throw error;
-      throw markContentRejection(new Error(issue.message, {cause: error}), path);
+      throw markContentRejection(new Error(issue.message, {cause: error}), path, issue.reason);
     }
   }
 
@@ -149,7 +150,7 @@ export class GenericElementValidator implements ElementValidator {
     options?: ElementValidationOptions
   ): Promise<ValidationResult> {
     const errors: string[] = [];
-    const issues: {path: string; message: string}[] = [];
+    const issues: ElementRequestIssue[] = [];
     const warnings: string[] = [];
     const suggestions: string[] = [];
 
@@ -224,7 +225,7 @@ export class GenericElementValidator implements ElementValidator {
     options?: ElementValidationOptions
   ): Promise<ValidationResult> {
     const errors: string[] = [];
-    const issues: {path: string; message: string}[] = [];
+    const issues: ElementRequestIssue[] = [];
     const warnings: string[] = [];
 
     if (!element || typeof element !== 'object') {
@@ -324,7 +325,7 @@ export class GenericElementValidator implements ElementValidator {
     warnings.push(...result.warnings);
   }
 
-  private appendRequestResult(result: ValidationResult, path: string, errors: string[], warnings: string[], issues: {path: string; message: string}[]): void {
+  private appendRequestResult(result: ValidationResult, path: string, errors: string[], warnings: string[], issues: ElementRequestIssue[]): void {
     this.appendValidationResult(result, errors, warnings);
     if (!result.isValid) issues.push(...result.errors.map(message => ({path, message})));
   }
@@ -336,7 +337,7 @@ export class GenericElementValidator implements ElementValidator {
     warnings: string[],
     validateField: (content: unknown) => Promise<ValidationResult> =
       content => this.validateContentSecurity(content, options?.maxContentLength),
-    issues: {path: string; message: string}[] = []
+    issues: ElementRequestIssue[] = []
   ): Promise<void> {
     if (options?.skipContentValidation) return;
 
@@ -370,7 +371,7 @@ export class GenericElementValidator implements ElementValidator {
     changes: Record<string, unknown>,
     errors: string[],
     warnings: string[],
-    issues: {path: string; message: string}[],
+    issues: ElementRequestIssue[],
     element: Record<string, unknown>, options?: ElementValidationOptions
   ): Promise<void> {
     if (isChangedRequestName(element, changes.name)) {
@@ -768,7 +769,7 @@ export function collectGatekeeperAuthoringIssues(input: Record<string, unknown> 
 
 /** Scan every received string key and value, excluding synthetic array index keys. */
 export function validateRawRequestTextFields(record: Record<string, unknown>, type: ElementType, gatekeeperBaseline?: Record<string, unknown>): ValidationResult {
-  const issues: {path: string; message: string}[] = [];
+  const issues: ElementRequestIssue[] = [];
   const seen = new WeakSet<object>();
   const visit = (value: unknown, path: string): void => {
     if (typeof value === 'string') {
@@ -792,18 +793,18 @@ export function validateRawRequestTextFields(record: Record<string, unknown>, ty
   return {isValid: issues.length === 0, errors: issues.map(issue => issue.message), warnings: [], ...(issues.length ? {issues} : {})};
 }
 
-function rawTextIssues(value: string, path: string, type: ElementType): {path: string; message: string}[] {
+function rawTextIssues(value: string, path: string, type: ElementType): ElementRequestIssue[] {
   try {
     const result = ContentValidator.validateAndSanitize(value, {contentContext: requestContentContext(type)});
     // Keep accepted confusable normalization (Greek/fullwidth); invisible and threat evidence is refused.
     const threats = result.detectedPatterns?.filter(pattern => pattern !== 'Unicode: Confusable Unicode characters detected and normalized');
     if (!result.isValid && (threats === undefined || threats.length > 0)) {
-      return (threats ?? ['Invalid authored text']).map(message => ({path, message}));
+      return (threats ?? ['Invalid authored text']).map(message => ({path, message, reason: 'security_content_rejected'}));
     }
   } catch (cause) {
     const issue = contentRejectionIssue(cause);
     if (!issue) throw cause;
-    return [{...issue, path}];
+    return [{...issue, path, reason: issue.reason ?? 'security_content_rejected'}];
   }
   return [];
 }

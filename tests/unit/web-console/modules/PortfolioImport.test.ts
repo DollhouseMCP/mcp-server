@@ -30,6 +30,11 @@ import { InMemoryPortfolioElementStore } from '../../../../src/web-console/store
 import { InMemoryPortfolioSyncJobStore } from '../../../../src/web-console/stores/InMemoryPortfolioSyncJobStore.js';
 import { InMemoryUserIntegrationStore } from '../../../../src/web-console/stores/InMemoryUserIntegrationStore.js';
 import { CONSOLE_PORTFOLIO_ELEMENT_TYPES, type IPortfolioElementStore } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
+import { markContentRejection } from '../../../../src/security/contentRejection.js';
+import { importPortfolio } from '../../../../src/web-console/modules/portfolio/PortfolioImporter.js';
+import {
+  PortfolioElementRequestValidationError, PortfolioElementUnreadableError, PortfolioElementVersionConflictError,
+} from '../../../../src/web-console/stores/IPortfolioElementStore.js';
 import { sendExpressRequest } from '../../../helpers/sendExpressRequest.js';
 
 const USER = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
@@ -250,13 +255,16 @@ describe('portfolio import HTTP route', () => {
     expect(renamed).toMatchObject({ totals: { renamed: 1 }, items: [{ outcome: 'renamed', renamed_to: 'test-skill-import-2' }] });
   });
 
-  it.each(['maxElements', 'maxStorageBytes'] as const)('reports exhausted %s without persisting a refused item', async limit => {
+  it.each([
+    ['maxElements', 'max_elements_reached'],
+    ['maxStorageBytes', 'max_storage_reached'],
+  ] as const)('reports exhausted %s without persisting a refused item', async (limit, reason) => {
     const http = await fixture({ quota: async () => ({
       usage: { elementCount: 0, storageBytes: 0 }, maxElements: 10, maxStorageBytes: 1024,
       [limit]: 0,
     }) });
     const result = await (await http.post({ mode: 'commit', items: [item('alpha')] })).json();
-    expect(result).toMatchObject({ totals: { invalid: 1 }, items: [{ code: 'quota_exceeded', limit }] });
+    expect(result).toMatchObject({ totals: { invalid: 1 }, items: [{ code: 'quota_exceeded', limit, reason }] });
     expect((await http.store.listByUser(USER)).items).toHaveLength(0);
   });
 
@@ -348,6 +356,52 @@ describe('portfolio import HTTP route', () => {
       expect(await response.json()).toMatchObject({ totals: { created: 1, invalid: 0 } });
     },
   );
+
+  it('reports static reasons for invalid envelopes and definitions in one response', async () => {
+    const http = await fixture();
+    const named = item('private-fixture-name');
+    const invalid = [
+      [null, 'invalid_item', 'invalid_item_shape'],
+      [{ ...named, name: '../private-fixture-name' }, 'invalid_item', 'invalid_name'],
+      [{ ...named, display_name: 'x'.repeat(201) }, 'invalid_definition', 'invalid_name'],
+      [{ ...named, content: '' }, 'invalid_definition', 'missing_content'],
+      [{ ...named, content: 'x'.repeat(1_048_577) }, 'invalid_definition', 'content_too_large'],
+      [{ ...named, metadata: { description: 'x'.repeat(65_536) } }, 'invalid_definition', 'metadata_too_large'],
+      [{ ...named, metadata: [] }, 'invalid_item', 'invalid_metadata'],
+      [{ ...named, tags: [{}] }, 'invalid_item', 'invalid_tags'],
+      [{ ...named, tags: [''] }, 'invalid_definition', 'invalid_tags'],
+      [{ ...named, tags: Array(51).fill('tag') }, 'invalid_definition', 'too_many_tags'],
+      [{ ...named, content: '---\nname: another\n---\nbody' }, 'invalid_definition', 'invalid_frontmatter'],
+      [{ ...named, type: 'memories', content: 'entries: [broken' }, 'invalid_definition', 'invalid_memory_structure'],
+    ];
+    const response = await http.post({ items: invalid.map(([value]) => value) });
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(JSON.parse(body)).toMatchObject({
+      totals: { invalid: invalid.length },
+      items: invalid.map(([, code, reason], index) => ({ index, outcome: 'invalid', code, reason })),
+    });
+    expect(body).not.toContain(PRIVATE);
+    expect(body).not.toContain(named.name);
+  });
+
+  it.each([
+    [new PortfolioElementRequestValidationError([PRIVATE], [{ path: 'name', message: PRIVATE,
+      reason: 'name_changes_on_load' }]), 'invalid_definition', 'name_changes_on_load'],
+    [new PortfolioElementRequestValidationError([PRIVATE], [{ path: 'metadata', message: PRIVATE,
+      reason: PRIVATE as never }]), 'invalid_definition', 'invalid_definition'],
+    [markContentRejection(new Error(PRIVATE)), 'invalid_definition', 'security_content_rejected'],
+    [new PortfolioElementVersionConflictError(), 'conflict', 'invalid_definition'],
+    [new PortfolioElementUnreadableError(new Error(PRIVATE)), 'existing_definition_unreadable', 'invalid_definition'],
+  ])('maps store refusals to allowlisted reasons and keeps existing codes (%#)', async (error, code, reason) => {
+    const store = new InMemoryPortfolioElementStore();
+    jest.spyOn(store, 'create').mockRejectedValueOnce(error);
+    const response = await importPortfolio(store, USER, {
+      mode: 'commit', onConflict: 'skip', portable: false, items: [item('private-fixture-name')],
+    }, NOW, async () => null);
+    expect(response.body).toMatchObject({ items: [{ outcome: 'invalid', code, reason }] });
+    expect(JSON.stringify(response.body)).not.toContain(PRIVATE);
+  });
 
   it('continues after malformed YAML and unsafe identity errors and emits a metadata-only event', async () => {
     const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');

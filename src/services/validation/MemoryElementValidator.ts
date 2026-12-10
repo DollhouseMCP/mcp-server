@@ -18,6 +18,7 @@ import { TriggerValidationService } from './TriggerValidationService.js';
 import { MetadataService } from '../MetadataService.js';
 import { MEMORY_CONSTANTS } from '../../elements/memories/constants.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
+import type { ElementRequestIssue } from './ElementRequestValidationError.js';
 
 const VALID_STORAGE_BACKENDS = ['file', 'memory', 'sqlite', 'hybrid'];
 const VALID_RETENTION_PATTERNS = /^(\d+)([dDwWmMyY])$/; // e.g., "30d", "1y", "6m"
@@ -79,7 +80,7 @@ export class MemoryElementValidator extends GenericElementValidator {
     return baseResult;
   }
 
-  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[], issues: {path: string; message: string}[] = [], element?: Record<string, unknown>, options?: ElementValidationOptions): void {
+  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[], issues: ElementRequestIssue[] = [], element?: Record<string, unknown>, options?: ElementValidationOptions): void {
     this.validateMemorySizes(record, errors, issues);
     this.validateEntryContent(record.entries, errors, issues, storedMemoryEntries(element), options?.preparedMemoryEntries);
     // Validate storage backend
@@ -265,7 +266,7 @@ export class MemoryElementValidator extends GenericElementValidator {
   }
 
   /** Only supplied entries are authored; callers omit unchanged stored entries. */
-  private validateEntryContent(entries: unknown, errors: string[], issues: {path: string; message: string}[], stored: readonly Record<string, unknown>[], prepared = false): void {
+  private validateEntryContent(entries: unknown, errors: string[], issues: ElementRequestIssue[], stored: readonly Record<string, unknown>[], prepared = false): void {
     if (!Array.isArray(entries)) return;
     const storedIndex = indexMemoryEntries(stored);
     entries.forEach((entry: unknown, index) => {
@@ -282,18 +283,18 @@ export class MemoryElementValidator extends GenericElementValidator {
   }
 
   private validateEntryAuthority(entry: Record<string, unknown>, previous: Record<string, unknown> | undefined,
-    path: string, errors: string[], issues: {path: string; message: string}[]): void {
+    path: string, errors: string[], issues: ElementRequestIssue[]): void {
     for (const field of MEMORY_ENTRY_SYSTEM_FIELDS) {
       if (!Object.hasOwn(entry, field)) continue;
       if (!previous && matchesInitialMemoryEntryState(field, entry[field])) continue;
       if (previous && Object.hasOwn(previous, field) && memorySavedForm(entry[field]) === memorySavedForm(previous[field])) continue;
       const message = `${path}.${field} is system-owned and cannot be authored`;
       errors.push(message);
-      issues.push({path: `${path}.${field}`, message});
+      issues.push({path: `${path}.${field}`, message, reason: 'system_owned_entry_field'});
     }
   }
 
-  private validateEntryStrings(value: unknown, path: string, errors: string[], issues: {path: string; message: string}[]): void {
+  private validateEntryStrings(value: unknown, path: string, errors: string[], issues: ElementRequestIssue[]): void {
     if (typeof value === 'string') {
       // The existing size rule has already refused oversized entry content.
       if (/^entries\[\d+\]\.content$/.test(path) && value.length > MEMORY_CONSTANTS.MAX_ENTRY_SIZE) return;
@@ -302,7 +303,7 @@ export class MemoryElementValidator extends GenericElementValidator {
       });
       if (!result.isValid) for (const message of result.detectedPatterns ?? ['Invalid authored memory entry']) {
         errors.push(message);
-        issues.push({path, message});
+        issues.push({path, message, reason: 'security_content_rejected'});
       }
     } else if (Array.isArray(value)) {
       value.forEach((item, index) => this.validateEntryStrings(item, `${path}[${index}]`, errors, issues));
@@ -316,12 +317,12 @@ export class MemoryElementValidator extends GenericElementValidator {
   }
 
   /** Entry limits apply to entries; the serialized definition has its own save limit. */
-  private validateMemorySizes(record: Record<string, unknown>, errors: string[], issues: {path: string; message: string}[]): void {
+  private validateMemorySizes(record: Record<string, unknown>, errors: string[], issues: ElementRequestIssue[]): void {
     const check = (size: unknown, max: number, path: string) => {
       if (typeof size !== 'number' || size <= max) return;
       const message = `${path} exceeds maximum length of ${max} characters (${size} provided)`;
       errors.push(message);
-      issues.push({path, message});
+      issues.push({path, message, reason: 'content_too_large'});
     };
     // Manager-owned projection of the complete serialized candidate, even when
     // console security validation scans only the entries that changed.

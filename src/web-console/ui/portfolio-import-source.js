@@ -53,13 +53,39 @@ function markdownDefinition(source, parseYaml) {
   return null;
 }
 
+// Keep this list aligned with MEMORY_ENTRY_SYSTEM_FIELDS in memoryEntryAuthoring.ts.
+const LOCAL_VALIDATION_FIELDS = ['trustLevel', 'sanitizedContent', 'sanitizedPatterns'];
+const MAX_PRIOR_PATTERNS = 50;
+
+function retainLocalValidation(entry) {
+  if (!isRecord(entry) || !LOCAL_VALIDATION_FIELDS.some(field => Object.hasOwn(entry, field))) return entry;
+  const { trustLevel, sanitizedContent, sanitizedPatterns, ...authored } = entry;
+  const metadata = isRecord(authored.metadata) ? authored.metadata : {};
+  const provenance = { authoritative: false };
+  if (typeof trustLevel === 'string' && trustLevel.length > 0) provenance.prior_trust_level = trustLevel;
+  if (Array.isArray(sanitizedPatterns)) {
+    provenance.prior_sanitized_patterns = sanitizedPatterns
+      .filter(pattern => typeof pattern === 'string').slice(0, MAX_PRIOR_PATTERNS);
+  }
+  if (typeof sanitizedContent === 'string' && sanitizedContent.length > 0) provenance.had_sanitized_content = true;
+  if (Object.hasOwn(metadata, 'imported_local_validation')) {
+    provenance.previous_provenance = metadata.imported_local_validation;
+  }
+  return { ...authored, metadata: { ...metadata, imported_local_validation: provenance } };
+}
+
+function normalizeLocalTag(tag) {
+  return typeof tag === 'boolean' || Number.isFinite(tag) ? String(tag) : tag;
+}
+
 function memoryContent(record, config, body) {
   if (body === undefined && typeof record.content === 'string' && !Object.hasOwn(record, 'entries')) {
     return record.content;
   }
   const entries = record.entries ?? (body?.trim() ? [{ content: body }] : []);
   const { extensions, instructions } = record;
-  return JSON.stringify({ metadata: config, entries, extensions, instructions });
+  return JSON.stringify({ metadata: config, entries: Array.isArray(entries) ? entries.map(retainLocalValidation) : entries,
+    extensions, instructions });
 }
 
 function localElement(source, file, yaml) {
@@ -72,6 +98,7 @@ function localElement(source, file, yaml) {
   const config = { ...record, ...(isRecord(metadata) ? metadata : {}) };
   for (const key of ['metadata', 'content', 'display_name', 'entries', 'stats']) delete config[key];
   const name = config.name ?? file.stem;
+  if (Array.isArray(config.tags)) config.tags = config.tags.map(normalizeLocalTag);
   const tags = config.tags ?? [];
   return {
     type: file.type, name, display_name: displayName ?? null, metadata: config, tags,
@@ -98,7 +125,7 @@ function localIssue(type, reason, path) {
 
 /** @param {LocalFile} entry */
 async function readLocalDefinition(entry, file, yaml) {
-  const path = entry.displayPath;
+  const path = entry.displayPath ?? entry.path;
   if (entry.size > IMPORT_FILE_BYTES) return { issue: localIssue(file.type, 'too_large', path) };
   try {
     const source = sourceText(await entry.text());
@@ -214,6 +241,7 @@ export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths,
   const overhead = encoder.encode(JSON.stringify(envelope)).byteLength;
   const envelopeNodes = countNodes(envelope);
   const chunks = [];
+  const chunkPaths = new WeakMap();
   const issues = [...sourceIssues];
   let chunk = [];
   let bytes = overhead;
@@ -236,10 +264,12 @@ export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths,
       bytes = overhead;
       nodes = envelopeNodes;
     }
+    const path = paths?.get(item);
+    if (path !== undefined) chunkPaths.set(size.normalized, path);
     chunk.push(size.normalized);
     bytes += size.bytes;
     nodes += size.nodes;
   }
   if (chunk.length) chunks.push(chunk);
-  return { chunks, exportedAt, issues };
+  return { chunks, exportedAt, issues, paths: chunkPaths };
 }
