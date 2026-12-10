@@ -28,6 +28,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import express, { type Router, type Request, type Response } from 'express';
 import { logger } from '../../utils/logger.js';
+import { renderAuthPage } from './authPage.js';
 import { sendAuthError } from './browserErrorPage.js';
 import type {
   AuthenticatedIdentity,
@@ -364,6 +365,14 @@ async function handleGet(
 
   if (step.kind === 'redirect') {
     res.redirect(303, step.url);
+    return;
+  }
+
+  // An enhanced signup follows the same BFF/OIDC redirects in the background.
+  // Acknowledge only after the bound magic-link method has handled the request.
+  if (signupResolution?.signupMagicLinkEmail && supportsSignupMagicLink(method)
+      && req.get('accept') === 'application/json') {
+    res.status(202).json({ status: 'check_email' });
     return;
   }
 
@@ -779,18 +788,15 @@ async function renderAdminProofStep(
   const csrfToken = randomBytes(32).toString('base64url');
   await storage.genericSet(CSRF_MODEL, interactionId, { token: csrfToken }, CSRF_TTL_SECONDS);
   const errorHtml = error ? `<p role="alert">${escapeHtmlText(error)}</p>` : '';
-  res.type('html').send(ensureCsrfInForm(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Administrative verification</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:420px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}label,input,button{display:block;width:100%;box-sizing:border-box}input{margin:8px 0 16px;padding:10px}button{padding:12px 16px;background:#185c37;color:white;border:0;border-radius:6px;font-weight:700}</style>
-</head><body><main>
-<h1>Administrative verification</h1>
+  const body = `<h1>Administrative verification</h1>
 ${errorHtml}
 <form method="post" action="/interaction/${encodeURIComponent(interactionId)}">
 <label for="code">Authentication code</label>
 <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required>
 <button type="submit">Continue</button>
-</form>
-</main></body></html>`, csrfToken));
+</form>`;
+  const html = renderAuthPage('Administrative verification', body);
+  res.type('html').send(ensureCsrfInForm(html, csrfToken));
 }
 
 async function recordAdminProofFailure(
@@ -1008,140 +1014,7 @@ async function renderOAuthClientConsentPage(
     : 'Signed in';
   const authorizationHost = hostFromDisplayResource(view.resource);
 
-  return `<!doctype html>
-<html lang="en" data-theme="light">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DollhouseMCP Authorization - Authorize ${escapeHtmlText(view.clientName)}</title>
-  <link rel="icon" type="image/png" href="/dollhouse-logo.png">
-  <link rel="apple-touch-icon" href="/dollhouse-logo.png">
-  <link rel="stylesheet" href="/fonts.css">
-  <style>
-    :root {
-      color-scheme: light;
-      --ink-950: #0a1020;
-      --ink-900: #18243a;
-      --ink-700: #324563;
-      --ink-500: #677893;
-      --line: #c8d5e9;
-      --paper: #f3f7ff;
-      --paper-strong: #ffffff;
-      --surface-1: #eaf1ff;
-      --surface-2: #f8fbff;
-      --signal: #1e40af;
-      --signal-2: #3b82f6;
-      --accent: #f97316;
-      --accent-soft: #fff1e5;
-      --shadow-soft: 0 0.95rem 1.8rem -1.15rem rgba(17, 40, 74, 0.28);
-      --shadow-card: 0 1.5rem 2.9rem -1.35rem rgba(13, 35, 69, 0.34);
-      --font-body: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --font-heading: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --font-mono: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
-      --step--1: clamp(0.78rem, 0.75rem + 0.15vw, 0.87rem);
-      --step-0: clamp(0.93rem, 0.88rem + 0.25vw, 1.05rem);
-      --step-1: clamp(1.1rem, 1rem + 0.5vw, 1.28rem);
-      --step-2: clamp(1.3rem, 1.16rem + 0.7vw, 1.6rem);
-      --gutter: clamp(1rem, 0.72rem + 1.15vw, 1.95rem);
-    }
-    * { box-sizing: border-box; }
-    html { min-height: 100%; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      color: var(--ink-900);
-      background:
-        radial-gradient(110% 55% at 0% 0%, color-mix(in srgb, var(--signal-2) 7%, transparent), transparent 55%),
-        radial-gradient(85% 45% at 100% 0%, color-mix(in srgb, var(--accent) 4%, transparent), transparent 50%),
-        var(--paper);
-      font-family: var(--font-body);
-      font-size: var(--step-0);
-      line-height: 1.62;
-    }
-    .page-noise {
-      position: fixed;
-      inset: 0;
-      pointer-events: none;
-      background-image:
-        linear-gradient(135deg, color-mix(in srgb, var(--signal) 4%, transparent) 0.75px, transparent 0.75px),
-        linear-gradient(45deg, color-mix(in srgb, var(--accent) 3%, transparent) 0.75px, transparent 0.75px);
-      background-size: 24px 24px, 34px 34px;
-      z-index: -1;
-    }
-    .site-header {
-      position: sticky;
-      top: 0;
-      z-index: 35;
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr);
-      grid-template-areas:
-        "brand controls"
-        "nav nav";
-      align-items: center;
-      column-gap: 1rem;
-      row-gap: 0.12rem;
-      padding: 0.44rem var(--gutter) 0.4rem;
-      border-bottom: 1px solid var(--line);
-      background: color-mix(in srgb, var(--paper-strong) 90%, transparent);
-      backdrop-filter: blur(8px);
-    }
-    .site-header::after {
-      content: "";
-      position: absolute;
-      left: 0;
-      right: 0;
-      bottom: -1px;
-      height: 2px;
-      background: linear-gradient(90deg,
-        color-mix(in srgb, var(--signal) 10%, transparent),
-        color-mix(in srgb, var(--accent) 12%, transparent),
-        color-mix(in srgb, var(--signal) 10%, transparent));
-      pointer-events: none;
-    }
-    .header-brand {
-      grid-area: brand;
-      display: flex;
-      align-items: center;
-      gap: 0.6rem;
-      min-width: 0;
-      min-height: 2.35rem;
-    }
-    .header-logo {
-      width: 32px;
-      height: 32px;
-      flex-shrink: 0;
-    }
-    .header-brand-text {
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-      gap: 0.05rem;
-      min-width: 0;
-      min-height: 2.35rem;
-    }
-    .site-title {
-      margin: 0;
-      color: var(--ink-950);
-      font-family: var(--font-heading);
-      font-size: var(--step-1);
-      font-weight: 800;
-      line-height: 1.2;
-    }
-    .site-tagline {
-      margin: 0;
-      color: var(--ink-700);
-      font-size: var(--step--1);
-      line-height: 1.15;
-    }
-    .header-controls {
-      grid-area: controls;
-      display: flex;
-      align-items: center;
-      justify-content: flex-end;
-      flex-wrap: wrap;
-      gap: 0.65rem;
-      min-width: 0;
-    }
+  const styles = `
     .host-stat {
       display: inline-flex;
       align-items: baseline;
@@ -1162,44 +1035,14 @@ async function renderOAuthClientConsentPage(
       font-size: var(--step-0);
       font-weight: 800;
     }
-    .header-nav-row {
-      grid-area: nav;
-      display: flex;
-      justify-content: flex-end;
-      min-width: 0;
-    }
-    .console-tabs {
-      display: flex;
-      gap: 2px;
-      width: fit-content;
-      max-width: 100%;
-      border-radius: 0.42rem;
-      background: var(--surface-1);
-      padding: 2px;
-    }
-    .console-tab {
-      border: none;
-      border-radius: 0.42rem;
-      background: var(--paper-strong);
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-      color: var(--signal);
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      font-weight: 600;
-      letter-spacing: 0.02em;
-      padding: 4px 14px;
-    }
     .auth-shell {
       width: min(76rem, calc(100vw - (2 * var(--gutter))));
       margin: 1.65rem auto 2.4rem;
     }
-    main {
-      display: grid;
-      gap: 1rem;
-    }
+    .auth-shell { display: grid; gap: 1rem; }
     .auth-hero {
       border: 1px solid var(--line);
-      border-radius: 0.5rem;
+      border-radius: .85rem;
       background:
         linear-gradient(135deg,
           color-mix(in srgb, var(--signal-2) 6%, var(--surface-2)),
@@ -1244,32 +1087,8 @@ async function renderOAuthClientConsentPage(
     .hero-body {
       padding: 1.45rem 1.6rem 1.5rem;
     }
-    h1 {
-      margin: 0 0 0.5rem;
-      color: var(--ink-950);
-      font-family: var(--font-heading);
-      font-size: var(--step-2);
-      font-weight: 800;
-      line-height: 1.15;
-    }
-    h2 {
-      margin: 0;
-      color: var(--ink-950);
-      font-family: var(--font-heading);
-      font-size: var(--step-1);
-      font-weight: 700;
-      line-height: 1.24;
-    }
-    p {
-      line-height: 1.5;
-      margin: 0;
-    }
-    a {
-      color: var(--signal);
-      text-decoration-thickness: 0.08em;
-      text-underline-offset: 0.16em;
-    }
-    a:hover { color: var(--accent); }
+    .auth-shell p { margin: 0; }
+    .auth-shell h1 { margin-bottom: .5rem; }
     code {
       border-radius: 0.1875rem;
       background: var(--surface-1);
@@ -1292,7 +1111,7 @@ async function renderOAuthClientConsentPage(
     }
     .auth-card {
       border: 1px solid var(--line);
-      border-radius: 0.5rem;
+      border-radius: .85rem;
       background: var(--paper-strong);
       overflow: hidden;
     }
@@ -1333,7 +1152,7 @@ async function renderOAuthClientConsentPage(
       color: var(--ink-500);
       font-weight: 500;
     }
-    .scope-desc {
+    .auth-shell .scope-desc {
       color: var(--ink-700);
       font-size: var(--step--1);
       margin-top: 0.2rem;
@@ -1345,7 +1164,7 @@ async function renderOAuthClientConsentPage(
     }
     .summary-card {
       border: 1px solid var(--line);
-      border-radius: 0.5rem;
+      border-radius: .85rem;
       background: var(--paper-strong);
       overflow: hidden;
     }
@@ -1428,7 +1247,7 @@ async function renderOAuthClientConsentPage(
     }
     .details-panel {
       border: 1px solid var(--line);
-      border-radius: 0.5rem;
+      border-radius: .85rem;
       background: var(--paper-strong);
       overflow: hidden;
     }
@@ -1460,59 +1279,15 @@ async function renderOAuthClientConsentPage(
     .side form {
       margin-top: 0;
     }
-    button {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 2.6rem;
-      border-radius: 0.42rem;
-      cursor: pointer;
-      font-family: var(--font-mono);
-      font-size: 0.88rem;
-      font-weight: 700;
-      padding: 0.55rem 1.4rem;
-      transition: transform 0.12s, box-shadow 0.12s, background 0.12s;
-    }
-    button:hover,
-    button:focus-visible {
-      box-shadow: var(--shadow-soft);
-      outline: 2px solid transparent;
-      transform: translateY(-1px);
-    }
-    button.primary {
-      border: none;
-      background: var(--signal);
-      color: #fff;
-    }
-    button.primary:hover { background: var(--signal-2); }
-    button.secondary {
-      border: 1px solid color-mix(in srgb, var(--signal) 30%, var(--line));
-      background: var(--surface-1);
-      color: var(--signal);
-    }
-    button.secondary:hover {
-      background: color-mix(in srgb, var(--signal-2) 12%, var(--surface-1));
-    }
     .callback-domain {
       font-family: var(--font-mono);
       font-size: 0.82rem;
       font-weight: 600;
     }
-    .status-copy {
+    .auth-shell .status-copy {
       margin-top: 0.65rem;
     }
     @media (max-width: 820px) {
-      .site-header {
-        grid-template-columns: 1fr;
-        grid-template-areas:
-          "brand"
-          "controls"
-          "nav";
-      }
-      .header-controls,
-      .header-nav-row {
-        justify-content: flex-start;
-      }
       .host-stat {
         max-width: 100%;
       }
@@ -1532,31 +1307,11 @@ async function renderOAuthClientConsentPage(
       }
       .auth-layout { grid-template-columns: 1fr; }
       form { flex-direction: column; }
-      button { width: 100%; }
+      .auth-shell .btn { width: 100%; }
     }
-  </style>
-</head>
-<body>
-  <div class="page-noise" aria-hidden="true"></div>
-  <header class="site-header">
-    <div class="header-brand">
-      <img src="/dollhouse-logo.png" alt="DollhouseMCP" class="header-logo" width="32" height="32">
-      <div class="header-brand-text">
-        <p class="site-title">DollhouseMCP</p>
-        <p class="site-tagline">Authorization</p>
-      </div>
-    </div>
-    <div class="header-controls">
-      <div class="host-stat"><span>Host</span><strong>${escapeHtmlText(authorizationHost)}</strong></div>
-    </div>
-    <div class="header-nav-row">
-      <div class="console-tabs" aria-label="Authorization context">
-        <span class="console-tab">OAuth</span>
-      </div>
-    </div>
-  </header>
-  <div class="auth-shell">
-    <main>
+`;
+  const headerDetails = `<div class="host-stat"><span>Host</span><strong>${escapeHtmlText(authorizationHost)}</strong></div>`;
+  const body = `
       <section class="auth-hero">
         <div class="hero-header">
           <p class="eyebrow">OAuth client authorization</p>
@@ -1640,15 +1395,17 @@ ${redirectOverflow}
           </section>
           <form method="post" action="/interaction/${escapeHtmlAttr(details.uid)}">
             <input type="hidden" name="csrf_token" value="${escapeHtmlAttr(csrfToken)}">
-            <button class="primary" type="submit" name="action" value="${CLIENT_CONSENT_APPROVE_ACTION}">Authorize Client</button>
-            <button class="secondary" type="submit" name="action" value="${CLIENT_CONSENT_DENY_ACTION}">Cancel</button>
+            <button class="btn btn-primary" type="submit" name="action" value="${CLIENT_CONSENT_APPROVE_ACTION}">Authorize Client</button>
+            <button class="btn btn-secondary" type="submit" name="action" value="${CLIENT_CONSENT_DENY_ACTION}">Cancel</button>
           </form>
         </aside>
       </section>
-    </main>
-  </div>
-</body>
-</html>`;
+`;
+  return renderAuthPage(`DollhouseMCP Authorization - Authorize ${view.clientName}`, body, {
+    styles,
+    headerDetails,
+    wide: true,
+  });
 }
 
 interface ClientConsentView {
@@ -2101,17 +1858,13 @@ function renderLoginChooser(methods: readonly IAuthMethod[], interactionId: stri
     const safeId = escapeHtmlAttr(m.id);
     const safeLabel = m.displayName
       .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-    return `      <li><a href="/interaction/${safeUid}?method=${safeId}">${safeLabel}</a></li>`;
+    return `      <li><a class="btn btn-secondary" href="/interaction/${safeUid}?method=${safeId}">${safeLabel}</a></li>`;
   }).join('\n');
 
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Sign in to DollhouseMCP</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:420px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}ul{list-style:none;padding:0;margin:24px 0}li{margin:8px 0}a{display:block;padding:12px 16px;background:#185c37;color:white;text-decoration:none;border-radius:6px;font-weight:700}a:hover{background:#143f25}</style>
-</head><body><main>
-<h1>Sign in to DollhouseMCP</h1>
-<p>Choose how to sign in:</p>
-<ul>
+  const body = `<h1>Sign in to DollhouseMCP</h1>
+<p class="subtitle">Choose how to sign in.</p>
+<ul class="auth-actions">
 ${items}
-    </ul>
-</main></body></html>`;
+</ul>`;
+  return renderAuthPage('Sign in to DollhouseMCP', body);
 }

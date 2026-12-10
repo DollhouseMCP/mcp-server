@@ -262,7 +262,11 @@ const envSchema = z.object({
   DOLLHOUSE_SMTP_PORT: z.coerce.number().int().min(1).max(65535).optional(),
   DOLLHOUSE_SMTP_USER: z.string().trim().optional().transform(v => v || undefined),
   DOLLHOUSE_SMTP_PASSWORD: z.string().optional().transform(v => v || undefined),
-  DOLLHOUSE_SMTP_FROM: z.string().trim().optional().transform(v => v || undefined),
+  DOLLHOUSE_SMTP_FROM: z.string().optional().transform(v => v || undefined),
+  // SMTP validates the raw input before trimming so header controls are rejected.
+  DOLLHOUSE_SMTP_FROM_NAME: z.string().optional().transform(v => v || undefined),
+  // Optional monitored inbox, for example support@dollhousemcp.com.
+  DOLLHOUSE_SMTP_REPLY_TO: z.string().optional().transform(v => v || undefined),
 
   // ============================================================================
   // Database Configuration (Phase 4)

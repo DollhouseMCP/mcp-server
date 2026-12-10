@@ -41,8 +41,9 @@ describe('private beta onboarding configuration', () => {
   });
   it('reuses validated SMTP policy and rejects partial configuration without exposing secrets', () => {
     const source = { ...enabled(), DOLLHOUSE_SMTP_HOST: 'smtp.example.test', DOLLHOUSE_SMTP_USER: 'resend',
-      DOLLHOUSE_SMTP_PASSWORD: 'smtp-sensitive-secret', DOLLHOUSE_SMTP_FROM: 'Beta@example.test' };
-    expect(resolve(source)?.smtp).toMatchObject({ state: 'enabled', options: { port: 587, secure: false, tlsMode: 'starttls' } });
+      DOLLHOUSE_SMTP_PASSWORD: 'smtp-sensitive-secret', DOLLHOUSE_SMTP_FROM: 'Beta@example.test',
+      DOLLHOUSE_SMTP_FROM_NAME: 'Dollhouse Support', DOLLHOUSE_SMTP_REPLY_TO: 'Help@example.test' };
+    expect(resolve(source)?.smtp).toMatchObject({ state: 'enabled', options: { port: 587, secure: false, tlsMode: 'starttls', fromName: 'Dollhouse Support', replyTo: 'Help@example.test' } });
     let message = '';
     try { resolve({ ...source, DOLLHOUSE_SMTP_FROM: undefined }); } catch (error) { message = (error as Error).message; }
     expect(message).toContain('DOLLHOUSE_SMTP_FROM');

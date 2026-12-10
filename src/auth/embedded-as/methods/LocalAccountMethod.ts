@@ -19,6 +19,7 @@
  * @module auth/embedded-as/methods/LocalAccountMethod
  */
 
+import { renderAuthPage } from '../authPage.js';
 import argon2 from 'argon2';
 import { randomBytes } from 'node:crypto';
 import express, { type Router } from 'express';
@@ -502,59 +503,40 @@ export class LocalAccountMethod implements IAuthMethod {
 }
 
 function renderLoginOrInvitePage(): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>DollhouseMCP — Sign in</title>
-  <style>
-    body { margin: 0; font-family: system-ui, sans-serif; background: #f7f7f4; color: #181816; }
-    main { max-width: 480px; margin: 8vh auto; padding: 32px; background: white; border: 1px solid #d8d6cc; border-radius: 8px; }
-    label { display: block; margin-top: 12px; font-size: 14px; }
-    input { display: block; width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #ccc; border-radius: 4px; margin-top: 4px; }
-    button { background: #185c37; color: white; border: 0; border-radius: 6px; padding: 12px 16px; font-weight: 700; cursor: pointer; margin-top: 16px; }
-    .muted { color: #68675f; font-size: 14px; }
-    fieldset { border: 0; padding: 0; margin: 24px 0; }
-    legend { font-weight: 700; }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>Sign in to DollhouseMCP</h1>
+  const body = `<h1>Sign in to DollhouseMCP</h1>
 
-    <form method="post">
-      <fieldset>
-        <legend>Existing account</legend>
-        <label>Username
-          <input type="text" name="username" autocomplete="username">
-        </label>
-        <label>Password
-          <input type="password" name="password" autocomplete="current-password">
-        </label>
-        <button type="submit" name="action" value="login">Sign in</button>
-      </fieldset>
-    </form>
+<form method="post">
+  <fieldset>
+    <legend>Existing account</legend>
+    <label>Username
+      <input type="text" name="username" autocomplete="username">
+    </label>
+    <label>Password
+      <input type="password" name="password" autocomplete="current-password">
+    </label>
+    <button type="submit" name="action" value="login">Sign in</button>
+  </fieldset>
+</form>
 
-    <form method="post">
-      <fieldset>
-        <legend>Invite redemption</legend>
-        <p class="muted">Paste the URL the operator gave you and set a password.</p>
-        <label>Invite token
-          <input type="text" name="invite">
-        </label>
-        <label>New password (min 12 chars)
-          <input type="password" name="password" autocomplete="new-password">
-        </label>
-        <button type="submit" name="action" value="set-password">Set password</button>
-      </fieldset>
-    </form>
-  </main>
-</body>
-</html>`;
+<form method="post">
+  <fieldset>
+    <legend>Invite redemption</legend>
+    <p class="muted">Paste the URL the operator gave you and set a password.</p>
+    <label>Invite token
+      <input type="text" name="invite">
+    </label>
+    <label>New password (min 12 chars)
+      <input type="password" name="password" autocomplete="new-password">
+    </label>
+    <button type="submit" class="btn-secondary" name="action" value="set-password">Set password</button>
+  </fieldset>
+</form>`;
+  return renderAuthPage('DollhouseMCP — Sign in', body);
 }
 
 function renderError(message: string): string {
-  return `<!doctype html><html><body><main><h1>Error</h1><p>${escapeHtml(message)}</p></main></body></html>`;
+  const body = `<h1>Error</h1><p>${escapeHtml(message)}</p>`;
+  return renderAuthPage('Sign-in error', body);
 }
 
 /**
@@ -566,42 +548,30 @@ function renderError(message: string): string {
  */
 function renderInviteError(reason: string): string {
   const safe = escapeHtml(reason);
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Invite invalid</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:420px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}</style>
-</head><body><main><h1>Invite invalid</h1><p>${safe}</p><p>Ask your operator to issue a new invite.</p></main></body></html>`;
+  const body = `<h1>Invite invalid</h1><p>${safe}</p><p>Ask your operator to issue a new invite.</p>`;
+  return renderAuthPage('Invite invalid', body);
 }
 
 function renderInvitePage(token: string, email: string): string {
-  return `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Set up your DollhouseMCP account</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:480px;margin:8vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}label{display:block;margin-top:12px;font-size:14px}input{display:block;width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:4px;margin-top:4px}button{background:#185c37;color:white;border:0;border-radius:6px;padding:12px 16px;font-weight:700;cursor:pointer;margin-top:16px}.muted{color:#68675f;font-size:14px}</style>
-</head><body><main>
-<h1>Set up your account</h1>
+  const body = `<h1>Set up your account</h1>
 <p>Welcome, <strong>${escapeHtml(email)}</strong>. Choose a password (at least 12 characters).</p>
 <form method="post">
   <input type="hidden" name="invite" value="${escapeHtmlAttr(token)}">
   <label>New password
-    <input type="password" name="password" autocomplete="new-password" required minlength="12">
+<input type="password" name="password" autocomplete="new-password" required minlength="12">
   </label>
   <button type="submit">Set password</button>
 </form>
-<p class="muted">After you set your password, you can sign in via Claude Desktop or claude.ai.</p>
-</main></body></html>`;
+<p class="muted">After you set your password, you can sign in via Claude Desktop or claude.ai.</p>`;
+  return renderAuthPage('Set up your DollhouseMCP account', body);
 }
 
 function renderInviteSuccess(email: string): string {
-  return `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Account created</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:480px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}</style>
-</head><body><main>
-<h1>Account created</h1>
+  const body = `<h1>Account created</h1>
 <p>Your password is set for <strong>${escapeHtml(email)}</strong>.</p>
 <p>Connect your MCP client (Claude Desktop, claude.ai, etc.) to this server and sign in
-   when prompted using the username your operator gave you.</p>
-</main></body></html>`;
+   when prompted using the username your operator gave you.</p>`;
+  return renderAuthPage('Account created', body);
 }
 
 function escapeHtml(value: string): string {

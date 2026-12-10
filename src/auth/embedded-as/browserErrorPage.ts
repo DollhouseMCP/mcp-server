@@ -4,10 +4,10 @@
  * Auth/login failures that reach a BROWSER navigation must render a clean HTML
  * page with a way back to sign-in — not raw problem JSON, which looks broken and
  * strands the user. Programmatic clients (XHR/fetch, MCP OAuth agents) still get
- * the JSON body. The AS CSP is `default-src 'none'; style-src 'unsafe-inline'`,
- * so the page uses inline styles + system fonts and NO scripts.
+ * the JSON body. The embedded AS applies a per-response style nonce.
  */
 import type { Request, Response } from 'express';
+import { escapeAuthHtml as escapeHtml, renderAuthPage } from './authPage.js';
 
 const DEFAULT_RETURN_HREF = '/api/v1/auth/login';
 
@@ -93,8 +93,9 @@ export function renderAuthErrorPage(
   error: string,
   description: string,
   returnHref: string = DEFAULT_RETURN_HREF,
+  styleNonce?: string,
 ): string {
-  const friendly = FRIENDLY[error] ?? {
+  const friendly = Object.hasOwn(FRIENDLY, error) ? FRIENDLY[error] : {
     title: 'Sign-in problem',
     message: description || 'We couldn’t complete your sign-in. Please try again.',
   };
@@ -102,55 +103,15 @@ export function renderAuthErrorPage(
   const safeMessage = escapeHtml(friendly.message);
   const safeHref = escapeAttr(returnHref);
   const safeCode = escapeHtml(error);
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${status} — ${safeTitle}</title>
-<style>
-  :root { --ink:#1f2430; --muted:#5b6473; --line:#e3e6ec; --accent:#1e40af; --bg:#f6f7f9; --card:#fff; }
-  * { box-sizing: border-box; }
-  html,body { height:100%; margin:0; }
-  body {
-    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    background: var(--bg); color: var(--ink); display:flex; align-items:center; justify-content:center; padding:24px;
-  }
-  main {
-    background: var(--card); border:1px solid var(--line); border-radius:14px;
-    box-shadow: 0 10px 30px rgba(20,28,48,.06); max-width:460px; width:100%; padding:40px 36px; text-align:center;
-  }
-  .status { font-size:13px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); font-weight:600; }
-  h1 { font-size:22px; line-height:1.25; margin:10px 0 12px; font-weight:700; }
-  p { font-size:15px; line-height:1.6; color:var(--muted); margin:0 0 28px; }
-  a.btn {
-    display:inline-block; background:var(--accent); color:#fff; text-decoration:none;
-    padding:11px 26px; border-radius:9px; font-weight:600; font-size:15px;
-  }
-  a.btn:hover { background:#1b3897; }
-  .ref { margin-top:28px; padding-top:18px; border-top:1px solid var(--line); font-size:12px; color:#97a0b0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-</style>
-</head>
-<body>
-  <main>
-    <div class="status">Error ${status}</div>
-    <h1>${safeTitle}</h1>
-    <p>${safeMessage}</p>
-    <a class="btn" href="${safeHref}">Return to sign in</a>
-    <div class="ref">${safeCode}</div>
-  </main>
-</body>
-</html>`;
-}
-
-function escapeHtml(value: string): string {
-  return String(value)
-    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+  const body = `<h1>${safeTitle}</h1>
+<p>${safeMessage}</p>
+<div class="auth-actions"><a class="btn btn-secondary" href="${safeHref}">Return to sign in</a></div>
+<p class="auth-footer muted"><code>${status} · ${safeCode}</code></p>`;
+  return renderAuthPage(`${status} — ${friendly.title}`, body, { styleNonce });
 }
 
 function escapeAttr(value: string): string {
   // Only allow same-origin relative paths as the return target; anything else
   // falls back to the default login path (prevents open-redirect via the link).
-  return /^\/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$/.test(value) ? escapeHtml(value) : DEFAULT_RETURN_HREF;
+  return /^\/(?!\/)[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$/.test(value) ? escapeHtml(value) : DEFAULT_RETURN_HREF;
 }

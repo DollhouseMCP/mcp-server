@@ -10,13 +10,16 @@
  *   - DOLLHOUSE_SMTP_PORT (default 587 STARTTLS / 465 implicit)
  *   - DOLLHOUSE_SMTP_USER
  *   - DOLLHOUSE_SMTP_PASSWORD
- *   - DOLLHOUSE_SMTP_FROM (envelope-from address)
+ *   - DOLLHOUSE_SMTP_FROM (bare envelope-from address)
+ *   - DOLLHOUSE_SMTP_FROM_NAME (optional, defaults to DollhouseMCP)
+ *   - DOLLHOUSE_SMTP_REPLY_TO (optional, use a monitored inbox)
  *
  * @module auth/embedded-as/methods/nodemailerEmailSender
  */
 
 import nodemailer, { type Transporter } from 'nodemailer';
 import { domainToASCII } from 'node:url';
+import { renderMagicLinkEmail } from './magicLinkEmail.js';
 import { logger } from '../../../utils/logger.js';
 import type { EmailSender, SendMagicLinkInput } from './MagicLinkMethod.js';
 import { isSupportedInvitationEmail } from '../../../invitations/InvitationEmail.js';
@@ -50,7 +53,10 @@ export class SmtpReadinessError extends Error {
 
 export class NodemailerEmailSender implements EmailSender, TransactionalEmailSender {
   private readonly transporter: Transporter;
-  private readonly from: string;
+  private readonly identity: {
+    readonly from: { readonly name: string; readonly address: string };
+    readonly replyTo?: { readonly name: string; readonly address: string };
+  };
   private readonly host: string;
   private readonly port: number;
 
@@ -71,7 +77,11 @@ export class NodemailerEmailSender implements EmailSender, TransactionalEmailSen
       greetingTimeout: validated.connectionTimeoutMs,
       socketTimeout: validated.connectionTimeoutMs,
     });
-    this.from = validated.from;
+    const { from, fromName, replyTo } = validated;
+    this.identity = {
+      from: { name: fromName, address: from },
+      ...(replyTo ? { replyTo: { name: '', address: replyTo } } : {}),
+    };
     this.host = validated.host;
     this.port = validated.port;
   }
@@ -115,11 +125,9 @@ export class NodemailerEmailSender implements EmailSender, TransactionalEmailSen
       );
     }
     await this.transporter.sendMail({
-      from: this.from,
+      ...this.identity,
       to: input.to,
-      subject: 'Sign in to DollhouseMCP',
-      text: `Click to sign in: ${input.url}\n\nThis link expires in 15 minutes.`,
-      html: `<p>Click to sign in:</p><p><a href="${escapeHtmlAttr(input.url)}">${escapeHtmlAttr(input.url)}</a></p><p>This link expires in 15 minutes.</p>`,
+      ...renderMagicLinkEmail(input.url),
     });
   }
 
@@ -133,7 +141,7 @@ export class NodemailerEmailSender implements EmailSender, TransactionalEmailSen
     message.to = validateTransactionalMessage(message);
     try {
       const info = await this.transporter.sendMail({
-        from: this.from,
+        ...this.identity,
         // Structured single-recipient address prevents display-name/list parsing.
         to: { name: '', address: message.to },
         subject: message.subject,
@@ -237,12 +245,4 @@ function validateTransactionalMessage(message: TransactionalEmail): string {
     }
   }
   return wireRecipient;
-}
-
-function escapeHtmlAttr(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('"', '&quot;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;');
 }

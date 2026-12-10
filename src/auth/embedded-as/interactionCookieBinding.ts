@@ -25,6 +25,7 @@
  * @module auth/embedded-as/interactionCookieBinding
  */
 
+import { renderAuthPage } from './authPage.js';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { Request } from 'express';
 
@@ -39,14 +40,10 @@ const INTERACTION_SIG_COOKIE_NAME = '_interaction.sig';
  */
 export function renderInteractionBindingError(flowLabel: string): string {
   const safe = flowLabel.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Continue in your original browser</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:480px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}</style>
-</head><body><main>
-<h1>Continue in your original browser</h1>
+  const body = `<h1>Continue in your original browser</h1>
 <p>This ${safe} link must be opened in the same browser where you started the sign-in flow.</p>
-<p>Return to that browser and re-open the link, or restart sign-in from your application.</p>
-</main></body></html>`;
+<p>Return to that browser and re-open the link, or restart sign-in from your application.</p>`;
+  return renderAuthPage('Continue in your original browser', body);
 }
 
 export type CookieBindingResult =
