@@ -382,10 +382,12 @@ describe('console route policy execution', () => {
   });
 
   it('prefers the browser HTML error page over problem+json for document navigations', () => {
-    const send = jest.fn();
+    const send = jest.fn<(html: string) => void>();
+    const setHeader = jest.fn<(name: string, value: string) => void>();
     const type = jest.fn().mockReturnThis();
     const response = {
       status: jest.fn().mockReturnThis(),
+      setHeader,
       type,
       send,
       json: jest.fn(),
@@ -404,6 +406,12 @@ describe('console route policy execution', () => {
     expect(type).toHaveBeenCalledWith('text/html');
     expect(type).not.toHaveBeenCalledWith('application/problem+json');
     expect(send).toHaveBeenCalledTimes(1);
+    expect(setHeader).toHaveBeenCalledWith('Content-Security-Policy', expect.any(String));
+    const csp = setHeader.mock.calls.find(([name]) => name === 'Content-Security-Policy')?.[1] ?? '';
+    const nonce = /style-src 'self' 'nonce-([A-Za-z0-9_-]+)'/u.exec(csp)?.[1];
+    expect(nonce).toBeDefined();
+    expect(csp).not.toContain("'unsafe-inline'");
+    expect(send.mock.calls[0][0]).toContain(`<style nonce="${nonce}">`);
   });
 
   it('emits platform-controlled cookie directives before completing a response', () => {

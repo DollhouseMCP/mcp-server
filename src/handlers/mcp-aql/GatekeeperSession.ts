@@ -449,7 +449,11 @@ export class GatekeeperSession {
 
     if (this.confirmationStore) {
       this.confirmationStore.saveCliApproval(requestId, record);
-      this.persistToStore();
+      if (args.persistBeforeReturning) {
+        await this.persistDecision();
+      } else {
+        this.persistToStore();
+      }
     }
 
     return requestId;

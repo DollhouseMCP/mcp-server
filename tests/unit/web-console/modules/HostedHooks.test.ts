@@ -11,6 +11,7 @@ import { ApprovalService } from '../../../../src/web-console/modules/approvals/A
 import { ConfirmationSessionApprovalStore } from '../../../../src/web-console/modules/approvals/ApprovalStore.js';
 import { GhOwnershipResolver } from '../../../../src/handlers/mcp-aql/policies/OwnershipLookup.js';
 import { parseHostedHookInput } from '../../../../src/web-console/modules/hooks/HostedHookRouter.js';
+import { FileConfirmationStore } from '../../../../src/state/FileConfirmationStore.js';
 import type { ConsoleRequest } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 
 const input = { tool_name: 'Bash', input: { command: 'make deploy PRIVATE_BODY_SENTINEL' } };
@@ -163,11 +164,13 @@ describe('hosted verified hook authority and durable approvals', () => {
   });
 
   it.each(['codex', 'gemini', 'windsurf'])('%s keeps the local ownership-check requirement visible alongside Console approval instructions', async host => {
+    const persist = jest.spyOn(FileConfirmationStore.prototype, 'persist');
     const a = await f.issue(undefined, host), sid = await f.connect(a.bound.userId, host, 'allow');
     f.policy.set(a.bound.userId + ':' + sid, [{ type: 'skill', name: 'ownership', metadata: { name: 'ownership', gatekeeper: { ownershipPolicy: {} } as any } }]);
     const r = await f.service.evaluate(a.bound, { tool_name: 'Bash', input: { command: 'gh pr merge 17' } }, false);
     expect(JSON.stringify(r.body)).toContain('local Dollhouse server or policy relay');
     expect(JSON.stringify(r.body)).toContain('Approve request');
+    expect(persist).toHaveBeenCalledTimes(1);
   });
 
 });
