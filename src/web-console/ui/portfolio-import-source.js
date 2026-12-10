@@ -13,6 +13,7 @@ const EXTENSIONS = new Set(['md', 'markdown', 'yaml', 'yml', 'json']);
 const encoder = new TextEncoder();
 
 export class ImportSourceError extends Error {}
+export class ImportFileTooLargeError extends Error {}
 
 export function classifyPortfolioFile(path) {
   const [type, ...parts] = path.split('/');
@@ -108,8 +109,9 @@ export async function readPortfolioFolder(files, yaml) {
         continue;
       }
       items.push(localElement(source, file, yaml));
-    } catch {
-      issues.push({ type: file.type, reason: 'unreadable' });
+    } catch (error) {
+      const reason = error instanceof ImportFileTooLargeError ? 'too_large' : 'unreadable';
+      issues.push({ type: file.type, reason });
     }
   }
   return { items, exportedAt: null, issues };

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { runPortfolioCli } from '../../../src/cli/portfolio-import.js';
+import { IMPORT_FILE_BYTES } from '../../../src/web-console/ui/portfolio-import-source.js';
 import { exportBundle, importReport } from '../../helpers/web-console/portfolioImportClient.js';
 
 const ORIGIN = 'https://console.example.test';
@@ -39,6 +40,7 @@ describe('dollhouse-portfolio import', () => {
     await mkdir(join(directory, 'skills', 'nested'), { recursive: true });
     await writeFile(join(directory, 'skills', 'nested', 'review.md'), `---\nname: Review\n---\n${PRIVATE}`);
     await writeFile(join(directory, 'skills', '.DS_Store'), 'ignored');
+    await writeFile(join(directory, 'skills', 'oversized.md'), Buffer.alloc(IMPORT_FILE_BYTES + 1));
     expect(await runPortfolioCli([...BASE, '--portfolio-dir', directory], deps)).toBe(0);
     expect(deps.fetcher).toHaveBeenCalledTimes(1);
     const [url, request] = deps.fetcher.mock.calls[0];
@@ -53,6 +55,8 @@ describe('dollhouse-portfolio import', () => {
     const output = JSON.stringify(deps.write.mock.calls);
     expect(output).toContain('Dry-run preview');
     expect(output).toContain('Estimated quota impact');
+    expect(output).toContain('1 invalid');
+    expect(output).toContain('exceeded the upload limits');
     for (const secret of [SESSION, CSRF, PRIVATE, 'Review']) expect(output).not.toContain(secret);
   });
 
@@ -86,6 +90,20 @@ describe('dollhouse-portfolio import', () => {
     expect(deps.write).toHaveBeenCalledWith(expect.stringContaining('read-only grace'));
     expect(JSON.stringify(deps.write.mock.calls)).not.toContain(PRIVATE);
     expect(JSON.stringify(deps.write.mock.calls)).not.toContain(SESSION);
+  });
+
+  it('stops after two Retry-After waits and retains one idempotency key for the chunk', async () => {
+    const deps = dependencies();
+    deps.fetcher.mockImplementation(() => Promise.resolve(
+      new Response(null, { status: 429, headers: { 'retry-after': '3' } }),
+    ));
+    await writeFile(bundle, JSON.stringify(exportBundle(1)));
+    expect(await runPortfolioCli([...BASE, '--bundle', bundle], deps)).toBe(1);
+    expect(deps.wait.mock.calls).toEqual([[3000], [3000]]);
+    expect(deps.fetcher).toHaveBeenCalledTimes(3);
+    const keys = deps.fetcher.mock.calls.map(([, request]) => new Headers(request?.headers).get('idempotency-key'));
+    expect(new Set(keys).size).toBe(1);
+    expect(deps.write).toHaveBeenCalledWith(expect.stringContaining('Try again in 3 seconds'));
   });
 
   it('rejects conflicting options, raw token flags, and insecure origins without sending requests', async () => {

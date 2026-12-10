@@ -196,7 +196,7 @@ describe('PortfolioImportUi', () => {
     await settle();
     expect(dialog().textContent).toContain('200 new');
     expect(dialog().textContent).toContain('205 of 500 total');
-    expect(dialog().textContent).toContain('1 elements exceed a plan limit');
+    expect(dialog().textContent).toContain('A plan limit blocked 1 of the selected elements');
     commit().click();
     await settle();
     expect(status()).toContain('Chunk 2 of 2 stopped');

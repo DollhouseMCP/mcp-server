@@ -1,6 +1,6 @@
 import { importRequest, PORTFOLIO_TYPES } from './portfolio-import-source.js';
 
-const OUTCOMES = ['created', 'updated', 'skipped', 'renamed', 'invalid'];
+const OUTCOMES = new Set(['created', 'updated', 'skipped', 'renamed', 'invalid']);
 const MAX_RETRY_MS = 65_000;
 const MAX_RETRIES = 2;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -54,15 +54,14 @@ function retryDelay(header) {
   return Number.isFinite(date) ? Math.max(1000, date - Date.now()) : 1000;
 }
 
-async function requestWithRetry(send, body, key, onWait, wait) {
-  for (let retries = 0; ; retries += 1) {
-    const result = await send(body, key);
-    if (result.status !== 429) return result;
-    const delay = retryDelay(result.headers?.get('retry-after'));
-    if (retries === MAX_RETRIES || delay > MAX_RETRY_MS) return result;
-    onWait(Math.ceil(delay / 1000));
-    await wait(delay);
-  }
+async function requestWithRetry(send, body, key, onWait, wait, remaining = MAX_RETRIES) {
+  const result = await send(body, key);
+  if (result.status !== 429) return result;
+  const delay = retryDelay(result.headers?.get('retry-after'));
+  if (remaining === 0 || delay > MAX_RETRY_MS) return result;
+  onWait(Math.ceil(delay / 1000));
+  await wait(delay);
+  return requestWithRetry(send, body, key, onWait, wait, remaining - 1);
 }
 
 function validOutcomes(items, count) {
@@ -70,7 +69,7 @@ function validOutcomes(items, count) {
   const seen = new Set();
   for (const item of items) {
     if (!Number.isInteger(item?.index) || item.index < 0 || item.index >= count ||
-        seen.has(item.index) || !OUTCOMES.includes(item.outcome)) return false;
+        seen.has(item.index) || !OUTCOMES.has(item.outcome)) return false;
     seen.add(item.index);
   }
   return true;
@@ -158,12 +157,12 @@ export function quotaText(summary) {
 /** @param {ReturnType<typeof newSummary>} summary */
 export function importIssueMessages(summary) {
   const messages = [];
-  if (summary.oversized) messages.push(`${summary.oversized} definitions exceed the upload limits. Split or trim them and preview again.`);
-  if (summary.unreadable) messages.push(`${summary.unreadable} files could not be read or parsed. Check their format and try again.`);
-  if (summary.quotaRejected) messages.push(`${summary.quotaRejected} elements exceed a plan limit. Check Billing or free up capacity.`);
-  if (summary.writeDenied) messages.push(`${summary.writeDenied} elements could not be written under your current plan. Check Billing.`);
+  if (summary.oversized) messages.push(`${summary.oversized} of the selected definitions exceeded the upload limits. Split or trim them and preview again.`);
+  if (summary.unreadable) messages.push(`Could not read or parse ${summary.unreadable} of the selected files. Check their format and try again.`);
+  if (summary.quotaRejected) messages.push(`A plan limit blocked ${summary.quotaRejected} of the selected elements. Check Billing or free up capacity.`);
+  if (summary.writeDenied) messages.push(`Your current plan blocked writes for ${summary.writeDenied} of the selected elements. Check Billing.`);
   const otherInvalid = summary.totals.invalid - summary.oversized - summary.unreadable - summary.quotaRejected - summary.writeDenied;
-  if (otherInvalid > 0) messages.push(`${otherInvalid} elements failed validation or conflicted with a change. Check the source definitions and preview again.`);
+  if (otherInvalid > 0) messages.push(`Validation failures or conflicts blocked ${otherInvalid} of the selected elements. Check the source definitions and preview again.`);
   return messages;
 }
 

@@ -1,10 +1,11 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import yaml from 'js-yaml';
 import {
-  chunkPortfolio, classifyPortfolioFile, IMPORT_FILE_BYTES, ImportSourceError, isPortfolioArtifact, parsePortfolioBundle,
+  chunkPortfolio, classifyPortfolioFile, IMPORT_FILE_BYTES, ImportFileTooLargeError, ImportSourceError,
+  isPortfolioArtifact, parsePortfolioBundle,
   PORTFOLIO_IMPORT_PATH, PORTFOLIO_TYPES, readPortfolioFolder,
 } from '../web-console/ui/portfolio-import-source.js';
 import {
@@ -57,7 +58,7 @@ function consoleOrigin(value: string | undefined): string {
   } catch {
     // The supplied value may contain credentials. Report a fixed message below.
   }
-  if (!url || url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+  if (url?.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     throw new ImportSourceError('Set --url to the HTTPS origin of your hosted Console.');
   }
   return url.origin;
@@ -68,7 +69,7 @@ function validCredential(value: string): boolean {
 }
 
 async function* portfolioFiles(root: string, parent = ''): AsyncGenerator<{
-  path: string; text: () => Promise<string>; size?: number;
+  path: string; text: () => Promise<string>;
 }> {
   const entries = await readdir(join(root, parent), { withFileTypes: true });
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
@@ -78,16 +79,21 @@ async function* portfolioFiles(root: string, parent = ''): AsyncGenerator<{
     if (entry.isDirectory() && (parent || PORTFOLIO_TYPES.includes(entry.name))) {
       yield* portfolioFiles(root, path);
     } else if (entry.isFile() && classifyPortfolioFile(path)) {
-      const absolute = join(root, path);
-      const stats = await stat(absolute).catch(() => null);
-      yield { path, size: stats?.size, text: () => readLocalFile(absolute, stats) };
+      yield { path, text: () => readLocalFile(join(root, path)) };
     }
   }
 }
 
-async function readLocalFile(absolute: string, stats: Awaited<ReturnType<typeof stat>> | null): Promise<string> {
-  if (!stats?.isFile() || stats.size > IMPORT_FILE_BYTES) throw new Error('Could not read element file.');
-  return readFile(absolute, 'utf8');
+async function readLocalFile(absolute: string): Promise<string> {
+  const file = await open(absolute, 'r');
+  try {
+    const stats = await file.stat();
+    if (!stats.isFile()) throw new Error('Could not read element file.');
+    if (stats.size > IMPORT_FILE_BYTES) throw new ImportFileTooLargeError();
+    return await file.readFile('utf8');
+  } finally {
+    await file.close();
+  }
 }
 
 function transport(origin: string, session: string, csrf: string, fetcher: typeof fetch): ImportTransport['send'] {
@@ -120,7 +126,7 @@ type CliDependencies = {
   readToken: () => Promise<string>;
   write: (line: string) => void;
   fetcher?: typeof fetch;
-  wait?: ImportTransport['wait'];
+  wait?: NonNullable<ImportTransport['wait']>;
 };
 
 function reportImport(
@@ -130,9 +136,8 @@ function reportImport(
   chunkCount: number,
 ): number {
   write(`${commit ? 'Import results' : 'Dry-run preview'} · ${outcomeText(summary.totals)}`);
-  for (const [type, counts] of Object.entries(summary.byType)) {
-    if (Object.values(counts).some(count => count > 0)) write(`  ${type} · ${outcomeText(counts)}`);
-  }
+  const activeTypes = Object.entries(summary.byType).filter(([, counts]) => Object.values(counts).some(count => count > 0));
+  for (const [type, counts] of activeTypes) write(`  ${type} · ${outcomeText(counts)}`);
   if (summary.completed) write(`${commit ? 'Confirmed' : 'Estimated'} quota impact · ${quotaText(summary)}`);
   for (const note of importIssueMessages(summary)) write(note);
   if (!commit && chunkCount > 1) {
