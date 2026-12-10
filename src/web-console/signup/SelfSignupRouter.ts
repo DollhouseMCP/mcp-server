@@ -82,7 +82,8 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
 
   router.get('/', (req, res) => {
     const styleNonce = randomBytes(16).toString('base64url');
-    res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce, configuration.providers));
+    const scriptNonce = randomBytes(16).toString('base64url');
+    res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce, scriptNonce, configuration.providers));
 
     const parsed = parseSignupDeepLinkParams(normalizeRecordStrings(req.query as Record<string, unknown>));
     if (!parsed.ok) {
@@ -112,6 +113,7 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
 
     res.status(200).type('html').send(renderSignupPage({
       styleNonce,
+      scriptNonce,
       csrfToken,
       params: parsed.params,
       configuration,
@@ -137,7 +139,8 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
       logger.error('[SelfSignupRouter] Signup handler failed');
       if (!res.headersSent) {
         const styleNonce = randomBytes(16).toString('base64url');
-        res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce, configuration.providers));
+        const scriptNonce = randomBytes(16).toString('base64url');
+        res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce, scriptNonce, configuration.providers));
         sendSignupError(req, res, 503, 'signup_unavailable', 'Signup is temporarily unavailable. Please try again shortly.', styleNonce);
       }
     });
@@ -166,13 +169,37 @@ async function handleSignupPost(
 ): Promise<void> {
   const { configuration, authStorage, rateLimiter, turnstileVerifier, now, isSecureOrigin } = deps;
   const styleNonce = randomBytes(16).toString('base64url');
-  res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce, configuration.providers));
+  const scriptNonce = randomBytes(16).toString('base64url');
+  res.setHeader('Content-Security-Policy', buildSignupCsp(styleNonce, scriptNonce, configuration.providers));
 
   // 1. Origin & CSRF boundary check.
   const body = validateSignupRequestBoundary(req, res, configuration.trustedOrigin, styleNonce);
   if (!body) return;
 
-  // 2. Validate provider, mandatory ToS consent, deep-link params, and email.
+  // 2a. For HTML form submissions: if the ToS checkbox is unchecked, re-render /signup
+  //     inline with the highlighted error instead of navigating to a dead-end page.
+  if (!isTosAccepted(body.tos_accepted ?? body.tosAccepted) && !wantsJson(req)) {
+    const newCsrfToken = randomBytes(32).toString('base64url');
+    res.append('Set-Cookie', serializeSignupCookie(SIGNUP_CSRF_COOKIE, newCsrfToken, {
+      path: '/signup',
+      maxAgeSeconds: SIGNUP_CSRF_MAX_AGE_SECONDS,
+      secure: isSecureOrigin,
+    }));
+    const mergedInputs = mergeDeepLinkParamInputs(req.query as Record<string, unknown>, body);
+    const parsedParams = parseSignupDeepLinkParams(mergedInputs);
+    const paramsToRender: SignupDeepLinkParams = parsedParams.ok ? parsedParams.params : {};
+    res.status(400).type('html').send(renderSignupPage({
+      styleNonce,
+      scriptNonce,
+      csrfToken: newCsrfToken,
+      params: paramsToRender,
+      configuration,
+      inlineError: 'tos_consent_required',
+    }));
+    return;
+  }
+
+  // 2b. Full payload validation (provider, ToS, params, email).
   const payload = validateSignupPayload(req, res, body, configuration, styleNonce);
   if (!payload) return;
 
@@ -405,7 +432,7 @@ async function verifySignupTurnstile(
   return true;
 }
 
-function buildSignupCsp(styleNonce: string, providers: readonly SelfSignupProvider[]): string {
+function buildSignupCsp(styleNonce: string, scriptNonce: string, providers: readonly SelfSignupProvider[]): string {
   const formActionSources = providers.includes('github')
     ? `'self' ${GITHUB_OAUTH_ORIGIN}`
     : "'self'";
@@ -418,7 +445,7 @@ function buildSignupCsp(styleNonce: string, providers: readonly SelfSignupProvid
     "font-src 'self'",
     "connect-src 'self'",
     "object-src 'none'",
-    `script-src ${TURNSTILE_ORIGIN}`,
+    `script-src 'nonce-${scriptNonce}' ${TURNSTILE_ORIGIN}`,
     `frame-src ${TURNSTILE_ORIGIN}`,
     `style-src 'self' 'nonce-${styleNonce}'`,
   ].join('; ');
@@ -534,11 +561,13 @@ function renderSignupSummary(params: SignupDeepLinkParams): string {
 
 function renderSignupPage(input: {
   readonly styleNonce: string;
+  readonly scriptNonce: string;
   readonly csrfToken: string;
   readonly params: SignupDeepLinkParams;
   readonly configuration: SelfSignupConfiguration;
+  readonly inlineError?: string;
 }): string {
-  const { styleNonce, csrfToken, params, configuration } = input;
+  const { styleNonce, scriptNonce, csrfToken, params, configuration, inlineError } = input;
   const hasGithub = configuration.providers.includes('github');
   const hasMagicLink = configuration.providers.includes('magic-link');
 
@@ -560,11 +589,33 @@ function renderSignupPage(input: {
     ? `<div class="email-group">
 <label for="signup-email">Email address</label>
 <input id="signup-email" type="email" name="email" autocomplete="email" placeholder="you@example.com">
-<button type="submit" name="provider" value="magic-link" class="btn btn-secondary">Continue with email link</button>
+<button type="submit" name="provider" value="magic-link" class="btn btn-secondary" formnovalidate>Continue with email link</button>
 </div>`
     : '';
 
   const divider = hasGithub && hasMagicLink ? '<div class="divider"><span>or</span></div>' : '';
+
+  const hasTosError = inlineError === 'tos_consent_required';
+  const alertHidden = hasTosError ? '' : ' hidden';
+  const tosLabelClass = hasTosError ? 'consent tos-error' : 'consent';
+  const tosAriaInvalid = hasTosError ? ' aria-invalid="true"' : '';
+
+  const scriptContent = '(function(){'
+    + 'var f=document.querySelector(\'form[action="/signup"]\');'
+    + 'var row=document.getElementById(\'tos-row\');'
+    + 'var cb=document.getElementById(\'tos-checkbox\');'
+    + 'var ae=document.getElementById(\'tos-alert\');'
+    + 'if(!f||!row||!cb||!ae)return;'
+    + 'var bs=f.querySelectorAll(\'button[type="submit"]\');'
+    + 'for(var i=0;i<bs.length;i++){'
+    + 'bs[i].addEventListener(\'click\',function(e){'
+    + 'if(!cb.checked){e.preventDefault();ae.hidden=false;'
+    + 'row.classList.add(\'tos-error\');cb.setAttribute(\'aria-invalid\',\'true\');'
+    + 'cb.focus();row.scrollIntoView({behavior:\'smooth\',block:\'nearest\'});}});}'
+    + 'cb.addEventListener(\'change\',function(){'
+    + 'if(cb.checked){ae.hidden=true;row.classList.remove(\'tos-error\');'
+    + 'cb.removeAttribute(\'aria-invalid\');}});'
+    + '})()';
 
   return `<!doctype html>
 <html lang="en">
@@ -582,8 +633,11 @@ h1{margin:0 0 8px;font-size:1.6rem;line-height:1.2}
 .subtitle{margin:0 0 20px;color:#52524e;font-size:.95rem}
 .summary{background:#f3f6f4;border-left:3px solid #185c37;padding:10px 14px;margin-bottom:18px;font-size:.9rem}
 .summary p{margin:4px 0}
+#tos-alert{background:#fef2f2;border:1px solid #fca5a5;border-radius:6px;padding:10px 14px;color:#991b1b;font-size:.9rem;margin-bottom:12px}
 .consent{display:flex;gap:10px;align-items:flex-start;margin:16px 0;font-size:.9rem}
 .consent input{margin-top:4px;width:auto}
+.tos-error{background:#fff5f5;border:2px solid #e53e3e;border-radius:6px;padding:8px}
+.tos-error input[type=checkbox]{outline:2px solid #e53e3e;outline-offset:2px}
 .turnstile-wrap{margin:16px 0}
 .btn{display:block;width:100%;padding:12px 16px;border-radius:6px;font:inherit;font-weight:650;cursor:pointer;border:1px solid transparent}
 .btn-primary{background:#185c37;color:#fff}
@@ -601,10 +655,11 @@ a{color:#185c37}
 <h1>Create your DollhouseMCP account</h1>
 <p class="subtitle">Start with a personal portfolio and no credit card required.</p>
 ${summaryHtml}
+<div id="tos-alert" role="alert" aria-live="assertive"${alertHidden}>Please agree to the Terms of Service and Privacy Policy to continue.</div>
 <form method="post" action="/signup">
 ${hiddenInputs}
-<label class="consent">
-<input type="checkbox" name="tos_accepted" value="1" required>
+<label class="${tosLabelClass}" id="tos-row">
+<input type="checkbox" id="tos-checkbox" name="tos_accepted" value="1" required aria-describedby="tos-alert"${tosAriaInvalid}>
 <span>I agree to the <a href="${escapeHtml(configuration.tosUrl)}" target="_blank" rel="noopener noreferrer">Terms of Service</a> and <a href="${escapeHtml(configuration.privacyUrl)}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</span>
 </label>
 ${turnstileHtml}
@@ -614,6 +669,7 @@ ${magicLinkSection}
 </form>
 <footer>Already have an account? <a href="/api/v1/auth/login?return_to=%2Fui%2F">Sign in</a>.</footer>
 </main>
+<script nonce="${scriptNonce}">${scriptContent}</script>
 </body>
 </html>`;
 }
