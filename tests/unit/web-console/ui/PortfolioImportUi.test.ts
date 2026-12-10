@@ -139,6 +139,50 @@ describe('PortfolioImportUi', () => {
     expect(doc.activeElement).toBe(doc.querySelector(TRIGGER));
   });
 
+  it('shows the local skipped count as text on selection and keeps local paths out of preview and commit', async () => {
+    const { importCalls } = routeFixture(true, () => Response.json(importReport(1)));
+    await initPortfolio(doc.querySelector(PORTFOLIO), await loadConsoleMetadata());
+    trigger();
+    const note = dialog().querySelector<HTMLParagraphElement>('.portfolio-import-skipped')!;
+    const setText = jest.spyOn(dom.window.Node.prototype, 'textContent', 'set');
+    const read = jest.fn<() => Promise<string>>().mockResolvedValue('---\nname: Example\n---\nGuide.');
+    const valid = { webkitRelativePath: 'portfolio/skills/nested/private-guide.md', text: read };
+    const readSkipped = jest.fn<() => Promise<string>>();
+    const skipped = [`skills/Backups/${UNTRUSTED}.md`, 'agents/.state/hidden.json', 'misc/private.md', 'memories/file.txt']
+      .map(path => ({ webkitRelativePath: `portfolio/${path}`, text: readSkipped }));
+
+    selectFolder([valid, skipped[0]]);
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toBe('Skipped 1 backup or non-element file locally (never uploaded).');
+
+    selectFolder([valid, ...skipped]);
+    const message = 'Skipped 4 backup or non-element files locally (never uploaded).';
+    expect(note.textContent).toBe(message);
+    expect(setText).toHaveBeenCalledWith(message);
+    expect(read).not.toHaveBeenCalled();
+    expect(importCalls()).toHaveLength(0);
+
+    previewButton().click();
+    await settle();
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toBe(message);
+    expect(dialog().querySelector('img')).toBeNull();
+    commit().click();
+    await settle();
+    expect(readSkipped).not.toHaveBeenCalled();
+    expect(importCalls().map(request => JSON.parse(String(request.body)))).toEqual(
+      ['dry_run', 'commit'].map(mode => ({
+        mode, onConflict: 'skip', items: [{
+          name: 'Example', type: 'skills', display_name: null, metadata: { name: 'Example' }, tags: [], content: 'Guide.',
+        }],
+      })),
+    );
+
+    selectBundle(1);
+    expect(note.hidden).toBe(true);
+    expect(note.textContent).toBe('');
+  });
+
   it('waits for an explicit preview after conflict changes and commits the last previewed policy', async () => {
     const outcomes: Record<string, string> = { skip: 'skipped', overwrite: 'updated', rename: 'renamed' };
     const { importCalls, fetcher } = routeFixture(true, ({ onConflict }) => Response.json(importReport(1, outcomes[onConflict])));

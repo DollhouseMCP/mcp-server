@@ -16,21 +16,21 @@ const encoder = new TextEncoder();
 export class ImportSourceError extends Error {}
 export class ImportFileTooLargeError extends Error {}
 
+export function isPortfolioBackupDirectory(name) {
+  const lower = name.toLowerCase();
+  return lower === 'backup' || lower === 'backups';
+}
+
 export function classifyPortfolioFile(path) {
   const [type, ...parts] = path.split('/');
-  if (!PORTFOLIO_TYPES.has(type) || parts.length === 0) return null;
+  if (!PORTFOLIO_TYPES.has(type)) return null;
   if (parts.some(part => !part || part.startsWith('.'))) return null;
-  const filename = parts.at(-1);
-  if (isPortfolioArtifact(path)) return null;
+  const filename = parts.pop();
+  if (!filename || filename === '_index.json' || parts.some(isPortfolioBackupDirectory)) return null;
   const dot = filename.lastIndexOf('.');
   const extension = filename.slice(dot + 1).toLowerCase();
   if (dot < 1 || !EXTENSIONS.has(extension)) return null;
   return { type, stem: filename.slice(0, dot), extension };
-}
-
-export function isPortfolioArtifact(path) {
-  return path === 'memories/backups' || path.startsWith('memories/backups/') ||
-    path === 'memories/_index.json';
 }
 
 function isRecord(value) {
@@ -96,17 +96,6 @@ function localIssue(type, reason, path) {
   return path === undefined ? { type, reason } : { type, reason, path };
 }
 
-/**
- * @param {Iterable<LocalFile> | AsyncIterable<LocalFile>} files
- * @param {YamlParser} [yaml]
- */
-async function* readLocalDefinitions(files, yaml) {
-  for await (const entry of files) {
-    const file = classifyPortfolioFile(entry.path);
-    if (file) yield readLocalDefinition(entry, file, yaml);
-  }
-}
-
 /** @param {LocalFile} entry */
 async function readLocalDefinition(entry, file, yaml) {
   const path = entry.displayPath;
@@ -126,21 +115,28 @@ async function readLocalDefinition(entry, file, yaml) {
 /**
  * @param {Iterable<LocalFile> | AsyncIterable<LocalFile>} files
  * @param {YamlParser} [yaml]
- * @returns {Promise<ImportSource>}
+ * @returns {Promise<ImportSource & {skippedCount: number}>}
  */
 export async function readPortfolioFolder(files, yaml) {
   const items = [];
   /** @type {LocalIssue[]} */
   const issues = [];
   const paths = new WeakMap();
-  for await (const { item, path, issue } of readLocalDefinitions(files, yaml)) {
+  let skippedCount = 0;
+  for await (const entry of files) {
+    const file = classifyPortfolioFile(entry.path);
+    if (!file) {
+      skippedCount += 1;
+      continue;
+    }
+    const { item, path, issue } = await readLocalDefinition(entry, file, yaml);
     if (issue) issues.push(issue);
     else {
       items.push(item);
       if (path !== undefined) paths.set(item, path);
     }
   }
-  return { items, exportedAt: null, issues, paths };
+  return { items, exportedAt: null, issues, paths, skippedCount };
 }
 
 function countTypes(items) {

@@ -1,12 +1,16 @@
-import { mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
+import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { runPortfolioCli } from '../../../src/cli/portfolio-import.js';
 import { STDIO_DEFAULT_USER_ID } from '../../../src/context/StdioSession.js';
 import { MIGRATION_MARKER_FILENAME } from '../../../src/paths/LegacyDetectingPathResolver.js';
 import { IMPORT_FILE_BYTES } from '../../../src/web-console/ui/portfolio-import-source.js';
 import { exportBundle, importReport } from '../../helpers/web-console/portfolioImportClient.js';
+
+const { mkdir, mkdtemp, rm, truncate, writeFile } = fs;
+const readdir = jest.fn(fs.readdir);
+jest.unstable_mockModule('node:fs/promises', () => ({ ...fs, readdir }));
+const { runPortfolioCli } = await import('../../../src/cli/portfolio-import.js');
 
 const ORIGIN = 'https://console.example.test';
 const BASE = ['import', '--url', ORIGIN];
@@ -34,6 +38,7 @@ describe('dollhouse-portfolio import', () => {
   let directory: string;
   let bundle: string;
   beforeEach(async () => {
+    readdir.mockClear();
     directory = await mkdtemp(join(tmpdir(), 'portfolio-import-cli-'));
     bundle = join(directory, 'export.json');
   });
@@ -64,6 +69,26 @@ describe('dollhouse-portfolio import', () => {
     expect(output).toContain('exceeded the upload limits');
     for (const secret of [SESSION, CSRF, PRIVATE, 'Review']) expect(output).not.toContain(secret);
   });
+
+  it.each(['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'])(
+    'never lists backup directory contents under %s', async type => {
+      const deps = dependencies();
+      const typeDir = join(directory, type);
+      const nestedDir = join(typeDir, 'nested');
+      for (const backupDir of [join(typeDir, 'backups'), join(typeDir, 'backup'), join(nestedDir, 'Backups')]) {
+        await mkdir(backupDir, { recursive: true });
+        await writeFile(join(backupDir, 'old.md'), '---\nname: Old\n---\n');
+      }
+      await writeFile(join(nestedDir, 'database-backup-guide.md'), REVIEW_SKILL);
+      await writeFile(join(typeDir, '_index.json'), '{"name":"Generated Index"}');
+
+      expect(await runPortfolioCli([...BASE, '--portfolio-dir', directory], deps)).toBe(0);
+      expect(readdir.mock.calls.map(([path]) => path)).toEqual([directory, typeDir, nestedDir]);
+      expect(deps.fetcher).toHaveBeenCalledTimes(1);
+      const [, request] = deps.fetcher.mock.calls[0];
+      expect(JSON.parse(String(request?.body)).items).toMatchObject([{ name: 'Review', type }]);
+    },
+  );
 
   it.each([
     { layout: 'fresh per-user', portfolio: ['DollhouseMCP', ...LOCAL_PORTFOLIO] },

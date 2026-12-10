@@ -1,6 +1,6 @@
 import { post } from './api.js';
 import {
-  chunkPortfolio, parsePortfolioBundle, PORTFOLIO_IMPORT_PATH, readPortfolioFolder,
+  chunkPortfolio, classifyPortfolioFile, parsePortfolioBundle, PORTFOLIO_IMPORT_PATH, readPortfolioFolder,
 } from './portfolio-import-source.js';
 import {
   importIssueMessages, outcomeText, projectedQuotaWarning, quotaText, runPortfolioImport,
@@ -70,6 +70,9 @@ function createDialog(doc) {
   explanation.id = 'portfolio-import-conflict-help';
   const selection = element(doc, 'p');
   selection.className = 'portfolio-import-selection';
+  const skipped = element(doc, 'p');
+  skipped.className = 'portfolio-import-skipped';
+  skipped.hidden = true;
   const status = element(doc, 'p', CHOOSE_SOURCE);
   status.setAttribute('role', 'status');
   const results = element(doc, 'section');
@@ -82,8 +85,8 @@ function createDialog(doc) {
   preview.disabled = true;
   commit.disabled = true;
   actions.append(close, preview, commit);
-  dialog.append(heading, fields, explanation, selection, status, results, actions);
-  return { dialog, folder, bundle, conflict, explanation, selection, status, results, close, preview, commit };
+  dialog.append(heading, fields, explanation, selection, skipped, status, results, actions);
+  return { dialog, folder, bundle, conflict, explanation, selection, skipped, status, results, close, preview, commit };
 }
 
 function addBreakdown(section, byType) {
@@ -140,12 +143,32 @@ function summaryStatus(summary, mode, totalChunks) {
   return 'Preview complete. Review the results before committing.';
 }
 
+function folderRelativePath(file) {
+  const path = file.webkitRelativePath;
+  const separator = path.indexOf('/');
+  return separator < 0 ? '' : path.slice(separator + 1);
+}
+
+function* folderEntries(files) {
+  for (const file of files) {
+    const path = folderRelativePath(file);
+    yield { path, displayPath: path, size: file.size, text: () => file.text() };
+  }
+}
+
 function selectedSource(files, directory) {
   if (!directory) return files[0].text().then(text => parsePortfolioBundle(text, files[0].name));
-  return readPortfolioFolder(files.map(file => {
-    const path = file.webkitRelativePath.split('/').slice(1).join('/');
-    return { path, displayPath: path, size: file.size, text: () => file.text() };
-  }));
+  return readPortfolioFolder(folderEntries(files));
+}
+
+function showSkippedFiles(note, files) {
+  let skippedCount = 0;
+  for (const file of files) {
+    if (!classifyPortfolioFile(folderRelativePath(file))) skippedCount += 1;
+  }
+  const unit = skippedCount === 1 ? 'file' : 'files';
+  note.hidden = skippedCount === 0;
+  note.textContent = note.hidden ? '' : `Skipped ${skippedCount.toLocaleString()} backup or non-element ${unit} locally (never uploaded).`;
 }
 
 function selectionText(files, directory) {
@@ -215,6 +238,7 @@ export function openPortfolioImport(trigger, refresh) {
     plan = null;
     source = files.length ? { files, directory } : null;
     view.selection.textContent = source ? selectionText(files, directory) : '';
+    showSkippedFiles(view.skipped, directory ? files : []);
     view.preview.disabled = !source;
     resetPreview(source ? 'Click Preview import to review the proposed changes.' : CHOOSE_SOURCE);
   }
