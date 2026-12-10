@@ -227,7 +227,8 @@ export function validationIssueText(summary) {
   const grouped = new Map();
   for (const { label } of summary.issues) grouped.set(label, (grouped.get(label) ?? 0) + 1);
   const reasons = [...grouped].sort((left, right) => right[1] - left[1]);
-  return `Validation issues: ${reasons.map(([label, count]) => `${count.toLocaleString()} ${label}`).join(', ')}`;
+  const summaryParts = reasons.map(([label, count]) => `${count.toLocaleString()} ${label}`).join(', ');
+  return `Validation issues: ${summaryParts}`;
 }
 
 function exceedsLimit(before, delta, limit) {

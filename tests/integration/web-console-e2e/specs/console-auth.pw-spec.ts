@@ -437,7 +437,7 @@ test('portfolio import reads a selected folder and its date-nested memories', as
   await dialog.getByRole('button', { name: 'Preview import' }).click();
   await expect(dialog.getByRole('heading', { name: 'Preview' })).toBeVisible();
   await expect(dialog).toContainText('Memories');
-  await expect(dialog.getByRole('list', { name: 'Local files with import issues' })).toHaveText('memories/broken.yaml');
+  await expect(dialog.getByRole('list', { name: 'Local files with import issues' })).toHaveText('memories/broken.yaml — unreadable or unparseable');
   await expect(dialog.getByRole('button', { name: 'Commit import' })).toBeEnabled();
 });
 
