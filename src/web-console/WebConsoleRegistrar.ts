@@ -243,6 +243,7 @@ import {
 import type { IRateLimitStore } from '../auth/embedded-as/storage/IRateLimitStore.js';
 import { ConsoleProtectedCorrelationRateLimiter } from './services/rate-limit/ConsoleProtectedCorrelationRateLimiter.js';
 import { ConsoleCollectionFetchRateLimiter } from './services/rate-limit/ConsoleCollectionFetchRateLimiter.js';
+import { createPortfolioImportQuotaReader } from './modules/portfolio/PortfolioImportQuota.js';
 import { ConsolePortfolioExportRateLimiter } from './services/rate-limit/ConsolePortfolioExportRateLimiter.js';
 import {
   assertWebConsoleProductionActivation,
@@ -1087,6 +1088,9 @@ export class WebConsoleRegistrar {
       integrationStore: stores.integrationStore,
       syncJobStore: stores.portfolioSyncJobStore,
       enablePortfolioWriteRoutes: this.options.enablePortfolioWriteRoutes === true,
+      readImportQuota: database && entitlementEnforcement
+        ? createPortfolioImportQuotaReader(database, entitlementEnforcement.enforcer)
+        : undefined,
       now: this.options.now,
       activityEventSink: resolvePortfolioActivityEventSink(container, database, this.options),
     }));

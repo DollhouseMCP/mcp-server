@@ -35,6 +35,7 @@ interface ConsoleUnicodeNormalizationOptions {
   readonly query?: boolean;
   readonly queryParamValueNormalization?: Readonly<Record<string, ConsoleRequestTargetValueNormalization>>;
   readonly body?: 'keys' | 'off';
+  readonly jsonBodyMaxNodes?: number;
 }
 
 interface NormalizeValueOptions {
@@ -53,6 +54,10 @@ export function createConsoleUnicodeNormalizationMiddleware(
   const normalizeParams = options.params ?? true;
   const normalizeQuery = options.query ?? true;
   const bodyMode = options.body ?? 'keys';
+  const maxBodyNodes = options.jsonBodyMaxNodes ?? MAX_BODY_NORMALIZATION_NODES;
+  if (!Number.isSafeInteger(maxBodyNodes) || maxBodyNodes <= 0) {
+    throw new Error('Console JSON body node limit must be a positive integer');
+  }
   const pathParamValueNormalization = options.pathParamValueNormalization;
   const queryParamValueNormalization = options.queryParamValueNormalization;
 
@@ -85,7 +90,7 @@ export function createConsoleUnicodeNormalizationMiddleware(
           strings: 'preserve',
           bodyState: { nodes: 0 },
           maxDepth: MAX_BODY_NORMALIZATION_DEPTH,
-          maxNodes: MAX_BODY_NORMALIZATION_NODES,
+          maxNodes: maxBodyNodes,
         });
       }
       next();

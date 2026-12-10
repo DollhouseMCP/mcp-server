@@ -1,4 +1,4 @@
-import type { RequestHandler } from 'express';
+import type { NextFunction, RequestHandler, Response } from 'express';
 
 import type { IConsoleIdentityResolver } from '../identity/IConsoleIdentityResolver.js';
 import { requireConsoleRequestContext } from '../platform/ConsoleRequestContext.js';
@@ -28,6 +28,7 @@ export class ConsoleAuthenticationDependencyUnavailableError extends Error {
 
 export function createConsoleAuthenticationMiddleware(
   options: ConsoleAuthenticationOptions,
+  touchSession = true,
 ): RequestHandler {
   if (!Number.isSafeInteger(options.idleTimeoutMs) || options.idleTimeoutMs <= 0) {
     throw new Error('Console authentication idle timeout must be a positive integer');
@@ -54,11 +55,7 @@ export function createConsoleAuthenticationMiddleware(
         return;
       }
 
-      const touched = await options.sessionStore.touch(idHash, {
-        lastUsedAt: now,
-        idleExpiresAt: slidingIdleExpiry(session, now, options.idleTimeoutMs),
-      }, now);
-      if (!touched && !await options.sessionStore.findActiveByIdHash(idHash, now)) {
+      if (touchSession && !await touchActiveSession(options, idHash, session, now)) {
         sendUnauthenticated(req, response);
         return;
       }
@@ -67,18 +64,62 @@ export function createConsoleAuthenticationMiddleware(
       csrfHashesByRequest.set(req, cloneBuffer(session.csrfTokenHash));
       next();
     } catch (error) {
-      if (error instanceof ConsoleAuthenticationDependencyUnavailableError) {
-        sendProblemResponse(response, {
-          status: 503,
-          code: 'service_unavailable',
-          title: 'Service unavailable',
-          detail: 'Console session validation is temporarily unavailable.',
-        }, requireConsoleRequestContext(req).correlationId);
-        return;
-      }
-      next(error);
+      handleAuthenticationError(error, req, response, next);
     }
   };
+}
+
+/** Refresh a session after a request authenticated without touching it is classified as a write. */
+export function createConsoleConditionalSessionTouchMiddleware(
+  options: ConsoleAuthenticationOptions,
+  shouldTouch: (body: unknown) => boolean,
+): RequestHandler {
+  return async (request, response, next): Promise<void> => {
+    const req = request as ConsoleRequest;
+    if (!shouldTouch(req.body)) {
+      next();
+      return;
+    }
+
+    try {
+      const { sessionIdHash } = requireConsoleAuthentication(req);
+      const now = options.now?.() ?? new Date();
+      const session = await options.sessionStore.findActiveByIdHash(sessionIdHash, now);
+      if (!session || !await touchActiveSession(options, sessionIdHash, session, now)) {
+        sendUnauthenticated(req, response);
+        return;
+      }
+      next();
+    } catch (error) {
+      handleAuthenticationError(error, req, response, next);
+    }
+  };
+}
+
+function handleAuthenticationError(
+  error: unknown, req: ConsoleRequest, response: Response, next: NextFunction,
+): void {
+  if (error instanceof ConsoleAuthenticationDependencyUnavailableError) {
+    sendProblemResponse(response, {
+      status: 503,
+      code: 'service_unavailable',
+      title: 'Service unavailable',
+      detail: 'Console session validation is temporarily unavailable.',
+    }, requireConsoleRequestContext(req).correlationId);
+    return;
+  }
+  next(error);
+}
+
+async function touchActiveSession(
+  options: ConsoleAuthenticationOptions, idHash: Buffer,
+  session: Parameters<typeof slidingIdleExpiry>[0], now: Date,
+): Promise<boolean> {
+  const touched = await options.sessionStore.touch(idHash, {
+    lastUsedAt: now,
+    idleExpiresAt: slidingIdleExpiry(session, now, options.idleTimeoutMs),
+  }, now);
+  return touched || Boolean(await options.sessionStore.findActiveByIdHash(idHash, now));
 }
 
 export function requireConsoleAuthentication(req: ConsoleRequest): ConsoleAuthenticatedContext {

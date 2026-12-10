@@ -51,10 +51,14 @@ export async function executeWithConsoleIdempotency(
     throw error;
   }
 
+  if (route.shouldClaimIdempotency && !route.shouldClaimIdempotency(req.body)) {
+    return { kind: 'result', result: await execute() };
+  }
+
   let requestFingerprint;
   try {
     const fingerprintInput = route.idempotencyFingerprintBody ? route.idempotencyFingerprintBody(req.body) : req.body;
-    requestFingerprint = fingerprintBody(fingerprintInput);
+    requestFingerprint = fingerprintBody(fingerprintInput, route.jsonBodyLimit);
   } catch (error) {
     if (error instanceof ConsoleStoreValidationError) {
       return validationProblem('Request body must be valid JSON for idempotency.');
@@ -143,9 +147,9 @@ export function canonicalRequestTarget(req: ConsoleRequest, route?: ConsoleRoute
   return search ? `${pathname}?${search}` : pathname;
 }
 
-export function fingerprintBody(body: unknown): Buffer {
+export function fingerprintBody(body: unknown, maxBytes = MAX_IDEMPOTENCY_BODY_BYTES): Buffer {
   const canonical = canonicalJson(body ?? null, 0);
-  if (Buffer.byteLength(canonical, 'utf8') > MAX_IDEMPOTENCY_BODY_BYTES) {
+  if (Buffer.byteLength(canonical, 'utf8') > maxBytes) {
     throw new ConsoleStoreValidationError('Request body exceeds the idempotency fingerprint limit');
   }
   return createHash('sha256').update(canonical).digest();

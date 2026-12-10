@@ -37,6 +37,7 @@ export interface SecurityEvent {
         'POLICY_REFERENCE_RECOVERED' |
         'CONFIG_UPDATED' | 'IDENTITY_CHANGED' |
         'OPERATION_COMPLETED' | 'OPERATION_FAILED' | 'BATCH_COMPLETED' | 'BATCH_REJECTED' |
+        'PORTFOLIO_IMPORT_PROCESSED' |
         'CONFIRMATION_RECORDED' | 'GATEKEEPER_DECISION' |
         'AUTH_FLOW_INITIATED' |
         'AGENT_DECISION' |
@@ -148,11 +149,9 @@ export class SecurityMonitor {
   }
 
   instanceLogSecurityEvent(event: SecurityEvent): void {
-    // Integration decisions are discrete authorization and credentialed-egress
-    // records. Suppressing an identical-looking event can erase another user,
-    // session, or request before LogHooks attaches that attribution.
-    const isDiscreteIntegrationDecision = event.type === 'INTEGRATION_SECURITY_DECISION';
-    if (!isDiscreteIntegrationDecision
+    // Each authorized import or integration decision has its own attribution.
+    const isDiscreteEvent = event.type === 'INTEGRATION_SECURITY_DECISION' || event.type === 'PORTFOLIO_IMPORT_PROCESSED';
+    if (!isDiscreteEvent
       && this._dedup.shouldSuppress(`${event.type}\0${event.source}\0${event.details}`)) {
       return;
     }

@@ -56,6 +56,7 @@ export const CONSOLE_RATE_LIMIT_POLICIES = [
   // Per-user budget on the full-portfolio export route: each call reads every
   // element, so repeated calls must not be able to drive unbounded storage load.
   'portfolio_export',
+  'portfolio_import',
 ] as const;
 
 export type ConsoleCapability = typeof CONSOLE_CAPABILITIES[number];
@@ -184,6 +185,12 @@ export interface ConsoleRouteDefinition {
   readonly elevation?: ConsoleElevationPolicy;
   readonly privacyClass?: ConsolePrivacyClass;
   readonly idempotency?: ConsoleIdempotencyPolicy;
+  /** Required keys are validated, but read-only requests do not claim or complete them. */
+  readonly shouldClaimIdempotency?: (body: unknown) => boolean;
+  /** Route-owned JSON boundary installed ahead of body normalization. */
+  readonly jsonBodyLimit?: number;
+  /** Maximum JSON nodes visited during body normalization. */
+  readonly jsonBodyMaxNodes?: number;
   /** Project only the fields that define the operation when the body carries a transient proof. */
   readonly idempotencyFingerprintBody?: (body: unknown) => unknown;
   /**

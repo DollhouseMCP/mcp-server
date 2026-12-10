@@ -18,15 +18,19 @@ import {
   projectPortfolioSummary,
 } from './PortfolioPrivacyProjectors.js';
 import { DEFAULT_PORTFOLIO_EXPORT_LIMITS, type PortfolioExportLimits } from './PortfolioExportReader.js';
+import { PORTFOLIO_IMPORT_MAX_BYTES, PORTFOLIO_IMPORT_PATH, isPortfolioImportCommit } from './PortfolioImportRequest.js';
+import type { ReadPortfolioImportQuota } from './PortfolioImportQuota.js';
 import { PortfolioService } from './PortfolioService.js';
 
 const SELF_CAPABILITY = 'console:self';
+const PORTFOLIO_IMPORT_MAX_NODES = 60_000;
 
 export interface PortfolioModuleOptions {
   readonly portfolioStore: IPortfolioElementStore;
   readonly integrationStore: IUserIntegrationStore;
   readonly syncJobStore: IPortfolioSyncJobStore;
   readonly enablePortfolioWriteRoutes?: boolean;
+  readonly readImportQuota?: ReadPortfolioImportQuota;
   readonly now?: () => Date;
   readonly activityEventSink?: IPortfolioActivityEventSink | null;
   /** Overrides the export size cap / read concurrency (tests only; defaults are production values). */
@@ -41,6 +45,7 @@ export function createPortfolioModule(options: PortfolioModuleOptions): ConsoleM
     options.now,
     options.activityEventSink ?? null,
     { ...DEFAULT_PORTFOLIO_EXPORT_LIMITS, ...options.exportLimits },
+    options.readImportQuota,
   );
   const routes: ConsoleModuleDescriptor['routes'] = [
     ...(options.enablePortfolioWriteRoutes === true ? writeRoutes(service) : []),
@@ -124,6 +129,26 @@ export function createPortfolioModule(options: PortfolioModuleOptions): ConsoleM
 
 function writeRoutes(service: PortfolioService): ConsoleModuleDescriptor['routes'] {
   return [
+    {
+      method: 'POST',
+      path: PORTFOLIO_IMPORT_PATH,
+      audience: 'self',
+      requiredCapability: SELF_CAPABILITY,
+      ownership: 'authenticated_user',
+      elevation: 'none',
+      privacyClass: 'self_private',
+      idempotency: 'required',
+      shouldClaimIdempotency: isPortfolioImportCommit,
+      rateLimit: 'portfolio_import',
+      jsonBodyLimit: PORTFOLIO_IMPORT_MAX_BYTES,
+      jsonBodyMaxNodes: PORTFOLIO_IMPORT_MAX_NODES,
+      entitlement: {
+        module: 'dollhouse', operation: 'write', resource: 'elements',
+        // The quota reader evaluates write access in a read-only transaction for previews.
+        resolveOperation: req => isPortfolioImportCommit(req.body) ? 'write' : 'read',
+      },
+      handler: req => service.importPortfolio(req),
+    },
     {
       method: 'POST',
       path: '/api/v1/me/portfolio/sync',

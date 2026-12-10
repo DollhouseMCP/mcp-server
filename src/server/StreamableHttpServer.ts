@@ -9,7 +9,7 @@ import type { Server as HttpsServer } from 'node:https';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import type { MemoryUpgradeLifecycle } from '../lifecycle/MemoryUpgradeLifecycle.js';
-import { createStreamableHttpApp, type OnboardingHttpRouters } from './createStreamableHttpApp.js';
+import { createStreamableHttpApp, isPortfolioImportRequest, type OnboardingHttpRouters } from './createStreamableHttpApp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest, SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js';
 import { json, static as expressStatic } from 'express';
@@ -626,6 +626,7 @@ export async function createStreamableHttpRuntime(
     selfSignupRouter: options.selfSignupRouter,
     hostedHookRouter: options.hostedHookRouter,
     billingWebhookRouter: options.billingWebhookRouter,
+    consoleOwnsImportBody: options.webConsoleApiV1 !== undefined,
   });
   // Defense-in-depth: suppress Express's default `X-Powered-By` header on
   // every response. Doesn't change auth posture but avoids version-disclosing
@@ -1098,7 +1099,7 @@ export async function createStreamableHttpRuntime(
   if (options.webConsoleApiV1) {
     const parseConsoleJson = json();
     app.use((req, res, next) => {
-      if (req.path === '/api/v1' || req.path.startsWith('/api/v1/')) {
+      if (!isPortfolioImportRequest(req) && (req.path === '/api/v1' || req.path.startsWith('/api/v1/'))) {
         parseConsoleJson(req, res, next);
         return;
       }
