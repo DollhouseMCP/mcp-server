@@ -454,7 +454,12 @@ describe('web-console entitlementEnforcement middleware', () => {
         && !route.path.endsWith('/validate') && !route.path.endsWith('/render'));
       expect(writes.length).toBeGreaterThanOrEqual(3);
       for (const route of writes) {
-        expect(route.entitlement).toBeUndefined();
+        if (route.path.endsWith('/import')) {
+          expect(route.entitlement).toMatchObject({ module: 'dollhouse', operation: 'write', resource: 'elements' });
+        } else {
+          expect(route.entitlement).toBeUndefined();
+        }
+        expect(route.entitlement?.resolveQuotaDeltas).toBeUndefined();
       }
 
       const collection = createCollectionModule({

@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { json, Router } from 'express';
 import type { ErrorRequestHandler, RequestHandler } from 'express';
 
 import { logger } from '../../utils/logger.js';
@@ -39,6 +39,7 @@ import {
 } from './ConsoleUserContextMiddleware.js';
 import { problemForConsoleError, sendProblemResponse } from './ProblemResponses.js';
 import type { MemoryUpgradeLifecycle } from '../../lifecycle/MemoryUpgradeLifecycle.js';
+import { CONSOLE_MANIFEST_PATH } from '../modules/console-meta/ConsoleMetaModule.js';
 import { requireConsoleAuthentication } from '../middleware/ConsoleAuthentication.js';
 
 export interface SecuredConsoleRouterOptions {
@@ -69,6 +70,7 @@ export function assembleSecuredConsoleRouter(
   router.use(createConsoleRequestContextMiddleware());
   router.use(createConsoleSecurityHeadersMiddleware());
   const authenticate = createConsoleAuthenticationMiddleware(options);
+  const authenticateReadOnly = createConsoleAuthenticationMiddleware(options, false);
   const csrf = createConsoleCsrfProtectionMiddleware(options);
   const normalizeBody = createConsoleUnicodeNormalizationMiddleware({ params: false, query: false, body: 'keys' });
   const userContext = options.userContext
@@ -81,7 +83,7 @@ export function assembleSecuredConsoleRouter(
         route,
         options,
         normalizeBody,
-        authenticate,
+        authenticate: route.shouldClaimIdempotency ? authenticateReadOnly : authenticate,
         userContext,
         csrf,
       }));
@@ -155,6 +157,7 @@ function middlewareForRoute(input: {
     normalizeRequestTarget,
     ...(input.route.responseKind === 'sse' ? [createConsoleStreamRequestProtectionMiddleware(input.route, input.options)] : []),
     input.authenticate,
+    ...(input.route.jsonBodyLimit === undefined ? [] : [createConsoleJsonBoundary(input.route.jsonBodyLimit)]),
     input.normalizeBody,
     ...(input.userContext ? [input.userContext] : []),
     input.csrf,
@@ -163,6 +166,23 @@ function middlewareForRoute(input: {
     createConsoleRateLimitMiddleware(input.route, input.options),
     createSecuredHandler(input.route, input.options),
   ];
+}
+
+function createConsoleJsonBoundary(limit: number): RequestHandler {
+  const parse = json({ limit, inflate: false, strict: true });
+  return (req, res, next): void => {
+    res.setHeader('Cache-Control', 'no-store');
+    parse(req, res, error => {
+      if (!error) { next(); return; }
+      const status = error.status === 413 || error.status === 415 ? error.status : 400;
+      sendProblemResponse(res, {
+        status,
+        code: status === 413 ? 'portfolio_import_too_large' : 'invalid_request',
+        title: 'Invalid portfolio import body',
+        detail: status === 413 ? `The JSON body must be at most ${limit} bytes.` : 'Expected an uncompressed JSON body.',
+      }, requireConsoleRequestContext(req as ConsoleRequest).correlationId);
+    });
+  };
 }
 
 function createConsoleStreamRequestProtectionMiddleware(
@@ -349,9 +369,11 @@ function registerSecuredRoute(
 ): void {
   const method: ConsoleHttpMethod = route.method;
   switch (method) {
-    case 'GET':
-      router.get(route.path, ...handlers);
+    case 'GET': {
+      const paths = route.path === CONSOLE_MANIFEST_PATH ? [route.path, '/console/meta'] : route.path;
+      router.get(paths, ...handlers);
       return;
+    }
     case 'POST':
       router.post(route.path, ...handlers);
       return;

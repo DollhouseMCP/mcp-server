@@ -23,6 +23,7 @@ import { ROLE_GRANT_CAPABILITIES } from '../account-admin/AccountAdminRoleAuthor
 import { ROLE_DESCRIPTIONS, ROLE_GUIDANCE, type ConsoleRoleDescription } from '../account-admin/AccountAdminRoleDescriptions.js';
 
 const SELF_CAPABILITY = 'console:self';
+export const CONSOLE_MANIFEST_PATH = '/api/v1/me/manifest';
 
 export interface RoleCatalogDto {
   readonly roles: readonly ConsoleAdminRole[];
@@ -45,7 +46,7 @@ export function createConsoleMetaModule(options: ConsoleMetaModuleOptions): Cons
     routes: [
       {
         method: 'GET',
-        path: '/api/v1/me/manifest',
+        path: CONSOLE_MANIFEST_PATH,
         audience: 'self',
         requiredCapability: SELF_CAPABILITY,
         ownership: 'authenticated_user',

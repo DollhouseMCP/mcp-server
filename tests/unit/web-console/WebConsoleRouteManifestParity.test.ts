@@ -72,6 +72,7 @@ const CONTRACT_ROUTES = [
   'GET /api/v1/me/logs',
   'GET /api/v1/me/portfolio',
   'GET /api/v1/me/portfolio/export',
+  'POST /api/v1/me/portfolio/import',
   'GET /api/v1/me/portfolio/elements',
   'GET /api/v1/me/portfolio/elements/:type/:name',
   'POST /api/v1/me/portfolio/elements/:type',

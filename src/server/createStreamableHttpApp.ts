@@ -4,6 +4,12 @@ import { hostHeaderValidation, localhostHostValidation } from '@modelcontextprot
 import { logger } from '../utils/logger.js';
 import { invitationAdminBodyBoundary } from './invitationAdminBodyBoundary.js';
 
+import { PORTFOLIO_IMPORT_PATH } from '../web-console/modules/portfolio/PortfolioImportRequest.js';
+
+export function isPortfolioImportRequest(req: { method: string; path: string }): boolean {
+  return req.method === 'POST' && req.path.toLowerCase().replace(/\/$/u, '') === PORTFOLIO_IMPORT_PATH;
+}
+
 /** Internal mount seam only; bootstrap must validate the complete deployment first. */
 export interface OnboardingHttpRouters {
   readonly claimPageRouter: Router;
@@ -18,8 +24,9 @@ export function createStreamableHttpApp(options: {
   readonly selfSignupRouter?: Router;
   readonly hostedHookRouter?: Router;
   readonly billingWebhookRouter?: Router;
+  readonly consoleOwnsImportBody?: boolean;
 }): Express {
-  if (!options.onboarding && !options.selfSignupRouter && !options.hostedHookRouter && !options.billingWebhookRouter) {
+  if (!options.onboarding && !options.selfSignupRouter && !options.hostedHookRouter && !options.billingWebhookRouter && !options.consoleOwnsImportBody) {
     return createMcpExpressApp(options);
   }
   const app = express();
@@ -45,6 +52,10 @@ export function createStreamableHttpApp(options: {
   // Stripe webhooks require exact raw request body bytes for HMAC-SHA256 verification
   // before global express.json() consumes and re-serializes the stream.
   if (options.billingWebhookRouter) app.use(options.billingWebhookRouter);
-  app.use(express.json());
+  const parse = express.json();
+  app.use((req, res, next) => {
+    if (options.consoleOwnsImportBody && isPortfolioImportRequest(req)) { next(); return; }
+    parse(req, res, next);
+  });
   return app;
 }

@@ -1,3 +1,7 @@
+import { validateElementPayload } from './PortfolioElementValidation.js';
+import { importPortfolio } from './PortfolioImporter.js';
+import { parsePortfolioImport } from './PortfolioImportRequest.js';
+import type { ReadPortfolioImportQuota } from './PortfolioImportQuota.js';
 import { collectionReportEvidence } from '../../../elements/base/CollectionReport.js';
 import type {
   ConsoleHandlerResult,
@@ -11,9 +15,6 @@ import {
   isConsolePortfolioElementType,
   PortfolioElementAlreadyExistsError,
   PortfolioElementRequestValidationError,
-  PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES,
-  PORTFOLIO_ELEMENT_METADATA_MAX_BYTES,
-  PORTFOLIO_ELEMENT_TAGS_MAX,
   PortfolioElementVersionConflictError,
   PortfolioElementRenameUnsupportedError,
   type ConsolePortfolioElementDetailRecord,
@@ -21,7 +22,6 @@ import {
   type ConsolePortfolioElementType,
   type IPortfolioElementStore,
 } from '../../stores/IPortfolioElementStore.js';
-import { isValidDisplayString } from '../../stores/ConsoleStoreValidation.js';
 import { type IUserIntegrationStore, type UserIntegrationProvider, type UserIntegrationRecord, isIntegrationConnected } from '../../stores/IUserIntegrationStore.js';
 import {
   isPortfolioSyncJobConflictPolicy,
@@ -51,6 +51,8 @@ import {
   type PortfolioElementFields,
 } from './PortfolioDtos.js';
 
+export { validateElementPayload } from './PortfolioElementValidation.js';
+
 const PORTFOLIO_ELEMENT_FIELDS = new Set([
   'type',
   'name',
@@ -71,6 +73,7 @@ export class PortfolioService {
     private readonly now: () => Date = () => new Date(),
     private readonly activityEventSink: IPortfolioActivityEventSink | null = null,
     private readonly exportLimits: PortfolioExportLimits = DEFAULT_PORTFOLIO_EXPORT_LIMITS,
+    private readonly readImportQuota: ReadPortfolioImportQuota = () => Promise.resolve(null),
   ) {}
 
   private async readExportElements(
@@ -140,6 +143,15 @@ export class PortfolioService {
       headers: { 'Cache-Control': 'no-store' },
       body: serializePortfolioExport(details, this.now()),
     };
+  }
+
+  async importPortfolio(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
+    const { userId } = requireConsoleAuthentication(req);
+    const request = parsePortfolioImport(req.body);
+    if ('status' in request) return request;
+    const store = this.store.bindForOperation ? await this.store.bindForOperation(userId) : this.store;
+    store.assertOperationBinding?.();
+    return importPortfolio(store, userId, request, this.now(), this.readImportQuota);
   }
 
   async listElements(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
@@ -638,95 +650,6 @@ function parseSyncBody(body: unknown):
   };
 }
 
-/**
- * Pre-write payload validation mirroring the store record contract
- * (validatePortfolioElementSummaryRecord), so contract violations 422 BEFORE
- * anything persists. Exported so the collection install path applies the same
- * caps as the direct create/update routes.
- */
-export function validateElementPayload(type: ConsolePortfolioElementType, input: {
-  readonly name?: string;
-  readonly displayName?: string | null;
-  readonly metadata?: Readonly<Record<string, unknown>>;
-  readonly content?: string;
-  readonly tags?: readonly string[];
-}): readonly PortfolioElementValidationIssueDto[] {
-  const issues: PortfolioElementValidationIssueDto[] = [];
-  if (!input.name || input.name.trim() === '') issues.push(issue('name', 'required', 'name is required.'));
-  if (input.name && canonicalizePortfolioElementName(input.name) === '') issues.push(issue('name', 'invalid', 'name must have a canonical form.'));
-  if (input.name && input.name.trim() !== '' && !isValidDisplayString(input.name, 200)) {
-    issues.push(issue('name', 'invalid', 'name must be a printable string of at most 200 characters.'));
-  }
-  if (input.displayName?.trim() === '') {
-    issues.push(issue('display_name', 'invalid', 'display_name must be non-empty when provided.'));
-  } else if (input.displayName != null && !isValidDisplayString(input.displayName, 200)) {
-    issues.push(issue('display_name', 'invalid', 'display_name must be a printable string of at most 200 characters.'));
-  }
-  issues.push(
-    ...validateMetadataPayload(input.metadata),
-    ...validateContentPayload(type, input.content, input.metadata),
-  );
-  if (input.content !== undefined && Buffer.byteLength(input.content, 'utf8') > PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES) {
-    issues.push(issue('content', 'too_large', 'content must be at most 1 MiB.'));
-  }
-  issues.push(...validateTagsPayload(input.tags ?? []));
-  return issues;
-}
-
-function validateContentPayload(
-  type: ConsolePortfolioElementType,
-  content: string | undefined,
-  metadata: Readonly<Record<string, unknown>> | undefined,
-): readonly PortfolioElementValidationIssueDto[] {
-  const hasContent = typeof content === 'string' && content.trim() !== '';
-  if ((type === 'templates' || type === 'memories') && !hasContent) {
-    return [issue('content', 'required', 'content is required.')];
-  }
-  if ((type === 'personas' || type === 'skills') && !hasContent && !hasInstructions(metadata)) {
-    return [issue('content', 'required', 'content or metadata.instructions is required.')];
-  }
-  if (type === 'agents' && !hasContent && !hasInstructions(metadata) && metadata?.goal === undefined) {
-    return [issue('content', 'required', 'content, metadata.instructions, or metadata.goal is required.')];
-  }
-  if (type === 'ensembles' && !hasContent && !hasInstructions(metadata) && !hasEnsembleElements(metadata)) {
-    return [issue('content', 'required', 'content, metadata.instructions, or metadata.elements is required.')];
-  }
-  return [];
-}
-
-function hasInstructions(metadata: Readonly<Record<string, unknown>> | undefined): boolean {
-  return typeof metadata?.instructions === 'string' && metadata.instructions.trim() !== '';
-}
-
-function hasEnsembleElements(metadata: Readonly<Record<string, unknown>> | undefined): boolean {
-  return Array.isArray(metadata?.elements) && metadata.elements.length > 0;
-}
-
-function validateMetadataPayload(metadata: Readonly<Record<string, unknown>> | undefined): readonly PortfolioElementValidationIssueDto[] {
-  if (!metadata || !isRecord(metadata)) return [issue('metadata', 'invalid_type', 'metadata must be a JSON object.')];
-  const metadataBytes = serializedJsonByteLength(metadata);
-  if (metadataBytes === null) return [issue('metadata', 'invalid', 'metadata must be JSON-serializable.')];
-  if (metadataBytes > PORTFOLIO_ELEMENT_METADATA_MAX_BYTES) {
-    return [issue('metadata', 'too_large', `metadata must be at most ${PORTFOLIO_ELEMENT_METADATA_MAX_BYTES} bytes.`)];
-  }
-  return [];
-}
-
-function validateTagsPayload(tags: readonly string[]): readonly PortfolioElementValidationIssueDto[] {
-  const issues: PortfolioElementValidationIssueDto[] = [];
-  if (tags.length > PORTFOLIO_ELEMENT_TAGS_MAX) {
-    issues.push(issue('tags', 'too_many', `tags must contain at most ${PORTFOLIO_ELEMENT_TAGS_MAX} entries.`));
-  }
-  for (const [index, tag] of tags.entries()) {
-    if (tag.trim() === '') {
-      issues.push(issue(`tags.${index}`, 'invalid', 'tags must be non-empty strings.'));
-    } else if (!isValidDisplayString(tag, 80)) {
-      issues.push(issue(`tags.${index}`, 'invalid', 'tags must be printable strings of at most 80 characters.'));
-    }
-  }
-  return issues;
-}
-
 function requireCurrentElementEtag(
   req: ConsoleRequest,
   record: ConsolePortfolioElementSummaryRecord,
@@ -796,14 +719,6 @@ function issue(path: string, code: string, message: string): PortfolioElementVal
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function serializedJsonByteLength(value: unknown): number | null {
-  try {
-    return Buffer.byteLength(JSON.stringify(value), 'utf8');
-  } catch {
-    return null;
-  }
 }
 
 function stringValue(value: unknown): string | undefined {

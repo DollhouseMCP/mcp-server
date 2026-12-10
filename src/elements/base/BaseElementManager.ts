@@ -664,6 +664,25 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
 
   protected validateSourceMetadata(_raw: Record<string, unknown>): void { /* Type-specific controls. */ }
 
+  /** Validate an already authoring-checked portable definition before publication. */
+  async validatePortableDefinition(content: string, write: ElementDefinitionWrite<T>): Promise<void> {
+    const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
+    try {
+      await this.validateDefinitionSource(content, reference);
+    } catch (error) {
+      const issue = contentRejectionIssue(error);
+      if (!issue) throw error;
+      throw new ElementRequestValidationError([issue.message], [issue]);
+    }
+  }
+
+  async estimateOrdinaryDefinitionBytes(content: string, write: ElementDefinitionWrite<T>): Promise<number> {
+    const candidate = await this.prepareOrdinaryDefinition(content, write);
+    const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
+    await this.beforeSave?.(candidate, reference);
+    return Buffer.byteLength(await this.serializeElement(candidate), 'utf8');
+  }
+
   /** Preserve accepted source bytes under the same create/replace guards as ordinary writes. */
   async writeDefinitionContent(content: string, write: ElementDefinitionWrite<T>): Promise<T> {
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';

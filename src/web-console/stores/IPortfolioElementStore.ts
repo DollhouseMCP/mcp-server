@@ -38,6 +38,8 @@ export interface ConsolePortfolioElementSummaryRecord {
 export interface ConsolePortfolioElementDetailRecord extends ConsolePortfolioElementSummaryRecord {
   readonly metadata: Readonly<Record<string, unknown>>;
   readonly content: string;
+  /** Exact persisted bytes when supplied by a manager-backed store. */
+  readonly storageBytes?: number;
 }
 
 export interface ConsolePortfolioListFilters {
@@ -61,9 +63,20 @@ export interface IPortfolioElementStore {
   ): Promise<ConsolePortfolioElementDetailRecord | null>;
   create(input: ConsolePortfolioElementCreateInput): Promise<ConsolePortfolioElementDetailRecord>;
   update(input: ConsolePortfolioElementUpdateInput): Promise<ConsolePortfolioElementDetailRecord | null>;
+  findImportTarget?(userId: string, type: ConsolePortfolioElementType, name: string): Promise<ConsolePortfolioElementDetailRecord | null>;
+  prepareImport?(
+    input: ConsolePortfolioElementCreateInput,
+    existing: ConsolePortfolioElementDetailRecord | null,
+    portable: boolean,
+  ): Promise<PreparedPortfolioImport>;
   /** Internal manager-backed completion seam; never a client-supplied receipt. */
   completeUpdatePublication?<T>(record: ConsolePortfolioElementDetailRecord, publish: () => Promise<T>): Promise<T>;
   delete(input: ConsolePortfolioElementDeleteInput): Promise<ConsolePortfolioElementDetailRecord | null>;
+}
+
+export interface PreparedPortfolioImport {
+  readonly storageBytes: number;
+  publish(): Promise<ConsolePortfolioElementDetailRecord | null>;
 }
 
 export interface ConsolePortfolioElementCreateInput {
@@ -228,5 +241,6 @@ export function clonePortfolioElementDetailRecord(
     ...clonePortfolioElementSummaryRecord(record),
     metadata: structuredClone(record.metadata) as Record<string, unknown>,
     content: record.content,
+    ...(record.storageBytes === undefined ? {} : { storageBytes: record.storageBytes }),
   };
 }

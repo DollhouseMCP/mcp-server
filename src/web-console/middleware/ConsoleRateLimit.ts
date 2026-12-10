@@ -18,6 +18,7 @@ import type {
 import {
   ConsolePortfolioExportRateLimitDependencyError,
 } from '../services/rate-limit/ConsolePortfolioExportRateLimiter.js';
+import { isPortfolioImportCommit } from '../modules/portfolio/PortfolioImportRequest.js';
 import { requireConsoleAuthentication } from './ConsoleAuthentication.js';
 import { requireConsoleRequestContext } from '../platform/ConsoleRequestContext.js';
 import { sendProblemResponse, type ConsoleProblemInput } from '../platform/ProblemResponses.js';
@@ -81,12 +82,12 @@ function resolveEnforcer(
     }
     return (req, response) => enforceCollectionFetch(req, response, limiter);
   }
-  if (policy === 'portfolio_export') {
+  if (policy === 'portfolio_export' || policy === 'portfolio_import') {
     const limiter = options.portfolioExportRateLimiter;
     if (!limiter) {
-      throw new Error('portfolio_export route requires a portfolio export rate limiter');
+      throw new Error(`${policy} route requires a ${policy.replace('_', ' ')} rate limiter`);
     }
-    return (req, response) => enforcePortfolioExport(req, response, limiter);
+    return (req, response) => enforcePortfolioRequest(req, response, limiter, policy);
   }
   const limiter = options.protectedCorrelationRateLimiter;
   if (!limiter) {
@@ -116,16 +117,20 @@ async function enforceCollectionFetch(
   });
 }
 
-async function enforcePortfolioExport(
+async function enforcePortfolioRequest(
   req: ConsoleRequest,
   response: Parameters<typeof sendProblemResponse>[0],
   limiter: ConsolePortfolioExportRateLimiter,
+  policy: 'portfolio_export' | 'portfolio_import',
 ): Promise<void> {
   const authentication = requireConsoleAuthentication(req);
-  const result = await limiter.consume({ userId: authentication.userId, ip: req.ip });
+  const input = { userId: authentication.userId, ip: req.ip };
+  const result = policy === 'portfolio_export'
+    ? await limiter.consume(input)
+    : await limiter.consumeImport(input, isPortfolioImportCommit(req.body));
   if (result.allowed) return;
   sendRateLimited(req, response, {
-    detail: 'The portfolio export rate limit was exceeded.',
+    detail: policy === 'portfolio_export' ? 'The portfolio export rate limit was exceeded.' : 'The portfolio import rate limit was exceeded.',
     retryAfterSeconds: result.retryAfterSeconds,
     extensions: { window_resets_at: result.windowResetsAt.toISOString() },
   });
