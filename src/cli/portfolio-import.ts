@@ -111,7 +111,7 @@ async function* portfolioFiles(root: string, parent = ''): AsyncGenerator<{
     if (entry.name.startsWith('.')) continue;
     const path = parent ? `${parent}/${entry.name}` : entry.name;
     if (isPortfolioArtifact(path)) continue;
-    if (entry.isDirectory() && (parent || PORTFOLIO_TYPES.includes(entry.name))) {
+    if (entry.isDirectory() && (parent || PORTFOLIO_TYPES.has(entry.name))) {
       yield* portfolioFiles(root, path);
     } else if (entry.isFile() && classifyPortfolioFile(path)) {
       yield { path, text: () => readLocalFile(join(root, path)) };
@@ -199,7 +199,7 @@ function reportImport(
   reportCounts(write, summary, commit);
   for (const note of importIssueMessages(summary)) write(note);
   if (!commit && chunkCount > 1) reportChunkPreview(write, summary);
-  if (summary.failure) write(`${summary.failure} ${summary.completed} of ${chunkCount} chunks confirmed.`);
+  if (summary.failure) write(summary.failure);
   if (!chunkCount) write('No elements are ready to send. Check your source directory or export.');
   return summary.failure || !chunkCount || (commit && summary.totals.invalid > 0) ? 1 : 0;
 }

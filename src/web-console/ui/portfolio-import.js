@@ -11,6 +11,8 @@ const POLICIES = {
   overwrite: ['Overwrite existing', 'Replace matching elements in your hosted portfolio.'],
   rename: ['Keep both', 'Import matching elements as copies with new names.'],
 };
+const ISSUE_PATH_LIMIT = 10;
+const CHOOSE_SOURCE = 'Choose a source to preview your import.';
 
 function element(doc, tag, text = '') {
   const node = doc.createElement(tag);
@@ -66,18 +68,22 @@ function createDialog(doc) {
 
   const explanation = element(doc, 'p', POLICIES.skip[1]);
   explanation.id = 'portfolio-import-conflict-help';
-  const status = element(doc, 'p', 'Choose a source to preview your import.');
+  const selection = element(doc, 'p');
+  selection.className = 'portfolio-import-selection';
+  const status = element(doc, 'p', CHOOSE_SOURCE);
   status.setAttribute('role', 'status');
   const results = element(doc, 'section');
   results.setAttribute('aria-label', 'Import summary');
   const actions = element(doc, 'div');
   actions.className = 'portfolio-command-actions';
   const close = button(doc, 'Close', 'btn');
+  const preview = button(doc, 'Preview import', 'btn');
   const commit = button(doc, 'Commit import', 'btn btn-primary');
+  preview.disabled = true;
   commit.disabled = true;
-  actions.append(close, commit);
-  dialog.append(heading, fields, explanation, status, results, actions);
-  return { dialog, folder, bundle, conflict, explanation, status, results, close, commit };
+  actions.append(close, preview, commit);
+  dialog.append(heading, fields, explanation, selection, status, results, actions);
+  return { dialog, folder, bundle, conflict, explanation, selection, status, results, close, preview, commit };
 }
 
 function addBreakdown(section, byType) {
@@ -92,7 +98,20 @@ function addBreakdown(section, byType) {
   if (list.childElementCount) section.append(list);
 }
 
-function renderSummary(section, summary, mode, totalChunks) {
+function addIssuePaths(section, issues) {
+  const paths = [...new Set(issues.flatMap(issue => issue.path ? [issue.path] : []))];
+  if (!paths.length) return;
+  const doc = section.ownerDocument;
+  const list = element(doc, 'ul');
+  list.className = 'portfolio-import-issue-paths';
+  list.setAttribute('aria-label', 'Local files with import issues');
+  for (const path of paths.slice(0, ISSUE_PATH_LIMIT)) list.append(element(doc, 'li', path));
+  const remaining = paths.length - ISSUE_PATH_LIMIT;
+  if (remaining > 0) list.append(element(doc, 'li', `and ${remaining.toLocaleString()} more`));
+  section.append(list);
+}
+
+function renderSummary(section, summary, mode, plan) {
   const doc = section.ownerDocument;
   const preview = mode === 'dry_run';
   section.replaceChildren(
@@ -104,16 +123,17 @@ function renderSummary(section, summary, mode, totalChunks) {
     const basis = preview ? 'Estimated quota impact' : 'Confirmed quota impact';
     section.append(element(doc, 'p', `${basis} · ${quotaText(summary)}`));
   }
-  if (preview && totalChunks > 1) {
+  if (preview && plan.chunks.length > 1) {
     const warning = projectedQuotaWarning(summary);
     if (warning) section.append(element(doc, 'p', warning));
     section.append(element(doc, 'p', 'Each chunk is previewed against your current portfolio. The final counts may change as earlier chunks use quota or add matching names.'));
   }
   for (const note of importIssueMessages(summary)) section.append(element(doc, 'p', note));
+  addIssuePaths(section, plan.issues);
 }
 
 function summaryStatus(summary, mode, totalChunks) {
-  if (summary.failure) return `${summary.failure} ${summary.completed} of ${totalChunks} chunks confirmed.`;
+  if (summary.failure) return summary.failure;
   if (!totalChunks) return 'No elements are ready to send. Choose a portfolio folder or export with valid definitions.';
   if (mode === 'commit') return 'Import finished.';
   if (!hasWrites(summary.totals)) return 'Preview complete. There are no proposed writes under this policy.';
@@ -121,12 +141,17 @@ function summaryStatus(summary, mode, totalChunks) {
 }
 
 function selectedSource(files, directory) {
-  if (!directory) return files[0].text().then(parsePortfolioBundle);
-  return readPortfolioFolder(files.map(file => ({
-    path: file.webkitRelativePath.split('/').slice(1).join('/'),
-    size: file.size,
-    text: () => file.text(),
-  })));
+  if (!directory) return files[0].text().then(text => parsePortfolioBundle(text, files[0].name));
+  return readPortfolioFolder(files.map(file => {
+    const path = file.webkitRelativePath.split('/').slice(1).join('/');
+    return { path, displayPath: path, size: file.size, text: () => file.text() };
+  }));
+}
+
+function selectionText(files, directory) {
+  if (!directory) return `Selected export: ${files[0].name}`;
+  const [folder] = files[0].webkitRelativePath.split('/', 1);
+  return `Selected folder: ${folder} (${files.length.toLocaleString()} ${files.length === 1 ? 'file' : 'files'})`;
 }
 
 function hasWrites(totals) {
@@ -143,13 +168,21 @@ export function openPortfolioImport(trigger, refresh) {
   const doc = trigger.ownerDocument;
   if (doc.querySelector('.portfolio-bulk-import')) return;
   const view = createDialog(doc);
+  let source;
   let plan;
   let busy = false;
 
   function setBusy(value) {
     busy = value;
     for (const control of [view.folder, view.bundle, view.conflict, view.close]) control.disabled = value;
+    view.preview.disabled = value || !source;
     view.commit.disabled = true;
+  }
+
+  function resetPreview(message) {
+    view.results.replaceChildren();
+    view.commit.disabled = true;
+    view.status.textContent = message;
   }
 
   async function run(mode) {
@@ -157,22 +190,19 @@ export function openPortfolioImport(trigger, refresh) {
       send: sendImport,
       progress: message => { view.status.textContent = message; },
     });
-    renderSummary(view.results, summary, mode, plan.chunks.length);
+    renderSummary(view.results, summary, mode, plan);
     view.status.textContent = summaryStatus(summary, mode, plan.chunks.length);
     return mode === 'dry_run' && !summary.failure && hasWrites(summary.totals);
   }
 
-  async function preview(loadSource) {
+  async function preview() {
+    if (busy || !source) return;
     setBusy(true);
-    view.results.replaceChildren();
-    view.status.textContent = 'Preparing preview…';
+    resetPreview('Preparing preview…');
     let canCommit = false;
     try {
-      if (loadSource) {
-        plan = null;
-        plan = chunkPortfolio(await loadSource());
-      }
-      if (plan) canCommit = await run('dry_run');
+      plan ??= chunkPortfolio(await selectedSource(source.files, source.directory));
+      canCommit = await run('dry_run');
     } catch {
       view.status.textContent = 'Could not read this selection. Choose a portfolio folder or a complete JSON export from Billing.';
     } finally {
@@ -181,19 +211,29 @@ export function openPortfolioImport(trigger, refresh) {
     }
   }
 
-  for (const [input, directory] of [[view.folder, true], [view.bundle, false]]) {
+  function updateSource(files, directory) {
+    plan = null;
+    source = files.length ? { files, directory } : null;
+    view.selection.textContent = source ? selectionText(files, directory) : '';
+    view.preview.disabled = !source;
+    resetPreview(source ? 'Click Preview import to review the proposed changes.' : CHOOSE_SOURCE);
+  }
+
+  for (const [input, otherInput] of [[view.folder, view.bundle], [view.bundle, view.folder]]) {
     input.addEventListener('change', () => {
+      if (busy) return;
       const files = Array.from(input.files ?? []);
-      if (!files.length || busy) return;
-      view.folder.value = '';
-      view.bundle.value = '';
-      void preview(() => selectedSource(files, directory));
+      const directory = input === view.folder;
+      if (!files.length && source?.directory !== directory) return;
+      otherInput.value = '';
+      updateSource(files, directory);
     });
   }
   view.conflict.addEventListener('change', () => {
     view.explanation.textContent = POLICIES[view.conflict.value][1];
-    if (plan && !busy) void preview();
+    if (plan && !busy) resetPreview('Conflict policy changed. Click Preview import to refresh before committing.');
   });
+  view.preview.addEventListener('click', preview);
   view.commit.addEventListener('click', async () => {
     if (busy || view.commit.disabled) return;
     setBusy(true);
@@ -201,7 +241,6 @@ export function openPortfolioImport(trigger, refresh) {
     try {
       await run('commit');
     } finally {
-      plan = null;
       setBusy(false);
       void refresh();
     }

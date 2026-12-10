@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { EntitlementEnforcer } from '../../../../src/billing/EntitlementEnforcer.js';
-import { DETERMINISTIC_GATEKEEPER, type RuntimeAccess } from '../../../../src/billing/model.js';
+import { DETERMINISTIC_GATEKEEPER, unavailableAccess, type RuntimeAccess } from '../../../../src/billing/model.js';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { createStreamableHttpApp } from '../../../../src/server/createStreamableHttpApp.js';
@@ -40,6 +40,20 @@ const ORIGIN = 'https://console.example.test';
 const EXPORT = '/api/v1/me/portfolio/export';
 const PRIVATE = 'private fixture body, do not return in the import result';
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const AVAILABLE_ACCESS: RuntimeAccess = {
+  status: 'available', effectiveTier: 'free', paidModules: [], readExportModules: ['dollhouse'],
+  limits: { maxElements: 10, maxStorageBytes: 10_000, maxSessions: 1, retentionDays: 7, supervisionCreditsMonthly: 0 },
+  gatekeeper: DETERMINISTIC_GATEKEEPER,
+};
+
+function quotaDatabase() {
+  const tx = {
+    execute: () => Promise.resolve([]),
+    select: () => ({ from: () => ({ where: () => Promise.resolve([{ elementCount: 0, storageBytes: 0 }]) }) }),
+  };
+  const transaction = jest.fn((read: (transaction: typeof tx) => Promise<unknown>) => read(tx));
+  return { db: { transaction } as unknown as DatabaseInstance, transaction };
+}
 
 function item(name: string, content = PRIVATE) {
   return { type: 'skills', name, metadata: { description: 'A skill' }, content };
@@ -246,11 +260,39 @@ describe('portfolio import HTTP route', () => {
     expect((await http.store.listByUser(USER)).items).toHaveLength(0);
   });
 
+  it.each(['dry_run', 'commit'])('reconciles entitlement access before opening the %s quota transaction', async mode => {
+    const { db, transaction } = quotaDatabase();
+    const reader = {
+      read: jest.fn(() => AVAILABLE_ACCESS),
+      readWithTx: jest.fn(unavailableAccess),
+    };
+    const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true });
+    const http = await fixture({ enforcer, quota: createPortfolioImportQuotaReader(db, enforcer) });
+
+    const response = await http.post({ mode, items: [item('within-free-quota')] });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ totals: { created: 1 } });
+    expect(reader.read).toHaveBeenCalledTimes(mode === 'commit' ? 2 : 1);
+    expect(reader.readWithTx).not.toHaveBeenCalled();
+    expect(reader.read.mock.invocationCallOrder.at(-1)).toBeLessThan(transaction.mock.invocationCallOrder[0]);
+  });
+
+  it.each(['dry_run', 'commit'])('fails closed on a billing lookup outage during %s', async mode => {
+    const { db, transaction } = quotaDatabase();
+    const reader = { read: jest.fn<() => Promise<RuntimeAccess>>().mockRejectedValue(new Error('database offline')) };
+    const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true });
+    const http = await fixture({ enforcer, quota: createPortfolioImportQuotaReader(db, enforcer) });
+
+    const response = await http.post({ mode, items: [item('within-free-quota')] });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { code: 'ENTITLEMENT_UNAVAILABLE' } });
+    expect(transaction).not.toHaveBeenCalled();
+    expect((await http.store.listByUser(USER)).items).toHaveLength(0);
+  });
+
   it('denies both preview and commit for a Dollhouse account in grace', async () => {
     const access: RuntimeAccess = {
-      status: 'available', effectiveTier: 'free', paidModules: [], readExportModules: ['dollhouse'],
-      limits: { maxElements: 10, maxStorageBytes: 10_000, maxSessions: 1, retentionDays: 7, supervisionCreditsMonthly: 0 },
-      gatekeeper: DETERMINISTIC_GATEKEEPER,
+      ...AVAILABLE_ACCESS,
       modules: [{
         module: 'dollhouse', status: 'grace', sourceType: 'subscription', sourceRef: null,
         grantedTier: 'pro', activeUntil: NOW, graceUntil: FUTURE,
@@ -258,24 +300,21 @@ describe('portfolio import HTTP route', () => {
     };
     const reader = { read: jest.fn(() => access), readWithTx: jest.fn(() => access) };
     const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true });
-    const tx = {
-      execute: async () => [],
-      select: () => ({ from: () => ({ where: async () => [{ elementCount: 0, storageBytes: 0 }] }) }),
-    };
-    const db = { transaction: (read: (transaction: typeof tx) => Promise<unknown>) => read(tx) };
+    const { db, transaction } = quotaDatabase();
     const http = await fixture({
-      enforcer, quota: createPortfolioImportQuotaReader(db as unknown as DatabaseInstance, enforcer),
+      enforcer, quota: createPortfolioImportQuotaReader(db, enforcer),
     });
     const items = [item('within-free-quota')];
     const preview = await http.post({ mode: 'dry_run', items });
     expect(preview.status).toBe(402);
     const denial = await preview.json();
     expect(denial).toMatchObject({ error: { code: 'MODULE_IN_GRACE_READ_ONLY' } });
-    expect(reader.readWithTx).toHaveBeenCalledTimes(1);
-    expect(reader.read).not.toHaveBeenCalled();
+    expect(reader.readWithTx).not.toHaveBeenCalled();
+    expect(reader.read).toHaveBeenCalledTimes(1);
     const commit = await http.post({ mode: 'commit', items });
     expect(commit.status).toBe(402);
     expect(await commit.json()).toEqual(denial);
+    expect(transaction).not.toHaveBeenCalled();
     expect((await http.store.listByUser(USER)).items).toHaveLength(0);
   });
 

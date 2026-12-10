@@ -2,7 +2,7 @@ import { normalizeBodyKeys } from './body-keys.js';
 import { parseBrowserYaml } from './yaml-safety.js';
 
 export const PORTFOLIO_IMPORT_PATH = '/me/portfolio/import';
-export const PORTFOLIO_TYPES = ['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'];
+export const PORTFOLIO_TYPES = new Set(['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles']);
 export const IMPORT_FILE_BYTES = 1100000;
 export const IMPORT_CHUNK_BYTES = Math.floor(1.8 * 1024 * 1024);
 const MAX_ITEMS = 200;
@@ -10,6 +10,7 @@ const MAX_NODES = 55_000;
 const MAX_ITEM_DEPTH = 62; // The chunk envelope and its array add two levels.
 const EXPORT_FORMAT = 'dollhouse.portfolio.export.v1';
 const EXTENSIONS = new Set(['md', 'markdown', 'yaml', 'yml', 'json']);
+const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown']);
 const encoder = new TextEncoder();
 
 export class ImportSourceError extends Error {}
@@ -17,7 +18,7 @@ export class ImportFileTooLargeError extends Error {}
 
 export function classifyPortfolioFile(path) {
   const [type, ...parts] = path.split('/');
-  if (!PORTFOLIO_TYPES.includes(type) || parts.length === 0) return null;
+  if (!PORTFOLIO_TYPES.has(type) || parts.length === 0) return null;
   if (parts.some(part => !part || part.startsWith('.'))) return null;
   const filename = parts.at(-1);
   if (isPortfolioArtifact(path)) return null;
@@ -64,7 +65,7 @@ function memoryContent(record, config, body) {
 function localElement(source, file, yaml) {
   const parseYaml = text => parseBrowserYaml(text, { yaml, schema: 'json', maxBytes: IMPORT_FILE_BYTES });
   const markdown = file.extension === 'json' ? null : markdownDefinition(source, parseYaml);
-  if (!markdown && ['md', 'markdown'].includes(file.extension)) throw new Error('Missing frontmatter.');
+  if (!markdown && MARKDOWN_EXTENSIONS.has(file.extension)) throw new Error('Missing frontmatter.');
   const record = markdown?.record ?? (file.extension === 'json' ? JSON.parse(source) : parseYaml(source));
   if (!isRecord(record)) throw new Error('Expected an element definition.');
   const { metadata, content, display_name: displayName } = record;
@@ -83,42 +84,67 @@ function sourceText(text) {
 }
 
 /**
- * @typedef {{path: string, size?: number, text: () => Promise<string>}} LocalFile
- * @typedef {{type: string, reason: 'unreadable' | 'too_large'}} LocalIssue
+ * @typedef {{path: string, displayPath?: string, size?: number, text: () => Promise<string>}} LocalFile
+ * @typedef {{type: string, reason: 'unreadable' | 'too_large', path?: string}} LocalIssue
+ * @typedef {{items: ReturnType<typeof localElement>[], exportedAt: string | null, issues: LocalIssue[],
+ *   paths?: WeakMap<object, string>, exportName?: string}} ImportSource
+ * @typedef {Pick<typeof import('js-yaml'), 'load' | 'CORE_SCHEMA' | 'JSON_SCHEMA' | 'FAILSAFE_SCHEMA'>} YamlParser
  */
+
+/** @returns {LocalIssue} */
+function localIssue(type, reason, path) {
+  return path === undefined ? { type, reason } : { type, reason, path };
+}
 
 /**
  * @param {Iterable<LocalFile> | AsyncIterable<LocalFile>} files
- * @param {Pick<typeof import('js-yaml'), 'load' | 'CORE_SCHEMA' | 'JSON_SCHEMA' | 'FAILSAFE_SCHEMA'>} [yaml]
+ * @param {YamlParser} [yaml]
+ */
+async function* readLocalDefinitions(files, yaml) {
+  for await (const entry of files) {
+    const file = classifyPortfolioFile(entry.path);
+    if (file) yield readLocalDefinition(entry, file, yaml);
+  }
+}
+
+/** @param {LocalFile} entry */
+async function readLocalDefinition(entry, file, yaml) {
+  const path = entry.displayPath;
+  if (entry.size > IMPORT_FILE_BYTES) return { issue: localIssue(file.type, 'too_large', path) };
+  try {
+    const source = sourceText(await entry.text());
+    if (encoder.encode(source).byteLength > IMPORT_FILE_BYTES) {
+      return { issue: localIssue(file.type, 'too_large', path) };
+    }
+    return { item: localElement(source, file, yaml), path };
+  } catch (error) {
+    const reason = error instanceof ImportFileTooLargeError ? 'too_large' : 'unreadable';
+    return { issue: localIssue(file.type, reason, path) };
+  }
+}
+
+/**
+ * @param {Iterable<LocalFile> | AsyncIterable<LocalFile>} files
+ * @param {YamlParser} [yaml]
+ * @returns {Promise<ImportSource>}
  */
 export async function readPortfolioFolder(files, yaml) {
   const items = [];
   /** @type {LocalIssue[]} */
   const issues = [];
-  for await (const entry of files) {
-    const file = classifyPortfolioFile(entry.path);
-    if (!file) continue;
-    if (entry.size > IMPORT_FILE_BYTES) {
-      issues.push({ type: file.type, reason: 'too_large' });
-      continue;
-    }
-    try {
-      const source = sourceText(await entry.text());
-      if (encoder.encode(source).byteLength > IMPORT_FILE_BYTES) {
-        issues.push({ type: file.type, reason: 'too_large' });
-        continue;
-      }
-      items.push(localElement(source, file, yaml));
-    } catch (error) {
-      const reason = error instanceof ImportFileTooLargeError ? 'too_large' : 'unreadable';
-      issues.push({ type: file.type, reason });
+  const paths = new WeakMap();
+  for await (const { item, path, issue } of readLocalDefinitions(files, yaml)) {
+    if (issue) issues.push(issue);
+    else {
+      items.push(item);
+      if (path !== undefined) paths.set(item, path);
     }
   }
-  return { items, exportedAt: null, issues };
+  return { items, exportedAt: null, issues, paths };
 }
 
 function countTypes(items) {
-  const counts = Object.fromEntries(PORTFOLIO_TYPES.map(type => [type, 0]));
+  const counts = Object.fromEntries(Array.from(PORTFOLIO_TYPES, type => [type, 0]));
   for (const item of items) {
     if (Object.hasOwn(counts, item?.type)) counts[item.type] += 1;
   }
@@ -130,12 +156,17 @@ function validBundle(bundle) {
       typeof bundle.exported_at !== 'string' || !Number.isFinite(Date.parse(bundle.exported_at)) || bundle.total_elements !== bundle.elements.length) return false;
   const actual = countTypes(bundle.elements);
   const counts = bundle.counts_by_type;
-  return isRecord(counts) && Object.keys(counts).length === PORTFOLIO_TYPES.length &&
-    PORTFOLIO_TYPES.every(type => counts[type] === actual[type]) &&
+  return isRecord(counts) && Object.keys(counts).length === PORTFOLIO_TYPES.size &&
+    Object.entries(actual).every(([type, count]) => counts[type] === count) &&
     Object.values(actual).reduce((sum, count) => sum + count, 0) === bundle.total_elements;
 }
 
-export function parsePortfolioBundle(text) {
+/**
+ * @param {string} text
+ * @param {string} [exportName]
+ * @returns {ImportSource}
+ */
+export function parsePortfolioBundle(text, exportName) {
   let bundle;
   try {
     bundle = JSON.parse(sourceText(text));
@@ -145,7 +176,7 @@ export function parsePortfolioBundle(text) {
   if (!validBundle(bundle)) throw new ImportSourceError('Choose a complete Dollhouse portfolio export from Billing.');
   /** @type {LocalIssue[]} */
   const issues = [];
-  return { items: bundle.elements, exportedAt: bundle.exported_at, issues };
+  return { items: bundle.elements, exportedAt: bundle.exported_at, issues, exportName };
 }
 
 export function importRequest(items, exportedAt, mode, onConflict) {
@@ -174,8 +205,11 @@ function measureItem(item) {
   return { normalized, nodes, bytes };
 }
 
-/** Plan once, using the largest mode, policy, and count fields the chunk can have. */
-export function chunkPortfolio({ items, exportedAt, issues: sourceIssues }) {
+/**
+ * Plan once, using the largest mode, policy, and count fields the chunk can have.
+ * @param {ImportSource} source
+ */
+export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths, exportName }) {
   const envelope = importRequest([], exportedAt, 'dry_run', 'overwrite');
   if (envelope.counts_by_type) {
     envelope.total_elements = MAX_ITEMS;
@@ -193,11 +227,11 @@ export function chunkPortfolio({ items, exportedAt, issues: sourceIssues }) {
     try {
       size = measureItem(item);
     } catch {
-      issues.push({ type: item.type, reason: 'unreadable' });
+      issues.push(localIssue(item.type, 'unreadable', paths?.get(item) ?? exportName));
       continue;
     }
     if (size.bytes + overhead >= IMPORT_CHUNK_BYTES || size.nodes + envelopeNodes > MAX_NODES) {
-      issues.push({ type: item.type, reason: 'too_large' });
+      issues.push(localIssue(item.type, 'too_large', paths?.get(item) ?? exportName));
       continue;
     }
     if (chunk.length === MAX_ITEMS || bytes + size.bytes >= IMPORT_CHUNK_BYTES || nodes + size.nodes > MAX_NODES) {

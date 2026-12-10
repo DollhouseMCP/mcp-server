@@ -144,7 +144,7 @@ function writeRoutes(service: PortfolioService): ConsoleModuleDescriptor['routes
       jsonBodyMaxNodes: PORTFOLIO_IMPORT_MAX_NODES,
       entitlement: {
         module: 'dollhouse', operation: 'write', resource: 'elements',
-        // The quota reader evaluates write access in a read-only transaction for previews.
+        // Previews check write access in the quota reader before measuring usage.
         resolveOperation: req => isPortfolioImportCommit(req.body) ? 'write' : 'read',
       },
       handler: req => service.importPortfolio(req),

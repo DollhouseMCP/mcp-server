@@ -8,7 +8,7 @@ import { parsePortfolioImport } from '../../../../src/web-console/modules/portfo
 import { exportBundle } from '../../../helpers/web-console/portfolioImportClient.js';
 
 function local(path: string, source: string) {
-  return { path, text: async () => source };
+  return { path, displayPath: path, text: () => Promise.resolve(source) };
 }
 
 function countNodes(value: unknown): number {
@@ -55,19 +55,28 @@ describe('portfolio import sources', () => {
       local('memories/system/m.yaml', '---\nname: Legacy\n---\n# Legacy\n'),
       local('skills/unsafe.yaml', 'name: !!js/function "function() {}"'),
       local('agents/cycle.yaml', 'anchor: &cycle {anchor: *cycle}'),
-      { path: 'ensembles/huge.yaml', size: IMPORT_FILE_BYTES + 1, text },
+      { path: 'ensembles/huge.yaml', displayPath: 'ensembles/huge.yaml', size: IMPORT_FILE_BYTES + 1, text },
     ], yaml);
     expect(JSON.parse(result.items[0].content)).toMatchObject({ entries: [{ content: '# Legacy\n' }] });
     expect(result.issues).toEqual([
-      { type: 'skills', reason: 'unreadable' },
-      { type: 'agents', reason: 'unreadable' },
-      { type: 'ensembles', reason: 'too_large' },
+      { type: 'skills', reason: 'unreadable', path: 'skills/unsafe.yaml' },
+      { type: 'agents', reason: 'unreadable', path: 'agents/cycle.yaml' },
+      { type: 'ensembles', reason: 'too_large', path: 'ensembles/huge.yaml' },
     ]);
     expect(text).not.toHaveBeenCalled();
   });
 });
 
 describe('portfolio import chunks', () => {
+  it('keeps the relative path for a folder definition that cannot fit in a chunk', async () => {
+    const path = 'agents/dense.json';
+    const values = Array.from({ length: 56_000 }, () => 0);
+    const source = await readPortfolioFolder([local(path, JSON.stringify({ metadata: { values } }))], yaml);
+    const plan = chunkPortfolio(source);
+    expect(plan.chunks).toHaveLength(0);
+    expect(plan.issues).toEqual([{ type: 'agents', reason: 'too_large', path }]);
+  });
+
   it('round-trips 1,021 exported elements while rebuilding every portable envelope', () => {
     const bundle = exportBundle(1021);
     const plan = chunkPortfolio(parsePortfolioBundle(JSON.stringify(bundle)));

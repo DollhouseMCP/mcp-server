@@ -21,7 +21,7 @@ function summarizeItems(summary, items, chunk) {
 
 function newSummary(issues) {
   const totals = counts();
-  const byType = Object.fromEntries(PORTFOLIO_TYPES.map(type => [type, counts()]));
+  const byType = Object.fromEntries(Array.from(PORTFOLIO_TYPES, type => [type, counts()]));
   let oversized = 0;
   for (const { type, reason } of issues) {
     totals.invalid += 1;
@@ -83,7 +83,8 @@ function statusFailure(status, headers) {
     case 404: return 'Portfolio import is unavailable on this server.';
     case 413: return 'The server rejected the chunk size. Try a smaller selection or remove oversized definitions.';
     case 429: return `The server is rate limiting imports. Try again in ${Math.ceil(retryDelay(headers?.get('retry-after')) / 1000)} seconds.`;
-    default: return `The server could not confirm this chunk (HTTP ${status}). Check your portfolio before retrying.`;
+    case 503: return 'The server is temporarily unavailable.';
+    default: return 'The server could not confirm this chunk.';
   }
 }
 
@@ -105,30 +106,44 @@ function statusFailure(status, headers) {
 export async function runPortfolioImport(plan, mode, onConflict, transport) {
   const { send, progress = () => {}, wait = pause } = transport;
   const summary = newSummary(plan.issues);
-  for (const [index, chunk] of plan.chunks.entries()) {
-    const label = `Chunk ${index + 1} of ${plan.chunks.length}`;
-    progress(`${label}…`);
+  const totalChunks = plan.chunks.length;
+
+  async function runChunk(index) {
+    if (index === totalChunks) return;
+    const chunk = plan.chunks[index];
+    const position = `${index + 1} of ${totalChunks}`;
+    progress(`Chunk ${position}…`);
     const body = importRequest(chunk, plan.exportedAt, mode, onConflict);
     const key = crypto.randomUUID();
     const response = await requestWithRetry(send, body, key, seconds => {
-      progress(`${label} rate limited. Retrying in ${seconds} seconds…`);
+      progress(`Chunk ${position} rate limited. Retrying in ${seconds} seconds…`);
     }, wait).catch(() => null);
     const failure = chunkFailure(response, chunk.length);
     if (failure) {
-      summary.failure = `${label} stopped. ${failure}`;
-      break;
+      summary.failure = failureMessage(mode, position, response?.status, failure, summary.completed, totalChunks);
+      return;
     }
     summarizeItems(summary, response.body.items, chunk);
     addQuota(summary, response.body.quota);
     summary.completed += 1;
+    return runChunk(index + 1);
   }
+
+  await runChunk(0);
   return summary;
 }
 
+function failureMessage(mode, position, status, reason, completed, totalChunks) {
+  const code = status && status !== 200 ? ` (HTTP ${status})` : '';
+  const prefix = `${mode === 'dry_run' ? 'Preview' : 'Import'} stopped on chunk ${position}${code}. ${reason}`;
+  if (mode === 'dry_run') return `${prefix} Nothing was changed in your portfolio.`;
+  return `${prefix} ${completed} of ${totalChunks} chunks confirmed. Check your portfolio before retrying.`;
+}
+
 function chunkFailure(response, count) {
-  if (!response) return 'The connection failed. Check your portfolio before retrying.';
+  if (!response) return 'The connection failed.';
   if (response.status !== 200) return statusFailure(response.status, response.headers);
-  if (!validOutcomes(response.body?.items, count)) return 'The server returned an incomplete report. Check your portfolio before retrying.';
+  if (!validOutcomes(response.body?.items, count)) return 'The server returned an incomplete report.';
   return null;
 }
 
