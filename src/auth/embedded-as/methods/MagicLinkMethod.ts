@@ -649,7 +649,7 @@ function renderConfirmationPage(token: string): string {
   <input type="hidden" name="token" value="${escapeAuthHtml(token)}">
   <button type="submit">Complete sign-in</button>
 </form>
-<p class="auth-note">This confirmation keeps automated email scanners from using your link.</p>`;
+<p class="auth-note">This step protects your link from automated email scanners.</p>`;
   return renderAuthPage('Confirm sign-in', body);
 }
 
