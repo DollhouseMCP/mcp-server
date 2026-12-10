@@ -384,3 +384,20 @@ dialog.portfolio-sync::backdrop { background: transparent; }
   .portfolio-editor-spacer { flex-basis: 100%; }
   .portfolio-import-source { align-items: flex-start; flex-direction: column; }
 }
+
+dialog.portfolio-bulk-import {
+  width: min(42rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  padding: clamp(1rem, 4vw, 2rem);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--paper-strong);
+  color: var(--ink-900);
+  overflow: auto;
+}
+
+.portfolio-bulk-import::backdrop { background: rgba(0, 0, 0, 0.55); }
+.portfolio-bulk-fields { display: grid; gap: 0.75rem; }
+.portfolio-bulk-fields input { max-width: 100%; }
+.portfolio-bulk-import p { margin-block: 0.75rem; }
+.portfolio-bulk-import ul { padding-inline-start: 1.25rem; }

@@ -139,6 +139,7 @@ function ensureTabModule(name) {
     await mod.init?.(panel, {
       toast,
       viewSessionLogs,
+      viewPortfolioImport,
       manifest: consoleMetadata.manifest,
       roleCatalog: consoleMetadata.roleCatalog,
       hasRoute: consoleMetadata.hasRoute,
@@ -224,6 +225,14 @@ async function viewSessionLogs(logSessionId) {
   activateTab('logs');
   await ensureTabModule('logs');
   globalThis.dispatchEvent(new CustomEvent('dh:filter-logs-by-session', { detail: { sessionId: logSessionId } }));
+}
+
+export async function viewPortfolioImport() {
+  const tab = document.querySelector('.console-tab[data-tab="portfolio"]');
+  if (!tab || tab.hidden) return;
+  activateTab('portfolio');
+  await ensureTabModule('portfolio');
+  if (tab.classList.contains('active')) document.getElementById('pf-import-portfolio')?.click();
 }
 
 /* ── Toasts ─────────────────────────────────────────────────────────────── */
