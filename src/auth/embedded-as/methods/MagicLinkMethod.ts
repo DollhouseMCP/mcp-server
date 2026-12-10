@@ -637,7 +637,7 @@ function renderCheckEmailPage(): string {
   const body = `${ENVELOPE_ICON}
 <h1>Check your email</h1>
 <p>If eligible, a sign-in link is on its way.</p>
-<div class="auth-note">Open the link in this browser within <strong>15 minutes</strong>. If it doesn’t arrive within a minute, check Spam or Promotions.</div>`;
+<div class="auth-note">The link expires in <strong>15 minutes</strong>. Open it promptly in this browser. If it doesn’t arrive within a minute, check Spam or Promotions.</div>`;
   return renderAuthPage('Check your email', body);
 }
 

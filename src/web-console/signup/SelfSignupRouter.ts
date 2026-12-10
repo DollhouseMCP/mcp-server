@@ -627,7 +627,7 @@ ${magicLinkSection}
 ${ENVELOPE_ICON}
 <h1 id="signup-inbox-title" tabindex="-1">Check your inbox</h1>
 <p>Look for your sign-in link at <strong id="signup-inbox-email"></strong>.</p>
-<div class="auth-note">Open the link in this browser within <strong>15 minutes</strong>. If it doesn’t arrive within a minute, check Spam or Promotions.</div>
+<div class="auth-note">The link expires in <strong>15 minutes</strong>. Open it promptly in this browser. If it doesn’t arrive within a minute, check Spam or Promotions.</div>
 <div class="auth-actions"><button type="button" class="btn btn-secondary" id="signup-change-email">Use a different email</button></div>
 </section>`;
   const script = `<script nonce="${scriptNonce}">${SIGNUP_PAGE_SCRIPT}</script>`;
