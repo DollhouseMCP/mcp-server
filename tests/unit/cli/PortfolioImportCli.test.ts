@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { runPortfolioCli } from '../../../src/cli/portfolio-import.js';
+import { STDIO_DEFAULT_USER_ID } from '../../../src/context/StdioSession.js';
+import { MIGRATION_MARKER_FILENAME } from '../../../src/paths/LegacyDetectingPathResolver.js';
 import { IMPORT_FILE_BYTES } from '../../../src/web-console/ui/portfolio-import-source.js';
 import { exportBundle, importReport } from '../../helpers/web-console/portfolioImportClient.js';
 
@@ -11,6 +13,8 @@ const BASE = ['import', '--url', ORIGIN];
 const SESSION = 'test-session-credential';
 const CSRF = 'test-csrf-credential';
 const PRIVATE = 'Private imported element body';
+const REVIEW_SKILL = `---\nname: Review\n---\n${PRIVATE}`;
+const LOCAL_PORTFOLIO = ['users', STDIO_DEFAULT_USER_ID, 'portfolio'];
 
 function dependencies() {
   const fetcher = jest.fn<typeof fetch>().mockImplementation(async (_url, request) => {
@@ -38,10 +42,11 @@ describe('dollhouse-portfolio import', () => {
   it('previews a folder by default and sends the Console session with its CSRF binding', async () => {
     const deps = dependencies();
     await mkdir(join(directory, 'skills', 'nested'), { recursive: true });
-    await writeFile(join(directory, 'skills', 'nested', 'review.md'), `---\nname: Review\n---\n${PRIVATE}`);
+    await writeFile(join(directory, 'skills', 'nested', 'review.md'), REVIEW_SKILL);
     await writeFile(join(directory, 'skills', '.DS_Store'), 'ignored');
     await writeFile(join(directory, 'skills', 'oversized.md'), Buffer.alloc(IMPORT_FILE_BYTES + 1));
-    expect(await runPortfolioCli([...BASE, '--portfolio-dir', directory], deps)).toBe(0);
+    const env = { ...deps.env, DOLLHOUSE_HOME_DIR: directory, DOLLHOUSE_PORTFOLIO_DIR: join(directory, 'other') };
+    expect(await runPortfolioCli([...BASE, '--portfolio-dir', directory], { ...deps, env })).toBe(0);
     expect(deps.fetcher).toHaveBeenCalledTimes(1);
     const [url, request] = deps.fetcher.mock.calls[0];
     expect(url).toBe(ORIGIN + '/api/v1/me/portfolio/import');
@@ -58,6 +63,43 @@ describe('dollhouse-portfolio import', () => {
     expect(output).toContain('1 invalid');
     expect(output).toContain('exceeded the upload limits');
     for (const secret of [SESSION, CSRF, PRIVATE, 'Review']) expect(output).not.toContain(secret);
+  });
+
+  it.each([
+    { layout: 'fresh per-user', portfolio: ['DollhouseMCP', ...LOCAL_PORTFOLIO] },
+    { layout: 'migrated per-user', portfolio: ['.dollhouse', ...LOCAL_PORTFOLIO], migrated: true },
+    { layout: 'legacy flat', portfolio: ['.dollhouse', 'portfolio'] },
+    { layout: 'custom per-user', portfolio: ['custom', 'users', 'custom-user', 'portfolio'], override: 'custom', user: 'custom-user' },
+    { layout: 'custom flat', portfolio: ['custom'], override: 'custom' },
+  ])('reads the $layout portfolio when no source flag is passed', async ({ portfolio, migrated, override, user }) => {
+    const deps = dependencies();
+    const env: NodeJS.ProcessEnv = { ...deps.env, DOLLHOUSE_HOME_DIR: directory, DOLLHOUSE_USER: user };
+    if (override) env.DOLLHOUSE_PORTFOLIO_DIR = join(directory, override);
+    const typeDir = join(directory, ...portfolio, 'skills');
+    await mkdir(typeDir, { recursive: true });
+    await writeFile(join(typeDir, 'review.md'), REVIEW_SKILL);
+    if (migrated) await writeFile(join(directory, '.dollhouse', MIGRATION_MARKER_FILENAME), '');
+
+    expect(await runPortfolioCli(BASE, { ...deps, env })).toBe(0);
+    expect(deps.fetcher).toHaveBeenCalledTimes(1);
+    const [, request] = deps.fetcher.mock.calls[0];
+    expect(JSON.parse(String(request?.body)).items).toMatchObject([{ name: 'Review', type: 'skills' }]);
+  });
+
+  it('rejects an oversized bundle before parsing it', async () => {
+    const deps = dependencies();
+    await writeFile(bundle, '');
+    await truncate(bundle, 64 * 1024 * 1024 + 1);
+    expect(await runPortfolioCli([...BASE, '--bundle', bundle], deps)).toBe(1);
+    expect(deps.write).toHaveBeenCalledWith(expect.stringContaining('exceeds 64 MiB'));
+    expect(deps.fetcher).not.toHaveBeenCalled();
+  });
+
+  it('rejects a directory passed as a bundle', async () => {
+    const deps = dependencies();
+    expect(await runPortfolioCli([...BASE, '--bundle', directory], deps)).toBe(1);
+    expect(deps.write).toHaveBeenCalledWith(expect.stringContaining('regular portfolio export file'));
+    expect(deps.fetcher).not.toHaveBeenCalled();
   });
 
   it('commits an exported bundle only on request, with stable keys during rate-limit retries', async () => {

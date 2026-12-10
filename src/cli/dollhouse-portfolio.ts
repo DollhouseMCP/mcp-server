@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { stdin, stdout } from 'node:process';
 import { runPortfolioCli } from './portfolio-import.js';
+import { logger } from '../utils/logger.js';
 import { ImportSourceError } from '../web-console/ui/portfolio-import-source.js';
 
 async function readToken(): Promise<string> {
@@ -14,6 +15,8 @@ async function readToken(): Promise<string> {
   return token;
 }
 
+// Layout diagnostics may include local filesystem paths.
+logger.setMinLevel('error');
 process.exitCode = await runPortfolioCli(process.argv.slice(2), {
   env: process.env, readToken, write: line => { stdout.write(line + '\n'); },
 });

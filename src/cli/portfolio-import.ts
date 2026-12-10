@@ -1,8 +1,15 @@
-import { open, readdir, readFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { lstat, open, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
+import { buffer } from 'node:stream/consumers';
 import { parseArgs } from 'node:util';
 import yaml from 'js-yaml';
+import { STDIO_DEFAULT_USER_ID } from '../context/StdioSession.js';
+import { LegacyDetectingPathResolver } from '../paths/LegacyDetectingPathResolver.js';
+import { PerUserPathResolver } from '../paths/PerUserPathResolver.js';
+import { resolveDataDirectory } from '../paths/resolveDataDirectory.js';
+import { validateUserId } from '../paths/validateUserId.js';
 import {
   chunkPortfolio, classifyPortfolioFile, IMPORT_FILE_BYTES, ImportFileTooLargeError, ImportSourceError,
   isPortfolioArtifact, parsePortfolioBundle,
@@ -16,10 +23,14 @@ export const PORTFOLIO_USAGE = `Usage
   dollhouse-portfolio import --url HTTPS_ORIGIN [--portfolio-dir PATH | --bundle FILE]
     [--dry-run | --commit] [--on-conflict skip|overwrite|rename] [--token-stdin]
 
-The default source is DOLLHOUSE_PORTFOLIO_DIR or ~/.dollhouse/portfolio.
+The default source follows your local portfolio layout and DOLLHOUSE_PORTFOLIO_DIR.
 Dry-run and skip are the defaults. Add --commit to apply the import.
 Use the dh_session value from your signed-in Console session in DOLLHOUSE_CONSOLE_SESSION
 or pipe it to --token-stdin. Set DOLLHOUSE_CONSOLE_CSRF to the matching dh_csrf value.`;
+
+// The export size estimate is 32 MiB. Allow extra room for JSON escaping and envelope metadata.
+const MAX_BUNDLE_MIB = 64;
+const MAX_BUNDLE_BYTES = MAX_BUNDLE_MIB * 1024 * 1024;
 
 const OPTIONS = {
   url: { type: 'string' },
@@ -68,6 +79,30 @@ function validCredential(value: string): boolean {
   return value.length > 0 && value.length <= 3500 && /^[A-Za-z0-9_-]+$/u.test(value);
 }
 
+function localUserId(env: NodeJS.ProcessEnv): string {
+  return validateUserId(env.DOLLHOUSE_USER?.trim() || STDIO_DEFAULT_USER_ID);
+}
+
+async function defaultPortfolioDirectory(env: NodeJS.ProcessEnv): Promise<string> {
+  const configured = env.DOLLHOUSE_PORTFOLIO_DIR?.trim();
+  if (configured) {
+    // An explicit root may be a flat portfolio directory or a per-user layout.
+    const root = resolve(configured);
+    const users = await lstat(join(root, 'users')).catch(() => null);
+    if (!users?.isDirectory()) return configured;
+    const directory = new PerUserPathResolver(root).getUserPortfolioDir(localUserId(env));
+    const portfolio = await lstat(directory).catch(() => null);
+    return portfolio?.isDirectory() ? directory : configured;
+  }
+
+  const homeDir = env.DOLLHOUSE_HOME_DIR?.trim() || homedir();
+  if (!isAbsolute(homeDir)) throw new ImportSourceError('Set DOLLHOUSE_HOME_DIR to an absolute path or pass --portfolio-dir.');
+  const legacyRoot = join(homeDir, '.dollhouse');
+  const portfolioRoot = resolveDataDirectory('portfolio-root', { env, homeDir });
+  const resolver = await LegacyDetectingPathResolver.detect({ legacyRoot, portfolioRoot });
+  return resolver.getUserPortfolioDir(resolver.getLayout() === 'per-user' ? localUserId(env) : STDIO_DEFAULT_USER_ID);
+}
+
 async function* portfolioFiles(root: string, parent = ''): AsyncGenerator<{
   path: string; text: () => Promise<string>;
 }> {
@@ -94,6 +129,17 @@ async function readLocalFile(absolute: string): Promise<string> {
   } finally {
     await file.close();
   }
+}
+
+async function readBundle(path: string): Promise<string> {
+  const stats = await stat(path);
+  if (!stats.isFile()) throw new ImportSourceError('Pass a regular portfolio export file to --bundle.');
+  const tooLarge = `The --bundle file exceeds ${MAX_BUNDLE_MIB} MiB. Export a smaller selection or import from a folder.`;
+  if (stats.size > MAX_BUNDLE_BYTES) throw new ImportSourceError(tooLarge);
+  // The end offset is inclusive. One extra byte detects growth after stat without an unbounded read.
+  const bytes = await buffer(createReadStream(path, { end: MAX_BUNDLE_BYTES }));
+  if (bytes.length > MAX_BUNDLE_BYTES) throw new ImportSourceError(tooLarge);
+  return bytes.toString('utf8');
 }
 
 function transport(origin: string, session: string, csrf: string, fetcher: typeof fetch): ImportTransport['send'] {
@@ -129,22 +175,30 @@ type CliDependencies = {
   wait?: NonNullable<ImportTransport['wait']>;
 };
 
-function reportImport(
-  write: CliDependencies['write'],
-  summary: Awaited<ReturnType<typeof runPortfolioImport>>,
-  commit: boolean,
-  chunkCount: number,
-): number {
+type ImportSummary = Awaited<ReturnType<typeof runPortfolioImport>>;
+
+function reportCounts(write: CliDependencies['write'], summary: ImportSummary, commit: boolean): void {
   write(`${commit ? 'Import results' : 'Dry-run preview'} · ${outcomeText(summary.totals)}`);
   const activeTypes = Object.entries(summary.byType).filter(([, counts]) => Object.values(counts).some(count => count > 0));
   for (const [type, counts] of activeTypes) write(`  ${type} · ${outcomeText(counts)}`);
   if (summary.completed) write(`${commit ? 'Confirmed' : 'Estimated'} quota impact · ${quotaText(summary)}`);
+}
+
+function reportChunkPreview(write: CliDependencies['write'], summary: ImportSummary): void {
+  const warning = projectedQuotaWarning(summary);
+  if (warning) write(warning);
+  write('Each chunk is previewed against current hosted usage. Final counts may change as earlier chunks consume quota or add matching names.');
+}
+
+function reportImport(
+  write: CliDependencies['write'],
+  summary: ImportSummary,
+  commit: boolean,
+  chunkCount: number,
+): number {
+  reportCounts(write, summary, commit);
   for (const note of importIssueMessages(summary)) write(note);
-  if (!commit && chunkCount > 1) {
-    const warning = projectedQuotaWarning(summary);
-    if (warning) write(warning);
-    write('Each chunk is previewed against current hosted usage. Final counts may change as earlier chunks consume quota or add matching names.');
-  }
+  if (!commit && chunkCount > 1) reportChunkPreview(write, summary);
   if (summary.failure) write(`${summary.failure} ${summary.completed} of ${chunkCount} chunks confirmed.`);
   if (!chunkCount) write('No elements are ready to send. Check your source directory or export.');
   return summary.failure || !chunkCount || (commit && summary.totals.invalid > 0) ? 1 : 0;
@@ -163,10 +217,11 @@ export async function runPortfolioCli(args: string[], deps: CliDependencies): Pr
     if (!validCredential(session) || !validCredential(csrf)) {
       throw new ImportSourceError('Provide a signed-in Console session token and its matching CSRF token. See --help.');
     }
-    const directory = values['portfolio-dir'] ?? deps.env.DOLLHOUSE_PORTFOLIO_DIR ?? join(homedir(), '.dollhouse', 'portfolio');
     const source = values.bundle === undefined
-      ? await readPortfolioFolder(portfolioFiles(directory), yaml)
-      : parsePortfolioBundle(await readFile(values.bundle, 'utf8'));
+      ? await readPortfolioFolder(
+        portfolioFiles(values['portfolio-dir'] ?? await defaultPortfolioDirectory(deps.env)), yaml,
+      )
+      : parsePortfolioBundle(await readBundle(values.bundle));
     const plan = chunkPortfolio(source);
     const mode = values.commit ? 'commit' : 'dry_run';
     const summary = await runPortfolioImport(plan, mode, conflict, {
