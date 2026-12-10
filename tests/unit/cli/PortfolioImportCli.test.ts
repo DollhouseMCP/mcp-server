@@ -1,0 +1,105 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { runPortfolioCli } from '../../../src/cli/portfolio-import.js';
+import { exportBundle, importReport } from '../../helpers/web-console/portfolioImportClient.js';
+
+const ORIGIN = 'https://console.example.test';
+const BASE = ['import', '--url', ORIGIN];
+const SESSION = 'test-session-credential';
+const CSRF = 'test-csrf-credential';
+const PRIVATE = 'Private imported element body';
+
+function dependencies() {
+  const fetcher = jest.fn<typeof fetch>().mockImplementation(async (_url, request) => {
+    const body = JSON.parse(String(request?.body));
+    return Response.json(importReport((body.items ?? body.elements).length));
+  });
+  return {
+    env: { DOLLHOUSE_CONSOLE_SESSION: SESSION, DOLLHOUSE_CONSOLE_CSRF: CSRF },
+    write: jest.fn<(line: string) => void>(),
+    readToken: jest.fn<() => Promise<string>>().mockResolvedValue(SESSION),
+    wait: jest.fn<(ms: number) => Promise<void>>().mockResolvedValue(undefined),
+    fetcher,
+  };
+}
+
+describe('dollhouse-portfolio import', () => {
+  let directory: string;
+  let bundle: string;
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'portfolio-import-cli-'));
+    bundle = join(directory, 'export.json');
+  });
+  afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
+
+  it('previews a folder by default and sends the Console session with its CSRF binding', async () => {
+    const deps = dependencies();
+    await mkdir(join(directory, 'skills', 'nested'), { recursive: true });
+    await writeFile(join(directory, 'skills', 'nested', 'review.md'), `---\nname: Review\n---\n${PRIVATE}`);
+    await writeFile(join(directory, 'skills', '.DS_Store'), 'ignored');
+    expect(await runPortfolioCli([...BASE, '--portfolio-dir', directory], deps)).toBe(0);
+    expect(deps.fetcher).toHaveBeenCalledTimes(1);
+    const [url, request] = deps.fetcher.mock.calls[0];
+    expect(url).toBe(ORIGIN + '/api/v1/me/portfolio/import');
+    expect(request).toMatchObject({ redirect: 'manual', headers: {
+      cookie: `dh_session=${SESSION}; dh_csrf=${CSRF}`, origin: ORIGIN,
+      'x-console-request': '1', 'x-csrf-token': CSRF, 'idempotency-key': expect.any(String),
+    } });
+    expect(JSON.parse(String(request?.body))).toMatchObject({
+      mode: 'dry_run', onConflict: 'skip', items: [{ name: 'Review', content: PRIVATE, type: 'skills' }],
+    });
+    const output = JSON.stringify(deps.write.mock.calls);
+    expect(output).toContain('Dry-run preview');
+    expect(output).toContain('Estimated quota impact');
+    for (const secret of [SESSION, CSRF, PRIVATE, 'Review']) expect(output).not.toContain(secret);
+  });
+
+  it('commits an exported bundle only on request, with stable keys during rate-limit retries', async () => {
+    const deps = dependencies();
+    deps.fetcher.mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'retry-after': '2' } }));
+    await writeFile(bundle, JSON.stringify(exportBundle(1001, PRIVATE)));
+    expect(await runPortfolioCli([...BASE, '--bundle', bundle, '--commit', '--on-conflict=rename', '--token-stdin'], deps)).toBe(0);
+    expect(deps.readToken).toHaveBeenCalledTimes(1);
+    expect(deps.wait).toHaveBeenCalledWith(2000);
+    const calls = deps.fetcher.mock.calls.map(([, request]) => request!);
+    const keys = calls.map(request => new Headers(request.headers).get('idempotency-key'));
+    expect(keys[0]).toBe(keys[1]);
+    expect(new Set(keys).size).toBe(6);
+    for (const key of keys) expect(key).toMatch(/^[a-f0-9-]{36}$/u);
+    expect(calls.slice(1).map(request => JSON.parse(String(request.body)).total_elements)).toEqual([200, 200, 200, 200, 200, 1]);
+    for (const request of calls) {
+      expect(JSON.parse(String(request.body))).toMatchObject({ mode: 'commit', onConflict: 'rename' });
+    }
+    expect(deps.write).toHaveBeenCalledWith(expect.stringContaining('1001 new'));
+  });
+
+  it('stops on failure, reports completed chunks, and omits untrusted details in the output', async () => {
+    const deps = dependencies();
+    deps.fetcher.mockResolvedValueOnce(Response.json(importReport(200)));
+    deps.fetcher.mockResolvedValueOnce(Response.json({ detail: PRIVATE + SESSION }, { status: 402 }));
+    await writeFile(bundle, JSON.stringify(exportBundle(401, PRIVATE)));
+    expect(await runPortfolioCli([...BASE, '--bundle', bundle, '--commit'], deps)).toBe(1);
+    expect(deps.fetcher).toHaveBeenCalledTimes(2);
+    expect(deps.write).toHaveBeenCalledWith(expect.stringContaining('1 of 3 chunks confirmed'));
+    expect(deps.write).toHaveBeenCalledWith(expect.stringContaining('read-only grace'));
+    expect(JSON.stringify(deps.write.mock.calls)).not.toContain(PRIVATE);
+    expect(JSON.stringify(deps.write.mock.calls)).not.toContain(SESSION);
+  });
+
+  it('rejects conflicting options, raw token flags, and insecure origins without sending requests', async () => {
+    const deps = dependencies();
+    for (const args of [
+      [...BASE, '--bundle', bundle, '--portfolio-dir', directory],
+      [...BASE, '--dry-run', '--commit'],
+      [...BASE, '--token', SESSION],
+      ['import', '--url', 'http://console.example.test'],
+      ['import', '--url', `https://${SESSION}@console.example.test`],
+    ]) {
+      expect(await runPortfolioCli(args, deps)).toBe(1);
+    }
+    expect(deps.fetcher).not.toHaveBeenCalled();
+    expect(JSON.stringify(deps.write.mock.calls)).not.toContain(SESSION);
+  });
+});

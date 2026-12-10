@@ -18,6 +18,8 @@ import { get, post } from './api.js';
 import { noConsoleRoute } from './console-meta.js';
 import { createPortfolioAuthoring } from './portfolio-authoring.js';
 import { renderElementDetail } from './portfolio-detail.js';
+import { openPortfolioImport } from './portfolio-import.js';
+import { PORTFOLIO_IMPORT_PATH } from './portfolio-import-source.js';
 import { escapeHtml } from './ui-utils.js';
 
 // Plural API type → singular CSS/display type (drives the --family colour lanes
@@ -89,6 +91,10 @@ function template() {
         </button>
         <button class="portfolio-start-action" id="pf-import" type="button">
           <strong>Import file</strong><span>Review and add a local element file</span>
+        </button>` : ''}
+      ${hasRoute('POST', PORTFOLIO_IMPORT_PATH) ? `
+        <button class="portfolio-start-action" id="pf-import-portfolio" type="button">
+          <strong>Import portfolio</strong><span>Preview a folder or portfolio export</span>
         </button>` : ''}
     </div>
   </div>
@@ -506,6 +512,9 @@ function renderComponentSummary(el) {
 function wireControls() {
   host.querySelector('#pf-create')?.addEventListener('click', () => authoring.openCreate());
   host.querySelector('#pf-import')?.addEventListener('click', () => authoring.openImport());
+  host.querySelector('#pf-import-portfolio')?.addEventListener('click', event => {
+    openPortfolioImport(event.currentTarget, refreshPortfolio);
+  });
   host.querySelector('#pf-sync')?.addEventListener('click', () => authoring.openSync());
   host.querySelector('#pf-search').addEventListener('input', (e) => { state.search = e.target.value; state.page = 1; render(); });
   host.querySelector('#pf-sort').addEventListener('change', (e) => { state.sort = e.target.value; render(); });

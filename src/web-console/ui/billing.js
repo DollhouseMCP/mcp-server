@@ -8,6 +8,7 @@
  * contract.
  */
 
+import { PORTFOLIO_IMPORT_PATH } from './portfolio-import-source.js';
 import { get, patch, post } from './api.js';
 import { escapeHtml } from './ui-utils.js';
 
@@ -808,8 +809,8 @@ function renderUpgradePlans(billing, interval, canJoinWaitlist, pendingWaitlistP
     </section>`;
 }
 
-function renderAccountActions(canExport, canDelete) {
-  if (!canExport && !canDelete) return '';
+function renderAccountActions(canExport, canDelete, canImport) {
+  if (!canExport && !canDelete && !canImport) return '';
   return `
     <div class="billing-account-grid">
       ${canExport ? `
@@ -820,6 +821,12 @@ function renderAccountActions(canExport, canDelete) {
             <button class="btn" id="billing-export-portfolio" type="button">Export my portfolio</button>
           </div>
           <div class="billing-feedback" id="billing-export-feedback" aria-live="polite"></div>
+        </section>` : ''}
+      ${canImport ? `
+        <section class="billing-card" aria-labelledby="billing-import-heading">
+          <h3 id="billing-import-heading">Restore a Portfolio Export</h3>
+          <p class="billing-note">Open Portfolio to preview and restore a JSON bundle downloaded here.</p>
+          <button class="btn" id="billing-import-portfolio" type="button">Import portfolio</button>
         </section>` : ''}
       ${canDelete ? `
         <form class="billing-card billing-danger-card" id="billing-delete-form" aria-labelledby="billing-delete-heading">
@@ -862,6 +869,7 @@ export async function init(panelEl, deps = {}) {
 
   function render() {
     const canExport = hasRoute('GET', '/me/portfolio/export');
+    const canImport = deps.hasRoute?.('POST', PORTFOLIO_IMPORT_PATH) === true;
     const canDelete = hasRoute('POST', '/me/account/delete');
     const canJoinWaitlist = hasRoute('POST', '/me/billing/waitlist');
     const billing = state.billing;
@@ -895,13 +903,17 @@ export async function init(panelEl, deps = {}) {
           ${renderPolicyAndPromo(billing)}
           ${renderUpgradePlans(billing, state.interval, canJoinWaitlist, state.pendingWaitlistPlans)}
         ` : ''}
-        ${renderAccountActions(canExport, canDelete)}
+        ${renderAccountActions(canExport, canDelete, canImport)}
       </div>`;
 
     bindEvents();
   }
 
   function bindEvents() {
+    panelEl.querySelector('#billing-import-portfolio')?.addEventListener('click', () => {
+      void deps.viewPortfolioImport?.();
+    });
+
     panelEl.querySelector('#billing-refresh-btn')?.addEventListener('click', () => {
       void loadBilling();
     });

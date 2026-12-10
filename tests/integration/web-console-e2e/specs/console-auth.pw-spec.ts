@@ -2,9 +2,12 @@
 // -> enroll TOTP -> step-up -> step-down -> logout. This exercises the actual
 // login / OAuth / step-up CODE that the forged-session HTTP suite deliberately
 // skips. Run: npm run test:console-e2e:auth
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { TOTP, Secret } from 'otpauth';
 
+import { exportBundle, importReport } from '../../../helpers/web-console/portfolioImportClient.js';
 import { SEED_PASSWORD } from '../harness/seed.js';
 import { installPortfolioUiMock } from '../harness/portfolioUiMock.js';
 import { installSelfServiceUiMock } from '../harness/selfServiceUiMock.js';
@@ -295,7 +298,7 @@ test('portfolio authoring validates drafts, preserves conflicts, and confirms ha
   const mock = await installPortfolioUiMock(page, { conflictOnFirstPatch: true });
   await loginFromConsole(page, 'portfolio');
 
-  await expect(page.locator('.portfolio-start-action')).toHaveCount(2);
+  await expect(page.locator('.portfolio-start-action')).toHaveCount(3);
   await expect(page.locator(PORTFOLIO_CREATE)).toContainText('Create new');
   await expect(page.locator('#pf-import')).toContainText('Import file');
   await page.locator(PORTFOLIO_CREATE).click();
@@ -344,6 +347,71 @@ test('portfolio authoring validates drafts, preserves conflicts, and confirms ha
   await page.locator('#portfolio-confirm [data-confirm="1"]').click();
   await expect(page.locator('[data-name="alpha-persona"]')).toHaveCount(0);
   expect(mock.deletes).toBe(1);
+});
+
+test('Billing restores a portfolio export through a preview and explicit commit', async ({ page }) => {
+  await installPortfolioUiMock(page);
+  await page.route(MANIFEST_URL, async route => {
+    const response = await route.fetch();
+    const manifest = await response.json();
+    manifest.routes = manifest.routes.filter(({ path }: { path: string }) => path !== '/api/v1/me/billing');
+    manifest.routes.push({ method: 'GET', path: '/api/v1/me/billing' });
+    await route.fulfill({ response, json: manifest });
+  });
+  await page.route('**/api/v1/me/billing', route => route.fulfill({ json: { billingEnabled: true } }));
+  const requests: Array<{ mode: string; key: string }> = [];
+  await page.route('**/api/v1/me/portfolio/import', async route => {
+    const request = route.request();
+    const headers = request.headers();
+    const body = request.postDataJSON();
+    expect(headers['x-console-request']).toBe('1');
+    expect(headers['x-csrf-token']).toBeTruthy();
+    expect(headers['idempotency-key']).toMatch(/^[a-f0-9-]{36}$/u);
+    expect(body).toMatchObject({ format: 'dollhouse.portfolio.export.v1', onConflict: 'skip' });
+    requests.push({ mode: body.mode, key: headers['idempotency-key'] });
+    await route.fulfill({ json: importReport(body.elements.length) });
+  });
+  await loginFromConsole(page, 'portfolio');
+  await page.locator('.console-tab[data-tab="billing"]').click();
+  await page.locator('#billing-import-portfolio').click();
+  const dialog = page.getByRole('dialog', { name: 'Import portfolio' });
+  await expect(dialog).toBeVisible();
+  const commit = dialog.getByRole('button', { name: 'Commit import' });
+  await expect(commit).toBeDisabled();
+  await dialog.getByLabel('Portfolio export JSON').setInputFiles({
+    name: 'portfolio.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(exportBundle(201))),
+  });
+  await expect(dialog.getByRole('heading', { name: 'Preview' })).toBeVisible();
+  await expect(dialog).toContainText('201 new');
+  expect(requests.map(request => request.mode)).toEqual(['dry_run', 'dry_run']);
+  await commit.click();
+  await expect(dialog.getByRole('heading', { name: 'Import results' })).toBeVisible();
+  await expect(dialog.getByRole('status')).toHaveText('Import finished.');
+  expect(requests.map(request => request.mode)).toEqual(['dry_run', 'dry_run', 'commit', 'commit']);
+  expect(new Set(requests.map(request => request.key)).size).toBe(4);
+});
+
+test('portfolio import reads a selected folder and its date-nested memories', async ({ page }, testInfo) => {
+  const folder = testInfo.outputPath('local-portfolio');
+  const memories = join(folder, 'memories', '2026-12-10');
+  await mkdir(memories, { recursive: true });
+  await writeFile(join(memories, 'notes.yaml'), 'metadata:\n  name: Notes\nentries:\n  - content: Local memory');
+  await writeFile(join(folder, 'memories', '_index.json'), '{"internal":true}');
+  await installPortfolioUiMock(page);
+  await page.route('**/api/v1/me/portfolio/import', async route => {
+    const body = route.request().postDataJSON();
+    expect(body).toMatchObject({ mode: 'dry_run', items: [{ type: 'memories', name: 'Notes' }] });
+    expect(body.items).toHaveLength(1);
+    expect(JSON.parse(body.items[0].content)).toMatchObject({ entries: [{ content: 'Local memory' }] });
+    await route.fulfill({ json: importReport(1) });
+  });
+  await loginFromConsole(page, 'portfolio');
+  await page.locator('#pf-import-portfolio').click();
+  const dialog = page.getByRole('dialog', { name: 'Import portfolio' });
+  await dialog.getByLabel('Local portfolio folder').setInputFiles(folder);
+  await expect(dialog.getByRole('heading', { name: 'Preview' })).toBeVisible();
+  await expect(dialog).toContainText('Memories');
+  await expect(dialog.getByRole('button', { name: 'Commit import' })).toBeEnabled();
 });
 
 test('portfolio guided authoring serializes agent and ensemble settings', async ({ page }) => {

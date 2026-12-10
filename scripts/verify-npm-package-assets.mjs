@@ -12,6 +12,7 @@ const projectRoot = dirname(scriptDir);
 const REQUIRED_PACKAGE_ENTRIES = [
   'dist/index.js',
   'dist/cli/permission-hooks.js',
+  'dist/cli/dollhouse-portfolio.js',
   'dist/web/public/setup.js',
   'dist/web/public/setup.css',
   'dist/web-console/ui/index.html',

@@ -14,12 +14,12 @@ export function assertTextWithinByteLimit(source, maxBytes = DEFAULT_MAX_BYTES) 
 }
 
 export function parseBrowserYaml(source, options = {}) {
-  const { maxBytes = DEFAULT_MAX_BYTES, schema = 'core', requireObject = true } = options;
+  const { maxBytes = DEFAULT_MAX_BYTES, schema = 'core', requireObject = true, yaml = globalThis.jsyaml } = options;
   assertTextWithinByteLimit(source, maxBytes);
 
-  if (!globalThis.jsyaml) throw new Error('YAML support is not available in this browser session.');
-  const selectedSchema = selectSchema(globalThis.jsyaml, schema);
-  const parsed = globalThis.jsyaml.load(source, { schema: selectedSchema, json: false });
+  if (!yaml) throw new Error('YAML support is not available in this browser session.');
+  const selectedSchema = selectSchema(yaml, schema);
+  const parsed = yaml.load(source, { schema: selectedSchema, json: false });
 
   if (requireObject && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
     throw new Error('YAML input must contain an object.');
