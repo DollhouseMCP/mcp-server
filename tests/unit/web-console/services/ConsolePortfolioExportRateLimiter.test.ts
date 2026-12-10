@@ -8,6 +8,7 @@ import {
   ConsolePortfolioExportRateLimiter,
   PORTFOLIO_EXPORT_RATE_LIMIT_MAX,
   PORTFOLIO_EXPORT_RATE_LIMIT_WINDOW_MS,
+  PORTFOLIO_IMPORT_RATE_LIMIT_WINDOW_MS,
 } from '../../../../src/web-console/services/rate-limit/ConsolePortfolioExportRateLimiter.js';
 
 jest.mock('../../../../src/security/securityMonitor.js', () => ({
@@ -55,6 +56,29 @@ describe('ConsolePortfolioExportRateLimiter', () => {
     }
     nowMs += PORTFOLIO_EXPORT_RATE_LIMIT_WINDOW_MS + 1;
     expect((await limiter.consume({ userId: USER_A, ip: TEST_IP })).allowed).toBe(true);
+  });
+
+  it('sweeps expired preview buckets once per import window without using the durable store', async () => {
+    jest.useFakeTimers({ now: START });
+    const sweep = jest.spyOn(InMemoryRateLimitStore.prototype, 'sweep');
+    const durableStore = new InMemoryRateLimitStore();
+    const durableUpdate = jest.spyOn(durableStore, 'update');
+    const limiter = createLimiter(() => new Date(), durableStore);
+    try {
+      await limiter.consumeImport({ userId: USER_A, ip: TEST_IP }, false);
+      sweep.mockClear();
+      await limiter.consumeImport({ userId: USER_A, ip: TEST_IP }, false);
+      expect(sweep).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(PORTFOLIO_IMPORT_RATE_LIMIT_WINDOW_MS * 2 + 1);
+      await limiter.consumeImport({ userId: USER_B, ip: TEST_IP }, false);
+      expect(sweep).toHaveBeenCalledTimes(1);
+      expect(sweep.mock.contexts[0]).not.toBe(durableStore);
+      expect(durableUpdate).not.toHaveBeenCalled();
+    } finally {
+      sweep.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   it('fails closed with a dependency error when the store is unavailable', async () => {

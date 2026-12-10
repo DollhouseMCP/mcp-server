@@ -189,6 +189,8 @@ export interface ConsoleRouteDefinition {
   readonly shouldClaimIdempotency?: (body: unknown) => boolean;
   /** Route-owned JSON boundary installed ahead of body normalization. */
   readonly jsonBodyLimit?: number;
+  /** Maximum JSON nodes visited during body normalization. */
+  readonly jsonBodyMaxNodes?: number;
   /** Project only the fields that define the operation when the body carries a transient proof. */
   readonly idempotencyFingerprintBody?: (body: unknown) => unknown;
   /**

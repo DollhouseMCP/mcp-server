@@ -23,6 +23,7 @@ import type { ReadPortfolioImportQuota } from './PortfolioImportQuota.js';
 import { PortfolioService } from './PortfolioService.js';
 
 const SELF_CAPABILITY = 'console:self';
+const PORTFOLIO_IMPORT_MAX_NODES = 60_000;
 
 export interface PortfolioModuleOptions {
   readonly portfolioStore: IPortfolioElementStore;
@@ -140,6 +141,7 @@ function writeRoutes(service: PortfolioService): ConsoleModuleDescriptor['routes
       shouldClaimIdempotency: isPortfolioImportCommit,
       rateLimit: 'portfolio_import',
       jsonBodyLimit: PORTFOLIO_IMPORT_MAX_BYTES,
+      jsonBodyMaxNodes: PORTFOLIO_IMPORT_MAX_NODES,
       entitlement: {
         module: 'dollhouse', operation: 'write', resource: 'elements',
         // The quota reader evaluates write access in a read-only transaction for previews.

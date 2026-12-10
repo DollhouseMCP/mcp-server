@@ -104,21 +104,28 @@ function validName(value: string): boolean {
 /** Markdown bodies remain text. Memory definitions can also be structured YAML or JSON. */
 export function validImportContent(item: ImportElement, portable: boolean): boolean {
   const text = item.content.trimStart();
+  if (item.type === 'memories') return validMemoryContent(text, portable);
+  // Normalized items carry metadata separately. Refuse a second, ambiguous definition.
+  return portable || !/^---[ \t]*\r?\n/u.test(text);
+}
+
+function validMemoryContent(text: string, portable: boolean): boolean {
+  if (!text) return true;
+  const explicit = /^---(?=\s|$)/u.test(text) ||
+    /^['"]?(?:entries|metadata)['"]?[ \t]*:/mu.test(text) ||
+    (text.startsWith('{') && /[{,]\s*['"]?(?:entries|metadata)['"]?\s*:/u.test(text));
   try {
-    if (item.type === 'memories' && /^(?:---|[\[{]|[\w-]+\s*:)/u.test(text)) {
-      const data = SecureYamlParser.parseRawYaml(text, {
-        maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'structure-only',
-      });
-      return isRecord(data) && Array.isArray(data.entries) &&
-        (!Object.hasOwn(data, 'metadata') || isRecord(data.metadata));
-    }
-    if (!portable && /^---[ \t]*\r?\n/u.test(text)) {
-      // Normalized items carry metadata separately. Refuse a second, ambiguous definition.
-      return false;
-    }
-    return true;
+    const data = SecureYamlParser.parseRawYaml(text, {
+      maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'structure-only',
+    });
+    const hasEntries = Object.hasOwn(data, 'entries');
+    const hasMetadata = Object.hasOwn(data, 'metadata');
+    if (!hasEntries && !hasMetadata) return !explicit;
+    // Console authoring supports metadata-only definitions. Portable exports carry entries.
+    return (hasEntries ? Array.isArray(data.entries) : !portable) &&
+      (!hasMetadata || isRecord(data.metadata));
   } catch {
-    return false;
+    return !explicit;
   }
 }
 

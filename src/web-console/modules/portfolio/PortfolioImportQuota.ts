@@ -22,14 +22,13 @@ export function createPortfolioImportQuotaReader(
       const principal = { userId };
       const access = await enforcer.readAccessWithTx(tx, principal);
       if (access.status === 'local' || access.limits === 'unlimited') return null;
-      const usage = await measureElementStorageUsage(tx, userId);
+      // Apply the same module gate as the commit route. Batch imports are read-only in grace.
       const entitlement = await enforcer.evaluateWithAccess({
         principal, module: 'dollhouse', operation: 'write', resource: 'elements',
-        quotas: [{ resource: 'elements', current: usage.elementCount, delta: 0 }],
       }, access);
       if (!entitlement.allowed) throw new EntitlementDeniedError(entitlement);
       return {
-        usage,
+        usage: await measureElementStorageUsage(tx, userId),
         maxElements: access.limits.maxElements,
         maxStorageBytes: access.limits.maxStorageBytes,
       };

@@ -40,7 +40,10 @@ import {
 import { problemForConsoleError, sendProblemResponse } from './ProblemResponses.js';
 import type { MemoryUpgradeLifecycle } from '../../lifecycle/MemoryUpgradeLifecycle.js';
 import { CONSOLE_MANIFEST_PATH } from '../modules/console-meta/ConsoleMetaModule.js';
-import { requireConsoleAuthentication } from '../middleware/ConsoleAuthentication.js';
+import {
+  createConsoleConditionalSessionTouchMiddleware,
+  requireConsoleAuthentication,
+} from '../middleware/ConsoleAuthentication.js';
 
 export interface SecuredConsoleRouterOptions {
   readonly memoryUpgradeLifecycle?: MemoryUpgradeLifecycle;
@@ -72,7 +75,6 @@ export function assembleSecuredConsoleRouter(
   const authenticate = createConsoleAuthenticationMiddleware(options);
   const authenticateReadOnly = createConsoleAuthenticationMiddleware(options, false);
   const csrf = createConsoleCsrfProtectionMiddleware(options);
-  const normalizeBody = createConsoleUnicodeNormalizationMiddleware({ params: false, query: false, body: 'keys' });
   const userContext = options.userContext
     ? createConsoleUserContextMiddleware(options.userContext)
     : null;
@@ -82,7 +84,6 @@ export function assembleSecuredConsoleRouter(
       registerSecuredRoute(router, route, middlewareForRoute({
         route,
         options,
-        normalizeBody,
         authenticate: route.shouldClaimIdempotency ? authenticateReadOnly : authenticate,
         userContext,
         csrf,
@@ -137,7 +138,6 @@ export function assembleSecuredConsoleRouter(
 function middlewareForRoute(input: {
   readonly route: ConsoleRouteDefinition;
   readonly options: SecuredConsoleRouterOptions;
-  readonly normalizeBody: RequestHandler;
   readonly authenticate: RequestHandler;
   readonly userContext: RequestHandler | null;
   readonly csrf: RequestHandler;
@@ -153,16 +153,22 @@ function middlewareForRoute(input: {
     // boundary; future public body routes must validate their own payloads.
     return [normalizeRequestTarget, createSecuredHandler(input.route, input.options)];
   }
+  const normalizeBody = createConsoleUnicodeNormalizationMiddleware({
+    params: false, query: false, body: 'keys', jsonBodyMaxNodes: input.route.jsonBodyMaxNodes,
+  });
   return [
     normalizeRequestTarget,
     ...(input.route.responseKind === 'sse' ? [createConsoleStreamRequestProtectionMiddleware(input.route, input.options)] : []),
     input.authenticate,
     ...(input.route.jsonBodyLimit === undefined ? [] : [createConsoleJsonBoundary(input.route.jsonBodyLimit)]),
-    input.normalizeBody,
+    normalizeBody,
     ...(input.userContext ? [input.userContext] : []),
     input.csrf,
     createConsoleAuthorizationMiddleware(input.route, input.options),
     createConsoleOwnershipMiddleware(input.route, input.options),
+    ...(input.route.shouldClaimIdempotency
+      ? [createConsoleConditionalSessionTouchMiddleware(input.options, input.route.shouldClaimIdempotency)]
+      : []),
     createConsoleRateLimitMiddleware(input.route, input.options),
     createSecuredHandler(input.route, input.options),
   ];

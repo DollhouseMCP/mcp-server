@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import { EntitlementEnforcer } from '../../../../src/billing/EntitlementEnforcer.js';
+import { DETERMINISTIC_GATEKEEPER, type RuntimeAccess } from '../../../../src/billing/model.js';
+import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { createStreamableHttpApp } from '../../../../src/server/createStreamableHttpApp.js';
 import { InMemoryAdminAuditWriter } from '../../../../src/web-console/audit/InMemoryAdminAuditWriter.js';
@@ -8,7 +11,9 @@ import { InMemoryConsoleIdentityResolver } from '../../../../src/web-console/ide
 import { CONSOLE_CSRF_COOKIE, CONSOLE_SESSION_COOKIE } from '../../../../src/web-console/middleware/ConsoleCookies.js';
 import { createConsoleMetaModule } from '../../../../src/web-console/modules/console-meta/ConsoleMetaModule.js';
 import { createPortfolioModule } from '../../../../src/web-console/modules/portfolio/PortfolioModule.js';
-import type { ReadPortfolioImportQuota } from '../../../../src/web-console/modules/portfolio/PortfolioImportQuota.js';
+import {
+  createPortfolioImportQuotaReader, type ReadPortfolioImportQuota,
+} from '../../../../src/web-console/modules/portfolio/PortfolioImportQuota.js';
 import {
   PORTFOLIO_IMPORT_MAX_BYTES, PORTFOLIO_IMPORT_MAX_ITEMS, PORTFOLIO_IMPORT_PATH,
 } from '../../../../src/web-console/modules/portfolio/PortfolioImportRequest.js';
@@ -34,6 +39,7 @@ const FUTURE = new Date('2030-02-01T00:00:00Z');
 const ORIGIN = 'https://console.example.test';
 const EXPORT = '/api/v1/me/portfolio/export';
 const PRIVATE = 'private fixture body, do not return in the import result';
+const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 
 function item(name: string, content = PRIVATE) {
   return { type: 'skills', name, metadata: { description: 'A skill' }, content };
@@ -43,6 +49,8 @@ async function fixture(options: {
   readonly store?: IPortfolioElementStore;
   readonly enabled?: boolean;
   readonly quota?: ReadPortfolioImportQuota;
+  readonly enforcer?: EntitlementEnforcer;
+  readonly now?: () => Date;
 } = {}) {
   const store = options.store ?? new InMemoryPortfolioElementStore();
   const sessionStore = new InMemoryConsoleSessionStore();
@@ -55,7 +63,8 @@ async function fixture(options: {
       idHash: opaqueValues.hashOpaqueValue(`session-${userId}`),
       userId, authSub: userId, csrfTokenHash: opaqueValues.hashOpaqueValue(`csrf-${userId}`),
       grantedCapabilities: ['console:self'], elevation: null, createdAt: NOW, lastUsedAt: NOW,
-      idleExpiresAt: FUTURE, absoluteExpiresAt: FUTURE, revokedAt: null, lastIp: '127.0.0.1', userAgent: 'test',
+      idleExpiresAt: new Date(NOW.getTime() + IDLE_TIMEOUT_MS), absoluteExpiresAt: FUTURE,
+      revokedAt: null, lastIp: '127.0.0.1', userAgent: 'test',
     });
   }
   const idempotencyStore = new InMemoryIdempotencyStore();
@@ -72,10 +81,11 @@ async function fixture(options: {
     sessionStore, identityResolver, opaqueValues, consoleOrigin: ORIGIN,
     adminAuditWriter: new InMemoryAdminAuditWriter(), idempotencyStore,
     runtimeStore: new InMemoryRuntimeSessionControlStore(),
+    entitlementEnforcement: options.enforcer ? { enforcer: options.enforcer } : null,
     portfolioExportRateLimiter: new ConsolePortfolioExportRateLimiter({
       store: rateStore, selectorHmacKey: Buffer.alloc(32, 12), now: () => NOW,
     }),
-    idleTimeoutMs: 30 * 60 * 1000, now: () => NOW,
+    idleTimeoutMs: IDLE_TIMEOUT_MS, now: options.now ?? (() => NOW),
   }));
   return {
     store, idempotencyStore, sessionStore, rateStore,
@@ -99,6 +109,33 @@ function auth(userId: string): Headers {
   });
 }
 
+function countJsonNodes(value: unknown): number {
+  if (!value || typeof value !== 'object') return 1;
+  return Object.values(value).reduce<number>((count, child) => count + countJsonNodes(child), 1);
+}
+
+function richAgent(index: number) {
+  const name = `Release review agent ${index}`;
+  const tags = ['release', 'quality', 'engineering', 'review', 'testing', 'documentation'];
+  return {
+    userId: USER, now: NOW, type: 'agents' as const, name, displayName: name, tags,
+    content: 'Review the release changes against the published acceptance criteria.',
+    metadata: {
+      name, tags, description: 'Reviews release readiness', author: 'Engineering',
+      version: '1.2.0', unique_id: randomUUID(), category: 'productivity',
+      created: NOW.toISOString(), modified: NOW.toISOString(), instructions: 'Summarize open release risks.',
+      triggers: ['release review', 'review changelog', 'release readiness'],
+      goal: {
+        template: 'Review the {version} release for {project} on {platform}.',
+        successCriteria: ['Check release notes', 'Review test results', 'Report unresolved items'],
+        parameters: ['version', 'project', 'platform', 'channel', 'owner'].map(parameter => ({
+          name: parameter, type: 'string', required: true, description: `Release ${parameter}`, default: 'stable',
+        })),
+      },
+    },
+  };
+}
+
 afterEach(() => { jest.restoreAllMocks(); });
 
 describe('portfolio import HTTP route', () => {
@@ -117,12 +154,13 @@ describe('portfolio import HTTP route', () => {
   });
 
   it('makes preview read-only and allows the same key to commit exactly once', async () => {
-    const http = await fixture();
+    const requestTime = new Date(NOW.getTime() + 5 * 60 * 1000);
+    const http = await fixture({ now: () => requestTime });
     const claim = jest.spyOn(http.idempotencyStore, 'claim');
     const touch = jest.spyOn(http.sessionStore, 'touch');
     const durableBudget = jest.spyOn(http.rateStore, 'update');
     const key = randomUUID();
-    const body = { items: [item('alpha')] };
+    const body = { mode: 'dry_run', items: [item('alpha')] };
     const preview = await (await http.post(body, key)).json();
     expect(preview).toMatchObject({ mode: 'dry_run', onConflict: 'skip', totals: { created: 1 }, quota: { basis: 'estimated' } });
     expect((await http.store.listByUser(USER)).items).toHaveLength(0);
@@ -132,6 +170,11 @@ describe('portfolio import HTTP route', () => {
     const commit = { ...body, mode: 'commit' };
     const committed = await (await http.post(commit, key)).json();
     expect(committed).toMatchObject({ totals: { created: 1 }, quota: { basis: 'actual', delta: { elementCount: 1 } } });
+    expect(touch).toHaveBeenCalledTimes(1);
+    expect(touch).toHaveBeenCalledWith(expect.any(Buffer), {
+      lastUsedAt: requestTime,
+      idleExpiresAt: new Date(requestTime.getTime() + IDLE_TIMEOUT_MS),
+    }, requestTime);
     const replay = await http.post(commit, key);
     expect(replay.headers.get('cache-control')).toBe('no-store');
     expect(await replay.json()).toEqual(committed);
@@ -150,6 +193,35 @@ describe('portfolio import HTTP route', () => {
     expect(await (await http.get(EXPORT, OTHER_USER)).json()).toEqual(exported);
     await http.post({ mode: 'commit', onConflict: 'overwrite', items: [item('example-skills', 'other account')] }, randomUUID(), OTHER_USER);
     expect(await (await http.get(EXPORT)).json()).toEqual(exported);
+  });
+
+  it('commits a full 200-element export after normalizing more than 10,000 JSON nodes', async () => {
+    const http = await fixture();
+    await Promise.all(Array.from({ length: 200 }, (_, index) => http.store.create(richAgent(index))));
+    const exported = await http.get(EXPORT);
+    expect(exported.status).toBe(200);
+    const bundle = await exported.json();
+    expect(bundle).toMatchObject({ format: 'dollhouse.portfolio.export.v1', total_elements: 200 });
+    const body = JSON.stringify({ ...bundle, mode: 'commit' });
+    expect(countJsonNodes(JSON.parse(body))).toBeGreaterThan(10_000);
+    expect(Buffer.byteLength(body)).toBeLessThan(PORTFOLIO_IMPORT_MAX_BYTES);
+
+    const imported = await http.post(body, randomUUID(), OTHER_USER);
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toMatchObject({ totals: { created: 200, invalid: 0 } });
+    expect((await http.store.listByUser(OTHER_USER)).items).toHaveLength(200);
+  });
+
+  it('rejects JSON beyond the import node budget even when it fits the byte limit', async () => {
+    const http = await fixture();
+    const body = JSON.stringify({ mode: 'commit', items: [item('alpha'), Array(60_000).fill(0)] });
+    expect(Buffer.byteLength(body)).toBeLessThan(PORTFOLIO_IMPORT_MAX_BYTES);
+    const rejected = await http.post(body);
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({
+      code: 'invalid_request', detail: 'Request body exceeds the Unicode normalization size limit',
+    });
+    expect((await http.store.listByUser(USER)).items).toHaveLength(0);
   });
 
   it('applies skip, overwrite and deterministic rename policies', async () => {
@@ -173,6 +245,70 @@ describe('portfolio import HTTP route', () => {
     expect(result).toMatchObject({ totals: { invalid: 1 }, items: [{ code: 'quota_exceeded', limit }] });
     expect((await http.store.listByUser(USER)).items).toHaveLength(0);
   });
+
+  it('denies both preview and commit for a Dollhouse account in grace', async () => {
+    const access: RuntimeAccess = {
+      status: 'available', effectiveTier: 'free', paidModules: [], readExportModules: ['dollhouse'],
+      limits: { maxElements: 10, maxStorageBytes: 10_000, maxSessions: 1, retentionDays: 7, supervisionCreditsMonthly: 0 },
+      gatekeeper: DETERMINISTIC_GATEKEEPER,
+      modules: [{
+        module: 'dollhouse', status: 'grace', sourceType: 'subscription', sourceRef: null,
+        grantedTier: 'pro', activeUntil: NOW, graceUntil: FUTURE,
+      }],
+    };
+    const reader = { read: jest.fn(() => access), readWithTx: jest.fn(() => access) };
+    const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true });
+    const tx = {
+      execute: async () => [],
+      select: () => ({ from: () => ({ where: async () => [{ elementCount: 0, storageBytes: 0 }] }) }),
+    };
+    const db = { transaction: (read: (transaction: typeof tx) => Promise<unknown>) => read(tx) };
+    const http = await fixture({
+      enforcer, quota: createPortfolioImportQuotaReader(db as unknown as DatabaseInstance, enforcer),
+    });
+    const items = [item('within-free-quota')];
+    const preview = await http.post({ mode: 'dry_run', items });
+    expect(preview.status).toBe(402);
+    const denial = await preview.json();
+    expect(denial).toMatchObject({ error: { code: 'MODULE_IN_GRACE_READ_ONLY' } });
+    expect(reader.readWithTx).toHaveBeenCalledTimes(1);
+    expect(reader.read).not.toHaveBeenCalled();
+    const commit = await http.post({ mode: 'commit', items });
+    expect(commit.status).toBe(402);
+    expect(await commit.json()).toEqual(denial);
+    expect((await http.store.listByUser(USER)).items).toHaveLength(0);
+  });
+
+  it.each(['Note: remember to review deployment', 'TODO: rotate keys', '[2026-12-09] Standup notes'])(
+    'imports the plain-text memory %s',
+    async content => {
+      const http = await fixture();
+      const response = await http.post({ mode: 'commit', items: [{ ...item('standup', content), type: 'memories' }] });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ totals: { created: 1, invalid: 0 } });
+      expect(await http.store.findByName(USER, 'memories', 'standup')).toMatchObject({ content });
+    },
+  );
+
+  it.each(['entries: [broken', 'metadata: [broken', '---\n[broken', '{"entries": [broken', 'entries: {}', 'metadata: []'])(
+    'rejects a malformed structured memory %s',
+    async content => {
+      const http = await fixture();
+      const response = await http.post({ mode: 'commit', items: [{ ...item('broken', content), type: 'memories' }] });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ totals: { created: 0, invalid: 1 }, items: [{ code: 'invalid_definition' }] });
+    },
+  );
+
+  it.each(['entries: []', 'metadata:\n  description: Standup notes'])(
+    'accepts a structured memory with %s',
+    async content => {
+      const http = await fixture();
+      const response = await http.post({ items: [{ ...item('standup', content), type: 'memories' }] });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ totals: { created: 1, invalid: 0 } });
+    },
+  );
 
   it('continues after malformed YAML and unsafe identity errors and emits a metadata-only event', async () => {
     const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');

@@ -53,6 +53,7 @@ export class ConsolePortfolioExportRateLimitDependencyError extends Error {
  */
 export class ConsolePortfolioExportRateLimiter {
   private readonly previewStore = new InMemoryRateLimitStore();
+  private nextPreviewSweepAt = 0;
 
   constructor(private readonly options: ConsolePortfolioExportRateLimiterOptions) {
     if (options.selectorHmacKey.length < 32) {
@@ -82,6 +83,10 @@ export class ConsolePortfolioExportRateLimiter {
     const nowMs = (this.options.now?.() ?? new Date()).getTime();
     let result: ConsolePortfolioExportRateLimitResult | undefined;
     try {
+      if (store === this.previewStore && nowMs >= this.nextPreviewSweepAt) {
+        this.nextPreviewSweepAt = nowMs + PORTFOLIO_IMPORT_RATE_LIMIT_WINDOW_MS;
+        await this.previewStore.sweep();
+      }
       const update = await store.update<ExportWindowState, ConsolePortfolioExportRateLimitResult>(
         `console:portfolio:${policy.action}:user`,
         this.selector(input.userId, policy.action),

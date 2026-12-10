@@ -695,6 +695,21 @@ describe('secured console router authentication', () => {
 });
 
 describe('secured console router browser protections', () => {
+  it('keeps the default 10,000-node budget for routes without an override', async () => {
+    const { app, onChange } = await buildApp();
+    const response = await request(app).post(CHANGE_PATH)
+      .set('Cookie', csrfCookies())
+      .set(CSRF_HEADER, CSRF_VALUE)
+      .set('Origin', ORIGIN)
+      .set(CONSOLE_REQUEST_HEADER, '1')
+      .set(IDEMPOTENCY_HEADER, IDEMPOTENCY_KEY)
+      .send({ items: Array(10_000).fill(0) });
+
+    expect(response.status).toBe(400);
+    expect(response.body.detail).toBe('Request body exceeds the Unicode normalization size limit');
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('accepts a protected mutation with CSRF binding, origin, and custom header', async () => {
     const { app, onChange } = await buildApp();
     const response = await request(app).post(CHANGE_PATH)
