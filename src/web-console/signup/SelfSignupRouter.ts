@@ -589,7 +589,7 @@ function renderSignupPage(input: {
     ? `<div class="email-group">
 <label for="signup-email">Email address</label>
 <input id="signup-email" type="email" name="email" autocomplete="email" placeholder="you@example.com">
-<button type="submit" name="provider" value="magic-link" class="btn btn-secondary" formnovalidate>Continue with email link</button>
+<button type="submit" name="provider" value="magic-link" class="btn btn-secondary">Continue with email link</button>
 </div>`
     : '';
 
@@ -599,22 +599,28 @@ function renderSignupPage(input: {
   const alertHidden = hasTosError ? '' : ' hidden';
   const tosLabelClass = hasTosError ? 'consent tos-error' : 'consent';
   const tosAriaInvalid = hasTosError ? ' aria-invalid="true"' : '';
+  const tosAriaDescribedBy = hasTosError ? ' aria-describedby="tos-alert"' : '';
 
   const scriptContent = '(function(){'
     + 'var f=document.querySelector(\'form[action="/signup"]\');'
     + 'var row=document.getElementById(\'tos-row\');'
     + 'var cb=document.getElementById(\'tos-checkbox\');'
     + 'var ae=document.getElementById(\'tos-alert\');'
+    + 'var em=document.getElementById(\'signup-email\');'
     + 'if(!f||!row||!cb||!ae)return;'
-    + 'var bs=f.querySelectorAll(\'button[type="submit"]\');'
-    + 'for(var i=0;i<bs.length;i++){'
-    + 'bs[i].addEventListener(\'click\',function(e){'
+    + 'f.noValidate=true;'
+    + 'f.addEventListener(\'submit\',function(e){'
     + 'if(!cb.checked){e.preventDefault();ae.hidden=false;'
     + 'row.classList.add(\'tos-error\');cb.setAttribute(\'aria-invalid\',\'true\');'
-    + 'cb.focus();row.scrollIntoView({behavior:\'smooth\',block:\'nearest\'});}});}'
+    + 'cb.setAttribute(\'aria-describedby\',\'tos-alert\');'
+    + 'cb.focus();row.scrollIntoView({behavior:\'smooth\',block:\'nearest\'});return;}'
+    + 'var s=e.submitter;'
+    + 'if(em&&s&&s.value===\'magic-link\'){'
+    + 'em.required=true;var ok=em.reportValidity();em.required=false;'
+    + 'if(!ok){e.preventDefault();}}});'
     + 'cb.addEventListener(\'change\',function(){'
     + 'if(cb.checked){ae.hidden=true;row.classList.remove(\'tos-error\');'
-    + 'cb.removeAttribute(\'aria-invalid\');}});'
+    + 'cb.removeAttribute(\'aria-invalid\');cb.removeAttribute(\'aria-describedby\');}});'
     + '})()';
 
   return `<!doctype html>
@@ -659,7 +665,7 @@ ${summaryHtml}
 <form method="post" action="/signup">
 ${hiddenInputs}
 <label class="${tosLabelClass}" id="tos-row">
-<input type="checkbox" id="tos-checkbox" name="tos_accepted" value="1" required aria-describedby="tos-alert"${tosAriaInvalid}>
+<input type="checkbox" id="tos-checkbox" name="tos_accepted" value="1" required${tosAriaDescribedBy}${tosAriaInvalid}>
 <span>I agree to the <a href="${escapeHtml(configuration.tosUrl)}" target="_blank" rel="noopener noreferrer">Terms of Service</a> and <a href="${escapeHtml(configuration.privacyUrl)}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</span>
 </label>
 ${turnstileHtml}

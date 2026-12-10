@@ -358,6 +358,92 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       expect(newCsrf).not.toBe(csrf);
     });
 
+    it('P1-1: magic-link submit button has no formnovalidate; GitHub button retains formnovalidate', async () => {
+      const storage = new InMemoryAuthStorageLayer();
+      const rateLimitStore = new InMemoryRateLimitStore();
+      const turnstileVerifier: ITurnstileVerifier = {
+        verify: () => Promise.resolve({ ok: true as const, hostname: '127.0.0.1', action: 'signup' }),
+      };
+      const config = resolveSelfSignupConfiguration({
+        NODE_ENV: 'test',
+        DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+        DOLLHOUSE_PUBLIC_BASE_URL: 'http://127.0.0.1:3000',
+        DOLLHOUSE_AUTH_METHODS: ['github', 'magic-link'],
+        DOLLHOUSE_TURNSTILE_SITE_KEY: 'test-site-key',
+        DOLLHOUSE_TURNSTILE_SECRET_KEY: 'test-secret-key',
+      })!;
+      const app = createStreamableHttpApp({
+        host: '127.0.0.1',
+        selfSignupRouter: createSelfSignupRouter({
+          configuration: config,
+          authStorage: storage,
+          rateLimiter: new SignupRateLimiter({ store: rateLimitStore, windowMs: 60_000, maxPerIp: 10, maxPerEmail: 3 }),
+          turnstileVerifier,
+        }),
+      });
+      const res = await sendExpressRequest(app, '/signup');
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      // GitHub button keeps formnovalidate so non-JS email field doesn't block GitHub OAuth.
+      expect(html).toMatch(/value="github"[^>]*formnovalidate/);
+      // Magic-link button must NOT have formnovalidate so native email validation fires.
+      expect(html).not.toMatch(/value="magic-link"[^>]*formnovalidate/);
+    });
+
+    it('P1-2 + P2-1: inline script uses form.noValidate + submit listener + reportValidity; aria-describedby absent on clean GET, present on tos_consent_required re-render', async () => {
+      const storage = new InMemoryAuthStorageLayer();
+      const rateLimitStore = new InMemoryRateLimitStore();
+      const turnstileVerifier: ITurnstileVerifier = {
+        verify: () => Promise.resolve({ ok: true as const, hostname: '127.0.0.1', action: 'signup' }),
+      };
+      const config = resolveSelfSignupConfiguration({
+        NODE_ENV: 'test',
+        DOLLHOUSE_SELF_SIGNUP_ENABLED: true,
+        DOLLHOUSE_PUBLIC_BASE_URL: 'http://127.0.0.1:3000',
+        DOLLHOUSE_AUTH_METHODS: ['github', 'magic-link'],
+        DOLLHOUSE_TURNSTILE_SITE_KEY: 'test-site-key',
+        DOLLHOUSE_TURNSTILE_SECRET_KEY: 'test-secret-key',
+      })!;
+      const app = createStreamableHttpApp({
+        host: '127.0.0.1',
+        selfSignupRouter: createSelfSignupRouter({
+          configuration: config,
+          authStorage: storage,
+          rateLimiter: new SignupRateLimiter({ store: rateLimitStore, windowMs: 60_000, maxPerIp: 10, maxPerEmail: 3 }),
+          turnstileVerifier,
+        }),
+      });
+
+      // Clean GET: script uses form submit listener, not click listener; aria-describedby absent.
+      const getRes = await sendExpressRequest(app, '/signup');
+      expect(getRes.status).toBe(200);
+      const getHtml = await getRes.text();
+      expect(getHtml).toContain('f.noValidate=true');
+      expect(getHtml).toContain("f.addEventListener('submit'");
+      expect(getHtml).toContain('em.reportValidity()');
+      expect(getHtml).not.toContain("bs[i].addEventListener('click'");
+      // aria-describedby must be absent on clean render (P2-1).
+      expect(getHtml).not.toMatch(/id="tos-checkbox"[^>]*aria-describedby/);
+
+      // SSR 400 tos_consent_required: aria-describedby must be present.
+      const csrf = extractCookieValue(getRes.headers.getSetCookie(), SIGNUP_CSRF_COOKIE)!;
+      const noTosRes = await sendExpressRequest(app, '/signup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: `${SIGNUP_CSRF_COOKIE}=${encodeURIComponent(csrf)}`,
+        },
+        body: new URLSearchParams({
+          _csrf: csrf,
+          provider: 'github',
+          // tos_accepted intentionally omitted
+        }),
+      });
+      expect(noTosRes.status).toBe(400);
+      const errorHtml = await noTosRes.text();
+      expect(errorHtml).toMatch(/id="tos-checkbox"[^>]*aria-describedby="tos-alert"/);
+    });
+
     it('emits Referrer-Policy: same-origin and accepts same-origin form POST while rejecting null and cross-origin Origins (#3416)', async () => {
       const storage = new InMemoryAuthStorageLayer();
       const rateLimitStore = new InMemoryRateLimitStore();
