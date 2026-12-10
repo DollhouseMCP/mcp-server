@@ -359,7 +359,7 @@ test('Billing restores a portfolio export through a preview and explicit commit'
     await route.fulfill({ response, json: manifest });
   });
   await page.route('**/api/v1/me/billing', route => route.fulfill({ json: { billingEnabled: true } }));
-  const requests: Array<{ mode: string; key: string }> = [];
+  const requests: Array<{ mode: string; onConflict: string; key: string }> = [];
   await page.route('**/api/v1/me/portfolio/import', async route => {
     const request = route.request();
     const headers = request.headers();
@@ -367,8 +367,8 @@ test('Billing restores a portfolio export through a preview and explicit commit'
     expect(headers['x-console-request']).toBe('1');
     expect(headers['x-csrf-token']).toBeTruthy();
     expect(headers['idempotency-key']).toMatch(/^[a-f0-9-]{36}$/u);
-    expect(body).toMatchObject({ format: 'dollhouse.portfolio.export.v1', onConflict: 'skip' });
-    requests.push({ mode: body.mode, key: headers['idempotency-key'] });
+    expect(body).toMatchObject({ format: 'dollhouse.portfolio.export.v1' });
+    requests.push({ mode: body.mode, onConflict: body.onConflict, key: headers['idempotency-key'] });
     await route.fulfill({ json: importReport(body.elements.length) });
   });
   await loginFromConsole(page, 'portfolio');
@@ -376,19 +376,40 @@ test('Billing restores a portfolio export through a preview and explicit commit'
   await page.locator('#billing-import-portfolio').click();
   const dialog = page.getByRole('dialog', { name: 'Import portfolio' });
   await expect(dialog).toBeVisible();
+  const preview = dialog.getByRole('button', { name: 'Preview import' });
   const commit = dialog.getByRole('button', { name: 'Commit import' });
+  const conflict = dialog.getByLabel('When an element already exists');
+  await expect(preview).toBeDisabled();
   await expect(commit).toBeDisabled();
   await dialog.getByLabel('Portfolio export JSON').setInputFiles({
     name: 'portfolio.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(exportBundle(201))),
   });
+  await expect(dialog.getByText('Selected export: portfolio.json')).toBeVisible();
+  await conflict.selectOption('overwrite');
+  await expect(commit).toBeDisabled();
+  await expect(dialog.getByRole('heading', { name: 'Preview' })).toHaveCount(0);
+  expect(requests).toHaveLength(0);
+  await preview.click();
   await expect(dialog.getByRole('heading', { name: 'Preview' })).toBeVisible();
   await expect(dialog).toContainText('201 new');
-  expect(requests.map(request => request.mode)).toEqual(['dry_run', 'dry_run']);
+  await expect(commit).toBeEnabled();
+  await conflict.selectOption('rename');
+  await expect(dialog.getByRole('status')).toHaveText('Conflict policy changed. Click Preview import to refresh before committing.');
+  await expect(dialog.getByRole('heading', { name: 'Preview' })).toHaveCount(0);
+  await expect(commit).toBeDisabled();
+  expect(requests).toMatchObject([
+    { mode: 'dry_run', onConflict: 'overwrite' }, { mode: 'dry_run', onConflict: 'overwrite' },
+  ]);
+  await preview.click();
+  await expect(commit).toBeEnabled();
   await commit.click();
   await expect(dialog.getByRole('heading', { name: 'Import results' })).toBeVisible();
   await expect(dialog.getByRole('status')).toHaveText('Import finished.');
-  expect(requests.map(request => request.mode)).toEqual(['dry_run', 'dry_run', 'commit', 'commit']);
-  expect(new Set(requests.map(request => request.key)).size).toBe(4);
+  expect(requests.slice(2)).toMatchObject([
+    { mode: 'dry_run', onConflict: 'rename' }, { mode: 'dry_run', onConflict: 'rename' },
+    { mode: 'commit', onConflict: 'rename' }, { mode: 'commit', onConflict: 'rename' },
+  ]);
+  expect(new Set(requests.map(request => request.key)).size).toBe(6);
 });
 
 test('portfolio import reads a selected folder and its date-nested memories', async ({ page }, testInfo) => {
@@ -397,20 +418,26 @@ test('portfolio import reads a selected folder and its date-nested memories', as
   await mkdir(memories, { recursive: true });
   await writeFile(join(memories, 'notes.yaml'), 'metadata:\n  name: Notes\nentries:\n  - content: Local memory');
   await writeFile(join(folder, 'memories', '_index.json'), '{"internal":true}');
+  await writeFile(join(folder, 'memories', 'broken.yaml'), 'metadata: [unclosed');
   await installPortfolioUiMock(page);
   await page.route('**/api/v1/me/portfolio/import', async route => {
     const body = route.request().postDataJSON();
     expect(body).toMatchObject({ mode: 'dry_run', items: [{ type: 'memories', name: 'Notes' }] });
     expect(body.items).toHaveLength(1);
     expect(JSON.parse(body.items[0].content)).toMatchObject({ entries: [{ content: 'Local memory' }] });
+    expect(JSON.stringify(body)).not.toContain('broken.yaml');
     await route.fulfill({ json: importReport(1) });
   });
   await loginFromConsole(page, 'portfolio');
   await page.locator('#pf-import-portfolio').click();
   const dialog = page.getByRole('dialog', { name: 'Import portfolio' });
   await dialog.getByLabel('Local portfolio folder').setInputFiles(folder);
+  await expect(dialog.getByText('Selected folder: local-portfolio (3 files)')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Commit import' })).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Preview import' }).click();
   await expect(dialog.getByRole('heading', { name: 'Preview' })).toBeVisible();
   await expect(dialog).toContainText('Memories');
+  await expect(dialog.getByRole('list', { name: 'Local files with import issues' })).toHaveText('memories/broken.yaml');
   await expect(dialog.getByRole('button', { name: 'Commit import' })).toBeEnabled();
 });
 

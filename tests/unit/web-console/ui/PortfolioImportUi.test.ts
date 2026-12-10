@@ -20,17 +20,18 @@ type ImportCall = {
 };
 
 function routeFixture(advertised: boolean, send: (body: ImportCall) => Response | Promise<Response>) {
-  const fetcher = jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
-    if (url === PATH) return send(JSON.parse(String(options?.body)));
-    if (url === LIST) return Response.json({ elements: [] });
+  const json = (body: unknown) => Promise.resolve(Response.json(body));
+  const fetcher = jest.spyOn(globalThis, 'fetch').mockImplementation((url, options) => {
+    if (url === PATH) return Promise.resolve(send(JSON.parse(String(options?.body))));
+    if (url === LIST) return json({ elements: [] });
     if (url === '/api/v1/me/manifest') {
       const routes = [{ method: 'GET', path: LIST }, { method: 'GET', path: '/api/v1/me/billing' }];
       if (advertised) routes.push({ method: 'POST', path: PATH });
-      return Response.json({ routes });
+      return json({ routes });
     }
-    if (url === '/api/v1/me/role-catalog') return Response.json({ roles: [], capabilities: [], grants: {} });
-    if (url === '/api/v1/me/billing') return Response.json({ billingEnabled: true });
-    return new Response(null, { status: 404 });
+    if (url === '/api/v1/me/role-catalog') return json({ roles: [], capabilities: [], grants: {} });
+    if (url === '/api/v1/me/billing') return json({ billingEnabled: true });
+    return Promise.resolve(new Response(null, { status: 404 }));
   });
   return {
     fetcher,
@@ -72,9 +73,10 @@ describe('PortfolioImportUi', () => {
   function trigger() { doc.querySelector<HTMLButtonElement>(TRIGGER)!.click(); }
   function dialog() { return doc.querySelector<HTMLDialogElement>(DIALOG)!; }
   function commit() { return dialog().querySelector<HTMLButtonElement>('.btn-primary')!; }
+  function previewButton() { return [...dialog().querySelectorAll('button')].find(button => button.textContent === 'Preview import')!; }
   function status() { return dialog().querySelector('[role="status"]')!.textContent; }
   function fireChange(input: HTMLElement) { input.dispatchEvent(new dom.window.Event('change')); }
-  function selectFolder(files: Array<{ webkitRelativePath: string; text: () => Promise<string> }>) {
+  function selectFolder(files: Array<{ webkitRelativePath: string; size?: number; text: () => Promise<string> }>) {
     const input = dialog().querySelector<HTMLInputElement>('input[webkitdirectory]')!;
     Object.defineProperty(input, 'files', { configurable: true, value: files });
     fireChange(input);
@@ -82,7 +84,7 @@ describe('PortfolioImportUi', () => {
   function selectBundle(count: number) {
     const input = dialog().querySelector<HTMLInputElement>('input[accept]')!;
     Object.defineProperty(input, 'files', {
-      configurable: true, value: [{ text: async () => JSON.stringify(exportBundle(count, UNTRUSTED)) }],
+      configurable: true, value: [{ name: 'portfolio.json', text: () => Promise.resolve(JSON.stringify(exportBundle(count, UNTRUSTED))) }],
     });
     fireChange(input);
   }
@@ -108,10 +110,16 @@ describe('PortfolioImportUi', () => {
     expect(viewPortfolioImport).toHaveBeenCalledTimes(1);
     expect(dialog().open).toBe(true);
     expect(commit().disabled).toBe(true);
+    expect(previewButton().disabled).toBe(true);
     selectFolder([{
       webkitRelativePath: 'portfolio/skills/nested/example.md',
-      text: async () => '---\nname: Example\n---\n' + UNTRUSTED,
+      text: () => Promise.resolve('---\nname: Example\n---\n' + UNTRUSTED),
     }]);
+    expect(dialog().textContent).toContain('Selected folder: portfolio (1 file)');
+    expect(previewButton().disabled).toBe(false);
+    expect(commit().disabled).toBe(true);
+    expect(importCalls()).toHaveLength(0);
+    previewButton().click();
     await settle();
     expect(dialog().textContent).toContain('Estimated quota impact');
     expect(dialog().textContent).toContain('6 of 500 total');
@@ -131,12 +139,14 @@ describe('PortfolioImportUi', () => {
     expect(doc.activeElement).toBe(doc.querySelector(TRIGGER));
   });
 
-  it('repeats dry-run on each conflict change, then commits the last previewed policy', async () => {
+  it('waits for an explicit preview after conflict changes and commits the last previewed policy', async () => {
     const outcomes: Record<string, string> = { skip: 'skipped', overwrite: 'updated', rename: 'renamed' };
     const { importCalls, fetcher } = routeFixture(true, ({ onConflict }) => Response.json(importReport(1, outcomes[onConflict])));
     await initPortfolio(doc.querySelector(PORTFOLIO), await loadConsoleMetadata());
     trigger();
     selectBundle(1);
+    expect(dialog().textContent).toContain('Selected export: portfolio.json');
+    previewButton().click();
     await settle();
     expect(commit().disabled).toBe(true);
     expect(dialog().textContent).toContain('1 skipped');
@@ -144,10 +154,19 @@ describe('PortfolioImportUi', () => {
     conflict.value = 'overwrite';
     fireChange(conflict);
     expect(commit().disabled).toBe(true);
+    expect(status()).toBe('Conflict policy changed. Click Preview import to refresh before committing.');
+    expect(dialog().textContent).not.toContain('1 skipped');
+    await settle();
+    expect(importCalls()).toHaveLength(1);
+    expect(conflict.disabled).toBe(false);
+    previewButton().click();
     await settle();
     expect(dialog().textContent).toContain('1 updated');
+    expect(commit().disabled).toBe(false);
     conflict.value = 'rename';
     fireChange(conflict);
+    expect(commit().disabled).toBe(true);
+    previewButton().click();
     await settle();
     expect(dialog().textContent).toContain('1 renamed');
     expect(dialog().textContent).toContain('copies with new names');
@@ -168,13 +187,18 @@ describe('PortfolioImportUi', () => {
   it.each([
     [402, 'Check Billing'],
     [429, 'Try again in 120 seconds'],
+    [503, 'The server is temporarily unavailable.'],
   ])('shows actionable preview errors for HTTP %s and prevents commit', async (code, message) => {
     routeFixture(true, () => Response.json({ detail: UNTRUSTED }, { status: code, headers: { 'retry-after': '120' } }));
     await initPortfolio(doc.querySelector(PORTFOLIO), await loadConsoleMetadata());
     trigger();
     selectBundle(1);
+    previewButton().click();
     await settle();
     expect(status()).toContain(message);
+    expect(status()).toContain(`Preview stopped on chunk 1 of 1 (HTTP ${code})`);
+    expect(status()).toContain('Nothing was changed in your portfolio.');
+    expect(status()).not.toMatch(/chunks confirmed|check your portfolio/i);
     expect(dialog().textContent).not.toContain(UNTRUSTED);
     expect(commit().disabled).toBe(true);
   });
@@ -188,20 +212,57 @@ describe('PortfolioImportUi', () => {
         Object.assign(report.items[0], { outcome: 'invalid', code: 'quota_exceeded' });
         report.quota.delta.elementCount = 0;
       }
-      return Response.json(report);
+      return Promise.resolve(Response.json(report));
     });
     await initPortfolio(doc.querySelector(PORTFOLIO), await loadConsoleMetadata());
     trigger();
     selectBundle(201);
+    previewButton().click();
     await settle();
     expect(dialog().textContent).toContain('200 new');
     expect(dialog().textContent).toContain('205 of 500 total');
     expect(dialog().textContent).toContain('A plan limit blocked 1 of the selected elements');
     commit().click();
     await settle();
-    expect(status()).toContain('Chunk 2 of 2 stopped');
+    expect(status()).toContain('Import stopped on chunk 2 of 2');
     expect(status()).toContain('1 of 2 chunks confirmed');
+    expect(status()).toContain('Check your portfolio before retrying.');
     expect(dialog().textContent).toContain('200 new');
     expect(dialog().textContent).not.toContain(UNTRUSTED);
+  });
+
+  it('invalidates preview when the source changes and displays a bounded list of local issue paths', async () => {
+    const { importCalls } = routeFixture(true, () => Response.json(importReport(1)));
+    await initPortfolio(doc.querySelector(PORTFOLIO), await loadConsoleMetadata());
+    trigger();
+    selectBundle(1);
+    previewButton().click();
+    await settle();
+    expect(commit().disabled).toBe(false);
+
+    const valid = { webkitRelativePath: 'portfolio/skills/valid.md', text: () => Promise.resolve('---\nname: Example\n---\n') };
+    const unreadable = { webkitRelativePath: `portfolio/personas/${UNTRUSTED}.md`, text: () => Promise.resolve('Missing frontmatter') };
+    const oversized = Array.from({ length: 11 }, (_, index) => ({
+      webkitRelativePath: `portfolio/personas/large-${index}.md`, size: 2_000_000, text: jest.fn<() => Promise<string>>(),
+    }));
+    selectFolder([valid, unreadable, ...oversized]);
+    expect(dialog().textContent).toContain('Selected folder: portfolio (13 files)');
+    expect(dialog().textContent).not.toContain('Selected export:');
+    expect(dialog().querySelector('h3')).toBeNull();
+    expect(commit().disabled).toBe(true);
+    expect(importCalls()).toHaveLength(1);
+    previewButton().click();
+    await settle();
+
+    const issues = dialog().querySelectorAll('[aria-label="Local files with import issues"] li');
+    expect(issues).toHaveLength(11);
+    expect(issues[0].textContent).toBe(`personas/${UNTRUSTED}.md`);
+    expect(issues[1].textContent).toBe('personas/large-0.md');
+    expect(issues[10].textContent).toBe('and 2 more');
+    expect(dialog().querySelector('img, [style], [onclick]')).toBeNull();
+    const body = String(importCalls()[1].body);
+    expect(body).not.toContain('personas/');
+    expect(body).not.toContain(UNTRUSTED);
+    expect(commit().disabled).toBe(false);
   });
 });

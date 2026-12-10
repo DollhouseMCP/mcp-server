@@ -1,15 +1,28 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from '@jest/globals';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { eq } from 'drizzle-orm';
 import { SecureYamlParser } from '../../../src/security/secureYamlParser.js';
+import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../src/billing/BillingConfig.js';
 import { EntitlementElementWriteAdmission } from '../../../src/billing/EntitlementElementWriteAdmission.js';
 import { EntitlementEnforcer } from '../../../src/billing/EntitlementEnforcer.js';
+import { EntitlementReader } from '../../../src/billing/EntitlementReader.js';
 import { DETERMINISTIC_GATEKEEPER, type RuntimeAccess } from '../../../src/billing/model.js';
+import { PostgresBilling, UserScopedPostgresBillingReader } from '../../../src/billing/PostgresBilling.js';
+import { purgeBillingUserDataWithTx } from '../../../src/billing/purge.js';
+import { withSystemContext } from '../../../src/database/admin.js';
+import { createDatabaseConnection } from '../../../src/database/connection.js';
 import { withUserRead } from '../../../src/database/rls.js';
+import { entitlements } from '../../../src/database/schema/billing.js';
+import { users } from '../../../src/database/schema/users.js';
 import { DatabaseStorageLayerFactory } from '../../../src/storage/DatabaseStorageLayerFactory.js';
 import { measureElementStorageUsage } from '../../../src/storage/ElementStorageUsageReporter.js';
+import { executeWithConsoleRouteEntitlement } from '../../../src/web-console/middleware/entitlementEnforcement.js';
 import { createPortfolioImportQuotaReader } from '../../../src/web-console/modules/portfolio/PortfolioImportQuota.js';
+import { PORTFOLIO_IMPORT_PATH } from '../../../src/web-console/modules/portfolio/PortfolioImportRequest.js';
+import { createPortfolioModule } from '../../../src/web-console/modules/portfolio/PortfolioModule.js';
 import { PortfolioService } from '../../../src/web-console/modules/portfolio/PortfolioService.js';
 import type { ConsoleRequest } from '../../../src/web-console/platform/ConsolePlatformTypes.js';
 import { InMemoryPortfolioSyncJobStore } from '../../../src/web-console/stores/InMemoryPortfolioSyncJobStore.js';
@@ -17,7 +30,9 @@ import { InMemoryUserIntegrationStore } from '../../../src/web-console/stores/In
 import { CONSOLE_PORTFOLIO_ELEMENT_TYPES } from '../../../src/web-console/stores/IPortfolioElementStore.js';
 import { ManagerBackedPortfolioElementStore } from '../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
 import { createRealManagerSuite } from '../../helpers/di-mocks.js';
-import { cleanupAllTestData, closeTestDb, ensureTestUser, ensureTestUserB, getTestDb } from './test-db-helpers.js';
+import {
+  cleanupAllTestData, closeTestDb, ensureTestUser, ensureTestUserB, getTestAdminDb, getTestDb, TEST_DB_URL,
+} from './test-db-helpers.js';
 
 const NOW = new Date('2026-12-09T12:00:00Z');
 const directories: string[] = [];
@@ -39,12 +54,13 @@ afterEach(async () => {
 afterAll(async () => { await closeTestDb(); });
 
 function request(user: string, body?: unknown): ConsoleRequest {
-  return {
+  const fields: Pick<ConsoleRequest, 'body' | 'consoleAuthentication'> = {
     body, consoleAuthentication: {
       sessionIdHash: Buffer.alloc(32, 5), userId: user, authSub: 'fixture',
       authzVersion: 1, grantedCapabilities: ['console:self'], elevation: null,
     },
-  } as ConsoleRequest;
+  };
+  return fields as ConsoleRequest;
 }
 
 function billing(maxElements: number | null, maxStorageBytes: number) {
@@ -79,7 +95,81 @@ function usage(user: string) {
   return withUserRead(getTestDb(), user, tx => measureElementStorageUsage(tx, user));
 }
 
+async function importRoute(user: string, enforcer: EntitlementEnforcer) {
+  const { routes } = createPortfolioModule({
+    portfolioStore: await fixture(user, enforcer),
+    integrationStore: new InMemoryUserIntegrationStore(),
+    syncJobStore: new InMemoryPortfolioSyncJobStore(),
+    readImportQuota: createPortfolioImportQuotaReader(getTestDb(), enforcer),
+    enablePortfolioWriteRoutes: true,
+    now: () => NOW,
+  });
+  const route = routes.find(candidate => candidate.path === PORTFOLIO_IMPORT_PATH);
+  if (!route) throw new Error('Portfolio import route is missing');
+
+  return (mode: string) => {
+    const req = request(user, { mode, items: [{
+      type: 'skills', name: 'snapshot-import', metadata: { description: 'Snapshot reconciliation fixture' },
+      content: 'Review the portfolio.',
+    }] });
+    return executeWithConsoleRouteEntitlement(route, req, { enforcer }, () => Promise.resolve(route.handler(req)));
+  };
+}
+
+async function withSnapshotUser(run: (id: string) => Promise<void>) {
+  const admin = getTestAdminDb();
+  const id = randomUUID();
+  await admin.insert(users).values({ id, username: `portfolio-snapshot-${id}` });
+  try {
+    await run(id);
+  } finally {
+    await withSystemContext(admin, async tx => {
+      await purgeBillingUserDataWithTx(tx, id);
+      await tx.delete(users).where(eq(users.id, id));
+    });
+  }
+}
+
 describe('Postgres portfolio import', () => {
+  it.each([
+    { mode: 'dry_run', state: 'missing', writes: 0 },
+    { mode: 'dry_run', state: 'dirty', writes: 0 },
+    { mode: 'commit', state: 'missing', writes: 1 },
+    { mode: 'commit', state: 'dirty', writes: 1 },
+  ])('returns 200 for $mode with a $state billing snapshot', ({ mode, state, writes }) => withSnapshotUser(async id => {
+    const principal = { userId: id };
+    const admin = getTestAdminDb();
+    const catalog = DEFAULT_BILLING_PLAN_CATALOG;
+    const billingService = new PostgresBilling(admin, catalog);
+    const billingStore = new UserScopedPostgresBillingReader(getTestDb(), catalog);
+    if (state === 'dirty') {
+      await billingService.reconcile(principal, NOW);
+      await admin.update(entitlements).set({ dirty: true }).where(eq(entitlements.userId, id));
+      expect(await billingStore.version(principal)).toMatchObject({ dirty: true });
+    } else {
+      expect(await billingStore.version(principal)).toBeNull();
+    }
+    const reader = new EntitlementReader(billingStore, () => NOW, {
+      ensureSnapshot: async (p, now) => { await billingService.reconcile(p, now); },
+    });
+    const runImport = await importRoute(id, new EntitlementEnforcer({ reader, billingEnabled: true }));
+    expect(await runImport(mode)).toMatchObject({ status: 200, body: { totals: { created: 1 } } });
+    expect(await billingStore.version(principal)).toMatchObject({ dirty: false });
+    expect((await usage(id)).elementCount).toBe(writes);
+  }));
+
+  it.each(['dry_run', 'commit'])('fails closed during %s when the Postgres entitlement connection is down', async mode => {
+    const connection = createDatabaseConnection({ connectionUrl: TEST_DB_URL, poolSize: 1, ssl: 'disable' });
+    await connection.close();
+    const billingStore = new UserScopedPostgresBillingReader(connection.db, DEFAULT_BILLING_PLAN_CATALOG);
+    const reader = new EntitlementReader(billingStore);
+    const runImport = await importRoute(userId, new EntitlementEnforcer({ reader, billingEnabled: true }));
+    await expect(runImport(mode)).rejects.toMatchObject({
+      decision: { status: 503, payload: { error: { code: 'ENTITLEMENT_UNAVAILABLE' } } },
+    });
+    expect((await usage(userId)).elementCount).toBe(0);
+  });
+
   it('round-trips portable author content for all six types under tenant RLS', async () => {
     const enforcer = billing(null, 1024 * 1024);
     const quota = createPortfolioImportQuotaReader(getTestDb(), enforcer);
