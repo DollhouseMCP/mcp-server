@@ -16,6 +16,7 @@
  */
 
 import { ElementType } from '../../portfolio/types.js';
+import type { ElementRequestIssue } from './ElementRequestValidationError.js';
 
 /**
  * Result of a validation operation
@@ -26,7 +27,7 @@ export interface ValidationResult {
   /** List of validation errors (if any) */
   errors: string[];
   /** Field locations supplied by request-rule owners, without parsing diagnostic prose. */
-  issues?: {path: string; message: string}[];
+  issues?: ElementRequestIssue[];
   /** List of validation warnings (non-fatal issues) */
   warnings: string[];
   /** Suggestions for improvement (optional) */

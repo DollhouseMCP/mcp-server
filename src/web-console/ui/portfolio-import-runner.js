@@ -5,15 +5,57 @@ const MAX_RETRY_MS = 65_000;
 const MAX_RETRIES = 2;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+const ISSUE_LABELS = {
+  invalid_item_shape: 'malformed import item',
+  invalid_name: 'invalid name',
+  name_changes_on_load: 'name changes when loaded',
+  missing_content: 'missing content',
+  content_too_large: 'content too large',
+  metadata_too_large: 'metadata too large',
+  invalid_metadata: 'invalid metadata',
+  invalid_tags: 'invalid tags',
+  too_many_tags: 'too many tags',
+  invalid_frontmatter: 'invalid frontmatter',
+  invalid_memory_structure: 'invalid memory structure',
+  system_owned_entry_field: 'contains system-owned memory fields',
+  security_content_rejected: 'blocked by security scan',
+  max_elements_reached: 'element limit reached',
+  max_storage_reached: 'storage limit reached',
+  invalid_definition: 'invalid definition',
+  too_large: 'over upload limits',
+  unreadable: 'unreadable or unparseable',
+  quota_exceeded: 'plan limit reached',
+  write_not_entitled: 'writes blocked by plan',
+  existing_definition_unreadable: 'could not read existing definition',
+  conflict: 'conflict with existing definition',
+};
+
+const LEGACY_REASONS = {
+  invalid_item: 'invalid_item_shape',
+  quota_exceeded: 'quota_exceeded',
+  write_not_entitled: 'write_not_entitled',
+  existing_definition_unreadable: 'existing_definition_unreadable',
+  conflict: 'conflict',
+};
+
+function rejectionReason({ reason, code }) {
+  if (typeof reason === 'string' && reason !== 'invalid_definition' && Object.hasOwn(ISSUE_LABELS, reason)) return reason;
+  return typeof code === 'string' && Object.hasOwn(LEGACY_REASONS, code) ? LEGACY_REASONS[code] : 'invalid_definition';
+}
+
 function counts() {
   return { created: 0, updated: 0, skipped: 0, renamed: 0, invalid: 0 };
 }
 
-function summarizeItems(summary, items, chunk) {
-  for (const { index, outcome, code } of items) {
-    const type = chunk[index]?.type;
+function summarizeItems(summary, items, chunk, paths) {
+  for (const item of items) {
+    const { index, outcome, code } = item;
+    const definition = chunk[index];
+    const { type } = definition;
     summary.totals[outcome] += 1;
     if (Object.hasOwn(summary.byType, type)) summary.byType[type][outcome] += 1;
+    if (outcome !== 'invalid') continue;
+    summary.issues.push({ label: ISSUE_LABELS[rejectionReason(item)], path: paths.get(definition) });
     if (code === 'quota_exceeded') summary.quotaRejected += 1;
     if (code === 'write_not_entitled') summary.writeDenied += 1;
   }
@@ -22,14 +64,15 @@ function summarizeItems(summary, items, chunk) {
 function newSummary(issues) {
   const totals = counts();
   const byType = Object.fromEntries(Array.from(PORTFOLIO_TYPES, type => [type, counts()]));
+  totals.invalid = issues.length;
   let oversized = 0;
   for (const { type, reason } of issues) {
-    totals.invalid += 1;
     if (Object.hasOwn(byType, type)) byType[type].invalid += 1;
     if (reason === 'too_large') oversized += 1;
   }
   return {
     totals, byType, oversized, unreadable: issues.length - oversized, quotaRejected: 0, writeDenied: 0,
+    issues: issues.map(({ reason, path }) => ({ label: ISSUE_LABELS[reason], path })),
     before: null, limits: null, delta: { elementCount: 0, storageBytes: 0 }, completed: 0, failure: null,
   };
 }
@@ -123,7 +166,7 @@ export async function runPortfolioImport(plan, mode, onConflict, transport) {
       summary.failure = failureMessage(mode, position, response?.status, failure, summary.completed, totalChunks);
       return;
     }
-    summarizeItems(summary, response.body.items, chunk);
+    summarizeItems(summary, response.body.items, chunk, plan.paths);
     addQuota(summary, response.body.quota);
     summary.completed += 1;
     return runChunk(index + 1);
@@ -176,9 +219,16 @@ export function importIssueMessages(summary) {
   if (summary.unreadable) messages.push(`Could not read or parse ${summary.unreadable} of the selected files. Check their format and try again.`);
   if (summary.quotaRejected) messages.push(`A plan limit blocked ${summary.quotaRejected} of the selected elements. Check Billing or free up capacity.`);
   if (summary.writeDenied) messages.push(`Your current plan blocked writes for ${summary.writeDenied} of the selected elements. Check Billing.`);
-  const otherInvalid = summary.totals.invalid - summary.oversized - summary.unreadable - summary.quotaRejected - summary.writeDenied;
-  if (otherInvalid > 0) messages.push(`Validation failures or conflicts blocked ${otherInvalid} of the selected elements. Check the source definitions and preview again.`);
   return messages;
+}
+
+/** @param {ReturnType<typeof newSummary>} summary */
+export function validationIssueText(summary) {
+  const grouped = new Map();
+  for (const { label } of summary.issues) grouped.set(label, (grouped.get(label) ?? 0) + 1);
+  const reasons = [...grouped].sort((left, right) => right[1] - left[1]);
+  const summaryParts = reasons.map(([label, count]) => `${count.toLocaleString()} ${label}`).join(', ');
+  return `Validation issues: ${summaryParts}`;
 }
 
 function exceedsLimit(before, delta, limit) {

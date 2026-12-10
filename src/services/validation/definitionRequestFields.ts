@@ -1,7 +1,7 @@
 import { contentRejectionIssue } from '../../security/contentRejection.js';
 import { matchFrontmatterFrame, SecureYamlParser, type SecureParseOptions } from '../../security/secureYamlParser.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
-import { ElementRequestValidationError } from './ElementRequestValidationError.js';
+import { refusedElementContent } from './ElementRequestValidationError.js';
 import { requestRepresentations } from './requestTypeFields.js';
 
 /** Parse structure without sanitizing away authored text before request checks see it. */
@@ -21,7 +21,7 @@ export function authoredDefinitionFields(content: string, memory: boolean, conte
   } catch (cause) {
     const issue = contentRejectionIssue(cause);
     if (!issue) throw cause;
-    throw new ElementRequestValidationError([issue.message], [issue]);
+    throw refusedElementContent(issue);
   }
 }
 

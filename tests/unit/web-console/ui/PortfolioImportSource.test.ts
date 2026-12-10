@@ -27,6 +27,7 @@ describe('portfolio import sources', () => {
       local('ensembles/e.md', '---\nname: Ensemble\nelements: [Review]\n---\n'),
     ], yaml);
     expect(result.issues).toEqual([]);
+    expect(result.skippedCount).toBe(0);
     expect(result.items).toMatchObject([
       { type: 'personas', name: 'Friendly', content: 'Hello.\r\n' },
       { type: 'skills', name: 'Review', metadata: { instructions: 'Check the details.' } },
@@ -38,14 +39,76 @@ describe('portfolio import sources', () => {
     expect(JSON.parse(result.items[4].content)).toMatchObject({ entries: [{ content: 'Remember this' }] });
   });
 
-  it('ignores hidden paths, generated memory artifacts, unsupported files, and unknown types without reading them', async () => {
+  it('retains bounded local validation history without mutating parsed entries', async () => {
+    const entry = Object.freeze({
+      id: 'mem_local', content: 'Remember this', timestamp: '2026-12-10T12:00:00Z',
+      trustLevel: 'VALIDATED', sanitizedContent: 'A prior sanitized copy',
+      sanitizedPatterns: [42, ...Array.from({ length: 51 }, (_, index) => `pattern-${index}`)],
+      metadata: Object.freeze({ note: 'Keep me', imported_local_validation: { prior_trust_level: 'FLAGGED' } }),
+    });
+    const record = { name: 'Local memory', entries: [entry, { content: 'Unchanged' }] };
+    const source = await readPortfolioFolder([local('memories/local.yaml', yaml.dump(record))], {
+      ...yaml, load: () => record,
+    });
+    expect(JSON.parse(source.items[0].content).entries).toEqual([
+      {
+        id: entry.id, content: entry.content, timestamp: entry.timestamp,
+        metadata: {
+          note: 'Keep me',
+          imported_local_validation: {
+            authoritative: false, prior_trust_level: 'VALIDATED', had_sanitized_content: true,
+            prior_sanitized_patterns: entry.sanitizedPatterns.slice(1, 51),
+            previous_provenance: entry.metadata.imported_local_validation,
+          },
+        },
+      },
+      { content: 'Unchanged' },
+    ]);
+    expect(source.items[0].content).not.toContain(entry.sanitizedContent);
+  });
+
+  it('converts numeric and boolean YAML tags while leaving malformed tags for validation', async () => {
+    const result = await readPortfolioFolder([
+      local('skills/review.yaml', "name: Review\ntags: [2026, true, '', {}, []]"),
+      local('memories/review.yaml', 'name: Review\ntags: [2026]\nentries: []'),
+    ], yaml);
+    expect(result.items[0]).toMatchObject({
+      tags: ['2026', 'true', '', {}, []], metadata: { tags: ['2026', 'true', '', {}, []] },
+    });
+    expect(JSON.parse(result.items[1].content)).toMatchObject({ metadata: { tags: ['2026'] } });
+  });
+
+  it.each(['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'])(
+    'skips backup directories and generated indexes under %s without reading them', async type => {
+      const text = jest.fn<() => Promise<string>>();
+      const paths = [
+        `${type}/backups/old.md`, `${type}/backup/old.md`, `${type}/nested/Backups/old.md`,
+        `${type}/nested/BACKUP/old.md`, `${type}/_index.json`, `${type}/nested/_index.json`,
+      ];
+      expect(paths.map(classifyPortfolioFile)).toEqual(paths.map(() => null));
+      const result = await readPortfolioFolder(paths.map(path => ({ path, text })), yaml);
+      expect(result).toMatchObject({ items: [], issues: [], skippedCount: paths.length });
+      expect(text).not.toHaveBeenCalled();
+    },
+  );
+
+  it('counts hidden, unsupported, and non-element paths while keeping ordinary backup filenames', async () => {
     const text = jest.fn<() => Promise<string>>();
     const paths = [
-      '.DS_Store', 'personas/.DS_Store', 'personas/.archive/old.md', 'memories/_index.json',
-      'memories/backups/user/old.yaml', 'skills/tool.txt', 'unknown/file.md', 'skills/../x.md',
+      '.DS_Store', 'personas/.DS_Store', 'personas/.backups/old.md', 'skills/.state/old.yaml',
+      'templates/.tmp/temp.json', 'skills/tool.txt', 'unknown/file.md', 'skills/../x.md',
     ];
     expect(paths.map(classifyPortfolioFile)).toEqual(paths.map(() => null));
-    expect((await readPortfolioFolder(paths.map(path => ({ path, text })), yaml)).items).toEqual([]);
+    const result = await readPortfolioFolder([
+      ...paths.map(path => ({ path, text })),
+      local('skills/database-backup-guide.md', '---\nname: Database Backup Guide\n---\nGuide.'),
+      local('skills/backup-guides/backups.md', '---\nname: Backup Guides\n---\nGuides.'),
+    ], yaml);
+    expect(result).toMatchObject({
+      items: [{ name: 'Database Backup Guide' }, { name: 'Backup Guides' }],
+      issues: [],
+      skippedCount: paths.length,
+    });
     expect(text).not.toHaveBeenCalled();
   });
 
@@ -58,6 +121,7 @@ describe('portfolio import sources', () => {
       { path: 'ensembles/huge.yaml', displayPath: 'ensembles/huge.yaml', size: IMPORT_FILE_BYTES + 1, text },
     ], yaml);
     expect(JSON.parse(result.items[0].content)).toMatchObject({ entries: [{ content: '# Legacy\n' }] });
+    expect(result.skippedCount).toBe(0);
     expect(result.issues).toEqual([
       { type: 'skills', reason: 'unreadable', path: 'skills/unsafe.yaml' },
       { type: 'agents', reason: 'unreadable', path: 'agents/cycle.yaml' },

@@ -1,12 +1,16 @@
-import { mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
+import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { runPortfolioCli } from '../../../src/cli/portfolio-import.js';
 import { STDIO_DEFAULT_USER_ID } from '../../../src/context/StdioSession.js';
 import { MIGRATION_MARKER_FILENAME } from '../../../src/paths/LegacyDetectingPathResolver.js';
 import { IMPORT_FILE_BYTES } from '../../../src/web-console/ui/portfolio-import-source.js';
 import { exportBundle, importReport } from '../../helpers/web-console/portfolioImportClient.js';
+
+const { mkdir, mkdtemp, rm, truncate, writeFile } = fs;
+const readdir = jest.fn(fs.readdir);
+jest.unstable_mockModule('node:fs/promises', () => ({ ...fs, readdir }));
+const { runPortfolioCli } = await import('../../../src/cli/portfolio-import.js');
 
 const ORIGIN = 'https://console.example.test';
 const BASE = ['import', '--url', ORIGIN];
@@ -34,6 +38,7 @@ describe('dollhouse-portfolio import', () => {
   let directory: string;
   let bundle: string;
   beforeEach(async () => {
+    readdir.mockClear();
     directory = await mkdtemp(join(tmpdir(), 'portfolio-import-cli-'));
     bundle = join(directory, 'export.json');
   });
@@ -64,6 +69,26 @@ describe('dollhouse-portfolio import', () => {
     expect(output).toContain('exceeded the upload limits');
     for (const secret of [SESSION, CSRF, PRIVATE, 'Review']) expect(output).not.toContain(secret);
   });
+
+  it.each(['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'])(
+    'never lists backup directory contents under %s', async type => {
+      const deps = dependencies();
+      const typeDir = join(directory, type);
+      const nestedDir = join(typeDir, 'nested');
+      for (const backupDir of [join(typeDir, 'backups'), join(typeDir, 'backup'), join(nestedDir, 'Backups')]) {
+        await mkdir(backupDir, { recursive: true });
+        await writeFile(join(backupDir, 'old.md'), '---\nname: Old\n---\n');
+      }
+      await writeFile(join(nestedDir, 'database-backup-guide.md'), REVIEW_SKILL);
+      await writeFile(join(typeDir, '_index.json'), '{"name":"Generated Index"}');
+
+      expect(await runPortfolioCli([...BASE, '--portfolio-dir', directory], deps)).toBe(0);
+      expect(readdir.mock.calls.map(([path]) => path)).toEqual([directory, typeDir, nestedDir]);
+      expect(deps.fetcher).toHaveBeenCalledTimes(1);
+      const [, request] = deps.fetcher.mock.calls[0];
+      expect(JSON.parse(String(request?.body)).items).toMatchObject([{ name: 'Review', type }]);
+    },
+  );
 
   it.each([
     { layout: 'fresh per-user', portfolio: ['DollhouseMCP', ...LOCAL_PORTFOLIO] },
@@ -132,6 +157,23 @@ describe('dollhouse-portfolio import', () => {
     expect(deps.write).toHaveBeenCalledWith(expect.stringContaining('read-only grace'));
     expect(JSON.stringify(deps.write.mock.calls)).not.toContain(PRIVATE);
     expect(JSON.stringify(deps.write.mock.calls)).not.toContain(SESSION);
+  });
+
+  it('groups server rejection reasons without printing unrecognized reasons or source filenames', async () => {
+    const deps = dependencies();
+    await writeFile(bundle, JSON.stringify(exportBundle(4, PRIVATE)));
+    deps.fetcher.mockResolvedValueOnce(Response.json({
+      ...importReport(4),
+      items: ['missing_content', 'security_content_rejected', 'missing_content', PRIVATE]
+        .map((reason, index) => ({ index, outcome: 'invalid', reason })),
+    }));
+    expect(await runPortfolioCli([...BASE, '--bundle', bundle, '--commit'], deps)).toBe(1);
+    expect(deps.write).toHaveBeenCalledWith(
+      'Validation issues: 2 missing content, 1 blocked by security scan, 1 invalid definition',
+    );
+    const output = JSON.stringify(deps.write.mock.calls);
+    expect(output).not.toContain(PRIVATE);
+    expect(output).not.toContain(bundle);
   });
 
   it('stops after two Retry-After waits and retains one idempotency key for the chunk', async () => {

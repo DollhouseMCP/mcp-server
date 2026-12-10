@@ -1,6 +1,7 @@
 import { isEntitlementDeniedError } from '../../../billing/EntitlementDeniedError.js';
-import { isContentRejection } from '../../../security/contentRejection.js';
+import { contentRejectionIssue } from '../../../security/contentRejection.js';
 import { SecurityMonitor } from '../../../security/securityMonitor.js';
+import type { ElementRequestFailureReason } from '../../../services/validation/ElementRequestValidationError.js';
 import type { ElementStorageUsage } from '../../../storage/ElementStorageUsageReporter.js';
 import { portfolioFilenameStem } from '../../../utils/portfolioName.js';
 import { visitSequentially } from '../../../utils/visitSequentially.js';
@@ -23,8 +24,26 @@ import {
   parseImportElement, PORTFOLIO_IMPORT_MAX_ITEMS, validImportContent, type PortfolioImportRequest,
 } from './PortfolioImportRequest.js';
 
-const RENAME_PROBE_BUDGET = PORTFOLIO_IMPORT_MAX_ITEMS * 2;
 import { validateElementPayload } from './PortfolioElementValidation.js';
+
+const RENAME_PROBE_BUDGET = PORTFOLIO_IMPORT_MAX_ITEMS * 2;
+
+export type PortfolioImportFailureReason = ElementRequestFailureReason
+  | 'invalid_item_shape'
+  | 'invalid_name'
+  | 'missing_content'
+  | 'invalid_metadata'
+  | 'invalid_tags'
+  | 'too_many_tags'
+  | 'invalid_frontmatter'
+  | 'invalid_memory_structure'
+  | 'max_elements_reached'
+  | 'max_storage_reached'
+  | 'invalid_definition';
+
+const REQUEST_FAILURE_REASONS: ReadonlySet<ElementRequestFailureReason> = new Set([
+  'name_changes_on_load', 'content_too_large', 'metadata_too_large', 'system_owned_entry_field', 'security_content_rejected',
+]);
 
 type Outcome = 'created' | 'updated' | 'skipped' | 'renamed' | 'invalid';
 type Limit = 'maxElements' | 'maxStorageBytes';
@@ -34,6 +53,7 @@ interface ItemOutcome {
   readonly type?: ConsolePortfolioElementType;
   readonly outcome: Outcome;
   readonly code?: string;
+  readonly reason?: PortfolioImportFailureReason;
   readonly limit?: Limit;
   readonly stage?: 'preflight' | 'storage';
   readonly renamed_to?: string;
@@ -122,13 +142,14 @@ class PortfolioImporter {
 
   private async plan(index: number, value: unknown): Promise<void> {
     const element = parseImportElement(value, this.request.portable);
-    if (!element) {
-      this.outcomes.push({ index, outcome: 'invalid', code: 'invalid_item' });
+    if (typeof element === 'string') {
+      this.outcomes.push({ index, outcome: 'invalid', code: 'invalid_item', reason: element });
       return;
     }
     const item = { index, type: element.type };
-    if (validateElementPayload(element.type, element).length > 0 || !validImportContent(element, this.request.portable)) {
-      this.outcomes.push({ ...item, outcome: 'invalid', code: 'invalid_definition' });
+    const reason = definitionFailureReason(element, this.request.portable);
+    if (reason) {
+      this.outcomes.push({ ...item, outcome: 'invalid', code: 'invalid_definition', reason });
       return;
     }
     try {
@@ -264,19 +285,49 @@ function countOutcomes(items: readonly ItemOutcome[]): Record<Outcome, number> {
   return totals;
 }
 
+function payloadFailureReason({ path, code }: ReturnType<typeof validateElementPayload>[number]): PortfolioImportFailureReason {
+  switch (path) {
+    case 'name':
+    case 'display_name': return 'invalid_name';
+    case 'content': return code === 'too_large' ? 'content_too_large' : 'missing_content';
+    case 'metadata': return code === 'too_large' ? 'metadata_too_large' : 'invalid_metadata';
+    case 'tags': return code === 'too_many' ? 'too_many_tags' : 'invalid_tags';
+    default: return path.startsWith('tags.') ? 'invalid_tags' : 'invalid_definition';
+  }
+}
+
+function definitionFailureReason(
+  element: Exclude<ReturnType<typeof parseImportElement>, string>, portable: boolean,
+): PortfolioImportFailureReason | undefined {
+  const [issue] = validateElementPayload(element.type, element);
+  if (issue) return payloadFailureReason(issue);
+  if (validImportContent(element, portable)) return undefined;
+  return element.type === 'memories' ? 'invalid_memory_structure' : 'invalid_frontmatter';
+}
+
+function requestFailureReason(error: PortfolioElementRequestValidationError): PortfolioImportFailureReason {
+  const { reason } = error.issues.find(issue => issue.reason && REQUEST_FAILURE_REASONS.has(issue.reason)) ?? {};
+  return reason ?? 'invalid_definition';
+}
+
 function quotaFailure(item: Pick<ItemOutcome, 'index' | 'type'>, limit: Limit, stage: ItemOutcome['stage']): ItemOutcome {
-  return { index: item.index, type: item.type, outcome: 'invalid', code: 'quota_exceeded', limit, stage };
+  const reason = limit === 'maxElements' ? 'max_elements_reached' : 'max_storage_reached';
+  return { index: item.index, type: item.type, outcome: 'invalid', code: 'quota_exceeded', reason, limit, stage };
 }
 
 function itemFailure(item: Pick<ItemOutcome, 'index' | 'type'>, error: unknown): ItemOutcome {
-  const base = { index: item.index, type: item.type, outcome: 'invalid' as const };
+  const base = { index: item.index, type: item.type, outcome: 'invalid' as const, reason: 'invalid_definition' as const };
   if (isEntitlementDeniedError(error)) {
     const detail = error.decision.payload.error;
     if (detail.limit !== null && detail.resource === 'elements') return quotaFailure(item, 'maxElements', 'storage');
     if (detail.limit !== null && detail.resource === 'storage_bytes') return quotaFailure(item, 'maxStorageBytes', 'storage');
     return { ...base, code: 'write_not_entitled' };
   }
-  if (error instanceof PortfolioElementRequestValidationError || isContentRejection(error)) return { ...base, code: 'invalid_definition' };
+  if (error instanceof PortfolioElementRequestValidationError) {
+    return { ...base, code: 'invalid_definition', reason: requestFailureReason(error) };
+  }
+  const rejection = contentRejectionIssue(error);
+  if (rejection) return { ...base, code: 'invalid_definition', reason: rejection.reason ?? 'security_content_rejected' };
   if (error instanceof PortfolioElementUnreadableError) return { ...base, code: 'existing_definition_unreadable' };
   if (isImportConflict(error)) return { ...base, code: 'conflict' };
   throw error;

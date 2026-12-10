@@ -1,4 +1,5 @@
 import { PortfolioElementRequestValidationError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
+import { SECURITY_LIMITS } from '../../../src/security/constants.js';
 import { SecureYamlParser } from '../../../src/security/secureYamlParser.js';
 import { problemForConsoleError } from '../../../src/web-console/platform/ProblemResponses.js';
 import fs from 'node:fs';
@@ -8,6 +9,10 @@ import yaml from 'js-yaml';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { ElementUnreadableError } from '../../../src/elements/base/ElementReadError.js';
 import type { MemoryManager } from '../../../src/elements/memories/MemoryManager.js';
+
+import { TRUST_LEVELS } from '../../../src/elements/memories/constants.js';
+import { importPortfolio } from '../../../src/web-console/modules/portfolio/PortfolioImporter.js';
+import { chunkPortfolio, readPortfolioFolder } from '../../../src/web-console/ui/portfolio-import-source.js';
 
 import type { ElementValidationResult, IElement } from '../../../src/types/elements/IElement.js';
 import { ElementStatus } from '../../../src/types/elements/IElement.js';
@@ -259,6 +264,67 @@ describe('ManagerBackedPortfolioElementStore', () => {
       expect.objectContaining({ type: 'memories', name: 'Real Memory', contentHash: expect.stringMatching(/^[a-f0-9]{64}$/u) }),
       expect.objectContaining({ type: 'ensembles', name: 'Real Ensemble', contentHash: expect.stringMatching(/^[a-f0-9]{64}$/u) }),
     ]));
+  });
+
+  it('round-trips local validation provenance through manager-backed import with fresh trust', async () => {
+    const { store, memoryManager } = createRealStoreWithMemoryManager(cleanupDirs);
+    const entry = {
+      id: 'mem_local', content: 'Discuss the release checklist.', timestamp: NOW.toISOString(),
+      trustLevel: 'VALIDATED', sanitizedContent: 'Previous sanitized content', sanitizedPatterns: ['p1'],
+      metadata: { note: 'Keep me' },
+    };
+    const name = 'Local Validation History';
+    const metadata = { name, description: 'Notes from earlier validation' };
+    const definition = { metadata, entries: [entry] };
+    const source = await readPortfolioFolder([{
+      path: 'memories/2026-06-01/release.yaml', text: () => Promise.resolve(yaml.dump(definition)),
+    }], yaml);
+    const { chunks } = chunkPortfolio(source);
+    const run = (items: readonly unknown[]) => importPortfolio(
+      store, USER_ID, { mode: 'commit', onConflict: 'skip', portable: false, items }, NOW, async () => null,
+    );
+    const forged = await run([{
+      type: 'memories', name: 'Forged Trust', metadata, content: yaml.dump(definition),
+    }]);
+    expect(forged.body).toMatchObject({
+      items: [{ outcome: 'invalid', code: 'invalid_definition', reason: 'system_owned_entry_field' }],
+    });
+    const imported = await run(chunks[0]);
+    expect(imported.body).toMatchObject({ items: [{ outcome: 'created' }] });
+    const target = await memoryManager.findForUpdate(name);
+    expect(target).toBeDefined();
+    // A second manager reads the published definition from disk.
+    const reloaded = await createRealManagerSuite(cleanupDirs[0]).memoryManager.load(target!.path);
+    const saved = reloaded.getAllEntries()[0];
+    expect(saved).toMatchObject({
+      id: entry.id, content: entry.content, trustLevel: TRUST_LEVELS.UNTRUSTED,
+      metadata: {
+        note: 'Keep me',
+        imported_local_validation: {
+          authoritative: false, prior_trust_level: 'VALIDATED', prior_sanitized_patterns: ['p1'],
+          had_sanitized_content: true,
+        },
+      },
+    });
+    expect(saved).not.toHaveProperty('sanitizedContent');
+    expect(saved).not.toHaveProperty('sanitizedPatterns');
+
+    const [item] = chunks[0];
+    const rejected = { ...item, name: 'Needs Hosted Scan',
+      content: item.content.replace(entry.content, 'Explain eval(example).') };
+    expect((await run([rejected])).body).toMatchObject({
+      items: [{ outcome: 'invalid', reason: 'security_content_rejected' }],
+    });
+  });
+
+  it('reports the hosted content limit when the item fits the import request limit', async () => {
+    const store = createRealStore(cleanupDirs);
+    const content = 'a'.repeat(SECURITY_LIMITS.MAX_CONTENT_LENGTH + 1);
+    const response = await importPortfolio(store, USER_ID, {
+      mode: 'dry_run', onConflict: 'skip', portable: false,
+      items: [{ type: 'skills', name: 'Long skill', metadata: { description: 'An example' }, content }],
+    }, NOW, async () => null);
+    expect(response.body).toMatchObject({ items: [{ code: 'invalid_definition', reason: 'content_too_large' }] });
   });
 
   it('refuses console creation of structured memory code-reference entries', async () => {

@@ -11,12 +11,12 @@ import { PerUserPathResolver } from '../paths/PerUserPathResolver.js';
 import { resolveDataDirectory } from '../paths/resolveDataDirectory.js';
 import { validateUserId } from '../paths/validateUserId.js';
 import {
-  chunkPortfolio, classifyPortfolioFile, IMPORT_FILE_BYTES, ImportFileTooLargeError, ImportSourceError,
-  isPortfolioArtifact, parsePortfolioBundle,
+  chunkPortfolio, IMPORT_FILE_BYTES, ImportFileTooLargeError, ImportSourceError,
+  isPortfolioBackupDirectory, parsePortfolioBundle,
   PORTFOLIO_IMPORT_PATH, PORTFOLIO_TYPES, readPortfolioFolder,
 } from '../web-console/ui/portfolio-import-source.js';
 import {
-  importIssueMessages, type ImportTransport, outcomeText, projectedQuotaWarning, quotaText, runPortfolioImport,
+  importIssueMessages, type ImportTransport, outcomeText, projectedQuotaWarning, quotaText, runPortfolioImport, validationIssueText,
 } from '../web-console/ui/portfolio-import-runner.js';
 
 export const PORTFOLIO_USAGE = `Usage
@@ -110,10 +110,9 @@ async function* portfolioFiles(root: string, parent = ''): AsyncGenerator<{
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
     if (entry.name.startsWith('.')) continue;
     const path = parent ? `${parent}/${entry.name}` : entry.name;
-    if (isPortfolioArtifact(path)) continue;
-    if (entry.isDirectory() && (parent || PORTFOLIO_TYPES.has(entry.name))) {
+    if (entry.isDirectory() && !isPortfolioBackupDirectory(entry.name) && (parent || PORTFOLIO_TYPES.has(entry.name))) {
       yield* portfolioFiles(root, path);
-    } else if (entry.isFile() && classifyPortfolioFile(path)) {
+    } else if (entry.isFile()) {
       yield { path, text: () => readLocalFile(join(root, path)) };
     }
   }
@@ -198,6 +197,7 @@ function reportImport(
 ): number {
   reportCounts(write, summary, commit);
   for (const note of importIssueMessages(summary)) write(note);
+  if (summary.totals.invalid) write(validationIssueText(summary));
   if (!commit && chunkCount > 1) reportChunkPreview(write, summary);
   if (summary.failure) write(summary.failure);
   if (!chunkCount) write('No elements are ready to send. Check your source directory or export.');

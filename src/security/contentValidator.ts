@@ -495,7 +495,7 @@ export class ContentValidator {
     if (!options.skipSizeCheck && content.length > maxLength * DOS_PREVENTION_MULTIPLIER) {
       throw markContentRejection(new SecurityError(
         `Content exceeds maximum length of ${maxLength} characters (${content.length} provided)`
-      ));
+      ), 'metadata', 'content_too_large');
     }
 
     const detectedPatterns: string[] = [];
@@ -509,7 +509,7 @@ export class ContentValidator {
     if (!options.skipSizeCheck && unicodeCheck.sanitized.length > maxLength) {
       throw markContentRejection(new SecurityError(
         `Content exceeds maximum length of ${maxLength} characters after normalization (${unicodeCheck.sanitized.length} provided)`
-      ));
+      ), 'metadata', 'content_too_large');
     }
 
     // Skip injection-pattern scanning for verified bundled elements.

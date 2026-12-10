@@ -25,7 +25,7 @@
 import {toSingularLabel} from '../../utils/elementTypeNormalization.js';
 import { contentRejectionIssue } from '../../security/contentRejection.js';
 import { authoredDefinitionFields } from '../../services/validation/definitionRequestFields.js';
-import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { ElementRequestValidationError, refusedElementContent } from '../../services/validation/ElementRequestValidationError.js';
 import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
 import { ValidatorHelpers, type ElementValidationOptions, type ElementValidator } from '../../services/validation/ElementValidator.js';
 import { assertDefinitionIdentity } from './DefinitionIdentityChangeError.js';
@@ -672,7 +672,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     } catch (error) {
       const issue = contentRejectionIssue(error);
       if (!issue) throw error;
-      throw new ElementRequestValidationError([issue.message], [issue]);
+      throw refusedElementContent(issue);
     }
   }
 
@@ -745,7 +745,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       if (!issue) throw error;
       const path = issue.path === 'name' || issue.path === 'metadata' || issue.path === 'content'
         ? issue.path : `${fieldPrefix}${issue.path}`;
-      throw new ElementRequestValidationError([issue.message], [{...issue, path}]);
+      throw refusedElementContent({...issue, path});
     }
   }
 
@@ -760,10 +760,10 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       if (cause instanceof ElementRequestValidationError) throw cause;
       const issue = contentRejectionIssue(cause);
       if (!issue) throw cause;
-      throw new ElementRequestValidationError([issue.message], [{...issue, path: issue.path === 'name' ? issue.path : `${fieldPrefix}${issue.path}`}]);
+      throw refusedElementContent({...issue, path: issue.path === 'name' ? issue.path : `${fieldPrefix}${issue.path}`});
     }
     if (requestedName !== undefined && element.metadata.name !== requestedName) {
-      throw new ElementRequestValidationError(['The requested name changes when loaded.'], [{path: 'name', message: 'The requested name changes when loaded.'}]);
+      throw new ElementRequestValidationError(['The requested name changes when loaded.'], [{path: 'name', message: 'The requested name changes when loaded.', reason: 'name_changes_on_load'}]);
     }
     return this.definitionRequestFields(element);
   }

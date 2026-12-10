@@ -103,7 +103,7 @@ describe('SkillElementValidator', () => {
     });
     expect(result.isValid).toBe(false);
     expect(result.errors).toEqual(['Unicode: Direction override characters detected']);
-    expect(result.issues).toEqual([{path: 'complexity', message: 'Unicode: Direction override characters detected'}]);
+    expect(result.issues).toEqual([{path: 'complexity', message: 'Unicode: Direction override characters detected', reason: 'security_content_rejected'}]);
     expect(result.warnings).toEqual([]);
   });
 

@@ -70,24 +70,22 @@ function validTypeCounts(value: unknown, itemCount: number): boolean {
 const ITEM_FIELDS = ['type', 'name', 'display_name', 'metadata', 'content', 'tags'];
 const EXPORT_FIELDS = [...ITEM_FIELDS, 'version', 'updated_at', 'validation_status'];
 
-export function parseImportElement(value: unknown, portable: boolean): ImportElement | null {
-  if (!isRecord(value) || !onlyFields(value, portable ? EXPORT_FIELDS : ITEM_FIELDS)) return null;
-  const identity = parseImportIdentity(value);
-  if (!identity || (portable && !validExportElement(value))) return null;
-  const metadata = value.metadata === undefined ? {} : value.metadata;
-  const content = value.content === undefined ? '' : value.content;
-  const tags = value.tags === undefined ? [] : value.tags;
-  if (!isRecord(metadata) || typeof content !== 'string' || !Array.isArray(tags) ||
-      !tags.every((tag): tag is string => typeof tag === 'string')) return null;
-  return { ...identity, metadata, content, tags };
+type ImportItemShapeReason = 'invalid_item_shape' | 'invalid_name' | 'invalid_metadata' | 'invalid_tags';
+
+export function parseImportElement(value: unknown, portable: boolean): ImportElement | ImportItemShapeReason {
+  if (!isRecord(value) || !onlyFields(value, portable ? EXPORT_FIELDS : ITEM_FIELDS)) return 'invalid_item_shape';
+  const { type, name, display_name: displayName = null, metadata = {}, content = '', tags = [] } = value;
+  if (typeof type !== 'string' || !isConsolePortfolioElementType(type) ||
+      (portable && !validExportElement(value))) return 'invalid_item_shape';
+  if (!validImportName(name) || (displayName !== null && !validImportName(displayName))) return 'invalid_name';
+  if (!isRecord(metadata)) return 'invalid_metadata';
+  if (typeof content !== 'string') return 'invalid_item_shape';
+  if (!Array.isArray(tags) || !tags.every((tag): tag is string => typeof tag === 'string')) return 'invalid_tags';
+  return { type, name, displayName, metadata, content, tags };
 }
 
-function parseImportIdentity(value: Record<string, unknown>): Pick<ImportElement, 'type' | 'name' | 'displayName'> | null {
-  if (typeof value.type !== 'string' || !isConsolePortfolioElementType(value.type)) return null;
-  if (typeof value.name !== 'string' || !validName(value.name)) return null;
-  const displayName = value.display_name === undefined ? null : value.display_name;
-  if (displayName !== null && (typeof displayName !== 'string' || !validName(displayName))) return null;
-  return { type: value.type, name: value.name, displayName };
+function validImportName(value: unknown): value is string {
+  return typeof value === 'string' && !/[/\\]|\.\./u.test(value) && portfolioFilenameStem(value) !== '';
 }
 
 function validExportElement(value: Record<string, unknown>): boolean {
@@ -95,10 +93,6 @@ function validExportElement(value: Record<string, unknown>): boolean {
     Number.isSafeInteger(value.version) && Number(value.version) > 0 &&
     typeof value.updated_at === 'string' && Number.isFinite(Date.parse(value.updated_at)) &&
     typeof value.validation_status === 'string' && ['valid', 'invalid', 'unknown'].includes(value.validation_status);
-}
-
-function validName(value: string): boolean {
-  return !/[/\\]|\.\./u.test(value) && portfolioFilenameStem(value) !== '';
 }
 
 /** Markdown bodies remain text. Memory definitions can also be structured YAML or JSON. */
