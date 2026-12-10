@@ -595,7 +595,8 @@ function renderSignupPage(input: {
 </div>`
     : '';
 
-  const divider = hasGithub && hasMagicLink ? '<div class="divider"><span>or</span></div>' : '';
+  const divider = '<div class="divider">or</div>';
+  const providerDivider = hasGithub && hasMagicLink ? divider : '';
 
   const hasTosError = inlineError === 'tos_consent_required';
   const alertHidden = hasTosError ? '' : ' hidden';
@@ -618,10 +619,14 @@ ${hiddenInputs}
 </label>
 ${turnstileHtml}
 ${githubButton}
-${divider}
+${providerDivider}
 ${magicLinkSection}
 </form>
-<footer class="auth-footer muted">Already have an account? <a href="/api/v1/auth/login?return_to=%2Fui%2F">Sign in</a>.</footer>
+${divider}
+<footer class="signup-sign-in">
+<p class="muted">Already have an account?</p>
+<a href="/api/v1/auth/login?return_to=%2Fui%2F" class="btn btn-secondary">Sign in</a>
+</footer>
 </section>
 <section id="signup-inbox-panel" hidden>
 ${ENVELOPE_ICON}
@@ -667,6 +672,7 @@ const SIGNUP_STYLES = `
   .turnstile-wrap { margin-bottom: 1rem; }
   .divider { display: flex; align-items: center; gap: .75rem; margin: .8rem 0; color: var(--ink-500); font-size: .8rem; }
   .divider::before, .divider::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+  .signup-sign-in p { margin: 0 0 .5rem; text-align: center; }
   #signup-inbox-title:focus { outline: none; }
   @media (prefers-reduced-motion: no-preference) {
     #signup-inbox-panel:not([hidden]) { animation: inbox-enter 180ms ease-out; }

@@ -644,12 +644,11 @@ function renderCheckEmailPage(): string {
 function renderConfirmationPage(token: string): string {
   const body = `${ENVELOPE_ICON}
 <h1>Confirm sign-in</h1>
-<p class="subtitle">One more click to sign in to DollhouseMCP.</p>
+<p class="subtitle">One quick click to confirm it’s you and finish signing in.</p>
 <form method="post">
   <input type="hidden" name="token" value="${escapeAuthHtml(token)}">
   <button type="submit">Complete sign-in</button>
-</form>
-<p class="auth-note">This step protects your link from automated email scanners.</p>`;
+</form>`;
   return renderAuthPage('Confirm sign-in', body);
 }
 

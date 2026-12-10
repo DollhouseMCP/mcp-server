@@ -75,7 +75,7 @@ const AUTH_STYLES = `
     font-family: var(--font-heading);
     line-height: 1.18;
   }
-  h1 { font-size: var(--step-2); font-weight: 800; letter-spacing: -.035em; }
+  h1 { font-size: var(--step-2); font-weight: 800; letter-spacing: -.02em; }
   h2 { font-size: var(--step-1); }
   p { margin: .65rem 0 0; }
   a { color: var(--signal); text-underline-offset: .16em; }

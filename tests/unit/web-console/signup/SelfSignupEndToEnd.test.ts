@@ -161,6 +161,9 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       expect(html).toContain('data-sitekey="test-site-key"');
       expect(html).toContain('Continue with GitHub');
       expect(html).toContain('Continue with email link');
+      expect(html.match(/<div class="divider">or<\/div>/g)).toHaveLength(2);
+      expect(html).toContain('Already have an account?');
+      expect(html).toContain('<a href="/api/v1/auth/login?return_to=%2Fui%2F" class="btn btn-secondary">Sign in</a>');
 
       const csrf = extractCookieValue(okGet.headers.getSetCookie(), SIGNUP_CSRF_COOKIE)!;
       expect(csrf).toBeTruthy();

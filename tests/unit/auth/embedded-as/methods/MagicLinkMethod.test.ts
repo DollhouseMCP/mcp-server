@@ -153,6 +153,8 @@ describe('MagicLinkMethod', () => {
 
   it('renderConfirmationPage emits a POST form with the token (anti-pre-fetch GET)', () => {
     const html = method.renderConfirmationPage('test-token');
+    expect(html).toContain('One quick click to confirm it’s you and finish signing in.');
+    expect(html).not.toContain('automated email scanners');
     expect(html).toContain('method="post"');
     expect(html).toContain('value="test-token"');
     // The 'action' hidden input was removed in C9 — /auth/email/verify POST
