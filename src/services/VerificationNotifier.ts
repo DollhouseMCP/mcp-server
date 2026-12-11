@@ -16,6 +16,7 @@ export class VerificationNotifier implements IVerificationNotifier {
       title: 'DollhouseMCP Verification Required',
       icon: 'warning',
       buttons: ['OK'],
+      unref: true,
     }).then(result => {
       if (result.success || result.error === 'Dialog cancelled') return;
       SecurityMonitor.logSecurityEvent({
