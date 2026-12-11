@@ -3,8 +3,8 @@ name: Publish to npm
 # This workflow publishes the package to npm registry when a release is published.
 # Uses npm Trusted Publishing (OIDC) for secure, token-free authentication.
 #
-# Trusted Publishing Setup Required for both @dollhousemcp/mcp-server and
-# @dollhousemcp/safety:
+# Trusted Publishing setup for @dollhousemcp/mcp-server, @dollhousemcp/safety,
+# and @dollhousemcp/hooks:
 # 1. Open each package's settings on npmjs.com.
 # 2. Add the same Trusted Publisher to each package:
 #    - Provider: GitHub Actions
@@ -16,6 +16,8 @@ name: Publish to npm
 #
 # The safety package job completes before the server package job. Existing
 # safety versions are skipped so server-only releases remain idempotent.
+# The standalone hooks job runs independently on stable releases or when
+# requested from trusted main. See packages/hooks/PUBLISHING.md for bootstrap.
 
 on:
   release:
@@ -36,6 +38,15 @@ on:
         description: 'Required exact main commit SHA when safety_only is true'
         required: false
         type: string
+      hooks_only:
+        description: 'Publish only hooks from an exact trusted main commit'
+        required: false
+        type: boolean
+        default: false
+      hooks_source_sha:
+        description: 'Required exact main commit SHA when hooks_only is true'
+        required: false
+        type: string
       debug_oidc:
         description: 'Print sanitized npm/OIDC availability diagnostics'
         required: false
@@ -53,6 +64,7 @@ env:
 jobs:
   publish-safety:
     name: Publish safety package
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.hooks_only != true }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -164,7 +176,7 @@ jobs:
 
   publish-npm:
     name: Publish to npm Registry
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.safety_only != true }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.safety_only != true && inputs.hooks_only != true) }}
     needs: publish-safety
     runs-on: ubuntu-latest
     permissions:
@@ -333,3 +345,155 @@ jobs:
           echo "✅ Successfully published @dollhousemcp/mcp-server@${{ steps.package_version.outputs.version }} to npm!"
           echo "🏷️ Dist-tag: ${{ steps.npm_dist_tag.outputs.dist_tag }}"
           echo "📦 View at: https://www.npmjs.com/package/@dollhousemcp/mcp-server/v/${{ steps.package_version.outputs.version }}"
+
+  publish-hooks:
+    name: Publish hooks package
+    if: >-
+      github.repository == 'DollhouseMCP/mcp-server' &&
+      ((github.event_name == 'release' && github.event.action == 'published' &&
+        github.event.release.prerelease == false && github.event.release.draft == false) ||
+       (github.event_name == 'workflow_dispatch' && inputs.hooks_only == true))
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard hooks source
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SAFETY_ONLY: ${{ inputs.safety_only || false }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ inputs.hooks_source_sha }}
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$SAFETY_ONLY" == "true" || "$SOURCE_REF" != "refs/heads/main" ]]; then
+              echo "::error::Hooks-only dispatch requires trusted main and cannot be combined with safety_only."
+              exit 1
+            fi
+            if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$EXPECTED_SHA" != "$SOURCE_SHA" || "$(git rev-parse HEAD)" != "$EXPECTED_SHA" ]]; then
+              echo "::error::Hooks-only publication requires the exact requested main commit."
+              exit 1
+            fi
+            if [[ "$(git rev-parse refs/remotes/origin/main)" != "$EXPECTED_SHA" ]]; then
+              echo "::error::Trusted main advanced; review the new source before dispatching again."
+              exit 1
+            fi
+          else
+            if ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main; then
+              echo "::error::A stable hooks release must come from trusted main history."
+              exit 1
+            fi
+            SERVER_VERSION=$(jq -er '.version' package.json)
+            if [[ ! "$SERVER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Refusing to publish hooks from a prerelease server version."
+              exit 1
+            fi
+          fi
+
+      - name: Setup Node.js for npm
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+          registry-url: 'https://registry.npmjs.org'
+        env:
+          NODE_AUTH_TOKEN: ''
+
+      - name: Check hooks package version
+        id: hooks_version
+        working-directory: packages/hooks
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The hooks version must be stable for publication to npm latest."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          for ATTEMPT in 1 2 3; do
+            if LOOKUP_OUTPUT=$(npm view "@dollhousemcp/hooks@$VERSION" version --json --loglevel=silent --registry=https://registry.npmjs.org); then
+              if jq -e --arg version "$VERSION" '. == $version' <<< "$LOOKUP_OUTPUT" >/dev/null; then
+                echo "needs_publish=false" >> "$GITHUB_OUTPUT"
+                echo "@dollhousemcp/hooks@$VERSION is already published; skipping."
+                exit 0
+              fi
+            elif jq -e '.error.code == "E404"' <<< "$LOOKUP_OUTPUT" >/dev/null; then
+              echo "needs_publish=true" >> "$GITHUB_OUTPUT"
+              echo "@dollhousemcp/hooks@$VERSION is not published yet."
+              exit 0
+            fi
+
+            if [[ "$ATTEMPT" -lt 3 ]]; then
+              sleep $((ATTEMPT * 2))
+            fi
+          done
+
+          echo "::error::Unable to verify @dollhousemcp/hooks@$VERSION in the npm registry after 3 attempts."
+          exit 1
+
+      - name: Install dependencies
+        if: steps.hooks_version.outputs.needs_publish == 'true' || inputs.dry_run == true
+        run: npm ci --ignore-scripts
+
+      - name: Build and test hooks
+        if: steps.hooks_version.outputs.needs_publish == 'true' || inputs.dry_run == true
+        working-directory: packages/hooks
+        shell: bash
+        run: |
+          npm run build
+          npm test
+
+      - name: Pack and verify hooks tarball
+        id: hooks_pack
+        if: steps.hooks_version.outputs.needs_publish == 'true' || inputs.dry_run == true
+        working-directory: packages/hooks
+        shell: bash
+        env:
+          VERSION: ${{ steps.hooks_version.outputs.version }}
+        run: |
+          PACK_DIR=$(mktemp -d "$RUNNER_TEMP/hooks-pack.XXXXXX")
+          TARBALL="$PACK_DIR/dollhousemcp-hooks-$VERSION.tgz"
+          npm pack --pack-destination "$PACK_DIR"
+
+          mkdir "$PACK_DIR/unpacked" "$PACK_DIR/smoke"
+          tar -xzf "$TARBALL" -C "$PACK_DIR/unpacked"
+          PACKAGE="$PACK_DIR/unpacked/package"
+          cmp ../../LICENSE "$PACKAGE/LICENSE"
+          cmp README.md "$PACKAGE/README.md"
+          test -x "$PACKAGE/dist/cli.js"
+          test "$(head -n 1 "$PACKAGE/dist/cli.js")" = '#!/usr/bin/env node'
+          jq -e --arg version "$VERSION" '
+            .name == "@dollhousemcp/hooks" and .version == $version and
+            .bin == {"dollhouse-hooks": "./dist/cli.js"} and .publishConfig.access == "public"
+          ' "$PACKAGE/package.json" >/dev/null
+
+          cd "$PACK_DIR/smoke"
+          HELP_OUTPUT=$(npm exec --yes --package="$TARBALL" -- dollhouse-hooks --help)
+          grep -q '^Usage$' <<< "$HELP_OUTPUT"
+          STATUS_OUTPUT=$(npm exec --yes --package="$TARBALL" -- dollhouse-hooks status)
+          grep -q '^AI coding tool' <<< "$STATUS_OUTPUT"
+          test "$(npm exec --yes --package="$TARBALL" -- dollhouse-hooks --version)" = "$VERSION"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Publish hooks package with provenance
+        if: >-
+          steps.hooks_version.outputs.needs_publish == 'true' &&
+          steps.hooks_pack.outcome == 'success' &&
+          (github.event_name == 'release' || github.event.inputs.dry_run == 'false')
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ''
+          NPM_CONFIG_PROVENANCE: 'true'
+          TARBALL: ${{ steps.hooks_pack.outputs.tarball }}
+        run: npm publish "$TARBALL" --provenance --access public --tag latest --registry=https://registry.npmjs.org
