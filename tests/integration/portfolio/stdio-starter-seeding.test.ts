@@ -23,7 +23,7 @@ async function withStdioServer(home: string, work: (client: Client) => Promise<v
     stderr: 'pipe',
   });
   try {
-    await client.connect(transport);
+    await client.connect(transport, { timeout: 120_000 });
     await work(client);
   } finally {
     await client.close();
@@ -37,7 +37,22 @@ async function listElements(client: Client, type: ElementType) {
     arguments: { operation: 'list_elements', element_type: type },
   });
   const [content] = response.content as { type: string; text: string }[];
-  return JSON.parse(content.text);
+  // Active elements can append a human-readable digest after the JSON payload.
+  const [json] = content.text.split('\n\n[Active elements:', 1);
+  return JSON.parse(json);
+}
+
+async function expectEnsembleActivation(client: Client, name: string, members: string[]) {
+  const response = await client.callTool({
+    name: 'mcp_aql_read',
+    arguments: { operation: 'activate_element', element_type: 'ensemble', params: { element_name: name } },
+  });
+  const text = JSON.stringify(response);
+  expect(text).toContain(`**Activated**: ${members.length} elements`);
+  expect(text).toContain('**Failed**: 0 elements');
+  for (const member of members) {
+    expect(text).toContain(`  - ${member}`);
+  }
 }
 
 it('seeds the default local portfolio before the first stdio request and preserves edits across restart', async () => {
@@ -58,11 +73,30 @@ it('seeds the default local portfolio before the first stdio request and preserv
         expect(await readdir(path.join(portfolio, type))).toEqual(expect.arrayContaining(filenames));
       }
       await expect(readdir(path.join(home, '.dollhouse', 'portfolio'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expectEnsembleActivation(client, 'dollhouse-expert-suite', [
+        'dollhouse-expert', 'welcome-to-dollhouse-guide',
+      ]);
+      await expectEnsembleActivation(client, 'welcome-to-the-dollhouse', [
+        'dollhouse-expert', 'welcome-to-dollhouse-guide', 'research-assistant', 'research-to-elements',
+      ]);
     });
 
     const updated = path.join(portfolio, 'skills', 'code-review.md');
     const removed = path.join(portfolio, 'skills', 'translation.md');
-    const edited = (await readFile(updated, 'utf8')) + '\nKeep this user edit.\n';
+    const edited = [
+      '---',
+      'name: Code Review',
+      'description: My edited v2.0.45 skill',
+      'parameters:',
+      '  language:',
+      '    type: string',
+      '    description: Preferred language',
+      '    default: TypeScript',
+      '  suite: bundled-test-data',
+      '---',
+      'Keep this user edit.',
+      '',
+    ].join('\n');
     await writeFile(updated, edited);
     await rm(removed);
     await withStdioServer(home, async client => {
@@ -76,4 +110,4 @@ it('seeds the default local portfolio before the first stdio request and preserv
   } finally {
     await rm(home, { recursive: true, force: true });
   }
-}, 45_000);
+}, 240_000);

@@ -237,7 +237,7 @@ export class PostgresConsoleAccountAdminStore implements IConsoleAccountAdminSto
     const limit = query.limit ?? 100;
     const conditions: SQL[] = [isNull(authAccounts.userId)];
     if (query.after) {
-      conditions.push(sql`(${authAccounts.createdAt}, ${authAccounts.sub}) > (${query.after.createdAt}::timestamptz, ${query.after.sub})`);
+      conditions.push(sql`(${authAccounts.createdAt}, ${authAccounts.sub}) > (${query.after.createdAt.toISOString()}::timestamptz, ${query.after.sub})`);
     }
     const rows = await withSystemContext(this.db, tx =>
       tx.select(IDENTITY_COLUMNS).from(authAccounts)
@@ -311,7 +311,7 @@ function buildPrincipalDirectoryFilters(query: PrincipalDirectoryQuery): SQL {
     parts.push(query.enabled ? sql`AND u.disabled_at IS NULL` : sql`AND u.disabled_at IS NOT NULL`);
   }
   if (query.after) {
-    parts.push(sql`AND (u.created_at, u.id) > (${query.after.createdAt}::timestamptz, ${query.after.userId}::uuid)`);
+    parts.push(sql`AND (u.created_at, u.id) > (${query.after.createdAt.toISOString()}::timestamptz, ${query.after.userId}::uuid)`);
   }
   return parts.length > 0 ? sql.join(parts, sql` `) : sql``;
 }

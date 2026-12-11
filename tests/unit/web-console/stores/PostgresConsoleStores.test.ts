@@ -2358,6 +2358,31 @@ describe('PostgresConsoleIdentityResolver', () => {
 });
 
 describe('PostgresConsoleAccountAdminStore', () => {
+  it('encodes the principal directory cursor as an ISO timestamp', async () => {
+    const store = new PostgresConsoleAccountAdminStore({} as DatabaseInstance);
+    transaction.execute = jest.fn().mockResolvedValue([]);
+
+    await store.listPrincipals({ after: { createdAt: FIVE_MINUTES, userId: USER_ID } });
+
+    const { sql, params } = new PgDialect().sqlToQuery(transaction.execute.mock.calls[0][0] as SQL);
+    expect(sql).toMatch(/\(u\.created_at, u\.id\) > \(\$\d+::timestamptz, \$\d+::uuid\)/);
+    expect(params).toEqual(expect.arrayContaining([FIVE_MINUTES.toISOString(), USER_ID]));
+    expect(params.some(param => param instanceof Date)).toBe(false);
+  });
+
+  it('encodes the unlinked identity cursor as an ISO timestamp', async () => {
+    const store = new PostgresConsoleAccountAdminStore({} as DatabaseInstance);
+    const chain = selectingChain([]);
+    transaction.select = jest.fn(() => chain);
+
+    await store.listUnlinkedIdentities({ after: { createdAt: FIVE_MINUTES, sub: PRIMARY_SUB } });
+
+    const { sql, params } = new PgDialect().sqlToQuery(chain.where.mock.calls[0][0] as SQL);
+    expect(sql).toContain('> ($1::timestamptz, $2)');
+    expect(params).toEqual([FIVE_MINUTES.toISOString(), PRIMARY_SUB]);
+    expect(params.some(param => param instanceof Date)).toBe(false);
+  });
+
   it('writes role grants through the role table and bumps principal authz version', async () => {
     const store = new PostgresConsoleAccountAdminStore({} as DatabaseInstance);
     transaction.insert = jest.fn(() => insertChain([roleRow()]));

@@ -424,6 +424,37 @@ tags:
       });
     });
 
+    it('loads v2.0.45 map-form parameter definitions and preserves user defaults', async () => {
+      const legacy = {
+        name: 'Edited Code Review',
+        description: 'A local skill from an older portfolio',
+        parameters: {
+          language: {
+            type: 'string',
+            description: 'Preferred language to review',
+            default: 'TypeScript',
+          },
+          focus_areas: {
+            type: 'array',
+            description: 'Areas to focus on',
+            default: ['correctness', 'readability'],
+          },
+          suite: 'bundled-test-data',
+        },
+      };
+
+      const skill = await skillManager.importElement(JSON.stringify(legacy), 'json');
+
+      expect(skill.metadata.parameters).toEqual([
+        { ...legacy.parameters.language, name: 'language' },
+        { ...legacy.parameters.focus_areas, name: 'focus_areas' },
+      ]);
+      expect(skill.getAllParameters()).toEqual({
+        language: 'TypeScript',
+        focus_areas: ['correctness', 'readability'],
+      });
+    });
+
     it('should preserve parameter descriptions longer than 200 characters when importing', async () => {
       const longDescription = 'Detailed parameter guidance '.repeat(10).trim();
       const yamlData = {

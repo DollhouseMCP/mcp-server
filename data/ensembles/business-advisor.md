@@ -44,7 +44,7 @@ elements:
     activation: "on-demand"
     purpose: "Structured project planning documents"
 
-  - element_name: "report-executive"
+  - element_name: "executive-report"
     element_type: "template"
     role: "support"
     priority: 75

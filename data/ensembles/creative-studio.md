@@ -44,7 +44,7 @@ elements:
     activation: "on-demand"
     purpose: "Fact-checking and background research"
 
-  - element_name: "email-professional"
+  - element_name: "professional-email"
     element_type: "template"
     role: "support"
     priority: 60
