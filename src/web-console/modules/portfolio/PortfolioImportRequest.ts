@@ -135,7 +135,7 @@ export function inspectUnsafeImportYaml(text: string): ImportDiagnostic | undefi
 interface ImportStructure {
   issue?: ImportDiagnostic;
   data?: Record<string, unknown>;
-  keepRawContent?: boolean;
+  retainedFields?: Record<string, unknown>;
 }
 
 export function inspectImportStructure(item: ImportElement, portable: boolean): ImportStructure {
@@ -191,7 +191,7 @@ function inspectParsedMemory(data: Record<string, unknown>, structured: boolean,
   if (hasReservedYamlKey(decoded)) {
     return { issue: diagnostic('unsafe_yaml', 'YAML safety', 'Remove reserved object and merge keys from the definition.', 'content') };
   }
-  return structured ? checkMemoryFields(decoded, portable) : { data: decoded, keepRawContent: true };
+  return structured ? checkMemoryFields(decoded, portable) : { retainedFields: decoded };
 }
 
 function retainedMemoryRootFields(data: Record<string, unknown>): Record<string, unknown> | undefined {

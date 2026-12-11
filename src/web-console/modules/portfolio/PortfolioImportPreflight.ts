@@ -20,15 +20,16 @@ export function preflightImport(element: ImportElement, portable: boolean, rawNo
 }
 
 function structuredFindings(element: ImportElement, portable: boolean): ImportDiagnostic[] {
-  const { data, issue, keepRawContent } = inspectImportStructure(element, portable);
+  const { data, retainedFields, issue } = inspectImportStructure(element, portable);
   if (issue) return [issue];
-  const authored = data && !keepRawContent ? { ...element, content: undefined } : element;
-  const decodedBlock = data && (inspectImportCredentials(data) ?? inspectImportUnicode(data));
+  const authored = data ? { ...element, content: undefined } : element;
+  const decoded = data ?? retainedFields;
+  const decodedBlock = decoded && (inspectImportCredentials(decoded) ?? inspectImportUnicode(decoded));
   if (decodedBlock) return [decodedBlock];
   const description = missingDescription(element.metadata) ?? missingNestedDescription(data);
   if (description) return [description];
   return [...new Map([
-    ...inspectImportPolicy(authored), ...inspectImportPolicy(data),
+    ...inspectImportPolicy(authored), ...inspectImportPolicy(decoded),
   ].map(finding => [finding.ruleId, finding])).values()];
 }
 
