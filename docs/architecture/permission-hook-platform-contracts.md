@@ -169,6 +169,11 @@ element policies, applied identically to `evaluate_permission` (hooks) and
 
 ## Antigravity
 
+The shared adapter keeps the Antigravity 2.0.45 registration format and native
+reply shape. When upgrading the standalone hook, use the installer to update
+the wrapper and provision its private profile. Copying the wrapper alone omits
+the shared runtime and credentials.
+
 A named entry with `enabled: false` remains disabled during installation. The
 installer reports `installed: false` and `configured: false` with prepared assets;
 status follows later enable/disable changes in `hooks.json`.
@@ -194,25 +199,31 @@ Antigravity sends camelCase `toolCall: { id, name, args }` and `hookEventName:
 
 - `run_command` / `args.CommandLine` to `Bash` / `input.command`.
 - `edit_file`, `write_file`, `read_file` / `args.Path` to `Edit`, `Write`, `Read`
-  / `input.file_path`, retaining the other file arguments.
+  / `input.file_path`. Edit and write requests retain the path but omit body
+  fields such as `Replacement` and `Content` before transmission.
 - `call_mcp_tool` to its MCP tool name and nested arguments. A separate server
   and tool name become `mcp__<server>__<tool>`; already-qualified names stay intact.
   Both camelCase and snake_case MCP argument keys are supported.
 - Unknown tools retain their original name and complete argument object.
-- Neither `DOLLHOUSE_SESSION_ID` nor `conversationId` is forwarded as a policy
+- In 2.0.45, a nonempty `DOLLHOUSE_SESSION_ID` took precedence over
+  `conversationId`. The shared adapter forwards neither value as a policy
   session. The authenticated installation and verified MCP connections select policy.
 - `cwd`, `modelName` and `toolCall.id` to working directory, model and tool-use
   identifiers. `lastUserInput` is not forwarded.
 
-The evaluator preserves `ask` for Antigravity. The wrapper also preserves a
-valid `force_ask` response; the policy engine currently generates only
-allow/deny/ask. Output contains only `decision` and an optional string `reason`.
-Missing port discovery, connection refusal, timeout, HTTP failure, outage or
-malformed input/response uses the same strict outage policy as the other hosts:
-`ask` for high-risk/unclassifiable calls; explicit `allow` for low-risk calls. The wrapper
-shares port discovery and runtime timeout configuration with the other hooks,
-but makes one HTTP attempt capped at five seconds to leave time within the
-host's ten-second deadline. Authority `off` also returns explicit allow.
+The shared bridge authenticates the request with the installation's Bearer
+token and checks the version and installation ID in the reply. It strips the
+internal marker before returning only `decision` and an optional string `reason`
+on stdout with exit code `0`. The evaluator preserves `ask`. The wrapper also
+accepts `force_ask`, though the policy engine generates only allow, deny or ask.
+
+The standalone 2.0.45 hook allowed every call on failure. The shared adapter
+applies the outage rules below to missing or mismatched reply markers, malformed
+input or output, discovery failures, connection failures, timeouts and HTTP errors.
+By default, high-risk or unclassifiable calls return `ask` and low-risk calls
+return explicit `allow`. Authority `off` returns explicit `allow` without a request.
+The adapter makes at most one HTTP attempt, capped at five seconds even when
+the shared timeout or retry settings are higher, to fit the ten-second host deadline.
 This adapter does not install or change any live settings until explicitly invoked.
 
 ## Outage Behavior
