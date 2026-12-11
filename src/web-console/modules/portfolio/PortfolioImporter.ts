@@ -488,8 +488,9 @@ function memoryLoadedName(element: ImportElement): string | undefined {
 
 function renamedElement(element: ImportElement, name: string, portable: boolean): ImportElement {
   const { data } = element.type === 'memories' ? inspectImportStructure(element, portable) : {};
-  const nested = isRecord(data?.metadata) ? data.metadata : {};
-  const content = data ? JSON.stringify({ ...data, metadata: { ...nested, name } }) : element.content;
+  const content = isRecord(data?.metadata)
+    ? JSON.stringify({ ...data, metadata: { ...data.metadata, name } })
+    : element.content;
   return { ...element, content, name, displayName: name, metadata: { ...element.metadata, name } };
 }
 

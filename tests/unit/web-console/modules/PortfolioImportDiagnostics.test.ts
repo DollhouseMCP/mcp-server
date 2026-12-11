@@ -158,11 +158,13 @@ describe('hosted import diagnostics and consent', () => {
     expect((await store.listByUser(OWNER)).items).toHaveLength(2);
   });
 
-  it('preserves the plain memory body when confirming the loaded name', async () => {
+  it.each([
+    'instructions: Review the note\nnote: Original example text',
+    'description: Original example description\nentries:\n  - content: Original example text',
+  ])('preserves the source memory body when confirming the loaded name (%#)', async content => {
     const { run, store } = fixture();
     const name = 'Example memory '.padEnd(110, 'n');
     const accepted = name.slice(0, 100);
-    const content = 'instructions: Review the note\nnote: Original example text';
     const item = { ...definition(content), name };
     expect((await run([item])).items[0]).toMatchObject({ rename_preview: { loaded: accepted } });
     expect((await run([{ ...item, accepted_name: accepted }], 'commit')).items[0].outcome).toBe('created');
