@@ -1,7 +1,7 @@
 import { MEMORY_CONSTANTS } from '../../../elements/memories/constants.js';
 import { diagnostic, inspectImportCredentials, inspectImportPolicy, inspectImportUnicode, isRecord,
   type ImportDiagnostic } from './PortfolioImportDiagnostics.js';
-import { inspectImportStructure, type ImportElement } from './PortfolioImportRequest.js';
+import { inspectImportStructure, inspectUnsafeImportYaml, type ImportElement } from './PortfolioImportRequest.js';
 import { validateElementPayload } from './PortfolioElementValidation.js';
 
 export function preflightImport(element: ImportElement, portable: boolean, rawNote: boolean): ImportDiagnostic[] {
@@ -46,6 +46,8 @@ function missingNestedDescription(data: Record<string, unknown> | undefined): Im
 }
 
 function inspectRawNote(element: ImportElement): ImportDiagnostic[] {
+  const unsafe = inspectUnsafeImportYaml(element.content);
+  if (unsafe) return [unsafe];
   return [
     diagnostic('raw_note', 'Raw note', 'This source can be saved as inert text for private review.',
       'content', 'structure', 'eligible_quarantine_override'),

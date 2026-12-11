@@ -1,7 +1,7 @@
 import { normalizeBodyKeys } from './body-keys.js';
 import { sourceLocations, locateDiagnostic, normalizeSourceLocations } from './portfolio-import-locations.js';
 import { credentialInValue, credentialSpan, maskCredentialText, redactCredentialSource, redactCredentialValue } from './portfolio-import-secrets.js';
-import { parseBrowserYaml } from './yaml-safety.js';
+import { parseBrowserYaml, unsafePortfolioYamlOffset } from './yaml-safety.js';
 
 export const PORTFOLIO_IMPORT_PATH = '/me/portfolio/import';
 export const PORTFOLIO_TYPES = new Set(['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles']);
@@ -91,8 +91,6 @@ function memoryContent(record, config, body) {
     extensions, instructions });
 }
 
-const UNSAFE_LOCAL_YAML = /(?:^|[\s:[{,])!(?:!|<|[a-z])[\w!:/.-]*|(?:^|[\s:[{,])[&*][\w-]+(?=[\s,\]}]|$)|(?:^|[\s{,])(?:__proto__|constructor|prototype|<<)['"]?\s*:/mu;
-
 function readLocalRecord(text, extension, yaml, offset) {
   const locations = sourceLocations(text, offset);
   if (extension === 'json') {
@@ -105,10 +103,10 @@ function readLocalRecord(text, extension, yaml, offset) {
     }
     return { data, fields: locations.collect() };
   }
-  const unsafe = UNSAFE_LOCAL_YAML.exec(text);
-  if (unsafe) {
+  const unsafe = unsafePortfolioYamlOffset(text);
+  if (unsafe !== undefined) {
     throw new LocalDiagnostic('unsafe_yaml', 'YAML safety', 'Remove YAML tags, anchors, aliases, or reserved keys.',
-      'metadata', offset + 1 + text.slice(0, unsafe.index).split('\n').length - 1);
+      'metadata', offset + text.slice(0, unsafe).split('\n').length);
   }
   try {
     const data = parseBrowserYaml(text, { yaml, schema: 'json', maxBytes: IMPORT_FILE_BYTES, listener: locations.listener });
@@ -379,13 +377,14 @@ function secretInItem(item) {
 
 function redactedItem(item) {
   const data = memoryData(item);
-  if (credentialInValue(data)) return { ...item, content: JSON.stringify(redactCredentialValue(data)) };
-  return redactCredentialValue(item);
+  if (!credentialInValue(data)) return redactCredentialValue(item);
+  const redacted = redactCredentialValue(data);
+  return redacted === data ? item : { ...item, content: JSON.stringify(redacted) };
 }
 
 function secretItemIssue(item, path, found) {
   const redacted = redactedItem(item);
-  const repair = JSON.stringify(redacted) === JSON.stringify(item) ? undefined : {
+  const repair = redacted === item ? undefined : {
     label: 'Apply redaction',
     preview: `${found.field}: [credential masked] → [credential redacted]`,
     replace: () => redacted,

@@ -270,8 +270,8 @@ class PortfolioImporter {
       itemDigest: importItemDigest([options.sourceDigest, definition]), ruleIds: findings.map(finding => finding.ruleId) };
   }
 
-  private async planQuarantine(item: ItemIdentity, accepted: ImportElement,
-    findings: ImportDiagnostic[], options: ItemOptions): Promise<void> {
+  private planQuarantine(item: ItemIdentity, accepted: ImportElement,
+    findings: ImportDiagnostic[], options: ItemOptions): void {
     if (!this.consent || this.request.cleanOnly) {
       return this.reject(item, 'security_content_rejected', findings.map(blockOverride));
     }

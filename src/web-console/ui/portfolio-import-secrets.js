@@ -1,10 +1,15 @@
 // Shared by the browser and the hosted import boundary. Report positions only.
+const PRIVATE_KEY_HEADER = /-----BEGIN ((?:[A-Z\d]+ )*PRIVATE KEY)-----/u;
+const PRIVATE_KEY_FOOTER = /^[ \t]*-----END ((?:[A-Z\d]+ )*PRIVATE KEY)-----[ \t]*$/u;
+
 const CREDENTIALS = [
-  /\b(?:gh[pousr]_[a-z\d]{36,}|github_pat_[\w]{22,}|glpat-[\w-]{20,})(?![\w-])/iu,
-  /\b(?:sk_(?:live|test)_[a-z\d]{16,}|sk-(?:proj-|ant-)?[\w-]{20,}|(?:AKIA|ASIA)[A-Z\d]{16}|AIza[\w-]{35}|xox[baprs]-[\w-]{10,})\b/u,
-  /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----/u,
+  /\b(?:gh[pousr]_[a-z\d]{36,}|github_pat_\w{22,}|glpat-[\w-]{20,})(?![\w-])/iu,
+  /\b(?:sk_(?:live|test)_[a-z\d]{16,}|sk-(?:proj-|ant-)?[\w-]{20,})\b/u,
+  /\b(?:(?:AKIA|ASIA)[A-Z\d]{16}|AIza[\w-]{35}|xox[baprs]-[\w-]{10,})\b/u,
+  PRIVATE_KEY_HEADER,
   /\b(?:bearer[ \t]+)([\w.+/~=-]{16,})/iu,
-  /\b(?:[\w-]{0,40}(?:token|secret|password|passwd|api[_-]?key|secret[_-]access[_-]key))[\x22\x27]?[ \t]*[:=][ \t]*[\x22\x27]?([\w.+/~=-]{8,})/iu,
+  /\b[\w-]{0,40}(?:token|secret|password|passwd)["']?[ \t]*[:=][ \t]*["']?([\w.+/~=-]{8,})/iu,
+  /\b[\w-]{0,40}(?:api[_-]?key|secret[_-]access[_-]key)["']?[ \t]*[:=][ \t]*["']?([\w.+/~=-]{8,})/iu,
   /\b[a-z][a-z\d+.-]{0,12}:\/\/[\w.-]{1,100}:([\w.%+~!=/-]{8,100})@/iu,
   /\beyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,}\b/u,
 ];
@@ -14,8 +19,9 @@ const PLACEHOLDER = /^(?:process\.env\.|os\.environ\b|env\.|example(?:[-_]token)
 export function credentialSpan(text) {
   for (const pattern of CREDENTIALS) {
     for (const match of text.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))) {
-      const value = match[1] ?? match[0];
-      if (match[1] && PLACEHOLDER.test(value)) continue;
+      const captured = pattern === PRIVATE_KEY_HEADER ? undefined : match[1];
+      const value = captured ?? match[0];
+      if (captured && PLACEHOLDER.test(value)) continue;
       const start = match.index + match[0].lastIndexOf(value);
       return { start, end: start + value.length };
     }
@@ -39,6 +45,9 @@ export function credentialInValue(value, field = 'item') {
     if (credentialSpan(key.normalize('NFKC'))) return { field, line: 1 };
     const found = credentialInValue(child, path);
     if (found) return found;
+    if (typeof child === 'string' && credentialSpan(`${key}: ${child}`.normalize('NFKC'))) {
+      return { field: path, line: 1 };
+    }
   }
   return null;
 }
@@ -49,23 +58,46 @@ function credentialField(parent, key, array) {
   return parent === 'item' ? key : `${parent}.${key}`;
 }
 
+function privateKeySpan(text) {
+  let opening;
+  let first;
+  for (const line of text.matchAll(/[^\r\n]+/gu)) {
+    const header = PRIVATE_KEY_HEADER.exec(line[0]);
+    if (header) {
+      if (opening || line[0].slice(header.index + header[0].length).trim()) return null;
+      opening = { label: header[1], start: line.index + header.index };
+      continue;
+    }
+    if (!opening) continue;
+    const footer = PRIVATE_KEY_FOOTER.exec(line[0]);
+    if (!footer) continue;
+    if (footer[1] !== opening.label) return null;
+    first ??= { start: opening.start, end: line.index + line[0].length };
+    opening = undefined;
+  }
+  return opening ? null : first;
+}
+
 export function redactCredentialSource(text) {
-  // A normalized-only match has no safe offset into the original file.
-  if (text.normalize('NFKC') !== text && !credentialSpan(text)) return null;
-  const match = credentialSpan(text);
+  // Refuse if any PEM block is unbounded. A header alone still blocks the source.
+  const match = PRIVATE_KEY_HEADER.test(text) ? privateKeySpan(text) : credentialSpan(text);
   if (!match) return null;
   const redacted = text.slice(0, match.start) + 'REDACTED' + text.slice(match.end);
   return { text: redacted, line: text.slice(0, match.start).split(/\r\n|\n|\r/u).length };
 }
 
-export function redactCredentialValue(value, state = { changed: false }) {
-  if (state.changed) return value;
-  if (typeof value === 'string') {
-    const redaction = redactCredentialSource(value);
-    state.changed = Boolean(redaction);
-    return redaction?.text ?? value;
-  }
-  if (Array.isArray(value)) return value.map(child => redactCredentialValue(child, state));
+export function redactCredentialValue(value) {
+  if (typeof value === 'string') return redactCredentialSource(value)?.text ?? value;
   if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, redactCredentialValue(child, state)]));
+  for (const [key, child] of Object.entries(value)) {
+    const redacted = redactCredentialValue(child);
+    if (redacted === child) continue;
+    if (Array.isArray(value)) {
+      const updated = [...value];
+      updated[Number(key)] = redacted;
+      return updated;
+    }
+    return { ...value, [key]: redacted };
+  }
+  return value;
 }

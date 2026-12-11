@@ -72,6 +72,42 @@ describe('hosted import diagnostics and consent', () => {
     expect(quarantine.save).not.toHaveBeenCalled();
   });
 
+  it.each([
+    'entries: &example [*example]',
+    'entries: !!str example',
+    'entries: []\nmetadata: { "<<": {} }',
+  ])('blocks unsafe YAML in raw notes in preview and commit (%#)', async content => {
+    const { run, quarantine, store } = fixture();
+    const note = { ...definition('An unstructured example.'), raw_note: true };
+    const { acknowledgment } = (await run([note])).items[0];
+    expect(acknowledgment).toEqual(expect.any(String));
+    const item = { ...note, content };
+    const blocked = {
+      outcome: 'invalid',
+      diagnostics: [{ ruleId: 'unsafe_yaml', disposition: 'blocked_structure', fieldPath: 'content' }],
+    };
+    const preview = (await run([item])).items[0];
+    expect(preview).toMatchObject(blocked);
+    expect(preview).not.toHaveProperty('acknowledgment');
+    expect((await run([{ ...item, acknowledgment }], 'commit')).items[0]).toMatchObject(blocked);
+    expect(quarantine.save).not.toHaveBeenCalled();
+    expect((await store.listByUser(OWNER)).items).toEqual([]);
+  });
+
+  it.each([
+    ['password', 'SuperSecret1234'],
+    ['api_key', 'live_9876543210abcdef'],
+  ])('blocks structured credential metadata under %s', async (key, value) => {
+    const { run } = fixture();
+    const preview = (await run([definition('An example note.', { settings: { [key]: value } })])).items[0];
+    expect(preview).toMatchObject({
+      outcome: 'invalid',
+      diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential', fieldPath: 'metadata' }],
+    });
+    expect(preview).not.toHaveProperty('acknowledgment');
+    expect(JSON.stringify(preview)).not.toContain(value);
+  });
+
   it('binds expiry, exact rules, subject, workspace, content digest, and policy version', () => {
     const signer = new HmacConsoleOpaqueValueService(Buffer.alloc(32, 40));
     const acknowledgments = new PortfolioImportAcknowledgments(signer);

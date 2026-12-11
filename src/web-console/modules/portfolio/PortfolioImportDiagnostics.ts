@@ -27,7 +27,13 @@ const DOC_RULES = new Map([
   ['Path traversal attempt', ['relative_path_reference', 'The text contains a path that traverses parent directories.']],
 ]);
 
-const ACTIVE_MARKUP = /(?:\b(?:href|src|action|formaction|xlink:href)\s*=\s*(?:["']\s*)?|\]\(\s*(?:<\s*)?|<\s*)javascript\s*:|<\s*(?:script|iframe|object|embed|svg|math|form)\b|<[^>\n]{0,1000}\son[a-z]+\s*=/iu;
+const ACTIVE_MARKUP = [
+  /\b(?:href|src|action|formaction|xlink:href)\s*=\s*(?:["']\s*)?javascript\s*:/iu,
+  /\]\(\s*(?:<\s*)?javascript\s*:/iu,
+  /<\s*javascript\s*:/iu,
+  /<\s*(?:script|iframe|object|embed|svg|math|form)\b/iu,
+  /<[^>\n]{0,1000}\son[a-z]+\s*=/iu,
+];
 const SYNTHETIC_TOKEN = /\bghp_EXAMPLE_TOKEN\b/u;
 
 export function diagnostic(
@@ -35,8 +41,9 @@ export function diagnostic(
   stage: ImportDiagnostic['stage'] = 'structure',
   disposition: ImportDisposition = 'blocked_structure', line?: number,
 ): ImportDiagnostic {
-  const severity = disposition === 'allow' ? 'info'
-    : ['eligible_quarantine_override', 'needs_rename_confirm'].includes(disposition) ? 'warning' : 'error';
+  const needsConfirmation = disposition === 'eligible_quarantine_override' || disposition === 'needs_rename_confirm';
+  let severity: ImportDiagnostic['severity'] = needsConfirmation ? 'warning' : 'error';
+  if (disposition === 'allow') severity = 'info';
   return { stage, ruleId, category, detail, fieldPath, severity, disposition, ...(line === undefined ? {} : { line }) };
 }
 
@@ -46,16 +53,23 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function* textFields(value: unknown, fieldPath = ''): Generator<TextField> {
+function* textFields(value: unknown, fieldPath = '', includeAssignments = false): Generator<TextField> {
   if (typeof value === 'string') yield { fieldPath, text: value };
   else if (Array.isArray(value)) {
-    for (const [index, child] of value.entries()) yield* textFields(child, `${fieldPath}[${index}]`);
-  } else if (isRecord(value)) {
-    for (const [key, child] of Object.entries(value)) {
-      // Key text is scanned too. Only known schema keys are returned in paths.
-      const path = KNOWN_KEYS.has(key) ? [fieldPath, key].filter(Boolean).join('.') : fieldPath || 'item';
-      yield { fieldPath: path, text: key };
-      yield* textFields(child, path);
+    for (const [index, child] of value.entries()) {
+      yield* textFields(child, `${fieldPath}[${index}]`, includeAssignments);
+    }
+  } else if (isRecord(value)) yield* objectTextFields(value, fieldPath, includeAssignments);
+}
+
+function* objectTextFields(value: Record<string, unknown>, fieldPath: string, includeAssignments: boolean): Generator<TextField> {
+  for (const [key, child] of Object.entries(value)) {
+    // Key text is scanned too. Only known schema keys are returned in paths.
+    const path = KNOWN_KEYS.has(key) ? [fieldPath, key].filter(Boolean).join('.') : fieldPath || 'item';
+    yield { fieldPath: path, text: key };
+    yield* textFields(child, path, includeAssignments);
+    if (includeAssignments && typeof child === 'string') {
+      yield { fieldPath: path, text: `${key}: ${child}` };
     }
   }
 }
@@ -70,7 +84,7 @@ export function lineAt(text: string, offset: number): number {
 }
 
 export function inspectImportCredentials(value: unknown): ImportDiagnostic | undefined {
-  for (const { fieldPath, text } of textFields(value)) {
+  for (const { fieldPath, text } of textFields(value, '', true)) {
     const match = credentialSpan(text.normalize('NFKC'));
     if (match) return diagnostic('plausible_credential', 'Credentials',
       'A possible credential is masked. Remove or redact it and preview the edited definition again.',
@@ -104,10 +118,10 @@ function policyDiagnostic({ description, offset }: { description: string; offset
 function inspectPolicyField(field: TextField): ImportDiagnostic[] {
   const text = field.text.normalize('NFKC');
   const results = ContentValidator.locateInjectionRules(text).map(match => policyDiagnostic(match, field));
-  const markup = ACTIVE_MARKUP.exec(text);
-  if (markup) results.push(diagnostic('active_markup', 'Content policy',
+  const markupOffset = Math.min(...ACTIVE_MARKUP.map(pattern => pattern.exec(text)?.index ?? Infinity));
+  if (Number.isFinite(markupOffset)) results.push(diagnostic('active_markup', 'Content policy',
     'Remove active HTML or an executable link before importing.', field.fieldPath,
-    'policy', 'blocked_structure', lineAt(text, markup.index)));
+    'policy', 'blocked_structure', lineAt(text, markupOffset)));
   const synthetic = SYNTHETIC_TOKEN.exec(text);
   if (synthetic) results.push(diagnostic('synthetic_token_reference', 'Content policy',
     'The text contains the reserved example-token placeholder.', field.fieldPath,

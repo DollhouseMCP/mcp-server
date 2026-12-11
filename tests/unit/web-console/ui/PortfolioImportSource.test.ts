@@ -4,6 +4,7 @@ import {
   chunkPortfolio, classifyPortfolioFile, importRequest, IMPORT_CHUNK_BYTES, IMPORT_FILE_BYTES,
   parsePortfolioBundle, readPortfolioFolder,
 } from '../../../../src/web-console/ui/portfolio-import-source.js';
+import { redactCredentialSource } from '../../../../src/web-console/ui/portfolio-import-secrets.js';
 import { parsePortfolioImport } from '../../../../src/web-console/modules/portfolio/PortfolioImportRequest.js';
 import { exportBundle } from '../../../helpers/web-console/portfolioImportClient.js';
 
@@ -125,6 +126,34 @@ describe('portfolio import sources', () => {
     expect(await repair.apply()).toMatchObject({ item: { content: '\nGITHUB_TOKEN=REDACTED\n' } });
   });
 
+  it('redacts a complete PEM private key, including every body line, before rescanning the file', async () => {
+    const result = await readPortfolioFolder([
+      local('skills/example.md', [
+        '---', 'name: Example', '---', 'Example text.',
+        '-----BEGIN ENCRYPTED PRIVATE KEY-----', 'c3ludGhldGlj', 'Zml4dHVyZQ==',
+        '-----END ENCRYPTED PRIVATE KEY-----', 'Keep this text.', '',
+      ].join('\r\n')),
+    ], yaml);
+    expect(result.items).toEqual([]);
+    expect(result.issues[0].diagnostics).toMatchObject([{ ruleId: 'plausible_credential', line: 5 }]);
+    const [repair] = result.issues[0].repairs!;
+    expect(await repair.apply()).toMatchObject({
+      item: { content: 'Example text.\r\nREDACTED\r\nKeep this text.\r\n' },
+    });
+  });
+
+  it.each(['', '\n-----END EC PRIVATE KEY-----', '\ntext -----END RSA PRIVATE KEY-----'])(
+    'blocks an unbounded PEM private key without offering an automatic repair (%#)', async footer => {
+      const raw = `---\nname: Example\n---\n-----BEGIN RSA PRIVATE KEY-----\nc3ludGhldGlj${footer}\n`;
+      expect(redactCredentialSource(raw)).toBeNull();
+      const result = await readPortfolioFolder([local('skills/example.md', raw)], yaml);
+      expect(result.items).toEqual([]);
+      expect(result.issues[0]).toMatchObject({
+        diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential' }], repairs: [],
+      });
+    },
+  );
+
   it('keeps legacy memory Markdown text as an entry and reports bad or oversized files', async () => {
     const text = jest.fn<() => Promise<string>>();
     const result = await readPortfolioFolder([
@@ -145,6 +174,35 @@ describe('portfolio import sources', () => {
 });
 
 describe('portfolio import chunks', () => {
+  it.each([
+    ['password', 'SuperSecret1234'],
+    ['api_key', 'live_9876543210abcdef'],
+  ])('keeps parsed export metadata with %s out of upload chunks', (key, value) => {
+    const bundle = exportBundle(1);
+    Object.assign(bundle.elements[0].metadata, { settings: { [key]: value } });
+    const { chunks, issues } = chunkPortfolio(parsePortfolioBundle(JSON.stringify(bundle)));
+    expect(chunks).toEqual([]);
+    expect(issues[0]).toMatchObject({
+      diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential', fieldPath: 'metadata' }],
+    });
+    expect(JSON.stringify(issues[0].diagnostics)).not.toContain(value);
+  });
+
+  it('keeps a parsed memory with an unbounded PEM blocked without offering a repair', () => {
+    const bundle = exportBundle(1);
+    Object.assign(bundle.elements[0], {
+      type: 'memories',
+      content: JSON.stringify({ entries: [{ content: '-----BEGIN PRIVATE KEY-----\nc3ludGhldGlj' }] }, null, 2),
+    });
+    bundle.counts_by_type.personas = 0;
+    bundle.counts_by_type.memories = 1;
+    const { chunks, issues } = chunkPortfolio(parsePortfolioBundle(JSON.stringify(bundle)));
+    expect(chunks).toEqual([]);
+    expect(issues[0]).toMatchObject({
+      diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential' }], repairs: [],
+    });
+  });
+
   it('keeps the relative path for a folder definition that cannot fit in a chunk', async () => {
     const path = 'agents/dense.json';
     const values = Array.from({ length: 56_000 }, () => 0);

@@ -16,8 +16,12 @@ export function importItemDigest(value: unknown): string {
 }
 
 function signedValue(binding: ImportAcknowledgment, expires: number, policy = IMPORT_POLICY_VERSION): string {
+  const rules = [...new Set(binding.ruleIds)].sort((a, b) => {
+    if (a === b) return 0;
+    return a < b ? -1 : 1;
+  });
   return JSON.stringify([policy, 'eligible_quarantine_override', binding.workspace, binding.userId,
-    binding.itemDigest, [...new Set(binding.ruleIds)].sort(), expires]);
+    binding.itemDigest, rules, expires]);
 }
 
 export class PortfolioImportAcknowledgments {

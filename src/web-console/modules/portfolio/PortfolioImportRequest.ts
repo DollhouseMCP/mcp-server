@@ -2,6 +2,7 @@ import { YAMLException } from 'js-yaml';
 import { diagnostic, isRecord, lineAt, type ImportDiagnostic } from './PortfolioImportDiagnostics.js';
 import { SecureYamlParser } from '../../../security/secureYamlParser.js';
 import { portfolioFilenameStem } from '../../../utils/portfolioName.js';
+import { unsafePortfolioYamlOffset } from '../../ui/yaml-safety.js';
 import type { ConsoleHandlerResult } from '../../platform/ConsolePlatformTypes.js';
 import {
   CONSOLE_PORTFOLIO_ELEMENT_TYPES,
@@ -117,8 +118,19 @@ function validExportElement(value: Record<string, unknown>): boolean {
     typeof value.validation_status === 'string' && ['valid', 'invalid', 'unknown'].includes(value.validation_status);
 }
 
-const EXPLICIT_MEMORY = /^---(?=\s|$)|^['"]?(?:entries|metadata)['"]?[ \t]*:|^[ \t]*[{][\s\S]{0,50}['"]?(?:entries|metadata)['"]?\s*:/mu;
-const UNSAFE_YAML = /(?:^|[\s:[{,])!(?:!|<|[a-z])[\w!:/.-]*|(?:^|[\s:[{,])[&*][\w-]+(?=[\s,\]}]|$)|(?:^|[\s{,])(?:__proto__|constructor|prototype|<<)['"]?\s*:/mu;
+const EXPLICIT_MEMORY = [
+  /^---(?=\s|$)/mu,
+  /^['"]?(?:entries|metadata)['"]?[ \t]*:/mu,
+  /^[ \t]*\{[\s\S]{0,50}['"]?(?:entries|metadata)['"]?\s*:/mu,
+];
+
+export function inspectUnsafeImportYaml(text: string): ImportDiagnostic | undefined {
+  const offset = unsafePortfolioYamlOffset(text);
+  if (offset === undefined) return undefined;
+  return diagnostic('unsafe_yaml', 'YAML safety',
+    'Remove YAML tags, anchors, aliases, merge keys, or reserved object keys before importing this definition.',
+    'content', 'structure', 'blocked_structure', lineAt(text, offset));
+}
 
 export function inspectImportStructure(item: ImportElement, portable: boolean): {
   issue?: ImportDiagnostic;
@@ -132,7 +144,7 @@ export function inspectImportStructure(item: ImportElement, portable: boolean): 
     return {};
   }
   const json = structuredJson(item.content);
-  if (!json && !EXPLICIT_MEMORY.test(item.content)) return {};
+  if (!json && !EXPLICIT_MEMORY.some(pattern => pattern.test(item.content))) return {};
   return inspectMemoryYaml(item.content, portable, json);
 }
 
@@ -147,10 +159,8 @@ function structuredJson(text: string): boolean {
 }
 
 function inspectMemoryYaml(text: string, portable: boolean, json: boolean): { issue?: ImportDiagnostic; data?: Record<string, unknown> } {
-  const unsafe = json ? undefined : UNSAFE_YAML.exec(text);
-  if (unsafe) return { issue: diagnostic('unsafe_yaml', 'YAML safety',
-    'Remove YAML tags, anchors, aliases, merge keys, or reserved object keys before importing this definition.',
-    'content', 'structure', 'blocked_structure', lineAt(text, unsafe.index)) };
+  const unsafe = json ? undefined : inspectUnsafeImportYaml(text);
+  if (unsafe) return { issue: unsafe };
   try {
     const data = SecureYamlParser.parseRawYaml(text, {
       maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'structure-only',
