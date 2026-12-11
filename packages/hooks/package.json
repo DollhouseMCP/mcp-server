@@ -20,7 +20,7 @@
   "bin": {
     "dollhouse-hooks": "./dist/cli.js"
   },
-  "files": ["dist", "LICENSE"],
+  "files": ["dist", "LICENSE", "LICENSE-ADDITIONAL-TERMS.md"],
   "dependencies": {},
   "publishConfig": {
     "access": "public"

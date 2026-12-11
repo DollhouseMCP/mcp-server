@@ -470,6 +470,7 @@ jobs:
           tar -xzf "$TARBALL" -C "$PACK_DIR/unpacked"
           PACKAGE="$PACK_DIR/unpacked/package"
           cmp ../../LICENSE "$PACKAGE/LICENSE"
+          cmp ../../LICENSE-ADDITIONAL-TERMS.md "$PACKAGE/LICENSE-ADDITIONAL-TERMS.md"
           cmp README.md "$PACKAGE/README.md"
           test -x "$PACKAGE/dist/cli.js"
           test "$(head -n 1 "$PACKAGE/dist/cli.js")" = '#!/usr/bin/env node'
@@ -485,6 +486,13 @@ jobs:
           grep -q '^AI coding tool' <<< "$STATUS_OUTPUT"
           test "$(npm exec --yes --package="$TARBALL" -- dollhouse-hooks --version)" = "$VERSION"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Dry run hooks package
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run == true && steps.hooks_pack.outcome == 'success'
+        shell: bash
+        env:
+          TARBALL: ${{ steps.hooks_pack.outputs.tarball }}
+        run: npm publish "$TARBALL" --dry-run --access public --tag latest
 
       - name: Publish hooks package with provenance
         if: >-

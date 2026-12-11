@@ -728,13 +728,13 @@ describe('GitHub Workflow Validation', () => {
       });
     });
 
-    it('should publish only the verified hooks tarball after confirmed registry absence', () => {
+    it('should use the verified hooks tarball for dry runs and publish only after confirmed registry absence', () => {
       const { steps } = workflow.jobs['publish-hooks'];
       const lookup = steps.find(step => step.id === 'hooks_version');
       const pack = steps.find(step => step.id === 'hooks_pack');
       const publishSteps = steps.filter(step => /\bnpm publish\b/.test(step.run ?? ''));
-      expect(publishSteps).toHaveLength(1);
-      const [publish] = publishSteps;
+      expect(publishSteps).toHaveLength(2);
+      const [dryRun, publish] = publishSteps;
       expect(lookup?.run).toContain('npm view "@dollhousemcp/hooks@$VERSION" version --json');
       expect(lookup?.run).toContain('.error.code == "E404"');
       expect(lookup?.run).toContain('needs_publish=true');
@@ -742,9 +742,17 @@ describe('GitHub Workflow Validation', () => {
       expect(lookup?.run).toMatch(/after 3 attempts\."\s+exit 1/);
       expect(pack?.if).toBe("steps.hooks_version.outputs.needs_publish == 'true' || inputs.dry_run == true");
       expect(pack?.run).toContain('npm pack');
+      expect(pack?.run).toContain('cmp ../../LICENSE "$PACKAGE/LICENSE"');
+      expect(pack?.run).toContain('cmp ../../LICENSE-ADDITIONAL-TERMS.md "$PACKAGE/LICENSE-ADDITIONAL-TERMS.md"');
       expect(pack?.run).toContain('npm exec --yes --package="$TARBALL" -- dollhouse-hooks --help');
       expect(pack?.run).toContain('npm exec --yes --package="$TARBALL" -- dollhouse-hooks status');
       expect(pack?.run).toContain('npm exec --yes --package="$TARBALL" -- dollhouse-hooks --version');
+      expect(dryRun.if).toBe(
+        "github.event_name == 'workflow_dispatch' && inputs.dry_run == true && steps.hooks_pack.outcome == 'success'"
+      );
+      expect(dryRun.env).toEqual({ TARBALL: '${{ steps.hooks_pack.outputs.tarball }}' });
+      expect(dryRun.run).toBe('npm publish "$TARBALL" --dry-run --access public --tag latest');
+      expect(steps.indexOf(dryRun)).toBeGreaterThan(steps.findIndex(step => step.id === 'hooks_pack'));
       expect(publish.if).toContain("steps.hooks_version.outputs.needs_publish == 'true'");
       expect(publish.if).toContain("steps.hooks_pack.outcome == 'success'");
       expect(publish.if).toContain("github.event_name == 'release' || github.event.inputs.dry_run == 'false'");

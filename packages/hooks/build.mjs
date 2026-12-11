@@ -19,6 +19,7 @@ for (const asset of readdirSync(source).filter(name => runtimeScript.test(name))
   copyFileSync(join(source, asset), join(scripts, asset));
 }
 copyFileSync(join(root, 'LICENSE'), join(workspace, 'LICENSE'));
+copyFileSync(join(root, 'LICENSE-ADDITIONAL-TERMS.md'), join(workspace, 'LICENSE-ADDITIONAL-TERMS.md'));
 const entry = join(dist, 'cli.js');
 writeFileSync(entry, `#!/usr/bin/env node
 import { readFileSync } from 'node:fs';
