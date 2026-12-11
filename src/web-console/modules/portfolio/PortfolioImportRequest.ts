@@ -132,10 +132,13 @@ export function inspectUnsafeImportYaml(text: string): ImportDiagnostic | undefi
     'content', 'structure', 'blocked_structure', lineAt(text, offset));
 }
 
-export function inspectImportStructure(item: ImportElement, portable: boolean): {
+interface ImportStructure {
   issue?: ImportDiagnostic;
   data?: Record<string, unknown>;
-} {
+  keepRawContent?: boolean;
+}
+
+export function inspectImportStructure(item: ImportElement, portable: boolean): ImportStructure {
   if (item.type !== 'memories') {
     if (!portable && /^---[ \t]*\r?\n/u.test(item.content.trimStart())) {
       return { issue: diagnostic('invalid_frontmatter', 'Frontmatter',
@@ -143,35 +146,59 @@ export function inspectImportStructure(item: ImportElement, portable: boolean): 
     }
     return {};
   }
-  const json = structuredJson(item.content);
-  if (!json && !EXPLICIT_MEMORY.some(pattern => pattern.test(item.content))) return {};
-  return inspectMemoryYaml(item.content, portable, json);
+  return inspectMemoryYaml(item.content, portable);
 }
 
-function structuredJson(text: string): boolean {
-  if (!text.trimStart().startsWith('{')) return false;
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  if (!text.startsWith('{')) return undefined;
   try {
-    const json: unknown = JSON.parse(text);
-    return isRecord(json) && (Object.hasOwn(json, 'metadata') || Object.hasOwn(json, 'entries'));
+    const data: unknown = JSON.parse(text);
+    return isRecord(data) ? data : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-function inspectMemoryYaml(text: string, portable: boolean, json: boolean): { issue?: ImportDiagnostic; data?: Record<string, unknown> } {
+function hasMemoryFields(data: Record<string, unknown> | undefined): boolean {
+  return data !== undefined && (Object.hasOwn(data, 'entries') || Object.hasOwn(data, 'metadata'));
+}
+
+function inspectMemoryYaml(text: string, portable: boolean): ImportStructure {
+  const source = text.trim();
+  const json = parseJsonObject(source);
+  const explicit = hasMemoryFields(json) || EXPLICIT_MEMORY.some(pattern => pattern.test(text));
   const unsafe = json ? undefined : inspectUnsafeImportYaml(text);
-  if (unsafe) return { issue: unsafe };
+  if (explicit && unsafe) return { issue: unsafe };
+  // Match the loader's bounded parse even when the text lacks an explicit YAML marker.
+  let data;
   try {
-    const data = SecureYamlParser.parseRawYaml(text, {
+    data = SecureYamlParser.parseRawYaml(source, {
       maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'structure-only',
     });
-    if (hasReservedYamlKey(data)) {
-      return { issue: diagnostic('unsafe_yaml', 'YAML safety', 'Remove reserved object and merge keys from the definition.', 'content') };
-    }
-    return checkMemoryFields(data, portable);
   } catch (error) {
-    return { issue: yamlDiagnostic(error) };
+    if (!explicit) return {};
+    const lineOffset = lineAt(text, text.length - text.trimStart().length) - 1;
+    return { issue: yamlDiagnostic(error, lineOffset) };
   }
+  return inspectParsedMemory(data, explicit || hasMemoryFields(data), portable, unsafe);
+}
+
+function inspectParsedMemory(data: Record<string, unknown>, structured: boolean, portable: boolean,
+  unsafe: ImportDiagnostic | undefined): ImportStructure {
+  const decoded = structured ? data : retainedMemoryRootFields(data);
+  if (!decoded) return {};
+  if (unsafe) return { issue: unsafe };
+  if (hasReservedYamlKey(decoded)) {
+    return { issue: diagnostic('unsafe_yaml', 'YAML safety', 'Remove reserved object and merge keys from the definition.', 'content') };
+  }
+  return structured ? checkMemoryFields(decoded, portable) : { data: decoded, keepRawContent: true };
+}
+
+function retainedMemoryRootFields(data: Record<string, unknown>): Record<string, unknown> | undefined {
+  // The loader retains these root fields alongside the plain text entry.
+  const { instructions, extensions } = data;
+  const text = typeof instructions === 'string' ? instructions : undefined;
+  return text === undefined && extensions === undefined ? undefined : { instructions: text, extensions };
 }
 
 const RESERVED_YAML_KEYS = new Set(['__proto__', 'constructor', 'prototype', '<<']);
@@ -194,10 +221,10 @@ function validMemoryFields(data: Record<string, unknown>, portable: boolean): bo
     (!hasMetadata || isRecord(data.metadata));
 }
 
-function yamlDiagnostic(error: unknown): ImportDiagnostic {
+function yamlDiagnostic(error: unknown, lineOffset: number): ImportDiagnostic {
   if (error instanceof YAMLException) {
     return diagnostic('yaml_syntax', 'YAML syntax', yamlSyntaxDetail(error.reason), 'content',
-      'structure', 'blocked_structure', error.mark?.line === undefined ? undefined : error.mark.line + 1);
+      'structure', 'blocked_structure', error.mark?.line === undefined ? undefined : error.mark.line + 1 + lineOffset);
   }
   return diagnostic('unsafe_yaml', 'YAML safety',
     'Use a bounded YAML mapping with plain keys and values. Check hidden characters and nested definitions.', 'content');

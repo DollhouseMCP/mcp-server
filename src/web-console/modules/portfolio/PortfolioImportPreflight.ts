@@ -20,9 +20,9 @@ export function preflightImport(element: ImportElement, portable: boolean, rawNo
 }
 
 function structuredFindings(element: ImportElement, portable: boolean): ImportDiagnostic[] {
-  const { data, issue } = inspectImportStructure(element, portable);
+  const { data, issue, keepRawContent } = inspectImportStructure(element, portable);
   if (issue) return [issue];
-  const authored = data ? { ...element, content: undefined } : element;
+  const authored = data && !keepRawContent ? { ...element, content: undefined } : element;
   const decodedBlock = data && (inspectImportCredentials(data) ?? inspectImportUnicode(data));
   if (decodedBlock) return [decodedBlock];
   const description = missingDescription(element.metadata) ?? missingNestedDescription(data);

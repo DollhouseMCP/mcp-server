@@ -500,7 +500,7 @@ test('real portfolio import previews unchecked consent, repairs source, and comm
   const editor = review.getByRole('textbox', { name: 'Edit definition JSON' });
   await expect(editor).toHaveValue(/GITHUB_TOKEN/u);
   const edited = JSON.parse(await editor.inputValue());
-  edited.content = String.raw`{"entries":[{"content":"password=\u0053yntheticFixture1234"}]}`;
+  edited.content = String.raw`{"entries":[{"content":"Example note","metadata":{"api\u005fkey":"SyntheticFixture1234"}}]}`;
   let uploadAttempted = false;
   page.on('request', request => {
     if (request.method() === 'POST' && new URL(request.url()).pathname.includes('/portfolio/import/quarantine/')) {

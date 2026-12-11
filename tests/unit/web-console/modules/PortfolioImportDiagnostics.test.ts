@@ -108,6 +108,24 @@ describe('hosted import diagnostics and consent', () => {
     expect(JSON.stringify(preview)).not.toContain(value);
   });
 
+  it.each([
+    [String.raw`  entries:
+    - content: "api\u005fkey=SyntheticFixture1234"`, 'entries[0].content'],
+    [String.raw`instructions: "api\u005fkey=SyntheticFixture1234"`, 'instructions'],
+  ])('blocks credentials in decoded memory fields (%#)', async (content, fieldPath) => {
+    const { run, store } = fixture();
+    const item = definition(content);
+    for (const mode of ['dry_run', 'commit'] as const) {
+      const result = (await run([item], mode)).items[0];
+      expect(result).toMatchObject({
+        outcome: 'invalid',
+        diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential', fieldPath }],
+      });
+      expect(result).not.toHaveProperty('acknowledgment');
+    }
+    expect((await store.listByUser(OWNER)).items).toEqual([]);
+  });
+
   it('binds expiry, exact rules, subject, workspace, content digest, and policy version', () => {
     const signer = new HmacConsoleOpaqueValueService(Buffer.alloc(32, 40));
     const acknowledgments = new PortfolioImportAcknowledgments(signer);
