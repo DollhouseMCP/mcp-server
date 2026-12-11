@@ -2285,7 +2285,11 @@ describe('PostgresConsoleFactorStore', () => {
 
     await expect(store.consumeBackupCode(USER_ID, factorRow().factorId, hash(11), FIVE_MINUTES)).resolves.toBe(true);
     expect(chain.set).toHaveBeenCalledWith({ usedAt: FIVE_MINUTES });
-    expect(chain.where).toHaveBeenCalledWith(expect.anything());
+    const { sql, params } = new PgDialect().sqlToQuery(chain.where.mock.calls[0][0] as SQL);
+    expect(sql).toContain('"account_factor_backup_codes"."used_at" is null');
+    expect(sql).toContain('"account_factors"."enrolled_at" <= ');
+    expect(params.filter(param => param === FIVE_MINUTES.toISOString())).toHaveLength(2);
+    expect(params.some(param => param instanceof Date)).toBe(false);
 
     transaction.update = jest.fn(() => returningChain([]));
     await expect(store.consumeBackupCode(USER_ID, factorRow().factorId, hash(11), FIVE_MINUTES)).resolves.toBe(false);

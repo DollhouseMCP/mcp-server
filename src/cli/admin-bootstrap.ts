@@ -33,6 +33,7 @@ import { createHash } from 'node:crypto';
 import { env } from '../config/env.js';
 import { openCliAuthStorage, type CliAuthStorageHandle } from './cliAuthStorage.js';
 import { recordBootstrapCompleted } from '../auth/embedded-as/bootstrapAdmin.js';
+import { resolveTotpSite } from '../auth/embedded-as/totp/totpSite.js';
 import { requireAdminDatabaseUrl } from './adminDatabase.js';
 
 interface BootstrapOptions {
@@ -287,6 +288,10 @@ async function main(): Promise<void> {
       ? `Admin role is set now; ${adminSub} has admin the moment they log in (login only establishes their credential).\n`
       : `When this user authenticates, they will be granted admin role.\n`),
   );
+  if (handle.db) {
+    const { issuer } = resolveTotpSite(env.DOLLHOUSE_PUBLIC_BASE_URL, env.DOLLHOUSE_AUTH_ISSUER);
+    process.stdout.write(`Enroll your console authenticator after signing in. Look for the issuer "${issuer}".\n`);
+  }
   await handle.close();
 }
 

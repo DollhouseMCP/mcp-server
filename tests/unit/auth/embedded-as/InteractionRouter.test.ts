@@ -128,6 +128,7 @@ async function startHarness(
 ): Promise<HarnessResult> {
   const app = express();
   app.disable('x-powered-by');
+  app.use(securityHeaders());
   const router = createInteractionRouter({
     provider: providerOverride ?? fakeProvider({ details }),
     methods,
@@ -150,6 +151,7 @@ function adminDeps(overrides: {
   proofOk?: boolean;
   proofMethod?: 'totp' | 'backup';
   rateLimitStore?: InMemoryRateLimitStore;
+  siteHost?: string;
 } = {}): AdminStepUpInteractionDeps {
   const totpService = {
     hasActiveFactor: async () => overrides.hasFactor ?? true,
@@ -166,6 +168,7 @@ function adminDeps(overrides: {
       authzVersion: 1,
     }]),
     rateLimitStore: overrides.rateLimitStore,
+    siteHost: overrides.siteHost,
   };
 }
 
@@ -664,7 +667,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
         displayName: 'Trivial',
         identity: { sub: 'local_admin', emailVerified: true },
       });
-      const h = await startHarness([method], storage, adminDetails, adminDeps());
+      const h = await startHarness([method], storage, adminDetails, adminDeps({ siteHost: 'mcp.dollhousemcp.com' }));
       try {
         const getRes = await fetch(`${h.url}/interaction/${adminDetails.uid}`);
         const firstCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(await getRes.text())![1];
@@ -675,6 +678,10 @@ describe('InteractionRouter — multi-method dispatch', () => {
         });
         const proofPage = await primaryPost.text();
         expect(proofPage).toContain('Administrative verification');
+        expect(proofPage).toContain('Sign-in verification for <strong>mcp.dollhousemcp.com</strong>');
+        const policy = primaryPost.headers.get('content-security-policy');
+        expect(policy).toContain("script-src 'none'");
+        expect(policy).not.toContain("'unsafe-inline'");
         const proofCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(proofPage)![1];
 
         const proofPost = await fetch(`${h.url}/interaction/${adminDetails.uid}`, {
@@ -703,7 +710,10 @@ describe('InteractionRouter — multi-method dispatch', () => {
         displayName: 'Trivial',
         identity: { sub: 'local_admin', emailVerified: true },
       });
-      const h = await startHarness([method], storage, adminDetails, adminDeps({ proofOk: false }));
+      const h = await startHarness([method], storage, adminDetails, adminDeps({
+        proofOk: false,
+        siteHost: 'example&"><script>',
+      }));
       try {
         const getRes = await fetch(`${h.url}/interaction/${adminDetails.uid}`);
         const firstCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(await getRes.text())![1];
@@ -712,7 +722,11 @@ describe('InteractionRouter — multi-method dispatch', () => {
           headers: { 'content-type': FORM_CONTENT_TYPE },
           body: new URLSearchParams({ csrf_token: firstCsrf }),
         });
-        const proofCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(await primaryPost.text())![1];
+        const proofPage = await primaryPost.text();
+        const escapedHost = '<strong>example&amp;&quot;&gt;&lt;script&gt;</strong>';
+        expect(proofPage).toContain(escapedHost);
+        expect(proofPage).not.toContain('<script>');
+        const proofCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(proofPage)![1];
 
         const failedProof = await fetch(`${h.url}/interaction/${adminDetails.uid}`, {
           method: 'POST',
@@ -721,7 +735,9 @@ describe('InteractionRouter — multi-method dispatch', () => {
         });
 
         expect(failedProof.status).toBe(200);
-        expect(await failedProof.text()).toContain('Invalid authentication code.');
+        const retryPage = await failedProof.text();
+        expect(retryPage).toContain('Invalid authentication code.');
+        expect(retryPage).toContain(escapedHost);
         await expect(storage.genericGet(ADMIN_STEP_UP_CLAIMS_MODEL, 'grant-for-test')).resolves.toBeNull();
       } finally {
         await h.close();

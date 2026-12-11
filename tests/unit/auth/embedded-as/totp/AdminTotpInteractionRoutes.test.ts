@@ -13,6 +13,8 @@ import { InMemoryRateLimitStore } from '../../../../../src/auth/embedded-as/stor
 import { AeadSecretEncryptionService } from '../../../../../src/web-console/security/SecretEncryption.js';
 import { InMemoryConsoleIdentityResolver } from '../../../../../src/web-console/identity/InMemoryConsoleIdentityResolver.js';
 import { InMemoryConsoleFactorStore } from '../../../../../src/web-console/stores/InMemoryConsoleFactorStore.js';
+import { securityHeaders } from '../../../../../src/auth/embedded-as/securityHeaders.js';
+import { DEFAULT_TOTP_ISSUER, resolveTotpSite } from '../../../../../src/auth/embedded-as/totp/totpSite.js';
 
 const ENROLL_ROUTE_WITH_LABEL = '/auth/totp/enroll?label=Admin%20Console';
 const ENROLL_CONFIRM_ROUTE = '/auth/totp/enroll/confirm';
@@ -24,7 +26,12 @@ const AUTH_SUB = 'local_admin';
 const OTHER_AUTH_SUB = 'local_other';
 const NOW = new Date('2026-05-27T12:00:00.000Z');
 
-function buildFixture(options: { disabled?: boolean; unauthenticated?: boolean; rateLimitStore?: InMemoryRateLimitStore } = {}) {
+function buildFixture(options: {
+  disabled?: boolean;
+  unauthenticated?: boolean;
+  rateLimitStore?: InMemoryRateLimitStore;
+  issuer?: string;
+} = {}) {
   const storage = new InMemoryAuthStorageLayer();
   const factors = new InMemoryConsoleFactorStore();
   let currentSub: string | null = options.unauthenticated ? null : AUTH_SUB;
@@ -38,9 +45,11 @@ function buildFixture(options: { disabled?: boolean; unauthenticated?: boolean; 
     now: () => NOW,
   });
   const app = express();
+  app.use(securityHeaders());
   mountAdminTotpInteractionRoutes(app, {
     storage,
     totpService: service,
+    issuer: options.issuer,
     identityResolver: new InMemoryConsoleIdentityResolver([{
       sub: AUTH_SUB,
       userId: USER_ID,
@@ -78,7 +87,20 @@ describe('AdminTotpInteractionRoutes', () => {
     const response = await request(app).get('/auth/totp/enroll?label=Admin%E2%80%8B%20Console');
 
     expect(response.status).toBe(200);
-    expect(beginEnrollment).toHaveBeenCalledWith(USER_ID, 'Admin Console');
+    expect(beginEnrollment).toHaveBeenCalledWith(USER_ID, 'Admin Console', DEFAULT_TOTP_ISSUER);
+  });
+
+  it('shows the matching issuer beside the QR code and manual setup key', async () => {
+    const site = resolveTotpSite('https://testing&beta.example');
+    const { app } = buildFixture({ issuer: site.issuer });
+
+    const response = await request(app).get(ENROLL_ROUTE_WITH_LABEL).expect(200);
+    expect(response.text).toContain('<strong>DollhouseMCP (testing&amp;beta.example)</strong>');
+    expect(response.text).toContain('issuer=DollhouseMCP%20(testing%26beta.example)');
+    expect(response.text).toContain('aria-label="Authenticator QR code"');
+    expect(response.text).toMatch(/<code>[A-Z2-7]+<\/code>/);
+    expect(response.headers['content-security-policy']).toContain("script-src 'none'");
+    expect(response.headers['content-security-policy']).not.toContain("'unsafe-inline'");
   });
 
   it('enrollment confirm creates an active factor and one-time backup codes', async () => {

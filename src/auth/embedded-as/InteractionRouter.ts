@@ -39,6 +39,7 @@ import type {
 } from './IAuthMethod.js';
 import type { IAuthStorageLayer } from './storage/IAuthStorageLayer.js';
 import type { AdminTotpService } from './totp/AdminTotpService.js';
+import { DEFAULT_TOTP_ISSUER } from './totp/totpSite.js';
 import type { IConsoleIdentityResolver } from '../../web-console/identity/IConsoleIdentityResolver.js';
 import type { IRateLimitStore } from './storage/IRateLimitStore.js';
 import {
@@ -161,6 +162,7 @@ export interface InteractionRouterDeps {
 export interface AdminStepUpInteractionDeps {
   totpService: Pick<AdminTotpService, 'hasActiveFactor' | 'prove'>;
   identityResolver: IConsoleIdentityResolver;
+  siteHost?: string;
   rateLimitStore?: IRateLimitStore;
   now?: () => Date;
 }
@@ -727,7 +729,7 @@ export async function beginAdminStepUpProof(
     { accountId: identity.sub, userId: principal.userId },
     ADMIN_STEP_UP_TTL_SECONDS,
   );
-  await renderAdminProofStep(req, res, storage, details.uid, null);
+  await renderAdminProofStep(res, storage, details.uid, adminStepUp.siteHost, null);
 }
 
 async function completeAdminStepUpProof(
@@ -753,7 +755,7 @@ async function completeAdminStepUpProof(
   if (!proof.ok) {
     await noteAdminTotpFailure(adminStepUp.rateLimitStore, ADMIN_TOTP_PROOF_SCOPE, rateSubject);
     await recordAdminProofFailure(storage, pending.accountId, 'invalid_totp_code');
-    await renderAdminProofStep(req, res, storage, details.uid, 'Invalid authentication code.');
+    await renderAdminProofStep(res, storage, details.uid, adminStepUp.siteHost, 'Invalid authentication code.');
     return;
   }
   await resetAdminTotpRateLimit(adminStepUp.rateLimitStore, ADMIN_TOTP_PROOF_SCOPE, rateSubject);
@@ -779,16 +781,17 @@ async function completeAdminStepUpProof(
 }
 
 async function renderAdminProofStep(
-  _req: Request,
   res: Response,
   storage: IAuthStorageLayer,
   interactionId: string,
+  siteHost: string | undefined,
   error: string | null,
 ): Promise<void> {
   const csrfToken = randomBytes(32).toString('base64url');
   await storage.genericSet(CSRF_MODEL, interactionId, { token: csrfToken }, CSRF_TTL_SECONDS);
   const errorHtml = error ? `<p role="alert">${escapeHtmlText(error)}</p>` : '';
   const body = `<h1>Administrative verification</h1>
+<p>Sign-in verification for <strong>${escapeHtmlText(siteHost ?? DEFAULT_TOTP_ISSUER)}</strong></p>
 ${errorHtml}
 <form method="post" action="/interaction/${encodeURIComponent(interactionId)}">
 <label for="code">Authentication code</label>
