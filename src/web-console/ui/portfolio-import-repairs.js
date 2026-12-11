@@ -1,3 +1,5 @@
+import { readMemoryImportData } from './portfolio-import-source.js';
+
 function updateFields(value, from, to) {
   if (typeof value === 'string') return value.replaceAll(from, to);
   if (Array.isArray(value)) return value.map(child => updateFields(child, from, to));
@@ -14,20 +16,19 @@ function replaceConfusable(item, { codePoint, text }) {
 }
 
 function patchMemory(item, patch) {
-  if (item.type !== 'memories') return item;
-  let parsed;
-  try {
-    parsed = JSON.parse(item.content);
-  } catch {
-    return item;
-  }
+  const parsed = readMemoryImportData(item);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return item;
-  return { ...item, content: JSON.stringify(patch(parsed)) };
+  if (!Object.hasOwn(parsed, 'metadata') && !Object.hasOwn(parsed, 'entries')) return item;
+  const updated = patch(parsed);
+  return updated === parsed ? item : { ...item, content: JSON.stringify(updated) };
 }
 
 function withDescription(item, description) {
   const updated = { ...item, metadata: { ...item.metadata, description } };
-  return patchMemory(updated, definition => ({ ...definition, metadata: { ...definition.metadata, description } }));
+  return patchMemory(updated, definition => {
+    if (!Object.hasOwn(definition, 'metadata')) return definition;
+    return { ...definition, metadata: { ...definition.metadata, description } };
+  });
 }
 
 export function repairsForFinding(finding) {

@@ -4,6 +4,7 @@ import yaml from 'js-yaml';
 import { init as initPortfolio } from '../../../../src/web-console/ui/portfolio.js';
 import { init as initBilling } from '../../../../src/web-console/ui/billing.js';
 import { loadConsoleMetadata } from '../../../../src/web-console/ui/console-meta.js';
+import { repairsForFinding } from '../../../../src/web-console/ui/portfolio-import-repairs.js';
 import { exportBundle, importReport } from '../../../helpers/web-console/portfolioImportClient.js';
 
 const PATH = '/api/v1/me/portfolio/import';
@@ -89,6 +90,39 @@ describe('PortfolioImportUi', () => {
     fireChange(input);
   }
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+
+  it('repairs a nested description in YAML memory content', () => {
+    const definition = {
+      type: 'memories', metadata: {}, content: 'metadata:\n  description: ""\nentries:\n  - content: Example note',
+    };
+    const [repair] = repairsForFinding({ definition, diagnostics: [{ ruleId: 'missing_description' }] });
+    const edited = repair.replace!(definition, 'Example description');
+    expect(edited.metadata.description).toBe('Example description');
+    expect(JSON.parse(edited.content)).toEqual({
+      metadata: { description: 'Example description' }, entries: [{ content: 'Example note' }],
+    });
+  });
+
+  it('keeps flat YAML configuration when only the outer description needs repair', () => {
+    const content = 'name: Example memory\nentries:\n  - content: Example note';
+    const definition = { type: 'memories', metadata: { description: '' }, content };
+    const [repair] = repairsForFinding({ definition, diagnostics: [{ ruleId: 'missing_description' }] });
+    expect(repair.replace!(definition, 'Example description')).toMatchObject({
+      content, metadata: { description: 'Example description' },
+    });
+  });
+
+  it('repairs an escaped Unicode character in YAML memory content', () => {
+    const definition = {
+      type: 'memories', metadata: {}, content: String.raw`entries:
+  - content: "\u0391lpha"`,
+    };
+    const [repair] = repairsForFinding({
+      definition, diagnostics: [{ ruleId: 'unicode_confusable', detail: 'Example', replacement: { codePoint: 0x0391, text: 'A' } }],
+    });
+    const edited = repair.replace!(definition, 'A');
+    expect(JSON.parse(edited.content)).toEqual({ entries: [{ content: 'Alpha' }] });
+  });
 
   it('hides both entry points when the Console manifest omits the route', async () => {
     const { importCalls } = routeFixture(false, () => Response.json(importReport(1)));

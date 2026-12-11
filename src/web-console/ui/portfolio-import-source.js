@@ -354,7 +354,7 @@ function bundleLocations(text, items) {
   return locations;
 }
 
-function memoryData(item) {
+export function readMemoryImportData(item) {
   if (item?.type !== 'memories' || typeof item.content !== 'string') return null;
   try {
     const parsed = JSON.parse(item.content);
@@ -371,12 +371,12 @@ function memoryData(item) {
 }
 
 export function credentialInImportItem(item) {
-  const data = memoryData(item);
+  const data = readMemoryImportData(item);
   return credentialInValue(data) ?? credentialInValue(item);
 }
 
 function redactedItem(item) {
-  const data = memoryData(item);
+  const data = readMemoryImportData(item);
   if (!credentialInValue(data)) return redactCredentialValue(item);
   const redacted = redactCredentialValue(data);
   return redacted === data ? item : { ...item, content: JSON.stringify(redacted) };
