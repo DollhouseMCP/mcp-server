@@ -5,10 +5,10 @@ import type { IAuthStorageLayer } from '../storage/IAuthStorageLayer.js';
 import type { ISecretEncryptionService } from '../../../web-console/security/SecretEncryption.js';
 import type { IConsoleFactorStore } from '../../../web-console/stores/IConsoleFactorStore.js';
 import { SecurityMonitor } from '../../../security/securityMonitor.js';
+import { DEFAULT_TOTP_ISSUER } from './totpSite.js';
 
 const ENROLLMENT_MODEL = 'ConsoleTotpEnrollment';
 const ENROLLMENT_TTL_SECONDS = 10 * 60;
-const TOTP_ISSUER = 'DollhouseMCP';
 const TOTP_ALGORITHM = 'SHA1';
 const TOTP_DIGITS = 6;
 const TOTP_PERIOD_SECONDS = 30;
@@ -20,7 +20,7 @@ const BACKUP_CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const LABEL_PATTERN = /^[A-Za-z0-9 ._@-]{1,64}$/;
 
 export const ADMIN_TOTP_PARAMETERS = {
-  issuer: TOTP_ISSUER,
+  issuer: DEFAULT_TOTP_ISSUER,
   algorithm: TOTP_ALGORITHM,
   digits: TOTP_DIGITS,
   periodSeconds: TOTP_PERIOD_SECONDS,
@@ -95,7 +95,7 @@ export class AdminTotpService {
     this.randomUuid = options.randomUuid ?? randomUUID;
   }
 
-  async beginEnrollment(userId: string, label: string): Promise<BeginTotpEnrollmentResult> {
+  async beginEnrollment(userId: string, label: string, issuer = DEFAULT_TOTP_ISSUER): Promise<BeginTotpEnrollmentResult> {
     const safeLabel = validateLabel(label);
     const status = await this.factorStore.getTotpStatus(userId);
     if (status.enrolled) {
@@ -119,7 +119,7 @@ export class AdminTotpService {
     return {
       pendingId,
       secretBase32: secret.base32,
-      otpauthUri: buildTotpUri(secret, safeLabel),
+      otpauthUri: buildTotpUri(secret, safeLabel, issuer),
       expiresAt,
     };
   }
@@ -280,9 +280,9 @@ function isPendingEnrollment(raw: unknown): raw is PendingEnrollment {
     && typeof value.expiresAt === 'string';
 }
 
-function buildTotpUri(secret: Secret, label: string): string {
+function buildTotpUri(secret: Secret, label: string, issuer: string): string {
   return new TOTP({
-    issuer: TOTP_ISSUER,
+    issuer,
     label,
     algorithm: TOTP_ALGORITHM,
     digits: TOTP_DIGITS,
@@ -295,7 +295,7 @@ function verifyTotpCode(secretBase32: string, label: string, code: string, at: D
   const token = code.replaceAll(/\s/g, '');
   if (!token) return false;
   const totp = new TOTP({
-    issuer: TOTP_ISSUER,
+    issuer: DEFAULT_TOTP_ISSUER,
     label,
     algorithm: TOTP_ALGORITHM,
     digits: TOTP_DIGITS,

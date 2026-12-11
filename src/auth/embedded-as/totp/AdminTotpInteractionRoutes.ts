@@ -8,7 +8,8 @@ import type { IConsoleIdentityResolver } from '../../../web-console/identity/ICo
 import type { IAuthStorageLayer } from '../storage/IAuthStorageLayer.js';
 import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
 import type { IRateLimitStore } from '../storage/IRateLimitStore.js';
-import { AdminTotpError, type AdminTotpService } from './AdminTotpService.js';
+import { AdminTotpError, type AdminTotpService, type BeginTotpEnrollmentResult } from './AdminTotpService.js';
+import { DEFAULT_TOTP_ISSUER } from './totpSite.js';
 import {
   adminTotpRateLimitSubject,
   checkAdminTotpRateLimit,
@@ -31,6 +32,7 @@ const HTML_ESCAPE_REPLACEMENTS: Readonly<Record<string, string>> = Object.freeze
 export interface AdminTotpInteractionRouteDeps {
   storage: IAuthStorageLayer;
   totpService: Pick<AdminTotpService, 'beginEnrollment' | 'confirmEnrollment' | 'disableWithProof'>;
+  issuer?: string;
   identityResolver: IConsoleIdentityResolver;
   rateLimitStore?: IRateLimitStore;
   ensureInitialized: () => Promise<{ provider: TotpSessionProvider }>;
@@ -52,7 +54,8 @@ export function mountAdminTotpInteractionRoutes(router: Router, deps: AdminTotpI
       const rawLabel = typeof req.query.label === 'string' ? req.query.label : 'DollhouseMCP Admin';
       const label = UnicodeValidator.normalize(rawLabel).normalizedContent;
       try {
-        const enrollment = await deps.totpService.beginEnrollment(principal.userId, label);
+        const issuer = deps.issuer ?? DEFAULT_TOTP_ISSUER;
+        const enrollment = await deps.totpService.beginEnrollment(principal.userId, label, issuer);
         const csrf = await issueRouteCsrf(deps.storage, enrollment.pendingId, principal.userId);
         await deps.storage.recordIdentityEvent({
           type: 'auth.admin_totp.enrollment_started',
@@ -67,7 +70,7 @@ export function mountAdminTotpInteractionRoutes(router: Router, deps: AdminTotpI
         try {
           qrSvg = await QRCode.toString(enrollment.otpauthUri, { type: 'svg', margin: 1, width: 200 });
         } catch { /* fall back to the typed secret below */ }
-        res.type('html').send(renderEnrollmentPage(enrollment.pendingId, enrollment.secretBase32, qrSvg, enrollment.otpauthUri, csrf));
+        res.type('html').send(renderEnrollmentPage(enrollment, qrSvg, issuer, csrf));
       } catch (err) {
         sendTotpError(res, req, err);
       }
@@ -205,15 +208,16 @@ function sendTotpError(res: Response, req: Request, err: unknown): void {
   throw err;
 }
 
-function renderEnrollmentPage(pendingId: string, secret: string, qrSvg: string, uri: string, csrf: string): string {
+function renderEnrollmentPage(enrollment: BeginTotpEnrollmentResult, qrSvg: string, issuer: string, csrf: string): string {
   const qr = qrSvg ? `<div class="qr" aria-label="Authenticator QR code">${qrSvg}</div>` : '';
   return page('Enroll administrator authenticator', `
+<p>Authenticator issuer <strong>${escapeHtml(issuer)}</strong></p>
 ${qr}
 <p>Scan the QR code with your authenticator app, or enter this key manually:</p>
-<p><code>${escapeHtml(secret)}</code></p>
-<p><a href="${escapeHtmlAttr(uri)}">Open authenticator app on this device</a></p>
+<p><code>${escapeHtml(enrollment.secretBase32)}</code></p>
+<p><a href="${escapeHtmlAttr(enrollment.otpauthUri)}">Open authenticator app on this device</a></p>
 <form method="post" action="/auth/totp/enroll/confirm">
-<input type="hidden" name="pending_id" value="${escapeHtmlAttr(pendingId)}">
+<input type="hidden" name="pending_id" value="${escapeHtmlAttr(enrollment.pendingId)}">
 <input type="hidden" name="csrf_token" value="${escapeHtmlAttr(csrf)}">
 <label for="code">Authentication code</label>
 <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required>

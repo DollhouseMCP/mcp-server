@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
-import { Secret, TOTP } from 'otpauth';
+import { Secret, TOTP, URI } from 'otpauth';
 
 import {
   ADMIN_TOTP_PARAMETERS,
   AdminTotpError,
   AdminTotpService,
 } from '../../../../../src/auth/embedded-as/totp/AdminTotpService.js';
+import { resolveTotpSite } from '../../../../../src/auth/embedded-as/totp/totpSite.js';
 import { SecurityMonitor } from '../../../../../src/security/securityMonitor.js';
 import { InMemoryAuthStorageLayer } from '../../../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
 import { AeadSecretEncryptionService } from '../../../../../src/web-console/security/SecretEncryption.js';
@@ -59,6 +60,30 @@ function totpCodeAt(base32Secret: string, timestampMs: number = NOW.getTime()): 
 }
 
 describe('AdminTotpService', () => {
+  it.each([
+    ['https://mcp.dollhousemcp.com/auth', undefined, 'DollhouseMCP (mcp.dollhousemcp.com)'],
+    ['https://beta.dollhousemcp.com/path?q=ignored#fragment', 'https://mcp.dollhousemcp.com', 'DollhouseMCP (beta.dollhousemcp.com)'],
+    [undefined, 'http://localhost:3000/auth', 'DollhouseMCP (localhost port 3000)'],
+    ['http://[::1]:3000', undefined, 'DollhouseMCP ([%3A%3A1] port 3000)'],
+    ['https://test&host.example', undefined, 'DollhouseMCP (test&host.example)'],
+    ['https://%3Cscript%3E.example', undefined, 'DollhouseMCP'],
+    [undefined, undefined, 'DollhouseMCP'],
+  ])('provisions an authenticator label for %s with issuer URL %s', async (baseUrl, issuerUrl, issuer) => {
+    const { service } = createService();
+    const site = resolveTotpSite(baseUrl, issuerUrl);
+    const enrollment = await service.beginEnrollment(USER_ID, TOTP_LABEL, site.issuer);
+    const uri = new URL(enrollment.otpauthUri);
+    expect(uri.pathname).toBe(`/${encodeURIComponent(issuer)}:${encodeURIComponent(TOTP_LABEL)}`);
+    expect(uri.searchParams.get('issuer')).toBe(issuer);
+    expect(enrollment.otpauthUri).toContain(`issuer=${encodeURIComponent(issuer)}`);
+
+    const imported = URI.parse(enrollment.otpauthUri);
+    const code = imported.generate({ timestamp: NOW.getTime() });
+    expect(code).toBe(totpCodeAt(enrollment.secretBase32));
+    await service.confirmEnrollment(USER_ID, enrollment.pendingId, code);
+    await expect(service.prove(USER_ID, code)).resolves.toEqual({ ok: true, method: 'totp', authTime: NOW });
+  });
+
   it('enrolls a principal-owned TOTP factor and shows backup codes once', async () => {
     const { service, factors } = createService();
     const begin = await service.beginEnrollment(USER_ID, TOTP_LABEL);

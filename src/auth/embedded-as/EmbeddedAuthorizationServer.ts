@@ -46,6 +46,7 @@ import type { IRateLimitStore } from './storage/IRateLimitStore.js';
 import type { IAuthMethod } from './IAuthMethod.js';
 import {
   createInteractionRouter,
+  type AdminStepUpInteractionDeps,
 } from './InteractionRouter.js';
 import {
   createOpenDcrRegistrationHandlers,
@@ -67,6 +68,7 @@ import {
 } from './cookieSecret.js';
 import type { ISigningKeyStore } from '../../storage/signingKeys/ISigningKeyStore.js';
 import type { AdminTotpService } from './totp/AdminTotpService.js';
+import { resolveTotpSite, type TotpSite } from './totp/totpSite.js';
 import {
   mountAdminTotpInteractionRoutes,
   type TotpSessionProvider,
@@ -324,6 +326,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
   private readonly selfSignupEnabled: SignupActivation;
 
   private publicBaseUrl: string;
+  private totpSite: TotpSite;
   private issuer: string;
   private resource: string;
   private state: InitializedState | null = null;
@@ -348,6 +351,10 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
     this.storage = options.storage;
     this.mcpPath = normalizePath(options.mcpPath ?? env.DOLLHOUSE_HTTP_MCP_PATH);
     this.publicBaseUrl = resolvePublicBaseUrl({ publicBaseUrl: options.publicBaseUrl });
+    this.totpSite = resolveTotpSite(
+      options.publicBaseUrl ?? env.DOLLHOUSE_PUBLIC_BASE_URL,
+      env.DOLLHOUSE_AUTH_ISSUER,
+    );
     this.issuer = this.publicBaseUrl;
     this.resource = joinUrl(this.publicBaseUrl, this.mcpPath);
     this.keyFilePath = options.keyFilePath ?? defaultKeyFilePath();
@@ -380,6 +387,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
 
   setPublicBaseUrl(publicBaseUrl: string): void {
     this.publicBaseUrl = assertSafePublicBaseUrl(publicBaseUrl);
+    this.totpSite = resolveTotpSite(this.publicBaseUrl);
     this.issuer = this.publicBaseUrl;
     this.resource = joinUrl(this.publicBaseUrl, this.mcpPath);
     // Bump the generation BEFORE clearing state so any in-flight init() that
@@ -546,6 +554,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
       mountAdminTotpInteractionRoutes(router, {
         storage: this.storage,
         totpService: this.adminTotpService,
+        issuer: this.totpSite.issuer,
         identityResolver: this.consoleIdentityResolver,
         rateLimitStore: this.adminTotpRateLimitStore ?? undefined,
         ensureInitialized: () => this.ensureInitialized()
@@ -569,13 +578,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
       // Admin step-up: social callbacks (GitHub) must route an admin-stepup
       // interaction through the TOTP challenge rather than completing as a
       // normal login. Same deps the InteractionRouter POST path uses.
-      adminStepUp: this.adminTotpService && this.consoleIdentityResolver
-        ? {
-          totpService: this.adminTotpService,
-          identityResolver: this.consoleIdentityResolver,
-          rateLimitStore: this.adminTotpRateLimitStore ?? undefined,
-        }
-        : undefined,
+      adminStepUp: this.adminStepUpDeps(),
     };
     for (const method of this.methods) {
       method.contributeRoutes?.(router, contributeDeps);
@@ -1164,17 +1167,21 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
       // Without this, the grant ends up scope-empty for the resource
       // dimension, oidc-provider re-prompts, and the consent flow loops.
       defaultResource: this.resource,
-      adminStepUp: this.adminTotpService && this.consoleIdentityResolver
-        ? {
-          totpService: this.adminTotpService,
-          identityResolver: this.consoleIdentityResolver,
-          rateLimitStore: this.adminTotpRateLimitStore ?? undefined,
-        }
-        : undefined,
+      adminStepUp: this.adminStepUpDeps(),
       selfSignupEnabled: this.selfSignupEnabled,
     });
 
     return { provider, keyset, publicSigningKey, privateSigningKey, cookieKeys, interactionMiddleware };
+  }
+
+  private adminStepUpDeps(): AdminStepUpInteractionDeps | undefined {
+    if (!this.adminTotpService || !this.consoleIdentityResolver) return undefined;
+    return {
+      totpService: this.adminTotpService,
+      identityResolver: this.consoleIdentityResolver,
+      rateLimitStore: this.adminTotpRateLimitStore ?? undefined,
+      siteHost: this.totpSite.host,
+    };
   }
 
   private attachAuditEventHandlers(provider: InstanceType<typeof OidcProvider>): void {

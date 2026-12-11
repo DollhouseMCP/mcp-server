@@ -230,7 +230,7 @@ function activeFactorExists(userId: string, factorId: string, at: Date) {
       AND ${accountFactors.factorId} = ${factorId}
       AND ${accountFactors.factorType} = 'totp'
       AND ${accountFactors.disabledAt} IS NULL
-      AND ${accountFactors.enrolledAt} <= ${at}
+      AND ${lte(accountFactors.enrolledAt, at)}
   )`;
 }
 
