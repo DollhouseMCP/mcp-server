@@ -406,9 +406,12 @@ dialog.portfolio-bulk-import {
 
 .portfolio-import-diagnostics { display: grid; gap: 0.75rem; margin-bottom: 0.75rem; }
 .portfolio-import-diagnostics article {
+  min-width: 0;
   padding: 0.85rem 1rem;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
+  background: var(--paper-strong);
+  line-height: 1.38;
   overflow-wrap: anywhere;
 }
 .portfolio-import-diagnostics h4 { margin: 0 0 0.5rem; }
@@ -528,7 +531,6 @@ dialog#portfolio-import-modal {
   align-items: start;
   margin-block: 0.6rem 0;
 }
-.portfolio-import-diagnostics article { min-width: 0; background: var(--paper-strong); line-height: 1.38; }
 #portfolio-import-modal article:has(.portfolio-import-inspect[open]) { grid-column: 1 / -1; }
 .portfolio-import-card-header { display: grid; gap: 0.3rem; margin-bottom: 0.35rem; }
 .portfolio-import-card-header h4 { margin: 0; font-family: var(--font-body); font-size: var(--step-0); color: var(--ink-900); }
@@ -545,6 +547,7 @@ dialog#portfolio-import-modal {
   font-size: var(--step--1);
   font-weight: 650;
 }
+.portfolio-import-inspect .portfolio-import-rules > li { max-width: none; }
 .portfolio-import-rules pre {
   margin-block: 0.35rem;
   padding: 0.5rem;

@@ -117,7 +117,8 @@ function saveReplacement(source, result, original) {
   const { item, path, locations, editor } = result;
   if (result.plainNote || source.plainNotes?.has(original)) {
     item.raw_note = true;
-    (source.plainNotes ??= new WeakSet()).add(item);
+    source.plainNotes ??= new WeakSet();
+    source.plainNotes.add(item);
   }
   if (path) source.paths?.set(item, path);
   if (locations) source.locations?.set(item, locations);
