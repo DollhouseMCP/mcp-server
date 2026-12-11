@@ -1,3 +1,4 @@
+import type { SessionContainerRegistry } from '../../../src/di/SessionContainerRegistry.js';
 import { afterAll, afterEach, beforeAll, expect, it, jest } from '@jest/globals';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -28,14 +29,13 @@ const originalBackend = env.DOLLHOUSE_STORAGE_BACKEND;
 interface StartupBoundary {
   runLegacyDangerZoneMigrationIfEnabled(): Promise<void>;
   deferredDangerZoneInit(): Promise<void>;
-  getUserDangerZoneEnforcer(userId: string, securityDir: string): Promise<DangerZoneEnforcer>;
 }
 function container() {
   const value = new DollhouseContainer();
   value.register('DatabaseInstance', () => application.db, { override: true });
   value.register('SystemDatabaseInstance', () => system.db, { override: true });
   value.register('BootstrappedUserId', () => user, { override: true });
-  value.register('UserPathResolver', () => ({ getLayout: () => 'per-user', getAnchorRoot: () => path.join(root, 'portfolio') }), { override: true });
+  value.register('UserPathResolver', () => ({ getLayout: () => 'per-user', getAnchorRoot: () => path.join(root, 'portfolio'), getUserSecurityDir: (id: string) => path.join(root, 'portfolio', 'users', id, 'security') }), { override: true });
   value.register('DangerZoneBlockStoreFactory', () => (id: string) => new DatabaseDangerZoneBlockStore(application.db, id), { override: true });
   value.register('DangerZoneEnforcer', () => new DangerZoneEnforcer(new DatabaseDangerZoneBlockStore(application.db, user)), { override: true });
   return { value, boundary: value as unknown as StartupBoundary };
@@ -91,7 +91,9 @@ it('imports before root and user enforcer initialization and retains user isolat
     expect(rows.find(row => row.agentName === 'malformed')?.block).toBeNull();
     expect(await fs.readdir(directory)).toEqual([expect.stringMatching(/^blocked-agents.json.imported-/)]);
     const [other] = await system.db.insert(users).values({ username: 'block-import-other' }).returning({ id: users.id });
-    const otherEnforcer = await boundary.getUserDangerZoneEnforcer(other.id, directory);
+    const scope = value.resolve<SessionContainerRegistry>('SessionContainerRegistry').getUserScope(other.id);
+    await scope.initializeEnforcer();
+    const otherEnforcer = scope.resolve<DangerZoneEnforcer>('DangerZoneEnforcer');
     expect(await otherEnforcer.check('agent')).toMatchObject({ blocked: false });
     expect(await application.db.select().from(dangerZoneBlocks)).toEqual([]);
     await boundary.runLegacyDangerZoneMigrationIfEnabled();

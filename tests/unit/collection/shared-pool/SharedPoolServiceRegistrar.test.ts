@@ -20,6 +20,7 @@ function createMockContainer(overrides?: {
   const registrations = new Map<string, () => unknown>();
   return {
     registrations,
+    scopeOf: () => undefined,
     register<T>(name: string, factory: () => T): void {
       registrations.set(name, factory as () => unknown);
     },

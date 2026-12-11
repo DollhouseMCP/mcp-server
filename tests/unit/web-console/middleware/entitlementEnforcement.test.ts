@@ -696,6 +696,7 @@ describe('web-console entitlementEnforcement middleware', () => {
 
   describe('resolveWebConsoleEntitlementEnforcement', () => {
     const container = (registrations: Record<string, unknown>): DiContainerFacade => ({
+      scopeOf: () => undefined,
       hasRegistration: (name: string) => name in registrations,
       resolve: (name: string) => registrations[name],
     }) as unknown as DiContainerFacade;

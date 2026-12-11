@@ -21,6 +21,7 @@ function createStrictTestContainer(): DiContainerFacade {
   const factories = new Map<string, () => unknown>();
   const instances = new Map<string, unknown>();
   return {
+    scopeOf: () => undefined,
     register(name, factory, options) {
       if (factories.has(name) && !options?.override) {
         throw new Error(`Service already registered: ${name}`);

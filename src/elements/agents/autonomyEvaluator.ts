@@ -473,8 +473,6 @@ function evaluateSafetyDirective(
       config.verificationTimeoutMinutes
     );
 
-    if (!useDialog) storeAndDisplayChallenge(dzChallenge, context);
-
     // Programmatic enforcement: block the agent from further execution
     // This prevents a compromised LLM from ignoring the danger zone warning
     // Issue #402: Use DI-injected enforcer instead of singleton
@@ -498,6 +496,8 @@ function evaluateSafetyDirective(
     )).catch(error => {
       logger.error('Agent block persistence failed', { agentName: context.agentName, error });
     });
+
+    if (!useDialog) storeAndDisplayChallenge(dzChallenge, context);
 
     storeLocalBlockChallenge(context, dzChallenge.challengeId, dzChallenge.expiresAt);
 

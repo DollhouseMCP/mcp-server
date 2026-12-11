@@ -92,6 +92,8 @@ async function fixture() {
     template = incoming; return factory.createAdmittedMemoryManager(incoming);
   });
   root.manager();
+  // Production bootstrapHandlers constructs this root service before HTTP requests.
+  root.container.resolve('PersonaIndicatorService');
   owned.push({ directory, dispose: () => root.container.dispose() });
   const builds = jest.fn((factory: ElementManagerDeps['storageLayerFactory'], resolver: () => string): ElementManagerDeps =>
     ({ ...template, fileWatchService: undefined, storageLayerFactory: factory, getCurrentUserId: resolver }));
@@ -672,14 +674,13 @@ describe('actual configured Container handler assembly (controlled DB transport)
     expect(f.container.hasRegistration('MemoryLogSink')).toBe(false);
     const persona=f.container.resolve<PersonaManager>('PersonaManager');jest.spyOn(persona,'reload').mockResolvedValue(undefined);
     Object.assign(f.container,{personasDir:deps.portfolioManager.getElementDir(ElementType.PERSONA)});
-    await f.tracker.runAsync(invocation(f.tracker,f.first),async()=>{
-      const bundle=await f.container.bootstrapHandlers();
-      expect(f.container.hasRegistration('MemoryLogSink')).toBe(true);
-      expect(bundle.elementCrudHandler).toBeInstanceOf(ElementCRUDHandler);expect(bundle.collectionHandler).toBeInstanceOf(CollectionHandler);
-      expect(bundle.portfolioHandler).toBeInstanceOf(PortfolioHandler);expect(bundle.syncHandler).toBeInstanceOf(SyncHandler);
-      expect(bundle.mcpAqlHandler).toBeInstanceOf(MCPAQLHandler);expect(denied).not.toHaveBeenCalled();
-      await bundle.mcpAqlHandler.dispose();
-    });
+    // Root handler assembly precedes the first HTTP context in production.
+    const bundle=await f.container.bootstrapHandlers();
+    expect(f.container.hasRegistration('MemoryLogSink')).toBe(true);
+    expect(bundle.elementCrudHandler).toBeInstanceOf(ElementCRUDHandler);expect(bundle.collectionHandler).toBeInstanceOf(CollectionHandler);
+    expect(bundle.portfolioHandler).toBeInstanceOf(PortfolioHandler);expect(bundle.syncHandler).toBeInstanceOf(SyncHandler);
+    expect(bundle.mcpAqlHandler).toBeInstanceOf(MCPAQLHandler);expect(denied).not.toHaveBeenCalled();
+    await bundle.mcpAqlHandler.dispose();
   });
 });
 

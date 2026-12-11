@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { createIntegrationContainer, type IntegrationContainer } from '../../../helpers/integration-container.js';
+import { createIsolatedContainer } from '../../../helpers/integration-container.js';
 import { MemoryManager } from '../../../../src/elements/memories/MemoryManager.js';
 import { Memory } from '../../../../src/elements/memories/Memory.js';
 import { ContextTracker } from '../../../../src/security/encryption/ContextTracker.js';
@@ -7,7 +7,7 @@ import { SessionActivationRegistry } from '../../../../src/state/SessionActivati
 import { logger } from '../../../../src/utils/logger.js';
 
 describe('Memory activation references (#2924)', () => {
-  let env: IntegrationContainer;
+  let env: Awaited<ReturnType<typeof createIsolatedContainer>>;
   let manager: MemoryManager;
   let tracker: ContextTracker;
   let registry: SessionActivationRegistry;
@@ -25,7 +25,8 @@ describe('Memory activation references (#2924)', () => {
 
   beforeEach(async () => {
     process.env.DOLLHOUSE_MAX_ACTIVE_MEMORIES = '5';
-    env = await createIntegrationContainer();
+    env = await createIsolatedContainer();
+    await env.container.preparePortfolio();
     manager = env.container.resolve('MemoryManager');
     tracker = env.container.resolve('ContextTracker');
     registry = env.container.resolve('SessionActivationRegistry');

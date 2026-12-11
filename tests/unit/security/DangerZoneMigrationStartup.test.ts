@@ -10,6 +10,8 @@ import { FileLockManager } from '../../../src/security/fileLockManager.js';
 import { FileOperationsService } from '../../../src/services/FileOperationsService.js';
 import { logger } from '../../../src/utils/logger.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
+import { PerUserPathResolver } from '../../../src/paths/PerUserPathResolver.js';
+import type { SessionContainerRegistry } from '../../../src/di/SessionContainerRegistry.js';
 import { createHttpSession } from '../../../src/context/HttpSession.js';
 
 const { bootstrapWebContainer } = await import('../../../src/index.js');
@@ -17,7 +19,6 @@ const { bootstrapWebContainer } = await import('../../../src/index.js');
 interface Boundary {
   migrateLegacyDangerZoneBlocks(): Promise<void>;
   deferredDangerZoneInit(): Promise<void>;
-  getUserDangerZoneEnforcer(userId: string, directory: string): Promise<DangerZoneEnforcer>;
 }
 const originalBackend = env.DOLLHOUSE_STORAGE_BACKEND;
 afterEach(() => { jest.restoreAllMocks(); env.DOLLHOUSE_STORAGE_BACKEND = originalBackend; });
@@ -33,7 +34,7 @@ it('holds initialization and HTTP session creation until migration completes', a
   container.register('DangerZoneEnforcer', () => ({ initialize, shutdown }), { override: true });
   container.register('DangerZoneBlockStoreFactory', () => factory, { override: true });
   const root = boundary.deferredDangerZoneInit();
-  const user = boundary.getUserDangerZoneEnforcer('fixture', path.join(os.tmpdir(), 'unused'));
+  container.register('UserPathResolver', () => new PerUserPathResolver(path.join(os.tmpdir(), 'unused')));
   let sessionSettled = false;
   const session = container.createServerForHttpSession(createHttpSession({ userId: 'fixture' }))
     .catch(error => { sessionSettled = true; return error as Error; });
@@ -42,7 +43,8 @@ it('holds initialization and HTTP session creation until migration completes', a
     expect(initialize).not.toHaveBeenCalled(); expect(factory).not.toHaveBeenCalled();
     expect(sessionSettled).toBe(false); expect(migration).toHaveBeenCalledTimes(1);
     release();
-    await root; await user;
+    await root;
+    await container.resolve<SessionContainerRegistry>('SessionContainerRegistry').getUserScope('fixture').initializeEnforcer();
     expect(await session).toEqual(expect.objectContaining({ message: expect.stringContaining('HTTP handler bundle not initialized') }));
     expect(initialize).toHaveBeenCalledTimes(1); expect(factory).toHaveBeenCalledTimes(1);
   } finally { release(); await container.dispose(); }

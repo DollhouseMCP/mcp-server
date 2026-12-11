@@ -49,8 +49,8 @@ describe('HTTP session ElementEventDispatcher scoping', () => {
     expect(childA).toBeDefined();
     expect(childB).toBeDefined();
 
-    const dispatcherA = childA!.resolve<ElementEventDispatcher>('ElementEventDispatcher');
-    const dispatcherB = childB!.resolve<ElementEventDispatcher>('ElementEventDispatcher');
+    const dispatcherA = childA!.resolve<ElementEventDispatcher>('SessionElementEventDispatcher');
+    const dispatcherB = childB!.resolve<ElementEventDispatcher>('SessionElementEventDispatcher');
 
     expect(dispatcherA).not.toBe(rootDispatcher);
     expect(dispatcherB).not.toBe(rootDispatcher);

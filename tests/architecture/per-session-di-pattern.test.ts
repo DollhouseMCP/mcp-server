@@ -2,17 +2,19 @@ import { describe, it, expect } from '@jest/globals';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
+import { DollhouseContainer } from '../../src/di/Container.js';
 
 const projectRoot = path.resolve(process.cwd());
 const containerPath = path.join(projectRoot, 'src', 'di', 'Container.ts');
 
-const CRITICAL_SESSION_OWNED_SERVICES = [
+const CRITICAL_SCOPED_SERVICES = [
   'ActivationStore',
   'BackupService',
   'ChallengeStore',
   'ConfirmationStore',
   'DangerZoneEnforcer',
-  'ElementEventDispatcher',
+  'SessionElementEventDispatcher',
+  'AgentStateStore',
   'GatekeeperSession',
   'GitHubAuthManager',
   'GitHubPortfolioIndexer',
@@ -45,11 +47,31 @@ describe('Per-session DI architecture', () => {
     const sessionRegisteredServices = extractChildRegistrations(sessionBody);
     const violations: string[] = [];
 
-    for (const service of CRITICAL_SESSION_OWNED_SERVICES) {
-      expect(sessionRegisteredServices).toContain(service);
-    }
+    const userOwnedServices = ['BackupService', 'DangerZoneEnforcer'];
+    const userScopeSource = await fs.readFile(path.join(projectRoot, 'src', 'di', 'UserScope.ts'), 'utf8');
+    expect(sessionBody).toContain("getUserScope(sessionContext.userId)");
+    expect(sessionBody).toContain('new SessionContainer(userScope, sid)');
+    const root = new DollhouseContainer();
+    try {
+      for (const service of CRITICAL_SCOPED_SERVICES) {
+        if (userOwnedServices.includes(service)) {
+          expect(root.scopeOf(service)).toBe('user');
+          expect(userScopeSource).toContain(`case '${service}':`);
+        } else {
+          expect(sessionRegisteredServices).toContain(service);
+        }
+      }
+      const tracker = root.resolve<import('../../src/security/encryption/ContextTracker.js').ContextTracker>('ContextTracker');
+      tracker.run(tracker.createSessionContext('test', {
+        userId: 'architecture-user', sessionId: 'architecture-session', tenantId: null, transport: 'http', createdAt: 0,
+      }), () => {
+        for (const service of CRITICAL_SCOPED_SERVICES.filter(name => root.scopeOf(name))) {
+          expect(() => root.resolve(service)).toThrow(expect.objectContaining({ code: 'SESSION_SCOPE_UNAVAILABLE' }));
+        }
+      });
+    } finally { await root.dispose(); }
 
-    for (const service of sessionRegisteredServices) {
+    for (const service of new Set([...sessionRegisteredServices, ...CRITICAL_SCOPED_SERVICES, 'ElementEventDispatcher'])) {
       const rootResolve = new RegExp(String.raw`\bthis\.resolve(?:<[^>]+>)?\(\s*['"]${service}['"]\s*\)`, 'g');
       const matches = [...bundleBody.matchAll(rootResolve)];
       for (const match of matches) {
