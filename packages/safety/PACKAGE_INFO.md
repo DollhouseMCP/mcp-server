@@ -4,7 +4,7 @@
 
 - **Name**: `@dollhousemcp/safety`
 - **Version**: 1.0.0
-- **License**: AGPL-3.0
+- **License**: AGPL-3.0-or-later with [additional terms](LICENSE-ADDITIONAL-TERMS.md)
 - **Size**: ~22KB JavaScript (uncompressed)
 - **Dependencies**: Zero runtime dependencies
 - **Node.js**: >= 20.0.0

@@ -331,6 +331,11 @@ export interface DialogOptions {
   buttons?: string[];
 }
 
+export interface AsyncDialogOptions extends DialogOptions {
+  /** Allow Node to exit with the dialog still open for fire-and-forget calls. */
+  unref?: boolean;
+}
+
 export interface DialogResult {
   success: boolean;
   buttonClicked?: string;
@@ -430,17 +435,21 @@ export function showVerificationDialog(code: string, reason: string, options: Di
 }
 
 /** Nonblocking variant used by server-side verification notifications. */
-export async function showVerificationDialogAsync(code: string, reason: string, options: DialogOptions = {}): Promise<DialogResult> {
+export async function showVerificationDialogAsync(code: string, reason: string, options: AsyncDialogOptions = {}): Promise<DialogResult> {
   const command = prepareVerificationDialog(code, reason, options);
   if (!('file' in command)) return command;
   try {
     const exitCode = await new Promise<number | null>((resolve, reject) => {
+      // Keep the child referenced so a standalone caller can await its exit.
       const child = spawn(command.file, command.args, { detached: true, stdio: VERIFY_DIALOG_STDIO, windowsHide: true });
       child.once('error', reject);
       child.once('exit', resolve);
-      child.stdin.on('error', reject);
+      child.stdin.on('error', error => {
+        child.unref();
+        reject(error);
+      });
       child.stdin.end(command.input);
-      child.unref();
+      if (options.unref) child.unref();
     });
     return exitCode === 0 ? { success: true, buttonClicked: command.button } : { success: false, error: 'Dialog cancelled' };
   } catch {

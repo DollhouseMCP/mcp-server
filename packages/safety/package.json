@@ -14,7 +14,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "LICENSE-ADDITIONAL-TERMS.md"
   ],
   "scripts": {
     "build": "tsc",
@@ -33,7 +34,7 @@
     "model-context-protocol"
   ],
   "author": "DollhouseMCP",
-  "license": "AGPL-3.0",
+  "license": "AGPL-3.0-or-later",
   "repository": {
     "type": "git",
     "url": "https://github.com/DollhouseMCP/mcp-server.git",
