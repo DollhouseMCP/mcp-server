@@ -497,7 +497,21 @@ test('real portfolio import previews unchecked consent, repairs source, and comm
   await dialog.getByRole('button', { name: 'Review quarantine' }).click();
   const review = page.getByRole('dialog', { name: 'Import quarantine' });
   await review.getByRole('button', { name: /Example Reference/u }).click();
-  await expect(review.getByRole('textbox', { name: 'Edit definition JSON' })).toHaveValue(/GITHUB_TOKEN/u);
+  const editor = review.getByRole('textbox', { name: 'Edit definition JSON' });
+  await expect(editor).toHaveValue(/GITHUB_TOKEN/u);
+  const edited = JSON.parse(await editor.inputValue());
+  edited.content = String.raw`{"entries":[{"content":"password=\u0053yntheticFixture1234"}]}`;
+  let uploadAttempted = false;
+  page.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.includes('/portfolio/import/quarantine/')) {
+      uploadAttempted = true;
+    }
+  });
+  await editor.fill(JSON.stringify(edited));
+  await review.getByRole('button', { name: 'Preview edited copy' }).click();
+  await expect(review.getByRole('status')).toHaveText('Use valid JSON and remove any possible credentials before previewing.');
+  await expect(review.getByRole('button', { name: 'Import validated copy' })).toBeDisabled();
+  expect(uploadAttempted).toBe(false);
 });
 
 test('portfolio guided authoring serializes agent and ensemble settings', async ({ page }) => {

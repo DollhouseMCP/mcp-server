@@ -1,6 +1,7 @@
 import { del, get, post } from './api.js';
 import { renderImportFindings } from './portfolio-import-diagnostics.js';
-import { credentialInValue, maskCredentialText } from './portfolio-import-secrets.js';
+import { maskCredentialText } from './portfolio-import-secrets.js';
+import { credentialInImportItem } from './portfolio-import-source.js';
 
 const QUARANTINE = '/me/portfolio/import/quarantine';
 
@@ -81,7 +82,7 @@ async function discardRecord(view, endpoint) {
 function editedDefinition(input) {
   try {
     const candidate = JSON.parse(input.value);
-    if (credentialInValue(candidate)) return undefined;
+    if (credentialInImportItem(candidate)) return undefined;
     return candidate;
   } catch {
     return undefined;

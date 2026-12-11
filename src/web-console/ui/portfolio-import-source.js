@@ -355,7 +355,7 @@ function bundleLocations(text, items) {
 }
 
 function memoryData(item) {
-  if (item.type !== 'memories' || typeof item.content !== 'string') return null;
+  if (item?.type !== 'memories' || typeof item.content !== 'string') return null;
   try {
     const parsed = JSON.parse(item.content);
     countNodes(parsed);
@@ -370,7 +370,7 @@ function memoryData(item) {
   }
 }
 
-function secretInItem(item) {
+export function credentialInImportItem(item) {
   const data = memoryData(item);
   return credentialInValue(data) ?? credentialInValue(item);
 }
@@ -426,7 +426,7 @@ function measureItem(item) {
 function prepareChunkItem(item, path, locations, overhead, envelopeNodes) {
   try {
     const size = measureItem(item);
-    const credential = secretInItem(item);
+    const credential = credentialInImportItem(item);
     if (credential) return { issue: secretItemIssue(item, path, locateLocalCredential(credential, locations)) };
     if (size.bytes + overhead >= IMPORT_CHUNK_BYTES || size.nodes + envelopeNodes > MAX_NODES) {
       return { issue: localIssue(item.type, 'too_large', path) };
