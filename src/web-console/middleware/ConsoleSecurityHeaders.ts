@@ -1,6 +1,6 @@
 import type { RequestHandler } from 'express';
 
-const CONSOLE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const CONSOLE_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 /**
  * The policy for the console's own pages and assets under /ui.
@@ -15,7 +15,9 @@ const CONSOLE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'un
 export const CONSOLE_UI_CSP = [
   "default-src 'self'",
   "script-src 'self'",
-  "style-src 'self' 'unsafe-inline'",
+  "style-src 'self'",
+  // Allow only the existing Logs controls' exact initial display:none value.
+  "style-src-attr 'unsafe-hashes' 'sha256-aqNNdDLnnrDOnTNdkJpYlAxKVJtLt9CtFLklmInuUAE='",
   "img-src 'self' data:",
   "font-src 'self'",
   "connect-src 'self'",

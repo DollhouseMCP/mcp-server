@@ -1,4 +1,6 @@
 import { normalizeBodyKeys } from './body-keys.js';
+import { sourceLocations, locateDiagnostic, normalizeSourceLocations } from './portfolio-import-locations.js';
+import { credentialInValue, credentialSpan, maskCredentialText, redactCredentialSource, redactCredentialValue } from './portfolio-import-secrets.js';
 import { parseBrowserYaml } from './yaml-safety.js';
 
 export const PORTFOLIO_IMPORT_PATH = '/me/portfolio/import';
@@ -37,7 +39,7 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function markdownDefinition(source, parseYaml) {
+function markdownDefinition(source) {
   // Scan delimiter lines with offsets so the body retains its original line endings.
   const opening = source.indexOf('\n');
   if (opening < 0 || source.slice(0, opening).trimEnd() !== '---') return null;
@@ -46,7 +48,8 @@ function markdownDefinition(source, parseYaml) {
     const next = source.indexOf('\n', start);
     const end = next < 0 ? source.length : next;
     if (source.slice(start, end).trimEnd() === '---') {
-      return { record: parseYaml(source.slice(opening + 1, start)), body: source.slice(end + 1) };
+      return { header: source.slice(opening + 1, start), body: source.slice(end + 1),
+        bodyLine: source.slice(0, end + 1).split('\n').length };
     }
     start = end + 1;
   }
@@ -88,12 +91,77 @@ function memoryContent(record, config, body) {
     extensions, instructions });
 }
 
+const UNSAFE_LOCAL_YAML = /(?:^|[\s:[{,])!(?:!|<|[a-z])[\w!:/.-]*|(?:^|[\s:[{,])[&*][\w-]+(?=[\s,\]}]|$)|(?:^|[\s{,])(?:__proto__|constructor|prototype|<<)['"]?\s*:/mu;
+
+function readLocalRecord(text, extension, yaml, offset) {
+  const locations = sourceLocations(text, offset);
+  if (extension === 'json') {
+    const data = readLocalJson(text);
+    try {
+      parseBrowserYaml(text, { yaml, schema: 'json', maxBytes: IMPORT_FILE_BYTES, listener: locations.listener });
+    } catch {
+      // Some valid JSON cannot be mapped by the YAML reader. Keep field paths.
+      return { data, fields: new Map() };
+    }
+    return { data, fields: locations.collect() };
+  }
+  const unsafe = UNSAFE_LOCAL_YAML.exec(text);
+  if (unsafe) {
+    throw new LocalDiagnostic('unsafe_yaml', 'YAML safety', 'Remove YAML tags, anchors, aliases, or reserved keys.',
+      'metadata', offset + 1 + text.slice(0, unsafe.index).split('\n').length - 1);
+  }
+  try {
+    const data = parseBrowserYaml(text, { yaml, schema: 'json', maxBytes: IMPORT_FILE_BYTES, listener: locations.listener });
+    return { data, fields: locations.collect() };
+  } catch (error) {
+    throw new LocalDiagnostic('yaml_syntax', 'YAML syntax', yamlGuidance(error), 'metadata',
+      error.mark ? error.mark.line + 1 + offset : undefined);
+  }
+}
+
+function readLocalJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    const position = /\bposition (\d+)\b/u.exec(error.message);
+    const line = position ? text.slice(0, Number(position[1])).split('\n').length : undefined;
+    throw new LocalDiagnostic('json_syntax', 'JSON syntax', 'Check the JSON values, quotes, brackets, and commas.', 'item', line);
+  }
+}
+
+function yamlGuidance(error) {
+  if (typeof error.reason !== 'string') return 'Use a bounded YAML object with plain keys and values.';
+  if (error.reason.includes('duplicate')) return 'Remove the duplicate YAML key.';
+  if (error.reason.includes('indent')) return 'Check the indentation of the keys and values.';
+  return 'Check the key or value syntax. Close any open string, list, or mapping.';
+}
+
+class LocalDiagnostic extends Error {
+  constructor(ruleId, category, detail, fieldPath, line) {
+    super(detail);
+    this.diagnostic = { stage: 'source', ruleId, category, detail, fieldPath, severity: 'error',
+      disposition: 'blocked_structure', line };
+  }
+}
+
 function localElement(source, file, yaml) {
-  const parseYaml = text => parseBrowserYaml(text, { yaml, schema: 'json', maxBytes: IMPORT_FILE_BYTES });
-  const markdown = file.extension === 'json' ? null : markdownDefinition(source, parseYaml);
-  if (!markdown && MARKDOWN_EXTENSIONS.has(file.extension)) throw new Error('Missing frontmatter.');
-  const record = markdown?.record ?? (file.extension === 'json' ? JSON.parse(source) : parseYaml(source));
-  if (!isRecord(record)) throw new Error('Expected an element definition.');
+  const markdown = file.extension === 'json' ? null : markdownDefinition(source);
+  if (!markdown && MARKDOWN_EXTENSIONS.has(file.extension)) {
+    throw new LocalDiagnostic('missing_frontmatter', 'Frontmatter',
+      'Begin with a YAML metadata block between two lines containing three dashes. Include a name and description.',
+      'metadata', 1);
+  }
+  const { data: record, fields } = readLocalRecord(markdown?.header ?? source, file.extension, yaml, markdown ? 1 : 0);
+  if (!isRecord(record)) throw new LocalDiagnostic('invalid_definition', 'Definition schema',
+    'Supply an object with the element metadata and body.', 'metadata');
+  const body = markdown && { line: markdown.bodyLine, endLine: source.split('\n').length, literal: true };
+  return {
+    item: normalizedDefinition(record, file, markdown?.body),
+    locations: normalizeSourceLocations(fields, body, file.type),
+  };
+}
+
+function normalizedDefinition(record, file, body) {
   const { metadata, content, display_name: displayName } = record;
   const config = { ...record, ...(isRecord(metadata) ? metadata : {}) };
   for (const key of ['metadata', 'content', 'display_name', 'entries', 'stats']) delete config[key];
@@ -102,7 +170,7 @@ function localElement(source, file, yaml) {
   const tags = config.tags ?? [];
   return {
     type: file.type, name, display_name: displayName ?? null, metadata: config, tags,
-    content: file.type === 'memories' ? memoryContent(record, config, markdown?.body) : markdown?.body ?? content ?? '',
+    content: file.type === 'memories' ? memoryContent(record, config, body) : body ?? content ?? '',
   };
 }
 
@@ -112,9 +180,9 @@ function sourceText(text) {
 
 /**
  * @typedef {{path: string, displayPath?: string, size?: number, text: () => Promise<string>}} LocalFile
- * @typedef {{type: string, reason: 'unreadable' | 'too_large', path?: string}} LocalIssue
+ * @typedef {{type: string, reason: 'unreadable' | 'too_large', path?: string, diagnostics?: object[], repairs?: any[]}} LocalIssue
  * @typedef {{items: ReturnType<typeof localElement>[], exportedAt: string | null, issues: LocalIssue[],
- *   paths?: WeakMap<object, string>, exportName?: string}} ImportSource
+ *   paths?: WeakMap<object, string>, locations?: WeakMap<object, Map<string, any>>, exportName?: string}} ImportSource
  * @typedef {Pick<typeof import('js-yaml'), 'load' | 'CORE_SCHEMA' | 'JSON_SCHEMA' | 'FAILSAFE_SCHEMA'>} YamlParser
  */
 
@@ -123,19 +191,80 @@ function localIssue(type, reason, path) {
   return path === undefined ? { type, reason } : { type, reason, path };
 }
 
-/** @param {LocalFile} entry */
+function structuralIssue(file, path, ruleId, detail) {
+  const category = ruleId === 'content_too_large' ? 'Size limit' : 'Definition schema';
+  return { ...localIssue(file.type, ruleId === 'content_too_large' ? 'too_large' : 'unreadable', path),
+    diagnostics: [new LocalDiagnostic(ruleId, category, detail, 'content').diagnostic] };
+}
+
+function blockedCredential(file, path, found, repair) {
+  const diagnostic = { stage: 'source', ruleId: 'plausible_credential', category: 'Credentials',
+    detail: 'Possible credential masked. Redact it locally or edit the file, then preview again.',
+    fieldPath: found.field, line: found.line, severity: 'error', disposition: 'blocked_credential' };
+  return { ...localIssue(file.type, 'unreadable', path), diagnostics: [diagnostic], repairs: repair ? [repair] : [] };
+}
+
+function credentialRepair(raw, entry, file, yaml) {
+  const candidate = redactCredentialSource(raw);
+  if (!candidate) return undefined;
+  return { label: 'Apply redaction',
+    preview: `Line ${candidate.line}: [credential masked] → [credential redacted]`,
+    apply: () => readLocalDefinition({ ...entry, size: undefined, text: async () => candidate.text }, file, yaml) };
+}
+
+function rawCredential(raw, entry, file, path, yaml) {
+  const span = credentialSpan(raw.normalize('NFKC'));
+  if (!span) return undefined;
+  const prefix = raw.slice(0, span.start);
+  const field = /(?:^|\s)([a-z_][a-z_ ]{0,25}):[^\n]*$/iu.exec(prefix.split('\n').at(-1))?.[1]?.trim();
+  const safe = ['name', 'description', 'instructions', 'content'].includes(field) ? field : 'content';
+  return blockedCredential(file, path, { field: safe, line: prefix.split('\n').length }, credentialRepair(raw, entry, file, yaml));
+}
+
+function localRepairs(error, source, entry, file, yaml, path) {
+  const repairs = [];
+  if (error.diagnostic?.ruleId === 'missing_frontmatter') {
+    repairs.push({ label: 'Add frontmatter', prompt: 'Description',
+      preview: 'Add a name and your description in a YAML block before the body.',
+      apply: description => repairFrontmatter(source, entry, file, yaml, description) });
+  }
+  if (error.diagnostic?.ruleId !== 'unsafe_yaml') {
+    repairs.push({ label: 'Preview as raw note', preview: 'Save a private text copy in quarantine after a separate scan.',
+      apply: () => ({ item: { type: 'memories', name: 'Raw import note', display_name: null,
+        metadata: { description: 'Unstructured import for review' }, content: source, tags: [], raw_note: true },
+      path, locations: new Map([['content', { line: 1, endLine: source.split('\n').length, literal: true }]]) }) });
+  }
+  return repairs;
+}
+
+function repairFrontmatter(source, entry, file, yaml, description) {
+  const header = `---\nname: ${JSON.stringify(file.stem)}\ndescription: ${JSON.stringify(description)}\n---\n`;
+  return readLocalDefinition({ ...entry, size: undefined, text: async () => header + source }, file, yaml);
+}
+
+function oversizedIssue(file, path) {
+  return { issue: structuralIssue(file, path, 'content_too_large', 'Trim or split this file before importing it.') };
+}
+
 async function readLocalDefinition(entry, file, yaml) {
-  const path = entry.displayPath ?? entry.path;
-  if (entry.size > IMPORT_FILE_BYTES) return { issue: localIssue(file.type, 'too_large', path) };
+  const path = maskCredentialText(entry.displayPath ?? entry.path);
+  if (entry.size > IMPORT_FILE_BYTES) return oversizedIssue(file, path);
+  let raw;
   try {
-    const source = sourceText(await entry.text());
-    if (encoder.encode(source).byteLength > IMPORT_FILE_BYTES) {
-      return { issue: localIssue(file.type, 'too_large', path) };
-    }
-    return { item: localElement(source, file, yaml), path };
+    raw = sourceText(await entry.text());
+    if (encoder.encode(raw).byteLength > IMPORT_FILE_BYTES) return oversizedIssue(file, path);
+    const credential = rawCredential(raw, entry, file, path, yaml);
+    if (credential) return { issue: credential };
+    const definition = localElement(raw, file, yaml);
+    return { ...definition, path };
   } catch (error) {
-    const reason = error instanceof ImportFileTooLargeError ? 'too_large' : 'unreadable';
-    return { issue: localIssue(file.type, reason, path) };
+    if (error instanceof ImportFileTooLargeError) return oversizedIssue(file, path);
+    const issue = localIssue(file.type, 'unreadable', path);
+    if (error instanceof LocalDiagnostic) {
+      issue.diagnostics = [error.diagnostic];
+      issue.repairs = localRepairs(error, raw, entry, file, yaml, path);
+    }
+    return { issue };
   }
 }
 
@@ -149,6 +278,7 @@ export async function readPortfolioFolder(files, yaml) {
   /** @type {LocalIssue[]} */
   const issues = [];
   const paths = new WeakMap();
+  const locations = new WeakMap();
   let skippedCount = 0;
   for await (const entry of files) {
     const file = classifyPortfolioFile(entry.path);
@@ -156,14 +286,15 @@ export async function readPortfolioFolder(files, yaml) {
       skippedCount += 1;
       continue;
     }
-    const { item, path, issue } = await readLocalDefinition(entry, file, yaml);
+    const { item, path, issue, locations: fields } = await readLocalDefinition(entry, file, yaml);
     if (issue) issues.push(issue);
     else {
       items.push(item);
       if (path !== undefined) paths.set(item, path);
+      if (fields) locations.set(item, fields);
     }
   }
-  return { items, exportedAt: null, issues, paths, skippedCount };
+  return { items, exportedAt: null, issues, paths, locations, skippedCount };
 }
 
 function countTypes(items) {
@@ -199,7 +330,72 @@ export function parsePortfolioBundle(text, exportName) {
   if (!validBundle(bundle)) throw new ImportSourceError('Choose a complete Dollhouse portfolio export from Billing.');
   /** @type {LocalIssue[]} */
   const issues = [];
-  return { items: bundle.elements, exportedAt: bundle.exported_at, issues, exportName };
+  const locations = bundleLocations(text, bundle.elements);
+  const paths = new WeakMap();
+  if (exportName) bundle.elements.forEach((item, index) => paths.set(item, `${maskCredentialText(exportName)} · Item ${index + 1}`));
+  return { items: bundle.elements, exportedAt: bundle.exported_at, issues, exportName, paths, locations };
+}
+
+function bundleLocations(text, items) {
+  const locations = new WeakMap();
+  try {
+    const mapper = sourceLocations(text);
+    globalThis.jsyaml?.load(text, { schema: globalThis.jsyaml.JSON_SCHEMA, listener: mapper.listener });
+    const byIndex = new Map();
+    for (const [path, position] of mapper.collect()) {
+      const match = /^elements\[(\d+)\]\.(.*)$/u.exec(path);
+      if (!match) continue;
+      const index = Number(match[1]);
+      if (!byIndex.has(index)) byIndex.set(index, new Map());
+      byIndex.get(index).set(match[2], position);
+    }
+    for (const [index, fields] of byIndex) locations.set(items[index], fields);
+  } catch {
+    // The bundle was already parsed as JSON. Keep diagnostics at field level.
+  }
+  return locations;
+}
+
+function memoryData(item) {
+  if (item.type !== 'memories' || typeof item.content !== 'string') return null;
+  try {
+    const parsed = JSON.parse(item.content);
+    countNodes(parsed);
+    return parsed;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    try {
+      return parseBrowserYaml(item.content, { schema: 'json', maxBytes: IMPORT_FILE_BYTES });
+    } catch {
+      return null;
+    }
+  }
+}
+
+function secretInItem(item) {
+  const data = memoryData(item);
+  return credentialInValue(data) ?? credentialInValue(item);
+}
+
+function redactedItem(item) {
+  const data = memoryData(item);
+  if (credentialInValue(data)) return { ...item, content: JSON.stringify(redactCredentialValue(data)) };
+  return redactCredentialValue(item);
+}
+
+function secretItemIssue(item, path, found) {
+  const redacted = redactedItem(item);
+  const repair = JSON.stringify(redacted) === JSON.stringify(item) ? undefined : {
+    label: 'Apply redaction',
+    preview: `${found.field}: [credential masked] → [credential redacted]`,
+    replace: () => redacted,
+  };
+  return { ...blockedCredential(item, path, found, repair), original: item };
+}
+
+function locateLocalCredential(found, locations) {
+  const diagnostic = locateDiagnostic({ fieldPath: found.field, line: found.line }, locations);
+  return { field: found.field, line: diagnostic.line };
 }
 
 export function importRequest(items, exportedAt, mode, onConflict) {
@@ -224,15 +420,29 @@ function countNodes(value, depth = 0) {
 function measureItem(item) {
   const nodes = countNodes(item);
   const normalized = normalizeBodyKeys(item);
-  const bytes = encoder.encode(JSON.stringify(normalized)).byteLength + 1; // Reserve its comma.
+  const bytes = encoder.encode(JSON.stringify(normalized)).byteLength + 420; // Reserve the comma and optional acknowledgment / name selection.
   return { normalized, nodes, bytes };
+}
+
+function prepareChunkItem(item, path, locations, overhead, envelopeNodes) {
+  try {
+    const size = measureItem(item);
+    const credential = secretInItem(item);
+    if (credential) return { issue: secretItemIssue(item, path, locateLocalCredential(credential, locations)) };
+    if (size.bytes + overhead >= IMPORT_CHUNK_BYTES || size.nodes + envelopeNodes > MAX_NODES) {
+      return { issue: localIssue(item.type, 'too_large', path) };
+    }
+    return { size };
+  } catch {
+    return { issue: localIssue(item.type, 'unreadable', path) };
+  }
 }
 
 /**
  * Plan once, using the largest mode, policy, and count fields the chunk can have.
  * @param {ImportSource} source
  */
-export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths, exportName }) {
+export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths, locations, exportName }) {
   const envelope = importRequest([], exportedAt, 'dry_run', 'overwrite');
   if (envelope.counts_by_type) {
     envelope.total_elements = MAX_ITEMS;
@@ -242,20 +452,18 @@ export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths,
   const envelopeNodes = countNodes(envelope);
   const chunks = [];
   const chunkPaths = new WeakMap();
+  const chunkLocations = new WeakMap();
+  const originals = new WeakMap();
   const issues = [...sourceIssues];
   let chunk = [];
   let bytes = overhead;
   let nodes = envelopeNodes;
   for (const item of items) {
-    let size;
-    try {
-      size = measureItem(item);
-    } catch {
-      issues.push(localIssue(item.type, 'unreadable', paths?.get(item) ?? exportName));
-      continue;
-    }
-    if (size.bytes + overhead >= IMPORT_CHUNK_BYTES || size.nodes + envelopeNodes > MAX_NODES) {
-      issues.push(localIssue(item.type, 'too_large', paths?.get(item) ?? exportName));
+    const path = paths?.get(item);
+    const fields = locations?.get(item);
+    const { size, issue } = prepareChunkItem(item, path ?? exportName, fields, overhead, envelopeNodes);
+    if (issue) {
+      issues.push(issue);
       continue;
     }
     if (chunk.length === MAX_ITEMS || bytes + size.bytes >= IMPORT_CHUNK_BYTES || nodes + size.nodes > MAX_NODES) {
@@ -264,12 +472,13 @@ export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths,
       bytes = overhead;
       nodes = envelopeNodes;
     }
-    const path = paths?.get(item);
     if (path !== undefined) chunkPaths.set(size.normalized, path);
+    if (fields) chunkLocations.set(size.normalized, fields);
+    originals.set(size.normalized, item);
     chunk.push(size.normalized);
     bytes += size.bytes;
     nodes += size.nodes;
   }
   if (chunk.length) chunks.push(chunk);
-  return { chunks, exportedAt, issues, paths: chunkPaths };
+  return { chunks, exportedAt, issues, paths: chunkPaths, locations: chunkLocations, originals };
 }

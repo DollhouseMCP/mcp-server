@@ -763,7 +763,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       throw refusedElementContent({...issue, path: issue.path === 'name' ? issue.path : `${fieldPrefix}${issue.path}`});
     }
     if (requestedName !== undefined && element.metadata.name !== requestedName) {
-      throw new ElementRequestValidationError(['The requested name changes when loaded.'], [{path: 'name', message: 'The requested name changes when loaded.', reason: 'name_changes_on_load'}]);
+      throw new ElementRequestValidationError(['The requested name changes when loaded.'], [{path: 'name', message: 'The requested name changes when loaded.', reason: 'name_changes_on_load', loadedName: element.metadata.name}]);
     }
     return this.definitionRequestFields(element);
   }

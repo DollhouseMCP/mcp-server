@@ -112,6 +112,19 @@ describe('portfolio import sources', () => {
     expect(text).not.toHaveBeenCalled();
   });
 
+  it('blocks a credential locally and rescans the reviewed redaction', async () => {
+    const credential = ['ghp', 'A3b9Cd8eFg5Hj2KpLm4NqRs6Tuv7Wx1YzU0a'].join('_');
+    const result = await readPortfolioFolder([
+      local('skills/example.md', `---\nname: Example\n---\n\nGITHUB_TOKEN=${credential}\n`),
+    ], yaml);
+    expect(result.items).toEqual([]);
+    const [issue] = result.issues;
+    expect(issue.diagnostics).toMatchObject([{ ruleId: 'plausible_credential', line: 5 }]);
+    const [repair] = issue.repairs!;
+    expect(repair.preview).not.toContain(credential);
+    expect(await repair.apply()).toMatchObject({ item: { content: '\nGITHUB_TOKEN=REDACTED\n' } });
+  });
+
   it('keeps legacy memory Markdown text as an entry and reports bad or oversized files', async () => {
     const text = jest.fn<() => Promise<string>>();
     const result = await readPortfolioFolder([
@@ -122,7 +135,7 @@ describe('portfolio import sources', () => {
     ], yaml);
     expect(JSON.parse(result.items[0].content)).toMatchObject({ entries: [{ content: '# Legacy\n' }] });
     expect(result.skippedCount).toBe(0);
-    expect(result.issues).toEqual([
+    expect(result.issues).toMatchObject([
       { type: 'skills', reason: 'unreadable', path: 'skills/unsafe.yaml' },
       { type: 'agents', reason: 'unreadable', path: 'agents/cycle.yaml' },
       { type: 'ensembles', reason: 'too_large', path: 'ensembles/huge.yaml' },
@@ -170,7 +183,7 @@ describe('portfolio import chunks', () => {
   });
 
   it('fills a chunk just below the byte cap and starts a new chunk for the next element', () => {
-    const bundle = exportBundle(3, '🧪'.repeat(235_750));
+    const bundle = exportBundle(3, '🧪'.repeat(235_650));
     const plan = chunkPortfolio(parsePortfolioBundle(JSON.stringify(bundle)));
     expect(plan.chunks.map(items => items.length)).toEqual([2, 1]);
     const bytes = Buffer.byteLength(JSON.stringify(importRequest(plan.chunks[0], plan.exportedAt, 'dry_run', 'overwrite')));

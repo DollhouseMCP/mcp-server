@@ -399,6 +399,14 @@ export class ContentValidator {
     return { sanitized, highestSeverity };
   }
 
+  /** Report source positions without logging or returning submitted text. */
+  static locateInjectionRules(content: string): readonly { description: string; offset: number }[] {
+    return this.INJECTION_PATTERNS.flatMap(({ pattern, description }) => {
+      const match = new RegExp(pattern.source, pattern.flags).exec(content);
+      return match ? [{ description, offset: match.index }] : [];
+    });
+  }
+
   /**
    * Checks content for injection patterns and logs/sanitizes threats
    * REFACTOR: Extracted from validateAndSanitize() to reduce cognitive complexity

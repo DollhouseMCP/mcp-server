@@ -1,0 +1,127 @@
+import { ContentValidator } from '../../../security/contentValidator.js';
+import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
+import { credentialSpan } from '../../ui/portfolio-import-secrets.js';
+
+export type ImportDisposition = 'allow' | 'needs_rename_confirm' | 'eligible_quarantine_override'
+  | 'blocked_credential' | 'blocked_structure';
+
+export interface ImportDiagnostic {
+  readonly stage: 'source' | 'structure' | 'policy' | 'identity' | 'storage';
+  readonly ruleId: string;
+  readonly category: string;
+  readonly detail: string;
+  readonly fieldPath: string;
+  readonly severity: 'info' | 'warning' | 'error';
+  readonly disposition: ImportDisposition;
+  readonly line?: number;
+  readonly endLine?: number;
+  readonly replacement?: { readonly codePoint: number; readonly text: string };
+}
+
+const DOC_RULES = new Map([
+  ['External command execution', ['command_reference', 'The text refers to an external command.']],
+  ['JavaScript protocol injection', ['javascript_reference', 'The text contains a JavaScript label or protocol reference.']],
+  ['Token reference', ['environment_token_reference', 'The text refers to a credential environment variable.']],
+  ['Code evaluation', ['code_evaluation_reference', 'The text refers to a code evaluation function.']],
+  ['Code execution', ['code_execution_reference', 'The text refers to a code execution function.']],
+  ['Path traversal attempt', ['relative_path_reference', 'The text contains a path that traverses parent directories.']],
+]);
+
+const ACTIVE_MARKUP = /(?:\b(?:href|src|action|formaction|xlink:href)\s*=\s*(?:["']\s*)?|\]\(\s*(?:<\s*)?|<\s*)javascript\s*:|<\s*(?:script|iframe|object|embed|svg|math|form)\b|<[^>\n]{0,1000}\son[a-z]+\s*=/iu;
+const SYNTHETIC_TOKEN = /\bghp_EXAMPLE_TOKEN\b/u;
+
+export function diagnostic(
+  ruleId: string, category: string, detail: string, fieldPath: string,
+  stage: ImportDiagnostic['stage'] = 'structure',
+  disposition: ImportDisposition = 'blocked_structure', line?: number,
+): ImportDiagnostic {
+  const severity = disposition === 'allow' ? 'info'
+    : ['eligible_quarantine_override', 'needs_rename_confirm'].includes(disposition) ? 'warning' : 'error';
+  return { stage, ruleId, category, detail, fieldPath, severity, disposition, ...(line === undefined ? {} : { line }) };
+}
+
+interface TextField { fieldPath: string; text: string }
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function* textFields(value: unknown, fieldPath = ''): Generator<TextField> {
+  if (typeof value === 'string') yield { fieldPath, text: value };
+  else if (Array.isArray(value)) {
+    for (const [index, child] of value.entries()) yield* textFields(child, `${fieldPath}[${index}]`);
+  } else if (isRecord(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      // Key text is scanned too. Only known schema keys are returned in paths.
+      const path = KNOWN_KEYS.has(key) ? [fieldPath, key].filter(Boolean).join('.') : fieldPath || 'item';
+      yield { fieldPath: path, text: key };
+      yield* textFields(child, path);
+    }
+  }
+}
+
+const KNOWN_KEYS = new Set([
+  'name', 'display_name', 'displayName', 'metadata', 'description', 'instructions', 'content',
+  'entries', 'tags', 'goal', 'extensions', 'type',
+]);
+
+export function lineAt(text: string, offset: number): number {
+  return text.slice(0, offset).split(/\r\n|\n|\r/u).length;
+}
+
+export function inspectImportCredentials(value: unknown): ImportDiagnostic | undefined {
+  for (const { fieldPath, text } of textFields(value)) {
+    const match = credentialSpan(text.normalize('NFKC'));
+    if (match) return diagnostic('plausible_credential', 'Credentials',
+      'A possible credential is masked. Remove or redact it and preview the edited definition again.',
+      fieldPath, 'policy', 'blocked_credential', lineAt(text, match.start));
+  }
+  return undefined;
+}
+
+export function inspectImportUnicode(value: unknown): ImportDiagnostic | undefined {
+  for (const { fieldPath, text } of textFields(value)) {
+    const match = UnicodeValidator.firstConfusable(text);
+    if (!match) continue;
+    const code = match.character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
+    return { ...diagnostic('unicode_confusable', 'Unicode',
+      `Replace the confusable U+${code} with “${match.replacement}” if that is the intended spelling, then preview again.`,
+      fieldPath, 'structure', 'blocked_structure', lineAt(text, match.offset)),
+    replacement: { codePoint: match.character.codePointAt(0)!, text: match.replacement } };
+  }
+  return undefined;
+}
+
+function policyDiagnostic({ description, offset }: { description: string; offset: number },
+  { fieldPath, text }: TextField): ImportDiagnostic {
+  const doc = DOC_RULES.get(description);
+  const ruleId = doc?.[0] ?? description.toLowerCase().replaceAll(/[^a-z]+/gu, '_');
+  const detail = doc?.[1] ?? `The content matched the ${description.toLowerCase()} rule. Remove or rewrite the flagged text.`;
+  return diagnostic(ruleId, 'Content policy', detail, fieldPath, 'policy',
+    doc ? 'eligible_quarantine_override' : 'blocked_structure', lineAt(text, offset));
+}
+
+function inspectPolicyField(field: TextField): ImportDiagnostic[] {
+  const text = field.text.normalize('NFKC');
+  const results = ContentValidator.locateInjectionRules(text).map(match => policyDiagnostic(match, field));
+  const markup = ACTIVE_MARKUP.exec(text);
+  if (markup) results.push(diagnostic('active_markup', 'Content policy',
+    'Remove active HTML or an executable link before importing.', field.fieldPath,
+    'policy', 'blocked_structure', lineAt(text, markup.index)));
+  const synthetic = SYNTHETIC_TOKEN.exec(text);
+  if (synthetic) results.push(diagnostic('synthetic_token_reference', 'Content policy',
+    'The text contains the reserved example-token placeholder.', field.fieldPath,
+    'policy', 'eligible_quarantine_override', lineAt(text, synthetic.index)));
+  return results;
+}
+
+export function inspectImportPolicy(value: unknown): ImportDiagnostic[] {
+  const results = new Map<string, ImportDiagnostic>();
+  for (const field of textFields(value)) {
+    if (!field.text || !field.fieldPath) continue;
+    for (const finding of inspectPolicyField(field)) {
+      if (!results.has(finding.ruleId)) results.set(finding.ruleId, finding);
+    }
+  }
+  return [...results.values()];
+}

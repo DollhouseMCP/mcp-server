@@ -437,8 +437,67 @@ test('portfolio import reads a selected folder and its date-nested memories', as
   await dialog.getByRole('button', { name: 'Preview import' }).click();
   await expect(dialog.getByRole('heading', { name: 'Preview' })).toBeVisible();
   await expect(dialog).toContainText('Memories');
-  await expect(dialog.getByRole('list', { name: 'Local files with import issues' })).toHaveText('memories/broken.yaml — unreadable or unparseable');
+  await expect(dialog.locator('article').filter({ hasText: 'memories/broken.yaml' })).toContainText('YAML syntax');
   await expect(dialog.getByRole('button', { name: 'Commit import' })).toBeEnabled();
+});
+
+test('real portfolio import previews unchecked consent, repairs source, and commits approved items', async ({ page }, testInfo) => {
+  const folder = testInfo.outputPath('example-portfolio');
+  const memoryDir = join(folder, 'memories');
+  const personaDir = join(folder, 'personas');
+  const name = 'Example import memory for a synthetic project showing how an authored title is shortened at the loader name boundary';
+  await Promise.all([mkdir(memoryDir, { recursive: true }), mkdir(personaDir, { recursive: true })]);
+  await Promise.all([
+    writeFile(join(memoryDir, 'reference.yaml'),
+      'metadata:\n  name: Example Reference\n  description: Example guide\nentries:\n  - content: |\n      The guide explains the setup.\n      Read GITHUB_TOKEN from the environment.\n'),
+    writeFile(join(memoryDir, 'long-name.yaml'),
+      `metadata:\n  name: ${name}\n  description: Example naming fixture\nentries:\n  - content: A synthetic memory.\n`),
+    writeFile(join(personaDir, 'repair.md'), 'Review the sample carefully.\n'),
+  ]);
+  await page.setViewportSize({ width: 1440, height: 2200 });
+  const shell = await page.request.get('/ui/');
+  expect(shell.headers()['content-security-policy']).not.toContain('unsafe-inline');
+  await loginFromConsole(page, 'portfolio');
+  await page.locator('#pf-import-portfolio').click();
+  const dialog = page.getByRole('dialog', { name: 'Import portfolio' });
+  await dialog.getByLabel('Local portfolio folder').setInputFiles(folder);
+  await dialog.getByRole('button', { name: 'Preview import' }).click();
+  const quarantine = dialog.getByRole('checkbox', { name: 'Import anyway (quarantined)' });
+  const rename = dialog.getByRole('checkbox', { name: 'Import with this name' });
+  const commit = dialog.getByRole('button', { name: 'Commit import' });
+  await expect(quarantine).toBeVisible();
+  await expect(quarantine).not.toBeChecked();
+  await expect(rename).not.toBeChecked();
+  await expect(commit).toBeDisabled();
+  await expect(dialog).toContainText('entries[0].content · line 7');
+  await expect(dialog).toContainText('Policy · Warning · Quarantine available');
+  await expect(dialog).toContainText('100 characters');
+  await expect(dialog).toContainText('missing_frontmatter');
+  const screenshots = process.env.PORTFOLIO_IMPORT_SCREENSHOTS;
+  if (screenshots) {
+    await mkdir(screenshots, { recursive: true });
+    await dialog.screenshot({ path: join(screenshots, 'import-preview.png') });
+    await dialog.locator('article').filter({ hasText: 'memories/reference.yaml' })
+      .screenshot({ path: join(screenshots, 'quarantine-consent.png') });
+    await dialog.locator('article').filter({ hasText: 'memories/long-name.yaml' })
+      .screenshot({ path: join(screenshots, 'rename-preview.png') });
+  }
+  await dialog.getByRole('textbox', { name: 'Description' }).fill('A repaired synthetic persona.');
+  await dialog.getByRole('button', { name: 'Add frontmatter' }).click();
+  await expect(dialog.getByText('missing_frontmatter')).toHaveCount(0);
+  await expect(quarantine).not.toBeChecked();
+  await expect(rename).not.toBeChecked();
+  await quarantine.check();
+  await rename.check();
+  await commit.click();
+  await expect(dialog.getByRole('status')).toHaveText('Import finished.');
+  const summary = dialog.getByRole('region', { name: 'Import summary' });
+  await expect(summary).toContainText('2 new');
+  await expect(summary).toContainText('1 quarantined');
+  await dialog.getByRole('button', { name: 'Review quarantine' }).click();
+  const review = page.getByRole('dialog', { name: 'Import quarantine' });
+  await review.getByRole('button', { name: /Example Reference/u }).click();
+  await expect(review.getByRole('textbox', { name: 'Edit definition JSON' })).toHaveValue(/GITHUB_TOKEN/u);
 });
 
 test('portfolio guided authoring serializes agent and ensemble settings', async ({ page }) => {

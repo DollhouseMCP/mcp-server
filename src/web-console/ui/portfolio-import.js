@@ -1,3 +1,7 @@
+import { renderImportFindings } from './portfolio-import-diagnostics.js';
+import { applyImportRepair, repairsForFinding } from './portfolio-import-repairs.js';
+import { openImportQuarantine } from './portfolio-import-quarantine.js';
+import { maskCredentialText } from './portfolio-import-secrets.js';
 import { post } from './api.js';
 import {
   chunkPortfolio, classifyPortfolioFile, parsePortfolioBundle, PORTFOLIO_IMPORT_PATH, readPortfolioFolder,
@@ -42,7 +46,7 @@ function button(doc, label, className) {
   return node;
 }
 
-function createDialog(doc) {
+function createDialog(doc, canReview) {
   const dialog = element(doc, 'dialog');
   dialog.className = 'portfolio-bulk-import';
   dialog.setAttribute('aria-labelledby', 'portfolio-bulk-import-heading');
@@ -84,9 +88,11 @@ function createDialog(doc) {
   const commit = button(doc, 'Commit import', 'btn btn-primary');
   preview.disabled = true;
   commit.disabled = true;
+  const quarantine = button(doc, 'Review quarantine', 'btn');
+  if (canReview) actions.append(quarantine);
   actions.append(close, preview, commit);
   dialog.append(heading, fields, explanation, selection, skipped, status, results, actions);
-  return { dialog, folder, bundle, conflict, explanation, selection, skipped, status, results, close, preview, commit };
+  return { dialog, folder, bundle, conflict, explanation, selection, skipped, status, results, close, preview, commit, quarantine };
 }
 
 function addBreakdown(section, byType) {
@@ -116,7 +122,7 @@ function addIssuePaths(section, issues) {
   section.append(list);
 }
 
-function renderSummary(section, summary, mode, plan) {
+function renderSummary(section, summary, mode, plan, options) {
   const doc = section.ownerDocument;
   const preview = mode === 'dry_run';
   section.replaceChildren(
@@ -135,14 +141,18 @@ function renderSummary(section, summary, mode, plan) {
   }
   for (const note of importIssueMessages(summary)) section.append(element(doc, 'p', note));
   if (summary.totals.invalid) section.append(element(doc, 'p', validationIssueText(summary)));
-  addIssuePaths(section, summary.issues);
+  const detailedPaths = new Set(summary.findings.map(finding => finding.path));
+  addIssuePaths(section, summary.issues.filter(issue => !detailedPaths.has(issue.path)));
+  renderImportFindings(section, summary.findings, options);
 }
 
 function summaryStatus(summary, mode, totalChunks) {
   if (summary.failure) return summary.failure;
   if (!totalChunks) return 'No elements are ready to send. Choose a portfolio folder or export with valid definitions.';
   if (mode === 'commit') return 'Import finished.';
-  if (!hasWrites(summary.totals)) return 'Preview complete. There are no proposed writes under this policy.';
+  if (!hasWrites(summary.totals) && !summary.findings.some(finding => finding.rename || finding.acknowledgment)) {
+    return 'Preview complete. There are no proposed writes under this policy.';
+  }
   return 'Preview complete. Review the results before committing.';
 }
 
@@ -175,9 +185,9 @@ function showSkippedFiles(note, files) {
 }
 
 function selectionText(files, directory) {
-  if (!directory) return `Selected export: ${files[0].name}`;
+  if (!directory) return `Selected export: ${maskCredentialText(files[0].name)}`;
   const [folder] = files[0].webkitRelativePath.split('/', 1);
-  return `Selected folder: ${folder} (${files.length.toLocaleString()} ${files.length === 1 ? 'file' : 'files'})`;
+  return `Selected folder: ${maskCredentialText(folder)} (${files.length.toLocaleString()} ${files.length === 1 ? 'file' : 'files'})`;
 }
 
 function hasWrites(totals) {
@@ -190,22 +200,33 @@ function sendImport(body, key) {
   });
 }
 
-export function openPortfolioImport(trigger, refresh) {
+export function openPortfolioImport(trigger, refresh, canReview = false) {
   const doc = trigger.ownerDocument;
   if (doc.querySelector('.portfolio-bulk-import')) return;
-  const view = createDialog(doc);
+  const view = createDialog(doc, canReview);
   let source;
   let plan;
+  let parsed;
+  let previewCanWrite = false;
+  let ready = false;
+  const choices = new Map();
   let busy = false;
 
   function setBusy(value) {
     busy = value;
-    for (const control of [view.folder, view.bundle, view.conflict, view.close]) control.disabled = value;
+    for (const control of [view.folder, view.bundle, view.conflict, view.close, view.quarantine]) control.disabled = value;
     view.preview.disabled = value || !source;
     view.commit.disabled = true;
   }
 
+  function updateCommit() {
+    view.commit.disabled = busy || !ready || !(previewCanWrite || [...choices.values()].some(choice => choice.selected));
+  }
+
   function resetPreview(message) {
+    ready = false;
+    choices.clear();
+    previewCanWrite = false;
     view.results.replaceChildren();
     view.commit.disabled = true;
     view.status.textContent = message;
@@ -215,30 +236,52 @@ export function openPortfolioImport(trigger, refresh) {
     const summary = await runPortfolioImport(plan, mode, view.conflict.value, {
       send: sendImport,
       progress: message => { view.status.textContent = message; },
+      choices,
     });
-    renderSummary(view.results, summary, mode, plan);
+    const options = mode === 'dry_run' ? {
+      choices, update: updateCommit, repairs: repairsForFinding, apply: applyRepair,
+    } : undefined;
+    renderSummary(view.results, summary, mode, plan, options);
     view.status.textContent = summaryStatus(summary, mode, plan.chunks.length);
-    return mode === 'dry_run' && !summary.failure && hasWrites(summary.totals);
+    previewCanWrite = hasWrites(summary.totals);
+    ready = mode === 'dry_run' && !summary.failure;
+  }
+
+  async function applyRepair(finding, repair, value) {
+    if (busy || !parsed) return;
+    setBusy(true);
+    try {
+      await applyImportRepair(parsed, plan, finding, repair, value);
+      plan = null;
+    } catch {
+      view.status.textContent = 'The repair could not be applied. Edit the source and select it again.';
+      setBusy(false);
+      updateCommit();
+      return;
+    }
+    setBusy(false);
+    await preview();
   }
 
   async function preview() {
     if (busy || !source) return;
     setBusy(true);
     resetPreview('Preparing preview…');
-    let canCommit = false;
     try {
-      plan ??= chunkPortfolio(await selectedSource(source.files, source.directory));
-      canCommit = await run('dry_run');
+      parsed ??= await selectedSource(source.files, source.directory);
+      plan ??= chunkPortfolio(parsed);
+      await run('dry_run');
     } catch {
       view.status.textContent = 'Could not read this selection. Choose a portfolio folder or a complete JSON export from Billing.';
     } finally {
       setBusy(false);
-      view.commit.disabled = !canCommit;
+      updateCommit();
     }
   }
 
   function updateSource(files, directory) {
     plan = null;
+    parsed = null;
     source = files.length ? { files, directory } : null;
     view.selection.textContent = source ? selectionText(files, directory) : '';
     showSkippedFiles(view.skipped, directory ? files : []);
@@ -272,6 +315,7 @@ export function openPortfolioImport(trigger, refresh) {
       void refresh();
     }
   });
+  view.quarantine.addEventListener('click', () => openImportQuarantine(view.dialog, refresh));
   view.close.addEventListener('click', () => view.dialog.close());
   view.dialog.addEventListener('cancel', event => {
     if (busy) event.preventDefault();

@@ -7,7 +7,11 @@ import { invitationAdminBodyBoundary } from './invitationAdminBodyBoundary.js';
 import { PORTFOLIO_IMPORT_PATH } from '../web-console/modules/portfolio/PortfolioImportRequest.js';
 
 export function isPortfolioImportRequest(req: { method: string; path: string }): boolean {
-  return req.method === 'POST' && req.path.toLowerCase().replace(/\/$/u, '') === PORTFOLIO_IMPORT_PATH;
+  if (req.method !== 'POST') return false;
+  const path = req.path.toLowerCase().replace(/\/$/u, '');
+  if (path === PORTFOLIO_IMPORT_PATH) return true;
+  const reviewPrefix = `${PORTFOLIO_IMPORT_PATH}/quarantine/`;
+  return path.startsWith(reviewPrefix) && /^[a-f0-9]{64}$/u.test(path.slice(reviewPrefix.length));
 }
 
 /** Internal mount seam only; bootstrap must validate the complete deployment first. */

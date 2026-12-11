@@ -13,7 +13,8 @@ import { CONSOLE_UI_CSP } from '../../../src/web-console/middleware/ConsoleSecur
 const UI_DIRECTORY = resolve(dirname(fileURLToPath(import.meta.url)), '../../../src/web-console/ui');
 
 const EXPECTED_HEADERS = {
-  'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+  'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; "
+    + "style-src-attr 'unsafe-hashes' 'sha256-aqNNdDLnnrDOnTNdkJpYlAxKVJtLt9CtFLklmInuUAE='; img-src 'self' data:; "
     + "font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
   'strict-transport-security': 'max-age=31536000; includeSubDomains',
   'x-content-type-options': 'nosniff',

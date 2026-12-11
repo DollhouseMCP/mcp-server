@@ -403,3 +403,29 @@ dialog.portfolio-bulk-import {
 .portfolio-bulk-import ul { padding-inline-start: 1.25rem; }
 .portfolio-import-selection:empty { display: none; }
 .portfolio-import-selection, .portfolio-import-issue-paths { overflow-wrap: anywhere; }
+
+.portfolio-import-diagnostics { display: grid; gap: 0.75rem; }
+.portfolio-import-diagnostics article {
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+}
+.portfolio-import-diagnostics h4 { margin: 0 0 0.5rem; }
+.portfolio-bulk-import .portfolio-import-rules { padding: 0; list-style: none; }
+.portfolio-import-rules li + li { margin-top: 0.75rem; }
+.portfolio-import-name-preview { margin-block: 0.75rem; }
+.portfolio-import-name-preview dt { font-weight: 700; }
+.portfolio-import-name-preview dd { margin: 0 0 0.5rem; }
+.portfolio-import-rules small { display: block; color: var(--ink-500); }
+.portfolio-import-rules p, .portfolio-import-repair p { margin-block: 0.25rem; }
+.portfolio-import-confirmation {
+  display: flex;
+  align-items: baseline;
+  gap: 0.55rem;
+  margin-block: 0.55rem;
+  cursor: pointer;
+}
+.portfolio-import-repair { margin-block: 0.5rem; }
+.portfolio-import-repair label { display: grid; gap: 0.25rem; margin-block: 0.45rem; }
+.portfolio-import-quarantine-editor { box-sizing: border-box; width: 100%; min-height: 13rem; }

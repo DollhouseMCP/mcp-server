@@ -310,10 +310,12 @@ describe('PortfolioImportUi', () => {
     await settle();
 
     const rows = dialog().querySelectorAll('[aria-label="Local files with import issues"] li');
-    expect(rows).toHaveLength(21);
-    expect(rows[0].textContent).toBe('personas/unreadable.md — unreadable or unparseable');
-    expect(rows[1].textContent).toBe('personas/large-0.md — over upload limits');
-    expect(rows[20].textContent).toBe('and 2 more');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain('blocked by security scan');
+    expect(rows[1].textContent).toContain('missing content');
+    expect(dialog().querySelectorAll('.portfolio-import-diagnostics article')).toHaveLength(20);
+    expect(dialog().textContent).toContain('missing_frontmatter');
+    expect(dialog().textContent).toContain('content_too_large');
     expect(dialog().textContent).toContain('19 over upload limits');
     expect(dialog().textContent).toContain('1 missing content');
     expect(dialog().textContent).toContain('1 blocked by security scan');

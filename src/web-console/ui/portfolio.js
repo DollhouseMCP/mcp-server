@@ -513,7 +513,7 @@ function wireControls() {
   host.querySelector('#pf-create')?.addEventListener('click', () => authoring.openCreate());
   host.querySelector('#pf-import')?.addEventListener('click', () => authoring.openImport());
   host.querySelector('#pf-import-portfolio')?.addEventListener('click', event => {
-    openPortfolioImport(event.currentTarget, refreshPortfolio);
+    openPortfolioImport(event.currentTarget, refreshPortfolio, hasRoute('GET', `${PORTFOLIO_IMPORT_PATH}/quarantine`));
   });
   host.querySelector('#pf-sync')?.addEventListener('click', () => authoring.openSync());
   host.querySelector('#pf-search').addEventListener('input', (e) => { state.search = e.target.value; state.page = 1; render(); });
