@@ -12,6 +12,8 @@
  */
 
 import express from 'express';
+import { hostHeaderValidation } from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
+import { admitLegacyConsoleStart } from './legacyConsoleAvailability.js';
 import { join, dirname, extname } from 'node:path';
 import { PackageResourceLocator } from '../paths/PackageResourceLocator.js';
 import { execFile } from 'node:child_process';
@@ -73,6 +75,7 @@ const _packageLocator = new PackageResourceLocator();
  */
 const DEFAULT_PORT = env.DOLLHOUSE_WEB_CONSOLE_PORT;
 const CONSOLE_HOST = 'dollhouse.localhost';
+const ALLOWED_CONSOLE_HOSTS = [CONSOLE_HOST, 'localhost', '127.0.0.1'];
 const ALLOWED_PAGE_EXTENSIONS = new Set(['.html', '.htm']);
 /** Max JSON body for setup routes (install/open-config). Ingest routes use their own 1mb limit. */
 const SETUP_BODY_LIMIT = '1kb';
@@ -220,9 +223,8 @@ export interface BrowserOpenResult {
 function openInBrowser(url: string): Promise<{ success: boolean; error?: string }> {
   return new Promise((resolve) => {
     const plat = platform();
-    const cmd = plat === 'darwin' ? 'open'
-      : plat === 'win32' ? 'start'
-      : 'xdg-open';
+    const unixCommand = plat === 'darwin' ? 'open' : 'xdg-open';
+    const cmd = plat === 'win32' ? 'start' : unixCommand;
 
     // Security: use execFile with URL as argument array, not string interpolation
     const urlStr = String(url);
@@ -255,17 +257,19 @@ function openInBrowser(url: string): Promise<{ success: boolean; error?: string 
  * @returns Hooks for DI wiring (log broadcast, metrics onSnapshot)
  */
 export async function startWebServer(options: WebServerOptions): Promise<WebServerResult> {
+  admitLegacyConsoleStart();
   const port = options.port || DEFAULT_PORT;
   const result: WebServerResult = {};
 
   if (serverRunning) {
     if (options.openBrowser) {
-      openInBrowser(`http://${CONSOLE_HOST}:${serverPort}`);
+      void openInBrowser(`http://${CONSOLE_HOST}:${serverPort}`);
     }
     return result;
   }
 
   const app = express();
+  app.use(hostHeaderValidation(ALLOWED_CONSOLE_HOSTS));
   result.app = app;
   app.disable('x-powered-by');
   // Hook credentials authorize only evaluation. This exact POST route runs
@@ -656,7 +660,7 @@ function attemptBind(
       activeHttpServer = httpServer;
       printStartupBanner(port, options.tokenStore);
       if (options.openBrowser) {
-        openInBrowser(`http://${CONSOLE_HOST}:${port}`);
+        void openInBrowser(`http://${CONSOLE_HOST}:${port}`);
       }
       resolve({ success: true });
     });
@@ -693,7 +697,7 @@ async function bindAndListen(
   logger.warn(`[WebUI] Port ${port} already in use — another process holds this port`);
   console.error(`\n  DollhouseMCP Management Console (existing instance)\n  http://${CONSOLE_HOST}:${port}\n`);
   if (options.openBrowser) {
-    openInBrowser(`http://${CONSOLE_HOST}:${port}`);
+    void openInBrowser(`http://${CONSOLE_HOST}:${port}`);
   }
   return result;
 }
@@ -775,6 +779,7 @@ async function startFallbackServer(options: OpenBrowserOptions, port: number): P
 }
 
 export async function openPortfolioBrowser(options: OpenBrowserOptions): Promise<BrowserOpenResult> {
+  admitLegacyConsoleStart();
   const targetPort = options.port || DEFAULT_PORT;
   const baseUrl = `http://${CONSOLE_HOST}:${targetPort}`;
 

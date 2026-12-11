@@ -1,9 +1,19 @@
 import { isLoopbackHost } from '../auth/oauth/url.js';
-import type { AuthMethodId } from '../auth/embedded-as/AuthMethodFactory.js';
+import { resolveAuthMethods, type AuthMethodId } from '../auth/embedded-as/AuthMethodFactory.js';
 import { env } from '../config/env.js';
 import type { WebConsoleActivationProfile } from './WebConsoleProductionActivation.js';
 
 export const WEB_CONSOLE_SINGLE_USER_AUTH_METHODS: ReadonlySet<AuthMethodId> = new Set(['trivial-consent']);
+
+export function isMultiUserSignInConfigured(config = env): boolean {
+  if (!config.DOLLHOUSE_AUTH_ENABLED) return false;
+  if (config.DOLLHOUSE_AUTH_PROVIDER === 'oidc') return true;
+  return config.DOLLHOUSE_AUTH_PROVIDER === 'embedded' && resolveAuthMethods({
+    enabled: config.DOLLHOUSE_AUTH_ENABLED,
+    provider: config.DOLLHOUSE_AUTH_PROVIDER,
+    methods: config.DOLLHOUSE_AUTH_METHODS as AuthMethodId[] | undefined,
+  }).some(method => !WEB_CONSOLE_SINGLE_USER_AUTH_METHODS.has(method));
+}
 
 export interface WebConsoleDeploymentSignal {
   readonly httpHost?: string;

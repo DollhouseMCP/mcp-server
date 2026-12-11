@@ -848,7 +848,7 @@ dollhouse-audit show <sessionId> <approvalId>
 
 ## Public endpoint allowlist
 
-Both the MCP server (`:3000`) and the web management console (`:41715`) live in the same process. Only the MCP server should be reachable from the internet.
+With the enabled embedded/GitHub sign-in configured in this runbook, the management console on `DOLLHOUSE_WEB_CONSOLE_PORT` (default `41715`) is not started. There is no listener on that port to tunnel to or keep private. Only the HTTP server should be reachable from the internet.
 
 ### Must be public
 
@@ -870,25 +870,13 @@ The Caddy/nginx examples above forward all `/`-prefixed paths to the server. Tha
 
 | What | Why | How to keep it private |
 |---|---|---|
-| Web console on port `41715` | Different security model (console Bearer token, not JWT). Binds to `127.0.0.1` by default. | Leave `DOLLHOUSE_WEB_CONSOLE_PORT` at default. Do not add a `ports:` mapping for it in compose. Do not proxy port 41715 in Caddy. |
+| Management console on port `41715`, in single-user or sign-in-off HTTP deployments with `DOLLHOUSE_HTTP_WEB_CONSOLE` on | Not started with this runbook’s multi-user sign-in configuration. In those other deployments it starts, uses a separate console token and binds to `127.0.0.1`. | Do not add a `ports:` mapping or proxy this port publicly. |
 | Postgres port `5432` | Database superuser access if reachable. | `expose:` only inside docker network. No `ports:`. For managed PG, use private networking / VPC peering / IP allowlists. |
-| `/api/*` and `/pages/*` on the public MCP port | Web console SPA paths. Bearer-token-only by default; weak authorization model for public exposure. | Set `DOLLHOUSE_WEB_AUTH_ENABLED=true` so the JWT gate also covers these. Or strip them at the proxy (see [Two-port deployment](#two-port-deployment) below). |
+| `/api/*` and `/pages/*` on the public MCP port | Web console SPA paths. Bearer-token-only by default; weak authorization model for public exposure. | Set `DOLLHOUSE_WEB_AUTH_ENABLED=true` so the JWT gate also covers these. Or strip them at the proxy (see [Restricted public routing](#restricted-public-routing) below). |
 
-### Two-port deployment
+### Restricted public routing
 
-If you want to be maximally certain the web console SPA is never reachable from the public hostname (rather than relying on the in-server JWT gate), front MCP and the web console on different ports:
-
-```yaml
-# dollhousemcp service block additions
-environment:
-  DOLLHOUSE_HTTP_HOST: 0.0.0.0
-  DOLLHOUSE_HTTP_PORT: 3000
-  DOLLHOUSE_WEB_CONSOLE_PORT: 41715   # default
-# expose 3000 publicly via Caddy
-# DO NOT proxy 41715 publicly
-```
-
-Then in `Caddyfile`, restrict the public hostname to MCP and AS paths only:
+To restrict the public hostname to MCP, health probes and authorization-server paths, use the following `Caddyfile` allowlist. Requests to other paths receive 404.
 
 ```caddy
 mcp.your-domain.com {
@@ -916,14 +904,7 @@ mcp.your-domain.com {
 }
 ```
 
-To reach the web console as an operator, SSH-tunnel:
-
-```bash
-ssh -L 41715:localhost:41715 your-host
-# then open http://localhost:41715
-```
-
-This is the strongest containment: the web console is unreachable without SSH access to the host even if a future bug weakens its in-process auth.
+There is no management listener to reach through an SSH tunnel to port `41715` in this configuration. In a single-user or sign-in-off HTTP deployment where `DOLLHOUSE_HTTP_WEB_CONSOLE` is on, the management console starts and binds to `127.0.0.1`; do not publish that port.
 
 ---
 
@@ -1090,7 +1071,7 @@ Don't go live until all of these are true:
 - [ ] `DOLLHOUSE_PUBLIC_BASE_URL` set to `https://mcp.your-domain.com` (matches the issued JWT `iss` claim)
 - [ ] `DOLLHOUSE_TRUSTED_PROXIES` set to the proxy CIDR (Docker bridge, `loopback`, or your VPC range) — not blank, not `loopback` if you bind to `0.0.0.0`
 - [ ] Postgres NOT reachable from outside the docker network or VPC (no host `ports:` mapping)
-- [ ] Web console (41715) NOT proxied to the public hostname
+- [ ] Management console on port `41715` is not started with the configured multi-user sign-in. In single-user or sign-in-off HTTP deployments with `DOLLHOUSE_HTTP_WEB_CONSOLE` on, it starts and binds to `127.0.0.1`; do not publish that port.
 - [ ] Host firewall default-deny inbound except 22/80/443
 - [ ] SSH key-only
 

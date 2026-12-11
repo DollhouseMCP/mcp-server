@@ -284,6 +284,8 @@ If you set the wrong password in the env file, the server fails to start with a 
 **Storage:** `~/.dollhouse/run/console-token.auth.json` (mode 0600).
 **Where used:** Bearer token for `:41715/api/*` endpoints — the web management console.
 
+In HTTP mode, the management console on port `41715` starts only when `DOLLHOUSE_HTTP_WEB_CONSOLE` is on and sign-in is disabled or single-user (the `local` provider, or the embedded provider with only `trivial-consent`). With enabled multi-user sign-in or the setting off, it does not start and `open_portfolio_browser` returns an error. The `/ui` web console is a separate console, served only where it is enabled for the deployment. The following rotation procedure applies when that management console is running.
+
 The console token has a first-class rotation flow built into the server, including TOTP confirmation and a 15-second grace window for in-flight requests. See [Console Authentication → Token rotation](./console-auth.md#token-rotation) for the complete procedure.
 
 **Summary:**

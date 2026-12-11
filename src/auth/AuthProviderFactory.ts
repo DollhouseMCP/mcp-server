@@ -23,13 +23,14 @@
  * @module auth/AuthProviderFactory
  */
 
+import { visitSequentially } from '../utils/visitSequentially.js';
 import type { SignupActivation } from './embedded-as/signupIntentStore.js';
 import * as path from 'node:path';
 import os from 'node:os';
 import { logger } from '../utils/logger.js';
 import { resolveDataDirectory } from '../paths/resolveDataDirectory.js';
 import type { IAuthProvider } from './IAuthProvider.js';
-import { createDefaultAuthMethodFactory } from './embedded-as/AuthMethodFactory.js';
+import { createDefaultAuthMethodFactory, resolveAuthMethods } from './embedded-as/AuthMethodFactory.js';
 import type {
   AuthMethodFactory,
   AuthMethodId,
@@ -136,20 +137,7 @@ export function selectAuthMode(provider: AuthConfig['provider']): AuthProviderMo
   return provider === 'oidc' ? 'oidc-bridge' : 'embedded';
 }
 
-/**
- * Resolve the methods list for the embedded AS mode. Honors explicit
- * `methods` config; otherwise defaults to ['trivial-consent']. Returns
- * an empty list for the OIDC bridge mode — that path constructs
- * OidcAuthProvider directly (no embedded-AS methods involved).
- */
-export function resolveAuthMethods(config: AuthConfig): AuthMethodId[] {
-  if (config.provider === 'oidc') {
-    return [];
-  }
-  return config.methods && config.methods.length > 0
-    ? config.methods
-    : ['trivial-consent'];
-}
+export { resolveAuthMethods } from './embedded-as/AuthMethodFactory.js';
 
 function resolveDefaultKeyFilePath(): string {
   // Use the canonical run-dir resolver (XDG / Library / LOCALAPPDATA)
@@ -263,13 +251,13 @@ async function createEmbeddedProvider(
   // deployments (e.g. "GitHub + magic link") expose every method
   // simultaneously and let the LoginChooser pick at /interaction time.
   const builtMethods: IAuthMethod[] = [];
-  for (const id of methods) {
+  await visitSequentially(methods.values(), async id => {
     const raw = await buildAuthMethod(id, { storage, baseUrl, ensureInvites, config });
     // Wrap with PerformanceMonitor instrumentation when one was injected.
     // No-op when monitor is undefined; otherwise records per-method timing
     // for the three IAuthMethod entry points.
     builtMethods.push(instrumentAuthMethod(raw, config.performanceMonitor));
-  }
+  });
 
   // Admin step-up (mounted only when both adminTotpService and
   // consoleIdentityResolver are present) MUST have a rate-limit store, or

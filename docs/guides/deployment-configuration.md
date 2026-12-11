@@ -106,7 +106,7 @@ HTTP mode runs a persistent server that multiple clients can connect to independ
 - Persistent server — the server keeps running when a client disconnects; sessions can resume (subject to idle timeout)
 - Session management — built-in session tracking, idle timeout, and pre-warmed session pools
 - Health endpoints — `/healthz` and `/readyz` for load balancer and monitoring integration
-- Web console — real-time session monitoring, per-session log filtering, and metrics dashboard at port 41715
+- Management console — real-time session monitoring, per-session log filtering, and metrics dashboard at port 41715 when `DOLLHOUSE_HTTP_WEB_CONSOLE` is on and sign-in is disabled or single-user
 
 **Limitations:**
 - Requires network configuration — you must choose a bind address, port, and (for external access) an allowed-hosts list
@@ -121,7 +121,7 @@ HTTP mode runs a persistent server that multiple clients can connect to independ
 > - Transport: `stdio`
 > - Storage: filesystem
 > - Portfolio: `~/.dollhouse/portfolio/` on existing installs (legacy layout); `~/DollhouseMCP/` on new installs without an existing `~/.dollhouse/` directory
-> - Web console: enabled on port 41715 (when running in HTTP mode)
+> - Management console: enabled on port 41715 in HTTP mode when `DOLLHOUSE_HTTP_WEB_CONSOLE` is on and sign-in is disabled or single-user
 
 The following features require explicit opt-in — they are **not active** unless you configure them:
 
@@ -200,7 +200,7 @@ The MCP endpoint is available at `http://127.0.0.1:3000/mcp` by default.
 | `DOLLHOUSE_HTTP_RATE_LIMIT_MAX_REQUESTS` | `300` | Maximum requests per client per window. |
 | `DOLLHOUSE_HTTP_SESSION_IDLE_TIMEOUT_MS` | `900000` | Session idle timeout (15 minutes). Set to `0` to disable. |
 | `DOLLHOUSE_HTTP_SESSION_POOL_SIZE` | `0` | Pre-warmed session pool size. `0` disables the pool. |
-| `DOLLHOUSE_HTTP_WEB_CONSOLE` | `true` | Start the web console alongside the HTTP transport. |
+| `DOLLHOUSE_HTTP_WEB_CONSOLE` | `true` | Serve the management console alongside HTTP only when on and sign-in is disabled or single-user. |
 
 > **HTTP keep-alive (cycle 24):** the server sets `keepAliveTimeout=120s` and `headersTimeout=130s` on the listening socket. Node.js's defaults (5s and 60s) caused transient "MCP ERROR" pop-ups in clients that hold a Streamable HTTP connection across short idle gaps (Gemini CLI confirmed). The 120s window matches reverse-proxy industry norms (AWS ALB 60s, GCP LB 600s, Cloudflare 100s) and is hard-coded — not env-var configurable today. Operators behind a reverse proxy whose idle timeout is shorter than 120s should align the upstream value; otherwise the proxy closes the socket before the app does.
 
@@ -232,7 +232,7 @@ DOLLHOUSE_HTTP_ALLOWED_HOSTS=myservice.example.com,api.example.com
 
 #### Web console
 
-When running in HTTP mode, a web management console starts automatically on port 41715. It provides real-time session monitoring, log viewing with per-session filtering, a metrics dashboard, and a portfolio browser.
+In HTTP mode, the management console on port 41715 (`DOLLHOUSE_WEB_CONSOLE_PORT`, separate from the `/ui` web console) starts only when `DOLLHOUSE_HTTP_WEB_CONSOLE` is on and sign-in is disabled or single-user (the `local` provider, or the embedded provider with only `trivial-consent`). With enabled multi-user sign-in or the setting off, HTTP runs without it and `open_portfolio_browser` returns an error. It provides real-time session monitoring, log viewing with per-session filtering, a metrics dashboard, and a portfolio browser.
 
 To disable the console for headless deployments:
 
@@ -853,7 +853,7 @@ GET /mcp?token=eyJhbGciOiJFUzI1NiJ9...
 
 #### Web console
 
-The web console accepts both JWT tokens (the same tokens used for MCP requests) and the legacy console token (`DOLLHOUSE_TOKEN_SECRET`-based auth). Both work simultaneously — you do not need to choose one.
+When available (in HTTP mode, only with `DOLLHOUSE_HTTP_WEB_CONSOLE` on and sign-in disabled or single-user), the management console accepts both JWT tokens (the same tokens used for MCP requests) and the legacy console token (`DOLLHOUSE_TOKEN_SECRET`-based auth). Both work simultaneously — you do not need to choose one.
 
 If the web console has auth enabled (`DOLLHOUSE_WEB_AUTH_ENABLED=true`), pass the JWT in the console's `Authorization` header the same way.
 
@@ -1053,7 +1053,7 @@ See `/dollhouse/docs/SECTION-8.1-DR-RUNBOOK.md` (filesystem-only) for backup/res
 | `GET /version` | No — always public |
 | `GET /auth/admin/me` | Yes — 401 without admin role (embedded AS only) |
 | `/.well-known/oauth-*` | No — always public (embedded AS only) |
-| Web console (`/`) | Depends on `DOLLHOUSE_WEB_AUTH_ENABLED` |
+| Web console (`/`) | Depends on `DOLLHOUSE_WEB_AUTH_ENABLED`; not served in HTTP mode with enabled multi-user sign-in |
 
 - **Stdio mode is completely unaffected.** Auth has no effect on stdio connections regardless of how `DOLLHOUSE_AUTH_ENABLED` is set.
 - **User creation is automatic.** When a valid token reaches the server for the first time, the server creates a user row in the database (using the admin connection) and sets up that user's data space. No manual user provisioning is needed.
@@ -1369,7 +1369,7 @@ All variables are optional unless marked **required**. Variables with no default
 | `DOLLHOUSE_HTTP_RATE_LIMIT_MAX_REQUESTS` | `300` | Maximum requests per client per window |
 | `DOLLHOUSE_HTTP_SESSION_IDLE_TIMEOUT_MS` | `900000` | Session idle timeout in milliseconds. `0` disables the timeout. |
 | `DOLLHOUSE_HTTP_SESSION_POOL_SIZE` | `0` | Pre-warmed session pool size. `0` disables pooling. |
-| `DOLLHOUSE_HTTP_WEB_CONSOLE` | `true` | Start the web console when running in HTTP mode |
+| `DOLLHOUSE_HTTP_WEB_CONSOLE` | `true` | Serve the management console in HTTP mode only when on and sign-in is disabled or single-user |
 
 ### Storage and database
 
@@ -1427,7 +1427,7 @@ All variables are optional unless marked **required**. Variables with no default
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DOLLHOUSE_WEB_CONSOLE` | `true` | Enable the unified web console (logs and metrics tabs) |
-| `DOLLHOUSE_WEB_CONSOLE_PORT` | `41715` | Port the web console binds to |
+| `DOLLHOUSE_WEB_CONSOLE_PORT` | `41715` | Port the management console binds to when available; HTTP requires `DOLLHOUSE_HTTP_WEB_CONSOLE` on and disabled or single-user sign-in |
 | `DOLLHOUSE_WEB_AUTH_ENABLED` | `false` | Require Bearer token authentication on the web console API |
 | `DOLLHOUSE_CONSOLE_TOKEN_FILE` | *(under `~/.dollhouse/run/`)* | Override the console token file location |
 | `DOLLHOUSE_CONSOLE_LEADER_LOCK_FILE` | *(under `~/.dollhouse/run/`)* | Override the leader election lock file location |
@@ -1786,4 +1786,4 @@ docker compose -f docker-compose.http.yml up -d
 |------|---------|
 | `3000` | MCP HTTP endpoint (`/mcp`) |
 | `5432` | PostgreSQL (internal; do not expose externally in production) |
-| `41715` | Web console |
+| `41715` | Management console, only with `DOLLHOUSE_HTTP_WEB_CONSOLE` on and disabled or single-user sign-in |

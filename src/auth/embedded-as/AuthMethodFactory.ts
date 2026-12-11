@@ -17,6 +17,8 @@
  * @module auth/embedded-as/AuthMethodFactory
  */
 
+import type { AuthConfig } from '../AuthProviderFactory.js';
+
 /**
  * Auth method identifiers recognized by the embedded AS.
  *
@@ -91,4 +93,19 @@ export function createDefaultAuthMethodFactory(): AuthMethodFactory {
   factory.register('local-password');
   factory.register('magic-link');
   return factory;
+}
+
+/**
+ * Resolve the methods list for the embedded AS mode. Honors explicit
+ * `methods` config; otherwise defaults to ['trivial-consent']. Returns
+ * an empty list for the OIDC bridge mode — that path constructs
+ * OidcAuthProvider directly (no embedded-AS methods involved).
+ */
+export function resolveAuthMethods(config: AuthConfig): AuthMethodId[] {
+  if (config.provider === 'oidc') {
+    return [];
+  }
+  return config.methods && config.methods.length > 0
+    ? config.methods
+    : ['trivial-consent'];
 }

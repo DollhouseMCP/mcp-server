@@ -1,8 +1,10 @@
 import { describe, expect, it } from '@jest/globals';
 
+import { env } from '../../../src/config/env.js';
 import { ALL_AUTH_METHOD_IDS } from '../../../src/auth/embedded-as/AuthMethodFactory.js';
 import {
   isSharedHostedWebConsoleDeployment,
+  isMultiUserSignInConfigured,
   resolveWebConsoleActivationProfile,
   WEB_CONSOLE_SINGLE_USER_AUTH_METHODS,
 } from '../../../src/web-console/WebConsoleActivationProfile.js';
@@ -84,5 +86,23 @@ describe('WebConsoleActivationProfile', () => {
     expect(resolveWebConsoleActivationProfile({
       deploymentSignal: { sharedHosted: true },
     })).toBe(SHARED_HOSTED_PROFILE);
+  });
+});
+
+
+describe('multi-user sign-in configuration', () => {
+  it.each([
+    [false, 'embedded', ['github'], false],
+    [true, 'oidc', undefined, true],
+    [true, 'embedded', ['github'], true],
+    [true, 'embedded', ['local-password'], true],
+    [true, 'embedded', ['magic-link'], true],
+    [true, 'embedded', ['trivial-consent', 'github'], true],
+    [true, 'embedded', ['trivial-consent'], false],
+    [true, 'embedded', undefined, false],
+    [true, 'local', ['github'], false],
+  ] as const)('classifies sign-in %s, provider %s, methods %j', (enabled, provider, methods, expected) => {
+    expect(isMultiUserSignInConfigured({ ...env, DOLLHOUSE_AUTH_ENABLED: enabled,
+      DOLLHOUSE_AUTH_PROVIDER: provider, DOLLHOUSE_AUTH_METHODS: methods ? [...methods] : undefined })).toBe(expected);
   });
 });
