@@ -447,12 +447,22 @@ export class GatekeeperSession {
     if (reviewInput) this.localCliInputs.set(record, reviewInput);
     this.state.cliApprovals.set(requestId, record);
 
-    if (this.confirmationStore) {
-      this.confirmationStore.saveCliApproval(requestId, record);
-      this.persistToStore();
-    }
-
+    await this.saveCliApprovalToStore(requestId, record, args.persistBeforeReturning);
     return requestId;
+  }
+
+  private saveCliApprovalToStore(
+    requestId: string,
+    record: CliApprovalRecord,
+    persistBeforeReturning = false,
+  ): Promise<void> | void {
+    if (!this.confirmationStore) return;
+
+    this.confirmationStore.saveCliApproval(requestId, record);
+    if (persistBeforeReturning) {
+      return this.persistDecision();
+    }
+    this.persistToStore();
   }
 
   private async evictOldestCliApprovalIfAtCapacity(): Promise<void> {

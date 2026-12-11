@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type { Response } from 'express';
 
 import type {
@@ -11,6 +12,7 @@ import { serializeConsoleCookie, validateConsoleCookieDirectives } from '../midd
 import { sendConsoleSseStream } from './ConsoleSseStream.js';
 import { problemInputFromHandlerBody, sendProblemResponse } from './ProblemResponses.js';
 import { renderAuthErrorPage, requestPrefersHtml } from '../../auth/embedded-as/browserErrorPage.js';
+import { buildContentSecurityPolicy } from '../../auth/embedded-as/securityHeaders.js';
 
 const ALLOWED_HANDLER_HEADERS = new Set<keyof ConsoleResponseHeaders>([
   'ETag',
@@ -119,8 +121,10 @@ export function sendConsoleHandlerResult(response: Response, result: ConsoleHand
   if (result.status >= 400 && request && requestPrefersHtml(request)) {
     const problem = asProblemBody(result.body);
     if (problem) {
+      const styleNonce = randomBytes(16).toString('base64url');
+      response.setHeader('Content-Security-Policy', buildContentSecurityPolicy(styleNonce));
       response.status(result.status).type('text/html')
-        .send(renderAuthErrorPage(result.status, problem.code, problem.detail, '/ui'));
+        .send(renderAuthErrorPage(result.status, problem.code, problem.detail, '/ui', styleNonce));
       return;
     }
   }

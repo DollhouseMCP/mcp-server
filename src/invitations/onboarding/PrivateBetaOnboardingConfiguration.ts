@@ -11,7 +11,7 @@ export type PrivateBetaOnboardingEnv = Pick<Env,
   | 'DOLLHOUSE_WEB_CONSOLE_API_V1_ENABLED' | 'DOLLHOUSE_HTTP_WEB_CONSOLE' | 'DOLLHOUSE_PUBLIC_BASE_URL'
   | 'DOLLHOUSE_AUTH_GITHUB_CLIENT_ID' | 'DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET'
   | 'DOLLHOUSE_SMTP_HOST' | 'DOLLHOUSE_SMTP_PORT' | 'DOLLHOUSE_SMTP_USER'
-  | 'DOLLHOUSE_SMTP_PASSWORD' | 'DOLLHOUSE_SMTP_FROM'>;
+  | 'DOLLHOUSE_SMTP_PASSWORD' | 'DOLLHOUSE_SMTP_FROM' | 'DOLLHOUSE_SMTP_FROM_NAME' | 'DOLLHOUSE_SMTP_REPLY_TO'>;
 
 export interface PrivateBetaOnboardingConfiguration {
   readonly publicBaseUrl: string;
@@ -45,7 +45,8 @@ export function resolvePrivateBetaOnboardingConfiguration(
     clientSecret: requiredCredential(source.DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET, 'DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET'),
   };
   const smtp = resolveSmtpConfiguration({ host: source.DOLLHOUSE_SMTP_HOST, port: source.DOLLHOUSE_SMTP_PORT,
-    user: source.DOLLHOUSE_SMTP_USER, password: source.DOLLHOUSE_SMTP_PASSWORD, from: source.DOLLHOUSE_SMTP_FROM });
+    user: source.DOLLHOUSE_SMTP_USER, password: source.DOLLHOUSE_SMTP_PASSWORD, from: source.DOLLHOUSE_SMTP_FROM,
+    fromName: source.DOLLHOUSE_SMTP_FROM_NAME, replyTo: source.DOLLHOUSE_SMTP_REPLY_TO });
   requireConfiguration(!source.DOLLHOUSE_AUTH_METHODS.includes('magic-link') || smtp.state === 'enabled',
     'complete SMTP configuration when magic-link authentication is enabled');
   return { publicBaseUrl, supportEmail, github, smtp };

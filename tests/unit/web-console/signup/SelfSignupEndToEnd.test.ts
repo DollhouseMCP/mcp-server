@@ -161,6 +161,9 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       expect(html).toContain('data-sitekey="test-site-key"');
       expect(html).toContain('Continue with GitHub');
       expect(html).toContain('Continue with email link');
+      expect(html.match(/<div class="divider">or<\/div>/g)).toHaveLength(2);
+      expect(html).toContain('Already have an account?');
+      expect(html).toContain('<a href="/api/v1/auth/login?return_to=%2Fui%2F" class="btn btn-secondary">Sign in</a>');
 
       const csrf = extractCookieValue(okGet.headers.getSetCookie(), SIGNUP_CSRF_COOKIE)!;
       expect(csrf).toBeTruthy();
@@ -418,9 +421,9 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       const getRes = await sendExpressRequest(app, '/signup');
       expect(getRes.status).toBe(200);
       const getHtml = await getRes.text();
-      expect(getHtml).toContain('f.noValidate=true');
-      expect(getHtml).toContain("f.addEventListener('submit'");
-      expect(getHtml).toContain('em.reportValidity()');
+      expect(getHtml).toContain('form.noValidate = true');
+      expect(getHtml).toContain("form.addEventListener('submit'");
+      expect(getHtml).toContain('email.reportValidity()');
       expect(getHtml).not.toContain("bs[i].addEventListener('click'");
       // aria-describedby must be absent on clean render (P2-1).
       expect(getHtml).not.toMatch(/id="tos-checkbox"[^>]*aria-describedby/);
@@ -789,7 +792,9 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       expect(bff.provisionedBilling).toEqual([{ userId, promoCode }]);
     });
 
-    it('completes Magic-Link self-signup seamlessly without double email prompt and preserves query params', async () => {
+    it.each(['HTML', 'JSON'])('completes %s magic-link self-signup with one email prompt and preserves query params', async responseType => {
+      const json = responseType === 'JSON';
+      const accept = json ? 'application/json' : 'text/html';
       const storage = new InMemoryAuthStorageLayer();
       const rateLimitStore = new InMemoryRateLimitStore();
       const invites = new InviteTokenStore(randomBytes(32), storage);
@@ -860,6 +865,7 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       const postRes = await sendExpressRequest(app, '/signup', {
         method: 'POST',
         headers: {
+          Accept: accept,
           'Content-Type': 'application/x-www-form-urlencoded',
           Cookie: `${SIGNUP_CSRF_COOKIE}=${encodeURIComponent(csrf)}`,
         },
@@ -874,16 +880,23 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
           client: 'cursor',
         }),
       });
-      expect(postRes.status).toBe(303);
-      const loginUrl = postRes.headers.get('location')!;
+      expect(postRes.status).toBe(json ? 200 : 303);
+      const loginUrl = json
+        ? (await postRes.json() as { redirectTo: string }).redirectTo
+        : postRes.headers.get('location')!;
       const signupIntentCookie = extractCookieValue(postRes.headers.getSetCookie(), CONSOLE_SIGNUP_INTENT_COOKIE)!;
 
       // 3. GET /interaction/interaction-ml-1 auto-dispatches the magic link without a second email form!
       const interRes = await sendExpressRequest(app, '/interaction/interaction-ml-1', {
-        headers: { Cookie: `${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(signupIntentCookie)}` },
+        headers: { Accept: accept, Cookie: `${CONSOLE_SIGNUP_INTENT_COOKIE}=${encodeURIComponent(signupIntentCookie)}` },
       });
-      expect(interRes.status).toBe(200);
-      expect(await interRes.text()).toContain('Check your email');
+      if (json) {
+        expect(interRes.status).toBe(202);
+        expect(await interRes.json()).toEqual({ status: 'check_email' });
+      } else {
+        expect(interRes.status).toBe(200);
+        expect(await interRes.text()).toContain('Check your email');
+      }
       expect(sentEmails).toHaveLength(1);
       expect(sentEmails[0].to).toBe('founder@example.com');
 

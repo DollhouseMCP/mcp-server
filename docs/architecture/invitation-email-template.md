@@ -45,10 +45,11 @@ The later invitation-send adapter should reuse that configured transport and
 supply this renderer's `subject`, `text`, and `html` to one multipart message.
 No third provider or SMTP network operation is introduced here.
 
-The envelope/header sender must remain the operator-configured, verified
-`DOLLHOUSE_SMTP_FROM`. `supportEmail` is body content only: it does not override
-From or Reply-To. This slice adds no Reply-To header; any later reply address must
-be explicitly configured and validated in the transport adapter.
+The envelope and From header use the operator-configured, verified
+`DOLLHOUSE_SMTP_FROM` address. The display name comes from
+`DOLLHOUSE_SMTP_FROM_NAME` and defaults to DollhouseMCP. The message uses the
+validated `DOLLHOUSE_SMTP_REPLY_TO` when configured. `supportEmail` appears only in
+the message body.
 
 The rendered bodies and fragment URL contain the one-time credential. They may
 exist only transiently during the winning issue/regenerate/send call; never log,

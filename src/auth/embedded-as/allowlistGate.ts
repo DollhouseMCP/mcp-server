@@ -36,6 +36,7 @@
  * @module auth/embedded-as/allowlistGate
  */
 
+import { renderAuthPage } from './authPage.js';
 import { logger } from '../../utils/logger.js';
 import type {
   AuthAllowlistEntry,
@@ -311,15 +312,11 @@ export function renderAllowlistDeniedPage(contactNote?: string): string {
   const note = contactNote
     ? `<p>${contactNote.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</p>`
     : '';
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Access denied</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:480px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}h1{margin-top:0}</style>
-</head><body><main>
-<h1>Access denied</h1>
+  const body = `<h1>Access denied</h1>
 <p>Your sign-in was rejected by this server's access policy.</p>
 <p>If you reached this page unexpectedly, the operator may not have added your account to the sign-in allowlist. Contact the deployment's administrator.</p>
-${note}
-</main></body></html>`;
+${note}`;
+  return renderAuthPage('Access denied', body);
 }
 
 async function recordDenied(storage: IAuthStorageLayer, identity: AllowlistGateIdentity): Promise<void> {

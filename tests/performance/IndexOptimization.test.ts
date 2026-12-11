@@ -4,8 +4,10 @@
  */
 /* eslint-disable @typescript-eslint/no-unused-vars */
 
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import type { UnifiedIndexManager } from '../../src/portfolio/UnifiedIndexManager.js';
+import type { GitHubIndexEntry, GitHubPortfolioIndexer } from '../../src/portfolio/GitHubPortfolioIndexer.js';
+import { ElementType } from '../../src/portfolio/types.js';
 import type { PerformanceMonitor } from '../../src/utils/PerformanceMonitor.js';
 import { LRUCache } from '../../src/cache/LRUCache.js';
 import { IndexPerformanceBenchmark } from '../../src/benchmarks/IndexPerformanceBenchmark.js';
@@ -92,6 +94,33 @@ describe('Index Performance Optimization Tests', () => {
   });
 
   describe('Search Performance Optimization', () => {
+    function mockGitHubIndex(elementCount: number) {
+      const indexer = containerContext.container.resolve<GitHubPortfolioIndexer>('GitHubPortfolioIndexer');
+      const lastUpdated = new Date();
+      const entries = Array.from({ length: elementCount }, (_, index): GitHubIndexEntry => ({
+        path: `skills/performance-${index}.md`,
+        name: `Performance skill ${index}`,
+        elementType: ElementType.SKILL,
+        sha: `fixture-${index}`,
+        htmlUrl: '',
+        downloadUrl: '',
+        lastModified: lastUpdated,
+        size: 100,
+      }));
+      return jest.spyOn(indexer, 'getIndexReport').mockResolvedValue({
+        items: [{
+          username: 'fixture',
+          repository: 'portfolio',
+          lastUpdated,
+          elements: new Map([[ElementType.SKILL, entries]]),
+          totalElements: entries.length,
+          sha: 'fixture',
+        }],
+        failures: [],
+        complete: true,
+      });
+    }
+
     it('should handle search response time targets', async () => {
       // Note: Performance target adjusted from 100ms to 200ms to 800ms after PR #606
       // which added security validations (Unicode normalization, audit logging),
@@ -115,23 +144,28 @@ describe('Index Performance Optimization Tests', () => {
     });
 
     it('should use caching effectively', async () => {
-      const query = 'performance_test_query';
+      const loadIndex = mockGitHubIndex(100);
+      const options = { query: 'performance', pageSize: 10 };
 
       // First search - cache miss
       const start1 = performance.now();
-      await unifiedIndexManager.search({ query, pageSize: 10 });
+      const first = await unifiedIndexManager.search(options);
       const duration1 = performance.now() - start1;
 
       // Second search - should hit cache and be faster
       const start2 = performance.now();
-      await unifiedIndexManager.search({ query, pageSize: 10 });
+      const second = await unifiedIndexManager.search(options);
       const duration2 = performance.now() - start2;
 
+      expect(first).toHaveLength(10);
+      expect(second).toEqual(first);
+      expect(loadIndex).toHaveBeenCalledTimes(1);
       expect(duration2).toBeLessThan(duration1);
       expect(duration2).toBeLessThan(50); // Cached search should be very fast
     }, 30000); // Increase timeout to 30 seconds
 
     it('should handle large result sets efficiently', async () => {
+      mockGitHubIndex(1000);
       const startMemory = process.memoryUsage().heapUsed;
 
       const results = await unifiedIndexManager.search({
@@ -147,7 +181,7 @@ describe('Index Performance Optimization Tests', () => {
       const memoryGrowthMB = (endMemory - startMemory) / (1024 * 1024);
 
       expect(memoryGrowthMB).toBeLessThan(50); // Target: <50MB memory usage
-      expect(Array.isArray(results)).toBe(true);
+      expect(results).toHaveLength(1000);
     });
 
     it('should support streaming search for large datasets', async () => {

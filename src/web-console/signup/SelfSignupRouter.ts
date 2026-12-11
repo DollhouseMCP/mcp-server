@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { ENVELOPE_ICON, escapeAuthHtml as escapeHtml, renderAuthPage } from '../../auth/embedded-as/authPage.js';
+import { SIGNUP_PAGE_SCRIPT } from './signupPageScript.js';
 import express, { type Request, type Response, type Router } from 'express';
 import type { IAuthStorageLayer } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
 import { normalizeIp } from '../../auth/embedded-as/rateLimit.js';
@@ -521,11 +523,10 @@ function sendSignupError(
     return;
   }
   const safeMessage = escapeHtml(message);
-  res.status(status).type('html').send(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign up — DollhouseMCP</title>
-<style nonce="${styleNonce}">body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816;padding:clamp(1rem,5vw,3rem)}main{max-width:460px;margin:8vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:10px}h1{margin-top:0;font-size:1.5rem}a{color:#185c37}</style>
-</head><body><main><h1>Unable to continue</h1><p>${safeMessage}</p><p><a href="/signup">Return to sign up</a></p></main></body></html>`);
+  const body = `<h1>Unable to continue</h1>
+<p>${safeMessage}</p>
+<div class="auth-actions"><a class="btn btn-secondary" href="/signup">Return to sign up</a></div>`;
+  res.status(status).type('html').send(renderAuthPage('Sign up — DollhouseMCP', body, { styleNonce }));
 }
 
 function renderHiddenInputs(csrfToken: string, params: SignupDeepLinkParams): string {
@@ -585,15 +586,17 @@ function renderSignupPage(input: {
     ? `<button type="submit" name="provider" value="github" class="btn btn-primary" formnovalidate>Continue with GitHub</button>`
     : '';
 
+  const emailButtonClass = hasGithub ? 'btn btn-secondary' : 'btn btn-primary';
   const magicLinkSection = hasMagicLink
     ? `<div class="email-group">
 <label for="signup-email">Email address</label>
-<input id="signup-email" type="email" name="email" autocomplete="email" placeholder="you@example.com">
-<button type="submit" name="provider" value="magic-link" class="btn btn-secondary">Continue with email link</button>
+<input id="signup-email" type="email" name="email" autocomplete="email" maxlength="${MAX_EMAIL_LENGTH}" placeholder="you@example.com">
+<button type="submit" name="provider" value="magic-link" class="${emailButtonClass}">Continue with email link</button>
 </div>`
     : '';
 
-  const divider = hasGithub && hasMagicLink ? '<div class="divider"><span>or</span></div>' : '';
+  const divider = '<div class="divider">or</div>';
+  const providerDivider = hasGithub && hasMagicLink ? divider : '';
 
   const hasTosError = inlineError === 'tos_consent_required';
   const alertHidden = hasTosError ? '' : ' hidden';
@@ -601,67 +604,13 @@ function renderSignupPage(input: {
   const tosAriaInvalid = hasTosError ? ' aria-invalid="true"' : '';
   const tosAriaDescribedBy = hasTosError ? ' aria-describedby="tos-alert"' : '';
 
-  const scriptContent = '(function(){'
-    + 'var f=document.querySelector(\'form[action="/signup"]\');'
-    + 'var row=document.getElementById(\'tos-row\');'
-    + 'var cb=document.getElementById(\'tos-checkbox\');'
-    + 'var ae=document.getElementById(\'tos-alert\');'
-    + 'var em=document.getElementById(\'signup-email\');'
-    + 'if(!f||!row||!cb||!ae)return;'
-    + 'f.noValidate=true;'
-    + 'f.addEventListener(\'submit\',function(e){'
-    + 'if(!cb.checked){e.preventDefault();ae.hidden=false;'
-    + 'row.classList.add(\'tos-error\');cb.setAttribute(\'aria-invalid\',\'true\');'
-    + 'cb.setAttribute(\'aria-describedby\',\'tos-alert\');'
-    + 'cb.focus();row.scrollIntoView({behavior:\'smooth\',block:\'nearest\'});return;}'
-    + 'var s=e.submitter;'
-    + 'if(em&&s&&s.value===\'magic-link\'){'
-    + 'em.required=true;var ok=em.reportValidity();em.required=false;'
-    + 'if(!ok){e.preventDefault();}}});'
-    + 'cb.addEventListener(\'change\',function(){'
-    + 'if(cb.checked){ae.hidden=true;row.classList.remove(\'tos-error\');'
-    + 'cb.removeAttribute(\'aria-invalid\');cb.removeAttribute(\'aria-describedby\');}});'
-    + '})()';
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Create your DollhouseMCP account</title>
-${turnstileScript}
-<style nonce="${styleNonce}">
-:root{font-family:system-ui,-apple-system,sans-serif;color:#181816;background:#f7f7f4;line-height:1.5}
-*{box-sizing:border-box}
-body{margin:0;padding:clamp(1rem,4vw,2.5rem)}
-main{max-width:460px;margin:4vh auto;padding:32px;background:#fff;border:1px solid #d8d6cc;border-radius:10px}
-h1{margin:0 0 8px;font-size:1.6rem;line-height:1.2}
-.subtitle{margin:0 0 20px;color:#52524e;font-size:.95rem}
-.summary{background:#f3f6f4;border-left:3px solid #185c37;padding:10px 14px;margin-bottom:18px;font-size:.9rem}
-.summary p{margin:4px 0}
-#tos-alert{background:#fef2f2;border:1px solid #fca5a5;border-radius:6px;padding:10px 14px;color:#991b1b;font-size:.9rem;margin-bottom:12px}
-.consent{display:flex;gap:10px;align-items:flex-start;margin:16px 0;font-size:.9rem}
-.consent input{margin-top:4px;width:auto}
-.tos-error{background:#fff5f5;border:2px solid #e53e3e;border-radius:6px;padding:8px}
-.tos-error input[type=checkbox]{outline:2px solid #e53e3e;outline-offset:2px}
-.turnstile-wrap{margin:16px 0}
-.btn{display:block;width:100%;padding:12px 16px;border-radius:6px;font:inherit;font-weight:650;cursor:pointer;border:1px solid transparent}
-.btn-primary{background:#185c37;color:#fff}
-.btn-secondary{background:#fff;color:#181816;border-color:#b8b6ad;margin-top:10px}
-.divider{display:flex;align-items:center;gap:10px;margin:18px 0;color:#6c6c66;font-size:.85rem}
-.divider::before,.divider::after{content:'';flex:1;height:1px;background:#e2e0d8}
-.email-group label{display:block;font-size:.9rem;font-weight:600;margin-bottom:4px}
-.email-group input{display:block;width:100%;padding:10px 12px;border:1px solid #c6c4bc;border-radius:6px;font:inherit}
-footer{margin-top:20px;font-size:.85rem;color:#52524e}
-a{color:#185c37}
-</style>
-</head>
-<body>
-<main>
-<h1>Create your DollhouseMCP account</h1>
-<p class="subtitle">Start with a personal portfolio and no credit card required.</p>
+  const body = `
+<section id="signup-form-panel">
+<h1>Create your account</h1>
+<p class="subtitle">Start with a personal portfolio. No credit card required.</p>
 ${summaryHtml}
-<div id="tos-alert" role="alert" aria-live="assertive"${alertHidden}>Please agree to the Terms of Service and Privacy Policy to continue.</div>
+<div id="tos-alert" class="auth-alert" role="alert" aria-live="assertive"${alertHidden}>Please agree to the Terms of Service and Privacy Policy to continue.</div>
+<div id="signup-error" class="auth-alert" role="alert" tabindex="-1" hidden></div>
 <form method="post" action="/signup">
 ${hiddenInputs}
 <label class="${tosLabelClass}" id="tos-row">
@@ -670,22 +619,63 @@ ${hiddenInputs}
 </label>
 ${turnstileHtml}
 ${githubButton}
-${divider}
+${providerDivider}
 ${magicLinkSection}
 </form>
-<footer>Already have an account? <a href="/api/v1/auth/login?return_to=%2Fui%2F">Sign in</a>.</footer>
-</main>
-<script nonce="${scriptNonce}">${scriptContent}</script>
-</body>
-</html>`;
+${divider}
+<footer class="signup-sign-in">
+<p class="muted">Already have an account?</p>
+<a href="/api/v1/auth/login?return_to=%2Fui%2F" class="btn btn-secondary">Sign in</a>
+</footer>
+</section>
+<section id="signup-inbox-panel" hidden>
+${ENVELOPE_ICON}
+<h1 id="signup-inbox-title" tabindex="-1">Check your inbox</h1>
+<p>Look for your sign-in link at <strong id="signup-inbox-email"></strong>.</p>
+<div class="auth-note">The link expires in <strong>15 minutes</strong>. Open it promptly in this browser. If it doesn’t arrive within a minute, check Spam or Promotions.</div>
+<div class="auth-actions"><button type="button" class="btn btn-secondary" id="signup-change-email">Use a different email</button></div>
+</section>`;
+  const script = `<script nonce="${scriptNonce}">${SIGNUP_PAGE_SCRIPT}</script>`;
+  return renderAuthPage('Create your DollhouseMCP account', body, {
+    styleNonce,
+    styles: SIGNUP_STYLES,
+    head: turnstileScript,
+    script,
+  });
 }
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, ch => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[ch]!);
-}
+const SIGNUP_STYLES = `
+  .summary {
+    margin: 1rem 0 0;
+    padding: .6rem .8rem;
+    border-inline-start: 3px solid var(--signal);
+    border-radius: .35rem;
+    background: var(--surface-1);
+    font-size: var(--step--1);
+  }
+  .summary p { margin: .1rem 0; }
+  .auth-panel .consent {
+    display: flex;
+    align-items: flex-start;
+    gap: .65rem;
+    padding: .75rem .8rem;
+    margin-bottom: 1.1rem;
+    border: 1px solid var(--line);
+    border-radius: .6rem;
+    background: var(--surface-2);
+    font-weight: 600;
+  }
+  .consent input { flex: none; width: 1rem; height: 1rem; margin: .15rem 0 0; }
+  .auth-panel .tos-error { border-color: #b91c1c; background: #fff2f2; }
+  .tos-error input { outline: 2px solid #b91c1c; outline-offset: 2px; }
+  .tos-error input:focus-visible { outline: 3px solid var(--signal-2); outline-offset: 3px; }
+  .turnstile-wrap { margin-bottom: 1rem; }
+  .divider { display: flex; align-items: center; gap: .75rem; margin: .8rem 0; color: var(--ink-500); font-size: .8rem; }
+  .divider::before, .divider::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+  .signup-sign-in p { margin: 0 0 .5rem; text-align: center; }
+  #signup-inbox-title:focus { outline: none; }
+  @media (prefers-reduced-motion: no-preference) {
+    #signup-inbox-panel:not([hidden]) { animation: inbox-enter 180ms ease-out; }
+    @keyframes inbox-enter { from { opacity: 0; transform: translateY(.25rem); } }
+  }
+`;

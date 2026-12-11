@@ -564,6 +564,8 @@ async function buildAuthMethod(
         user: env.DOLLHOUSE_SMTP_USER,
         password: env.DOLLHOUSE_SMTP_PASSWORD,
         from: env.DOLLHOUSE_SMTP_FROM,
+        fromName: env.DOLLHOUSE_SMTP_FROM_NAME,
+        replyTo: env.DOLLHOUSE_SMTP_REPLY_TO,
       });
       if (smtp.state === 'disabled') {
         throw new Error(

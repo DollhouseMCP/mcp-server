@@ -10,7 +10,7 @@ describe('transactional email with real Nodemailer serialization', () => {
   it('keeps one normalized recipient and multipart bodies without claiming SMTP acceptance', async () => {
     const sender = new NodemailerEmailSender({
       host: 'smtp.example.com', port: 587, user: 'fixture', password: 'fixture',
-      from: 'Sender@ｅxample.com',
+      from: 'Sender@ｅxample.com', fromName: 'Dollhouse, Support', replyTo: 'Support@example.com',
     });
     // Stream transport runs the actual address parser/MIME compiler entirely in
     // memory: no socket, provider, or delivered message. Only transport changes.
@@ -27,7 +27,8 @@ describe('transactional email with real Nodemailer serialization', () => {
       expect(serialized.envelope).toEqual({ from: 'Sender@example.com', to: ['Invitee@example.com'] });
       const message = serialized.message.toString();
       expect(message).toContain('To: Invitee@example.com');
-      expect(message).toContain('From: Sender@example.com');
+      expect(message).toContain('From: "Dollhouse, Support" <Sender@example.com>');
+      expect(message).toContain('Reply-To: Support@example.com');
       expect(message).toContain('Content-Type: multipart/alternative;');
       expect(message).toContain('Content-Type: text/plain; charset=utf-8');
       expect(message).toContain('Content-Type: text/html; charset=utf-8');

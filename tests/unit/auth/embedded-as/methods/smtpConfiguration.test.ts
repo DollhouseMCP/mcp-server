@@ -131,6 +131,27 @@ describe('SMTP configuration', () => {
     expect(() => resolveSmtpConfiguration({ ...complete(), from })).toThrow(/DOLLHOUSE_SMTP_FROM/);
   });
 
+  it('defaults the sender display name and keeps replies opt-in', () => {
+    expect(validateSmtpOptions(complete())).toMatchObject({ fromName: 'DollhouseMCP', replyTo: undefined });
+    expect(validateSmtpOptions({ ...complete(), fromName: 'Dollhouse Support', replyTo: 'Help@bücher.example' }))
+      .toMatchObject({ fromName: 'Dollhouse Support', replyTo: 'Help@xn--bcher-kva.example' });
+  });
+
+  it.each([
+    'Dollhouse\r\nBcc: other@example.test', 'Dollhouse\tSupport', 'Dollhouse\u202ESupport',
+    'Dollhouse <Support>', 'Dollhouse "Support"', "Dollhouse 'Support'", '  ', 'é'.repeat(51),
+  ])('rejects unsafe sender display name %j', fromName => {
+    expect(captureConfigurationError(() => validateSmtpOptions({ ...complete(), fromName })).code)
+      .toBe('invalid_sender_name');
+  });
+
+  it.each(['Support <help@example.test>', 'help@example.test\n', 'help@example.test,other@example.test'])(
+    'rejects unsafe Reply-To %j', replyTo => {
+      expect(captureConfigurationError(() => validateSmtpOptions({ ...complete(), replyTo })).code)
+        .toBe('invalid_reply_to');
+    },
+  );
+
   it('rejects invalid auth without including either credential in the error', () => {
     const error = captureConfigurationError(() => resolveSmtpConfiguration({
       ...complete(),

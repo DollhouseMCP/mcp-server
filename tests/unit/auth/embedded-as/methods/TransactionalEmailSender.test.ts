@@ -28,7 +28,7 @@ describe('transactional SMTP submission', () => {
     expect(await sender.sendTransactionalEmail(input)).toEqual({ state: 'submitted', providerMessageId: null });
     expect(sendMail).toHaveBeenCalledTimes(1);
     expect(sendMail).toHaveBeenCalledWith({
-      from: 'beta@example.test', to: { name: '', address: input.to },
+      from: { name: 'DollhouseMCP', address: 'beta@example.test' }, to: { name: '', address: input.to },
       subject: input.subject, text: input.text, html: input.html,
       disableFileAccess: true, disableUrlAccess: true,
     });

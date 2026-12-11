@@ -243,6 +243,10 @@ export DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET=<from GitHub>
 ```
 
 For magic-link, also set the SMTP env vars (`DOLLHOUSE_SMTP_HOST/USER/PASSWORD/FROM/PORT`).
+Use a bare address for `DOLLHOUSE_SMTP_FROM`. The optional `DOLLHOUSE_SMTP_FROM_NAME`
+sets the display name for sign-in and invitation emails and defaults to
+`DollhouseMCP`. Set `DOLLHOUSE_SMTP_REPLY_TO` to a monitored bare address, for
+example `support@dollhousemcp.com`, when replies should go to a different inbox.
 
 ### Bootstrap
 

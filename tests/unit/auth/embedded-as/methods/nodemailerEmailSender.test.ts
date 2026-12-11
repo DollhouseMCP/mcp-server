@@ -202,21 +202,27 @@ describe('NodemailerEmailSender — magic-link delivery', () => {
     return { sender, sendMail };
   }
 
-  it('passes the expected envelope and escaped HTML to Nodemailer', async () => {
+  it('passes the branded multipart message with an escaped direct link', async () => {
     const { sender, sendMail } = createSenderWithMockTransport();
+    const url = 'https://mcp.example/auth/email/verify?token=a&next="<done>"';
 
-    await sender.sendMagicLink({
-      to: 'user@example.com',
-      url: 'https://mcp.example/auth/email/verify?token=a&next="<done>"',
-    });
+    await sender.sendMagicLink({ to: 'user@example.com', url });
 
-    expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({
-      from: FROM_EMAIL,
+    expect(sendMail).toHaveBeenCalledTimes(1);
+    const message = sendMail.mock.calls[0][0] as { from: unknown; text: string; html: string };
+    expect(message).toMatchObject({
+      from: { name: 'DollhouseMCP', address: FROM_EMAIL },
       to: 'user@example.com',
       subject: 'Sign in to DollhouseMCP',
-      text: expect.stringContaining('token=a&next="<done>"'),
-      html: expect.stringContaining('token=a&amp;next=&quot;&lt;done&gt;&quot;'),
-    }));
+    });
+    expect(message).not.toHaveProperty('replyTo');
+    expect(message.text).toContain('You requested a sign-in link for DollhouseMCP.');
+    expect(message.text.split('\n')).toContain(url);
+    expect(message.html).toMatch(/^<!doctype html>\s*<html lang="en">/);
+    expect(message.html).toMatch(/href="https:\/\/mcp\.example\/auth\/email\/verify\?token=a&amp;next=&quot;&lt;done&gt;&quot;"[^>]*>Sign in to DollhouseMCP<\/a>/);
+    expect(message.html).toContain('This link expires in 15 minutes.');
+    expect(message.html).toContain('you can safely ignore this email.');
+    expect(message.html).not.toContain('<img');
   });
 
   it('accepts a magic-link URL at the 2048-character limit', async () => {

@@ -36,8 +36,7 @@ export class HostedHookApprovals {
     const approvalId = await session.createCliApprovalRequest({ toolName: input.tool_name, toolInput: bound,
       riskLevel: 'high', riskScore: 100, irreversible: false, allowedScopes: ['single'],
       denyReason: 'Hosted hook confirmation required. Review the original call in your client, then approve this exact request and retry.',
-      policySource: 'hosted_hook', ttlMs: 300000 }, true);
-    await confirmation.persist();
+      policySource: 'hosted_hook', ttlMs: 300000, persistBeforeReturning: true }, true);
     return { allowed: false, approvalId };
   }
 }

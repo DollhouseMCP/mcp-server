@@ -10,6 +10,8 @@ import {
 const DEFAULT_SMTP_PORT = 587;
 const DEFAULT_SMTP_TIMEOUT_MS = 30_000;
 const MAX_SMTP_TIMEOUT_MS = 120_000;
+const DEFAULT_SMTP_FROM_NAME = 'DollhouseMCP';
+const MAX_SMTP_FROM_NAME_BYTES = 100;
 const MAX_SMTP_HOST_LENGTH = 253;
 const MAX_SMTP_AUTH_FIELD_BYTES = 4_096;
 const SMTP_HOST_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
@@ -23,6 +25,8 @@ export type SmtpConfigurationErrorCode =
   | 'invalid_tls_mode'
   | 'invalid_auth'
   | 'invalid_sender'
+  | 'invalid_sender_name'
+  | 'invalid_reply_to'
   | 'invalid_timeout';
 
 export class SmtpConfigurationError extends Error {
@@ -38,6 +42,8 @@ export interface SmtpConfigurationInput {
   readonly user?: string;
   readonly password?: string;
   readonly from?: string;
+  readonly fromName?: string;
+  readonly replyTo?: string;
   readonly secure?: boolean;
   readonly connectionTimeoutMs?: number;
 }
@@ -48,6 +54,8 @@ export interface NodemailerEmailSenderOptions {
   readonly user: string;
   readonly password: string;
   readonly from: string;
+  readonly fromName?: string;
+  readonly replyTo?: string;
   /** Implicit TLS. It must be true on port 465 and false on port 587. */
   readonly secure?: boolean;
   /** Covers connect, SMTP greeting, and socket inactivity. */
@@ -60,6 +68,8 @@ export interface ValidatedSmtpOptions {
   readonly user: string;
   readonly password: string;
   readonly from: string;
+  readonly fromName: string;
+  readonly replyTo?: string;
   readonly secure: boolean;
   readonly tlsMode: SmtpTlsMode;
   readonly connectionTimeoutMs: number;
@@ -82,6 +92,7 @@ export function resolveSmtpConfiguration(input: SmtpConfigurationInput): SmtpCon
     ['DOLLHOUSE_SMTP_FROM', input.from],
   ] as const;
   const hasOptionalSetting = input.port !== undefined
+    || input.fromName !== undefined || input.replyTo !== undefined
     || input.secure !== undefined || input.connectionTimeoutMs !== undefined;
   if (!hasOptionalSetting && required.every(([, value]) => value === undefined || value === '')) {
     return { state: 'disabled' };
@@ -100,6 +111,8 @@ export function resolveSmtpConfiguration(input: SmtpConfigurationInput): SmtpCon
       user: input.user as string,
       password: input.password as string,
       from: input.from as string,
+      fromName: input.fromName,
+      replyTo: input.replyTo,
       secure: input.secure,
       connectionTimeoutMs: input.connectionTimeoutMs,
     }),
@@ -116,7 +129,9 @@ export function validateSmtpOptions(input: NodemailerEmailSenderOptions): Valida
   }
   const user = validateAuthField(input.user, true);
   const password = validateAuthField(input.password, false);
-  const from = validateSender(input.from);
+  const from = validateMailbox(input.from, 'invalid_sender');
+  const fromName = validateFromName(input.fromName ?? DEFAULT_SMTP_FROM_NAME);
+  const replyTo = input.replyTo === undefined ? undefined : validateMailbox(input.replyTo, 'invalid_reply_to');
   const connectionTimeoutMs = input.connectionTimeoutMs ?? DEFAULT_SMTP_TIMEOUT_MS;
   if (!Number.isSafeInteger(connectionTimeoutMs)
       || connectionTimeoutMs <= 0 || connectionTimeoutMs > MAX_SMTP_TIMEOUT_MS) {
@@ -128,6 +143,8 @@ export function validateSmtpOptions(input: NodemailerEmailSenderOptions): Valida
     user,
     password,
     from,
+    fromName,
+    replyTo,
     secure: expectedSecure,
     tlsMode: expectedSecure ? 'implicit' : 'starttls',
     connectionTimeoutMs,
@@ -165,15 +182,25 @@ function validateAuthField(value: unknown, trim: boolean): string {
   return validated;
 }
 
-function validateSender(value: unknown): string {
+function validateFromName(value: unknown): string {
+  if (typeof value !== 'string') throw new SmtpConfigurationError('invalid_sender_name');
+  const name = value.trim();
+  if (!name || Buffer.byteLength(name, 'utf8') > MAX_SMTP_FROM_NAME_BYTES
+      || FORBIDDEN_CONFIGURATION_CHARACTER.test(value) || /[<>"']/.test(value)) {
+    throw new SmtpConfigurationError('invalid_sender_name');
+  }
+  return name;
+}
+
+function validateMailbox(value: unknown, code: 'invalid_sender' | 'invalid_reply_to'): string {
   if (typeof value !== 'string' || FORBIDDEN_CONFIGURATION_CHARACTER.test(value)) {
-    throw new SmtpConfigurationError('invalid_sender');
+    throw new SmtpConfigurationError(code);
   }
   // Validate the exact NFC spelling used on the SMTP envelope. Identity
   // normalization is deliberately separate because it lowercases local parts.
   const sender = value.normalize('NFC').trim();
   if (!isSupportedInvitationEmail(sender)) {
-    throw new SmtpConfigurationError('invalid_sender');
+    throw new SmtpConfigurationError(code);
   }
   const at = sender.indexOf('@');
   const localPart = sender.slice(0, at);
@@ -186,7 +213,7 @@ function validateSender(value: unknown): string {
       || Buffer.byteLength(wireSender, 'utf8') > MAX_INVITATION_EMAIL_OCTETS
       || wireDomain.split('.').some(label =>
         Buffer.byteLength(label, 'utf8') > MAX_INVITATION_EMAIL_DOMAIN_LABEL_OCTETS)) {
-    throw new SmtpConfigurationError('invalid_sender');
+    throw new SmtpConfigurationError(code);
   }
   return wireSender;
 }
@@ -208,6 +235,10 @@ function configurationErrorMessage(
       return 'DOLLHOUSE_SMTP_USER and DOLLHOUSE_SMTP_PASSWORD must be non-empty bounded values without control characters.';
     case 'invalid_sender':
       return 'DOLLHOUSE_SMTP_FROM must be one valid email address without a display name or header fields.';
+    case 'invalid_sender_name':
+      return `DOLLHOUSE_SMTP_FROM_NAME must be a non-empty display name of at most ${MAX_SMTP_FROM_NAME_BYTES} bytes without control characters, angle brackets, or quotes.`;
+    case 'invalid_reply_to':
+      return 'DOLLHOUSE_SMTP_REPLY_TO must be one valid email address without a display name or header fields.';
     case 'invalid_timeout':
       return `SMTP timeout must be a positive integer no greater than ${MAX_SMTP_TIMEOUT_MS} milliseconds.`;
   }

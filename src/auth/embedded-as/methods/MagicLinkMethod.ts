@@ -26,6 +26,7 @@
  * @module auth/embedded-as/methods/MagicLinkMethod
  */
 
+import { ENVELOPE_ICON, escapeAuthHtml, renderAuthPage } from '../authPage.js';
 import { createHash } from 'node:crypto';
 import express, { type Router } from 'express';
 import { logger } from '../../../utils/logger.js';
@@ -623,48 +624,42 @@ export function hashEmail(email: string): string {
 }
 
 function renderRequestPage(): string {
-  return `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Sign in — DollhouseMCP</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:420px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}label{display:block;margin-top:12px;font-size:14px}input{display:block;width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:4px;margin-top:4px}button{background:#185c37;color:white;border:0;border-radius:6px;padding:12px 16px;font-weight:700;cursor:pointer;margin-top:16px}</style>
-</head><body><main><h1>Sign in</h1><p>Enter your email; we'll send you a one-time link.</p>
-<form method="post"><label>Email<input type="email" name="email" required autocomplete="email"></label>
-<button type="submit" name="action" value="request-link">Send link</button></form></main></body></html>`;
+  const body = `<h1>Sign in with email</h1>
+<p class="subtitle">We’ll send a one-time link to your email address.</p>
+<form method="post">
+  <label>Email address <input type="email" name="email" required autocomplete="email"></label>
+  <button type="submit" name="action" value="request-link">Send link</button>
+</form>`;
+  return renderAuthPage('Sign in — DollhouseMCP', body);
 }
 
 function renderCheckEmailPage(): string {
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Check your email</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:420px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}</style>
-</head><body><main><h1>Check your email</h1><p>If that email is on file, a sign-in link is on its way. Click the link to continue.</p></main></body></html>`;
+  const body = `${ENVELOPE_ICON}
+<h1>Check your email</h1>
+<p>If eligible, a sign-in link is on its way.</p>
+<div class="auth-note">The link expires in <strong>15 minutes</strong>. Open it promptly in this browser. If it doesn’t arrive within a minute, check Spam or Promotions.</div>`;
+  return renderAuthPage('Check your email', body);
 }
 
 function renderConfirmationPage(token: string): string {
-  const safeToken = token.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Confirm sign-in</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:420px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}button{background:#185c37;color:white;border:0;border-radius:6px;padding:12px 16px;font-weight:700;cursor:pointer;margin-top:16px}</style>
-</head><body><main><h1>Confirm sign-in</h1><p>Click below to complete sign-in.</p>
-<form method="post"><input type="hidden" name="token" value="${safeToken}">
-<button type="submit">Sign in</button></form></main></body></html>`;
-}
-
-function escapeHtml(value: string): string {
-  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  const body = `${ENVELOPE_ICON}
+<h1>Confirm sign-in</h1>
+<p class="subtitle">One quick click to confirm it’s you and finish signing in.</p>
+<form method="post">
+  <input type="hidden" name="token" value="${escapeAuthHtml(token)}">
+  <button type="submit">Complete sign-in</button>
+</form>`;
+  return renderAuthPage('Confirm sign-in', body);
 }
 
 function renderMagicLinkError(reason: string): string {
-  const safe = escapeHtml(reason);
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Sign-in failed</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:420px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}</style>
-</head><body><main><h1>Sign-in failed</h1><p>${safe}</p><p>Request a new link from the application.</p></main></body></html>`;
+  const body = `<h1>Sign-in failed</h1><p>${escapeAuthHtml(reason)}</p>
+<p>Request a new link from the application.</p>`;
+  return renderAuthPage('Sign-in failed', body);
 }
 
 function renderMagicLinkSuccessNoInteraction(email: string): string {
-  const safe = escapeHtml(email);
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Signed in</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:420px;margin:12vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}</style>
-</head><body><main><h1>Signed in as ${safe}</h1><p>This link wasn't bound to an active sign-in flow. Return to the application to continue.</p></main></body></html>`;
+  const body = `<h1>Signed in as ${escapeAuthHtml(email)}</h1>
+<p>This link wasn't bound to an active sign-in flow. Return to the application to continue.</p>`;
+  return renderAuthPage('Signed in', body);
 }

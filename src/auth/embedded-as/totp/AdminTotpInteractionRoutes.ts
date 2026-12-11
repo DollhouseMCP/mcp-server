@@ -1,3 +1,4 @@
+import { renderAuthPage } from '../authPage.js';
 import { randomBytes } from 'node:crypto';
 import { sendAuthError } from '../browserErrorPage.js';
 import express, { type Request, type Response, type Router } from 'express';
@@ -241,9 +242,8 @@ function renderDisablePage(disableId: string, csrf: string, error: string | null
 }
 
 function page(title: string, body: string): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
-<style>body{margin:0;font-family:system-ui,sans-serif;background:#f7f7f4;color:#181816}main{max-width:480px;margin:10vh auto;padding:32px;background:white;border:1px solid #d8d6cc;border-radius:8px}label,input,button{display:block;width:100%;box-sizing:border-box}input{margin:8px 0 16px;padding:10px}button{padding:12px 16px;background:#185c37;color:white;border:0;border-radius:6px;font-weight:700}code{font-family:ui-monospace,monospace}a.backlink{display:inline-block;margin-top:18px;color:#185c37;font-weight:700;text-decoration:none}a.backlink:hover{text-decoration:underline}.qr{margin:0 0 16px;display:flex;justify-content:center}.qr svg{width:200px;height:200px}</style>
-</head><body><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`;
+  const content = `<h1>${escapeHtml(title)}</h1>${body}`;
+  return renderAuthPage(title, content);
 }
 
 function escapeHtml(value: string): string {

@@ -14,6 +14,7 @@
  * @module auth/embedded-as/methods/TrivialConsentMethod
  */
 
+import { renderAuthPage } from '../authPage.js';
 import os from 'node:os';
 import type {
   AuthenticatedIdentity,
@@ -125,34 +126,15 @@ export class TrivialConsentMethod implements IAuthMethod {
       ? `<input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">`
       : '';
 
-    return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DollhouseMCP Connector</title>
-  <style>
-    body { margin: 0; font-family: system-ui, sans-serif; background: #f7f7f4; color: #181816; }
-    main { max-width: 520px; margin: 12vh auto; padding: 32px; background: white; border: 1px solid #d8d6cc; border-radius: 8px; }
-    h1 { font-size: 24px; margin: 0 0 16px; }
-    p { line-height: 1.5; }
-    button { background: #185c37; color: white; border: 0; border-radius: 6px; padding: 12px 16px; font-weight: 700; cursor: pointer; }
-    .muted { color: #68675f; font-size: 14px; }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>Connect to DollhouseMCP</h1>
-    <p>Approve this connector to use DollhouseMCP tools over MCP Streamable HTTP.</p>
-    <p class="muted">Operator: ${subjectLabel}</p>
-    <p class="muted">Client: ${clientLabel}</p>
-    <form method="post">
-      ${csrfInput}
-      <button type="submit" name="action" value="approve">Approve Connector</button>
-    </form>
-  </main>
-</body>
-</html>`;
+    const body = `<h1>Connect to DollhouseMCP</h1>
+<p>Approve this connector to use DollhouseMCP tools over MCP Streamable HTTP.</p>
+<p class="muted">Operator: ${subjectLabel}</p>
+<p class="muted">Client: ${clientLabel}</p>
+<form method="post">
+  ${csrfInput}
+  <button type="submit" name="action" value="approve">Approve Connector</button>
+</form>`;
+    return renderAuthPage('DollhouseMCP Connector', body);
   }
 }
 

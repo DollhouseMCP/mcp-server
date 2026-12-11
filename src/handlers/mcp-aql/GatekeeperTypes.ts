@@ -185,6 +185,8 @@ export interface CreateCliApprovalArgs {
   denyReason: string;
   policySource?: string;
   ttlMs?: number;
+  /** Wait for the request to reach the backing store before returning its ID. */
+  persistBeforeReturning?: boolean;
   /** Scopes this request may be approved with. Omit to allow every scope. */
   allowedScopes?: readonly CliApprovalScope[];
 }
