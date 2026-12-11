@@ -127,6 +127,20 @@ describe('dollhouse-portfolio import', () => {
     expect(deps.fetcher).not.toHaveBeenCalled();
   });
 
+  it('blocks decoded YAML memory credentials before sending an export', async () => {
+    const deps = dependencies();
+    const exported = exportBundle(1);
+    Object.assign(exported.elements[0], {
+      type: 'memories', content: String.raw`entries:
+  - content: "api\u005fkey=SyntheticFixture1234"`,
+    });
+    exported.counts_by_type.personas = 0;
+    exported.counts_by_type.memories = 1;
+    await writeFile(bundle, JSON.stringify(exported));
+    expect(await runPortfolioCli([...BASE, '--bundle', bundle], deps)).toBe(1);
+    expect(deps.fetcher).not.toHaveBeenCalled();
+  });
+
   it('commits an exported bundle only on request, with stable keys during rate-limit retries', async () => {
     const deps = dependencies();
     deps.fetcher.mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'retry-after': '2' } }));

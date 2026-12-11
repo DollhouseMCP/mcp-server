@@ -416,7 +416,7 @@ describe('portfolio import HTTP route', () => {
     const event = audit.mock.calls.find(([value]) => value.source === 'web-console.portfolio-import')?.[0];
     expect(event?.additionalData).toEqual({
       mode: 'commit', outcome: 'partial', total: 4, types: { memories: 1, skills: 1 },
-      totals: { created: 1, updated: 0, skipped: 0, renamed: 0, invalid: 3 },
+      totals: { created: 1, updated: 0, skipped: 0, renamed: 0, quarantined: 0, invalid: 3 },
     });
     expect(JSON.stringify(event)).not.toContain(PRIVATE);
     const previousCount = SecurityMonitor.getEventsByType('PORTFOLIO_IMPORT_PROCESSED').length;

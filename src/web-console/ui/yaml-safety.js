@@ -5,6 +5,17 @@ const MAX_STRUCTURE_DEPTH = 64;
 const MAX_STRUCTURE_NODES = 10_000;
 const MAX_TEXT_EXPANSION_RATIO = 6;
 
+const UNSAFE_PORTFOLIO_YAML = [
+  /(?:^|[\s:[{,])!(?:!|<|[a-z])[\w!:/.-]*/mu,
+  /(?:^|[\s:[{,])[&*][\w-]+(?=[\s,\]}]|$)/mu,
+  /(?:^|[\s{,])['"]?(?:__proto__|constructor|prototype|<<)['"]?\s*:/mu,
+];
+
+export function unsafePortfolioYamlOffset(text) {
+  const offset = Math.min(...UNSAFE_PORTFOLIO_YAML.map(pattern => pattern.exec(text)?.index ?? Infinity));
+  return Number.isFinite(offset) ? offset : undefined;
+}
+
 export function assertTextWithinByteLimit(source, maxBytes = DEFAULT_MAX_BYTES) {
   if (typeof source !== 'string') throw new Error('YAML input must be text.');
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error('Invalid YAML size limit.');
@@ -14,12 +25,12 @@ export function assertTextWithinByteLimit(source, maxBytes = DEFAULT_MAX_BYTES) 
 }
 
 export function parseBrowserYaml(source, options = {}) {
-  const { maxBytes = DEFAULT_MAX_BYTES, schema = 'core', requireObject = true, yaml = globalThis.jsyaml } = options;
+  const { maxBytes = DEFAULT_MAX_BYTES, schema = 'core', requireObject = true, yaml = globalThis.jsyaml, listener } = options;
   assertTextWithinByteLimit(source, maxBytes);
 
   if (!yaml) throw new Error('YAML support is not available in this browser session.');
   const selectedSchema = selectSchema(yaml, schema);
-  const parsed = yaml.load(source, { schema: selectedSchema, json: false });
+  const parsed = yaml.load(source, { schema: selectedSchema, json: false, listener });
 
   if (requireObject && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
     throw new Error('YAML input must contain an object.');

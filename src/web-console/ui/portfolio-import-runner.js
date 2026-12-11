@@ -1,6 +1,8 @@
 import { importRequest, PORTFOLIO_TYPES } from './portfolio-import-source.js';
+import { locateDiagnostic } from './portfolio-import-locations.js';
+import { maskCredentialText } from './portfolio-import-secrets.js';
 
-const OUTCOMES = new Set(['created', 'updated', 'skipped', 'renamed', 'invalid']);
+const OUTCOMES = new Set(['created', 'updated', 'skipped', 'renamed', 'quarantined', 'invalid']);
 const MAX_RETRY_MS = 65_000;
 const MAX_RETRIES = 2;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -15,7 +17,10 @@ const ISSUE_LABELS = {
   invalid_metadata: 'invalid metadata',
   invalid_tags: 'invalid tags',
   too_many_tags: 'too many tags',
-  invalid_frontmatter: 'invalid frontmatter',
+  invalid_frontmatter: 'invalid title or description fields',
+  missing_description: 'missing description',
+  unicode_confusable: 'confusable Unicode',
+  plausible_credential: 'possible credential',
   invalid_memory_structure: 'invalid memory structure',
   system_owned_entry_field: 'contains system-owned memory fields',
   security_content_rejected: 'blocked by security scan',
@@ -44,21 +49,37 @@ function rejectionReason({ reason, code }) {
 }
 
 function counts() {
-  return { created: 0, updated: 0, skipped: 0, renamed: 0, invalid: 0 };
+  return { created: 0, updated: 0, skipped: 0, renamed: 0, quarantined: 0, invalid: 0 };
 }
 
-function summarizeItems(summary, items, chunk, paths) {
+function summarizeItems(summary, items, chunk, plan) {
   for (const item of items) {
     const { index, outcome, code } = item;
     const definition = chunk[index];
     const { type } = definition;
     summary.totals[outcome] += 1;
     if (Object.hasOwn(summary.byType, type)) summary.byType[type][outcome] += 1;
+    if (outcome === 'invalid') summary.rejected.add(definition);
+    if (outcome === 'created' || outcome === 'updated' || outcome === 'renamed') summary.readyDefinitions.add(definition);
+    if (outcome === 'quarantined' || outcome === 'invalid') summarizeFinding(summary, item, definition, plan);
     if (outcome !== 'invalid') continue;
-    summary.issues.push({ label: ISSUE_LABELS[rejectionReason(item)], path: paths.get(definition) });
     if (code === 'quota_exceeded') summary.quotaRejected += 1;
     if (code === 'write_not_entitled') summary.writeDenied += 1;
   }
+}
+
+function summarizeFinding(summary, item, definition, plan) {
+  const locations = plan.locations?.get(definition);
+  const path = plan.paths.get(definition);
+  const diagnostics = Array.isArray(item.diagnostics) ? item.diagnostics.map(value => ({
+    ...locateDiagnostic(value, locations), fieldLine: value.line,
+  })) : [];
+  summary.issues.push({ label: ISSUE_LABELS[rejectionReason(item)], path });
+  if (!diagnostics.length) return;
+  summary.findings.push({
+    definition, path: path ?? maskCredentialText(definition.display_name ?? definition.name ?? 'Element'),
+    outcome: item.outcome, diagnostics, acknowledgment: item.acknowledgment, rename: item.rename_preview,
+  });
 }
 
 function newSummary(issues) {
@@ -72,6 +93,8 @@ function newSummary(issues) {
   }
   return {
     totals, byType, oversized, unreadable: issues.length - oversized, quotaRejected: 0, writeDenied: 0,
+    rejected: new Set(), readyDefinitions: new Set(),
+    findings: issues.filter(issue => issue.diagnostics?.length),
     issues: issues.map(({ reason, path }) => ({ label: ISSUE_LABELS[reason], path })),
     before: null, limits: null, delta: { elementCount: 0, storageBytes: 0 }, completed: 0, failure: null,
   };
@@ -137,6 +160,7 @@ function statusFailure(status, headers) {
  *   send: (body: ReturnType<typeof importRequest>, key: string) => Promise<ImportResponse>,
  *   progress?: (message: string) => void,
  *   wait?: (ms: number) => Promise<void>,
+ *   choices?: Map<object, { required: boolean, selected: boolean, fields: object }>,
  * }} ImportTransport
  */
 
@@ -147,16 +171,23 @@ function statusFailure(status, headers) {
  * @param {ImportTransport} transport
  */
 export async function runPortfolioImport(plan, mode, onConflict, transport) {
-  const { send, progress = () => {}, wait = pause } = transport;
+  const { send, progress = () => {}, wait = pause, choices } = transport;
   const summary = newSummary(plan.issues);
-  const totalChunks = plan.chunks.length;
+  const chunks = mode === 'commit' && choices
+    ? plan.chunks.map(chunk => chunk.filter(definition => isSelected(choices.get(definition)))).filter(chunk => chunk.length)
+    : plan.chunks;
+  const totalChunks = chunks.length;
 
   async function runChunk(index) {
     if (index === totalChunks) return;
-    const chunk = plan.chunks[index];
+    const chunk = chunks[index];
     const position = `${index + 1} of ${totalChunks}`;
     progress(`Chunk ${position}…`);
-    const body = importRequest(chunk, plan.exportedAt, mode, onConflict);
+    const payload = mode === 'commit' && choices
+      ? chunk.map(definition => applyChoices(definition, choices.get(definition)))
+      : chunk;
+    const exportedAt = plan.localDefinitions?.get(chunk[0]) ? null : plan.exportedAt;
+    const body = importRequest(payload, exportedAt, mode, onConflict);
     const key = crypto.randomUUID();
     const response = await requestWithRetry(send, body, key, seconds => {
       progress(`Chunk ${position} rate limited. Retrying in ${seconds} seconds…`);
@@ -166,7 +197,7 @@ export async function runPortfolioImport(plan, mode, onConflict, transport) {
       summary.failure = failureMessage(mode, position, response?.status, failure, summary.completed, totalChunks);
       return;
     }
-    summarizeItems(summary, response.body.items, chunk, plan.paths);
+    summarizeItems(summary, response.body.items, chunk, plan);
     addQuota(summary, response.body.quota);
     summary.completed += 1;
     return runChunk(index + 1);
@@ -190,9 +221,17 @@ function chunkFailure(response, count) {
   return null;
 }
 
+function isSelected(choice) {
+  return !choice?.required || choice.selected;
+}
+
+function applyChoices(definition, choice) {
+  return choice?.selected ? { ...definition, ...choice.fields } : definition;
+}
+
 /** @param {ReturnType<typeof counts>} totals */
 export function outcomeText(totals) {
-  return `${totals.created} new, ${totals.updated} updated, ${totals.skipped} skipped, ${totals.renamed} renamed, ${totals.invalid} invalid`;
+  return `${totals.created} new, ${totals.updated} updated, ${totals.skipped} skipped, ${totals.renamed} renamed, ${totals.quarantined} quarantined, ${totals.invalid} invalid`;
 }
 
 function quotaLine(delta, before, limit, label) {

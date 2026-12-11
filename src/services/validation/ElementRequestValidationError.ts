@@ -9,6 +9,7 @@ export interface ElementRequestIssue {
   path: string;
   message: string;
   reason?: ElementRequestFailureReason;
+  loadedName?: string;
 }
 
 /** A request was refused before persistence, with authoring field locations. */

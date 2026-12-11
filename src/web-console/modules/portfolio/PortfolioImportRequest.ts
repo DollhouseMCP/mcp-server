@@ -1,5 +1,9 @@
+import { SECURITY_LIMITS } from '../../../security/constants.js';
+import { YAMLException } from 'js-yaml';
+import { diagnostic, isRecord, lineAt, type ImportDiagnostic } from './PortfolioImportDiagnostics.js';
 import { SecureYamlParser } from '../../../security/secureYamlParser.js';
 import { portfolioFilenameStem } from '../../../utils/portfolioName.js';
+import { unsafePortfolioYamlOffset } from '../../ui/yaml-safety.js';
 import type { ConsoleHandlerResult } from '../../platform/ConsolePlatformTypes.js';
 import {
   CONSOLE_PORTFOLIO_ELEMENT_TYPES,
@@ -14,13 +18,14 @@ export const PORTFOLIO_IMPORT_MAX_ITEMS = 200;
 
 type ImportMode = 'dry_run' | 'commit';
 type ConflictPolicy = 'skip' | 'overwrite' | 'rename';
-type ImportElement = Omit<ConsolePortfolioElementCreateInput, 'userId' | 'now' | 'writeIntent'>;
+export type ImportElement = Omit<ConsolePortfolioElementCreateInput, 'userId' | 'now' | 'writeIntent'>;
 
 export interface PortfolioImportRequest {
   readonly mode: ImportMode;
   readonly onConflict: ConflictPolicy;
   readonly portable: boolean;
   readonly items: readonly unknown[];
+  readonly cleanOnly?: boolean;
 }
 
 export function isPortfolioImportCommit(body: unknown): boolean {
@@ -68,13 +73,15 @@ function validTypeCounts(value: unknown, itemCount: number): boolean {
 }
 
 const ITEM_FIELDS = ['type', 'name', 'display_name', 'metadata', 'content', 'tags'];
+const CONSENT_FIELDS = ['acknowledgment', 'accepted_name', 'proposed_name', 'raw_note'];
 const EXPORT_FIELDS = [...ITEM_FIELDS, 'version', 'updated_at', 'validation_status'];
 
 type ImportItemShapeReason = 'invalid_item_shape' | 'invalid_name' | 'invalid_metadata' | 'invalid_tags';
 
 export function parseImportElement(value: unknown, portable: boolean): ImportElement | ImportItemShapeReason {
-  if (!isRecord(value) || !onlyFields(value, portable ? EXPORT_FIELDS : ITEM_FIELDS)) return 'invalid_item_shape';
+  if (!isRecord(value) || !onlyFields(value, [...(portable ? EXPORT_FIELDS : ITEM_FIELDS), ...CONSENT_FIELDS])) return 'invalid_item_shape';
   const { type, name, display_name: displayName = null, metadata = {}, content = '', tags = [] } = value;
+  if (!validImportOptions(value, portable)) return 'invalid_item_shape';
   if (typeof type !== 'string' || !isConsolePortfolioElementType(type) ||
       (portable && !validExportElement(value))) return 'invalid_item_shape';
   if (!validImportName(name) || (displayName !== null && !validImportName(displayName))) return 'invalid_name';
@@ -84,7 +91,27 @@ export function parseImportElement(value: unknown, portable: boolean): ImportEle
   return { type, name, displayName, metadata, content, tags };
 }
 
-function validImportName(value: unknown): value is string {
+function validImportOptions(value: Record<string, unknown>, portable: boolean): boolean {
+  const { acknowledgment, accepted_name: acceptedName, proposed_name: proposedName, raw_note: rawNote } = value;
+  return (acknowledgment === undefined || typeof acknowledgment === 'string' && acknowledgment.length <= 80) &&
+    (acceptedName === undefined || validImportName(acceptedName) && acceptedName.length <= 200) &&
+    (proposedName === undefined || acceptedName === undefined && !rawNote &&
+      validImportName(proposedName) && proposedName.length <= SECURITY_LIMITS.MAX_NAME_LENGTH) &&
+    (rawNote === undefined || !portable && rawNote === true && value.type === 'memories');
+}
+
+export function importOptions(value: unknown) {
+  if (!isRecord(value)) return {};
+  const { acknowledgment, accepted_name: acceptedName, proposed_name: proposedName, raw_note: rawNote } = value;
+  return {
+    acknowledgment: typeof acknowledgment === 'string' ? acknowledgment : undefined,
+    acceptedName: typeof acceptedName === 'string' ? acceptedName : undefined,
+    proposedName: typeof proposedName === 'string' ? proposedName : undefined,
+    rawNote: rawNote === true,
+  };
+}
+
+export function validImportName(value: unknown): value is string {
   return typeof value === 'string' && !/[/\\]|\.\./u.test(value) && portfolioFilenameStem(value) !== '';
 }
 
@@ -95,38 +122,125 @@ function validExportElement(value: Record<string, unknown>): boolean {
     typeof value.validation_status === 'string' && ['valid', 'invalid', 'unknown'].includes(value.validation_status);
 }
 
-/** Markdown bodies remain text. Memory definitions can also be structured YAML or JSON. */
-export function validImportContent(item: ImportElement, portable: boolean): boolean {
-  const text = item.content.trimStart();
-  if (item.type === 'memories') return validMemoryContent(text, portable);
-  // Normalized items carry metadata separately. Refuse a second, ambiguous definition.
-  return portable || !/^---[ \t]*\r?\n/u.test(text);
+const EXPLICIT_MEMORY = [
+  /^---(?=\s|$)/mu,
+  /^['"]?(?:entries|metadata)['"]?[ \t]*:/mu,
+  /^[ \t]*\{[\s\S]{0,50}['"]?(?:entries|metadata)['"]?\s*:/mu,
+];
+
+export function inspectUnsafeImportYaml(text: string): ImportDiagnostic | undefined {
+  const offset = unsafePortfolioYamlOffset(text);
+  if (offset === undefined) return undefined;
+  return diagnostic('unsafe_yaml', 'YAML safety',
+    'Remove YAML tags, anchors, aliases, merge keys, or reserved object keys before importing this definition.',
+    'content', 'structure', 'blocked_structure', lineAt(text, offset));
 }
 
-function validMemoryContent(text: string, portable: boolean): boolean {
-  if (!text) return true;
-  const explicit = /^---(?=\s|$)/u.test(text) ||
-    /^['"]?(?:entries|metadata)['"]?[ \t]*:/mu.test(text) ||
-    (text.startsWith('{') && /[{,]\s*['"]?(?:entries|metadata)['"]?\s*:/u.test(text));
+interface ImportStructure {
+  issue?: ImportDiagnostic;
+  data?: Record<string, unknown>;
+  retainedFields?: Record<string, unknown>;
+}
+
+export function inspectImportStructure(item: ImportElement, portable: boolean): ImportStructure {
+  if (item.type !== 'memories') {
+    if (!portable && /^---[ \t]*\r?\n/u.test(item.content.trimStart())) {
+      return { issue: diagnostic('invalid_frontmatter', 'Title and description',
+        'Move the title and description to their own fields and leave the body in the content field.', 'content', 'structure', 'blocked_structure', 1) };
+    }
+    return {};
+  }
+  return inspectMemoryYaml(item.content, portable);
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  if (!text.startsWith('{')) return undefined;
   try {
-    const data = SecureYamlParser.parseRawYaml(text, {
+    const data: unknown = JSON.parse(text);
+    return isRecord(data) ? data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasMemoryFields(data: Record<string, unknown> | undefined): boolean {
+  return data !== undefined && (Object.hasOwn(data, 'entries') || Object.hasOwn(data, 'metadata'));
+}
+
+function inspectMemoryYaml(text: string, portable: boolean): ImportStructure {
+  const source = text.trim();
+  const json = parseJsonObject(source);
+  const explicit = hasMemoryFields(json) || EXPLICIT_MEMORY.some(pattern => pattern.test(text));
+  const unsafe = json ? undefined : inspectUnsafeImportYaml(text);
+  if (explicit && unsafe) return { issue: unsafe };
+  // Match the loader's bounded parse even when the text lacks an explicit YAML marker.
+  let data;
+  try {
+    data = SecureYamlParser.parseRawYaml(source, {
       maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'structure-only',
     });
-    const hasEntries = Object.hasOwn(data, 'entries');
-    const hasMetadata = Object.hasOwn(data, 'metadata');
-    if (!hasEntries && !hasMetadata) return !explicit;
-    // Console authoring supports metadata-only definitions. Portable exports carry entries.
-    return (hasEntries ? Array.isArray(data.entries) : !portable) &&
-      (!hasMetadata || isRecord(data.metadata));
-  } catch {
-    return !explicit;
+  } catch (error) {
+    if (!explicit) return {};
+    const lineOffset = lineAt(text, text.length - text.trimStart().length) - 1;
+    return { issue: yamlDiagnostic(error, lineOffset) };
   }
+  return inspectParsedMemory(data, explicit || hasMemoryFields(data), portable, unsafe);
+}
+
+function inspectParsedMemory(data: Record<string, unknown>, structured: boolean, portable: boolean,
+  unsafe: ImportDiagnostic | undefined): ImportStructure {
+  const decoded = structured ? data : retainedMemoryRootFields(data);
+  if (!decoded) return {};
+  if (unsafe) return { issue: unsafe };
+  if (hasReservedYamlKey(decoded)) {
+    return { issue: diagnostic('unsafe_yaml', 'YAML safety', 'Remove reserved object and merge keys from the definition.', 'content') };
+  }
+  return structured ? checkMemoryFields(decoded, portable) : { retainedFields: decoded };
+}
+
+function retainedMemoryRootFields(data: Record<string, unknown>): Record<string, unknown> | undefined {
+  // The loader retains these root fields alongside the plain text entry.
+  const { instructions, extensions } = data;
+  const text = typeof instructions === 'string' ? instructions : undefined;
+  return text === undefined && extensions === undefined ? undefined : { instructions: text, extensions };
+}
+
+const RESERVED_YAML_KEYS = new Set(['__proto__', 'constructor', 'prototype', '<<']);
+
+function hasReservedYamlKey(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  return Object.entries(value).some(([key, child]) => RESERVED_YAML_KEYS.has(key) || hasReservedYamlKey(child));
+}
+
+function checkMemoryFields(data: Record<string, unknown>, portable: boolean): { issue?: ImportDiagnostic; data?: Record<string, unknown> } {
+  if (validMemoryFields(data, portable)) return { data };
+  return { issue: diagnostic('invalid_memory_structure', 'Memory schema',
+    'Supply entries as an array and metadata as an object.', 'entries') };
+}
+
+function validMemoryFields(data: Record<string, unknown>, portable: boolean): boolean {
+  const hasEntries = Object.hasOwn(data, 'entries');
+  const hasMetadata = Object.hasOwn(data, 'metadata');
+  return (hasEntries ? Array.isArray(data.entries) : hasMetadata && !portable) &&
+    (!hasMetadata || isRecord(data.metadata));
+}
+
+function yamlDiagnostic(error: unknown, lineOffset: number): ImportDiagnostic {
+  if (error instanceof YAMLException) {
+    return diagnostic('yaml_syntax', 'YAML syntax', yamlSyntaxDetail(error.reason), 'content',
+      'structure', 'blocked_structure', error.mark?.line === undefined ? undefined : error.mark.line + 1 + lineOffset);
+  }
+  return diagnostic('unsafe_yaml', 'YAML safety',
+    'Use a bounded YAML mapping with plain keys and values. Check hidden characters and nested definitions.', 'content');
+}
+
+function yamlSyntaxDetail(reason: string): string {
+  if (reason.startsWith('duplicated mapping key')) return 'Remove the duplicate YAML key.';
+  if (reason.includes('indent')) return 'Check the indentation of the YAML keys and values.';
+  if (reason.includes('end') || reason.includes('flow')) return 'Close the YAML string, list, or mapping and check for missing separators.';
+  return 'Check the YAML key and value syntax on this line.';
 }
 
 function onlyFields(value: Record<string, unknown>, allowed: readonly string[]): boolean {
   return Object.keys(value).every(key => allowed.includes(key));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

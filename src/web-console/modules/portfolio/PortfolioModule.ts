@@ -20,6 +20,8 @@ import {
 import { DEFAULT_PORTFOLIO_EXPORT_LIMITS, type PortfolioExportLimits } from './PortfolioExportReader.js';
 import { PORTFOLIO_IMPORT_MAX_BYTES, PORTFOLIO_IMPORT_PATH, isPortfolioImportCommit } from './PortfolioImportRequest.js';
 import type { ReadPortfolioImportQuota } from './PortfolioImportQuota.js';
+import type { PortfolioImportAcknowledgments } from './PortfolioImportAcknowledgment.js';
+import type { PortfolioImportQuarantine } from './PortfolioImportQuarantine.js';
 import { PortfolioService } from './PortfolioService.js';
 
 const SELF_CAPABILITY = 'console:self';
@@ -31,6 +33,10 @@ export interface PortfolioModuleOptions {
   readonly syncJobStore: IPortfolioSyncJobStore;
   readonly enablePortfolioWriteRoutes?: boolean;
   readonly readImportQuota?: ReadPortfolioImportQuota;
+  readonly importReview?: {
+    readonly acknowledgments: PortfolioImportAcknowledgments;
+    readonly quarantine: PortfolioImportQuarantine;
+  };
   readonly now?: () => Date;
   readonly activityEventSink?: IPortfolioActivityEventSink | null;
   /** Overrides the export size cap / read concurrency (tests only; defaults are production values). */
@@ -46,9 +52,11 @@ export function createPortfolioModule(options: PortfolioModuleOptions): ConsoleM
     options.activityEventSink ?? null,
     { ...DEFAULT_PORTFOLIO_EXPORT_LIMITS, ...options.exportLimits },
     options.readImportQuota,
+    options.importReview,
   );
   const routes: ConsoleModuleDescriptor['routes'] = [
     ...(options.enablePortfolioWriteRoutes === true ? writeRoutes(service) : []),
+    ...(options.enablePortfolioWriteRoutes === true && options.importReview ? quarantineRoutes(service) : []),
     {
       method: 'GET',
       path: '/api/v1/me/portfolio/sync/:job_id',
@@ -125,6 +133,30 @@ export function createPortfolioModule(options: PortfolioModuleOptions): ConsoleM
     events: [],
     routes,
   };
+}
+
+function quarantineRoutes(service: PortfolioService): ConsoleModuleDescriptor['routes'] {
+  const path = `${PORTFOLIO_IMPORT_PATH}/quarantine`;
+  const self = {
+    audience: 'self', requiredCapability: SELF_CAPABILITY, ownership: 'authenticated_user',
+    elevation: 'none', privacyClass: 'self_private',
+  } as const;
+  return [
+    { ...self, path, method: 'GET', idempotency: 'not_applicable', handler: req => service.reviewQuarantine(req) },
+    { ...self, path: `${path}/:digest`, method: 'GET', idempotency: 'not_applicable',
+      handler: req => service.handleQuarantinedItem(req, 'read') },
+    { ...self, path: `${path}/:digest`, method: 'DELETE', idempotency: 'required',
+      entitlement: { module: 'dollhouse', operation: 'delete' },
+      handler: req => service.handleQuarantinedItem(req, 'discard') },
+    { ...self, path: `${path}/:digest`, method: 'POST', idempotency: 'required',
+      shouldClaimIdempotency: isPortfolioImportCommit, rateLimit: 'portfolio_import',
+      jsonBodyLimit: PORTFOLIO_IMPORT_MAX_BYTES, jsonBodyMaxNodes: PORTFOLIO_IMPORT_MAX_NODES,
+      entitlement: {
+        module: 'dollhouse', operation: 'write', resource: 'elements',
+        resolveOperation: req => isPortfolioImportCommit(req.body) ? 'write' : 'read',
+      },
+      handler: req => service.handleQuarantinedItem(req, 'promote') },
+  ];
 }
 
 function writeRoutes(service: PortfolioService): ConsoleModuleDescriptor['routes'] {

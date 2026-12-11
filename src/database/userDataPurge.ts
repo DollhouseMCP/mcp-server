@@ -76,6 +76,7 @@ export async function purgeUserScopedData(
     (previous, hook) => previous.then(() => hook(tx, userId)),
     Promise.resolve(),
   );
+  await tx.execute(sql`DELETE FROM portfolio_import_quarantine WHERE user_id = ${userId}::uuid`);
   // portfolio_sync_jobs RESTRICT-references user_integrations, so it must precede it.
   await tx.delete(sessionActivityEvents).where(eq(sessionActivityEvents.userId, userId));
   await tx.delete(portfolioSyncJobs).where(eq(portfolioSyncJobs.userId, userId));
@@ -112,6 +113,7 @@ export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
   'supervision_usage_periods',
   'session_activity_events',
   'portfolio_sync_jobs',
+  'portfolio_import_quarantine',
   'user_integrations',
   'user_oauth_tokens',
   'integration_provider_descriptors',

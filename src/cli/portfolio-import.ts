@@ -222,7 +222,7 @@ export async function runPortfolioCli(args: string[], deps: CliDependencies): Pr
         portfolioFiles(values['portfolio-dir'] ?? await defaultPortfolioDirectory(deps.env)), yaml,
       )
       : parsePortfolioBundle(await readBundle(values.bundle));
-    const plan = chunkPortfolio(source);
+    const plan = chunkPortfolio(source, yaml);
     const mode = values.commit ? 'commit' : 'dry_run';
     const summary = await runPortfolioImport(plan, mode, conflict, {
       send: transport(origin, session, csrf, deps.fetcher ?? fetch), progress: deps.write, wait: deps.wait,

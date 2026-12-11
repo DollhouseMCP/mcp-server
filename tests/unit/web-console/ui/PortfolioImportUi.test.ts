@@ -4,6 +4,7 @@ import yaml from 'js-yaml';
 import { init as initPortfolio } from '../../../../src/web-console/ui/portfolio.js';
 import { init as initBilling } from '../../../../src/web-console/ui/billing.js';
 import { loadConsoleMetadata } from '../../../../src/web-console/ui/console-meta.js';
+import { repairsForFinding } from '../../../../src/web-console/ui/portfolio-import-repairs.js';
 import { exportBundle, importReport } from '../../../helpers/web-console/portfolioImportClient.js';
 
 const PATH = '/api/v1/me/portfolio/import';
@@ -90,6 +91,40 @@ describe('PortfolioImportUi', () => {
   }
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 
+  it('repairs a nested description in YAML memory content', () => {
+    const definition = {
+      type: 'memories', metadata: {}, content: 'metadata:\n  description: ""\nentries:\n  - content: Example note',
+    };
+    const [repair] = repairsForFinding({ definition, diagnostics: [{ ruleId: 'missing_description' }] });
+    const edited = repair.replace!(definition, { title: 'Example memory', description: 'Example description' });
+    expect(edited.metadata.description).toBe('Example description');
+    expect(JSON.parse(edited.content)).toEqual({
+      metadata: { name: 'Example memory', description: 'Example description' }, entries: [{ content: 'Example note' }],
+    });
+  });
+
+  it('keeps flat YAML configuration when only the outer description needs repair', () => {
+    const content = 'name: Example memory\nentries:\n  - content: Example note';
+    const definition = { type: 'memories', metadata: { description: '' }, content };
+    const [repair] = repairsForFinding({ definition, diagnostics: [{ ruleId: 'missing_description' }] });
+    const edited = repair.replace!(definition, { title: 'Revised memory', description: 'Example description' });
+    expect(JSON.parse(edited.content)).toEqual({
+      name: 'Revised memory', description: 'Example description', entries: [{ content: 'Example note' }],
+    });
+  });
+
+  it('repairs an escaped Unicode character in YAML memory content', () => {
+    const definition = {
+      type: 'memories', metadata: {}, content: String.raw`entries:
+  - content: "\u0391lpha"`,
+    };
+    const [repair] = repairsForFinding({
+      definition, diagnostics: [{ ruleId: 'unicode_confusable', detail: 'Example', replacement: { codePoint: 0x0391, text: 'A' } }],
+    });
+    const edited = repair.replace!(definition, 'A');
+    expect(JSON.parse(edited.content)).toEqual({ entries: [{ content: 'Alpha' }] });
+  });
+
   it('hides both entry points when the Console manifest omits the route', async () => {
     const { importCalls } = routeFixture(false, () => Response.json(importReport(1)));
     const { hasRoute } = await loadConsoleMetadata();
@@ -134,7 +169,7 @@ describe('PortfolioImportUi', () => {
     expect(JSON.parse(String(preview.body))).toMatchObject({
       mode: 'dry_run', onConflict: 'skip', items: [{ name: 'Example', type: 'skills', content: UNTRUSTED }],
     });
-    dialog().querySelector<HTMLButtonElement>('.btn')!.click();
+    [...dialog().querySelectorAll('button')].find(button => button.textContent === 'Close')!.click();
     expect(doc.querySelector(DIALOG)).toBeNull();
     expect(doc.activeElement).toBe(doc.querySelector(TRIGGER));
   });
@@ -252,9 +287,9 @@ describe('PortfolioImportUi', () => {
     routeFixture(true, ({ mode, elements }) => {
       if (mode === 'commit' && ++commits === 2) return Promise.reject(new Error(UNTRUSTED));
       const report = importReport(elements!.length);
-      if (mode === 'dry_run' && elements!.length === 1) {
+      if (mode === 'dry_run' && elements!.length === 200) {
         Object.assign(report.items[0], { outcome: 'invalid', code: 'quota_exceeded' });
-        report.quota.delta.elementCount = 0;
+        report.quota.delta.elementCount -= 1;
       }
       return Promise.resolve(Response.json(report));
     });
@@ -271,7 +306,7 @@ describe('PortfolioImportUi', () => {
     expect(status()).toContain('Import stopped on chunk 2 of 2');
     expect(status()).toContain('1 of 2 chunks confirmed');
     expect(status()).toContain('Check your portfolio before retrying.');
-    expect(dialog().textContent).toContain('200 new');
+    expect(dialog().textContent).toContain('199 new');
     expect(dialog().textContent).not.toContain(UNTRUSTED);
   });
 
@@ -310,10 +345,23 @@ describe('PortfolioImportUi', () => {
     await settle();
 
     const rows = dialog().querySelectorAll('[aria-label="Local files with import issues"] li');
-    expect(rows).toHaveLength(21);
-    expect(rows[0].textContent).toBe('personas/unreadable.md — unreadable or unparseable');
-    expect(rows[1].textContent).toBe('personas/large-0.md — over upload limits');
-    expect(rows[20].textContent).toBe('and 2 more');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain('blocked by security scan');
+    expect(rows[1].textContent).toContain('missing content');
+    const diagnostics = dialog().querySelector('.portfolio-import-diagnostics')!;
+    expect(diagnostics.querySelectorAll('.portfolio-import-row-toggle[aria-expanded="false"]')).toHaveLength(21);
+    const titleRow = [...diagnostics.querySelectorAll('li')].find(item => item.textContent?.includes('personas/unreadable.md'))!;
+    expect(titleRow.textContent).toContain('Needs title');
+    const toggle = titleRow.querySelector<HTMLButtonElement>('.portfolio-import-row-toggle')!;
+    const panel = doc.getElementById(toggle.getAttribute('aria-controls')!)!;
+    expect(panel.hidden).toBe(true);
+    expect(titleRow.querySelector('input[type="checkbox"]')).toBeNull();
+    toggle.click();
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(panel.hidden).toBe(false);
+    expect(panel.querySelector<HTMLInputElement>('input[type="text"]')?.value).toBe('unreadable');
+    expect(dialog().textContent).not.toMatch(/frontmatter/iu);
+    expect(dialog().textContent).toContain('Trim or split this file');
     expect(dialog().textContent).toContain('19 over upload limits');
     expect(dialog().textContent).toContain('1 missing content');
     expect(dialog().textContent).toContain('1 blocked by security scan');

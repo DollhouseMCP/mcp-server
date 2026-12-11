@@ -207,6 +207,8 @@ import {
   type CollectionInstallPort,
   type CollectionSearchPort,
 } from './modules/collection/index.js';
+import { PortfolioImportAcknowledgments } from './modules/portfolio/PortfolioImportAcknowledgment.js';
+import { PostgresPortfolioImportQuarantine } from './modules/portfolio/PortfolioImportQuarantine.js';
 import { createPortfolioModule } from './modules/portfolio/PortfolioModule.js';
 import {
   InMemoryPortfolioActivityEventSink,
@@ -1088,6 +1090,10 @@ export class WebConsoleRegistrar {
       integrationStore: stores.integrationStore,
       syncJobStore: stores.portfolioSyncJobStore,
       enablePortfolioWriteRoutes: this.options.enablePortfolioWriteRoutes === true,
+      importReview: database ? {
+        acknowledgments: new PortfolioImportAcknowledgments(opaqueValues),
+        quarantine: new PostgresPortfolioImportQuarantine(database),
+      } : undefined,
       readImportQuota: database && entitlementEnforcement
         ? createPortfolioImportQuotaReader(database, entitlementEnforcement.enforcer)
         : undefined,

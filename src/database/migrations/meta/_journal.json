@@ -498,6 +498,13 @@
       "when": 1796763600000,
       "tag": "0070_storage_based_portfolio_quotas",
       "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1797008400000,
+      "tag": "0071_portfolio_import_quarantine",
+      "breakpoints": true
     }
   ]
 }

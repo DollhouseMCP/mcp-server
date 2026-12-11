@@ -4,7 +4,7 @@ import { JSDOM } from 'jsdom';
 
 const get = jest.fn<(...args: any[]) => Promise<any>>();
 let refresh: () => Promise<void>;
-jest.unstable_mockModule('../../../../src/web-console/ui/api', () => ({ get, post: jest.fn() }));
+jest.unstable_mockModule('../../../../src/web-console/ui/api', () => ({ get, post: jest.fn(), del: jest.fn() }));
 jest.unstable_mockModule('../../../../src/web-console/ui/portfolio-authoring', () => ({
   createPortfolioAuthoring: (options: { refresh: () => Promise<void> }) => {
     refresh = options.refresh;

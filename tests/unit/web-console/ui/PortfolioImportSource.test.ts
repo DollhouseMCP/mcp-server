@@ -1,9 +1,10 @@
-import { describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import yaml from 'js-yaml';
 import {
   chunkPortfolio, classifyPortfolioFile, importRequest, IMPORT_CHUNK_BYTES, IMPORT_FILE_BYTES,
   parsePortfolioBundle, readPortfolioFolder,
 } from '../../../../src/web-console/ui/portfolio-import-source.js';
+import { redactCredentialSource } from '../../../../src/web-console/ui/portfolio-import-secrets.js';
 import { parsePortfolioImport } from '../../../../src/web-console/modules/portfolio/PortfolioImportRequest.js';
 import { exportBundle } from '../../../helpers/web-console/portfolioImportClient.js';
 
@@ -112,6 +113,47 @@ describe('portfolio import sources', () => {
     expect(text).not.toHaveBeenCalled();
   });
 
+  it('blocks a credential locally and rescans the reviewed redaction', async () => {
+    const credential = ['ghp', 'A3b9Cd8eFg5Hj2KpLm4NqRs6Tuv7Wx1YzU0a'].join('_');
+    const result = await readPortfolioFolder([
+      local('skills/example.md', `---\nname: Example\n---\n\nGITHUB_TOKEN=${credential}\n`),
+    ], yaml);
+    expect(result.items).toEqual([]);
+    const [issue] = result.issues;
+    expect(issue.diagnostics).toMatchObject([{ ruleId: 'plausible_credential', line: 5 }]);
+    const [repair] = issue.repairs!;
+    expect(repair.preview).not.toContain(credential);
+    expect(await repair.apply()).toMatchObject({ item: { content: '\nGITHUB_TOKEN=REDACTED\n' } });
+  });
+
+  it('redacts a complete PEM private key, including every body line, before rescanning the file', async () => {
+    const result = await readPortfolioFolder([
+      local('skills/example.md', [
+        '---', 'name: Example', '---', 'Example text.',
+        '-----BEGIN ENCRYPTED PRIVATE KEY-----', 'c3ludGhldGlj', 'Zml4dHVyZQ==',
+        '-----END ENCRYPTED PRIVATE KEY-----', 'Keep this text.', '',
+      ].join('\r\n')),
+    ], yaml);
+    expect(result.items).toEqual([]);
+    expect(result.issues[0].diagnostics).toMatchObject([{ ruleId: 'plausible_credential', line: 5 }]);
+    const [repair] = result.issues[0].repairs!;
+    expect(await repair.apply()).toMatchObject({
+      item: { content: 'Example text.\r\nREDACTED\r\nKeep this text.\r\n' },
+    });
+  });
+
+  it.each(['', '\n-----END EC PRIVATE KEY-----', '\ntext -----END RSA PRIVATE KEY-----'])(
+    'blocks an unbounded PEM private key without offering an automatic repair (%#)', async footer => {
+      const raw = `---\nname: Example\n---\n-----BEGIN RSA PRIVATE KEY-----\nc3ludGhldGlj${footer}\n`;
+      expect(redactCredentialSource(raw)).toBeNull();
+      const result = await readPortfolioFolder([local('skills/example.md', raw)], yaml);
+      expect(result.items).toEqual([]);
+      expect(result.issues[0]).toMatchObject({
+        diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential' }], repairs: [],
+      });
+    },
+  );
+
   it('keeps legacy memory Markdown text as an entry and reports bad or oversized files', async () => {
     const text = jest.fn<() => Promise<string>>();
     const result = await readPortfolioFolder([
@@ -122,7 +164,7 @@ describe('portfolio import sources', () => {
     ], yaml);
     expect(JSON.parse(result.items[0].content)).toMatchObject({ entries: [{ content: '# Legacy\n' }] });
     expect(result.skippedCount).toBe(0);
-    expect(result.issues).toEqual([
+    expect(result.issues).toMatchObject([
       { type: 'skills', reason: 'unreadable', path: 'skills/unsafe.yaml' },
       { type: 'agents', reason: 'unreadable', path: 'agents/cycle.yaml' },
       { type: 'ensembles', reason: 'too_large', path: 'ensembles/huge.yaml' },
@@ -132,13 +174,77 @@ describe('portfolio import sources', () => {
 });
 
 describe('portfolio import chunks', () => {
+  let originalYaml: PropertyDescriptor | undefined;
+
+  beforeEach(() => {
+    originalYaml = Object.getOwnPropertyDescriptor(globalThis, 'jsyaml');
+    Object.defineProperty(globalThis, 'jsyaml', { configurable: true, value: yaml });
+  });
+
+  afterEach(() => {
+    if (originalYaml) Object.defineProperty(globalThis, 'jsyaml', originalYaml);
+    else Reflect.deleteProperty(globalThis, 'jsyaml');
+  });
+
+  it.each([
+    ['password', 'SuperSecret1234'],
+    ['api_key', 'live_9876543210abcdef'],
+  ])('keeps parsed export metadata with %s out of upload chunks until locally redacted', (key, value) => {
+    const bundle = exportBundle(1);
+    Object.assign(bundle.elements[0].metadata, { settings: { [key]: value } });
+    const source = parsePortfolioBundle(JSON.stringify(bundle));
+    const { chunks, issues } = chunkPortfolio(source);
+    expect(chunks).toEqual([]);
+    expect(issues[0]).toMatchObject({
+      diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential', fieldPath: 'metadata' }],
+    });
+    expect(JSON.stringify(issues[0].diagnostics)).not.toContain(value);
+    const [repair] = issues[0].repairs!;
+    expect(repair.preview).not.toContain(value);
+    const reviewed = chunkPortfolio({ ...source, items: [repair.replace()] });
+    expect(reviewed.issues).toEqual([]);
+    expect(reviewed.chunks[0][0].metadata).toMatchObject({ settings: { [key]: 'REDACTED' } });
+  });
+
+  it.each(['content', 'api_key'])('keeps an unbounded PEM in a parsed memory blocked under %s', field => {
+    const bundle = exportBundle(1);
+    const partialKey = '-----BEGIN PRIVATE KEY-----\nc3ludGhldGlj';
+    Object.assign(bundle.elements[0], {
+      type: 'memories',
+      content: JSON.stringify({ entries: [{ [field]: partialKey }] }, null, 2),
+    });
+    bundle.counts_by_type.personas = 0;
+    bundle.counts_by_type.memories = 1;
+    const { chunks, issues } = chunkPortfolio(parsePortfolioBundle(JSON.stringify(bundle)));
+    expect(chunks).toEqual([]);
+    expect(issues[0]).toMatchObject({
+      diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential' }], repairs: [],
+    });
+  });
+
+  it('blocks a YAML memory locally when its decoded structure exceeds the browser scan limit', () => {
+    const bundle = exportBundle(1);
+    Object.assign(bundle.elements[0], {
+      type: 'memories',
+      content: 'entries:\n' + '  - content: Example\n'.repeat(5_001),
+    });
+    bundle.counts_by_type.personas = 0;
+    bundle.counts_by_type.memories = 1;
+    const { chunks, issues } = chunkPortfolio(parsePortfolioBundle(JSON.stringify(bundle)));
+    expect(chunks).toEqual([]);
+    expect(issues[0]).toMatchObject({
+      diagnostics: [{ ruleId: 'memory_scan_incomplete', disposition: 'blocked_structure' }],
+    });
+  });
+
   it('keeps the relative path for a folder definition that cannot fit in a chunk', async () => {
     const path = 'agents/dense.json';
     const values = Array.from({ length: 56_000 }, () => 0);
     const source = await readPortfolioFolder([local(path, JSON.stringify({ metadata: { values } }))], yaml);
     const plan = chunkPortfolio(source);
     expect(plan.chunks).toHaveLength(0);
-    expect(plan.issues).toEqual([{ type: 'agents', reason: 'too_large', path }]);
+    expect(plan.issues.map(({ type, reason, path: issuePath, diagnostics }) => ({ type, reason, issuePath, diagnostics })))
+      .toMatchObject([{ type: 'agents', reason: 'too_large', issuePath: path, diagnostics: [{ ruleId: 'content_too_large' }] }]);
   });
 
   it('round-trips 1,021 exported elements while rebuilding every portable envelope', () => {
@@ -166,11 +272,12 @@ describe('portfolio import chunks', () => {
       expect(bytes).toBeLessThan(IMPORT_CHUNK_BYTES);
       expect(bytes).toBeGreaterThan(950_000);
     }
-    expect(plan.issues).toEqual([{ type: 'templates', reason: 'too_large' }]);
+    expect(plan.issues.map(({ type, reason, diagnostics }) => ({ type, reason, diagnostics })))
+      .toMatchObject([{ type: 'templates', reason: 'too_large', diagnostics: [{ ruleId: 'content_too_large' }] }]);
   });
 
   it('fills a chunk just below the byte cap and starts a new chunk for the next element', () => {
-    const bundle = exportBundle(3, '🧪'.repeat(235_750));
+    const bundle = exportBundle(3, '🧪'.repeat(235_650));
     const plan = chunkPortfolio(parsePortfolioBundle(JSON.stringify(bundle)));
     expect(plan.chunks.map(items => items.length)).toEqual([2, 1]);
     const bytes = Buffer.byteLength(JSON.stringify(importRequest(plan.chunks[0], plan.exportedAt, 'dry_run', 'overwrite')));

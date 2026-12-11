@@ -1,4 +1,6 @@
 import { validateElementPayload } from './PortfolioElementValidation.js';
+import type { PortfolioImportAcknowledgments } from './PortfolioImportAcknowledgment.js';
+import type { PortfolioImportQuarantine } from './PortfolioImportQuarantine.js';
 import { importPortfolio } from './PortfolioImporter.js';
 import { parsePortfolioImport } from './PortfolioImportRequest.js';
 import type { ReadPortfolioImportQuota } from './PortfolioImportQuota.js';
@@ -74,6 +76,10 @@ export class PortfolioService {
     private readonly activityEventSink: IPortfolioActivityEventSink | null = null,
     private readonly exportLimits: PortfolioExportLimits = DEFAULT_PORTFOLIO_EXPORT_LIMITS,
     private readonly readImportQuota: ReadPortfolioImportQuota = () => Promise.resolve(null),
+    private readonly importReview?: {
+      readonly acknowledgments: PortfolioImportAcknowledgments;
+      readonly quarantine: PortfolioImportQuarantine;
+    },
   ) {}
 
   private async readExportElements(
@@ -151,7 +157,44 @@ export class PortfolioService {
     if ('status' in request) return request;
     const store = this.store.bindForOperation ? await this.store.bindForOperation(userId) : this.store;
     store.assertOperationBinding?.();
-    return importPortfolio(store, userId, request, this.now(), this.readImportQuota);
+    // Hosted portfolio storage uses the authenticated user UUID as its tenant ID.
+    const consent = this.importReview && { ...this.importReview, workspace: userId };
+    return importPortfolio(store, userId, request, this.now(), this.readImportQuota, consent);
+  }
+
+  async reviewQuarantine(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
+    const { userId } = requireConsoleAuthentication(req);
+    if (!this.importReview) return notFound();
+    return {
+      status: 200, headers: { 'Cache-Control': 'no-store' },
+      body: { records: await this.importReview.quarantine.list(userId) },
+    };
+  }
+
+  async handleQuarantinedItem(req: ConsoleRequest, action: 'read' | 'discard' | 'promote'): Promise<ConsoleHandlerResult> {
+    const { userId } = requireConsoleAuthentication(req);
+    const digest = req.params.digest;
+    const quarantine = this.importReview?.quarantine;
+    if (!quarantine || typeof digest !== 'string' || !/^[a-f0-9]{64}$/u.test(digest)) return notFound();
+    if (action === 'discard') {
+      await quarantine.discard(userId, digest);
+      return { status: 204, body: null };
+    }
+    const definition = await quarantine.read(userId, digest);
+    if (!definition) return notFound();
+    if (action === 'read') {
+      return { status: 200, headers: { 'Cache-Control': 'no-store' }, body: { definition } };
+    }
+    return this.promoteQuarantinedItem(req, userId);
+  }
+
+  private async promoteQuarantinedItem(req: ConsoleRequest, userId: string): Promise<ConsoleHandlerResult> {
+    const request = parsePortfolioImport(req.body);
+    if ('status' in request) return request;
+    if (request.items.length !== 1 || request.portable) return invalidRequest('Provide one edited definition for review.');
+    const store = this.store.bindForOperation ? await this.store.bindForOperation(userId) : this.store;
+    store.assertOperationBinding?.();
+    return importPortfolio(store, userId, { ...request, cleanOnly: true }, this.now(), this.readImportQuota);
   }
 
   async listElements(req: ConsoleRequest): Promise<ConsoleHandlerResult> {
