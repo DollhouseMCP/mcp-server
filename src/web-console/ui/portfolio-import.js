@@ -1,5 +1,5 @@
-import { renderImportFindings } from './portfolio-import-diagnostics.js';
-import { applyImportRepair, repairsForFinding } from './portfolio-import-repairs.js';
+import { needsImportReview, renderImportFindings } from './portfolio-import-diagnostics.js';
+import { applyImportRepair, editorForFinding, repairsForFinding } from './portfolio-import-repairs.js';
 import { openImportQuarantine } from './portfolio-import-quarantine.js';
 import { maskCredentialText } from './portfolio-import-secrets.js';
 import { post } from './api.js';
@@ -48,6 +48,7 @@ function button(doc, label, className) {
 
 function createDialog(doc, canReview) {
   const dialog = element(doc, 'dialog');
+  dialog.id = 'portfolio-import-modal';
   dialog.className = 'portfolio-bulk-import';
   dialog.setAttribute('aria-labelledby', 'portfolio-bulk-import-heading');
   const heading = element(doc, 'h2', 'Import portfolio');
@@ -64,14 +65,20 @@ function createDialog(doc, canReview) {
     option.value = value;
     conflict.append(option);
   }
+  const explanation = element(doc, 'p', POLICIES.skip[1]);
+  explanation.id = 'portfolio-import-conflict-help';
+  const policy = element(doc, 'div');
+  policy.className = 'portfolio-import-policy';
+  policy.append(field(doc, 'When an element already exists', conflict), explanation);
   fields.append(
     field(doc, 'Local portfolio folder', folder),
     field(doc, 'Portfolio export JSON', bundle),
-    field(doc, 'When an element already exists', conflict),
+    policy,
   );
+  const counts = element(doc, 'div');
+  counts.className = 'portfolio-import-counts';
+  counts.setAttribute('aria-label', 'Preview counts');
 
-  const explanation = element(doc, 'p', POLICIES.skip[1]);
-  explanation.id = 'portfolio-import-conflict-help';
   const selection = element(doc, 'p');
   selection.className = 'portfolio-import-selection';
   const skipped = element(doc, 'p');
@@ -79,20 +86,35 @@ function createDialog(doc, canReview) {
   skipped.hidden = true;
   const status = element(doc, 'p', CHOOSE_SOURCE);
   status.setAttribute('role', 'status');
+  status.tabIndex = -1;
+  status.className = 'portfolio-import-status';
   const results = element(doc, 'section');
   results.setAttribute('aria-label', 'Import summary');
   const actions = element(doc, 'div');
-  actions.className = 'portfolio-command-actions';
+  actions.className = 'portfolio-import-footer';
   const close = button(doc, 'Close', 'btn');
   const preview = button(doc, 'Preview import', 'btn');
   const commit = button(doc, 'Commit import', 'btn btn-primary');
   preview.disabled = true;
   commit.disabled = true;
-  const quarantine = button(doc, 'Review quarantine', 'btn');
+  const quarantine = button(doc, 'Open Quarantine Review', 'btn');
+  const footerActions = element(doc, 'div');
+  footerActions.className = 'portfolio-import-footer-actions';
+  footerActions.append(close, preview, commit);
   if (canReview) actions.append(quarantine);
-  actions.append(close, preview, commit);
-  dialog.append(heading, fields, explanation, selection, skipped, status, results, actions);
-  return { dialog, folder, bundle, conflict, explanation, selection, skipped, status, results, close, preview, commit, quarantine };
+  actions.append(footerActions);
+  const header = element(doc, 'header');
+  header.className = 'portfolio-import-heading';
+  header.append(heading);
+  const body = element(doc, 'div');
+  body.className = 'portfolio-import-body';
+  const overview = element(doc, 'div');
+  overview.className = 'portfolio-import-overview';
+  overview.append(status, counts);
+  body.append(fields, selection, skipped, overview, results);
+  dialog.append(header, body, actions);
+  return { dialog, folder, bundle, conflict, explanation, selection, skipped, status, results, close, preview, commit,
+    quarantine, counts };
 }
 
 function addBreakdown(section, byType) {
@@ -125,32 +147,57 @@ function addIssuePaths(section, issues) {
 function renderSummary(section, summary, mode, plan, options) {
   const doc = section.ownerDocument;
   const preview = mode === 'dry_run';
-  section.replaceChildren(
-    element(doc, 'h3', preview ? 'Preview' : 'Import results'),
-    element(doc, 'p', outcomeText(summary.totals)),
-  );
-  addBreakdown(section, summary.byType);
+  const report = preview ? element(doc, 'details') : section;
+  const label = element(doc, preview ? 'summary' : 'h3', preview ? 'Preview breakdown' : 'Import results');
+  section.replaceChildren();
+  report.append(label, element(doc, 'p', outcomeText(summary.totals)));
+  addBreakdown(report, summary.byType);
   if (summary.completed) {
     const basis = preview ? 'Estimated quota impact' : 'Confirmed quota impact';
-    section.append(element(doc, 'p', `${basis} · ${quotaText(summary)}`));
+    report.append(element(doc, 'p', `${basis} · ${quotaText(summary)}`));
   }
+  if (preview) section.append(report);
+  renderIssues(section, summary, plan, preview, report);
+  if (options?.rechecked.length) {
+    const message = element(doc, 'p', `Ready to import · ${options.rechecked.join(', ')}`);
+    message.className = 'portfolio-import-ready';
+    section.append(message);
+  }
+  renderImportFindings(section, summary.findings, options);
+}
+
+function renderIssues(section, summary, plan, preview, report) {
+  const doc = section.ownerDocument;
   if (preview && plan.chunks.length > 1) {
     const warning = projectedQuotaWarning(summary);
     if (warning) section.append(element(doc, 'p', warning));
-    section.append(element(doc, 'p', 'Each chunk is previewed against your current portfolio. The final counts may change as earlier chunks use quota or add matching names.'));
+    report.append(element(doc, 'p', 'Counts may change as earlier batches use quota or add matching names.'));
   }
-  for (const note of importIssueMessages(summary)) section.append(element(doc, 'p', note));
-  if (summary.totals.invalid) section.append(element(doc, 'p', validationIssueText(summary)));
+  for (const note of importIssueMessages(summary)) report.append(element(doc, 'p', note));
+  if (summary.totals.invalid) report.append(element(doc, 'p', validationIssueText(summary)));
   const detailedPaths = new Set(summary.findings.map(finding => finding.path));
   addIssuePaths(section, summary.issues.filter(issue => !detailedPaths.has(issue.path)));
-  renderImportFindings(section, summary.findings, options);
+}
+
+function readyCount(totals) {
+  return totals.created + totals.updated + totals.renamed;
+}
+
+function renderCounts(node, { totals, findings }) {
+  const review = findings.filter(needsImportReview).length;
+  const stats = [['ready', 'Ready', readyCount(totals)], ['review', 'Needs Review', review], ['blocked', 'Blocked', totals.invalid - review]];
+  node.replaceChildren(...stats.map(([state, title, count]) => {
+    const pill = element(node.ownerDocument, 'span', `${title} ${count}`);
+    pill.className = `portfolio-import-pill is-${state}`;
+    return pill;
+  }));
 }
 
 function summaryStatus(summary, mode, totalChunks) {
   if (summary.failure) return summary.failure;
-  if (!totalChunks) return 'No elements are ready to send. Choose a portfolio folder or export with valid definitions.';
+  if (!totalChunks && !summary.findings.length) return 'No elements are ready to send. Choose a portfolio folder or export with valid definitions.';
   if (mode === 'commit') return 'Import finished.';
-  if (!hasWrites(summary.totals) && !summary.findings.some(finding => finding.rename || finding.acknowledgment)) {
+  if (!hasWrites(summary.totals) && !summary.findings.length) {
     return 'Preview complete. There are no proposed writes under this policy.';
   }
   return 'Preview complete. Review the results before committing.';
@@ -191,7 +238,7 @@ function selectionText(files, directory) {
 }
 
 function hasWrites(totals) {
-  return totals.created + totals.updated + totals.renamed > 0;
+  return readyCount(totals) > 0;
 }
 
 function sendImport(body, key) {
@@ -207,7 +254,9 @@ export function openPortfolioImport(trigger, refresh, canReview = false) {
   let source;
   let plan;
   let parsed;
-  let previewCanWrite = false;
+  let readyItems = 0;
+  let quarantined = 0;
+  const rechecked = new WeakSet();
   let ready = false;
   const choices = new Map();
   let busy = false;
@@ -216,61 +265,90 @@ export function openPortfolioImport(trigger, refresh, canReview = false) {
     busy = value;
     for (const control of [view.folder, view.bundle, view.conflict, view.close, view.quarantine]) control.disabled = value;
     view.preview.disabled = value || !source;
+    view.results.inert = value;
     view.commit.disabled = true;
   }
 
   function updateCommit() {
-    view.commit.disabled = busy || !ready || !(previewCanWrite || [...choices.values()].some(choice => choice.selected));
+    const counts = { ready: readyItems, quarantine: 0 };
+    for (const choice of choices.values()) {
+      if (choice.selected) counts[choice.quarantine ? 'quarantine' : 'ready'] += 1;
+    }
+    const total = counts.ready + counts.quarantine;
+    view.commit.disabled = busy || !ready || !total;
+    const unit = total === 1 ? 'item' : 'items';
+    view.commit.textContent = ready && total
+      ? `Commit import (${total} ${unit}: ${counts.ready} ready, ${counts.quarantine} to Quarantine)`
+      : 'Commit import';
+    view.quarantine.textContent = quarantined ? `Open Quarantine Review (${quarantined})` : 'Open Quarantine Review';
   }
 
   function resetPreview(message) {
     ready = false;
     choices.clear();
-    previewCanWrite = false;
+    readyItems = 0;
     view.results.replaceChildren();
-    view.commit.disabled = true;
+    view.counts.replaceChildren();
+    updateCommit();
     view.status.textContent = message;
   }
 
-  async function run(mode) {
+  async function run(mode, previous = new Map()) {
     const summary = await runPortfolioImport(plan, mode, view.conflict.value, {
       send: sendImport,
       progress: message => { view.status.textContent = message; },
       choices,
     });
-    const options = mode === 'dry_run' ? {
-      choices, update: updateCommit, repairs: repairsForFinding, apply: applyRepair,
-    } : undefined;
-    renderSummary(view.results, summary, mode, plan, options);
+    if (mode === 'dry_run') {
+      for (const definition of summary.rejected) choices.set(definition, { required: true, selected: false });
+      renderCounts(view.counts, summary);
+      readyItems = readyCount(summary.totals);
+      ready = !summary.failure;
+      const passedRepairs = [...summary.readyDefinitions].filter(definition => rechecked.has(plan.originals.get(definition)));
+      renderSummary(view.results, summary, mode, plan, {
+        choices, update: updateCommit, repairs: repairsForFinding, apply: applyRepair,
+        priorChoice: finding => previous.get(plan.originals.get(finding.definition)),
+        editor: finding => editorForFinding(finding, parsed, plan),
+        rechecked: passedRepairs.map(definition => plan.paths.get(definition)).filter(Boolean),
+      });
+    } else {
+      ready = false;
+      readyItems = 0;
+      choices.clear();
+      quarantined += summary.totals.quarantined;
+      view.counts.replaceChildren();
+      renderSummary(view.results, summary, mode, plan);
+    }
     view.status.textContent = summaryStatus(summary, mode, plan.chunks.length);
-    previewCanWrite = hasWrites(summary.totals);
-    ready = mode === 'dry_run' && !summary.failure;
   }
 
   async function applyRepair(finding, repair, value) {
     if (busy || !parsed) return;
+    const previous = new Map([...choices].map(([definition, choice]) => [plan.originals.get(definition), choice.fields]));
     setBusy(true);
     try {
-      await applyImportRepair(parsed, plan, finding, repair, value);
+      const item = await applyImportRepair(parsed, plan, finding, repair, value);
+      if (item) rechecked.add(item);
       plan = null;
     } catch {
-      view.status.textContent = 'The repair could not be applied. Edit the source and select it again.';
+      view.status.textContent = 'The edit could not be read. Check the file format and try again.';
       setBusy(false);
       updateCommit();
       return;
     }
     setBusy(false);
-    await preview();
+    await preview(previous);
+    view.status.focus({ preventScroll: true });
   }
 
-  async function preview() {
+  async function preview(previous) {
     if (busy || !source) return;
     setBusy(true);
     resetPreview('Preparing preview…');
     try {
       parsed ??= await selectedSource(source.files, source.directory);
       plan ??= chunkPortfolio(parsed);
-      await run('dry_run');
+      await run('dry_run', previous);
     } catch {
       view.status.textContent = 'Could not read this selection. Choose a portfolio folder or a complete JSON export from Billing.';
     } finally {
@@ -303,7 +381,7 @@ export function openPortfolioImport(trigger, refresh, canReview = false) {
     view.explanation.textContent = POLICIES[view.conflict.value][1];
     if (plan && !busy) resetPreview('Conflict policy changed. Click Preview import to refresh before committing.');
   });
-  view.preview.addEventListener('click', preview);
+  view.preview.addEventListener('click', () => preview());
   view.commit.addEventListener('click', async () => {
     if (busy || view.commit.disabled) return;
     setBusy(true);
@@ -312,6 +390,7 @@ export function openPortfolioImport(trigger, refresh, canReview = false) {
       await run('commit');
     } finally {
       setBusy(false);
+      updateCommit();
       void refresh();
     }
   });

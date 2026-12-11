@@ -196,6 +196,8 @@ class PortfolioImporter {
     const hard = findings.find(finding => finding.severity === 'error');
     if (hard) return this.reject(item, legacyReason(hard.ruleId), findings);
 
+    if (options.proposedName) return this.planProposedName(item, element, findings, options, options.proposedName);
+
     const projected = options.rawNote ? undefined : memoryLoadedName(element);
     if (projected && (this.request.mode === 'dry_run' || projected !== options.acceptedName)) {
       return this.previewName(item, element, projected, findings, options);
@@ -206,6 +208,33 @@ class PortfolioImporter {
     if (findings.length) return this.planQuarantine(item, accepted, findings, options);
     if (options.acknowledgment) return this.rejectConsent(item);
     await this.planValidatedWrite(item, accepted, options);
+  }
+
+  private async planProposedName(item: ItemIdentity, element: ImportElement, findings: ImportDiagnostic[],
+    options: ItemOptions, name: string): Promise<void> {
+    const renamed = renamedElement(element, name, this.request.portable);
+    const revised = preflightImport(renamed, this.request.portable, false);
+    const hard = revised.find(finding => finding.severity === 'error');
+    if (hard) return this.reject(item, legacyReason(hard.ruleId), revised);
+    const target = nameKey(element.type, name);
+    if (sanitizeInput(name, SECURITY_LIMITS.MAX_NAME_LENGTH) !== name) {
+      return this.rejectProposedName(item, 'Choose a name the portfolio can save as entered.');
+    }
+    if (this.reserved.has(target) || this.previewTargets.has(target) || await this.lookup(element.type, name)) {
+      return this.rejectProposedName(item, 'This name is already in use. Choose a different name.');
+    }
+    const warnings = [...new Map([...findings, ...revised].map(finding => [finding.ruleId, finding])).values()];
+    if (warnings.length) {
+      this.previewTargets.add(target);
+      return this.planQuarantine(item, renamed, warnings, options);
+    }
+    if (options.acknowledgment) return this.rejectConsent(item);
+    // An edited destination is create-only, even when the batch allows overwrites.
+    await this.prepare({ ...item, outcome: 'created' }, { ...renamed, userId: this.userId, now: this.now }, null);
+  }
+
+  private rejectProposedName(item: ItemIdentity, detail: string): void {
+    this.reject(item, 'invalid_name', [diagnostic('proposed_name_unavailable', 'Name', detail, 'name')]);
   }
 
   private async planValidatedWrite(item: ItemIdentity, element: ImportElement, options: ItemOptions): Promise<void> {
@@ -565,7 +594,7 @@ function storeDiagnostics(error: PortfolioElementRequestValidationError, reason:
   return error.issues.slice(0, 10).map(issue => {
     const path = safeStorePath(issue.path);
     if (path === 'metadata.description' && /required|empty|missing/iu.test(issue.message)) {
-      return diagnostic('missing_description', 'Required metadata', 'Add a non-empty description in the definition metadata.', path);
+      return diagnostic('missing_description', 'Required metadata', 'Add a short description for this item.', path);
     }
     const detail = reason === 'content_too_large' ? 'Reduce the size of the definition and preview again.'
       : 'Review this field against the element schema and content policy.';

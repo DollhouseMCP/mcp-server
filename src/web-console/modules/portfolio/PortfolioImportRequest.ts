@@ -1,3 +1,4 @@
+import { SECURITY_LIMITS } from '../../../security/constants.js';
 import { YAMLException } from 'js-yaml';
 import { diagnostic, isRecord, lineAt, type ImportDiagnostic } from './PortfolioImportDiagnostics.js';
 import { SecureYamlParser } from '../../../security/secureYamlParser.js';
@@ -72,7 +73,7 @@ function validTypeCounts(value: unknown, itemCount: number): boolean {
 }
 
 const ITEM_FIELDS = ['type', 'name', 'display_name', 'metadata', 'content', 'tags'];
-const CONSENT_FIELDS = ['acknowledgment', 'accepted_name', 'raw_note'];
+const CONSENT_FIELDS = ['acknowledgment', 'accepted_name', 'proposed_name', 'raw_note'];
 const EXPORT_FIELDS = [...ITEM_FIELDS, 'version', 'updated_at', 'validation_status'];
 
 type ImportItemShapeReason = 'invalid_item_shape' | 'invalid_name' | 'invalid_metadata' | 'invalid_tags';
@@ -91,18 +92,21 @@ export function parseImportElement(value: unknown, portable: boolean): ImportEle
 }
 
 function validImportOptions(value: Record<string, unknown>, portable: boolean): boolean {
-  const { acknowledgment, accepted_name: acceptedName, raw_note: rawNote } = value;
+  const { acknowledgment, accepted_name: acceptedName, proposed_name: proposedName, raw_note: rawNote } = value;
   return (acknowledgment === undefined || typeof acknowledgment === 'string' && acknowledgment.length <= 80) &&
     (acceptedName === undefined || validImportName(acceptedName) && acceptedName.length <= 200) &&
+    (proposedName === undefined || acceptedName === undefined && !rawNote &&
+      validImportName(proposedName) && proposedName.length <= SECURITY_LIMITS.MAX_NAME_LENGTH) &&
     (rawNote === undefined || !portable && rawNote === true && value.type === 'memories');
 }
 
 export function importOptions(value: unknown) {
   if (!isRecord(value)) return {};
-  const { acknowledgment, accepted_name: acceptedName, raw_note: rawNote } = value;
+  const { acknowledgment, accepted_name: acceptedName, proposed_name: proposedName, raw_note: rawNote } = value;
   return {
     acknowledgment: typeof acknowledgment === 'string' ? acknowledgment : undefined,
     acceptedName: typeof acceptedName === 'string' ? acceptedName : undefined,
+    proposedName: typeof proposedName === 'string' ? proposedName : undefined,
     rawNote: rawNote === true,
   };
 }
@@ -141,8 +145,8 @@ interface ImportStructure {
 export function inspectImportStructure(item: ImportElement, portable: boolean): ImportStructure {
   if (item.type !== 'memories') {
     if (!portable && /^---[ \t]*\r?\n/u.test(item.content.trimStart())) {
-      return { issue: diagnostic('invalid_frontmatter', 'Frontmatter',
-        'Move frontmatter fields into metadata and supply only the body as content.', 'content', 'structure', 'blocked_structure', 1) };
+      return { issue: diagnostic('invalid_frontmatter', 'Title and description',
+        'Move the title and description to their own fields and leave the body in the content field.', 'content', 'structure', 'blocked_structure', 1) };
     }
     return {};
   }

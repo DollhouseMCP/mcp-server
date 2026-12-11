@@ -36,7 +36,7 @@ function structuredFindings(element: ImportElement, portable: boolean): ImportDi
 function missingDescription(metadata: Record<string, unknown>): ImportDiagnostic | undefined {
   const { description } = metadata;
   if (Object.hasOwn(metadata, 'description') && (typeof description !== 'string' || description.trim() === '')) {
-    return diagnostic('missing_description', 'Required metadata', 'Add a non-empty description in the definition metadata.',
+    return diagnostic('missing_description', 'Required metadata', 'Add a short description for this item.',
       'metadata.description');
   }
   return undefined;

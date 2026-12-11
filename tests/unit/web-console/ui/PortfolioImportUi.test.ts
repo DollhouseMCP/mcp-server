@@ -96,10 +96,10 @@ describe('PortfolioImportUi', () => {
       type: 'memories', metadata: {}, content: 'metadata:\n  description: ""\nentries:\n  - content: Example note',
     };
     const [repair] = repairsForFinding({ definition, diagnostics: [{ ruleId: 'missing_description' }] });
-    const edited = repair.replace!(definition, 'Example description');
+    const edited = repair.replace!(definition, { title: 'Example memory', description: 'Example description' });
     expect(edited.metadata.description).toBe('Example description');
     expect(JSON.parse(edited.content)).toEqual({
-      metadata: { description: 'Example description' }, entries: [{ content: 'Example note' }],
+      metadata: { name: 'Example memory', description: 'Example description' }, entries: [{ content: 'Example note' }],
     });
   });
 
@@ -107,8 +107,9 @@ describe('PortfolioImportUi', () => {
     const content = 'name: Example memory\nentries:\n  - content: Example note';
     const definition = { type: 'memories', metadata: { description: '' }, content };
     const [repair] = repairsForFinding({ definition, diagnostics: [{ ruleId: 'missing_description' }] });
-    expect(repair.replace!(definition, 'Example description')).toMatchObject({
-      content, metadata: { description: 'Example description' },
+    const edited = repair.replace!(definition, { title: 'Revised memory', description: 'Example description' });
+    expect(JSON.parse(edited.content)).toEqual({
+      name: 'Revised memory', description: 'Example description', entries: [{ content: 'Example note' }],
     });
   });
 
@@ -168,7 +169,7 @@ describe('PortfolioImportUi', () => {
     expect(JSON.parse(String(preview.body))).toMatchObject({
       mode: 'dry_run', onConflict: 'skip', items: [{ name: 'Example', type: 'skills', content: UNTRUSTED }],
     });
-    dialog().querySelector<HTMLButtonElement>('.btn')!.click();
+    [...dialog().querySelectorAll('button')].find(button => button.textContent === 'Close')!.click();
     expect(doc.querySelector(DIALOG)).toBeNull();
     expect(doc.activeElement).toBe(doc.querySelector(TRIGGER));
   });
@@ -286,9 +287,9 @@ describe('PortfolioImportUi', () => {
     routeFixture(true, ({ mode, elements }) => {
       if (mode === 'commit' && ++commits === 2) return Promise.reject(new Error(UNTRUSTED));
       const report = importReport(elements!.length);
-      if (mode === 'dry_run' && elements!.length === 1) {
+      if (mode === 'dry_run' && elements!.length === 200) {
         Object.assign(report.items[0], { outcome: 'invalid', code: 'quota_exceeded' });
-        report.quota.delta.elementCount = 0;
+        report.quota.delta.elementCount -= 1;
       }
       return Promise.resolve(Response.json(report));
     });
@@ -305,7 +306,7 @@ describe('PortfolioImportUi', () => {
     expect(status()).toContain('Import stopped on chunk 2 of 2');
     expect(status()).toContain('1 of 2 chunks confirmed');
     expect(status()).toContain('Check your portfolio before retrying.');
-    expect(dialog().textContent).toContain('200 new');
+    expect(dialog().textContent).toContain('199 new');
     expect(dialog().textContent).not.toContain(UNTRUSTED);
   });
 
@@ -348,8 +349,9 @@ describe('PortfolioImportUi', () => {
     expect(rows[0].textContent).toContain('blocked by security scan');
     expect(rows[1].textContent).toContain('missing content');
     expect(dialog().querySelectorAll('.portfolio-import-diagnostics article')).toHaveLength(20);
-    expect(dialog().textContent).toContain('missing_frontmatter');
-    expect(dialog().textContent).toContain('content_too_large');
+    expect(dialog().textContent).toContain('Needs a title and description');
+    expect(dialog().textContent).not.toMatch(/frontmatter/iu);
+    expect(dialog().textContent).toContain('Trim or split this file');
     expect(dialog().textContent).toContain('19 over upload limits');
     expect(dialog().textContent).toContain('1 missing content');
     expect(dialog().textContent).toContain('1 blocked by security scan');

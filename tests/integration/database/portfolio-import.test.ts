@@ -147,7 +147,13 @@ describe('Postgres portfolio import', () => {
       metadata: { description: 'Example review fixture' }, content: 'Read GITHUB_TOKEN from the environment.' };
     const preview = await importer.importPortfolio(request(userId, { items: [item] }));
     const { acknowledgment } = (preview.body as { items: { acknowledgment: string }[] }).items[0];
-    const commit = await importer.importPortfolio(request(userId, { mode: 'commit', items: [{ ...item, acknowledgment }] }));
+    const edited = { ...item, proposed_name: 'Example renamed quarantine' };
+    expect(await importer.importPortfolio(request(userId, { mode: 'commit', items: [{ ...edited, acknowledgment }] })))
+      .toMatchObject({ body: { totals: { quarantined: 0, invalid: 1 } } });
+    const renamedPreview = await importer.importPortfolio(request(userId, { items: [edited] }));
+    const renamedToken = (renamedPreview.body as { items: { acknowledgment: string }[] }).items[0].acknowledgment;
+    expect(renamedToken).not.toBe(acknowledgment);
+    const commit = await importer.importPortfolio(request(userId, { mode: 'commit', items: [{ ...edited, acknowledgment: renamedToken }] }));
     expect(commit).toMatchObject({ status: 200, body: { totals: { quarantined: 1 } } });
     const [record] = await quarantine.list(userId);
     expect(await quarantine.read(otherUserId, record.digest)).toBeUndefined();
@@ -168,10 +174,32 @@ describe('Postgres portfolio import', () => {
         body: { totals: { created: 1 } },
       });
       expect((await store.listByUser(userId)).items).toHaveLength(1);
-      expect(await quarantine.read(userId, record.digest)).toMatchObject(item);
+      expect(await quarantine.read(userId, record.digest)).toMatchObject({ ...item, name: edited.proposed_name });
     } finally {
       await quarantine.discard(userId, record.digest);
     }
+  });
+
+  it('previews and saves an edited name only at an unused destination', async () => {
+    const enforcer = billing(null, 1024 * 1024);
+    const store = await fixture(userId, enforcer);
+    const importer = service(store, createPortfolioImportQuotaReader(getTestDb(), enforcer));
+    const original = 'Long memory title '.repeat(7).trim();
+    const renamed = { type: 'memories', name: original, proposed_name: 'Project notes',
+      metadata: { description: 'Example notes' }, content: 'Keep this note with the project.' };
+    const send = (mode: string, items: unknown[]) => importer.importPortfolio(request(userId, { mode, items, onConflict: 'overwrite' }));
+    expect(await send('dry_run', [renamed])).toMatchObject({ body: { totals: { created: 1 } } });
+    expect(await store.findByName(userId, 'memories', renamed.proposed_name)).toBeNull();
+    expect(await send('commit', [renamed])).toMatchObject({ body: { totals: { created: 1 } } });
+    expect(await send('commit', [{ ...renamed, content: 'An unapproved replacement.' }])).toMatchObject({
+      body: { totals: { updated: 0, invalid: 1 }, items: [{ diagnostics: [{ ruleId: 'proposed_name_unavailable' }] }] },
+    });
+    expect(await store.findByName(userId, 'memories', renamed.proposed_name)).toMatchObject({
+      content: expect.stringContaining(renamed.content),
+    });
+    expect(await send('dry_run', [{ ...renamed, proposed_name: 'x'.repeat(101) }])).toMatchObject({
+      body: { totals: { invalid: 1 } },
+    });
   });
 
   it.each([

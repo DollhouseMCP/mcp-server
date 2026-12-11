@@ -21,7 +21,7 @@ export interface ImportDiagnostic {
 const DOC_RULES = new Map([
   ['External command execution', ['command_reference', 'The text refers to an external command.']],
   ['JavaScript protocol injection', ['javascript_reference', 'The text contains a JavaScript label or protocol reference.']],
-  ['Token reference', ['environment_token_reference', 'The text refers to a credential environment variable.']],
+  ['Token reference', ['environment_token_reference', 'The text refers to a setting that can hold a password or access token.']],
   ['Code evaluation', ['code_evaluation_reference', 'The text refers to a code evaluation function.']],
   ['Code execution', ['code_execution_reference', 'The text refers to a code execution function.']],
   ['Path traversal attempt', ['relative_path_reference', 'The text contains a path that traverses parent directories.']],

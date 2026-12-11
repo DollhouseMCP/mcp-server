@@ -243,7 +243,8 @@ describe('portfolio import chunks', () => {
     const source = await readPortfolioFolder([local(path, JSON.stringify({ metadata: { values } }))], yaml);
     const plan = chunkPortfolio(source);
     expect(plan.chunks).toHaveLength(0);
-    expect(plan.issues).toEqual([{ type: 'agents', reason: 'too_large', path }]);
+    expect(plan.issues.map(({ type, reason, path: issuePath, diagnostics }) => ({ type, reason, issuePath, diagnostics })))
+      .toMatchObject([{ type: 'agents', reason: 'too_large', issuePath: path, diagnostics: [{ ruleId: 'content_too_large' }] }]);
   });
 
   it('round-trips 1,021 exported elements while rebuilding every portable envelope', () => {
@@ -271,7 +272,8 @@ describe('portfolio import chunks', () => {
       expect(bytes).toBeLessThan(IMPORT_CHUNK_BYTES);
       expect(bytes).toBeGreaterThan(950_000);
     }
-    expect(plan.issues).toEqual([{ type: 'templates', reason: 'too_large' }]);
+    expect(plan.issues.map(({ type, reason, diagnostics }) => ({ type, reason, diagnostics })))
+      .toMatchObject([{ type: 'templates', reason: 'too_large', diagnostics: [{ ruleId: 'content_too_large' }] }]);
   });
 
   it('fills a chunk just below the byte cap and starts a new chunk for the next element', () => {

@@ -17,7 +17,7 @@ const ISSUE_LABELS = {
   invalid_metadata: 'invalid metadata',
   invalid_tags: 'invalid tags',
   too_many_tags: 'too many tags',
-  invalid_frontmatter: 'invalid frontmatter',
+  invalid_frontmatter: 'invalid title or description fields',
   missing_description: 'missing description',
   unicode_confusable: 'confusable Unicode',
   plausible_credential: 'possible credential',
@@ -59,6 +59,8 @@ function summarizeItems(summary, items, chunk, plan) {
     const { type } = definition;
     summary.totals[outcome] += 1;
     if (Object.hasOwn(summary.byType, type)) summary.byType[type][outcome] += 1;
+    if (outcome === 'invalid') summary.rejected.add(definition);
+    if (outcome === 'created' || outcome === 'updated' || outcome === 'renamed') summary.readyDefinitions.add(definition);
     if (outcome === 'quarantined' || outcome === 'invalid') summarizeFinding(summary, item, definition, plan);
     if (outcome !== 'invalid') continue;
     if (code === 'quota_exceeded') summary.quotaRejected += 1;
@@ -69,7 +71,9 @@ function summarizeItems(summary, items, chunk, plan) {
 function summarizeFinding(summary, item, definition, plan) {
   const locations = plan.locations?.get(definition);
   const path = plan.paths.get(definition);
-  const diagnostics = Array.isArray(item.diagnostics) ? item.diagnostics.map(value => locateDiagnostic(value, locations)) : [];
+  const diagnostics = Array.isArray(item.diagnostics) ? item.diagnostics.map(value => ({
+    ...locateDiagnostic(value, locations), fieldLine: value.line,
+  })) : [];
   summary.issues.push({ label: ISSUE_LABELS[rejectionReason(item)], path });
   if (!diagnostics.length) return;
   summary.findings.push({
@@ -89,6 +93,7 @@ function newSummary(issues) {
   }
   return {
     totals, byType, oversized, unreadable: issues.length - oversized, quotaRejected: 0, writeDenied: 0,
+    rejected: new Set(), readyDefinitions: new Set(),
     findings: issues.filter(issue => issue.diagnostics?.length),
     issues: issues.map(({ reason, path }) => ({ label: ISSUE_LABELS[reason], path })),
     before: null, limits: null, delta: { elementCount: 0, storageBytes: 0 }, completed: 0, failure: null,
@@ -181,7 +186,8 @@ export async function runPortfolioImport(plan, mode, onConflict, transport) {
     const payload = mode === 'commit' && choices
       ? chunk.map(definition => applyChoices(definition, choices.get(definition)))
       : chunk;
-    const body = importRequest(payload, plan.exportedAt, mode, onConflict);
+    const exportedAt = plan.localDefinitions?.get(chunk[0]) ? null : plan.exportedAt;
+    const body = importRequest(payload, exportedAt, mode, onConflict);
     const key = crypto.randomUUID();
     const response = await requestWithRetry(send, body, key, seconds => {
       progress(`Chunk ${position} rate limited. Retrying in ${seconds} seconds…`);

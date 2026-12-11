@@ -106,8 +106,7 @@ dialog.portfolio-sync::backdrop { background: transparent; }
 .portfolio-field--wide { grid-column: 1 / -1; }
 .portfolio-field input,
 .portfolio-field select,
-.portfolio-field textarea,
-.portfolio-import-repair input {
+.portfolio-field textarea {
   width: 100%;
   padding: 0.55rem 0.65rem;
   border: 1px solid var(--line);
@@ -119,8 +118,7 @@ dialog.portfolio-sync::backdrop { background: transparent; }
 .portfolio-field textarea { resize: vertical; font-family: var(--font-mono); line-height: 1.45; }
 .portfolio-field input:focus,
 .portfolio-field select:focus,
-.portfolio-field textarea:focus,
-.portfolio-import-repair input:focus { outline: 2px solid var(--signal); outline-offset: 1px; border-color: var(--signal); }
+.portfolio-field textarea:focus { outline: 2px solid var(--signal); outline-offset: 1px; border-color: var(--signal); }
 .portfolio-field input:read-only,
 .portfolio-field select:disabled { color: var(--ink-500); background: var(--surface-1); }
 .portfolio-type-chooser {
@@ -416,11 +414,8 @@ dialog.portfolio-bulk-import {
 .portfolio-import-diagnostics h4 { margin: 0 0 0.5rem; }
 .portfolio-bulk-import .portfolio-import-rules { padding: 0; list-style: none; }
 .portfolio-import-rules li + li { margin-top: 0.75rem; }
-.portfolio-import-name-preview { margin-block: 0.75rem; }
-.portfolio-import-name-preview dt { font-weight: 700; }
-.portfolio-import-name-preview dd { margin: 0 0 0.5rem; }
 .portfolio-import-rules small { display: block; color: var(--ink-500); }
-.portfolio-import-rules p, .portfolio-import-repair p { margin-block: 0.25rem; }
+.portfolio-import-rules p { margin-block: 0.25rem; }
 .portfolio-import-confirmation {
   display: flex;
   align-items: baseline;
@@ -428,8 +423,148 @@ dialog.portfolio-bulk-import {
   margin-block: 0.55rem;
   cursor: pointer;
 }
-.portfolio-import-repair { margin-block: 0.5rem; }
-.portfolio-import-repair label { display: grid; gap: 0.25rem; margin-block: 0.45rem; }
-.portfolio-bulk-import > .portfolio-command-actions button,
-.portfolio-import-repair button { font-family: var(--font-body); }
 .portfolio-import-quarantine-editor { box-sizing: border-box; width: 100%; min-height: 13rem; }
+
+dialog#portfolio-import-modal {
+  box-sizing: border-box;
+  width: min(860px, calc(100vw - 48px));
+  max-width: none;
+  max-height: calc(100dvh - 48px);
+  padding: 0;
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+  font-family: var(--font-body);
+}
+#portfolio-import-modal[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.portfolio-import-heading { padding: 1rem 1.25rem 0.75rem; border-bottom: 1px solid var(--line); }
+.portfolio-import-heading h2 { margin: 0; }
+.portfolio-import-body { min-width: 0; overflow: auto; overscroll-behavior: contain; padding: 0.85rem 1.25rem; }
+#portfolio-import-modal p { margin-block: 0.25rem; }
+#portfolio-import-modal .portfolio-bulk-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
+.portfolio-import-overview { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.35rem; align-items: center; margin-top: 0.45rem; }
+.portfolio-import-policy { min-width: 0; }
+.portfolio-import-policy p,
+.portfolio-import-status,
+.portfolio-import-skipped,
+.portfolio-import-selection { color: var(--ink-700); font-size: var(--step--1); }
+#portfolio-import-modal .portfolio-import-status { margin-block: 0.25rem; }
+.portfolio-import-counts { display: flex; flex-wrap: wrap; gap: 0.35rem; justify-content: flex-end; }
+.portfolio-import-pill {
+  display: inline-block;
+  width: fit-content;
+  padding: 0.18rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  color: var(--ink-900);
+  font-size: var(--step--2);
+  font-weight: 650;
+  line-height: 1.4;
+  background: var(--surface-1);
+}
+.portfolio-import-pill.is-ready,
+.portfolio-import-ready { background: color-mix(in srgb, #27825a 14%, var(--paper-strong)); }
+.portfolio-import-pill.is-review,
+.portfolio-import-pill.is-quarantine { background: color-mix(in srgb, #be822e 18%, var(--paper-strong)); }
+.portfolio-import-pill.is-blocked { background: color-mix(in srgb, #b94a46 15%, var(--paper-strong)); }
+#portfolio-import-modal input,
+#portfolio-import-modal select,
+#portfolio-import-modal textarea,
+#portfolio-import-modal button { font-family: inherit; }
+#portfolio-import-modal input[type="file"],
+#portfolio-import-modal textarea {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  padding: 0.35rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--ink-900);
+  background: var(--paper-strong);
+}
+#portfolio-import-modal input::file-selector-button {
+  padding: 0.35rem 0.55rem;
+  margin-inline-end: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  color: var(--ink-900);
+  font: inherit;
+  cursor: pointer;
+}
+#portfolio-import-modal :is(input, textarea, button, summary, select):focus-visible {
+  outline: 2px solid var(--ink-900);
+  outline-offset: 2px;
+}
+#portfolio-import-modal > .portfolio-import-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 1.25rem;
+  border-top: 1px solid var(--line);
+  background: var(--surface-1);
+}
+.portfolio-import-footer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.4rem; margin-inline-start: auto; }
+.portfolio-import-footer .btn { white-space: normal; }
+.portfolio-import-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 1.2rem;
+  margin-block: 0.6rem;
+  padding: 0.4rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+}
+.portfolio-import-bulk .portfolio-import-confirmation { margin: 0; }
+#portfolio-import-modal input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+  flex: 0 0 auto;
+  accent-color: var(--signal);
+}
+#portfolio-import-modal .portfolio-import-diagnostics {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  margin-block: 0.6rem 0;
+}
+.portfolio-import-diagnostics article { min-width: 0; background: var(--paper-strong); line-height: 1.38; }
+#portfolio-import-modal article:has(.portfolio-import-inspect[open]) { grid-column: 1 / -1; }
+.portfolio-import-card-header { display: grid; gap: 0.3rem; margin-bottom: 0.35rem; }
+.portfolio-import-card-header h4 { margin: 0; font-family: var(--font-body); font-size: var(--step-0); color: var(--ink-900); }
+.portfolio-import-card-copy, .portfolio-import-quarantine-help { color: var(--ink-700); font-size: var(--step--1); }
+.portfolio-import-quarantine-help { display: block; margin: 0.1rem 0 0.55rem 1.4rem; }
+.portfolio-import-card-actions, .portfolio-import-name-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.65rem; }
+.portfolio-import-details-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 0.55rem; }
+.portfolio-import-diagnostics .portfolio-field { margin-block: 0.45rem; min-width: 0; }
+.portfolio-import-diagnostics .portfolio-field small { align-self: end; color: var(--ink-700); font-variant-numeric: tabular-nums; }
+.portfolio-import-inspect { margin-top: 0.5rem; padding-top: 0.45rem; border-top: 1px solid var(--line); }
+.portfolio-import-inspect summary, .portfolio-import-body [aria-label="Import summary"] > details summary {
+  width: fit-content;
+  cursor: pointer;
+  font-size: var(--step--1);
+  font-weight: 650;
+}
+.portfolio-import-rules pre {
+  margin-block: 0.35rem;
+  padding: 0.5rem;
+  border-inline-start: 3px solid var(--ink-700);
+  background: var(--surface-1);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--step--2);
+}
+.portfolio-import-inspect textarea { min-height: 7rem; resize: vertical; font-size: var(--step--1); line-height: 1.5; }
+.portfolio-import-inspect > button + button { margin-inline-start: 0.4rem; }
+.portfolio-import-ready { padding: 0.35rem 0.6rem; border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  dialog#portfolio-import-modal { width: calc(100vw - 20px); max-height: calc(100dvh - 20px); }
+  .portfolio-import-heading, .portfolio-import-body, #portfolio-import-modal > .portfolio-import-footer { padding-inline: 0.75rem; }
+  #portfolio-import-modal .portfolio-bulk-fields,
+  #portfolio-import-modal .portfolio-import-diagnostics, .portfolio-import-details-fields { grid-template-columns: minmax(0, 1fr); }
+  .portfolio-import-overview { flex-direction: column-reverse; align-items: flex-start; }
+  .portfolio-import-counts { justify-content: flex-start; }
+  #portfolio-import-modal > .portfolio-import-footer { flex-wrap: wrap; }
+  .portfolio-import-footer-actions { width: 100%; justify-content: flex-start; }
+  .portfolio-import-footer .btn-primary { flex: 1 1 100%; }
+}
