@@ -18,6 +18,7 @@ const USAGE = `Usage
   dollhouse-hooks setup [--endpoint HTTPS_ORIGIN] [--platform HOSTS] [--high-risk-only] [--no-open] [--device-label LABEL]
   dollhouse-hooks status
   dollhouse-hooks install --platform HOST --endpoint HTTPS_URL --installation-id UUID [--high-risk-only]
+  dollhouse-hooks --version (standalone @dollhousemcp/hooks package)
 
   Grok Build (Cursor) accepts --platform cursor, grok-build, or grok.`;
 

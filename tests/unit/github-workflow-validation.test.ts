@@ -638,6 +638,7 @@ describe('GitHub Workflow Validation', () => {
       expect(workflow.permissions).toBeUndefined();
       expect(workflow.jobs['publish-safety'].permissions).toEqual(expectedPermissions);
       expect(workflow.jobs['publish-npm'].permissions).toEqual(expectedPermissions);
+      expect(workflow.jobs['publish-hooks'].permissions).toEqual(expectedPermissions);
     });
 
     it('should fail closed when the safety dependency floor is mismatched', () => {
@@ -689,6 +690,92 @@ describe('GitHub Workflow Validation', () => {
       expect(serverDryRun?.env?.DIST_TAG).toBe('${{ steps.npm_dist_tag.outputs.dist_tag }}');
       expect(serverDryRun?.run).toContain('npm pkg set "version=${dry_run_version}"');
       expect(serverDryRun?.run).toContain('npm publish --dry-run --tag "${DIST_TAG}"');
+    });
+
+    it('should isolate a hooks-only dispatch and allow hooks on stable releases', () => {
+      expect(workflow.on).toEqual(expect.objectContaining({ release: { types: ['published'] } }));
+      expect(Object.keys(workflow.on).sort()).toEqual(['release', 'workflow_dispatch']);
+      const dispatchInputs = workflow.on.workflow_dispatch.inputs;
+      expect(dispatchInputs.hooks_only).toMatchObject({ type: 'boolean', default: false });
+      expect(dispatchInputs.hooks_source_sha).toMatchObject({ type: 'string' });
+      expect(dispatchInputs.dry_run).toMatchObject({ type: 'boolean', default: true });
+      expect(workflow.jobs['publish-safety'].if).toContain('inputs.hooks_only != true');
+      expect(workflow.jobs['publish-npm'].if).toContain('inputs.safety_only != true && inputs.hooks_only != true');
+
+      const hooksJob = workflow.jobs['publish-hooks'];
+      expect(hooksJob.needs).toBeUndefined();
+      expect(hooksJob.if).toContain("github.repository == 'DollhouseMCP/mcp-server'");
+      expect(hooksJob.if).toContain("github.event_name == 'release' && github.event.action == 'published'");
+      expect(hooksJob.if).toContain('github.event.release.prerelease == false && github.event.release.draft == false');
+      expect(hooksJob.if).toContain("github.event_name == 'workflow_dispatch' && inputs.hooks_only == true");
+    });
+
+    it('should verify the hooks source before installing dependencies', () => {
+      const { steps } = workflow.jobs['publish-hooks'];
+      const [checkout, guard, setupNode] = steps;
+      expect(checkout.with).toMatchObject({ ref: '${{ github.sha }}', 'fetch-depth': 0, 'persist-credentials': false });
+      expect(guard.env?.EXPECTED_SHA).toBe('${{ inputs.hooks_source_sha }}');
+      expect(guard.run).toContain('"$SAFETY_ONLY" == "true" || "$SOURCE_REF" != "refs/heads/main"');
+      expect(guard.run).toContain('! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$EXPECTED_SHA" != "$SOURCE_SHA"');
+      expect(guard.run).toContain('"$(git rev-parse HEAD)" != "$EXPECTED_SHA"');
+      expect(guard.run).toContain('"$(git rev-parse refs/remotes/origin/main)" != "$EXPECTED_SHA"');
+      expect(guard.run).toContain('git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main');
+      expect(guard.run).toContain('Refusing to publish hooks from a prerelease server version');
+      expect(setupNode).toMatchObject({
+        uses: 'actions/setup-node@v4',
+        with: { 'node-version': '24.x', 'registry-url': 'https://registry.npmjs.org' },
+        env: { NODE_AUTH_TOKEN: '' },
+      });
+    });
+
+    it('should use the verified hooks tarball for dry runs and publish only after confirmed registry absence', () => {
+      const { steps } = workflow.jobs['publish-hooks'];
+      const lookup = steps.find(step => step.id === 'hooks_version');
+      const pack = steps.find(step => step.id === 'hooks_pack');
+      const publishSteps = steps.filter(step => /\bnpm publish\b/.test(step.run ?? ''));
+      expect(publishSteps).toHaveLength(2);
+      const [dryRun, publish] = publishSteps;
+      expect(lookup?.run).toContain('npm view "@dollhousemcp/hooks@$VERSION" version --json');
+      expect(lookup?.run).toContain('.error.code == "E404"');
+      expect(lookup?.run).toContain('needs_publish=true');
+      expect(lookup?.run).toContain('needs_publish=false');
+      expect(lookup?.run).toMatch(/after 3 attempts\."\s+exit 1/);
+      expect(pack?.if).toBe("steps.hooks_version.outputs.needs_publish == 'true' || inputs.dry_run == true");
+      expect(pack?.run).toContain('npm pack');
+      expect(pack?.run).toContain('cmp ../../LICENSE "$PACKAGE/LICENSE"');
+      expect(pack?.run).toContain('cmp ../../LICENSE-ADDITIONAL-TERMS.md "$PACKAGE/LICENSE-ADDITIONAL-TERMS.md"');
+      expect(pack?.run).toContain('npm exec --yes --package="$TARBALL" -- dollhouse-hooks --help');
+      expect(pack?.run).toContain('npm exec --yes --package="$TARBALL" -- dollhouse-hooks status');
+      expect(pack?.run).toContain('npm exec --yes --package="$TARBALL" -- dollhouse-hooks --version');
+      const dryRunCondition =
+        "github.event_name == 'workflow_dispatch' && inputs.dry_run == true && steps.hooks_pack.outcome == 'success'";
+      expect(dryRun.if).toBe(`${dryRunCondition} && steps.hooks_version.outputs.needs_publish == 'true'`);
+      expect(dryRun.env).toEqual({
+        NODE_AUTH_TOKEN: '',
+        TARBALL: '${{ steps.hooks_pack.outputs.tarball }}',
+      });
+      expect(dryRun.run).toBe(
+        'npm publish "$TARBALL" --dry-run --access public --tag latest --registry=https://registry.npmjs.org'
+      );
+      expect(steps.indexOf(dryRun)).toBeGreaterThan(steps.findIndex(step => step.id === 'hooks_pack'));
+
+      const skipDryRun = steps.find(step => step.name === 'Report skipped hooks publish dry run');
+      expect(skipDryRun?.if).toBe(`${dryRunCondition} && steps.hooks_version.outputs.needs_publish == 'false'`);
+      expect(skipDryRun?.env).toEqual({ VERSION: '${{ steps.hooks_version.outputs.version }}' });
+      expect(skipDryRun?.run).toContain(
+        'Skipping the hooks publish dry run because @dollhousemcp/hooks@$VERSION is already published.'
+      );
+
+      expect(publish.if).toContain("steps.hooks_version.outputs.needs_publish == 'true'");
+      expect(publish.if).toContain("steps.hooks_pack.outcome == 'success'");
+      expect(publish.if).toContain("github.event_name == 'release' || github.event.inputs.dry_run == 'false'");
+      expect(publish.env).toEqual({
+        NODE_AUTH_TOKEN: '',
+        NPM_CONFIG_PROVENANCE: 'true',
+        TARBALL: '${{ steps.hooks_pack.outputs.tarball }}',
+      });
+      expect(publish.run).toContain('npm publish "$TARBALL" --provenance --access public --tag latest');
+      expect(steps.indexOf(publish)).toBeGreaterThan(steps.findIndex(step => step.id === 'hooks_pack'));
     });
   });
 });

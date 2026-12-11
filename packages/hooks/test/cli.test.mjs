@@ -68,6 +68,16 @@ function approval(platforms, endpoint) {
   })) };
 }
 
+test('advertises --version and prints the package version', async t => {
+  const { home, run } = await privateHome(t);
+  const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const help = await cli(home, run, ['--help']);
+  assert.match(help.stdout, /^  dollhouse-hooks --version\b/mu);
+  const result = await cli(home, run, ['--version']);
+  assert.equal(result.stdout, version + '\n');
+  assert.equal(result.stderr, '');
+});
+
 test('detects all seven tools from their on-disk locations', async t => {
   const { home } = await privateHome(t);
   assert.deepEqual(await detectHookPlatforms(home), []);
