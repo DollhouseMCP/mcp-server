@@ -1,4 +1,4 @@
-import { describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import yaml from 'js-yaml';
 import {
   chunkPortfolio, classifyPortfolioFile, importRequest, IMPORT_CHUNK_BYTES, IMPORT_FILE_BYTES,
@@ -174,6 +174,18 @@ describe('portfolio import sources', () => {
 });
 
 describe('portfolio import chunks', () => {
+  let originalYaml: PropertyDescriptor | undefined;
+
+  beforeEach(() => {
+    originalYaml = Object.getOwnPropertyDescriptor(globalThis, 'jsyaml');
+    Object.defineProperty(globalThis, 'jsyaml', { configurable: true, value: yaml });
+  });
+
+  afterEach(() => {
+    if (originalYaml) Object.defineProperty(globalThis, 'jsyaml', originalYaml);
+    else Reflect.deleteProperty(globalThis, 'jsyaml');
+  });
+
   it.each([
     ['password', 'SuperSecret1234'],
     ['api_key', 'live_9876543210abcdef'],
@@ -207,6 +219,21 @@ describe('portfolio import chunks', () => {
     expect(chunks).toEqual([]);
     expect(issues[0]).toMatchObject({
       diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential' }], repairs: [],
+    });
+  });
+
+  it('blocks a YAML memory locally when its decoded structure exceeds the browser scan limit', () => {
+    const bundle = exportBundle(1);
+    Object.assign(bundle.elements[0], {
+      type: 'memories',
+      content: 'entries:\n' + '  - content: Example\n'.repeat(5_001),
+    });
+    bundle.counts_by_type.personas = 0;
+    bundle.counts_by_type.memories = 1;
+    const { chunks, issues } = chunkPortfolio(parsePortfolioBundle(JSON.stringify(bundle)));
+    expect(chunks).toEqual([]);
+    expect(issues[0]).toMatchObject({
+      diagnostics: [{ ruleId: 'memory_scan_incomplete', disposition: 'blocked_structure' }],
     });
   });
 

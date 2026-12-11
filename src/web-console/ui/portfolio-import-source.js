@@ -17,6 +17,11 @@ const encoder = new TextEncoder();
 
 export class ImportSourceError extends Error {}
 export class ImportFileTooLargeError extends Error {}
+class ImportMemoryScanError extends Error {
+  constructor(cause) {
+    super('The browser could not safely scan this memory. Split the definition or check that YAML support is available.', { cause });
+  }
+}
 
 export function isPortfolioBackupDirectory(name) {
   const lower = name.toLowerCase();
@@ -354,36 +359,45 @@ function bundleLocations(text, items) {
   return locations;
 }
 
-export function readMemoryImportData(item) {
+/** @param {YamlParser} [yaml] */
+export function readMemoryImportData(item, yaml) {
   if (item?.type !== 'memories' || typeof item.content !== 'string') return null;
   try {
     const parsed = JSON.parse(item.content);
-    countNodes(parsed);
+    if (countNodes(parsed) > MAX_NODES) throw new Error('Memory data exceeds the node limit.');
     return parsed;
   } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    try {
-      return parseBrowserYaml(item.content, { schema: 'json', maxBytes: IMPORT_FILE_BYTES });
-    } catch {
-      return null;
-    }
+    if (!(error instanceof SyntaxError)) throw new ImportMemoryScanError(error);
+    return readMemoryImportYaml(item.content, yaml);
   }
 }
 
-export function credentialInImportItem(item) {
-  const data = readMemoryImportData(item);
+function readMemoryImportYaml(content, yaml) {
+  try {
+    const parsed = parseBrowserYaml(content, { schema: 'json', maxBytes: IMPORT_FILE_BYTES, requireObject: false, yaml });
+    return isRecord(parsed) ? parsed : null;
+  } catch (error) {
+    // Both import paths accept ordinary text, including text that is not valid YAML.
+    if (error?.name === 'YAMLException') return null;
+    throw new ImportMemoryScanError(error);
+  }
+}
+
+/** @param {YamlParser} [yaml] */
+export function credentialInImportItem(item, yaml) {
+  const data = readMemoryImportData(item, yaml);
   return credentialInValue(data) ?? credentialInValue(item);
 }
 
-function redactedItem(item) {
-  const data = readMemoryImportData(item);
+function redactedItem(item, yaml) {
+  const data = readMemoryImportData(item, yaml);
   if (!credentialInValue(data)) return redactCredentialValue(item);
   const redacted = redactCredentialValue(data);
   return redacted === data ? item : { ...item, content: JSON.stringify(redacted) };
 }
 
-function secretItemIssue(item, path, found) {
-  const redacted = redactedItem(item);
+function secretItemIssue(item, path, found, yaml) {
+  const redacted = redactedItem(item, yaml);
   const repair = redacted === item ? undefined : {
     label: 'Apply redaction',
     preview: `${found.field}: [credential masked] → [credential redacted]`,
@@ -423,16 +437,19 @@ function measureItem(item) {
   return { normalized, nodes, bytes };
 }
 
-function prepareChunkItem(item, path, locations, overhead, envelopeNodes) {
+function prepareChunkItem(item, path, locations, overhead, envelopeNodes, yaml) {
   try {
     const size = measureItem(item);
-    const credential = credentialInImportItem(item);
-    if (credential) return { issue: secretItemIssue(item, path, locateLocalCredential(credential, locations)) };
+    const credential = credentialInImportItem(item, yaml);
+    if (credential) return { issue: secretItemIssue(item, path, locateLocalCredential(credential, locations), yaml) };
     if (size.bytes + overhead >= IMPORT_CHUNK_BYTES || size.nodes + envelopeNodes > MAX_NODES) {
       return { issue: localIssue(item.type, 'too_large', path) };
     }
     return { size };
-  } catch {
+  } catch (error) {
+    if (error instanceof ImportMemoryScanError) {
+      return { issue: structuralIssue(item, path, 'memory_scan_incomplete', error.message) };
+    }
     return { issue: localIssue(item.type, 'unreadable', path) };
   }
 }
@@ -440,8 +457,9 @@ function prepareChunkItem(item, path, locations, overhead, envelopeNodes) {
 /**
  * Plan once, using the largest mode, policy, and count fields the chunk can have.
  * @param {ImportSource} source
+ * @param {YamlParser} [yaml]
  */
-export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths, locations, exportName }) {
+export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths, locations, exportName }, yaml) {
   const envelope = importRequest([], exportedAt, 'dry_run', 'overwrite');
   if (envelope.counts_by_type) {
     envelope.total_elements = MAX_ITEMS;
@@ -460,7 +478,7 @@ export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths,
   for (const item of items) {
     const path = paths?.get(item);
     const fields = locations?.get(item);
-    const { size, issue } = prepareChunkItem(item, path ?? exportName, fields, overhead, envelopeNodes);
+    const { size, issue } = prepareChunkItem(item, path ?? exportName, fields, overhead, envelopeNodes, yaml);
     if (issue) {
       issues.push(issue);
       continue;
