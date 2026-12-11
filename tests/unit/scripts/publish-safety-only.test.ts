@@ -49,13 +49,14 @@ function enabled(expression: string, event: string, inputs: Record<string, unkno
 }
 
 describe('safety-only manual publisher', () => {
-  it('defaults manual dispatch to dry-run and leaves safety-only/debug opt-in', () => {
+  it('defaults manual dispatch to dry-run and leaves safety-only, hooks-only, and debug opt-in', () => {
     const inputs = workflow.on.workflow_dispatch.inputs;
     expect(inputs.dry_run.default).toBe(true);
     expect(inputs.safety_only.default).toBe(false);
+    expect(inputs.hooks_only.default).toBe(false);
     expect(inputs.debug_oidc.default).toBe(false);
     expect(workflow.on.release).toEqual({ types: ['published'] });
-    expect(Object.keys(workflow.jobs).sort()).toEqual(['publish-npm', 'publish-safety']);
+    expect(Object.keys(workflow.jobs).sort()).toEqual(['publish-hooks', 'publish-npm', 'publish-safety']);
     expect(safety.permissions).toEqual({ 'id-token': 'write', contents: 'read' });
   });
 

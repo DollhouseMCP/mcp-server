@@ -488,11 +488,26 @@ jobs:
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
 
       - name: Dry run hooks package
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run == true && steps.hooks_pack.outcome == 'success'
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          inputs.dry_run == true &&
+          steps.hooks_pack.outcome == 'success' &&
+          steps.hooks_version.outputs.needs_publish == 'true'
         shell: bash
         env:
+          NODE_AUTH_TOKEN: ''
           TARBALL: ${{ steps.hooks_pack.outputs.tarball }}
-        run: npm publish "$TARBALL" --dry-run --access public --tag latest
+        run: npm publish "$TARBALL" --dry-run --access public --tag latest --registry=https://registry.npmjs.org
+
+      - name: Report skipped hooks publish dry run
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          inputs.dry_run == true &&
+          steps.hooks_pack.outcome == 'success' &&
+          steps.hooks_version.outputs.needs_publish == 'false'
+        env:
+          VERSION: ${{ steps.hooks_version.outputs.version }}
+        run: echo "Skipping the hooks publish dry run because @dollhousemcp/hooks@$VERSION is already published."
 
       - name: Publish hooks package with provenance
         if: >-

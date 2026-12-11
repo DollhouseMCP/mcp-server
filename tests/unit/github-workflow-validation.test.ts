@@ -747,12 +747,25 @@ describe('GitHub Workflow Validation', () => {
       expect(pack?.run).toContain('npm exec --yes --package="$TARBALL" -- dollhouse-hooks --help');
       expect(pack?.run).toContain('npm exec --yes --package="$TARBALL" -- dollhouse-hooks status');
       expect(pack?.run).toContain('npm exec --yes --package="$TARBALL" -- dollhouse-hooks --version');
-      expect(dryRun.if).toBe(
-        "github.event_name == 'workflow_dispatch' && inputs.dry_run == true && steps.hooks_pack.outcome == 'success'"
+      const dryRunCondition =
+        "github.event_name == 'workflow_dispatch' && inputs.dry_run == true && steps.hooks_pack.outcome == 'success'";
+      expect(dryRun.if).toBe(`${dryRunCondition} && steps.hooks_version.outputs.needs_publish == 'true'`);
+      expect(dryRun.env).toEqual({
+        NODE_AUTH_TOKEN: '',
+        TARBALL: '${{ steps.hooks_pack.outputs.tarball }}',
+      });
+      expect(dryRun.run).toBe(
+        'npm publish "$TARBALL" --dry-run --access public --tag latest --registry=https://registry.npmjs.org'
       );
-      expect(dryRun.env).toEqual({ TARBALL: '${{ steps.hooks_pack.outputs.tarball }}' });
-      expect(dryRun.run).toBe('npm publish "$TARBALL" --dry-run --access public --tag latest');
       expect(steps.indexOf(dryRun)).toBeGreaterThan(steps.findIndex(step => step.id === 'hooks_pack'));
+
+      const skipDryRun = steps.find(step => step.name === 'Report skipped hooks publish dry run');
+      expect(skipDryRun?.if).toBe(`${dryRunCondition} && steps.hooks_version.outputs.needs_publish == 'false'`);
+      expect(skipDryRun?.env).toEqual({ VERSION: '${{ steps.hooks_version.outputs.version }}' });
+      expect(skipDryRun?.run).toContain(
+        'Skipping the hooks publish dry run because @dollhousemcp/hooks@$VERSION is already published.'
+      );
+
       expect(publish.if).toContain("steps.hooks_version.outputs.needs_publish == 'true'");
       expect(publish.if).toContain("steps.hooks_pack.outcome == 'success'");
       expect(publish.if).toContain("github.event_name == 'release' || github.event.inputs.dry_run == 'false'");
