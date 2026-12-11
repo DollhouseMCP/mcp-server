@@ -3,6 +3,8 @@
 // Load environment variables from .env files BEFORE anything else
 // This ensures .env.local and .env are loaded for all modules
 import { env } from './config/env.js';
+import { getProcessRunMode } from './config/transport.js';
+import { admitHttpRuntime, legacyConsoleRefusal, LegacyConsoleUnavailableError } from './web/legacyConsoleAvailability.js';
 
 import * as path from 'node:path';
 import { realpathSync } from 'node:fs';
@@ -15,7 +17,6 @@ import { DollhouseContainer } from "./di/Container.js";
 import {
   createStreamableHttpRuntime,
   getStreamableHttpRuntimeOptions,
-  getRequestedTransportName,
   type StreamableHttpRuntimeOptions,
   type StreamableHttpRuntimeHandle,
   type McpClientInfo,
@@ -1155,6 +1156,7 @@ export async function startStreamableHttpServer(
   options: StreamableHttpRuntimeOptions = {},
   params?: { container?: DollhouseContainer; ingestRoutes?: IngestRoutesResult },
 ): Promise<StreamableHttpRuntimeHandle> {
+  admitHttpRuntime();
   const container = params?.container ?? await bootstrapHttpContainer();
   const ingestRoutes = params?.ingestRoutes;
 
@@ -1593,6 +1595,24 @@ async function startWebStandaloneMode(): Promise<void> {
   listenForQuitCommands();
 }
 
+export async function startHttpConsoleIfAllowed(container: DollhouseContainer): Promise<IngestRoutesResult | undefined> {
+  const refusal = legacyConsoleRefusal();
+  if (refusal) {
+    if (refusal === 'multi-user-sign-in') {
+      console.error(`[DollhouseMCP] ${new LegacyConsoleUnavailableError(refusal).message}`);
+    }
+    return undefined;
+  }
+  try {
+    const ingestRoutes = await startHttpConsole(container);
+    console.error(`[DollhouseMCP] Management console at http://127.0.0.1:${env.DOLLHOUSE_WEB_CONSOLE_PORT}`);
+    return ingestRoutes;
+  } catch (err) {
+    console.error('[DollhouseMCP] Web console failed to start (HTTP transport will continue):', (err as Error).message || err);
+    return undefined;
+  }
+}
+
 /**
  * Start DollhouseMCP in Streamable HTTP mode with optional web console.
  */
@@ -1600,15 +1620,7 @@ async function startHttpMode(): Promise<void> {
   const options = getStreamableHttpRuntimeOptions();
   const container = await bootstrapHttpContainer();
 
-  let ingestRoutes: IngestRoutesResult | undefined;
-  if (env.DOLLHOUSE_HTTP_WEB_CONSOLE) {
-    try {
-      ingestRoutes = await startHttpConsole(container);
-      console.error(`[DollhouseMCP] Management console at http://127.0.0.1:${env.DOLLHOUSE_WEB_CONSOLE_PORT}`);
-    } catch (err) {
-      console.error('[DollhouseMCP] Web console failed to start (HTTP transport will continue):', (err as Error).message || err);
-    }
-  }
+  const ingestRoutes = await startHttpConsoleIfAllowed(container);
 
   const runtime = await startStreamableHttpServer(options, { container, ingestRoutes });
   memoryUpgradeOperator?.enableOriginalDrain();
@@ -1630,11 +1642,10 @@ async function main(): Promise<void> {
   // Hosted Streamable HTTP opt-in only. Reject unsupported modes before control I/O.
   // Any persisted hold is inspected before normal roots,
   // portfolio/bootstrap, backgrounds or public transports can be constructed.
-  const isWebMode = process.argv.includes('--web');
-  const transportName = getRequestedTransportName();
+  const runMode = getProcessRunMode();
   const controlDirectory = process.env.DOLLHOUSE_MEMORY_UPGRADE_CONTROL_DIR;
   if (controlDirectory) {
-    if (isWebMode || transportName !== 'streamable-http') {
+    if (runMode !== 'streamable-http') {
       throw new Error('Memory upgrade control requires streamable HTTP mode; stdio and --web are unsupported');
     }
     memoryUpgradeOperator = await MemoryUpgradeOperator.prepare(controlDirectory);
@@ -1650,14 +1661,14 @@ async function main(): Promise<void> {
       return;
     }
   }
-  if (isWebMode) {
+  if (runMode === 'web') {
     if (!env.DOLLHOUSE_DEBUG && !env.ENABLE_DEBUG) {
       logger.setMinLevel('error');
     }
     return startWebStandaloneMode();
   }
 
-  if (transportName === 'streamable-http') {
+  if (runMode === 'streamable-http') {
     return startHttpMode();
   }
 

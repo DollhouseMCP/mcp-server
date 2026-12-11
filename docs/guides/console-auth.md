@@ -8,6 +8,8 @@ DollhouseMCP's web management console on port `41715` protects its API with a se
 
 > **Port change from earlier versions.** Pre-authentication DollhouseMCP releases bound the web console to port `3939`. The authenticated console binds to `41715` instead (with `.auth` suffixes on the state files) so that a legacy installation and an authenticated installation can coexist on the same machine with zero cross-contamination. Both consoles use fully independent ports, lock files, and token files. Port 41715 spells "AILIS" on a phone keypad — the AI Layer Interface Specification. If your deployment has a collision on 41715, override it via the `DOLLHOUSE_WEB_CONSOLE_PORT` env var without touching any code.
 
+In HTTP mode, the management console on port `41715` starts only when `DOLLHOUSE_HTTP_WEB_CONSOLE` is on and sign-in is disabled or single-user (the `local` provider, or the embedded provider with only `trivial-consent`). With enabled multi-user sign-in or the setting off, it does not start and `open_portfolio_browser` returns an error. The `/ui` web console is a separate console, served only where it is enabled for the deployment.
+
 ## Configuration via environment variables
 
 | Env var | Default | Purpose |
@@ -51,6 +53,8 @@ Port 41715 binds to `127.0.0.1` only, so it is not reachable from the network. B
 - Other local processes cannot inject fake logs, approve tool permissions, or kill sessions without the token
 - Shared workstations (multi-user Linux, containers with port mapping) can safely run DollhouseMCP without exposing the console to other users
 - External tools that want to integrate with DollhouseMCP can do so under a well-defined auth model (see [External API Access](./external-api-access.md))
+
+The management console on `DOLLHOUSE_WEB_CONSOLE_PORT` answers only requests addressed to `dollhouse.localhost`, `localhost` or `127.0.0.1`; requests that use any other hostname are refused. This is separate from the `/ui` web console.
 
 ---
 

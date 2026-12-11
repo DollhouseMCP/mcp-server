@@ -17,6 +17,9 @@ import type { Express, Request, RequestHandler, Response, Router } from 'express
 import type { AuthClaims } from '../auth/IAuthProvider.js';
 import type { PerformanceMonitor } from '../utils/PerformanceMonitor.js';
 import { env } from '../config/env.js';
+import { STREAMABLE_HTTP, type RuntimeTransportName } from '../config/transport.js';
+export type { RuntimeTransportName } from '../config/transport.js';
+import { admitHttpRuntime } from '../web/legacyConsoleAvailability.js';
 import { PACKAGE_VERSION } from '../generated/version.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { normalizeIp } from '../auth/embedded-as/rateLimit.js';
@@ -29,13 +32,8 @@ import { createConsoleUiSecurityHeadersMiddleware } from '../web-console/middlew
 import { isEntitlementDeniedError } from '../billing/EntitlementDeniedError.js';
 import { TlsConfig } from './TlsConfig.js';
 
-export type RuntimeTransportName = 'stdio' | 'streamable-http';
 export const DEFAULT_RUNTIME_COMMAND_POLL_INTERVAL_MS = 5_000;
 
-/** Constant form of the streamable-http transport name. Used in /healthz,
- *  /readyz, and runtime selection — extracted so changes (or typos) can't
- *  drift across the multiple emission sites. */
-const STREAMABLE_HTTP: RuntimeTransportName = 'streamable-http';
 export type DeferredSetupMode = 'full' | 'sink-only' | 'none';
 
 export interface AttachTransportOptions {
@@ -391,13 +389,7 @@ function getProcessMemorySnapshot(): Record<string, number> {
   };
 }
 
-export function getRequestedTransportName(): RuntimeTransportName {
-  if (process.argv.includes('--streamable-http') || process.argv.includes('--http')) {
-    return STREAMABLE_HTTP;
-  }
-
-  return env.DOLLHOUSE_TRANSPORT;
-}
+export { getRequestedTransportName } from '../config/transport.js';
 
 export function respondWithJsonRpcError(
   res: Response,
@@ -593,6 +585,7 @@ export async function createStreamableHttpRuntime(
   createSessionAttachment: (transport: StreamableHTTPServerTransport, authClaims?: AuthClaims, clientInfo?: McpClientInfo) => Promise<StreamableHttpSessionAttachment>,
   options: StreamableHttpRuntimeOptions = {},
 ): Promise<StreamableHttpRuntimeHandle> {
+  admitHttpRuntime();
   const host = normalizeUserInput(options.host ?? env.DOLLHOUSE_HTTP_HOST) ?? env.DOLLHOUSE_HTTP_HOST;
   const port = options.port ?? env.DOLLHOUSE_HTTP_PORT;
   const mcpPath = normalizeMcpPath(options.mcpPath ?? env.DOLLHOUSE_HTTP_MCP_PATH);

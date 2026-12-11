@@ -52,7 +52,7 @@ ls ~/.dollhouse/logs/
 # telemetry-2026-02-11.log
 ```
 
-**3. Enable the browser viewer** (optional):
+**3. Enable the browser viewer** (optional; see [availability](#browser-viewer-web-console) for HTTP mode):
 
 ```bash
 export DOLLHOUSE_WEB_CONSOLE=true
@@ -201,7 +201,9 @@ When a queue reaches capacity, the oldest entry is evicted to make room. These e
 
 ### Browser Viewer (Web Console)
 
-The management console at `http://dollhouse.localhost:41715` includes a real-time log viewer under the **Logs** tab. It is enabled by default via `DOLLHOUSE_WEB_CONSOLE=true`.
+The management console at `http://dollhouse.localhost:41715` includes a real-time log viewer under the **Logs** tab. For stdio mode it is enabled by default via `DOLLHOUSE_WEB_CONSOLE=true`.
+
+In HTTP mode, the management console on port `41715` starts only when `DOLLHOUSE_HTTP_WEB_CONSOLE` is on and sign-in is disabled or single-user (the `local` provider, or the embedded provider with only `trivial-consent`). With enabled multi-user sign-in or the setting off, it does not start and `open_portfolio_browser` returns an error. The `/ui` web console is a separate console, served only where it is enabled for the deployment.
 
 **API Endpoints (on port 41715):**
 
@@ -322,7 +324,7 @@ query_logs category="performance" since="2026-02-11T13:00:00Z"
 
 ### HTTP Viewer Endpoints
 
-When the browser viewer is enabled (`DOLLHOUSE_LOG_VIEWER=true`):
+When the [management console is running](#browser-viewer-web-console):
 
 ```bash
 # JSON query (same parameters as query_logs)
@@ -442,7 +444,7 @@ If you see `[REDACTED]` in your logs, this is expected and intentional. The orig
 | **Entry Size** | | |
 | `DOLLHOUSE_LOG_MAX_ENTRY_SIZE` | `16384` | Max serialized entry size (bytes, 16 KB); oversized `data` is truncated |
 | **Web Console** | | |
-| `DOLLHOUSE_WEB_CONSOLE` | `true` | Enable the unified web console (logs + metrics on port 41715) |
+| `DOLLHOUSE_WEB_CONSOLE` | `true` | Enable the management console in stdio mode (logs + metrics on port 41715); HTTP availability follows `DOLLHOUSE_HTTP_WEB_CONSOLE` and the sign-in configuration |
 | `DOLLHOUSE_LOG_VIEWER` | `false` | **Deprecated** — use `DOLLHOUSE_WEB_CONSOLE` instead |
 | `DOLLHOUSE_LOG_VIEWER_PORT` | `9100` | **Deprecated** — console uses port 41715 |
 
@@ -653,8 +655,8 @@ The log-shipping hosts (Better Stack, Grafana Cloud) all support log-pattern-bas
 
 ### Browser viewer not loading
 
-**Cause**: The web console is not enabled, or the port is in use.
-**Solution**: Ensure `DOLLHOUSE_WEB_CONSOLE=true` is set (default). Check that port 41715 is not already in use: `lsof -i :41715`. The console binds to `127.0.0.1` only — access it from the same machine. The Logs tab provides real-time log streaming.
+**Cause**: The management console is disabled or unavailable under the HTTP sign-in configuration, or the port is in use.
+**Solution**: In stdio mode, ensure `DOLLHOUSE_WEB_CONSOLE=true` is set (default). In HTTP mode, check the [availability rules](#browser-viewer-web-console); with multi-user sign-in, use MCP log queries or, where it is enabled, the separate `/ui` web console. When the management console is available, check that port 41715 is not already in use: `lsof -i :41715`. It binds to `127.0.0.1` only — access it from the same machine. Its Logs tab provides real-time log streaming.
 
 ### `[REDACTED]` appearing in log data
 

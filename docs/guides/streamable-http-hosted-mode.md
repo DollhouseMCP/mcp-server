@@ -347,14 +347,16 @@ Do not bind to `0.0.0.0` on bare-metal deployments without a reverse proxy or fi
 
 ## Web Console
 
-When running in HTTP mode, the web management console starts automatically on port 41715 (configurable via `DOLLHOUSE_WEB_CONSOLE_PORT`). It provides:
+In HTTP mode the management console on port 41715 (`DOLLHOUSE_WEB_CONSOLE_PORT`, separate from the `/ui` web console) starts only when `DOLLHOUSE_HTTP_WEB_CONSOLE` is on and sign-in is either not enabled or single-user (the `local` provider, or the embedded provider with only `trivial-consent`). When sign-in is enabled with an external identity provider or any other sign-in method, or when `DOLLHOUSE_HTTP_WEB_CONSOLE` is off, the server runs without it and `open_portfolio_browser` returns an error. When started, it provides:
 
 - Real-time session monitoring — each HTTP client session appears in the session indicator with a puppet name and color
 - Log viewing with session-based filtering — click a session to see only its logs
 - Metrics dashboard — system health, cache efficiency, operation counts
 - Portfolio browser — view and manage elements
 
-The console starts before the HTTP transport, so sessions are visible as soon as they connect.
+The management console answers only requests addressed to `dollhouse.localhost`, `localhost` or `127.0.0.1`; other hostnames are refused. This rule is separate from `DOLLHOUSE_HTTP_ALLOWED_HOSTS`, which applies to the HTTP transport.
+
+When started, the console starts before the HTTP transport, so sessions are visible as soon as they connect.
 
 To disable the console (headless mode):
 
