@@ -21,6 +21,7 @@
  */
 
 export interface RegisterOptions {
+  scope?: 'user' | 'session';
   singleton?: boolean;
   override?: boolean;
 }
@@ -29,4 +30,5 @@ export interface DiContainerFacade {
   register<T>(name: string, factory: () => T, options?: RegisterOptions): void;
   resolve<T>(name: string): T;
   hasRegistration(name: string): boolean;
+  scopeOf(name: string): RegisterOptions['scope'];
 }

@@ -10,8 +10,6 @@ import type { CircuitBreakerState } from "../elements/agents/resilienceEvaluator
 import type { ResilienceMetricsTracker } from "../elements/agents/resilienceMetrics.js";
 import type { CollectionCache } from "../cache/index.js";
 import { env } from "../config/env.js";
-import { getValidatedMaxBackupsPerElement, STORAGE_LAYER_CONFIG } from "../config/performance-constants.js";
-import { BackupService } from "../services/BackupService.js";
 import { resolveSessionIdentity } from "../services/sessionIdentity.js";
 import { attachPermissionHookConnection } from './permissionHookConnection.js';
 import { getPermissionHookRunDir } from '../utils/permissionHookShared.js';
@@ -65,7 +63,6 @@ import { BuildInfoService } from "../services/BuildInfoService.js";
 import type { InitializationService } from "../services/InitializationService.js";
 import { PersonaIndicatorService } from "../services/PersonaIndicatorService.js";
 import { ElementEventDispatcher } from "../events/ElementEventDispatcher.js";
-import type { DangerZoneBlockStoreFactory } from "../state/IDangerZoneBlockStore.js";
 import { DangerZoneEnforcer } from "../security/DangerZoneEnforcer.js";
 import type { IActivationStateStore , PersistedActivation } from "../state/IActivationStateStore.js";
 import { FileActivationStateStore } from "../state/FileActivationStateStore.js";
@@ -86,7 +83,7 @@ import { PathsServiceRegistrar } from "./registrars/PathsServiceRegistrar.js";
 import { validateUserId } from "../paths/validateUserId.js";
 import type { SessionActivationRegistry } from "../state/SessionActivationState.js";
 import { SessionContainer } from "./SessionContainer.js";
-import type { SessionContainerRegistry } from "./SessionContainerRegistry.js";
+import { SessionScopeUnavailableError, type SessionContainerRegistry } from "./SessionContainerRegistry.js";
 import type { PatternEncryptor } from "../security/encryption/PatternEncryptor.js";
 import type { ContextTracker } from "../security/encryption/ContextTracker.js";
 import type { createStdioSession } from "../context/StdioSession.js";
@@ -215,6 +212,7 @@ interface ServiceRecord<T = unknown> {
   factory: () => T;
   instance: T | null;
   singleton: boolean;
+  scope: RegisterOptions['scope'];
 }
 
 const DEFAULT_REGISTER_OPTIONS: RegisterOptions = { singleton: true };
@@ -223,7 +221,6 @@ export class DollhouseContainer {
   private hookPolicyReady = false;
   private readonly hookReadyCallbacks: Array<() => void> = [];
   private readonly hookConnectionCleanups: Array<() => Promise<void>> = [];
-  private readonly userDangerZoneEnforcers = new Map<string, Promise<DangerZoneEnforcer>>();
   private readonly services = new Map<string, ServiceRecord>();
   private readonly memoryUpgradeLifecycle = new MemoryUpgradeLifecycle();
   private personasDir: string | null = null;
@@ -296,7 +293,8 @@ export class DollhouseContainer {
     this.services.set(name, {
       factory: factory,
       instance: null,
-      singleton: options.singleton ?? true
+      singleton: options.singleton ?? true,
+      scope: options.scope,
     });
   }
 
@@ -318,6 +316,11 @@ export class DollhouseContainer {
    */
   public hasRegistration(name: string): boolean {
     return this.services.has(name);
+  }
+
+  /** Return the declared scope without resolving the service. */
+  public scopeOf(name: string): RegisterOptions['scope'] {
+    return this.services.get(name)?.scope;
   }
 
   /**
@@ -346,6 +349,10 @@ export class DollhouseContainer {
         additionalData: { serviceName: name }
       });
       throw new Error(`Service not registered: ${name}`);
+    }
+
+    if (service.scope && this.resolve<ContextTracker>('ContextTracker').getSessionContext()?.transport === 'http') {
+      throw new SessionScopeUnavailableError(name);
     }
 
     if (service.singleton) {
@@ -380,8 +387,9 @@ export class DollhouseContainer {
     // that cannot be passed through DiContainerFacade.
     this.register('BuildInfoService', () => {
       const service = new BuildInfoService(this.resolve('FileOperationsService'), () => {
-        const active = this.resolve<SessionContainerRegistry>('SessionContainerRegistry').getActiveContainer();
-        const owner = active ?? (env.DOLLHOUSE_TRANSPORT === 'stdio' ? this : undefined);
+        const active = this.resolve<SessionContainerRegistry>('SessionContainerRegistry').getRegisteredSession();
+        const isHttpContext = this.resolve<ContextTracker>('ContextTracker').getSessionContext()?.transport === 'http';
+        const owner = active ?? (env.DOLLHOUSE_TRANSPORT === 'stdio' && !isHttpContext ? this : undefined);
         return owner?.resolve<DangerZoneEnforcer>('DangerZoneEnforcer').getBlockStateStatus();
       });
       // Issue #706: Wire startup instrumentation
@@ -1497,18 +1505,6 @@ export class DollhouseContainer {
     return this.httpRootHandlerBundle;
   }
 
-  private async getUserDangerZoneEnforcer(userId: string, securityDir: string): Promise<DangerZoneEnforcer> {
-    await this.runLegacyDangerZoneMigrationIfEnabled();
-    let pending = this.userDangerZoneEnforcers.get(userId);
-    if (!pending) {
-      const store = this.resolve<DangerZoneBlockStoreFactory>('DangerZoneBlockStoreFactory')(userId, securityDir);
-      const enforcer = new DangerZoneEnforcer(store);
-      pending = enforcer.initialize().then(() => enforcer);
-      this.userDangerZoneEnforcers.set(userId, pending);
-    }
-    return pending;
-  }
-
   /**
    * Create a per-session MCP Server wired to the shared handler bundle.
    *
@@ -1535,7 +1531,8 @@ export class DollhouseContainer {
     const sid = sessionContext.sessionId;
 
     // Issue #1948: Create a child container for this session's scoped services
-    const child = new SessionContainer(this, sid);
+    const userScope = this.resolve<SessionContainerRegistry>('SessionContainerRegistry').getUserScope(sessionContext.userId);
+    const child = new SessionContainer(userScope, sid);
 
     // ── Per-user path resolution for this session ────────────────────
     // Resolve the active user's directories once per session creation.
@@ -1560,7 +1557,7 @@ export class DollhouseContainer {
     // - Session listeners should subscribe to the child dispatcher resolved
     //   from SessionContainerRegistry; they never receive events from other
     //   sessions.
-    child.register('ElementEventDispatcher', () => new ElementEventDispatcher(
+    child.register('SessionElementEventDispatcher', () => new ElementEventDispatcher(
       contextTracker,
       {
         fanoutDispatcher: this.resolve<ElementEventDispatcher>('ElementEventDispatcher'),
@@ -1571,7 +1568,7 @@ export class DollhouseContainer {
       this.resolve('PersonaManager'),
       this.resolve('IndicatorConfig'),
       this.resolve('StateChangeNotifier'),
-      child.resolve('ElementEventDispatcher'),
+      child.resolve('SessionElementEventDispatcher'),
     ));
 
     // ── Session-scoped PathValidator ────────────────────────────────
@@ -1636,22 +1633,11 @@ export class DollhouseContainer {
     }
 
     // ── Per-user service overrides (Group B) ──────────────────────────
-    // TokenManager, BackupService, and DangerZoneEnforcer are root-scoped
-    // for stdio (single user). HTTP sessions override stateful/session-owned
-    // services so auth tokens, backups, and security blocks are isolated.
+    // TokenManager remains session-owned; backups and blocks belong to the user scope.
     child.register('TokenManager', () => new TokenManager(
       () => child.resolve<ITokenStore>('TokenStore'), () => httpUserId
     ));
-    child.register('BackupService', () => new BackupService(
-      this.resolve('FileOperationsService'),
-      {
-        backupRootDir: userBackupsDir,
-        maxBackupsPerElement: getValidatedMaxBackupsPerElement(),
-        enabled: STORAGE_LAYER_CONFIG.BACKUPS_ENABLED,
-      }
-    ));
-    const userEnforcer = await this.getUserDangerZoneEnforcer(httpUserId, userSecurityDir);
-    child.register('DangerZoneEnforcer', () => userEnforcer);
+    await userScope.initializeEnforcer();
 
     // ── Per-session GitHub/portfolio coordinators ───────────────────
     // These services hold user-attributable state or capture TokenManager.
@@ -2474,8 +2460,8 @@ export class DollhouseContainer {
       cleanups.forEach(fn => fn());
     } catch { /* hooks not yet wired */ }
 
-    const blockReceipts = await Promise.all(Array.from(this.userDangerZoneEnforcers.values(), async pending => (await pending).shutdown()));
-    this.userDangerZoneEnforcers.clear();
+    const registry = this.services.get('SessionContainerRegistry')?.instance as SessionContainerRegistry | undefined;
+    const blockReceipts = await registry?.shutdownUserScopes() ?? [];
     const rootEnforcer = this.services.get('DangerZoneEnforcer')?.instance as DangerZoneEnforcer | undefined;
     if (rootEnforcer) blockReceipts.push(await rootEnforcer.shutdown());
     if (blockReceipts.some(saved => !saved)) {

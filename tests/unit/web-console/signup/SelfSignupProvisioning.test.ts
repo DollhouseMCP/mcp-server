@@ -199,6 +199,7 @@ describe('PortfolioStoreStarterPortfolioProvisioner', () => {
         ['SessionActivationRegistry', registry],
       ]);
       const container = {
+        scopeOf: () => undefined,
         hasRegistration: (name: string) => services.has(name),
         resolve: <T>(name: string) => services.get(name) as T,
       } as unknown as DiContainerFacade;

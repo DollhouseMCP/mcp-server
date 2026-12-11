@@ -1,9 +1,11 @@
 import { describe, it, expect, jest } from '@jest/globals';
+import type { UserScope } from '../../../src/di/UserScope.js';
 import { SessionContainerRegistry } from '../../../src/di/SessionContainerRegistry.js';
 
 describe('SessionContainerRegistry', () => {
+  const createScope = () => ({} as UserScope);
   it('should register, resolve, and unregister session containers', () => {
-    const registry = new SessionContainerRegistry(() => undefined);
+    const registry = new SessionContainerRegistry(() => undefined, createScope);
     const container = { sessionId: 'session-a' } as any;
 
     registry.register('session-a', container);
@@ -21,7 +23,7 @@ describe('SessionContainerRegistry', () => {
       transport: 'http' as const,
       createdAt: Date.now(),
     }));
-    const registry = new SessionContainerRegistry(() => ({ getSessionContext }) as any);
+    const registry = new SessionContainerRegistry(() => ({ getSessionContext }) as any, createScope);
     const container = { sessionId: 'session-a' } as any;
 
     registry.register('session-a', container);
@@ -32,7 +34,7 @@ describe('SessionContainerRegistry', () => {
   it('should return undefined when no session context is active', () => {
     const registry = new SessionContainerRegistry(() => ({
       getSessionContext: () => undefined,
-    }) as any);
+    }) as any, createScope);
 
     expect(registry.getActiveContainer()).toBeUndefined();
   });

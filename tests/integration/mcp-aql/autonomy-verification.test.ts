@@ -1,3 +1,6 @@
+import { SessionContainer } from '../../../src/di/SessionContainer.js';
+import type { SessionContainerRegistry } from '../../../src/di/SessionContainerRegistry.js';
+import { PathValidator } from '../../../src/security/pathValidator.js';
 import { FileDangerZoneBlockStore } from '../../../src/state/FileDangerZoneBlockStore.js';
 /** Real autonomy generation, human display and MCP-AQL verification contract (#2656). */
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
@@ -58,6 +61,9 @@ describe('Autonomy challenge verification end to end', () => {
   let overrideAuditPath: string;
   let stdioSession: SessionContext;
   let originalSuppress: string | undefined;
+  let registry: SessionContainerRegistry;
+  let ownerContainer: InstanceType<typeof DollhouseContainer>;
+  const registeredSessions = new Set<string>();
 
   async function persistedAgents(expected: string[]): Promise<void> {
     // Enforcement persists asynchronously; wait for the actual disk state, not a fixed sleep.
@@ -80,6 +86,8 @@ describe('Autonomy challenge verification end to end', () => {
     nativeApproval.mockReset();
     env = await createPortfolioTestEnvironment('autonomy-verification');
     const container = new DollhouseContainer();
+    ownerContainer = container;
+    registry = container.resolve('SessionContainerRegistry');
     const securityDir = path.join(env.testDir, 'security');
     persistPath = path.join(securityDir, 'blocked-agents.json');
     fileOps = container.resolve<FileOperationsService>('FileOperationsService');
@@ -99,6 +107,8 @@ describe('Autonomy challenge verification end to end', () => {
   });
 
   afterEach(async () => {
+    for (const id of registeredSessions) registry.unregister(id);
+    registeredSessions.clear();
     store.clear();
     await enforcer.clearAll('integration-cleanup');
     await persistedAgents([]);
@@ -109,6 +119,14 @@ describe('Autonomy challenge verification end to end', () => {
   });
 
   function verify(challengeId: string, code: string, sessionId = OWNER) {
+    if (!registry.get(sessionId)) {
+      const child = new SessionContainer(ownerContainer, sessionId);
+      child.register('ChallengeStore', () => store);
+      child.register('DangerZoneEnforcer', () => enforcer);
+      child.register('PathValidator', () => new PathValidator({ writeDirs: [env.testDir] }));
+      registry.register(sessionId, child);
+      registeredSessions.add(sessionId);
+    }
     return tracker.runAsync({ type: 'test', timestamp: Date.now(), session: { ...session, sessionId } }, () =>
       handler.handleCreate({ operation: 'verify_challenge', params: { challenge_id: challengeId, code } }));
   }

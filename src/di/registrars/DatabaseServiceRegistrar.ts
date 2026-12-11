@@ -146,7 +146,7 @@ export class DatabaseServiceRegistrar {
     // (ActivationStore/ConfirmationStore/ChallengeStore) that are resolved at
     // startup/session-init time — outside a request scope where there is no
     // active ContextTracker session yet.
-    container.register('CurrentUserId', () => result.userId);
+    container.register('CurrentUserId', () => result.userId, { scope: 'user' });
 
     // 'UserIdResolver' — the per-call resolver used by storage layers. Reads
     // from ContextTracker's active session scope, with a per-session override

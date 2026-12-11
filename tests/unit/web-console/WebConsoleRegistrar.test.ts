@@ -128,6 +128,8 @@ class TestContainer implements DiContainerFacade {
     return value as T;
   }
 
+  scopeOf(): undefined { return undefined; }
+
   hasRegistration(name: string): boolean {
     return this.values.has(name) || this.factories.has(name);
   }

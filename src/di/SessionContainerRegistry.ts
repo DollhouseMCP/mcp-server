@@ -10,13 +10,50 @@ import type { SessionContext } from '../context/SessionContext.js';
 import type { ContextTracker } from '../security/encryption/ContextTracker.js';
 import { logger } from '../utils/logger.js';
 import type { SessionContainer } from './SessionContainer.js';
+import type { UserScope } from './UserScope.js';
+import { validateUserId } from '../paths/validateUserId.js';
+import { visitSequentially } from '../utils/visitSequentially.js';
 
 type ContextTrackerProvider = () => ContextTracker | undefined;
+
+export class SessionScopeUnavailableError extends Error {
+  readonly code = 'SESSION_SCOPE_UNAVAILABLE';
+
+  constructor(readonly serviceName: string) {
+    super(`Service '${serviceName}' is unavailable in this scope`);
+    this.name = 'SessionScopeUnavailableError';
+  }
+}
 
 export class SessionContainerRegistry {
   private readonly containers = new Map<string, SessionContainer>();
 
-  constructor(private readonly getContextTracker: ContextTrackerProvider) {}
+  private readonly userScopes = new Map<string, UserScope>();
+
+  constructor(
+    private readonly getContextTracker: ContextTrackerProvider,
+    private readonly createUserScope: (userId: string) => UserScope,
+  ) {}
+
+  getUserScope(userId: string): UserScope {
+    validateUserId(userId);
+    let scope = this.userScopes.get(userId);
+    if (!scope) {
+      scope = this.createUserScope(userId);
+      this.userScopes.set(userId, scope);
+    }
+    return scope;
+  }
+
+  async shutdownUserScopes(): Promise<boolean[]> {
+    const receipts: boolean[] = [];
+    // Removing each owner before awaiting lets the iterator include later admissions.
+    await visitSequentially(this.userScopes.entries(), async ([userId, scope]) => {
+      this.userScopes.delete(userId);
+      receipts.push(await scope.shutdown());
+    });
+    return receipts;
+  }
 
   register(sessionId: string, container: SessionContainer): void {
     this.containers.set(sessionId, container);
@@ -30,17 +67,15 @@ export class SessionContainerRegistry {
     this.containers.delete(sessionId);
   }
 
-  getActiveContainer(): SessionContainer | undefined {
+  getActiveContainer(): SessionContainer | UserScope | undefined {
     const session = this.getActiveSession();
-    if (!session) return undefined;
+    if (session?.transport !== 'http') return undefined;
+    return this.get(session.sessionId) ?? this.getUserScope(session.userId);
+  }
 
-    const container = this.get(session.sessionId);
-    if (!container) {
-      logger.debug('[SessionContainerRegistry] No active container registered for session', {
-        sessionId: session.sessionId,
-      });
-    }
-    return container;
+  getRegisteredSession(): SessionContainer | undefined {
+    const session = this.getActiveSession();
+    return session?.transport === 'http' ? this.get(session.sessionId) : undefined;
   }
 
   private getActiveSession(): SessionContext | undefined {

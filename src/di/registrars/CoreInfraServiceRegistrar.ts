@@ -30,6 +30,7 @@ import { IndexConfigManager } from '../../portfolio/config/IndexConfig.js';
 import { FileLockManager } from '../../security/fileLockManager.js';
 import { FileOperationsService } from '../../services/FileOperationsService.js';
 import { SessionContainerRegistry } from '../SessionContainerRegistry.js';
+import { UserScope } from '../UserScope.js';
 import { FileStorageLayerFactory, defaultMemoryFileFilter } from '../../storage/FileStorageLayerFactory.js';
 import type { IStorageLayerFactory } from '../../storage/IStorageLayerFactory.js';
 import { RetentionPolicyService, MemoryRetentionStrategy } from '../../services/RetentionPolicyService.js';
@@ -65,7 +66,8 @@ export class CoreInfraServiceRegistrar {
     container.register('SessionContainerRegistry', () => new SessionContainerRegistry(() =>
       container.hasRegistration('ContextTracker')
         ? container.resolve<import('../../security/encryption/ContextTracker.js').ContextTracker>('ContextTracker')
-        : undefined
+        : undefined,
+      userId => new UserScope(container, userId),
     ));
     container.register('FileOperationsService', () => {
       const service = new FileOperationsService(container.resolve('FileLockManager'));

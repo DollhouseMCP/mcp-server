@@ -38,6 +38,8 @@ class FakeContainer implements DiContainerFacade {
     return instance;
   }
 
+  scopeOf(): undefined { return undefined; }
+
   hasRegistration(name: string): boolean {
     return this.services.has(name);
   }

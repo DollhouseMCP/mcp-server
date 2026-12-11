@@ -67,10 +67,12 @@ export class ElementManagerServiceRegistrar {
       {
         activeDispatcherProvider: () =>
           container.resolve<SessionContainerRegistry>('SessionContainerRegistry')
-            .getActiveContainer()
-            ?.resolve<ElementEventDispatcher>('ElementEventDispatcher'),
+            .getRegisteredSession()
+            ?.resolve<ElementEventDispatcher>('SessionElementEventDispatcher'),
       },
     ));
+
+    container.register('SessionElementEventDispatcher', () => container.resolve('ElementEventDispatcher'), { scope: 'session' });
 
     // PORTFOLIO & MANAGERS
     container.register('PortfolioManager', () => {
@@ -150,7 +152,6 @@ export class ElementManagerServiceRegistrar {
       activationRegistry: container.resolve('SessionActivationRegistry'),
       fileWatchService: container.resolve('FileWatchService'),
       memoryBudget: container.resolve('CacheMemoryBudget'),
-      backupService: container.resolve('BackupService'),
       backupServiceProvider,
       storageLayerFactory: container.resolve<IStorageLayerFactory>('StorageLayerFactory'),
       getCurrentUserId: container.hasRegistration('UserIdResolver') ? container.resolve('UserIdResolver') : undefined,
@@ -165,7 +166,7 @@ export class ElementManagerServiceRegistrar {
       container.resolve('PersonaManager'),
       container.resolve('IndicatorConfig'),
       container.resolve('StateChangeNotifier'),
-      container.resolve('ElementEventDispatcher')
+      container.resolve('SessionElementEventDispatcher')
     ));
 
     container.register('MigrationManager', () => new MigrationManager(
@@ -183,7 +184,7 @@ export class ElementManagerServiceRegistrar {
         maxBackupsPerElement: getValidatedMaxBackupsPerElement(),
         enabled: STORAGE_LAYER_CONFIG.BACKUPS_ENABLED,
       }
-    ));
+    ), { scope: 'user' });
 
     container.register('ActivePolicyCollectorFactory', () => createActivePolicyCollector);
 
@@ -223,7 +224,6 @@ export class ElementManagerServiceRegistrar {
       metadataService: container.resolve('MetadataService'),
       fileWatchService: container.resolve('FileWatchService'),
       memoryBudget: container.resolve('CacheMemoryBudget'),
-      backupService: container.resolve('BackupService'),
       backupServiceProvider,
       eventDispatcher: container.resolve('ElementEventDispatcher'),
       contextTracker: container.resolve('ContextTracker'),
@@ -242,7 +242,6 @@ export class ElementManagerServiceRegistrar {
       metadataService: container.resolve('MetadataService'),
       fileWatchService: container.resolve('FileWatchService'),
       memoryBudget: container.resolve('CacheMemoryBudget'),
-      backupService: container.resolve('BackupService'),
       backupServiceProvider,
       eventDispatcher: container.resolve('ElementEventDispatcher'),
       storageLayerFactory: container.resolve<IStorageLayerFactory>('StorageLayerFactory'),
@@ -262,7 +261,7 @@ export class ElementManagerServiceRegistrar {
         stateCache: new Map(),
         maxYamlSize: AGENT_STATE_MAX_YAML_SIZE,
       });
-    });
+    }, { scope: 'user' });
 
     container.register('AgentManager', () => new AgentManager({
       ...(container.hasRegistration('DatabaseTenantMemoryRegistry')
@@ -276,7 +275,6 @@ export class ElementManagerServiceRegistrar {
       metadataService: container.resolve('MetadataService'),
       fileWatchService: container.resolve('FileWatchService'),
       memoryBudget: container.resolve('CacheMemoryBudget'),
-      backupService: container.resolve('BackupService'),
       backupServiceProvider,
       eventDispatcher: container.resolve('ElementEventDispatcher'),
       contextTracker: container.resolve('ContextTracker'),
@@ -303,7 +301,6 @@ export class ElementManagerServiceRegistrar {
         memoryUpgradeLifecycle: container.resolve('MemoryUpgradeLifecycle'),
         fileWatchService: filesystemWatcher ? container.resolve('FileWatchService') : undefined,
         memoryBudget: container.resolve('CacheMemoryBudget'),
-        backupService: container.resolve('BackupService'),
         backupServiceProvider,
         eventDispatcher: container.resolve('ElementEventDispatcher'),
         contextTracker: container.resolve('ContextTracker'),
@@ -338,7 +335,6 @@ export class ElementManagerServiceRegistrar {
       metadataService: container.resolve('MetadataService'),
       fileWatchService: container.resolve('FileWatchService'),
       memoryBudget: container.resolve('CacheMemoryBudget'),
-      backupService: container.resolve('BackupService'),
       backupServiceProvider,
       eventDispatcher: container.resolve('ElementEventDispatcher'),
       contextTracker: container.resolve('ContextTracker'),

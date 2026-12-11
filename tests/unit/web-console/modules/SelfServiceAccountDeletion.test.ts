@@ -613,6 +613,7 @@ describe('Self-service account deletion (POST /api/v1/me/account/delete) via the
         values.set(name, value);
         return value as T;
       },
+      scopeOf: () => undefined,
       hasRegistration(name: string): boolean {
         return values.has(name) || factories.has(name);
       },

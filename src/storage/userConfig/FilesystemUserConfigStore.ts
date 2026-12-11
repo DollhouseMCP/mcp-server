@@ -95,6 +95,10 @@ export class FilesystemUserConfigStore implements IUserConfigStore {
     });
   }
 
+  getUserConfigDirectory(userId: string): string | undefined {
+    return UUID_RE.test(userId) ? path.join(this.rootDir, 'users', userId) : undefined;
+  }
+
   private pathForUser(userId: string): string {
     // Already validated as UUID by assertValidUserId — safe to interpolate.
     return path.join(this.rootDir, 'users', userId, 'config.json');

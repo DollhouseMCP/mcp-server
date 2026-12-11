@@ -115,7 +115,7 @@ export class SecurityServiceRegistrar {
       const instance = new PathValidator(personasDir);
       PathValidator.setRootInstance(instance);
       return instance;
-    });
+    }, { scope: 'user' });
 
     container.register('DangerZoneBlockStoreFactory', (): DangerZoneBlockStoreFactory => (userId, directory) => {
       if (container.hasRegistration('DatabaseInstance')) {
@@ -129,7 +129,7 @@ export class SecurityServiceRegistrar {
     ));
     container.register('DangerZoneEnforcer', () => new DangerZoneEnforcer(
       container.resolve('DangerZoneBlockStore')
-    ));
+    ), { scope: 'user' });
 
     // Issue #598, #1945, #1886: Per-session state stores — database or file-backed.
     // hasRegistration check is inside each lambda so it evaluates at resolution time,
@@ -148,7 +148,7 @@ export class SecurityServiceRegistrar {
         undefined,
         session.sessionId
       );
-    });
+    }, { scope: 'session' });
 
     container.register('ConfirmationStore', () => {
       const session = container.resolve<ReturnType<typeof createStdioSession>>('StdioSession');
@@ -173,7 +173,7 @@ export class SecurityServiceRegistrar {
         session.sessionId,
         resolver
       );
-    });
+    }, { scope: 'session' });
 
     // Issue #142: ChallengeStore for danger zone challenge codes (server-side)
     // Issue #1945: Wrapped in IChallengeStore interface for backend swappability
@@ -186,10 +186,10 @@ export class SecurityServiceRegistrar {
         return new DbStore(db, userId, session.sessionId, container.resolve('AuditHmacResolver'));
       }
       return new InMemoryChallengeStore();
-    });
+    }, { scope: 'session' });
 
     // Backward-compat alias — existing code resolves 'VerificationStore'
-    container.register('VerificationStore', () => container.resolve('ChallengeStore'));
+    container.register('VerificationStore', () => container.resolve('ChallengeStore'), { scope: 'session' });
 
     // Issue #522: Non-blocking OS dialog notifier for verification codes
     container.register('VerificationNotifier', () => new VerificationNotifier());

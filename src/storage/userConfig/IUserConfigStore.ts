@@ -105,6 +105,9 @@ export const DEFAULT_USER_CONFIG: UserConfig = Object.freeze({
  *     `user_settings_isolation` policy enforces per-user write isolation.
  */
 export interface IUserConfigStore {
+  /** Filesystem directory owned by this user, when the backend has one. */
+  getUserConfigDirectory?(userId: string): string | undefined;
+
   /**
    * Load this user's config. Returns a fresh copy of `DEFAULT_USER_CONFIG`
    * when no row exists for the user yet — implementations MUST NOT return

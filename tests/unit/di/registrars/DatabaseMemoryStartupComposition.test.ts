@@ -30,6 +30,7 @@ function container(): DiContainerFacade {
   const factories = new Map<string, () => unknown>([['ContextTracker', () => ({ getSessionContext: () => undefined })]]);
   const values = new Map<string, unknown>();
   return {
+    scopeOf: () => undefined,
     register: (name, factory) => { factories.set(name, factory); values.delete(name); },
     resolve: <T>(name: string): T => {
       if (!values.has(name)) {
