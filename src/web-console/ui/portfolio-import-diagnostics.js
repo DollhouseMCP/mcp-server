@@ -54,19 +54,24 @@ function locationText({ fieldPath, line, endLine }) {
   return `${fieldPath} · ${location}`;
 }
 
-function cardStatus(finding, details, rename) {
+function rowStatus(finding, details, rename) {
   const { acknowledgment, diagnostics, outcome } = finding;
-  if (outcome === 'quarantined') return ['quarantine', 'Saved to Quarantine', QUARANTINE_HELP];
-  if (details) return ['review', 'Needs a title and description', DETAILS_HELP, 'Skipped until you choose an option below.'];
+  if (outcome === 'ready') return ['ready', 'Ready', finding.rechecked ? 'Passed re-check' : 'Passed preview checks',
+    'This element is included in the import.'];
+  if (outcome === 'quarantined') return ['quarantine', 'Quarantined', 'Saved to Quarantine', QUARANTINE_HELP];
+  if (details) return ['review', 'Needs title', 'Missing title or description', DETAILS_HELP,
+    'Skipped until you choose an option below.'];
   if (rename) {
-    const label = rename.change === 'truncated' ? 'Name too long — Edit name' : 'Name needs review — Edit name';
+    const truncated = rename.change === 'truncated';
+    const label = truncated ? 'Name too long' : 'Needs review';
     const why = rename.proposed ? editedNameMessage(diagnostics) : suggestedNameMessage(rename);
-    return ['review', label, why, 'Skipped until you confirm an available name.'];
+    const note = truncated ? `Truncated to ${rename.maxLength ?? MAX_NAME} characters` : 'Confirm or edit the name';
+    return ['review', label, note, why, 'Skipped until you confirm an available name.'];
   }
-  const issue = diagnostics[0];
-  if (acknowledgment) return ['review', 'Needs review — Quarantine or Clean', issue.detail,
+  if (acknowledgment) return ['review', 'Needs review', 'Skipped unless quarantined or cleaned', diagnostics[0].detail,
     'Skipped unless you clean it or import it to Quarantine.'];
-  return ['blocked', 'Blocked — Edit file to import', issue.detail, 'Skipped until you fix the issue and re-check the file.'];
+  return ['blocked', 'Blocked', 'Fix the issue to import', diagnostics[0].detail,
+    'Skipped until you fix the issue and re-check the file.'];
 }
 
 function editedNameMessage(diagnostics) {
@@ -83,7 +88,7 @@ function detailsControls(doc, repair, apply, note) {
   const title = textField(doc, 'Title', repair.title, MAX_NAME);
   const description = textField(doc, 'Description', '', 500);
   fields.append(title.label, description.label);
-  const actions = node(doc, 'div', '', 'portfolio-import-card-actions');
+  const actions = node(doc, 'div', '', 'portfolio-import-detail-actions');
   const submit = button(doc, 'Apply & re-check', () => apply(repair, {
     title: title.input.value.trim(), description: description.input.value.trim(),
   }));
@@ -101,7 +106,7 @@ function renameControls(doc, rename, id, apply, sync) {
   const counter = node(doc, 'small');
   counter.id = `${id}-name-length`;
   const field = textField(doc, 'Name', rename.loaded, limit, counter);
-  const confirm = checkbox(doc, 'Use suggested name', counter.id);
+  const confirm = checkbox(doc, 'Import with name above', counter.id);
   const submit = button(doc, 'Use this name', () => apply({
     preserveEditor: true, replace: (item, name) => ({ ...item, proposed_name: name }),
   }, field.input.value.trim()));
@@ -193,32 +198,110 @@ export function needsImportReview(finding) {
     finding.diagnostics.some(issue => issue.ruleId === 'missing_frontmatter' || issue.ruleId === 'missing_description'));
 }
 
-function renderFinding(cards, finding, options, index) {
-  const doc = cards.ownerDocument;
-  const id = `portfolio-import-finding-${index}`;
+function setOpen(toggle, panel, open) {
+  panel.hidden = !open;
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.lastElementChild.textContent = open ? 'Hide ▾' : 'Details ▸';
+}
+
+const ROW_MOVEMENT = new Map([
+  ['ArrowDown', 1], ['j', 1],
+  ['ArrowUp', -1], ['k', -1],
+  ['Home', -Infinity], ['End', Infinity],
+]);
+
+function moveRowFocus(toggle, list, offset) {
+  const toggles = [...list.querySelectorAll('.portfolio-import-row-toggle')];
+  const index = Math.max(0, Math.min(toggles.indexOf(toggle) + offset, toggles.length - 1));
+  const target = toggles[index];
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: 'nearest' });
+}
+
+function handleRowKey(event, panel, list, quick) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+  const { key, currentTarget: toggle } = event;
+  const offset = ROW_MOVEMENT.get(key);
+  if (offset !== undefined) {
+    event.preventDefault();
+    moveRowFocus(toggle, list, offset);
+  } else if (key === 'ArrowRight' || key === 'ArrowLeft') {
+    event.preventDefault();
+    setOpen(toggle, panel, key === 'ArrowRight');
+  } else if ((key === ' ' || key === 'x') && quick && !quick.hidden) {
+    event.preventDefault();
+    if (!event.repeat) quick.click();
+  }
+}
+
+function quickSelection(header, panel, { name, quarantine }, path) {
+  const primary = quarantine ?? name;
+  if (!primary) return undefined;
+  const quick = node(header.ownerDocument, 'input', '', 'portfolio-import-quick-select');
+  quick.type = 'checkbox';
+  const label = quarantine ? 'Select for Quarantine' : 'Confirm suggested name';
+  quick.setAttribute('aria-label', `${label} · ${path}`);
+  if (quarantine) quick.setAttribute('aria-describedby', quarantine.getAttribute('aria-describedby'));
+  const sync = () => {
+    quick.hidden = primary.disabled;
+    quick.checked = primary.checked;
+  };
+  quick.addEventListener('click', () => primary.click());
+  primary.addEventListener('change', sync);
+  panel.addEventListener('input', sync);
+  sync();
+  header.append(quick);
+  return quick;
+}
+
+function findingHeader(doc, path, [state, label, note], panel) {
+  const header = node(doc, 'div', '', 'portfolio-import-row-header');
+  const toggle = button(doc, '', () => setOpen(toggle, panel, panel.hidden));
+  toggle.className = 'portfolio-import-row-toggle';
+  toggle.setAttribute('aria-controls', panel.id);
+  const caption = node(doc, 'span', '', 'portfolio-import-row-caption');
+  const title = node(doc, 'strong', path, 'portfolio-import-row-path');
+  title.id = `${panel.id}-path`;
+  title.title = path;
+  const pill = node(doc, 'span', label, `portfolio-import-pill is-${state}`);
+  pill.id = `${panel.id}-status`;
+  toggle.setAttribute('aria-labelledby', `${title.id} ${pill.id}`);
+  caption.append(title, node(doc, 'span', note, 'portfolio-import-row-note'));
+  toggle.append(caption, pill, node(doc, 'span', '', 'portfolio-import-row-action'));
+  setOpen(toggle, panel, false);
+  header.append(toggle);
+  return { header, toggle };
+}
+
+function renderFinding(list, finding, options, id) {
+  const doc = list.ownerDocument;
   const repairs = options.repairs?.(finding) ?? [];
   const details = repairs.find(repair => repair.details);
   const note = repairs.find(repair => repair.label === 'Import as plain note');
   const rename = options.choices ? effectiveRename(finding) : undefined;
-  const [state, title, why, next] = cardStatus(finding, details, rename);
-  const card = node(doc, 'article');
-  const top = node(doc, 'div', '', 'portfolio-import-card-header');
-  top.append(node(doc, 'h4', finding.path || 'Selected definition'), node(doc, 'span', title, `portfolio-import-pill is-${state}`));
-  const explanation = node(doc, 'div', '', 'portfolio-import-card-copy');
-  explanation.append(node(doc, 'p', why));
-  if (next) explanation.append(node(doc, 'p', next));
-  card.append(top, explanation);
+  const status = rowStatus(finding, details, rename);
+  const panel = node(doc, 'div', '', 'portfolio-import-row-panel');
+  panel.id = id;
+  const [, , , why, next] = status;
+  panel.append(node(doc, 'p', why));
+  if (next) panel.append(node(doc, 'p', next));
   const apply = (repair, value) => options.apply(finding, repair, value);
-  if (details) card.append(...detailsControls(doc, details, apply, note));
-  const controls = options.choices ? consentControls(card, finding, rename, options, id, apply) : {};
+  if (details) panel.append(...detailsControls(doc, details, apply, note));
+  const controls = options.choices ? consentControls(panel, finding, rename, options, id, apply) : {};
   const extraRepairs = repairs.filter(repair => repair !== details && (!details || repair !== note));
-  card.append(inspectDrawer(doc, finding, options.editor, extraRepairs, apply, id));
-  cards.append(card);
+  if (finding.diagnostics?.length) panel.append(inspectDrawer(doc, finding, options.editor, extraRepairs, apply, id));
+  const path = finding.path || 'Selected definition';
+  const { header, toggle } = findingHeader(doc, path, status, panel);
+  const row = node(doc, 'li');
+  row.append(header, panel);
+  const quick = quickSelection(header, panel, controls, path);
+  toggle.addEventListener('keydown', event => handleRowKey(event, panel, list, quick));
+  list.append(row);
   return controls;
 }
 
-function consentControls(card, finding, rename, options, id, apply) {
-  const doc = card.ownerDocument;
+function consentControls(panel, finding, rename, options, id, apply) {
+  const doc = panel.ownerDocument;
   const help = node(doc, 'small', QUARANTINE_HELP, 'portfolio-import-quarantine-help');
   help.id = `${id}-quarantine`;
   const quarantine = finding.acknowledgment ? checkbox(doc, QUARANTINE, help.id) : undefined;
@@ -240,9 +323,9 @@ function consentControls(card, finding, rename, options, id, apply) {
     });
     options.update();
   }
-  if (name) card.append(...name.elements);
+  if (name) panel.append(...name.elements);
   if (quarantine) {
-    card.append(quarantine.wrapper, help);
+    panel.append(quarantine.wrapper, help);
     quarantine.input.addEventListener('change', sync);
   }
   if (name) name.sync();
@@ -277,19 +360,27 @@ function bulkControl(bar, inputs, label, refresh) {
   return update;
 }
 
+function renderBulkActions(section, list, controls, update) {
+  const actionable = controls.filter(({ name, quarantine }) => quarantine || (name && !name.disabled));
+  if (actionable.length >= 2) {
+    const bar = node(section.ownerDocument, 'div', '', 'portfolio-import-bulk');
+    bulkControl(bar, controls.flatMap(({ quarantine }) => quarantine ?? []), 'Select all eligible for Quarantine', update);
+    const syncNames = bulkControl(bar, controls.flatMap(({ name }) => name ?? []), 'Confirm all suggested names', update);
+    if (syncNames) list.addEventListener('input', syncNames);
+    section.append(bar);
+  }
+  const hint = actionable.length ? '↑/↓ Move · Enter Details · Space Select' : '↑/↓ Move · Enter Details';
+  section.append(node(section.ownerDocument, 'p', hint, 'portfolio-import-keyboard-hint'));
+}
+
 export function renderImportFindings(section, findings, options) {
   if (!findings.length) return;
   options ??= {};
-  const doc = section.ownerDocument;
-  const cards = node(doc, 'div', '', 'portfolio-import-diagnostics');
-  const controls = findings.map((finding, index) => renderFinding(cards, finding, options, index));
-  const actionable = controls.filter(({ name, quarantine }) => quarantine || (name && !name.disabled));
-  if (actionable.length >= 2) {
-    const bar = node(doc, 'div', '', 'portfolio-import-bulk');
-    bulkControl(bar, controls.flatMap(({ quarantine }) => quarantine ?? []), 'Select all eligible for Quarantine', options.update);
-    const syncNames = bulkControl(bar, controls.flatMap(({ name }) => name ?? []), 'Confirm all suggested names', options.update);
-    if (syncNames) cards.addEventListener('input', syncNames);
-    section.append(bar);
-  }
-  section.append(cards);
+  const list = node(section.ownerDocument, 'ul', '', 'portfolio-import-diagnostics');
+  list.setAttribute('role', 'list');
+  list.setAttribute('aria-label', 'Portfolio import items');
+  const scope = section.closest('dialog')?.getAttribute('aria-labelledby') ?? 'portfolio-import';
+  const controls = findings.map((finding, index) => renderFinding(list, finding, options, `${scope}-item-${index}`));
+  renderBulkActions(section, list, controls, options.update);
+  section.append(list);
 }

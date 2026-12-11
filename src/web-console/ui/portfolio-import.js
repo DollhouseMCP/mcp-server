@@ -144,6 +144,15 @@ function addIssuePaths(section, issues) {
   section.append(list);
 }
 
+function readyFindings(summary, plan, rechecked) {
+  return Array.from(summary.readyDefinitions, definition => ({
+    path: plan.paths.get(definition) ?? maskCredentialText(definition.display_name ?? definition.name ?? 'Element'),
+    outcome: 'ready',
+    diagnostics: [],
+    rechecked: rechecked.has(plan.originals.get(definition)),
+  }));
+}
+
 function renderSummary(section, summary, mode, plan, options) {
   const doc = section.ownerDocument;
   const preview = mode === 'dry_run';
@@ -158,12 +167,8 @@ function renderSummary(section, summary, mode, plan, options) {
   }
   if (preview) section.append(report);
   renderIssues(section, summary, plan, preview, report);
-  if (options?.rechecked.length) {
-    const message = element(doc, 'p', `Ready to import · ${options.rechecked.join(', ')}`);
-    message.className = 'portfolio-import-ready';
-    section.append(message);
-  }
-  renderImportFindings(section, summary.findings, options);
+  const findings = preview ? [...summary.findings, ...readyFindings(summary, plan, options.rechecked)] : summary.findings;
+  renderImportFindings(section, findings, options);
 }
 
 function renderIssues(section, summary, plan, preview, report) {
@@ -304,12 +309,10 @@ export function openPortfolioImport(trigger, refresh, canReview = false) {
       renderCounts(view.counts, summary);
       readyItems = readyCount(summary.totals);
       ready = !summary.failure;
-      const passedRepairs = [...summary.readyDefinitions].filter(definition => rechecked.has(plan.originals.get(definition)));
       renderSummary(view.results, summary, mode, plan, {
         choices, update: updateCommit, repairs: repairsForFinding, apply: applyRepair,
         priorChoice: finding => previous.get(plan.originals.get(finding.definition)),
-        editor: finding => editorForFinding(finding, parsed, plan),
-        rechecked: passedRepairs.map(definition => plan.paths.get(definition)).filter(Boolean),
+        editor: finding => editorForFinding(finding, parsed, plan), rechecked,
       });
     } else {
       ready = false;

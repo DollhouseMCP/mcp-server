@@ -437,7 +437,7 @@ test('portfolio import reads a selected folder and its date-nested memories', as
   await dialog.getByRole('button', { name: 'Preview import' }).click();
   await expect(dialog.getByText('Preview breakdown', { exact: true })).toBeVisible();
   await expect(dialog).toContainText('Memories');
-  await expect(dialog.locator('article').filter({ hasText: 'memories/broken.yaml' })).toContainText('Blocked — Edit file to import');
+  await expect(dialog.getByRole('button', { name: 'memories/broken.yaml Blocked' })).toHaveAttribute('aria-expanded', 'false');
   await expect(dialog.getByRole('button', { name: /^Commit import/u })).toBeEnabled();
 });
 
@@ -445,7 +445,8 @@ async function captureImportPreview(page: Page, directory: string) {
   await mkdir(directory, { recursive: true });
   const dialog = page.locator('#portfolio-import-modal');
   const bulk = dialog.locator('.portfolio-import-bulk');
-  await bulk.evaluate(element => element.scrollIntoView({ block: 'start' }));
+  const body = dialog.locator('.portfolio-import-body');
+  await body.evaluate(element => { element.scrollTop = 0; });
   await page.screenshot({ path: join(directory, 'import-preview-desktop.png') });
   await page.setViewportSize({ width: 390, height: 844 });
   const fits = await dialog.evaluate(element => {
@@ -457,12 +458,10 @@ async function captureImportPreview(page: Page, directory: string) {
   await bulk.evaluate(element => element.scrollIntoView({ block: 'start' }));
   await page.screenshot({ path: join(directory, 'import-preview-mobile.png') });
   await page.setViewportSize({ width: 1280, height: 900 });
-  await dialog.locator('.portfolio-import-body').evaluate(element => { element.scrollTop = 0; });
+  await body.evaluate(element => { element.scrollTop = 0; });
 }
 
-test('real portfolio import cleans flagged lines, edits names, and confirms quarantine in bulk', async ({ page }, testInfo) => {
-  test.setTimeout(120_000);
-  const folder = testInfo.outputPath('example-portfolio');
+async function previewImportRows(page: Page, folder: string) {
   const memoryDir = join(folder, 'memories');
   const personaDir = join(folder, 'personas');
   const name = 'Example import memory for a synthetic project showing how an authored title is shortened at the loader name boundary';
@@ -473,6 +472,8 @@ test('real portfolio import cleans flagged lines, edits names, and confirms quar
     writeFile(join(memoryDir, 'setup-guide.yaml'), reference('Example Setup')),
     writeFile(join(memoryDir, 'long-name.yaml'),
       `metadata:\n  name: ${name}\n  description: Example naming fixture\nentries:\n  - content: A synthetic memory.\n`),
+    writeFile(join(memoryDir, 'project-notes.yaml'),
+      'metadata:\n  name: Sample project notes\n  description: Notes for the sample project\nentries:\n  - content: Record the review date.\n'),
     writeFile(join(personaDir, 'reviewer.md'), 'Review the sample carefully.\n'),
   ]);
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -483,59 +484,133 @@ test('real portfolio import cleans flagged lines, edits names, and confirms quar
   const dialog = page.getByRole('dialog', { name: 'Import portfolio' });
   await dialog.getByLabel('Local portfolio folder').setInputFiles(folder);
   await dialog.getByRole('button', { name: 'Preview import' }).click();
+  await expect(dialog.getByRole('status')).toHaveText('Preview complete. Review the results before committing.');
+  return dialog;
+}
+
+test('portfolio import row keyboard shortcuts navigate and select without intercepting edits', async ({ page }, testInfo) => {
+  const dialog = await previewImportRows(page, testInfo.outputPath('keyboard-portfolio'));
+  const headers = dialog.locator('.portfolio-import-row-toggle');
+  await expect(headers).toHaveCount(5);
+  await headers.first().focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(headers.nth(1)).toBeFocused();
+  const rename = dialog.getByRole('button', { name: 'memories/long-name.yaml Name too long' });
+  await rename.focus();
+  await expect(rename).toHaveAttribute('aria-expanded', 'false');
+  await page.keyboard.press('Enter');
+  await expect(rename).toHaveAttribute('aria-expanded', 'true');
+  const name = dialog.getByRole('textbox', { name: 'Name', exact: true });
+  await expect(name).toBeVisible();
+  const quick = dialog.getByRole('checkbox', { name: 'Confirm suggested name · memories/long-name.yaml' });
+  const confirm = dialog.getByRole('checkbox', { name: 'Import with name above' });
+  await page.keyboard.press('Space');
+  await expect(confirm).toBeChecked();
+  await expect(quick).toBeChecked();
+  await expect(rename).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(rename).toHaveAttribute('aria-expanded', 'false');
+  await expect(name).toBeHidden();
+  await quick.focus();
+  await page.keyboard.press('Space');
+  await expect(quick).not.toBeChecked();
+  await expect(rename).toHaveAttribute('aria-expanded', 'false');
+  await rename.focus();
+  await page.keyboard.press('x');
+  await expect(quick).toBeChecked();
+  await page.keyboard.press('ArrowRight');
+  await expect(confirm).toBeChecked();
+  await name.fill('');
+  await name.pressSequentially('j k x');
+  await name.press('ArrowLeft');
+  await name.press('Home');
+  await expect(name).toHaveValue('j k x');
+  await expect(name).toBeFocused();
+  await expect(rename).toHaveAttribute('aria-expanded', 'true');
+  await expect(quick).toBeHidden();
+  await rename.focus();
+  await page.keyboard.press('End');
+  await expect(headers.last()).toBeFocused();
+  await page.keyboard.press('k');
+  await expect(headers.nth(3)).toBeFocused();
+  await page.keyboard.press('j');
+  await expect(headers.last()).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(headers.first()).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowUp');
+  await expect(headers.first()).toBeFocused();
+});
+
+test('real portfolio import cleans flagged lines, edits names, and confirms quarantine in bulk', async ({ page }, testInfo) => {
+  test.setTimeout(120_000);
+  const dialog = await previewImportRows(page, testInfo.outputPath('example-portfolio'));
   const quarantine = dialog.getByRole('checkbox', { name: 'Import to Quarantine (safe holding area)' });
   const bulk = dialog.getByRole('checkbox', { name: 'Select all eligible for Quarantine (2)' });
   const commit = dialog.getByRole('button', { name: /^Commit import/u });
-  await expect(quarantine).toHaveCount(2);
-  await expect(quarantine.first()).not.toBeChecked();
-  await expect(dialog.getByRole('checkbox', { name: 'Use suggested name' })).not.toBeChecked();
-  await expect(commit).toBeDisabled();
-  await expect(dialog).toContainText('Needs review — Quarantine or Clean');
-  await expect(dialog).toContainText('AI assistants cannot use quarantined items');
-  await expect(dialog).toContainText('100 / 100');
+  const cleanHeader = dialog.getByRole('button', { name: 'memories/access-guide.yaml Needs review' });
+  const cleanRow = dialog.getByRole('listitem').filter({ hasText: 'memories/access-guide.yaml' });
+  const setupHeader = dialog.getByRole('button', { name: 'memories/setup-guide.yaml Needs review' });
+  const renameHeader = dialog.getByRole('button', { name: /^memories\/long-name\.yaml/u });
+  const detailsHeader = dialog.getByRole('button', { name: 'personas/reviewer.md Needs title' });
+  await expect(dialog.locator('.portfolio-import-row-toggle[aria-expanded="false"]')).toHaveCount(5);
+  await expect(quarantine).toHaveCount(0);
+  await expect(commit).toHaveText('Commit import (1 item: 1 ready, 0 to Quarantine)');
+  await cleanHeader.click();
+  await expect(quarantine).not.toBeChecked();
+  await expect(cleanRow).toContainText('AI assistants cannot use quarantined items');
+  const screenshots = process.env.PORTFOLIO_IMPORT_SCREENSHOTS;
+  if (screenshots) await captureImportPreview(page, screenshots);
+
+  await bulk.check();
+  await expect(quarantine).toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: 'Select for Quarantine · memories/setup-guide.yaml' })).toBeChecked();
+  await expect(commit).toHaveText('Commit import (3 items: 1 ready, 2 to Quarantine)');
+  await dialog.getByRole('checkbox', { name: 'Confirm all suggested names (1)' }).check();
+  await expect(commit).toHaveText('Commit import (4 items: 2 ready, 2 to Quarantine)');
+
+  await cleanRow.getByText('Inspect & clean', { exact: true }).click();
+  await expect(cleanRow).toContainText('entries[0].content · line 7');
+  await expect(cleanRow.locator('pre')).toContainText('Read GITHUB_TOKEN from the environment.');
+  if (screenshots) {
+    await expect(commit).toBeEnabled();
+    await dialog.locator('.portfolio-import-bulk').evaluate(element => element.scrollIntoView({ block: 'start' }));
+    await page.screenshot({ path: join(screenshots, 'import-inspect-clean-desktop.png') });
+  }
+  const content = cleanRow.getByRole('textbox', { name: 'Edit file content' });
+  await content.fill((await content.inputValue()).replace('Read GITHUB_TOKEN from the environment.', 'Ask your administrator for help.'));
+  await cleanRow.getByRole('button', { name: 'Re-check file' }).click();
+  await expect(dialog.getByRole('button', { name: 'memories/access-guide.yaml Ready' })).toBeVisible();
+  await expect(cleanRow).toContainText('Passed re-check');
+
+  await detailsHeader.click();
   await expect(dialog.getByRole('textbox', { name: 'Title' })).toHaveValue('reviewer');
   await expect(dialog.getByRole('button', { name: 'Import as plain note' })).toBeVisible();
   await expect(dialog).not.toContainText(/frontmatter/iu);
-  const screenshots = process.env.PORTFOLIO_IMPORT_SCREENSHOTS;
-  await bulk.check();
-  await expect(quarantine.nth(1)).toBeChecked();
-  await expect(commit).toHaveText('Commit import (2 items: 0 ready, 2 to Quarantine)');
-  await dialog.getByRole('checkbox', { name: 'Confirm all suggested names (1)' }).check();
-  await expect(commit).toHaveText('Commit import (3 items: 1 ready, 2 to Quarantine)');
-  if (screenshots) await captureImportPreview(page, screenshots);
-
-  const cleanCard = dialog.locator('article').filter({ hasText: 'memories/access-guide.yaml' });
-  await cleanCard.getByText('Inspect & clean', { exact: true }).click();
-  await expect(cleanCard).toContainText('entries[0].content · line 7');
-  await expect(cleanCard.locator('pre')).toContainText('Read GITHUB_TOKEN from the environment.');
-  if (screenshots) {
-    await cleanCard.evaluate(element => element.scrollIntoView({ block: 'start' }));
-    await page.screenshot({ path: join(screenshots, 'import-inspect-clean-desktop.png') });
-  }
-  const content = cleanCard.getByRole('textbox', { name: 'Edit file content' });
-  await content.fill((await content.inputValue()).replace('Read GITHUB_TOKEN from the environment.', 'Ask your administrator for help.'));
-  await cleanCard.getByRole('button', { name: 'Re-check file' }).click();
-  await expect(dialog.getByText('Ready to import · memories/access-guide.yaml', { exact: true })).toBeVisible();
-
   await dialog.getByRole('textbox', { name: 'Description' }).fill('Review guidance for the sample portfolio.');
   await dialog.getByRole('button', { name: 'Apply & re-check' }).click();
-  await expect(dialog.getByRole('textbox', { name: 'Description' })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'personas/reviewer.md Ready' })).toBeVisible();
+  await renameHeader.click();
+  await expect(dialog.getByText('100 / 100', { exact: true })).toBeVisible();
   const nameInput = dialog.getByRole('textbox', { name: 'Name', exact: true });
   const useName = dialog.getByRole('button', { name: 'Use this name' });
   await nameInput.fill('example/invalid');
   await useName.click();
+  await expect(renameHeader).toHaveAccessibleName('memories/long-name.yaml Needs review');
+  await renameHeader.click();
   await expect(dialog.getByText('Choose a name with letters or numbers.', { exact: false })).toBeVisible();
   const editedName = 'Example import notes';
   await nameInput.fill(editedName);
   await expect(dialog.getByText(`${editedName.length} / 100`, { exact: true })).toBeVisible();
   await useName.click();
-  await expect(nameInput).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'memories/long-name.yaml Ready' })).toBeVisible();
+  await setupHeader.click();
   await quarantine.check();
-  await expect(commit).toHaveText('Commit import (4 items: 3 ready, 1 to Quarantine)');
+  await expect(commit).toHaveText('Commit import (5 items: 4 ready, 1 to Quarantine)');
   await commit.click();
   await expect(dialog.getByRole('status')).toHaveText('Import finished.', { timeout: 30_000 });
   const summary = dialog.getByRole('region', { name: 'Import summary' });
-  await expect(summary).toContainText('3 new');
+  await expect(summary).toContainText('4 new');
   await expect(summary).toContainText('1 quarantined');
   await dialog.getByRole('button', { name: 'Open Quarantine Review (1)' }).click();
   const review = page.getByRole('dialog', { name: 'Import quarantine' });
