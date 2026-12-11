@@ -37,7 +37,7 @@ export interface SkillMetadata extends IElementMetadata {
 
 export interface SkillParameter {
   name: string;
-  type: 'string' | 'number' | 'boolean' | 'enum';
+  type: 'string' | 'number' | 'boolean' | 'enum' | 'array';
   description: string;
   required?: boolean;
   default?: any;
@@ -54,6 +54,41 @@ export interface SkillExample {
   code?: string;
 }
 
+type SkillMetadataInput = Partial<Omit<SkillMetadata, 'parameters'>> & {
+  parameters?: SkillParameter[] | Record<string, unknown>;
+};
+
+function normalizeParameterDefinitions(parameters: SkillMetadataInput['parameters']): SkillParameter[] {
+  if (Array.isArray(parameters)) return parameters;
+  if (!parameters || typeof parameters !== 'object') return [];
+
+  // v2.0.x stored parameters by name and some starters had fixture metadata in the same map.
+  return Object.entries(parameters).flatMap(([name, definition]) => {
+    if (!definition || typeof definition !== 'object' || !('type' in definition)
+      || typeof definition.type !== 'string') {
+      return [];
+    }
+
+    const parameter = definition as Omit<SkillParameter, 'name'>;
+    return [{ ...parameter, name, description: parameter.description ?? '' }];
+  });
+}
+
+function sanitizeParameterDefinition(parameter: SkillParameter): SkillParameter {
+  const sanitized: SkillParameter = {
+    ...parameter,
+    name: sanitizeInput(UnicodeValidator.normalize(parameter.name).normalizedContent, 50),
+    description: sanitizeInput(
+      UnicodeValidator.normalize(parameter.description).normalizedContent,
+      SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH
+    )
+  };
+  if (parameter.options) {
+    sanitized.options = parameter.options.map(option => sanitizeInput(option, 100));
+  }
+  return sanitized;
+}
+
 export class Skill extends BaseElement implements IElement {
   public declare metadata: SkillMetadata;
   // instructions and content inherited from BaseElement (v2.0 dual-field architecture)
@@ -68,7 +103,7 @@ export class Skill extends BaseElement implements IElement {
   // Store MetadataService for clone operation
   private readonly metadataService: MetadataService;
 
-  constructor(metadata: Partial<SkillMetadata>, instructions: string | undefined, metadataService: MetadataService, content: string = '') {
+  constructor(metadata: SkillMetadataInput, instructions: string | undefined, metadataService: MetadataService, content: string = '') {
     // SECURITY FIX #2: Validate and sanitize ALL metadata fields
     // Previously: metadata was used directly without validation
     // Now: All string inputs are Unicode normalized and sanitized to prevent:
@@ -101,29 +136,10 @@ export class Skill extends BaseElement implements IElement {
       complexity: metadata.complexity || 'beginner',
       domains: metadata.domains || [],
       prerequisites: metadata.prerequisites || [],
-      parameters: metadata.parameters || [],
+      parameters: normalizeParameterDefinitions(metadata.parameters).map(sanitizeParameterDefinition),
       examples: metadata.examples || [],
       proficiency_level: metadata.proficiency_level || 0
     };
-
-    // Validate parameter definitions
-    if (this.metadata.parameters) {
-      this.metadata.parameters = this.metadata.parameters.map(param => {
-        const sanitized: SkillParameter = {
-          ...param,
-          name: sanitizeInput(UnicodeValidator.normalize(param.name).normalizedContent, 50),
-          description: sanitizeInput(
-            UnicodeValidator.normalize(param.description).normalizedContent,
-            SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH
-          )
-        };
-        // Only include options if they exist (avoid undefined)
-        if (param.options) {
-          sanitized.options = param.options.map(opt => sanitizeInput(opt, 100));
-        }
-        return sanitized;
-      });
-    }
 
     // Initialize parameter values with defaults
     this.initializeParameters();
@@ -254,6 +270,8 @@ export class Skill extends BaseElement implements IElement {
         return typeof value === 'boolean';
       case 'enum':
         return param.options?.includes(String(value)) || false;
+      case 'array':
+        return Array.isArray(value);
       default:
         return true;
     }

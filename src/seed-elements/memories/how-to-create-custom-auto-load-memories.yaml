@@ -302,8 +302,8 @@ content: |
 
   ## Key Resources
   - Slack: #team-atlas
-  - Docs: docs.company.com/atlas
-  - CI/CD: Jenkins (jenkins.company.com)
+  - Docs: docs.example.com/atlas
+  - CI/CD: Jenkins (jenkins.example.com)
 ```
 
 ## Troubleshooting
@@ -380,9 +380,9 @@ priority: 20
 - Tech debt: Migrate to TypeScript (Q4 2025)
 
 ## Key Contacts
-- PM: Jane (@jane)
-- Tech Lead: Bob (@bob)
-- DevOps: Alice (@alice)
+- PM: project-manager@example.com
+- Tech Lead: tech-lead@example.com
+- DevOps: devops@example.com
 ```
 
 ### Example 2: API Reference

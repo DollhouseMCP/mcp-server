@@ -22,6 +22,7 @@ const REQUIRED_PACKAGE_ENTRIES = [
   'dist/web-console/ui/fonts/manrope-xn7gYHE41ni1AdIRggOxSvfedN62Zw.woff2',
   'dist/web-console/ui/vendor/purify.min.js',
   'dist/seed-elements/memories',
+  'data/HASHES.json',
   'data/personas/dollhouse-expert.md',
   'data/personas/debug-detective.md',
   'data/skills/code-review.md',

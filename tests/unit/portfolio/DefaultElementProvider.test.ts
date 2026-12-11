@@ -5,6 +5,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import * as fs from 'fs/promises';
+import { createHash } from 'node:crypto';
 import * as path from 'path';
 import * as os from 'os';
 
@@ -94,6 +95,25 @@ describe('DefaultElementProvider', () => {
     (DefaultElementProvider as any).cachedDataDir = null;
   });
   
+  it('verifies the package-root hash manifest against the bundled bytes', async () => {
+    const data = new URL('../../../data/', import.meta.url);
+    const manifest = JSON.parse(await fs.readFile(new URL('HASHES.json', data), 'utf8'));
+    const entry = 'personas/dollhouse-expert.md';
+    const bundled = await fs.readFile(new URL(entry, data), 'utf8');
+    const hash = createHash('sha256').update(bundled).digest('hex');
+    const register = jest.spyOn(ContentValidator, 'registerBundledHash');
+
+    try {
+      new DefaultElementProvider();
+      expect(manifest.files[entry]).toBe(hash);
+      expect(register).toHaveBeenCalledWith(hash);
+      expect(ContentValidator.isBundledContent(bundled)).toBe(true);
+      expect(ContentValidator.isBundledContent(bundled + '\nUser edit.')).toBe(false);
+    } finally {
+      register.mockRestore();
+    }
+  });
+
   describe('optional source and protected destination probes', () => {
     afterEach(() => jest.restoreAllMocks());
 

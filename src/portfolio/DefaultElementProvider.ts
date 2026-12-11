@@ -155,10 +155,9 @@ export class DefaultElementProvider {
    */
   private registerBundledHashes(): void {
     try {
-      const hashesPath = path.join(this.__dirname, '..', 'data', 'HASHES.json');
-      const raw = fsSync.readFileSync(hashesPath, 'utf-8');
+      const dataDir = path.join(this.__dirname, '..', '..', 'data');
+      const raw = fsSync.readFileSync(path.join(dataDir, 'HASHES.json'), 'utf-8');
       const manifest: { files: Record<string, string> } = JSON.parse(raw);
-      const dataDir = path.join(this.__dirname, '..', 'data');
       let registered = 0;
 
       for (const [relPath, expectedHash] of Object.entries(manifest.files)) {

@@ -93,6 +93,7 @@ COPY package*.json ./
 COPY --from=runtime-dependencies /app/node_modules ./node_modules
 COPY --from=runtime-dependencies /app/packages ./packages
 COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/data/HASHES.json ./data/HASHES.json
 COPY --from=builder /app/data/personas ./data/personas
 COPY --from=builder /app/data/skills ./data/skills
 COPY --from=builder /app/data/templates ./data/templates
