@@ -45,11 +45,13 @@ export function credentialInValue(value, field = 'item') {
     if (credentialSpan(key.normalize('NFKC'))) return { field, line: 1 };
     const found = credentialInValue(child, path);
     if (found) return found;
-    if (typeof child === 'string' && credentialSpan(`${key}: ${child}`.normalize('NFKC'))) {
-      return { field: path, line: 1 };
-    }
+    if (credentialInEntry(key, child)) return { field: path, line: 1 };
   }
   return null;
+}
+
+function credentialInEntry(key, child) {
+  return typeof child === 'string' && credentialSpan(`${key}: ${child}`.normalize('NFKC'));
 }
 
 function credentialField(parent, key, array) {
@@ -90,7 +92,7 @@ export function redactCredentialValue(value) {
   if (typeof value === 'string') return redactCredentialSource(value)?.text ?? value;
   if (!value || typeof value !== 'object') return value;
   for (const [key, child] of Object.entries(value)) {
-    const redacted = redactCredentialValue(child);
+    const redacted = redactCredentialEntry(key, child);
     if (redacted === child) continue;
     if (Array.isArray(value)) {
       const updated = [...value];
@@ -100,4 +102,14 @@ export function redactCredentialValue(value) {
     return { ...value, [key]: redacted };
   }
   return value;
+}
+
+function redactCredentialEntry(key, child) {
+  if (typeof child !== 'string') return redactCredentialValue(child);
+  const redaction = redactCredentialSource(child);
+  if (redaction) return redaction.text;
+  if (!credentialInEntry(key, child)) return child;
+  // A standalone match can require manual editing, including an unbounded PEM block.
+  if (credentialSpan(key.normalize('NFKC')) || credentialSpan(child.normalize('NFKC'))) return child;
+  return 'REDACTED';
 }

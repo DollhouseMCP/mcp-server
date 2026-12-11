@@ -177,22 +177,29 @@ describe('portfolio import chunks', () => {
   it.each([
     ['password', 'SuperSecret1234'],
     ['api_key', 'live_9876543210abcdef'],
-  ])('keeps parsed export metadata with %s out of upload chunks', (key, value) => {
+  ])('keeps parsed export metadata with %s out of upload chunks until locally redacted', (key, value) => {
     const bundle = exportBundle(1);
     Object.assign(bundle.elements[0].metadata, { settings: { [key]: value } });
-    const { chunks, issues } = chunkPortfolio(parsePortfolioBundle(JSON.stringify(bundle)));
+    const source = parsePortfolioBundle(JSON.stringify(bundle));
+    const { chunks, issues } = chunkPortfolio(source);
     expect(chunks).toEqual([]);
     expect(issues[0]).toMatchObject({
       diagnostics: [{ ruleId: 'plausible_credential', disposition: 'blocked_credential', fieldPath: 'metadata' }],
     });
     expect(JSON.stringify(issues[0].diagnostics)).not.toContain(value);
+    const [repair] = issues[0].repairs!;
+    expect(repair.preview).not.toContain(value);
+    const reviewed = chunkPortfolio({ ...source, items: [repair.replace()] });
+    expect(reviewed.issues).toEqual([]);
+    expect(reviewed.chunks[0][0].metadata).toMatchObject({ settings: { [key]: 'REDACTED' } });
   });
 
-  it('keeps a parsed memory with an unbounded PEM blocked without offering a repair', () => {
+  it.each(['content', 'api_key'])('keeps an unbounded PEM in a parsed memory blocked under %s', field => {
     const bundle = exportBundle(1);
+    const partialKey = '-----BEGIN PRIVATE KEY-----\nc3ludGhldGlj';
     Object.assign(bundle.elements[0], {
       type: 'memories',
-      content: JSON.stringify({ entries: [{ content: '-----BEGIN PRIVATE KEY-----\nc3ludGhldGlj' }] }, null, 2),
+      content: JSON.stringify({ entries: [{ [field]: partialKey }] }, null, 2),
     });
     bundle.counts_by_type.personas = 0;
     bundle.counts_by_type.memories = 1;
