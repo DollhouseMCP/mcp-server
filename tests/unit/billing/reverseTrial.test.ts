@@ -11,7 +11,7 @@ const trialEnd = new Date('2030-01-29T00:00:00Z');
 const DAY = 86_400_000;
 
 const reverseTrial = (overrides: Partial<Grant> = {}): Grant => ({
-  id: 'trial-redemption', tier: 'pro', modules: ['dollhouse', 'gateway'], source: 'promo', reverseTrial: true, activeUntil: trialEnd, ...overrides,
+  id: 'trial-redemption', tier: 'pro', modules: ['dollhouse', 'gateway'], source: 'trial', reverseTrial: true, activeUntil: trialEnd, ...overrides,
 });
 const subscription = (overrides: Partial<Grant> = {}): Grant => ({
   id: 'sub-item', tier: 'pro', modules: ['dollhouse', 'gateway'], source: 'subscription', activeUntil: new Date('2030-02-15T00:00:00Z'), ...overrides,
@@ -36,7 +36,7 @@ describe('self-signup reverse trial (#3406)', () => {
   });
 
   it('leaves an ordinary promo grant (no reverse-trial marker) as a promo, with no trial banner', () => {
-    const snapshot = deriveSnapshot(catalog, [reverseTrial({ reverseTrial: undefined })], [], now);
+    const snapshot = deriveSnapshot(catalog, [reverseTrial({ source: 'promo', reverseTrial: undefined })], [], now);
     expect(snapshot.modules[0]).toMatchObject({ status: 'active', sourceType: 'promo' });
     expect(dto(snapshot).trial).toEqual({ active: false, endsAt: null });
   });
@@ -48,6 +48,15 @@ describe('self-signup reverse trial (#3406)', () => {
       expect(snapshot.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', sourceRef: subId });
       expect(dto(snapshot).trial.active).toBe(false);
     }
+  });
+
+  it.each([true, false])('prefers paid coverage over a higher-tier trial (reverse trial = %s)', noCard => {
+    const trial = reverseTrial({ id: 'a-trial', tier: 'enterprise', reverseTrial: noCard });
+    const paid = subscription({ id: 'z-sub' });
+    const snapshot = deriveSnapshot(catalog, [trial, paid], [], now);
+    expect(snapshot.effectiveTier).toBe('pro');
+    expect(snapshot.modules[0]).toMatchObject({ status: 'active', sourceType: 'subscription', sourceRef: paid.id });
+    expect(dto(snapshot).trial).toEqual({ active: false, endsAt: null });
   });
 
   it('does not change how the trial stacks with an ordinary higher-tier promo', () => {

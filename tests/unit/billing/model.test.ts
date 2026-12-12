@@ -91,7 +91,7 @@ describe('entitlement policy version', () => {
       c.tiers[tier].maxSessions, c.tiers[tier].retentionDays, c.tiers[tier].supervisionCreditsMonthly])])).digest('hex');
 
   it('folds the policy version into the digest so snapshots from older rules are never fresh', () => {
-    expect(ENTITLEMENT_POLICY_VERSION).toBeGreaterThanOrEqual(2);
+    expect(ENTITLEMENT_POLICY_VERSION).toBeGreaterThanOrEqual(3);
     expect(catalogDigest(catalog)).not.toBe(legacyDigest(catalog));
     expect(catalogDigest(catalog)).toBe(catalogDigest(structuredClone(catalog)));
     expect(deriveSnapshot(catalog, [], [], now).policyDigest).toBe(catalogDigest(catalog));
