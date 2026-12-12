@@ -75,6 +75,10 @@ First versioned build of the 2.1 beta line. Not published to npm; deployed to th
 
 Start beta line for 2.1 hosted HTTP and expanded description limits.
 
+## [2.0.45] - 2026-11-30
+
+- Add Google Antigravity PreToolUse permission-hook support, with session-aware evaluation and non-destructive hook installation. (#3361, #3362)
+
 ## [2.0.44] - 2026-11-25
 
 - Fix ensemble activation so it can still find and activate personas after they leave the cache. (#3295, #3299)

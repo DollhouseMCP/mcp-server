@@ -28,6 +28,7 @@ const REQUIRED_PACKAGE_ENTRIES = [
   'data/skills/code-review.md',
   'data/templates/meeting-notes.md',
   'scripts/pretooluse-dollhouse.sh',
+  'scripts/pretooluse-antigravity.sh',
   'scripts/permission-port-discovery.sh',
   'scripts/permission-hook-config.sh',
   'scripts/permission-hook-input.jq',

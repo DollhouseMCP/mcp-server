@@ -16,6 +16,17 @@ const envelope = (name = 'run_command', args: Record<string, unknown> = { Comman
   toolCall: { id: 'call-fixture', name, args },
 });
 
+function markReply(text: string, installationId: string | undefined): string {
+  if (!installationId) return text;
+  try {
+    const value = JSON.parse(text);
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return JSON.stringify({ ...value, _dollhouseHook: { version: 1, installationId } });
+    }
+  } catch { /* Keep malformed fixture responses intact. */ }
+  return text;
+}
+
 describe('Antigravity executable permission adapter', () => {
   let home: string;
   let server: Server;
@@ -24,14 +35,19 @@ describe('Antigravity executable permission adapter', () => {
   let stall: boolean;
   let requests: Array<Record<string, unknown>>;
   let realPolicy: boolean;
-  let installationId: string;
+  let replyInstallationId: string | undefined;
 
   beforeEach(async () => {
     home = await mkdtemp(join(tmpdir(), 'antigravity-adapter-'));
     await mkdir(join(home, '.dollhouse', 'run'), { recursive: true });
-    installationId = (await ensureHookProfile(join(home, '.dollhouse', 'run'), 'antigravity')).installationId;
+    const profile = await ensureHookProfile(join(home, '.dollhouse', 'run'), 'antigravity');
+    replyInstallationId = profile.installationId;
     reply = '{"decision":"allow"}'; status = 200; stall = false; realPolicy = false; requests = [];
     server = createServer((req, res) => {
+      if (req.headers.authorization !== `Bearer ${profile.token}`) {
+        res.writeHead(401).end();
+        return;
+      }
       let body = '';
       req.on('data', chunk => { body += chunk; });
       req.on('end', () => {
@@ -47,11 +63,8 @@ describe('Antigravity executable permission adapter', () => {
               externalRestrictions: { description: 'fixture', confirmPatterns: ['Bash:make deploy*'] },
             } } }],
           }));
-          try {
-            const value = JSON.parse(text);
-            if (value && typeof value === 'object' && !Array.isArray(value)) text = JSON.stringify({ ...value, _dollhouseHook: { version: 1, installationId } });
-          } catch { /* Keep invalid fixture responses invalid. */ }
-          res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(text);
+          res.writeHead(status, { 'Content-Type': 'application/json' });
+          res.end(markReply(text, replyInstallationId));
         })().catch(() => {
           res.writeHead(500, { 'Content-Type': 'application/json' });
           res.end('{"error":"fixture_server_error"}');
@@ -72,7 +85,8 @@ describe('Antigravity executable permission adapter', () => {
   async function run(payload: unknown = envelope(), environment: NodeJS.ProcessEnv = {}): Promise<Record<string, unknown>> {
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(process.platform === 'win32' ? 'bash' : '/bin/bash', [script], { env: {
-        ...process.env, HOME: home, DOLLHOUSE_SESSION_ID: '', DOLLHOUSE_HOOK_INITIAL_TIMEOUT: '1', ...environment,
+        ...process.env, HOME: home, DOLLHOUSE_RUN_DIR: join(home, '.dollhouse', 'run'),
+        DOLLHOUSE_SESSION_ID: '', DOLLHOUSE_HOOK_INITIAL_TIMEOUT: '1', ...environment,
       }, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = ''; let stderr = '';
       child.stdout.on('data', chunk => { stdout += chunk; });
@@ -101,6 +115,12 @@ describe('Antigravity executable permission adapter', () => {
   it.each(['allow', 'deny', 'ask', 'force_ask'])('emits exactly the Antigravity %s contract', async decision => {
     reply = JSON.stringify({ decision, reason: 'fixture', overwrite: true });
     expect(await run()).toEqual({ decision, reason: 'fixture' });
+  });
+
+  it.each([undefined, 'another-installation'])('rejects an allow reply with installation ID %s', async id => {
+    replyInstallationId = id;
+    expect(await run()).toMatchObject({ decision: 'ask' });
+    expect(requests).toHaveLength(1);
   });
 
   it.each([
@@ -141,14 +161,21 @@ describe('Antigravity executable permission adapter', () => {
     expect(await run()).toMatchObject({ decision: 'ask' });
     expect(requests).toHaveLength(0);
   });
+  it('explicitly allows a low-risk read during an outage', async () => {
+    reply = '{"status":"outage"}';
+    expect(await run(envelope('read_file', { Path: '/workspace/a' }))).toEqual({ decision: 'allow' });
+    expect(requests).toHaveLength(1);
+  });
   it('uses strict outage handling on connection refusal', async () => {
     await writeFile(join(home, '.dollhouse', 'run', 'permission-server.port'), '0');
     expect(await run()).toMatchObject({ decision: 'ask' });
   });
-  it('uses strict outage handling within the host deadline on timeout', async () => {
+  it('makes one attempt within the host deadline even with longer shared settings', async () => {
     stall = true;
     const start = Date.now();
-    expect(await run()).toMatchObject({ decision: 'ask' });
+    const result = await run(envelope(), { DOLLHOUSE_HOOK_INITIAL_TIMEOUT: '30', DOLLHOUSE_HOOK_MAX_RETRIES: '3' });
+    expect(result).toMatchObject({ decision: 'ask' });
+    expect(requests).toHaveLength(1);
     expect(Date.now() - start).toBeLessThan(9000);
   });
   it('uses strict outage handling on HTTP failure even when its body looks like a decision', async () => {
