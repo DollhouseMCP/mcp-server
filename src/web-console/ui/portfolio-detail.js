@@ -1,6 +1,6 @@
 /**
- * portfolio-detail.js — element detail renderers LIFTED VERBATIM from the legacy
- * console (src/web/public/app.js). Only the entry point is new: renderElementDetail()
+ * portfolio-detail.js — element detail renderers adapted from the legacy
+ * console (src/web/public/app.js). renderElementDetail()
  * maps our /api/v1 detail ({ metadata, content, type }) into the shape these
  * renderers expect, and the plural API type is mapped to the singular the legacy
  * sections key off. Globals used: marked + DOMPurify (vendored under ./vendor/).
@@ -143,11 +143,11 @@ function renderMemoryView(content) {
     }
     if (Array.isArray(goal.successCriteria) && goal.successCriteria.length) {
       const criteriaItems = goal.successCriteria.map(c => `<li>${escapeHtml(c)}</li>`).join('');
-      goalHtml += `<h5 class="detail-subsection-title">Success criteria</h5>
+      goalHtml += `<h4 class="detail-subsection-title">Success criteria</h4>
         <ul class="detail-list">${criteriaItems}</ul>`;
     }
     if (Array.isArray(goal.parameters) && goal.parameters.length) {
-      goalHtml += `<h5 class="detail-subsection-title">Parameters</h5>`;
+      goalHtml += `<h4 class="detail-subsection-title">Parameters</h4>`;
       goalHtml += goal.parameters.map(p =>
         `<div class="detail-param">
           <div class="detail-param-header">
@@ -661,7 +661,7 @@ function renderMemoryView(content) {
   // ── Shared detail-view building blocks ────────────────────────────────────
 
   const detailSection = (label, html) =>
-    `<section class="detail-section"><h4 class="detail-section-title">${escapeHtml(label)}</h4><div class="detail-section-body">${html}</div></section>`;
+    `<section class="detail-section"><h3 class="detail-section-title">${escapeHtml(label)}</h3><div class="detail-section-body">${html}</div></section>`;
 
   const detailPill = (text, cls = '') => {
     const clsSuffix = cls ? ` ${cls}` : '';

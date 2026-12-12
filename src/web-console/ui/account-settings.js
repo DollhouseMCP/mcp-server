@@ -1,5 +1,6 @@
 /** Profile and allowlisted account settings self-service panel. */
 
+import { bindDialogKeys } from './keyboard-nav.js';
 import { del, get, patch, put } from './api.js';
 import { exportPortfolioBundle, submitAccountDeletion } from './billing.js';
 
@@ -17,21 +18,11 @@ export async function openAccountSettings({ hasRoute, toast }) {
   panel.querySelector('[data-account-close]').focus();
   const close = () => {
     panel.remove();
-    document.removeEventListener('keydown', onKey);
     if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
   };
-  const onKey = event => {
-    if (event.key === 'Escape') close();
-    if (event.key !== 'Tab') return;
-    const controls = [...panel.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled)')];
-    const current = controls.indexOf(document.activeElement);
-    const offset = event.shiftKey ? -1 : 1;
-    event.preventDefault();
-    controls[(current + offset + controls.length) % controls.length]?.focus();
-  };
+  bindDialogKeys(panel, close);
   panel.querySelector('.account-settings-backdrop').addEventListener('click', close);
   panel.querySelectorAll('[data-account-close]').forEach(button => button.addEventListener('click', close));
-  document.addEventListener('keydown', onKey);
 
   const profileForm = panel.querySelector('#account-profile-form');
   const themeForm = panel.querySelector('#account-theme-form');

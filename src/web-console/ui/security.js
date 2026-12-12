@@ -11,10 +11,12 @@
  * proof-gated server-side (requires a TOTP or backup code).
  */
 
+import { bindDialogKeys } from './keyboard-nav.js';
 import { get } from './api.js';
 import { noConsoleRoute } from './console-meta.js';
 import { escapeHtml } from './ui-utils.js';
 
+const SECURITY_MODAL = 'security-modal';
 const ENROLL_URL = '/api/v1/me/security/factors/enroll/totp';
 const DISABLE_URL = '/api/v1/me/security/factors/disable/totp';
 
@@ -39,16 +41,17 @@ export function startEnrollment() {
 export async function openSecurityPanel(ctx = {}) {
   toast = ctx.toast || toast;
   hasRoute = ctx.hasRoute || hasRoute;
+  const previousFocus = document.activeElement;
   const status = await fetchFactorStatus();
-  renderModal(status);
+  renderModal(status, previousFocus);
 }
 
-function renderModal(status) {
-  document.getElementById('security-modal')?.remove();
+function renderModal(status, previousFocus) {
+  document.getElementById(SECURITY_MODAL)?.remove();
   const totp = status?.totp ?? { enrolled: false };
   const modal = document.createElement('div');
-  modal.className = 'security-modal';
-  modal.id = 'security-modal';
+  modal.className = SECURITY_MODAL;
+  modal.id = SECURITY_MODAL;
   modal.innerHTML = `
     <div class="security-backdrop" data-close></div>
     <div class="security-card" role="dialog" aria-modal="true" aria-labelledby="security-title">
@@ -65,12 +68,17 @@ function renderModal(status) {
       </div>
     </div>`;
   document.body.appendChild(modal);
+  const close = () => {
+    modal.remove();
+    previousFocus?.focus();
+  };
+  bindDialogKeys(modal, close);
+  modal.querySelector('button[data-close]').focus();
 
   modal.querySelectorAll('[data-close]').forEach(el => el.addEventListener('click', close));
   modal.querySelector('#sec-enroll')?.addEventListener('click', startEnrollment);
   modal.querySelector('#sec-replace')?.addEventListener('click', startEnrollment);
   modal.querySelector('#sec-disable')?.addEventListener('click', () => { globalThis.location.href = DISABLE_URL; });
-  document.addEventListener('keydown', onEsc);
 }
 
 function renderTotp(totp) {
@@ -98,19 +106,10 @@ function renderTotp(totp) {
     <p class="security-status security-status--on"><span class="security-dot"></span>Enrolled${enrolled ? ` · since ${enrolled}` : ''}</p>
     <dl class="security-meta">
       <div><dt>Last used</dt><dd>${escapeHtml(lastUsed)}</dd></div>
-      ${codes === null ? '' : `<div><dt>Backup codes left</dt><dd>${codes}</dd></div>`}
+      ${codes === null ? '' : `<div><dt>Backup codes left</dt><dd>${escapeHtml(codes)}</dd></div>`}
     </dl>
     <div class="security-actions">
       ${replaceAction}
       ${disableAction}
     </div>`;
-}
-
-function close() {
-  document.getElementById('security-modal')?.remove();
-  document.removeEventListener('keydown', onEsc);
-}
-
-function onEsc(e) {
-  if (e.key === 'Escape') close();
 }

@@ -5,6 +5,8 @@
  * uses the same XSS boundary and modal cleanup semantics.
  */
 
+import { plainKey } from './keyboard-nav.js';
+
 const HTML_ESCAPES = Object.freeze({
   '&': '&amp;',
   '<': '&lt;',
@@ -30,24 +32,29 @@ export function relAgo(timestamp, now = Date.now()) {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-export function confirmDialog(message, confirmLabel) {
+const CONFIRM_MODAL = 'confirm-modal';
+
+export function confirmDialog(message, confirmLabel, id = CONFIRM_MODAL) {
   return new Promise((resolve) => {
-    document.getElementById('confirm-modal')?.remove();
+    document.getElementById(id)?.querySelector('[data-confirm="0"]')?.click();
     const previousFocus = document.activeElement;
     const modal = document.createElement('div');
-    modal.className = 'confirm-modal';
-    modal.id = 'confirm-modal';
+    modal.className = CONFIRM_MODAL;
+    modal.id = id;
     modal.innerHTML = `
       <div class="confirm-backdrop"></div>
-      <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-message">
-        <p class="confirm-msg" id="confirm-modal-message">${escapeHtml(message)}</p>
+      <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="${escapeHtml(id)}-message">
+        <p class="confirm-msg" id="${escapeHtml(id)}-message"></p>
         <div class="confirm-actions">
           <button class="btn btn-ghost" data-confirm="0" type="button">Cancel</button>
-          <button class="btn btn-primary" data-confirm="1" type="button">${escapeHtml(confirmLabel)}</button>
+          <button class="btn btn-primary" data-confirm="1" type="button"></button>
         </div>
       </div>`;
+    modal.querySelector('.confirm-msg').textContent = message;
     document.body.appendChild(modal);
     const buttons = [...modal.querySelectorAll('button')];
+    buttons[1].textContent = confirmLabel;
+    if (id === 'portfolio-confirm') buttons[1].classList.add('portfolio-danger');
 
     const done = (value) => {
       modal.remove();
@@ -56,7 +63,12 @@ export function confirmDialog(message, confirmLabel) {
       resolve(value);
     };
     const onKey = (event) => {
-      if (event.key === 'Escape') done(false);
+      if (!plainKey(event)) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        done(false);
+        return;
+      }
       if (event.key !== 'Tab' || buttons.length === 0) return;
       const current = buttons.indexOf(document.activeElement);
       const next = focusTargetIndex(current, buttons.length, event.shiftKey);
@@ -67,7 +79,7 @@ export function confirmDialog(message, confirmLabel) {
     modal.querySelector('[data-confirm="0"]').addEventListener('click', () => done(false));
     modal.querySelector('[data-confirm="1"]').addEventListener('click', () => done(true));
     document.addEventListener('keydown', onKey);
-    modal.querySelector('[data-confirm="1"]').focus();
+    buttons[id === CONFIRM_MODAL ? 1 : 0].focus();
   });
 }
 
