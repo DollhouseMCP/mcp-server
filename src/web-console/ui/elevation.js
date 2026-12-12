@@ -180,7 +180,8 @@ async function onElevate() {
       return;
     }
     toast('Set up an authenticator first to elevate to admin access.', 'warn');
-    openSecurityPanel({ toast, hasRoute });
+    await openSecurityPanel({ toast, hasRoute })
+      .catch(() => toast('Could not open security settings. Please try again.', 'error'));
     return;
   }
   startStepUp();

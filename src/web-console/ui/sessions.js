@@ -74,7 +74,7 @@ function showList({ refresh = false } = {}) {
   host.querySelector('#sess-refresh').addEventListener('click', load);
   host.querySelector('#sess-revoke-others')?.addEventListener('click', signOutEverywhereElse);
   renderBody();
-  if (refresh) load();
+  if (refresh) void load();
 }
 
 async function showDetail(sessionId) {
@@ -106,7 +106,7 @@ function onTabActivated(event) {
     return;
   }
   resumeCommandPolling();
-  if (!detailController) load();
+  if (!detailController) void load();
 }
 
 /* ── Data ───────────────────────────────────────────────────────────────── */

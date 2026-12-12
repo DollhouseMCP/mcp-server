@@ -49,15 +49,15 @@ export function createOperationalLogsView() {
     filters.subsystem = form.elements.subsystem.value.trim();
     filters.event = form.elements.event.value.trim();
     pager.reset();
-    loadFromUi();
+    void loadFromUi();
   }
 
   function onClick(event) {
     if (event.target.closest('[data-log-next]') && pager.moveNext()) {
-      loadFromUi();
+      void loadFromUi();
     }
     if (event.target.closest('[data-log-previous]') && pager.movePrevious()) {
-      loadFromUi();
+      void loadFromUi();
     }
   }
 

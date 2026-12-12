@@ -37,7 +37,7 @@ export function init(panelEl) {
     refresh,
     setVisible(visible) {
       sectionActive = visible;
-      if (visible) refresh();
+      if (visible) void refresh();
       else abortLoad();
       syncTimer();
     },

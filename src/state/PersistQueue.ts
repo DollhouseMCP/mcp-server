@@ -69,7 +69,7 @@ export class PersistQueue {
 
     // If not already flushing, start the flush loop
     if (!this.flushing) {
-      this.flush();
+      void this.flush();
     }
 
     return promise;

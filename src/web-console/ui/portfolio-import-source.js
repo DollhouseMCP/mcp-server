@@ -302,7 +302,7 @@ export async function readPortfolioFolder(files, yaml) {
     if (issue) issues.push(issue);
     else {
       items.push(item);
-      if (path !== undefined) paths.set(item, path);
+      if (path) paths.set(item, path);
       if (fields) locations.set(item, fields);
       if (editor) editors.set(item, editor);
     }

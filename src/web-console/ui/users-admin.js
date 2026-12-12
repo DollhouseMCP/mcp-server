@@ -101,7 +101,7 @@ function bindGlobalListeners() {
 }
 
 function onTabActivated(event) {
-  if (event.detail?.name === 'users') load();
+  if (event.detail?.name === 'users') load().catch(reportRefreshFailure);
 }
 
 function onElevationChanged(event) {
@@ -112,6 +112,10 @@ function onElevationChanged(event) {
 }
 
 /* ── Data ───────────────────────────────────────────────────────────────── */
+
+function reportRefreshFailure() {
+  notify('Could not refresh user details. Please try again.', 'error');
+}
 
 async function load() {
   state.loading = true;
@@ -368,8 +372,8 @@ function renderDrawer() {
   wireMfa(u);
   wireIdentity(u);
   wireLifecycle(u);
-  if (hasUserRoute('listIdentities')) loadUserIdentities(u.user_id);
-  if (hasUserRoute('listSessions')) loadUserSessions(u.user_id);
+  if (hasUserRoute('listIdentities')) loadUserIdentities(u.user_id).catch(reportRefreshFailure);
+  if (hasUserRoute('listSessions')) loadUserSessions(u.user_id).catch(reportRefreshFailure);
 }
 
 function panelSection(title, inner, note) {
@@ -576,7 +580,8 @@ async function lifecycle(u, action) {
   }
   notify(action === 'revoke-all' ? 'Credentials revoked.' : `Account ${action}d.`, 'success');
   await load();
-  if (action === 'revoke-all') loadUserSessions(u.user_id); else renderDrawer();
+  if (action === 'revoke-all') await loadUserSessions(u.user_id).catch(reportRefreshFailure);
+  else renderDrawer();
 }
 
 function wireIdentity(u) {
@@ -623,8 +628,7 @@ async function linkLogin(userId) {
   }
   if (input) input.value = '';
   notify('Login linked.', 'success');
-  loadUserIdentities(userId);
-  await load();
+  await Promise.all([loadUserIdentities(userId), load()]).catch(reportRefreshFailure);
 }
 
 async function unlinkLogin(userId, sub) {
@@ -635,8 +639,7 @@ async function unlinkLogin(userId, sub) {
     return;
   }
   notify('Login unlinked.', 'info');
-  loadUserIdentities(userId);
-  await load();
+  await Promise.all([loadUserIdentities(userId), load()]).catch(reportRefreshFailure);
 }
 
 async function loadUserSessions(userId) {
@@ -781,13 +784,13 @@ function renderCommittedInvite(modal, response) {
     expiry = invitationExpiryPresentation(response?.invitation?.expires_at);
   } catch {
     showCommittedInviteProblem(result, 'Invite created, but its expiry details are unavailable. Inspect or regenerate the invitation before sending it.');
-    load();
+    load().catch(reportRefreshFailure);
     return;
   }
   const url = response?.claim_url;
   if (typeof url !== 'string' || url === '') {
     showCommittedInviteProblem(result, 'Invite created, but its claim link is unavailable. Regenerate the invitation before sending it.');
-    load();
+    load().catch(reportRefreshFailure);
     return;
   }
   const delivery = invitationDeliveryPresentation(response?.delivery);
@@ -801,7 +804,7 @@ function renderCommittedInvite(modal, response) {
   bindClaimCopy(copy, url);
   copy.focus();
   notify('Invite created.', 'success');
-  load();
+  load().catch(reportRefreshFailure);
 }
 
 function renderLegacyInvite(modal, response) {
@@ -820,7 +823,7 @@ function renderLegacyInvite(modal, response) {
       aria-label="Invitation claim link" title="Select or click to copy" value="${escapeHtml(url)}">`;
   bindClaimCopy(result.querySelector('#ua-inv-copy'), url);
   notify('Invite created.', 'success');
-  load();
+  load().catch(reportRefreshFailure);
 }
 
 function bindClaimCopy(field, url) {
