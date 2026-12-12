@@ -6,6 +6,7 @@ import { accountAllowlistEntries, auditHmacKeys, type AuthAllowlistKind } from '
 
 const KEY_ID = 'allowlist-deny-v1';
 const PREFIX = 'hmac-sha256:v1:';
+const DIGEST_PATTERN = `^${PREFIX}[a-f0-9]{64}$`;
 
 /**
  * Use a dedicated, retained key in the RLS-protected audit key store. It must
@@ -26,7 +27,7 @@ export async function allowlistTombstoneKeyWithTx(tx: DrizzleTx, create = false)
   const [deny] = await tx.select({ id: accountAllowlistEntries.id }).from(accountAllowlistEntries)
     .where(and(
       isNotNull(accountAllowlistEntries.revokedAt),
-      sql`${accountAllowlistEntries.normalizedValue} ~ ${`^${PREFIX}[a-f0-9]{64}$`}`,
+      sql`${accountAllowlistEntries.normalizedValue} ~ ${DIGEST_PATTERN}`,
     )).limit(1);
   if (!deny) {
     if (!create) return null;
