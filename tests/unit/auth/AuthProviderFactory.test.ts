@@ -6,6 +6,7 @@ import {
   type AuthConfig,
 } from '../../../src/auth/AuthProviderFactory.js';
 import {
+  ALL_AUTH_METHOD_IDS,
   AuthMethodFactory,
   createDefaultAuthMethodFactory,
 } from '../../../src/auth/embedded-as/AuthMethodFactory.js';
@@ -118,6 +119,12 @@ describe('AuthProviderFactory two-level structure', () => {
     it('registers trivial-consent', () => {
       const factory = createDefaultAuthMethodFactory();
       expect(factory.has(TRIVIAL_CONSENT_ID)).toBe(true);
+    });
+
+    it('registers exactly the supported embedded methods, including Google', () => {
+      const expected = ['trivial-consent', 'github', 'google', 'local-password', 'magic-link'];
+      expect(ALL_AUTH_METHOD_IDS).toEqual(expected);
+      expect(createDefaultAuthMethodFactory().list()).toEqual(expected);
     });
 
     it('registers github (C7)', () => {
@@ -297,6 +304,39 @@ describe('AuthProviderFactory two-level structure', () => {
         provider: 'embedded',
         methods: ['github'],
       })).rejects.toThrow(/DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/);
+    });
+  });
+
+  describe('Google OAuth configuration', () => {
+    const id = 'DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID';
+    const secret = 'DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET';
+    const config: AuthConfig = {
+      enabled: true, provider: 'embedded', methods: ['google'], publicBaseUrl: LOOPBACK_BASE_URL,
+      storage: new InMemoryAuthStorageLayer(), rateLimitStore: new InMemoryRateLimitStore(),
+    };
+
+    it.each([id, secret])('rejects the single setting %s without disclosing it', async name => {
+      const { envSchema } = await import('../../../src/config/env.js');
+      const parse = () => envSchema.parse({ [name]: 'sensitive-value' });
+      expect(parse).toThrow(/GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET/);
+      expect(parse).not.toThrow(/sensitive-value/);
+    });
+
+    it('requires credentials only when explicitly selected, and the shared rate limit store', async () => {
+      const { env } = await import('../../../src/config/env.js');
+      const original = [env[id], env[secret]];
+      try {
+        env[id] = undefined;
+        env[secret] = undefined;
+        await expect(createAuthProvider({ ...config, methods: [TRIVIAL_CONSENT_ID] })).resolves.toBeDefined();
+        await expect(createAuthProvider(config)).rejects.toThrow(/GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET/);
+        env[id] = 'web-client';
+        env[secret] = 'test-secret';
+        await expect(createAuthProvider({ ...config, rateLimitStore: undefined })).rejects.toThrow(/rateLimitStore/);
+        await expect(createAuthProvider(config)).resolves.toBeDefined();
+      } finally {
+        [env[id], env[secret]] = original;
+      }
     });
   });
 

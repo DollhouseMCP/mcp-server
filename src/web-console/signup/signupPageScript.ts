@@ -126,10 +126,12 @@ export const SIGNUP_PAGE_SCRIPT = `
     const valid = email.reportValidity();
     email.required = false;
     if (!valid || typeof fetch === 'function') event.preventDefault();
-    if (valid && typeof fetch === 'function') void sendLink(submitter);
+    if (valid && typeof fetch === 'function') {
+      sendLink(submitter).catch(() => showError(unavailable));
+    }
   });
 
-  // Implicit submission otherwise picks the first provider button (GitHub).
+  // Implicit submission otherwise picks the first provider button.
   email?.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' || event.isComposing || event.defaultPrevented) return;
     event.preventDefault();

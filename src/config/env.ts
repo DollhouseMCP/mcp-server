@@ -74,7 +74,7 @@ if (isWebSilent) process.stderr.write = originalStderrWrite;
 /**
  * Environment variable schema with validation
  */
-const envSchema = z.object({
+export const envSchema = z.object({
   // ============================================================================
   // Environment
   // ============================================================================
@@ -187,6 +187,9 @@ const envSchema = z.object({
     .transform(v => (v && v.length > 0) ? v : undefined),
   DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Web application credentials for the embedded Google OIDC method. */
+  DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET: z.string().trim().optional().transform(value => value || undefined),
   /**
    * GitHub App OAuth credentials for the web-console portfolio integration.
    * These are intentionally separate from console login GitHub credentials:
@@ -590,7 +593,7 @@ const envSchema = z.object({
   /**
    * Comma-separated list of auth methods exposed by the embedded AS.
    * Recognized values (per docs/PRODUCTION-AUTH-ARCHITECTURE.md §8.1):
-   * 'trivial-consent', 'github', 'local-password', 'magic-link'.
+   * 'trivial-consent', 'github', 'google', 'local-password', 'magic-link'.
    *
    * Multi-method is supported (Phase 2 shipped) — list any combination
    * and the AS exposes them all simultaneously via the LoginChooser
@@ -667,7 +670,7 @@ const envSchema = z.object({
    * allowlist contents — operators cannot lock themselves out.
    *
    * A startup warning fires when this is `false` AND the AS binds to a
-   * non-loopback host AND a social method (github / magic-link) is
+   * non-loopback host AND a social method (github / google / magic-link) is
    * configured — naming the open-sign-in risk.
    */
   DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED: envBool(false),
@@ -946,7 +949,10 @@ const envSchema = z.object({
    * grace-period error payloads. Defaults to the web console's billing tab.
    */
   DOLLHOUSE_BILLING_PORTAL_URL: z.string().trim().min(1).default('/ui?tab=billing'),
-});
+}).refine(
+  value => Boolean(value.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID) === Boolean(value.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET),
+  { message: 'Set DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET together.' },
+);
 
 /**
  * Validated environment variables

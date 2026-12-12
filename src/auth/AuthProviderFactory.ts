@@ -13,7 +13,7 @@
  *      providers, local is the no-OAuth dev shortcut.
  *   2. Inner: a list of IAuthMethod implementations the embedded AS
  *      exposes — any combination of trivial-consent, local-account,
- *      magic-link, github (Phase 2 multi-method shipped).
+ *      magic-link, github, google.
  *
  * Provider selection:
  *   DOLLHOUSE_AUTH_PROVIDER=local     → LocalDevAuthProvider (dev-only JWT issuer)
@@ -24,7 +24,7 @@
  */
 
 import { visitSequentially } from '../utils/visitSequentially.js';
-import type { SignupActivation } from './embedded-as/signupIntentStore.js';
+import { isSignupProvider, type SignupActivation } from './embedded-as/signupIntentStore.js';
 import * as path from 'node:path';
 import os from 'node:os';
 import { logger } from '../utils/logger.js';
@@ -326,7 +326,7 @@ function assertTrivialConsentSafe(
     throw new Error(
       `trivial-consent auth method refuses to start with non-loopback bind ` +
       `'${bindHost}'. Set DOLLHOUSE_AUTH_METHODS to a real method ` +
-      `(github, local-password, magic-link) or bind to localhost / 127.0.0.0/8 / ::1.`,
+      `(github, google, local-password, magic-link) or bind to localhost / 127.0.0.0/8 / ::1.`,
     );
   }
   if (!publicBaseUrl) return;
@@ -366,13 +366,13 @@ function warnAllowlistDisabledForSocial(
   envBindHost: string,
   isLoopbackHost: IsLoopbackHostFn,
 ): void {
-  const hasSocialMethod = methods.includes('github') || methods.includes('magic-link');
-  if (!hasSocialMethod) return;
+  const socialMethods = methods.filter(isSignupProvider);
+  if (socialMethods.length === 0) return;
   const bindHost = readEffectiveBindHost(envBindHost);
   if (isLoopbackHost(bindHost)) return;
   logger.warn(
     '[AuthProviderFactory] Sign-in allowlist is disabled (DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED=false). ' +
-    `With ${methods.filter(m => m === 'github' || m === 'magic-link').join('/')} configured on a non-loopback ` +
+    `With ${socialMethods.join('/')} configured on a non-loopback ` +
     `bind '${bindHost}', anyone who completes the auth method's identity check can sign in. ` +
     'Set DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED=true to gate sign-in by allowlist (bootstrap admin always passes).',
   );
@@ -467,6 +467,27 @@ async function buildAuthMethod(
   const { env } = await import('../config/env.js');
 
   switch (id) {
+    case 'google': {
+      const clientId = env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID;
+      const clientSecret = env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET;
+      if (!clientId || !clientSecret) {
+        throw new Error(
+          'Google sign-in requires DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET. ' +
+          'Set both or remove "google" from DOLLHOUSE_AUTH_METHODS.',
+        );
+      }
+      if (!config.rateLimitStore) throw new Error('Google sign-in requires AuthConfig.rateLimitStore.');
+      const { OidcSocialMethod } = await import('./embedded-as/methods/OidcSocialMethod.js');
+      const { GOOGLE_OIDC } = await import('./embedded-as/methods/googleOidc.js');
+      return new OidcSocialMethod(GOOGLE_OIDC, {
+        clientId, clientSecret, baseUrl, storage,
+        rateLimitStore: config.rateLimitStore,
+        allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
+        signInAllowlistAuthority: config.signInAllowlistAuthority,
+        selfSignupEnabled: config.selfSignupEnabled,
+      });
+    }
+
     case 'github': {
       const { GithubSocialMethod } = await import('./embedded-as/methods/GithubSocialMethod.js');
       // Cycle-17: prefer DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/SECRET

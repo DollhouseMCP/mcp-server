@@ -296,6 +296,8 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       const magicOnlyCsp = magicOnlyRes.headers.get('content-security-policy')!;
       expect(magicOnlyCsp).toContain("form-action 'self';");
       expect(magicOnlyCsp).not.toContain('https://github.com');
+      expect(magicOnlyCsp).not.toContain('https://accounts.google.com');
+      expect(githubRes.headers.get('content-security-policy')).not.toContain('https://accounts.google.com');
     });
 
     it('re-renders /signup inline on HTML form POST without ToS consent instead of navigating to a dead-end page', async () => {
@@ -393,7 +395,7 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       expect(html).not.toMatch(/value="magic-link"[^>]*formnovalidate/);
     });
 
-    it('P1-2 + P2-1: inline script uses form.noValidate + submit listener + reportValidity; aria-describedby absent on clean GET, present on tos_consent_required re-render', async () => {
+    it('P1-2 + P2-1: external script uses form.noValidate + submit listener + reportValidity; aria-describedby absent on clean GET, present on tos_consent_required re-render', async () => {
       const storage = new InMemoryAuthStorageLayer();
       const rateLimitStore = new InMemoryRateLimitStore();
       const turnstileVerifier: ITurnstileVerifier = {
@@ -421,10 +423,16 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       const getRes = await sendExpressRequest(app, '/signup');
       expect(getRes.status).toBe(200);
       const getHtml = await getRes.text();
-      expect(getHtml).toContain('form.noValidate = true');
-      expect(getHtml).toContain("form.addEventListener('submit'");
-      expect(getHtml).toContain('email.reportValidity()');
-      expect(getHtml).not.toContain("bs[i].addEventListener('click'");
+      expect(getHtml).toMatch(/<script nonce="[A-Za-z0-9_-]+" src="\/signup\/form.js" defer><\/script>/);
+      expect(getHtml).not.toMatch(/<script[^>]*>[^<]+/);
+      const script = await sendExpressRequest(app, '/signup/form.js');
+      expect(script.status).toBe(200);
+      expect(script.headers.get('content-type')).toContain('javascript');
+      const scriptText = await script.text();
+      expect(scriptText).toContain('form.noValidate = true');
+      expect(scriptText).toContain("form.addEventListener('submit'");
+      expect(scriptText).toContain('email.reportValidity()');
+      expect(scriptText).not.toContain("bs[i].addEventListener('click'");
       // aria-describedby must be absent on clean render (P2-1).
       expect(getHtml).not.toMatch(/id="tos-checkbox"[^>]*aria-describedby/);
 

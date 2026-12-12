@@ -5,7 +5,13 @@ import type { IAuthStorageLayer } from './storage/IAuthStorageLayer.js';
 
 export const SIGNUP_INTENT_COOKIE_NAME = 'dh_signup_intent';
 
-export type SignupIntentProvider = 'github' | 'magic-link';
+const VALID_SIGNUP_PROVIDERS = ['github', 'google', 'magic-link'] as const;
+export type SignupIntentProvider = typeof VALID_SIGNUP_PROVIDERS[number];
+
+export function isSignupProvider(value: unknown): value is SignupIntentProvider {
+  return VALID_SIGNUP_PROVIDERS.some(provider => provider === value);
+}
+
 export interface SignupIntentParams {
   readonly plan?: Tier;
   readonly interval?: 'month' | 'year';
@@ -179,7 +185,7 @@ export async function getClaimedSignupIntentSubject(
 }
 
 /**
- * Verify that an auth callback (GitHub OAuth or Magic-Link POST) belongs to a
+ * Verify that an auth callback (social callback or magic-link POST) belongs to a
  * live, browser-bound signup intent exclusively claimed by this interaction
  * for the expected provider (and email when applicable).
  */
@@ -256,7 +262,7 @@ export async function consumeSignupIntentByHash(
 function parseStoredSignupIntent(value: unknown): StoredSignupIntent | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
-  if (record.provider !== 'github' && record.provider !== 'magic-link') return null;
+  if (!isSignupProvider(record.provider)) return null;
   if (typeof record.tosAcceptedAt !== 'string' || Number.isNaN(Date.parse(record.tosAcceptedAt))) return null;
   if (typeof record.createdAt !== 'number' || typeof record.expiresAt !== 'number') return null;
   if (record.email !== undefined && typeof record.email !== 'string') return null;

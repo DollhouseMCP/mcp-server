@@ -27,6 +27,7 @@ export const OAUTH_STATE_MODELS: readonly string[] = [
   'Interaction',
   'InteractionCsrf',
   'InteractionMethodChoice',
+  'SocialOidcState',
   'AdminStepUpPending',
   'AdminStepUpClaims',
   'AdminTotpRouteCsrf',

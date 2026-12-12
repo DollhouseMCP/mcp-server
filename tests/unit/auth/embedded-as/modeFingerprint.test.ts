@@ -283,6 +283,7 @@ describe('OAUTH_STATE_MODELS', () => {
       'RefreshToken',
       'AuthorizationCode',
       'Interaction',
+      'SocialOidcState',
       'ReplayDetection',
     ]));
     expect(OAUTH_STATE_MODELS).not.toContain(FINGERPRINT_MODEL);

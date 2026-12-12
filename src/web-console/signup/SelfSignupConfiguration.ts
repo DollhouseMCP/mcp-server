@@ -1,7 +1,7 @@
 import type { Env } from '../../config/env.js';
 import { MODULES, type Module, type Tier } from '../../billing/model.js';
 
-import type { SignupIntentProvider } from '../../auth/embedded-as/signupIntentStore.js';
+import { isSignupProvider, type SignupIntentProvider } from '../../auth/embedded-as/signupIntentStore.js';
 
 export type SelfSignupProvider = SignupIntentProvider;
 
@@ -57,7 +57,6 @@ export interface SelfSignupConfiguration {
 }
 
 const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-const VALID_SIGNUP_PROVIDERS: ReadonlySet<string> = new Set<SelfSignupProvider>(['github', 'magic-link']);
 
 export const DEFAULT_SELF_SIGNUP_TRIAL_DAYS = 30;
 export const DEFAULT_SELF_SIGNUP_TOS_URL = 'https://dollhousemcp.com/terms/';
@@ -96,12 +95,10 @@ export function resolveSelfSignupConfiguration(
   }
 
   const configuredMethods = source.DOLLHOUSE_AUTH_METHODS ?? [];
-  const providers = configuredMethods.filter(
-    (method): method is SelfSignupProvider => VALID_SIGNUP_PROVIDERS.has(method),
-  );
+  const providers = configuredMethods.filter(isSignupProvider);
   if (providers.length === 0) {
     throw new Error(
-      'DOLLHOUSE_SELF_SIGNUP_ENABLED=true requires at least one of "github" or "magic-link" in DOLLHOUSE_AUTH_METHODS.',
+      'DOLLHOUSE_SELF_SIGNUP_ENABLED=true requires at least one of "github", "google" or "magic-link" in DOLLHOUSE_AUTH_METHODS.',
     );
   }
 
