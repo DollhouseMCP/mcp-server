@@ -7,6 +7,38 @@ import { applyFieldSelection } from '../../../../src/handlers/mcp-aql/FieldSelec
 
 afterEach(() => jest.restoreAllMocks());
 
+describe('search_elements field lengths', () => {
+  const prefix = 'background '.repeat(300);
+  const getElements = async () => ({
+    items: [
+      { metadata: { name: 'baseline' }, content: prefix },
+      { metadata: { name: 'notes', description: prefix + 'Needle' }, content: prefix + '\uFF2Eeedle' },
+      { metadata: { name: 'needle' }, content: prefix },
+    ],
+    complete: true,
+    failures: [],
+  });
+  const handler = new SearchHandler({ elementCRUD: { getElements } } as unknown as HandlerRegistry);
+  const search = (query: string) => handler.dispatch('search', {
+    operation: 'search_elements', params: { element_type: 'memory', query },
+  });
+
+  it.each(['needle', 'missing-needle'])('finds "%s" by name and beyond character 1000 in stored fields', async query => {
+    await expect(search(query)).resolves.toMatchObject({
+      complete: true,
+      failures: [],
+      items: [
+        { name: 'needle', matchedIn: ['name'] },
+        { name: 'notes', matchedIn: ['description', 'content'] },
+      ],
+    });
+  });
+
+  it('still rejects a query that expands past 1000 characters during Unicode normalization', async () => {
+    await expect(search('™'.repeat(501))).rejects.toThrow('Search term exceeds maximum length of 1000 characters');
+  });
+});
+
 describe('search failure disclosure', () => {
   it.each(['Memory caller namespace binding mismatch', 'Memory operation context changed'])(
     'propagates %s instead of reporting a partial search', async message => {
