@@ -70,6 +70,48 @@ describe('first-run Connect checklist and safe client hints', () => {
     get.mockResolvedValueOnce({ status: 200, body: fresh }); (root().querySelector('#connect-refresh') as HTMLButtonElement).click(); await tick();
     expect(root().querySelector('.connect-verified')).toBeNull();
   });
+  it.each([
+    ['cursor', ' Cursor-VSCode '],
+    ['antigravity', 'Google Antigravity'],
+    ['claude', 'Claude Desktop'],
+    ['codex', 'codex_cli_rs'],
+  ])('only accepts active aliases for %s', (client, name) => {
+    expect(onboarding.hasSelectedLiveSession([session(name)], client)).toBe(true);
+    expect(onboarding.hasSelectedLiveSession([{ ...session(name), status: 'closed' }], client)).toBe(false);
+    expect(onboarding.hasSelectedLiveSession([session(name + '-other')], client)).toBe(false);
+  });
+
+  it('V08 antigravity-reconnect clears stale verification on error until a fresh match', async () => {
+    jest.useFakeTimers();
+    dom.reconfigure({ url: 'https://console.example.test/ui?client=antigravity' });
+    const history = { ...fresh.connect, first_run: false };
+    const connected = { status: 200, body: { connect: history, sessions: [session('google-antigravity')] } };
+    get.mockResolvedValueOnce(connected)
+      .mockResolvedValueOnce({ status: 503 })
+      .mockResolvedValueOnce({ status: 200, body: { connect: history, sessions: [] } })
+      .mockResolvedValueOnce(connected);
+    await ui.init(root());
+    // Returning users refresh manually. Only the first-run checklist polls.
+    const refresh = async () => {
+      root().querySelector<HTMLButtonElement>('#connect-refresh')!.click();
+      await jest.advanceTimersByTimeAsync(0);
+    };
+    const apps = root().querySelector('#connect-session-state')!;
+    const badge = root().querySelector('[data-connect-verified]')!;
+    expect(root().querySelector('[data-connect-checklist]')).toHaveProperty('hidden', true);
+    expect(apps.textContent).toContain('google-antigravity');
+    expect(badge.classList.contains('connect-verified')).toBe(true);
+    await refresh();
+    expect(apps.textContent).toContain('Could not check connected apps');
+    expect(badge.classList.contains('connect-verified')).toBe(false);
+    await refresh();
+    expect(apps.textContent).toContain('No connected apps yet');
+    expect(badge.classList.contains('connect-verified')).toBe(false);
+    await refresh();
+    expect(apps.textContent).toContain('google-antigravity');
+    expect(badge.classList.contains('connect-verified')).toBe(true);
+  });
+
   it('auto-verifies while visible, pauses off-tab and clears polling on dispose', async () => {
     jest.useFakeTimers(); await ui.init(root()); get.mockClear();
     get.mockResolvedValue({ status: 200, body: { ...fresh, sessions: [session('claude-code')] } });

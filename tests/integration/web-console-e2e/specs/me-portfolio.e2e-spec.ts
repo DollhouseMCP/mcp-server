@@ -167,6 +167,9 @@ describe('/me/portfolio element authoring (write routes enabled)', () => {
     expect(read.status).toBe(200);
     expect(read.body.name).toBe(NAME);
     expect(read.etag).toBe(created.etag);
+    const otherRead = await world.clients.userB.get(`${base}/${NAME}`);
+    expect(otherRead.status).toBe(404);
+    expect(otherRead.body.code).toBe('portfolio_element_not_found');
 
     // validate + render (side-effect-free authoring helpers)
     const validate = await world.clients.userA.post(`${base}/${NAME}/validate`, { body: {} });
