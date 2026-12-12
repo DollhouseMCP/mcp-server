@@ -11,6 +11,8 @@
  * 6. MEDIUM: Unicode normalization to prevent homograph attacks
  */
 
+import DOMPurify from 'dompurify';
+import { JSDOM } from 'jsdom';
 import { BaseElement, normalizeVersion } from '../BaseElement.js';
 import { IElement, IElementMetadata, ElementValidationResult } from '../../types/elements/index.js';
 import { ElementType } from '../../portfolio/types.js';
@@ -27,6 +29,8 @@ import { SecurityMonitor } from '../../security/securityMonitor.js';
 import * as path from 'node:path';
 import { MetadataService } from '../../services/MetadataService.js';
 
+const VARIABLE_PATTERN = /\{\{\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\}\}/g;
+
 // Markdown can embed active HTML. Encode scriptable tags and tags with
 // attributes while preserving ordinary comparisons such as A<B>C&D.
 const ACTIVE_MARKUP = /<[a-z][\w-]*[\s/]|<\/?(?:script|style|iframe|object|embed)\b/i;
@@ -37,6 +41,45 @@ function escapeHtml(value: string): string {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
+}
+
+// JSDOM types expose only the base node location, omitting attribute spans.
+interface ElementLocation {
+  attrs?: Record<string, { startOffset: number; endOffset: number }>;
+}
+
+function isQuotedAttribute(source: string, location: ElementLocation | null | undefined, name: string): boolean {
+  const range = location?.attrs?.[name];
+  if (!range) return false;
+  const attribute = source.slice(range.startOffset, range.endOffset);
+  const value = attribute.slice(attribute.indexOf('=') + 1).trimStart();
+  return value.startsWith('"') || value.startsWith("'");
+}
+
+/**
+ * Parse only the size-bounded author source, without executing scripts. Text
+ * escaping cannot protect unquoted attributes or block an executable URL.
+ * Check the complete decoded value, including literal prefixes and other tokens.
+ */
+function validateHtmlAttributes(source: string, values: ReadonlyMap<string, string>): void {
+  if (!source.includes('<') || values.size === 0) return;
+  const dom = new JSDOM(source, { includeNodeLocations: true });
+  try {
+    const policy = DOMPurify(dom.window);
+    for (const element of dom.window.document.querySelectorAll('*')) {
+      for (const { name, value } of element.attributes) {
+        if (!name.includes('{{') && !value.includes('{{')) continue;
+        const location = dom.nodeLocation(element) as ElementLocation | undefined;
+        const complete = value.replaceAll(VARIABLE_PATTERN, (_, key: string) => values.get(key) ?? '');
+        if (name.includes('{{') || !isQuotedAttribute(source, location, name) ||
+            !policy.isValidAttribute(element.localName, name, complete)) {
+          throw ErrorHandler.createError('Unsafe HTML attribute substitution', ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_INPUT);
+        }
+      }
+    }
+  } finally {
+    dom.window.close();
+  }
 }
 
 interface Substitution {
@@ -411,11 +454,8 @@ export class Template extends BaseElement implements IElement {
 
     // Extract all variable tokens from the template
     // FIX: Use \w shorthand instead of [a-zA-Z0-9_] (SonarCloud S6353)
-    const variablePattern = /\{\{\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\}\}/g;
     const tokens: TemplateToken[] = [];
-    let match;
-
-    while ((match = variablePattern.exec(compileContent)) !== null) {
+    for (const match of compileContent.matchAll(VARIABLE_PATTERN)) {
       tokens.push({
         token: match[0],
         variable: match[1],
@@ -499,6 +539,7 @@ export class Template extends BaseElement implements IElement {
     const format = this.metadata.output_format?.toLowerCase();
     const html = format === 'html' || this.getSections().isSectionMode;
     const substitutions: Substitution[] = [];
+    const attributeValues = new Map<string, string>();
     let rendered = '';
     let offset = 0;
 
@@ -507,12 +548,21 @@ export class Template extends BaseElement implements IElement {
       const start = rendered.length;
       const formatted = this.formatValue(this.resolveVariable(variable, variables));
       // HTML encoding comes after validation and formatting, including JSON quotes.
-      rendered += html ? escapeHtml(formatted) : formatted;
-      substitutions.push({ start, end: rendered.length });
+      if (html) {
+        attributeValues.set(variable, formatted);
+        rendered += escapeHtml(formatted);
+      } else {
+        rendered += formatted;
+        substitutions.push({ start, end: rendered.length });
+      }
       offset = position + token.length;
     }
     rendered += compiled.content.slice(offset);
-    return !html && format === 'markdown' ? escapeMarkdownMarkup(rendered, substitutions) : rendered;
+    if (html) {
+      validateHtmlAttributes(compiled.content, attributeValues);
+      return rendered;
+    }
+    return format === 'markdown' ? escapeMarkdownMarkup(rendered, substitutions) : rendered;
   }
 
   /**

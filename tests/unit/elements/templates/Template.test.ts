@@ -355,6 +355,25 @@ describe('Template', () => {
         expect(await template.render(values(note))).toBe(`<p>${Array(5).fill(escaped).join(' / ')}</p>`);
       });
 
+      it.each([
+        ['<a href="{{note}}">Open</a>', 'javascript:alert(1)'],
+        ['<a href="java{{note}}">Open</a>', 'script:alert(1)'],
+        ['<img alt={{note}} src=x>', 'x onerror=alert(1)'],
+        ['<img {{note}} src=x>', 'onerror=alert(1)'],
+        ['<button onclick="{{note}}">Open</button>', 'alert(1)']
+      ])('rejects unsafe HTML attribute substitutions in %s', async (content, note) => {
+        const template = new Template({ name: 'Attributes', variables, output_format: 'html' }, content, metadataService);
+        await expect(template.render({ note })).rejects.toThrow('Unsafe HTML attribute substitution');
+      });
+
+      it('checks section attributes and preserves safe links and quoted prose', async () => {
+        const template = new Template({ name: 'Page', variables },
+          '<template><a href="{{note}}" title="{{data.title}}">Open</a></template>', metadataService);
+        await expect(template.render({ note: 'java\tscript:alert(1)' })).rejects.toThrow('Unsafe HTML attribute substitution');
+        const result = await template.render({ note: 'https://example.com/?a=1&b=2', data: { title: 'A "quote"' } });
+        expect(result).toBe('<a href="https://example.com/?a=1&amp;b=2" title="A &quot;quote&quot;">Open</a>');
+      });
+
       it('escapes whole objects including JSON quotes in HTML', async () => {
         const template = new Template({ name: 'JSON', variables, output_format: 'html' }, '{{data}}', metadataService);
         expect(await template.render({ data: { note: '<img>' } })).toBe('{\n  &quot;note&quot;: &quot;&lt;img&gt;&quot;\n}');
