@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
+import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { eq, inArray, sql } from 'drizzle-orm';
 import { withSystemContext } from '../../../src/database/admin.js';
 import { withUserContext } from '../../../src/database/rls.js';
@@ -10,6 +10,9 @@ import { PostgresBilling, PromoService, UserScopedPostgresBillingReader, generat
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { createPostgresSelfSignupBillingProvisioner } from '../../../src/web-console/signup/SelfSignupBillingProvisioner.js';
 import { catalogDigest, type PlanCatalog } from '../../../src/billing/model.js';
+import { BillingService } from '../../../src/billing/BillingService.js';
+import { PostgresBillingConsoleStore } from '../../../src/billing/BillingStore.js';
+import { StripeClient, type StripeFetchFn } from '../../../src/billing/StripeClient.js';
 import { EntitlementReader } from '../../../src/billing/EntitlementReader.js';
 import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../src/billing/BillingConfig.js';
 import { EntitlementEnforcer } from '../../../src/billing/EntitlementEnforcer.js';
@@ -39,6 +42,15 @@ let available = false;
 const ownedUsers: string[] = []; const ownedOrgs: string[] = []; const ownedPromos: string[] = []; const ownedCustomers: string[] = []; const ownedEvents: string[] = [];
 const admin = () => getTestAdminDb();
 const service = () => new PostgresBilling(admin(), catalog);
+function billingConsole(at: Date, fetchFn = jest.fn<StripeFetchFn>()) {
+  return new BillingService({
+    store: new PostgresBillingConsoleStore(admin(), catalog, { consume: async () => true }),
+    stripe: new StripeClient({ secretKey: randomUUID(), fetchFn }),
+    priceCatalog: { entries: [{ stripePriceId: 'price_bundle', tier: 'pro', interval: 'month', modules: ['dollhouse', 'gateway'] }] },
+    publicBaseUrl: 'https://console.example.test',
+    now: () => at,
+  });
+}
 const compAuditWriter = () => new PostgresAdminAuditWriter(admin(), { resolve: async () => auditKeyMaterial });
 const compAuditContext = (actorUserId: string): AdminCompAuditContext => ({
   actorUserId,
@@ -306,14 +318,37 @@ describe('self-signup reverse trial presentation (#3406)', () => {
     if (!available) return; const u = await user();
     await provisioner().provisionInitialEntitlement({ userId: u });
     expect((await service().reconcile({ userId: u }, at(1))).modules[1].sourceType).toBe('trial');
-    await customer(u);
+    const consoleAuthentication = { userId: u };
+    const stripeCustomerId = `cus_${randomUUID().replaceAll('-', '')}`;
+    ownedCustomers.push(stripeCustomerId);
+    const fetchFn = jest.fn<StripeFetchFn>()
+      .mockResolvedValueOnce(Response.json({ id: stripeCustomerId }))
+      .mockResolvedValueOnce(Response.json({ id: 'cs_trial_upgrade', url: 'https://checkout.stripe.com/c/pay/cs_trial_upgrade' }));
+    const billing = billingConsole(at(2), fetchFn);
+    await expect(billing.getBilling({ consoleAuthentication })).resolves.toMatchObject({
+      status: 200, body: { trial: { active: true, endsAt: at(14).toISOString() }, checkoutAvailable: true, subscriptionStatus: null },
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
+    const checkout = { consoleAuthentication, body: { plan: 'pro', interval: 'month', modules: ['dollhouse', 'gateway'] } };
+    await expect(billing.createCheckout(checkout)).resolves.toMatchObject({ status: 200, body: { sessionId: 'cs_trial_upgrade' } });
+    const form = new URLSearchParams(String(fetchFn.mock.calls[1][1]?.body));
+    expect(form.get('customer')).toBe(stripeCustomerId);
+    expect(form.get('mode')).toBe('subscription');
+    expect(form.has('subscription_data[trial_end]')).toBe(false);
+    expect(form.has('subscription_data[trial_period_days]')).toBe(false);
+
     await syncSubscription(admin(), { userId: u }, {
-      subscription: { stripeSubscriptionId: `sub_${randomUUID()}`, tier: 'pro', billingInterval: 'month', status: 'active', seatQuantity: 1, currency: 'usd', currentPeriodStart: now, currentPeriodEnd: at(30) },
+      subscription: { stripeSubscriptionId: `sub_${randomUUID()}`, tier: 'pro', billingInterval: 'month', status: 'active', seatQuantity: 1, currency: 'usd', currentPeriodStart: at(2), currentPeriodEnd: at(30) },
       items: (['dollhouse', 'gateway'] as const).map(module => ({ module, stripeItemId: 'si_bundle', stripePriceId: 'price_bundle' })), fetchedAt: at(2),
     });
     const mid = await service().reconcile({ userId: u }, at(2));
     expect(mid.modules[0]).toMatchObject({ status: 'active', sourceType: 'subscription' });
     expect(mid.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription' });
+    await expect(billing.getBilling({ consoleAuthentication })).resolves.toMatchObject({
+      status: 200, body: { trial: { active: false, endsAt: null }, subscriptionStatus: 'active' },
+    });
+    await expect(billing.createCheckout(checkout)).resolves.toMatchObject({ status: 409 });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
     const afterTrial = await service().reconcile({ userId: u }, at(20));
     expect(afterTrial.effectiveTier).toBe('pro');
     expect(afterTrial.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription' });
@@ -322,6 +357,11 @@ describe('self-signup reverse trial presentation (#3406)', () => {
     if (!available) return; const u = await user();
     await provisioner().provisionInitialEntitlement({ userId: u });
     await service().reconcile({ userId: u }, at(1));
+    const fetchFn = jest.fn<StripeFetchFn>();
+    await expect(billingConsole(at(14), fetchFn).getBilling({ consoleAuthentication: { userId: u } })).resolves.toMatchObject({
+      status: 200, body: { effectiveTier: 'free', trial: { active: false, endsAt: null }, subscriptionStatus: null, portalAvailable: false },
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
     const expired = await service().reconcile({ userId: u }, at(15));
     expect(expired.effectiveTier).toBe('free');
     expect(expired.modules.map(m => [m.status, m.sourceType, m.graceUntil])).toEqual([
@@ -486,11 +526,50 @@ describe('idempotent reconciliation, invalidation and source sync', () => {
     expect(dunning.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
     expect(await inactiveSince()).toBeNull();
 
+    const consoleAuthentication = { userId: u };
+    await expect(billingConsole(at(1)).getBilling({ consoleAuthentication })).resolves.toMatchObject({
+      status: 200, body: { effectiveTier: 'pro', subscriptionStatus: 'past_due', portalAvailable: true },
+    });
+    const reader = new EntitlementReader(new UserScopedPostgresBillingReader(getTestDb(), catalog), () => at(1));
+    expect((await reader.read({ userId: u })).paidModules).toEqual(['dollhouse', 'gateway']);
+
     expect(await status('active', 2)).toBe('applied');
     const recovered = await service().reconcile({ userId: u }, at(2));
+    await expect(billingConsole(at(2)).getBilling({ consoleAuthentication })).resolves.toMatchObject({
+      status: 200, body: { effectiveTier: 'pro', subscriptionStatus: 'active' },
+    });
     expect(recovered.effectiveTier).toBe('pro');
     expect(recovered.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
     expect(await inactiveSince()).toBeNull();
+  });
+  it('repairs a legacy dunning timestamp even when Stripe repeats the same snapshot', async () => {
+    if (!available) return;
+    const userId = await user();
+    const { input } = await subscription(userId);
+    const subscriptionRow = eq(b.subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId);
+    const replay = (ms: number) => syncSubscription(admin(), { userId }, {
+      ...input, subscription: { ...input.subscription, status: 'past_due' }, fetchedAt: new Date(now.getTime() + ms),
+    });
+    await replay(1);
+    await admin().update(b.subscriptions).set({ inactiveSince: prior }).where(subscriptionRow);
+    expect(await replay(2)).toBe('applied');
+    const [row] = await admin().select().from(b.subscriptions).where(subscriptionRow);
+    expect(row.inactiveSince).toBeNull();
+    expect(await replay(3)).toBe('unchanged');
+  });
+  it.each(['paused', 'incomplete'] as const)('does not start paid grace when a past_due subscription becomes %s', async status => {
+    if (!available) return;
+    const userId = await user();
+    const { input } = await subscription(userId);
+    await syncSubscription(admin(), { userId }, {
+      ...input, subscription: { ...input.subscription, status: 'past_due' }, fetchedAt: new Date(now.getTime() + 1),
+    });
+    const fetchedAt = new Date(now.getTime() + 2);
+    await syncSubscription(admin(), { userId }, { ...input, subscription: { ...input.subscription, status }, fetchedAt });
+    const [row] = await admin().select().from(b.subscriptions).where(eq(b.subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId));
+    expect(row.inactiveSince).toBeNull();
+    const snapshot = await service().reconcile({ userId }, fetchedAt);
+    expect(snapshot.modules[1]).toMatchObject({ status: 'inactive', graceUntil: null });
   });
   it('reconciles a past_due subscriber whose snapshot was persisted under the previous policy (old digest, read-only grace)', async () => {
     if (!available) return; const u = await user(); const { input } = await subscription(u);
@@ -529,8 +608,14 @@ describe('idempotent reconciliation, invalidation and source sync', () => {
     const grace = await service().reconcile({ userId: u }, at(1000));
     expect(grace.effectiveTier).toBe('free');
     expect(grace.modules[1]).toMatchObject({ status: 'grace', graceUntil: new Date(at(1000).getTime() + 30 * 86_400_000) });
-    // Grace is read/export only and expires 30 days after the transition, not after the first failed payment.
-    expect((await service().reconcile({ userId: u }, new Date(at(1000).getTime() + 31 * 86_400_000))).modules[1].status).toBe('expired');
+    expect(await sync(terminal, 2000)).toBe('unchanged');
+    await expect(billingConsole(at(2000)).getBilling({ consoleAuthentication: { userId: u } })).resolves.toMatchObject({
+      status: 200, body: { effectiveTier: 'free', subscriptionStatus: null },
+    });
+    const end = 1000 + 30 * 86_400_000;
+    const reader = new EntitlementReader(new UserScopedPostgresBillingReader(getTestDb(), catalog), () => at(end - 1));
+    await expect(reader.read({ userId: u })).resolves.toMatchObject({ paidModules: [], readExportModules: ['dollhouse', 'gateway'] });
+    expect((await service().reconcile({ userId: u }, at(end))).modules[1].status).toBe('expired');
   });
   it('re-anchors grace at the real cancellation for a row an older build stamped when it entered past_due', async () => {
     if (!available) return; const u = await user(); const { input } = await subscription(u);

@@ -121,9 +121,14 @@ export class PostgresBilling {
     const promos = await tx.select({ redemption: promoRedemptions, campaignTag: promoCodes.campaignTag }).from(promoRedemptions)
       .innerJoin(promoCodes, eq(promoCodes.id, promoRedemptions.promoCodeId))
       .where(principalWhere(promoRedemptions, p));
-    for (const { redemption: promo, campaignTag } of promos) grants.push({ id: promo.id, tier: promo.grantedTier as Tier, modules: promo.grantedModules as Module[],
-      source: 'promo', activeUntil: promo.grantExpiresAt, revokedAt: promo.revokedAt,
-      ...(campaignTag === REVERSE_TRIAL_CAMPAIGN_TAG ? { reverseTrial: true } : {}) });
+    for (const { redemption: promo, campaignTag } of promos) {
+      const reverseTrial = campaignTag === REVERSE_TRIAL_CAMPAIGN_TAG;
+      grants.push({
+        id: promo.id, tier: promo.grantedTier as Tier, modules: promo.grantedModules as Module[],
+        source: reverseTrial ? 'trial' : 'promo', reverseTrial,
+        activeUntil: promo.grantExpiresAt, revokedAt: promo.revokedAt,
+      });
+    }
     const comps = await tx.select().from(adminComps).where(principalWhere(adminComps, p));
     for (const comp of comps) grants.push({ id: comp.id, tier: comp.tier as Tier, modules: comp.modules as Module[],
       source: 'admin_comp', activeUntil: comp.expiresAt, revokedAt: comp.revokedAt });

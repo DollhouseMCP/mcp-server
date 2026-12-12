@@ -575,7 +575,7 @@ describe('web-console entitlementEnforcement middleware', () => {
     const paidHookGrant = { modules: ['dollhouse'] } as const;
     it.each<{ plan: string; grants: Grant[]; state: string }>([
       { plan: 'Free Hosted', grants: [], state: 'active' },
-      { plan: 'Pro trial', grants: [makeGrant({ ...paidHookGrant, source: 'promo', reverseTrial: true })], state: 'trialing' },
+      { plan: 'Pro trial', grants: [makeGrant({ ...paidHookGrant, source: 'trial', reverseTrial: true })], state: 'trialing' },
       { plan: 'paid Pro', grants: [makeGrant(paidHookGrant)], state: 'active' },
       { plan: 'Team', grants: [makeGrant({ ...paidHookGrant, tier: 'team' })], state: 'active' },
       { plan: 'Business', grants: [makeGrant({ ...paidHookGrant, tier: 'business' })], state: 'active' },

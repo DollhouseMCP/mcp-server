@@ -3,8 +3,8 @@
  * live quota usage, AI supervision over-limit policy, promo redemption,
  * self-serve portfolio export, and confirmed account deletion.
  *
- * Strictly CSP-clean (no inline scripts/handlers/styles) and XSS-safe via
- * escapeHtml. All billing payloads follow the shared /api/v1/me/billing*
+ * Keep API values out of HTML templates. Use text nodes and DOM properties
+ * for account data. All billing payloads follow the shared /api/v1/me/billing*
  * contract.
  */
 
@@ -108,6 +108,7 @@ const PLAN_CATALOG = Object.freeze({
   },
 });
 
+const PORTAL_BUTTONS = '#billing-portal-btn, #billing-past-due-portal-btn';
 const DAY_ONE_CHECKOUT_PLANS = Object.freeze(['pro']);
 const PAID_CHECKOUT_PLAN_IDS = Object.freeze(['pro', 'team', 'business']);
 const WAITLIST_PLAN_IDS = Object.freeze(['team', 'business', 'enterprise']);
@@ -389,46 +390,50 @@ function formatTrialCountdown(days, dateText) {
   return `Your trial ends in ${days} ${unit} (${dateText}).`;
 }
 
-function renderTrialBanner(billing, nowMs) {
-  if (!billing?.trial?.active) return '';
-  const days = computeTrialDaysRemaining(billing.trial.endsAt, nowMs);
-  const dateText = formatDate(billing.trial.endsAt);
-  const countdown = formatTrialCountdown(days, dateText);
-  return `
-    <div class="billing-banner billing-banner--trial" id="billing-trial-banner" role="status">
-      <p><strong>Free trial active:</strong> ${escapeHtml(countdown)} Upgrade anytime to keep your features, or export your portfolio anytime.</p>
-    </div>`;
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
 }
 
-function renderActivePromoBanner(billing) {
-  const promoModules = normalizeModules(billing?.modules).filter(
-    mod => mod.sourceType === 'promo' && mod.status === 'active',
-  );
-  if (promoModules.length === 0) return '';
-  const summary = promoModules.map(mod => {
+function billingBanner(kind, heading, message, role = 'status') {
+  const banner = element('div', `billing-banner billing-banner--${kind}`);
+  banner.id = `billing-${kind}-banner`;
+  banner.setAttribute('role', role);
+  const paragraph = document.createElement('p');
+  if (heading) paragraph.append(element('strong', '', heading), ' ');
+  paragraph.append(message);
+  banner.append(paragraph);
+  return banner;
+}
+
+function renderTrialBanner(trial, nowMs) {
+  const days = computeTrialDaysRemaining(trial.endsAt, nowMs);
+  const countdown = formatTrialCountdown(days, formatDate(trial.endsAt));
+  return billingBanner('trial', 'Free trial active:', `${countdown} Upgrade anytime to keep your features, or export your portfolio anytime.`);
+}
+
+function promoSummary(modules) {
+  return modules.filter(mod => mod.sourceType === 'promo' && mod.status === 'active').map(mod => {
     const expiry = mod.activeUntil ? ` (valid until ${formatDate(mod.activeUntil)})` : '';
     return `${tierLabel(mod.grantedTier)} on ${mod.name}${expiry}`;
   }).join('; ');
-  return `
-    <div class="billing-banner billing-banner--promo" id="billing-promo-banner" role="status">
-      <p><strong>Active promo grant:</strong> ${escapeHtml(summary)}.</p>
-    </div>`;
 }
 
 function isPastDue(billing) {
   return billing?.subscriptionStatus === 'past_due';
 }
 
-// A failed renewal keeps paid access while Stripe retries the card; ask the user
-// to fix the payment method before the retries run out.
-function renderPastDueBanner(billing) {
-  if (!isPastDue(billing)) return '';
-  const portalAvailable = billing.portalAvailable === true;
-  return `
-    <div class="billing-banner billing-banner--past-due" id="billing-past-due-banner" role="alert">
-      <p><strong>Payment failed:</strong> We could not charge your payment method for your latest renewal. Your plan stays active while we retry, but if the payment is not fixed your subscription will be canceled and your account will become read-only.</p>
-      <button class="btn btn-primary" id="billing-past-due-portal-btn" type="button"${portalAvailable ? '' : ' disabled'}>Update payment method</button>
-    </div>`;
+function renderPastDueBanner() {
+  const banner = billingBanner('past-due', 'Payment failed.',
+    'Stripe is retrying your renewal payment. Your plan stays active during retries. Update your payment method to avoid losing write access.',
+    'alert');
+  const button = element('button', 'btn btn-primary', 'Update payment method');
+  button.id = 'billing-past-due-portal-btn';
+  button.type = 'button';
+  banner.append(button);
+  return banner;
 }
 
 function renderCheckoutBanner(checkoutParam) {
@@ -454,52 +459,37 @@ function resolveAvailableModules(billing) {
   return [...DAY_ONE_AVAILABLE_MODULES];
 }
 
-function renderModuleCards(billing) {
-  const modules = normalizeModules(billing?.modules);
-  const availableModules = resolveAvailableModules(billing);
-  return `
-    <section class="billing-card" aria-labelledby="billing-modules-heading">
-      <div class="billing-card-head">
-        <h3 id="billing-modules-heading">Module Entitlements</h3>
-        <span class="billing-note">Each hosted module tracks its own status and grace window independently.</span>
-      </div>
-      <div class="billing-modules-grid">
-        ${modules.map(mod => {
-          let safeStatus = ['active', 'trialing', 'grace', 'expired', 'inactive'].includes(mod.status)
-            ? mod.status
-            : 'inactive';
-          // Module status stays 'active' during dunning; the badge shows the payment problem.
-          if (safeStatus === 'active' && mod.sourceType === 'subscription' && isPastDue(billing)) {
-            safeStatus = 'past_due';
-          }
-          // Product availability ("available" vs "coming_soon") is strictly separate from
-          // per-account entitlement status ("active", "trialing", "inactive", etc.).
-          const isAvailable = availableModules.includes(mod.id);
-          const availability = isAvailable ? 'available' : 'coming_soon';
-          const cardClasses = [
-            'billing-module-card',
-            !isAvailable ? 'billing-module-card--coming-soon' : '',
-          ].filter(Boolean).join(' ');
-          return `
-            <article class="${cardClasses}" data-billing-module="${escapeHtml(mod.id)}" data-module-availability="${availability}" data-module-status="${escapeHtml(safeStatus)}">
-              <div class="billing-module-head">
-                <h4>${escapeHtml(mod.name)}</h4>
-                <div class="billing-module-badges">
-                  ${isAvailable ? '' : '<span class="billing-availability-badge billing-availability-badge--coming-soon">Coming soon</span>'}
-                  <span class="billing-status-badge billing-status-badge--${safeStatus}">${escapeHtml(statusLabel(safeStatus))}</span>
-                </div>
-              </div>
-              <p class="billing-module-desc">${escapeHtml(mod.description)}</p>
-              <dl class="billing-module-meta">
-                <div><dt>Tier</dt><dd>${escapeHtml(tierLabel(mod.grantedTier))}</dd></div>
-                <div><dt>Source</dt><dd>${escapeHtml(sourceLabel(mod.sourceType))}</dd></div>
-                ${mod.activeUntil ? `<div><dt>Active until</dt><dd>${escapeHtml(formatDate(mod.activeUntil))}</dd></div>` : ''}
-                ${mod.graceUntil ? `<div><dt>Grace until</dt><dd>${escapeHtml(formatDate(mod.graceUntil))}</dd></div>` : ''}
-              </dl>
-            </article>`;
-        }).join('')}
-      </div>
-    </section>`;
+function moduleStatus(mod, billing) {
+  // Only the display badge changes during dunning. The module stays writable.
+  if (mod.status === 'active' && mod.sourceType === 'subscription' && isPastDue(billing)) return 'past_due';
+  return ['active', 'trialing', 'grace', 'expired', 'inactive'].includes(mod.status) ? mod.status : 'inactive';
+}
+
+function moduleDetail(label, value) {
+  const row = document.createElement('div');
+  row.append(element('dt', '', label), element('dd', '', value));
+  return row;
+}
+
+function renderModuleCard(mod, status, available) {
+  const card = element('article', 'billing-module-card');
+  card.dataset.billingModule = mod.id;
+  card.dataset.moduleAvailability = available ? 'available' : 'coming_soon';
+  card.dataset.moduleStatus = status;
+  const head = element('div', 'billing-module-head');
+  const badges = element('div', 'billing-module-badges');
+  if (!available) {
+    card.classList.add('billing-module-card--coming-soon');
+    badges.append(element('span', 'billing-availability-badge billing-availability-badge--coming-soon', 'Coming soon'));
+  }
+  badges.append(element('span', `billing-status-badge billing-status-badge--${status}`, statusLabel(status)));
+  head.append(element('h4', '', mod.name), badges);
+  const meta = element('dl', 'billing-module-meta');
+  meta.append(moduleDetail('Tier', tierLabel(mod.grantedTier)), moduleDetail('Source', sourceLabel(mod.sourceType)));
+  if (mod.activeUntil) meta.append(moduleDetail('Active until', formatDate(mod.activeUntil)));
+  if (mod.graceUntil) meta.append(moduleDetail('Grace until', formatDate(mod.graceUntil)));
+  card.append(head, element('p', 'billing-module-desc', mod.description), meta);
+  return card;
 }
 
 // Free and Pro carry 0 AI Supervision Credits. Showing a "0 / 0" bar for an
@@ -524,7 +514,24 @@ function showOverLimitPolicy(billing) {
   return hasSupervisionCredits(billing) || hasActiveMeteredBudget(billing);
 }
 
-function renderUsageSection(billing) {
+function quotaItem(key, label, value, used, max, note) {
+  const item = element('div', 'billing-quota-item');
+  item.dataset.quota = key;
+  const row = element('div', 'billing-quota-row');
+  row.append(element('span', 'billing-quota-label', label), element('span', 'billing-quota-value', value));
+  item.append(row);
+  if (Number.isFinite(max) && Number.isFinite(used)) {
+    const progress = element('progress', progressClass(used, max));
+    progress.max = max || 1;
+    progress.value = Math.min(used, progress.max);
+    progress.setAttribute('aria-label', `${label} used`);
+    item.append(progress);
+  }
+  if (note) item.append(element('p', 'billing-note', note));
+  return item;
+}
+
+function renderUsage(grid, billing) {
   const limits = billing?.limits || {};
   const usage = billing?.usage || {};
   const maxElements = limits.maxElements == null ? null : Math.max(0, Number(limits.maxElements));
@@ -542,64 +549,19 @@ function renderUsageSection(billing) {
     ? `Period: ${periodStart} – ${periodEnd}`
     : 'Monthly supervision credit allowance';
 
-  return `
-    <section class="billing-card" aria-labelledby="billing-usage-heading">
-      <div class="billing-card-head">
-        <h3 id="billing-usage-heading">Usage &amp; Quotas</h3>
-        <span class="billing-note">Live usage against your current plan limits.</span>
-      </div>
-      <div class="billing-quota-grid">
-        <div class="billing-quota-item" data-quota="storage">
-          <div class="billing-quota-row">
-            <span class="billing-quota-label">Storage</span>
-            <span class="billing-quota-value">${escapeHtml(formatBytes(usedStorage))} / ${escapeHtml(formatBytes(maxStorage))}</span>
-          </div>
-          <progress class="${progressClass(usedStorage, maxStorage)}" value="${Math.min(usedStorage, maxStorage || 1)}" max="${maxStorage || 1}" aria-label="Storage used"></progress>
-        </div>
-        <div class="billing-quota-item" data-quota="elements">
-          <div class="billing-quota-row">
-            <span class="billing-quota-label">Portfolio Elements</span>
-            <span class="billing-quota-value">${usedElements}${maxElements == null ? '' : ` / ${maxElements}`}</span>
-          </div>
-          ${maxElements == null ? '' : `<progress class="${progressClass(usedElements, maxElements)}" value="${Math.min(usedElements, maxElements || 1)}" max="${maxElements || 1}" aria-label="Portfolio elements used"></progress>`}
-        </div>
-        <div class="billing-quota-item" data-quota="sessions">
-          <div class="billing-quota-row">
-            <span class="billing-quota-label">Active Sessions</span>
-            <span class="billing-quota-value">${usedSessions} / ${maxSessions}</span>
-          </div>
-          <progress class="${progressClass(usedSessions, maxSessions)}" value="${Math.min(usedSessions, maxSessions || 1)}" max="${maxSessions || 1}" aria-label="Active sessions used"></progress>
-        </div>
-        <div class="billing-quota-item" data-quota="retention">
-          <div class="billing-quota-row">
-            <span class="billing-quota-label">Audit &amp; Session Retention</span>
-            <span class="billing-quota-value">${retentionDays} ${retentionDays === 1 ? 'day' : 'days'}</span>
-          </div>
-          <p class="billing-note">History retained according to your effective plan tier.</p>
-        </div>
-        ${hasSupervisionCredits(billing) ? `
-        <div class="billing-quota-item" data-quota="supervisionCredits">
-          <div class="billing-quota-row">
-            <span class="billing-quota-label">AI Supervision Credits</span>
-            <span class="billing-quota-value">${usedCredits} / ${maxCredits} credits</span>
-          </div>
-          <progress class="${progressClass(usedCredits, maxCredits)}" value="${Math.min(usedCredits, maxCredits || 1)}" max="${maxCredits || 1}" aria-label="AI supervision credits used"></progress>
-          <p class="billing-note">${escapeHtml(periodText)}</p>
-        </div>
-        ` : ''}
-      </div>
-      <div class="billing-gatekeeper-note" id="billing-gatekeeper-note">
-        <strong>Deterministic Gatekeeper:</strong> Always required, unlimited, and uses <strong>0 credits</strong> regardless of plan or over-limit policy.
-      </div>
-    </section>`;
+  grid.append(
+    quotaItem('storage', 'Storage', `${formatBytes(usedStorage)} / ${formatBytes(maxStorage)}`, usedStorage, maxStorage),
+    quotaItem('elements', 'Portfolio Elements', maxElements == null ? usedElements : `${usedElements} / ${maxElements}`, usedElements, maxElements),
+    quotaItem('sessions', 'Active Sessions', `${usedSessions} / ${maxSessions}`, usedSessions, maxSessions),
+    quotaItem('retention', 'Audit & Session Retention', `${retentionDays} ${retentionDays === 1 ? 'day' : 'days'}`,
+      null, null, 'History retained according to your effective plan tier.'),
+  );
+  if (hasSupervisionCredits(billing)) {
+    grid.append(quotaItem('supervisionCredits', 'AI Supervision Credits', `${usedCredits} / ${maxCredits} credits`, usedCredits, maxCredits, periodText));
+  }
 }
 
 function renderPolicyAndPromo(billing) {
-  const policy = billing?.overLimitPolicy === 'metered_cap' ? 'metered_cap' : 'human_confirm_fallback';
-  const capCents = Math.max(0, Number(billing?.monthlySpendCapCents ?? 0));
-  const capDollars = (capCents / 100).toFixed(2);
-  const currency = String(billing?.currency || 'usd').toUpperCase();
-
   const policyForm = showOverLimitPolicy(billing) ? `
       <form class="billing-card" id="billing-policy-form" aria-labelledby="billing-policy-heading">
         <div class="billing-card-head">
@@ -608,24 +570,24 @@ function renderPolicyAndPromo(billing) {
         <p class="billing-note">Choose what happens if your monthly AI supervision credits run out. Deterministic Gatekeeper checks always remain unlimited (0 credits).</p>
         <div class="billing-policy-options">
           <label class="billing-radio-option">
-            <input type="radio" name="overLimitPolicy" value="human_confirm_fallback"${policy === 'human_confirm_fallback' ? ' checked' : ''}>
+            <input type="radio" name="overLimitPolicy" value="human_confirm_fallback">
             <span>
               <span class="billing-radio-title">Hard-Cap Human Confirm Fallback</span>
               <span class="billing-radio-desc">Pause AI supervision when credits are exhausted and require human confirmation. No metered overage charges.</span>
             </span>
           </label>
           <label class="billing-radio-option">
-            <input type="radio" name="overLimitPolicy" value="metered_cap"${policy === 'metered_cap' ? ' checked' : ''}>
+            <input type="radio" name="overLimitPolicy" value="metered_cap">
             <span>
               <span class="billing-radio-title">Metered Overage with Spend Cap</span>
-              <span class="billing-radio-desc">Continue AI supervision beyond included credits up to your monthly spend cap (${escapeHtml(currency)}).</span>
+              <span class="billing-radio-desc">Continue AI supervision beyond included credits up to your monthly spend cap (<span data-billing-currency></span>).</span>
             </span>
           </label>
         </div>
         <div class="billing-field-row">
           <label class="billing-field">
-            <span>Monthly Spend Cap (${escapeHtml(currency)})</span>
-            <input type="number" id="billing-spend-cap-dollars" name="monthlySpendCapDollars" min="0" step="1" value="${escapeHtml(capDollars)}"${policy === 'metered_cap' ? '' : ' disabled'}>
+            <span>Monthly Spend Cap (<span data-billing-currency></span>)</span>
+            <input type="number" id="billing-spend-cap-dollars" name="monthlySpendCapDollars" min="0" step="1">
           </label>
           <button class="btn btn-primary" id="billing-policy-save" type="submit">Save policy</button>
         </div>
@@ -858,6 +820,7 @@ export async function init(panelEl, deps = {}) {
     interval: 'month',
     checkoutParam: new URLSearchParams(globalThis.location?.search || '').get('checkout'),
     pendingWaitlistPlans: new Set(),
+    portalPending: false,
   };
 
   function setFeedback(id, message, kind = 'info') {
@@ -867,15 +830,45 @@ export async function init(panelEl, deps = {}) {
     el.textContent = message;
   }
 
+  function populateBilling(billing) {
+    panelEl.querySelector('#billing-tier-badge').textContent = tierLabel(billing.effectiveTier);
+    const modules = normalizeModules(billing.modules);
+    const available = resolveAvailableModules(billing);
+    const grid = panelEl.querySelector('.billing-modules-grid');
+    for (const mod of modules) {
+      grid.append(renderModuleCard(mod, moduleStatus(mod, billing), available.includes(mod.id)));
+    }
+    renderUsage(panelEl.querySelector('.billing-quota-grid'), billing);
+    const cap = panelEl.querySelector('#billing-spend-cap-dollars');
+    if (cap) {
+      const policy = billing.overLimitPolicy === 'metered_cap' ? 'metered_cap' : 'human_confirm_fallback';
+      panelEl.querySelectorAll('input[name="overLimitPolicy"]').forEach(radio => {
+        radio.checked = radio.value === policy;
+      });
+      cap.disabled = policy !== 'metered_cap';
+      cap.value = (Math.max(0, Number(billing.monthlySpendCapCents ?? 0)) / 100).toFixed(2);
+      panelEl.querySelectorAll('[data-billing-currency]').forEach(node => {
+        node.textContent = String(billing.currency || 'usd').toUpperCase();
+      });
+    }
+
+    const banners = document.createDocumentFragment();
+    if (isPastDue(billing)) banners.append(renderPastDueBanner());
+    if (billing.trial?.active) banners.append(renderTrialBanner(billing.trial, now()));
+    const promo = promoSummary(modules);
+    if (promo) banners.append(billingBanner('promo', 'Active promo grant:', `${promo}.`));
+    panelEl.querySelector('.billing-card').before(banners);
+  }
+
   function render() {
     const canExport = hasRoute('GET', '/me/portfolio/export');
     const canImport = deps.hasRoute?.('POST', PORTFOLIO_IMPORT_PATH) === true;
     const canDelete = hasRoute('POST', '/me/account/delete');
     const canJoinWaitlist = hasRoute('POST', '/me/billing/waitlist');
     const billing = state.billing;
-    const tierText = tierLabel(billing?.effectiveTier || 'free');
-    const portalAvailable = billing?.portalAvailable === true;
 
+    // Only fixed markup and local catalog copy go in the template. Account
+    // values are assigned to the resulting DOM in populateBilling below.
     panelEl.innerHTML = `
       <div class="billing-page">
         <header class="billing-hero">
@@ -883,46 +876,67 @@ export async function init(panelEl, deps = {}) {
             <p class="billing-kicker">Account &amp; Plan</p>
             <div class="billing-hero-title-row">
               <h2>Billing &amp; Plan</h2>
-              ${billing ? `<span class="billing-tier-badge" id="billing-tier-badge">${escapeHtml(tierText)}</span>` : ''}
+              ${billing ? `<span class="billing-tier-badge" id="billing-tier-badge"></span>` : ''}
             </div>
             <p class="billing-hero-sub">Manage your hosted plan, independent module access, usage quotas, and account data portability.</p>
           </div>
           <div class="billing-hero-actions">
             <button class="btn btn-ghost" id="billing-refresh-btn" type="button">Refresh</button>
-            <button class="btn btn-primary" id="billing-portal-btn" type="button"${portalAvailable ? '' : ' disabled'}>Manage Billing &amp; Invoices</button>
+            <button class="btn btn-primary" id="billing-portal-btn" type="button">Manage Billing &amp; Invoices</button>
           </div>
         </header>
         ${renderCheckoutBanner(state.checkoutParam)}
-        ${renderPastDueBanner(state.billing)}
-        ${state.loadError ? `<div class="billing-banner billing-banner--error" id="billing-load-error" role="alert"><p>${escapeHtml(state.loadError)}</p></div>` : ''}
         ${billing ? `
-          ${renderTrialBanner(billing, now())}
-          ${renderActivePromoBanner(billing)}
-          ${renderModuleCards(billing)}
-          ${renderUsageSection(billing)}
+          <section class="billing-card" aria-labelledby="billing-modules-heading">
+            <div class="billing-card-head">
+              <h3 id="billing-modules-heading">Module Entitlements</h3>
+              <span class="billing-note">Each hosted module tracks its own status and grace window independently.</span>
+            </div>
+            <div class="billing-modules-grid"></div>
+          </section>
+          <section class="billing-card" aria-labelledby="billing-usage-heading">
+            <div class="billing-card-head">
+              <h3 id="billing-usage-heading">Usage &amp; Quotas</h3>
+              <span class="billing-note">Live usage against your current plan limits.</span>
+            </div>
+            <div class="billing-quota-grid"></div>
+            <div class="billing-gatekeeper-note" id="billing-gatekeeper-note">
+              <strong>Deterministic Gatekeeper:</strong> Always required, unlimited, and uses <strong>0 credits</strong> regardless of plan or over-limit policy.
+            </div>
+          </section>
           ${renderPolicyAndPromo(billing)}
           ${renderUpgradePlans(billing, state.interval, canJoinWaitlist, state.pendingWaitlistPlans)}
         ` : ''}
         ${renderAccountActions(canExport, canDelete, canImport)}
       </div>`;
 
+    if (billing) populateBilling(billing);
+    if (state.loadError) {
+      const error = billingBanner('error', '', state.loadError, 'alert');
+      error.id = 'billing-load-error';
+      panelEl.querySelector('.billing-hero').after(error);
+    }
     bindEvents();
   }
 
   function bindEvents() {
     panelEl.querySelector('#billing-import-portfolio')?.addEventListener('click', () => {
-      void deps.viewPortfolioImport?.();
+      Promise.resolve(deps.viewPortfolioImport?.()).catch(() => toast('Could not open portfolio import.', 'error'));
     });
 
     panelEl.querySelector('#billing-refresh-btn')?.addEventListener('click', () => {
-      void loadBilling();
+      loadBilling().catch(() => toast('Could not refresh billing details.', 'error'));
     });
 
-    panelEl.querySelector('#billing-portal-btn')?.addEventListener('click', () => {
-      void openBillingPortal();
-    });
-    panelEl.querySelector('#billing-past-due-portal-btn')?.addEventListener('click', () => {
-      void openBillingPortal();
+    updatePortalButtons();
+    panelEl.querySelectorAll(PORTAL_BUTTONS).forEach(button => {
+      button.addEventListener('click', () => {
+        openBillingPortal().catch(() => {
+          const message = 'Could not reach the billing portal.';
+          setFeedback('billing-checkout-feedback', message, 'error');
+          toast(message, 'error');
+        });
+      });
     });
 
     const policyForm = panelEl.querySelector('#billing-policy-form');
@@ -935,7 +949,7 @@ export async function init(panelEl, deps = {}) {
       });
       policyForm.addEventListener('submit', event => {
         event.preventDefault();
-        void saveOverLimitPolicy(policyForm);
+        saveOverLimitPolicy(policyForm).catch(() => toast('Could not save the billing policy.', 'error'));
       });
     }
 
@@ -943,7 +957,7 @@ export async function init(panelEl, deps = {}) {
     if (promoForm) {
       promoForm.addEventListener('submit', event => {
         event.preventDefault();
-        void redeemPromoCode(promoForm);
+        redeemPromoCode(promoForm).catch(() => toast('Could not redeem the promo code.', 'error'));
       });
     }
 
@@ -960,7 +974,7 @@ export async function init(panelEl, deps = {}) {
     panelEl.querySelectorAll('[data-checkout-plan]').forEach(button => {
       button.addEventListener('click', () => {
         const plan = button.dataset.checkoutPlan;
-        if (plan) void startCheckout(plan, button);
+        if (plan) startCheckout(plan, button).catch(() => toast('Could not start checkout.', 'error'));
       });
     });
 
@@ -968,7 +982,7 @@ export async function init(panelEl, deps = {}) {
       button.addEventListener('click', () => {
         const plan = button.dataset.waitlistPlan;
         if (plan && button.dataset.waitlistJoined !== 'true') {
-          void joinPlanWaitlist(plan, button);
+          joinPlanWaitlist(plan, button).catch(() => toast('Could not join the waitlist.', 'error'));
         }
       });
     });
@@ -982,6 +996,8 @@ export async function init(panelEl, deps = {}) {
           download,
           onStatus: (message, kind) => setFeedback('billing-export-feedback', message, kind),
         });
+      } catch {
+        setFeedback('billing-export-feedback', 'Could not export your portfolio.', 'error');
       } finally {
         btn.disabled = false;
       }
@@ -1032,11 +1048,18 @@ export async function init(panelEl, deps = {}) {
     render();
   }
 
+  function updatePortalButtons() {
+    panelEl.querySelectorAll(PORTAL_BUTTONS).forEach(button => {
+      button.disabled = state.portalPending || state.billing?.portalAvailable !== true;
+    });
+  }
+
   async function openBillingPortal() {
-    const btns = panelEl.querySelectorAll('#billing-portal-btn, #billing-past-due-portal-btn');
-    btns.forEach(btn => { btn.disabled = true; });
-    const base = safeReturnBasePath();
+    if (state.portalPending || !state.billing?.portalAvailable) return;
+    state.portalPending = true;
+    updatePortalButtons();
     try {
+      const base = safeReturnBasePath();
       const res = await post('/me/billing/portal', {
         body: { returnUrl: `${base}?tab=billing` },
       });
@@ -1050,12 +1073,9 @@ export async function init(panelEl, deps = {}) {
         : extractErrorDetail(res, 'Could not open the billing portal.');
       toast(msg, 'error');
       setFeedback('billing-checkout-feedback', msg, 'error');
-    } catch {
-      const msg = 'Could not reach the billing portal.';
-      toast(msg, 'error');
-      setFeedback('billing-checkout-feedback', msg, 'error');
     } finally {
-      btns.forEach(btn => { btn.disabled = state.billing?.portalAvailable !== true; });
+      state.portalPending = false;
+      updatePortalButtons();
     }
   }
 
