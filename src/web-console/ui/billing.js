@@ -562,7 +562,6 @@ function renderUsage(grid, billing) {
 }
 
 function renderPolicyAndPromo(billing) {
-  const policy = billing?.overLimitPolicy === 'metered_cap' ? 'metered_cap' : 'human_confirm_fallback';
   const policyForm = showOverLimitPolicy(billing) ? `
       <form class="billing-card" id="billing-policy-form" aria-labelledby="billing-policy-heading">
         <div class="billing-card-head">
@@ -571,14 +570,14 @@ function renderPolicyAndPromo(billing) {
         <p class="billing-note">Choose what happens if your monthly AI supervision credits run out. Deterministic Gatekeeper checks always remain unlimited (0 credits).</p>
         <div class="billing-policy-options">
           <label class="billing-radio-option">
-            <input type="radio" name="overLimitPolicy" value="human_confirm_fallback"${policy === 'human_confirm_fallback' ? ' checked' : ''}>
+            <input type="radio" name="overLimitPolicy" value="human_confirm_fallback">
             <span>
               <span class="billing-radio-title">Hard-Cap Human Confirm Fallback</span>
               <span class="billing-radio-desc">Pause AI supervision when credits are exhausted and require human confirmation. No metered overage charges.</span>
             </span>
           </label>
           <label class="billing-radio-option">
-            <input type="radio" name="overLimitPolicy" value="metered_cap"${policy === 'metered_cap' ? ' checked' : ''}>
+            <input type="radio" name="overLimitPolicy" value="metered_cap">
             <span>
               <span class="billing-radio-title">Metered Overage with Spend Cap</span>
               <span class="billing-radio-desc">Continue AI supervision beyond included credits up to your monthly spend cap (<span data-billing-currency></span>).</span>
@@ -588,7 +587,7 @@ function renderPolicyAndPromo(billing) {
         <div class="billing-field-row">
           <label class="billing-field">
             <span>Monthly Spend Cap (<span data-billing-currency></span>)</span>
-            <input type="number" id="billing-spend-cap-dollars" name="monthlySpendCapDollars" min="0" step="1"${policy === 'metered_cap' ? '' : ' disabled'}>
+            <input type="number" id="billing-spend-cap-dollars" name="monthlySpendCapDollars" min="0" step="1">
           </label>
           <button class="btn btn-primary" id="billing-policy-save" type="submit">Save policy</button>
         </div>
@@ -841,10 +840,17 @@ export async function init(panelEl, deps = {}) {
     }
     renderUsage(panelEl.querySelector('.billing-quota-grid'), billing);
     const cap = panelEl.querySelector('#billing-spend-cap-dollars');
-    if (cap) cap.value = (Math.max(0, Number(billing.monthlySpendCapCents ?? 0)) / 100).toFixed(2);
-    panelEl.querySelectorAll('[data-billing-currency]').forEach(node => {
-      node.textContent = String(billing.currency || 'usd').toUpperCase();
-    });
+    if (cap) {
+      const policy = billing.overLimitPolicy === 'metered_cap' ? 'metered_cap' : 'human_confirm_fallback';
+      panelEl.querySelectorAll('input[name="overLimitPolicy"]').forEach(radio => {
+        radio.checked = radio.value === policy;
+      });
+      cap.disabled = policy !== 'metered_cap';
+      cap.value = (Math.max(0, Number(billing.monthlySpendCapCents ?? 0)) / 100).toFixed(2);
+      panelEl.querySelectorAll('[data-billing-currency]').forEach(node => {
+        node.textContent = String(billing.currency || 'usd').toUpperCase();
+      });
+    }
 
     const banners = document.createDocumentFragment();
     if (isPastDue(billing)) banners.append(renderPastDueBanner());
