@@ -10,7 +10,7 @@ import { githubLogin, revokeSubjectGrantsWithTx, type DeletionIdentityAccount } 
 import { hasRecentAuthentication } from '../modules/self-service/SelfServiceDeletionReauth.js';
 import { consoleSessionFromRow } from './PostgresConsoleSessionStore.js';
 import {
-  accountAllowlistIdentityDecisionWithTx, allowlistLockIdentities, hasActiveAccountAllowlistEntriesWithTx,
+  accountAllowlistIdentityDecisionWithTx, allowlistLockIdentities, bootstrapAdminMatcherWithTx, hasActiveAccountAllowlistEntriesWithTx,
 } from './PostgresConsoleAccountAllowlistStore.js';
 
 export interface LinkActor {
@@ -26,7 +26,7 @@ type Outcome = 'linked' | 'unlinked' | 'already_linked' | 'conflict' | 'policy_d
 
 export interface LoginPolicy {
   /** Keys are persisted provider names, which may differ from registry IDs. */
-  providers: ReadonlyMap<string, { kind: string; displayName: string }>;
+  providers: ReadonlyMap<string, { id: string; kind: string; displayName: string }>;
   required: boolean;
   selfSignup: boolean;
 }
@@ -39,11 +39,17 @@ function aliases(login: DeletionIdentityAccount) {
   };
 }
 
-async function allowed(tx: DrizzleTx, policy: LoginPolicy, login: DeletionIdentityAccount, lock: boolean) {
+async function allowed(
+  tx: DrizzleTx, policy: LoginPolicy, login: DeletionIdentityAccount, lock: boolean,
+  matchesBootstrap?: (sub: string, method: string) => boolean,
+) {
   const method = policy.providers.get(login.provider);
   if (!method || login.sub !== `${login.provider}_${login.externalSub}`) return false;
   const decision = await accountAllowlistIdentityDecisionWithTx(tx, aliases(login), lock);
   if (decision.denied) return false;
+  // Only an existing sign-in can count through this exemption. Never use it
+  // to authorize a new attachment or bypass an explicit denial.
+  if (matchesBootstrap?.(login.sub, method.id)) return true;
   if (decision.matched || (policy.selfSignup && method.kind !== 'password')) return true;
   return !policy.required && !await hasActiveAccountAllowlistEntriesWithTx(tx);
 }
@@ -108,11 +114,12 @@ function linkedRows(tx: DrizzleTx, userId: string, lock: boolean) {
 }
 
 async function workingLogins(tx: DrizzleTx, userId: string, policy: LoginPolicy, lock: boolean) {
+  const matchesBootstrap = await bootstrapAdminMatcherWithTx(tx, lock);
   const rows = await linkedRows(tx, userId, lock);
   return Promise.all(rows.map(async ({ login, permitted }) => {
     const method = policy.providers.get(login.provider);
     const usable = method?.kind === 'password' ? Boolean(login.passwordHash) : login.emailVerified;
-    const active = permitted === true && usable && await allowed(tx, policy, login, lock);
+    const active = permitted === true && usable && await allowed(tx, policy, login, lock, matchesBootstrap);
     return { sub: login.sub, label: method?.displayName ?? login.provider, name: login.displayName, active };
   }));
 }
