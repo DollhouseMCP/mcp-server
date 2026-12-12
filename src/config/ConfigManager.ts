@@ -41,7 +41,8 @@ import { logger } from '../utils/logger.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
 import {
   validatePropertyPath,
-  safeSetPath
+  safeSetPath,
+  safeSetProperty
 } from '../utils/securityUtils.js';
 import { env } from './env.js';
 import { createStdioSession } from '../context/StdioSession.js';
@@ -937,7 +938,7 @@ export class ConfigManager {
 
     const userId = this.resolveUserId();
     await this.ensureUserConfigLoaded(userId);
-    const next = this.copyForEdit();
+    const next = this.copyForEdit('github.auth.client_id');
     next.github.auth ??= this.getDefaultConfig().github.auth;
     next.github.auth.client_id = clientId;
     await this.persistScope(userId, next, 'user');
@@ -953,10 +954,19 @@ export class ConfigManager {
     return this.config;
   }
 
-  private copyForEdit(): DollhouseConfig {
-    // Both stores carry JSON. Keep the copy in this realm so the plain-object
-    // checks in safeConfigDeletion can still reject foreign prototypes.
-    return JSON.parse(JSON.stringify(this.getConfig()));
+  // Only the ancestors of the edited leaf need copying. Preserve property
+  // descriptors so the deletion guard can reject accessors without invoking them.
+  private copyForEdit(key: string): DollhouseConfig {
+    const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(this.getConfig())) as DollhouseConfig;
+    let parent: object = copy;
+    for (const segment of parseSafeConfigPath(key).slice(0, -1)) {
+      const child: unknown = Object.getOwnPropertyDescriptor(parent, segment)?.value;
+      if (child === null || typeof child !== 'object') break;
+      const branch = Object.defineProperties(Array.isArray(child) ? [] : {}, Object.getOwnPropertyDescriptors(child));
+      safeSetProperty(parent, segment, branch);
+      parent = branch;
+    }
+    return copy;
   }
 
   /**
@@ -1017,7 +1027,7 @@ export class ConfigManager {
     }
 
     await this.ensureUserConfigLoaded(userId);
-    const next = this.copyForEdit();
+    const next = this.copyForEdit(path);
     const previousValue = this.getSetting(path);
     safeSetPath(next, path, value);
     await this.persistScope(userId, next, scope);
@@ -1055,7 +1065,7 @@ export class ConfigManager {
     if (denial) return denial;
 
     await this.ensureUserConfigLoaded(userId);
-    const next = this.copyForEdit();
+    const next = this.copyForEdit(path);
     const deletion = deleteOwnConfigLeaf(next, keys, {
       rejectObjectLeaf: !isKnownConfigPath(path),
     });
@@ -1176,7 +1186,7 @@ export class ConfigManager {
     await this.ensureUserConfigLoaded(userId);
     const next = this.getDefaultConfig();
     if (section) {
-      const updated = this.copyForEdit();
+      const updated = this.copyForEdit(section);
       const value = readOwnConfigValue(next, parseSafeConfigPath(section));
       safeSetPath(updated, section, value.kind === 'found' ? value.value : undefined);
       await this.persistScope(userId, updated, scope);
