@@ -48,6 +48,7 @@ jest.unstable_mockModule('../../../src/web-console/stores/PostgresConsoleFactorS
 jest.unstable_mockModule('../../../src/web-console/stores/PostgresConsoleAccountAllowlistStore.js', () => ({
   accountAllowlistIdentityDecisionWithTx: jest.fn(),
   allowlistLockIdentities: jest.fn(),
+  bootstrapAdminMatcherWithTx: jest.fn(),
   hasActiveAccountAllowlistEntriesWithTx: jest.fn(),
   accountAllowlistDeniesIdentityWithTx: jest.fn(),
   accountAllowlistMatchesIdentityWithTx: jest.fn(),
