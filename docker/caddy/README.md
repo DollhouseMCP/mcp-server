@@ -41,9 +41,14 @@ Candidate SHA256 values (not yet approved):
 | File | SHA256 |
 | --- | --- |
 | main.go | `ac320c3ac47ad8abed7a0d2595639d78f9ff55cf1dba8494a66cd8851c5d076e` |
-| go.mod | `087ac22fe587e30eb5394fd0c5ec037f053127c957595b2d28c24f7aea03a464` |
-| go.sum | `e5f08805a7472c49f427e9f027f9e275874a6da2af3704919c30102568861773` |
+| go.mod | `cab1b2442b9c4ec7dc9afe4a5a52130a8649edbfe5c3c567363dff3885c3465e` |
+| go.sum | `624f16e46468507a3758509be63293f8ec6ec0aa109669a9cb47c5b148701bfd` |
 | caddy-overlay.go.mod | `fe72d06e42cd4d96a1f21a4316687bbb72445168f7b9b12c3b1a075d625abe2c` |
+
+The wrapper now selects [`go.opentelemetry.io/otel/sdk/log v1.47.0`](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/log@v1.47.0)
+(released 2026-10-02) to fix [GHSA-q7gw-24fr-5p69](https://github.com/advisories/GHSA-q7gw-24fr-5p69).
+This matches the existing `otel/sdk` and `otel/trace` pins. The pre-adoption
+snapshot in `source-age-research.json` predates this change.
 
 The source candidate is the authenticated Go proxy/SumDB v2.11.9 ZIP
 SHA256 `fdac2c0901e3e4064bf1da1558f9860cd175eecdf7179b17611d820008268e9b`

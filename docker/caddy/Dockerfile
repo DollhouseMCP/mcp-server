@@ -34,8 +34,8 @@ RUN test "$(go env GOVERSION)" = go1.26.10 \
     && xargs sha256sum < /src/.qualified-source-files > /src/.qualified-source.sha256
 WORKDIR /src/build
 COPY build/go.mod build/go.sum ./
-RUN echo '087ac22fe587e30eb5394fd0c5ec037f053127c957595b2d28c24f7aea03a464  go.mod' | sha256sum -c - \
-    && echo 'e5f08805a7472c49f427e9f027f9e275874a6da2af3704919c30102568861773  go.sum' | sha256sum -c - \
+RUN echo 'cab1b2442b9c4ec7dc9afe4a5a52130a8649edbfe5c3c567363dff3885c3465e  go.mod' | sha256sum -c - \
+    && echo '624f16e46468507a3758509be63293f8ec6ec0aa109669a9cb47c5b148701bfd  go.sum' | sha256sum -c - \
     && printf '%s  %s\n' \
       'fe72d06e42cd4d96a1f21a4316687bbb72445168f7b9b12c3b1a075d625abe2c' \
       '../caddy-overlay/go.mod' | sha256sum -c - \
