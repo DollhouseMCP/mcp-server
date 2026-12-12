@@ -1,3 +1,4 @@
+import { readConnectClientCookie, connectClientCookie } from '../../web-console/auth/ConnectIntent.js';
 import { randomUUID } from 'node:crypto';
 import express, { type ErrorRequestHandler, type Request, type Response, type Router } from 'express';
 import type { IRateLimitStore } from '../../auth/embedded-as/storage/IRateLimitStore.js';
@@ -164,7 +165,10 @@ export function createOnboardingRouter(options: OnboardingRouterOptions): Router
         if (result.status === 'cancelled') return sendGitHubHelp(res, 400);
         res.append('Set-Cookie', clearOnboardingCookie(ONBOARDING_OWNER_COOKIE));
         res.append('Set-Cookie', clearOnboardingCookie(ONBOARDING_SESSION_COOKIE));
-        res.status(303).location('/api/v1/auth/login?return_to=%2Fui').end();
+        const client = readConnectClientCookie(req.headers.cookie);
+        const returnTo = client ? '/ui?' + new URLSearchParams({ tab: 'connect', client }).toString() : '/ui';
+        res.append('Set-Cookie', connectClientCookie(null));
+        res.status(303).location('/api/v1/auth/login?' + new URLSearchParams({ return_to: returnTo }).toString()).end();
       } catch (error) {
         sendGitHubHelp(res, githubCallbackStatus(error));
       } finally {

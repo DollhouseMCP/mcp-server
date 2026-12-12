@@ -1,4 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import { connectedSessionHistory } from './modules/runtime-sessions/ConnectedSessionHistory.js';
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
 import { createBillingConsoleModule } from './modules/billing/BillingConsoleModule.js';
 import {
@@ -1015,6 +1016,9 @@ export class WebConsoleRegistrar {
     }));
     if (onboarding) registry.register(onboarding.adminModule);
     registerRouteModule(registry, this.options, 'runtimeSessions', () => createRuntimeSessionModule({
+      ...(database && this.options.enableApiV1Mount === true && this.options.publicBaseUrl ? { connect: {
+        defaultConnectionName: env.DOLLHOUSE_DEFAULT_CONNECTION_NAME, hasHistory: connectedSessionHistory(database),
+      } } : {}),
       runtimeStore: stores.runtimeSessionControlStore,
       accountAdminStore: stores.accountAdminStore,
       now: this.options.now,

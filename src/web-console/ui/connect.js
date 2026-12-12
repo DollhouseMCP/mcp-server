@@ -1,6 +1,8 @@
 /** Guided setup for connecting remote MCP clients to this deployment. */
 
 import { get } from './api.js';
+import { connectClientFromSearch } from './connect-intent.js';
+import { createConnectChecklist } from './connect-onboarding.js';
 import { hookDeviceCodeFromLocation } from './hook-device.js';
 import { escapeHtml, relAgo } from './ui-utils.js';
 import { connectionArtifacts, DEFAULT_CONNECTION_NAME, validateConnectionName, validateHostedMcpEndpoint } from './connect-config.js';
@@ -18,6 +20,11 @@ let sessionsTabAvailable = false;
 let selectedClient = 'claude-code';
 let selectedRoute = '';
 let catalogReady = false;
+let checklist;
+let nameReady = false;
+let nameEdited = false;
+let stopLiveChecks = () => {};
+let liveChecksStarted = false, sessionRequest = 0;
 
 export function connectedAppsMarkup(sessions, failed = false) {
   if (failed) return '<div class="connect-state connect-state--error"><strong>Could not check connected apps.</strong><span>Use Refresh to try again.</span></div>';
@@ -37,14 +44,21 @@ export function connectedAppsMarkup(sessions, failed = false) {
 
 export async function init(panelEl, ctx = {}) {
   host = panelEl;
-  selectedClient = 'claude-code';
+  stopLiveChecks(); liveChecksStarted = false;
+  const hint = connectClientFromSearch(globalThis.location.search);
+  selectedClient = hint || 'claude-code';
+  nameReady = false;
+  nameEdited = false;
   selectedRoute = '';
   catalogReady = false;
   notify = ctx.toast || notify;
   sessionsTabAvailable = ctx.hasRoute?.('GET', '/me/sessions') === true
     && ctx.hasRoute?.('GET', '/me/security/sessions') === true;
+  delete host.dataset.endpoint;
   host.innerHTML = pageShell();
   bindStaticActions();
+  checklist = createConnectChecklist(host, selectedClient, hint);
+  if (ctx.connectBootstrap) applyConnectionStatus(ctx.connectBootstrap);
   await Promise.all([loadEndpoint(), refreshSessions(), mountLocalHooks(ctx)]);
 }
 
@@ -72,7 +86,13 @@ function pageShell() {
         <div><span class="connect-kicker">Hosted connection</span><h2>Connect your AI client</h2></div>
         <p>Choose a client, add this hosted DollhouseMCP endpoint, then authorize in the browser when your client asks.</p>
       </header>
+      <section data-connect-checklist class="connect-checklist" hidden aria-label="First connection checklist"></section>
       <div class="connect-notice"><strong>No local server is required for basic hosted access.</strong> Local permission hooks and host audit need separate local support and are not enabled by this setup.</div>
+      <details class="connect-compare"><summary>Local or hosted? Keep your workflow</summary>
+        <p>Hosted connects your client to this account’s server. A local install runs on your computer with its own portfolio. Switching servers does not move that portfolio automatically; keep both connections while you choose which elements to use.</p>
+        <a href="https://github.com/DollhouseMCP/mcp-server#installation-options" target="_blank" rel="noopener noreferrer">Compare local and hosted setup</a>
+        <a href="#connect-client-panel" data-local-tools>Pair local tools with this hosted account</a>
+      </details>
       <div id="connect-endpoint" class="connect-endpoint" aria-live="polite">Loading the secure endpoint…</div>
       <div class="connect-name">
         <label for="connect-name">Connection name</label>
@@ -105,7 +125,11 @@ function bindStaticActions() {
     vscodeLink: 'vscode:mcp/install?', cursorConfig: '', vscodeConfig: '',
   }));
   host.querySelector('#connect-search').addEventListener('input', filterClients);
-  host.querySelector('#connect-name').addEventListener('input', renderSetup);
+  host.querySelector('#connect-name').addEventListener('input', () => { nameEdited = true; renderSetup(); });
+  host.querySelector('[data-local-tools]').addEventListener('click', event => {
+    event.preventDefault(); host.querySelector('#connect-search').focus();
+    notify('Choose your local AI client below. Hosted permission hooks, when available, are managed under Local Hooks; keep existing local connections until verified.', 'info');
+  });
   host.querySelector('#connect-refresh').addEventListener('click', refreshSessions);
   host.querySelector('#connect-open-sessions')?.addEventListener('click', () => {
     document.querySelector('.console-tab[data-tab="sessions"]')?.click();
@@ -139,6 +163,7 @@ async function loadEndpoint() {
 }
 
 function selectClient(client) {
+  checklist?.pick(client);
   selectedClient = client;
   selectedRoute = '';
   host.querySelectorAll('[data-client]').forEach(button => {
@@ -150,6 +175,7 @@ function selectClient(client) {
 }
 
 function renderSetup() {
+  if (!nameReady) return;
   const endpoint = host.dataset.endpoint;
   if (!endpoint) return;
   const nameInput = host.querySelector('#connect-name');
@@ -201,6 +227,8 @@ function renderClientList(clients) {
     list.append(section);
   }
   filterClients();
+  const selected = list.querySelector('[aria-pressed="true"]');
+  if (selected) list.scrollTop += selected.getBoundingClientRect().top - list.getBoundingClientRect().top;
 }
 
 function filterClients() {
@@ -317,6 +345,7 @@ function safeLink(href, label) {
   if (!safeSetupHref(href)) return null;
   const link = document.createElement('a');
   link.href = href;
+  link.addEventListener('click', () => checklist?.startSetup());
   if (href.startsWith('https:')) {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
@@ -344,6 +373,7 @@ function copyButton(value, label) {
 }
 
 async function copyText(value, button) {
+  checklist?.startSetup();
   try {
     if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
     await navigator.clipboard.writeText(value);
@@ -363,13 +393,51 @@ function connectionNote(text) {
 }
 
 async function refreshSessions() {
-  const target = host.querySelector('#connect-session-state');
+  const root = host, request = ++sessionRequest;
+  const target = root.querySelector('#connect-session-state');
   target.textContent = 'Checking your connections…';
   try {
     const response = await get('/me/sessions');
+    if (root !== host || request !== sessionRequest) return;
     if (response.status !== 200 || !Array.isArray(response.body?.sessions)) throw new Error('sessions unavailable');
     target.innerHTML = connectedAppsMarkup(response.body.sessions);
+    applyConnectionStatus(response.body);
   } catch {
+    if (root !== host || request !== sessionRequest) return;
     target.innerHTML = connectedAppsMarkup([], true);
+    checklist?.update(null, true);
+    initializeSetupName(DEFAULT_CONNECTION_NAME);
   }
 }
+
+// Only the first response supplies a default. Polls must leave focus and manual copy selections intact.
+function initializeSetupName(value) {
+  if (nameReady) return;
+  if (!nameEdited) {
+    const input = host.querySelector('#connect-name');
+    try { input.value = validateConnectionName(value ?? DEFAULT_CONNECTION_NAME); }
+    catch { input.value = DEFAULT_CONNECTION_NAME; }
+  }
+  nameReady = true;
+  renderSetup();
+}
+
+function applyConnectionStatus(body) {
+  initializeSetupName(body.connect?.default_connection_name);
+  checklist?.update(body);
+  if (checklist?.enabled && !liveChecksStarted) { liveChecksStarted = true; startLiveChecks(); }
+}
+
+function startLiveChecks() {
+  stopLiveChecks();
+  const started = Date.now(), root = host;
+  let busy = false;
+  const timer = setInterval(() => {
+    if (!root.isConnected || Date.now() - started >= 10 * 60_000) { clearInterval(timer); return; }
+    if (document.hidden || root.hidden || busy) return;
+    busy = true;
+    void refreshSessions().finally(() => { busy = false; });
+  }, 5000);
+  stopLiveChecks = () => clearInterval(timer);
+}
+export function dispose() { stopLiveChecks(); sessionRequest++; }

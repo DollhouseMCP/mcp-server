@@ -299,3 +299,26 @@ it('rejects a late start after the claim expiry timer clears the session', async
   expect(b.document.getElementById('claim-details')!.hidden).toBe(true);
   expect(b.button('claim-github').disabled).toBe(true);
 });
+
+it.each(['', '?client=unknown', '?client=cursor&client=codex'])('avoids creating cookies and clears a stale selection for %s', async search => {
+  const ordinary = await request(app()).get(path + search).set('Cookie', 'unrelated=value');
+  expect(ordinary.status).toBe(200);
+  expect(ordinary.headers['set-cookie']).toBeUndefined();
+  const stale = await request(app()).get(path + search).set('Cookie', '__Host-dh_connect_client=cursor');
+  expect(stale.status).toBe(200);
+  expect(stale.headers['set-cookie']).toEqual(['__Host-dh_connect_client=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax']);
+  expect(stale.text).toContain('"selectedClient":null');
+});
+
+it.each(['claude-code', 'cursor', 'vscode', 'claude', 'codex', 'antigravity'])('retains a safe %s signup choice without changing credential handling or CSP', async client => {
+  const response = await request(app()).get(path).query({ client });
+  expect(response.status).toBe(200);
+  expect(response.headers['set-cookie']).toContainEqual(expect.stringContaining(`__Host-dh_connect_client=${client}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax`));
+  expect(response.text).toContain(`"selectedClient":"${client}"`);
+  expect(response.headers['content-security-policy']).not.toContain('unsafe-inline');
+});
+it('drops invalid signup selectors rather than rendering or forwarding untrusted text', async () => {
+  const response = await request(app()).get(path).query({ client: '<script>alert(1)</script>' });
+  expect(response.status).toBe(200); expect(response.text).toContain('"selectedClient":null'); expect(response.text).not.toContain('alert(1)');
+  expect((await request(app()).get(path).query({ client: 'cursor', token: 'secret' })).status).toBe(400);
+});

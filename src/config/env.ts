@@ -1,3 +1,4 @@
+import { defaultConnectionName } from './connection-name.js';
 /**
  * Centralized Environment Configuration
  *
@@ -156,6 +157,7 @@ export const envSchema = z.object({
   /** Start the web console alongside HTTP transport for session monitoring. */
   DOLLHOUSE_HTTP_WEB_CONSOLE: envBool(true),
   /** Public HTTPS base URL used in OAuth discovery metadata for remote connectors. */
+  DOLLHOUSE_DEFAULT_CONNECTION_NAME: z.string().optional().transform(defaultConnectionName),
   DOLLHOUSE_PUBLIC_BASE_URL: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
   /** Stable per-process replica identifier for hosted web-console/runtime control. */
