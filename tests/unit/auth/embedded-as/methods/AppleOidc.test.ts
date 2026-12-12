@@ -62,7 +62,7 @@ describe('Apple client authentication', () => {
     expect(protectedHeader).toMatchObject({ alg: 'ES256', kid: keyId });
     expect(payload).toEqual({ iss: teamId, sub: clientId, aud: APPLE_ISSUER, iat: now, exp: now + 600 });
     clock.mockReturnValue((now + 539) * 1000);
-    expect(await service.clientSecret() === token).toBe(true);
+    expect(await service.clientSecret()).toBe(token);
     clock.mockReturnValue((now + 540) * 1000);
     const refreshed = await service.clientSecret();
     expect((await jwtVerify(refreshed, publicKey)).payload.iat).toBe(now + 540);
@@ -190,6 +190,15 @@ async function fixture(origin = baseUrl) {
 }
 
 describe('Cross-site Apple form_post', () => {
+  it.each([
+    { name: { firstName: 'Jane', middleName: null, lastName: 'Doe' }, expected: 'Jane Doe' },
+    { name: { firstName: 'Jane', middleName: 'M', lastName: null }, expected: 'Jane' },
+    { name: { firstName: null, lastName: '<Doe>\u0000', namePrefix: 'Dr' }, expected: 'Doe' },
+    { name: { firstName: null, middleName: null, lastName: null }, expected: undefined },
+  ])('uses only the sanitized first and last names from $name', ({ name, expected }) => {
+    expect(appleDisplayName(JSON.stringify({ name, email, locale: 'en' }))).toBe(expected);
+  });
+
   it.each([baseUrl, 'http://127.0.0.1:8080'])('uses a cookie-less POST and a bound, one-use GET at %s', async origin => {
     const { fields, post, resume, url, storage } = await fixture(origin);
     expect(url.origin + url.pathname).toBe(APPLE_ISSUER + '/auth/authorize');
@@ -197,7 +206,8 @@ describe('Cross-site Apple form_post', () => {
       client_id: clientId, response_mode: 'form_post', response_type: 'code', scope: 'name email', redirect_uri: origin + callback,
     });
     const upstream = await mockApple({ nonce: url.searchParams.get('nonce') });
-    const response = await post({ ...fields, user: JSON.stringify({ name: { firstName: ' Alice\u202e  ', lastName: 'Example' } }) });
+    const user = JSON.stringify({ name: { firstName: ' Alice\u202e  ', middleName: 'M', lastName: null } });
+    const response = await post({ ...fields, user });
     expect(response.status).toBe(303);
     expect(response.headers['set-cookie']).toBeUndefined();
     const path = response.headers.location;
@@ -209,7 +219,7 @@ describe('Cross-site Apple form_post', () => {
     expect((await post()).status).toBe(400);
     expect((await resume(path)).status).toBe(400);
     expect(upstream).toHaveBeenCalledTimes(2);
-    expect(await storage.getAccount('apple_' + sha256(subject))).toMatchObject({ displayName: 'Alice Example' });
+    expect(await storage.getAccount('apple_' + sha256(subject))).toMatchObject({ displayName: 'Alice' });
   });
 
   it('rejects malformed, duplicate, oversized, wrong-origin and wrong-type data before exchange', async () => {

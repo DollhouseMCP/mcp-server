@@ -32,7 +32,7 @@ export async function appleCredentials(env: AppleEnvironment) {
   if (!clientId || !teamId || !keyId || Boolean(file) === Boolean(inline)) {
     throw new Error('Apple sign-in requires DOLLHOUSE_AUTH_APPLE_CLIENT_ID, TEAM_ID, KEY_ID and exactly one private key source.');
   }
-  const read = file ? () => readFile(file, 'utf8') : async () => inline ?? '';
+  const read = file ? () => readFile(file, 'utf8') : () => Promise.resolve(inline ?? '');
   const initial = await loadSigningKey(read);
   let cached: { digest: string; token: string; issued: number } | undefined;
 

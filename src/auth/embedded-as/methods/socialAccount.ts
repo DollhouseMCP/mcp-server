@@ -62,6 +62,18 @@ type SocialAccountResult =
   | { allowed: true; identity: AuthenticatedIdentity }
   | Extract<AllowlistGateResult, { allowed: false }>;
 
+function socialAccountAttributes(profile: VerifiedSocialProfile, existingDisplayName?: string) {
+  const email = profile.provider === 'microsoft' ? undefined : profile.email;
+  const github = profile.provider === 'github' ? profile : undefined;
+  return {
+    email,
+    emailVerified: email !== undefined,
+    displayName: profile.provider === 'apple' ? existingDisplayName ?? profile.displayName : profile.displayName,
+    githubUsername: github?.githubUsername,
+    rawProfile: github?.rawProfile,
+  };
+}
+
 /** Email is an access-policy attribute only. Account ownership always comes from the provider and subject. */
 export async function provisionSocialAccount(
   options: SocialAccountOptions,
@@ -69,13 +81,10 @@ export async function provisionSocialAccount(
   verifiedSignupIntentHash?: string,
 ): Promise<SocialAccountResult> {
   const { provider, externalSub } = profile;
-  const email = provider === 'microsoft' ? undefined : profile.email;
-  const emailVerified = email !== undefined;
-  const githubUsername = provider === 'github' ? profile.githubUsername : undefined;
   const { storage } = options;
   const sub = `${provider}_${externalSub}`;
   const existing = await storage.findAccountByExternalId(provider, externalSub);
-  const displayName = provider === 'apple' ? existing?.displayName ?? profile.displayName : profile.displayName;
+  const { email, emailVerified, displayName, githubUsername, rawProfile } = socialAccountAttributes(profile, existing?.displayName);
   const gateIdentity: AllowlistGateIdentity = {
     sub, method: provider, provider, externalSub, email,
     ...(provider === 'github' ? { githubUsername, githubId: externalSub } : {}),
@@ -111,8 +120,7 @@ export async function provisionSocialAccount(
 
   const now = Date.now();
   const gate = await provisionAccountThroughAllowlistGate(gateIdentity, gateOptions, {
-    sub, provider, externalSub, email, emailVerified, displayName,
-    rawProfile: provider === 'github' ? profile.rawProfile : undefined,
+    sub, provider, externalSub, email, emailVerified, displayName, rawProfile,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   }, identityChangeEvent);

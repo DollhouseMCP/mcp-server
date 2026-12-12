@@ -130,7 +130,12 @@ function browser() {
     const code = randomUUID();
     codes.set(code, url.searchParams.get('nonce')!);
     const body = new URLSearchParams({ code, state: url.searchParams.get('state')! });
-    if (firstLogin) body.set('user', JSON.stringify({ name: { firstName: 'Alex', lastName: 'A & B' }, email }));
+    if (firstLogin) {
+      body.set('user', JSON.stringify({
+        name: { firstName: 'Alex', middleName: null, lastName: 'A & B', namePrefix: 'Dr' },
+        email, locale: 'en',
+      }));
+    }
     // Deliberately omit every browser cookie on the cross-site POST.
     const response = await fetch(origin + callback, { method: 'POST', redirect: 'manual', body, headers: { Origin: APPLE_ISSUER } });
     expect(response.status).toBe(303);
@@ -222,5 +227,9 @@ describe('Sign in with Apple through the embedded AS', () => {
     const changed = browser();
     expect((await changed.visit(await changed.authorize(true))).status).toBe(403);
     expect(await storage.getAccount(sub)).toBeNull();
+    expect(await storage.listIdentityEvents({ type: 'auth.allowlist_denied', sub })).toMatchObject([
+      { provider: 'apple', externalSub: sha256(subject), details: { method: 'apple' } },
+      { provider: 'apple', externalSub: sha256(subject), details: { method: 'apple', email } },
+    ]);
   });
 });

@@ -1,7 +1,7 @@
 import { isSocialEmail, type OidcSocialProvider } from './oidcSocialClient.js';
 
 /** Google OpenID Connect discovery metadata and the two documented issuer spellings. */
-export const GOOGLE_OIDC: OidcSocialProvider = {
+export const GOOGLE_OIDC: Extract<OidcSocialProvider, { id: 'google' }> = {
   id: 'google',
   pkce: true,
   displayName: 'Google',

@@ -4,7 +4,7 @@ import { isSocialEmail, sha256, type OidcSocialProvider } from './oidcSocialClie
 
 export const APPLE_ISSUER = 'https://appleid.apple.com';
 
-export const APPLE_OIDC: OidcSocialProvider = {
+export const APPLE_OIDC: Extract<OidcSocialProvider, { id: 'apple' }> = {
   id: 'apple',
   displayName: 'Sign in with Apple',
   authorizationEndpoint: APPLE_ISSUER + '/auth/authorize',
@@ -31,9 +31,12 @@ function verifiedPublicEmail({ email, email_verified: verified, is_private_email
 }
 
 const appleUser = z.object({
-  name: z.object({ firstName: z.string().optional(), lastName: z.string().optional() }).strict().optional(),
-  email: z.string().max(254).optional(),
-}).strict();
+  name: z.object({
+    firstName: z.string().nullish(),
+    middleName: z.string().nullish(),
+    lastName: z.string().nullish(),
+  }).optional(),
+});
 
 /** Unsigned, first-authorization-only UI data. Never read email from here. */
 export function appleDisplayName(user: string): string | undefined {

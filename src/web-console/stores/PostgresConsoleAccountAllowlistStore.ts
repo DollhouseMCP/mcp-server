@@ -75,8 +75,7 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
     return withSystemContext(this.db, async tx => {
       await lockAuthPrincipalsWithTx(tx, [input.identity.sub]);
       if (input.identity.method === 'microsoft' && await subjectDeniedWithTx(tx, 'microsoft', input.identity.sub)) {
-        await recordAllowlistDenialWithTx(tx, input);
-        return { allowed: false, reason: 'This identity is not on the sign-in allowlist.' };
+        return recordAllowlistDenialWithTx(tx, input);
       }
       await lockAuthAllowlistIdentitiesWithTx(tx, allowlistLockIdentities({
         email: input.identity.email,
@@ -103,7 +102,7 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
         decision.matched || selfSignupAllowed || (!input.required && !hasAnyEntries)
       ))) {
         if (!await upsertAuthAccountWithTx(tx, input.account)) {
-          return { allowed: false, reason: 'This identity is not on the sign-in allowlist.' };
+          return recordAllowlistDenialWithTx(tx, input);
         }
         if (input.successAuditEvent) {
           const event = input.successAuditEvent;
@@ -119,13 +118,7 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
         return { allowed: true };
       }
 
-      await recordAllowlistDenialWithTx(tx, input);
-      return {
-        allowed: false,
-        reason: input.required
-          ? 'Sign-in allowlist is required and this identity is not on it.'
-          : 'This identity is not on the sign-in allowlist.',
-      };
+      return recordAllowlistDenialWithTx(tx, input, input.required);
     });
   }
 
@@ -253,7 +246,8 @@ function allowlistIdentityPredicates(identities: readonly AllowlistIdentity[], k
 async function recordAllowlistDenialWithTx(
   tx: DrizzleTx,
   input: AtomicAccountProvisioningInput,
-): Promise<void> {
+  required = false,
+): Promise<AllowlistGateResult> {
   const details: Record<string, unknown> = { method: input.identity.method };
   if (input.identity.email !== undefined) details.email = input.identity.email;
   if (input.identity.githubUsername !== undefined) details.githubUsername = input.identity.githubUsername;
@@ -275,6 +269,12 @@ async function recordAllowlistDenialWithTx(
       sub: input.identity.sub,
     });
   }
+  return {
+    allowed: false,
+    reason: required
+      ? 'Sign-in allowlist is required and this identity is not on it.'
+      : 'This identity is not on the sign-in allowlist.',
+  };
 }
 
 export async function findActiveAccountAllowlistEntryWithTx(
