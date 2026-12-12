@@ -96,16 +96,7 @@ export class GitHubAuthenticatedUserClient {
 
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      if (response.status === 401) {
-        throw new GitHubAuthenticatedUserError('unauthorized', false);
-      }
-      if (isRateLimited(response)) {
-        throw new GitHubAuthenticatedUserError('rate_limited', true);
-      }
-      if (response.status === 403) {
-        throw new GitHubAuthenticatedUserError('unauthorized', false);
-      }
-      throw new GitHubAuthenticatedUserError('upstream_unavailable', response.status >= 500);
+      throw responseError(response);
     }
 
     let text: string;
@@ -129,6 +120,19 @@ export class GitHubAuthenticatedUserClient {
     }
     return parseAuthenticatedUser(value);
   }
+}
+
+function responseError(response: Response): GitHubAuthenticatedUserError {
+  if (response.status === 401) {
+    return new GitHubAuthenticatedUserError('unauthorized', false);
+  }
+  if (isRateLimited(response)) {
+    return new GitHubAuthenticatedUserError('rate_limited', true);
+  }
+  if (response.status === 403) {
+    return new GitHubAuthenticatedUserError('unauthorized', false);
+  }
+  return new GitHubAuthenticatedUserError('upstream_unavailable', response.status >= 500);
 }
 
 function parseAuthenticatedUser(value: unknown): GitHubAuthenticatedUser {

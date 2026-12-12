@@ -29,13 +29,20 @@ export interface ErasureFileEvidence {
   names?: string[];
 }
 
+function erasureFileType(stat: import('node:fs').BigIntStats): ErasureFileEvidence['type'] {
+  if (stat.isFile()) return 'file';
+  if (stat.isDirectory()) return 'directory';
+  if (stat.isSymbolicLink()) return 'symlink';
+  return 'other';
+}
+
 /** Isolated test evidence; never production ownership or deletion authority. */
 export async function captureErasureFiles(paths: readonly string[]): Promise<ErasureFileEvidence[]> {
   const result: ErasureFileEvidence[] = [];
   for (const target of paths) {
     const stat = await fs.lstat(target, { bigint: true });
     result.push({ path: target,
-      type: stat.isFile() ? 'file' : stat.isDirectory() ? 'directory' : stat.isSymbolicLink() ? 'symlink' : 'other',
+      type: erasureFileType(stat),
       identity: { device: String(stat.dev), inode: String(stat.ino), size: String(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) },
       mode: String(stat.mode), uid: String(stat.uid), links: String(stat.nlink),
       ...(stat.isFile() ? { bytes: await fs.readFile(target) } : {}),
@@ -64,6 +71,67 @@ async function requireAbsent(target: string): Promise<void> {
   throw new Error(`Fixture expected an absent canonical component: ${target}`);
 }
 
+type FixtureArchive = NonNullable<OwnedErasureFixtureOptions['archive']>;
+
+async function prepareMixedArchive(selected: string): Promise<void> {
+  await fs.mkdir(path.join(selected, 'unknown-private'), { mode: 0o700 });
+  await fs.mkdir(path.join(selected, 'v9000'), { mode: 0o700 });
+  const partial = path.join(selected, 'v9001', `g-${randomUUID()}`);
+  await fs.mkdir(path.dirname(partial), { mode: 0o700 });
+  await fs.mkdir(partial, { mode: 0o700 });
+  for (const [target, bytes] of [
+    [path.join(selected, 'unknown-private', 'opaque.bin'), 'unknown owner-attributed bytes'],
+    [path.join(selected, 'temporary.partial'), 'temporary bytes'],
+    [path.join(selected, 'v9000.cleanup.json'), '{malformed cleanup'],
+    [path.join(partial, 'payload.yaml'), 'partial: ['],
+    [path.join(partial, 'metadata.json'), '{malformed metadata'],
+  ] as const) await fs.writeFile(target, bytes, { mode: 0o600 });
+}
+
+async function prepareFixtureArchive(archives: FileMemoryVolumeStore, token: OwnedFileMemoryToken,
+  options: OwnedErasureFixtureOptions, archive: FixtureArchive, paths: { volumes: string; byId: string; selected: string }): Promise<void> {
+  const { volumes, byId, selected } = paths;
+  if (archive === 'published' || archive === 'mixed') {
+    for (let number = 1; number <= (options.volumes ?? 2); number++) {
+      await archives.createExclusive(token, { minimumVolume: number, rawContent: RAW, entryCount: 0, sealedAt: new Date('2026-10-02T00:00:00Z') });
+    }
+  } else if (archive !== 'no-volumes') {
+    await fs.mkdir(volumes, { mode: 0o700 });
+    if (archive !== 'no-by-id') {
+      await fs.mkdir(byId, { mode: 0o700 });
+      if (archive === 'empty-owner-root') await fs.mkdir(selected, { mode: 0o700 });
+    }
+  }
+  if (archive === 'mixed') await prepareMixedArchive(selected);
+}
+
+async function prepareForeignOwners(root: string, locator: string, byId: string, archive: FixtureArchive,
+  options: OwnedErasureFixtureOptions): Promise<string[]> {
+  const foreignFiles: string[] = [];
+  // Match established capacity setup: canonical ACTIVE records bind real file
+  // identities. This is fixture construction, not 1,000 leased adoptions.
+  for (let index = 0; index < (options.foreignOwners ?? 0); index++) {
+    const foreignLocator = path.posix.join(path.posix.dirname(locator), `Existing${index}.yaml`);
+    const target = path.join(root, foreignLocator), ownerId = randomUUID();
+    await fs.writeFile(target, RAW, { mode: 0o600 });
+    const stat = await fs.lstat(target, { bigint: true });
+    const record = JSON.stringify({ schema: 1, state: 'ACTIVE', userId: USER, ownerId, locator: foreignLocator, revision: '1', contentHash: digest(RAW),
+      fileIdentity: { device: String(stat.dev), inode: String(stat.ino), size: String(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) } });
+    const sidecar = path.join(path.dirname(target), `.${digest(path.posix.basename(foreignLocator))}.memory-owner.json`);
+    const registry = path.join(root, '.memory-owners', 'owners', `${ownerId}.json`);
+    await fs.writeFile(sidecar, record, { mode: 0o600 });
+    await fs.writeFile(registry, record, { mode: 0o600 });
+    foreignFiles.push(target, sidecar, registry);
+    // Do not create a missing canonical chain merely to add unrelated evidence.
+    if (archive !== 'no-volumes' && archive !== 'no-by-id') {
+      const foreignArchive = path.join(byId, ownerId);
+      await fs.mkdir(foreignArchive, { mode: 0o700 });
+      foreignFiles.push(foreignArchive);
+    }
+  }
+  return foreignFiles;
+}
+
 export async function makeOwnedErasureFixture(options: OwnedErasureFixtureOptions = {}, onRootAllocated?: (root: string) => void) {
   let root = await fs.mkdtemp(path.join(os.tmpdir(), 'owned-erasure-'));
   const cleanup = registerOrdinaryErasureFixture(root, () => fs.rm(root, { recursive: true, force: true }));
@@ -83,53 +151,8 @@ export async function makeOwnedErasureFixture(options: OwnedErasureFixtureOption
     const archives = new FileMemoryVolumeStore({ coordinator, owners });
     const archive = options.archive ?? 'published';
     const volumes = path.join(root, 'volumes'), byId = path.join(volumes, 'by-id'), selected = path.join(byId, token.ownerId);
-    if (archive === 'published' || archive === 'mixed') {
-      for (let number = 1; number <= (options.volumes ?? 2); number++) {
-        await archives.createExclusive(token, { minimumVolume: number, rawContent: RAW, entryCount: 0, sealedAt: new Date('2026-10-02T00:00:00Z') });
-      }
-    } else if (archive !== 'no-volumes') {
-      await fs.mkdir(volumes, { mode: 0o700 });
-      if (archive !== 'no-by-id') {
-        await fs.mkdir(byId, { mode: 0o700 });
-        if (archive === 'empty-owner-root') await fs.mkdir(selected, { mode: 0o700 });
-      }
-    }
-    if (archive === 'mixed') {
-      await fs.mkdir(path.join(selected, 'unknown-private'), { mode: 0o700 });
-      await fs.mkdir(path.join(selected, 'v9000'), { mode: 0o700 });
-      const partial = path.join(selected, 'v9001', `g-${randomUUID()}`);
-      await fs.mkdir(path.dirname(partial), { mode: 0o700 });
-      await fs.mkdir(partial, { mode: 0o700 });
-      for (const [target, bytes] of [
-        [path.join(selected, 'unknown-private', 'opaque.bin'), 'unknown owner-attributed bytes'],
-        [path.join(selected, 'temporary.partial'), 'temporary bytes'],
-        [path.join(selected, 'v9000.cleanup.json'), '{malformed cleanup'],
-        [path.join(partial, 'payload.yaml'), 'partial: ['],
-        [path.join(partial, 'metadata.json'), '{malformed metadata'],
-      ] as const) await fs.writeFile(target, bytes, { mode: 0o600 });
-    }
-    const foreignFiles: string[] = [];
-    // Match established capacity setup: canonical ACTIVE records bind real file
-    // identities. This is fixture construction, not 1,000 leased adoptions.
-    for (let index = 0; index < (options.foreignOwners ?? 0); index++) {
-      const foreignLocator = path.posix.join(path.posix.dirname(locator), `Existing${index}.yaml`);
-      const target = path.join(root, foreignLocator), ownerId = randomUUID();
-      await fs.writeFile(target, RAW, { mode: 0o600 });
-      const stat = await fs.lstat(target, { bigint: true });
-      const record = JSON.stringify({ schema: 1, state: 'ACTIVE', userId: USER, ownerId, locator: foreignLocator, revision: '1', contentHash: digest(RAW),
-        fileIdentity: { device: String(stat.dev), inode: String(stat.ino), size: String(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) } });
-      const sidecar = path.join(path.dirname(target), `.${digest(path.posix.basename(foreignLocator))}.memory-owner.json`);
-      const registry = path.join(root, '.memory-owners', 'owners', `${ownerId}.json`);
-      await fs.writeFile(sidecar, record, { mode: 0o600 });
-      await fs.writeFile(registry, record, { mode: 0o600 });
-      foreignFiles.push(target, sidecar, registry);
-      // Do not create a missing canonical chain merely to add unrelated evidence.
-      if (archive !== 'no-volumes' && archive !== 'no-by-id') {
-        const foreignArchive = path.join(byId, ownerId);
-        await fs.mkdir(foreignArchive, { mode: 0o700 });
-        foreignFiles.push(foreignArchive);
-      }
-    }
+    await prepareFixtureArchive(archives, token, options, archive, { volumes, byId, selected });
+    const foreignFiles = await prepareForeignOwners(root, locator, byId, archive, options);
     if (archive === 'no-volumes') await requireAbsent(volumes);
     if (archive === 'no-by-id') await requireAbsent(byId);
     if (archive === 'no-owner-root') await requireAbsent(selected);

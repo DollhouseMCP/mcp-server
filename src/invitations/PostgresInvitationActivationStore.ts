@@ -57,10 +57,7 @@ export class PostgresInvitationActivationStore {
       return await withSystemContext(this.db, async tx => {
         await lockAuthMutationResourcesWithTx(tx);
         const sub = `github_${owned.githubId}`;
-        const identities = [{ kind: 'github_id', normalizedValue: owned.githubId }];
-        if (owned.githubLogin) identities.push({ kind: 'github_username', normalizedValue: normalizeAuthAllowlistValue('github_username', owned.githubLogin) });
-        if (owned.providerEmail && owned.providerEmailVerified) identities.push({ kind: 'email', normalizedValue: normalizeAuthAllowlistValue('email', owned.providerEmail) });
-        await tryLockAuthMutationIdentitiesWithTx(tx, [sub], identities);
+        await tryLockAuthMutationIdentitiesWithTx(tx, [sub], activationIdentities(owned));
         const invitation = await requireInvitation(tx, owned.invitationId);
         if (invitation.state === 'accepted') return completedRetry(tx, owned, invitation, sub);
         const liveSession = await this.sessions.lockSessionWithTx(tx, owned.claimOwnerHash, owned.sessionHash);
@@ -128,6 +125,13 @@ export class PostgresInvitationActivationStore {
       throw error;
     } finally { owned.claimOwnerHash.fill(0); owned.sessionHash.fill(0); }
   }
+}
+
+function activationIdentities(owned: InvitationActivationInput) {
+  const identities = [{ kind: 'github_id', normalizedValue: owned.githubId }];
+  if (owned.githubLogin) identities.push({ kind: 'github_username', normalizedValue: normalizeAuthAllowlistValue('github_username', owned.githubLogin) });
+  if (owned.providerEmail && owned.providerEmailVerified) identities.push({ kind: 'email', normalizedValue: normalizeAuthAllowlistValue('email', owned.providerEmail) });
+  return identities;
 }
 
 async function assertIssuerAuthority(tx: DrizzleTx, invitation: InvitationView): Promise<void> {

@@ -51,6 +51,11 @@ describe('nonblocking auth identity transaction locks', () => {
       await lockAuthPrincipalsWithTx(tx, [`github_${id}`]);
       await lockAuthAllowlistIdentitiesWithTx(tx, [identity(id)]);
       await tryLockAuthMutationIdentitiesWithTx(tx, [`github_${id}`, '', `github_${id}`], [identity(id), identity(id)]);
+      const locks = await tx.execute(sql`
+        SELECT classid, objid FROM pg_locks
+        WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted
+      `);
+      expect(locks).toHaveLength(2);
     });
   });
 

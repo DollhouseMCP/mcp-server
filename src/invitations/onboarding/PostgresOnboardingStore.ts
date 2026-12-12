@@ -301,6 +301,12 @@ async function readSession(tx: DrizzleTx, owner: Buffer, lock = true): Promise<O
     return equal(record.ownerHash, owner) ? record : null;
   } catch { return null; }
 }
+function decodeDate(field: unknown): Date | null {
+  if (typeof field !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(field)) return null;
+  const date = new Date(field);
+  if (!Number.isFinite(date.getTime()) || date.toISOString() !== field) return null;
+  return date;
+}
 function decode(value: unknown): object | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const hashes = ['ownerHash', 'csrfTokenHash', 'idHash'];
@@ -311,9 +317,8 @@ function decode(value: unknown): object | null {
       if (typeof field !== 'string' || !/^[a-f0-9]{64}$/.test(field)) return null;
       output[name] = Buffer.from(field, 'hex');
     } else if (dates.includes(name) && field !== null) {
-      if (typeof field !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(field)) return null;
-      const date = new Date(field);
-      if (!Number.isFinite(date.getTime()) || date.toISOString() !== field) return null;
+      const date = decodeDate(field);
+      if (!date) return null;
       output[name] = date;
     } else output[name] = field;
   }

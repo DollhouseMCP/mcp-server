@@ -50,10 +50,7 @@ export function createOnboardingRouter(options: OnboardingRouterOptions): Router
     try {
       // No credentials in URLs, ambiguous cookie bindings, or merged headers.
       if ((!githubCallback && req.url.includes('?')) || duplicateHeaders(req)) throw new BoundaryError(400);
-      for (const name of [ONBOARDING_OWNER_COOKIE, ONBOARDING_SESSION_COOKIE] as const) {
-        const count = (req.headers.cookie?.split(';') ?? []).filter(part => part.trim().split('=')[0] === name).length;
-        if (count > 1 || (count === 1 && !readOnboardingCookie(req.headers.cookie, name))) throw new BoundaryError(400);
-      }
+      validateCookieBindings(req);
       if (req.method === 'POST' && req.headers.origin !== trustedOrigin) throw new BoundaryError(403);
       next();
     } catch (error) {
@@ -223,6 +220,13 @@ function exactBody(value: unknown, keys: readonly string[]): void {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       Object.keys(value).length !== keys.length || keys.some(key => !Object.hasOwn(value, key))) throw new BoundaryError(400);
 }
+function validateCookieBindings(req: Request): void {
+  for (const name of [ONBOARDING_OWNER_COOKIE, ONBOARDING_SESSION_COOKIE] as const) {
+    const count = (req.headers.cookie?.split(';') ?? []).filter(part => part.trim().split('=')[0] === name).length;
+    if (count > 1 || (count === 1 && !readOnboardingCookie(req.headers.cookie, name))) throw new BoundaryError(400);
+  }
+}
+
 function duplicateHeaders(req: Request): boolean {
   const seen = new Set<string>();
   for (let index = 0; index < req.rawHeaders.length; index += 2) {

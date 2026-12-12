@@ -84,6 +84,21 @@ export class FileMemoryOwnedErasure {
     }
     return excluded;
   }
+  private checkMissingChild(head: ErasureHeadPreparation, parent: ErasureDirectoryCapture, parentLocator: string,
+    locator: string, expected: ErasureNamespace): void {
+    const name = locator.split('/').at(-1)!;
+    this.canonicalSpelling(parent, name, false);
+    if (!equal(this.namespace(parent, this.archiveExclusions(head, parentLocator, name)), expected)) erasureFail();
+  }
+  private archiveNamespace(head: ErasureHeadPreparation, directory: ErasureDirectoryCapture, locators: string[], index: number): ErasureNamespace {
+    const excluded = index < 3 ? this.archiveExclusions(head, locators[index], locators[index + 1].split('/').at(-1)!) : new Set<string>();
+    return this.namespace(directory, excluded, index === 3 ? 'full' : 'names');
+  }
+  private checkArchiveIdentity(directory: ErasureDirectoryCapture, physical: Set<string>, forbidden: ReadonlySet<string>, index: number): void {
+    const key = `${directory.identity.device}:${directory.identity.inode}`;
+    if (physical.has(key) || index > 0 && forbidden.has(key)) erasureFail();
+    physical.add(key);
+  }
   /** First missing component is witnessed by its genuine existing parent, without mkdir. */
   async archiveWitness(head: ErasureHeadPreparation): Promise<ErasureArchiveWitness> {
     const forbidden = await this.forbiddenIdentities(head);
@@ -95,17 +110,15 @@ export class FileMemoryOwnedErasure {
       catch (cause) {
         if (index === 0 || evidenceCauseCode(cause) !== 'ENOENT') throw cause;
         const parent = await this.sharedDirectory(locators[index - 1], index !== 1);
-        this.canonicalSpelling(parent, locator.split('/').at(-1)!, false);
-        if (!equal(this.namespace(parent, this.archiveExclusions(head, locators[index - 1], locator.split('/').at(-1)!)), existing[index - 1])) erasureFail();
+        this.checkMissingChild(head, parent, locators[index - 1], locator, existing[index - 1]);
         return { firstMissing: index, existing };
       }
       if (previous) this.canonicalSpelling(previous, locator.split('/').at(-1)!, true);
       const directory = index === 3 ? await this.inspection.directory(locator) : await this.sharedDirectory(locator, index !== 0);
       if (index < 3) this.canonicalSpelling(directory, locators[index + 1].split('/').at(-1)!);
       previous = directory;
-      const key = `${directory.identity.device}:${directory.identity.inode}`;
-      if (physical.has(key) || index > 0 && forbidden.has(key)) erasureFail(); physical.add(key);
-      existing.push(this.namespace(directory, index < 3 ? this.archiveExclusions(head, locator, locators[index + 1].split('/').at(-1)!) : new Set(), index === 3 ? 'full' : 'names'));
+      this.checkArchiveIdentity(directory, physical, forbidden, index);
+      existing.push(this.archiveNamespace(head, directory, locators, index));
     }
     return { firstMissing: null, existing };
   }
@@ -156,6 +169,28 @@ export class FileMemoryOwnedErasure {
     if (failures.length > 1) throw Object.assign(new AggregateError(failures, 'Erasure readonly proof observations failed',
       { cause: failures[0] }), { code: evidenceCauseCode(failures[0]) });
   }
+  /** Start the next observation only after the caller has checked the preceding result. */
+  private *proofBatches<T>(items: Iterable<T>, prove: (item: T) => Promise<void>) {
+    if (this.protocol.schema !== 2) {
+      for (const item of items) yield prove(item);
+      return;
+    }
+    const snapshot = [...items];
+    for (let offset = 0; offset < snapshot.length; offset += 16) {
+      yield Promise.allSettled(snapshot.slice(offset, offset + 16).map(prove));
+    }
+  }
+  private async proveEntries<T>(items: Iterable<T>, prove: (item: T) => Promise<void>): Promise<void> {
+    for await (const results of this.proofBatches(items, prove)) {
+      // Legacy proofs reject directly. V2 preserves all failures in each settled batch.
+      if (results !== undefined) this.proofFailures(results);
+    }
+  }
+  private async proveRegistryArtifact(locator: string, artifact: ErasureArtifact): Promise<void> {
+    const current = await this.inspection.record(locator);
+    if (!equal(current.identity, artifact.identity) || current.digest !== artifact.digest ||
+      current.mode !== artifact.mode || current.uid !== artifact.uid || current.links !== artifact.links) erasureFail();
+  }
   private async registryProof(captured?: ErasureDirectoryCapture): Promise<void> {
     const observed = captured ?? await this.sharedDirectory('.memory-owners/owners');
     if (!erasureSameDirectory(this.inspection.binding(this.registryDirectory), observed) ||
@@ -164,22 +199,18 @@ export class FileMemoryOwnedErasure {
       name.toLowerCase().startsWith(`${this.binding.ownerId}.json`));
     const expected = [...this.authority.keys()].map(locator => locator.split('/').at(-1)!).sort(evidenceOrdinal);
     if (!equal(own, expected)) erasureFail();
-    if (this.protocol.schema === 2) {
-      const artifacts = [...this.authority];
-      for (let offset = 0; offset < artifacts.length; offset += 16) {
-        const results = await Promise.allSettled(artifacts.slice(offset, offset + 16).map(async ([locator, artifact]) => {
-          const current = await this.inspection.record(locator);
-          if (!equal(current.identity, artifact.identity) || current.digest !== artifact.digest ||
-            current.mode !== artifact.mode || current.uid !== artifact.uid || current.links !== artifact.links) erasureFail();
-        }));
-        this.proofFailures(results);
-      }
-    } else {
-      for (const [locator, artifact] of this.authority) {
-        const current = await this.inspection.record(locator);
-        if (!equal(current.identity, artifact.identity) || current.digest !== artifact.digest ||
-          current.mode !== artifact.mode || current.uid !== artifact.uid || current.links !== artifact.links) erasureFail();
-      }
+    await this.proveEntries(this.authority, ([locator, artifact]) => this.proveRegistryArtifact(locator, artifact));
+  }
+  private async registryChild(observed: ErasureDirectoryCapture, locator: string, name: string) {
+    if (erasureNamesCapture(observed)) {
+      return observed.names.includes(name) ? await this.inspection.file(locator) : undefined;
+    }
+    return observed.children.find(item => item.name === name);
+  }
+  private *registryAdditions(observed: ErasureDirectoryCapture, added: Map<string, ErasureArtifact>) {
+    for (const [locator, artifact] of added) {
+      const name = locator.split('/').at(-1)!;
+      yield this.registryChild(observed, locator, name).then(child => ({ child, artifact }));
     }
   }
   private async registryTransition(removed: string[], added: Map<string, ErasureArtifact>): Promise<void> {
@@ -190,9 +221,7 @@ export class FileMemoryOwnedErasure {
     const after = this.captureChildren(observed, ignored);
     if (!equal(before, after)) erasureFail();
     for (const locator of removed) if (observed.names.includes(locator.split('/').at(-1)!)) erasureFail();
-    for (const [locator, artifact] of added) {
-      const name = locator.split('/').at(-1)!;
-      const child = erasureNamesCapture(observed) ? observed.names.includes(name) ? await this.inspection.file(locator) : undefined : observed.children.find(item => item.name === name);
+    for await (const { child, artifact } of this.registryAdditions(observed, added)) {
       if (!child || child.directory || !equal(child.identity, artifact.identity) ||
         child.mode !== artifact.mode || child.uid !== artifact.uid || child.links !== artifact.links) erasureFail();
     }
@@ -272,6 +301,15 @@ export class FileMemoryOwnedErasure {
       artifact: { identity, mode: '9'.repeat(20), uid: '9'.repeat(20), links: '1', digest: 'f'.repeat(64) }, successor: null,
       beforeCount: 4095, beforeDigest: 'f'.repeat(64), afterCount: 4094, afterDigest: 'f'.repeat(64) } });
   }
+  private archivePrefixReads(witness: ErasureArchiveWitness, headParent: string) {
+    const qPrefix = witness.existing.slice(0, 3).reduce((sum, item, index) => sum + item.childCount + 1 +
+      (index + 1 < witness.existing.length ? 1 : 0) + (item.locator === '.' && headParent === '.' ? 3 : 0), 0) +
+      (witness.firstMissing === null ? 0 : witness.existing[witness.firstMissing - 1].childCount + 1 +
+        (witness.firstMissing === 1 && headParent === '.' ? 3 : 0));
+    const qPrefixRoot = witness.existing[0].childCount + 1 + (witness.existing.length > 1 ? 1 : 0) +
+      (headParent === '.' ? 3 : 0);
+    return { qPrefix, qPrefixRoot };
+  }
   private reserveSchedule(segments: number): void {
     const N = this.record.manifest?.nodes ?? this.nodes.length, K = this.record.manifest?.segments ?? segments;
     const R = this.record.head.namespace.find(item => item.locator === '.memory-owners/owners')!;
@@ -284,12 +322,7 @@ export class FileMemoryOwnedErasure {
     const qReplacementHead = this.record.head.namespace.find(item => item.locator === headParent)!.childCount + 3;
     const qReplacement = 2 * qReplacementHead + qR;
     const witness = this.record.archive!;
-    const qPrefix = witness.existing.slice(0, 3).reduce((sum, item, index) => sum + item.childCount + 1 +
-      (index + 1 < witness.existing.length ? 1 : 0) + (item.locator === '.' && headParent === '.' ? 3 : 0), 0) +
-      (witness.firstMissing === null ? 0 : witness.existing[witness.firstMissing - 1].childCount + 1 +
-        (witness.firstMissing === 1 && headParent === '.' ? 3 : 0));
-    const qPrefixRoot = witness.existing[0].childCount + 1 + (witness.existing.length > 1 ? 1 : 0) +
-      (headParent === '.' ? 3 : 0);
+    const { qPrefix, qPrefixRoot } = this.archivePrefixReads(witness, headParent);
     let directories = this.nodes.filter(node => node.directory).length;
     // Within one critical proof, the head namespace's complete root/R observations also prove
     // archive-root and registry policies. Every subsequent proof captures fresh observations.
@@ -357,21 +390,24 @@ export class FileMemoryOwnedErasure {
     if (!current || components[0] !== this.binding.ownerId) erasureFail();
     return `volumes/by-id/${components.join('/')}`;
   }
+  private validateInventoryNode(node: ErasureNode, index: number, physical: Set<string>): void {
+    if (node.index !== index || node.parent === null && index !== this.nodes.length - 1 ||
+      node.parent !== null && (!this.nodes[node.parent]?.directory || node.parent <= index)) erasureFail();
+    const key = `${node.identity.device}:${node.identity.inode}`;
+    if (physical.has(key) || node.identity.device !== this.inspection.device) erasureFail(); physical.add(key);
+    const locator = this.locator(index);
+    if (locator.split('/').length - 3 > 16) erasureFail('EHEADRESOURCE');
+    this.inspection.absolute(locator);
+    const children = this.nodes.filter(item => item.parent === index).map(item => item.name).sort(evidenceOrdinal);
+    if (new Set(children).size !== children.length || children.length !== node.childCount ||
+      erasureNamesDigest(children) !== node.sha256) erasureFail();
+  }
   private validateWholeInventory(manifest: ErasureManifest = this.record.manifest!): void {
     const physical = new Set<string>();
     if (this.nodes.length > ERASURE_NODE_LIMIT || this.nodes.length !== manifest.nodes) erasureFail();
     if (this.record.archive!.firstMissing === null ? !this.nodes.length : this.nodes.length !== 0) erasureFail();
     for (const [index, node] of this.nodes.entries()) {
-      if (node.index !== index || node.parent === null && index !== this.nodes.length - 1 ||
-        node.parent !== null && (!this.nodes[node.parent]?.directory || node.parent <= index)) erasureFail();
-      const key = `${node.identity.device}:${node.identity.inode}`;
-      if (physical.has(key) || node.identity.device !== this.inspection.device) erasureFail(); physical.add(key);
-      const locator = this.locator(index);
-      if (locator.split('/').length - 3 > 16) erasureFail('EHEADRESOURCE');
-      this.inspection.absolute(locator);
-      const children = this.nodes.filter(item => item.parent === index).map(item => item.name).sort(evidenceOrdinal);
-      if (new Set(children).size !== children.length || children.length !== node.childCount ||
-        erasureNamesDigest(children) !== node.sha256) erasureFail();
+      this.validateInventoryNode(node, index, physical);
     }
     if (erasureInventoryDigest(this.nodes) !== manifest.sha256) erasureFail();
     if (this.nodes.length) {
@@ -400,6 +436,9 @@ export class FileMemoryOwnedErasure {
       this.nodes.push(...segment.nodes); anchor = segment.successor;
     }
     if (anchor !== null) erasureFail(); this.validateWholeInventory();
+    this.validateInventoryAction();
+  }
+  private validateInventoryAction(): void {
     if (this.record.action) {
       const action = this.record.action, node = this.nodes[this.record.cursor!];
       const parent = node.parent === null ? 'volumes/by-id' : this.locator(node.parent);
@@ -408,82 +447,100 @@ export class FileMemoryOwnedErasure {
         action.mode !== node.mode || action.uid !== node.uid || (!node.directory && action.links !== node.links)) erasureFail();
     }
   }
-  private async proveArchive(cursor: number, capturedRoot?: ErasureDirectoryCapture): Promise<void> {
-    const witness = this.record.archive!;
-    const forbidden = await this.forbiddenIdentities();
+  private checkArchivePrefix(namespace: ErasureNamespace, observed: ErasureDirectoryCapture, index: number,
+    cursor: number, forbidden: ReadonlySet<string>, witness: ErasureArchiveWitness): void {
+    if (!erasureSameDirectory(namespace, observed)) erasureFail();
+    if (index > 0 && forbidden.has(`${observed.identity.device}:${observed.identity.inode}`)) erasureFail();
+    const names = ['volumes', 'by-id', this.binding.ownerId];
+    const total = this.record.manifest?.nodes ?? (this.record.state === 'ERASURE_READY' ? 1 : this.nodes.length);
+    this.canonicalSpelling(observed, names[index], index + 1 < witness.existing.length && (index !== 2 || cursor < total));
+    // Next canonical chain identity is independently bound; every unrelated child remains committed.
+    if (!equal(this.namespace(observed, this.archiveExclusions(this.record.head, namespace.locator, names[index])), namespace)) erasureFail();
+  }
+  private async proveArchivePrefix(witness: ErasureArchiveWitness, forbidden: ReadonlySet<string>, cursor: number,
+    capturedRoot?: ErasureDirectoryCapture): Promise<ErasureDirectoryCapture | undefined> {
     let missingParent: ErasureDirectoryCapture | undefined;
     for (const [index, namespace] of witness.existing.entries()) {
       if (index === 3) continue;
       const observed = index === 0 && capturedRoot ? capturedRoot :
         await this.sharedDirectory(namespace.locator, index !== 0);
-      if (!erasureSameDirectory(namespace, observed)) erasureFail();
-      if (index > 0 && forbidden.has(`${observed.identity.device}:${observed.identity.inode}`)) erasureFail();
-      const names = ['volumes', 'by-id', this.binding.ownerId];
-      const total = this.record.manifest?.nodes ?? (this.record.state === 'ERASURE_READY' ? 1 : this.nodes.length);
-      this.canonicalSpelling(observed, names[index], index + 1 < witness.existing.length && (index !== 2 || cursor < total));
-      // Next canonical chain identity is independently bound; every unrelated child remains committed.
-      if (!equal(this.namespace(observed, this.archiveExclusions(this.record.head, namespace.locator, names[index])), namespace)) erasureFail();
+      this.checkArchivePrefix(namespace, observed, index, cursor, forbidden, witness);
       if (index + 1 === witness.firstMissing) missingParent = observed;
     }
-    if (witness.firstMissing !== null) {
-      const locators = ['.', 'volumes', 'volumes/by-id', `volumes/by-id/${this.binding.ownerId}`];
-      try { await this.inspection.lstat(locators[witness.firstMissing]); }
-      catch (cause) {
-        if (evidenceCauseCode(cause) !== 'ENOENT') throw cause;
-        const parent = await this.sharedDirectory(locators[witness.firstMissing - 1], witness.firstMissing !== 1);
-        this.canonicalSpelling(parent, locators[witness.firstMissing].split('/').at(-1)!, false);
-        if (!missingParent || !equal(parent.identity, missingParent.identity) || parent.mode !== missingParent.mode ||
-          parent.uid !== missingParent.uid || parent.links !== missingParent.links || !this.sameCaptureChildren(parent, missingParent)) erasureFail();
-        return;
-      }
-      erasureFail();
+    return missingParent;
+  }
+  private async proveMissingArchive(firstMissing: number, missingParent?: ErasureDirectoryCapture): Promise<void> {
+    const locators = ['.', 'volumes', 'volumes/by-id', `volumes/by-id/${this.binding.ownerId}`];
+    try { await this.inspection.lstat(locators[firstMissing]); }
+    catch (cause) {
+      if (evidenceCauseCode(cause) !== 'ENOENT') throw cause;
+      const parent = await this.sharedDirectory(locators[firstMissing - 1], firstMissing !== 1);
+      this.canonicalSpelling(parent, locators[firstMissing].split('/').at(-1)!, false);
+      if (!missingParent || !equal(parent.identity, missingParent.identity) || parent.mode !== missingParent.mode ||
+        parent.uid !== missingParent.uid || parent.links !== missingParent.links || !this.sameCaptureChildren(parent, missingParent)) erasureFail();
+      return;
     }
-    if (this.protocol.schema === 2) {
-      const remainingNodes = this.nodes.slice(cursor);
-      for (let offset = 0; offset < remainingNodes.length; offset += 16) {
-        const results = await Promise.allSettled(remainingNodes.slice(offset, offset + 16).map(async node => {
-          if (forbidden.has(`${node.identity.device}:${node.identity.inode}`)) erasureFail();
-          const locator = this.locator(node.index);
-          if (node.directory) {
-            const observed = await this.inspection.directory(locator);
-            if (observed.identity.device !== node.identity.device || observed.identity.inode !== node.identity.inode ||
-              observed.mode !== node.mode || observed.uid !== node.uid) erasureFail();
-            const remaining = this.nodes.filter(child => child.parent === node.index && child.index >= cursor).map(child => child.name).sort(evidenceOrdinal);
-            if (!equal(observed.names, remaining)) erasureFail();
-          } else {
-            const observed = await this.inspection.file(locator);
-            if (!equal(observed.identity, node.identity) || observed.mode !== node.mode || observed.uid !== node.uid || observed.links !== node.links) erasureFail();
-          }
-        }));
-        this.proofFailures(results);
-      }
+    erasureFail();
+  }
+  private async proveArchiveNode(node: ErasureNode, forbidden: ReadonlySet<string>, cursor: number): Promise<void> {
+    if (forbidden.has(`${node.identity.device}:${node.identity.inode}`)) erasureFail();
+    const locator = this.locator(node.index);
+    if (node.directory) {
+      const observed = await this.inspection.directory(locator);
+      if (observed.identity.device !== node.identity.device || observed.identity.inode !== node.identity.inode ||
+        observed.mode !== node.mode || observed.uid !== node.uid) erasureFail();
+      const remaining = this.nodes.filter(child => child.parent === node.index && child.index >= cursor).map(child => child.name).sort(evidenceOrdinal);
+      if (!equal(observed.names, remaining)) erasureFail();
     } else {
-      for (const node of this.nodes.slice(cursor)) {
-        if (forbidden.has(`${node.identity.device}:${node.identity.inode}`)) erasureFail();
-        const locator = this.locator(node.index);
-        if (node.directory) {
-          const observed = await this.inspection.directory(locator);
-          if (observed.identity.device !== node.identity.device || observed.identity.inode !== node.identity.inode ||
-            observed.mode !== node.mode || observed.uid !== node.uid) erasureFail();
-          const remaining = this.nodes.filter(child => child.parent === node.index && child.index >= cursor).map(child => child.name).sort(evidenceOrdinal);
-          if (!equal(observed.names, remaining)) erasureFail();
-        } else {
-          const observed = await this.inspection.file(locator);
-          if (!equal(observed.identity, node.identity) || observed.mode !== node.mode || observed.uid !== node.uid || observed.links !== node.links) erasureFail();
-        }
-      }
+      const observed = await this.inspection.file(locator);
+      if (!equal(observed.identity, node.identity) || observed.mode !== node.mode || observed.uid !== node.uid || observed.links !== node.links) erasureFail();
     }
+  }
+  private async proveArchive(cursor: number, capturedRoot?: ErasureDirectoryCapture): Promise<void> {
+    const witness = this.record.archive!;
+    const forbidden = await this.forbiddenIdentities();
+    const missingParent = await this.proveArchivePrefix(witness, forbidden, cursor, capturedRoot);
+    if (witness.firstMissing !== null) {
+      return this.proveMissingArchive(witness.firstMissing, missingParent);
+    }
+    await this.proveEntries(this.nodes.slice(cursor), node => this.proveArchiveNode(node, forbidden, cursor));
     if (cursor === (this.record.manifest?.nodes ?? this.nodes.length)) {
       try { await this.inspection.lstat(`volumes/by-id/${this.binding.ownerId}`); }
       catch (cause) { if (evidenceCauseCode(cause) === 'ENOENT') return; throw cause; }
       erasureFail();
     }
   }
-  private async proveNamespaces(): Promise<ReadonlyMap<string, ErasureDirectoryCapture>> {
+  private async includeReplacementEvidence(observed: ErasureDirectoryCapture, replacement: ErasureReplacementSnapshot,
+    excluded: Set<string>): Promise<void> {
+    if (replacement.token.ownership !== 'owned') return;
+    const name = `${replacement.token.ownerId}.json`, artifact = replacement.registryEvidence;
+    const child = await this.registryChild(observed, `.memory-owners/owners/${name}`, name);
+    if (!child || !equal(child.identity, artifact.identity) || child.mode !== artifact.mode || child.uid !== artifact.uid || child.links !== artifact.links) erasureFail();
+    if (erasureNamesCapture(observed)) await this.inspection.recheckDirectory(observed);
+    excluded.add(name);
+  }
+  private selectedEvidenceNames(): Set<string> {
     const selected = new Set([this.binding.ownerId + '.json', erasureJournalName(this.binding.ownerId)]);
     if (this.record.manifest) for (let ordinal = 0; ordinal < this.record.manifest.segments; ordinal++) {
       selected.add(erasureSegmentName(this.binding.ownerId, this.binding.operationId, ordinal));
     }
+    return selected;
+  }
+  private *namespaceExclusions(observations: { namespace: ErasureNamespace; observed: ErasureDirectoryCapture }[],
+    selected: Set<string>, replacement?: ErasureReplacementSnapshot) {
+    for (const { namespace, observed } of observations) {
+      const registry = namespace.locator === '.memory-owners/owners';
+      const excluded = registry ? selected : new Set<string>();
+      const entry = { namespace, observed, excluded };
+      if (registry && replacement) {
+        yield this.includeReplacementEvidence(observed, replacement, excluded).then(() => entry);
+      } else {
+        yield entry;
+      }
+    }
+  }
+  private async proveNamespaces(): Promise<ReadonlyMap<string, ErasureDirectoryCapture>> {
+    const selected = this.selectedEvidenceNames();
     const observations: { namespace: ErasureNamespace; observed: ErasureDirectoryCapture }[] = [];
     for (const namespace of this.record.head.namespace) {
       const observed = await this.sharedDirectory(namespace.locator, namespace.locator.startsWith('.memory-owners'));
@@ -491,20 +548,11 @@ export class FileMemoryOwnedErasure {
       observations.push({ namespace, observed });
     }
     const replacement = await this.proveHead();
-    for (const { namespace, observed } of observations) {
-      let excluded = new Set<string>();
-      if (namespace.locator === '.memory-owners/owners') excluded = selected;
-      if (namespace.locator === '.memory-owners/owners' && replacement?.token.ownership === 'owned') {
-        const name = `${replacement.token.ownerId}.json`, artifact = replacement.registryEvidence;
-        const child = erasureNamesCapture(observed) ? observed.names.includes(name) ? await this.inspection.file(`.memory-owners/owners/${name}`) : undefined : observed.children.find(item => item.name === name);
-        if (!child || !equal(child.identity, artifact.identity) || child.mode !== artifact.mode || child.uid !== artifact.uid || child.links !== artifact.links) erasureFail();
-        if (erasureNamesCapture(observed)) await this.inspection.recheckDirectory(observed);
-        excluded.add(name);
-      }
+    for await (const { namespace, observed, excluded } of this.namespaceExclusions(observations, selected, replacement)) {
       const parts = this.record.head.locator.split('/'), name = parts.pop()!, parent = parts.join('/') || '.';
-      if (namespace.locator === parent) excluded = new Set([...excluded, name,
-        `.${evidenceDigest(name)}.memory-owner.json`, `.${evidenceDigest(name)}.memory-write.json`]);
-      if (!equal(this.namespace(observed, excluded), namespace)) erasureFail();
+      const ignored = namespace.locator === parent ? new Set([...excluded, name,
+        `.${evidenceDigest(name)}.memory-owner.json`, `.${evidenceDigest(name)}.memory-write.json`]) : excluded;
+      if (!equal(this.namespace(observed, ignored), namespace)) erasureFail();
     }
     return new Map(observations.map(({ observed }) => [observed.locator, observed]));
   }
@@ -540,6 +588,21 @@ export class FileMemoryOwnedErasure {
       !equal(snapshot.token.fileIdentity, current) || equal(current, this.record.head.originalHeadIdentity)) erasureFail();
     return snapshot;
   }
+  private async retireHeadSibling(locator: string, index: number): Promise<void> {
+    if (!await this.optionalHeadChild(locator)) return;
+    const current = await this.inspection.record(locator), expected = index === 0 ? this.record.head.sidecar : this.record.head.intent;
+    if (!equal(current.identity, expected.identity) || current.digest !== expected.digest) {
+      if (index !== 0 || !await this.proveHead()) erasureFail();
+    } else await this.inspection.remove(locator, false);
+  }
+  private async retireHeadEvidence(headParent: string, basename: string, index: number, proof: () => Promise<void>): Promise<void> {
+    const locator = `${headParent === '.' ? '' : `${headParent}/`}${basename}`;
+    await proof();
+    await this.retireHeadSibling(locator, index);
+    await proof();
+    const parent = this.record.head.namespace.find(item => item.locator === headParent)!;
+    await this.inspection.syncDirectory(parent, proof); await proof();
+  }
   private async completeHeadPreparation(): Promise<void> {
     const headParent = this.record.head.locator.split('/').slice(0, -1).join('/') || '.';
     const R = this.record.head.namespace.find(item => item.locator === '.memory-owners/owners')!;
@@ -554,21 +617,8 @@ export class FileMemoryOwnedErasure {
     this.reserveFiniteOperations(17 * P + 2 * qH + qR + 10 * qR + 7 * 4096, 1, 4, 2, 0, 18, 'head-tail');
     const proof = async () => { const captured = await this.proveNamespaces(); await this.registryProof(captured.get('.memory-owners/owners')); };
     const name = this.record.head.locator.split('/').at(-1)!;
-    const siblings = [`.${evidenceDigest(name)}.memory-owner.json`, `.${evidenceDigest(name)}.memory-write.json`];
-    for (const [index, basename] of siblings.entries()) {
-      const locator = `${headParent === '.' ? '' : `${headParent}/`}${basename}`;
-      await proof();
-      const present = await this.optionalHeadChild(locator);
-      if (present) {
-        const current = await this.inspection.record(locator), expected = index === 0 ? this.record.head.sidecar : this.record.head.intent;
-        if (!equal(current.identity, expected.identity) || current.digest !== expected.digest) {
-          if (index !== 0 || !await this.proveHead()) erasureFail();
-        } else await this.inspection.remove(locator, false);
-      }
-      await proof();
-      const parent = this.record.head.namespace.find(item => item.locator === headParent)!;
-      await this.inspection.syncDirectory(parent, proof); await proof();
-    }
+    await this.retireHeadEvidence(headParent, `.${evidenceDigest(name)}.memory-owner.json`, 0, proof);
+    await this.retireHeadEvidence(headParent, `.${evidenceDigest(name)}.memory-write.json`, 1, proof);
     await this.inspection.syncDirectory(this.record.head.namespace.find(item => item.locator === headParent)!, proof);
     this.headQualified = true;
     await proof(); const archive = await this.archiveWitness(this.record.head); await proof();
@@ -737,45 +787,60 @@ export class FileMemoryOwnedErasure {
     await this.barrier('after-audit', absenceProof); await this.barrier('before-return', absenceProof);
     return this.committed;
   }
+  private async prepareInventory(expected?: OwnedFileMemoryToken): Promise<void> {
+    await this.readJournal();
+    if (expected && (expected.locator !== this.record.head.locator || !equal(expected.fileIdentity, this.record.head.originalHeadIdentity))) erasureFail();
+    if (this.record.state === 'HEAD_PREPARED') await this.completeHeadPreparation();
+    if (this.record.manifest) {
+      if (this.record.state === 'EVIDENCE_RETIRING' || this.record.state === 'RETIRE_ACTION_PREPARED') await this.loadSuffix();
+      else await this.loadInventory();
+    }
+    if (!this.headQualified) await this.qualifyReadyHead();
+    if (this.record.state === 'ERASURE_READY') await this.publishInventory();
+    else this.reserveSchedule(this.record.manifest!.segments);
+    await this.registryProof();
+  }
+  private async removeOwnerRoot(): Promise<void> {
+    if (this.record.state === 'INVENTORY_READY' && this.record.manifest!.nodes === 0) {
+      const proof = () => this.archiveProof(0);
+      await proof();
+      const parent = this.record.archive!.existing.at(-1)!;
+      await this.inspection.syncDirectory(parent, proof);
+      await this.acknowledge({ ...this.record, state: 'OWNER_ROOT_REMOVED' }, 'owner-root-removed-durable');
+    }
+    let remaining = this.nodes.length;
+    while (this.record.state === 'INVENTORY_READY' || this.record.state === 'ACTION_PREPARED') {
+      if (remaining <= 0) erasureFail();
+      if (this.record.state === 'INVENTORY_READY') await this.prepareAction();
+      await this.executeAction();
+      remaining--;
+    }
+    if (this.record.state === 'OWNER_ROOT_REMOVED') {
+      await this.proveRemoved();
+      await this.acknowledge({ ...this.record, state: 'EVIDENCE_RETIRING' }, 'evidence-retiring-durable');
+    }
+  }
+  private async retireEvidence(recovered: boolean): Promise<EraseOwnedResult> {
+    for (let remaining = this.record.manifest!.segments + 1; remaining > 0; remaining--) {
+      if (this.record.state === 'EVIDENCE_RETIRING') await this.prepareRetirement();
+      if (this.record.state !== 'RETIRE_ACTION_PREPARED') erasureFail();
+      if (await this.executeRetirement()) return await this.finalRetirement(recovered && !this.archiveMutation);
+    }
+    erasureFail();
+  }
+  private failureCode(): string {
+    if (this.committed) return 'EOWNERERASED';
+    return this.inspection.accounting.actual.mutations ? 'EERASURECOMMITUNKNOWN' : 'EERASURERESIDUAL';
+  }
   async run(recovered: boolean, headQualified = false, expected?: OwnedFileMemoryToken): Promise<EraseOwnedResult> {
     try {
       this.headQualified = headQualified;
-      await this.readJournal();
-      if (expected && (expected.locator !== this.record.head.locator || !equal(expected.fileIdentity, this.record.head.originalHeadIdentity))) erasureFail();
-      if (this.record.state === 'HEAD_PREPARED') await this.completeHeadPreparation();
-      if (this.record.manifest) {
-        if (this.record.state === 'EVIDENCE_RETIRING' || this.record.state === 'RETIRE_ACTION_PREPARED') await this.loadSuffix();
-        else await this.loadInventory();
-      }
-      if (!this.headQualified) await this.qualifyReadyHead();
-      if (this.record.state === 'ERASURE_READY') await this.publishInventory();
-      else this.reserveSchedule(this.record.manifest!.segments);
-      await this.registryProof();
-      if (this.record.state === 'INVENTORY_READY' && this.record.manifest!.nodes === 0) {
-        const proof = () => this.archiveProof(0);
-        await proof();
-        const parent = this.record.archive!.existing.at(-1)!;
-        await this.inspection.syncDirectory(parent, proof);
-        await this.acknowledge({ ...this.record, state: 'OWNER_ROOT_REMOVED' }, 'owner-root-removed-durable');
-      }
-      for (let remaining = this.nodes.length; this.record.state === 'INVENTORY_READY' || this.record.state === 'ACTION_PREPARED'; remaining--) {
-        if (remaining <= 0) erasureFail();
-        if (this.record.state === 'INVENTORY_READY') await this.prepareAction();
-        await this.executeAction();
-      }
-      if (this.record.state === 'OWNER_ROOT_REMOVED') {
-        await this.proveRemoved();
-        await this.acknowledge({ ...this.record, state: 'EVIDENCE_RETIRING' }, 'evidence-retiring-durable');
-      }
-      for (let remaining = this.record.manifest!.segments + 1; remaining > 0; remaining--) {
-        if (this.record.state === 'EVIDENCE_RETIRING') await this.prepareRetirement();
-        if (this.record.state !== 'RETIRE_ACTION_PREPARED') erasureFail();
-        if (await this.executeRetirement()) return await this.finalRetirement(recovered && !this.archiveMutation);
-      }
-      erasureFail();
+      await this.prepareInventory(expected);
+      await this.removeOwnerRoot();
+      return await this.retireEvidence(recovered);
     } catch (cause) {
       const error = Object.assign(new Error('Owner erasure stopped; preserve its bounded authority and residual evidence'), {
-        code: this.committed ? 'EOWNERERASED' : this.inspection.accounting.actual.mutations ? 'EERASURECOMMITUNKNOWN' : 'EERASURERESIDUAL', cause,
+        code: this.failureCode(), cause,
         archiveMutationAttempted: this.inspection.accounting.actual.archiveMutationAttempts > 0,
         ...(this.hasQualifiedHeadDeletion ? { headDeleted: true } : {}), ...(this.committed ? { result: this.committed } : {}) });
       if (this.committed) this.capturedErrors.set(error, this.committed);

@@ -257,6 +257,12 @@ function renderClientPanel(client) {
     routeHeader.append(action);
   }
   panel.append(routeHeader);
+  panel.append(renderSetupSteps(activeRoute, nativeStep, nativeLink));
+  if (client.connectionNote) panel.append(connectionNote(client.connectionNote));
+  return panel;
+}
+
+function renderSetupSteps(activeRoute, nativeStep, nativeLink) {
   const steps = document.createElement('ol'); steps.className = 'connect-steps';
   for (const item of activeRoute.steps) {
     const li = document.createElement('li'); li.className = 'connect-step';
@@ -273,9 +279,7 @@ function renderClientPanel(client) {
     }
     steps.append(li);
   }
-  panel.append(steps);
-  if (client.connectionNote) panel.append(connectionNote(client.connectionNote));
-  return panel;
+  return steps;
 }
 
 function routePriority(id) {

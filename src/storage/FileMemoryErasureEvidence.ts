@@ -167,6 +167,18 @@ function retirement(value: ErasureRetirementAction): void {
   erasureArtifact(value.artifact); anchor(value.successor);
   if (value.kind === 'registry' && value.successor !== null) erasureFail();
 }
+function validatePendingRetirement(value: ErasureRecord): void {
+  retirement(value.retirement!);
+  const pending = value.retirement!, current = value.manifest!.anchor;
+  if (pending.kind !== 'segment') {
+    if (current !== null || pending.name !== `${value.ownerId}.json`) erasureFail();
+    return;
+  }
+  if (!current || pending.name !== erasureSegmentName(value.ownerId, value.operationId, current.ordinal) ||
+    pending.artifact.digest !== current.digest || JSON.stringify(pending.artifact.identity) !== JSON.stringify(current.identity)) erasureFail();
+  const last = current.ordinal === value.manifest!.segments - 1;
+  if (last ? pending.successor !== null : pending.successor?.ordinal !== current.ordinal + 1) erasureFail();
+}
 export function erasureValidateRecord(value: ErasureRecord): void {
   const extras: { [state in ErasureState]: string[] } = {
     HEAD_PREPARED: [], ERASURE_READY: ['archive'],
@@ -191,12 +203,7 @@ export function erasureValidateRecord(value: ErasureRecord): void {
     if (value.action!.index !== value.cursor || value.cursor! >= value.manifest!.nodes) erasureFail();
   }
   if (value.state === 'RETIRE_ACTION_PREPARED') {
-    retirement(value.retirement!);
-    const pending = value.retirement!, current = value.manifest!.anchor;
-    if (pending.kind === 'segment' ? !current || pending.name !== erasureSegmentName(value.ownerId, value.operationId, current.ordinal) ||
-      pending.artifact.digest !== current.digest || JSON.stringify(pending.artifact.identity) !== JSON.stringify(current.identity) ||
-      (current.ordinal === value.manifest!.segments - 1 ? pending.successor !== null : pending.successor?.ordinal !== current.ordinal + 1) :
-      current !== null || pending.name !== `${value.ownerId}.json`) erasureFail();
+    validatePendingRetirement(value);
   }
   erasureSerialize(value);
 }
