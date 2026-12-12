@@ -6,9 +6,9 @@ from caddy_volume_guard import exact_capabilities
 
 def validate_tmpfs(host):
     tmpfs = host.get('Tmpfs')
-    if not isinstance(tmpfs, dict) or set(tmpfs) != {'/tmp'} or not isinstance(tmpfs['/tmp'], str):
+    if not isinstance(tmpfs, dict) or set(tmpfs) != {'/tmp'} or not isinstance(tmpfs['/tmp'], str):  # NOSONAR(S5443) Checks Docker Tmpfs keys and value types without accessing the host filesystem.
         raise ValueError('invalid Caddy temporary filesystem')
-    options = tmpfs['/tmp'].split(',')
+    options = tmpfs['/tmp'].split(',')  # NOSONAR(S5443) Parses mount options to require noexec, nosuid and nodev.
     if len(set(options)) != len(options):
         raise ValueError('duplicate Caddy tmpfs option')
     allowed = {'noexec', 'nosuid', 'nodev', 'mode=1777'}

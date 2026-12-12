@@ -87,7 +87,7 @@ export function createOperatorConfigView(ctx = {}) {
 
   function onClick(event) {
     const reload = event.target.closest('[data-config-reload]');
-    if (reload) reloadSetting(reload.dataset.configReload);
+    if (reload) void reloadSetting(reload.dataset.configReload);
   }
 
   async function reloadSetting(key) {

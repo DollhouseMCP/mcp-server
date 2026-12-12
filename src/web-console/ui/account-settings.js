@@ -51,11 +51,11 @@ export async function openAccountSettings({ hasRoute, toast }) {
 
   profileForm.addEventListener('submit', event => {
     event.preventDefault();
-    saveProfile(profileForm, toast);
+    void saveProfile(profileForm, toast);
   });
   themeForm.addEventListener('submit', event => {
     event.preventDefault();
-    saveTheme(themeForm, toast);
+    void saveTheme(themeForm, toast);
   });
   themeForm.querySelector(THEME_RESET_SELECTOR).addEventListener('click', () => resetTheme(themeForm, toast));
   exportSection.querySelector('#account-export-portfolio-btn')?.addEventListener('click', async event => {
@@ -187,7 +187,10 @@ async function saveTheme(form, toast) {
       body: { value: theme },
       ifMatch: form.dataset.etag,
     });
-    if (response.status === 412) return settingsConflict(form, toast);
+    if (response.status === 412) {
+      await settingsConflict(form, toast);
+      return;
+    }
     if (response.status !== 200) {
       showFeedback(form, 'theme', detail(response, 'Appearance could not be saved.'), 'error');
       return;
@@ -209,7 +212,10 @@ async function resetTheme(form, toast) {
   setFormBusy(form, true);
   try {
     const response = await del(`/me/settings/${THEME_SETTING_KEY}`, { ifMatch: form.dataset.etag });
-    if (response.status === 412) return settingsConflict(form, toast);
+    if (response.status === 412) {
+      await settingsConflict(form, toast);
+      return;
+    }
     if (response.status !== 200) {
       showFeedback(form, 'theme', detail(response, 'Saved appearance could not be reset.'), 'error');
       return;

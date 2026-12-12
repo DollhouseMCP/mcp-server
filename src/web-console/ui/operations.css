@@ -194,8 +194,8 @@
 }
 
 .operations-filter-bar {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: end;
   gap: 0.75rem;
   margin-bottom: 1rem;
@@ -204,6 +204,13 @@
   border-radius: var(--radius-md);
   background: var(--surface-1);
 }
+
+.operations-filter-bar > label {
+  flex: 1 1 12rem;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.operations-filter-bar > button { margin-inline-start: auto; }
 
 .operations-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-md); }
 .operations-table { width: 100%; border-collapse: collapse; font: var(--step--1) var(--font-mono); }
@@ -260,7 +267,8 @@ button.operations-session-card:hover { border-color: var(--signal); }
 @media (max-width: 40rem) {
   .operations-header,
   .operations-section-heading { align-items: flex-start; flex-direction: column; }
-  .operations-filter-bar { grid-template-columns: 1fr; }
+  .operations-filter-bar > label { flex-basis: 100%; }
+  .operations-filter-bar > button { width: 100%; }
   .operations-config-card > header { flex-direction: column; }
   .operations-session-card { grid-template-columns: 1fr; }
   .operations-detail-list > div { grid-template-columns: 1fr; gap: 0.2rem; }

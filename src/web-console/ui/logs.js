@@ -245,12 +245,12 @@ function bindEvents() {
   });
 
   // category/source/message are client-side (instant); session/level/trace re-query.
-  sessionSelect.addEventListener('change', () => { filterSessionId = sessionSelect.value; reload(); });
+  sessionSelect.addEventListener('change', () => { filterSessionId = sessionSelect.value; reload().catch(markPollFailed); });
   // Refresh the "active / Xm ago" recency right before the menu opens.
   sessionSelect.addEventListener('mousedown', () => rebuildSessionOptions());
   sessionSelect.addEventListener('focus', () => rebuildSessionOptions());
   categorySelect.addEventListener('change', () => { filterCategory = categorySelect.value; applyFilters(); });
-  levelSelect.addEventListener('change', () => { filterLevel = levelSelect.value; reload(); });
+  levelSelect.addEventListener('change', () => { filterLevel = levelSelect.value; reload().catch(markPollFailed); });
   sourceInput.addEventListener('input', () => { filterSource = sourceInput.value; applyFiltersDebounced(); });
   searchInput.addEventListener('input', () => { filterMessage = searchInput.value; applyFiltersDebounced(); });
   host.querySelector('#log-trace-clear').addEventListener('click', clearTraceFilter);
@@ -262,7 +262,7 @@ function bindEvents() {
 // (when wired); the in-tab Session dropdown calls reload() directly.
 export function refilter(sessionId) {
   filterSessionId = sessionId || '';
-  reload();
+  reload().catch(markPollFailed);
 }
 
 function setTraceFilter(correlationId) {
@@ -272,13 +272,13 @@ function setTraceFilter(correlationId) {
   banner.style.display = '';
   reload().then(() => {
     host.querySelector('#log-trace-count').textContent = '(' + getVisibleCount() + ' entries)';
-  });
+  }).catch(markPollFailed);
 }
 
 function clearTraceFilter() {
   filterCorrelationId = '';
   host.querySelector('#log-trace-banner').style.display = 'none';
-  reload();
+  reload().catch(markPollFailed);
 }
 
 // ── Session discovery ──────────────────────────────────────────────────────

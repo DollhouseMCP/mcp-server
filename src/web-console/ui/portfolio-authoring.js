@@ -152,15 +152,18 @@ function openEditor(context) {
     }
     close();
   };
+  const closeFromUi = () => {
+    requestClose().catch(() => context.notify('Could not close the editor. Please try again.', 'error'));
+  };
   const onKeydown = event => {
     if (event.key === 'Escape' && !workspace.hidden) {
       event.preventDefault();
-      requestClose();
+      closeFromUi();
     }
   };
   activeWorkspaceCleanup = close;
   workspace.querySelectorAll('[data-editor-close]').forEach(button => {
-    button.addEventListener('click', () => requestClose());
+    button.addEventListener('click', closeFromUi);
   });
   document.addEventListener('keydown', onKeydown);
 
@@ -170,7 +173,7 @@ function openEditor(context) {
       initialDraft = formDraft(form);
       unsavedImport = false;
       close();
-    });
+    }).catch(() => context.notify('Could not process the draft. Please check your input.', 'error'));
   });
   workspace.querySelector('[data-editor-validate]')?.addEventListener('click', () => validateEditor(form, workspace));
   workspace.querySelector('[data-editor-render]')?.addEventListener('click', () => renderEditor(form, workspace));
@@ -1367,7 +1370,7 @@ async function openSync({ notify, refresh }) {
   dialog.addEventListener('click', event => { if (event.target === dialog) close(); });
   dialog.querySelector('form').addEventListener('submit', event => {
     event.preventDefault();
-    startSync(dialog, { notify, refresh, signal: controller.signal });
+    void startSync(dialog, { notify, refresh, signal: controller.signal });
   });
 }
 

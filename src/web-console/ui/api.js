@@ -133,7 +133,7 @@ export function openStream(path, { onEvent, onError, signal } = {}) {
   const controller = new AbortController();
   if (signal) signal.addEventListener('abort', () => controller.abort(), { once: true });
 
-  (async () => {
+  void (async () => {
     try {
       const res = await fetch(API_PREFIX + path, {
         method: 'GET',

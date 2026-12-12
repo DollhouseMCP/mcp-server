@@ -63,13 +63,13 @@ export function createOperationalSessionsView(ctx = {}) {
     filters.userId = form.elements.user_id.value.trim();
     filters.status = form.elements.status.value;
     pager.reset();
-    loadFromUi();
+    void loadFromUi();
   }
 
   function onClick(event) {
     const inspect = event.target.closest('[data-operational-session-id]');
     if (inspect) {
-      loadDetail(inspect.dataset.operationalSessionId);
+      void loadDetail(inspect.dataset.operationalSessionId);
       return;
     }
     if (event.target.closest('[data-operational-session-close]')) {
@@ -79,15 +79,15 @@ export function createOperationalSessionsView(ctx = {}) {
       return;
     }
     if (event.target.closest('[data-operational-session-terminate]')) {
-      confirmTermination();
+      confirmTermination().catch(() => showCommandMessage('Could not confirm session termination.', 'error'));
       return;
     }
     if (event.target.closest('[data-session-next]') && pager.moveNext()) {
-      loadFromUi();
+      void loadFromUi();
       return;
     }
     if (event.target.closest('[data-session-previous]') && pager.movePrevious()) {
-      loadFromUi();
+      void loadFromUi();
     }
   }
 
@@ -165,7 +165,7 @@ export function createOperationalSessionsView(ctx = {}) {
       const command = { ...response.body, session_id: sessionId, status: 'pending' };
       commands.set(sessionId, command);
       renderCommandStatus();
-      pollCommand(sessionId, command.command_id);
+      void pollCommand(sessionId, command.command_id);
     } catch {
       showCommandMessage('The termination command could not reach the server.', 'error');
     } finally {
@@ -277,7 +277,7 @@ export function createOperationalSessionsView(ctx = {}) {
   function resumeSelectedCommand() {
     const sessionId = selectedSession?.session_id;
     const command = sessionId ? commands.get(sessionId) : undefined;
-    if (sessionId && command?.status === 'pending') pollCommand(sessionId, command.command_id);
+    if (sessionId && command?.status === 'pending') void pollCommand(sessionId, command.command_id);
   }
 
   function isSelectedSession(sessionId) {
