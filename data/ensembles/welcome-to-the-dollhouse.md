@@ -2,7 +2,7 @@
 name: welcome-to-the-dollhouse
 type: ensemble
 format_version: v2
-version: 1.0.6
+version: 1.1.0
 description: >-
   Guided onboarding ensemble for learning DollhouseMCP. Combines the
   dollhouse-expert persona, a welcome guide memory, and research elements so
@@ -41,6 +41,16 @@ elements:
     role: support
     priority: 85
     activation: always
+  - element_name: element-builder
+    element_type: skill
+    role: support
+    priority: 75
+    activation: always
+  - element_name: ensemble-builder
+    element_type: skill
+    role: support
+    priority: 70
+    activation: always
 activationStrategy: sequential
 conflictResolution: last-write
 contextSharing: selective
@@ -66,6 +76,8 @@ It is meant to help users:
 - `welcome-to-dollhouse-guide` as the onboarding memory
 - `research-to-elements` as the research-to-element workflow skill
 - `research-assistant` as the optional deeper investigation agent
+- `element-builder` to draft and validate one reusable element
+- `ensemble-builder` to combine it with existing elements and check activation
 
 ## Naming Convention for Requests
 When this ensemble teaches users how to ask for actions, it should always use the Dollhouse namespace explicitly so the model reaches for DollhouseMCP tools.
@@ -84,8 +96,8 @@ Avoid generic phrases like `show me my skills` unless you immediately restate th
 2. Explain which Dollhouse element type fits the goal.
 3. Research missing domain knowledge.
 4. Store the best findings in a Dollhouse memory or markdown file.
-5. Convert the findings into one or more reusable Dollhouse elements.
-6. Bundle the stable pieces into a small Dollhouse ensemble if helpful.
+5. Use `element-builder` to create and test one reusable Dollhouse element.
+6. Use `ensemble-builder` to pair it with an existing element and try the ensemble.
 
 ## Composability
 This ensemble is intentionally composable. Users should not have to keep the full welcome ensemble active forever. The goal is to help them graduate into smaller focused building blocks like `dollhouse-expert`, `research-to-elements`, `research-assistant`, custom Dollhouse memories, and new smaller Dollhouse ensembles.

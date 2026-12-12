@@ -110,7 +110,7 @@ To switch back:
 
 ## Step 4: Explore What's Available
 
-DollhouseMCP ships with 41 starter elements across all 6 types:
+New hosted portfolios include 21 starter elements across all six types. Fresh local installs include 49 bundled elements. The tables below list the full local bundle.
 
 ### Personas (7)
 | Name | What It Does |
@@ -123,19 +123,22 @@ DollhouseMCP ships with 41 starter elements across all 6 types:
 | ELI5 Explainer | Simplifies complex topics for anyone |
 | Security Analyst | Security-focused expert perspective |
 
-### Skills (8)
+### Skills (11)
 | Name | What It Does |
 |------|-------------|
 | Code Review | Systematic code analysis for quality and security |
 | Creative Writing | Creative content production |
 | Data Analysis | Statistical and data insights |
+| element-builder | Draft and test a persona, skill, template, agent or memory |
+| ensemble-builder | Choose existing elements, set their roles and check activation |
 | Penetration Testing | Security testing methodologies |
+| portfolio-import-triage | Review flagged local imports and stage approved repairs without changing originals |
 | Research | Research and investigation methodology |
 | research-to-elements | Guided workflow for turning research into reusable Dollhouse elements |
 | Threat Modeling | Security threat assessment |
 | Translation | Language translation |
 
-### Templates (8)
+### Templates (9)
 | Name | What It Does |
 |------|-------------|
 | Meeting Notes | Structured meeting documentation |
@@ -144,6 +147,7 @@ DollhouseMCP ships with 41 starter elements across all 6 types:
 | Professional Email | Business email formatting |
 | Project Brief | Project overview and planning |
 | Penetration Test Report | Security testing reports |
+| research-summary | Connect a recommendation to its sources, limitations and next step |
 | Security Vulnerability Report | Vulnerability disclosure format |
 | Threat Assessment Report | Threat analysis format |
 
@@ -158,24 +162,28 @@ DollhouseMCP ships with 41 starter elements across all 6 types:
 | Test Generator | Automated test creation |
 | Task Manager | Task orchestration |
 
-### Memories (5)
+### Memories (7)
 | Name | What It Does |
 |------|-------------|
 | Conversation History | Session conversation tracking |
 | GitHub Label Correction | Repository labeling patterns |
 | Learning Progress | Learning state tracking |
 | Project Context | Project-specific context storage |
+| project-notes | Empty private memory for decisions and open questions across sessions |
+| workspace-preferences | Empty private memory for preferred formats and conventions |
 | welcome-to-dollhouse-guide | Onboarding guide memory for learning Dollhouse elements and workflows |
 
 Memories use YAML format and are created as you work. The bundled memories provide starter examples of the format.
 
-### Ensembles (6)
+### Ensembles (8)
 | Name | What It Does |
 |------|-------------|
 | Business Advisor | Combined business analysis ensemble |
 | Creative Studio | Creative content production ensemble |
 | Development Team | Coordinates developer persona + code review skill |
 | dollhouse-expert-suite | DollhouseMCP expert persona + knowledge base memory |
+| everyday-workspace | Turn meetings and research into decisions and action items |
+| engineering-workbench | Reproduce a bug, compare fixes and review the change |
 | Security Analysis Team | Combined security expert workflow |
 | welcome-to-the-dollhouse | Guided onboarding ensemble for learning DollhouseMCP by building with it |
 
@@ -191,11 +199,15 @@ To see everything available:
 
 ## Step 5: Try an Ensemble
 
-Ensembles are where DollhouseMCP really shines. They bundle multiple elements into a coordinated configuration:
+Try this workflow in either a hosted or local portfolio.
 
-> "Activate the development team ensemble"
+> “Activate the welcome-to-the-dollhouse Dollhouse ensemble. Use element-builder to help me create a weekly review template with sections for completed work and next steps.”
 
-This activates a persona and supporting skills together, with combined permission policies. When you deactivate the ensemble, all its elements deactivate together.
+Review the draft, save it and try a sample entry. Then combine the template with another starter.
+
+> “Use ensemble-builder to pair my weekly review template with the task-manager agent. Activate the new Dollhouse ensemble and check that both members loaded.”
+
+For an example of persistent memory, ask Dollhouse to save a project decision in `project-notes`. In a new session, ask it to recall the decision. Both `project-notes` and `workspace-preferences` start empty.
 
 ---
 

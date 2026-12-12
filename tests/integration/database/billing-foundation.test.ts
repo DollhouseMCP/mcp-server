@@ -1,4 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { eq, inArray, sql } from 'drizzle-orm';
 import { withSystemContext } from '../../../src/database/admin.js';
@@ -17,6 +20,12 @@ import { EntitlementReader } from '../../../src/billing/EntitlementReader.js';
 import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../src/billing/BillingConfig.js';
 import { EntitlementEnforcer } from '../../../src/billing/EntitlementEnforcer.js';
 import { EntitlementElementWriteAdmission } from '../../../src/billing/EntitlementElementWriteAdmission.js';
+import type { ElementWriteAdmissionPort, ElementWriteDescriptor } from '../../../src/billing/ElementWriteAdmissionPort.js';
+import { DatabaseStorageLayerFactory } from '../../../src/storage/DatabaseStorageLayerFactory.js';
+import { slugNameKey } from '../../../src/storage/ElementNameKeys.js';
+import { ManagerBackedPortfolioElementStore } from '../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
+import { DEFAULT_STARTER_ELEMENT_SPECS, STARTER_ELEMENT_COUNT, PortfolioStoreStarterPortfolioProvisioner } from '../../../src/web-console/signup/StarterPortfolioProvisioner.js';
+import { createRealManagerSuite } from '../../helpers/di-mocks.js';
 import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.js';
 import { measureElementStorageUsage } from '../../../src/storage/ElementStorageUsageReporter.js';
 import { UsageLedger } from '../../../src/billing/UsageLedger.js';
@@ -107,14 +116,66 @@ describe('hosted portfolio storage quotas', () => {
   const planCatalog = DEFAULT_BILLING_PLAN_CATALOG;
   const metadata = { author: 'test-author', version: '1.0.0', description: 'Storage quota fixture', tags: [] };
 
-  function admittedSkills(userId: string) {
+  function hostedEnforcer() {
     const billing = new PostgresBilling(admin(), planCatalog);
     const reader = new EntitlementReader(new UserScopedPostgresBillingReader(getTestDb(), planCatalog), undefined, {
       ensureSnapshot: async principal => { await billing.reconcile(principal); },
     });
-    const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true });
-    return new DatabaseStorageLayer(getTestDb(), fixedUserId(userId), 'skills', () => new EntitlementElementWriteAdmission(enforcer));
+    return new EntitlementEnforcer({ reader, billingEnabled: true });
   }
+
+  function admittedSkills(userId: string) {
+    const admission = new EntitlementElementWriteAdmission(hostedEnforcer());
+    return new DatabaseStorageLayer(getTestDb(), fixedUserId(userId), 'skills', () => admission);
+  }
+
+  it('admits every hosted starter write for a fresh Free principal, including serialized memory bytes', async () => {
+    if (!available) return;
+    const userId = await user();
+    const enforcer = hostedEnforcer();
+    expect(await enforcer.readAccess({ userId })).toMatchObject({ effectiveTier: 'free' });
+    const admission = new EntitlementElementWriteAdmission(enforcer);
+    const admitted: ElementWriteDescriptor[] = [];
+    const recordingAdmission: ElementWriteAdmissionPort = {
+      async prepare(id) {
+        const prepared = await admission.prepare(id);
+        if (!prepared) throw new Error('Starter write bypassed billing');
+        return {
+          async admit(tx, write) {
+            await prepared.admit(tx, write);
+            admitted.push(write);
+          },
+        };
+      },
+    };
+    const getCurrentUserId = fixedUserId(userId);
+    const storageLayerFactory = new DatabaseStorageLayerFactory(getTestDb(), getCurrentUserId, () => recordingAdmission);
+    const directory = await mkdtemp(path.join(tmpdir(), 'free-starters-'));
+    try {
+      const suite = createRealManagerSuite(directory, { storageLayerFactory });
+      const portfolioStore = new ManagerBackedPortfolioElementStore({
+        getCurrentUserId,
+        managers: {
+          personas: suite.personaManager, skills: suite.skillManager, templates: suite.templateManager,
+          agents: suite.agentManager, memories: suite.memoryManager, ensembles: suite.ensembleManager,
+        },
+      });
+      const provisioner = new PortfolioStoreStarterPortfolioProvisioner({ portfolioStore });
+      await expect(provisioner.provisionForUser(userId)).resolves.toEqual({
+        provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false,
+      });
+      expect(admitted.map(write => [write.userId, write.elementType, slugNameKey(write.elementName)]))
+        .toEqual(DEFAULT_STARTER_ELEMENT_SPECS.map(spec => [userId, spec.elementType, spec.name]));
+      const usage = await withUserContext(getTestDb(), userId, tx => measureElementStorageUsage(tx, userId));
+      expect(usage).toEqual({
+        elementCount: STARTER_ELEMENT_COUNT,
+        storageBytes: admitted.reduce((sum, write) => sum + write.byteSize, 0),
+      });
+      expect(usage.storageBytes).toBeLessThanOrEqual(100_000);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 90_000); // The complete seed takes a separate metered transaction for each element.
 
   it('accepts a Free write at 50 MB and rolls back one byte of additional growth', async () => {
     if (!available) return;
