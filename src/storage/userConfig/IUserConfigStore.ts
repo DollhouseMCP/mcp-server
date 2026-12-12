@@ -94,15 +94,15 @@ export const DEFAULT_USER_CONFIG: UserConfig = Object.freeze({
 
 /**
  * Storage contract for per-user config. All methods async, all keyed
- * on `userId` (UUID v4 string).
+ * on the session userId (a UUID for Postgres).
  *
  * Atomicity guarantees per backend:
  *   - InMemory: synchronous reference swap on the in-process Map.
- *   - Filesystem: atomic write-temp + rename via `FileLockManager`,
- *     one file per user under `<rootDir>/users/<userId>/config.json`.
- *   - Postgres: single-statement `INSERT ... ON CONFLICT (user_id) DO
- *     UPDATE`, run inside `withUserContext(userId, ...)` so the RLS
- *     `user_settings_isolation` policy enforces per-user write isolation.
+ *   - Filesystem: per-user serialization within the process, atomic
+ *     write-temp + rename under `<rootDir>/users/<userId>/config.json`.
+ *   - Postgres: unique insert for first writes, row lock for versioned
+ *     updates, unconditional upsert otherwise. All run inside the user's
+ *     RLS context.
  */
 export interface IUserConfigStore {
   /** Filesystem directory owned by this user, when the backend has one. */
