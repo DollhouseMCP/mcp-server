@@ -75,11 +75,19 @@ function summarizeFinding(summary, item, definition, plan) {
     ...locateDiagnostic(value, locations), fieldLine: value.line,
   })) : [];
   summary.issues.push({ label: ISSUE_LABELS[rejectionReason(item)], path });
+  if (!diagnostics.length && item.outcome === 'invalid') {
+    diagnostics.push(sourceDiagnostic(rejectionReason(item)));
+  }
   if (!diagnostics.length) return;
   summary.findings.push({
     definition, path: path ?? maskCredentialText(definition.display_name ?? definition.name ?? 'Element'),
-    outcome: item.outcome, diagnostics, acknowledgment: item.acknowledgment, rename: item.rename_preview,
+    outcome: item.outcome, diagnostics, acknowledgment: item.acknowledgment, trust: item.trust_acknowledgment, rename: item.rename_preview,
   });
+}
+
+function sourceDiagnostic(reason) {
+  return { ruleId: reason, category: 'Import issue', fieldPath: 'item', detail: ISSUE_LABELS[reason],
+    severity: 'error', disposition: 'blocked_structure' };
 }
 
 function newSummary(issues) {
@@ -94,7 +102,7 @@ function newSummary(issues) {
   return {
     totals, byType, oversized, unreadable: issues.length - oversized, quotaRejected: 0, writeDenied: 0,
     rejected: new Set(), readyDefinitions: new Set(),
-    findings: issues.filter(issue => issue.diagnostics?.length),
+    findings: issues.map(issue => issue.diagnostics?.length ? issue : { ...issue, diagnostics: [sourceDiagnostic(issue.reason)] }),
     issues: issues.map(({ reason, path }) => ({ label: ISSUE_LABELS[reason], path })),
     before: null, limits: null, delta: { elementCount: 0, storageBytes: 0 }, completed: 0, failure: null,
   };

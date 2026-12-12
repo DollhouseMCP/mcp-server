@@ -3,25 +3,27 @@ const PRIVATE_KEY_HEADER = /-----BEGIN ((?:[A-Z\d]+ )*PRIVATE KEY)-----/u;
 const PRIVATE_KEY_FOOTER = /^[ \t]*-----END ((?:[A-Z\d]+ )*PRIVATE KEY)-----[ \t]*$/u;
 
 const CREDENTIALS = [
-  /\b(?:gh[pousr]_[a-z\d]{36,}|github_pat_\w{22,}|glpat-[\w-]{20,})(?![\w-])/iu,
-  /\b(?:sk_(?:live|test)_[a-z\d]{16,}|sk-(?:proj-|ant-)?[\w-]{20,})\b/u,
-  /\b(?:(?:AKIA|ASIA)[A-Z\d]{16}|AIza[\w-]{35}|xox[baprs]-[\w-]{10,})\b/u,
+  /(?:gh[pousr]_[a-z\d]{36,}|github_pat_\w{22,}|glpat-[\w-]{20,})/iu,
+  /(?<![a-z\d])(?:sk_(?:live|test)_[a-z\d]{16,}|sk-[\w-]{20,})/iu,
+  /(?:(?:AKIA|ASIA)[A-Z\d]{16}|AIza[\w-]{35}|xox[baprs]-[\w-]{10,})/u,
   PRIVATE_KEY_HEADER,
   /\b(?:bearer[ \t]+)([\w.+/~=-]{16,})/iu,
-  /\b[\w-]{0,40}(?:token|secret|password|passwd)["']?[ \t]*[:=][ \t]*["']?([\w.+/~=-]{8,})/iu,
-  /\b[\w-]{0,40}(?:api[_-]?key|secret[_-]access[_-]key)["']?[ \t]*[:=][ \t]*["']?([\w.+/~=-]{8,})/iu,
+  /\b[\w-]{0,40}(?:token|secret|password|passwd)["']?[ \t]*[:=][ \t]*["']?([^\s"',;<>]{8,})/iu,
+  /\b[\w-]{0,40}(?:api[_-]?key|secret[_-]access[_-]key)["']?[ \t]*[:=][ \t]*["']?([^\s"',;<>]{8,})/iu,
   /\b[a-z][a-z\d+.-]{0,12}:\/\/[\w.-]{1,100}:([\w.%+~!=/-]{8,100})@/iu,
   /\beyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,}\b/u,
 ];
 
 const PLACEHOLDER = /^(?:process\.env\.|os\.environ\b|env\.|example(?:[-_]token)?$|placeholder$|redacted$|your[_-](?:token|secret|password|api[_-]?key)$|ghp_example_token$)/iu;
 
+const ENV_REFERENCE = /^\$(?:[A-Z_]\w*|\{[A-Z_]\w*\})$/u;
+
 export function credentialSpan(text) {
   for (const pattern of CREDENTIALS) {
     for (const match of text.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))) {
       const captured = pattern === PRIVATE_KEY_HEADER ? undefined : match[1];
       const value = captured ?? match[0];
-      if (captured && PLACEHOLDER.test(value)) continue;
+      if (captured && (PLACEHOLDER.test(value) || ENV_REFERENCE.test(value))) continue;
       const start = match.index + match[0].lastIndexOf(value);
       return { start, end: start + value.length };
     }

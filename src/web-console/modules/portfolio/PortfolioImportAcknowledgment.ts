@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { IConsoleOpaqueValueService } from '../../security/ConsoleOpaqueValues.js';
 
-export const IMPORT_POLICY_VERSION = 'hosted-import/1';
+export const IMPORT_POLICY_VERSION = 'hosted-import/2';
 const TTL_MS = 10 * 60 * 1000;
 
 export interface ImportAcknowledgment {
+  readonly action?: 'trust' | 'quarantine';
   readonly workspace: string;
   readonly userId: string;
   readonly itemDigest: string;
@@ -20,7 +21,7 @@ function signedValue(binding: ImportAcknowledgment, expires: number, policy = IM
     if (a === b) return 0;
     return a < b ? -1 : 1;
   });
-  return JSON.stringify([policy, 'eligible_quarantine_override', binding.workspace, binding.userId,
+  return JSON.stringify([policy, binding.action ?? 'quarantine', binding.workspace, binding.userId,
     binding.itemDigest, rules, expires]);
 }
 

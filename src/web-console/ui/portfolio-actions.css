@@ -402,7 +402,7 @@ dialog.portfolio-bulk-import {
 .portfolio-bulk-import p { margin-block: 0.75rem; }
 .portfolio-bulk-import ul { padding-inline-start: 1.25rem; }
 .portfolio-import-selection:empty { display: none; }
-.portfolio-import-selection, .portfolio-import-issue-paths { overflow-wrap: anywhere; }
+.portfolio-import-selection { overflow-wrap: anywhere; }
 
 .portfolio-bulk-import .portfolio-import-diagnostics {
   display: flex;
@@ -552,6 +552,37 @@ dialog#portfolio-import-modal {
 }
 .portfolio-import-footer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.4rem; margin-inline-start: auto; }
 .portfolio-import-footer .btn { white-space: normal; }
+.portfolio-import-handoff, .portfolio-import-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  margin-block: 0.6rem;
+  font-size: var(--step--1);
+}
+.portfolio-import-handoff {
+  padding: 0.7rem 0.8rem;
+  background: color-mix(in srgb, var(--accent) 7%, var(--paper-strong));
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+.portfolio-import-handoff > div { flex: 1 1 15rem; }
+.portfolio-import-handoff small { display: block; color: var(--ink-700); }
+.portfolio-import-handoff > small { flex-basis: 100%; }
+.portfolio-import-handoff > small:empty { display: none; }
+.portfolio-import-handoff textarea { display: block; width: 100%; }
+.portfolio-import-handoff .btn { font-size: inherit; white-space: normal; }
+.portfolio-import-tools select {
+  max-width: 100%;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-strong);
+  color: var(--ink-900);
+  font-size: inherit;
+}
+.portfolio-import-breakdown { flex-basis: 100%; font-weight: 600; font-size: var(--step--1); }
 .portfolio-import-bulk {
   display: flex;
   flex-wrap: wrap;
@@ -562,7 +593,7 @@ dialog#portfolio-import-modal {
   border-radius: var(--radius-sm);
   background: var(--surface-1);
 }
-.portfolio-import-bulk .portfolio-import-confirmation { margin: 0; }
+.portfolio-import-bulk .portfolio-import-confirmation { margin: 0; font-size: var(--step--1); }
 #portfolio-import-modal input[type="checkbox"] {
   width: 1rem;
   height: 1rem;

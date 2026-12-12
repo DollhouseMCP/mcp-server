@@ -1,9 +1,10 @@
 import { isEntitlementDeniedError } from '../../../billing/EntitlementDeniedError.js';
+import { withReviewedImportRules } from '../../../security/reviewedImportRules.js';
 import { contentRejectionIssue } from '../../../security/contentRejection.js';
 import { sanitizeInput } from '../../../security/InputValidator.js';
 import { SECURITY_LIMITS } from '../../../security/constants.js';
 import { diagnostic, inspectImportCredentials, isRecord, type ImportDiagnostic } from './PortfolioImportDiagnostics.js';
-import { IMPORT_POLICY_VERSION, importItemDigest, type PortfolioImportAcknowledgments } from './PortfolioImportAcknowledgment.js';
+import { IMPORT_POLICY_VERSION, importItemDigest, type ImportAcknowledgment, type PortfolioImportAcknowledgments } from './PortfolioImportAcknowledgment.js';
 import type { PortfolioImportQuarantine, QuarantinedImport } from './PortfolioImportQuarantine.js';
 import { preflightImport } from './PortfolioImportPreflight.js';
 import { SecurityMonitor } from '../../../security/securityMonitor.js';
@@ -27,7 +28,7 @@ import {
 } from '../../stores/IPortfolioElementStore.js';
 import { type PortfolioImportQuota, type ReadPortfolioImportQuota } from './PortfolioImportQuota.js';
 import {
-  importOptions, inspectImportStructure, parseImportElement, PORTFOLIO_IMPORT_MAX_ITEMS, validImportName,
+  importOptions, inspectImportStructure, normalizeImportMemory, parseImportElement, PORTFOLIO_IMPORT_MAX_ITEMS, validImportName,
   type ImportElement, type PortfolioImportRequest,
 } from './PortfolioImportRequest.js';
 
@@ -85,6 +86,7 @@ interface ItemOutcome {
   readonly renamed_to?: string;
   readonly diagnostics?: readonly ImportDiagnostic[];
   readonly acknowledgment?: string;
+  readonly trust_acknowledgment?: string;
   readonly rename_preview?: RenamePreview;
 }
 
@@ -117,6 +119,7 @@ class PortfolioImporter {
   private readonly outcomes: ItemOutcome[] = [];
   private readonly writes: PlannedWrite[] = [];
   private readonly pendingQuarantine: { item: ItemOutcome; record: QuarantinedImport }[] = [];
+  private readonly trusted = new Map<number, ImportAcknowledgment>();
   private readonly previewTargets = new Set<string>();
   private readonly reserved = new Set<string>();
   private readonly found = new Map<string, ConsolePortfolioElementDetailRecord | null>();
@@ -178,7 +181,7 @@ class PortfolioImporter {
     const item = { index };
     const credential = inspectImportCredentials(withoutAcknowledgment(value));
     if (credential) return this.reject(item, 'plausible_credential', [credential]);
-    const element = parseImportElement(value, this.request.portable);
+    const element = parseImportElement(value, this.request.portable, this.now);
     if (typeof element === 'string') {
       return this.reject(item, element, [diagnostic(element, 'Request shape',
         'Check the element type, name, metadata, content, and tags in the import definition.', 'item')], 'invalid_item');
@@ -196,6 +199,7 @@ class PortfolioImporter {
     const hard = findings.find(finding => finding.severity === 'error');
     if (hard) return this.reject(item, legacyReason(hard.ruleId), findings);
 
+    if (!options.rawNote) element = normalizeImportMemory(element, this.request.portable);
     if (options.proposedName) return this.planProposedName(item, element, findings, options, options.proposedName);
 
     const projected = options.rawNote ? undefined : memoryLoadedName(element);
@@ -205,8 +209,8 @@ class PortfolioImporter {
     const accepted = projected ? renamedElement(element, projected, this.request.portable)
       : await this.acceptOtherName(item, element, options.acceptedName);
     if (!accepted) return;
-    if (findings.length) return this.planQuarantine(item, accepted, findings, options);
-    if (options.acknowledgment) return this.rejectConsent(item);
+    if (findings.length) return this.planReview(item, accepted, findings, options);
+    if (options.acknowledgment || options.trust) return this.rejectConsent(item);
     await this.planValidatedWrite(item, accepted, options);
   }
 
@@ -226,9 +230,9 @@ class PortfolioImporter {
     const warnings = [...new Map([...findings, ...revised].map(finding => [finding.ruleId, finding])).values()];
     if (warnings.length) {
       this.previewTargets.add(target);
-      return this.planQuarantine(item, renamed, warnings, options);
+      return this.planReview(item, renamed, warnings, options);
     }
-    if (options.acknowledgment) return this.rejectConsent(item);
+    if (options.acknowledgment || options.trust) return this.rejectConsent(item);
     // An edited destination is create-only, even when the batch allows overwrites.
     await this.prepare({ ...item, outcome: 'created' }, { ...renamed, userId: this.userId, now: this.now }, null);
   }
@@ -279,13 +283,13 @@ class PortfolioImporter {
     this.previewTargets.add(target);
     const maxLength = element.type === 'memories' ? SECURITY_LIMITS.MAX_NAME_LENGTH : undefined;
     const supported = this.consent && !this.request.cleanOnly;
-    const acknowledgment = supported && findings.length
-      ? this.consent?.acknowledgments.issue(this.consentBinding(renamedElement(element, loaded, this.request.portable), findings, options), this.now)
-      : undefined;
+    const tokens = supported && findings.length
+      ? await this.reviewTokens(renamedElement(element, loaded, this.request.portable), findings, options)
+      : {};
     this.outcomes.push({
       ...item, outcome: 'invalid', code: 'invalid_definition', reason: 'name_changes_on_load',
       diagnostics: [renameDiagnostic(), ...(supported ? findings : findings.map(blockOverride))],
-      ...(acknowledgment ? { acknowledgment } : {}),
+      ...tokens,
       rename_preview: {
         requested, loaded, canonical: canonicalizePortfolioElementName(loaded), collision, maxLength,
         change: maxLength !== undefined && requested.length > maxLength ? 'truncated' : 'normalized',
@@ -296,22 +300,57 @@ class PortfolioImporter {
   private consentBinding(element: ImportElement, findings: ImportDiagnostic[], options: ItemOptions) {
     const definition = importDefinition(element, options.rawNote === true);
     return { workspace: this.consent?.workspace ?? '', userId: this.userId,
-      itemDigest: importItemDigest([options.sourceDigest, definition]), ruleIds: findings.map(finding => finding.ruleId) };
+      itemDigest: importItemDigest([this.request.portable, this.request.onConflict, options.sourceDigest, definition]), ruleIds: findings.map(finding => finding.ruleId) };
   }
 
-  private planQuarantine(item: ItemIdentity, accepted: ImportElement,
-    findings: ImportDiagnostic[], options: ItemOptions): void {
+  private async reviewTokens(element: ImportElement, findings: ImportDiagnostic[], options: ItemOptions) {
+    const binding = this.consentBinding(element, findings, options);
+    const signer = this.consent?.acknowledgments;
+    const acknowledgment = signer?.issue(binding, this.now);
+    if (!trustEligible(findings) || !await this.canPublish(element, binding.ruleIds)) return { acknowledgment };
+    return { acknowledgment, trust_acknowledgment: signer?.issue({ ...binding, action: 'trust' }, this.now) };
+  }
+
+  // Quarantine remains available if the active store refuses the definition.
+  private async canPublish(element: ImportElement, ruleIds: readonly string[]): Promise<boolean> {
+    const input = { ...element, userId: this.userId, now: this.now };
+    try {
+      const existing = await this.lookup(element.type, element.displayName ?? element.name);
+      const replace = this.request.onConflict === 'overwrite' ? existing : null;
+      const prepared = this.store.prepareImport
+        ? await withReviewedImportRules(ruleIds, () => this.store.prepareImport!(input, replace, this.request.portable))
+        : prepareStoreWrite(this.store, input, replace);
+      return !this.quotaLimit(replace ? 0 : 1, prepared.storageBytes - (replace ? storedBytes(replace) : 0));
+    } catch {
+      return false;
+    } finally {
+      this.store.assertOperationBinding?.();
+    }
+  }
+
+  private async planReview(item: ItemIdentity, accepted: ImportElement,
+    findings: ImportDiagnostic[], options: ItemOptions): Promise<void> {
     if (!this.consent || this.request.cleanOnly) {
       return this.reject(item, 'security_content_rejected', findings.map(blockOverride));
     }
-    const definition = importDefinition(accepted, options.rawNote === true);
-    const binding = this.consentBinding(accepted, findings, options);
     if (this.request.mode === 'dry_run') {
-      const acknowledgment = this.consent.acknowledgments.issue(binding, this.now);
-      this.outcomes.push({ ...item, outcome: 'invalid', reason: 'security_content_rejected', diagnostics: findings, acknowledgment });
+      const tokens = await this.reviewTokens(accepted, findings, options);
+      this.outcomes.push({ ...item, outcome: 'invalid', reason: 'security_content_rejected', diagnostics: findings, ...tokens });
       return;
     }
+    const binding = this.consentBinding(accepted, findings, options);
+    if (options.trust) {
+      const active = { ...binding, action: 'trust' as const };
+      if (!trustEligible(findings) || !this.consent.acknowledgments.verify(options.trust, active, this.now)) {
+        return this.rejectConsent(item, findings);
+      }
+      this.trusted.set(item.index, active);
+      const input = { ...accepted, userId: this.userId, now: this.now };
+      if (options.proposedName) return this.prepare({ ...item, outcome: 'created' }, input, null);
+      return this.planWrite(item, input);
+    }
     if (!this.consent.acknowledgments.verify(options.acknowledgment, binding, this.now)) return this.rejectConsent(item, findings);
+    const definition = importDefinition(accepted, options.rawNote === true);
     const outcome: ItemOutcome = { ...item, outcome: 'quarantined', diagnostics: findings };
     this.pendingQuarantine.push({
       item: outcome, record: { digest: binding.itemDigest, definition, ruleIds: binding.ruleIds, createdAt: this.now },
@@ -337,8 +376,8 @@ class PortfolioImporter {
   }
 
   private rejectConsent(item: ItemIdentity, findings: ImportDiagnostic[] = []): void {
-    this.reject(item, 'security_content_rejected', [...findings, diagnostic('acknowledgment_required', 'Quarantine consent',
-      'Preview again and confirm quarantine for this exact item. The previous confirmation is missing, expired, or no longer matches.',
+    this.reject(item, 'security_content_rejected', [...findings, diagnostic('acknowledgment_required', 'Import consent',
+      'Preview again and confirm the action for this exact item. The previous confirmation is missing, expired, or no longer matches.',
       'item', 'policy')]);
   }
 
@@ -396,9 +435,11 @@ class PortfolioImporter {
 
   private async prepare(item: ItemOutcome, input: ConsolePortfolioElementCreateInput,
     existing: ConsolePortfolioElementDetailRecord | null): Promise<void> {
-    const prepared = this.store.prepareImport
-      ? await this.store.prepareImport(input, existing, this.request.portable)
-      : prepareStoreWrite(this.store, input, existing);
+    const prepare = () => this.store.prepareImport
+      ? this.store.prepareImport(input, existing, this.request.portable)
+      : Promise.resolve(prepareStoreWrite(this.store, input, existing));
+    const approval = this.trusted.get(item.index);
+    const prepared = await (approval ? withReviewedImportRules(approval.ruleIds, prepare) : prepare());
     this.store.assertOperationBinding?.();
     const elements = existing ? 0 : 1;
     const bytes = prepared.storageBytes - (existing ? storedBytes(existing) : 0);
@@ -416,9 +457,17 @@ class PortfolioImporter {
   private async commit(write: PlannedWrite): Promise<void> {
     try {
       this.store.assertOperationBinding?.();
-      const record = await write.prepared.publish();
+      const trust = this.trusted.get(write.item.index);
+      const publish = () => write.prepared.publish();
+      const record = await (trust ? withReviewedImportRules(trust.ruleIds, publish) : publish());
       this.store.assertOperationBinding?.();
       if (!record) throw new PortfolioElementVersionConflictError();
+      if (trust) SecurityMonitor.logSecurityEvent({
+        type: 'PORTFOLIO_IMPORT_PROCESSED', severity: 'LOW', source: 'web-console.portfolio-import.trust',
+        details: 'Owner acknowledged warnings and imported into the active portfolio',
+        additionalData: { disposition: 'trusted_as_is', itemDigest: trust.itemDigest,
+          policyVersion: IMPORT_POLICY_VERSION, ruleIds: trust.ruleIds },
+      });
       this.addUsage(write.existing ? 0 : 1, storedBytes(record) - (write.existing ? storedBytes(write.existing) : 0));
     } catch (error) {
       this.outcomes[write.item.index] = itemFailure(write.item, error);
@@ -444,6 +493,11 @@ class PortfolioImporter {
     this.delta.elementCount += elements;
     this.delta.storageBytes += bytes;
   }
+}
+
+function trustEligible(findings: readonly ImportDiagnostic[]): boolean {
+  return findings.length > 0 && findings.every(finding => finding.stage === 'policy' &&
+    finding.disposition === 'eligible_quarantine_override' && finding.severity === 'warning');
 }
 
 function prepareStoreWrite(store: IPortfolioElementStore, input: ConsolePortfolioElementCreateInput,
@@ -525,12 +579,15 @@ function renamedElement(element: ImportElement, name: string, portable: boolean)
 
 function withoutAcknowledgment(value: unknown): unknown {
   if (!isRecord(value)) return value;
-  const { acknowledgment: _token, ...definition } = value;
-  return definition;
+  const copy = { ...value };
+  delete copy.acknowledgment;
+  delete copy.trust_acknowledgment;
+  return copy;
 }
 
 function digestSubmittedItem(value: unknown): string {
-  const { acknowledgment: _token, accepted_name: _name, ...definition } = value as Record<string, unknown>;
+  const definition = withoutAcknowledgment(value) as Record<string, unknown>;
+  delete definition.accepted_name;
   return importItemDigest(definition);
 }
 

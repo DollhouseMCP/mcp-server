@@ -245,6 +245,7 @@ export class ElementPersister<T extends IElement> {
             },
             {
               exclusive: options?.exclusive ?? false,
+              importDates: options?.importDates,
               elementLabel: this.host.getElementLabelCapitalized(),
               expectedIdentity: options?.expectedIdentity,
               expectedStorageRevision: options?.expectedStorageRevision,
