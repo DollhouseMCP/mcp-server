@@ -12,6 +12,7 @@
  */
 
 import { bindDialogKeys } from './keyboard-nav.js';
+import { loadSignInMethods } from './sign-in-methods.js';
 import { get } from './api.js';
 import { noConsoleRoute } from './console-meta.js';
 import { escapeHtml } from './ui-utils.js';
@@ -64,10 +65,17 @@ function renderModal(status, previousFocus) {
           <h3 class="security-section-title">Authenticator app (TOTP)</h3>
           ${status ? renderTotp(totp) : '<p class="security-muted">Couldn\'t load factor status.</p>'}
         </section>
+        <section class="security-section" data-logins hidden></section>
         <p class="security-foot">Two-factor is required to elevate to admin access. It isn't needed for regular use.</p>
       </div>
     </div>`;
   document.body.appendChild(modal);
+  if (hasRoute('GET', '/me/security/logins')) {
+    const section = modal.querySelector('[data-logins]');
+    section.hidden = false;
+    section.textContent = 'Loading sign-in methods…';
+    loadSignInMethods(section).catch(() => { section.textContent = 'Could not load sign-in methods.'; });
+  }
   const close = () => {
     modal.remove();
     previousFocus?.focus();

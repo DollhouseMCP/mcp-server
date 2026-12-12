@@ -1,6 +1,7 @@
 import { invitationIdentityAllowedSql } from '../../auth/InvitationAuthenticationPolicy.js';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 
+import { lockAuthPrincipalsWithTx } from '../../database/authPrincipalLock.js';
 import { withSystemContext } from '../../database/admin.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import { authAccounts, userAdminRoles, users } from '../../database/schema/index.js';
@@ -52,10 +53,11 @@ export class PostgresConsoleIdentityResolver implements IConsoleIdentityResolver
 
   async linkAccount(sub: string, displayName?: string): Promise<void> {
     await withSystemContext(this.db, async (tx) => {
+      await lockAuthPrincipalsWithTx(tx, [sub]);
       const account = await tx
         .select({ userId: authAccounts.userId })
         .from(authAccounts)
-        .where(eq(authAccounts.sub, sub))
+        .where(and(eq(authAccounts.sub, sub), isNull(authAccounts.unlinkedAt)))
         .limit(1);
       // No account row yet (or already linked) → nothing to do.
       if (account.length === 0 || account[0].userId) return;
@@ -82,7 +84,7 @@ export class PostgresConsoleIdentityResolver implements IConsoleIdentityResolver
       await tx
         .update(authAccounts)
         .set({ userId, updatedAt: new Date() })
-        .where(and(eq(authAccounts.sub, sub), isNull(authAccounts.userId),
+        .where(and(eq(authAccounts.sub, sub), isNull(authAccounts.userId), isNull(authAccounts.unlinkedAt),
           invitationIdentityAllowedSql(sql`${userId}::uuid`, authAccounts)));
     });
   }
