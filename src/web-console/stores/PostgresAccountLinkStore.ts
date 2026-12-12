@@ -2,6 +2,7 @@ import { and, eq, gt, isNull, or, sql } from 'drizzle-orm';
 import { invitationIdentityAllowedSql } from '../../auth/InvitationAuthenticationPolicy.js';
 import type { VerifiedLogin } from '../../auth/embedded-as/accountLink.js';
 import { withSystemContext } from '../../database/admin.js';
+import { subjectDeniedWithTx } from '../../database/allowlistTombstone.js';
 import { lockAuthAllowlistIdentitiesWithTx, lockAuthPrincipalsWithTx } from '../../database/authPrincipalLock.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import type { DrizzleTx } from '../../database/db-utils.js';
@@ -33,10 +34,26 @@ export interface LoginPolicy {
 
 function aliases(login: DeletionIdentityAccount) {
   return {
-    email: login.email ?? undefined,
+    email: login.provider === 'microsoft' ? undefined : login.email ?? undefined,
     githubId: login.provider === 'github' ? login.externalSub : undefined,
     githubUsername: githubLogin(login) ?? undefined,
   };
+}
+
+function supportsSubjectOnlyLogin(provider: string): provider is 'microsoft' | 'apple' {
+  return provider === 'microsoft' || provider === 'apple';
+}
+
+// Apply subject denials before any allowlist or bootstrap exemption for
+// actors, targets and remaining logins. Only Apple can also prove an email.
+async function identityDecision(tx: DrizzleTx, login: DeletionIdentityAccount, lock = false) {
+  const { provider, externalSub, sub } = login;
+  if (supportsSubjectOnlyLogin(provider)) {
+    const denied = sub !== `${provider}_${externalSub}` || !/^[A-Za-z0-9_-]{43}$/.test(externalSub)
+      || await subjectDeniedWithTx(tx, provider, sub);
+    if (denied || provider === 'microsoft') return { matched: false, denied };
+  }
+  return accountAllowlistIdentityDecisionWithTx(tx, aliases(login), lock);
 }
 
 async function allowed(
@@ -45,7 +62,7 @@ async function allowed(
 ) {
   const method = policy.providers.get(login.provider);
   if (!method || login.sub !== `${login.provider}_${login.externalSub}`) return false;
-  const decision = await accountAllowlistIdentityDecisionWithTx(tx, aliases(login), lock);
+  const decision = await identityDecision(tx, login, lock);
   if (decision.denied) return false;
   // Only an existing sign-in can count through this exemption. Never use it
   // to authorize a new attachment or bypass an explicit denial.
@@ -93,7 +110,7 @@ async function fresh(tx: DrizzleTx, actor: LinkActor, change?: { link: string } 
     eq(authAccounts.userId, actor.userId), eq(authAccounts.sub, actor.authSub),
     invitationIdentityAllowedSql(sql`${actor.userId}::uuid`, authAccounts),
   )).for('update');
-  if (!source || (await accountAllowlistIdentityDecisionWithTx(tx, aliases(source))).denied) return false;
+  if (!source || (await identityDecision(tx, source)).denied) return false;
   const now = new Date();
   const [session] = await tx.select().from(consoleSessions).where(and(
     eq(consoleSessions.idHash, actor.sessionIdHash), eq(consoleSessions.userId, actor.userId),
@@ -118,7 +135,9 @@ async function workingLogins(tx: DrizzleTx, userId: string, policy: LoginPolicy,
   const rows = await linkedRows(tx, userId, lock);
   return Promise.all(rows.map(async ({ login, permitted }) => {
     const method = policy.providers.get(login.provider);
-    const usable = method?.kind === 'password' ? Boolean(login.passwordHash) : login.emailVerified;
+    const usable = method?.kind === 'password'
+      ? Boolean(login.passwordHash)
+      : supportsSubjectOnlyLogin(login.provider) || login.emailVerified;
     const active = permitted === true && usable && await allowed(tx, policy, login, lock, matchesBootstrap);
     return { sub: login.sub, label: method?.displayName ?? login.provider, name: login.displayName, active };
   }));
@@ -141,10 +160,19 @@ async function conflictingOwner(tx: DrizzleTx, userId: string, target: DeletionI
   return !!prior && prior.id !== userId;
 }
 
+function linkedProfile(target: DeletionIdentityAccount, proof: VerifiedLogin, existing?: Login) {
+  const name = target.provider === 'apple' ? existing?.displayName ?? proof.displayName : proof.displayName;
+  return { email: target.email, emailVerified: !!target.email, displayName: name?.slice(0, 255), rawProfile: target.rawProfile };
+}
+
 async function attach(tx: DrizzleTx, actor: LinkActor, policy: LoginPolicy, provider: string, proof: VerifiedLogin): Promise<Outcome> {
   const { externalSub } = proof;
   const sub = `${provider}_${externalSub}`;
-  const target = { sub, provider, externalSub, email: proof.email ?? null, rawProfile: proof.rawProfile ?? null };
+  const target = {
+    sub, provider, externalSub,
+    email: provider === 'microsoft' ? null : proof.email ?? null,
+    rawProfile: provider === 'microsoft' ? null : proof.rawProfile ?? null,
+  };
   const matches = await findTarget(tx, target);
   if (await conflictingOwner(tx, actor.userId, target, matches)) return 'conflict';
   const [existing] = matches;
@@ -162,7 +190,7 @@ async function attach(tx: DrizzleTx, actor: LinkActor, policy: LoginPolicy, prov
   // create a user, redeem a promo, or overwrite an existing local password.
   await revokeSubjectGrantsWithTx(tx, sub);
   const owner = { userId: actor.userId, unlinkedAt: null, updatedAt: new Date() };
-  const profile = { email: target.email, emailVerified: !!proof.email, displayName: proof.displayName?.slice(0, 255), rawProfile: target.rawProfile };
+  const profile = linkedProfile(target, proof, existing);
   if (!existing) {
     await tx.insert(authAccounts).values({ ...target, ...owner, ...profile });
   } else {

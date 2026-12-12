@@ -11,7 +11,10 @@ import { instrumentAuthMethod } from '../../../../src/auth/embedded-as/instrumen
 import { LocalAccountMethod } from '../../../../src/auth/embedded-as/methods/LocalAccountMethod.js';
 import { LocalLoginRateLimiter } from '../../../../src/auth/embedded-as/rateLimit.js';
 import { GithubSocialMethod } from '../../../../src/auth/embedded-as/methods/GithubSocialMethod.js';
+import { APPLE_ISSUER, APPLE_OIDC } from '../../../../src/auth/embedded-as/methods/appleOidc.js';
 import { GOOGLE_OIDC } from '../../../../src/auth/embedded-as/methods/googleOidc.js';
+import { microsoftOidc } from '../../../../src/auth/embedded-as/methods/microsoftOidc.js';
+import { sha256 } from '../../../../src/auth/embedded-as/methods/oidcSocialClient.js';
 import { OidcSocialMethod } from '../../../../src/auth/embedded-as/methods/OidcSocialMethod.js';
 import { MagicLinkMethod, hashEmail } from '../../../../src/auth/embedded-as/methods/MagicLinkMethod.js';
 import { InMemoryAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
@@ -39,7 +42,9 @@ function methodsFor(storage: InMemoryAuthStorageLayer) {
     .mockResolvedValueOnce(Response.json({ login: 'sample', id: 54321 }))
     .mockResolvedValueOnce(Response.json([{ email, primary: true, verified: true }]));
   const github = new GithubSocialMethod({ storage, fetchImpl, ...credentials, callbackUrl: origin + githubCallback });
+  const apple = new OidcSocialMethod(APPLE_OIDC, { storage, rateLimitStore, ...credentials, baseUrl: origin });
   const google = new OidcSocialMethod(GOOGLE_OIDC, { storage, rateLimitStore, ...credentials, baseUrl: origin });
+  const microsoft = new OidcSocialMethod(microsoftOidc(), { storage, rateLimitStore, ...credentials, baseUrl: origin });
   const sendMagicLink = jest.fn<(input: { url: string }) => Promise<void>>().mockResolvedValue(undefined);
   const magic = new MagicLinkMethod({
     storage, rateLimitStore, invites: new InviteTokenStore(randomBytes(32), storage),
@@ -54,7 +59,7 @@ function methodsFor(storage: InMemoryAuthStorageLayer) {
     beginInteraction: async ctx => ({ kind: 'redirect', url: origin + '/start?state=' + ctx.interactionId }),
     completeInteraction: async () => ({ kind: 'denied', reason: 'unused' }), findAccount: async () => null,
   };
-  const registry: AccountLinkRegistry = { methods: [github, google, magic, local, future].map(method => instrumentAuthMethod(method)) };
+  const registry: AccountLinkRegistry = { methods: [github, google, microsoft, apple, magic, local, future].map(method => instrumentAuthMethod(method)) };
   return { registry, fetchImpl, sendMagicLink, credentials };
 }
 
@@ -175,6 +180,63 @@ describe('account-link proof boundary', () => {
     expect(result.text).not.toContain(email);
     expect(store.link).toHaveBeenCalledWith(expect.anything(), 'google', expect.objectContaining({ externalSub: '12345' }));
     expect(await storage.getAccount('google_12345')).toBeFalsy();
+  });
+
+  it.each([true, false])('links Apple once from the bound continuation (private email: %s)', async privateEmail => {
+    const { app, start, store, credentials, storage, cookie } = await fixture();
+    const { url, state, bound } = await start('apple');
+    const subject = randomUUID();
+    const { privateKey, publicKey } = await generateKeyPair('RS256');
+    const idToken = await new SignJWT({
+      email, email_verified: true, is_private_email: privateEmail, nonce: url.searchParams.get('nonce'),
+    }).setProtectedHeader({ alg: 'RS256', kid: 'k' }).setIssuedAt().setExpirationTime('2m')
+      .setIssuer(APPLE_ISSUER).setAudience(credentials.clientId).setSubject(subject).sign(privateKey);
+    const upstream = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ id_token: idToken }))
+      .mockResolvedValueOnce(Response.json({ keys: [{ ...await exportJWK(publicKey), kid: 'k' }] }));
+    const user = JSON.stringify({ name: { firstName: 'Alice' }, email: 'unsigned@example.test' });
+    const response = await request(app).post('/auth/social/apple/callback').set('Origin', APPLE_ISSUER)
+      .type('form').send({ state, code: randomUUID(), user }).expect(303);
+    const path = response.headers.location;
+    const ticket = new URL(path, origin).searchParams.get('ticket')!;
+    const resume = (cookies: string) => request(app).get(path).set('Cookie', cookies);
+    await resume(cookie).expect(400);
+    expect(upstream).not.toHaveBeenCalled();
+    await resume(bound).expect(200);
+    expect(await storage.genericGet('SocialOidcContinuation', sha256(ticket))).toBeFalsy();
+    await resume(bound).expect(400);
+    expect(store.link).toHaveBeenCalledTimes(1);
+    const externalSub = sha256(subject);
+    expect(store.link).toHaveBeenCalledWith(expect.anything(), 'apple', {
+      provider: 'apple', externalSub, displayName: 'Alice', email: privateEmail ? undefined : email,
+    });
+    expect(await storage.getAccount('apple_' + externalSub)).toBeFalsy();
+  });
+
+  it.each([true, false])('binds Microsoft linking to the signed tenant issuer (matches: %s)', async matches => {
+    const { app, start, store, credentials, storage } = await fixture();
+    const { url, state, bound } = await start('microsoft');
+    const tid = randomUUID();
+    const subject = randomUUID();
+    const issuer = `https://login.microsoftonline.com/${tid}/v2.0`;
+    const iss = matches ? issuer : `https://login.microsoftonline.com/${randomUUID()}/v2.0`;
+    const { privateKey, publicKey } = await generateKeyPair('RS256');
+    const idToken = await new SignJWT({ tid, email, email_verified: true, nonce: url.searchParams.get('nonce') })
+      .setProtectedHeader({ alg: 'RS256', kid: 'k' }).setIssuedAt().setNotBefore('0s').setExpirationTime('2m')
+      .setIssuer(issuer).setAudience(credentials.clientId).setSubject(subject).sign(privateKey);
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ id_token: idToken }))
+      .mockResolvedValueOnce(Response.json({ keys: [{ ...await exportJWK(publicKey), kid: 'k', issuer }] }));
+    const callback = () => request(app).get('/auth/social/microsoft/callback')
+      .query({ state, code: randomUUID(), iss }).set('Cookie', bound);
+    await callback().expect(matches ? 200 : 400);
+    await callback().expect(400);
+    const externalSub = sha256(`${issuer}\0${subject}`);
+    expect(await storage.getAccount('microsoft_' + externalSub)).toBeFalsy();
+    if (matches) {
+      expect(store.link).toHaveBeenCalledTimes(1);
+      expect(store.link).toHaveBeenCalledWith(expect.anything(), 'microsoft', { provider: 'microsoft', externalSub });
+    } else {
+      expect(store.link).not.toHaveBeenCalled();
+    }
   });
 
   it('dispatches a newly registered method and refuses cross-method state and expired intents', async () => {

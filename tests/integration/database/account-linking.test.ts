@@ -11,6 +11,7 @@ import { hashEmail } from '../../../src/auth/embedded-as/methods/MagicLinkMethod
 import { PostgresAuthStorageLayer } from '../../../src/auth/embedded-as/storage/PostgresAuthStorageLayer.js';
 import { PostgresRateLimitStore } from '../../../src/auth/embedded-as/storage/PostgresRateLimitStore.js';
 import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../src/billing/BillingConfig.js';
+import { updateSubjectDenialsWithTx } from '../../../src/database/allowlistTombstone.js';
 import { lockAuthAllowlistIdentitiesWithTx, lockAuthPrincipalsWithTx } from '../../../src/database/authPrincipalLock.js';
 import { authAccounts, authIdentityEvents, users } from '../../../src/database/schema/index.js';
 import { promoRedemptions } from '../../../src/database/schema/billing.js';
@@ -32,6 +33,18 @@ const directory = new PostgresConsoleAccountAdminStore(db);
 const providers = new Map(['github', 'google', 'magic-link', 'future'].map(provider =>
   [provider, { id: provider, displayName: provider, kind: provider === 'magic-link' ? 'email' : 'redirect' }]));
 const store = new PostgresAccountLinkStore(db, { providers, required: true, selfSignup: true });
+const subjectProviders = ['microsoft', 'apple'] as const;
+const enabled = new Map(providers);
+for (const id of subjectProviders) enabled.set(id, { id, displayName: id, kind: 'redirect' });
+const links = new PostgresAccountLinkStore(db, { providers: enabled, required: true, selfSignup: true });
+
+function setSubjectDenial(provider: typeof subjectProviders[number], sub: string, retain: boolean) {
+  return db.transaction(async tx => {
+    await lockAuthPrincipalsWithTx(tx, [sub]);
+    await updateSubjectDenialsWithTx(tx, provider, [sub], retain);
+  });
+}
+
 let available = false;
 let github = BigInt(Date.now());
 
@@ -95,6 +108,61 @@ describe('self-service login ownership in PostgreSQL', () => {
     ]));
     expect(await store.link(actor, provider, proof)).toBe('linked');
     expect((await directory.listUnlinkedIdentities()).items.some(login => login.sub === sub)).toBe(false);
+  });
+
+  it.each(subjectProviders)('checks %s subject denials for the target, actor and last login', async provider => {
+    if (!available) return;
+    const { actor, email } = await fixture();
+    const externalSub = randomBytes(32).toString('base64url');
+    const sub = `${provider}_${externalSub}`;
+    const proof = provider === 'microsoft' ? { externalSub, email, rawProfile: { email } } : { externalSub };
+    expect(await links.link(actor, provider, { externalSub: randomUUID() })).toBe('policy_denied');
+    await setSubjectDenial(provider, sub, true);
+    try {
+      expect(await links.link(actor, provider, proof)).toBe('policy_denied');
+      expect(await storage.getAccount(sub)).toBeFalsy();
+      await setSubjectDenial(provider, sub, false);
+      expect(await links.link(actor, provider, proof)).toBe('linked');
+      const [login] = await db.select().from(authAccounts).where(eq(authAccounts.sub, sub));
+      expect(login).toMatchObject({ userId: actor.userId, email: null, emailVerified: false, rawProfile: null });
+      expect(await store.unlink(actor, actor.authSub)).toBe('last_method');
+      await setSubjectDenial(provider, sub, true);
+      expect(await links.unlink(actor, actor.authSub)).toBe('last_method');
+      const other = await session(actor.userId, sub);
+      expect(await links.authorize(other, 'link')).toBe(false);
+      expect(await links.link(other, 'google', { externalSub: randomUUID(), email })).toBe('reauth_required');
+      expect(await links.unlink(other, actor.authSub)).toBe('reauth_required');
+      await setSubjectDenial(provider, sub, false);
+      expect(await links.list(actor.userId)).toContainEqual(expect.objectContaining({ sub, active: true }));
+      expect(await links.unlink(actor, actor.authSub)).toBe('unlinked');
+      expect(await links.unlink(other, sub)).toBe('last_method');
+    } finally {
+      await setSubjectDenial(provider, sub, false);
+    }
+  });
+
+  it('honors verified Apple email without overriding a subject denial or accepting Microsoft mailbox hints', async () => {
+    if (!available) return;
+    const { actor, email } = await fixture();
+    const restricted = new PostgresAccountLinkStore(db, { providers: enabled, required: true, selfSignup: false });
+    const allowlist = new PostgresConsoleAccountAllowlistStore(db);
+    const grant = await allowlist.add({ kind: 'email', value: email, createdByUserId: actor.userId, createdAt: new Date() });
+    const externalSub = randomBytes(32).toString('base64url');
+    const sub = 'apple_' + externalSub;
+    expect(await restricted.link(actor, 'microsoft', { externalSub, email })).toBe('policy_denied');
+    expect(await restricted.link(actor, 'apple', { externalSub })).toBe('policy_denied');
+    await setSubjectDenial('apple', sub, true);
+    try {
+      expect(await restricted.link(actor, 'apple', { externalSub, email })).toBe('policy_denied');
+    } finally {
+      await setSubjectDenial('apple', sub, false);
+    }
+    expect(await restricted.link(actor, 'apple', { externalSub, email, displayName: 'First' })).toBe('linked');
+    expect(await restricted.unlink(actor, sub)).toBe('unlinked');
+    expect(await restricted.link(actor, 'apple', { externalSub, email, displayName: 'Later' })).toBe('linked');
+    expect(await storage.getAccount(sub)).toMatchObject({ email, emailVerified: true, displayName: 'First' });
+    await allowlist.remove({ id: grant.id, revokedAt: new Date(), revokedByUserId: actor.userId });
+    expect(await links.list(actor.userId)).toContainEqual(expect.objectContaining({ sub, active: false }));
   });
 
   it('preserves one canonical user, trial grant and original expiry through the next login', async () => {
