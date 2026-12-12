@@ -1,7 +1,7 @@
 # Logging Configuration Guide
 
 **Version**: 1.0
-**Last Updated**: February 2026
+**Last Updated**: December 2026
 **Purpose**: Configure, query, and read DollhouseMCP server logs
 
 ---
@@ -15,12 +15,13 @@
 - [Output Destinations](#output-destinations)
   - [Disk Files](#disk-files-filelogsink)
   - [In-Memory Buffer](#in-memory-buffer-memorylogsink)
-  - [Browser Viewer](#browser-viewer-sselogsink)
+  - [Browser Viewer](#browser-viewer-web-console)
 - [Disk Format](#disk-format)
   - [Plain Text](#plain-text-default)
   - [JSONL](#jsonl)
 - [Querying Logs](#querying-logs)
   - [MCP Tool: query_logs](#mcp-tool-query_logs)
+  - [Hosted console logs](#hosted-console-logs)
   - [HTTP Viewer Endpoints](#http-viewer-endpoints)
   - [Command-Line](#command-line-grep-jq)
 - [Correlation IDs](#correlation-ids)
@@ -321,6 +322,19 @@ query_logs category="performance" since="2026-02-11T13:00:00Z"
 ```
 
 > **Note**: `query_logs` searches only the in-memory buffer — it covers recent activity (typically the last few hours depending on volume). For production debugging of past events, query the disk files directly using `grep` or `jq` (see [Command-Line](#command-line-grep-jq)).
+
+### Hosted console logs
+
+In the hosted `/ui` console, **Logs** shows your own entries across sessions. Choose **Load older logs** to add up to 100 older matches above the current view, or press **Page Up** at the top of the list. The count shows how many matches you have loaded. **End of history** means you have reached the oldest matching entry still in the [in-memory buffer](#in-memory-buffer-memorylogsink).
+
+Changing a filter restarts the search across all retained entries. **After** and **Before** use your local time and exclude entries exactly at either boundary.
+
+For API clients, start with a request such as `GET /api/v1/me/logs?level=warn&category=application&limit=100`. Results are newest first. The API defaults to 200 entries and caps each response at 500.
+
+- **History** — Send `page.next_cursor` as `cursor` on the next request. Stop when `page.has_more` is false.
+- **Live updates** — Keep the first page's `page.tail_cursor` separately. Send it as `cursor` to retrieve newer entries. Advance it only when the response supplies a new tail cursor. Follow `page.next_cursor` to catch up after a burst.
+- **Filters** — Repeat the same `level`, `category`, `source`, `message`, `session_id`, `correlation_id`, `since` and `until` values on each request. Use ISO 8601 timestamps with a time zone.
+- **Recovery** — Cursors are specific to the user, filters and running server process. If the server returns HTTP 400 with `invalid_cursor`, start again without a cursor.
 
 ### HTTP Viewer Endpoints
 

@@ -69,6 +69,7 @@
 .log-status-bar {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
   padding: 4px 12px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--line);
@@ -111,7 +112,12 @@
   transition: background 0.15s, color 0.15s;
 }
 
-.log-action-btn:hover {
+.log-action-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.log-action-btn:hover:not(:disabled) {
   background: var(--signal-2);
   color: #fff;
   border-color: var(--signal-2);
@@ -132,6 +138,7 @@
 .log-viewport {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none; /* History prepends compensate by the exact row height. */
   position: relative;
   background: var(--paper);
 }
