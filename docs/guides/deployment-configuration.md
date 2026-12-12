@@ -976,6 +976,35 @@ DOLLHOUSE_TRUSTED_PROXIES=loopback
 ```
 The `loopback` keyword tells Express to ignore X-Forwarded-* headers from external clients. `req.ip` resolves to the TCP peer.
 
+Set `DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3` to refuse TLS 1.2 clients. Leaving the
+variable unset selects `TLSv1.2`, which allows both TLS 1.2 and TLS 1.3. Values
+are case-sensitive and a blank value is invalid. The minimum alone never
+enables HTTPS. Both PEM paths are required.
+
+For hybrid post-quantum key exchange on a non-Docker server, use **Node 24+
+with OpenSSL 3.5+**. Check the binary that actually starts the server with
+`node -p "process.version + ' / OpenSSL ' + process.versions.openssl"`.
+[Node 24.5.0](https://nodejs.org/en/blog/release/v24.5.0) shipped the OpenSSL
+upgrade, so the major version alone is insufficient. The package engine stays
+at `>=20.0.0` for this patch. Raising the package and CI minimum to `>=24.0.0`
+is planned for the next minor or major release.
+
+Test the actual Node listener with an [OpenSSL 3.5+ client](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/)
+that offers only the hybrid group. Substitute the listener's DNS name and
+port, and supply `-CAfile` for a private CA.
+
+```bash
+openssl s_client -connect mcp.example.com:443 -servername mcp.example.com \
+  -verify_hostname mcp.example.com -verify_return_error -tls1_3 \
+  -groups X25519MLKEM768 </dev/null
+```
+
+Confirm certificate verification, TLS 1.3 and the negotiated group
+`X25519MLKEM768`. A TLS 1.3 minimum prevents a downgrade to TLS 1.2, but a
+TLS 1.3 client can still negotiate a classical group. If a proxy terminates
+the connection, this test measures the proxy. Hosted Caddy qualification
+cannot establish the capabilities of a self-hosted Node distribution.
+
 **Behind a TLS-terminating reverse proxy** (Cloudflare Tunnel, nginx, ALB, Cloud Run):
 ```
 # Do NOT set DOLLHOUSE_TLS_CERT_PATH / KEY_PATH (proxy handles TLS)
@@ -1104,6 +1133,7 @@ See `/dollhouse/docs/SECTION-8.1-DR-RUNBOOK.md` (filesystem-only) for backup/res
 | `DOLLHOUSE_GITHUB_CLIENT_SECRET` | *(unset)* | Legacy GitHub OAuth client secret. User-auth fallback only — portfolio-sync device flow does not need a secret. |
 | `DOLLHOUSE_TLS_CERT_PATH` | *(unset)* | Path to TLS certificate (PEM). Setting this AND `DOLLHOUSE_TLS_KEY_PATH` enables native HTTPS termination on this server. Leave unset when terminating TLS at an upstream proxy. |
 | `DOLLHOUSE_TLS_KEY_PATH` | *(unset)* | Path to TLS private key (PEM). Permissions must be 0600 or stricter. |
+| `DOLLHOUSE_TLS_MIN_VERSION` | `TLSv1.2` | Minimum native HTTPS version. Set `TLSv1.3` to exclude TLS 1.2 clients. |
 | `DOLLHOUSE_TRUSTED_PROXIES` | `loopback` | Express `trust proxy` setting that controls how `req.ip` resolves. `loopback` for native-HTTPS deployments; explicit CIDR (e.g. `10.0.0.0/8`) for hosted deployments behind a reverse proxy. **Misconfiguring this collapses per-IP rate limits to the proxy's egress IP.** |
 | `DOLLHOUSE_AUTH_OPEN_DCR` | `false` | When `true`, the `/reg` Dynamic Client Registration endpoint accepts unauthenticated registrations (no Initial Access Token required). **Localhost-only dev escape hatch** for MCP clients that auto-register without an IAT (Gemini CLI, claude.ai web). Default-off is the production shape. See [Dynamic Client Registration](#dynamic-client-registration-dollhouse_auth_open_dcr) for the trade-off and remote-deployment guidance. |
 | `DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED` | `false` | When `true`, every sign-in (GitHub OAuth, magic-link, local-password) is gated by the `auth_allowlist` table / `~/.dollhouse/auth/allowlist.json` file. Empty list with `REQUIRED=true` means only the bootstrap admin can sign in. The bootstrap admin always passes regardless of this setting. Recommended `true` for any non-loopback deployment with a social method configured — a startup warning fires when this is false and a social method is configured on a non-loopback bind. Manage entries via the `dollhouse-allowlist` CLI; the allowlist is intentionally NOT exposed through MCP-AQL to keep security-policy mutations out of AI-mediated surfaces. |
@@ -1432,6 +1462,7 @@ All variables are optional unless marked **required**. Variables with no default
 | `DOLLHOUSE_GITHUB_CLIENT_SECRET` | *(unset)* | Legacy: user-auth fallback only. |
 | `DOLLHOUSE_TLS_CERT_PATH` | *(unset)* | Path to TLS certificate (PEM). Enables native HTTPS termination. Leave unset when terminating TLS at an upstream proxy. |
 | `DOLLHOUSE_TLS_KEY_PATH` | *(unset)* | Path to TLS private key (PEM). Permissions must be 0600 or stricter. |
+| `DOLLHOUSE_TLS_MIN_VERSION` | `TLSv1.2` | Minimum native HTTPS version. Set `TLSv1.3` to exclude TLS 1.2 clients. |
 | `DOLLHOUSE_TRUSTED_PROXIES` | `loopback` | Express `trust proxy` setting. Use explicit CIDR (e.g. `10.0.0.0/8`) when behind a reverse proxy. |
 
 ### Web console

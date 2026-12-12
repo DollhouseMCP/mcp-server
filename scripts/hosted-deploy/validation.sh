@@ -459,13 +459,15 @@ validate_caddy_selection() {
 
 validate_persisted_caddy_fields() {
   [[ -f "${ENV_FILE}" ]] || return 0
-  local line value image_count=0 data_count=0 config_count=0
+  local line value image_count=0 data_count=0 config_count=0 floor_count=0
   while IFS= read -r line || [[ -n "${line}" ]]; do
     [[ "${line}" =~ ^[[:space:]]*\# || "${line}" =~ ^[[:space:]]*$ ]] && continue
-    if [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?(CADDY_IMAGE|CADDY_DATA_VOLUME|CADDY_CONFIG_VOLUME|CADDY_ADMISSION_RECEIPT|CADDY_RECOVERY_VERIFIED|CADDY_KEEP_PROXY|CADDY_TRANSITION_TOKEN|PREVIOUS_BUNDLE|HOSTED_CADDY_[A-Z_]+)= ]]; then
+    if [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?(TLS_MIN_VERSION|TLS_MIN_VERSION_SET|CADDY_IMAGE|CADDY_DATA_VOLUME|CADDY_CONFIG_VOLUME|CADDY_ADMISSION_RECEIPT|CADDY_RECOVERY_VERIFIED|CADDY_KEEP_PROXY|CADDY_TRANSITION_TOKEN|PREVIOUS_BUNDLE|HOSTED_CADDY_[A-Z_]+)= ]]; then
       die "Internal Caddy aliases are forbidden in the deployment environment file"
     fi
     case "${line}" in
+      DOLLHOUSE_TLS_MIN_VERSION=*) floor_count=$((floor_count+1)) ;;
+      *DOLLHOUSE_TLS_MIN_VERSION=*|DOLLHOUSE_TLS_MIN_VERSION*) die "DOLLHOUSE_TLS_MIN_VERSION must use a literal assignment" ;;
       DOLLHOUSE_HOSTED_CADDY_IMAGE=*) image_count=$((image_count+1)); value="${line#*=}"; validate_caddy_image_reference "${value}" ;;
       DOLLHOUSE_HOSTED_CADDY_DATA_VOLUME=*) data_count=$((data_count+1)); value="${line#*=}"; validate_caddy_volume_name "${value}" ;;
       DOLLHOUSE_HOSTED_CADDY_CONFIG_VOLUME=*) config_count=$((config_count+1)); value="${line#*=}"; validate_caddy_volume_name "${value}" ;;
@@ -474,6 +476,7 @@ validate_persisted_caddy_fields() {
       *) : ;;
     esac
   done < "${ENV_FILE}"
+  (( floor_count <= 1 )) || die "Duplicate DOLLHOUSE_TLS_MIN_VERSION settings are forbidden"
   (( image_count <= 1 && data_count <= 1 && config_count <= 1 )) || die "Duplicate Caddy deployment fields are forbidden"
 }
 
@@ -514,8 +517,17 @@ validate_persisted_registry_fields() {
   (( mode_count <= 1 && runtime_count <= 1 && migration_count <= 1 )) || die "duplicate hosted image fields are forbidden"
 }
 
+validate_tls_min_version() {
+  case "${TLS_MIN_VERSION}" in
+    TLSv1.2) ;;
+    TLSv1.3) [[ "${PROXY_MODE}" == caddy-tls ]] || die "DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3 requires caddy-tls" ;;
+    *) die "DOLLHOUSE_TLS_MIN_VERSION must be TLSv1.2 or TLSv1.3" ;;
+  esac
+}
+
 validate_render_inputs() {
   resolve_mode_defaults
+  validate_tls_min_version
   validate_bool DOLLHOUSE_AUTH_OPEN_DCR "${OPEN_DCR}"
   validate_bool DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED "${ALLOWLIST_REQUIRED}"
   validate_auth_provider

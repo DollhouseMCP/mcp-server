@@ -91,6 +91,7 @@ printf 'target=%s\n' "${target}" >> "${DOLLHOUSE_FAKE_SSH_LOG:?}"
 command_args=("${args[@]:$index}")
 remote_command="${command_args[*]}"
 if [[ "${DOLLHOUSE_FAKE_REMOTE_STALE_CADDY_ENV:-false}" == "true" ]]; then
+  export DOLLHOUSE_TLS_MIN_VERSION=stale TLS_MIN_VERSION=stale
   export DOLLHOUSE_HOSTED_CADDY_ACCESS_LOG=stale
   export DOLLHOUSE_HOSTED_CADDY_TRUSTED_PROXIES=198.51.100.0/24
   export DOLLHOUSE_HOSTED_CADDY_IMAGE=stale DOLLHOUSE_HOSTED_CADDY_DATA_VOLUME=stale_data DOLLHOUSE_HOSTED_CADDY_CONFIG_VOLUME=stale_config
@@ -254,6 +255,8 @@ fi
     "${DOLLHOUSE_HOSTED_VERIFY_READY_TIMEOUT+x}" "${DOLLHOUSE_HOSTED_VERIFY_READY_TIMEOUT:-}"
   printf 'allowed_hosts_set=%s allowed_hosts=%s trusted_proxies_set=%s trusted_proxies=%s ' \
     "${DOLLHOUSE_HTTP_ALLOWED_HOSTS+x}" "${DOLLHOUSE_HTTP_ALLOWED_HOSTS:-}" "${DOLLHOUSE_TRUSTED_PROXIES+x}" "${DOLLHOUSE_TRUSTED_PROXIES:-}"
+  printf 'tls_min_set=%s tls_min=%s internal_tls_set=%s ' \
+    "${DOLLHOUSE_TLS_MIN_VERSION+x}" "${DOLLHOUSE_TLS_MIN_VERSION:-}" "${TLS_MIN_VERSION+x}"
   printf 'caddy_access_log_set=%s caddy_access_log=%s caddy_trusted_proxies_set=%s caddy_trusted_proxies=%s ' \
     "${DOLLHOUSE_HOSTED_CADDY_ACCESS_LOG+x}" "${DOLLHOUSE_HOSTED_CADDY_ACCESS_LOG:-}" \
     "${DOLLHOUSE_HOSTED_CADDY_TRUSTED_PROXIES+x}" "${DOLLHOUSE_HOSTED_CADDY_TRUSTED_PROXIES:-}"
@@ -426,6 +429,7 @@ run_remote() {
 write_fake_commands
 prepare_existing_deploy
 
+unset DOLLHOUSE_TLS_MIN_VERSION
 log "checking dry-run does not open ssh"
 DRY_OUTPUT="${TMP_ROOT}/dry-run.out"
 run_remote --dry-run update > "${DRY_OUTPUT}"
@@ -543,11 +547,13 @@ reset_fake_state
 HOST_PROXY_OUTPUT="${TMP_ROOT}/host-proxy-overrides.out"
 DOLLHOUSE_TEST_ALLOWED_HOSTS=localhost,127.0.0.1,mcp.example.com,alt.example.com \
 DOLLHOUSE_TEST_TRUSTED_PROXIES=10.0.0.0/8,172.16.0.0/12 \
+  DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3 \
   DOLLHOUSE_HOSTED_CADDY_ACCESS_LOG=true \
   DOLLHOUSE_HOSTED_CADDY_TRUSTED_PROXIES=173.245.48.0/20,2606:4700::/32 \
   run_remote --skip-backup update > "${HOST_PROXY_OUTPUT}"
 assert_contains "${REMOTE_LOG}" "allowed_hosts_set=x allowed_hosts=localhost,127.0.0.1,mcp.example.com,alt.example.com"
 assert_contains "${REMOTE_LOG}" "trusted_proxies_set=x trusted_proxies=10.0.0.0/8,172.16.0.0/12"
+assert_contains "${REMOTE_LOG}" "tls_min_set=x tls_min=TLSv1.3 internal_tls_set= "
 assert_contains "${REMOTE_LOG}" "caddy_access_log_set=x caddy_access_log=true"
 assert_contains "${REMOTE_LOG}" "caddy_trusted_proxies_set=x caddy_trusted_proxies=173.245.48.0/20,2606:4700::/32"
 
@@ -557,6 +563,17 @@ DOLLHOUSE_FAKE_REMOTE_STALE_CADDY_ENV=true \
   run_remote --skip-backup update > "${TMP_ROOT}/stale-caddy-env.out"
 assert_contains "${REMOTE_LOG}" "caddy_access_log_set= caddy_access_log= caddy_trusted_proxies_set= caddy_trusted_proxies="
 assert_not_contains "${REMOTE_LOG}" "caddy_access_log=stale"
+assert_contains "${REMOTE_LOG}" "tls_min_set= tls_min= internal_tls_set= "
+for invalid in '' TLSv1.0 tlsv1.3 $'TLSv1.2\n'; do
+  if DOLLHOUSE_TLS_MIN_VERSION="${invalid}" run_remote --dry-run update > "${TMP_ROOT}/bad-floor" 2>&1; then
+    fail "forwarded invalid TLS minimum"
+  fi
+  assert_contains "${TMP_ROOT}/bad-floor" 'DOLLHOUSE_TLS_MIN_VERSION must be'
+done
+if DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3 run_remote --proxy-mode caddy-http --dry-run update > "${TMP_ROOT}/bad-floor" 2>&1; then
+  fail "forwarded strict TLS for caddy-http"
+fi
+assert_contains "${TMP_ROOT}/bad-floor" 'TLSv1.3 requires caddy-tls'
 assert_contains "${REMOTE_LOG}" "legacy_checkpoint_set= legacy_checkpoint="
 assert_not_contains "${REMOTE_LOG}" "/stale-checkpoint"
 assert_not_contains "${REMOTE_LOG}" "caddy_trusted_proxies=198.51.100.0/24"

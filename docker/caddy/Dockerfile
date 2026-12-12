@@ -59,8 +59,9 @@ RUN --network=none echo 'ac320c3ac47ad8abed7a0d2595639d78f9ff55cf1dba8494a66cd88
 
 # This executable is mounted only by native qualification.
 FROM builder AS qualification-tools-build
-COPY inspect-runtime.go /tmp/inspect-runtime.go
-RUN --network=none go build -trimpath -o /out/inspect-runtime /tmp/inspect-runtime.go
+COPY inspect-runtime.go inspect-runtime_test.go /tmp/
+RUN --network=none go test -mod=readonly /tmp/inspect-runtime.go /tmp/inspect-runtime_test.go \
+    && go build -trimpath -o /out/inspect-runtime /tmp/inspect-runtime.go
 
 FROM scratch AS qualification-tools
 COPY --from=qualification-tools-build /out/inspect-runtime /

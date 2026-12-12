@@ -54,6 +54,7 @@ POSTGRES_READY_TIMEOUT="${DOLLHOUSE_HOSTED_POSTGRES_READY_TIMEOUT:-}"
 VERIFY_READY_TIMEOUT="${DOLLHOUSE_HOSTED_VERIFY_READY_TIMEOUT:-}"
 ALLOWED_HOSTS="${DOLLHOUSE_HTTP_ALLOWED_HOSTS:-}"
 TRUSTED_PROXIES="${DOLLHOUSE_TRUSTED_PROXIES:-}"
+TLS_MIN_VERSION="${DOLLHOUSE_TLS_MIN_VERSION-}"
 CADDY_ACCESS_LOG="${DOLLHOUSE_HOSTED_CADDY_ACCESS_LOG:-}"
 CADDY_TRUSTED_PROXIES="${DOLLHOUSE_HOSTED_CADDY_TRUSTED_PROXIES:-}"
 CADDY_IMAGE="${DOLLHOUSE_HOSTED_CADDY_IMAGE:-}"
@@ -770,7 +771,17 @@ validate_optional_bind_address() {
   return 0
 }
 
+validate_forwarded_tls_min_version() {
+  [[ -n "${DOLLHOUSE_TLS_MIN_VERSION+x}" ]] || return 0
+  case "${TLS_MIN_VERSION}" in
+    TLSv1.2) ;;
+    TLSv1.3) [[ "${PROXY_MODE}" != caddy-http ]] || die "DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3 requires caddy-tls" ;;
+    *) die "DOLLHOUSE_TLS_MIN_VERSION must be TLSv1.2 or TLSv1.3" ;;
+  esac
+}
+
 validate_forwarded_hosted_inputs() {
+  validate_forwarded_tls_min_version
   validate_port_value DOLLHOUSE_HTTP_PORT "${MCP_PORT}"
   validate_no_whitespace DOLLHOUSE_HOSTED_IMAGE_TAG "${IMAGE_TAG}"
   validate_no_whitespace DOLLHOUSE_HOSTED_MEM_LIMIT "${MEM_LIMIT}"
@@ -1077,6 +1088,7 @@ run_remote_action() {
     "${RUNTIME_IMAGE}"
     "${MIGRATION_IMAGE}"
     "${LEGACY_CHECKPOINT}"
+    "${TLS_MIN_VERSION}"
   )
   remote_command="bash -s --"
   for remote_payload_arg in "${remote_payload_args[@]}"; do
@@ -1155,6 +1167,7 @@ image_mode="${44}"
 runtime_image="${45}"
 migration_image="${46}"
 legacy_checkpoint="${47}"
+tls_min_version="${48}"
 workdir=""
 
 remote_log() {
@@ -1439,6 +1452,7 @@ run_hosted_helper() {
   [[ -z "${verify_ready_timeout}" ]] || helper_env+=("DOLLHOUSE_HOSTED_VERIFY_READY_TIMEOUT=${verify_ready_timeout}")
   [[ -z "${allowed_hosts}" ]] || helper_env+=("DOLLHOUSE_HTTP_ALLOWED_HOSTS=${allowed_hosts}")
   [[ -z "${trusted_proxies}" ]] || helper_env+=("DOLLHOUSE_TRUSTED_PROXIES=${trusted_proxies}")
+  [[ -z "${tls_min_version}" ]] || helper_env+=("DOLLHOUSE_TLS_MIN_VERSION=${tls_min_version}")
   [[ -z "${caddy_access_log}" ]] || helper_env+=("DOLLHOUSE_HOSTED_CADDY_ACCESS_LOG=${caddy_access_log}")
   [[ -z "${caddy_trusted_proxies}" ]] || helper_env+=("DOLLHOUSE_HOSTED_CADDY_TRUSTED_PROXIES=${caddy_trusted_proxies}")
   [[ -z "${caddy_image}" ]] || helper_env+=("DOLLHOUSE_HOSTED_CADDY_IMAGE=${caddy_image}")
@@ -1485,6 +1499,7 @@ run_hosted_helper() {
     unset DOLLHOUSE_HOSTED_VERIFY_READY_TIMEOUT
     unset DOLLHOUSE_HTTP_ALLOWED_HOSTS
     unset DOLLHOUSE_TRUSTED_PROXIES
+    unset DOLLHOUSE_TLS_MIN_VERSION TLS_MIN_VERSION
     unset DOLLHOUSE_HOSTED_CADDY_ACCESS_LOG
     unset DOLLHOUSE_HOSTED_CADDY_TRUSTED_PROXIES
     unset DOLLHOUSE_HOSTED_CADDY_IMAGE
