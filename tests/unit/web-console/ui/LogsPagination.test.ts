@@ -131,6 +131,30 @@ describe('hosted Logs history', () => {
     expect(element('#log-entry-count').textContent).toBe('2 loaded · End of history');
   });
 
+  it.each([false, true])('restores the search opener after a pending reload unless focus moved (moved: %s)', async moved => {
+    let finish!: (value: ReturnType<typeof page>) => void;
+    get.mockResolvedValueOnce(page([3, 2, 1]))
+      .mockResolvedValueOnce(page([]))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await start();
+    const opener = '[data-entry-id="2"]';
+    const press = (key: string) => dom.window.document.activeElement!.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+    );
+    element(opener).focus();
+    press('/');
+    change('#log-search', 'missing', 'input');
+    await jest.advanceTimersByTimeAsync(300);
+    expect(dom.window.document.querySelector(opener)).toBeNull();
+    change('#log-search', '', 'input');
+    await jest.advanceTimersByTimeAsync(300);
+    press('Escape');
+    if (moved) element('#log-pause-btn').focus();
+    finish(page([3, 2, 1]));
+    await settle();
+    expect(dom.window.document.activeElement).toBe(element(moved ? '#log-pause-btn' : opener));
+  });
+
   it('sends category, session, severity and local time bounds on all pages', async () => {
     get.mockResolvedValue(page([2], 'continue', 'tail'));
     await start();

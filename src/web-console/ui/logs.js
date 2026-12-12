@@ -432,6 +432,9 @@ async function reload() {
   setStatus(paused ? 'paused' : 'live');
   requestAnimationFrame(() => {
     renderViewport();
+    if (state === pages && state.focusId && document.activeElement === viewport) {
+      focusLogById(state.focusId);
+    }
     followTail();
   });
 }
@@ -614,14 +617,23 @@ function focusEntry(entry) {
 }
 
 function restoreLogFocus(previous) {
-  // Escape can beat the debounce, or the search may have temporarily removed
-  // the opener. Resolve it against the final filtered results before focusing.
   if (searchTimer !== null) applyFilters();
+  const id = previous?.dataset.entryId;
+  // A reload replaces the rows, unlike loading older history. Keep focus on
+  // the viewport until this query can resolve the original row by ID.
+  if (id && pages.loading && !pages.older) {
+    pages.focusId = id;
+    viewport.focus();
+    return;
+  }
   if (previous?.isConnected && previous !== document.body) {
     focusItem(previous);
     return;
   }
-  const id = previous?.dataset.entryId;
+  focusLogById(id);
+}
+
+function focusLogById(id) {
   const original = id ? buffer.find(entry => entry.id === id && matchesFilters(entry)) : null;
   const target = original ?? cursor;
   if (target) focusEntry(target);
