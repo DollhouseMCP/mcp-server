@@ -26,7 +26,13 @@ async function keyboardFixtures(page: Page) {
   await page.route('**/api/v1/me/security/factors', route => route.fulfill({ json: {} }));
   await page.route('**/api/v1/me/manifest', route => route.fulfill({ json: { routes } }));
   await page.route('**/api/v1/me/role-catalog', route => route.fulfill({ json: { roles: [], capabilities: [], grants: {} } }));
-  await page.route('**/api/v1/me/logs**', route => route.fulfill({ json: { items } }));
+  await page.route('**/api/v1/me/logs**', route => {
+    const params = new URL(route.request().url()).searchParams;
+    const message = params.get('message')?.trim().toLowerCase() ?? '';
+    // Keep the keyboard range on one page. Polls at its static tail add no rows.
+    const matches = params.has('cursor') ? [] : items.filter(item => item.message.toLowerCase().includes(message));
+    return route.fulfill({ json: { items: matches, page: { tail_cursor: matches[0]?.id ?? null } } });
+  });
 }
 
 async function checkLogs(page: Page) {
@@ -70,6 +76,7 @@ async function checkLogs(page: Page) {
   await page.keyboard.type('jk/?');
   await expect(page.locator('#log-search')).toHaveValue('jk/?');
   await expect(row).toHaveCount(0);
+  await expect(page.locator('#log-entry-count')).toHaveText('0 loaded · End of history');
   await page.locator('#log-search').fill('');
   await press('Escape');
   await expect(row).toHaveAttribute('data-entry-id', '138');
