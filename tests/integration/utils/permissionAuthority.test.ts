@@ -197,6 +197,21 @@ describe('Claude Code permission authority on disk', () => {
     expect(await fs.readFile(settingsPath, 'utf8')).toBe(original);
   });
 
+  it.each(['', '  \r\n\t'])('recovers the original blank v1 settings bytes %j', async raw => {
+    await fs.writeFile(settingsPath, raw);
+    const path = await enter();
+    const legacy = await settings();
+    legacy._dollhousePermissionAuthority = {
+      version: 1, host, syncedAt: new Date(start).toISOString(), managedPermissions: legacy.permissions,
+    };
+    await fs.writeFile(settingsPath, JSON.stringify(legacy));
+    await change('authoritative');
+    expect((await settings())._dollhousePermissionAuthority.baseline).toEqual(empty);
+    await change('shared');
+    expect(await fs.readFile(settingsPath, 'utf8')).toBe(raw);
+    expect(JSON.parse(await fs.readFile(path, 'utf8'))).toEqual({ version: 1, existed: true, raw });
+  });
+
   it('normalizes duplicate rules and generated empty lists only for comparison', async () => {
     const raw = '{ "permissions": { "deny": ["Delete","Delete"], "ask": [] } }';
     await fs.writeFile(settingsPath, raw);
@@ -298,6 +313,60 @@ describe('Claude Code permission authority on disk', () => {
     await expect(change('shared')).rejects.toThrow('Inconsistent');
     await expect(fs.readFile(statePath)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await fs.readdir(dirname(path))).toEqual([basename(path)]);
+  });
+
+  function failStateRename(interveningEdit?: () => Promise<void>) {
+    const rename = fs.rename;
+    return jest.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === statePath) {
+        await interveningEdit?.();
+        throw new Error('state rename failed');
+      }
+      await rename(from, to);
+    });
+  }
+
+  it.each([true, false])('rolls back first entry if state persistence fails with existing settings = %s', async existed => {
+    if (!existed) {
+      await fs.rm(settingsPath);
+    }
+    const failure = failStateRename();
+    await expect(change('authoritative', snapshot)).rejects.toThrow('state rename failed');
+    await expect(fs.readFile(statePath)).rejects.toMatchObject({ code: 'ENOENT' });
+    if (existed) {
+      expect(await fs.readFile(settingsPath, 'utf8')).toBe(original);
+    } else {
+      await expect(fs.readFile(settingsPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    failure.mockRestore();
+    const path = await enter();
+    expect(JSON.parse(await fs.readFile(path, 'utf8')).existed).toBe(existed);
+  });
+
+  it.each(['authoritative', 'shared', 'off'] as const)('allows retry after state persistence fails on %s', async mode => {
+    const path = await enter();
+    const manual = await settings();
+    manual.permissions.deny.push('Manual');
+    const before = JSON.stringify(manual);
+    await fs.writeFile(settingsPath, before);
+    const state = await fs.readFile(statePath, 'utf8');
+    const failure = failStateRename();
+    await expect(change(mode)).rejects.toThrow('state rename failed');
+    expect(await fs.readFile(settingsPath, 'utf8')).toBe(before);
+    expect(await fs.readFile(statePath, 'utf8')).toBe(state);
+    failure.mockRestore();
+    await change(mode);
+    expect((await readPermissionAuthorityState(homeDir)).hosts[host]?.mode).toBe(mode);
+    expect((await settings()).permissions.deny).toEqual(['Delete', 'Manual']);
+    expect(JSON.parse(await fs.readFile(path, 'utf8')).raw).toBe(original);
+  });
+
+  it('does not roll back over a concurrent settings edit after a state failure', async () => {
+    await enter();
+    const edit = JSON.stringify({ permissions: { deny: ['Manual'] } });
+    failStateRename(() => fs.writeFile(settingsPath, edit));
+    await expect(change('authoritative')).rejects.toThrow('state rename failed');
+    expect(await fs.readFile(settingsPath, 'utf8')).toBe(edit);
   });
 
   it.each(['authoritative', 'shared', 'off'] as const)('leaves state untouched on a failed settings rename to %s', async mode => {

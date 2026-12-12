@@ -154,9 +154,9 @@ export async function setPermissionAuthorityMode(input: SetPermissionAuthorityMo
       throw new Error(`Authoritative mode is not implemented yet for ${normalizedHost}.`);
     }
 
-    let sync: Pick<PermissionAuthorityHostState, 'backupPath' | 'lastSyncedAt'> = {};
+    let update: AuthorityUpdate = {};
     if (normalizedHost === 'claude-code') {
-      sync = await updateClaudeSettings({
+      update = await prepareClaudeSettings({
         homeDir, now, previousHostState,
         active: previousMode === 'authoritative',
         policies: normalizedMode === 'authoritative' ? input.policies : undefined,
@@ -168,10 +168,10 @@ export async function setPermissionAuthorityMode(input: SetPermissionAuthorityMo
       reason: normalizedReason,
       updatedAt: now.toISOString(),
       scope: 'user',
-      ...sync,
+      ...update.sync,
     };
     state.updatedAt = now.toISOString();
-    await writePermissionAuthorityState(state, homeDir);
+    await persistAuthorityUpdate(state, homeDir, update.change);
 
     SecurityMonitor.logSecurityEvent({
       type: 'CONFIG_UPDATED',
@@ -307,7 +307,8 @@ function readPatterns(value: unknown): string[] {
 }
 
 function parseSettings(raw: string | null) {
-  const settings = raw === null ? {} : requireObject(JSON.parse(raw));
+  // V1 backed up blank files verbatim and treated them as empty settings.
+  const settings = raw?.trim() ? requireObject(JSON.parse(raw)) : {};
   const permissions = settings.permissions === undefined ? {} : requireObject(settings.permissions);
   const rules = {
     allow: readPatterns(permissions.allow),
@@ -448,9 +449,37 @@ function userSettings(parsed: ParsedSettings, original = parsed): Settings {
   return settings;
 }
 
-async function writeSettings(path: string, settings: Settings): Promise<void> {
+interface AuthorityUpdate {
+  sync?: Pick<PermissionAuthorityHostState, 'backupPath' | 'lastSyncedAt'>;
+  change?: { path: string; before: string | null; after: string | null };
+}
+
+async function replaceSettings(path: string, raw: string | null): Promise<void> {
+  if (raw === null) {
+    await fs.rm(path, { force: true });
+    return;
+  }
   await fs.mkdir(dirname(path), { recursive: true });
-  await writeTextFileAtomically(path, JSON.stringify(settings, null, 2) + '\n');
+  await writeTextFileAtomically(path, raw);
+}
+
+async function persistAuthorityUpdate(
+  state: PermissionAuthorityState,
+  homeDir: string,
+  change: AuthorityUpdate['change'],
+): Promise<void> {
+  if (change) {
+    await replaceSettings(change.path, change.after);
+  }
+  try {
+    await writePermissionAuthorityState(state, homeDir);
+  } catch (error) {
+    // Keep the old state retryable without overwriting an intervening edit.
+    if (change && await readSettingsFile(change.path) === change.after) {
+      await replaceSettings(change.path, change.before);
+    }
+    throw error;
+  }
 }
 
 async function recoverSession(current: ParsedSettings, prior: AuthorityMetadata, backupPath: string) {
@@ -466,22 +495,21 @@ async function recoverSession(current: ParsedSettings, prior: AuthorityMetadata,
   return { backup, original, user: { settings: current.settings, permissions, rules } };
 }
 
-async function exitAuthority(path: string, session: Awaited<ReturnType<typeof recoverSession>>): Promise<void> {
+function settingsOnExit(session: Awaited<ReturnType<typeof recoverSession>>): string | null {
   const user = userSettings(session.user, session.original);
   if (isDeepStrictEqual(user, userSettings(session.original))) {
-    await restoreAuthorityBackup(session.backup, path);
-  } else {
-    await writeSettings(path, user);
+    return session.backup.existed ? session.backup.raw : null;
   }
+  return JSON.stringify(user, null, 2) + '\n';
 }
 
-async function updateClaudeSettings(input: {
+async function prepareClaudeSettings(input: {
   homeDir: string;
   now: Date;
   previousHostState?: PermissionAuthorityHostState;
   active: boolean;
   policies?: AuthorityPolicySnapshot;
-}): Promise<Pick<PermissionAuthorityHostState, 'backupPath' | 'lastSyncedAt'>> {
+}): Promise<AuthorityUpdate> {
   const path = getClaudeHookSettingsPath(input.homeDir);
   const raw = await readSettingsFile(path);
   const current = parseSettings(raw);
@@ -498,10 +526,7 @@ async function updateClaudeSettings(input: {
     ? await recoverSession(current, prior, previous.backupPath)
     : null;
   if (!input.policies) {
-    if (session) {
-      await exitAuthority(path, session);
-    }
-    return {};
+    return session ? { change: { path, before: raw, after: settingsOnExit(session) } } : {};
   }
 
   const user = session?.user ?? current;
@@ -511,12 +536,12 @@ async function updateClaudeSettings(input: {
     version: 2, host: 'claude-code', syncedAt, baseline: user.rules, added, hiddenAllows,
   };
   const backupPath = previous?.backupPath ?? await createAuthorityBackup(input.homeDir, 'claude-code', raw, input.now);
-  await writeSettings(path, {
+  const after = JSON.stringify({
     ...user.settings,
     permissions: { ...user.permissions, ...written },
     [marker]: metadata,
-  });
-  return { backupPath, lastSyncedAt: syncedAt };
+  }, null, 2) + '\n';
+  return { sync: { backupPath, lastSyncedAt: syncedAt }, change: { path, before: raw, after } };
 }
 
 async function createAuthorityBackup(
@@ -536,14 +561,6 @@ async function createAuthorityBackup(
 
   await writeTextFileAtomically(backupPath, JSON.stringify(backup, null, 2) + '\n');
   return backupPath;
-}
-
-async function restoreAuthorityBackup(backup: z.infer<typeof backupSchema>, targetPath: string): Promise<void> {
-  if (backup.existed) {
-    await writeTextFileAtomically(targetPath, backup.raw);
-  } else {
-    await fs.rm(targetPath, { force: true });
-  }
 }
 
 async function writeTextFileAtomically(filePath: string, contents: string): Promise<void> {
