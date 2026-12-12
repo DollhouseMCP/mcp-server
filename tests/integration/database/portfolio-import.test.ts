@@ -199,9 +199,9 @@ describe('Postgres portfolio import', () => {
     expect(exported.acknowledgment).toEqual(expect.any(String));
     expect(exported.trust_acknowledgment).toBeUndefined();
     const result = await importer.importPortfolio(request(userId, {
-      mode: 'commit', items: [{ ...item, acknowledgment: finding.acknowledgment }],
+      mode: 'commit', items: [{ ...item, trust_acknowledgment: finding.acknowledgment }],
     }));
-    expect(result.body).toMatchObject({ items: [{ outcome: 'quarantined' }] });
+    expect(result.body).toMatchObject({ items: [{ outcome: 'invalid' }] });
     expect(await usage(userId)).toMatchObject({ elementCount: 0 });
   });
 
