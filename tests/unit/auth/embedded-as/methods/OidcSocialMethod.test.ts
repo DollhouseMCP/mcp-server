@@ -83,7 +83,7 @@ describe('Google ID token verification', () => {
 
   it('accepts small clock skew and projects only account fields', async () => {
     expect(await verify(await sign({ nbf: now + 10, iat: now + 10, opaque: 'private' })))
-      .toEqual({ externalSub: '12345', email, displayName: 'Person' });
+      .toEqual({ provider: 'google', externalSub: '12345', email, displayName: 'Person' });
   });
 
   it.each(['missing', 'error', 'malformed', 'oversized', 'unavailable'])('rejects %s token results', async kind => {

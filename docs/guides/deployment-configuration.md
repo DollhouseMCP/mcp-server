@@ -959,6 +959,7 @@ Comma-separated list. Multi-method deployments expose all methods at the same `/
 |---|---|---|
 | `github` | Hosted, users sign in with GitHub | Register GitHub OAuth app (web flow with callback URL); set `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID` + `DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET`. The legacy `DOLLHOUSE_GITHUB_CLIENT_ID` / `_SECRET` pair (originally for portfolio sync) still works as a fallback with a deprecation warning. |
 | `google` | Hosted, users sign in with Google | [Register a Google Web application client](./auth-server-setup.md#google-sign-in) and set both Google credentials. |
+| `microsoft` | Hosted, Entra ID and personal Outlook accounts | [Register a Microsoft web app](./auth-server-setup.md#microsoft-sign-in) and set both Microsoft credentials. |
 | `local-password` | Self-hosted, operator-issued accounts | None at the env level — admin uses `dollhouse-create-user` to issue invite URLs |
 | `magic-link` | Hosted, email-based passwordless | SMTP config (`DOLLHOUSE_SMTP_*`) |
 | `trivial-consent` | Solo localhost dev only | None — refuses to start on non-loopback bind |
@@ -1082,7 +1083,7 @@ See `/dollhouse/docs/SECTION-8.1-DR-RUNBOOK.md` (filesystem-only) for backup/res
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Comma-separated list. Recognized: `github`, `google`, `magic-link`, `local-password`, `trivial-consent`. Multi-method deployments expose all configured methods at the same `/interaction` endpoint. |
+| `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Comma-separated list. Recognized: `github`, `google`, `microsoft`, `magic-link`, `local-password`, `trivial-consent`. Multi-method deployments expose all configured methods at the same `/interaction` endpoint. |
 | `DOLLHOUSE_AUTH_GENERATION` | `0` | Monotonic global authorization-invalidation generation. Increment when rotating the cookie signing secret or intentionally invalidating every session and grant. All replicas must use the same value. Never decrement it during rollback; startup refuses a value below the persisted generation. |
 | `DOLLHOUSE_PUBLIC_BASE_URL` | *(derived from bind)* | Public-facing base URL of this server. **Required behind a reverse proxy** so issued JWTs and `/.well-known/*` documents advertise the correct public origin. |
 | `DOLLHOUSE_AUTH_STORAGE_BACKEND` | `filesystem` | One of `memory`, `filesystem`, `postgres`. Memory and filesystem auth storage are single-process backends. Multi-process or multi-replica deployments must use `postgres`, which requires `DOLLHOUSE_STORAGE_BACKEND=database`, `DOLLHOUSE_DATABASE_URL`, and `DOLLHOUSE_DATABASE_POOL_SIZE` of at least `2` (one connection fences an authorization transition while another performs its work). |
@@ -1096,6 +1097,9 @@ See `/dollhouse/docs/SECTION-8.1-DR-RUNBOOK.md` (filesystem-only) for backup/res
 | `DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET` | *(unset)* | GitHub OAuth app client secret for the embedded-AS user-auth flow. **Required when `github` is in `DOLLHOUSE_AUTH_METHODS`.** Treat as a deployment secret. Falls back to the legacy `DOLLHOUSE_GITHUB_CLIENT_SECRET` when unset. |
 | `DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID` | *(unset)* | Web application client ID for [Google sign-in](./auth-server-setup.md#google-sign-in). Required when `google` is enabled. |
 | `DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET` | *(unset)* | Server-side secret for the Google client. Always set or remove both credentials together. |
+| `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID` | *(unset)* | Application ID for [Microsoft sign-in](./auth-server-setup.md#microsoft-sign-in). Required when `microsoft` is enabled. |
+| `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET` | *(unset)* | Microsoft client secret value. Set or remove both credentials together. |
+| `DOLLHOUSE_AUTH_MICROSOFT_TENANT` | `common` | Accept both account types, or restrict to `organizations`, `consumers` or a lowercase tenant GUID. |
 | `DOLLHOUSE_GITHUB_CLIENT_ID` | *(unset)* | Legacy GitHub OAuth client ID. Originally introduced for the portfolio-sync feature (server → GitHub, device flow). Still used by `setup_github_auth`; also serves as the user-auth fallback when `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID` is unset. |
 | `DOLLHOUSE_GITHUB_CLIENT_SECRET` | *(unset)* | Legacy GitHub OAuth client secret. User-auth fallback only — portfolio-sync device flow does not need a secret. |
 | `DOLLHOUSE_TLS_CERT_PATH` | *(unset)* | Path to TLS certificate (PEM). Setting this AND `DOLLHOUSE_TLS_KEY_PATH` enables native HTTPS termination on this server. Leave unset when terminating TLS at an upstream proxy. |
@@ -1407,7 +1411,7 @@ All variables are optional unless marked **required**. Variables with no default
 | `DOLLHOUSE_AUTH_JWKS_URI` | *(auto-derived from issuer)* | JWKS endpoint URL. Override only if your provider uses a non-standard path. |
 | `DOLLHOUSE_AUTH_LOCAL_KEY_FILE` | `~/.dollhouse/run/auth-keypair.json` | Key pair file for the local provider. Auto-generated on first use. |
 | `DOLLHOUSE_AUTH_LOCAL_DEFAULT_SUB` | *(OS username)* | Subject used for the startup convenience token printed to stderr. |
-| `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Embedded AS only. Comma-separated: `github`, `google`, `magic-link`, `local-password`, `trivial-consent`. |
+| `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Embedded AS only. Comma-separated: `github`, `google`, `microsoft`, `magic-link`, `local-password`, `trivial-consent`. |
 | `DOLLHOUSE_AUTH_GENERATION` | `0` | Embedded AS only. Monotonic global invalidation generation. All replicas must agree; never decrement during rollback. |
 | `DOLLHOUSE_AUTH_STORAGE_BACKEND` | `filesystem` | Embedded AS only. One of `memory`, `filesystem`, `postgres`. |
 | `DOLLHOUSE_RATE_LIMIT_BACKEND` | `memory` | Auth rate-limit backend. Set `postgres` for multi-replica HA. |
@@ -1421,6 +1425,9 @@ All variables are optional unless marked **required**. Variables with no default
 | `DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET` | *(unset)* | Embedded AS only. User-auth secret. Required when `github` is in `DOLLHOUSE_AUTH_METHODS`. Deployment secret. |
 | `DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID` | *(unset)* | Web application client ID for [Google sign-in](./auth-server-setup.md#google-sign-in). Required when `google` is enabled. |
 | `DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET` | *(unset)* | Server-side secret for the Google client. Always set or remove both credentials together. |
+| `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID` | *(unset)* | Application ID for [Microsoft sign-in](./auth-server-setup.md#microsoft-sign-in). Required when `microsoft` is enabled. |
+| `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET` | *(unset)* | Microsoft client secret value. Set or remove both credentials together. |
+| `DOLLHOUSE_AUTH_MICROSOFT_TENANT` | `common` | Accept both account types, or restrict to `organizations`, `consumers` or a lowercase tenant GUID. |
 | `DOLLHOUSE_GITHUB_CLIENT_ID` | *(unset)* | Legacy: portfolio-sync device flow. Also user-auth fallback when the AUTH-prefixed var is unset. |
 | `DOLLHOUSE_GITHUB_CLIENT_SECRET` | *(unset)* | Legacy: user-auth fallback only. |
 | `DOLLHOUSE_TLS_CERT_PATH` | *(unset)* | Path to TLS certificate (PEM). Enables native HTTPS termination. Leave unset when terminating TLS at an upstream proxy. |

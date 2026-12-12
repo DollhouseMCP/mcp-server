@@ -31,8 +31,8 @@ describe('assertHostedDeploymentSafety', () => {
     else process.env.DOLLHOUSE_TOKEN_SECRET = suiteTokenSecret;
   });
 
-  it('enforces hosted authentication and trusted proxies for Google alone', async () => {
-    const settings = { host: '0.0.0.0', methods: ['google'], trustedProxies: undefined };
+  it.each(['google', 'microsoft'])('enforces hosted authentication and trusted proxies for %s alone', async method => {
+    const settings = { host: '0.0.0.0', methods: [method], trustedProxies: undefined };
     await expect(assertHostedDeploymentSafety({ ...settings, authEnabled: false })).rejects.toThrow(/DOLLHOUSE_AUTH_ENABLED/);
     await expect(assertHostedDeploymentSafety({ ...settings, authEnabled: true })).rejects.toThrow(/DOLLHOUSE_TRUSTED_PROXIES/);
   });

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { ENVELOPE_ICON, escapeAuthHtml as escapeHtml, renderAuthPage } from '../../auth/embedded-as/authPage.js';
 import { GOOGLE_OIDC } from '../../auth/embedded-as/methods/googleOidc.js';
+import { microsoftOidc } from '../../auth/embedded-as/methods/microsoftOidc.js';
 import { SIGNUP_PAGE_SCRIPT } from './signupPageScript.js';
 import express, { type Request, type Response, type Router } from 'express';
 import type { IAuthStorageLayer } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
@@ -35,6 +36,7 @@ const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
 const SOCIAL_PROVIDERS = [
   { id: 'github', displayName: 'GitHub', authorizationEndpoint: 'https://github.com' },
   GOOGLE_OIDC,
+  microsoftOidc(),
 ] as const;
 
 function enabledSocialProviders(providers: readonly SelfSignupProvider[]) {

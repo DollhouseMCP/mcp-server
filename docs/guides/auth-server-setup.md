@@ -365,8 +365,9 @@ User accounts created in filesystem auth-storage mode do NOT follow over — tho
 | `magic-link` | Hosted, email-based, no GitHub dependency | SMTP env vars (`DOLLHOUSE_SMTP_HOST/USER/PASSWORD/FROM/PORT`) |
 | `github` | Hosted, users have GitHub accounts | Register GitHub OAuth app (web flow); set `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/SECRET` |
 | `google` | Hosted, users have Google accounts | [Configure a Google Web application client](#google-sign-in) |
+| `microsoft` | Hosted, work or school accounts and personal Microsoft accounts including Outlook | [Register a Microsoft Entra web app](#microsoft-sign-in) |
 
-You can offer several methods together. For example, `DOLLHOUSE_AUTH_METHODS=github,google,magic-link` presents all three on the sign-in page.
+You can offer several methods together. For example, `DOLLHOUSE_AUTH_METHODS=github,google,microsoft,magic-link` presents all four on the sign-in page.
 
 ### Google sign-in
 
@@ -379,6 +380,21 @@ You can offer several methods together. For example, `DOLLHOUSE_AUTH_METHODS=git
 On a fresh installation, bootstrap the first administrator with GitHub, magic link or local password. Keep that administrator's sign-in method enabled. Changing the configured method list invalidates existing OAuth sessions and grants.
 
 Google sign-in identifies each account by the [Google subject](https://developers.google.com/identity/openid-connect/openid-connect). A verified email can satisfy an allowlist rule. It never links two accounts. Public signup also requires the existing self-signup configuration.
+
+### Microsoft sign-in
+
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com/), open **Entra ID → App registrations → New registration**. To support work, school and personal Outlook accounts, choose **Accounts in any organizational directory and personal Microsoft accounts**. The [registration guide](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app) also calls this **Any Entra ID Tenant + Personal Microsoft accounts**.
+2. Under **Authentication**, add a [Web redirect URI](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-redirect-uri) matching `https://<host>/auth/social/microsoft/callback`. Use the public HTTPS base URL from `DOLLHOUSE_PUBLIC_BASE_URL`. The server uses authorization code flow with PKCE and requests `openid profile email`. Leave implicit grants off. No Outlook mailbox permissions are needed.
+3. Save the **Application (client) ID** as `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID`. Under **Certificates & secrets → Client secrets**, [create a secret](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials) and store its **Value** in `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET` on the server. Plan rotation before expiry.
+4. Set `DOLLHOUSE_AUTH_PROVIDER=embedded` and add `microsoft` to `DOLLHOUSE_AUTH_METHODS` on every replica. Keep the bootstrap administrator's method enabled. To disable Microsoft, remove the method and both credentials together.
+
+The [Microsoft authority](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc) defaults to `common`. Optionally set `DOLLHOUSE_AUTH_MICROSOFT_TENANT` to `organizations` for work and school, `consumers` for personal accounts, or a lowercase directory GUID to restrict sign-in to one tenant, including its guests. Match the app registration to the chosen audience. Changing the tenant or client ID invalidates existing OAuth sessions and grants.
+
+Dollhouse checks the [token issuer and signing key](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens#validate-the-issuer) against the tenant ID. It identifies an account by the [app-specific subject](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference) within that issuer. Different tenants and app registrations can give the same person different accounts.
+
+**Email and access policy.** Microsoft sign-in works without an email address. Dollhouse ignores `email`, `preferred_username` and verification hints for account linking and access. [`xms_edov`](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference) describes domain verification and cannot establish mailbox control. An email allowlist entry cannot admit a Microsoft login. With a required allowlist, enable self-signup for Microsoft users to join through `/signup` and sign in again. Without self-signup, use another sign-in method for allowlisted users.
+
+On PostgreSQL, administrator deletion blocks the same Microsoft subject from signing up again. The server retains a keyed digest of the tenant-scoped subject in `auth_kv`. Voluntary account erasure leaves no such block.
 
 ---
 

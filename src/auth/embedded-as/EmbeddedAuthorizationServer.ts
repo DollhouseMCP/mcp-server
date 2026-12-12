@@ -847,7 +847,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
 
     const fingerprintInputs = {
       provider: 'embedded',
-      methodIds: this.methods.map((m) => m.id),
+      methodIds: this.methods.map(m => m.modeFingerprint ?? m.id),
       issuer: this.issuer,
       authorizationGeneration: this.authorizationGeneration,
     };

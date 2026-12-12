@@ -297,6 +297,10 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       expect(magicOnlyCsp).toContain("form-action 'self';");
       expect(magicOnlyCsp).not.toContain('https://github.com');
       expect(magicOnlyCsp).not.toContain('https://accounts.google.com');
+      expect(magicOnlyCsp).not.toContain('https://login.microsoftonline.com');
+      expect(await magicOnlyRes.text()).not.toContain('Continue with Microsoft');
+      expect(githubRes.headers.get('content-security-policy')).not.toContain('https://login.microsoftonline.com');
+      expect(await githubRes.text()).not.toContain('value="microsoft"');
       expect(githubRes.headers.get('content-security-policy')).not.toContain('https://accounts.google.com');
     });
 

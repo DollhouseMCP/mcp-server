@@ -1,9 +1,12 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { and, eq, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, sql } from 'drizzle-orm';
 import { decodeAuditHmacDbKey } from '../security/auditHmacKey.js';
 import type { DrizzleTx } from './db-utils.js';
-import { accountAllowlistEntries, auditHmacKeys, type AuthAllowlistKind } from './schema/index.js';
+import { accountAllowlistEntries, auditHmacKeys, authKv, type AuthAllowlistKind } from './schema/index.js';
 
+// Subject-only denials are never grants or email aliases. Store them in
+// durable auth state outside the OAuth models cleared on a mode change.
+const MICROSOFT_DENY_MODEL = 'MicrosoftSubjectDeny';
 const KEY_ID = 'allowlist-deny-v1';
 const PREFIX = 'hmac-sha256:v1:';
 const DIGEST_PATTERN = `^${PREFIX}[a-f0-9]{64}$`;
@@ -24,12 +27,7 @@ export async function allowlistTombstoneKeyWithTx(tx: DrizzleTx, create = false)
   if (existing) return existing;
 
   // Never silently replace a lost key and allow banned identities back in.
-  const [deny] = await tx.select({ id: accountAllowlistEntries.id }).from(accountAllowlistEntries)
-    .where(and(
-      isNotNull(accountAllowlistEntries.revokedAt),
-      sql`${accountAllowlistEntries.normalizedValue} ~ ${DIGEST_PATTERN}`,
-    )).limit(1);
-  if (!deny) {
+  if (!await hasDenyDigests(tx)) {
     if (!create) return null;
     await tx.insert(auditHmacKeys).values({
       kid: KEY_ID, secret: randomBytes(32).toString('base64'), active: false,
@@ -41,9 +39,48 @@ export async function allowlistTombstoneKeyWithTx(tx: DrizzleTx, create = false)
   return key;
 }
 
-export function tombstoneDigest(key: Buffer, kind: AuthAllowlistKind, normalizedIdentifier: string): string {
+async function hasDenyDigests(tx: DrizzleTx): Promise<boolean> {
+  const [deny] = await tx.select({ id: accountAllowlistEntries.id }).from(accountAllowlistEntries)
+    .where(and(
+      isNotNull(accountAllowlistEntries.revokedAt),
+      sql`${accountAllowlistEntries.normalizedValue} ~ ${DIGEST_PATTERN}`,
+    )).limit(1);
+  if (deny) return true;
+  const rows = await tx.select({ id: authKv.id }).from(authKv)
+    .where(eq(authKv.model, MICROSOFT_DENY_MODEL)).limit(1);
+  return rows.length > 0;
+}
+
+export function tombstoneDigest(key: Buffer, kind: AuthAllowlistKind | 'microsoft', normalizedIdentifier: string): string {
   const digest = createHmac('sha256', key)
     .update(KEY_ID).update('\0').update(kind).update('\0').update(normalizedIdentifier)
     .digest('hex');
   return PREFIX + digest;
+}
+
+/** Both writers and readers hold the existing per-subject transaction lock. */
+export async function updateMicrosoftDenialsWithTx(
+  tx: DrizzleTx, subs: readonly string[], retain: boolean,
+): Promise<void> {
+  const microsoft = subs.filter(sub => sub.startsWith('microsoft_'));
+  if (!microsoft.length) return;
+  const key = await allowlistTombstoneKeyWithTx(tx, retain);
+  if (!key) return;
+  const ids = microsoft.map(sub => tombstoneDigest(key, 'microsoft', sub));
+  if (retain) {
+    await tx.insert(authKv).values(ids.map(id => ({
+      model: MICROSOFT_DENY_MODEL, id, payload: {},
+    }))).onConflictDoNothing();
+  } else {
+    await tx.delete(authKv).where(and(eq(authKv.model, MICROSOFT_DENY_MODEL), inArray(authKv.id, ids)));
+  }
+}
+
+export async function microsoftSubjectDeniedWithTx(tx: DrizzleTx, sub: string): Promise<boolean> {
+  const key = await allowlistTombstoneKeyWithTx(tx);
+  if (!key) return false;
+  const id = tombstoneDigest(key, 'microsoft', sub);
+  const rows = await tx.select({ id: authKv.id }).from(authKv)
+    .where(and(eq(authKv.model, MICROSOFT_DENY_MODEL), eq(authKv.id, id))).limit(1);
+  return rows.length > 0;
 }
