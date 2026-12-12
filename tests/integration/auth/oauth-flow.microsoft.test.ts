@@ -1,7 +1,9 @@
 import { describe, expect, it } from '@jest/globals';
 import { eq } from 'drizzle-orm';
 import { microsoftOidc } from '../../../src/auth/embedded-as/methods/microsoftOidc.js';
-import { authAccounts, users } from '../../../src/database/schema/index.js';
+import { withSystemContext } from '../../../src/database/admin.js';
+import { deleteConsolePrincipalWithTx } from '../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
+import { authAccounts, authKv, users } from '../../../src/database/schema/index.js';
 import { SIGNUP_INTENT_COOKIE_NAME } from '../../../src/web-console/signup/index.js';
 import { useOidcConsole } from './oauth-flow-oidc-helpers.js';
 
@@ -75,12 +77,28 @@ describe('Microsoft callback and account controls', () => {
     expect(fixture.exchanges).toBe(0);
   });
 
-  it('persists a distinct PostgreSQL account with ToS and no email despite a matching local account', async () => {
+  it('isolates accounts in PostgreSQL and distinguishes voluntary erasure from an admin ban', async () => {
     const signup = await fixture.signupBesideLocalAccount();
     if (!signup) return;
-    const { db, userId } = signup;
+    const { db, userId, otherId } = signup;
     const rows = await db.select().from(authAccounts).where(eq(authAccounts.sub, sub));
     expect(rows).toMatchObject([{ provider: 'microsoft', externalSub, userId, email: null, emailVerified: false, rawProfile: null }]);
     expect((await db.select().from(users).where(eq(users.id, userId)))[0].tosAcceptedAt).toBeInstanceOf(Date);
+
+    // Self-service erasure allows a fresh signup. Administrative deletion
+    // denies the same tenant-scoped subject even with a new verified intent.
+    await withSystemContext(db, tx => deleteConsolePrincipalWithTx(tx, {
+      userId, deletedByUserId: userId, deletedAt: new Date(), createAllowlistDenyTombstone: false,
+    }));
+    const replacement = await browser().finish(true);
+    expect(replacement).not.toBe(userId);
+    await withSystemContext(db, tx => deleteConsolePrincipalWithTx(tx, {
+      userId: replacement, deletedByUserId: otherId, deletedAt: new Date(),
+    }));
+    const denies = await db.select().from(authKv).where(eq(authKv.model, 'MicrosoftSubjectDeny'));
+    expect(denies).toMatchObject([{ id: expect.stringMatching(/^hmac-sha256:v1:[a-f0-9]{64}$/), payload: {} }]);
+    const retry = browser();
+    expect((await retry.visit(await retry.authorize(true))).status).toBe(403);
+    expect(await db.select().from(authAccounts).where(eq(authAccounts.sub, sub))).toHaveLength(0);
   });
 });

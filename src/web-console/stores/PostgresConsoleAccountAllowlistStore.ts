@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 
-import { allowlistTombstoneKeyWithTx, tombstoneDigest } from '../../database/allowlistTombstone.js';
+import { allowlistTombstoneKeyWithTx, microsoftSubjectDeniedWithTx, tombstoneDigest } from '../../database/allowlistTombstone.js';
 import { withSystemContext } from '../../database/admin.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import type { DrizzleTx } from '../../database/db-utils.js';
@@ -74,25 +74,16 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
   ): Promise<AllowlistGateResult> {
     return withSystemContext(this.db, async tx => {
       await lockAuthPrincipalsWithTx(tx, [input.identity.sub]);
+      if (input.identity.method === 'microsoft' && await microsoftSubjectDeniedWithTx(tx, input.identity.sub)) {
+        await recordAllowlistDenialWithTx(tx, input);
+        return { allowed: false, reason: 'This identity is not on the sign-in allowlist.' };
+      }
       await lockAuthAllowlistIdentitiesWithTx(tx, allowlistLockIdentities({
         email: input.identity.email,
         githubUsername: input.identity.githubUsername,
         githubId: input.identity.githubId,
       }));
-      const bootstrapRows = await tx.select({ payload: authKv.payload }).from(authKv)
-        .where(and(eq(authKv.model, 'AuthBootstrap'), eq(authKv.id, 'state')))
-        .limit(1)
-        .for('update');
-      const bootstrap = bootstrapRows[0]?.payload;
-      const bootstrapRecord = bootstrap && typeof bootstrap === 'object' && !Array.isArray(bootstrap)
-        ? bootstrap as Record<string, unknown>
-        : null;
-      const isBootstrapAdmin = Boolean(
-        bootstrapRecord?.completed === true
-        && bootstrapRecord.adminSub === input.identity.sub
-        && bootstrapRecord.adminMethod === input.identity.method,
-      );
-
+      const isBootstrapAdmin = await isBootstrapAdminWithTx(tx, input.identity);
       const values: AllowlistMatchValues = {
         email: input.identity.email,
         githubUsername: input.identity.githubUsername,
@@ -151,6 +142,22 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
   async remove(input: AllowlistRemoveInput): Promise<ConsoleAccountAllowlistEntry | null> {
     return withSystemContext(this.db, tx => removeAccountAllowlistEntryWithTx(tx, input));
   }
+}
+
+async function isBootstrapAdminWithTx(tx: DrizzleTx, identity: AtomicAccountProvisioningInput['identity']): Promise<boolean> {
+  const bootstrapRows = await tx.select({ payload: authKv.payload }).from(authKv)
+    .where(and(eq(authKv.model, 'AuthBootstrap'), eq(authKv.id, 'state')))
+    .limit(1)
+    .for('update');
+  const bootstrap = bootstrapRows[0]?.payload;
+  const bootstrapRecord = bootstrap && typeof bootstrap === 'object' && !Array.isArray(bootstrap)
+    ? bootstrap as Record<string, unknown>
+    : null;
+  return Boolean(
+    bootstrapRecord?.completed === true
+    && bootstrapRecord.adminSub === identity.sub
+    && bootstrapRecord.adminMethod === identity.method,
+  );
 }
 
 export async function accountAllowlistDeniesIdentityWithTx(

@@ -394,6 +394,8 @@ Dollhouse checks the [token issuer and signing key](https://learn.microsoft.com/
 
 **Email and access policy.** Microsoft sign-in works without an email address. Dollhouse ignores `email`, `preferred_username` and verification hints for account linking and access. [`xms_edov`](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference) describes domain verification and cannot establish mailbox control. An email allowlist entry cannot admit a Microsoft login. With a required allowlist, enable self-signup for Microsoft users to join through `/signup` and sign in again. Without self-signup, use another sign-in method for allowlisted users.
 
+On PostgreSQL, administrator deletion blocks the same Microsoft subject from signing up again. The server retains a keyed digest of the tenant-scoped subject in `auth_kv`. Voluntary account erasure leaves no such block.
+
 ---
 
 ## Exposing the server safely
