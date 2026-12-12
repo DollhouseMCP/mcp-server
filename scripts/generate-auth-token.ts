@@ -21,7 +21,7 @@
  */
 
 import * as path from 'node:path';
-import os from 'node:os';
+import { resolveDataDirectory } from '../src/paths/resolveDataDirectory.js';
 import { LocalDevAuthProvider } from '../src/auth/LocalDevAuthProvider.js';
 
 const args = process.argv.slice(2);
@@ -50,13 +50,12 @@ async function main(): Promise<void> {
   const ttlStr = getArgValue('--ttl');
   const ttlSeconds = ttlStr ? Number.parseInt(ttlStr, 10) : 86400;
 
-  const homeDir = process.env.DOLLHOUSE_HOME_DIR || os.homedir();
   const keyFilePath = getArgValue('--key-file')
     || process.env.DOLLHOUSE_AUTH_LOCAL_KEY_FILE
-    || path.join(homeDir, '.dollhouse', 'run', 'auth-keypair.json');
+    || path.join(resolveDataDirectory('run'), 'auth-keypair.json');
 
   const provider = new LocalDevAuthProvider({ keyFilePath });
-  const token = await provider.issue(sub, { displayName, email, ttlSeconds });
+  const token = await provider.issue(sub, { displayName, email, ttlSeconds, scopes: ['mcp'] });
 
   // Print only the token to stdout (for piping)
   process.stdout.write(token + '\n');

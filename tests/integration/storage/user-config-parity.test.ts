@@ -31,6 +31,7 @@ import {
 } from '../../../src/storage/userConfig/index.js';
 import { FileLockManager } from '../../../src/security/fileLockManager.js';
 import { FileOperationsService } from '../../../src/services/FileOperationsService.js';
+import { UserConfigConflictError } from '../../../src/storage/userConfig/IUserConfigStore.js';
 import { PostgresUserConfigStore } from '../../../src/storage/userConfig/PostgresUserConfigStore.js';
 import {
   closeTestDb,
@@ -106,6 +107,20 @@ function runContractSuite(
   });
 
   describe('save() then load()', () => {
+    it('accepts only one concurrent first write and preserves the winning payload', async () => {
+      const { store, userId } = handle;
+      const writes = ['first', 'second'].map(tag => makeConfig({ syncConfig: { tag } }));
+      const results = await Promise.allSettled(writes.map(config =>
+        store.save(userId, config, { expectedUpdatedAt: 0 })));
+
+      expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+      expect(results.find(result => result.status === 'rejected')).toMatchObject({
+        reason: expect.any(UserConfigConflictError),
+      });
+      const winner = results.findIndex(result => result.status === 'fulfilled');
+      expect((await store.load(userId)).syncConfig).toEqual(writes[winner].syncConfig);
+    });
+
     it('round-trips every section verbatim', async () => {
       const cfg = makeConfig();
       await handle.store.save(handle.userId, cfg);
@@ -193,6 +208,7 @@ describe('IUserConfigStore contract: InMemoryUserConfigStore', () => {
   runContractSuite(
     async () => ({ store: new InMemoryUserConfigStore(), userId: randomUUID() }),
     async () => { /* GC'd with the instance. */ },
+    '../x',
   );
 });
 

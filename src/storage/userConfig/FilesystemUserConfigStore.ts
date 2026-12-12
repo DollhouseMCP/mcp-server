@@ -16,9 +16,14 @@ import * as path from 'node:path';
 
 import { validateUserId } from '../../paths/validateUserId.js';
 import type { IFileOperationsService } from '../../services/FileOperationsService.js';
+import { AsyncKeyedLock } from '../../utils/AsyncKeyedLock.js';
 import { logger } from '../../utils/logger.js';
 import type { IUserConfigStore, UserConfig } from './IUserConfigStore.js';
 import { DEFAULT_USER_CONFIG, UserConfigConflictError } from './IUserConfigStore.js';
+
+// Share the queue across store instances for the same validated user path.
+// FileOperationsService alone only locks the final write.
+const saveLocks = new AsyncKeyedLock();
 
 export interface FilesystemUserConfigStoreOptions {
   /** Root directory for per-user JSON files; the store appends `users/<userId>/config.json`. */
@@ -68,28 +73,30 @@ export class FilesystemUserConfigStore implements IUserConfigStore {
     options: { readonly expectedUpdatedAt?: number } = {},
   ): Promise<void> {
     const configPath = this.pathForUser(userId);
-    if (options.expectedUpdatedAt !== undefined) {
-      const current = await this.load(userId);
-      if (current.updatedAt !== options.expectedUpdatedAt) throw new UserConfigConflictError();
-    }
-    const payload: UserConfig = {
-      githubConfig: config.githubConfig,
-      syncConfig: config.syncConfig,
-      autoloadConfig: config.autoloadConfig,
-      retentionConfig: config.retentionConfig,
-      wizardConfig: config.wizardConfig,
-      displayConfig: config.displayConfig,
-      collectionConfig: config.collectionConfig,
-      autoActivateConfig: config.autoActivateConfig,
-      sourcePriorityConfig: config.sourcePriorityConfig,
-      userIdentityConfig: config.userIdentityConfig,
-      configVersion: config.configVersion,
-      updatedAt: Math.max(Date.now(), (options.expectedUpdatedAt ?? 0) + 1),
-    };
+    await saveLocks.runExclusive(configPath, async () => {
+      if (options.expectedUpdatedAt !== undefined) {
+        const current = await this.load(userId);
+        if (current.updatedAt !== options.expectedUpdatedAt) throw new UserConfigConflictError();
+      }
+      const payload: UserConfig = {
+        githubConfig: config.githubConfig,
+        syncConfig: config.syncConfig,
+        autoloadConfig: config.autoloadConfig,
+        retentionConfig: config.retentionConfig,
+        wizardConfig: config.wizardConfig,
+        displayConfig: config.displayConfig,
+        collectionConfig: config.collectionConfig,
+        autoActivateConfig: config.autoActivateConfig,
+        sourcePriorityConfig: config.sourcePriorityConfig,
+        userIdentityConfig: config.userIdentityConfig,
+        configVersion: config.configVersion,
+        updatedAt: Math.max(Date.now(), (options.expectedUpdatedAt ?? 0) + 1),
+      };
 
-    await this.ensureUserDir(path.dirname(configPath));
-    await this.fileOperations.writeFile(configPath, JSON.stringify(payload, null, 2), {
-      source: 'FilesystemUserConfigStore.save',
+      await this.ensureUserDir(path.dirname(configPath));
+      await this.fileOperations.writeFile(configPath, JSON.stringify(payload, null, 2), {
+        source: 'FilesystemUserConfigStore.save',
+      });
     });
   }
 

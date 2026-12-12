@@ -11,7 +11,7 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ListResourcesRequestSchema, ReadResourceRequestSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { CapabilityIndexResource } from '../server/resources/CapabilityIndexResource.js';
-import { ConfigManager } from '../config/ConfigManager.js';
+import type { CapabilityIndexResourcesConfig, ConfigManager } from '../config/ConfigManager.js';
 import { logger } from '../utils/logger.js';
 import { ErrorHandler } from '../utils/ErrorHandler.js';
 import { FileOperationsService } from '../services/FileOperationsService.js';
@@ -39,10 +39,14 @@ export class ResourceHandler {
    *
    * @param server - MCP Server instance to register handlers with
    */
-  async initialize(server: Server): Promise<void> {
+  async initialize(
+    server: Server,
+    httpSession?: { resources: CapabilityIndexResourcesConfig; portfolioDir: string },
+  ): Promise<void> {
     try {
       // Check if resources are enabled in configuration
-      const resourcesConfig = this.configManager.getSetting<any>('elements.enhanced_index.resources');
+      const resourcesConfig = httpSession?.resources
+        ?? this.configManager.getSetting<CapabilityIndexResourcesConfig>('elements.enhanced_index.resources');
 
       if (!resourcesConfig?.advertise_resources) {
         logger.info('[ResourceHandler] MCP Resources disabled (future-proof implementation, opt-in required)');
@@ -55,7 +59,7 @@ export class ResourceHandler {
       // Initialize resource handler with FileOperationsService
       const fileLockManager = new FileLockManager();
       const fileOperations = new FileOperationsService(fileLockManager);
-      this.capabilityIndexResource = new CapabilityIndexResource(fileOperations);
+      this.capabilityIndexResource = new CapabilityIndexResource(fileOperations, httpSession?.portfolioDir);
 
       // Determine which variants are enabled
       if (resourcesConfig.variants?.summary) this.enabledVariants.push('summary');
