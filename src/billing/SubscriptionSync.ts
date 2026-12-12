@@ -4,6 +4,7 @@ import { withSystemContext } from '../database/admin.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import type { DrizzleTx } from '../database/db-utils.js';
 import { billingCustomers, subscriptions, subscriptionItems } from '../database/schema/billing.js';
+import { requireSubscriptionCurrency } from './StripeClient.js';
 import { lockBillingPrincipal, principalWhere } from './PostgresBilling.js';
 import { isLiveSubscriptionStatus, type Principal, type Module, type Tier } from './model.js';
 
@@ -48,7 +49,7 @@ export async function syncSubscriptionWithTx(tx: DrizzleTx, p: Principal, input:
   const projection = {
     stripeSubscriptionId: input.subscription.stripeSubscriptionId, tier: input.subscription.tier,
     billingInterval: input.subscription.billingInterval, status: input.subscription.status,
-    seatQuantity: input.subscription.seatQuantity, currency: input.subscription.currency,
+    seatQuantity: input.subscription.seatQuantity, currency: requireSubscriptionCurrency(input.subscription.currency),
     currentPeriodStart: input.subscription.currentPeriodStart ?? null, currentPeriodEnd: input.subscription.currentPeriodEnd ?? null,
     cancelAtPeriodEnd: input.subscription.cancelAtPeriodEnd ?? false, stripeUpdatedAt: input.subscription.stripeUpdatedAt ?? null,
   };

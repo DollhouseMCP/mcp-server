@@ -22,6 +22,8 @@ import {
   type RedemptionLimiter,
 } from './PostgresBilling.js';
 import { syncSubscriptionWithTx, type VerifiedSubscriptionSnapshot } from './SubscriptionSync.js';
+import { requireSubscriptionCurrency, StripeApiError } from './StripeClient.js';
+import { currentUsagePeriod } from './creditWindow.js';
 import { applyBillingEvent } from './WebhookLedger.js';
 import { LIVE_SUBSCRIPTION_STATUSES, type Module, type PlanCatalog, type Principal, type Snapshot, type Tier } from './model.js';
 import { appendSecurityAuditEventWithTx } from '../security/auditSink.js';
@@ -111,11 +113,10 @@ export interface IBillingConsoleStore {
 
 const FALLBACK_USER_UUID_PATTERN = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 
-function defaultCalendarMonthWindow(now: Date): { periodStart: Date; periodEnd: Date } {
-  return {
-    periodStart: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
-    periodEnd: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)),
-  };
+export function assertCatalogCurrency(value: unknown, expected: string): void {
+  if (requireSubscriptionCurrency(value) !== expected) {
+    throw new StripeApiError('Billing currency mismatch', 502, 'subscription_currency_mismatch');
+  }
 }
 
 function toCustomerRecord(row: typeof billingCustomers.$inferSelect): BillingCustomerRecord {
@@ -311,7 +312,6 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
   }
 
   async getCurrentCreditUsage(userId: string, now = new Date()): Promise<BillingCreditPeriodUsage> {
-    const fallback = defaultCalendarMonthWindow(now);
     return withSystemContext(this.db, async tx => {
       const [row] = await tx
         .select({
@@ -325,18 +325,12 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
           lte(supervisionUsagePeriods.periodStart, now),
           gt(supervisionUsagePeriods.periodEnd, now),
         ));
-      if (!row) {
-        return {
-          creditsUsed: 0,
-          periodStart: fallback.periodStart,
-          periodEnd: fallback.periodEnd,
-        };
+      if (row) {
+        return row;
       }
-      return {
-        creditsUsed: row.creditsUsed,
-        periodStart: row.periodStart,
-        periodEnd: row.periodEnd,
-      };
+      // A Free display can show a calendar placeholder. Admission verifies the grant independently.
+      const { start, end } = await currentUsagePeriod(tx, { userId }, now, true);
+      return { creditsUsed: 0, periodStart: start, periodEnd: end };
     });
   }
 
@@ -380,6 +374,10 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
     tx: DrizzleTx,
     input: BillingWebhookApplyInput,
   ): Promise<'processed' | 'ignored'> {
+    const projection = input.verifiedSnapshot?.subscription ?? input.unmappedSubscription;
+    if (projection) {
+      assertCatalogCurrency(projection.currency, this.currency);
+    }
     if (input.ignoredAudit) {
       await appendSecurityAuditEventWithTx(tx, {
         eventType: 'billing.webhook.ignored',
@@ -447,7 +445,7 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
         billingInterval: existingSub.billingInterval as 'month' | 'year',
         status: input.unmappedSubscription.status,
         seatQuantity: existingSub.seatQuantity,
-        currency: existingSub.currency,
+        currency: input.unmappedSubscription.currency,
         currentPeriodStart: input.unmappedSubscription.currentPeriodStart,
         currentPeriodEnd: input.unmappedSubscription.currentPeriodEnd,
         cancelAtPeriodEnd: input.unmappedSubscription.cancelAtPeriodEnd,

@@ -6,7 +6,7 @@ import {
   type PlanCatalog,
   type Tier,
 } from './model.js';
-import type { StripeSubscription } from './StripeClient.js';
+import { requireSubscriptionCurrency, type StripeSubscription } from './StripeClient.js';
 import type { VerifiedSubscriptionSnapshot } from './SubscriptionSync.js';
 
 export type CheckoutPlan = 'pro' | 'team' | 'business';
@@ -224,6 +224,7 @@ function normalizeStatus(status: string): DbSubscriptionStatus {
 }
 
 export interface UnmappedStripeSubscriptionState {
+  readonly currency: string;
   readonly stripeSubscriptionId: string;
   readonly status: DbSubscriptionStatus;
   readonly currentPeriodStart: Date | null;
@@ -279,6 +280,7 @@ export function extractUnmappedSubscriptionState(
 ): UnmappedStripeSubscriptionState {
   const period = extractValidPeriod(subscription);
   return {
+    currency: requireSubscriptionCurrency(subscription.currency),
     stripeSubscriptionId: subscription.id,
     status: normalizeStatus(subscription.status),
     currentPeriodStart: period.currentPeriodStart,
@@ -299,6 +301,7 @@ export function mapStripeSubscriptionToSnapshot(
   priceCatalog: BillingPriceCatalog,
   fetchedAt: Date,
 ): VerifiedSubscriptionSnapshot | null {
+  const currency = requireSubscriptionCurrency(subscription.currency);
   const priceById = new Map(priceCatalog.entries.map(entry => [entry.stripePriceId, entry]));
   const mappedItems: { module: Module; stripeItemId: string; stripePriceId: string }[] = [];
   const seenModules = new Set<Module>();
@@ -329,7 +332,7 @@ export function mapStripeSubscriptionToSnapshot(
       billingInterval: resolvedInterval,
       status: normalizeStatus(subscription.status),
       seatQuantity: maxSeatQuantity,
-      currency: /^[a-z]{3}$/.test(subscription.currency) ? subscription.currency : 'usd',
+      currency,
       currentPeriodStart: period.currentPeriodStart,
       currentPeriodEnd: period.currentPeriodEnd,
       cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
