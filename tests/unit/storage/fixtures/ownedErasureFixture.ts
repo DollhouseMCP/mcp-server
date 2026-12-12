@@ -67,7 +67,12 @@ export async function captureErasureTree(root: string): Promise<ErasureFileEvide
 
 async function requireAbsent(target: string): Promise<void> {
   try { await fs.lstat(target); }
-  catch (cause) { if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return; throw cause; }
+  catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw cause;
+  }
   throw new Error(`Fixture expected an absent canonical component: ${target}`);
 }
 

@@ -225,11 +225,17 @@ export function erasureValidateSegment(value: ErasureSegment): void {
 }
 export function erasureParseRecord(raw: string): ErasureRecord {
   const value = JSON.parse(raw) as ErasureRecord; erasureValidateRecord(value);
-  if (erasureSerialize(value) !== raw) erasureFail(); return value;
+  if (erasureSerialize(value) !== raw) {
+    erasureFail();
+  }
+  return value;
 }
 export function erasureParseSegment(raw: string): ErasureSegment {
   const value = JSON.parse(raw) as ErasureSegment; erasureValidateSegment(value);
-  if (erasureSerialize(value) !== raw) erasureFail(); return value;
+  if (erasureSerialize(value) !== raw) {
+    erasureFail();
+  }
+  return value;
 }
 export function erasureJournalName(ownerId: string): string { return `${ownerId}.erase.json`; }
 export function erasureSegmentName(ownerId: string, operationId: string, ordinal: number): string {

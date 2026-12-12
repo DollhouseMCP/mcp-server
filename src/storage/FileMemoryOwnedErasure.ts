@@ -383,7 +383,11 @@ export class FileMemoryOwnedErasure {
     const components: string[] = []; let current = this.nodes[index];
     const seen = new Set<number>();
     while (current) {
-      if (seen.has(current.index)) erasureFail(); seen.add(current.index); components.unshift(current.name);
+      if (seen.has(current.index)) {
+        erasureFail();
+      }
+      seen.add(current.index);
+      components.unshift(current.name);
       if (current.parent === null) break;
       current = this.nodes[current.parent];
     }
@@ -394,7 +398,10 @@ export class FileMemoryOwnedErasure {
     if (node.index !== index || node.parent === null && index !== this.nodes.length - 1 ||
       node.parent !== null && (!this.nodes[node.parent]?.directory || node.parent <= index)) erasureFail();
     const key = `${node.identity.device}:${node.identity.inode}`;
-    if (physical.has(key) || node.identity.device !== this.inspection.device) erasureFail(); physical.add(key);
+    if (physical.has(key) || node.identity.device !== this.inspection.device) {
+      erasureFail();
+    }
+    physical.add(key);
     const locator = this.locator(index);
     if (locator.split('/').length - 3 > 16) erasureFail('EHEADRESOURCE');
     this.inspection.absolute(locator);
@@ -429,13 +436,19 @@ export class FileMemoryOwnedErasure {
       const artifact = await this.inspection.record(`.memory-owners/owners/${erasureSegmentName(this.binding.ownerId, this.binding.operationId, ordinal)}`);
       if (!equal(artifact.identity, anchor.identity) || artifact.digest !== anchor.digest) erasureFail();
       const key = `${artifact.identity.device}:${artifact.identity.inode}`;
-      if (physical.has(key)) erasureFail(); physical.add(key);
+      if (physical.has(key)) {
+        erasureFail();
+      }
+      physical.add(key);
       const segment = erasureParseSegment(artifact.raw); this.sameBinding(segment); this.sameProtocol(segment);
       if (segment.ordinal !== ordinal || segment.total !== manifest.segments || segment.first !== this.nodes.length) erasureFail();
       this.authority.set(`.memory-owners/owners/${erasureSegmentName(this.binding.ownerId, this.binding.operationId, ordinal)}`, artifact);
       this.nodes.push(...segment.nodes); anchor = segment.successor;
     }
-    if (anchor !== null) erasureFail(); this.validateWholeInventory();
+    if (anchor !== null) {
+      erasureFail();
+    }
+    this.validateWholeInventory();
     this.validateInventoryAction();
   }
   private validateInventoryAction(): void {
@@ -506,7 +519,12 @@ export class FileMemoryOwnedErasure {
     await this.proveEntries(this.nodes.slice(cursor), node => this.proveArchiveNode(node, forbidden, cursor));
     if (cursor === (this.record.manifest?.nodes ?? this.nodes.length)) {
       try { await this.inspection.lstat(`volumes/by-id/${this.binding.ownerId}`); }
-      catch (cause) { if (evidenceCauseCode(cause) === 'ENOENT') return; throw cause; }
+      catch (cause) {
+        if (evidenceCauseCode(cause) === 'ENOENT') {
+          return;
+        }
+        throw cause;
+      }
       erasureFail();
     }
   }
@@ -558,7 +576,12 @@ export class FileMemoryOwnedErasure {
   }
   private async optionalHeadChild(locator: string): Promise<import('node:fs').BigIntStats | undefined> {
     try { return await this.inspection.lstat(locator); }
-    catch (cause) { if (evidenceCauseCode(cause) === 'ENOENT') return undefined; throw cause; }
+    catch (cause) {
+      if (evidenceCauseCode(cause) === 'ENOENT') {
+        return undefined;
+      }
+      throw cause;
+    }
   }
   private async proveHead(): Promise<ErasureReplacementSnapshot | undefined> {
     const locator = this.record.head.locator, parts = locator.split('/'), name = parts.pop()!, parent = parts.join('/');
@@ -672,7 +695,12 @@ export class FileMemoryOwnedErasure {
     const cursor = this.record.cursor!, action = this.record.action!, locator = this.locator(cursor);
     let present = true;
     try { await this.inspection.lstat(locator); }
-    catch (cause) { if (evidenceCauseCode(cause) !== 'ENOENT') throw cause; present = false; }
+    catch (cause) {
+      if (evidenceCauseCode(cause) !== 'ENOENT') {
+        throw cause;
+      }
+      present = false;
+    }
     if (present) {
       const prove = async () => {
         await this.archiveProof(cursor); await this.parentCommitment(cursor, false);
@@ -703,7 +731,12 @@ export class FileMemoryOwnedErasure {
     if (pending?.kind === 'segment') {
       const locator = `.memory-owners/owners/${pending.name}`;
       try { await this.inspection.lstat(locator); }
-      catch (cause) { if (evidenceCauseCode(cause) !== 'ENOENT') throw cause; anchor = pending.successor; }
+      catch (cause) {
+        if (evidenceCauseCode(cause) !== 'ENOENT') {
+          throw cause;
+        }
+        anchor = pending.successor;
+      }
     }
     const physical = new Set<string>();
     for (let ordinal = anchor?.ordinal ?? manifest.segments; ordinal < manifest.segments; ordinal++) {
@@ -715,7 +748,10 @@ export class FileMemoryOwnedErasure {
       if (!equal(artifact.identity, anchor.identity) || artifact.digest !== anchor.digest ||
         segment.ordinal !== ordinal || segment.total !== manifest.segments) erasureFail();
       const key = `${artifact.identity.device}:${artifact.identity.inode}`;
-      if (physical.has(key)) erasureFail(); physical.add(key);
+      if (physical.has(key)) {
+        erasureFail();
+      }
+      physical.add(key);
       this.authority.set(locator, artifact); anchor = segment.successor;
     }
     if (anchor !== null) erasureFail();
@@ -743,7 +779,12 @@ export class FileMemoryOwnedErasure {
     const pending = this.record.retirement!, locator = `.memory-owners/owners/${pending.name}`;
     let present = true;
     try { await this.inspection.lstat(locator); }
-    catch (cause) { if (evidenceCauseCode(cause) !== 'ENOENT') throw cause; present = false; }
+    catch (cause) {
+      if (evidenceCauseCode(cause) !== 'ENOENT') {
+        throw cause;
+      }
+      present = false;
+    }
     if (present) {
       await this.barrier('before-evidence-retirement', async () => {
         await this.proveRemoved(); await this.retirementParent(false);

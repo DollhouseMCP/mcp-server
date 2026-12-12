@@ -226,7 +226,10 @@ export class ErasureInspection {
         this.active(); this.accounting.charge(replacement ? 'replacementHeadReads' : 'recordReads');
         const read = await handle.read(bytes, offset, bytes.length - offset, offset);
         this.accounting.charge(replacement ? 'replacementHeadReadBytes' : 'recordReadBytes', read.bytesRead);
-        if (!read.bytesRead) erasureFail(); offset += read.bytesRead;
+        if (!read.bytesRead) {
+          erasureFail();
+        }
+        offset += read.bytesRead;
       }
       this.active(); this.accounting.charge(replacement ? 'replacementHeadReads' : 'recordReads');
       const end = await handle.read(eof, 0, 1, offset);
@@ -269,7 +272,10 @@ export class ErasureInspection {
         this.active(); this.accounting.charge('recordWrites');
         const written = await handle.write(bytes, offset, bytes.length - offset, offset);
         this.accounting.charge('recordWriteBytes', written.bytesWritten);
-        if (!written.bytesWritten) erasureFail(); offset += written.bytesWritten;
+        if (!written.bytesWritten) {
+          erasureFail();
+        }
+        offset += written.bytesWritten;
       }
       this.active(); this.accounting.charge('fileSyncs'); await handle.sync();
       this.accounting.charge('descriptorStats'); const observed = await handle.stat({ bigint: true });
@@ -307,7 +313,10 @@ export class ErasureInspection {
       const stat = await this.lstat(locator), directory = stat.isDirectory();
       this.supported(stat, directory, true);
       const physical = `${stat.dev}:${stat.ino}`;
-      if (identities.has(physical) || forbidden.has(physical)) erasureFail(); identities.add(physical);
+      if (identities.has(physical) || forbidden.has(physical)) {
+        erasureFail();
+      }
+      identities.add(physical);
       const node: ErasureNode = { index: 0, parent: null, name: path.posix.basename(locator), directory,
         identity: evidenceIdentity(stat, erasureFail), mode: String(stat.mode), uid: String(stat.uid), links: String(stat.nlink),
         childCount: 0, sha256: erasureNamesDigest([]) };
