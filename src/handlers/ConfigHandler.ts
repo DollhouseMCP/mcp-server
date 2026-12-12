@@ -148,7 +148,7 @@ export class ConfigHandler {
     if (options.setting) {
       // Handle source_priority as a special case
       if (options.setting === 'source_priority' || options.setting === 'source.priority') {
-        const config = getSourcePriorityConfig();
+        const config = getSourcePriorityConfig(this.configManager);
         return {
           content: [{
             type: "text",
@@ -183,7 +183,7 @@ export class ConfigHandler {
 
     // Add source_priority to the output if not already present
     if (!friendlyConfig.source_priority) {
-      const sourcePriorityConfig = getSourcePriorityConfig();
+      const sourcePriorityConfig = getSourcePriorityConfig(this.configManager);
       friendlyConfig.source_priority = {
         order: sourcePriorityConfig.priority,
         stop_on_first: sourcePriorityConfig.stopOnFirst,
@@ -299,47 +299,31 @@ export class ConfigHandler {
   }
 
   private async handleReset(options: ConfigOperationOptions, indicator: string) {
-    // Reset configuration to defaults
-    if (options.section) {
-      // Handle source_priority reset
-      if (options.section === 'source_priority' || options.section === 'source.priority') {
-        await saveSourcePriorityConfig(DEFAULT_SOURCE_PRIORITY);
-        return {
-          content: [{
-            type: "text",
-            text: `${indicator}🔄 **Source Priority Reset**\n\n` +
-                  `Source priority has been reset to default values:\n\n` +
-                  this.formatSourcePriorityConfig(DEFAULT_SOURCE_PRIORITY, '')
-          }]
-        };
-      }
-
-      await this.configManager.resetConfig(options.section);
+    if (options.section === 'source_priority' || options.section === 'source.priority') {
+      await saveSourcePriorityConfig(DEFAULT_SOURCE_PRIORITY, this.configManager);
       return {
         content: [{
           type: "text",
-          text: `${indicator}🔄 **Configuration Reset**\n\n` +
-                `Section '${options.section}' has been reset to default values.`
+          text: `${indicator}🔄 **Source Priority Reset**\n\n` +
+                `Source priority has been reset to default values:\n\n` +
+                this.formatSourcePriorityConfig(DEFAULT_SOURCE_PRIORITY, '')
         }]
       };
     }
 
-    // Reset all configuration (including source_priority)
-    await this.configManager.resetConfig();
-
-    // Also reset source_priority to defaults
-    await saveSourcePriorityConfig(DEFAULT_SOURCE_PRIORITY);
-
+    // A full reset already clears the user's source_priority override.
+    const result = await this.configManager.resetConfig(options.section);
+    if (!result.success) {
+      return { content: [{ type: "text", text: `${indicator}❌ ${result.message}` }] };
+    }
     return {
       content: [{
         type: "text",
-        text: `${indicator}🔄 **Configuration Reset**\n\n` +
-              `All settings have been reset to default values.\n\n` +
-              `Note: User identity and GitHub authentication are preserved.`
+        text: `${indicator}🔄 **Configuration Reset**\n\n${result.message}`
       }]
     };
   }
-  
+
   private async handleExport(options: ConfigOperationOptions, indicator: string) {
     // Serialize the in-memory config for the MCP response. Previously this
     // called configManager.exportConfig(format) which takes a *filePath*,
@@ -375,7 +359,10 @@ export class ConfigHandler {
       };
     }
     
-    await this.configManager.importConfig(options.data);
+    const result = await this.configManager.importConfig(options.data);
+    if (!result.success) {
+      return { content: [{ type: "text", text: `${indicator}❌ ${result.message}` }] };
+    }
     
     return {
       content: [{
@@ -586,7 +573,7 @@ To change settings, use:
     let value = options.value;
 
     // Get current configuration
-    const currentConfig = getSourcePriorityConfig();
+    const currentConfig = getSourcePriorityConfig(this.configManager);
 
     try {
       // Normalize setting path
@@ -616,7 +603,7 @@ To change settings, use:
           };
         }
 
-        await saveSourcePriorityConfig(newConfig);
+        await saveSourcePriorityConfig(newConfig, this.configManager);
 
         return {
           content: [{
@@ -670,7 +657,7 @@ To change settings, use:
         };
       }
 
-      await saveSourcePriorityConfig(newConfig);
+      await saveSourcePriorityConfig(newConfig, this.configManager);
 
       return {
         content: [{

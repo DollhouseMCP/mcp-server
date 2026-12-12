@@ -15,8 +15,8 @@
  * from `ContextTracker.getSessionContext()`. When no session is active
  * (stdio mode, boot context), falls back to `defaultUserId` — passed in
  * at construction. In DB mode this should be the bootstrapped OS-user
- * UUID (from `src/database/bootstrap.ts`); in filesystem mode any stable
- * sentinel UUID works (per-user filesystem files, no FK constraints).
+ * UUID (from `src/database/bootstrap.ts`). Filesystem boot and standalone
+ * callers use the stdio identity so upgrades reach the local owner.
  *
  * **Public API preserved:** all 9 existing public methods keep their
  * signatures so the 100+ existing call sites don't need updates. The
@@ -33,6 +33,7 @@
  * - OAuth client ID storage for MCP client integration
  */
 
+import { readFileSync } from 'node:fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as yaml from 'js-yaml';
@@ -40,12 +41,15 @@ import { logger } from '../utils/logger.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
 import {
   validatePropertyPath,
-  safeSetProperty,
-  createSafeObject,
-  safeHasOwnProperty
+  safeSetPath,
+  safeSetProperty
 } from '../utils/securityUtils.js';
 import { env } from './env.js';
-import { isKnownConfigPath, validateConfigPath } from './configSchema.js';
+import { createStdioSession } from '../context/StdioSession.js';
+import { resolveDataDirectory } from '../paths/resolveDataDirectory.js';
+import { FilesystemUserConfigStore } from '../storage/userConfig/FilesystemUserConfigStore.js';
+import { loadLegacyConfig, splitLegacyConfig } from '../storage/migration/configToDatabase.js';
+import { CONFIG_SCHEMA, isKnownConfigPath, validateConfigPath } from './configSchema.js';
 import {
   deleteOwnConfigLeaf,
   parseSafeConfigPath,
@@ -391,6 +395,29 @@ function fixBoolean(value: any): any {
   return value;
 }
 
+type ConfigScope = 'user' | 'operator' | 'both';
+
+interface ConfigSnapshot {
+  merged: DollhouseConfig;
+  operatorUpdatedAt: number;
+  userUpdatedAt: number;
+  legacyOwner?: string;
+}
+
+function configDirectory(osModule: typeof os): string {
+  return process.env.TEST_CONFIG_DIR ?? resolveDataDirectory('config', {
+    legacyRoot: path.join(process.env.DOLLHOUSE_HOME_DIR || osModule.homedir(), '.dollhouse'),
+  });
+}
+
+// Match the store factories' state layout. TEST_CONFIG_DIR isolates both
+// stores and the legacy YAML file in standalone tests.
+function configStoreRoot(domain: 'operator' | 'user', osModule: typeof os): string {
+  return process.env.TEST_CONFIG_DIR ?? path.join(resolveDataDirectory('state', {
+    homeDir: process.env.DOLLHOUSE_HOME_DIR || osModule.homedir(),
+  }), domain);
+}
+
 export class ConfigManager {
   private readonly fileOperations: IFileOperationsService;
   private readonly os: typeof os;
@@ -405,7 +432,7 @@ export class ConfigManager {
    * shape (rather than separate operator+user objects) keeps `getConfig`
    * and `getSetting` zero-allocation for the hot path.
    */
-  private readonly mergedCache = new Map<string, DollhouseConfig>();
+  private readonly mergedCache = new Map<string, ConfigSnapshot>();
 
   /**
    * Extract console.port from raw YAML config content without full
@@ -429,30 +456,27 @@ export class ConfigManager {
   }
 
   /**
-   * Pre-DI peek of `elements.enhanced_index.resources.advertise_resources`
-   * directly from `~/.dollhouse/config.yml`. Used by the MCP server
-   * constructor (a synchronous context that runs before the DI container
-   * and the storage layers exist) to decide whether to advertise the
-   * MCP resources capability.
-   *
-   * Returns `false` on any error (missing file, parse error, missing key)
-   * — the safe default (don't advertise).
-   *
-   * In DB-backend mode there's no config.yml; this returns false, and
-   * operators wanting resources advertised must configure it via the
-   * post-startup `dollhouse_config` flow. Acceptable trade-off — the
-   * advertise flag is an operator-set capability, not session-bound.
+   * The MCP constructor needs this capability before DI is available.
+   * An existing operator file is authoritative, including false or corrupt data.
    */
   static peekResourcesAdvertiseFlag(): boolean {
     try {
-      // Lazy require so import-time costs only apply to the rare advertise=true path
-      const fs = require('node:fs');
-      const configDir = process.env.TEST_CONFIG_DIR
-        ?? path.join(os.homedir(), '.dollhouse');
-      const configPath = path.join(configDir, 'config.yml');
-      const content = fs.readFileSync(configPath, 'utf8');
-      const parsed = yaml.load(content, { schema: yaml.FAILSAFE_SCHEMA }) as Record<string, any> | null;
-      return parsed?.elements?.enhanced_index?.resources?.advertise_resources === true;
+      const file = path.join(configStoreRoot('operator', os), 'operator-config.json');
+      const stored = JSON.parse(readFileSync(file, 'utf8'));
+      return stored?.enhancedIndexConfig?.resources?.advertise_resources === true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    }
+
+    try {
+      const content = readFileSync(path.join(configDirectory(os), 'config.yml'), 'utf8');
+      const legacy = SecureYamlParser.parseRawYaml(content, {
+        schema: 'failsafe', contentPolicy: 'structure-only',
+      });
+      const { operatorPayload } = splitLegacyConfig(legacy);
+      const resources = operatorPayload.enhancedIndexConfig.resources as Record<string, unknown> | undefined;
+      const flag = resources?.advertise_resources;
+      return flag === true || flag === 'true';
     } catch {
       return false;
     }
@@ -475,13 +499,9 @@ export class ConfigManager {
     const { createOperatorConfigStore } = await import('../storage/operatorConfig/createOperatorConfigStore.js');
     const { createUserConfigStore } = await import('../storage/userConfig/createUserConfigStore.js');
     const [operatorStore, userStore] = await Promise.all([
-      createOperatorConfigStore({}),
-      createUserConfigStore({}),
+      createOperatorConfigStore({ rootDir: configStoreRoot('operator', osModule) }),
+      createUserConfigStore({ rootDir: configStoreRoot('user', osModule), fileOperations }),
     ]);
-    // No ContextTracker in standalone mode — uses DEFAULT_SYSTEM_USER_ID
-    // for the fallback userId. Per-user writes in this mode all land on
-    // the same sentinel row (filesystem) or fail FK (postgres) — by
-    // design, since standalone callers are typically operator-context.
     return new ConfigManager(fileOperations, osModule, operatorStore, userStore, null);
   }
 
@@ -491,7 +511,9 @@ export class ConfigManager {
     operatorStore: IOperatorConfigStore,
     userStore: IUserConfigStore,
     contextTracker: ContextTracker | null,
-    defaultUserId: string = DEFAULT_SYSTEM_USER_ID,
+    defaultUserId: string = userStore instanceof FilesystemUserConfigStore
+      ? createStdioSession().userId
+      : DEFAULT_SYSTEM_USER_ID,
   ) {
     this.fileOperations = fileOperations;
     this.os = osModule;
@@ -516,34 +538,14 @@ export class ConfigManager {
   }
 
   /**
-   * Get the cached merged config for the current effective userId, or
-   * null if `initialize()` hasn't been called for that user yet.
-   * Internal getter — use `getConfig()` for the public throwing variant.
-   */
-  private getCachedConfig(): DollhouseConfig | null {
-    return this.mergedCache.get(this.resolveUserId()) ?? null;
-  }
-
-  /**
-   * Backwards-compat alias used by internal helpers (fixConfigTypes,
-   * setGitHubClientId, etc.) that expect a `this.config` field. Returns
-   * the cached config for the current effective userId or null.
+   * Synchronous reads see only a loaded snapshot, never a pending edit.
    */
   private get config(): DollhouseConfig | null {
-    return this.getCachedConfig();
+    return this.mergedCache.get(this.resolveUserId())?.merged ?? null;
   }
 
-  /**
-   * Set the cached config for the current effective userId. Internal —
-   * used by initialize/updateSetting/etc. when the merged config changes.
-   */
-  private set config(next: DollhouseConfig | null) {
-    const userId = this.resolveUserId();
-    if (next === null) {
-      this.mergedCache.delete(userId);
-    } else {
-      this.mergedCache.set(userId, next);
-    }
+  private set config(merged: DollhouseConfig) {
+    this.mergedCache.set(this.resolveUserId(), { merged, operatorUpdatedAt: 0, userUpdatedAt: 0 });
   }
 
   /**
@@ -609,7 +611,7 @@ export class ConfigManager {
       },
       elements: {
         auto_activate: {},
-        default_element_dir: path.join(os.homedir(), '.dollhouse', 'portfolio'),
+        default_element_dir: path.join(this.os.homedir(), '.dollhouse', 'portfolio'),
         enhanced_index: {
           enabled: true,
           limits: {
@@ -682,42 +684,19 @@ export class ConfigManager {
    * Initialize configuration
    */
   public async initialize(): Promise<void> {
-    // Always reload from stores — picks up out-of-band changes (other
-    // replicas, direct DB edits, file edits). Same semantics as the old
-    // file-based "always reload from disk" behavior.
     const userId = this.resolveUserId();
-
     try {
-      const [operatorPayload, userPayload] = await Promise.all([
-        this.operatorStore.load(),
-        this.userStore.load(userId),
-      ]);
-
-      let merged = this.mergeStorePayloads(operatorPayload, userPayload);
-
-      // First-start migration from environment variables — only when both
-      // stores look like fresh defaults (no operator config saved + no
-      // per-user config saved). Skips on re-init of an existing deployment
-      // so env vars can't silently overwrite operator-configured values.
-      const isFreshStart =
-        operatorPayload.updatedAt === 0 && userPayload.updatedAt === 0;
-      if (isFreshStart) {
-        // Stage merged into this.config so migrateFromEnvironment can
-        // mutate it through `this.config` (preserves the existing
-        // implementation pattern).
-        this.config = merged;
-        await this.migrateFromEnvironment();
-        merged = this.config!;
-        // Persist any env-derived changes back to the stores.
-        await this.persistMerged(userId, merged);
+      const snapshot = await this.loadSnapshot(userId);
+      const session = this.contextTracker?.getSessionContext();
+      // Only bootstrap the owner's settings. An HTTP caller must never
+      // inherit legacy credentials or trigger a first-run operator save.
+      const owner = !session || (session.transport === 'stdio' && session.roles?.includes('admin'));
+      const canMigrate = snapshot.operatorUpdatedAt === 0 || snapshot.legacyOwner === userId;
+      if (owner && canMigrate && snapshot.userUpdatedAt === 0) {
+        await this.initializeFreshConfig(userId, snapshot);
       } else {
-        this.config = merged;
+        this.mergedCache.set(userId, snapshot);
       }
-
-      // Fix any string booleans that might have been saved incorrectly
-      // (legacy YAML data shape recovery — mostly a no-op for fresh
-      // store-backed state, but cheap and defensive against bad data).
-      this.fixConfigTypes();
 
       logger.debug('Configuration loaded successfully', {
         userId,
@@ -740,13 +719,49 @@ export class ConfigManager {
    * sync downstream code paths. Idempotent — safe to call repeatedly.
    */
   public async ensureUserConfigLoaded(userId: string): Promise<void> {
-    if (this.mergedCache.has(userId)) return;
-    const [operatorPayload, userPayload] = await Promise.all([
+    if (!this.mergedCache.has(userId)) {
+      this.mergedCache.set(userId, await this.loadSnapshot(userId));
+    }
+  }
+
+  private async loadSnapshot(userId: string): Promise<ConfigSnapshot> {
+    const [operator, user] = await Promise.all([
       this.operatorStore.load(),
       this.userStore.load(userId),
     ]);
-    const merged = this.mergeStorePayloads(operatorPayload, userPayload);
-    this.mergedCache.set(userId, merged);
+    const legacyOwner = operator.defaultsConfig.legacyConfigOwner;
+    return {
+      merged: this.mergeStorePayloads(operator, user),
+      legacyOwner: typeof legacyOwner === 'string' ? legacyOwner : undefined,
+      operatorUpdatedAt: operator.updatedAt,
+      userUpdatedAt: user.updatedAt,
+    };
+  }
+
+  private async initializeFreshConfig(userId: string, snapshot: ConfigSnapshot): Promise<void> {
+    let merged = snapshot.merged;
+    let imported = false;
+    if (this.userStore instanceof FilesystemUserConfigStore) {
+      try {
+        const legacy = await loadLegacyConfig(path.join(configDirectory(this.os), 'config.yml'));
+        const { operatorPayload, userPayload } = splitLegacyConfig(legacy);
+        merged = this.mergeStorePayloads(operatorPayload, userPayload);
+        imported = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    const migrated = this.migrateFromEnvironment(merged);
+    if (imported && snapshot.operatorUpdatedAt === 0) {
+      // Bind recovery to the original owner in the same atomic operator write.
+      // A different DOLLHOUSE_USER must never inherit legacy GitHub settings.
+      await this.persistScope(userId, merged, 'both', { ...snapshot, legacyOwner: userId });
+    } else if (imported || migrated) {
+      // Retry only the missing user file, preserving any later admin edits.
+      await this.persistScope(userId, merged, 'user', snapshot);
+    } else {
+      this.mergedCache.set(userId, snapshot);
+    }
   }
 
   /**
@@ -757,8 +772,8 @@ export class ConfigManager {
    * sections. Defaults fill gaps for any missing keys.
    */
   private mergeStorePayloads(
-    operator: OperatorConfig,
-    user: UserConfigPayload,
+    operator: Omit<OperatorConfig, 'updatedAt'>,
+    user: Omit<UserConfigPayload, 'updatedAt'>,
   ): DollhouseConfig {
     const defaults = this.getDefaultConfig();
     const userIdentity = user.userIdentityConfig as Partial<UserConfig>;
@@ -792,6 +807,7 @@ export class ConfigManager {
         ? user.sourcePriorityConfig as unknown as SourcePriorityConfigData
         : undefined,
     };
+    this.fixConfigTypes(merged);
     return merged;
   }
 
@@ -833,16 +849,46 @@ export class ConfigManager {
   }
 
   /**
-   * Persist the merged config back to both stores in parallel. Always
-   * writes both stores — simpler than tracking which sections changed,
-   * and the cost is bounded (one INSERT/UPDATE per store).
+   * Use the version that was read with the edit. Store-generated versions
+   * must be reloaded with their data, never paired with an older snapshot.
    */
-  private async persistMerged(userId: string, merged: DollhouseConfig): Promise<void> {
+  private async persistScope(
+    userId: string,
+    merged: DollhouseConfig,
+    scope: ConfigScope,
+    snapshot = this.mergedCache.get(userId),
+  ): Promise<void> {
+    if (!snapshot) throw new Error('Configuration not initialized');
     const split = this.splitForStores(merged);
-    await Promise.all([
-      this.operatorStore.save(split.operator),
-      this.userStore.save(userId, split.user),
-    ]);
+    if (scope !== 'user') {
+      if (snapshot.legacyOwner) split.operator.defaultsConfig.legacyConfigOwner = snapshot.legacyOwner;
+      await this.operatorStore.save(split.operator, { expectedUpdatedAt: snapshot.operatorUpdatedAt });
+    }
+    if (scope !== 'operator') {
+      await this.userStore.save(userId, split.user, { expectedUpdatedAt: snapshot.userUpdatedAt });
+    }
+    this.mergedCache.set(userId, await this.loadSnapshot(userId));
+  }
+
+  private static scopeForPath(key: string): ConfigScope {
+    if (key === 'elements') return 'both';
+    return ConfigManager.isPerHostPath(key) ? 'operator' : 'user';
+  }
+
+  // Standalone callers are trusted. A wired tracker with no active
+  // session fails closed, just like a session without the admin role.
+  private operatorDenial(scope: ConfigScope, key: string): ConfigActionResult | undefined {
+    if (scope === 'user' || !this.contextTracker) return;
+    const roles = this.contextTracker.getSessionContext()?.roles ?? [];
+    if (roles.includes('admin')) return;
+    logger.warn('[ConfigManager] Rejected non-admin operator-config write', {
+      path: key, callerUserId: this.resolveUserId(),
+    });
+    return {
+      success: false,
+      message: `Configuration path '${key}' is server-wide and requires the 'admin' role. ` +
+        'Per-host settings can only be changed by an admin operator.',
+    };
   }
 
   /**
@@ -864,10 +910,10 @@ export class ConfigManager {
    * per-user and RLS-scoped — those don't require admin.
    */
   public static isPerHostPath(path: string): boolean {
-    if (path === 'version') return true;
+    if (path === 'version' || path.startsWith('version.')) return true;
     if (path === 'console' || path.startsWith('console.')) return true;
     if (path === 'license' || path.startsWith('license.')) return true;
-    if (path === 'elements.default_element_dir') return true;
+    if (path === 'elements.default_element_dir' || path.startsWith('elements.default_element_dir.')) return true;
     if (path === 'elements.enhanced_index' || path.startsWith('elements.enhanced_index.')) {
       return true;
     }
@@ -901,20 +947,11 @@ export class ConfigManager {
     }
 
     const userId = this.resolveUserId();
-    if (!this.config) {
-      await this.initialize();
-    }
-
-    // Ensure github.auth object exists
-    if (!this.config!.github) {
-      this.config = { ...this.config!, github: this.getDefaultConfig().github };
-    }
-    if (!this.config!.github.auth) {
-      this.config!.github.auth = this.getDefaultConfig().github.auth;
-    }
-
-    this.config!.github.auth.client_id = clientId;
-    await this.persistMerged(userId, this.config!);
+    await this.ensureUserConfigLoaded(userId);
+    const next = this.copyForEdit('github.auth.client_id');
+    next.github.auth ??= this.getDefaultConfig().github.auth;
+    next.github.auth.client_id = clientId;
+    await this.persistScope(userId, next, 'user');
   }
 
   /**
@@ -925,6 +962,21 @@ export class ConfigManager {
       throw new Error('Configuration not initialized');
     }
     return this.config;
+  }
+
+  // Only the ancestors of the edited leaf need copying. Preserve property
+  // descriptors so the deletion guard can reject accessors without invoking them.
+  private copyForEdit(key: string): DollhouseConfig {
+    const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(this.getConfig())) as DollhouseConfig;
+    let parent: object = copy;
+    for (const segment of parseSafeConfigPath(key).slice(0, -1)) {
+      const child: unknown = Object.getOwnPropertyDescriptor(parent, segment)?.value;
+      if (child === null || typeof child !== 'object') break;
+      const branch = Object.defineProperties(Array.isArray(child) ? [] : {}, Object.getOwnPropertyDescriptors(child));
+      safeSetProperty(parent, segment, branch);
+      parent = branch;
+    }
+    return copy;
   }
 
   /**
@@ -953,52 +1005,10 @@ export class ConfigManager {
    */
   public async updateSetting(path: string, value: any): Promise<ConfigUpdateResult> {
     const userId = this.resolveUserId();
-    if (!this.config) {
-      await this.initialize();
-    }
-
-    // SECURITY: Validate path to prevent prototype pollution
     validatePropertyPath(path, 'path');
-
-    // SECURITY: Admin-gate per-host (operator_settings) writes. Per-user
-    // settings stay unguarded — those land in RLS-scoped user_settings
-    // keyed to the caller's sub, so RLS enforces isolation. Per-host
-    // settings affect the entire deployment (console.port, license tier,
-    // enhanced_index limits, default_element_dir) and must require the
-    // 'admin' role.
-    //
-    // Enforcement policy:
-    //   - ContextTracker NULL → standalone mode (createStandalone factory,
-    //     pre-DI bootstrap, tests). No session identity is available, so
-    //     the caller is trusted by virtue of being in-process — no gate.
-    //   - ContextTracker present but no active session → reject (the
-    //     caller is wired into context-aware code but forgot to scope
-    //     itself; this is the "background task forgot runAsync" case
-    //     and defaulting to allow would be a privilege escalation).
-    //   - ContextTracker present + session has 'admin' role → allow.
-    //   - Stdio sessions implicitly carry 'admin' (operator is machine
-    //     owner in single-user local mode — see StdioSession.ts).
-    //   - HTTP sessions carry whatever the JWT `roles` claim grants —
-    //     typically empty unless the operator was pre-claimed via the
-    //     `dollhousemcp admin bootstrap` CLI.
-    if (ConfigManager.isPerHostPath(path) && this.contextTracker) {
-      const callerRoles = this.contextTracker.getSessionContext()?.roles ?? [];
-      if (!callerRoles.includes('admin')) {
-        const reason = `Configuration path '${path}' is server-wide and requires the 'admin' role.`;
-        logger.warn('[ConfigManager] Rejected non-admin operator-config write', {
-          path,
-          callerUserId: userId,
-          hasRoles: callerRoles.length > 0,
-        });
-        return {
-          success: false,
-          message: `${reason} Your session has roles: [${callerRoles.join(', ')}]. ` +
-            `Per-host settings can only be changed by an admin operator. ` +
-            `To grant admin role, run \`dollhousemcp admin bootstrap\` (CLI) or have ` +
-            `an existing admin add your sub to the bootstrap state.`,
-        };
-      }
-    }
+    const scope = ConfigManager.scopeForPath(path);
+    const denial = this.operatorDenial(scope, path);
+    if (denial) return denial;
 
     // Runtime validation for known typed settings (#1840)
     if (path === 'console.port') {
@@ -1026,26 +1036,11 @@ export class ConfigManager {
       return { success: false, message: validation.error };
     }
 
-    const keys = path.split('.');
-    let current: any = this.config;
+    await this.ensureUserConfigLoaded(userId);
+    const next = this.copyForEdit(path);
     const previousValue = this.getSetting(path);
-
-    // Navigate to the parent object using security utilities
-    for (let i = 0; i < keys.length - 1; i++) {
-      const key = keys[i];
-      // SECURITY: Use safe property check and create prototype-less objects
-      if (!safeHasOwnProperty(current, key)) {
-        current[key] = createSafeObject();
-      }
-      current = current[key];
-    }
-
-    // Set the value using secure property setter
-    const lastKey = keys.at(-1)!;
-    safeSetProperty(current, lastKey, value);
-
-    // Persist to both stores (split + parallel save).
-    await this.persistMerged(userId, this.config!);
+    safeSetPath(next, path, value);
+    await this.persistScope(userId, next, scope);
 
     logger.info('Configuration setting updated', {
       path,
@@ -1074,29 +1069,14 @@ export class ConfigManager {
    */
   public async deleteSetting(path: string): Promise<ConfigUpdateResult> {
     const userId = this.resolveUserId();
-    if (!this.config) {
-      await this.initialize();
-    }
-
     const keys = parseSafeConfigPath(path);
+    const scope = ConfigManager.scopeForPath(path);
+    const denial = this.operatorDenial(scope, path);
+    if (denial) return denial;
 
-    // Same admin gate as updateSetting — per-host paths require 'admin'.
-    if (ConfigManager.isPerHostPath(path) && this.contextTracker) {
-      const callerRoles = this.contextTracker.getSessionContext()?.roles ?? [];
-      if (!callerRoles.includes('admin')) {
-        const reason = `Configuration path '${path}' is server-wide and requires the 'admin' role.`;
-        logger.warn('[ConfigManager] Rejected non-admin operator-config delete', {
-          path,
-          callerUserId: userId,
-        });
-        return {
-          success: false,
-          message: `${reason} Per-host settings can only be changed by an admin operator.`,
-        };
-      }
-    }
-
-    const deletion = deleteOwnConfigLeaf(this.config, keys, {
+    await this.ensureUserConfigLoaded(userId);
+    const next = this.copyForEdit(path);
+    const deletion = deleteOwnConfigLeaf(next, keys, {
       rejectObjectLeaf: !isKnownConfigPath(path),
     });
     if (deletion.kind === 'missing') {
@@ -1115,7 +1095,7 @@ export class ConfigManager {
 
     const previousValue = deletion.previousValue;
 
-    await this.persistMerged(userId, this.config!);
+    await this.persistScope(userId, next, scope);
 
     logger.info('Configuration setting deleted', { path, previousValue });
 
@@ -1150,248 +1130,54 @@ export class ConfigManager {
     return clientIdPattern.test(clientId);
   }
 
-  // Removed in Phase 4.5: saveConfig() and backupExists() — file persistence
-  // is now handled by the injected IOperatorConfigStore + IUserConfigStore
-  // (see persistMerged()). The previous file-write+temp-file+backup pattern
-  // moved into the FilesystemImpl of each store, where atomic writes and
-  // backup behavior are unified across all storage domains.
-
-  /**
-   * Fix incorrect types in config (e.g., string booleans, string "null")
-   */
-  private fixConfigTypes(): void {
-    if (!this.config) return;
-    this.fixUserTypes(this.config.user);
-    this.fixSyncTypes(this.config.sync);
-    this.fixCollectionTypes(this.config.collection);
-    this.fixDisplayTypes(this.config.display);
-    this.fixGithubTypes(this.config.github);
-    this.fixWizardTypes(this.config.wizard);
-    this.fixRetentionPolicyTypes(this.config.retentionPolicy);
-  }
-
-  private fixUserTypes(user: DollhouseConfig['user'] | undefined): void {
-    if (!user) return;
-    user.username = fixNull(user.username);
-    user.email = fixNull(user.email);
-    user.display_name = fixNull(user.display_name);
-  }
-
-  private fixSyncTypes(sync: DollhouseConfig['sync'] | undefined): void {
-    if (!sync) return;
-    sync.enabled = fixBoolean(sync.enabled);
-    if (sync.individual) {
-      sync.individual.require_confirmation = fixBoolean(sync.individual.require_confirmation);
-      sync.individual.show_diff_before_sync = fixBoolean(sync.individual.show_diff_before_sync);
-      sync.individual.track_versions = fixBoolean(sync.individual.track_versions);
-    }
-    if (sync.bulk) {
-      sync.bulk.upload_enabled = fixBoolean(sync.bulk.upload_enabled);
-      sync.bulk.download_enabled = fixBoolean(sync.bulk.download_enabled);
-      sync.bulk.require_preview = fixBoolean(sync.bulk.require_preview);
-      sync.bulk.respect_local_only = fixBoolean(sync.bulk.respect_local_only);
-    }
-    if (sync.privacy) {
-      sync.privacy.scan_for_secrets = fixBoolean(sync.privacy.scan_for_secrets);
-      sync.privacy.scan_for_pii = fixBoolean(sync.privacy.scan_for_pii);
-      sync.privacy.warn_on_sensitive = fixBoolean(sync.privacy.warn_on_sensitive);
-    }
-  }
-
-  private fixCollectionTypes(collection: DollhouseConfig['collection'] | undefined): void {
-    if (!collection) return;
-    collection.auto_submit = fixBoolean(collection.auto_submit);
-    collection.require_review = fixBoolean(collection.require_review);
-    collection.add_attribution = fixBoolean(collection.add_attribution);
-  }
-
-  private fixDisplayTypes(display: DollhouseConfig['display'] | undefined): void {
-    if (!display) return;
-    if (display.persona_indicators) {
-      display.persona_indicators.enabled = fixBoolean(display.persona_indicators.enabled);
-      display.persona_indicators.include_emoji = fixBoolean(display.persona_indicators.include_emoji);
-    }
-    display.verbose_logging = fixBoolean(display.verbose_logging);
-    display.show_progress = fixBoolean(display.show_progress);
-  }
-
-  private fixGithubTypes(github: DollhouseConfig['github'] | undefined): void {
-    if (!github) return;
-    if (github.portfolio) {
-      github.portfolio.repository_url = fixNull(github.portfolio.repository_url);
-      github.portfolio.auto_create = fixBoolean(github.portfolio.auto_create);
-    }
-    if (github.auth) {
-      github.auth.use_oauth = fixBoolean(github.auth.use_oauth);
-      if (github.auth.client_id) {
-        github.auth.client_id = fixNull(github.auth.client_id) || undefined;
+  // FAILSAFE_SCHEMA leaves scalars as strings. Coerce known typed leaves
+  // only, so numeric usernames and string identifiers retain their spelling.
+  private fixConfigTypes(config: DollhouseConfig): void {
+    for (const [key, spec] of Object.entries(CONFIG_SCHEMA)) {
+      const leaf = readOwnConfigValue(config, key.split('.'));
+      if (leaf.kind !== 'found' || typeof leaf.value !== 'string') continue;
+      const value = leaf.value;
+      if (spec.type === 'boolean') {
+        safeSetPath(config, key, fixBoolean(value));
+      } else if (spec.type === 'number' && value.trim() && Number.isFinite(Number(value))) {
+        safeSetPath(config, key, Number(value));
+      } else if (spec.nullable) {
+        safeSetPath(config, key, fixNull(value));
       }
     }
-  }
-
-  private fixWizardTypes(wizard: DollhouseConfig['wizard'] | undefined): void {
-    if (!wizard) return;
-    wizard.completed = fixBoolean(wizard.completed);
-    wizard.dismissed = fixBoolean(wizard.dismissed);
-  }
-
-  private fixRetentionPolicyTypes(retention: DollhouseConfig['retentionPolicy'] | undefined): void {
-    if (!retention) return;
-    retention.enabled = fixBoolean(retention.enabled);
-    if (retention.safety) {
-      retention.safety.require_confirmation = fixBoolean(retention.safety.require_confirmation);
-      retention.safety.dry_run_first = fixBoolean(retention.safety.dry_run_first);
-      retention.safety.warn_on_expiring = fixBoolean(retention.safety.warn_on_expiring);
-    }
-    if (retention.audit) {
-      retention.audit.log_deletions = fixBoolean(retention.audit.log_deletions);
-      retention.audit.backup_before_delete = fixBoolean(retention.audit.backup_before_delete);
+    if (config.github.auth?.client_id) {
+      config.github.auth.client_id = fixNull(config.github.auth.client_id) || undefined;
     }
   }
 
-  /**
-   * Merge partial config with defaults
-   * 
-   * IMPORTANT: This function preserves unknown fields for forward compatibility.
-   * If a future version adds new config fields, older versions won't lose them.
-   */
-  private mergeWithDefaults(partial: Partial<DollhouseConfig>): DollhouseConfig {
-    const defaults = this.getDefaultConfig();
-    
-    // Start with a deep clone of partial to preserve all unknown fields
-    const result: any = JSON.parse(JSON.stringify(partial));
-    
-    // Ensure all required fields exist with defaults
-    result.version = result.version || defaults.version;
-    
-    // User section - preserve unknown fields while ensuring required fields
-    result.user = {
-      ...result.user,
-      username: result.user?.username ?? defaults.user.username,
-      email: result.user?.email ?? defaults.user.email,
-      display_name: result.user?.display_name ?? defaults.user.display_name
-    };
-    
-    // GitHub section - deep merge preserving unknown fields
-    if (!result.github) result.github = {};
-    result.github.portfolio = {
-      ...defaults.github.portfolio,
-      ...result.github.portfolio
-    };
-    result.github.auth = {
-      ...defaults.github.auth,
-      ...result.github.auth
-    };
-    
-    // Sync section - preserve unknown fields at all levels
-    if (!result.sync) result.sync = {};
-    result.sync.enabled = result.sync.enabled ?? defaults.sync.enabled;
-    result.sync.individual = {
-      ...defaults.sync.individual,
-      ...result.sync.individual
-    };
-    result.sync.bulk = {
-      ...defaults.sync.bulk,
-      ...result.sync.bulk
-    };
-    result.sync.privacy = {
-      ...defaults.sync.privacy,
-      ...result.sync.privacy,
-      // Special handling for arrays - use provided or default
-      excluded_patterns: result.sync.privacy?.excluded_patterns || defaults.sync.privacy.excluded_patterns
-    };
-    
-    // Collection section
-    result.collection = {
-      ...defaults.collection,
-      ...result.collection
-    };
-    
-    // Elements section
-    if (!result.elements) result.elements = {};
-    result.elements = {
-      ...result.elements,
-      auto_activate: result.elements.auto_activate || defaults.elements.auto_activate,
-      default_element_dir: result.elements.default_element_dir || defaults.elements.default_element_dir
-    };
-    
-    // Display section
-    if (!result.display) result.display = {};
-    result.display.persona_indicators = {
-      ...defaults.display.persona_indicators,
-      ...result.display.persona_indicators
-    };
-    result.display.verbose_logging = result.display.verbose_logging ?? defaults.display.verbose_logging;
-    result.display.show_progress = result.display.show_progress ?? defaults.display.show_progress;
-    
-    // Wizard section
-    result.wizard = {
-      ...defaults.wizard,
-      ...result.wizard
-    };
-
-    // AutoLoad section (Issue: regression from current-server)
-    // This was missing in mcp-server refactor, causing auto-load to fail for existing configs
-    result.autoLoad = {
-      ...defaults.autoLoad,
-      ...result.autoLoad
-    };
-
-    // Retention Policy section (Issue #51)
-    // IMPORTANT: Defaults are disabled - nothing auto-deleted without explicit consent
-    if (!result.retentionPolicy) result.retentionPolicy = {};
-    result.retentionPolicy = {
-      enabled: result.retentionPolicy.enabled ?? defaults.retentionPolicy.enabled,
-      enforcement_mode: result.retentionPolicy.enforcement_mode ?? defaults.retentionPolicy.enforcement_mode,
-      safety: {
-        ...defaults.retentionPolicy.safety,
-        ...result.retentionPolicy.safety
-      },
-      audit: {
-        ...defaults.retentionPolicy.audit,
-        ...result.retentionPolicy.audit
-      },
-      defaults: {
-        ...defaults.retentionPolicy.defaults,
-        ...result.retentionPolicy.defaults
-      }
-    };
-
-    return result as DollhouseConfig;
-  }
-
-  /**
-   * Migrate settings from environment variables
-   */
-  private async migrateFromEnvironment(): Promise<void> {
-    // NOTE: These are optional custom env vars not in centralized config.
-    // They're used for backwards compatibility migration only.
-    const ensureConfig = (): DollhouseConfig => (this.config ??= this.getDefaultConfig());
+  private migrateFromEnvironment(config: DollhouseConfig): boolean {
+    // Optional legacy settings only fill gaps in the owner's config.
     let migrated = false;
 
-    if (process.env.DOLLHOUSE_USER && !this.config?.user.username) {
-      ensureConfig().user.username = process.env.DOLLHOUSE_USER;
+    if (process.env.DOLLHOUSE_USER && !config.user.username) {
+      config.user.username = process.env.DOLLHOUSE_USER;
       migrated = true;
     }
 
-    if (process.env.DOLLHOUSE_EMAIL && !this.config?.user.email) {
-      ensureConfig().user.email = process.env.DOLLHOUSE_EMAIL;
+    if (process.env.DOLLHOUSE_EMAIL && !config.user.email) {
+      config.user.email = process.env.DOLLHOUSE_EMAIL;
       migrated = true;
     }
 
-    if (process.env.DOLLHOUSE_PORTFOLIO_URL && !this.config?.github.portfolio.repository_url) {
-      ensureConfig().github.portfolio.repository_url = process.env.DOLLHOUSE_PORTFOLIO_URL;
+    if (process.env.DOLLHOUSE_PORTFOLIO_URL && !config.github.portfolio.repository_url) {
+      config.github.portfolio.repository_url = process.env.DOLLHOUSE_PORTFOLIO_URL;
       migrated = true;
     }
 
     if (env.DOLLHOUSE_AUTO_SUBMIT_TO_COLLECTION !== false) {
-      ensureConfig().collection.auto_submit = env.DOLLHOUSE_AUTO_SUBMIT_TO_COLLECTION;
+      config.collection.auto_submit = env.DOLLHOUSE_AUTO_SUBMIT_TO_COLLECTION;
       migrated = true;
     }
 
     if (migrated) {
       logger.info('Migrated settings from environment variables');
     }
+    return migrated;
   }
 
   /**
@@ -1402,46 +1188,23 @@ export class ConfigManager {
    */
   public async resetConfig(section?: string): Promise<ConfigActionResult> {
     const userId = this.resolveUserId();
-    const defaults = this.getDefaultConfig();
+    if (section) validatePropertyPath(section, 'section');
+    const scope = section ? ConfigManager.scopeForPath(section) : 'both';
+    const denial = this.operatorDenial(scope, section || 'full reset');
+    if (denial) return denial;
 
+    await this.ensureUserConfigLoaded(userId);
+    const next = this.getDefaultConfig();
     if (section) {
-      // Reset specific section
-      if (this.config) {
-        // SECURITY: Validate section path to prevent prototype pollution
-        validatePropertyPath(section, 'section');
-
-        const sectionKeys = section.split('.');
-        let current: any = this.config;
-        let defaultSection: any = defaults;
-
-        for (let i = 0; i < sectionKeys.length - 1; i++) {
-          current = current[sectionKeys[i]];
-          defaultSection = defaultSection[sectionKeys[i]];
-        }
-
-        const lastKey = sectionKeys.at(-1)!;
-        // SECURITY: Use secure property setter to avoid prototype chain pollution
-        safeSetProperty(current, lastKey, defaultSection[lastKey]);
-      } else {
-        this.config = defaults;
-      }
-
-      await this.persistMerged(userId, this.config);
-
-      return {
-        success: true,
-        message: `Section '${section}' reset to defaults`,
-      };
-    } else {
-      // Reset entire config
-      this.config = defaults;
-      await this.persistMerged(userId, defaults);
-
-      return {
-        success: true,
-        message: 'Configuration reset to defaults',
-      };
+      const updated = this.copyForEdit(section);
+      const value = readOwnConfigValue(next, parseSafeConfigPath(section));
+      safeSetPath(updated, section, value.kind === 'found' ? value.value : undefined);
+      await this.persistScope(userId, updated, scope);
+      return { success: true, message: `Section '${section}' reset to defaults` };
     }
+
+    await this.persistScope(userId, next, scope);
+    return { success: true, message: 'Configuration reset to defaults' };
   }
 
   /**
@@ -1491,25 +1254,26 @@ export class ConfigManager {
         source: 'ConfigManager.importConfig'
       });
       
-      // Parse and validate
-      const parsed = SecureYamlParser.parse(content, {
-        maxYamlSize: 64 * 1024,
-        validateContent: false,
-        validateFields: false
+      const parsed = SecureYamlParser.parseRawYaml(content, {
+        schema: 'failsafe', contentPolicy: 'structure-only',
       });
-      
-      if (!parsed.data || typeof parsed.data !== 'object') {
-        return {
-          success: false,
-          message: 'Invalid configuration format in import file'
-        };
+      const { operatorPayload, userPayload, userSections } = splitLegacyConfig(parsed);
+      // Check presence before merging defaults, including empty sections.
+      const operatorKey = Object.keys(parsed).find(ConfigManager.isPerHostPath)
+        ?? Object.keys(parsed.elements ?? {}).map(key => `elements.${key}`).find(ConfigManager.isPerHostPath);
+      let scope: ConfigScope = 'user';
+      if (operatorKey) {
+        scope = userSections.length ? 'both' : 'operator';
+        const denial = this.operatorDenial(scope, operatorKey);
+        if (denial) return denial;
+      } else if (!userSections.length) {
+        return { success: false, message: 'No configuration sections found in import file' };
       }
-      
-      // Merge with defaults
-      this.config = this.mergeWithDefaults(parsed.data as Partial<DollhouseConfig>);
 
-      // Persist split across both stores
-      await this.persistMerged(this.resolveUserId(), this.config);
+      const userId = this.resolveUserId();
+      await this.ensureUserConfigLoaded(userId);
+      const merged = this.mergeStorePayloads(operatorPayload, userPayload);
+      await this.persistScope(userId, merged, scope);
 
       return {
         success: true,

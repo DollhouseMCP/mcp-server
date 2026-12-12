@@ -242,7 +242,7 @@ function hasLegacyState(plan: MigrationPlan): boolean {
   return plan.configYamlExists || plan.jwksKeyExists || plan.cookieSecretExists;
 }
 
-async function loadLegacyConfig(configYamlPath: string): Promise<Record<string, unknown>> {
+export async function loadLegacyConfig(configYamlPath: string): Promise<Record<string, unknown>> {
   const raw = await fs.readFile(configYamlPath, 'utf-8');
   const parsed = SecureYamlParser.parseRawYaml(raw, {
     maxSize: MAX_LEGACY_CONFIG_YAML_SIZE,
@@ -339,7 +339,7 @@ async function writeMigrationMarker(markerPath: string, plan: MigrationPlan): Pr
  * ConfigManager.splitForStores, but operates on the raw YAML object
  * shape (the legacy file format) rather than the in-memory DollhouseConfig.
  */
-function splitLegacyConfig(legacy: Record<string, unknown>): {
+export function splitLegacyConfig(legacy: Record<string, unknown>): {
   operatorPayload: Omit<OperatorConfig, 'updatedAt'>;
   userPayload: Omit<UserConfig, 'updatedAt'>;
   operatorSections: string[];
