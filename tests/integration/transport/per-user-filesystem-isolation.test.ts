@@ -260,13 +260,15 @@ describe('Per-user filesystem isolation (HTTP multi-user)', () => {
   }
 
   it.each(['', 'portfolio', 'portfolio/skills'])('refuses a linked tenant ancestor (%s) before seed, list or write', async suffix => {
-    const bob = path.join(portfolioRoot, 'users', USER_B);
+    // Keep the target offline. A connected session maintains its own memory
+    // indexes in the background, independently changing directory timestamps.
+    const otherTenant = path.join(portfolioRoot, 'users', 'offline-tenant');
     const link = path.join(portfolioRoot, 'users', USER_A, suffix);
-    const target = path.join(bob, suffix);
+    const target = path.join(otherTenant, suffix);
     await fs.mkdir(link, { recursive: true });
-    await fs.mkdir(path.join(bob, 'portfolio', 'skills'), { recursive: true });
-    await fs.writeFile(path.join(bob, 'portfolio', 'skills', 'private.md'), 'Private fixture');
-    const before = await snapshot(bob);
+    await fs.mkdir(path.join(otherTenant, 'portfolio', 'skills'), { recursive: true });
+    await fs.writeFile(path.join(otherTenant, 'portfolio', 'skills', 'private.md'), 'Private fixture');
+    const before = await snapshot(otherTenant);
     const manager = env.container.resolve<PortfolioManager>('PortfolioManager');
     const tracker = env.container.resolve<ContextTracker>('ContextTracker');
     await fs.rename(link, `${link}.original`);
@@ -283,7 +285,7 @@ describe('Per-user filesystem isolation (HTTP multi-user)', () => {
         element_type: 'skill', element_name: 'write-attempt', description: 'Attempted write', content: 'Keep this in Alice’s portfolio.',
       } });
       expect(write).toMatch(/error|failed|❌|symbolic link/i);
-      expect(await snapshot(bob)).toEqual(before);
+      expect(await snapshot(otherTenant)).toEqual(before);
     } finally {
       await fs.rm(link, { force: true });
       await fs.rename(`${link}.original`, link);
