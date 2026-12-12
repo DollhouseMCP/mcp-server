@@ -41,7 +41,7 @@ import {
 } from './policies/ToolClassification.js';
 import type { CRUDEndpoint } from './OperationRouter.js';
 import type { CorrelationIdProvider, HandlerRegistry } from './MCPAQLHandler.js';
-import { evaluateOwnershipStage, type OwnershipPolicyEvaluator } from './evaluatePermission.js';
+import { decidePermission, type PermissionOutcome, type OwnershipPolicyEvaluator } from './evaluatePermission.js';
 import type { OwnershipDecision } from './policies/OwnershipPolicy.js';
 import { normalizeMCPAQLElementType } from './types.js';
 import {
@@ -152,15 +152,6 @@ function challengeIsForDeadlockRelief(challenge: { reason: string } | undefined)
   return typeof challenge?.reason === 'string' && challenge.reason.startsWith(DEADLOCK_RELIEF_REASON);
 }
 
-function resolveFinalBehavior(
-  policyBehavior: string | undefined,
-  toolBehavior: string,
-): 'deny' | 'allow' {
-  if (policyBehavior === 'deny') return 'deny';
-  if (toolBehavior === 'deny') return 'deny';
-  return 'allow';
-}
-
 function resetResponse(status: ResetResponse) {
   return { reset: status === 'approved', status, message: RESET_MESSAGES[status] };
 }
@@ -264,11 +255,14 @@ export class GatekeeperHandler {
       'operation',
       'the operation name to confirm (e.g. "create_element")'
     );
-    const rawElementType = params.element_type as string | undefined;
+    const { operation: _operation, element_type, params: nested, ...direct } = params;
+    const args = nested && typeof nested === 'object' && !Array.isArray(nested)
+      ? { ...direct, ...nested } : direct;
+    const rawElementType = (element_type ?? args.element_type) as string | undefined;
     const elementType = rawElementType
       ? normalizeMCPAQLElementType(rawElementType) ?? rawElementType
       : undefined;
-    const summary = buildOperationSummary(operation, elementType, params, this.deps.operations);
+    const summary = buildOperationSummary(operation, elementType, args, this.deps.operations);
     const activeElements = await this.deps.getActiveElements();
 
     this.enforceConfirmationSandbox(operation, elementType, activeElements);
@@ -276,6 +270,8 @@ export class GatekeeperHandler {
     const decision = this.deps.gatekeeper.enforce({
       operation,
       endpoint: this.deps.getEndpointForOperation(operation),
+      params: args,
+      inspectConfirmation: true,
       elementType,
       activeElements,
     }, this.deps.operations);
@@ -296,14 +292,15 @@ export class GatekeeperHandler {
     const level = decision.permissionLevel === PermissionLevel.CONFIRM_SINGLE_USE
       ? PermissionLevel.CONFIRM_SINGLE_USE
       : PermissionLevel.CONFIRM_SESSION;
-    this.deps.gatekeeper.recordConfirmation(operation, level, elementType);
+    this.deps.gatekeeper.recordConfirmation(operation, level, elementType, args);
     this.clearAgentBlocks(operation, elementType);
+    const sessionScope = elementType ? `Scoped to element type: ${elementType}` : 'All element types';
 
     return {
       confirmed: true,
       message: `Confirmed: ${summary}.${advisoryNote}`,
       rationale: decision.reason,
-      scope: elementType ? `Scoped to element type: ${elementType}` : 'All element types',
+      scope: level === PermissionLevel.CONFIRM_SINGLE_USE ? 'Exact action and arguments' : sessionScope,
       level: level === PermissionLevel.CONFIRM_SINGLE_USE ? 'single_use' : 'session',
       summary,
     };
@@ -751,31 +748,11 @@ export class GatekeeperHandler {
       this.deps.gatekeeper.markPermissionPromptActive();
     }
 
-    const classification = classifyTool(toolName, toolInput.input);
-    const staticResponse = this.resolveStaticClassification(toolName, toolInput.input, classification, agentIdentity);
-    if (classification.behavior === 'deny') {
-      return staticResponse;
-    }
-
-    // Issue #3153: ownership policy. A deny is final; a confirm is held until
-    // element policies have had the chance to deny outright.
-    const ownership = await evaluateOwnershipStage(this.deps.ownershipPolicy, toolName, toolInput.input, {
-      sessionId: typeof params.session_id === 'string' ? params.session_id : undefined,
-      cwd: typeof params.cwd === 'string' ? params.cwd : undefined,
-    });
-    if (ownership?.behavior === 'deny') {
-      return this.buildOwnershipDeny(toolName, classification, ownership, agentIdentity);
-    }
-    // A safe-command glob can include a chained GitHub mutation. Ownership
-    // confirmation must reach element denies and the approval flow first.
-    if (staticResponse && ownership?.behavior !== 'confirm') {
-      return staticResponse;
-    }
-
-    let activeElements: ActiveElement[];
+    let outcome: PermissionOutcome;
     try {
-      activeElements = await this.deps.getActiveElements();
+      outcome = await this.toolDecision(toolName, toolInput.input, params, () => this.deps.getActiveElements());
     } catch (error) {
+      const classification = classifyTool(toolName, toolInput.input);
       logger.warn('Failed to gather active elements for permission prompt', { error, toolName });
       SecurityMonitor.logSecurityEvent({
         type: 'PERMISSION_PROMPT_DENIED',
@@ -796,24 +773,50 @@ export class GatekeeperHandler {
         },
       };
     }
-    const elementDecision = evaluateCliToolPolicy(toolName, toolInput.input, activeElements);
-    if (elementDecision.behavior !== 'deny' && ownership?.behavior === 'confirm') {
-      return this.resolveOwnershipConfirmation(toolName, toolInput.input, classification, activeElements, ownership, elementDecision.policyContext);
-    }
-    const policyResponse = await this.resolveElementPolicyDecision(toolName, toolInput.input, classification, elementDecision, activeElements, agentIdentity);
-    if (policyResponse) {
-      return policyResponse;
-    }
+    return this.promptResponse(toolName, toolInput.input, outcome, agentIdentity);
+  }
 
-    return {
-      behavior: 'allow',
-      updatedInput: toolInput.input,
-      classification: {
-        riskLevel: classification.riskLevel,
-        reason: classification.reason,
-        stage: 'default',
-      },
-      policyContext: elementDecision.policyContext,
+  private toolDecision(
+    toolName: string, input: Record<string, unknown>, params: Record<string, unknown>,
+    getActiveElements: () => Promise<ActiveElement[]>,
+  ): Promise<PermissionOutcome> {
+    return decidePermission(toolName, input, {
+      sessionId: typeof params.session_id === 'string' ? params.session_id : undefined,
+      cwd: typeof params.cwd === 'string' ? params.cwd : undefined,
+    }, { classifyTool, evaluateCliToolPolicy, getActiveElements, ownershipPolicy: this.deps.ownershipPolicy });
+  }
+
+  private async promptResponse(
+    toolName: string, input: Record<string, unknown>, outcome: PermissionOutcome, agentIdentity?: string,
+  ): Promise<Record<string, unknown>> {
+    const { classification, ownership, elementDecision, elements } = outcome;
+    if (ownership?.behavior === 'deny') {
+      return this.buildOwnershipDeny(toolName, classification, ownership, agentIdentity);
+    }
+    if (elementDecision?.behavior === 'deny') {
+      return this.buildElementDeny(toolName, classification, elementDecision, agentIdentity);
+    }
+    const policyContext = elementDecision?.policyContext;
+    if (outcome.decision === 'ask') {
+      const reason = outcome.reason ?? classification.reason;
+      const approval = await this.deps.gatekeeper.checkCliApprovalForInput(toolName, input, {
+        policySource: outcome.policySource,
+      });
+      if (approval) {
+        return {
+          behavior: 'allow', updatedInput: input,
+          classification: { riskLevel: classification.riskLevel, reason, stage: 'cli_approval' },
+          approvalContext: { requestId: approval.requestId, scope: approval.scope }, policyContext,
+        };
+      }
+      return this.createApprovalRequest(toolName, input, classification, elements, {
+        reason, denyReason: outcome.denyReason ?? reason, policySource: outcome.policySource ?? 'unknown', policyContext,
+      });
+    }
+    return this.resolveStaticClassification(toolName, input, classification, agentIdentity) ?? {
+      behavior: 'allow', updatedInput: input,
+      classification: { riskLevel: classification.riskLevel, reason: classification.reason, stage: 'default' },
+      policyContext,
     };
   }
 
@@ -893,60 +896,6 @@ export class GatekeeperHandler {
     };
   }
 
-  private async resolveElementPolicyDecision(
-    toolName: string,
-    toolInput: Record<string, unknown>,
-    classification: ReturnType<typeof classifyTool>,
-    elementDecision: ReturnType<typeof evaluateCliToolPolicy>,
-    activeElements: ActiveElement[],
-    agentIdentity: string | undefined
-  ): Promise<Record<string, unknown> | null> {
-    if (elementDecision.behavior === 'deny') {
-      return this.buildElementDeny(toolName, classification, elementDecision, agentIdentity);
-    }
-    if (elementDecision.behavior === 'confirm') {
-      return this.createApprovalRequest(toolName, toolInput, classification, activeElements, {
-        reason: elementDecision.message || 'Confirmation required by element policy',
-        denyReason: elementDecision.message || `Confirmation required by element policy`,
-        policySource: elementDecision.confirmSource || 'unknown',
-        policyContext: elementDecision.policyContext,
-      });
-    }
-
-    const existingApproval = this.deps.gatekeeper.checkCliApproval(toolName, toolInput);
-    if (existingApproval) {
-      return {
-        behavior: 'allow',
-        updatedInput: toolInput,
-        classification: {
-          riskLevel: classification.riskLevel,
-          reason: classification.reason,
-          stage: 'cli_approval',
-        },
-        approvalContext: {
-          requestId: existingApproval.requestId,
-          scope: existingApproval.scope,
-        },
-        policyContext: elementDecision.policyContext,
-      };
-    }
-
-    const approvalPolicy = resolveCliApprovalPolicy(activeElements);
-    if (!approvalPolicy.requireApproval?.includes(classification.riskLevel as 'moderate' | 'dangerous')) {
-      return null;
-    }
-    const policySource = activeElements
-      .filter(el => el.metadata.gatekeeper?.externalRestrictions?.approvalPolicy?.requireApproval?.length)
-      .map(el => `${el.type}:${el.name}`)
-      .join(', ') || 'env:DOLLHOUSE_CLI_APPROVAL_POLICY';
-    return this.createApprovalRequest(toolName, toolInput, classification, activeElements, {
-      reason: classification.reason,
-      denyReason: `Tool '${toolName}' classified as ${classification.riskLevel}: ${classification.reason}`,
-      policySource,
-      policyContext: elementDecision.policyContext,
-    });
-  }
-
   private buildOwnershipDeny(
     toolName: string,
     classification: ReturnType<typeof classifyTool>,
@@ -970,40 +919,6 @@ export class GatekeeperHandler {
         stage: 'ownership_policy',
       },
     };
-  }
-
-  /** Ownership confirm: honour an approval already granted for the retry, otherwise request one. */
-  private async resolveOwnershipConfirmation(
-    toolName: string,
-    toolInput: Record<string, unknown>,
-    classification: ReturnType<typeof classifyTool>,
-    activeElements: ActiveElement[],
-    ownership: OwnershipDecision,
-    policyContext: unknown
-  ): Promise<Record<string, unknown>> {
-    const existingApproval = this.deps.gatekeeper.checkCliApproval(toolName, toolInput);
-    if (existingApproval) {
-      return {
-        behavior: 'allow',
-        updatedInput: toolInput,
-        classification: {
-          riskLevel: classification.riskLevel,
-          reason: ownership.reason,
-          stage: 'cli_approval',
-        },
-        approvalContext: {
-          requestId: existingApproval.requestId,
-          scope: existingApproval.scope,
-        },
-        policyContext,
-      };
-    }
-    return this.createApprovalRequest(toolName, toolInput, classification, activeElements, {
-      reason: ownership.reason,
-      denyReason: ownership.reason,
-      policySource: ownership.policySource,
-      policyContext,
-    });
   }
 
   private buildElementDeny(
@@ -1111,7 +1026,7 @@ export class GatekeeperHandler {
     const policyElements = report.items;
     const elementPolicies = this.buildElementPolicyReport(policyElements);
     const combined = this.combineElementPolicies(elementPolicies);
-    const evaluation = toolName ? this.evaluateToolAgainstPolicies(toolName, toolInput, policyElements) : undefined;
+    const evaluation = toolName ? await this.evaluateToolAgainstPolicies(toolName, toolInput, policyElements, params) : undefined;
     const enforcement = this.buildEnforcementAdvisory(combined, elementPolicies);
 
     return {
@@ -1175,15 +1090,14 @@ export class GatekeeperHandler {
     };
   }
 
-  private evaluateToolAgainstPolicies(
+  private async evaluateToolAgainstPolicies(
     toolName: string,
     toolInput: Record<string, unknown>,
-    policyElements: ActiveElement[]
-  ): Record<string, unknown> {
-    const toolClassification = classifyTool(toolName, toolInput);
-    const policyResult = toolClassification.behavior === 'evaluate'
-      ? evaluateCliToolPolicy(toolName, toolInput, policyElements)
-      : null;
+    policyElements: ActiveElement[],
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const outcome = await this.toolDecision(toolName, toolInput, params, async () => policyElements);
+    const { classification: toolClassification, elementDecision: policyResult } = outcome;
 
     return {
       tool_name: toolName,
@@ -1198,7 +1112,8 @@ export class GatekeeperHandler {
         message: policyResult.message,
         policyContext: policyResult.policyContext,
       } : undefined,
-      finalBehavior: resolveFinalBehavior(policyResult?.behavior, toolClassification.behavior),
+      finalBehavior: outcome.decision === 'ask' ? 'confirm' : outcome.decision,
+      reason: outcome.reason,
     };
   }
 

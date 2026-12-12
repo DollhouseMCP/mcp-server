@@ -1,3 +1,5 @@
+import { PermissionLevel } from '../../../../src/handlers/mcp-aql/GatekeeperTypes.js';
+import { StaticAuditHmacKeyResolver } from '../../../../src/security/auditHmacKey.js';
 import { BASE_OPERATION_REGISTRY } from '../../../../src/handlers/mcp-aql/OperationRegistry.js';
 /**
  * Tests for per-session Gatekeeper isolation (Issue #1947).
@@ -49,6 +51,29 @@ describe('Gatekeeper Session Isolation (Issue #1947)', () => {
     // Register two sessions
     gatekeeper.registerSession('session-a', new GatekeeperSession(undefined, 100, undefined, undefined, 'session-a'));
     gatekeeper.registerSession('session-b', new GatekeeperSession(undefined, 100, undefined, undefined, 'session-b'));
+  });
+
+  it.each(['stdio', 'http'] as const)('binds a CLI retry to the originating %s context and exact input', async transport => {
+    const context = (sessionId: string) => tracker.createSessionContext(LLM_REQUEST_ID, {
+      userId: 'user-a', sessionId, transport, tenantId: null, createdAt: Date.now(),
+    });
+    const origin = context('origin');
+    const other = context('other');
+    const resolver = new StaticAuditHmacKeyResolver('33'.repeat(32));
+    const policy = new Gatekeeper(undefined, undefined, tracker, 'default', resolver);
+    const input = { file_path: 'chosen.ts' };
+    const id = await tracker.runAsync(origin, async () => {
+      const requestId = await policy.createCliApprovalRequest({ toolName: 'Edit', toolInput: input,
+        riskLevel: 'moderate', riskScore: 40, irreversible: false, denyReason: 'review' });
+      await policy.approveCliRequest(requestId);
+      return requestId;
+    });
+    await expect(tracker.runAsync(other, () => policy.checkCliApprovalForInput('Edit', input))).resolves.toBeUndefined();
+    await tracker.runAsync(origin, async () => {
+      expect(await policy.checkCliApprovalForInput('Edit', { file_path: 'other.ts' })).toBeUndefined();
+      const claims = await Promise.all([1, 2].map(() => policy.checkCliApprovalForInput('Edit', input)));
+      expect(claims.filter(Boolean)).toEqual([expect.objectContaining({ requestId: id, consumed: true })]);
+    });
   });
 
   describe('confirmation isolation', () => {
@@ -110,11 +135,11 @@ describe('Gatekeeper Session Isolation (Issue #1947)', () => {
       const ctxA = tracker.createSessionContext(LLM_REQUEST_ID, sessionA);
       const ctxB = tracker.createSessionContext(LLM_REQUEST_ID, sessionB);
       await tracker.runAsync(ctxA, () => {
-        gatekeeper.recordConfirmation('delete_element', 'CONFIRM_SESSION' as any);
+        gatekeeper.recordConfirmation('delete_element', PermissionLevel.CONFIRM_SINGLE_USE);
         return Promise.resolve();
       });
       await tracker.runAsync(ctxB, () => {
-        gatekeeper.recordConfirmation('delete_element', 'CONFIRM_SESSION' as any);
+        gatekeeper.recordConfirmation('delete_element', PermissionLevel.CONFIRM_SINGLE_USE);
         return Promise.resolve();
       });
 

@@ -1,3 +1,4 @@
+import { evaluateHostedHookPolicy } from '../../../../src/web-console/modules/hooks/HostedHookPolicy.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { describe, expect, it, jest } from '@jest/globals';
 import { GatekeeperHandler, type GatekeeperHandlerDeps } from '../../../../src/handlers/mcp-aql/GatekeeperHandler.js';
@@ -80,12 +81,12 @@ describe('GatekeeperHandler policy acquisition failures', () => {
     expect(JSON.stringify({ response, denials })).not.toContain(error.stack);
   });
 
-  it('leaves static classification ahead of policy collection', async () => {
+  it('fails closed when an ordinary static allow cannot collect policy', async () => {
     const f = fixture();
     f.collect.mockRejectedValue(new Error('unreachable collector'));
     await expect(f.handler.dispatch('permissionPrompt', { tool_name: 'Read', input: { file_path: '/tmp/result.txt' } }))
-      .resolves.toMatchObject({ behavior: 'allow', classification: { stage: 'static_classification' } });
-    expect(f.collect).not.toHaveBeenCalled();
+      .resolves.toMatchObject({ behavior: 'deny', classification: { stage: 'element_policy' } });
+    expect(f.collect).toHaveBeenCalledTimes(1);
   });
 
   it('refuses confirmation on collection failure without recording approval', async () => {
@@ -119,5 +120,42 @@ describe('GatekeeperHandler policy acquisition failures', () => {
     await expect(f.handler.dispatch('confirm', CONFIRM)).resolves.toMatchObject({ confirmed: true });
     expect(f.enforce).toHaveBeenCalledTimes(1);
     expect(f.recordConfirmation).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Effective tool policy across entry points', () => {
+  const read = { tool_name: 'Read', input: { file_path: 'notes.txt' } };
+  it.each([
+    { rules: { denyPatterns: ['Read'] }, effective: 'deny', stage: 'element_policy', hook: 'deny' },
+    { rules: { confirmPatterns: ['Read'] }, effective: 'confirm', stage: 'approval_required', hook: 'ask' },
+    { rules: {}, effective: 'allow', stage: 'static_classification', hook: 'allow' },
+  ])('applies $effective to a static read', async ({ rules, effective, stage, hook }) => {
+    const f = fixture();
+    f.createApproval.mockResolvedValue('cli-read');
+    const elements = [{ type: 'skill', name: 'review', metadata: { name: 'review',
+      gatekeeper: { externalRestrictions: { description: 'read guard', ...rules } } } }];
+    f.collect.mockResolvedValue(elements);
+    await expect(f.handler.dispatch('getEffectiveCliPolicies', { tool_name: read.tool_name, tool_input: read.input }))
+      .resolves.toMatchObject({ evaluation: { staticClassification: { behavior: 'allow' }, finalBehavior: effective } });
+    await expect(evaluateHostedHookPolicy(read, elements)).resolves.toMatchObject({ decision: hook });
+    await expect(f.handler.dispatch('evaluatePermission', { ...read, platform: 'antigravity' }))
+      .resolves.toMatchObject({ decision: hook });
+    expect(f.createApproval).not.toHaveBeenCalled();
+    await expect(f.handler.dispatch('permissionPrompt', read)).resolves.toMatchObject({
+      behavior: effective === 'allow' ? 'allow' : 'deny', classification: { stage },
+    });
+    expect(f.createApproval).toHaveBeenCalledTimes(effective === 'confirm' ? 1 : 0);
+  });
+
+  it('exempts only the server recovery endpoint from a matching restriction', async () => {
+    const f = fixture();
+    const input = { operation: 'release_deadlock' };
+    f.collect.mockResolvedValue([{ type: 'skill', name: 'guard', metadata: { name: 'guard',
+      gatekeeper: { externalRestrictions: { description: 'locked', denyPatterns: ['mcp__*'] } } } }]);
+    const prompt = (tool_name: string) => f.handler.dispatch('permissionPrompt', { tool_name, input });
+    await expect(prompt('mcp__DollhouseMCP__mcp_aql_create')).resolves.toMatchObject({ behavior: 'allow' });
+    expect(f.collect).not.toHaveBeenCalled();
+    await expect(prompt('mcp__other__mcp_aql_create')).resolves.toMatchObject({ behavior: 'deny' });
+    expect(f.collect).toHaveBeenCalledTimes(1);
   });
 });

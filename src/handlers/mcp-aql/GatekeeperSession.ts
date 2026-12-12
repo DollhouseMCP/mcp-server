@@ -1,4 +1,4 @@
-import { requireCliApprovalScope } from './CliApprovalScopes.js';
+import { effectiveCliApprovalScopes, requireCliApprovalScope } from './CliApprovalScopes.js';
 /**
  * Gatekeeper Session Management
  *
@@ -15,12 +15,13 @@ import { requireCliApprovalScope } from './CliApprovalScopes.js';
  * - Without a backing store, crash = fresh session (security-first default)
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ConfirmationRecord, PermissionLevel, CliApprovalRecord, CliApprovalScope, CreateCliApprovalArgs } from './GatekeeperTypes.js';
+import { normalizeMCPAQLElementType } from './types.js';
 import { env } from '../../config/env.js';
 import type { IConfirmationStore } from '../../state/IConfirmationStore.js';
 import { logger } from '../../utils/logger.js';
-import { redactToolInput, type AuditHmacResolver } from '../../security/toolRedaction.js';
+import { canonicalJSON, redactToolInput, type AuditHmacResolver } from '../../security/toolRedaction.js';
 
 /**
  * Client information from MCP capabilities.
@@ -96,7 +97,15 @@ const EXPIRY_SWEEP_INTERVAL_MS = 10_000;
 /** Retain terminal approval records briefly so idempotent retries can observe them. */
 const TERMINAL_APPROVAL_RETENTION_MS = 86_400_000;
 
+interface CliMatchOptions {
+  readonly allowToolSession?: boolean;
+  readonly allowInputSession?: boolean;
+  readonly consume?: boolean;
+  readonly policySource?: string;
+}
+
 export class GatekeeperSession {
+  private readonly deciding = new Set<string>();
   private readonly state: GatekeeperSessionState;
   // Keep review input separate from records shared with the store and MCP.
   private readonly localCliInputs = new WeakMap<CliApprovalRecord, Record<string, unknown>>();
@@ -144,6 +153,10 @@ export class GatekeeperSession {
 
       // Restore confirmations
       for (const record of this.confirmationStore.getAllConfirmations()) {
+        // One-shot actions are process-local. Never revive legacy, unbound grants.
+        if (record.permissionLevel !== 'CONFIRM_SESSION') {
+          continue;
+        }
         const key = record.elementType
           ? `${record.operation}:${record.elementType}`
           : record.operation;
@@ -245,7 +258,8 @@ export class GatekeeperSession {
   recordConfirmation(
     operation: string,
     permissionLevel: PermissionLevel.CONFIRM_SESSION | PermissionLevel.CONFIRM_SINGLE_USE,
-    elementType?: string
+    elementType?: string,
+    params?: Record<string, unknown>,
   ): void {
     this.touch();
 
@@ -258,7 +272,9 @@ export class GatekeeperSession {
       }
     }
 
-    const key = this.getConfirmationKey(operation, elementType);
+    const key = permissionLevel === 'CONFIRM_SINGLE_USE'
+      ? actionKey(operation, elementType, params)
+      : this.getConfirmationKey(operation, elementType);
     const record: ConfirmationRecord = {
       operation,
       confirmedAt: new Date().toISOString(),
@@ -268,73 +284,40 @@ export class GatekeeperSession {
     };
     this.state.confirmations.set(key, record);
 
-    if (this.confirmationStore) {
+    if (this.confirmationStore && permissionLevel === 'CONFIRM_SESSION') {
       this.confirmationStore.saveConfirmation(key, record);
       this.persistToStore();
     }
   }
 
-  /**
-   * Check if an operation has a valid session confirmation.
-   * For CONFIRM_SINGLE_USE, this invalidates the confirmation after checking.
-   *
-   * RACE CONDITION NOTE:
-   * The check-then-delete for CONFIRM_SINGLE_USE is safe because:
-   * 1. Node.js is single-threaded - no concurrent access to Map
-   * 2. MCP requests are processed sequentially per connection
-   * 3. Each session instance is tied to a single client connection
-   * If this code is ever used in a multi-threaded context or with shared
-   * state across processes, atomic operations would be required.
-   *
-   * @param operation - The operation to check
-   * @param elementType - Optional element type scope
-   * @returns The confirmation record if valid, undefined otherwise
-   */
-  checkConfirmation(operation: string, elementType?: string): ConfirmationRecord | undefined {
-    this.touch();
-
-    const key = this.getConfirmationKey(operation, elementType);
-    let resolvedKey = key;
-    let confirmation = this.state.confirmations.get(key);
-
-    // Fall back to unscoped confirmation when element-type-scoped key not found.
-    // A session-wide confirmation for "create_element" covers "create_element:skill" etc.
-    if (!confirmation && elementType) {
-      resolvedKey = operation;
-      confirmation = this.state.confirmations.get(operation);
-    }
-
-    if (!confirmation) {
+  /** Match one exact action first. Broader grants cannot weaken a current single-use policy. */
+  checkConfirmation(
+    operation: string, elementType?: string,
+    options: { params?: Record<string, unknown>; inspect?: boolean; level?: PermissionLevel } = {},
+  ): ConfirmationRecord | undefined {
+    if (!this.state.confirmations.size) {
       return undefined;
     }
-
-    // Increment use count
-    confirmation.useCount++;
-
-    // For CONFIRM_SINGLE_USE, invalidate after first use
-    if (confirmation.permissionLevel === 'CONFIRM_SINGLE_USE') {
-      this.state.confirmations.delete(resolvedKey);
-
-      if (this.confirmationStore) {
-        this.confirmationStore.deleteConfirmation(resolvedKey);
-        this.persistToStore();
+    const hasOneShot = this.getActiveConfirmations().some(record => record.permissionLevel === 'CONFIRM_SINGLE_USE' &&
+      record.operation === operation && record.elementType === elementType);
+    const key = hasOneShot ? actionKey(operation, elementType, options.params) : undefined;
+    let record = key ? this.state.confirmations.get(key) : undefined;
+    if (!record && options.level !== 'CONFIRM_SINGLE_USE') {
+      record = this.state.confirmations.get(this.getConfirmationKey(operation, elementType))
+        ?? this.state.confirmations.get(operation);
+    }
+    if (record && !options.inspect) {
+      this.touch();
+      record.useCount++;
+      if (key && record.permissionLevel === 'CONFIRM_SINGLE_USE') {
+        this.state.confirmations.delete(key);
       }
     }
-
-    return confirmation;
+    return record;
   }
 
-  /**
-   * Check if an operation has a session confirmation WITHOUT consuming it.
-   * Use this to check status without affecting the confirmation state.
-   *
-   * @param operation - The operation to check
-   * @param elementType - Optional element type scope
-   * @returns The confirmation record if exists, undefined otherwise
-   */
-  peekConfirmation(operation: string, elementType?: string): ConfirmationRecord | undefined {
-    const key = this.getConfirmationKey(operation, elementType);
-    return this.state.confirmations.get(key);
+  peekConfirmation(operation: string, elementType?: string, params?: Record<string, unknown>): ConfirmationRecord | undefined {
+    return this.checkConfirmation(operation, elementType, { params, inspect: true });
   }
 
   /**
@@ -347,7 +330,13 @@ export class GatekeeperSession {
   revokeConfirmation(operation: string, elementType?: string): boolean {
     this.touch();
     const key = this.getConfirmationKey(operation, elementType);
-    const deleted = this.state.confirmations.delete(key);
+    let deleted = this.state.confirmations.delete(key);
+    for (const [id, record] of this.state.confirmations) {
+      if (record.operation === operation && record.elementType === elementType) {
+        this.state.confirmations.delete(id);
+        deleted = true;
+      }
+    }
 
     if (deleted && this.confirmationStore) {
       this.confirmationStore.deleteConfirmation(key);
@@ -470,6 +459,9 @@ export class GatekeeperSession {
     const oldestKey = this.state.cliApprovals.keys().next().value;
     if (!oldestKey) return;
 
+    if (this.deciding.has(oldestKey)) {
+      throw new Error('Approval capacity temporarily unavailable');
+    }
     const oldestRecord = this.state.cliApprovals.get(oldestKey);
     this.state.cliApprovals.delete(oldestKey);
     if (!this.confirmationStore) return;
@@ -505,25 +497,35 @@ export class GatekeeperSession {
     if (!record || !isPendingCliApproval(record)) {
       return undefined;
     }
-    record.allowedScopes = requireCliApprovalScope(record, scope);
-    record.approvedAt = approvedAt;
-    record.scope = scope;
-    this.localCliInputs.delete(record);
+    const allowedScopes = requireCliApprovalScope(record, scope);
+    return this.commitCliDecision(record, { ...record, allowedScopes, approvedAt, scope });
+  }
 
-    // Promote to session approvals if tool_session scope
-    if (scope === 'tool_session') {
-      this.state.cliSessionApprovals.set(record.toolName, record);
+  /** Reserve the request synchronously. Never expose a staged grant to lookups or housekeeping. */
+  private async commitCliDecision(previous: CliApprovalRecord, next: CliApprovalRecord): Promise<CliApprovalRecord | undefined> {
+    const { requestId, toolName } = previous;
+    if (this.deciding.has(requestId) || this.state.cliApprovals.get(requestId) !== previous) {
+      return undefined;
     }
-
-    if (this.confirmationStore) {
-      this.confirmationStore.saveCliApproval(requestId, record);
-      if (scope === 'tool_session') {
-        this.confirmationStore.saveCliSessionApproval(record.toolName, record);
+    this.deciding.add(requestId);
+    try {
+      if (this.confirmationStore) {
+        await this.confirmationStore.persist({ previous, next });
       }
-      await this.persistDecision();
+      this.state.cliApprovals.set(requestId, next);
+      if (next.scope === 'tool_session' && next.approvedAt) {
+        this.state.cliSessionApprovals.set(toolName, next);
+      }
+      return next;
+    } catch (error) {
+      // A failure may follow publication. Quarantine until a fresh session
+      // reads the durable state. Never re-save an uncertain grant.
+      this.state.cliApprovals.delete(requestId);
+      throw error;
+    } finally {
+      this.localCliInputs.delete(previous);
+      this.deciding.delete(requestId);
     }
-
-    return record;
   }
 
   /**
@@ -544,15 +546,7 @@ export class GatekeeperSession {
       return undefined;
     }
 
-    record.deniedAt = deniedAt;
-    this.localCliInputs.delete(record);
-
-    if (this.confirmationStore) {
-      this.confirmationStore.saveCliApproval(requestId, record);
-      await this.persistDecision();
-    }
-
-    return record;
+    return this.commitCliDecision(record, { ...record, deniedAt });
   }
 
   /**
@@ -571,41 +565,12 @@ export class GatekeeperSession {
     return Array.from(this.state.cliApprovals.values());
   }
 
-  /**
-   * Check if a CLI tool call has a valid approval.
-   * Checks session approvals first (fast path), then individual approvals.
-   * Consumes single-scope approvals on use.
-   *
-   * @returns The matching approval record, or undefined
-   */
+  /** Synchronous callers may only inspect an explicitly tool-wide session grant. */
   checkCliApproval(toolName: string, _toolInput: Record<string, unknown>): CliApprovalRecord | undefined {
-    this.touch();
-    this.expireStaleApprovals();
-
-    // Fast path: check session-scoped approvals by tool name
-    const sessionApproval = this.state.cliSessionApprovals.get(toolName);
-    if (sessionApproval) {
-      if (!isUsableCliApproval(sessionApproval)) {
-        this.state.cliSessionApprovals.delete(toolName);
-        return undefined;
-      }
-      return sessionApproval;
+    const record = this.state.cliSessionApprovals.get(toolName);
+    if (record?.scope === 'tool_session' && record.toolName === toolName && isUsableCliApproval(record)) {
+      return record;
     }
-
-    // Check individual approvals
-    for (const [, record] of this.state.cliApprovals) {
-      if (record.scope !== 'input_session' && record.toolName === toolName && !record.consumed && isUsableCliApproval(record)) {
-        if (record.scope === 'single') {
-          record.consumed = true;
-          if (this.confirmationStore) {
-            this.confirmationStore.saveCliApproval(record.requestId, record);
-            this.persistToStore();
-          }
-        }
-        return record;
-      }
-    }
-
     return undefined;
   }
 
@@ -620,64 +585,32 @@ export class GatekeeperSession {
   async checkCliApprovalForInput(
     toolName: string,
     toolInput: Record<string, unknown>,
-    options: { readonly allowToolSession?: boolean; readonly allowInputSession?: boolean; readonly consume?: boolean } = {},
+    options: CliMatchOptions = {},
   ): Promise<CliApprovalRecord | undefined> {
     this.touch();
     this.expireStaleApprovals();
 
-    const sessionApproval = options.allowToolSession === false
-      ? undefined
-      : this.state.cliSessionApprovals.get(toolName);
-    if (sessionApproval) {
-      if (!isUsableCliApproval(sessionApproval)) {
-        this.state.cliSessionApprovals.delete(toolName);
-        return undefined;
-      }
+    const sessionApproval = this.checkCliApproval(toolName, toolInput);
+    if (options.allowToolSession !== false && sessionApproval && matchesPolicy(sessionApproval, options)) {
       return sessionApproval;
     }
-
+    const candidates = Array.from(this.state.cliApprovals.values()).filter(record =>
+      record.toolName === toolName && matchesPolicy(record, options) && isUsableCliApproval(record) &&
+      (record.scope === 'single' || (record.scope === 'input_session' && options.allowInputSession)));
+    if (!candidates.length) {
+      return undefined;
+    }
     if (!this.auditHmacResolver) {
-      throw new Error(
-        'GatekeeperSession.checkCliApprovalForInput requires an AuditHmacResolver. ' +
-        'Inject one via the constructor so input-scoped approvals can be verified.',
-      );
+      throw new Error('GatekeeperSession.checkCliApprovalForInput requires an AuditHmacResolver.');
     }
     const inputHash = (await redactToolInput(toolName, toolInput, this.auditHmacResolver)).hash;
-    return this.matchInputScopedCliApproval(toolName, inputHash, options);
-  }
-
-  private matchInputScopedCliApproval(
-    toolName: string,
-    inputHash: string,
-    options: { readonly allowToolSession?: boolean; readonly allowInputSession?: boolean; readonly consume?: boolean },
-  ): CliApprovalRecord | undefined {
-    for (const [, record] of this.state.cliApprovals) {
-      if ((record.scope === 'tool_session' && options.allowToolSession === false) ||
-        (record.scope === 'input_session' && options.allowInputSession !== true)) {
-        continue;
-      }
-      if (
-        record.toolName === toolName &&
-        record.toolInputHash === inputHash &&
-        !record.consumed &&
-        isUsableCliApproval(record)
-      ) {
-        if (options.consume !== false) this.consumeIfSingleUseCliApproval(record);
-        return record;
-      }
+    const match = candidates.find(record => record.toolInputHash === inputHash &&
+      this.state.cliApprovals.get(record.requestId) === record && !this.deciding.has(record.requestId) &&
+      isUsableCliApproval(record));
+    if (!match || match.scope !== 'single' || options.consume === false) {
+      return match;
     }
-    return undefined;
-  }
-
-  private consumeIfSingleUseCliApproval(record: CliApprovalRecord): void {
-    if (record.scope !== 'single') {
-      return;
-    }
-    record.consumed = true;
-    if (this.confirmationStore) {
-      this.confirmationStore.saveCliApproval(record.requestId, record);
-      this.persistToStore();
-    }
+    return this.commitCliDecision(match, { ...match, consumed: true });
   }
 
   /**
@@ -707,18 +640,10 @@ export class GatekeeperSession {
    */
   async cancelPendingCliApprovals(cancelledAt: string = new Date().toISOString()): Promise<number> {
     this.touch();
-    let cancelledCount = 0;
-    for (const record of this.state.cliApprovals.values()) {
-      if (!isPendingCliApproval(record)) continue;
-      record.cancelledAt = cancelledAt;
-      this.localCliInputs.delete(record);
-      cancelledCount++;
-      if (this.confirmationStore) {
-        this.confirmationStore.saveCliApproval(record.requestId, record);
-      }
-    }
-    if (cancelledCount > 0) await this.persistDecision();
-    return cancelledCount;
+    const pending = this.getPendingCliApprovals();
+    const results = await Promise.all(pending.map(record =>
+      this.commitCliDecision(record, { ...record, cancelledAt })));
+    return results.filter(Boolean).length;
   }
 
   /**
@@ -733,7 +658,9 @@ export class GatekeeperSession {
     this.lastExpirySweep = now;
 
     for (const [key, record] of this.state.cliApprovals) {
-      if (this.markExpiredIfStale(record, now)) continue;
+      if (this.deciding.has(key) || this.markExpiredIfStale(record, now)) {
+        continue;
+      }
       if (this.purgeTerminalIfOld(key, record, now)) continue;
       this.evictConsumedIfStale(key, record, now);
     }
@@ -755,7 +682,9 @@ export class GatekeeperSession {
       return false;
     }
     this.state.cliApprovals.delete(key);
-    this.state.cliSessionApprovals.delete(record.toolName);
+    if (this.state.cliSessionApprovals.get(record.toolName)?.requestId === key) {
+      this.state.cliSessionApprovals.delete(record.toolName);
+    }
     if (this.confirmationStore) {
       this.confirmationStore.deleteCliApproval(record.requestId);
       this.persistToStore();
@@ -810,7 +739,7 @@ export class GatekeeperSession {
   /**
    * Fire-and-forget persist to the backing store.
    * No-op when no confirmation store is configured (in-memory only mode).
-   * Reserved for housekeeping writes (expiry sweeps, consumption, purges)
+   * Reserved for housekeeping writes (expiry sweeps, purges)
    * whose state is re-derivable; decision paths use persistDecision instead.
    */
   private persistToStore(): void {
@@ -836,7 +765,13 @@ function isPendingCliApproval(record: CliApprovalRecord): boolean {
 }
 
 function isUsableCliApproval(record: CliApprovalRecord): boolean {
-  return Boolean(record.approvedAt) && !record.deniedAt && !record.expiredAt && !record.cancelledAt;
+  const scopes = effectiveCliApprovalScopes(record) ?? ['single', 'tool_session'];
+  return scopes.includes(record.scope) && Boolean(record.approvedAt) && !record.consumed &&
+    !record.deniedAt && !record.expiredAt && !record.cancelledAt;
+}
+
+function matchesPolicy(record: CliApprovalRecord, options: CliMatchOptions): boolean {
+  return options.policySource === undefined || record.policySource === options.policySource;
 }
 
 function isPurgeableTerminalCliApproval(record: CliApprovalRecord): boolean {
@@ -858,4 +793,14 @@ function approvalAge(record: CliApprovalRecord, now: number): number {
 
 function approvalTtl(record: CliApprovalRecord): number {
   return record.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
+}
+
+/** Store no raw arguments. The type may come from the envelope or from params. */
+function actionKey(operation: string, elementType?: string, params: Record<string, unknown> = {}): string {
+  const args = { ...params };
+  if (elementType && typeof args.element_type === 'string' && normalizeMCPAQLElementType(args.element_type) === elementType) {
+    delete args.element_type;
+  }
+  const digest = createHash('sha256').update(canonicalJSON({ operation, elementType, args })).digest('hex');
+  return `once:${digest}`;
 }

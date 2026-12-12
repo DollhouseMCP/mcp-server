@@ -463,6 +463,24 @@ verify_challenge: CREATE AUTO_APPROVE override"
         expect(decision.policySource).toBe('session_confirmation');
       });
 
+      it('preserves a one-shot default through element confirm, inspection and intervening deny', () => {
+        const guard = (rule: 'confirm' | 'deny' | 'allow') => ({
+          type: 'skill', name: rule, metadata: { name: rule, gatekeeper: { [rule]: ['delete_element'] } },
+        });
+        const input = { operation: 'delete_element', endpoint: 'DELETE' as const, elementType: 'skill',
+          params: { element_name: 'first' }, activeElements: [guard('allow'), guard('confirm')] };
+        gatekeeper.recordConfirmation(input.operation, PermissionLevel.CONFIRM_SESSION, input.elementType);
+        expect(gatekeeper.enforce(input, BASE_OPERATION_REGISTRY)).toMatchObject({
+          confirmationPending: true, permissionLevel: PermissionLevel.CONFIRM_SINGLE_USE,
+        });
+        gatekeeper.recordConfirmation(input.operation, PermissionLevel.CONFIRM_SINGLE_USE, input.elementType, input.params);
+        const denied = { ...input, activeElements: [...input.activeElements, guard('deny')] };
+        expect(gatekeeper.enforce(denied, BASE_OPERATION_REGISTRY)).toMatchObject({ allowed: false, permissionLevel: PermissionLevel.DENY });
+        expect(gatekeeper.enforce({ ...input, inspectConfirmation: true }, BASE_OPERATION_REGISTRY).allowed).toBe(true);
+        expect(gatekeeper.enforce(input, BASE_OPERATION_REGISTRY).allowed).toBe(true);
+        expect(gatekeeper.enforce(input, BASE_OPERATION_REGISTRY).confirmationPending).toBe(true);
+      });
+
       it('should revoke single-use confirmation after use', () => {
         // Record single-use confirmation
         gatekeeper.recordConfirmation('delete_element', PermissionLevel.CONFIRM_SINGLE_USE);
@@ -800,11 +818,13 @@ verify_challenge: CREATE AUTO_APPROVE override"
       expect(confirmation2).toBeUndefined();
     });
 
-    it('consumes the exact unscoped confirmation selected by scoped fallback', () => {
+    it('never applies an unscoped one-shot to a different target type', () => {
       session.recordConfirmation('create_element', PermissionLevel.CONFIRM_SINGLE_USE);
       session.recordConfirmation('create_element', PermissionLevel.CONFIRM_SESSION, 'persona');
 
-      expect(session.checkConfirmation('create_element', 'skill')).toBeDefined();
+      expect(session.checkConfirmation('create_element', 'skill')).toBeUndefined();
+      expect(session.peekConfirmation('create_element')).toBeDefined();
+      expect(session.checkConfirmation('create_element')).toBeDefined();
       expect(session.peekConfirmation('create_element')).toBeUndefined();
       expect(session.peekConfirmation('create_element', 'persona')).toBeDefined();
     });

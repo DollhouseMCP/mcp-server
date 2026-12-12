@@ -80,6 +80,7 @@ export interface ElementPolicyResult {
 type MatchedElementPolicy = NonNullable<ElementPolicyResult['matchedPolicy']>;
 
 interface ElementPolicyResolutionState {
+  readonly defaultLevel: PermissionLevel;
   permissionLevel: PermissionLevel;
   sourceElement?: string;
   sourceIdentity?: PersistedActivationIdentity;
@@ -119,7 +120,8 @@ function applyConfirmPolicy(
       || !policy.confirm?.includes(operation)
       || state.permissionLevel === PermissionLevel.DENY) return;
 
-  state.permissionLevel = PermissionLevel.CONFIRM_SESSION;
+  state.permissionLevel = state.defaultLevel === PermissionLevel.CONFIRM_SINGLE_USE
+    ? PermissionLevel.CONFIRM_SINGLE_USE : PermissionLevel.CONFIRM_SESSION;
   state.confirmedByElement = true;
   state.sourceElement = element.name;
   state.sourceIdentity = element.executionIdentity;
@@ -171,8 +173,10 @@ export function resolveElementPolicy(
   targetElementType: string | undefined,
   operations: OperationRegistry
 ): ElementPolicyResult {
+  const defaultLevel = getDefaultPermissionLevel(operation, operations);
   const state: ElementPolicyResolutionState = {
-    permissionLevel: getDefaultPermissionLevel(operation, operations),
+    defaultLevel,
+    permissionLevel: defaultLevel,
     scopeBlocked: false,
     confirmedByElement: false,
     conflictingElements: [],

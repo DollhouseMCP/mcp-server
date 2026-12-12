@@ -125,8 +125,19 @@ describe('evaluatePermission ownership policy stage', () => {
       deps({ ownershipPolicy: policy, classifyTool, getActiveElements }));
     expect(decisionOf(response)).toBe('allow');
     expect(policy.evaluate).toHaveBeenCalledTimes(1);
-    expect(getActiveElements).not.toHaveBeenCalled();
+    expect(getActiveElements).toHaveBeenCalledTimes(1);
   });
+
+  it.each([['deny', 'deny'], ['confirm', 'ask'], ['evaluate', 'allow']] as const)(
+    'applies element %s after static and ownership allows', async (behavior, expected) => {
+      const policy = ownership({ behavior: 'allow', reason: 'own PR', policySource: 'ownership_policy' });
+      const result = await evaluatePermission({ ...MERGE, input: { command: 'gh pr view 5' } }, deps({
+        ownershipPolicy: policy, classifyTool, evaluateCliToolPolicy: () => ({ behavior }),
+      }));
+      expect(decisionOf(result)).toBe(expected);
+      expect(policy.evaluate).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('lets ownership deny override a static allow', async () => {
     const policy = ownership({ behavior: 'deny', reason: 'foreign PR', policySource: 'ownership_policy' });

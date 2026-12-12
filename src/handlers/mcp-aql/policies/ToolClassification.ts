@@ -23,7 +23,8 @@ export type ToolRiskLevel = 'safe' | 'moderate' | 'dangerous' | 'blocked';
 
 export interface ToolClassificationResult {
   riskLevel: ToolRiskLevel;
-  /** 'allow' = auto-approve, 'deny' = auto-reject, 'evaluate' = check element policies */
+  /** Only Gatekeeper infrastructure can bypass element restrictions. */
+  gatekeeperEssential?: boolean;
   behavior: 'allow' | 'deny' | 'evaluate';
   reason: string;
 }
@@ -74,10 +75,7 @@ const GATEKEEPER_ESSENTIAL_OPERATIONS = new Set([
 /**
  * MCP-AQL operations that are inherently read-only.
  *
- * These auto-allow in permission_prompt (no element policy evaluation).
- * The Gatekeeper (Layer 2) still applies its own per-operation policies,
- * so this doesn't bypass server-side access control — it just avoids
- * unnecessary 'evaluate' round-trips for operations that can't modify state.
+ * Their static allow remains subject to active restrictions.
  */
 const SAFE_MCP_OPERATIONS = new Set([
   'list_integration_operations',
@@ -300,7 +298,7 @@ export function classifyTool(
   toolName: string,
   toolInput: Record<string, unknown>
 ): ToolClassificationResult {
-  // Known-safe tools: auto-allow
+  // Known-safe tools: provisional allow
   if (SAFE_TOOLS.has(toolName)) {
     return { riskLevel: 'safe', behavior: 'allow', reason: `${toolName} is a read-only tool` };
   }
@@ -318,7 +316,7 @@ export function classifyTool(
 
   // MCP tool calls: auto-allow gatekeeper-essential and safe read-only operations, evaluate others
   if (toolName.startsWith('mcp__')) {
-    return classifyMcpToolCall(toolInput);
+    return classifyMcpToolCall(normalizedName, toolInput);
   }
 
   // Edit, Write, Agent, NotebookEdit, etc.: moderate risk
@@ -331,10 +329,11 @@ export function classifyTool(
 }
 
 /** Classify an `mcp__*` tool call by its operation. */
-function classifyMcpToolCall(toolInput: Record<string, unknown>): ToolClassificationResult {
+function classifyMcpToolCall(normalizedName: string, toolInput: Record<string, unknown>): ToolClassificationResult {
   const operation = typeof toolInput.operation === 'string' ? toolInput.operation : '';
-  if (operation && GATEKEEPER_ESSENTIAL_OPERATIONS.has(operation)) {
+  if (/^mcp_aql(?:_(?:read|create|update|delete|execute))?$/u.test(normalizedName) && GATEKEEPER_ESSENTIAL_OPERATIONS.has(operation)) {
     return {
+      gatekeeperEssential: true,
       riskLevel: 'safe',
       behavior: 'allow',
       reason: `Gatekeeper-essential operation '${operation}' — cannot be blocked by permission_prompt`,

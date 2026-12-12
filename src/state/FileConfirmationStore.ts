@@ -23,7 +23,8 @@ import { env } from '../config/env.js';
 import { resolveDataDirectory } from '../paths/resolveDataDirectory.js';
 import { normalizeCliApprovalRecord, type AuditHmacResolver } from '../security/toolRedaction.js';
 import { APPROVAL_SEARCH_ROW_LIMIT } from './DatabaseConfirmationStore.js';
-import type { ApprovalRef, ApprovalSearchFilter, IConfirmationStore } from './IConfirmationStore.js';
+import { ConfirmationWriter, emptyConfirmationSnapshot, mergeConfirmationSnapshot, type ConfirmationSnapshot } from './confirmationSnapshot.js';
+import type { CliDecision, ApprovalRef, ApprovalSearchFilter, IConfirmationStore } from './IConfirmationStore.js';
 import { approvalMatches, toApprovalRef } from './approvalSearch.js';
 import { validateExternalSessionId } from './FileActivationStateStore.js';
 import { logPersistedStateIssue, readValidatedState, withRetry } from './persistence-utils.js';
@@ -63,6 +64,7 @@ export class FileConfirmationStore implements IConfirmationStore {
   private readonly cliApprovals = new Map<string, CliApprovalRecord>();
   private readonly cliSessionApprovals = new Map<string, CliApprovalRecord>();
   private permissionPromptActive = false;
+  private readonly writer = new ConfirmationWriter();
 
   private readonly auditHmacResolver?: AuditHmacResolver;
 
@@ -93,6 +95,7 @@ export class FileConfirmationStore implements IConfirmationStore {
       }, status => logPersistedStateIssue(status, STORE_NAME, this.sessionId));
       if (!data) return;
 
+      this.writer.baseline = { ...emptyConfirmationSnapshot(), ...structuredClone(data) };
       this.restoreConfirmations(data.confirmations);
       await this.restoreCliApprovals(data.cliApprovals);
       await this.restoreCliSessionApprovals(data.cliSessionApprovals);
@@ -144,8 +147,11 @@ export class FileConfirmationStore implements IConfirmationStore {
     }), Promise.resolve());
   }
 
-  persist(): Promise<void> {
-    return withRetry(() => this.persistToDisk());
+  persist(decision?: CliDecision): Promise<void> {
+    return this.writer.persist({
+      confirmations: this.confirmations, cliApprovals: this.cliApprovals, cliSessionApprovals: this.cliSessionApprovals,
+      permissionPromptActive: this.permissionPromptActive,
+    }, next => withRetry(() => this.persistToDisk(next, decision)), decision);
   }
 
   // ── Confirmation Records ──────────────────────────────────────────
@@ -246,19 +252,36 @@ export class FileConfirmationStore implements IConfirmationStore {
 
   // ── Private persistence methods ───────────────────────────────────
 
-  private async persistToDisk(): Promise<void> {
-    const state: PersistedConfirmationState = {
-      version: 1,
-      sessionId: this.sessionId,
-      lastUpdated: new Date().toISOString(),
-      confirmations: Array.from(this.confirmations.entries()),
-      cliApprovals: Array.from(this.cliApprovals.entries()),
-      cliSessionApprovals: Array.from(this.cliSessionApprovals.entries()),
-      permissionPromptActive: this.permissionPromptActive,
-    };
-
+  private async persistToDisk(next: ConfirmationSnapshot, decision?: CliDecision): Promise<void> {
     await fs.mkdir(this.stateDir, { recursive: true });
-    await this.fileOps.writeFile(this.persistPath, JSON.stringify(state, null, 2));
+    await this.fileOps.withWriteLock(this.persistPath, async () => {
+      const current = await this.readCurrentSnapshot();
+      const merged = mergeConfirmationSnapshot(this.writer.baseline, next, current, decision);
+      const state = { ...merged, version: 1, sessionId: this.sessionId, lastUpdated: new Date().toISOString() };
+      await this.fileOps.writeFile(this.persistPath, JSON.stringify(state, null, 2));
+      if (decision) {
+        await syncPath(this.persistPath);
+        if (process.platform !== 'win32') {
+          await syncPath(this.stateDir);
+        }
+      }
+    });
+  }
+
+  /** A failed read during a claim must never be treated as an empty store. */
+  private async readCurrentSnapshot(): Promise<ConfirmationSnapshot> {
+    try {
+      const data = JSON.parse(await this.fileOps.readFile(this.persistPath)) as PersistedConfirmationState;
+      if (data.version !== 1 || data.sessionId !== this.sessionId) {
+        throw new Error('Invalid confirmation session');
+      }
+      return { ...emptyConfirmationSnapshot(), ...data };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return emptyConfirmationSnapshot();
+      }
+      throw error;
+    }
   }
 
   private async findCandidateSessionIds(sessionId?: string): Promise<string[]> {
@@ -306,4 +329,13 @@ function isExpiredTerminal(record: {
   const terminalTimestamp = record.deniedAt ?? record.expiredAt ?? record.cancelledAt ?? undefined;
   if (!terminalTimestamp) return false;
   return now - new Date(terminalTimestamp).getTime() > TERMINAL_APPROVAL_RETENTION_MS;
+}
+
+async function syncPath(filePath: string): Promise<void> {
+  const handle = await fs.open(filePath, 'r');
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
 }

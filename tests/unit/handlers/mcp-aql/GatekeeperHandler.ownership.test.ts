@@ -22,7 +22,7 @@ function fixture(decision: OwnershipDecision | undefined | Error, policy?: Gatek
   const collect = jest.fn<GatekeeperHandlerDeps['getActiveElements']>().mockResolvedValue([]);
   const gatekeeper = new Gatekeeper(undefined, { enableAuditLogging: false });
   const createApproval = jest.spyOn(gatekeeper, 'createCliApprovalRequest').mockResolvedValue('cli-00000000-0000-4000-8000-000000000000');
-  const checkApproval = jest.spyOn(gatekeeper, 'checkCliApproval');
+  const checkApproval = jest.spyOn(gatekeeper, 'checkCliApprovalForInput');
   const operations = new OperationRegistry();
   const evaluate = jest.fn(async () => {
     if (decision instanceof Error) throw decision;
@@ -73,7 +73,7 @@ describe('GatekeeperHandler permission_prompt ownership policy', () => {
 
   it('honours an existing CLI approval on the retry', async () => {
     const f = fixture({ behavior: 'confirm', reason: 'lookup failed', policySource: 'ownership_policy' });
-    f.checkApproval.mockReturnValue({ requestId: 'cli-approved', scope: 'single' } as any);
+    f.checkApproval.mockResolvedValue({ requestId: 'cli-approved', scope: 'single' } as any);
     await expect(f.handler.dispatch('permissionPrompt', MERGE)).resolves.toMatchObject({
       behavior: 'allow', classification: { stage: 'cli_approval' }, approvalContext: { requestId: 'cli-approved' },
     });
@@ -128,7 +128,7 @@ describe('GatekeeperHandler permission_prompt ownership policy', () => {
     await expect(f.handler.dispatch('permissionPrompt', { tool_name: 'Bash', input: { command: 'gh pr view 42' } }))
       .resolves.toMatchObject({ behavior: 'allow', classification: { stage: 'static_classification' } });
     expect(f.evaluate).toHaveBeenCalledTimes(1);
-    expect(f.collect).not.toHaveBeenCalled();
+    expect(f.collect).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -152,6 +152,14 @@ describe('GatekeeperHandler permission_prompt ownership policy', () => {
     await expect(f.handler.dispatch('evaluatePermission', { ...MERGE, input, platform: 'claude_code' }))
       .resolves.toMatchObject({ hookSpecificOutput: { permissionDecision: 'ask' } });
     expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports the same ownership confirmation for a statically allowed command', async () => {
+    const f = fixture({ behavior: 'confirm', reason: 'foreign PR', policySource: 'ownership_policy' });
+    const tool_input = { command: 'gh pr view 5; gh pr merge 5' };
+    await expect(f.handler.dispatch('getEffectiveCliPolicies', { tool_name: 'Bash', tool_input }))
+      .resolves.toMatchObject({ evaluation: { finalBehavior: 'confirm', reason: 'foreign PR' } });
+    expect(f.checkApproval).not.toHaveBeenCalled();
   });
 
   it('keeps a static deny final and skips ownership', async () => {

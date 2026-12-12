@@ -17,6 +17,11 @@
 
 import type { ConfirmationRecord, CliApprovalRecord } from '../handlers/mcp-aql/GatekeeperTypes.js';
 
+export interface CliDecision {
+  readonly previous: CliApprovalRecord;
+  readonly next: CliApprovalRecord;
+}
+
 export interface ApprovalRef {
   sessionId: string;
   approvalId: string;
@@ -46,12 +51,13 @@ export interface IConfirmationStore {
   initialize(): Promise<void>;
 
   /**
-   * Persist current state to the backing store.
+   * Persist current state plus any staged transition. Compare the prior
+   * record under the storage lock and publish only after a successful write.
    * The returned promise must settle only after the backing write completes.
    * Callers may deliberately fire-and-forget housekeeping writes, while
    * security decisions await this boundary before acknowledging them.
    */
-  persist(): Promise<void>;
+  persist(decision?: CliDecision): Promise<void>;
 
   // ── Confirmation Records ──────────────────────────────────────────
 

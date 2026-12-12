@@ -58,6 +58,7 @@ function createMockFileOps(options?: {
     readFileMock = jest.fn<() => Promise<string>>().mockResolvedValue(options.readFileResult);
   }
   return {
+    withWriteLock: async (_path: string, work: () => Promise<void>) => work(),
     readFile: readFileMock,
     writeFile: jest.fn<() => Promise<void>>().mockResolvedValue(),
   } as ReturnType<typeof createMockFileOps>;
@@ -215,6 +216,28 @@ describe('FileConfirmationStore', () => {
   });
 
   describe('CLI approval CRUD', () => {
+    it.each(['single', 'tool_session'] as const)('does not flush a failed %s decision in a later write', async scope => {
+      const previous = {
+        requestId: 'cli-failed', toolName: 'Edit', toolInputDigest: {}, toolInputHash: 'test:hash',
+        requestedAt: new Date().toISOString(), consumed: false, scope: 'single' as const,
+        riskLevel: 'moderate', riskScore: 40, irreversible: false, denyReason: 'review',
+      };
+      store.saveCliApproval(previous.requestId, previous);
+      const next = { ...previous, scope, approvedAt: new Date().toISOString() };
+      mockFileOps.writeFile.mockRejectedValue(new Error('disk full'));
+      await expect(store.persist({ previous, next })).rejects.toThrow('disk full');
+      expect(store.getCliApproval(previous.requestId)).toEqual(previous);
+      expect(store.getCliSessionApproval(previous.toolName)).toBeUndefined();
+      mockFileOps.writeFile.mockResolvedValue();
+      store.savePermissionPromptActive(true);
+      await store.persist();
+      const lastWrite = mockFileOps.writeFile.mock.calls.at(-1);
+      expect(JSON.parse(lastWrite[1])).toMatchObject({
+        cliApprovals: [[previous.requestId, previous]], cliSessionApprovals: [], permissionPromptActive: true,
+      });
+      expect(lastWrite[1]).not.toContain('approvedAt');
+    });
+
     it('does not resolve persist before the file write completes', async () => {
       let releaseWrite: (() => void) | undefined;
       mockFileOps.writeFile.mockImplementationOnce(() => new Promise<void>((resolve) => {
@@ -225,7 +248,7 @@ describe('FileConfirmationStore', () => {
       const persistence = store.persist().then(() => {
         persisted = true;
       });
-      await Promise.resolve();
+      await new Promise<void>(resolve => setImmediate(resolve));
 
       expect(mockFileOps.writeFile).toHaveBeenCalled();
       expect(persisted).toBe(false);

@@ -531,21 +531,18 @@ describe('Permission Flow Test Harness (Issue #1669)', () => {
     });
 
     it('single-use confirmation should be consumed after one operation', async () => {
-      gatekeeper.recordConfirmation('create_element', PermissionLevel.CONFIRM_SINGLE_USE);
-
-      // First create should succeed
-      const first = await mcpAqlHandler.handleCreate({
-        operation: 'create_element',
-        params: {
-          element_name: 'single-use-1',
-          element_type: 'skills',
-          description: 'First single-use create',
-          content: '# Single Use 1\n\nFirst.',
-        },
-      });
+      const params = {
+        element_name: 'single-use-1', element_type: 'skills',
+        description: 'First single-use create', content: '# Single Use 1\n\nFirst.',
+      };
+      const before = gatekeeper.getSessionSummary().confirmationCount;
+      gatekeeper.recordConfirmation('create_element', PermissionLevel.CONFIRM_SINGLE_USE, 'skill', params);
+      expect(gatekeeper.getSessionSummary().confirmationCount).toBe(before + 1);
+      const first = await mcpAqlHandler.handleCreate({ operation: 'create_element', params });
       expect(first.success).toBe(true);
+      expect(gatekeeper.getSessionSummary().confirmationCount).toBe(before);
 
-      // #1653: Second create also succeeds — auto-confirm re-records the confirmation
+      // #1653: The next invocation can still auto-confirm independently.
       const second = await mcpAqlHandler.handleCreate({
         operation: 'create_element',
         params: {
