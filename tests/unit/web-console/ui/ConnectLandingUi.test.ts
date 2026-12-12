@@ -43,6 +43,20 @@ describe('actual Console shell first-run landing and sign-in handoff', () => {
   it('keeps normal landing behavior for a user with historical sessions and no client hint', async () => {
     await launch('?tab=portfolio', false); expect(document.querySelector('.tab-panel.active')!.id).toBe('tab-portfolio');
   });
+  it('opens Connect for a pairing code even with prior sessions and a different requested tab', async () => {
+    await launch('?tab=portfolio&hook_device=abcd2345', false);
+    expect(document.querySelector('.tab-panel.active')!.id).toBe('tab-connect');
+  });
+  it.each([
+    ['?hook_device=abcd2345&client=cursor', '/ui/?hook_device=ABCD-2345&client=cursor'],
+    ['?hook_device=abcd2345&client=unknown', '/ui/?hook_device=ABCD-2345'],
+    ['?hook_device=invalid&client=codex', '/ui?tab=connect&client=codex'],
+    ['?tab=billing', '/ui?tab=billing'],
+  ])('preserves only validated pairing and Console hints for %s', async (search, expected) => {
+    await launch(search, false, false);
+    document.getElementById('auth-gate-signin')!.click();
+    expect(login).toHaveBeenCalledWith(expected);
+  });
   it('preserves only an allowlisted client in the Sign in return path', async () => {
     await launch('?client=antigravity&return_to=https://evil.test', true, false);
     document.getElementById('auth-gate-signin')!.click(); expect(login).toHaveBeenCalledWith('/ui?tab=connect&client=antigravity');

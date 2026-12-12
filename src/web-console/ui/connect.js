@@ -20,7 +20,9 @@ let sessionsTabAvailable = false;
 let selectedClient = 'claude-code';
 let selectedRoute = '';
 let catalogReady = false;
-let checklist, nameReady = false, nameEdited = false, defaultName = DEFAULT_CONNECTION_NAME;
+let checklist;
+let nameReady = false;
+let nameEdited = false;
 let stopLiveChecks = () => {};
 let liveChecksStarted = false, sessionRequest = 0;
 
@@ -45,7 +47,8 @@ export async function init(panelEl, ctx = {}) {
   stopLiveChecks(); liveChecksStarted = false;
   const hint = connectClientFromSearch(globalThis.location.search);
   selectedClient = hint || 'claude-code';
-  nameReady = false; nameEdited = false; defaultName = DEFAULT_CONNECTION_NAME;
+  nameReady = false;
+  nameEdited = false;
   selectedRoute = '';
   catalogReady = false;
   notify = ctx.toast || notify;
@@ -112,7 +115,7 @@ function pageShell() {
 function bindStaticActions() {
   // Populate choices while metadata is loading; setup actions remain hidden until the endpoint is validated.
   renderClientList(coreConnectionClients({
-    endpoint: '', profile: { connectionName: defaultName },
+    endpoint: '', profile: { connectionName: DEFAULT_CONNECTION_NAME },
     claudeAdd: '', claudeLogin: '', codexAdd: '', codexLogin: '',
     cursorLink: 'cursor://anysphere.cursor-deeplink/mcp/install?',
     vscodeLink: 'vscode:mcp/install?', cursorConfig: '', vscodeConfig: '',
@@ -399,21 +402,28 @@ async function refreshSessions() {
     if (root !== host || request !== sessionRequest) return;
     target.innerHTML = connectedAppsMarkup([], true);
     checklist?.update(null, true);
-    if (!nameReady) { nameReady = true; renderSetup(); }
+    initializeSetupName(DEFAULT_CONNECTION_NAME);
   }
 }
 
-function applyConnectionStatus(body) {
-  if (!nameReady && !nameEdited) {
-    try { defaultName = validateConnectionName(body.connect?.default_connection_name ?? DEFAULT_CONNECTION_NAME); }
-    catch { defaultName = DEFAULT_CONNECTION_NAME; }
-    host.querySelector('#connect-name').value = defaultName;
+// Only the first response supplies a default. Polls must leave focus and manual copy selections intact.
+function initializeSetupName(value) {
+  if (nameReady) return;
+  if (!nameEdited) {
+    const input = host.querySelector('#connect-name');
+    try { input.value = validateConnectionName(value ?? DEFAULT_CONNECTION_NAME); }
+    catch { input.value = DEFAULT_CONNECTION_NAME; }
   }
   nameReady = true;
-  checklist?.update(body);
   renderSetup();
+}
+
+function applyConnectionStatus(body) {
+  initializeSetupName(body.connect?.default_connection_name);
+  checklist?.update(body);
   if (checklist?.enabled && !liveChecksStarted) { liveChecksStarted = true; startLiveChecks(); }
 }
+
 function startLiveChecks() {
   stopLiveChecks();
   const started = Date.now(), root = host;

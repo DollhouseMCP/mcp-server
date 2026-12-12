@@ -78,6 +78,28 @@ describe('first-run Connect checklist and safe client hints', () => {
     await jest.advanceTimersByTimeAsync(5000); expect(get).toHaveBeenCalledTimes(calls);
     ui.dispose(); await jest.advanceTimersByTimeAsync(5000); expect(get).toHaveBeenCalledTimes(calls);
   });
+  it('updates verification without replacing focused instructions or the manual copy selection', async () => {
+    jest.useFakeTimers();
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    await ui.init(root(), { connectBootstrap: fresh });
+    root().querySelector<HTMLButtonElement>('[data-route="terminal"]')!.click();
+    const copy = root().querySelector<HTMLButtonElement>('#connect-client-panel .connect-value button')!;
+    copy.focus();
+    get.mockResolvedValueOnce({ status: 200, body: { ...fresh, sessions: [session('claude-code')] } });
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(root().querySelector('.connect-verified')).not.toBeNull();
+    expect(document.activeElement).toBe(copy);
+
+    copy.click();
+    const fallback = root().querySelector<HTMLTextAreaElement>('#connect-client-panel .connect-copy-fallback')!;
+    expect(fallback.value).toContain('dollhouse');
+    fallback.focus();
+    fallback.setSelectionRange(2, 9);
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(root().querySelector('.connect-verified')).toBeNull();
+    expect(document.activeElement).toBe(fallback);
+    expect([fallback.selectionStart, fallback.selectionEnd]).toEqual([2, 9]);
+  });
   it('does not let an older live response override a newer disconnected check', async () => {
     dom.reconfigure({ url: 'https://console.example.test/ui?client=cursor' }); await ui.init(root());
     let complete!: (value: unknown) => void;
