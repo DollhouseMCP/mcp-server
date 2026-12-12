@@ -9,6 +9,8 @@
  * - Conflict resolution validation
  */
 
+import { effectiveEnsembleMemberName, ensembleMemberTypeIssues, normalizeEnsembleContextSharing } from '../../elements/ensembles/ensembleConfiguration.js';
+import { snakeCaseAliases } from './requestTypeFields.js';
 import { ElementType } from '../../portfolio/types.js';
 import { GenericElementValidator } from './GenericElementValidator.js';
 import { ValidationResult, ValidatorHelpers, ElementValidationOptions } from './ElementValidator.js';
@@ -57,9 +59,10 @@ const SINGULAR_TO_PLURAL_TYPE_MAP: Record<string, ElementType> = {
  * Normalize element type to ElementType enum value
  * Accepts both singular ('skill') and plural ('skills') forms
  */
-function normalizeElementType(type: string): ElementType | null {
+function normalizeElementType(type: unknown): ElementType | null {
+  if (typeof type !== 'string') return null;
   const normalized = type.toLowerCase();
-  return SINGULAR_TO_PLURAL_TYPE_MAP[normalized] || null;
+  return Object.hasOwn(SINGULAR_TO_PLURAL_TYPE_MAP, normalized) ? SINGULAR_TO_PLURAL_TYPE_MAP[normalized] : null;
 }
 
 interface EnsembleElement {
@@ -75,7 +78,30 @@ interface EnsembleElement {
   purpose?: string;
 }
 
+interface EnsembleValidationContext {
+  elements: unknown[];
+  allowNested: unknown;
+  maxNestingDepth: unknown;
+  elementNames: Set<string>;
+  dependencies: Map<string, Set<string>>;
+  errors: string[];
+  warnings: string[];
+}
+
 export class EnsembleElementValidator extends GenericElementValidator {
+  protected override readonly typeControlFields = ['activationStrategy', 'conflictResolution', 'contextSharing', 'elements.*.element_type', 'elements.*.type', 'elements.*.role', 'elements.*.activation'];
+  protected override readonly typeFieldAliases = {
+    ...snakeCaseAliases(
+      'activationStrategy', 'conflictResolution', 'contextSharing',
+      'resourceLimits', 'allowNested', 'maxNestingDepth',
+    ),
+    'resourceLimits.max_memory_mb': 'resourceLimits.memoryMB',
+    'resourceLimits.maxMemoryMb': 'resourceLimits.memoryMB',
+    'resourceLimits.max_execution_time_ms': 'resourceLimits.executionTimeMs',
+    'resourceLimits.maxExecutionTimeMs': 'resourceLimits.executionTimeMs',
+  };
+  protected override readonly typeDependencyGroups = [["elements", "allowNested", "maxNestingDepth"]];
+
   constructor(
     validationService: ValidationService,
     triggerValidationService: TriggerValidationService,
@@ -93,8 +119,6 @@ export class EnsembleElementValidator extends GenericElementValidator {
   ): Promise<ValidationResult> {
     // First run generic validation
     const baseResult = await super.validateCreate(data, options);
-    const errors = [...baseResult.errors];
-    const warnings = [...baseResult.warnings];
     const suggestions = [...(baseResult.suggestions || [])];
 
     if (!data || typeof data !== 'object') {
@@ -103,31 +127,45 @@ export class EnsembleElementValidator extends GenericElementValidator {
 
     const record = data as Record<string, unknown>;
 
+    // Ensemble-specific suggestions
+    if (!record.elements || (Array.isArray(record.elements) && record.elements.length === 0)) {
+      baseResult.warnings.push('Ensemble has no elements defined');
+    }
+
+    if (!record.conflictResolution && !record.conflict_resolution) {
+      suggestions.push('Consider specifying a conflict resolution strategy');
+    }
+
+    baseResult.suggestions = suggestions.length ? suggestions : undefined;
+    return baseResult;
+  }
+
+  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[], issues: {path: string; message: string}[] = []): void {
+    const memberIssues = ensembleMemberTypeIssues(record.elements);
+    if (memberIssues.length) {
+      issues.push(...memberIssues);
+      errors.push(...memberIssues.map(issue => issue.message));
+      return;
+    }
     // Validate activation strategy
     if (record.activationStrategy || record.activation_strategy) {
       const strategy = record.activationStrategy || record.activation_strategy;
       const strategyResult = this.validateActivationStrategy(strategy);
-      if (!strategyResult.isValid) {
-        errors.push(...strategyResult.errors);
-      }
+      this.appendValidationResult(strategyResult, errors, warnings);
     }
 
     // Validate conflict resolution
     if (record.conflictResolution || record.conflict_resolution) {
       const resolution = record.conflictResolution || record.conflict_resolution;
       const resolutionResult = this.validateConflictResolution(resolution);
-      if (!resolutionResult.isValid) {
-        errors.push(...resolutionResult.errors);
-      }
+      this.appendValidationResult(resolutionResult, errors, warnings);
     }
 
     // Validate context sharing
     if (record.contextSharing || record.context_sharing) {
       const sharing = record.contextSharing || record.context_sharing;
       const sharingResult = this.validateContextSharing(sharing);
-      if (!sharingResult.isValid) {
-        errors.push(...sharingResult.errors);
-      }
+      this.appendValidationResult(sharingResult, errors, warnings);
     }
 
     // Validate ensemble elements
@@ -135,42 +173,20 @@ export class EnsembleElementValidator extends GenericElementValidator {
       // Use ternary to properly handle falsy values (|| treats false/0 as falsy)
       const allowNested = record.allowNested !== undefined ? record.allowNested : record.allow_nested;
       const maxNestingDepth = record.maxNestingDepth !== undefined ? record.maxNestingDepth : record.max_nesting_depth;
-      const elementsResult = await this.validateEnsembleElements(
+      const elementsResult = this.validateEnsembleElements(
         record.elements,
         allowNested,
         maxNestingDepth
       );
-      if (!elementsResult.isValid) {
-        errors.push(...elementsResult.errors);
-      }
-      warnings.push(...elementsResult.warnings);
+      this.appendValidationResult(elementsResult, errors, warnings);
     }
 
     // Validate resource limits if present
     if (record.resourceLimits || record.resource_limits) {
       const limits = record.resourceLimits || record.resource_limits;
       const limitsResult = this.validateResourceLimits(limits);
-      if (!limitsResult.isValid) {
-        errors.push(...limitsResult.errors);
-      }
-      warnings.push(...limitsResult.warnings);
+      this.appendValidationResult(limitsResult, errors, warnings);
     }
-
-    // Ensemble-specific suggestions
-    if (!record.elements || (Array.isArray(record.elements) && record.elements.length === 0)) {
-      warnings.push('Ensemble has no elements defined');
-    }
-
-    if (!record.conflictResolution && !record.conflict_resolution) {
-      suggestions.push('Consider specifying a conflict resolution strategy');
-    }
-
-    return {
-      isValid: errors.length === 0,
-      errors,
-      warnings,
-      suggestions: suggestions.length > 0 ? suggestions : undefined
-    };
   }
 
   /**
@@ -210,7 +226,8 @@ export class EnsembleElementValidator extends GenericElementValidator {
   /**
    * Validate context sharing mode
    */
-  private validateContextSharing(sharing: unknown): ValidationResult {
+  private validateContextSharing(value: unknown): ValidationResult {
+    const sharing = normalizeEnsembleContextSharing(value);
     if (typeof sharing !== 'string') {
       return ValidatorHelpers.fail(['Context sharing must be a string']);
     }
@@ -227,11 +244,11 @@ export class EnsembleElementValidator extends GenericElementValidator {
   /**
    * Validate ensemble elements array
    */
-  private async validateEnsembleElements(
+  private validateEnsembleElements(
     elements: unknown,
     allowNested: unknown,
     maxNestingDepth: unknown
-  ): Promise<ValidationResult> {
+  ): ValidationResult {
     if (!Array.isArray(elements)) {
       return ValidatorHelpers.fail(['Elements must be an array']);
     }
@@ -253,101 +270,9 @@ export class EnsembleElementValidator extends GenericElementValidator {
     const dependencies = new Map<string, Set<string>>();
 
     for (let i = 0; i < elements.length; i++) {
-      const element = elements[i];
-      if (!element || typeof element !== 'object') {
-        errors.push(`Element at index ${i} must be an object`);
-        continue;
-      }
-
-      const elem = element as EnsembleElement;
-
-      // Support both element_name (new) and name (legacy) field names
-      const elemName = elem.element_name || elem.name;
-
-      // Validate element name
-      if (!elemName) {
-        errors.push(`Element at index ${i} is missing required 'element_name' (or 'name') field`);
-        continue;
-      }
-
-      if (elementNames.has(elemName)) {
-        errors.push(`Duplicate element name '${elemName}' at index ${i}`);
-      }
-      elementNames.add(elemName);
-
-      // Support both element_type (new) and type (legacy) field names
-      const elemType = elem.element_type || elem.type;
-
-      // Validate element type - accept both singular and plural forms
-      const normalizedElemType = elemType ? normalizeElementType(elemType) : null;
-      if (!elemType) {
-        errors.push(`Element '${elemName}' is missing required 'element_type' (or 'type') field`);
-      } else {
-        if (!normalizedElemType) {
-          errors.push(
-            `Element '${elemName}' has invalid type '${elemType}'. Valid types: ${VALID_ELEMENT_TYPES.join(', ')}`
-          );
-        }
-      }
-
-      // Check for nested ensembles - normalize type for comparison
-      if (normalizedElemType === ElementType.ENSEMBLE) {
-        if (allowNested !== true) {
-          errors.push(`Nested ensemble '${elemName}' not allowed (set allowNested: true to enable)`);
-        } else {
-          // Validate nesting depth
-          const depth = typeof maxNestingDepth === 'number' ? maxNestingDepth : ENSEMBLE_LIMITS.MAX_NESTING_DEPTH;
-          if (depth <= 0) {
-            errors.push(`Maximum nesting depth exceeded for ensemble '${elemName}'`);
-          }
-        }
-      }
-
-      // Validate element role
-      if (elem.role && !ELEMENT_ROLES.includes(elem.role as any)) {
-        errors.push(
-          `Element '${elemName}' has invalid role '${elem.role}'. Valid roles: ${ELEMENT_ROLES.join(', ')}`
-        );
-      } else if (!elem.role) {
-        // Issue #365: Warn when role defaults are applied
-        warnings.push(
-          `Element '${elemName}' has no role specified, will default to '${ENSEMBLE_DEFAULTS.ELEMENT_ROLE}'. Valid roles: ${ELEMENT_ROLES.join(', ')}`
-        );
-      }
-
-      // Validate activation mode
-      if (elem.activation && !ACTIVATION_MODES.includes(elem.activation as any)) {
-        errors.push(
-          `Element '${elemName}' has invalid activation '${elem.activation}'. Valid modes: ${ACTIVATION_MODES.join(', ')}`
-        );
-      }
-
-      // Validate condition if activation is conditional
-      if (elem.activation === 'conditional' && !elem.condition) {
-        errors.push(`Element '${elemName}' has conditional activation but no condition specified`);
-      }
-
-      // Track dependencies for circular detection
-      if (elem.dependencies && Array.isArray(elem.dependencies)) {
-        dependencies.set(elemName, new Set(elem.dependencies));
-
-        // Check that dependencies exist
-        for (const dep of elem.dependencies) {
-          const depExists = elementNames.has(dep) || elements.some(e => {
-            const el = e as EnsembleElement;
-            return (el.element_name || el.name) === dep;
-          });
-          if (!depExists) {
-            warnings.push(`Element '${elemName}' depends on unknown element '${dep}'`);
-          }
-        }
-
-        if (elem.dependencies.length > ENSEMBLE_LIMITS.MAX_DEPENDENCIES) {
-          errors.push(
-            `Element '${elemName}' has too many dependencies (${elem.dependencies.length} > ${ENSEMBLE_LIMITS.MAX_DEPENDENCIES})`
-          );
-        }
-      }
+      this.validateEnsembleMember(elements[i], i, {
+        elements, allowNested, maxNestingDepth, elementNames, dependencies, errors, warnings
+      });
     }
 
     // Detect circular dependencies
@@ -422,15 +347,8 @@ export class EnsembleElementValidator extends GenericElementValidator {
     const limitsObj = limits as Record<string, unknown>;
     const warnings: string[] = [];
 
-    // Validate memory limit
-    if (limitsObj.memoryMB !== undefined) {
-      if (typeof limitsObj.memoryMB !== 'number' || limitsObj.memoryMB <= 0) {
-        return ValidatorHelpers.fail(['Memory limit must be a positive number']);
-      }
-      if (limitsObj.memoryMB > 1024) {
-        warnings.push(`High memory limit (${limitsObj.memoryMB}MB) may impact performance`);
-      }
-    }
+    const memoryResult = this.validateMemoryLimit(limitsObj, warnings);
+    if (memoryResult) return memoryResult;
 
     // Validate execution time
     if (limitsObj.executionTimeMs !== undefined) {
@@ -457,5 +375,134 @@ export class EnsembleElementValidator extends GenericElementValidator {
       errors: [],
       warnings
     };
+  }
+
+  private validateMemberType(elem: EnsembleElement, elemName: string, allowNested: unknown, maxNestingDepth: unknown, errors: string[]): void {
+    // Support both element_type (new) and type (legacy) field names
+    const elemType = elem.element_type || elem.type;
+
+    // Validate element type - accept both singular and plural forms
+    const normalizedElemType = elemType ? normalizeElementType(elemType) : null;
+    if (!elemType) {
+      errors.push(`Element '${elemName}' is missing required 'element_type' (or 'type') field`);
+    } else if (!normalizedElemType) {
+      errors.push(
+        `Element '${elemName}' has invalid type '${elemType}'. Valid types: ${VALID_ELEMENT_TYPES.join(', ')}`
+      );
+    }
+
+    // Check for nested ensembles - normalize type for comparison
+    if (normalizedElemType === ElementType.ENSEMBLE) {
+      if (allowNested !== true) {
+        errors.push(`Nested ensemble '${elemName}' not allowed (set allowNested: true to enable)`);
+      } else {
+        // Validate nesting depth
+        const depth = typeof maxNestingDepth === 'number' ? maxNestingDepth : ENSEMBLE_LIMITS.MAX_NESTING_DEPTH;
+        if (depth <= 0) {
+          errors.push(`Maximum nesting depth exceeded for ensemble '${elemName}'`);
+        }
+      }
+    }
+  }
+
+  private validateMemberActivation(elem: EnsembleElement, elemName: string, errors: string[], warnings: string[]): void {
+    // Validate element role
+    if (elem.role && !ELEMENT_ROLES.includes(elem.role as any)) {
+      errors.push(
+        `Element '${elemName}' has invalid role '${elem.role}'. Valid roles: ${ELEMENT_ROLES.join(', ')}`
+      );
+    } else if (!elem.role) {
+      // Issue #365: Warn when role defaults are applied
+      warnings.push(
+        `Element '${elemName}' has no role specified, will default to '${ENSEMBLE_DEFAULTS.ELEMENT_ROLE}'. Valid roles: ${ELEMENT_ROLES.join(', ')}`
+      );
+    }
+
+    // Validate activation mode
+    if (elem.activation && !ACTIVATION_MODES.includes(elem.activation as any)) {
+      errors.push(
+        `Element '${elemName}' has invalid activation '${elem.activation}'. Valid modes: ${ACTIVATION_MODES.join(', ')}`
+      );
+    }
+
+    // Validate condition if activation is conditional
+    if (elem.activation === 'conditional' && !elem.condition) {
+      errors.push(`Element '${elemName}' has conditional activation but no condition specified`);
+    }
+  }
+
+  private validateMemberDependencies(elem: EnsembleElement, elemName: string, context: EnsembleValidationContext): void {
+    const { dependencies, elementNames, elements, warnings, errors } = context;
+    // Track dependencies for circular detection
+    if (elem.dependencies && Array.isArray(elem.dependencies)) {
+      dependencies.set(elemName, new Set(elem.dependencies));
+
+      // Check that dependencies exist
+      for (const dep of elem.dependencies) {
+        const depExists = elementNames.has(dep) || elements.some(e => {
+          if (e === null || typeof e !== 'object') return false;
+          const el = e as EnsembleElement;
+          return effectiveEnsembleMemberName(el) === dep;
+        });
+        if (!depExists) {
+          warnings.push(`Element '${elemName}' depends on unknown element '${dep}'`);
+        }
+      }
+
+      if (elem.dependencies.length > ENSEMBLE_LIMITS.MAX_DEPENDENCIES) {
+        errors.push(
+          `Element '${elemName}' has too many dependencies (${elem.dependencies.length} > ${ENSEMBLE_LIMITS.MAX_DEPENDENCIES})`
+        );
+      }
+    }
+  }
+
+  private validateEnsembleMember(element: unknown, i: number, context: EnsembleValidationContext): void {
+    const { allowNested, maxNestingDepth, elementNames, errors, warnings } = context;
+    if (!element || typeof element !== 'object') {
+      errors.push(`Element at index ${i} must be an object`);
+      return;
+    }
+
+    const elem = element as EnsembleElement;
+
+    // Support both element_name (new) and name (legacy) field names
+    const elemName = effectiveEnsembleMemberName(elem);
+
+    // Validate element name
+    if (!elemName) {
+      errors.push(`Element at index ${i} is missing required 'element_name' (or 'name') field`);
+      return;
+    }
+
+    if (typeof elemName !== 'string') {
+      errors.push(`Element at index ${i} 'element_name' (or 'name') must be a string or number`);
+      return;
+    }
+
+    if (elementNames.has(elemName)) {
+      errors.push(`Duplicate element name '${elemName}' at index ${i}`);
+    }
+    elementNames.add(elemName);
+
+    this.validateMemberType(elem, elemName, allowNested, maxNestingDepth, errors);
+
+    this.validateMemberActivation(elem, elemName, errors, warnings);
+
+    this.validateMemberDependencies(elem, elemName, context);
+  }
+
+  private validateMemoryLimit(limitsObj: Record<string, unknown>, warnings: string[]): ValidationResult | undefined {
+    // Validate memory limit
+    if (limitsObj.memoryMB !== undefined) {
+      if (typeof limitsObj.memoryMB !== 'number' || limitsObj.memoryMB <= 0) {
+        return ValidatorHelpers.fail(['Memory limit must be a positive number']);
+      }
+      if (limitsObj.memoryMB > 1024) {
+        warnings.push(`High memory limit (${limitsObj.memoryMB}MB) may impact performance`);
+      }
+    }
+
+    return undefined;
   }
 }

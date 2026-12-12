@@ -4,6 +4,7 @@
  * to 3-part semver format before incrementing
  */
 
+import { ActivationMetricsTracker } from '../../../../src/metrics/ActivationMetricsTracker.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { editElement } from '../../../../src/handlers/element-crud/editElement.js';
 import { ElementCrudContext } from '../../../../src/handlers/element-crud/types.js';
@@ -22,6 +23,8 @@ import fs from 'fs/promises';
 import os from 'os';
 import { createTestMetadataService } from '../../../helpers/di-mocks.js';
 import type { MetadataService } from '../../../../src/services/MetadataService.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
 
 // Mock dependencies
 jest.mock('../../../../src/security/fileLockManager.js');
@@ -68,22 +71,28 @@ describe('autoIncrementVersion in editElement', () => {
     );
 
     // Initialize SkillManager
-    skillManager = new SkillManager(
+    skillManager = new SkillManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
       portfolioManager,
       fileLockManager,
       fileOperationsService,
       validationRegistry,
       serializationService,
-      metadataService
-    );
+      metadataService,
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(),
+    });
 
     // Set up mocks
     jest.clearAllMocks();
 
     // Mock FileLockManager instance methods so FileOperationsService
     // actually writes/reads files (auto-mock makes them return undefined).
+    // Mirrors the real contract: the write reports the written file's version.
     (fileLockManager as any).atomicWriteFile = jest.fn(async (filePath: string, content: string) => {
       await fs.writeFile(filePath, content, 'utf-8');
+      const written = await fs.stat(filePath);
+      return { mtimeMs: written.mtimeMs, sizeBytes: written.size };
     });
     (fileLockManager as any).atomicReadFile = jest.fn(async (filePath: string) => {
       return fs.readFile(filePath, 'utf-8');
@@ -95,6 +104,11 @@ describe('autoIncrementVersion in editElement', () => {
       ensureInitialized: async () => {},
       getPersonaIndicator: () => '🎭'
     } as any;
+    context.getManagerForType = (type: string) => ({
+      [ElementType.PERSONA]: context.personaManager, [ElementType.SKILL]: context.skillManager,
+      [ElementType.TEMPLATE]: context.templateManager, [ElementType.AGENT]: context.agentManager,
+      [ElementType.MEMORY]: context.memoryManager, [ElementType.ENSEMBLE]: context.ensembleManager,
+    } as Record<string, unknown>)[type];
   });
 
   afterEach(async () => {
@@ -220,7 +234,7 @@ describe('autoIncrementVersion in editElement', () => {
     expect(updatedSkill!.version).toBe('1.0.0-beta.2');
   });
 
-  it('should initialize version to 1.0.0 when missing', async () => {
+  it('bumps the hydrated default version when the stored version is missing', async () => {
     const skill = new Skill({
       name: 'No Version Skill',
       description: 'Test skill'
@@ -240,9 +254,8 @@ describe('autoIncrementVersion in editElement', () => {
     });
 
     const updatedSkill = await skillManager.load(filename);
-    // When version is missing, autoIncrementVersion initializes to 1.0.0
-    // (first version assignment). A subsequent edit would bump to 1.0.1.
-    expect(updatedSkill!.version).toBe('1.0.0');
+    // Fresh hydration initializes a missing version to 1.0.0 before the edit.
+    expect(updatedSkill!.version).toBe('1.0.1');
   });
 
   it('should NOT increment version when explicitly setting version field', async () => {

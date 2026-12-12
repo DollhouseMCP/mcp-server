@@ -14,6 +14,8 @@ import { ValidationRegistry } from '../../../../src/services/validation/Validati
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
 import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
 import { MemoryMetadataExtractor } from '../../../../src/storage/MemoryMetadataExtractor.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
 import { MetadataService } from '../../../../src/services/MetadataService.js';
 
 function recoveryYaml(): string {
@@ -21,7 +23,7 @@ function recoveryYaml(): string {
     metadata: { name: 'Legacy recovery', maxEntries: 1000 },
     entries: Array.from({ length: 30 }, (_, i) => ({
       id: `entry-${i}`, timestamp: '2026-01-01T00:00:00.000Z', content: `Entry ${i} ${'z'.repeat(10000)}`,
-    })),
+    })).reverse(),
   });
 }
 
@@ -35,16 +37,19 @@ describe('Oversized legacy memory recovery', () => {
     const files = new FileOperationsService(new FileLockManager());
     const portfolio = new PortfolioManager(files, { baseDir: root });
     const metadata = new MetadataService();
-    manager = new MemoryManager(portfolio, new FileLockManager(), files,
-      new ValidationRegistry(new ValidationService(), new TriggerValidationService(), metadata),
-      new SerializationService(), metadata);
+    manager = new MemoryManager({
+      portfolioManager: portfolio, fileLockManager: new FileLockManager(), fileOperationsService: files,
+      validationRegistry: new ValidationRegistry(new ValidationService(), new TriggerValidationService(), metadata),
+      serializationService: new SerializationService(), metadataService: metadata,
+      eventDispatcher: new ElementEventDispatcher(), storageLayerFactory: createTestStorageFactory(files),
+    });
     await fs.mkdir(path.join(root, 'memories'), { recursive: true });
     target = path.join(root, 'memories', 'legacy.yaml');
   });
 
   afterEach(async () => {
     jest.restoreAllMocks();
-    manager.dispose();
+    await manager.dispose();
     await fs.rm(root, { recursive: true, force: true });
   });
 
@@ -65,6 +70,19 @@ describe('Oversized legacy memory recovery', () => {
     await expect(manager.save(memory, 'legacy.yaml')).rejects.toThrow('maximum serialized size');
     expect(await fs.readFile(target, 'utf8')).toBe(raw);
     expect(MemoryMetadataExtractor.extractMetadata(raw, 'legacy.yaml').name).toBe('Legacy recovery');
+  });
+
+  it('preserves the read-only append fence across beta working copies and publication', async () => {
+    const raw = recoveryYaml();
+    await fs.writeFile(target, raw);
+    const memory = await manager.load('legacy.yaml');
+    for (const copy of [memory.createAppendCandidate(), memory.createPersistenceCandidate(), memory.createRuntimePublication()]) {
+      const before = copy.serialize();
+      await expect(copy.addEntry('Cannot bypass recovery fence')).rejects.toThrow('read-only');
+      expect(copy.serialize()).toBe(before);
+      expect(copy.getPolicyRemovedCount()).toBe(0);
+    }
+    expect(await fs.readFile(target, 'utf8')).toBe(raw);
   });
 
   it('still rejects an oversized import instead of treating recovery admission as a write allowance', async () => {

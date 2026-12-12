@@ -22,7 +22,7 @@ It supplies data to `UnifiedIndexManager` and `CollectionSearch` so `search_all`
 
 1. **In-memory LRU (`memoryCache`)** – fastest path; TTL default 5 minutes.  
 2. **In-process snapshot (`this.cache`)** – retains last loaded index with fetched-at timestamp.  
-3. **Persistent disk cache** – stored under `~/.dollhouse/cache/collection-index-cache.json`. Used when network fetch fails.
+3. **Persistent cache** – routed through the configured shared-cache backend in hosted mode. Local filesystem mode uses the platform cache directory (for example `~/.cache/dollhousemcp/collection-index-cache.json` on Linux). Used when network fetch fails.
 
 ---
 
@@ -55,7 +55,7 @@ Security considerations:
 
 - TTL (default 15 minutes) is hard-coded in the class but could be made configurable via `IndexConfigManager` in future.  
 - `CacheFactory.createAPICache()` sets memory cache size (max 50 entries, ~10 MB).  
-- Cache directory resolution uses `DOLLHOUSE_CACHE_DIR` when set. Otherwise it stores data under `.dollhouse/cache` beneath an explicit DI base directory, `DOLLHOUSE_HOME_DIR`, or the operating-system home directory, in that order.
+- Cache directory resolution uses the exact `DOLLHOUSE_CACHE_DIR` override when set. Otherwise `PathService` selects the platform cache directory (XDG on Linux, `Library/Caches` on macOS, and `LOCALAPPDATA` on Windows); legacy callers with an explicit base directory retain the pre-v2.1 `.dollhousemcp/cache` layout.
 
 ---
 

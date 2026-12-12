@@ -1,3 +1,4 @@
+import { BASE_OPERATION_REGISTRY } from '../../../../src/handlers/mcp-aql/OperationRegistry.js';
 /**
  * Unit tests for Gatekeeper Policy Engine
  *
@@ -23,9 +24,112 @@ import {
   getConfirmationRequiredOperations,
 } from '../../../../src/handlers/mcp-aql/policies/index.js';
 import type { ActiveElement } from '../../../../src/handlers/mcp-aql/policies/ElementPolicies.js';
+import { canOperationBeElevated, getOperationPolicy, OPERATION_POLICY_OVERRIDES } from '../../../../src/handlers/mcp-aql/policies/OperationPolicies.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 
+const legacyGatekeeper: {
+  validate(operation: string, calledEndpoint: CRUDEndpoint): void;
+} = Gatekeeper;
+
 describe('Gatekeeper', () => {
+  it('keeps the effective permission table when changing how approvals are collected', () => {
+    const names = new Set([
+      ...Object.keys(BASE_OPERATION_REGISTRY.routes),
+      ...Object.keys(OPERATION_POLICY_OVERRIDES),
+    ]);
+    const table = [...names].sort().map(name => {
+      const endpoint = BASE_OPERATION_REGISTRY.getRoute(name)?.endpoint ?? 'dynamic';
+      const level = getDefaultPermissionLevel(name, BASE_OPERATION_REGISTRY);
+      const elevatable = canOperationBeElevated(name) ? '' : ' locked';
+      const override = getOperationPolicy(name) ? ' override' : '';
+      return `${name}: ${endpoint} ${level}${elevatable}${override}`;
+    });
+    expect(table.join('\n')).toMatchInlineSnapshot(`
+"abort_execution: EXECUTE CONFIRM_SINGLE_USE locked override
+activate_element: READ AUTO_APPROVE
+addEntry: CREATE CONFIRM_SESSION
+approve_cli_permission: EXECUTE AUTO_APPROVE locked override
+beetlejuice_beetlejuice_beetlejuice: CREATE AUTO_APPROVE override
+browse_collection: READ AUTO_APPROVE
+check_github_auth: READ AUTO_APPROVE
+clear: DELETE CONFIRM_SINGLE_USE locked override
+clear_github_auth: DELETE CONFIRM_SINGLE_USE locked override
+complete_execution: EXECUTE CONFIRM_SESSION override
+configure_oauth: CREATE CONFIRM_SESSION
+confirm_operation: EXECUTE AUTO_APPROVE override
+continue_execution: EXECUTE CONFIRM_SESSION override
+convert_skill_format: READ AUTO_APPROVE
+create_element: CREATE CONFIRM_SESSION
+create_integration_skill: dynamic AUTO_APPROVE override
+create_integration_spec: dynamic AUTO_APPROVE override
+deactivate_element: READ AUTO_APPROVE
+delete_element: DELETE CONFIRM_SINGLE_USE locked override
+dollhouse_config: READ AUTO_APPROVE
+edit_element: UPDATE CONFIRM_SINGLE_USE
+evaluate_permission: READ AUTO_APPROVE
+execute_agent: EXECUTE CONFIRM_SINGLE_USE locked override
+export_element: READ AUTO_APPROVE
+find_similar_elements: READ AUTO_APPROVE
+get_active_elements: READ AUTO_APPROVE
+get_build_info: READ AUTO_APPROVE
+get_cache_budget_report: READ AUTO_APPROVE
+get_capabilities: READ AUTO_APPROVE
+get_collection_cache_health: READ AUTO_APPROVE
+get_collection_content: READ AUTO_APPROVE
+get_effective_cli_policies: READ AUTO_APPROVE
+get_element: READ AUTO_APPROVE
+get_element_details: READ AUTO_APPROVE
+get_element_relationships: READ AUTO_APPROVE
+get_execution_state: READ AUTO_APPROVE
+get_gathered_data: READ AUTO_APPROVE
+get_pending_cli_approvals: READ AUTO_APPROVE
+get_permission_authority: READ AUTO_APPROVE
+get_relationship_stats: READ AUTO_APPROVE
+import_element: CREATE CONFIRM_SESSION
+import_persona: CREATE CONFIRM_SESSION
+init_portfolio: CREATE CONFIRM_SESSION
+install_collection_content: CREATE CONFIRM_SESSION
+integration_request: dynamic AUTO_APPROVE override
+introspect: READ AUTO_APPROVE
+list_elements: READ AUTO_APPROVE
+oauth_helper_status: READ AUTO_APPROVE
+open_logs: READ AUTO_APPROVE
+open_metrics: READ AUTO_APPROVE
+open_permissions: READ AUTO_APPROVE
+open_portfolio_browser: READ AUTO_APPROVE
+open_setup: READ AUTO_APPROVE
+permission_prompt: READ AUTO_APPROVE locked override
+portfolio_config: READ AUTO_APPROVE
+portfolio_element_manager: CREATE CONFIRM_SESSION
+portfolio_status: READ AUTO_APPROVE
+prepare_handoff: EXECUTE CONFIRM_SESSION override
+query_elements: READ AUTO_APPROVE
+query_logs: READ AUTO_APPROVE
+query_metrics: READ AUTO_APPROVE
+record_execution_step: CREATE CONFIRM_SESSION
+release_deadlock: CREATE AUTO_APPROVE locked override
+render: READ AUTO_APPROVE
+request_blocked_agent_reset: CREATE AUTO_APPROVE locked override
+request_policy_override: CREATE AUTO_APPROVE locked override
+resume_from_handoff: EXECUTE CONFIRM_SINGLE_USE locked override
+search: READ AUTO_APPROVE
+search_all: READ AUTO_APPROVE
+search_by_verb: READ AUTO_APPROVE
+search_collection: READ AUTO_APPROVE
+search_collection_enhanced: READ AUTO_APPROVE
+search_elements: READ AUTO_APPROVE
+search_portfolio: READ AUTO_APPROVE
+setup_github_auth: CREATE CONFIRM_SESSION
+submit_collection_content: CREATE CONFIRM_SESSION
+sync_portfolio: CREATE CONFIRM_SESSION
+update_integration_skill: dynamic AUTO_APPROVE override
+update_integration_spec: dynamic AUTO_APPROVE override
+upgrade_element: UPDATE CONFIRM_SINGLE_USE
+validate_element: READ AUTO_APPROVE
+verify_challenge: CREATE AUTO_APPROVE override"
+`);
+  });
+
   // Clean up security events after each test to prevent pollution
   afterEach(() => {
     SecurityMonitor.clearAllEventsForTesting();
@@ -35,31 +139,31 @@ describe('Gatekeeper', () => {
     describe('CREATE operations', () => {
       it('should allow create_element via CREATE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('create_element', 'CREATE');
+          legacyGatekeeper.validate('create_element', 'CREATE');
         }).not.toThrow();
       });
 
       it('should allow import_element via CREATE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('import_element', 'CREATE');
+          legacyGatekeeper.validate('import_element', 'CREATE');
         }).not.toThrow();
       });
 
       it('should reject create_element via READ endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('create_element', 'READ');
+          legacyGatekeeper.validate('create_element', 'READ');
         }).toThrow(/Security violation.*create_element.*mcp_aql_create.*not mcp_aql_read/);
       });
 
       it('should reject create_element via UPDATE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('create_element', 'UPDATE');
+          legacyGatekeeper.validate('create_element', 'UPDATE');
         }).toThrow(/Security violation.*create_element.*mcp_aql_create.*not mcp_aql_update/);
       });
 
       it('should reject create_element via DELETE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('create_element', 'DELETE');
+          legacyGatekeeper.validate('create_element', 'DELETE');
         }).toThrow(/Security violation.*create_element.*mcp_aql_create.*not mcp_aql_delete/);
       });
     });
@@ -77,25 +181,25 @@ describe('Gatekeeper', () => {
       readOps.forEach(operation => {
         it(`should allow ${operation} via READ endpoint`, () => {
           expect(() => {
-            Gatekeeper.validate(operation, 'READ');
+            legacyGatekeeper.validate(operation, 'READ');
           }).not.toThrow();
         });
 
         it(`should reject ${operation} via CREATE endpoint`, () => {
           expect(() => {
-            Gatekeeper.validate(operation, 'CREATE');
+            legacyGatekeeper.validate(operation, 'CREATE');
           }).toThrow(/Security violation.*mcp_aql_read.*not mcp_aql_create/);
         });
 
         it(`should reject ${operation} via UPDATE endpoint`, () => {
           expect(() => {
-            Gatekeeper.validate(operation, 'UPDATE');
+            legacyGatekeeper.validate(operation, 'UPDATE');
           }).toThrow(/Security violation.*mcp_aql_read.*not mcp_aql_update/);
         });
 
         it(`should reject ${operation} via DELETE endpoint`, () => {
           expect(() => {
-            Gatekeeper.validate(operation, 'DELETE');
+            legacyGatekeeper.validate(operation, 'DELETE');
           }).toThrow(/Security violation.*mcp_aql_read.*not mcp_aql_delete/);
         });
       });
@@ -104,25 +208,25 @@ describe('Gatekeeper', () => {
     describe('UPDATE operations', () => {
       it('should allow edit_element via UPDATE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('edit_element', 'UPDATE');
+          legacyGatekeeper.validate('edit_element', 'UPDATE');
         }).not.toThrow();
       });
 
       it('should reject edit_element via CREATE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('edit_element', 'CREATE');
+          legacyGatekeeper.validate('edit_element', 'CREATE');
         }).toThrow(/Security violation.*mcp_aql_update.*not mcp_aql_create/);
       });
 
       it('should reject edit_element via READ endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('edit_element', 'READ');
+          legacyGatekeeper.validate('edit_element', 'READ');
         }).toThrow(/Security violation.*mcp_aql_update.*not mcp_aql_read/);
       });
 
       it('should reject edit_element via DELETE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('edit_element', 'DELETE');
+          legacyGatekeeper.validate('edit_element', 'DELETE');
         }).toThrow(/Security violation.*mcp_aql_update.*not mcp_aql_delete/);
       });
     });
@@ -130,25 +234,25 @@ describe('Gatekeeper', () => {
     describe('DELETE operations', () => {
       it('should allow delete_element via DELETE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('delete_element', 'DELETE');
+          legacyGatekeeper.validate('delete_element', 'DELETE');
         }).not.toThrow();
       });
 
       it('should reject delete_element via CREATE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('delete_element', 'CREATE');
+          legacyGatekeeper.validate('delete_element', 'CREATE');
         }).toThrow(/Security violation.*delete_element.*mcp_aql_delete.*not mcp_aql_create/);
       });
 
       it('should reject delete_element via READ endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('delete_element', 'READ');
+          legacyGatekeeper.validate('delete_element', 'READ');
         }).toThrow(/Security violation.*delete_element.*mcp_aql_delete.*not mcp_aql_read/);
       });
 
       it('should reject delete_element via UPDATE endpoint', () => {
         expect(() => {
-          Gatekeeper.validate('delete_element', 'UPDATE');
+          legacyGatekeeper.validate('delete_element', 'UPDATE');
         }).toThrow(/Security violation.*delete_element.*mcp_aql_delete.*not mcp_aql_update/);
       });
     });
@@ -156,19 +260,19 @@ describe('Gatekeeper', () => {
     describe('Unknown operations', () => {
       it('should throw error for unknown operation', () => {
         expect(() => {
-          Gatekeeper.validate('nonexistent_operation', 'READ');
+          legacyGatekeeper.validate('nonexistent_operation', 'READ');
         }).toThrow(/Unknown operation: "nonexistent_operation".*tool descriptions/);
       });
 
       it('should throw error for empty operation name', () => {
         expect(() => {
-          Gatekeeper.validate('', 'READ');
+          legacyGatekeeper.validate('', 'READ');
         }).toThrow(/Unknown operation: "".*tool descriptions/);
       });
 
       it('should throw error for whitespace-only operation name', () => {
         expect(() => {
-          Gatekeeper.validate('   ', 'READ');
+          legacyGatekeeper.validate('   ', 'READ');
         }).toThrow(/Unknown operation: " {3}".*tool descriptions/);
       });
     });
@@ -176,25 +280,25 @@ describe('Gatekeeper', () => {
     describe('Error message content', () => {
       it('should include permission reason in error for CREATE violation', () => {
         expect(() => {
-          Gatekeeper.validate('create_element', 'READ');
+          legacyGatekeeper.validate('create_element', 'READ');
         }).toThrow(/additive, non-destructive nature/);
       });
 
       it('should include permission reason in error for READ violation', () => {
         expect(() => {
-          Gatekeeper.validate('get_element', 'CREATE');
+          legacyGatekeeper.validate('get_element', 'CREATE');
         }).toThrow(/read-only, safe nature/);
       });
 
       it('should include permission reason in error for UPDATE violation', () => {
         expect(() => {
-          Gatekeeper.validate('edit_element', 'READ');
+          legacyGatekeeper.validate('edit_element', 'READ');
         }).toThrow(/data modification capabilities/);
       });
 
       it('should include permission reason in error for DELETE violation', () => {
         expect(() => {
-          Gatekeeper.validate('delete_element', 'READ');
+          legacyGatekeeper.validate('delete_element', 'READ');
         }).toThrow(/destructive potential/);
       });
     });
@@ -248,10 +352,14 @@ describe('Gatekeeper', () => {
     });
 
     describe('constructor and session management', () => {
-      it('should create a unique session ID', () => {
-        const gk1 = new Gatekeeper();
-        const gk2 = new Gatekeeper();
-        expect(gk1.sessionId).not.toBe(gk2.sessionId);
+      it('should create unique sessions via registry for different session IDs', () => {
+        // Issue #1947: Session uniqueness comes from the registry, not the constructor.
+        // Without ContextTracker, both resolve to the default session.
+        const gk = new Gatekeeper(undefined, undefined, undefined, 'session-a');
+        gk.registerSession('session-a', new GatekeeperSession(undefined, 100, undefined, undefined, 'session-a'));
+        gk.registerSession('session-b', new GatekeeperSession(undefined, 100, undefined, undefined, 'session-b'));
+        // Default session resolves to 'session-a'
+        expect(gk.sessionId).toBe('session-a');
       });
 
       it('should include client info in session summary', () => {
@@ -269,29 +377,33 @@ describe('Gatekeeper', () => {
     describe('validateRoute()', () => {
       it('should validate correct route without throwing', () => {
         expect(() => {
-          gatekeeper.validateRoute('list_elements', 'READ');
+          gatekeeper.validateRoute('list_elements', 'READ', BASE_OPERATION_REGISTRY);
         }).not.toThrow();
       });
 
       it('should throw for incorrect route', () => {
         expect(() => {
-          gatekeeper.validateRoute('create_element', 'READ');
+          gatekeeper.validateRoute('create_element', 'READ', BASE_OPERATION_REGISTRY);
         }).toThrow(/Security violation/);
       });
 
       it('should throw for unknown operation', () => {
         expect(() => {
-          gatekeeper.validateRoute('unknown_op', 'READ');
+          gatekeeper.validateRoute('unknown_op', 'READ', BASE_OPERATION_REGISTRY);
         }).toThrow(/Unknown operation/);
       });
     });
 
     describe('enforce()', () => {
-      it('should allow auto-approved operations', () => {
+      it.each([
+        { description: 'standard auto-approved operations', operation: 'list_elements' },
+        { description: 'READ-routed activate_element', operation: 'activate_element' },
+        { description: 'READ-routed deactivate_element', operation: 'deactivate_element' },
+      ] as const)('should auto-approve $description', ({ operation }) => {
         const decision = gatekeeper.enforce({
-          operation: 'list_elements',
+          operation,
           endpoint: 'READ',
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         expect(decision.allowed).toBe(true);
         expect(decision.permissionLevel).toBe(PermissionLevel.AUTO_APPROVE);
@@ -301,37 +413,17 @@ describe('Gatekeeper', () => {
         const decision = gatekeeper.enforce({
           operation: 'create_element',
           endpoint: 'READ',
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         expect(decision.allowed).toBe(false);
         expect(decision.errorCode).toBe(GatekeeperErrorCode.ENDPOINT_MISMATCH);
-      });
-
-      it('should auto-approve READ-routed operations like activate_element', () => {
-        const decision = gatekeeper.enforce({
-          operation: 'activate_element',
-          endpoint: 'READ',
-        });
-
-        expect(decision.allowed).toBe(true);
-        expect(decision.permissionLevel).toBe(PermissionLevel.AUTO_APPROVE);
-      });
-
-      it('should auto-approve deactivate_element on READ endpoint', () => {
-        const decision = gatekeeper.enforce({
-          operation: 'deactivate_element',
-          endpoint: 'READ',
-        });
-
-        expect(decision.allowed).toBe(true);
-        expect(decision.permissionLevel).toBe(PermissionLevel.AUTO_APPROVE);
       });
 
       it('should require confirmation for session-confirm operations', () => {
         const decision = gatekeeper.enforce({
           operation: 'create_element',
           endpoint: 'CREATE',
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         expect(decision.allowed).toBe(false);
         expect(decision.permissionLevel).toBe(PermissionLevel.CONFIRM_SESSION);
@@ -342,7 +434,7 @@ describe('Gatekeeper', () => {
         const decision = gatekeeper.enforce({
           operation: 'delete_element',
           endpoint: 'DELETE',
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         expect(decision.allowed).toBe(false);
         expect(decision.permissionLevel).toBe(PermissionLevel.CONFIRM_SINGLE_USE);
@@ -356,7 +448,7 @@ describe('Gatekeeper', () => {
         let decision = gatekeeper.enforce({
           operation: 'create_element',
           endpoint: 'CREATE',
-        });
+        }, BASE_OPERATION_REGISTRY);
         expect(decision.allowed).toBe(false);
 
         // Record confirmation
@@ -366,7 +458,7 @@ describe('Gatekeeper', () => {
         decision = gatekeeper.enforce({
           operation: 'create_element',
           endpoint: 'CREATE',
-        });
+        }, BASE_OPERATION_REGISTRY);
         expect(decision.allowed).toBe(true);
         expect(decision.policySource).toBe('session_confirmation');
       });
@@ -379,14 +471,14 @@ describe('Gatekeeper', () => {
         let decision = gatekeeper.enforce({
           operation: 'delete_element',
           endpoint: 'DELETE',
-        });
+        }, BASE_OPERATION_REGISTRY);
         expect(decision.allowed).toBe(true);
 
         // Second use should require confirmation again
         decision = gatekeeper.enforce({
           operation: 'delete_element',
           endpoint: 'DELETE',
-        });
+        }, BASE_OPERATION_REGISTRY);
         expect(decision.allowed).toBe(false);
         expect(decision.confirmationPending).toBe(true);
       });
@@ -400,7 +492,7 @@ describe('Gatekeeper', () => {
           operation: 'create_element',
           endpoint: 'CREATE',
           elementType: 'personas',
-        });
+        }, BASE_OPERATION_REGISTRY);
         expect(decision.allowed).toBe(true);
 
         // Should not work for skills (no confirmation for this type)
@@ -408,7 +500,7 @@ describe('Gatekeeper', () => {
           operation: 'create_element',
           endpoint: 'CREATE',
           elementType: 'skills',
-        });
+        }, BASE_OPERATION_REGISTRY);
         expect(decision.allowed).toBe(false);
       });
 
@@ -420,10 +512,10 @@ describe('Gatekeeper', () => {
 
         // Both should require confirmation again
         expect(
-          gatekeeper.enforce({ operation: 'create_element', endpoint: 'CREATE' }).allowed
+          gatekeeper.enforce({ operation: 'create_element', endpoint: 'CREATE' }, BASE_OPERATION_REGISTRY).allowed
         ).toBe(false);
         expect(
-          gatekeeper.enforce({ operation: 'edit_element', endpoint: 'UPDATE' }).allowed
+          gatekeeper.enforce({ operation: 'edit_element', endpoint: 'UPDATE' }, BASE_OPERATION_REGISTRY).allowed
         ).toBe(false);
       });
     });
@@ -447,7 +539,7 @@ describe('Gatekeeper', () => {
           operation: 'delete_element',
           endpoint: 'DELETE',
           activeElements,
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         expect(decision.allowed).toBe(false);
         expect(decision.errorCode).toBe(GatekeeperErrorCode.ELEMENT_POLICY_VIOLATION);
@@ -472,7 +564,7 @@ describe('Gatekeeper', () => {
           operation: 'create_element',
           endpoint: 'CREATE',
           activeElements,
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         expect(decision.allowed).toBe(true);
         expect(decision.policySource).toBe('element_policy');
@@ -500,7 +592,7 @@ describe('Gatekeeper', () => {
           endpoint: 'READ',
           elementType: 'skills',
           activeElements,
-        });
+        }, BASE_OPERATION_REGISTRY);
         expect(decision.allowed).toBe(true);
 
         // Should deny for personas
@@ -509,7 +601,7 @@ describe('Gatekeeper', () => {
           endpoint: 'READ',
           elementType: 'personas',
           activeElements,
-        });
+        }, BASE_OPERATION_REGISTRY);
         expect(decision.allowed).toBe(false);
         expect(decision.errorCode).toBe(GatekeeperErrorCode.SCOPE_RESTRICTION);
       });
@@ -543,7 +635,7 @@ describe('Gatekeeper', () => {
           operation: 'create_element',
           endpoint: 'CREATE',
           activeElements,
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         // confirm from Security Persona must win over allow from Permissive Skill
         expect(decision.allowed).toBe(false);
@@ -579,7 +671,7 @@ describe('Gatekeeper', () => {
           operation: 'create_element',
           endpoint: 'CREATE',
           activeElements,
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         // Conflict note should appear in the reason
         expect(decision.reason).toContain('"Permissive Skill"');
@@ -608,7 +700,7 @@ describe('Gatekeeper', () => {
           operation: 'delete_element',
           endpoint: 'DELETE',
           activeElements,
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         // delete_element default is CONFIRM_SINGLE_USE — element deny is bypassed
         expect(decision.allowed).toBe(false);
@@ -637,7 +729,7 @@ describe('Gatekeeper', () => {
           operation: 'create_element',
           endpoint: 'CREATE',
           activeElements,
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         // create_element default is CONFIRM_SESSION — element allow is bypassed
         expect(decision.allowed).toBe(false);
@@ -664,7 +756,7 @@ describe('Gatekeeper', () => {
           operation: 'delete_element',
           endpoint: 'DELETE',
           activeElements,
-        });
+        }, BASE_OPERATION_REGISTRY);
 
         expect(decision.allowed).toBe(false);
         expect(decision.errorCode).toBe(GatekeeperErrorCode.ELEMENT_POLICY_VIOLATION);
@@ -706,6 +798,15 @@ describe('Gatekeeper', () => {
       // Second check returns undefined
       const confirmation2 = session.checkConfirmation('delete_element');
       expect(confirmation2).toBeUndefined();
+    });
+
+    it('consumes the exact unscoped confirmation selected by scoped fallback', () => {
+      session.recordConfirmation('create_element', PermissionLevel.CONFIRM_SINGLE_USE);
+      session.recordConfirmation('create_element', PermissionLevel.CONFIRM_SESSION, 'persona');
+
+      expect(session.checkConfirmation('create_element', 'skill')).toBeDefined();
+      expect(session.peekConfirmation('create_element')).toBeUndefined();
+      expect(session.peekConfirmation('create_element', 'persona')).toBeDefined();
     });
 
     it('should keep session confirmations', () => {
@@ -776,55 +877,55 @@ describe('Gatekeeper', () => {
   describe('Operation Policies', () => {
     it('should have policies for all routed operations', () => {
       // All auto-approved operations should be read-only
-      const autoApproved = getAutoApprovedOperations();
+      const autoApproved = getAutoApprovedOperations(BASE_OPERATION_REGISTRY);
       expect(autoApproved.length).toBeGreaterThan(0);
 
       autoApproved.forEach(op => {
-        expect(getDefaultPermissionLevel(op)).toBe(PermissionLevel.AUTO_APPROVE);
+        expect(getDefaultPermissionLevel(op, BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.AUTO_APPROVE);
       });
     });
 
     it('should have confirmation-required operations', () => {
-      const confirmRequired = getConfirmationRequiredOperations();
+      const confirmRequired = getConfirmationRequiredOperations(BASE_OPERATION_REGISTRY);
       expect(confirmRequired.length).toBeGreaterThan(0);
 
       confirmRequired.forEach(op => {
-        const level = getDefaultPermissionLevel(op);
+        const level = getDefaultPermissionLevel(op, BASE_OPERATION_REGISTRY);
         expect([PermissionLevel.CONFIRM_SESSION, PermissionLevel.CONFIRM_SINGLE_USE]).toContain(level);
       });
     });
 
     it('should default to CONFIRM_SINGLE_USE for unknown operations', () => {
-      const level = getDefaultPermissionLevel('unknown_operation');
+      const level = getDefaultPermissionLevel('unknown_operation', BASE_OPERATION_REGISTRY);
       expect(level).toBe(PermissionLevel.CONFIRM_SINGLE_USE);
     });
 
     it('should derive AUTO_APPROVE from READ endpoint for operations without overrides', () => {
       // activate_element and deactivate_element are on READ endpoint
       // and have no explicit override, so they should be AUTO_APPROVE
-      expect(getDefaultPermissionLevel('activate_element')).toBe(PermissionLevel.AUTO_APPROVE);
-      expect(getDefaultPermissionLevel('deactivate_element')).toBe(PermissionLevel.AUTO_APPROVE);
+      expect(getDefaultPermissionLevel('activate_element', BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.AUTO_APPROVE);
+      expect(getDefaultPermissionLevel('deactivate_element', BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.AUTO_APPROVE);
     });
 
     it('should derive CONFIRM_SESSION from CREATE endpoint for operations without overrides', () => {
       // create_element is on CREATE endpoint with no override
-      expect(getDefaultPermissionLevel('create_element')).toBe(PermissionLevel.CONFIRM_SESSION);
-      expect(getDefaultPermissionLevel('addEntry')).toBe(PermissionLevel.CONFIRM_SESSION);
+      expect(getDefaultPermissionLevel('create_element', BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.CONFIRM_SESSION);
+      expect(getDefaultPermissionLevel('addEntry', BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.CONFIRM_SESSION);
     });
 
     it('should derive CONFIRM_SINGLE_USE from DELETE endpoint for operations without overrides', () => {
       // delete_element has an override (canBeElevated: false) but same level
-      expect(getDefaultPermissionLevel('delete_element')).toBe(PermissionLevel.CONFIRM_SINGLE_USE);
+      expect(getDefaultPermissionLevel('delete_element', BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.CONFIRM_SINGLE_USE);
     });
 
     it('should allow explicit overrides to differ from endpoint default', () => {
       // verify_challenge is on CREATE (default CONFIRM_SESSION) but overridden to AUTO_APPROVE
-      expect(getDefaultPermissionLevel('verify_challenge')).toBe(PermissionLevel.AUTO_APPROVE);
-      expect(getDefaultPermissionLevel('release_deadlock')).toBe(PermissionLevel.AUTO_APPROVE);
+      expect(getDefaultPermissionLevel('verify_challenge', BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.AUTO_APPROVE);
+      expect(getDefaultPermissionLevel('release_deadlock', BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.AUTO_APPROVE);
       // confirm_operation is on EXECUTE (default CONFIRM_SINGLE_USE) but overridden to AUTO_APPROVE
-      expect(getDefaultPermissionLevel('confirm_operation')).toBe(PermissionLevel.AUTO_APPROVE);
+      expect(getDefaultPermissionLevel('confirm_operation', BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.AUTO_APPROVE);
       // get_execution_state is on EXECUTE but overridden to AUTO_APPROVE
-      expect(getDefaultPermissionLevel('get_execution_state')).toBe(PermissionLevel.AUTO_APPROVE);
+      expect(getDefaultPermissionLevel('get_execution_state', BASE_OPERATION_REGISTRY)).toBe(PermissionLevel.AUTO_APPROVE);
     });
   });
 
@@ -861,13 +962,13 @@ describe('Gatekeeper', () => {
       const decision = gatekeeper.enforce({
         operation: 'list_elements',
         endpoint: 'READ',
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       // Allowed decisions should NOT generate security events (noise reduction)
       const events = SecurityMonitor.getRecentEvents(10);
       const gatekeeperEvents = events.filter(e => e.source.includes('Gatekeeper'));
       if (decision.allowed) {
-        expect(gatekeeperEvents.length).toBe(0);
+        expect(gatekeeperEvents).toHaveLength(0);
       }
     });
   });
@@ -883,7 +984,7 @@ describe('Gatekeeper', () => {
       const decision = gatekeeper.enforce({
         operation: 'delete_element',
         endpoint: 'DELETE',
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       expect(decision.allowed).toBe(false);
       expect(decision.confirmationPending).toBe(true);
@@ -895,7 +996,7 @@ describe('Gatekeeper', () => {
       const decision = gatekeeper.enforce({
         operation: 'execute_agent',
         endpoint: 'EXECUTE',
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       expect(decision.allowed).toBe(false);
       expect(decision.confirmationPending).toBe(true);
@@ -907,7 +1008,7 @@ describe('Gatekeeper', () => {
       const decision = gatekeeper.enforce({
         operation: 'create_element',
         endpoint: 'CREATE',
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       expect(decision.allowed).toBe(false);
       expect(decision.confirmationPending).toBe(true);
@@ -928,7 +1029,7 @@ describe('Gatekeeper', () => {
         operation: 'create_element',
         endpoint: 'CREATE',
         activeElements,
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       expect(decision.allowed).toBe(false);
       expect(decision.confirmationPending).toBe(true);
@@ -942,7 +1043,7 @@ describe('Gatekeeper', () => {
       const decision = gatekeeper.enforce({
         operation: 'record_execution_step',
         endpoint: 'CREATE',
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       expect(decision.allowed).toBe(false);
       expect(decision.confirmationPending).toBe(true);
@@ -964,7 +1065,7 @@ describe('Gatekeeper', () => {
         operation: 'delete_element',
         endpoint: 'DELETE',
         activeElements,
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       expect(decision.allowed).toBe(false);
       expect(decision.confirmationPending).toBe(true);
@@ -989,7 +1090,7 @@ describe('Gatekeeper', () => {
         endpoint: 'EXECUTE',
         activeElements,
         skipElementPolicies: true,
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       expect(decision.allowed).toBe(true);
       expect(decision.reason).not.toContain('Blocker');

@@ -5,11 +5,14 @@
  * DI REFACTOR: Adapted for instance-based architecture
  */
 
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals';
 import { BackgroundValidator } from '../../../../src/security/validation/BackgroundValidator.js';
 import { PatternExtractor } from '../../../../src/security/validation/PatternExtractor.js';
 import { PatternEncryptor } from '../../../../src/security/encryption/PatternEncryptor.js';
 import { TRUST_LEVELS } from '../../../../src/elements/memories/constants.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { MemoryUpgradeLifecycle, MemoryWriteOutcomeError } from '../../../../src/lifecycle/MemoryUpgradeLifecycle.js';
+import { logger } from '../../../../src/utils/logger.js';
 
 describe('BackgroundValidator', () => {
   let validator: BackgroundValidator;
@@ -20,6 +23,7 @@ describe('BackgroundValidator', () => {
   beforeEach(async () => {
     // Create mock memory manager
     mockMemoryManager = {
+      isGuardedHeadUpdateEnabled: () => false,
       findMemoriesWithUntrustedEntries: () => [],
       updateMemory: () => Promise.resolve(),
       list: () => Promise.resolve([]),
@@ -49,6 +53,199 @@ describe('BackgroundValidator', () => {
 
   afterEach(() => {
     validator.stop();
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  describe('upgrade retained background work', () => {
+    it('drains a timer-started pass through discovery and save before flushing owners', async () => {
+      jest.useFakeTimers();
+      const lifecycle = new MemoryUpgradeLifecycle();
+      const entry = { id: 'timer-entry', content: 'Ordinary benign text', trustLevel: TRUST_LEVELS.UNTRUSTED };
+      const memory = { id: 'timer-memory', getEntriesByTrustLevel: () => [entry], serialize: () => JSON.stringify(entry) };
+      let releaseDiscovery!: () => void;
+      let releaseSave!: () => void;
+      const discovery = new Promise<void>(resolve => { releaseDiscovery = resolve; });
+      const save = new Promise<void>(resolve => { releaseSave = resolve; });
+      mockMemoryManager.list = jest.fn<() => Promise<typeof memory[]>>()
+        .mockResolvedValueOnce([])
+        .mockImplementation(async () => { await discovery; return [memory]; });
+      mockMemoryManager.save = jest.fn(async () => { await save; });
+      const timed = new BackgroundValidator(patternExtractor, mockMemoryManager,
+        { enabled: true, intervalSeconds: 1 }, lifecycle);
+      const flush = jest.spyOn(timed, 'flushPendingSaves');
+      let drain: Promise<void> | undefined;
+      try {
+        timed.start();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(lifecycle.getSummary().admitted).toBe(0);
+        await jest.advanceTimersByTimeAsync(1000);
+        expect(mockMemoryManager.list).toHaveBeenCalledTimes(2);
+        expect(lifecycle.getSummary().admitted).toBe(1);
+        drain = lifecycle.quiesceAndDrain();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(flush).not.toHaveBeenCalled();
+        releaseDiscovery();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(mockMemoryManager.save).toHaveBeenCalledTimes(1);
+        expect(flush).not.toHaveBeenCalled();
+        expect(lifecycle.getSummary()).toMatchObject({ state: 'quiescing', admitted: 1 });
+        releaseSave();
+        await drain;
+        expect(flush).toHaveBeenCalledTimes(1);
+        expect(timed.hasRetainedMemoryWork()).toBe(false);
+        expect(lifecycle.getSummary()).toMatchObject({ state: 'drained', admitted: 0, failedWrites: 0 });
+      } finally {
+        releaseDiscovery();
+        releaseSave();
+        timed.stop();
+        await drain;
+        await timed.dispose();
+      }
+    });
+
+    it('restores the original owner context after disposal refusal and releases only a known exact retry', async () => {
+      const lifecycle = new MemoryUpgradeLifecycle();
+      const ownerContext = new AsyncLocalStorage<string>();
+      const entry = { id: 'entry', content: 'Ordinary benign text', trustLevel: TRUST_LEVELS.UNTRUSTED };
+      const memory = { id: 'memory', getEntriesByTrustLevel: () => [entry], serialize: () => JSON.stringify(entry) };
+      mockMemoryManager.list = async () => [memory];
+      const owners: Array<string | undefined> = [];
+      let unavailable = true;
+      mockMemoryManager.save = async (candidate: unknown) => {
+        expect(candidate).toBe(memory);
+        owners.push(ownerContext.getStore());
+        if (unavailable) throw new MemoryWriteOutcomeError('refused-before-write', new Error('Prewrite refusal'));
+      };
+      const retained = new BackgroundValidator(patternExtractor, mockMemoryManager, { enabled: false }, lifecycle);
+      await ownerContext.run('original-owner', () => retained.processUntrustedMemories());
+      await expect(retained.dispose()).rejects.toThrow('Prewrite refusal');
+      expect(retained.hasRetainedMemoryWork()).toBe(true);
+      unavailable = false;
+      await lifecycle.quiesceAndDrain();
+      expect(owners).toEqual(['original-owner', 'original-owner', 'original-owner']);
+      expect(retained.hasRetainedMemoryWork()).toBe(false);
+      await retained.dispose();
+    });
+
+    it.each(['unknown', 'known-committed'] as const)('retains %s without shutdown or disposal replay', async outcome => {
+      const lifecycle = new MemoryUpgradeLifecycle();
+      const entry = { id: 'entry', content: 'Ordinary benign text', trustLevel: TRUST_LEVELS.UNTRUSTED };
+      const memory = { id: 'memory', getEntriesByTrustLevel: () => [entry], serialize: () => JSON.stringify(entry) };
+      mockMemoryManager.list = async () => [memory];
+      mockMemoryManager.save = jest.fn(async () => { throw new MemoryWriteOutcomeError(outcome, new Error('Private cause')); });
+      const retained = new BackgroundValidator(patternExtractor, mockMemoryManager, { enabled: false }, lifecycle);
+      await retained.processUntrustedMemories();
+      await expect(retained.dispose()).rejects.toThrow('without replay');
+      await expect(retained.flushPendingSaves()).rejects.toThrow('without replay');
+      expect(mockMemoryManager.save).toHaveBeenCalledTimes(1);
+      expect(retained.hasRetainedMemoryWork()).toBe(true);
+      expect(() => lifecycle.releaseOwner(retained)).toThrow('retain');
+    });
+  });
+
+  describe('guarded background validation refusal', () => {
+    function untrustedSource() {
+      const entry = { id: 'retained-entry', content: 'Ordinary clean prose', trustLevel: TRUST_LEVELS.UNTRUSTED };
+      const memory = { id: 'cached-unbound-memory', getEntriesByTrustLevel: () => [entry] };
+      mockMemoryManager.list = jest.fn(async () => [memory]);
+      mockMemoryManager.save = jest.fn(async () => {});
+      return entry;
+    }
+
+    it('refuses before mutating a cached unbound source or trying its save', async () => {
+      const entry = untrustedSource();
+      mockMemoryManager.isGuardedHeadUpdateEnabled = () => true;
+      mockMemoryManager.save = jest.fn(async () => { throw new Error('No captured ownership'); });
+      const before = structuredClone(entry);
+      const info = jest.spyOn(logger, 'info');
+      const debug = jest.spyOn(logger, 'debug');
+      const error = jest.spyOn(logger, 'error');
+      const extract = jest.spyOn(patternExtractor, 'extractPatterns');
+      await validator.processUntrustedMemories();
+      expect({ list: mockMemoryManager.list.mock.calls.length, save: mockMemoryManager.save.mock.calls.length, entry })
+        .toEqual({ list: 0, save: 0, entry: before });
+      expect(extract).not.toHaveBeenCalled();
+      expect(info.mock.calls.map(call => call[0])).not.toContain('Updated trust levels in memory');
+      expect(info.mock.calls.map(call => call[0])).not.toContain('Validation pass complete');
+      expect(debug.mock.calls.map(call => call[0])).not.toContain('Memory saved successfully');
+      expect(error).toHaveBeenCalledWith('Error during background validation', {
+        error: expect.objectContaining({ message: 'Background validation is unavailable for guarded memory updates; no entries were processed.' }),
+      });
+      expect(validator.getStats().isProcessing).toBe(false);
+    });
+
+    it('contains a selection probe error and refuses before discovery', async () => {
+      const entry = untrustedSource();
+      const cause = new Error('Selection unavailable');
+      mockMemoryManager.isGuardedHeadUpdateEnabled = jest.fn(() => { throw cause; });
+      const error = jest.spyOn(logger, 'error');
+      await validator.processUntrustedMemories();
+      expect(mockMemoryManager.isGuardedHeadUpdateEnabled).toHaveBeenCalledTimes(1);
+      expect(mockMemoryManager.list).not.toHaveBeenCalled();
+      expect(mockMemoryManager.save).not.toHaveBeenCalled();
+      expect(entry.trustLevel).toBe(TRUST_LEVELS.UNTRUSTED);
+      expect(error).toHaveBeenCalledWith('Error during background validation', { error: cause });
+      expect(validator.getStats().isProcessing).toBe(false);
+    });
+
+    it('fails closed when a test double lacks the required selection API', async () => {
+      const entry = untrustedSource();
+      delete mockMemoryManager.isGuardedHeadUpdateEnabled;
+      const error = jest.spyOn(logger, 'error');
+      await validator.processUntrustedMemories();
+      expect(mockMemoryManager.list).not.toHaveBeenCalled();
+      expect(mockMemoryManager.save).not.toHaveBeenCalled();
+      expect(entry.trustLevel).toBe(TRUST_LEVELS.UNTRUSTED);
+      expect(error).toHaveBeenCalledWith('Error during background validation', { error: expect.any(TypeError) });
+      expect(validator.getStats().isProcessing).toBe(false);
+    });
+
+    it('keeps the ordinary false-selection validation and save pipeline', async () => {
+      const entry = untrustedSource();
+      await validator.processUntrustedMemories();
+      expect(mockMemoryManager.list).toHaveBeenCalledTimes(1);
+      expect(entry.trustLevel).toBe(TRUST_LEVELS.VALIDATED);
+      expect(mockMemoryManager.save).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves enabled timer and stop behavior while each guarded pass refuses', async () => {
+      jest.useFakeTimers();
+      untrustedSource();
+      const probe = jest.fn(() => true);
+      mockMemoryManager.isGuardedHeadUpdateEnabled = probe;
+      const enabled = new BackgroundValidator(patternExtractor, mockMemoryManager, { intervalSeconds: 60 });
+      try {
+        enabled.start();
+        expect(probe).toHaveBeenCalledTimes(1);
+        enabled.start();
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(probe).toHaveBeenCalledTimes(2);
+        expect(mockMemoryManager.list).not.toHaveBeenCalled();
+        expect(mockMemoryManager.save).not.toHaveBeenCalled();
+        expect(enabled.getStats().isProcessing).toBe(false);
+        enabled.stop();
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(probe).toHaveBeenCalledTimes(2);
+      } finally { enabled.stop(); }
+    });
+
+    it('checks selection again before a later scheduled pass', async () => {
+      jest.useFakeTimers();
+      let guarded = false;
+      mockMemoryManager.isGuardedHeadUpdateEnabled = () => guarded;
+      mockMemoryManager.list = jest.fn(async () => []);
+      const enabled = new BackgroundValidator(patternExtractor, mockMemoryManager, { intervalSeconds: 60 });
+      try {
+        enabled.start();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(mockMemoryManager.list).toHaveBeenCalledTimes(1);
+        guarded = true;
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(mockMemoryManager.list).toHaveBeenCalledTimes(1);
+        expect(enabled.getStats().isProcessing).toBe(false);
+      } finally { enabled.stop(); }
+    });
   });
 
   describe('Service Lifecycle', () => {

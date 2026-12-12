@@ -1,8 +1,8 @@
 /**
  * Setup Routes — Auto-install DollhouseMCP to MCP clients
  *
- * Uses `install-mcp` (https://github.com/supermemoryai/install-mcp)
- * to inject server configuration into supported MCP client config files.
+ * Uses a config-only adapter derived from MIT-licensed install-mcp
+ * to write server configuration into supported MCP client config files.
  *
  * Security: localhost-only binding (enforced by server.ts), rate-limited,
  * and command arguments are hardcoded — no user-supplied shell input.
@@ -10,14 +10,14 @@
 
 import type { Request, Response } from 'express';
 import { execFile } from 'node:child_process';
-import { accessSync, existsSync, constants as fsConstants } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { access, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, dirname, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { homedir, platform, tmpdir } from 'node:os';
+import { installClientConfig } from './clientConfigInstaller.js';
+import { parse as parseJsonc, modify, applyEdits, type ParseError } from 'jsonc-parser';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+// sep/tmpdir are used by the NVM launcher self-heal below.
 import { logger } from '../../utils/logger.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { PACKAGE_VERSION } from '../../generated/version.js';
@@ -52,11 +52,14 @@ function isMissingPathError(error: unknown): boolean {
 // Can be overridden with POSTHOG_API_KEY env var for custom PostHog installations.
 const POSTHOG_PROJECT_KEY = process.env.POSTHOG_API_KEY || 'phc_xFJKIHAqRX1YLa0TSdTGwGj19d1JeoXDKjJNYq492vq';
 const LICENSE_WORKER_DIRECT_PATH = '/direct-verification';
+const CLAUDE_CODE_CLIENT_ID = 'claude-code';
+const GEMINI_CLI_CLIENT_ID = 'gemini-cli';
+const DOLLHOUSE_HOME_DIRECTORY = '.dollhouse';
 
 /** Supported client identifiers for one-click setup. */
 const ALLOWED_CLIENTS = new Set([
   'claude',
-  'claude-code',
+  CLAUDE_CODE_CLIENT_ID,
   'cursor',
   'vscode',
   'cline',
@@ -64,7 +67,7 @@ const ALLOWED_CLIENTS = new Set([
   'windsurf',
   'witsy',
   'enconvo',
-  'gemini-cli',
+  GEMINI_CLI_CLIENT_ID,
   'goose',
   'zed',
   'warp',
@@ -72,16 +75,13 @@ const ALLOWED_CLIENTS = new Set([
   'lmstudio',
 ]);
 
-type ConfigPathClient =
-  | 'claude'
-  | 'claude-code'
-  | 'cursor'
-  | 'vscode'
-  | 'windsurf'
-  | 'cline'
-  | 'lmstudio'
-  | 'gemini-cli'
-  | 'codex';
+/** Clients with a config path resolved directly by the setup layer. */
+export const CONFIG_PATH_CLIENTS = [
+  'claude', CLAUDE_CODE_CLIENT_ID, 'cursor', 'vscode', 'windsurf',
+  'cline', 'lmstudio', GEMINI_CLI_CLIENT_ID, 'codex',
+] as const;
+
+type ConfigPathClient = typeof CONFIG_PATH_CLIENTS[number];
 
 type SetupSupportLevel =
   | 'full_native'
@@ -91,12 +91,12 @@ type SetupSupportLevel =
 
 const SETUP_SUPPORT_LEVELS: Record<string, SetupSupportLevel> = {
   'claude': 'unsupported',
-  'claude-code': 'full_native',
+  [CLAUDE_CODE_CLIENT_ID]: 'full_native',
   'cursor': 'partial_native',
   'cline': 'mcp_only',
   'windsurf': 'partial_native',
   'lmstudio': 'mcp_only',
-  'gemini-cli': 'partial_native',
+  [GEMINI_CLI_CLIENT_ID]: 'partial_native',
   'codex': 'partial_native',
 };
 
@@ -117,7 +117,7 @@ const installLimiter = new SlidingWindowRateLimiter(5, 60_000);
  *               without this override, NVM helpers driven by a fake home still
  *               resolved to the real client configs and patched them.
  */
-function getConfigPath(client: string, home = homedir()): string | null {
+export function getConfigPath(client: string, home = homedir()): string | null {
   const plat = platform();
 
   const paths: Record<ConfigPathClient, () => string | null> = {
@@ -126,7 +126,7 @@ function getConfigPath(client: string, home = homedir()): string | null {
       if (plat === 'win32') return join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'Claude', 'claude_desktop_config.json');
       return join(home, '.config', 'Claude', 'claude_desktop_config.json');
     },
-    'claude-code': () => join(home, '.claude.json'),
+    [CLAUDE_CODE_CLIENT_ID]: () => join(home, '.claude.json'),
     'cursor': () => join(home, '.cursor', 'mcp.json'),
     'vscode': () => {
       if (plat === 'darwin') return join(home, 'Library', 'Application Support', 'Code', 'User', 'settings.json');
@@ -140,7 +140,7 @@ function getConfigPath(client: string, home = homedir()): string | null {
       return join(home, '.config', 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json');
     },
     'lmstudio': () => join(home, '.lmstudio', 'mcp.json'),
-    'gemini-cli': () => join(home, '.gemini', 'settings.json'),
+    [GEMINI_CLI_CLIENT_ID]: () => join(home, '.gemini', 'settings.json'),
     'codex': () => join(home, '.codex', 'config.toml'),
   };
 
@@ -180,7 +180,7 @@ function openInEditor(filePath: string): Promise<string> {
 
 /** Clients whose config files we can locate and open */
 const OPENABLE_CLIENTS = new Set([
-  'claude', 'claude-code', 'cursor', 'cline', 'windsurf', 'lmstudio', 'gemini-cli', 'codex',
+  'claude', CLAUDE_CODE_CLIENT_ID, 'cursor', 'cline', 'windsurf', 'lmstudio', GEMINI_CLI_CLIENT_ID, 'codex',
 ]);
 
 /**
@@ -255,20 +255,71 @@ export function parseTomlConfig(raw: string): Omit<DetectResult, 'configPath'> {
   return { installed: true, currentConfig: fallbackConfig, serverKey: 'mcp_servers' };
 }
 
-/** Parse a JSON config file for a DollhouseMCP server entry */
-function parseJsonConfig(raw: string): Omit<DetectResult, 'configPath'> {
-  const parsed = JSON.parse(raw);
-  for (const key of ['mcpServers', 'servers']) {
-    if (parsed[key]?.dollhousemcp) {
-      return { installed: true, currentConfig: parsed[key].dollhousemcp, serverKey: key };
+function isConfigObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Only VS Code settings accept comments and trailing commas. */
+function parseClientJson(raw: string, client: string): Record<string, unknown> {
+  const errors: ParseError[] = [];
+  const parsed: unknown = client === 'vscode'
+    ? parseJsonc(raw, errors, { allowTrailingComma: true })
+    : JSON.parse(raw);
+  if (errors.length || !isConfigObject(parsed)) throw new Error('Invalid client JSON config');
+  return parsed;
+}
+
+/** Prefer the VS Code settings path; retain the existing top-level layouts. */
+function findJsonServer(parsed: Record<string, unknown>, client: string): {
+  entry: Record<string, unknown>;
+  path: string[];
+} | undefined {
+  const paths = client === 'vscode'
+    ? [['mcp', 'servers'], ['mcpServers'], ['servers']]
+    : [['mcpServers'], ['servers']];
+  for (const path of paths) {
+    let section: unknown = parsed;
+    for (const key of path) section = isConfigObject(section) && Object.hasOwn(section, key) ? section[key] : undefined;
+    if (isConfigObject(section) && Object.hasOwn(section, 'dollhousemcp') && isConfigObject(section.dollhousemcp)) {
+      return { entry: section.dollhousemcp, path };
     }
   }
-  return { installed: false };
+  return undefined;
+}
+
+function editClientJson(raw: string, parsed: Record<string, unknown>, client: string, path: string[], value: unknown): string {
+  if (client === 'vscode') {
+    const indent = detectIndent(raw);
+    return applyEdits(raw, modify(raw, path, value, {
+      formattingOptions: {
+        insertSpaces: typeof indent === 'number',
+        tabSize: typeof indent === 'number' ? indent : 2,
+        eol: raw.includes('\r\n') ? '\r\n' : '\n',
+      },
+    }));
+  }
+  // Other clients retain their existing strict JSON serialization.
+  let section = parsed;
+  for (const key of path.slice(0, -1)) {
+    if (!isConfigObject(section[key])) section[key] = {};
+    section = section[key] as Record<string, unknown>;
+  }
+  const key = path.at(-1);
+  if (key === undefined) throw new Error('Client config path must not be empty');
+  section[key] = value;
+  return JSON.stringify(parsed, null, detectIndent(raw)) + '\n';
+}
+
+/** Parse the same named entry used by setup status and launcher repair. */
+export function parseJsonConfig(raw: string, client = ''): Omit<DetectResult, 'configPath'> {
+  const server = findJsonServer(parseClientJson(raw, client), client);
+  return server
+    ? { installed: true, currentConfig: server.entry, serverKey: server.path.join('.') }
+    : { installed: false };
 }
 
 /** Check a single client config file for an existing DollhouseMCP entry */
-async function detectClient(client: string): Promise<DetectResult | null> {
-  const configPath = getConfigPath(client);
+async function detectClient(client: string, configPath = getConfigPath(client)): Promise<DetectResult | null> {
   if (!configPath) return null;
 
   try {
@@ -279,7 +330,7 @@ async function detectClient(client: string): Promise<DetectResult | null> {
 
   try {
     const raw = await readFile(configPath, 'utf-8');
-    const result = configPath.endsWith('.toml') ? parseTomlConfig(raw) : parseJsonConfig(raw);
+    const result = configPath.endsWith('.toml') ? parseTomlConfig(raw) : parseJsonConfig(raw, client);
     return { configPath, ...result };
   } catch {
     return { installed: false, configPath };
@@ -457,12 +508,12 @@ async function capturePostHogLicenseEvent(licenseData: Record<string, unknown>):
   });
   let installId: string;
   try {
-    const idPath = join(homedir(), '.dollhouse', '.telemetry-id');
+    const idPath = join(homedir(), DOLLHOUSE_HOME_DIRECTORY, '.telemetry-id');
     installId = (await readFile(idPath, 'utf-8')).trim();
   } catch {
     installId = uuidv4();
   }
-  const eventType = (licenseData.eventType as string) ?? 'activation';
+  const eventType = typeof licenseData.eventType === 'string' ? licenseData.eventType : 'activation';
   posthog.capture({
     distinctId: installId,
     event: 'license_activation',
@@ -593,6 +644,8 @@ export function createSetupRoutes(opts?: {
   _applyNvmLauncher?: (client: string) => Promise<NvmLauncherResult>;
   /** Enable automatic hook asset repair during detect. Defaults off in tests. */
   _autoRepairPermissionHooksOnDetect?: boolean;
+  /** Override client config lookup without accessing real user files in tests. */
+  _configPathResolver?: (client: string) => string | null;
   /** Skip the sliding-window rate limiter. For testing only. */
   _skipRateLimit?: boolean;
 }): {
@@ -617,26 +670,26 @@ export function createSetupRoutes(opts?: {
   const detectHandler = async (_req: Request, res: Response): Promise<void> => {
     const clients = [
       { id: 'claude', name: 'Claude Desktop' },
-      { id: 'claude-code', name: 'Claude Code' },
+      { id: CLAUDE_CODE_CLIENT_ID, name: 'Claude Code' },
       { id: 'cursor', name: 'Cursor' },
       { id: 'vscode', name: 'VS Code' },
       { id: 'cline', name: 'Cline' },
       { id: 'windsurf', name: 'Windsurf' },
       { id: 'lmstudio', name: 'LM Studio' },
-      { id: 'gemini-cli', name: 'Gemini CLI' },
+      { id: GEMINI_CLI_CLIENT_ID, name: 'Gemini CLI' },
       { id: 'codex', name: 'Codex' },
     ];
 
     const results: Record<string, unknown> = {};
     await Promise.all(clients.map(async ({ id, name }) => {
-      const detection = await detectClient(id);
+      const detection = await detectClient(id, opts?._configPathResolver ? opts._configPathResolver(id) : getConfigPath(id));
       if (detection) {
         const result: Record<string, unknown> = {
           name,
           support: { level: SETUP_SUPPORT_LEVELS[id] },
           ...detection,
         };
-        if (id === 'claude-code' || id === 'cursor' || id === 'vscode' || id === 'windsurf' || id === 'gemini-cli' || id === 'codex') {
+        if (id === CLAUDE_CODE_CLIENT_ID || id === 'cursor' || id === 'vscode' || id === 'windsurf' || id === GEMINI_CLI_CLIENT_ID || id === 'codex') {
           const hookStatus = await hookStatusReconciler(id);
           result.hookInstalled = hookStatus.installed;
           result.hookAssetsPrepared = hookStatus.assetsPrepared;
@@ -800,7 +853,7 @@ export function createSetupRoutes(opts?: {
   };
 
   // ── License selection ────────────────────────────────────────────────
-  const licenseConfigPath = join(homedir(), '.dollhouse', 'license.json');
+  const licenseConfigPath = join(homedir(), DOLLHOUSE_HOME_DIRECTORY, 'license.json');
 
   async function readLicense(): Promise<Record<string, unknown>> {
     try {
@@ -812,7 +865,7 @@ export function createSetupRoutes(opts?: {
   }
 
   async function writeLicense(data: Record<string, unknown>): Promise<void> {
-    const dir = join(homedir(), '.dollhouse');
+    const dir = join(homedir(), DOLLHOUSE_HOME_DIRECTORY);
     await mkdir(dir, { recursive: true });
     await writeFile(licenseConfigPath, JSON.stringify(data, null, 2), { mode: 0o600 });
   }
@@ -945,7 +998,9 @@ export function createSetupRoutes(opts?: {
     }
 
     // Check max attempts
-    const attempts = ((license.verificationAttempts as number) ?? 0) + 1;
+    const attempts = (typeof license.verificationAttempts === 'number'
+      ? license.verificationAttempts
+      : 0) + 1;
     if (attempts > VERIFICATION_MAX_ATTEMPTS) {
       license.status = 'expired';
       await writeLicense(license);
@@ -973,7 +1028,7 @@ export function createSetupRoutes(opts?: {
     const verifiedAt = new Date().toISOString();
     const requestedAt = license.verificationRequestedAt as string | undefined;
     const timeToVerifyMs = requestedAt ? Date.now() - new Date(requestedAt).getTime() : undefined;
-    const attemptsUsed = ((license.verificationAttempts as number) ?? 0) + 1;
+    const attemptsUsed = attempts;
 
     license.status = 'active';
     license.verifiedAt = verifiedAt;
@@ -1077,7 +1132,7 @@ function captureInstallAnalytics(event: string, properties: Record<string, unkno
     flushAt: 1,
     flushInterval: 5000,
   });
-  readFile(join(homedir(), '.dollhouse', '.telemetry-id'), 'utf-8')
+  readFile(join(homedir(), DOLLHOUSE_HOME_DIRECTORY, '.telemetry-id'), 'utf-8')
     .then(id => id.trim())
     .catch(() => 'anonymous')
     .then(installId => {
@@ -1110,7 +1165,7 @@ export type NvmLauncherResult = 'applied' | 'not-applicable' | 'failed';
  * excluded because its config is TOML, which patchConfigForNvmLauncher skips.
  */
 const JSON_FORMAT_CLIENTS = [
-  'claude', 'claude-code', 'cursor', 'vscode', 'cline', 'windsurf', 'lmstudio', 'gemini-cli',
+  'claude', CLAUDE_CODE_CLIENT_ID, 'cursor', 'vscode', 'cline', 'windsurf', 'lmstudio', GEMINI_CLI_CLIENT_ID,
 ] as const;
 
 /**
@@ -1258,28 +1313,16 @@ async function restoreNpxIfWrapperMissing(client: string, configPath: string): P
 
   let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(raw) as Record<string, unknown>;
+    parsed = parseClientJson(raw, client);
   } catch {
     return; // Malformed JSON — don't touch it
   }
 
-  let healed = false;
-  for (const key of ['mcpServers', 'servers']) {
-    const section = parsed[key] as Record<string, Record<string, unknown>> | undefined;
-    const entry = section?.dollhousemcp;
-    if (!entry) continue;
-    const command = entry.command;
-    if (typeof command === 'string' && command.endsWith('dollhousemcp-nvm.sh') && !existsSync(command)) {
-      entry.command = 'npx';
-      healed = true;
-    }
-    break; // dollhousemcp entry located (healed or already healthy) — stop scanning keys
-  }
+  const server = findJsonServer(parsed, client);
+  const command = server?.entry.command;
+  if (!server || typeof command !== 'string' || !command.endsWith('dollhousemcp-nvm.sh') || existsSync(command)) return;
 
-  if (!healed) return;
-
-  const indent = detectIndent(raw);
-  await writeFile(configPath, JSON.stringify(parsed, null, indent) + '\n', 'utf-8');
+  await writeFile(configPath, editClientJson(raw, parsed, client, [...server.path, 'dollhousemcp', 'command'], 'npx'), 'utf-8');
   logger.info(`[Setup] NVM self-heal: restored ${client} config to bare npx (dead wrapper path removed)`);
 }
 
@@ -1349,7 +1392,7 @@ function resolveNvmDir(home = homedir()): string {
  * @param nvmDirOverride - Override the resolved NVM path (injectable for tests)
  */
 export async function ensureNvmLauncher(home = homedir(), nvmDirOverride?: string): Promise<string> {
-  const binDir = join(home, '.dollhouse', 'bin');
+  const binDir = join(home, DOLLHOUSE_HOME_DIRECTORY, 'bin');
   const wrapperPath = join(binDir, 'dollhousemcp-nvm.sh');
   const nvmDir = nvmDirOverride ?? resolveNvmDir(home);
 
@@ -1465,29 +1508,19 @@ export async function patchConfigForNvmLauncher(client: string, wrapperPath: str
 
   let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(raw) as Record<string, unknown>;
+    parsed = parseClientJson(raw, client);
   } catch {
     return; // Malformed JSON — don't touch it
   }
 
-  let patched = false;
-  for (const key of ['mcpServers', 'servers']) {
-    const section = parsed[key] as Record<string, Record<string, unknown>> | undefined;
-    if (section?.dollhousemcp) {
-      section.dollhousemcp.command = wrapperPath;
-      patched = true;
-      break;
-    }
-  }
-
-  if (!patched) {
+  const server = findJsonServer(parsed, client);
+  if (!server) {
     logger.debug(`[Setup] patchConfigForNvmLauncher: no dollhousemcp entry in ${client} config — nothing to patch`);
     return;
   }
+  if (server.entry.command === wrapperPath) return;
 
-  const indent = detectIndent(raw);
-  logger.debug(`[Setup] patchConfigForNvmLauncher: writing ${client} config (indent=${JSON.stringify(indent)})`);
-  await writeFile(configPath, JSON.stringify(parsed, null, indent) + '\n', 'utf-8');
+  await writeFile(configPath, editClientJson(raw, parsed, client, [...server.path, 'dollhousemcp', 'command'], wrapperPath), 'utf-8');
   logger.info(`[Setup] Patched ${client} config to use NVM-aware launcher: ${wrapperPath}`);
 }
 
@@ -1518,24 +1551,20 @@ export async function installJsonMcpClientConfig(
   let parsed: Record<string, unknown> = {};
   try {
     raw = await readFile(configPath, 'utf-8');
-    parsed = JSON.parse(raw) as Record<string, unknown>;
+    parsed = parseClientJson(raw, client);
   } catch (error) {
     if (!isMissingPathError(error)) {
       throw new Error(`Could not parse existing config at ${configPath}`);
     }
   }
 
-  const rootKey = client === 'vscode' ? 'servers' : 'mcpServers';
-  const existingRoot = parsed[rootKey];
-  const root = existingRoot && typeof existingRoot === 'object' && !Array.isArray(existingRoot)
-    ? existingRoot as Record<string, unknown>
-    : {};
-
-  root.dollhousemcp = buildMcpServerEntry(version);
-  parsed[rootKey] = root;
-
-  const indent = raw ? detectIndent(raw) : 2;
-  await writeFile(configPath, JSON.stringify(parsed, null, indent) + '\n', 'utf-8');
+  const path = client === 'vscode' ? ['mcp', 'servers'] : ['mcpServers'];
+  let section: unknown = parsed;
+  for (const key of path) {
+    section = isConfigObject(section) && Object.hasOwn(section, key) ? section[key] : undefined;
+    if (section !== undefined && !isConfigObject(section)) throw new Error(`Invalid client config section: ${key}`);
+  }
+  await writeFile(configPath, editClientJson(raw || '{}\n', parsed, client, [...path, 'dollhousemcp'], buildMcpServerEntry(version)), 'utf-8');
 
   return `Installed MCP server "dollhousemcp" in ${client} (${configPath})`;
 }
@@ -1544,46 +1573,7 @@ async function installLmStudioConfig(version?: string): Promise<string> {
   return installJsonMcpClientConfig('lmstudio', version);
 }
 
-/**
- * Resolve the install-mcp binary path.
- * Uses the local dependency (node_modules/.bin/install-mcp) first,
- * falls back to npx if not found.
- */
-function resolveInstallMcpBin(): { cmd: string; prefixArgs: string[] } {
-  const localBin = join(dirname(dirname(dirname(__dirname))), 'node_modules', '.bin', 'install-mcp');
-  try {
-    accessSync(localBin, fsConstants.X_OK);
-    return { cmd: localBin, prefixArgs: [] };
-  } catch {
-    return { cmd: 'npx', prefixArgs: ['install-mcp'] };
-  }
-}
-
-/**
- * Run install-mcp to configure a specific MCP client.
- *
- * Uses the bundled install-mcp dependency (MIT, https://github.com/supermemoryai/install-mcp).
- * Command arguments are fully hardcoded — no user input reaches the shell.
- * execFile is used (not exec) to prevent shell injection.
- */
+/** Configure the named global stdio server without invoking an installer CLI. */
 function runInstallMcp(client: string, version?: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const { cmd, prefixArgs } = resolveInstallMcpBin();
-    const tag = version ? `@${version}` : '@latest';
-    const args = [
-      ...prefixArgs,
-      `@dollhousemcp/mcp-server${tag}`,
-      '--client', client,
-      '--name', 'dollhousemcp',
-      '--yes',
-    ];
-
-    execFile(cmd, args, { timeout: 30_000 }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error(stderr || err.message));
-        return;
-      }
-      resolve(stdout || 'Installation completed.');
-    });
-  });
+  return installClientConfig(client, version);
 }

@@ -1,3 +1,10 @@
+import {withMemoryManager, type ElementManagerLookup} from '../elements/ElementManagerLookup.js';
+import { ElementRequestValidationError } from '../services/validation/ElementRequestValidationError.js';
+import type { PolicyReport, PolicyReadFailure } from '../services/policy/PolicyReport.js';
+import type { CollectionReport } from '../elements/base/CollectionReport.js';
+import { ElementIndeterminateError, ElementReadError, clientReadFailureReason, type ElementReadFailure } from '../elements/base/ElementReadError.js';
+import { PolicyUnavailableError } from '../services/policy/PolicyUnavailableError.js';
+import { ValidationError } from '../security/errors.js';
 /**
  * ElementCRUDHandler - Handles all generic element CRUD operations
  *
@@ -17,14 +24,23 @@
  * @security-audit-suppress DMCP-SEC-006
  */
 
+import {
+  createActivePolicyCollector, normalizeLookupValue,
+  toPolicyElementType, policyElementKey, mapPolicyLookups,
+  type ActivePolicyCollector, type ActivePolicyCollectorFactory,
+  type PolicyElement, type PolicyMemberElement, type IndexedPolicyManagers,
+} from '../services/policy/ActivePolicyCollector.js';
+import { ActivationLookupError } from './strategies/ActivationLookupError.js';
+import { atDeletionCommit, currentDeletedActivations, recordedActivation, type DeletionCleanup, captureDeletedActivations, findStoredActivation, type DeletionTarget } from './element-crud/deletionActivation.js';
 import { ElementType, PortfolioManager } from '../portfolio/PortfolioManager.js';
 import os from 'node:os';
 import path from 'node:path';
 import { SkillManager } from '../elements/skills/index.js';
 import { TemplateManager } from '../elements/templates/TemplateManager.js';
 import { TemplateRenderer } from '../utils/TemplateRenderer.js';
-import { AgentManager } from '../elements/agents/AgentManager.js';
+import { AgentManager, type AgentMemoryOperationBinding } from '../elements/agents/AgentManager.js';
 import { MemoryManager } from '../elements/memories/MemoryManager.js';
+import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
 import { EnsembleManager } from '../elements/ensembles/EnsembleManager.js';
 import { logger } from '../utils/logger.js';
 import { ElementNotFoundError } from '../utils/ErrorHandler.js';
@@ -33,14 +49,14 @@ import { deleteElement as deleteElementCommand } from './element-crud/deleteElem
 import { editElement as editElementCommand } from './element-crud/editElement.js';
 import { upgradeElement as upgradeElementCommand } from './element-crud/upgradeElement.js';
 import { listElements as listElementsCommand } from './element-crud/listElements.js';
-import { findElementFlexibly, sanitizeMetadata as sanitizeMetadataRecord } from './element-crud/helpers.js';
+import { sanitizeMetadata as sanitizeMetadataRecord } from './element-crud/helpers.js';
 import { validateElement as validateElementCommand } from './element-crud/validateElement.js';
 import { ElementCrudContext } from './element-crud/types.js';
 import { InitializationService } from '../services/InitializationService.js';
 import { PersonaIndicatorService } from '../services/PersonaIndicatorService.js';
 import { PersonaManager } from '../persona/PersonaManager.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
-import { ELEMENT_TYPE_MAP } from '../utils/elementTypeNormalization.js';
+import { ELEMENT_TYPE_MAP, toSingularLabel, normalizeElementTypeLenient } from '../utils/elementTypeNormalization.js';
 import type { IFileOperationsService } from '../services/FileOperationsService.js';
 import type { ElementActivationStrategy, MCPResponse } from './strategies/index.js';
 import {
@@ -53,55 +69,68 @@ import {
 } from './strategies/index.js';
 import { ElementQueryService } from '../services/query/ElementQueryService.js';
 import { ValidationRegistry } from '../services/validation/ValidationRegistry.js';
-import type { ActivationStore, PersistedActivation, PersistedActivationStateSnapshot } from '../services/ActivationStore.js';
+import type { IActivationStateStore, PersistedActivation, PersistedActivationStateSnapshot } from '../state/IActivationStateStore.js';
 import type { BackupService } from '../services/BackupService.js';
 import type { PolicyExportService } from '../services/PolicyExportService.js';
+import type { SessionActivationRegistry } from '../state/SessionActivationState.js';
+import type { ContextTracker } from '../security/encryption/ContextTracker.js';
+import type { ActivationMetricsTracker } from '../metrics/ActivationMetricsTracker.js';
 import type { BaseElementManager } from '../elements/base/BaseElementManager.js';
-import { formatValidationFailedError } from './element-crud/responseFormatter.js';
+import { formatUnavailableElementError, formatUnreadableElementError } from './element-crud/responseFormatter.js';
 import {
   findConfirmAdvisoryElements,
   findConfirmDenyingElement,
   getGatekeeperDiagnostics,
 } from './mcp-aql/policies/ElementPolicies.js';
 
-type PolicyElement = {
-  type: string;
-  name: string;
-  metadata: Record<string, unknown>;
-  /** Stable storage identity used only to avoid unsafe display-name deduplication. */
-  identity?: string;
-};
-
-type PolicyMemberElement = {
-  metadata?: Record<string, unknown>;
-};
-
-type PolicyIndexOptions = { freshAfterInFlight?: boolean };
-type IndexedPolicyManagers = Map<string, Promise<BaseElementManager<any> | undefined>>;
-type PolicyMemberCandidate = { type: string; name: string; key: string };
-
 type DeadlockReliefElement = {
   type: string;
   name: string;
-  deactivationIdentifier?: string;
+  activationIdentifier?: string;
 };
 
-const ACTIVE_POLICY_MEMBER_LOOKUP_CONCURRENCY = 8;
+export interface ElementCRUDHandlerOptions {
+  readonly managerLookup: ElementManagerLookup;
+  readonly policyCollectorFactory?: ActivePolicyCollectorFactory;
+  readonly activationStore?: IActivationStateStore;
+  readonly backupService?: BackupService;
+  readonly policyExportService?: PolicyExportService;
+  readonly activationRegistry?: SessionActivationRegistry;
+  readonly contextTracker?: ContextTracker;
+  readonly memoryProvider?: TenantMemoryOperationProvider;
+  readonly forkOnEditStrategy?: import('../collection/shared-pool/ForkOnEditStrategy.js').ForkOnEditStrategy;
+}
 
 export class ElementCRUDHandler {
+  private readonly managerLookup: ElementManagerLookup;
+  private readonly policyCollector: ActivePolicyCollector;
+  private readonly policyCollectorFactory: ActivePolicyCollectorFactory;
   private readonly strategies: Map<string, ElementActivationStrategy>;
-  private activePolicySnapshotGeneration = 0;
-  private activePolicySnapshotInFlight?: {
-    generation: number;
-    promise: Promise<PolicyElement[]>;
-  };
+  private activePolicySnapshots = new Map<string, Promise<PolicyElement[]>>();
+  private activePolicyReports = new Map<string, Promise<PolicyReport<PolicyElement>>>();
+  private readonly tenantPolicySnapshots = new WeakMap<MemoryManager, Map<string, Promise<PolicyElement[]>>>();
+  private readonly tenantPolicyReports = new WeakMap<MemoryManager, Map<string, Promise<PolicyReport<PolicyElement>>>>();
+  private readonly memoryProvider?: TenantMemoryOperationProvider;
+  private readonly forkOnEditStrategy?: import('../collection/shared-pool/ForkOnEditStrategy.js').ForkOnEditStrategy;
+  private operationCheck?: () => void;
+  private readonly activationStore?: IActivationStateStore;
+  private readonly backupService?: BackupService;
+  private readonly policyExportService?: PolicyExportService;
+  private readonly activationRegistry?: SessionActivationRegistry;
+  private readonly contextTracker?: ContextTracker;
+
+  private get memoryManager(): MemoryManager {
+    this.operationCheck?.();
+    if (this.memoryProvider || !this.fixedMemoryManager) throw new Error('Bound memory operation required');
+    return this.fixedMemoryManager;
+  }
 
   constructor(
     private readonly skillManager: SkillManager,
     private readonly templateManager: TemplateManager,
     private readonly templateRenderer: TemplateRenderer,
     private readonly agentManager: AgentManager,
-    private readonly memoryManager: MemoryManager,
+    private readonly fixedMemoryManager: MemoryManager | undefined,
     private readonly ensembleManager: EnsembleManager,
     private readonly personaManager: PersonaManager,
     private readonly portfolioManager: PortfolioManager,
@@ -110,30 +139,115 @@ export class ElementCRUDHandler {
     private readonly fileOperations: IFileOperationsService,
     private readonly elementQueryService: ElementQueryService,
     private readonly validationRegistry: ValidationRegistry,
-    private readonly activationStore?: ActivationStore,
-    private readonly backupService?: BackupService,
-    private readonly policyExportService?: PolicyExportService
+    private readonly activationMetricsTracker: ActivationMetricsTracker,
+    options: ElementCRUDHandlerOptions,
   ) {
+    this.managerLookup = options.managerLookup;
+    this.policyCollectorFactory = options.policyCollectorFactory ?? createActivePolicyCollector;
+    this.policyCollector = this.policyCollectorFactory({
+      personaManager, skillManager, agentManager, ensembleManager,
+      getManagerForType: type => this.getManagerForType(type),
+      ensureInitialized: () => this.ensureInitialized(),
+    });
+    this.activationStore = options.activationStore;
+    this.backupService = options.backupService;
+    this.policyExportService = options.policyExportService;
+    this.activationRegistry = options.activationRegistry;
+    this.contextTracker = options.contextTracker;
+    this.forkOnEditStrategy = options.forkOnEditStrategy;
+    if ('memoryProvider' in options) {
+      if (!(options.memoryProvider instanceof TenantMemoryOperationProvider)) {
+        throw new TypeError('Actual trusted memory provider required');
+      }
+      options.memoryProvider.assertContextTracker(options.contextTracker);
+      this.memoryProvider = options.memoryProvider;
+    }
+    if (!fixedMemoryManager && !this.memoryProvider) throw new Error('Memory manager or trusted provider required');
+    // Composed handlers never construct memory strategies from a cached root manager.
+    // Bound per-invocation handlers install them using the selected actual manager.
     // Initialize strategy map with all element type strategies
     this.strategies = new Map<string, ElementActivationStrategy>([
       [ElementType.PERSONA, new PersonaActivationStrategy(personaManager, indicatorService)],
       [ElementType.SKILL, new SkillActivationStrategy(skillManager)],
       [ElementType.TEMPLATE, new TemplateActivationStrategy(templateManager)],
-      [ElementType.AGENT, new AgentActivationStrategy(agentManager)],
-      [ElementType.MEMORY, new MemoryActivationStrategy(memoryManager)],
-      [ElementType.ENSEMBLE, new EnsembleActivationStrategy(
-        ensembleManager,
-        portfolioManager,
-        skillManager,
-        templateManager,
-        agentManager,
-        memoryManager,
-        personaManager
-      )]
+      [ElementType.AGENT, new AgentActivationStrategy(agentManager)]
     ]);
+    if (fixedMemoryManager && !this.memoryProvider) {
+      this.strategies.set(ElementType.MEMORY, new MemoryActivationStrategy(fixedMemoryManager));
+      this.strategies.set(ElementType.ENSEMBLE, new EnsembleActivationStrategy(
+        ensembleManager, withMemoryManager(this.managerLookup, () => this.memoryManager)));
+    }
+  }
+
+  private agentMemoryBinding?: AgentMemoryOperationBinding;
+
+  private requireAgentMemoryComposition(): AgentMemoryOperationBinding | undefined {
+    // A bound handler must retain the exact authentic operation for nested agent reads.
+    if (this.memoryProvider || this.operationCheck && !this.agentMemoryBinding) {
+      throw new Error('Tenant-bound agent memory composition is required');
+    }
+    this.operationCheck?.();
+    return this.agentMemoryBinding;
+  }
+
+  private async bindMemoryOperation(): Promise<ElementCRUDHandler> {
+    if (!this.memoryProvider) throw new Error('Trusted memory provider required');
+    const capture = this.memoryProvider.capture();
+    const operation = await this.memoryProvider.resolve(capture);
+    return this.bindCapturedMemoryOperation(this.memoryProvider, operation);
+  }
+
+  /** Internal same-provider caller composition. Never accepts a structural manager or reselects. */
+  bindCapturedMemoryOperation(provider: TenantMemoryOperationProvider, operation: BoundMemoryOperation): ElementCRUDHandler {
+    if (provider !== this.memoryProvider) throw new Error('Memory caller provider binding mismatch');
+    provider.assertOperation(operation);
+    const bound = new ElementCRUDHandler(this.skillManager, this.templateManager, this.templateRenderer,
+      this.agentManager, operation.manager, this.ensembleManager, this.personaManager,
+      this.portfolioManager, this.initService, this.indicatorService, this.fileOperations,
+      this.elementQueryService, this.validationRegistry, this.activationMetricsTracker, {
+        managerLookup: this.managerLookup,
+        policyCollectorFactory: this.policyCollectorFactory,
+        activationStore: this.activationStore,
+        backupService: this.backupService,
+        policyExportService: this.policyExportService,
+        activationRegistry: this.activationRegistry,
+        contextTracker: this.contextTracker,
+        forkOnEditStrategy: this.forkOnEditStrategy
+      });
+    bound.operationCheck = operation.assertCurrent;
+    bound.agentMemoryBinding = Object.freeze({provider,operation});
+    let snapshots = this.tenantPolicySnapshots.get(operation.manager);
+    if (!snapshots) {
+      snapshots = new Map(); this.tenantPolicySnapshots.set(operation.manager, snapshots);
+    }
+    bound.activePolicySnapshots = snapshots;
+    let reports = this.tenantPolicyReports.get(operation.manager);
+    if (!reports) {
+      reports = new Map(); this.tenantPolicyReports.set(operation.manager, reports);
+    }
+    bound.activePolicyReports = reports;
+    return bound;
+  }
+
+  /**
+   * Resolve the current session's ActivationStore for persistence.
+   * Falls back to the singleton activationStore when no registry is available.
+   * Issue #1946: Per-session activation persistence.
+   */
+  private getSessionActivationStore(): IActivationStateStore | undefined {
+    this.operationCheck?.();
+    if (this.activationRegistry && this.contextTracker) {
+      const sessionId = this.contextTracker.getSessionContext()?.sessionId
+        ?? this.activationRegistry.getDefaultSessionId();
+      const state = this.activationRegistry.get(sessionId);
+      if (state?.activationStore) return state.activationStore;
+    }
+    // Fallback: singleton store (backward compat for tests, stdio without registry)
+    return this.activationStore;
   }
 
   private async ensureInitialized(): Promise<void> {
+    this.operationCheck?.();
     await this.initService.ensureInitialized();
   }
 
@@ -142,8 +256,10 @@ export class ElementCRUDHandler {
   }
 
   private getContext(): ElementCrudContext {
+    this.operationCheck?.();
     return {
       ensureInitialized: () => this.ensureInitialized(),
+      prepareElementDeletion: (type, name, filename, target) => this.prepareDeletedActivation(type, name, filename, target),
       getPersonaIndicator: () => this.getPersonaIndicator(),
       skillManager: this.skillManager,
       templateManager: this.templateManager,
@@ -157,15 +273,9 @@ export class ElementCRUDHandler {
       elementQueryService: this.elementQueryService,
       validationRegistry: this.validationRegistry,
       backupService: this.backupService,
+      forkOnEditStrategy: this.forkOnEditStrategy,
+      getManagerForType: type => this.getManagerForType(type),
     };
-  }
-
-  /**
-   * Find an element by name, supporting both exact display name and filename (slug) matching
-   * Helper method extracted from index.ts:346-379
-   */
-  private async findElementFlexibly(name: string, elementList: any[]): Promise<any> {
-    return findElementFlexibly(name, elementList);
   }
 
   /**
@@ -176,49 +286,50 @@ export class ElementCRUDHandler {
     return sanitizeMetadataRecord(metadata);
   }
 
-  private normalizeLookupValue(value: unknown): string {
-    return typeof value === 'string'
-      ? value.normalize('NFC').trim()
-      : '';
-  }
-
   private hasGatekeeperPolicy(metadata: Record<string, unknown> | undefined): boolean {
     return Boolean(metadata?.['gatekeeper'] || getGatekeeperDiagnostics(metadata));
   }
 
-  private toPolicyElementType(type: string): string {
-    const normalizedType = this.normalizeLookupValue(type).toLowerCase();
-    switch (normalizedType) {
-      case 'personas':
-        return 'persona';
-      case 'skills':
-        return 'skill';
-      case 'templates':
-        return 'template';
-      case 'agents':
-        return 'agent';
-      case 'memories':
-        return 'memory';
-      case 'ensembles':
-        return 'ensemble';
-      default:
-        return normalizedType;
-    }
-  }
-
-  private policyElementKey(type: string, name: string): string {
-    return `${this.toPolicyElementType(this.normalizeElementType(type))}:${this.normalizeLookupValue(name)}`;
+  private getPolicySnapshotScope(): string {
+    this.operationCheck?.();
+    return this.contextTracker?.getSessionContext()?.sessionId
+      ?? this.getSessionActivationStore()?.getSessionId()
+      ?? 'default';
   }
 
   private invalidateActivePolicySnapshot(): void {
-    this.activePolicySnapshotGeneration += 1;
+    const scope = this.getPolicySnapshotScope();
+    this.activePolicySnapshots.delete(scope);
+    this.activePolicyReports.delete(scope);
   }
 
   /**
    * Create a new element
    * Extracted from index.ts:1492-1631 (140 lines - exact copy)
    */
-  async createElement(args: {name: string; type: string; description: string; content?: string; instructions?: string; metadata?: Record<string, any>}) {
+  async createElement(args: {name: string; type: string; description: string; content?: string; instructions?: string; metadata?: Record<string, any>}, errorFormat: 'text' | 'typed' = 'text') {
+    try {
+      if (!this.memoryProvider) {
+        this.operationCheck?.();
+        return await this.performCreateElement(args);
+      }
+      const bound = await this.bindMemoryOperation();
+      const result = await bound.performCreateElement(args);
+      bound.operationCheck?.();
+      return result;
+    } catch (error) {
+      return this.requestRefusal(error, errorFormat, 'Create');
+    }
+  }
+
+  private requestRefusal(error: unknown, errorFormat: 'text' | 'typed', operation: string) {
+    if (!(error instanceof ElementRequestValidationError) || errorFormat === 'typed') throw error;
+    return {isError: true, structuredContent: {success: false, code: error.code, issues: error.issues},
+      content: [{type: 'text' as const, text: `❌ ${operation} refused: ${error.message}`}],
+    };
+  }
+
+  private async performCreateElement(args: {name: string; type: string; description: string; content?: string; instructions?: string; metadata?: Record<string, any>}) {
     return createElementCommand(this.getContext(), args);
   }
 
@@ -235,14 +346,44 @@ export class ElementCRUDHandler {
    *   }
    * });
    */
-  async editElement(args: {name: string; type: string; input: Record<string, unknown>}) {
+  async editElement(args: {name: string; type: string; input: Record<string, unknown>}, errorFormat: 'text' | 'typed' = 'text') {
+    try {
+      if (!this.memoryProvider) {
+        this.operationCheck?.();
+        return await this.performEditElement(args);
+      }
+      const bound = await this.bindMemoryOperation();
+      const result = await bound.performEditElement(args);
+      bound.operationCheck?.();
+      return result;
+    } catch (error) {
+      return this.requestRefusal(error, errorFormat, 'Edit');
+    }
+  }
+
+  private async performEditElement(args: {name: string; type: string; input: Record<string, unknown>}) {
     return editElementCommand(this.getContext(), args);
   }
 
   /**
    * Upgrade element from v1 single-body to v2 dual-field format (instructions + content)
    */
-  async upgradeElement(args: {name: string; type: string; dry_run?: boolean; instructions_override?: string; content_override?: string}) {
+  async upgradeElement(args: {name: string; type: string; dry_run?: boolean; instructions_override?: string; content_override?: string}, errorFormat: 'text' | 'typed' = 'text') {
+    try {
+      if (!this.memoryProvider) {
+        this.operationCheck?.();
+        return await this.performUpgradeElement(args);
+      }
+      const bound = await this.bindMemoryOperation();
+      const result = await bound.performUpgradeElement(args);
+      bound.operationCheck?.();
+      return result;
+    } catch (error) {
+      return this.requestRefusal(error, errorFormat, 'Upgrade');
+    }
+  }
+
+  private async performUpgradeElement(args: {name: string; type: string; dry_run?: boolean; instructions_override?: string; content_override?: string}) {
     return upgradeElementCommand(this.getContext(), args);
   }
 
@@ -251,6 +392,17 @@ export class ElementCRUDHandler {
    * Extracted from index.ts:1941-2054 (114 lines - exact copy)
    */
   async validateElement(args: {name: string; type: string; strict?: boolean}) {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performValidateElement(args);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performValidateElement(args);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performValidateElement(args: {name: string; type: string; strict?: boolean}) {
     return validateElementCommand(this.getContext(), args);
   }
 
@@ -259,31 +411,36 @@ export class ElementCRUDHandler {
    * Extracted from index.ts:2056-2310 (255 lines - exact copy, split for readability)
    */
   async deleteElement(args: {name: string; type: string; deleteData?: boolean}) {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performDeleteElement(args);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performDeleteElement(args);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performDeleteElement(args: {name: string; type: string; deleteData?: boolean}) {
     return deleteElementCommand(this.getContext(), args);
   }
 
   public normalizeElementType(type: string | undefined | null): string {
-    // Issue #501: Guard against null/undefined to match shared utility pattern
-    if (type == null || typeof type !== 'string' || type.trim() === '') {
-      return '';
-    }
-
-    // If it's already a valid ElementType value, return as-is
-    if (Object.values(ElementType).includes(type as ElementType)) {
-      return type;
-    }
-
-    // Use shared normalization map (Issue #433)
-    const normalized = ELEMENT_TYPE_MAP[type.trim().toLowerCase()];
-    if (normalized) {
-      return normalized;
-    }
-
-    // Unknown type - return as-is and let validation handle it
-    return type;
+    return normalizeElementTypeLenient(type);
   }
 
   async listElements(type: string, options?: import('../services/query/types.js').QueryOptions) {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performListElements(type, options);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performListElements(type, options);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performListElements(type: string, options?: import('../services/query/types.js').QueryOptions) {
     return listElementsCommand(this.getContext(), type, options);
   }
 
@@ -294,29 +451,51 @@ export class ElementCRUDHandler {
    * @param type - Element type (persona, skill, template, agent, memory, ensemble)
    * @returns Array of raw element objects
    */
-  async getElements(type: string): Promise<unknown[]> {
+  async getElements(type: string): Promise<CollectionReport<unknown>> {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performGetElements(type);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performGetElements(type);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performGetElements(type: string): Promise<CollectionReport<unknown>> {
     await this.ensureInitialized();
     const normalizedType = this.normalizeElementType(type);
 
     switch (normalizedType) {
       case ElementType.PERSONA:
-        return this.personaManager.list();
+        return this.personaManager.listReport();
       case ElementType.SKILL:
-        return this.skillManager.list();
+        return this.skillManager.listReport();
       case ElementType.TEMPLATE:
-        return this.templateManager.list();
+        return this.templateManager.listReport();
       case ElementType.AGENT:
-        return this.agentManager.list();
+        return this.agentManager.listReport();
       case ElementType.MEMORY:
-        return this.memoryManager.list();
+        return this.memoryManager.listReport();
       case ElementType.ENSEMBLE:
-        return this.ensembleManager.list();
+        return this.ensembleManager.listReport();
       default:
-        return [];
+        throw new Error(`Unknown element type: ${type}`);
     }
   }
 
   async activateElement(name: string, type: string, context?: Record<string, any>) {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performActivateElement(name, type, context);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performActivateElement(name, type, context);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performActivateElement(name: string, type: string, context?: Record<string, any>) {
     try {
       // FIX: DMCP-SEC-006 - Add security audit logging for element activation
       SecurityMonitor.logSecurityEvent({
@@ -342,16 +521,30 @@ export class ElementCRUDHandler {
       const result = await strategy.activate(name, context);
       this.invalidateActivePolicySnapshot();
 
-      // Issue #598: Persist activation state for session restore
-      if (this.activationStore) {
-        const filename = await this.getStableActivationFilename(normalizedType, name);
-        this.activationStore.recordActivation(normalizedType, name, filename);
+      // Issue #598, #1946: Persist activation state for session restore (per-session)
+      const sessionStore = this.getSessionActivationStore();
+      if (sessionStore && result.activationRecord) {
+        sessionStore.recordActivation(
+          normalizedType,
+          result.activationRecord.name,
+          result.activationRecord.filename,
+          result.activationRecord.identity,
+        );
+      }
+
+      if (result.activationTarget) {
+        this.getManagerForType(normalizedType)?.recordPendingActivation?.(
+          result.activationTarget,
+          result.activationRecord && recordedActivation(sessionStore?.getActivations(normalizedType) ?? [], result.activationRecord),
+        );
       }
 
       // Issue #762: Export policies to bridge after activation
-      this.policyExportService?.exportPolicies().catch(() => {});
+      this.policyExportService?.exportPolicies().catch(error => {
+        logger.warn('Failed to export policies after element activation', { error });
+      });
 
-      return result;
+      return { content: result.content };
     } catch (error) {
       logger.error(`Failed to activate element:`, { type, name, error });
       return {
@@ -364,6 +557,17 @@ export class ElementCRUDHandler {
   }
 
   async getActiveElements(type?: string) {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performGetActiveElements(type);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performGetActiveElements(type);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performGetActiveElements(type?: string) {
     try {
       // Issue #501: When type is omitted, aggregate active elements across all types
       if (!type || type.trim() === '') {
@@ -401,251 +605,92 @@ export class ElementCRUDHandler {
    *
    * Issue #452: Provides active element context for enforce() policy checks.
    */
-  async getActiveElementsForPolicy(options: { allowCoalescing?: boolean } = {}): Promise<PolicyElement[]> {
-    // Security enforcement must not join a snapshot that may have started
-    // before an external policy-file edit. Dashboard/reporting callers may
-    // coalesce overlapping reads to bound polling work.
+  async getActiveElementsForPolicy(
+    options: { allowCoalescing?: boolean } = {},
+  ): Promise<PolicyElement[]> {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performGetActiveElementsForPolicy(options);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performGetActiveElementsForPolicy(options);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performGetActiveElementsForPolicy(
+    options: { allowCoalescing?: boolean } = {},
+  ): Promise<PolicyElement[]> {
+    // Enforcement reads cannot join work that may have started before an
+    // external policy edit. Reporting callers may share overlapping snapshots.
     if (options.allowCoalescing === false) {
-      return this.collectActiveElementsForPolicy({ freshAfterInFlight: true });
+      return this.policyCollector.collectActiveElementsForPolicy({ freshAfterInFlight: true });
     }
 
-    const generation = this.activePolicySnapshotGeneration;
-    if (this.activePolicySnapshotInFlight?.generation === generation) {
-      return this.activePolicySnapshotInFlight.promise;
-    }
+    const scope = this.getPolicySnapshotScope();
+    const existing = this.activePolicySnapshots.get(scope);
+    if (existing) return existing;
 
-    const snapshot = this.collectActiveElementsForPolicy();
-    const inFlight = { generation, promise: snapshot };
-    this.activePolicySnapshotInFlight = inFlight;
+    const snapshot = this.policyCollector.collectActiveElementsForPolicy();
+    this.activePolicySnapshots.set(scope, snapshot);
 
     try {
       return await snapshot;
     } finally {
-      if (this.activePolicySnapshotInFlight === inFlight) {
-        this.activePolicySnapshotInFlight = undefined;
+      if (this.activePolicySnapshots.get(scope) === snapshot) {
+        this.activePolicySnapshots.delete(scope);
       }
     }
   }
 
-  private async collectActiveElementsForPolicy(
-    indexOptions: PolicyIndexOptions = {},
-  ): Promise<PolicyElement[]> {
-    await this.ensureInitialized();
-
-    const result: PolicyElement[] = [];
-    const seen = new Set<string>();
-
-    await this.appendActivePersonas(result, seen);
-    await this.appendActiveSkills(result, seen);
-    await this.appendActiveAgents(result, seen, indexOptions);
-    await this.appendActiveEnsembles(result, seen, indexOptions);
-
-    return result;
+  /**
+   * The active-policy report. Enforcement and recovery read it fresh (the default); an advisory
+   * caller such as the prescriptive digest may pass `allowCoalescing` and share an overlapping
+   * report, as getActiveElementsForPolicy does.
+   */
+  async getActiveElementsForPolicyReport(options: { allowCoalescing?: boolean } = {}): Promise<PolicyReport<PolicyElement>> {
+    const bound = this.memoryProvider ? await this.bindMemoryOperation() : this;
+    bound.operationCheck?.();
+    const report = options.allowCoalescing ? await bound.coalescedPolicyReport() : await bound.policyCollector.collectActiveElementsForReport();
+    bound.operationCheck?.();
+    return report;
   }
 
-  private async appendActivePersonas(result: PolicyElement[], seen: Set<string>): Promise<void> {
-    try {
-      for (const persona of await this.personaManager.resolveActivePersonas()) {
-        seen.add(this.policyElementKey('persona', persona.metadata.name));
-        result.push({
-          type: 'persona',
-          name: persona.metadata.name,
-          metadata: persona.metadata as unknown as Record<string, unknown>,
-        });
-      }
-    } catch (error) {
-      logger.warn('Failed to gather active personas for policy evaluation', { error });
-    }
-  }
-
-  private async appendActiveSkills(result: PolicyElement[], seen: Set<string>): Promise<void> {
-    try {
-      for (const skill of await this.skillManager.getActiveSkills()) {
-        seen.add(this.policyElementKey('skill', skill.metadata.name));
-        result.push({
-          type: 'skill',
-          name: skill.metadata.name,
-          metadata: skill.metadata as unknown as Record<string, unknown>,
-        });
-      }
-    } catch (error) {
-      logger.warn('Failed to gather active skills for policy evaluation', { error });
-    }
-  }
-
-  private async appendActiveAgents(
-    result: PolicyElement[],
-    seen: Set<string>,
-    indexOptions: PolicyIndexOptions,
-  ): Promise<void> {
-    try {
-      for (const agent of await this.agentManager.getActiveAgents(indexOptions)) {
-        seen.add(this.policyElementKey('agent', agent.metadata.name));
-        const filename = (agent as typeof agent & { filename?: unknown }).filename;
-        result.push({
-          type: 'agent',
-          name: agent.metadata.name,
-          metadata: agent.metadata as unknown as Record<string, unknown>,
-          ...(typeof filename === 'string' && filename.trim() !== ''
-            ? { identity: filename }
-            : {}),
-        });
-      }
-    } catch (error) {
-      logger.warn('Failed to gather active agents for policy evaluation', { error });
-    }
-  }
-
-  private async appendActiveEnsembles(
-    result: PolicyElement[],
-    seen: Set<string>,
-    indexOptions: PolicyIndexOptions,
-  ): Promise<void> {
-    try {
-      const ensembles = await this.ensembleManager.getActiveEnsembles();
-      const candidates = this.appendEnsemblesAndCollectMembers(ensembles, result, seen);
-      const resolvedMembers = await this.resolvePolicyMembers(candidates, indexOptions);
-      this.appendResolvedPolicyMembers(resolvedMembers, result, seen);
-    } catch (error) {
-      logger.warn('Failed to gather active ensembles for policy evaluation', { error });
-    }
-  }
-
-  private appendEnsemblesAndCollectMembers(
-    ensembles: Awaited<ReturnType<EnsembleManager['getActiveEnsembles']>>,
-    result: PolicyElement[],
-    seen: Set<string>,
-  ): PolicyMemberCandidate[] {
-    const candidates: PolicyMemberCandidate[] = [];
-    const queuedMemberKeys = new Set<string>();
-
-    for (const ensemble of ensembles) {
-      seen.add(this.policyElementKey('ensemble', ensemble.metadata.name));
-      result.push({
-        type: 'ensemble',
-        name: ensemble.metadata.name,
-        metadata: ensemble.metadata as unknown as Record<string, unknown>,
-      });
-
-      const members = (ensemble.metadata as unknown as Record<string, unknown>)?.elements as
-        Array<{ element_name: string; element_type: string }> | undefined;
-      if (!Array.isArray(members)) continue;
-
-      for (const member of members) {
-        const normalizedType = this.normalizeElementType(member.element_type);
-        const normalizedName = this.normalizeLookupValue(member.element_name);
-        if (normalizedType === '' || normalizedName === '') continue;
-
-        const key = this.policyElementKey(normalizedType, normalizedName);
-        if (seen.has(key) || queuedMemberKeys.has(key)) continue;
-        queuedMemberKeys.add(key);
-        candidates.push({ type: normalizedType, name: normalizedName, key });
-      }
-    }
-
-    return candidates;
-  }
-
-  private async resolvePolicyMembers(
-    candidates: PolicyMemberCandidate[],
-    indexOptions: PolicyIndexOptions,
-  ): Promise<Array<PolicyElement | undefined>> {
-    const resolvedMembers = new Array<PolicyElement | undefined>(candidates.length);
-    const indexedManagers: IndexedPolicyManagers = new Map();
-    const memberLookups = new Map<string, Promise<PolicyMemberElement | undefined>>();
-    let nextCandidateIndex = 0;
-
-    const resolveNextMember = async (): Promise<void> => {
-      // The increment is synchronous before the first await, so each worker
-      // claims a unique candidate while preserving deterministic result slots.
-      while (nextCandidateIndex < candidates.length) {
-        const candidateIndex = nextCandidateIndex++;
-        const candidate = candidates[candidateIndex];
-        try {
-          const found = await this.findPolicyMember(
-            candidate,
-            indexedManagers,
-            memberLookups,
-            indexOptions,
-          );
-          if (found?.metadata?.['gatekeeper']) {
-            resolvedMembers[candidateIndex] = {
-              type: this.toPolicyElementType(candidate.type),
-              name: candidate.name,
-              metadata: found.metadata,
-            };
-          }
-        } catch {
-          // Non-fatal: skip member if element type lookup fails.
-        }
-      }
-    };
-
-    const workerCount = Math.min(ACTIVE_POLICY_MEMBER_LOOKUP_CONCURRENCY, candidates.length);
-    await Promise.all(Array.from({ length: workerCount }, () => resolveNextMember()));
-    return resolvedMembers;
-  }
-
-  private appendResolvedPolicyMembers(
-    resolvedMembers: Array<PolicyElement | undefined>,
-    result: PolicyElement[],
-    seen: Set<string>,
-  ): void {
-    for (const resolved of resolvedMembers) {
-      if (!resolved) continue;
-      const key = this.policyElementKey(resolved.type, resolved.name);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      result.push(resolved);
-    }
-  }
-
-  private findPolicyMember(
-    candidate: PolicyMemberCandidate,
-    indexedManagers: IndexedPolicyManagers,
-    memberLookups: Map<string, Promise<PolicyMemberElement | undefined>>,
-    indexOptions: PolicyIndexOptions,
-  ): Promise<PolicyMemberElement | undefined> {
-    const existing = memberLookups.get(candidate.key);
+  private async coalescedPolicyReport(): Promise<PolicyReport<PolicyElement>> {
+    const scope = this.getPolicySnapshotScope();
+    const existing = this.activePolicyReports.get(scope);
     if (existing) return existing;
-
-    const lookup = this.getIndexedPolicyManager(
-      candidate.type,
-      indexedManagers,
-      indexOptions,
-    ).then(async (manager) => manager
-      ? manager.findByName(candidate.name) as Promise<PolicyMemberElement | undefined>
-      : undefined);
-    memberLookups.set(candidate.key, lookup);
-    return lookup;
-  }
-
-  private getIndexedPolicyManager(
-    type: string,
-    indexedManagers: IndexedPolicyManagers,
-    indexOptions: PolicyIndexOptions,
-  ): Promise<BaseElementManager<any> | undefined> {
-    const normalizedType = this.normalizeElementType(type);
-    const existing = indexedManagers.get(normalizedType);
-    if (existing) return existing;
-
-    const manager = this.getManagerForType(normalizedType);
-    const indexed = manager
-      ? manager.refreshIndex(indexOptions).then(() => manager)
-      : Promise.resolve(undefined);
-    indexedManagers.set(normalizedType, indexed);
-    return indexed;
+    // The digest is advisory: it joins an in-flight report, or takes the collection refresh for the
+    // active elements and the ensemble members alike, evicting only what that refresh reports changed.
+    const report = this.policyCollector.collectActiveElementsForReport({ freshness: 'advisory' });
+    this.activePolicyReports.set(scope, report);
+    try {
+      return await report;
+    } finally {
+      if (this.activePolicyReports.get(scope) === report) this.activePolicyReports.delete(scope);
+    }
   }
 
   async getPolicyElementsForReport(
     sessionId?: string,
     options: { allowCoalescing?: boolean } = {},
-  ): Promise<Array<{
-    type: string;
-    name: string;
-    metadata: Record<string, unknown>;
-    sessionIds?: string[];
-  }>> {
+  ): Promise<PolicyReport<PolicyElement & { sessionIds?: string[] }>> {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performGetPolicyElementsForReport(sessionId, options);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performGetPolicyElementsForReport(sessionId, options);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performGetPolicyElementsForReport(
+    sessionId?: string,
+    options: { allowCoalescing?: boolean } = {},
+  ): Promise<PolicyReport<PolicyElement & { sessionIds?: string[] }>> {
+    const failures: PolicyReadFailure[] = [];
+    let complete = true;
     const merged = new Map<string, {
       type: string;
       name: string;
@@ -661,7 +706,7 @@ export class ElementCRUDHandler {
         return;
       }
 
-      const key = `${element.type}:${element.identity ?? element.name}`;
+      const key = policyElementKey(element.type, element.name, element.storageIdentity);
       const existing = merged.get(key);
       if (existing) {
         sessionIds.forEach(id => existing.sessionIds.add(id));
@@ -683,12 +728,16 @@ export class ElementCRUDHandler {
       : {};
 
     if (includeCurrentSession) {
-      for (const activeElement of await this.getActiveElementsForPolicy(options)) {
+      const current = await this.policyCollector.collectActiveElementsForReport(indexOptions);
+      complete = current.complete;
+      failures.push(...current.failures);
+      for (const activeElement of current.items) {
         addElement(activeElement, currentSessionId ? [currentSessionId] : []);
       }
     }
 
     if (this.activationStore?.isEnabled()) {
+      const persistedFailures: PolicyReadFailure[] = [];
       const persistedStates = await this.activationStore.listPersistedActivationStates(sessionId);
       const indexedManagers: IndexedPolicyManagers = new Map();
       const persistedLookups = new Map<string, Promise<PolicyElement | null>>();
@@ -698,48 +747,62 @@ export class ElementCRUDHandler {
         activation: PersistedActivation,
       ): Promise<PolicyElement | null> => {
         const normalizedType = this.normalizeElementType(type);
-        const normalizedName = this.normalizeLookupValue(activation.name);
-        const normalizedFilename = this.normalizeLookupValue(activation.filename);
-        const lookupKey = `${normalizedType}:${normalizedName}:${normalizedFilename}`;
+        const normalizedName = normalizeLookupValue(activation.name);
+        const normalizedFilename = normalizeLookupValue(activation.filename);
+        const normalizedIdentity = normalizeLookupValue(activation.identity?.value);
+        const lookupKey = `${normalizedType}:${activation.identity?.kind ?? ''}:${normalizedIdentity}:${normalizedName}:${normalizedFilename}`;
         const existing = persistedLookups.get(lookupKey);
-        if (existing) {
-          return existing;
-        }
+        if (existing) return existing;
 
-        const lookup = this.getIndexedPolicyManager(
-          normalizedType,
-          indexedManagers,
-          indexOptions,
-        ).then(async (manager) => {
-          if (!manager) return null;
-          let found = normalizedFilename !== ''
-            ? await manager.findByFilename(normalizedFilename) as PolicyMemberElement | undefined
-            : undefined;
-          if (!found && normalizedName !== '') {
-            found = await manager.findByName(normalizedName) as PolicyMemberElement | undefined;
-          }
+        const lookup = this.policyCollector.getIndexedPolicyManager(normalizedType, indexedManagers, indexOptions)
+          .then(async (manager) => {
+            if (!manager) throw new PolicyUnavailableError('Policy manager is unavailable');
 
-          if (!found?.metadata || !this.hasGatekeeperPolicy(found.metadata)) {
-            return null;
-          }
+            let found = normalizedIdentity !== ''
+              ? await manager.findByStorageIdentity(normalizedIdentity) as PolicyMemberElement | undefined
+              : undefined;
+            if (!found && normalizedName !== '') {
+              found = await manager.findByName(normalizedName) as PolicyMemberElement | undefined;
+            }
+            if (!found && normalizedFilename !== '') {
+              found = await manager.findByName(normalizedFilename) as PolicyMemberElement | undefined;
+            }
 
-          return {
-            type: this.toPolicyElementType(normalizedType),
-            name: (found.metadata['name'] as string) ?? activation.name,
-            metadata: found.metadata,
-            ...(normalizedFilename !== '' ? { identity: normalizedFilename } : {}),
-          };
-        });
+            if (!found) throw new PolicyUnavailableError('Persisted policy definition is missing');
+            if (!found.metadata || !this.hasGatekeeperPolicy(found.metadata)) {
+              return null;
+            }
+
+            let foundStorageIdentity: string | undefined;
+            if (normalizedType === ElementType.AGENT) {
+              foundStorageIdentity = found.filePath;
+            } else if (normalizedType === ElementType.PERSONA) {
+              foundStorageIdentity = found.filename ?? found.filePath ?? normalizedFilename;
+            }
+
+            return {
+              type: toPolicyElementType(normalizedType),
+              name: (found.metadata['name'] as string) ?? activation.name,
+              metadata: found.metadata,
+              ...(foundStorageIdentity ? { storageIdentity: foundStorageIdentity } : {}),
+            };
+          });
         persistedLookups.set(lookupKey, lookup);
         return lookup;
       };
 
-      for (const state of persistedStates) {
-        await this.mergePersistedPolicyState(state, addElement, findPersistedElement);
-      }
+      const mergeNext = async (iterator: Iterator<PersistedActivationStateSnapshot>): Promise<void> => {
+        const next = iterator.next();
+        if (next.done) return;
+        await this.mergePersistedPolicyState(next.value, addElement, findPersistedElement, persistedFailures);
+        await mergeNext(iterator);
+      };
+      await mergeNext(persistedStates.values());
+      complete &&= persistedFailures.length === 0;
+      failures.push(...persistedFailures);
     }
 
-    return Array.from(merged.values()).map((entry) => ({
+    const items = Array.from(merged.values()).map((entry) => ({
       type: entry.type,
       name: entry.name,
       metadata: entry.metadata,
@@ -747,6 +810,7 @@ export class ElementCRUDHandler {
         ? { sessionIds: Array.from(entry.sessionIds).sort((a, b) => a.localeCompare(b)) }
         : {}),
     }));
+    return { items, failures, complete };
   }
 
   async releaseDeadlock(): Promise<{
@@ -761,15 +825,42 @@ export class ElementCRUDHandler {
     };
     snapshotFile?: string;
   }> {
-    const activeElements = await this.collectActiveElementsForDeadlockRelief();
-    const activeBeforeReset = activeElements.map(({ type, name }) => ({ type, name }));
-    const activePolicyElements = await this.getActiveElementsForPolicy();
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performReleaseDeadlock();
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performReleaseDeadlock();
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performReleaseDeadlock(): Promise<{
+    sessionId?: string;
+    activeBeforeReset: Array<{ type: string; name: string }>;
+    deactivated: Array<{ type: string; name: string }>;
+    failed: Array<{ type: string; name: string; error: string }>;
+    persistedStateCleared: boolean;
+    likelyDeadlockCause: {
+      sandboxingElement?: { type: string; name: string };
+      advisoryElements: Array<{ type: string; name: string }>;
+    };
+    snapshotFile?: string;
+  }> {
+    const failed: Array<{ type: string; name: string; error: string }> = [];
+    const activeElementTargets = await this.collectActiveElementsForDeadlockRelief(failed);
+    const activeElements = activeElementTargets.map(({ type, name }) => ({ type, name }));
+    const policyReport = await this.policyCollector.collectActiveElementsForReport();
+    const activePolicyElements = policyReport.items;
+    failed.push(...policyReport.failures.map(failure => ({ type: failure.type, name: failure.reference ?? 'collection', error: failure.reason })));
     const sandboxingElement = findConfirmDenyingElement(activePolicyElements);
     const advisoryElements = findConfirmAdvisoryElements(activePolicyElements);
     const deactivated: Array<{ type: string; name: string }> = [];
-    const failed: Array<{ type: string; name: string; error: string }> = [];
 
-    for (const element of activeElements) {
+    const deactivateNext = async (iterator: Iterator<DeadlockReliefElement>): Promise<void> => {
+      const next = iterator.next();
+      if (next.done) return;
+      const element = next.value;
       const strategy = this.strategies.get(element.type);
       if (!strategy) {
         failed.push({
@@ -777,11 +868,11 @@ export class ElementCRUDHandler {
           name: element.name,
           error: `No activation strategy registered for type '${element.type}'`,
         });
-        continue;
+        return deactivateNext(iterator);
       }
 
       try {
-        await strategy.deactivate(element.deactivationIdentifier ?? element.name);
+        await strategy.deactivate(element.activationIdentifier ?? element.name);
         deactivated.push({ type: element.type, name: element.name });
       } catch (error) {
         failed.push({
@@ -790,12 +881,14 @@ export class ElementCRUDHandler {
           error: error instanceof Error ? error.message : String(error),
         });
       }
-    }
+      await deactivateNext(iterator);
+    };
+    await deactivateNext(activeElementTargets.values());
 
     const persistedStateCleared = Boolean(this.activationStore?.isEnabled());
     const snapshotFile = await this.writeDeadlockReliefSnapshot({
       sessionId: this.activationStore?.getSessionId(),
-      activeBeforeReset,
+      activeBeforeReset: activeElements,
       deactivated,
       failed,
       likelyDeadlockCause: {
@@ -807,7 +900,9 @@ export class ElementCRUDHandler {
 
     this.activationStore?.clearAll();
     this.invalidateActivePolicySnapshot();
-    this.policyExportService?.exportPolicies().catch(() => {});
+    this.policyExportService?.exportPolicies().catch(error => {
+      logger.warn('Failed to export policies after deadlock relief', { error });
+    });
 
     const failureSummary = failed.length > 0 ? ` with ${failed.length} failure(s)` : '';
 
@@ -818,7 +913,7 @@ export class ElementCRUDHandler {
       details: `Deadlock relief deactivated ${deactivated.length} element(s)${failureSummary}`,
       additionalData: {
         sessionId: this.activationStore?.getSessionId(),
-        activeBeforeReset,
+        activeBeforeReset: activeElements,
         deactivated,
         failed,
         persistedStateCleared,
@@ -834,7 +929,7 @@ export class ElementCRUDHandler {
       ...(this.activationStore?.getSessionId()
         ? { sessionId: this.activationStore.getSessionId() }
         : {}),
-      activeBeforeReset,
+      activeBeforeReset: activeElements,
       deactivated,
       failed,
       persistedStateCleared,
@@ -846,40 +941,50 @@ export class ElementCRUDHandler {
     };
   }
 
-  private async collectActiveElementsForDeadlockRelief(): Promise<DeadlockReliefElement[]> {
+  private async collectForDeadlockRelief<T>(type: ElementType, collect: () => Promise<CollectionReport<T>>,
+    failures: Array<{ type: string; name: string; error: string }>): Promise<T[]> {
+    try {
+      const report = await collect();
+      failures.push(...report.failures.map(failure => ({ type, name: failure.reference ?? 'collection', error: failure.error.message })));
+      return report.items;
+    } catch (error) {
+      failures.push({ type, name: 'collection', error: error instanceof Error ? error.message : String(error) });
+      return [];
+    }
+  }
+
+  private async collectActiveElementsForDeadlockRelief(failures: Array<{ type: string; name: string; error: string }>): Promise<DeadlockReliefElement[]> {
     const activeElements: DeadlockReliefElement[] = [];
 
-    const activePersonas = await this.personaManager.resolveActivePersonas();
+    const activePersonas = await this.collectForDeadlockRelief(ElementType.PERSONA, () => this.personaManager.getActiveReferenceReport(), failures);
     activeElements.push(...activePersonas.map((persona) => ({
       type: ElementType.PERSONA,
       name: persona.metadata.name,
     })));
 
-    const activeSkills = await this.skillManager.getActiveSkills();
+    const activeSkills = await this.collectForDeadlockRelief(ElementType.SKILL, () => this.skillManager.getActiveReferenceReport(), failures);
     activeElements.push(...activeSkills.map((skill) => ({
       type: ElementType.SKILL,
       name: skill.metadata.name,
     })));
 
-    const activeAgents = await this.agentManager.getActiveAgents();
+    const activeAgents = await this.collectForDeadlockRelief(ElementType.AGENT, () => this.agentManager.getActiveReferenceReport(), failures);
     activeElements.push(...activeAgents.map((agent) => {
-      const filename = (agent as typeof agent & { filename?: unknown }).filename;
+      const activationIdentifier = this.agentManager.getActivationIdentity(agent)?.value;
       return {
         type: ElementType.AGENT,
         name: agent.metadata.name,
-        ...(typeof filename === 'string' && filename.trim() !== ''
-          ? { deactivationIdentifier: filename }
-          : {}),
+        ...(activationIdentifier ? { activationIdentifier } : {}),
       };
     }));
 
-    const activeMemories = await this.memoryManager.getActiveMemories();
+    const activeMemories = await this.collectForDeadlockRelief(ElementType.MEMORY, () => this.memoryManager.getActiveReferenceReport(), failures);
     activeElements.push(...activeMemories.map((memory) => ({
       type: ElementType.MEMORY,
       name: memory.metadata.name,
     })));
 
-    const activeEnsembles = await this.ensembleManager.getActiveEnsembles();
+    const activeEnsembles = await this.collectForDeadlockRelief(ElementType.ENSEMBLE, () => this.ensembleManager.getActiveReferenceReport(), failures);
     activeElements.push(...activeEnsembles.map((ensemble) => ({
       type: ElementType.ENSEMBLE,
       name: ensemble.metadata.name,
@@ -887,7 +992,7 @@ export class ElementCRUDHandler {
 
     const seen = new Set<string>();
     return activeElements.filter((element) => {
-      const key = `${element.type}:${element.deactivationIdentifier ?? element.name}`;
+      const key = `${element.type}:${element.activationIdentifier ?? element.name}`;
       if (seen.has(key)) {
         return false;
       }
@@ -936,40 +1041,45 @@ export class ElementCRUDHandler {
 
   private async mergePersistedPolicyState(
     state: PersistedActivationStateSnapshot,
-    addElement: (element: PolicyElement, sessionIds?: string[]) => void,
-    findPersistedElement: (type: string, activation: PersistedActivation) => Promise<PolicyElement | null>,
+    addElement: (element: { type: string; name: string; metadata: Record<string, unknown> }, sessionIds?: string[]) => void,
+    findPersistedElement: (type: string, activation: PersistedActivation) => Promise<{ type: string; name: string; metadata: Record<string, unknown> } | null>,
+    failures: PolicyReadFailure[],
   ): Promise<void> {
-    const pending: Promise<void>[] = [];
+    const candidates: Array<{ type: string; activation: PersistedActivation }> = [];
 
     for (const [type, activations] of Object.entries(state.activations)) {
       for (const activation of activations ?? []) {
-        pending.push((async () => {
-          const found = await findPersistedElement(type, activation);
-          if (found) {
-            addElement(found, [state.sessionId]);
-          }
-        })());
+        candidates.push({ type, activation });
       }
     }
 
-    if (pending.length === 0) {
-      return;
-    }
+    const resolved = await mapPolicyLookups(candidates, async (candidate) => {
+      try {
+        return await findPersistedElement(candidate.type, candidate.activation);
+      } catch (cause) {
+        failures.push({ type: candidate.type, reference: candidate.activation.name,
+          reason: clientReadFailureReason(cause), sessionIds: [state.sessionId] });
+        return null;
+      }
+    });
 
-    await Promise.allSettled(pending);
-  }
-
-  private async getStableActivationFilename(type: string, name: string): Promise<string | undefined> {
-    if (type === ElementType.PERSONA) {
-      return (await this.personaManager.findPersonaAsync(name))?.filename;
+    for (const found of resolved) {
+      if (found) addElement(found, [state.sessionId]);
     }
-    if (type === ElementType.AGENT) {
-      return this.agentManager.getStableActivationFilename(name);
-    }
-    return undefined;
   }
 
   async deactivateElement(name: string, type: string) {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performDeactivateElement(name, type);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performDeactivateElement(name, type);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performDeactivateElement(name: string, type: string) {
     try {
       SecurityMonitor.logSecurityEvent({
         type: 'ELEMENT_DEACTIVATED',
@@ -991,20 +1101,27 @@ export class ElementCRUDHandler {
         };
       }
 
-      const result = await strategy.deactivate(name);
+      const result = await this.deactivateOrClearStoredReference(strategy, name, normalizedType);
       this.invalidateActivePolicySnapshot();
 
-      // Issue #598: Persist deactivation state for session restore
-      if (this.activationStore) {
-        // Agent deactivation returns the exact stable identity selected by its
-        // freshness scan. Other element types resolve from their live cache.
-        const filename = result.stableIdentity
-          ?? await this.getStableActivationFilename(normalizedType, name);
-        this.activationStore.recordDeactivation(normalizedType, name, filename);
+      // Issue #598, #1946: Persist deactivation state for session restore (per-session)
+      const sessionStore = this.getSessionActivationStore();
+      if (sessionStore) {
+        sessionStore.recordDeactivation(
+          normalizedType,
+          result.activationRecord?.name ?? name,
+          result.activationRecord?.filename,
+          result.activationRecord?.identity,
+        );
+        this.activationMetricsTracker.forget(
+          toSingularLabel(ELEMENT_TYPE_MAP[normalizedType]), result.activationRecord?.filename ?? result.activationRecord?.name ?? name,
+        );
       }
 
       // Issue #762: Export policies to bridge after deactivation
-      this.policyExportService?.exportPolicies().catch(() => {});
+      this.policyExportService?.exportPolicies().catch(error => {
+        logger.warn('Failed to export policies after element deactivation', { error });
+      });
 
       return { content: result.content };
     } catch (error) {
@@ -1032,6 +1149,140 @@ export class ElementCRUDHandler {
   }
 
   /**
+   * Targeted remediation while policy definitions are unavailable: clear one exact failed active
+   * reference without the full policy snapshot, and audit it as its own event.
+   */
+  async clearActivationReference(type: string, key: string, reason = 'Policy definitions are unavailable'): Promise<MCPResponse> {
+    if (this.memoryProvider) {
+      const bound = await this.bindMemoryOperation();
+      const result = await bound.clearActivationReference(type, key, reason);
+      bound.operationCheck?.();
+      return result;
+    }
+    this.operationCheck?.();
+    const normalizedType = this.normalizeElementType(type);
+    const result = this.releaseStoredReference(normalizedType, key);
+    SecurityMonitor.logSecurityEvent({
+      type: 'POLICY_REFERENCE_RECOVERED',
+      severity: 'MEDIUM',
+      source: 'ElementCRUDHandler.clearActivationReference',
+      details: `Cleared the active ${normalizedType} reference ${JSON.stringify(key)} without a complete policy snapshot`,
+      additionalData: { elementType: normalizedType, key, reason },
+    });
+    const record = result.activationRecord;
+    if (record) this.getSessionActivationStore()?.recordDeactivation(
+      normalizedType, record.name, record.filename, record.identity,
+    );
+    this.invalidateActivePolicySnapshot();
+    this.policyExportService?.exportPolicies().catch(error => {
+      logger.warn('Failed to export policies after activation reference removal', { error });
+    });
+    return { content: result.content };
+  }
+
+  private releaseStoredReference(type: string, key: string): MCPResponse {
+    const record = findStoredActivation(this.getSessionActivationStore()?.getActivations(type) ?? [], key);
+    const liveKey = record?.identity?.value ?? record?.filename ?? record?.name ?? key;
+    const release = this.getManagerForType(type)?.releaseActivationReference(liveKey);
+    if (!release?.released && !record) throw new ElementNotFoundError(type, key);
+    const label = toSingularLabel(ELEMENT_TYPE_MAP[type]);
+    this.activationMetricsTracker.forget(label, liveKey);
+    this.activationMetricsTracker.forget(label, key);
+    if (record) this.activationMetricsTracker.forget(label, record.filename ?? record.name);
+    return {
+      content: [{ type: 'text', text: release?.message ?? `✅ Cleared stored ${type} reference ${JSON.stringify(key)}` }],
+      activationRecord: record ?? { name: key, identity: release?.identity },
+    };
+  }
+
+  private async prepareDeletedActivation(type: string, name: string, filename: string, target: DeletionTarget): Promise<DeletionCleanup> {
+    this.operationCheck?.();
+    if ('kind' in target && target.kind === 'repair') return this.prepareRepairDeletedActivation(type, filename);
+    const manager = this.getManagerForType(type);
+    const store = this.getSessionActivationStore();
+    const pending = manager?.beginActivationDeletion?.(filename);
+    try {
+      const prepared = await captureDeletedActivations(store?.getActivations(type) ?? [], target, filename,
+        reference => type === ElementType.PERSONA
+          ? this.personaManager.findPersonaAsync(reference)
+          : manager?.findByName(reference) ?? Promise.resolve(undefined), type);
+      this.operationCheck?.();
+      const cleanup = atDeletionCommit(() => {
+        pending?.settle();
+        const clearLive = [manager?.prepareDeletedActivation?.(filename, name),
+          ...pending?.captureLive() ?? []].filter(clear => clear !== undefined);
+        const current = store?.getActivations(type) ?? [];
+        const enrolled = new Set([...pending?.activations.values() ?? []].flatMap(records => [...records]));
+        const records = [...new Set([...currentDeletedActivations(current, prepared, filename),
+          ...current.filter(record => enrolled.has(record))])];
+        return () => this.completeDeletedActivation(type, name, filename, clearLive, records, store);
+      });
+      cleanup.settle = () => pending?.settle();
+      return cleanup;
+    } catch (error) {
+      pending?.settle();
+      throw error;
+    }
+  }
+
+  private prepareRepairDeletedActivation(type: string, filename: string): DeletionCleanup {
+    return atDeletionCommit(() => {
+      this.operationCheck?.();
+      const manager = this.getManagerForType(type);
+      const clear = manager?.prepareDeletedActivation(filename, filename);
+      if (clear) clear();
+      else manager?.releaseActivationReference(filename);
+      const store = this.getSessionActivationStore();
+      for (const record of store?.getActivations(type) ?? []) {
+        if ((record.identity?.value ?? record.filename ?? record.name) !== filename) continue;
+        store?.recordDeactivation(type, record.name, record.filename, record.identity, record);
+        this.activationMetricsTracker.forget(toSingularLabel(ELEMENT_TYPE_MAP[type]), record.filename ?? record.name);
+      }
+      this.activationMetricsTracker.forget(toSingularLabel(ELEMENT_TYPE_MAP[type]), filename);
+      this.invalidateActivePolicySnapshot();
+      return () => this.policyExportService?.exportPolicies() ?? Promise.resolve();
+    });
+  }
+
+  private completeDeletedActivation(
+    type: string, name: string, filename: string, clearLive: Array<() => boolean>,
+    records: PersistedActivation[], store: IActivationStateStore | undefined,
+  ): Promise<void> {
+    return new Promise<void>(resolve => {
+      this.operationCheck?.();
+      if (clearLive.length > 0) {
+        if (clearLive.map(clear => clear()).includes(false)) return resolve();
+      } else {
+        this.getManagerForType(type)?.releaseActivationReference(name);
+      }
+      for (const record of records) {
+        store?.recordDeactivation(type, record.name, record.filename, record.identity, record);
+        this.activationMetricsTracker.forget(toSingularLabel(ELEMENT_TYPE_MAP[type]), record.filename ?? record.name);
+      }
+      this.activationMetricsTracker.forget(toSingularLabel(ELEMENT_TYPE_MAP[type]), name);
+      this.activationMetricsTracker.forget(toSingularLabel(ELEMENT_TYPE_MAP[type]), filename);
+      this.invalidateActivePolicySnapshot();
+      this.policyExportService?.exportPolicies().catch(error => {
+        logger.warn('Failed to export policies after element deletion', { error });
+      });
+      resolve();
+    });
+  }
+
+  private async deactivateOrClearStoredReference(
+    strategy: ElementActivationStrategy, name: string, type: string,
+  ): Promise<MCPResponse> {
+    try {
+      return await strategy.deactivate(name);
+    } catch (error) {
+      if (!(error instanceof ElementNotFoundError) && !(error instanceof ActivationLookupError) && !(error instanceof ElementReadError)) throw error;
+      const record = findStoredActivation(this.getSessionActivationStore()?.getActivations(type) ?? [], name);
+      if (!record) throw error;
+      return this.releaseStoredReference(type, name);
+    }
+  }
+
+  /**
    * Issue #708: Get the element manager for a normalized type.
    * Used to check invalid element records when an element is "not found".
    */
@@ -1048,6 +1299,17 @@ export class ElementCRUDHandler {
   }
 
   async getElementDetails(name: string, type: string) {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performGetElementDetails(name, type);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performGetElementDetails(name, type);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performGetElementDetails(name: string, type: string) {
     try {
       const normalizedType = this.normalizeElementType(type);
       const strategy = this.strategies.get(normalizedType);
@@ -1065,23 +1327,12 @@ export class ElementCRUDHandler {
     } catch (error) {
       // Issue #708: When element is "not found", check if it actually exists
       // on disk but failed validation. Return a distinct error in that case.
-      if (error instanceof ElementNotFoundError) {
-        const normalizedType = this.normalizeElementType(type);
-        const manager = this.getManagerForType(normalizedType);
-        if (manager && typeof manager.getInvalidElement === 'function') {
-          const invalidRecord = manager.getInvalidElement(name);
-          if (invalidRecord) {
-            return formatValidationFailedError(
-              normalizedType as ElementType,
-              name,
-              invalidRecord.reason,
-              invalidRecord.filePath
-            );
-          }
-        }
-        throw error;
-      }
+      if (error instanceof ElementNotFoundError) return this.invalidElementDetails(name, type, error);
+      const unreadable = this.readFailureDetails(name, type, error);
+      if (unreadable) return unreadable;
 
+      // A refused caller reference fails the operation like a missing element; it is not a result.
+      if (error instanceof ValidationError) throw error;
       logger.error(`Failed to get element details:`, { type, name, error });
       return {
         content: [{
@@ -1093,10 +1344,55 @@ export class ElementCRUDHandler {
   }
 
   /**
+   * A definition that could not be read answers with its client-safe reason and its own reference.
+   * A definition whose content was rejected keeps the invalid-element text; a storage failure
+   * establishes nothing about the file; an ambiguous name is not an invalid definition.
+   */
+  private readFailureDetails(name: string, type: string, error: unknown) {
+    const ambiguous = error instanceof ElementIndeterminateError && error.ambiguous;
+    const failures = error instanceof ElementReadError && error.kind !== 'absent' && !ambiguous ? error.failures : [];
+    // Typed provenance decides: a definition whose content was rejected is invalid; any other
+    // failure (storage, scan, indeterminate) is unavailable and claims nothing about the file.
+    const failure = failures.find(candidate => candidate.contentRejected) ?? failures[0];
+    if (!failure) return undefined;
+    return this.definitionFailureDetails(name, type, failure);
+  }
+
+  private definitionFailureDetails(name: string, type: string, failure: ElementReadFailure) {
+    const normalizedType = this.normalizeElementType(type) as ElementType;
+    return failure.contentRejected
+      ? formatUnreadableElementError(normalizedType, name, failure.reason, failure.reference)
+      : formatUnavailableElementError(normalizedType, name, failure.reason, failure.reference);
+  }
+
+  /** A prior read failure carries the same content-rejection provenance as a current failure. */
+  private invalidElementDetails(name: string, type: string, notFound: ElementNotFoundError) {
+    const normalizedType = this.normalizeElementType(type);
+    const invalidRecord = this.getManagerForType(normalizedType)?.getInvalidElement?.(name);
+    if (!invalidRecord) throw notFound;
+    return this.definitionFailureDetails(name, type, {
+      reference: invalidRecord.filePath,
+      reason: invalidRecord.clientSafeReason,
+      ...(invalidRecord.contentRejected ? { contentRejected: true as const } : {}),
+    });
+  }
+
+  /**
    * Reload elements of a specific type from the filesystem
    * Extracted from index.ts:609-679 (exact copy, adapted for handler pattern)
    */
   async reloadElements(type: string) {
+    if (!this.memoryProvider) {
+      this.operationCheck?.();
+      return this.performReloadElements(type);
+    }
+    const bound = await this.bindMemoryOperation();
+    const result = await bound.performReloadElements(type);
+    bound.operationCheck?.();
+    return result;
+  }
+
+  private async performReloadElements(type: string) {
     try {
       // Normalize the type to handle both plural and singular forms
       const normalizedType = this.normalizeElementType(type);
@@ -1215,9 +1511,13 @@ export class ElementCRUDHandler {
    * Execute an agent with goal parameters
    * Returns context for LLM to drive the agentic loop
    */
-  async executeAgent(name: string, parameters: Record<string, any>) {
+  async executeAgent(name: string, parameters: Record<string, any>): Promise<MCPResponse> {
+    if (this.memoryProvider) return (await this.bindMemoryOperation()).executeAgent(name, parameters);
+    const binding = this.requireAgentMemoryComposition();
     try {
-      const result = await this.agentManager.executeAgent(name, parameters);
+      const result = binding ? await this.agentManager.executeAgent(name, parameters, {}, binding)
+        : await this.agentManager.executeAgent(name, parameters);
+      this.operationCheck?.();
 
       return {
         content: [{
@@ -1226,6 +1526,7 @@ export class ElementCRUDHandler {
         }]
       };
     } catch (error) {
+      if (binding) throw error;
       // FIX: Issue #275 - Re-throw ElementNotFoundError for consistent error handling
       if (error instanceof ElementNotFoundError) {
         throw error;
@@ -1348,9 +1649,13 @@ export class ElementCRUDHandler {
     agentName: string;
     parameters?: Record<string, any>;
     previousStepResult?: string;
-  }) {
+  }): Promise<MCPResponse> {
+    if (this.memoryProvider) return (await this.bindMemoryOperation()).continueAgentExecution(args);
+    const binding = this.requireAgentMemoryComposition();
     try {
-      const result = await this.agentManager.continueAgentExecution(args);
+      const result = binding ? await this.agentManager.continueAgentExecution(args, binding)
+        : await this.agentManager.continueAgentExecution(args);
+      this.operationCheck?.();
 
       return {
         content: [{
@@ -1359,6 +1664,7 @@ export class ElementCRUDHandler {
         }]
       };
     } catch (error) {
+      if (binding) throw error;
       // FIX: Issue #275 - Re-throw ElementNotFoundError for consistent error handling
       if (error instanceof ElementNotFoundError) {
         throw error;
@@ -1380,17 +1686,22 @@ export class ElementCRUDHandler {
   private async aggregateActiveElements(): Promise<MCPResponse> {
     const sections: string[] = [];
 
-    for (const [elementType, strategy] of this.strategies) {
+    const collectNext = async (iterator: Iterator<[string, ElementActivationStrategy]>): Promise<void> => {
+      const next = iterator.next();
+      if (next.done) return;
+      const [elementType, strategy] = next.value;
       try {
         const result = await strategy.getActiveElements();
-        const text = result.content[0]?.text;
+        const text = result.content.map(item => item.text).join('\n');
         if (text) {
           sections.push(`[${elementType}]\n${text}`);
         }
       } catch (err) {
-        logger.debug(`Failed to get active ${elementType} elements`, { error: err });
+        sections.push(`[${elementType}]\nListing unavailable: ${err instanceof Error ? err.message : String(err)}`);
       }
-    }
+      await collectNext(iterator);
+    };
+    await collectNext(this.strategies.entries());
 
     return {
       content: [{

@@ -61,6 +61,7 @@ import {
   IndexOptions,
   ElementPath
 } from './types/IndexTypes.js';
+import type { PathService } from '../paths/PathService.js';
 
 // Re-export types for backward compatibility
 export type {
@@ -78,11 +79,24 @@ export type {
   ElementPath
 };
 
+type TriggerUsageTrend = 'increasing' | 'stable' | 'decreasing';
+
+/** Per-invocation derived RAM state; this mode never persists an index file. */
+export interface MemoryDerivedIndexMode {
+  readonly storage: 'memory' | 'persistent';
+  readonly namespace: string;
+  readonly assertCurrent: () => void;
+}
+
 
 export class EnhancedIndexManager {
-  private index: EnhancedIndex | null = null;
-  private indexPath: string;
-  private lastLoaded: Date | null = null;
+  private readonly pathService?: PathService;
+  private readonly boundMode?: MemoryDerivedIndexMode;
+  private get memoryMode(): MemoryDerivedIndexMode | undefined {
+    return this.boundMode?.storage === 'memory' ? this.boundMode : undefined;
+  }
+  private readonly indexByNamespace = new Map<string, EnhancedIndex>();
+  private readonly lastLoadedByNamespace = new Map<string, Date>();
   private TTL_MS: number;
   private isBuilding = false;  // Track if index is being built
   private nlpScoring: NLPScoringManager;
@@ -91,7 +105,7 @@ export class EnhancedIndexManager {
   private config: IndexConfigManager;
   private readonly configManager: ConfigManager;
   private readonly portfolioIndexManager: PortfolioIndexManager;
-  private fileLock: FileLock;
+  private readonly fileLocks = new Map<string, FileLock>();
   private memoryCleanupInterval: NodeJS.Timeout | null = null;
   private lastMemoryCleanup: Date = new Date();
   private readonly elementDefinitionBuilder: ElementDefinitionBuilder;
@@ -116,11 +130,15 @@ export class EnhancedIndexManager {
     verbTriggerManager: VerbTriggerManager,
     relationshipManager: RelationshipManager,
     helpers: EnhancedIndexHelpers,
-    fileOperations: FileOperationsService
+    fileOperations: FileOperationsService,
+    pathServiceOrMode?: PathService | MemoryDerivedIndexMode
   ) {
-    const portfolioPath = path.join(process.env.HOME || '', '.dollhouse', 'portfolio');
-    this.indexPath = path.join(portfolioPath, 'capability-index.yaml');
-
+    if (pathServiceOrMode && 'storage' in pathServiceOrMode) {
+      if (!['memory', 'persistent'].includes(pathServiceOrMode.storage) || !pathServiceOrMode.namespace ||
+        typeof pathServiceOrMode.assertCurrent !== 'function') throw new TypeError('Invalid derived memory index mode');
+      this.boundMode = Object.freeze({ ...pathServiceOrMode });
+      this.boundMode.assertCurrent();
+    } else this.pathService = pathServiceOrMode;
     // Initialize configuration
     this.config = indexConfigManager;
     this.configManager = configManager;
@@ -150,11 +168,8 @@ export class EnhancedIndexManager {
         maxMemoryMB: EnhancedIndexManager.MAX_METRICS_CACHE_MEMORY_MB
       },
       getIndex: () => this.getIndex(),
-      persistIndex: (index) => this.writeToFile(index)
+      persistIndex: (index) => this.commitIndexState(index)
     });
-
-    // Initialize file lock
-    this.fileLock = new FileLock(this.indexPath);
 
     logger.debug('EnhancedIndexManager initialized', {
       indexPath: this.indexPath,
@@ -168,6 +183,55 @@ export class EnhancedIndexManager {
     this.startMemoryCleanup();
   }
 
+  private get index(): EnhancedIndex | null {
+    return this.indexByNamespace.get(this.indexPath) ?? null;
+  }
+
+  private set index(value: EnhancedIndex | null) {
+    const namespace = this.indexPath;
+    if (value) {
+      this.indexByNamespace.set(namespace, value);
+    } else {
+      this.indexByNamespace.delete(namespace);
+    }
+  }
+
+  private get lastLoaded(): Date | null {
+    return this.lastLoadedByNamespace.get(this.indexPath) ?? null;
+  }
+
+  private set lastLoaded(value: Date | null) {
+    const namespace = this.indexPath;
+    if (value) {
+      this.lastLoadedByNamespace.set(namespace, value);
+    } else {
+      this.lastLoadedByNamespace.delete(namespace);
+    }
+  }
+
+  public get indexPath(): string {
+    if (this.boundMode) {
+      this.boundMode.assertCurrent();
+      return this.boundMode.namespace;
+    }
+    let portfolioPath: string;
+    try {
+      portfolioPath = this.pathService?.getUserPortfolioDir() ?? path.join(process.env.HOME || '', '.dollhouse', 'portfolio');
+    } catch {
+      portfolioPath = this.pathService?.resolveDataDir('portfolio-root') ?? path.join(process.env.HOME || '', '.dollhouse', 'portfolio');
+    }
+    return path.join(portfolioPath, 'capability-index.yaml');
+  }
+
+  private getFileLock(indexPath: string): FileLock {
+    let lock = this.fileLocks.get(indexPath);
+    if (!lock) {
+      lock = new FileLock(indexPath);
+      this.fileLocks.set(indexPath, lock);
+    }
+    return lock;
+  }
+
   public async dispose(): Promise<void> {
     // Clear all timers
     if (this.memoryCleanupInterval) {
@@ -177,17 +241,17 @@ export class EnhancedIndexManager {
 
     // Flush pending metrics before disposal
     try {
-      await this.metricsTracker.flush();
+      if (!this.memoryMode) await this.metricsTracker.flush();
     } catch (error) {
       logger.warn('Failed to flush metrics batch during disposal', error);
     }
 
     this.metricsTracker.dispose();
 
-    // Dispose of file lock
-    if (this.fileLock) {
-      this.fileLock.dispose();
+    for (const lock of this.fileLocks.values()) {
+      lock.dispose();
     }
+    this.fileLocks.clear();
 
     logger.debug('Disposed EnhancedIndexManager timers and caches');
   }
@@ -196,6 +260,7 @@ export class EnhancedIndexManager {
    * Get the current index, loading or building as needed
    */
   public async getIndex(options: IndexOptions = {}): Promise<EnhancedIndex> {
+    this.boundMode?.assertCurrent();
     try {
       // Add performance tracking
       const startTime = Date.now();
@@ -231,8 +296,10 @@ export class EnhancedIndexManager {
         });
       }
 
+      this.boundMode?.assertCurrent();
       return this.index!;
     } catch (error) {
+      if (this.boundMode) throw error;
       logger.error('Failed to get Enhanced Index', error);
       throw error;
     }
@@ -305,12 +372,13 @@ export class EnhancedIndexManager {
    * Build or rebuild the index from portfolio
    */
   private async buildIndex(options: IndexOptions = {}): Promise<void> {
-    // Use file locking to prevent concurrent builds
     const config = this.config.getConfig();
-    const lockAcquired = await this.fileLock.acquire({
+    const indexPath = this.indexPath;
+    const fileLock = this.memoryMode ? undefined : this.getFileLock(indexPath);
+    const lockAcquired = fileLock ? await fileLock.acquire({
       timeout: config.index.lockTimeoutMs,
       stale: 60000  // 1 minute
-    });
+    }) : true;
 
     if (!lockAcquired) {
       logger.warn('Could not acquire lock for index build');
@@ -321,93 +389,116 @@ export class EnhancedIndexManager {
     const startTime = Date.now();
 
     try {
-      // Get existing index for preservation of custom fields
       const existingIndex = options.preserveCustom && this.index ? this.index : null;
-
-      // Initialize new index structure
-      const newIndex: EnhancedIndex = {
-        metadata: {
-          version: '2.0.0',
-          created: existingIndex?.metadata.created || new Date().toISOString(),
-          last_updated: new Date().toISOString(),
-          total_elements: 0
-        },
-        action_triggers: {},
-        elements: {}
-      };
-
-      // Get portfolio index for element discovery
+      const newIndex = EnhancedIndexManager.createEmptyEnhancedIndex(existingIndex);
       const portfolioData = await this.portfolioIndexManager.getIndex();
-
-      // Process each element type
-      for (const [elementType, entries] of portfolioData.byType.entries()) {
-        if (!newIndex.elements[elementType]) {
-          newIndex.elements[elementType] = {};
-        }
-
-        for (const entry of entries) {
-          // Skip if not in update list (when specified)
-          // FIX: Add defensive check for entry.metadata
-          const entryName = entry.metadata?.name;
-          if (!entryName) {
-            logger.warn('Skipping entry with undefined metadata.name');
-            continue;
-          }
-
-          if (options.updateOnly && !options.updateOnly.includes(entryName)) {
-            // Preserve existing entry
-            if (existingIndex?.elements[elementType]?.[entryName]) {
-              newIndex.elements[elementType][entryName] =
-                existingIndex.elements[elementType][entryName];
-              continue;
-            }
-          }
-
-          const elementDef = this.elementDefinitionBuilder.build(entry, existingIndex);
-          newIndex.elements[elementType][entryName] = elementDef;
-          newIndex.metadata.total_elements++;
-
-          // Extract action triggers
-          this.extractActionTriggers(elementDef, entryName, newIndex.action_triggers);
-        }
-      }
-
-      // Calculate semantic relationships using NLP
+      this.boundMode?.assertCurrent();
+      this.populateEnhancedIndex(newIndex, portfolioData.byType, existingIndex, options);
       await this.calculateSemanticRelationships(newIndex);
-
-      // Discover additional relationship types
+      this.boundMode?.assertCurrent();
       await this.relationshipManager.discoverRelationships(newIndex);
-
-      // Preserve extensions from existing index
-      if (existingIndex?.extensions) {
-        newIndex.extensions = existingIndex.extensions;
-      }
-
-      // Save to file
-      await this.writeToFile(newIndex);
-
-      this.index = newIndex;
-      this.lastLoaded = new Date();
-
-      const duration = Date.now() - startTime;
-      logger.info('Enhanced index built', {
-        duration: `${duration}ms`,
-        elements: newIndex.metadata.total_elements,
-        triggers: Object.keys(newIndex.action_triggers).length
-      });
-
-      // Log security event
-      SecurityMonitor.logSecurityEvent({
-        type: 'PORTFOLIO_CACHE_INVALIDATION',
-        severity: 'LOW',
-        source: 'enhanced_index',
-        details: `Index rebuilt with ${newIndex.metadata.total_elements} elements in ${duration}ms`
-      });
+      this.boundMode?.assertCurrent();
+      await this.commitBuiltIndex(newIndex, existingIndex, startTime);
 
     } finally {
       this.isBuilding = false;
-      await this.fileLock.release();
+      if (fileLock) await fileLock.release();
     }
+  }
+
+  private static createEmptyEnhancedIndex(existingIndex: EnhancedIndex | null): EnhancedIndex {
+    return {
+      metadata: {
+        version: '2.0.0',
+        created: existingIndex?.metadata.created || new Date().toISOString(),
+        last_updated: new Date().toISOString(),
+        total_elements: 0
+      },
+      action_triggers: {},
+      elements: {}
+    };
+  }
+
+  private populateEnhancedIndex(
+    newIndex: EnhancedIndex,
+    entriesByType: Map<string, any[]>,
+    existingIndex: EnhancedIndex | null,
+    options: IndexOptions
+  ): void {
+    for (const [elementType, entries] of entriesByType.entries()) {
+      newIndex.elements[elementType] ??= {};
+      for (const entry of entries) {
+        this.addEnhancedIndexEntry(newIndex, elementType, entry, existingIndex, options);
+      }
+    }
+  }
+
+  private addEnhancedIndexEntry(
+    newIndex: EnhancedIndex,
+    elementType: string,
+    entry: any,
+    existingIndex: EnhancedIndex | null,
+    options: IndexOptions
+  ): void {
+    const entryName = entry.metadata?.name;
+    if (!entryName) {
+      logger.warn('Skipping entry with undefined metadata.name');
+      return;
+    }
+    if (this.preserveExistingEnhancedEntry(newIndex, elementType, entryName, existingIndex, options)) {
+      return;
+    }
+
+    const elementDef = this.elementDefinitionBuilder.build(entry, existingIndex);
+    newIndex.elements[elementType][entryName] = elementDef;
+    newIndex.metadata.total_elements++;
+    this.extractActionTriggers(elementDef, entryName, newIndex.action_triggers);
+  }
+
+  private preserveExistingEnhancedEntry(
+    newIndex: EnhancedIndex,
+    elementType: string,
+    entryName: string,
+    existingIndex: EnhancedIndex | null,
+    options: IndexOptions
+  ): boolean {
+    if (!options.updateOnly || options.updateOnly.includes(entryName)) {
+      return false;
+    }
+    const existingEntry = existingIndex?.elements[elementType]?.[entryName];
+    if (!existingEntry) {
+      return false;
+    }
+    newIndex.elements[elementType][entryName] = existingEntry;
+    return true;
+  }
+
+  private async commitBuiltIndex(
+    newIndex: EnhancedIndex,
+    existingIndex: EnhancedIndex | null,
+    startTime: number
+  ): Promise<void> {
+    if (existingIndex?.extensions) {
+      newIndex.extensions = existingIndex.extensions;
+    }
+    await this.commitIndexState(newIndex);
+    this.index = newIndex;
+    this.lastLoaded = new Date();
+    EnhancedIndexManager.logBuiltIndex(newIndex, Date.now() - startTime);
+  }
+
+  private static logBuiltIndex(newIndex: EnhancedIndex, duration: number): void {
+    logger.info('Enhanced index built', {
+      duration: `${duration}ms`,
+      elements: newIndex.metadata.total_elements,
+      triggers: Object.keys(newIndex.action_triggers).length
+    });
+    SecurityMonitor.logSecurityEvent({
+      type: 'PORTFOLIO_CACHE_INVALIDATION',
+      severity: 'LOW',
+      source: 'enhanced_index',
+      details: `Index rebuilt with ${newIndex.metadata.total_elements} elements in ${duration}ms`
+    });
   }
 
   // Configuration for verb extraction (will be overridden by ConfigManager)
@@ -550,81 +641,94 @@ export class EnhancedIndexManager {
     try {
       const configManager = this.configManager;
       const config = configManager.getConfig();
-
-      // Update limits from config
-      if (config.elements?.enhanced_index) {
-        const enhancedConfig = config.elements.enhanced_index;
-
-        // Update limits
-        if (enhancedConfig.limits) {
-          EnhancedIndexManager.VERB_EXTRACTION_CONFIG.limits = {
-            ...EnhancedIndexManager.VERB_EXTRACTION_CONFIG.limits,
-            ...enhancedConfig.limits
-          };
-        }
-
-        // Update telemetry settings
-        if (enhancedConfig.telemetry) {
-          EnhancedIndexManager.VERB_EXTRACTION_CONFIG.telemetry = {
-            ...EnhancedIndexManager.VERB_EXTRACTION_CONFIG.telemetry,
-            ...enhancedConfig.telemetry
-          };
-        }
-
-        // Add custom verb patterns if provided
-        if (enhancedConfig.verbPatterns) {
-          const patterns = enhancedConfig.verbPatterns;
-
-          // Add custom prefixes
-          if (patterns.customPrefixes && patterns.customPrefixes.length > 0) {
-            const allPrefixes = [
-              ...Object.values(EnhancedIndexManager.VERB_EXTRACTION_CONFIG.verbPrefixes).flat(),
-              ...patterns.customPrefixes
-            ];
-            EnhancedIndexManager.VERB_PREFIX_PATTERN = this.compileAndValidateRegex(
-              `^(${allPrefixes.join('|')})`,
-              'verb prefix'
-            );
-          }
-
-          // Add custom suffixes
-          if (patterns.customSuffixes && patterns.customSuffixes.length > 0) {
-            const allSuffixes = [
-              ...EnhancedIndexManager.VERB_EXTRACTION_CONFIG.verbSuffixes,
-              ...patterns.customSuffixes
-            ];
-            EnhancedIndexManager.VERB_SUFFIX_PATTERN = this.compileAndValidateRegex(
-              `(${allSuffixes.join('|')})$`,
-              'verb suffix'
-            );
-          }
-
-          // Add excluded nouns
-          if (patterns.excludedNouns && patterns.excludedNouns.length > 0) {
-            const allNouns = [
-              ...EnhancedIndexManager.VERB_EXTRACTION_CONFIG.nounSuffixes,
-              ...patterns.excludedNouns
-            ];
-            EnhancedIndexManager.NOUN_SUFFIX_PATTERN = this.compileAndValidateRegex(
-              `(${allNouns.join('|')})$`,
-              'noun suffix'
-            );
-          }
-        }
-
-        // Validate all regex patterns at startup
-        this.validateRegexPatterns();
-
-        logger.info('Loaded enhanced index configuration', {
-          limits: EnhancedIndexManager.VERB_EXTRACTION_CONFIG.limits,
-          telemetryEnabled: EnhancedIndexManager.VERB_EXTRACTION_CONFIG.telemetry.enabled
-        });
+      const enhancedConfig = config.elements?.enhanced_index;
+      if (!enhancedConfig) {
+        return;
       }
+
+      this.applyEnhancedIndexLimits(enhancedConfig);
+      this.applyEnhancedIndexTelemetry(enhancedConfig);
+      this.applyEnhancedIndexVerbPatterns(enhancedConfig);
+      this.validateRegexPatterns();
+      logger.info('Loaded enhanced index configuration', {
+        limits: EnhancedIndexManager.VERB_EXTRACTION_CONFIG.limits,
+        telemetryEnabled: EnhancedIndexManager.VERB_EXTRACTION_CONFIG.telemetry.enabled
+      });
     } catch (error) {
       logger.warn('Failed to load enhanced index configuration, using defaults', {
         error: error instanceof Error ? error.message : String(error)
       });
     }
+  }
+
+  private applyEnhancedIndexLimits(enhancedConfig: any): void {
+    if (enhancedConfig.limits) {
+      EnhancedIndexManager.VERB_EXTRACTION_CONFIG.limits = {
+        ...EnhancedIndexManager.VERB_EXTRACTION_CONFIG.limits,
+        ...enhancedConfig.limits
+      };
+    }
+  }
+
+  private applyEnhancedIndexTelemetry(enhancedConfig: any): void {
+    if (enhancedConfig.telemetry) {
+      EnhancedIndexManager.VERB_EXTRACTION_CONFIG.telemetry = {
+        ...EnhancedIndexManager.VERB_EXTRACTION_CONFIG.telemetry,
+        ...enhancedConfig.telemetry
+      };
+    }
+  }
+
+  private applyEnhancedIndexVerbPatterns(enhancedConfig: any): void {
+    const patterns = enhancedConfig.verbPatterns;
+    if (!patterns) {
+      return;
+    }
+    this.applyCustomVerbPrefixes(patterns);
+    this.applyCustomVerbSuffixes(patterns);
+    this.applyExcludedNouns(patterns);
+  }
+
+  private applyCustomVerbPrefixes(patterns: any): void {
+    if (!patterns.customPrefixes || patterns.customPrefixes.length === 0) {
+      return;
+    }
+    const allPrefixes = [
+      ...Object.values(EnhancedIndexManager.VERB_EXTRACTION_CONFIG.verbPrefixes).flat(),
+      ...patterns.customPrefixes
+    ];
+    EnhancedIndexManager.VERB_PREFIX_PATTERN = this.compileAndValidateRegex(
+      `^(${allPrefixes.join('|')})`,
+      'verb prefix'
+    );
+  }
+
+  private applyCustomVerbSuffixes(patterns: any): void {
+    if (!patterns.customSuffixes || patterns.customSuffixes.length === 0) {
+      return;
+    }
+    const allSuffixes = [
+      ...EnhancedIndexManager.VERB_EXTRACTION_CONFIG.verbSuffixes,
+      ...patterns.customSuffixes
+    ];
+    EnhancedIndexManager.VERB_SUFFIX_PATTERN = this.compileAndValidateRegex(
+      `(${allSuffixes.join('|')})$`,
+      'verb suffix'
+    );
+  }
+
+  private applyExcludedNouns(patterns: any): void {
+    if (!patterns.excludedNouns || patterns.excludedNouns.length === 0) {
+      return;
+    }
+    const allNouns = [
+      ...EnhancedIndexManager.VERB_EXTRACTION_CONFIG.nounSuffixes,
+      ...patterns.excludedNouns
+    ];
+    EnhancedIndexManager.NOUN_SUFFIX_PATTERN = this.compileAndValidateRegex(
+      `(${allNouns.join('|')})$`,
+      'noun suffix'
+    );
   }
 
   /**
@@ -714,8 +818,18 @@ export class EnhancedIndexManager {
   /**
    * Telemetry tracking infrastructure
    */
-  private telemetryMetrics: Map<string, any> = new Map();
+  private readonly telemetryMetricsByNamespace: Map<string, Map<string, any>> = new Map();
   private telemetryTimer: NodeJS.Timeout | null = null;
+
+  private get telemetryMetrics(): Map<string, any> {
+    const namespace = this.indexPath;
+    let metrics = this.telemetryMetricsByNamespace.get(namespace);
+    if (!metrics) {
+      metrics = new Map<string, any>();
+      this.telemetryMetricsByNamespace.set(namespace, metrics);
+    }
+    return metrics;
+  }
 
   /**
    * Start telemetry tracking for an operation
@@ -739,13 +853,15 @@ export class EnhancedIndexManager {
     startTime: number | null,
     metrics: Record<string, any>
   ): void {
+    if (this.memoryMode) return;
     if (!startTime || !this.isTelemetryEnabled()) return;
 
     const duration = Date.now() - startTime;
 
     // Aggregate metrics
-    if (!this.telemetryMetrics.has(operationName)) {
-      this.telemetryMetrics.set(operationName, {
+    const telemetryMetrics = this.telemetryMetrics;
+    if (!telemetryMetrics.has(operationName)) {
+      telemetryMetrics.set(operationName, {
         count: 0,
         totalDuration: 0,
         avgDuration: 0,
@@ -755,7 +871,7 @@ export class EnhancedIndexManager {
       });
     }
 
-    const stats = this.telemetryMetrics.get(operationName);
+    const stats = telemetryMetrics.get(operationName);
     stats.count++;
     stats.totalDuration += duration;
     stats.avgDuration = stats.totalDuration / stats.count;
@@ -801,11 +917,12 @@ export class EnhancedIndexManager {
    * Report aggregated telemetry metrics
    */
   private reportTelemetry(): void {
-    if (this.telemetryMetrics.size === 0) return;
+    const telemetryMetrics = this.telemetryMetrics;
+    if (telemetryMetrics.size === 0) return;
 
     const report = {
       timestamp: new Date().toISOString(),
-      metrics: Object.fromEntries(this.telemetryMetrics),
+      metrics: Object.fromEntries(telemetryMetrics),
     };
 
     // Log summary report
@@ -817,7 +934,7 @@ export class EnhancedIndexManager {
     // }
 
     // Clear metrics after reporting
-    this.telemetryMetrics.clear();
+    telemetryMetrics.clear();
   }
 
   /**
@@ -825,10 +942,14 @@ export class EnhancedIndexManager {
    * Private implementation detail
    */
   private async writeToFile(index: EnhancedIndex): Promise<void> {
+    this.boundMode?.assertCurrent();
+    if (this.memoryMode) throw new Error('Derived memory index cannot be persisted to disk');
     try {
       // Ensure directory exists
-      const dir = path.dirname(this.indexPath);
+      const indexPath = this.indexPath;
+      const dir = path.dirname(indexPath);
       await this.fileOperations.createDirectory(dir);
+      this.boundMode?.assertCurrent();
 
       // Convert to YAML with nice formatting
       const yamlContent = yamlDump(index, {
@@ -844,9 +965,10 @@ export class EnhancedIndexManager {
         throw new Error(`Unicode issues in index: ${validation.detectedIssues.join(', ')}`);
       }
 
-      await this.fileOperations.writeFile(this.indexPath, yamlContent, {
+      await this.fileOperations.writeFile(indexPath, yamlContent, {
         source: 'EnhancedIndexManager.writeToFile'
       });
+      this.boundMode?.assertCurrent();
 
     } catch (error) {
       logger.error('Failed to save index', error);
@@ -858,6 +980,10 @@ export class EnhancedIndexManager {
    * Check if index needs rebuilding
    */
   private async needsRebuild(): Promise<boolean> {
+    if (this.memoryMode) {
+      this.boundMode!.assertCurrent();
+      return !this.index || !this.lastLoaded || Date.now() - this.lastLoaded.getTime() > this.TTL_MS;
+    }
     try {
       // Check if index file exists
       const indexStats = await this.fileOperations.stat(this.indexPath).catch(() => null);
@@ -902,6 +1028,7 @@ export class EnhancedIndexManager {
       updateOnly: elementNames,
       preserveCustom: true
     });
+    this.boundMode?.assertCurrent();
   }
 
   /**
@@ -913,6 +1040,7 @@ export class EnhancedIndexManager {
     relationship: Relationship
   ): Promise<void> {
     const index = await this.getIndex();
+    this.boundMode?.assertCurrent();
 
     // Find the element
     let found = false;
@@ -944,8 +1072,9 @@ export class EnhancedIndexManager {
 
     if (found) {
       index.metadata.last_updated = new Date().toISOString();
-      await this.writeToFile(index);
+      await this.commitIndexState(index);
     }
+    this.boundMode?.assertCurrent();
   }
 
   /**
@@ -953,6 +1082,7 @@ export class EnhancedIndexManager {
    */
   public async addExtension(key: string, data: any): Promise<void> {
     const index = await this.getIndex();
+    this.boundMode?.assertCurrent();
 
     if (!index.extensions) {
       index.extensions = {};
@@ -961,7 +1091,8 @@ export class EnhancedIndexManager {
     index.extensions[key] = data;
     index.metadata.last_updated = new Date().toISOString();
 
-    await this.writeToFile(index);
+    await this.commitIndexState(index);
+    this.boundMode?.assertCurrent();
   }
 
   /**
@@ -969,10 +1100,15 @@ export class EnhancedIndexManager {
    * Public method for tests and external callers to save current state
    */
   public async persist(): Promise<void> {
+    if (this.memoryMode) {
+      this.boundMode!.assertCurrent();
+      throw new Error('Derived memory index cannot be persisted to disk');
+    }
     if (!this.index) {
       throw new Error('No index loaded to persist');
     }
     await this.writeToFile(this.index);
+    this.boundMode?.assertCurrent();
   }
 
   /**
@@ -981,9 +1117,11 @@ export class EnhancedIndexManager {
    */
   public async getElementsByAction(verb: string): Promise<string[]> {
     const index = await this.getIndex();
+    this.boundMode?.assertCurrent();
 
     // Track trigger usage metrics
     await this.trackTriggerUsage(verb);
+    this.boundMode?.assertCurrent();
 
     return index.action_triggers[verb] || [];
   }
@@ -997,8 +1135,12 @@ export class EnhancedIndexManager {
    */
   private async trackTriggerUsage(trigger: string, immediate: boolean = false): Promise<void> {
     try {
-      await this.metricsTracker.track(trigger, immediate);
+      this.boundMode?.assertCurrent();
+      await this.metricsTracker.track(trigger, immediate || this.memoryMode !== undefined);
+      this.boundMode?.assertCurrent();
     } catch (error) {
+      this.boundMode?.assertCurrent();
+      if (this.memoryMode) throw error;
       logger.warn('Failed to track trigger usage', { trigger, error });
     }
   }
@@ -1039,9 +1181,10 @@ export class EnhancedIndexManager {
     last_used: string;
     first_used: string;
     daily_average: number;
-    trend: 'increasing' | 'stable' | 'decreasing';
+    trend: TriggerUsageTrend;
   }[]> {
     const index = await this.getIndex();
+    this.boundMode?.assertCurrent();
 
     if (!index.metadata.trigger_metrics) {
       return [];
@@ -1050,55 +1193,63 @@ export class EnhancedIndexManager {
     const metrics = index.metadata.trigger_metrics;
     const results: any[] = [];
 
-    // Calculate metrics for each trigger
     for (const trigger in metrics.usage_count) {
-      // Calculate daily average
-      let totalDailyUsage = 0;
-      let daysWithUsage = 0;
-      const recentUsage: number[] = [];
-
-      // Get last 7 days of usage for trend analysis
-      const today = new Date();
-      for (let i = 0; i < 7; i++) {
-        const date = new Date(today);
-        date.setDate(date.getDate() - i);
-        const dateStr = date.toISOString().split('T')[0];
-
-        if (metrics.daily_usage[dateStr] && metrics.daily_usage[dateStr][trigger]) {
-          recentUsage.push(metrics.daily_usage[dateStr][trigger]);
-        } else {
-          recentUsage.push(0);
-        }
-      }
-
-      // Calculate trend (simple comparison of first and last 3 days)
-      const firstHalf = recentUsage.slice(4, 7).reduce((a, b) => a + b, 0);
-      const secondHalf = recentUsage.slice(0, 3).reduce((a, b) => a + b, 0);
-      let trend: 'increasing' | 'stable' | 'decreasing' = 'stable';
-
-      if (secondHalf > firstHalf * 1.2) trend = 'increasing';
-      else if (secondHalf < firstHalf * 0.8) trend = 'decreasing';
-
-      // Calculate overall daily average
-      for (const date in metrics.daily_usage) {
-        if (metrics.daily_usage[date][trigger]) {
-          totalDailyUsage += metrics.daily_usage[date][trigger];
-          daysWithUsage++;
-        }
-      }
-
-      results.push({
-        trigger,
-        usage_count: metrics.usage_count[trigger],
-        last_used: metrics.last_used[trigger],
-        first_used: metrics.first_used[trigger],
-        daily_average: daysWithUsage > 0 ? totalDailyUsage / daysWithUsage : 0,
-        trend
-      });
+      results.push(EnhancedIndexManager.buildTriggerMetric(trigger, metrics));
     }
 
-    // Sort by usage count (descending)
     return results.sort((a, b) => b.usage_count - a.usage_count);
+  }
+
+  private static buildTriggerMetric(trigger: string, metrics: any): {
+    trigger: string;
+    usage_count: number;
+    last_used: string;
+    first_used: string;
+    daily_average: number;
+    trend: 'increasing' | 'stable' | 'decreasing';
+  } {
+    const recentUsage = EnhancedIndexManager.getRecentTriggerUsage(trigger, metrics.daily_usage);
+    const average = EnhancedIndexManager.calculateDailyAverage(trigger, metrics.daily_usage);
+    return {
+      trigger,
+      usage_count: metrics.usage_count[trigger],
+      last_used: metrics.last_used[trigger],
+      first_used: metrics.first_used[trigger],
+      daily_average: average,
+      trend: EnhancedIndexManager.calculateUsageTrend(recentUsage)
+    };
+  }
+
+  private static getRecentTriggerUsage(trigger: string, dailyUsage: any): number[] {
+    const recentUsage: number[] = [];
+    const today = new Date();
+    for (let i = 0; i < 7; i++) {
+      const date = new Date(today);
+      date.setDate(date.getDate() - i);
+      const dateStr = date.toISOString().split('T')[0];
+      recentUsage.push(dailyUsage[dateStr]?.[trigger] ?? 0);
+    }
+    return recentUsage;
+  }
+
+  private static calculateUsageTrend(recentUsage: number[]): 'increasing' | 'stable' | 'decreasing' {
+    const firstHalf = recentUsage.slice(4, 7).reduce((a, b) => a + b, 0);
+    const secondHalf = recentUsage.slice(0, 3).reduce((a, b) => a + b, 0);
+    if (secondHalf > firstHalf * 1.2) return 'increasing';
+    if (secondHalf < firstHalf * 0.8) return 'decreasing';
+    return 'stable';
+  }
+
+  private static calculateDailyAverage(trigger: string, dailyUsage: any): number {
+    let totalDailyUsage = 0;
+    let daysWithUsage = 0;
+    for (const date in dailyUsage) {
+      if (dailyUsage[date][trigger]) {
+        totalDailyUsage += dailyUsage[date][trigger];
+        daysWithUsage++;
+      }
+    }
+    return daysWithUsage > 0 ? totalDailyUsage / daysWithUsage : 0;
   }
 
   /**
@@ -1117,6 +1268,7 @@ export class EnhancedIndexManager {
    */
   public async exportMetrics(format: 'json' | 'csv' | 'prometheus' = 'json'): Promise<string> {
     const metrics = await this.getTriggerMetrics();
+    this.boundMode?.assertCurrent();
 
     switch (format) {
       case 'csv': {
@@ -1179,41 +1331,63 @@ export class EnhancedIndexManager {
     hasRelationships?: boolean;
   }): Promise<ElementDefinition[]> {
     const index = await this.getIndex();
+    this.boundMode?.assertCurrent();
     const results: ElementDefinition[] = [];
 
     for (const [type, elements] of Object.entries(index.elements)) {
-      // Filter by type if specified
-      if (criteria.type && type !== criteria.type) continue;
-
       for (const [, element] of Object.entries(elements)) {
-        let matches = true;
-
-        // Check verb matches
-        if (criteria.verbs && element.actions) {
-          const elementVerbs = Object.values(element.actions).map(a => a.verb);
-          matches = criteria.verbs.some(v => elementVerbs.includes(v));
-        }
-
-        // Check keyword matches
-        if (matches && criteria.keywords && element.search?.keywords) {
-          matches = criteria.keywords.some(k =>
-            element.search!.keywords!.includes(k)
-          );
-        }
-
-        // Check relationship requirement
-        if (matches && criteria.hasRelationships) {
-          matches = !!element.relationships &&
-                   Object.keys(element.relationships).length > 0;
-        }
-
-        if (matches) {
+        if (this.matchesEnhancedSearchCriteria(type, element, criteria)) {
           results.push(element);
         }
       }
     }
 
     return results;
+  }
+
+  private matchesEnhancedSearchCriteria(
+    type: string,
+    element: ElementDefinition,
+    criteria: {
+      verbs?: string[];
+      keywords?: string[];
+      type?: string;
+      hasRelationships?: boolean;
+    }
+  ): boolean {
+    return this.matchesCriteriaType(type, criteria) &&
+      EnhancedIndexManager.matchesCriteriaVerbs(element, criteria.verbs) &&
+      EnhancedIndexManager.matchesCriteriaKeywords(element, criteria.keywords) &&
+      EnhancedIndexManager.matchesCriteriaRelationships(element, criteria.hasRelationships);
+  }
+
+  private matchesCriteriaType(type: string, criteria: { type?: string }): boolean {
+    return !criteria.type || type === criteria.type;
+  }
+
+  private static matchesCriteriaVerbs(element: ElementDefinition, verbs?: string[]): boolean {
+    if (!verbs || !element.actions) {
+      return true;
+    }
+    const elementVerbs = Object.values(element.actions).map(a => a.verb);
+    return verbs.some(v => elementVerbs.includes(v));
+  }
+
+  private static matchesCriteriaKeywords(element: ElementDefinition, keywords?: string[]): boolean {
+    if (!keywords) {
+      return true;
+    }
+    return keywords.some(k => element.search?.keywords?.includes(k));
+  }
+
+  private static matchesCriteriaRelationships(
+    element: ElementDefinition,
+    hasRelationships?: boolean
+  ): boolean {
+    if (!hasRelationships) {
+      return true;
+    }
+    return !!element.relationships && Object.keys(element.relationships).length > 0;
   }
 
   private async calculateSemanticRelationships(index: EnhancedIndex): Promise<void> {
@@ -1238,7 +1412,10 @@ export class EnhancedIndexManager {
     }
   ): Promise<ElementPath | null> {
     const index = await this.getIndex();
-    return this.relationshipManager.findPath(fromElement, toElement, index, options as any);
+    this.boundMode?.assertCurrent();
+    const result = this.relationshipManager.findPath(fromElement, toElement, index, options as any);
+    this.boundMode?.assertCurrent();
+    return result;
   }
 
   /**
@@ -1253,7 +1430,10 @@ export class EnhancedIndexManager {
     }
   ): Promise<Map<string, ElementPath>> {
     const index = await this.getIndex();
-    return this.relationshipManager.getConnectedElements(element, index, options as any);
+    this.boundMode?.assertCurrent();
+    const result = this.relationshipManager.getConnectedElements(element, index, options as any);
+    this.boundMode?.assertCurrent();
+    return result;
   }
 
   /**
@@ -1261,6 +1441,7 @@ export class EnhancedIndexManager {
    */
   public async getRelationshipStats(): Promise<Record<string, number>> {
     const index = await this.getIndex();
+    this.boundMode?.assertCurrent();
     return this.relationshipManager.getRelationshipStats(index);
   }
 
@@ -1269,6 +1450,7 @@ export class EnhancedIndexManager {
    */
   public async getElementRelationships(elementId: string): Promise<Record<string, Relationship[]>> {
     const index = await this.getIndex();
+    this.boundMode?.assertCurrent();
     // FIX: Use centralized element ID parsing
     const parsed = parseElementId(elementId);
     if (!parsed) {
@@ -1288,6 +1470,7 @@ export class EnhancedIndexManager {
    * FIX: Added to prevent memory leaks as identified in PR review
    */
   public clearMemoryCache(): void {
+    this.boundMode?.assertCurrent();
     const now = new Date();
     const timeSinceLastCleanup = now.getTime() - this.lastMemoryCleanup.getTime();
 
@@ -1338,6 +1521,8 @@ export class EnhancedIndexManager {
    */
   // FIX: Use configuration for default cleanup interval
   public startMemoryCleanup(intervalMs?: number): void {
+    // An invocation-bound callback must not outlive its original context.
+    if (this.boundMode) return;
     const config = this.config.getConfig();
     const actualInterval = intervalMs || config.memory.cleanupIntervalMinutes * 60 * 1000;
     if (this.memoryCleanupInterval) {
@@ -1370,6 +1555,12 @@ export class EnhancedIndexManager {
    */
   public async cleanup(): Promise<void> {
     this.stopMemoryCleanup();
+    if (this.memoryMode) {
+      this.metricsTracker.dispose();
+      this.indexByNamespace.clear();
+      this.lastLoadedByNamespace.clear();
+      return;
+    }
     this.clearMemoryCache();
 
     try {
@@ -1383,9 +1574,18 @@ export class EnhancedIndexManager {
       (this.nlpScoring as any).dispose();
     }
 
-    // Release file lock if held
-    if (this.fileLock) {
-      await this.fileLock.release().catch(() => {});
+    // Release file locks if held
+    for (const lock of this.fileLocks.values()) {
+      await lock.release().catch(() => {});
     }
+  }
+
+  private async commitIndexState(index: EnhancedIndex): Promise<void> {
+    if (this.memoryMode) {
+      this.boundMode!.assertCurrent();
+      this.index = index;
+      return;
+    }
+    await this.writeToFile(index);
   }
 }

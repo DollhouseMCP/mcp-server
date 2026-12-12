@@ -1,0 +1,649 @@
+/**
+ * Billing & Plan tab styles — layered on the Atelier design language.
+ * Uses only existing CSS custom properties for automatic light/dark parity.
+ */
+
+.billing-page {
+  display: grid;
+  gap: 1.25rem;
+  max-width: 1080px;
+  margin: 0 auto;
+}
+
+.billing-hero {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  padding: 1.25rem 1.4rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--paper-strong);
+  box-shadow: var(--shadow-soft);
+}
+
+.billing-hero-copy {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.billing-kicker {
+  margin: 0;
+  color: var(--teal);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.billing-hero-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.billing-hero h2 {
+  margin: 0;
+  font-family: var(--font-heading);
+  font-size: var(--step-2);
+  color: var(--ink-950);
+}
+
+.billing-hero-sub {
+  margin: 0;
+  color: var(--ink-500);
+  font-size: var(--step--1);
+}
+
+.billing-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+/* Badges */
+.billing-tier-badge,
+.billing-status-badge,
+.billing-availability-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.22rem 0.65rem;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.billing-tier-badge {
+  background: color-mix(in srgb, var(--signal-2) 16%, var(--paper-strong));
+  color: var(--signal);
+  border: 1px solid color-mix(in srgb, var(--signal-2) 40%, var(--line));
+}
+
+.billing-status-badge--active {
+  background: color-mix(in srgb, var(--teal) 15%, var(--paper-strong));
+  color: var(--teal);
+  border: 1px solid color-mix(in srgb, var(--teal) 40%, var(--line));
+}
+
+.billing-status-badge--trialing {
+  background: color-mix(in srgb, var(--signal-2) 15%, var(--paper-strong));
+  color: var(--signal);
+  border: 1px solid color-mix(in srgb, var(--signal-2) 40%, var(--line));
+}
+
+.billing-status-badge--grace {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border: 1px solid color-mix(in srgb, var(--accent) 50%, var(--line));
+}
+
+.billing-status-badge--expired {
+  background: color-mix(in srgb, #b42318 12%, var(--paper-strong));
+  color: var(--danger-ink);
+  border: 1px solid color-mix(in srgb, #b42318 40%, var(--line));
+}
+
+.billing-status-badge--past_due {
+  background: color-mix(in srgb, #b42318 12%, var(--paper-strong));
+  color: var(--danger-ink);
+  border: 1px solid color-mix(in srgb, #b42318 40%, var(--line));
+}
+
+.billing-status-badge--inactive {
+  background: var(--surface-1);
+  color: var(--ink-500);
+  border: 1px solid var(--line);
+}
+
+.billing-availability-badge--coming-soon {
+  background: var(--surface-1);
+  color: var(--ink-500);
+  border: 1px dashed var(--line);
+}
+
+/* Banners */
+.billing-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.9rem 1.15rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  font-size: var(--step--1);
+}
+
+.billing-banner p {
+  margin: 0;
+}
+
+.billing-banner--trial {
+  background: color-mix(in srgb, var(--signal-2) 10%, var(--paper-strong));
+  border-color: color-mix(in srgb, var(--signal-2) 45%, var(--line));
+  color: var(--ink-900);
+}
+
+.billing-banner--promo {
+  background: color-mix(in srgb, var(--teal) 10%, var(--paper-strong));
+  border-color: color-mix(in srgb, var(--teal) 45%, var(--line));
+  color: var(--ink-900);
+}
+
+.billing-banner--success {
+  background: color-mix(in srgb, var(--teal) 10%, var(--paper-strong));
+  border-color: color-mix(in srgb, var(--teal) 45%, var(--line));
+  color: var(--ink-900);
+}
+
+.billing-banner--warn {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  color: var(--ink-900);
+}
+
+.billing-banner--past-due {
+  background: color-mix(in srgb, #b42318 10%, var(--paper-strong));
+  border-color: color-mix(in srgb, #b42318 45%, var(--line));
+  color: var(--ink-900);
+}
+
+.billing-banner--error {
+  background: color-mix(in srgb, #b42318 10%, var(--paper-strong));
+  border-color: color-mix(in srgb, #b42318 45%, var(--line));
+  color: var(--danger-ink);
+}
+
+/* Cards & sections */
+.billing-card {
+  display: grid;
+  gap: 0.9rem;
+  padding: 1.2rem 1.35rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--paper-strong);
+}
+
+.billing-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.billing-card h3 {
+  margin: 0;
+  font-family: var(--font-heading);
+  font-size: var(--step-1);
+  color: var(--ink-950);
+}
+
+.billing-note {
+  margin: 0;
+  color: var(--ink-500);
+  font-size: var(--step--1);
+  line-height: 1.5;
+}
+
+/* Module cards */
+.billing-modules-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.9rem;
+}
+
+.billing-module-card {
+  display: grid;
+  align-content: start;
+  gap: 0.55rem;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.billing-module-card--coming-soon {
+  border-style: dashed;
+  background: var(--surface-1);
+}
+
+.billing-module-card--coming-soon[data-module-status="inactive"] {
+  opacity: 0.75;
+}
+
+.billing-module-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.35rem;
+}
+
+.billing-module-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.billing-module-head h4 {
+  margin: 0;
+  font-size: var(--step-0);
+  color: var(--ink-950);
+}
+
+.billing-module-desc {
+  margin: 0;
+  color: var(--ink-500);
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.billing-module-meta {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0.2rem 0 0;
+  padding-top: 0.5rem;
+  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.billing-module-meta div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.billing-module-meta dt {
+  color: var(--ink-500);
+}
+
+.billing-module-meta dd {
+  margin: 0;
+  color: var(--ink-900);
+  text-align: right;
+}
+
+/* Usage & quotas */
+.billing-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+}
+
+.billing-quota-item {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.85rem 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.billing-quota-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.billing-quota-label {
+  font-weight: 700;
+  font-size: var(--step--1);
+  color: var(--ink-900);
+}
+
+.billing-quota-value {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--ink-700);
+}
+
+.billing-progress {
+  width: 100%;
+  height: 0.6rem;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  background: var(--surface-1);
+}
+
+.billing-progress::-webkit-progress-bar {
+  background: var(--surface-1);
+  border-radius: 999px;
+}
+
+.billing-progress::-webkit-progress-value {
+  background: linear-gradient(90deg, var(--signal-2), var(--signal));
+  border-radius: 999px;
+}
+
+.billing-progress::-moz-progress-bar {
+  background: linear-gradient(90deg, var(--signal-2), var(--signal));
+  border-radius: 999px;
+}
+
+.billing-progress--warn::-webkit-progress-value {
+  background: var(--accent);
+}
+
+.billing-progress--warn::-moz-progress-bar {
+  background: var(--accent);
+}
+
+.billing-gatekeeper-note {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.7rem 0.95rem;
+  border-left: 3px solid var(--teal);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--teal) 8%, var(--paper-strong));
+  font-size: var(--step--1);
+  color: var(--ink-900);
+}
+
+/* Over-limit policy & promo layout */
+.billing-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.9fr);
+  gap: 1.1rem;
+  align-items: start;
+}
+
+.billing-two-col--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.billing-policy-options {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.billing-radio-option {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.65rem;
+  align-items: start;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  cursor: pointer;
+}
+
+.billing-radio-option input {
+  margin-top: 0.2rem;
+}
+
+.billing-radio-title {
+  display: block;
+  font-weight: 700;
+  font-size: var(--step--1);
+  color: var(--ink-950);
+}
+
+.billing-radio-desc {
+  display: block;
+  font-size: 0.82rem;
+  color: var(--ink-500);
+  line-height: 1.45;
+}
+
+.billing-field-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+}
+
+.billing-field {
+  display: grid;
+  gap: 0.3rem;
+  font-size: var(--step--1);
+}
+
+.billing-field span {
+  font-weight: 700;
+  color: var(--ink-900);
+}
+
+.billing-field input {
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-sm);
+  background: var(--paper);
+  color: var(--ink-950);
+  font-family: var(--font-mono);
+  font-size: var(--step--1);
+  min-width: 11rem;
+}
+
+.billing-field input:focus-visible {
+  outline: 3px solid var(--signal);
+  outline-offset: 2px;
+}
+
+/* Plans */
+.billing-interval-toggle {
+  display: inline-flex;
+  padding: 0.2rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-1);
+}
+
+.billing-interval-btn {
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  padding: 0.35rem 0.85rem;
+  background: transparent;
+  color: var(--ink-700);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.billing-interval-btn.is-active {
+  background: var(--ink-950);
+  color: var(--paper-strong);
+}
+
+.billing-plans-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.9rem;
+}
+
+.billing-plan-card {
+  grid-column: span 2;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.8rem;
+  padding: 1rem 1.05rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+/* When 5 tiers render (3 on row 1 + 2 on row 2), split row 2 evenly 50/50. */
+.billing-plan-card:nth-child(4):nth-last-child(2),
+.billing-plan-card:nth-child(5):nth-last-child(1) {
+  grid-column: span 3;
+}
+
+.billing-plan-card--current {
+  border-color: var(--signal-2);
+  box-shadow: inset 0 0 0 1px var(--signal-2);
+}
+
+.billing-plan-card--coming-soon {
+  border-style: dashed;
+  background: var(--surface-1);
+}
+
+.billing-waitlist-btn {
+  width: 100%;
+}
+
+.billing-waitlist-btn--joined,
+.btn.billing-waitlist-btn--joined:disabled {
+  border-color: color-mix(in srgb, var(--teal) 45%, var(--line));
+  background: color-mix(in srgb, var(--teal) 12%, var(--paper-strong));
+  color: var(--teal);
+  font-weight: 700;
+  opacity: 1;
+}
+
+.billing-plan-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.billing-plan-card h4 {
+  margin: 0;
+  font-size: var(--step-1);
+  color: var(--ink-950);
+}
+
+.billing-plan-price {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.45rem;
+  margin: 0.35rem 0 0.4rem;
+}
+
+.billing-plan-price strong {
+  font-family: var(--font-heading);
+  font-size: var(--step-2);
+  color: var(--ink-950);
+}
+
+.billing-plan-price-sub {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink-500);
+}
+
+.billing-plans-coming-soon {
+  margin-top: 0.1rem;
+}
+
+.billing-plan-list {
+  margin: 0.4rem 0 0;
+  padding-left: 1.15rem;
+  color: var(--ink-700);
+  font-size: 0.85rem;
+  display: grid;
+  gap: 0.25rem;
+}
+
+/* Data portability & danger zone */
+.billing-account-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.1rem;
+}
+
+.billing-danger-card {
+  border-color: color-mix(in srgb, #b42318 40%, var(--line));
+  background: color-mix(in srgb, #b42318 4%, var(--paper-strong));
+}
+
+.billing-danger-card h3 {
+  color: var(--danger-ink);
+}
+
+.btn-danger {
+  border-color: transparent;
+  background: #b42318;
+  color: #ffffff;
+}
+
+.btn-danger:hover {
+  background: #912018;
+}
+
+.btn-danger:disabled,
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+.billing-feedback {
+  min-height: 1.2rem;
+  font-size: var(--step--1);
+}
+
+.billing-feedback--success {
+  color: var(--teal);
+  font-weight: 600;
+}
+
+.billing-feedback--error {
+  color: var(--danger-ink);
+  font-weight: 600;
+}
+
+.billing-feedback--info {
+  color: var(--ink-700);
+}
+
+@media (max-width: 860px) {
+  .billing-modules-grid,
+  .billing-plans-grid,
+  .billing-two-col,
+  .billing-account-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .billing-plan-card,
+  .billing-plan-card:nth-child(4):nth-last-child(2),
+  .billing-plan-card:nth-child(5):nth-last-child(1) {
+    grid-column: auto;
+  }
+}
+
+@media (max-width: 640px) {
+  .billing-quota-grid {
+    grid-template-columns: 1fr;
+  }
+}

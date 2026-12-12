@@ -1,10 +1,51 @@
-import { promises as fs, Stats } from 'fs';
-import * as path from 'path';
-import { FileLockManager } from '../security/fileLockManager.js';
+import { sanitizeStorageError } from '../storage/StorageScanError.js';
+import { promises as fs, Stats } from 'node:fs';
+import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { FileLockManager, type WrittenFileVersion } from '../security/fileLockManager.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { logger } from '../utils/logger.js';
 import { ElementType } from '../portfolio/types.js';
 import { validatePath } from '../security/InputValidator.js';
+
+interface ActiveSessionContainerRegistry {
+  getActiveContainer(): {
+    resolve<T>(name: string): T;
+  } | undefined;
+}
+
+/** Only a missing path proves absence; a reader treats every other code, ENOTDIR included, as a failure. */
+export function isAbsentPathError(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+}
+
+/**
+ * An existence probe ("does this path exist", "is this candidate this kind") may answer no when
+ * the path is missing or an ancestor is not a directory. Readers and the strict directoryExists
+ * never use this: they would answer empty.
+ */
+export function isAbsentKindError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/**
+ * The one directory-kind probe, for the storage backend and every service caller: true for a
+ * directory, false only when the path is missing (ENOENT); a file at the path is ENOTDIR, typed,
+ * and any other failure propagates, so no caller certifies an empty collection from a path that
+ * is not a directory.
+ */
+export async function directoryExists(directoryPath: string, stat: (filePath: string) => Promise<Stats> = filePath => fs.stat(filePath)): Promise<boolean> {
+  let stats: Stats;
+  try {
+    stats = await stat(directoryPath);
+  } catch (error) {
+    if (isAbsentPathError(error)) return false;
+    throw error;
+  }
+  if (stats.isDirectory()) return true;
+  throw Object.assign(new Error(`Not a directory: ${path.basename(directoryPath)}`), { code: 'ENOTDIR', path: directoryPath });
+}
 
 export interface FileReadOptions {
   encoding?: BufferEncoding;
@@ -19,10 +60,21 @@ export interface FileWriteOptions {
   atomic?: boolean;
   /** Override maximum file size for this operation (in bytes) */
   maxSize?: number;
+  /** Receives the created file's (mtime, size), observed on the exclusive handle before it closes. */
+  onWritten?: (version: WrittenFileVersion) => void;
+}
+
+export interface FileCreateOptions extends FileWriteOptions {
+  /** Permissions applied before writing any data to the new file. */
+  mode?: number;
 }
 
 export interface FileOperationOptions {
   source?: string;
+}
+
+export interface FileCopyOptions extends FileOperationOptions {
+  exclusive?: boolean;
 }
 
 export interface FileOperationsConfig {
@@ -49,13 +101,17 @@ export interface IFileOperationsService {
    */
   readElementFile(filePath: string, elementType: ElementType, options?: FileReadOptions): Promise<string>;
 
+  /** Record an element read performed elsewhere (a storage layer) in the verbose security audit. */
+  auditElementRead(filePath: string, elementType: ElementType | string, source: string): void;
+
   /**
    * Write a file securely with atomic locking
    * @param filePath - Absolute path to file
    * @param content - Content to write
    * @param options - Write options
+   * @returns the written file's (mtime, size) as the write observed it, when the write reports one
    */
-  writeFile(filePath: string, content: string, options?: FileWriteOptions): Promise<void>;
+  writeFile(filePath: string, content: string, options?: FileWriteOptions): Promise<WrittenFileVersion | void>;
 
   /**
    * Delete a file securely
@@ -69,7 +125,7 @@ export interface IFileOperationsService {
    * Create a directory if it doesn't exist
    * @param directoryPath - Absolute path to directory
    */
-  createDirectory(directoryPath: string): Promise<void>;
+  createDirectory(directoryPath: string, mode?: number): Promise<void>;
 
   /**
    * List files in a directory
@@ -96,6 +152,7 @@ export interface IFileOperationsService {
    * @param filePath - Absolute path to check
    */
   exists(filePath: string): Promise<boolean>;
+  directoryExists(directoryPath: string): Promise<boolean>;
 
   /**
    * Get file statistics
@@ -125,7 +182,9 @@ export interface IFileOperationsService {
    * @param options - Write options
    * @returns true if created, false if file already existed
    */
-  createFileExclusive(filePath: string, content: string, options?: FileWriteOptions): Promise<boolean>;
+  createFileExclusive(filePath: string, content: string, options?: FileCreateOptions): Promise<boolean>;
+
+  withWriteLock<T>(filePath: string, operation: () => Promise<T>): Promise<T>;
 
   /**
    * Copy a file from source to destination
@@ -133,7 +192,7 @@ export interface IFileOperationsService {
    * @param destPath - Absolute path to destination
    * @param options - Operation options
    */
-  copyFile(sourcePath: string, destPath: string, options?: FileOperationOptions): Promise<void>;
+  copyFile(sourcePath: string, destPath: string, options?: FileCopyOptions): Promise<void>;
 
   /**
    * Change file permissions
@@ -153,14 +212,19 @@ export interface IFileOperationsService {
 }
 
 export class FileOperationsService implements IFileOperationsService {
-  private fileLockManager: FileLockManager;
+  private readonly fileLockManager: FileLockManager;
   private readonly defaultMaxFileSize: number;
-  private config: FileOperationsConfig;
+  private readonly config: FileOperationsConfig;
+  private sessionContainerRegistryProvider?: () => ActiveSessionContainerRegistry | undefined;
 
   constructor(fileLockManager: FileLockManager, config?: FileOperationsConfig) {
     this.fileLockManager = fileLockManager;
     this.config = config ?? { verboseAudit: false };
     this.defaultMaxFileSize = config?.maxFileSize ?? (10 * 1024 * 1024); // 10MB default
+  }
+
+  setSessionContainerRegistryProvider(provider: () => ActiveSessionContainerRegistry | undefined): void {
+    this.sessionContainerRegistryProvider = provider;
   }
 
   async readFile(filePath: string, options: FileReadOptions = {}): Promise<string> {
@@ -187,30 +251,35 @@ export class FileOperationsService implements IFileOperationsService {
 
   async readElementFile(filePath: string, elementType: ElementType, options: FileReadOptions = {}): Promise<string> {
     const content = await this.readFile(filePath, options);
-
-    // Log security event for element access when verbose audit is enabled
-    // This is configurable to avoid log spam in production while allowing
-    // detailed audit trails when needed (e.g., for compliance or debugging)
-    if (this.config.verboseAudit) {
-      SecurityMonitor.logSecurityEvent({
-        type: 'FILE_READ',
-        severity: 'LOW',
-        source: options.source ?? 'FileOperationsService.readElementFile',
-        details: `Read ${elementType} file: ${path.basename(filePath)}`
-      });
-    }
+    this.auditElementRead(filePath, elementType, options.source ?? 'FileOperationsService.readElementFile');
 
     return content;
   }
 
-  async writeFile(filePath: string, content: string, options: FileWriteOptions = {}): Promise<void> {
+  /**
+   * Record an element read in the security audit when verbose audit is enabled. Configurable to
+   * avoid log spam in production while allowing detailed audit trails (compliance, debugging).
+   * The storage layers call it for reads they perform themselves.
+   */
+  auditElementRead(filePath: string, elementType: ElementType | string, source: string): void {
+    if (!this.config.verboseAudit) return;
+    SecurityMonitor.logSecurityEvent({
+      type: 'FILE_READ',
+      severity: 'LOW',
+      source,
+      details: `Read ${elementType} file: ${path.basename(filePath)}`,
+    });
+  }
+
+  async writeFile(filePath: string, content: string, options: FileWriteOptions = {}): Promise<WrittenFileVersion | void> {
     try {
+      const validatedPath = await this.enforceWriteAllowlist(filePath, 'writeFile');
       const maxSize = options.maxSize ?? this.defaultMaxFileSize;
       if (content.length > maxSize) {
         throw new Error(`Content exceeds maximum size of ${maxSize} bytes`);
       }
 
-      await this.fileLockManager.atomicWriteFile(filePath, content, {
+      const written = await this.fileLockManager.atomicWriteFile(validatedPath, content, {
         encoding: options.encoding ?? 'utf-8'
       });
 
@@ -218,8 +287,9 @@ export class FileOperationsService implements IFileOperationsService {
         type: 'FILE_WRITTEN',
         severity: 'LOW',
         source: options.source ?? 'FileOperationsService.writeFile',
-        details: `File written successfully: ${path.basename(filePath)}`
+        details: `File written successfully: ${path.basename(validatedPath)}`
       });
+      return written;
     } catch (error) {
       logger.error(`Failed to write file: ${filePath}`, error);
       throw error;
@@ -228,14 +298,15 @@ export class FileOperationsService implements IFileOperationsService {
 
   async deleteFile(filePath: string, elementType?: ElementType, options: FileOperationOptions = {}): Promise<void> {
     try {
-      await fs.unlink(filePath);
+      const validatedPath = await this.enforceWriteAllowlist(filePath, 'deleteFile');
+      await fs.unlink(validatedPath);
       
       if (elementType) {
         SecurityMonitor.logSecurityEvent({
           type: 'FILE_DELETED',
           severity: 'MEDIUM',
           source: options.source ?? 'FileOperationsService.deleteFile',
-          details: `Deleted ${elementType} file: ${path.basename(filePath)}`
+          details: `Deleted ${elementType} file: ${path.basename(validatedPath)}`
         });
       }
     } catch (error) {
@@ -248,9 +319,10 @@ export class FileOperationsService implements IFileOperationsService {
     }
   }
 
-  async createDirectory(directoryPath: string): Promise<void> {
+  async createDirectory(directoryPath: string, mode?: number): Promise<void> {
     try {
-      await fs.mkdir(directoryPath, { recursive: true });
+      const validatedPath = await this.enforceWriteAllowlist(directoryPath, 'createDirectory');
+      await fs.mkdir(validatedPath, { recursive: true, mode });
     } catch (error) {
       logger.error(`Failed to create directory: ${directoryPath}`, error);
       throw error;
@@ -261,8 +333,18 @@ export class FileOperationsService implements IFileOperationsService {
     try {
       await fs.access(filePath);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if (isAbsentKindError(error)) return false;
+      throw sanitizeStorageError(error);
+    }
+  }
+
+  /** The strict directory probe (see the module helper); failures are client-safe like every service read. */
+  async directoryExists(directoryPath: string): Promise<boolean> {
+    try {
+      return await directoryExists(directoryPath, filePath => this.stat(filePath));
+    } catch (error) {
+      throw sanitizeStorageError(error);
     }
   }
 
@@ -300,7 +382,9 @@ export class FileOperationsService implements IFileOperationsService {
 
   async renameFile(oldPath: string, newPath: string): Promise<void> {
     try {
-      await fs.rename(oldPath, newPath);
+      const validatedOldPath = await this.enforceWriteAllowlist(oldPath, 'renameFile:source');
+      const validatedNewPath = await this.enforceWriteAllowlist(newPath, 'renameFile:destination');
+      await fs.rename(validatedOldPath, validatedNewPath);
     } catch (error) {
       logger.error(`Failed to rename file from ${oldPath} to ${newPath}`, error);
       throw error;
@@ -328,52 +412,112 @@ export class FileOperationsService implements IFileOperationsService {
     }
   }
 
-  async createFileExclusive(filePath: string, content: string, options: FileWriteOptions = {}): Promise<boolean> {
+  /** Serialize cooperating writers across processes without stealing a slow writer's lock. */
+  async withWriteLock<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
+    const validatedPath = await this.enforceWriteAllowlist(filePath, 'withWriteLock');
+    const lockPath = `${validatedPath}.lock`;
+    await this.enforceWriteAllowlist(lockPath, 'withWriteLock');
+    const { withRecoverableFileWriteLock } = await import('../utils/RecoverableFileWriteLock.js');
+    return withRecoverableFileWriteLock(lockPath, operation);
+  }
+
+  async createFileExclusive(filePath: string, content: string, options: FileCreateOptions = {}): Promise<boolean> {
     try {
+      const validatedPath = await this.enforceWriteAllowlist(filePath, 'createFileExclusive');
       const maxSize = options.maxSize ?? this.defaultMaxFileSize;
       if (content.length > maxSize) {
         throw new Error(`Content exceeds maximum size of ${maxSize} bytes`);
       }
 
-      // Use 'wx' flag for atomic creation - fails if file already exists
-      // This prevents TOCTOU race conditions
-      const fileHandle = await fs.open(filePath, 'wx');
+      const temporary = await this.enforceWriteAllowlist(
+        path.join(path.dirname(validatedPath), `.${path.basename(validatedPath)}.${randomUUID()}.tmp`),
+        'createFileExclusive:temporary',
+      );
+      let ownsTemporary = false;
       try {
-        await fileHandle.writeFile(content, { encoding: options.encoding ?? 'utf-8' });
+        const staged = await this.writeExclusiveBytes(temporary, content, options, () => { ownsTemporary = true; });
+        const written = await this.publishExclusiveStage(temporary, validatedPath, content, options, staged);
+        if (written === false) return false;
+        if (written) options.onWritten?.(written);
       } finally {
-        await fileHandle.close();
+        if (ownsTemporary) {
+          try { await fs.unlink(temporary); }
+          catch (cause) {
+            if (!isAbsentPathError(cause)) logger.warn('Could not remove exclusive-create temporary file', { temporary, cause });
+          }
+        }
       }
 
       SecurityMonitor.logSecurityEvent({
         type: 'FILE_WRITTEN',
         severity: 'LOW',
         source: options.source ?? 'FileOperationsService.createFileExclusive',
-        details: `File created exclusively: ${path.basename(filePath)}`
+        details: `File created exclusively: ${path.basename(validatedPath)}`
       });
 
       return true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-        // File already exists - this is expected in race condition scenarios
-        return false;
-      }
       logger.error(`Failed to create file exclusively: ${filePath}`, error);
       throw error;
     }
   }
 
-  async copyFile(sourcePath: string, destPath: string, options: FileOperationOptions = {}): Promise<void> {
+  private async publishExclusiveStage(temporary: string, filePath: string, content: string,
+    options: FileCreateOptions, staged: WrittenFileVersion | undefined): Promise<WrittenFileVersion | undefined | false> {
     try {
-      // Ensure destination directory exists
-      await this.createDirectory(path.dirname(destPath));
+      await fs.link(temporary, filePath);
+      return staged;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') return false;
+      if (!['EPERM', 'ENOTSUP', 'ENOSYS'].includes(code ?? '')) throw cause;
+    }
+    logger.warn('Hard links unavailable; exclusive create uses direct publication', { filePath });
+    return this.writeExclusiveFallback(filePath, content, options);
+  }
 
-      await fs.copyFile(sourcePath, destPath);
+  private async writeExclusiveFallback(filePath: string, content: string,
+    options: FileCreateOptions): Promise<WrittenFileVersion | undefined | false> {
+    let opened = false;
+    try {
+      return await this.writeExclusiveBytes(filePath, content, options, () => { opened = true; });
+    } catch (cause) {
+      // Only a refused wx open proves that this attempt never published a destination.
+      if (!opened && (cause as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      logger.warn('Failed direct exclusive write; destination left in place', { filePath, cause });
+      throw cause;
+    }
+  }
+
+  private async writeExclusiveBytes(filePath: string, content: string, options: FileCreateOptions,
+    onOpened?: () => void): Promise<WrittenFileVersion | undefined> {
+    const handle = options.mode === undefined
+      ? await fs.open(filePath, 'wx')
+      : await fs.open(filePath, 'wx', options.mode);
+    try {
+      onOpened?.();
+      await handle.writeFile(content, { encoding: options.encoding ?? 'utf-8' });
+      if (!options.onWritten) return undefined;
+      const written = await handle.stat();
+      return { mtimeMs: written.mtimeMs, sizeBytes: written.size };
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async copyFile(sourcePath: string, destPath: string, options: FileCopyOptions = {}): Promise<void> {
+    try {
+      const validatedDestPath = await this.enforceWriteAllowlist(destPath, 'copyFile:destination');
+      // Ensure destination directory exists
+      await this.createDirectory(path.dirname(validatedDestPath));
+
+      await fs.copyFile(sourcePath, validatedDestPath, options.exclusive ? fs.constants.COPYFILE_EXCL : 0);
 
       SecurityMonitor.logSecurityEvent({
         type: 'FILE_WRITTEN',
         severity: 'LOW',
         source: options.source ?? 'FileOperationsService.copyFile',
-        details: `File copied: ${path.basename(sourcePath)} -> ${path.basename(destPath)}`
+        details: `File copied: ${path.basename(sourcePath)} -> ${path.basename(validatedDestPath)}`
       });
     } catch (error) {
       logger.error(`Failed to copy file from ${sourcePath} to ${destPath}`, error);
@@ -383,13 +527,14 @@ export class FileOperationsService implements IFileOperationsService {
 
   async chmod(filePath: string, mode: number, options: FileOperationOptions = {}): Promise<void> {
     try {
-      await fs.chmod(filePath, mode);
+      const validatedPath = await this.enforceWriteAllowlist(filePath, 'chmod');
+      await fs.chmod(validatedPath, mode);
 
       SecurityMonitor.logSecurityEvent({
         type: 'FILE_WRITTEN',
         severity: 'LOW',
         source: options.source ?? 'FileOperationsService.chmod',
-        details: `File permissions changed: ${path.basename(filePath)} to ${mode.toString(8)}`
+        details: `File permissions changed: ${path.basename(validatedPath)} to ${mode.toString(8)}`
       });
     } catch (error) {
       logger.error(`Failed to change permissions for ${filePath}`, error);
@@ -399,7 +544,8 @@ export class FileOperationsService implements IFileOperationsService {
 
   async appendFile(filePath: string, content: string, options: FileWriteOptions = {}): Promise<void> {
     try {
-      await fs.appendFile(filePath, content, { encoding: options.encoding ?? 'utf-8' });
+      const validatedPath = await this.enforceWriteAllowlist(filePath, 'appendFile');
+      await fs.appendFile(validatedPath, content, { encoding: options.encoding ?? 'utf-8' });
 
       // Only log if verbose audit is enabled to avoid log spam for telemetry
       if (this.config.verboseAudit) {
@@ -407,11 +553,34 @@ export class FileOperationsService implements IFileOperationsService {
           type: 'FILE_WRITTEN',
           severity: 'LOW',
           source: options.source ?? 'FileOperationsService.appendFile',
-          details: `Content appended to file: ${path.basename(filePath)}`
+          details: `Content appended to file: ${path.basename(validatedPath)}`
         });
       }
     } catch (error) {
       logger.error(`Failed to append to file: ${filePath}`, error);
+      throw error;
+    }
+  }
+
+  private async enforceWriteAllowlist(filePath: string, opName: string): Promise<string> {
+    const activeContainer = this.sessionContainerRegistryProvider?.()?.getActiveContainer();
+    if (!activeContainer) {
+      return filePath;
+    }
+
+    try {
+      const pathValidator = activeContainer.resolve<{
+        enforceWritablePath(filePath: string): Promise<string>;
+      }>('PathValidator');
+      return await pathValidator.enforceWritablePath(filePath);
+    } catch (error) {
+      SecurityMonitor.logSecurityEvent({
+        type: 'WRITE_SANDBOX_VIOLATION',
+        severity: 'HIGH',
+        source: 'FileOperationsService.enforceWriteAllowlist',
+        details: `Write sandbox violation during ${opName}: ${path.basename(filePath)}`,
+        additionalData: { operation: opName },
+      });
       throw error;
     }
   }

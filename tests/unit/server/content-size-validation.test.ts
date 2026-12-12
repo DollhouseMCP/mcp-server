@@ -55,7 +55,11 @@ describe('Content Size Validation', () => {
         content: largeContent
       });
 
-      expect(result.content[0].text).toContain('❌ Content too large');
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({ path: 'content' })]) },
+      });
+      expect(result.content[0].text).toContain('Content too large');
       expect(result.content[0].text).toContain(`${SECURITY_LIMITS.MAX_CONTENT_LENGTH} characters`);
       expect(result.content[0].text).toContain(`${Math.floor(SECURITY_LIMITS.MAX_CONTENT_LENGTH / 1024)}KB`);
     });
@@ -102,7 +106,11 @@ describe('Content Size Validation', () => {
       });
 
       // ValidationService correctly rejects empty content
-      expect(result.content[0].text).toContain('Failed to create skill');
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({ path: 'content' })]) },
+      });
+      expect(result.content[0].text).toContain('Content is required');
       expect(result.content[0].text).toMatch(/Invalid skill content|Content is required/);
     });
 
@@ -117,7 +125,11 @@ describe('Content Size Validation', () => {
         content: hugeContent
       });
 
-      expect(result.content[0].text).toContain('❌ Content too large');
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({ path: 'content' })]) },
+      });
+      expect(result.content[0].text).toContain('Content too large');
       // Should complete quickly without hanging
     });
   });

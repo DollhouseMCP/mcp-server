@@ -23,9 +23,9 @@ describe('UnifiedEndpoint', () => {
       elementCRUD: {
         createElement: jest.fn().mockResolvedValue({ name: 'test-element' }),
         listElements: jest.fn().mockResolvedValue([]),
-        getElements: jest.fn().mockResolvedValue([
+        getElements: jest.fn().mockResolvedValue({ complete: true, failures: [], items: [
           { metadata: { name: 'test-persona', description: 'A test persona' }, content: 'Test content' },
-        ]),
+        ] }),
         getElementDetails: jest.fn().mockResolvedValue({ name: 'test', type: 'persona' }),
         editElement: jest.fn().mockResolvedValue({ updated: true }),
         validateElement: jest.fn().mockResolvedValue({ valid: true }),
@@ -45,6 +45,16 @@ describe('UnifiedEndpoint', () => {
           }),
           removeEntry: jest.fn().mockReturnValue(true),
           getEntries: jest.fn().mockReturnValue(new Map()),
+          getPolicyRemovedCount: jest.fn().mockReturnValue(0),
+          captureAppendState: jest.fn().mockReturnValue({ fingerprint: 'unchanged' }),
+          createAppendCandidate: jest.fn().mockReturnValue({
+            addEntry: jest.fn().mockResolvedValue({
+              id: 'entry-1',
+              timestamp: new Date('2026-01-01T00:00:00.000Z'),
+              trustLevel: 'untrusted',
+            }),
+          }),
+          commitAppendCandidate: jest.fn().mockReturnValue(true),
           clearAll: jest.fn().mockResolvedValue({ cleared: true }),
         }),
         save: jest.fn().mockResolvedValue(undefined),
@@ -52,6 +62,8 @@ describe('UnifiedEndpoint', () => {
         assertPersistable: jest.fn().mockResolvedValue(undefined),
       },
       agentManager: {
+        resolveExecutionIdentity: jest.fn((name: string) =>
+          Promise.resolve({ kind: 'file', value: `${name}.md` })),
         executeAgent: jest.fn().mockResolvedValue({ result: 'executed' }),
       },
       templateRenderer: {

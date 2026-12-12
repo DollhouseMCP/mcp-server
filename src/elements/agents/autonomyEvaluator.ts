@@ -57,7 +57,9 @@
 
 import { logger } from '../../utils/logger.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
+import { formatDisplayPreview } from '../../security/validators/displayText.js';
 import { matchesPattern } from '../../utils/patternMatcher.js';
+import { DIALOG_APPROVAL_TTL_MS } from '../../web/console/consoleToken.js';
 import {
   determineSafetyTier,
   createVerificationChallenge,
@@ -128,7 +130,7 @@ interface SafetyTierResult {
   /** The evaluated safety tier. */
   tier?: SafetyTier;
   /** Verification challenge info when tier requires human verification. */
-  verification?: AutonomyDirective['verification'];
+  verification?: NonNullable<AutonomyDirective['verification']>;
   /** True when the agent must be hard-stopped (danger zone). */
   stopped?: boolean;
 }
@@ -324,19 +326,30 @@ function storeAndDisplayChallenge(
     });
   }
 
-  // Show to human via OS-native dialog (fire-and-forget, non-blocking for evaluation)
-  try {
-    showVerificationDialog(
-      challenge.displayCode,
-      challenge.reason,
-      { title: 'DollhouseMCP - Verification Required', icon: 'warning' }
-    );
-  } catch (error) {
-    logger.warn('Failed to show verification dialog', {
-      error: error instanceof Error ? error.message : String(error),
-      challengeId: challenge.challengeId,
-    });
+  // Show to human via OS-native dialog (fire-and-forget, non-blocking for evaluation).
+  // HTTP integration tests run unattended and must not pop an OS dialog that waits
+  // for human input — env-var-gated escape hatch leaves stdio/production untouched.
+  if (process.env.DOLLHOUSE_SUPPRESS_VERIFICATION_DIALOG !== 'true') {
+    try {
+      showVerificationDialog(
+        challenge.displayCode,
+        challenge.reason,
+        { title: 'DollhouseMCP - Verification Required', icon: 'warning' }
+      );
+    } catch (error) {
+      logger.warn('Failed to show verification dialog', {
+        error: error instanceof Error ? error.message : String(error),
+        challengeId: challenge.challengeId,
+      });
+    }
   }
+}
+
+function storeLocalBlockChallenge(context: AutonomyContext, challengeId: string, expiresAt: string): void {
+  if (context.sessionTransport !== 'stdio') return;
+  context.verificationStore?.set(challengeId, {
+    dialog: 'block', expiresAt: Date.parse(expiresAt), reason: 'Release blocked agent',
+  });
 }
 
 /**
@@ -399,111 +412,8 @@ export function evaluateAutonomy(context: AutonomyContext): AutonomyDirective {
   }
 
   // Check 4: Safety tier evaluation
-  if (context.nextActionHint || context.riskScore !== undefined) {
-    const safetyResult = checkSafetyTier(
-      context.nextActionHint || context.currentStepDescription,
-      context.riskScore || 0,
-      config.riskTolerance,
-      config.verificationTimeoutMinutes
-    );
-    factors.push(...safetyResult.factors);
-
-    if (safetyResult.stopped) {
-      // Issue #142: Create verification challenge for danger zone unblocking
-      const dzChallenge = createVerificationChallenge(
-        `Danger zone verification: ${(context.nextActionHint || context.currentStepDescription).substring(0, 100)}`,
-        'display_code',
-        config.verificationTimeoutMinutes
-      );
-
-      // Store the code server-side and show via OS dialog (Issue #142)
-      storeAndDisplayChallenge(dzChallenge, context);
-
-      // Programmatic enforcement: block the agent from further execution
-      // This prevents a compromised LLM from ignoring the danger zone warning
-      // Issue #402: Use DI-injected enforcer instead of singleton
-      context.dangerZoneEnforcer?.block(
-        context.agentName,
-        safetyResult.reason || 'Danger zone operation detected',
-        safetyResult.factors,
-        dzChallenge.challengeId,
-        {
-          stepNumber: context.stepCount,
-          currentStepDescription: context.currentStepDescription,
-          currentStepOutcome: context.currentStepOutcome,
-          nextActionHint: context.nextActionHint,
-          riskScore: context.riskScore,
-          goalDescription: context.goalDescription,
-          goalId: context.goalId,
-          safetyFactors: factors,
-        }
-      );
-
-      SecurityMonitor.logSecurityEvent({
-        type: 'DANGER_ZONE_TRIGGERED',
-        severity: 'HIGH',
-        source: 'AutonomyEvaluator.evaluateAutonomy',
-        details: `Agent '${context.agentName}' blocked: danger zone verification required — ${safetyResult.reason ?? 'danger zone operation detected'}`,
-        additionalData: {
-          agentName: context.agentName,
-          factors,
-          nextActionHint: context.nextActionHint,
-          stepCount: context.stepCount,
-          riskScore: context.riskScore,
-          currentStepDescription: context.currentStepDescription,
-          goalDescription: context.goalDescription?.substring(0, 200),
-          challengeId: dzChallenge.challengeId,
-        },
-      });
-      autonomyMetrics.recordPause(safetyResult.reason || 'danger_zone', context.stepCount);
-      autonomyMetrics.recordDangerZone();
-      autonomyMetrics.recordVerification();
-      return buildDirective(false, safetyResult.reason, factors, {
-        stopped: true,
-        nextStepRisk: 'danger_zone',
-        // Issue #142: Include verification info (without displayCode) so LLM knows how to unblock
-        verification: {
-          verificationId: dzChallenge.challengeId,
-          prompt: dzChallenge.prompt,
-          // displayCode intentionally omitted — shown via OS dialog only
-          challengeType: dzChallenge.challengeType,
-          expiresAt: dzChallenge.expiresAt,
-        },
-      });
-    }
-
-    if (safetyResult.verification) {
-      // Issue #142: Store code server-side, show via OS dialog, strip displayCode
-      storeAndDisplayChallenge(
-        {
-          challengeId: safetyResult.verification.verificationId,
-          displayCode: safetyResult.verification.displayCode,
-          reason: `Verify action: ${(context.nextActionHint || context.currentStepDescription).substring(0, 100)}`,
-          expiresAt: safetyResult.verification.expiresAt,
-        },
-        context
-      );
-      autonomyMetrics.recordPause(safetyResult.reason || 'verification_required', context.stepCount);
-      autonomyMetrics.recordVerification();
-      return buildDirective(false, safetyResult.reason, factors, {
-        verification: {
-          verificationId: safetyResult.verification.verificationId,
-          prompt: safetyResult.verification.prompt,
-          // displayCode intentionally omitted — shown via OS dialog only (Issue #142)
-          challengeType: safetyResult.verification.challengeType,
-          expiresAt: safetyResult.verification.expiresAt,
-        },
-        nextStepRisk: safetyResult.tier,
-      });
-    }
-
-    if (!safetyResult.continue) {
-      autonomyMetrics.recordPause(safetyResult.reason || 'safety_tier', context.stepCount);
-      return buildDirective(false, safetyResult.reason, factors, {
-        nextStepRisk: safetyResult.tier,
-      });
-    }
-  }
+  const safetyDirective = evaluateSafetyDirective(context, config, factors);
+  if (safetyDirective) return safetyDirective;
 
   // Check 5: Risk score vs tolerance threshold
   if (context.riskScore !== undefined) {
@@ -533,6 +443,131 @@ export function evaluateAutonomy(context: AutonomyContext): AutonomyDirective {
   autonomyMetrics.recordContinue();
 
   return buildDirective(true, undefined, factors, { stepsRemaining });
+}
+
+const MAX_VERIFICATION_PREVIEW_LENGTH = 100;
+
+/** Evaluate safety and produce a pause directive when the tier requires one. */
+function evaluateSafetyDirective(
+  context: AutonomyContext,
+  config: Required<AgentAutonomyConfig>,
+  factors: string[],
+): AutonomyDirective | undefined {
+  if (!context.nextActionHint && context.riskScore === undefined) return undefined;
+  const useDialog = context.sessionTransport === 'stdio';
+  const action = context.nextActionHint || context.currentStepDescription;
+  const safetyResult = checkSafetyTier(
+    action,
+    context.riskScore || 0,
+    config.riskTolerance,
+    config.verificationTimeoutMinutes,
+    useDialog,
+  );
+  factors.push(...safetyResult.factors);
+
+  if (safetyResult.stopped) {
+    // Issue #142: Create verification challenge for danger zone unblocking
+    const dzChallenge = createVerificationChallenge(
+      `Danger zone verification: ${action.substring(0, 100)}`,
+      useDialog ? 'authenticator' : 'display_code',
+      config.verificationTimeoutMinutes
+    );
+
+    // Programmatic enforcement: block the agent from further execution
+    // This prevents a compromised LLM from ignoring the danger zone warning
+    // Issue #402: Use DI-injected enforcer instead of singleton
+    // The in-memory block is immediate; write failure makes the enforcer unavailable.
+    void Promise.resolve(context.dangerZoneEnforcer?.block(
+      context.agentName,
+      safetyResult.reason || 'Danger zone operation detected',
+      safetyResult.factors,
+      dzChallenge.challengeId,
+      {
+        stepNumber: context.stepCount,
+        currentStepDescription: context.currentStepDescription,
+        currentStepOutcome: context.currentStepOutcome,
+        nextActionHint: context.nextActionHint,
+        riskScore: context.riskScore,
+        goalDescription: context.goalDescription,
+        goalId: context.goalId,
+        safetyFactors: factors,
+      },
+      context.sessionId,
+    )).catch(error => {
+      logger.error('Agent block persistence failed', { agentName: context.agentName, error });
+    });
+
+    if (!useDialog) storeAndDisplayChallenge(dzChallenge, context);
+
+    storeLocalBlockChallenge(context, dzChallenge.challengeId, dzChallenge.expiresAt);
+
+    SecurityMonitor.logSecurityEvent({
+      type: 'DANGER_ZONE_TRIGGERED',
+      severity: 'HIGH',
+      source: 'AutonomyEvaluator.evaluateAutonomy',
+      details: `Agent '${context.agentName}' blocked: danger zone verification required — ${safetyResult.reason ?? 'danger zone operation detected'}`,
+      additionalData: {
+        agentName: context.agentName,
+        factors,
+        nextActionHint: context.nextActionHint,
+        stepCount: context.stepCount,
+        riskScore: context.riskScore,
+        currentStepDescription: context.currentStepDescription,
+        goalDescription: context.goalDescription?.substring(0, 200),
+        challengeId: dzChallenge.challengeId,
+      },
+    });
+    autonomyMetrics.recordPause(safetyResult.reason || 'danger_zone', context.stepCount);
+    autonomyMetrics.recordDangerZone();
+    autonomyMetrics.recordVerification();
+    return buildDirective(false, safetyResult.reason, factors, {
+      stopped: true,
+      nextStepRisk: 'danger_zone',
+      // Issue #142: Include verification info (without displayCode) so LLM knows how to unblock
+      verification: {
+        verificationId: dzChallenge.challengeId,
+        prompt: useDialog ? 'Call verify_challenge with this ID to request human approval.' : dzChallenge.prompt,
+        // displayCode intentionally omitted — shown via OS dialog only
+        challengeType: dzChallenge.challengeType,
+        expiresAt: dzChallenge.expiresAt,
+      },
+    });
+  }
+
+  if (safetyResult.verification) {
+    const { verificationId, displayCode, challengeType } = safetyResult.verification;
+    let { expiresAt, prompt } = safetyResult.verification;
+    if (useDialog) {
+      const expiry = Math.min(Date.parse(expiresAt), Date.now() + DIALOG_APPROVAL_TTL_MS);
+      const agentName = formatDisplayPreview(context.agentName, MAX_VERIFICATION_PREVIEW_LENGTH);
+      const actionPreview = formatDisplayPreview(action, MAX_VERIFICATION_PREVIEW_LENGTH);
+      const reason = `Verify action for '${agentName}': ${actionPreview}`;
+      context.verificationStore?.set(verificationId, {
+        dialog: 'action', expiresAt: expiry, reason,
+      });
+      expiresAt = new Date(expiry).toISOString();
+      prompt = 'Call verify_challenge with this ID to request human approval.';
+    } else {
+      storeAndDisplayChallenge({
+        challengeId: verificationId, displayCode, expiresAt,
+        reason: `Verify action: ${action.substring(0, 100)}`,
+      }, context);
+    }
+    autonomyMetrics.recordPause(safetyResult.reason || 'verification_required', context.stepCount);
+    autonomyMetrics.recordVerification();
+    return buildDirective(false, safetyResult.reason, factors, {
+      verification: { verificationId, prompt, challengeType, expiresAt },
+      nextStepRisk: safetyResult.tier,
+    });
+  }
+
+  if (!safetyResult.continue) {
+    autonomyMetrics.recordPause(safetyResult.reason || 'safety_tier', context.stepCount);
+    return buildDirective(false, safetyResult.reason, factors, {
+      nextStepRisk: safetyResult.tier,
+    });
+  }
+  return undefined;
 }
 
 /**
@@ -630,7 +665,8 @@ function checkSafetyTier(
   action: string,
   riskScore: number,
   riskTolerance: string,
-  verificationTimeoutMinutes: number = 5
+  verificationTimeoutMinutes: number = 5,
+  useDialog = false,
 ): SafetyTierResult {
   const factors: string[] = [];
 
@@ -666,8 +702,7 @@ function checkSafetyTier(
     };
   }
 
-  factors.push(`Safety tier: ${tierResult.tier}`);
-  factors.push(...tierResult.factors.map((f) => `  - ${f}`));
+  factors.push(`Safety tier: ${tierResult.tier}`, ...tierResult.factors.map((f) => `  - ${f}`));
 
   switch (tierResult.tier) {
     case 'advisory':
@@ -690,7 +725,7 @@ function checkSafetyTier(
       // Create verification challenge
       const challenge = createVerificationChallenge(
         `Verify action: ${action.substring(0, 100)}`,
-        'display_code',
+        useDialog ? 'authenticator' : 'display_code',
         verificationTimeoutMinutes
       );
       return {

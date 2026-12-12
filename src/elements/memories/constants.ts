@@ -19,12 +19,27 @@
 // security-audit-ignore: DMCP-SEC-004
 // Reason: Constants file - no user input processing
 
+/** Filename installed into the system memory directory. */
+export const SEED_MEMORY_FILENAME = 'dollhousemcp-baseline-knowledge.yaml';
+
+/** Display name used when loaded memory metadata omits a name. */
+export const DEFAULT_MEMORY_NAME = 'Unnamed Memory';
+
 // Memory size limits
 export const MEMORY_CONSTANTS = {
+  // String size limits use JavaScript UTF-16 code units, not encoded bytes.
   // Size limits
   MAX_MEMORY_SIZE: 1024 * 1024,        // 1MB total memory size
   MAX_ENTRY_SIZE: 100 * 1024,          // 100KB per entry
   MAX_ENTRIES_DEFAULT: 1000,           // Maximum number of entries
+
+  /**
+   * What addEntry() does when a memory reaches maxEntries (Issue #2859).
+   * - 'error': reject the new entry; never delete existing entries.
+   * - 'evict_oldest': delete the oldest entries to make room (caches).
+   * Default: 'error' for permanent memories, 'evict_oldest' for memories
+   * with an expiring retention policy (retentionDays set below the default).
+   */
   ON_FULL_POLICIES: ['error', 'evict_oldest'] as const,
 
   // Entry limits
@@ -57,8 +72,17 @@ export const MEMORY_CONSTANTS = {
    * - 1MB: Parse time ~50-100ms (acceptable but not ideal)
    * - >5MB: Parse time >500ms (unacceptable, blocks UI)
    */
-  MAX_YAML_SIZE: 256 * 1024,           // Ordinary save/import limit (JavaScript string units)
-  LEGACY_MAX_YAML_SIZE: 2 * 1024 * 1024, // Read-only recovery limit for older memory files
+  MAX_YAML_SIZE: 256 * 1024,           // 256KB max serialized memory YAML — enforced on save and import; the write limit (#2329)
+
+  /**
+   * Read-only recovery limit for memories written before #2329 tightened the
+   * save cap from 2MB to MAX_YAML_SIZE (Issue #2864). Load and index
+   * extraction accept files up to this size so an older, oversized memory
+   * stays visible instead of reporting "not found". Such a memory cannot be
+   * saved again until it is back under MAX_YAML_SIZE, so it is effectively
+   * read-only. Mirrors AGENT_STATE_RECOVERY_MAX_YAML_SIZE for agent state.
+   */
+  LEGACY_MAX_YAML_SIZE: 2 * 1024 * 1024,
 
   /**
    * Privacy Level Hierarchy:

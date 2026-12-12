@@ -15,11 +15,20 @@
  * - deactivate_element: Deactivate active elements
  */
 
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { DollhouseMCPServer } from '../../../src/index.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
+import { ElementType } from '../../../src/handlers/mcp-aql/types.js';
+import type { ElementManagerLookup } from '../../../src/elements/ElementManagerLookup.js';
+import { ElementType as PortfolioElementType } from '../../../src/portfolio/types.js';
+import type { ExportPackage } from '../../../src/handlers/mcp-aql/shared.js';
 import { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
-import { createPortfolioTestEnvironment, preConfirmAllOperations, waitForCacheSettle, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
+import { createPortfolioTestEnvironment, preConfirmAllOperations, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
+
+const PERSONA_1_NAME = 'test-persona-1';
+const CODE_REVIEW_SKILL = 'code-review';
+const MEETING_NOTES_TEMPLATE = 'meeting-notes';
+const READ_TEST_ENSEMBLE_1 = 'read-test-ensemble-1';
 
 describe('MCP-AQL READ Endpoint Integration', () => {
   let env: PortfolioTestEnvironment;
@@ -49,18 +58,18 @@ describe('MCP-AQL READ Endpoint Integration', () => {
    */
   async function createTestElements(): Promise<void> {
     // Create personas
-    await mcpAqlHandler.handleCreate({
+    expect(await mcpAqlHandler.handleCreate({
       operation: 'create_element',
       params: {
-        element_name: 'test-persona-1',
+        element_name: PERSONA_1_NAME,
         element_type: 'personas',
         description: 'First test persona for read operations',
         content: '# Test Persona 1\n\nA persona for testing list and search.',
         metadata: { category: 'testing', priority: 1 },
       },
-    });
+    })).toMatchObject({ success: true });
 
-    await mcpAqlHandler.handleCreate({
+    expect(await mcpAqlHandler.handleCreate({
       operation: 'create_element',
       params: {
         element_name: 'test-persona-2',
@@ -69,21 +78,21 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         content: '# Test Persona 2\n\nAnother persona for filtering tests.',
         metadata: { category: 'development', priority: 2 },
       },
-    });
+    })).toMatchObject({ success: true });
 
     // Create skills
-    await mcpAqlHandler.handleCreate({
+    expect(await mcpAqlHandler.handleCreate({
       operation: 'create_element',
       params: {
-        element_name: 'code-review',
+        element_name: CODE_REVIEW_SKILL,
         element_type: 'skills',
         description: 'Reviews code for quality and best practices',
         content: '# Code Review Skill\n\nAnalyze code patterns.',
         metadata: { domain: 'development', proficiency: 4 },
       },
-    });
+    })).toMatchObject({ success: true });
 
-    await mcpAqlHandler.handleCreate({
+    expect(await mcpAqlHandler.handleCreate({
       operation: 'create_element',
       params: {
         element_name: 'debugging',
@@ -92,33 +101,33 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         content: '# Debugging Skill\n\nFind and fix bugs.',
         metadata: { domain: 'development', proficiency: 5 },
       },
-    });
+    })).toMatchObject({ success: true });
 
     // Create templates
-    await mcpAqlHandler.handleCreate({
+    expect(await mcpAqlHandler.handleCreate({
       operation: 'create_element',
       params: {
-        element_name: 'meeting-notes',
+        element_name: MEETING_NOTES_TEMPLATE,
         element_type: 'templates',
         description: 'Template for meeting notes',
         content: '# Meeting Notes\n\nDate: {{date}}\nAttendees: {{attendees}}\n\n## Discussion\n{{discussion}}',
-        metadata: { variables: ['date', 'attendees', 'discussion'] },
+        metadata: { variables: ['date', 'attendees', 'discussion'].map(name => ({ name, type: 'string' })) },
       },
-    });
+    })).toMatchObject({ success: true });
 
-    await mcpAqlHandler.handleCreate({
+    expect(await mcpAqlHandler.handleCreate({
       operation: 'create_element',
       params: {
         element_name: 'bug-report',
         element_type: 'templates',
         description: 'Template for bug reports',
         content: '# Bug Report\n\nTitle: {{title}}\nSeverity: {{severity}}\n\n## Description\n{{description}}',
-        metadata: { variables: ['title', 'severity', 'description'] },
+        metadata: { variables: ['title', 'severity', 'description'].map(name => ({ name, type: 'string' })) },
       },
-    });
+    })).toMatchObject({ success: true });
 
     // Create memories
-    await mcpAqlHandler.handleCreate({
+    expect(await mcpAqlHandler.handleCreate({
       operation: 'create_element',
       params: {
         element_name: 'test-memory',
@@ -127,10 +136,10 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         content: '',
         metadata: { retention: 'permanent' },
       },
-    });
+    })).toMatchObject({ success: true });
 
     // Create agents
-    await mcpAqlHandler.handleCreate({
+    expect(await mcpAqlHandler.handleCreate({
       operation: 'create_element',
       params: {
         element_name: 'test-agent',
@@ -140,12 +149,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         content: '# Test Agent\n\nAgent for integration tests.',
         metadata: { autonomous: false },
       },
-    });
-
-    // FIX: Issue #276 - Delay to allow cache to update after element creation
-    // Personas in particular need time for the cache to settle before read operations
-    // Increased to 2000ms based on continued test flakiness across multiple runs
-    await waitForCacheSettle();
+    })).toMatchObject({ success: true });
   }
 
   describe('list_elements operation', () => {
@@ -260,7 +264,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'get_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -273,7 +277,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         expect(Array.isArray(data.content)).toBe(true);
         expect(data.content![0].type).toBe('text');
         // Text contains element details including the name
-        expect(data.content![0].text).toContain('test-persona-1');
+        expect(data.content![0].text).toContain(PERSONA_1_NAME);
       }
     });
 
@@ -281,7 +285,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'get_element',
         params: {
-          element_name: 'code-review',
+          element_name: CODE_REVIEW_SKILL,
           element_type: 'skills',
         },
       });
@@ -294,7 +298,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         expect(Array.isArray(data.content)).toBe(true);
         expect(data.content![0].type).toBe('text');
         // Text contains element details including the name
-        expect(data.content![0].text).toContain('code-review');
+        expect(data.content![0].text).toContain(CODE_REVIEW_SKILL);
       }
     });
 
@@ -303,7 +307,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         operation: 'get_element',
         elementType: 'template' as any,
         params: {
-          element_name: 'meeting-notes',
+          element_name: MEETING_NOTES_TEMPLATE,
         },
       });
 
@@ -345,7 +349,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'get_element_details',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -519,7 +523,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       if (result.success) {
         const data = result.data as { items?: unknown[]; pagination?: { totalItems: number } };
         expect(data.items).toBeDefined();
-        expect(data.items!.length).toBe(0);
+        expect(data.items!).toHaveLength(0);
         expect(data.pagination!.totalItems).toBe(0);
       }
     });
@@ -599,7 +603,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        expect(result.error).toContain('elementType');
+        expect(result.error).toContain('element_type');
       }
     });
 
@@ -685,7 +689,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       await mcpAqlHandler.handleRead({
         operation: 'activate_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -755,7 +759,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       await mcpAqlHandler.handleRead({
         operation: 'deactivate_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -782,7 +786,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'validate_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -802,7 +806,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'validate_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
           strict: true,
         },
@@ -816,7 +820,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         operation: 'validate_element',
         elementType: 'skill' as any,
         params: {
-          element_name: 'code-review',
+          element_name: CODE_REVIEW_SKILL,
         },
       });
 
@@ -869,7 +873,6 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       });
 
       expect(createResult.success).toBe(true);
-      await waitForCacheSettle();
 
       const renderResult = await mcpAqlHandler.handleRead({
         operation: 'render',
@@ -895,7 +898,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'render',
         params: {
-          element_name: 'meeting-notes',
+          element_name: MEETING_NOTES_TEMPLATE,
           variables: {
             date: '2025-12-23',
             attendees: 'Alice, Bob',
@@ -981,7 +984,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'render',
         params: {
-          element_name: 'meeting-notes',
+          element_name: MEETING_NOTES_TEMPLATE,
           variables: {
             date: '2025-12-23',
             // Missing attendees and discussion
@@ -999,7 +1002,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'export_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
           format: 'json',
         },
@@ -1015,8 +1018,8 @@ describe('MCP-AQL READ Endpoint Integration', () => {
           data?: string;
         };
         expect(data.exportVersion).toBe('1.0');
-        expect(data.elementType).toBe('personas');
-        expect(data.elementName).toBe('test-persona-1');
+        expect(data.elementType).toBe('persona');
+        expect(data.elementName).toBe(PERSONA_1_NAME);
         expect(data.format).toBe('json');
         expect(data.data).toBeDefined();
         // Verify data can be parsed as JSON
@@ -1024,11 +1027,65 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       }
     });
 
+    it('refuses importing display-text exports without writing', async () => {
+      const manager = container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(PortfolioElementType.PERSONA);
+      const before = (await manager.findForUpdate(PERSONA_1_NAME))!.content;
+      const save = jest.spyOn(manager, 'save');
+      const exported = await mcpAqlHandler.handleRead({operation: 'export_element', element_type: ElementType.Persona,
+        params: {element_name: PERSONA_1_NAME, format: 'json'}});
+      expect(exported.success).toBe(true);
+      if (!exported.success) throw new Error(exported.error);
+      const refused = await mcpAqlHandler.handleCreate({operation: 'import_element', params: {data: exported.data, overwrite: true}});
+      expect(refused).toMatchObject({success: false});
+      expect(save).not.toHaveBeenCalled();
+      expect((await manager.findForUpdate(PERSONA_1_NAME))!.content).toBe(before);
+      save.mockRestore();
+    });
+
+    // Known export/import envelope gap: display text is not a definition; beta reported false success instead of recreating it.
+    it.failing.each(['top-level singular', 'params-only plural', 'legacy plural package'] as const)(
+      'round trips a persona through %s', async variant => {
+        const result = await mcpAqlHandler.handleRead({
+          operation: 'export_element',
+          ...(variant === 'params-only plural' ? {} : { element_type: ElementType.Persona }),
+          params: {
+            element_name: PERSONA_1_NAME,
+            ...(variant === 'params-only plural' ? { element_type: 'personas' } : {}),
+            format: 'json',
+          },
+        });
+        expect(result.success).toBe(true);
+        if (!result.success) throw new Error(result.error);
+        const exported = result.data as ExportPackage;
+        expect(exported.elementType).toBe('persona');
+        expect(exported.elementName).toBe(PERSONA_1_NAME);
+        const imported = await mcpAqlHandler.handleCreate({
+          operation: 'import_element',
+          params: {
+            data: variant === 'legacy plural package' ? { ...exported, elementType: 'personas' } : exported,
+            overwrite: true,
+          },
+        });
+        expect(imported).toMatchObject({ success: true });
+        const reexported = await mcpAqlHandler.handleRead({
+          operation: 'export_element',
+          element_type: ElementType.Persona,
+          params: { element_name: PERSONA_1_NAME, format: 'json' },
+        });
+        expect(reexported.success).toBe(true);
+        if (!reexported.success) throw new Error(reexported.error);
+        const restored = reexported.data as ExportPackage;
+        expect(restored.elementType).toBe('persona');
+        expect(restored.elementName).toBe(exported.elementName);
+        expect(JSON.parse(restored.data)).toEqual(JSON.parse(exported.data));
+      },
+    );
+
     it('should export a skill to YAML format', async () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'export_element',
         params: {
-          element_name: 'code-review',
+          element_name: CODE_REVIEW_SKILL,
           element_type: 'skills',
           format: 'yaml',
         },
@@ -1050,7 +1107,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'export_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -1067,19 +1124,15 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         operation: 'export_element',
         elementType: 'template' as any,
         params: {
-          element_name: 'meeting-notes',
+          element_name: MEETING_NOTES_TEMPLATE,
           format: 'json',
         },
       });
 
       expect(result.success).toBe(true);
       if (result.success) {
-        // export returns ExportPackage with elementType
-        // elementType may be singular 'template' or plural 'templates' depending on normalization
         const data = result.data as { elementType?: string };
-        expect(data.elementType).toBeDefined();
-        // Accept either singular or plural form
-        expect(['template', 'templates']).toContain(data.elementType);
+        expect(data.elementType).toBe('template');
       }
     });
 
@@ -1119,7 +1172,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'export_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           format: 'json',
         },
       });
@@ -1137,7 +1190,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       await mcpAqlHandler.handleRead({
         operation: 'activate_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -1145,7 +1198,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       await mcpAqlHandler.handleRead({
         operation: 'activate_element',
         params: {
-          element_name: 'code-review',
+          element_name: CODE_REVIEW_SKILL,
           element_type: 'skills',
         },
       });
@@ -1155,7 +1208,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'deactivate_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -1177,7 +1230,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'deactivate_element',
         params: {
-          element_name: 'code-review',
+          element_name: CODE_REVIEW_SKILL,
           element_type: 'skills',
         },
       });
@@ -1190,7 +1243,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         operation: 'deactivate_element',
         elementType: 'persona' as any,
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
         },
       });
 
@@ -1202,7 +1255,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       await mcpAqlHandler.handleRead({
         operation: 'deactivate_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -1211,7 +1264,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'deactivate_element',
         params: {
-          element_name: 'test-persona-1',
+          element_name: PERSONA_1_NAME,
           element_type: 'personas',
         },
       });
@@ -1475,22 +1528,22 @@ describe('MCP-AQL READ Endpoint Integration', () => {
     // Create test ensembles in the shared beforeEach via createTestElements,
     // but ensembles aren't created there yet — add them here.
     beforeEach(async () => {
-      await mcpAqlHandler.handleCreate({
+      expect(await mcpAqlHandler.handleCreate({
         operation: 'create_element',
         params: {
-          element_name: 'read-test-ensemble-1',
+          element_name: READ_TEST_ENSEMBLE_1,
           element_type: 'ensembles',
           description: 'First ensemble for read tests',
           content: '# Ensemble 1\n\nFirst test ensemble.',
           metadata: {
             activationStrategy: 'all',
             elements: [
-              { element_name: 'code-review', element_type: 'skill', role: 'primary', priority: 80, activation: 'always' },
+              { element_name: CODE_REVIEW_SKILL, element_type: 'skill', role: 'primary', priority: 80, activation: 'always' },
             ],
           },
         },
-      });
-      await mcpAqlHandler.handleCreate({
+      })).toMatchObject({success: true});
+      expect(await mcpAqlHandler.handleCreate({
         operation: 'create_element',
         params: {
           element_name: 'read-test-ensemble-2',
@@ -1504,23 +1557,21 @@ describe('MCP-AQL READ Endpoint Integration', () => {
             ],
           },
         },
-      });
-
-      await waitForCacheSettle();
+      })).toMatchObject({success: true});
     });
 
     it('should get ensemble by name', async () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'get_element',
         params: {
-          element_name: 'read-test-ensemble-1',
+          element_name: READ_TEST_ENSEMBLE_1,
           element_type: 'ensembles',
         },
       });
 
       expect(result.success).toBe(true);
       const text = result.data?.content?.[0]?.text ?? '';
-      expect(text).toContain('read-test-ensemble-1');
+      expect(text).toContain(READ_TEST_ENSEMBLE_1);
     });
 
     it('should list ensembles', async () => {
@@ -1536,7 +1587,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
         const data = result.data as { items?: Array<{ name?: string; element_name?: string }> };
         expect(data.items).toBeDefined();
         const names = (data.items || []).map((i: any) => i.name || i.element_name);
-        expect(names).toContain('read-test-ensemble-1');
+        expect(names).toContain(READ_TEST_ENSEMBLE_1);
         expect(names).toContain('read-test-ensemble-2');
       }
     });
@@ -1566,7 +1617,7 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       const activateResult = await mcpAqlHandler.handleRead({
         operation: 'activate_element',
         params: {
-          element_name: 'read-test-ensemble-1',
+          element_name: READ_TEST_ENSEMBLE_1,
           element_type: 'ensembles',
         },
       });
@@ -1581,13 +1632,13 @@ describe('MCP-AQL READ Endpoint Integration', () => {
       });
       expect(activeResult.success).toBe(true);
       const activeText = activeResult.data?.content?.[0]?.text ?? '';
-      expect(activeText).toContain('read-test-ensemble-1');
+      expect(activeText).toContain(READ_TEST_ENSEMBLE_1);
 
       // Deactivate
       const deactivateResult = await mcpAqlHandler.handleRead({
         operation: 'deactivate_element',
         params: {
-          element_name: 'read-test-ensemble-1',
+          element_name: READ_TEST_ENSEMBLE_1,
           element_type: 'ensembles',
         },
       });

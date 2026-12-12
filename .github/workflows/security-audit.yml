@@ -2,9 +2,9 @@ name: Security Audit
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, beta]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, beta, feat/3359-verified-hook-sessions]
   schedule:
     # Run daily at 9 AM UTC
     - cron: '0 9 * * *'

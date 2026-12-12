@@ -35,7 +35,10 @@ describe('Memory API Integration (Issue #1320)', () => {
     process.env.DOLLHOUSE_PORTFOLIO_DIR = tempPortfolioDir;
 
     container = new DollhouseContainer();
+    await container.preparePortfolio();
     manager = container.resolve('MemoryManager');
+    // Issue #1948: Set root memory manager for static methods (findByTrustLevel, find)
+    Memory.setRootMemoryManager(manager as any);
   });
 
   afterEach(async () => {
@@ -77,8 +80,9 @@ describe('Memory API Integration (Issue #1320)', () => {
       const entry1 = await memory.addEntry('Untrusted content', ['test'], {}, 'test-source');
       const entry2 = await memory.addEntry('More untrusted', ['test'], {}, 'test-source');
 
-      // Manually set one to VALIDATED for testing
-      entry2.trustLevel = TRUST_LEVELS.VALIDATED;
+      // Manually set entry2 to VALIDATED for testing (looked up by id, not position)
+      const allEntries = memory.getAllEntries();
+      allEntries.find(e => e.id === entry2.id)!.trustLevel = TRUST_LEVELS.VALIDATED;
 
       // Get untrusted entries (should only return entry1)
       const untrustedEntries = memory.getEntriesByTrustLevel(TRUST_LEVELS.UNTRUSTED);
@@ -197,7 +201,7 @@ describe('Memory API Integration (Issue #1320)', () => {
 
   describe('save()', () => {
     it('should persist memory to disk when path is set', async () => {
-      const memory = new Memory({ name: 'Test Save Memory API' }, metadataService);
+      const memory = new Memory({ name: 'Test Save Memory API' }, metadataService, manager);
       await memory.addEntry('Test content', ['test']);
 
       // Save using manager first to get a valid path
@@ -219,7 +223,7 @@ describe('Memory API Integration (Issue #1320)', () => {
     });
 
     it('should save updated trust levels', async () => {
-      const memory = new Memory({ name: 'Test Save Trust Memory API' }, metadataService);
+      const memory = new Memory({ name: 'Test Save Trust Memory API' }, metadataService, manager);
       await memory.addEntry('Test content', ['test']);
 
       // Save first

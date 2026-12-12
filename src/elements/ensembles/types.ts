@@ -8,7 +8,7 @@
  * YAML Support: parseMetadata() accepts both snake_case and camelCase for user convenience
  */
 
-import { IElementMetadata, IElement } from '../../types/elements/index.js';
+import { IElementMetadata } from '../../types/elements/index.js';
 import { ElementType } from '../../portfolio/types.js';
 
 /**
@@ -214,19 +214,6 @@ export interface CircularDependency {
 }
 
 /**
- * Managers needed to load and activate elements
- * Uses proper IElementManager interface for type safety
- */
-export interface ElementManagers {
-  skillManager?: import('../../types/elements/IElementManager.js').IElementManager<IElement>;
-  templateManager?: import('../../types/elements/IElementManager.js').IElementManager<IElement>;
-  agentManager?: import('../../types/elements/IElementManager.js').IElementManager<IElement>;
-  memoryManager?: import('../../types/elements/IElementManager.js').IElementManager<IElement>;
-  personaManager?: any;    // PersonaManager has a storage-backed findPersonaAsync method
-  ensembleManager?: import('../../types/elements/IElementManager.js').IElementManager<IElement>;
-}
-
-/**
  * Type-safe context for condition evaluation
  *
  * This interface defines all values accessible to conditional expressions.
@@ -369,7 +356,7 @@ export interface ConditionContext {
     readonly executionTimeMs: number;
     /** Number of keys in shared context */
     readonly contextSize: number;
-    /** Number of cached element instances */
+    /** Members activated so far in this activation (same as state.activatedCount); kept for existing conditions. */
     readonly cachedInstances: number;
   };
 }

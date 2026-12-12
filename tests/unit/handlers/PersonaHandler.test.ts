@@ -1,3 +1,4 @@
+import { ElementRequestValidationError } from '../../../src/services/validation/ElementRequestValidationError.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { promises as fs } from 'fs';
 import * as path from 'path';
@@ -7,6 +8,7 @@ import { PersonaHandler } from '../../../src/handlers/PersonaHandler.js';
 import { PathValidator } from '../../../src/security/pathValidator.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import * as yaml from 'js-yaml';
+import { ElementUnreadableError } from '../../../src/elements/base/ElementReadError.js';
 
 describe('PersonaHandler', () => {
   let handler: InstanceType<typeof PersonaHandler>;
@@ -71,6 +73,7 @@ This is a sample persona with enough instructional content to satisfy validation
     // Create mock services for pure DI
     mockPersonaManager = {
       list: jest.fn().mockResolvedValue(Array.from(personas.values())),
+      listReport: jest.fn().mockImplementation(async () => ({ items: await mockPersonaManager.list(), failures: [], complete: true })),
       find: jest.fn().mockImplementation(async (predicate: any) => {
         const values = Array.from(personas.values());
         return values.find(predicate) || null;
@@ -78,14 +81,10 @@ This is a sample persona with enough instructional content to satisfy validation
       reload: jest.fn().mockResolvedValue(undefined),
       // v2: unified create() API instead of createNewPersona
       create: jest.fn(),
-      editExistingPersona: jest.fn(),
       exportElement: jest.fn(),
       importPersona: jest.fn(),
-      findPersonaAsync: (identifier: string) => mockPersonaManager.find((persona: any) =>
-        persona.filename === `${identifier}.md` || persona.metadata.name === identifier
-      ),
       validatePersona: jest.fn(),
-      deletePersona: jest.fn(),
+      delete: jest.fn(),
     };
 
     mockPersonaExporter = {
@@ -128,6 +127,15 @@ This is a sample persona with enough instructional content to satisfy validation
   });
 
   describe('listPersonas', () => {
+    it('lists readable personas and discloses unreadable definitions', async () => {
+      mockPersonaManager.listReport.mockResolvedValue({ items: await mockPersonaManager.list(),
+        failures: [{ reference: 'broken.md', error: new Error('Malformed definition') }], complete: false });
+      const result = await handler.listPersonas();
+      expect(result.content[0].text).toContain('Sample Persona 1');
+      expect(result.content[0].text).toContain('broken.md: Malformed definition');
+      expect(result.content[0].text).toContain('Listing incomplete');
+    });
+
     it('should list available personas and indicate none is active', async () => {
       const result = await handler.listPersonas();
       expect(result.content[0].text).toContain('Available Personas (2)');
@@ -168,7 +176,7 @@ This is a sample persona with enough instructional content to satisfy validation
     it('should deactivate the active persona', async () => {
       activePersonaState.current = 'sample-persona-1.md';
       const result = await handler.deactivatePersona();
-      expect(activePersonaState.current).toBe(null);
+      expect(activePersonaState.current).toBeNull();
       expect(result.content[0].text).toContain('Persona deactivated');
     });
 
@@ -178,37 +186,10 @@ This is a sample persona with enough instructional content to satisfy validation
     });
   });
 
-  describe('editPersona', () => {
-    it('updates metadata and increments version', async () => {
-      const updatedPersona = {
-        filename: 'sample-persona-1.md',
-        unique_id: 'sample-1',
-        metadata: {
-          name: 'Sample Persona 1',
-          description: 'Updated description',
-          version: '1.1',
-          unique_id: 'sample-1',
-        },
-        content: 'Test content',
-        version: '1.1',
-      };
-      mockPersonaManager.editExistingPersona.mockResolvedValue(updatedPersona);
-
-      const result = await handler.editPersona('sample-persona-1', 'description', 'Updated description');
-      expect(result.content[0].text).toContain('Persona Updated Successfully');
-      expect(mockPersonaManager.editExistingPersona).toHaveBeenCalled();
-    });
-
-    it('returns not found when persona is missing', async () => {
-      mockPersonaManager.find.mockResolvedValue(null);
-      const result = await handler.editPersona('missing-persona', 'description', 'Updated');
-      expect(result.content[0].text).toContain('Persona Not Found');
-    });
-  });
 
   describe('validatePersona', () => {
     it('produces a validation report', async () => {
-      mockPersonaManager.validatePersona.mockReturnValue({
+      mockPersonaManager.validatePersona.mockResolvedValue({
         success: true,
         message: 'Valid',
         report: {
@@ -230,13 +211,10 @@ This is a sample persona with enough instructional content to satisfy validation
 
   describe('deletePersona', () => {
     it('removes persona file and cache entry', async () => {
-      mockPersonaManager.deletePersona.mockResolvedValue({
-        success: true,
-        message: "Successfully deleted persona 'sample-persona-1'"
-      });
+      mockPersonaManager.delete.mockResolvedValue(undefined);
       const result = await handler.deletePersona('sample-persona-1');
       expect(result.content[0].text).toContain("Successfully deleted persona 'sample-persona-1'");
-      expect(mockPersonaManager.deletePersona).toHaveBeenCalledWith('sample-persona-1.md');
+      expect(mockPersonaManager.delete).toHaveBeenCalledWith('sample-persona-1.md');
     });
 
     it('returns not found when persona is missing', async () => {
@@ -264,7 +242,7 @@ This is a sample persona with enough instructional content to satisfy validation
       mockPersonaManager.find.mockResolvedValue(null);
       const result = await handler.getActivePersona();
       expect(result.content[0].text).toContain('Active persona not found. Deactivated.');
-      expect(activePersonaState.current).toBe(null);
+      expect(activePersonaState.current).toBeNull();
     });
   });
 
@@ -298,6 +276,15 @@ This is a sample persona with enough instructional content to satisfy validation
   });
 
   describe('createPersona', () => {
+    it('reports post-create inventory failure without claiming a complete persona count', async () => {
+      mockPersonaManager.create.mockResolvedValue({ metadata: { name: 'Created', author: 'test' }, filename: 'created.md' } as any);
+      mockPersonaManager.list.mockRejectedValue(new Error('Inventory unavailable'));
+      const result = await handler.createPersona('Created', 'Detailed description', 'Detailed instructions');
+      expect(mockPersonaManager.create).toHaveBeenCalled();
+      expect(result.content[0].text).toContain('Persona Created Successfully');
+      expect(result.content[0].text).toContain('Listing incomplete');
+      expect(result.content[0].text).not.toContain('Total personas:');
+    });
     it('should create a new persona successfully', async () => {
       const newPersona = {
         filename: 'new-persona.md',
@@ -327,6 +314,7 @@ This is a sample persona with enough instructional content to satisfy validation
       }));
       expect(result.content[0].text).toContain('Persona Created Successfully');
       expect(result.content[0].text).toContain('New Persona');
+      expect(result.content[0].text).toContain('mcp_aql_update({ operation: "edit_element", element_type: "personas", params: { element_name: "New Persona", input: { description: "new value" } } })');
     });
 
     it('should return error when required fields are missing', async () => {
@@ -371,6 +359,37 @@ This is a sample persona with enough instructional content to satisfy validation
   });
 
   describe('importPersona', () => {
+    it('keeps legacy refusal text and exposes typed issues to MCP-AQL', async () => {
+      const issues = [{path: 'content', message: 'Unsafe import'}];
+      const error = new ElementRequestValidationError(['Unsafe import'], issues);
+      mockPersonaManager.importPersona.mockRejectedValue(error);
+      expect(await handler.importPersona('source.json')).toMatchObject({isError: true, structuredContent: {code: 'element_request_invalid', issues}, content: [{text: expect.stringContaining('Import refused')}]});
+      await expect(handler.importPersona('source.json', false, 'typed')).rejects.toBe(error);
+    });
+
+    it('reports a successful import with an incomplete post-import listing notice', async () => {
+      mockPersonaManager.importPersona.mockResolvedValue({ success: true, persona: { metadata: { name: 'Imported' } } });
+      mockPersonaManager.listReport.mockResolvedValue({ items: [], complete: false,
+        failures: [{ reference: 'broken.md', error: new ElementUnreadableError('Definition storage unavailable') }] });
+      const result = await handler.importPersona('source.json');
+      expect(result.content[0].text).toContain('Definition storage unavailable');
+      expect(result.content[0].text).toContain('imported successfully');
+      expect(result.content[0].text).toContain('Listing incomplete');
+      expect(result.content[0].text).not.toContain('Import failed');
+    });
+
+    it('exports readable personas with failure evidence', async () => {
+      const survivors = await mockPersonaManager.list();
+      mockPersonaManager.listReport.mockResolvedValue({ items: survivors, complete: false,
+        failures: [{ reference: 'broken.md', error: new ElementUnreadableError('Definition storage unavailable') }] });
+      mockPersonaExporter.formatBundleResult.mockReturnValue('Readable persona bundle');
+      const result = await handler.exportAllPersonas();
+      expect(mockPersonaExporter.exportBundle).toHaveBeenCalledWith(survivors, true);
+      expect(result.content[0].text).toContain('Readable persona bundle');
+      expect(result.content[0].text).toContain('broken.md');
+      expect(result.content[0].text).toContain('Listing incomplete');
+    });
+
     it('should import a persona successfully', async () => {
       const importedPersona = {
         filename: 'imported.md',
@@ -446,7 +465,7 @@ This is a sample persona with enough instructional content to satisfy validation
         content: 'test'
       };
       mockPersonaManager.find.mockResolvedValue(persona);
-      mockPersonaManager.validatePersona.mockReturnValue({
+      mockPersonaManager.validatePersona.mockResolvedValue({
         success: false,
         message: 'Validation failed',
         report: {
@@ -475,13 +494,9 @@ This is a sample persona with enough instructional content to satisfy validation
         content: 'test'
       };
       mockPersonaManager.find.mockResolvedValue(persona);
-      mockPersonaManager.deletePersona.mockResolvedValue({
-        success: false,
-        message: 'Cannot delete default persona'
-      });
+      mockPersonaManager.delete.mockRejectedValue(new Error('Cannot delete default persona'));
 
-      const result = await handler.deletePersona('default-persona');
-      expect(result.content[0].text).toContain('Cannot delete default persona');
+      await expect(handler.deletePersona('default-persona')).rejects.toThrow('Failed to delete persona:');
     });
   });
 });

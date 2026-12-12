@@ -15,7 +15,10 @@
  * - Error handling and logging
  */
 
-import * as path from 'path';
+import * as path from 'node:path';
+import { visitSequentially } from '../utils/visitSequentially.js';
+import { elementReadFailure, GuardedReadConflict } from '../elements/base/ElementReadError.js';
+import { collectionSurvivors, requireCompleteCollection, type CollectionReport, type CollectionFailure } from '../elements/base/CollectionReport.js';
 import * as yaml from 'js-yaml';
 import { logger } from '../utils/logger.js';
 import { ElementType } from './types.js';
@@ -23,7 +26,6 @@ import { PortfolioManager } from './PortfolioManager.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
-import { ErrorHandler, ErrorCategory } from '../utils/ErrorHandler.js';
 import { IndexConfigManager } from './config/IndexConfig.js';
 import { IFileOperationsService } from '../services/FileOperationsService.js';
 
@@ -85,23 +87,46 @@ export interface SearchResult {
   score: number; // For future ranking
 }
 
+interface SearchAccumulator {
+  results: SearchResult[];
+  seenPaths: Set<string>;
+  maxResults: number;
+}
+
+interface BuildStats {
+  totalFiles: number;
+  processedFiles: number;
+}
+
+interface IndexBuild extends PortfolioIndex {
+  readonly failures: CollectionFailure[];
+}
+
+interface DirectoryEntries {
+  directories: string[];
+  yamlFiles: string[];
+}
+
+/** Trusted per-operation DB discovery; never falls back to memory files. */
+export interface PortfolioMemoryIndexSource {
+  readonly namespace: string;
+  readonly assertCurrent: () => void;
+  readonly listEntries: () => Promise<CollectionReport<IndexEntry>>;
+}
+
 export class PortfolioIndexManager {
-  private index: PortfolioIndex | null = null;
-  private lastBuilt: Date | null = null;
+  private readonly indexByNamespace = new Map<string, IndexBuild>();
+  private readonly lastBuiltByNamespace = new Map<string, Date>();
   private readonly TTL_MS: number;
   private readonly portfolioManager: PortfolioManager;
   private readonly fileOperations: IFileOperationsService;
-  private isBuilding = false;
-  private buildPromise: Promise<void> | null = null;
-
-  // Retry configuration for file operations
-  private readonly MAX_RETRIES = 3;
-  private readonly RETRY_DELAY_MS = 100;
+  private readonly buildingByNamespace = new Map<string, Promise<CollectionReport<PortfolioIndex>>>();
 
   public constructor(
     private readonly indexConfigManager: IndexConfigManager,
     portfolioManager: PortfolioManager,
-    fileOperations: IFileOperationsService
+    fileOperations: IFileOperationsService,
+    private readonly memorySource?: PortfolioMemoryIndexSource
   ) {
     logger.debug('PortfolioIndexManager created');
     this.TTL_MS = this.indexConfigManager.getConfig().index.ttlMinutes * 60 * 1000;
@@ -109,61 +134,24 @@ export class PortfolioIndexManager {
     this.fileOperations = fileOperations;
   }
 
-  /**
-   * Retry wrapper for file system operations
-   * Handles transient file system errors with exponential backoff
-   */
-  private async retryFileOperation<T>(
-    operation: () => Promise<T>,
-    context: string,
-    retries: number = this.MAX_RETRIES
-  ): Promise<T | null> {
-    for (let attempt = 1; attempt <= retries; attempt++) {
-      try {
-        return await operation();
-      } catch (error) {
-        const isLastAttempt = attempt === retries;
-        const errorMessage = error instanceof Error ? error.message : String(error);
-
-        // Check if error is retryable (transient file system errors)
-        const isRetryable = errorMessage.includes('EBUSY') ||
-                           errorMessage.includes('EAGAIN') ||
-                           errorMessage.includes('ENOENT') ||
-                           errorMessage.includes('ETIMEDOUT');
-
-        if (isLastAttempt || !isRetryable) {
-          logger.warn(`File operation failed after ${attempt} attempts: ${context}`, {
-            error: errorMessage,
-            attempt,
-            context
-          });
-          return null;
-        }
-
-        // Exponential backoff
-        const delay = this.RETRY_DELAY_MS * Math.pow(2, attempt - 1);
-        logger.debug(`Retrying file operation: ${context}`, {
-          attempt,
-          nextDelay: delay,
-          error: errorMessage
-        });
-
-        await new Promise(resolve => setTimeout(resolve, delay));
-      }
-    }
-    return null;
-  }
 
   /**
    * Get the current index, building it if necessary
    */
   public async getIndex(): Promise<PortfolioIndex> {
+    return requireCompleteCollection(await this.getIndexReport())[0];
+  }
+
+  public async getIndexReport(): Promise<CollectionReport<PortfolioIndex>> {
+    this.memorySource?.assertCurrent();
     // Check if we need to rebuild
     if (this.needsRebuild()) {
-      await this.buildIndex();
+      return this.buildIndex();
     }
     
-    return this.index!;
+    this.memorySource?.assertCurrent();
+    const index = this.indexByNamespace.get(this.currentNamespace())!;
+    return { items: [index], failures: index.failures, complete: index.failures.length === 0 };
   }
 
   /**
@@ -171,6 +159,7 @@ export class PortfolioIndexManager {
    */
   public async findByName(name: string, options: SearchOptions = {}): Promise<IndexEntry | null> {
     const index = await this.getIndex();
+    this.memorySource?.assertCurrent();
     
     // Normalize input for security
     const normalizedName = UnicodeValidator.normalize(name);
@@ -219,107 +208,126 @@ export class PortfolioIndexManager {
    */
   public async search(query: string, options: SearchOptions = {}): Promise<SearchResult[]> {
     const index = await this.getIndex();
-    
-    // Normalize query for security
-    const normalizedQuery = UnicodeValidator.normalize(query);
-    if (!normalizedQuery.isValid) {
-      logger.warn('Invalid Unicode in search query', {
-        issues: normalizedQuery.detectedIssues
-      });
-      return [];
-    }
-    
-    const safeQuery = normalizedQuery.normalizedContent.toLowerCase().trim();
-    const queryTokens = safeQuery.split(/\s+/).filter(token => token.length > 0);
+    return this.searchIndex(index, query, options);
+  }
+
+  public async searchReport(query: string, options: SearchOptions = {}): Promise<CollectionReport<SearchResult>> {
+    const report = await this.getIndexReport();
+    return { ...report, items: this.searchIndex(report.items[0], query, options) };
+  }
+
+  private searchIndex(index: PortfolioIndex, query: string, options: SearchOptions): SearchResult[] {
+    this.memorySource?.assertCurrent();
+    const safeQuery = this.normalizeSearchQuery(query);
+    if (!safeQuery) return [];
+
+    const queryTokens = this.tokenizeSearchQuery(safeQuery);
     
     if (queryTokens.length === 0) {
       return [];
     }
     
-    const results: SearchResult[] = [];
-    const seenPaths = new Set<string>();
-    const maxResults = options.maxResults || 20;
-    
-    // Helper to add unique results
-    const addResult = (entry: IndexEntry, matchType: SearchResult['matchType'], score: number = 1) => {
-      if (!seenPaths.has(entry.filePath) && results.length < maxResults) {
-        // Filter by element type if specified
-        if (options.elementType && entry.elementType !== options.elementType) {
-          return;
-        }
-        
-        seenPaths.add(entry.filePath);
-        results.push({ entry, matchType, score });
-      }
+    const accumulator: SearchAccumulator = {
+      results: [],
+      seenPaths: new Set<string>(),
+      maxResults: options.maxResults || 20,
     };
     
-    // 1. Search by name (highest priority)
-    for (const [name, entry] of index.byName) {
-      if (this.matchesQuery(name, queryTokens)) {
-        addResult(entry, 'name', 3);
-      }
-    }
-    
-    // 2. Search by filename
-    for (const [filename, entry] of index.byFilename) {
-      if (this.matchesQuery(filename, queryTokens)) {
-        addResult(entry, 'filename', 2.5);
-      }
-    }
-    
-    // 3. Search by keywords
-    if (options.includeKeywords !== false) {
-      for (const [keyword, entries] of index.byKeyword) {
-        if (this.matchesQuery(keyword, queryTokens)) {
-          for (const entry of entries) {
-            addResult(entry, 'keyword', 2);
-          }
-        }
-      }
-    }
-    
-    // 4. Search by tags
-    if (options.includeTags !== false) {
-      for (const [tag, entries] of index.byTag) {
-        if (this.matchesQuery(tag, queryTokens)) {
-          for (const entry of entries) {
-            addResult(entry, 'tag', 2);
-          }
-        }
-      }
-    }
-    
-    // 5. Search by triggers
-    if (options.includeTriggers !== false) {
-      for (const [trigger, entries] of index.byTrigger) {
-        if (this.matchesQuery(trigger, queryTokens)) {
-          for (const entry of entries) {
-            addResult(entry, 'trigger', 1.8);
-          }
-        }
-      }
-    }
-    
-    // 6. Search by description
-    if (options.includeDescriptions !== false) {
-      for (const [, entry] of index.byName) {
-        if (entry.metadata.description && 
-            this.matchesQuery(entry.metadata.description.toLowerCase(), queryTokens)) {
-          addResult(entry, 'description', 1.5);
-        }
-      }
-    }
+    this.searchDirectIndex(index.byName, queryTokens, accumulator, options, 'name', 3);
+    this.searchDirectIndex(index.byFilename, queryTokens, accumulator, options, 'filename', 2.5);
+    this.searchGroupedIndex(index.byKeyword, queryTokens, accumulator, options, 'keyword', 2, options.includeKeywords);
+    this.searchGroupedIndex(index.byTag, queryTokens, accumulator, options, 'tag', 2, options.includeTags);
+    this.searchGroupedIndex(index.byTrigger, queryTokens, accumulator, options, 'trigger', 1.8, options.includeTriggers);
+    this.searchDescriptions(index, queryTokens, accumulator, options);
     
     // Sort by score (descending)
-    results.sort((a, b) => b.score - a.score);
+    accumulator.results.sort((a, b) => b.score - a.score);
     
     logger.debug('Portfolio search completed', {
       query: safeQuery,
-      resultCount: results.length,
+      resultCount: accumulator.results.length,
       totalIndexed: index.byName.size
     });
     
-    return results;
+    return accumulator.results;
+  }
+
+  private normalizeSearchQuery(query: string): string | null {
+    const normalizedQuery = UnicodeValidator.normalize(query);
+    if (normalizedQuery.isValid) {
+      return normalizedQuery.normalizedContent.toLowerCase().trim();
+    }
+    logger.warn('Invalid Unicode in search query', {
+      issues: normalizedQuery.detectedIssues
+    });
+    return null;
+  }
+
+  private tokenizeSearchQuery(safeQuery: string): string[] {
+    return safeQuery.split(/\s+/).filter(token => token.length > 0);
+  }
+
+  private searchDirectIndex(
+    source: Map<string, IndexEntry>,
+    queryTokens: string[],
+    accumulator: SearchAccumulator,
+    options: SearchOptions,
+    matchType: SearchResult['matchType'],
+    score: number,
+  ): void {
+    for (const [value, entry] of source) {
+      if (this.matchesQuery(value, queryTokens)) {
+        this.addSearchResult(entry, matchType, score, accumulator, options);
+      }
+    }
+  }
+
+  private searchGroupedIndex(
+    source: Map<string, IndexEntry[]>,
+    queryTokens: string[],
+    accumulator: SearchAccumulator,
+    options: SearchOptions,
+    matchType: SearchResult['matchType'],
+    score: number,
+    include: boolean | undefined,
+  ): void {
+    if (include === false) return;
+    for (const [value, entries] of source) {
+      if (this.matchesQuery(value, queryTokens)) {
+        for (const entry of entries) {
+          this.addSearchResult(entry, matchType, score, accumulator, options);
+        }
+      }
+    }
+  }
+
+  private searchDescriptions(
+    index: PortfolioIndex,
+    queryTokens: string[],
+    accumulator: SearchAccumulator,
+    options: SearchOptions,
+  ): void {
+    if (options.includeDescriptions === false) return;
+    for (const [, entry] of index.byName) {
+      if (entry.metadata.description &&
+          this.matchesQuery(entry.metadata.description.toLowerCase(), queryTokens)) {
+        this.addSearchResult(entry, 'description', 1.5, accumulator, options);
+      }
+    }
+  }
+
+  private addSearchResult(
+    entry: IndexEntry,
+    matchType: SearchResult['matchType'],
+    score: number,
+    accumulator: SearchAccumulator,
+    options: SearchOptions,
+  ): void {
+    if (accumulator.seenPaths.has(entry.filePath) || accumulator.results.length >= accumulator.maxResults) return;
+    if (options.elementType && entry.elementType !== options.elementType) return;
+
+    accumulator.seenPaths.add(entry.filePath);
+    accumulator.results.push({ entry, matchType, score });
   }
 
   /**
@@ -327,6 +335,7 @@ export class PortfolioIndexManager {
    */
   public async getElementsByType(elementType: ElementType): Promise<IndexEntry[]> {
     const index = await this.getIndex();
+    this.memorySource?.assertCurrent();
     return index.byType.get(elementType) || [];
   }
 
@@ -343,7 +352,7 @@ export class PortfolioIndexManager {
     const stats = {
       totalElements: index.byName.size,
       elementsByType: {} as Record<ElementType, number>,
-      lastBuilt: this.lastBuilt,
+      lastBuilt: this.lastBuiltByNamespace.get(this.currentNamespace()) ?? null,
       isStale: this.needsRebuild()
     };
     
@@ -358,291 +367,373 @@ export class PortfolioIndexManager {
    * Force rebuild the index
    */
   public async rebuildIndex(): Promise<void> {
-    this.index = null;
-    this.lastBuilt = null;
-    await this.buildIndex();
+    const namespace = this.currentNamespace();
+    this.indexByNamespace.delete(namespace);
+    this.lastBuiltByNamespace.delete(namespace);
+    requireCompleteCollection(await this.buildIndex());
   }
 
   /**
    * Check if the index needs rebuilding
    */
   private needsRebuild(): boolean {
-    if (!this.index || !this.lastBuilt) {
+    const namespace = this.currentNamespace();
+    const index = this.indexByNamespace.get(namespace);
+    const lastBuilt = this.lastBuiltByNamespace.get(namespace);
+    if (!index || !lastBuilt) {
       return true;
     }
     
-    const age = Date.now() - this.lastBuilt.getTime();
+    const age = Date.now() - lastBuilt.getTime();
     return age > this.TTL_MS;
+  }
+
+  private currentNamespace(): string {
+    if (this.memorySource) {
+      this.memorySource.assertCurrent();
+      return this.memorySource.namespace;
+    }
+    return this.portfolioManager.getElementDir(ElementType.PERSONA);
+  }
+
+  /** Bound discovery failures cannot be represented as stale/empty local data. */
+  public hasBoundMemorySource(): boolean { return this.memorySource !== undefined; }
+
+  public getCacheNamespace(): string {
+    return this.currentNamespace();
   }
 
   /**
    * Build the index by scanning all portfolio directories
    */
-  private async buildIndex(): Promise<void> {
+  private async buildIndex(): Promise<CollectionReport<PortfolioIndex>> {
+    const namespace = this.currentNamespace();
     // Prevent concurrent builds
-    if (this.isBuilding) {
-      if (this.buildPromise) {
-        await this.buildPromise;
-      }
-      return;
+    const existingBuild = this.buildingByNamespace.get(namespace);
+    if (existingBuild) {
+      return existingBuild;
     }
     
-    this.isBuilding = true;
-    
-    this.buildPromise = this.performBuild();
+    const buildPromise = this.performBuild(namespace);
+    this.buildingByNamespace.set(namespace, buildPromise);
     
     try {
-      await this.buildPromise;
+      return await buildPromise;
     } finally {
-      this.isBuilding = false;
-      this.buildPromise = null;
+      this.buildingByNamespace.delete(namespace);
     }
   }
 
   /**
    * Perform the actual index building
    */
-  private async performBuild(): Promise<void> {
+  private async performBuild(namespace: string): Promise<CollectionReport<PortfolioIndex>> {
     const startTime = Date.now();
     logger.debug('Building portfolio index...');
     
     try {
-      const portfolioManager = this.portfolioManager;
+      const newIndex = this.createEmptyIndex();
+      const stats: BuildStats = { totalFiles: 0, processedFiles: 0 };
 
-      // Initialize empty index
-      const newIndex: PortfolioIndex = {
-        byName: new Map(),
-        byFilename: new Map(),
-        byType: new Map(),
-        byKeyword: new Map(),
-        byTag: new Map(),
-        byTrigger: new Map()
-      };
-      
-      // Initialize type maps
-      for (const elementType of Object.values(ElementType)) {
-        newIndex.byType.set(elementType, []);
-      }
-      
-      let totalFiles = 0;
-      let processedFiles = 0;
-      
-      // Scan each element type
-      for (const elementType of Object.values(ElementType)) {
-        try {
-          const elementDir = portfolioManager.getElementDir(elementType);
-
-          // Check if directory exists
-          const dirExists = await this.fileOperations.exists(elementDir);
-          if (!dirExists) {
-            logger.debug(`Element directory doesn't exist: ${elementDir}`);
-            continue;
-          }
-
-          // FIX #1188: Special handling for memories - scan .yaml files in date folders
-          if (elementType === ElementType.MEMORY) {
-            // Memories are stored in date folders (YYYY-MM-DD) as .yaml files
-            const entryNames = await this.fileOperations.listDirectory(elementDir);
-
-            // Separate directories from files
-            const directories: string[] = [];
-            const rootYamlFiles: string[] = [];
-
-            for (const entryName of entryNames) {
-              const entryPath = path.join(elementDir, entryName);
-              try {
-                const entryStat = await this.fileOperations.stat(entryPath);
-                if (entryStat.isDirectory()) {
-                  directories.push(entryName);
-                } else if (entryName.endsWith('.yaml')) {
-                  rootYamlFiles.push(entryName);
-                }
-              } catch {
-                // Skip entries we can't stat
-                continue;
-              }
-            }
-
-            for (const file of rootYamlFiles) {
-              try {
-                const filePath = path.join(elementDir, file);
-                const entry = await this.createMemoryIndexEntry(filePath, elementType);
-
-                if (entry) {
-                  this.addToIndex(newIndex, entry);
-                  processedFiles++;
-                  totalFiles++;
-                }
-              } catch (error) {
-                logger.warn(`Failed to index root memory file`, {
-                  file,
-                  path: path.join(elementDir, file),
-                  location: 'root',
-                  error: error instanceof Error ? error.message : String(error),
-                  errorType: error instanceof Error ? error.constructor.name : typeof error
-                });
-              }
-            }
-
-            // Then process date folders
-            const dateFolders = directories.filter(name => /^\d{4}-\d{2}-\d{2}$/.test(name));
-
-            for (const dateFolder of dateFolders) {
-              const folderPath = path.join(elementDir, dateFolder);
-              const folderEntryNames = await this.fileOperations.listDirectory(folderPath);
-
-              // Separate directories from files in date folder
-              const subDirs: string[] = [];
-              const yamlFiles: string[] = [];
-
-              for (const folderEntryName of folderEntryNames) {
-                const folderEntryPath = path.join(folderPath, folderEntryName);
-                try {
-                  const folderEntryStat = await this.fileOperations.stat(folderEntryPath);
-                  if (folderEntryStat.isDirectory()) {
-                    subDirs.push(folderEntryName);
-                  } else if (folderEntryName.endsWith('.yaml')) {
-                    yamlFiles.push(folderEntryName);
-                  }
-                } catch {
-                  // Skip entries we can't stat
-                  continue;
-                }
-              }
-
-              for (const file of yamlFiles) {
-                try {
-                  const filePath = path.join(folderPath, file);
-                  const entry = await this.createMemoryIndexEntry(filePath, elementType);
-
-                  if (entry) {
-                    this.addToIndex(newIndex, entry);
-                    processedFiles++;
-                    totalFiles++;
-                  }
-                } catch (error) {
-                  logger.warn(`Failed to index date folder memory file`, {
-                    file,
-                    path: path.join(folderPath, file),
-                    dateFolder,
-                    location: 'date-folder',
-                    error: error instanceof Error ? error.message : String(error),
-                    errorType: error instanceof Error ? error.constructor.name : typeof error
-                  });
-                }
-              }
-
-              // FIX #1188: Process subdirectories for sharded memories
-              // Large memories are stored as shards in named subdirectories
-              for (const subDir of subDirs) {
-                const subDirPath = path.join(folderPath, subDir);
-                const shardFiles = await this.fileOperations.listDirectory(subDirPath);
-                const shardYamlFiles = shardFiles.filter(file => file.endsWith('.yaml'));
-
-                // For sharded memories, look for metadata.yaml or the main file
-                // If not found, use the first shard as representative
-                let metadataFile = shardYamlFiles.find(f => f === 'metadata.yaml') ||
-                                   shardYamlFiles.find(f => f === `${subDir}.yaml`) ||
-                                   shardYamlFiles[0];
-
-                if (metadataFile) {
-                  try {
-                    const filePath = path.join(subDirPath, metadataFile);
-                    const entry = await this.createMemoryIndexEntry(filePath, elementType);
-
-                    if (entry) {
-                      // Mark as sharded memory in metadata
-                      entry.metadata.keywords = entry.metadata.keywords || [];
-                      if (!entry.metadata.keywords.includes('sharded')) {
-                        entry.metadata.keywords.push('sharded');
-                      }
-
-                      // Create properly typed sharded entry
-                      const shardedEntry: ShardedMemoryIndexEntry = {
-                        ...entry,
-                        shardInfo: {
-                          shardCount: shardYamlFiles.length,
-                          shardDir: path.join(dateFolder, subDir),
-                          metadataFile: metadataFile
-                        }
-                      };
-
-                      this.addToIndex(newIndex, shardedEntry);
-                      processedFiles++;
-                      totalFiles++;
-                    }
-                  } catch (error) {
-                    logger.warn(`Failed to index sharded memory`, {
-                      subDir,
-                      dateFolder,
-                      path: path.join(subDirPath, metadataFile),
-                      metadataFile,
-                      shardCount: shardYamlFiles.length,
-                      location: 'sharded-subdirectory',
-                      error: error instanceof Error ? error.message : String(error),
-                      errorType: error instanceof Error ? error.constructor.name : typeof error,
-                      shardFiles: shardYamlFiles.slice(0, 5) // Log first 5 shard files for context
-                    });
-                  }
-                }
-              }
-            }
-          } else {
-            // Standard handling for other element types (.md files in root)
-            const files = await this.fileOperations.listDirectory(elementDir);
-            const mdFiles = files.filter(file => file.endsWith('.md'));
-            totalFiles += mdFiles.length;
-
-            for (const file of mdFiles) {
-              try {
-                const filePath = path.join(elementDir, file);
-                const entry = await this.createIndexEntry(filePath, elementType);
-
-                if (entry) {
-                  this.addToIndex(newIndex, entry);
-                  processedFiles++;
-                }
-              } catch (error) {
-                logger.warn(`Failed to index file: ${file}`, {
-                  elementType,
-                  error: error instanceof Error ? error.message : String(error)
-                });
-              }
-            }
-          }
-        } catch (error) {
-          logger.error(`Failed to scan element type: ${elementType}`, {
-            error: error instanceof Error ? error.message : String(error)
-          });
-        }
-      }
-      
-      // Update instance state
-      this.index = newIndex;
-      this.lastBuilt = new Date();
-      
-      const duration = Date.now() - startTime;
-      logger.info('Portfolio index built successfully', {
-        totalFiles,
-        processedFiles,
-        duration: `${duration}ms`,
-        uniqueNames: newIndex.byName.size,
-        uniqueKeywords: newIndex.byKeyword.size,
-        uniqueTags: newIndex.byTag.size
+      await visitSequentially(Object.values(ElementType).values(), async elementType => {
+        const typeIndex = this.createEmptyIndex();
+        await this.captureBuildFailure(typeIndex, elementType, async () => {
+          this.addBuildStats(stats, await this.scanElementType(elementType, typeIndex));
+        });
+        newIndex.failures.push(...typeIndex.failures);
+        // Name lookup is lossy when distinct files share a name; merge every typed entry.
+        const report = { items: typeIndex.byType.get(elementType) ?? [], failures: typeIndex.failures, complete: typeIndex.failures.length === 0 };
+        for (const entry of collectionSurvivors(report, entry => entry.metadata.name)) this.addToIndex(newIndex, entry);
       });
       
-      // Log security event for audit trail
-      SecurityMonitor.logSecurityEvent({
-        type: 'PORTFOLIO_INITIALIZATION',
-        severity: 'LOW',
-        source: 'PortfolioIndexManager.performBuild',
-        details: `Portfolio index rebuilt with ${processedFiles} elements in ${duration}ms`
-      });
-      
+      const complete = newIndex.failures.length === 0;
+      this.updateIndexAtomically(namespace, newIndex, stats, startTime);
+      return { items: [newIndex], failures: newIndex.failures, complete };
     } catch (error) {
-      ErrorHandler.logError('PortfolioIndexManager.performBuild', error);
-      throw ErrorHandler.wrapError(error, 'Failed to build portfolio index', ErrorCategory.SYSTEM_ERROR);
+      this.memorySource?.assertCurrent();
+      throw elementReadFailure(error);
     }
+  }
+
+  private createEmptyIndex(): IndexBuild {
+    const newIndex: IndexBuild = {
+      failures: [],
+      byName: new Map(),
+      byFilename: new Map(),
+      byType: new Map(),
+      byKeyword: new Map(),
+      byTag: new Map(),
+      byTrigger: new Map()
+    };
+
+    for (const elementType of Object.values(ElementType)) {
+      newIndex.byType.set(elementType, []);
+    }
+
+    return newIndex;
+  }
+
+  private async captureBuildFailure(index: IndexBuild, reference: string, operation: () => Promise<void>): Promise<void> {
+    try {
+      await operation();
+    } catch (cause) {
+      const error = elementReadFailure(cause, reference);
+      if (error instanceof GuardedReadConflict) throw error;
+      index.failures.push({ reference, error });
+    } finally {
+      this.memorySource?.assertCurrent();
+    }
+  }
+
+  private async scanElementType(elementType: ElementType, newIndex: IndexBuild): Promise<BuildStats> {
+    this.memorySource?.assertCurrent();
+    if (elementType === ElementType.MEMORY && this.memorySource) {
+      const report = await this.memorySource.listEntries();
+      this.memorySource.assertCurrent();
+      newIndex.failures.push(...report.failures);
+      for (const entry of report.items) this.addToIndex(newIndex, entry);
+      return { totalFiles: report.items.length, processedFiles: report.items.length };
+    }
+    try {
+      const elementDir = this.portfolioManager.getElementDir(elementType);
+      const dirExists = await this.fileOperations.exists(elementDir);
+      if (!dirExists) {
+        logger.debug(`Element directory doesn't exist: ${elementDir}`);
+        return { totalFiles: 0, processedFiles: 0 };
+      }
+
+      return await (elementType === ElementType.MEMORY
+        ? this.scanMemoryDirectory(elementDir, newIndex)
+        : this.scanStandardElementDirectory(elementDir, elementType, newIndex));
+    } catch (error) {
+      this.memorySource?.assertCurrent();
+      throw elementReadFailure(error, elementType);
+    }
+  }
+
+  private async scanStandardElementDirectory(
+    elementDir: string,
+    elementType: ElementType,
+    newIndex: IndexBuild,
+  ): Promise<BuildStats> {
+    const files = await this.fileOperations.listDirectory(elementDir);
+    const mdFiles = files.filter(file => file.endsWith('.md'));
+    let processedFiles = 0;
+
+    await visitSequentially(mdFiles.values(), async file => {
+      await this.captureBuildFailure(newIndex, path.join(elementType, file), async () => {
+        const indexed = await this.indexStandardFile(elementDir, file, elementType, newIndex);
+        if (indexed) processedFiles++;
+      });
+    });
+
+    return { totalFiles: mdFiles.length, processedFiles };
+  }
+
+  private async indexStandardFile(
+    elementDir: string,
+    file: string,
+    elementType: ElementType,
+    newIndex: PortfolioIndex,
+  ): Promise<boolean> {
+    try {
+      const filePath = path.join(elementDir, file);
+      const entry = await this.createIndexEntry(filePath, elementType);
+      if (!entry) return false;
+
+      this.addToIndex(newIndex, entry);
+      return true;
+    } catch (error) {
+      throw elementReadFailure(error, file);
+    }
+  }
+
+  private async scanMemoryDirectory(elementDir: string, newIndex: IndexBuild): Promise<BuildStats> {
+    const rootEntries = await this.listDirectoryEntries(elementDir, newIndex);
+    const stats = await this.indexMemoryFiles(elementDir, rootEntries.yamlFiles, newIndex);
+
+    const dateFolders = rootEntries.directories.filter(name => /^\d{4}-\d{2}-\d{2}$/.test(name));
+    await visitSequentially(dateFolders.values(), async dateFolder => {
+      await this.captureBuildFailure(newIndex, path.join(ElementType.MEMORY, dateFolder), async () => {
+        this.addBuildStats(stats, await this.indexMemoryDateFolder(elementDir, dateFolder, newIndex));
+      });
+    });
+
+    return stats;
+  }
+
+  private async indexMemoryDateFolder(
+    elementDir: string,
+    dateFolder: string,
+    newIndex: IndexBuild,
+  ): Promise<BuildStats> {
+    const folderPath = path.join(elementDir, dateFolder);
+    const folderEntries = await this.listDirectoryEntries(folderPath, newIndex);
+    const stats = await this.indexMemoryFiles(folderPath, folderEntries.yamlFiles, newIndex);
+
+    await visitSequentially(folderEntries.directories.values(), async subDir => {
+      await this.captureBuildFailure(newIndex, path.join(ElementType.MEMORY, dateFolder, subDir), async () => {
+        this.addBuildStats(stats, await this.indexShardedMemory(folderPath, dateFolder, subDir, newIndex));
+      });
+    });
+
+    return stats;
+  }
+
+  private async listDirectoryEntries(dir: string, newIndex: IndexBuild): Promise<DirectoryEntries> {
+    const entryNames = await this.fileOperations.listDirectory(dir);
+    const directories: string[] = [];
+    const yamlFiles: string[] = [];
+
+    await visitSequentially(entryNames.values(), async entryName => {
+      const entryPath = path.join(dir, entryName);
+      const reference = path.join(ElementType.MEMORY,
+        path.relative(this.portfolioManager.getElementDir(ElementType.MEMORY), entryPath));
+      await this.captureBuildFailure(newIndex, reference, async () => {
+        const entryStat = await this.fileOperations.stat(entryPath);
+        if (entryStat.isDirectory()) {
+          directories.push(entryName);
+        } else if (entryName.endsWith('.yaml')) {
+          yamlFiles.push(entryName);
+        }
+      });
+    });
+
+    return { directories, yamlFiles };
+  }
+
+  private async indexMemoryFiles(
+    baseDir: string,
+    files: string[],
+    newIndex: IndexBuild,
+  ): Promise<BuildStats> {
+    const stats: BuildStats = { totalFiles: 0, processedFiles: 0 };
+
+    await visitSequentially(files.values(), async file => {
+      const reference = path.join(ElementType.MEMORY,
+        path.relative(this.portfolioManager.getElementDir(ElementType.MEMORY), path.join(baseDir, file)));
+      await this.captureBuildFailure(newIndex, reference, async () => {
+        const indexed = await this.indexMemoryFile(baseDir, file, newIndex);
+        if (indexed) {
+          stats.processedFiles++;
+          stats.totalFiles++;
+        }
+      });
+    });
+
+    return stats;
+  }
+
+  private async indexMemoryFile(
+    baseDir: string,
+    file: string,
+    newIndex: PortfolioIndex,
+  ): Promise<boolean> {
+    try {
+      const filePath = path.join(baseDir, file);
+      const entry = await this.createMemoryIndexEntry(filePath, ElementType.MEMORY);
+      if (!entry) return false;
+
+      this.addToIndex(newIndex, entry);
+      return true;
+    } catch (error) {
+      throw elementReadFailure(error, file);
+    }
+  }
+
+  private async indexShardedMemory(
+    folderPath: string,
+    dateFolder: string,
+    subDir: string,
+    newIndex: PortfolioIndex,
+  ): Promise<BuildStats> {
+    const subDirPath = path.join(folderPath, subDir);
+    const shardFiles = await this.fileOperations.listDirectory(subDirPath);
+    const shardYamlFiles = shardFiles.filter(file => file.endsWith('.yaml'));
+    const metadataFile = this.pickShardedMemoryMetadataFile(shardYamlFiles, subDir);
+    if (!metadataFile) return { totalFiles: 0, processedFiles: 0 };
+
+    const indexed = await this.indexShardedMemoryMetadata(
+      subDirPath,
+      dateFolder,
+      subDir,
+      metadataFile,
+      shardYamlFiles,
+      newIndex,
+    );
+    return indexed ? { totalFiles: 1, processedFiles: 1 } : { totalFiles: 0, processedFiles: 0 };
+  }
+
+  private pickShardedMemoryMetadataFile(shardYamlFiles: string[], subDir: string): string | undefined {
+    return shardYamlFiles.find(file => file === 'metadata.yaml') ||
+      shardYamlFiles.find(file => file === `${subDir}.yaml`) ||
+      shardYamlFiles[0];
+  }
+
+  private async indexShardedMemoryMetadata(
+    subDirPath: string,
+    dateFolder: string,
+    subDir: string,
+    metadataFile: string,
+    shardYamlFiles: string[],
+    newIndex: PortfolioIndex,
+  ): Promise<boolean> {
+    try {
+      const filePath = path.join(subDirPath, metadataFile);
+      const entry = await this.createMemoryIndexEntry(filePath, ElementType.MEMORY);
+      if (!entry) return false;
+
+      entry.metadata.keywords = entry.metadata.keywords || [];
+      if (!entry.metadata.keywords.includes('sharded')) {
+        entry.metadata.keywords.push('sharded');
+      }
+
+      const shardedEntry: ShardedMemoryIndexEntry = {
+        ...entry,
+        shardInfo: {
+          shardCount: shardYamlFiles.length,
+          shardDir: path.join(dateFolder, subDir),
+          metadataFile
+        }
+      };
+
+      this.addToIndex(newIndex, shardedEntry);
+      return true;
+    } catch (error) {
+      throw elementReadFailure(error, metadataFile);
+    }
+  }
+
+  private addBuildStats(target: BuildStats, addition: BuildStats): void {
+    target.totalFiles += addition.totalFiles;
+    target.processedFiles += addition.processedFiles;
+  }
+
+  private updateIndexAtomically(
+    namespace: string,
+    newIndex: IndexBuild,
+    stats: BuildStats,
+    startTime: number,
+  ): void {
+    this.indexByNamespace.set(namespace, newIndex);
+    this.lastBuiltByNamespace.set(namespace, new Date());
+
+    const duration = Date.now() - startTime;
+    logger.info('Portfolio index built successfully', {
+      totalFiles: stats.totalFiles,
+      processedFiles: stats.processedFiles,
+      duration: `${duration}ms`,
+      uniqueNames: newIndex.byName.size,
+      uniqueKeywords: newIndex.byKeyword.size,
+      uniqueTags: newIndex.byTag.size
+    });
+
+    SecurityMonitor.logSecurityEvent({
+      type: 'PORTFOLIO_INITIALIZATION',
+      severity: 'LOW',
+      source: 'PortfolioIndexManager.performBuild',
+      details: `Portfolio index rebuilt with ${stats.processedFiles} elements in ${duration}ms`
+    });
   }
 
   /**
@@ -700,10 +791,7 @@ export class PortfolioIndexManager {
       return entry;
       
     } catch (error) {
-      logger.debug(`Failed to create index entry for: ${filePath}`, {
-        error: error instanceof Error ? error.message : String(error)
-      });
-      return null;
+      throw elementReadFailure(error, path.basename(filePath));
     }
   }
 
@@ -727,8 +815,7 @@ export class PortfolioIndexManager {
 
       // Security validation: Check content size before parsing
       if (content.length > 1048576) { // 1MB limit
-        logger.warn(`Large memory file detected, skipping: ${filePath}`);
-        return null;
+        throw new Error('Memory exceeds the portfolio index size limit');
       }
 
       const rawParsed = yaml.load(content, {
@@ -737,8 +824,7 @@ export class PortfolioIndexManager {
 
       // Type safety: Ensure parsed result is a valid object
       if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
-        logger.warn(`Invalid YAML structure in memory file: ${filePath}`);
-        return null;
+        throw new Error('Invalid YAML structure in memory file');
       }
 
       const parsed = rawParsed as Record<string, any>;
@@ -778,10 +864,7 @@ export class PortfolioIndexManager {
       return entry;
 
     } catch (error) {
-      logger.debug(`Failed to create memory index entry for: ${filePath}`, {
-        error: error instanceof Error ? error.message : String(error)
-      });
-      return null;
+      throw elementReadFailure(error, path.basename(filePath));
     }
   }
 
@@ -897,10 +980,9 @@ export class PortfolioIndexManager {
    * Dispose internal state to release resources (used during shutdown/tests).
    */
   public dispose(): void {
-    this.index = null;
-    this.lastBuilt = null;
-    this.isBuilding = false;
-    this.buildPromise = null;
+    this.indexByNamespace.clear();
+    this.lastBuiltByNamespace.clear();
+    this.buildingByNamespace.clear();
   }
 
 

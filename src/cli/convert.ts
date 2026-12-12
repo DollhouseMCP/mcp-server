@@ -42,7 +42,7 @@ import {
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { resolvePathWithinBase, vetOutputBase } from '../utils/pathSecurity.js';
-import { extractZipForConversion, type ConversionZipInput } from './zipExtraction.js';
+import { extractZipForConversion } from './zipExtraction.js';
 
 const program = new Command();
 
@@ -108,25 +108,43 @@ function formatBytes(bytes: number): string {
     return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + ' ' + sizes[i];
 }
 
-/** Extract to a private root and retain its exact cleanup ownership. */
-async function extractZipFile(zipPath: string, verbose: boolean): Promise<ConversionZipInput> {
-    const startTime = Date.now();
+/**
+ * Extract a ZIP file to a temporary directory with size limits and progress indication
+ * @returns The exact temporary root and the directory to convert
+ * @throws Error if ZIP exceeds size limits
+ */
+async function extractZipFile(
+    zipPath: string,
+    verbose: boolean,
+): Promise<{ actualInput: string; tempDir: string }> {
     const result = await extractZipForConversion(zipPath, {
-        onStart(zipSize, tempDir) {
+        onStart: ({ archiveSize, tempDir }) => {
             SecurityMonitor.logSecurityEvent({
-                type: 'FILE_COPIED', severity: 'LOW', source: 'convert CLI',
-                details: `ZIP extraction: ${zipPath} (${formatBytes(zipSize)}) -> ${tempDir}`,
+                type: 'FILE_COPIED',
+                severity: 'LOW',
+                source: 'convert CLI',
+                details: `ZIP extraction: ${zipPath} (${formatBytes(archiveSize)}) -> ${tempDir}`,
             });
-            if (verbose || zipSize > PROGRESS_THRESHOLD_BYTES) {
-                console.log(chalk.blue('Extracting ZIP file...'));
+            if (verbose) {
+                console.log(chalk.blue('\nExtracting ZIP file...'));
+                console.log(chalk.gray(`  ZIP: ${zipPath}`));
+                console.log(chalk.gray(`  Size: ${formatBytes(archiveSize)}`));
+                console.log(chalk.gray(`  Temp dir: ${tempDir}`));
+            }
+            const progressMessage = archiveSize > PROGRESS_THRESHOLD_BYTES
+                ? 'Extracting (this may take a moment)...'
+                : 'Extracting...';
+            if (verbose || archiveSize > PROGRESS_THRESHOLD_BYTES) {
+                console.log(chalk.blue(`  ${progressMessage}`));
             }
         },
     });
+
     if (verbose) {
-        console.log(chalk.gray(`  Extracted in ${Date.now() - startTime}ms`));
+        console.log(chalk.gray(`  Extracted in ${result.elapsedMs}ms`));
         console.log(chalk.gray(`  Extracted size: ${formatBytes(result.expandedSize)}`));
     }
-    return result;
+    return { actualInput: result.actualInput, tempDir: result.tempDir };
 }
 
 /**
@@ -309,17 +327,16 @@ async function convertToAnthropic(input: string, options: ConvertOptions): Promi
  * Now: Separate function handles cleanup with proper error handling
  */
 function cleanupTempDirectory(tempDir: string | null, verbose: boolean): void {
-    if (tempDir && fs.existsSync(tempDir)) {
-        if (verbose) {
-            console.log(chalk.gray(`\nCleaning up temporary files...`));
-        }
-        try {
-            fs.rmSync(tempDir, { recursive: true, force: true });
-        } catch (cleanupError) {
-            // Log error details but don't fail on cleanup errors
-            const errorMessage = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-            console.warn(chalk.yellow(`Warning: Failed to cleanup temp directory: ${tempDir} - ${errorMessage}`));
-        }
+    if (!tempDir) return;
+    if (verbose) {
+        console.log(chalk.gray(`\nCleaning up temporary files...`));
+    }
+    try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch (cleanupError) {
+        // Log error details but don't fail on cleanup errors
+        const errorMessage = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        console.warn(chalk.yellow(`Warning: Failed to cleanup temp directory: ${tempDir} - ${errorMessage}`));
     }
 }
 

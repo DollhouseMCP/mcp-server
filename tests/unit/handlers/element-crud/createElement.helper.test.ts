@@ -1,8 +1,13 @@
+import { ElementRequestValidationError } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 
 const { createElement } = await import('../../../../src/handlers/element-crud/createElement.js');
 const { ElementType } = await import('../../../../src/portfolio/PortfolioManager.js');
 import type { ElementCrudContext } from '../../../../src/handlers/element-crud/types.js';
+import { SECURITY_LIMITS } from '../../../../src/security/constants.js';
+
+const TEST_SKILL_NAME = 'test-skill';
+const TEST_ENSEMBLE_NAME = 'test-ensemble';
 
 describe('createElement helper', () => {
   let mockContext: ElementCrudContext;
@@ -11,7 +16,7 @@ describe('createElement helper', () => {
     mockContext = {
       skillManager: {
         create: jest.fn().mockResolvedValue({
-          metadata: { name: 'test-skill' },
+          metadata: { name: TEST_SKILL_NAME },
         }),
       },
       templateManager: {
@@ -26,13 +31,13 @@ describe('createElement helper', () => {
         }),
       },
       memoryManager: {
-        create: jest.fn().mockImplementation(async (metadata) => {
+        create: jest.fn().mockImplementation((metadata) => {
           // Return a mock Memory object with the expected interface
-          return {
+          return Promise.resolve({
             metadata: { name: metadata.name, description: metadata.description, ...metadata },
             retentionDays: metadata.retentionDays,
-            addEntry: jest.fn().mockResolvedValue(undefined),
-          };
+            addEntry: jest.fn().mockResolvedValue(),
+          });
         }),
       },
       personaManager: {
@@ -43,21 +48,21 @@ describe('createElement helper', () => {
       },
       ensembleManager: {
         create: jest.fn().mockResolvedValue({
-          metadata: { name: 'test-ensemble' },
+          metadata: { name: TEST_ENSEMBLE_NAME },
         }),
       },
-      ensureInitialized: jest.fn().mockResolvedValue(undefined),
+      ensureInitialized: jest.fn().mockResolvedValue(),
       getPersonaIndicator: jest.fn().mockReturnValue(''),
     } as any;
   });
 
   describe('type validation', () => {
     it('should return error for invalid element type', async () => {
-      const result = await createElement(mockContext, {
+      const result = await expectRequestRefusal(createElement(mockContext, {
         name: 'test',
         type: 'invalid-type',
         description: 'Test description',
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌ Invalid element type');
       expect(result.content[0].text).toContain('invalid-type');
@@ -65,14 +70,14 @@ describe('createElement helper', () => {
 
     it('should accept valid element type: skills', async () => {
       const result = await createElement(mockContext, {
-        name: 'test-skill',
+        name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         description: 'Test skill',
       });
 
       expect(mockContext.skillManager.create).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
-      expect(result.content[0].text).toContain('test-skill');
+      expect(result.content[0].text).toContain(TEST_SKILL_NAME);
     });
 
     it('should accept valid element type: templates', async () => {
@@ -110,21 +115,21 @@ describe('createElement helper', () => {
 
     it('should accept valid element type: ensembles', async () => {
       const result = await createElement(mockContext, {
-        name: 'test-ensemble',
+        name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         description: 'Test ensemble',
       });
 
       expect(mockContext.ensembleManager.create).toHaveBeenCalled();
       expect(result.content[0].text).toContain('✅');
-      expect(result.content[0].text).toContain('test-ensemble');
+      expect(result.content[0].text).toContain(TEST_ENSEMBLE_NAME);
     });
   });
 
   describe('input validation and sanitization', () => {
     it('should sanitize name input', async () => {
       const result = await createElement(mockContext, {
-        name: 'test-skill',
+        name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         description: 'Description',
       });
@@ -138,28 +143,73 @@ describe('createElement helper', () => {
       expect(result.content[0].text).toContain('✅');
     });
 
-    it('should sanitize description input', async () => {
-      await createElement(mockContext, {
+    it('rejects raw description injection before sanitization', async () => {
+      await expect(createElement(mockContext, {
         name: 'test',
         type: ElementType.SKILL,
         description: '<script>alert("xss")</script>',
-      });
-
-      const call = (mockContext.skillManager.create as jest.Mock).mock.calls[0][0];
-      expect(call.description).not.toContain('<script>');
+      })).rejects.toMatchObject({code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({path: 'description'})])});
+      expect(mockContext.skillManager.create).not.toHaveBeenCalled();
     });
 
-    it('should reject persona descriptions above the description length limit', async () => {
-      const oversizedDescription = 'a'.repeat(501);
+    it('should allow persona descriptions beyond the generic metadata field limit', async () => {
+      const substantiveDescription = 'a'.repeat(SECURITY_LIMITS.MAX_METADATA_FIELD_LENGTH + 1);
 
-      const result = await createElement(mockContext, {
+      await createElement(mockContext, {
+        name: 'test-persona',
+        type: ElementType.PERSONA,
+        description: substantiveDescription,
+      });
+
+      expect(mockContext.personaManager.create).toHaveBeenCalledWith(
+        expect.objectContaining({ description: substantiveDescription })
+      );
+    });
+
+    it('should accept persona descriptions at the frontmatter-aware description limit', async () => {
+      const maximumDescription = 'a'.repeat(SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH);
+
+      await createElement(mockContext, {
+        name: 'test-persona',
+        type: ElementType.PERSONA,
+        description: maximumDescription,
+      });
+
+      expect(mockContext.personaManager.create).toHaveBeenCalledWith(
+        expect.objectContaining({ description: maximumDescription })
+      );
+    });
+
+    it('should reject persona descriptions that consume reserved frontmatter overhead', async () => {
+      const oversizedDescription = 'a'.repeat(SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH + 1);
+
+      const result = await expectRequestRefusal(createElement(mockContext, {
         name: 'test-persona',
         type: ElementType.PERSONA,
         description: oversizedDescription,
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌ Description too large');
+      expect(result.content[0].text).toContain('input.description');
+      expect(result.content[0].text).toContain('frontmatter overhead reserved');
       expect(mockContext.personaManager.create).not.toHaveBeenCalled();
+    });
+
+    it('should reject nested descriptions that collectively exceed the frontmatter budget', async () => {
+      const descriptionPart = 'a'.repeat(Math.floor(SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH / 2) + 1);
+
+      const result = await expectRequestRefusal(createElement(mockContext, {
+        name: 'test-template',
+        type: ElementType.TEMPLATE,
+        description: descriptionPart,
+        metadata: {
+          variables: [{ name: 'topic', description: descriptionPart }],
+        },
+      }));
+
+      expect(result.content[0].text).toContain('❌ Description too large');
+      expect(result.content[0].text).toContain('aggregate frontmatter description budget');
+      expect(mockContext.templateManager.create).not.toHaveBeenCalled();
     });
 
     it('should sanitize metadata to remove dangerous properties', async () => {
@@ -186,8 +236,8 @@ describe('createElement helper', () => {
     });
 
     it('should reject top-level externalRestrictions during create', async () => {
-      const result = await createElement(mockContext, {
-        name: 'test-skill',
+      const result = await expectRequestRefusal(createElement(mockContext, {
+        name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         description: 'Test skill',
         metadata: { description: 'safe metadata' },
@@ -195,7 +245,7 @@ describe('createElement helper', () => {
           description: 'misnested',
           denyPatterns: ['Bash:rm *'],
         },
-      } as any);
+      } as any));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('Gatekeeper policy validation failed');
@@ -204,8 +254,8 @@ describe('createElement helper', () => {
     });
 
     it('should reject gatekeeper.externalRestrictions without description during create', async () => {
-      const result = await createElement(mockContext, {
-        name: 'test-skill',
+      const result = await expectRequestRefusal(createElement(mockContext, {
+        name: TEST_SKILL_NAME,
         type: ElementType.SKILL,
         description: 'Test skill',
         metadata: {
@@ -215,7 +265,7 @@ describe('createElement helper', () => {
             },
           },
         },
-      });
+      }));
 
       expect(result.content[0].text).toContain('❌');
       expect(result.content[0].text).toContain('externalRestrictions.description is required');
@@ -225,14 +275,12 @@ describe('createElement helper', () => {
     it('should reject content that is too large', async () => {
       const largeContent = 'a'.repeat(10 * 1024 * 1024 + 1); // > 10MB
 
-      const result = await createElement(mockContext, {
+      await expect(createElement(mockContext, {
         name: 'test',
         type: ElementType.SKILL,
         description: 'desc',
         content: largeContent,
-      });
-
-      expect(result.content[0].text).toContain('❌ Content too large');
+      })).rejects.toMatchObject({code: 'element_request_invalid', issues: [{path: 'content', message: expect.stringContaining('Content too large')}]});
       expect(mockContext.skillManager.create).not.toHaveBeenCalled();
     });
 
@@ -269,7 +317,7 @@ describe('createElement helper', () => {
         })
       );
       expect(result.content[0].text).toContain('✅');
-      expect(result.content[0].text).toContain('test-skill');
+      expect(result.content[0].text).toContain(TEST_SKILL_NAME);
     });
 
     it('should create skill without content', async () => {
@@ -525,9 +573,7 @@ describe('createElement helper', () => {
 
   describe('error handling', () => {
     it('should handle skill manager creation errors', async () => {
-      mockContext.skillManager.create = jest.fn().mockImplementation(async () => {
-        throw new Error('Creation failed');
-      });
+      mockContext.skillManager.create = jest.fn().mockRejectedValue(new Error('Creation failed'));
 
       const result = await createElement(mockContext, {
         name: 'test',
@@ -540,9 +586,7 @@ describe('createElement helper', () => {
     });
 
     it('should handle template manager creation errors', async () => {
-      mockContext.templateManager.create = jest.fn().mockImplementation(async () => {
-        throw new Error('Template error');
-      });
+      mockContext.templateManager.create = jest.fn().mockRejectedValue(new Error('Template error'));
 
       const result = await createElement(mockContext, {
         name: 'test',
@@ -555,9 +599,7 @@ describe('createElement helper', () => {
     });
 
     it('should handle memory creation errors', async () => {
-      mockContext.memoryManager.create = jest.fn().mockImplementation(async () => {
-        throw new Error('Save failed');
-      });
+      mockContext.memoryManager.create = jest.fn().mockRejectedValue(new Error('Save failed'));
 
       const result = await createElement(mockContext, {
         name: 'test',
@@ -601,16 +643,16 @@ describe('createElement helper', () => {
     });
 
     it('should require persona content (behavioral instructions)', async () => {
-      mockContext.personaManager.create = jest.fn().mockImplementation(async () => {
-        throw new Error("Persona instructions are required to create 'persona-name'.");
-      });
+      mockContext.personaManager.create = jest.fn().mockRejectedValue(
+        new Error("Persona instructions are required to create 'persona-name'."),
+      );
 
-      const result = await createElement(mockContext, {
+      const result = await expectRequestRefusal(createElement(mockContext, {
         name: 'persona-name',
         type: ElementType.PERSONA,
         description: 'Persona description',
         content: '   ',
-      });
+      }));
 
       expect(result.content[0].text).toContain('Persona instructions are required');
     });
@@ -631,7 +673,7 @@ describe('createElement helper', () => {
         })
       );
       expect(result.content[0].text).toContain('✅');
-      expect(result.content[0].text).toContain('test-ensemble');
+      expect(result.content[0].text).toContain(TEST_ENSEMBLE_NAME);
     });
 
     it('should create ensemble with elements array', async () => {
@@ -666,7 +708,7 @@ describe('createElement helper', () => {
 
     it('should delegate conflictResolution defaults to manager', async () => {
       const result = await createElement(mockContext, {
-        name: 'test-ensemble',
+        name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         description: 'Test',
       });
@@ -678,7 +720,7 @@ describe('createElement helper', () => {
 
     it('should respect custom conflictResolution strategy', async () => {
       const result = await createElement(mockContext, {
-        name: 'test-ensemble',
+        name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         description: 'Test',
         metadata: {
@@ -693,7 +735,7 @@ describe('createElement helper', () => {
 
     it('should pass snake_case conflictResolution parameter to manager', async () => {
       const result = await createElement(mockContext, {
-        name: 'test-ensemble',
+        name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         description: 'Test',
         metadata: {
@@ -709,7 +751,7 @@ describe('createElement helper', () => {
 
     it('should delegate activationStrategy defaults to manager', async () => {
       const result = await createElement(mockContext, {
-        name: 'test-ensemble',
+        name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         description: 'Test',
       });
@@ -721,7 +763,7 @@ describe('createElement helper', () => {
 
     it('should respect custom activationStrategy', async () => {
       const result = await createElement(mockContext, {
-        name: 'test-ensemble',
+        name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         description: 'Test',
         metadata: {
@@ -736,7 +778,7 @@ describe('createElement helper', () => {
 
     it('should pass snake_case activationStrategy parameter to manager', async () => {
       const result = await createElement(mockContext, {
-        name: 'test-ensemble',
+        name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         description: 'Test',
         metadata: {
@@ -751,12 +793,12 @@ describe('createElement helper', () => {
     });
 
     it('should handle ensemble creation errors', async () => {
-      mockContext.ensembleManager.create = jest.fn().mockImplementation(async () => {
-        throw new Error('Invalid conflict resolution strategy');
-      });
+      mockContext.ensembleManager.create = jest.fn().mockRejectedValue(
+        new Error('Invalid conflict resolution strategy'),
+      );
 
       const result = await createElement(mockContext, {
-        name: 'test-ensemble',
+        name: TEST_ENSEMBLE_NAME,
         type: ElementType.ENSEMBLE,
         description: 'Test',
       });
@@ -807,3 +849,12 @@ describe('createElement helper', () => {
     });
   });
 });
+
+/** Keep message coverage while asserting the actual typed rejection. */
+async function expectRequestRefusal(operation: Promise<unknown>) {
+  const refusal = await operation.then(() => undefined, (cause: unknown) => cause);
+  expect(refusal).toBeInstanceOf(ElementRequestValidationError);
+  expect(refusal).toMatchObject({code:'element_request_invalid', issues:expect.any(Array)});
+  const error = refusal as ElementRequestValidationError;
+  return {content:[{text: '❌ '+error.errors.join('\n')}]};
+}

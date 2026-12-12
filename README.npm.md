@@ -31,9 +31,9 @@
  CREATE or EDIT                    PORTFOLIO                   ACTIVATE → USE
  ─────────────────────────────────────────────────────────────────────────────
 
- "Create a skill for            📁 ~/.dollhouse/portfolio/    "Activate the Dollhouse
+ "Create a skill for            📁 Local portfolio            "Activate the Dollhouse
   writing blog posts"                                              Expert ensemble"
-                                 37 starter elements:
+                                 41 local starter elements:
  "Edit the code review      ──▶  personas · skills ·       ──▶  Your AI now has
   persona to add security"       templates · agents ·           new behavior,
                                  memories · ensembles           capabilities, and
@@ -48,13 +48,15 @@
 - **Edit** any existing element to refine it
 - **Browse** the [community collection](https://dollhousemcp.github.io/collection/) and install elements made by other users
 
-Your **portfolio** (`~/.dollhouse/portfolio/`) is a local folder that holds all your Dollhouse elements. It ships with 37 starters — including the **dollhouse-expert-suite** ensemble (persona + knowledge base) you can activate for guided help. Everything you create or install lands here. Share back to the community or sync to GitHub whenever you're ready.
+Your **portfolio** holds everything you create, edit, or install. A fresh 2.1 install using stdio stores the portfolio under `~/DollhouseMCP/users/local-user/portfolio/` (under your user profile on Windows). Existing flat installs keep `~/.dollhouse/portfolio/`. For guided help, activate the **dollhouse-expert-suite** ensemble in your local portfolio. Share your elements with the community or sync them to GitHub when you're ready.
 
 ---
 
 ## Quick Start
 
-> **v2.0.0 is now available.** DollhouseMCP v2 is the default release. [Release notes](https://github.com/DollhouseMCP/mcp-server/releases/tag/v2.0.0) | [Migration guide](docs/guides/v2-migration-guide.md) | [Report issues](https://github.com/DollhouseMCP/mcp-server/issues)
+> **Local installs require Node.js `^20.20.0 || >=22.22.0`.** Use Node 20.20.0 or later in the 20.x line, or Node 22.22.0 or later. Check with `node --version` before running npm or npx. Node 18 is no longer supported.
+
+[Release notes](https://github.com/DollhouseMCP/mcp-server/blob/main/CHANGELOG.md#210---2026-12-12) | [Migration guide](docs/guides/v2-migration-guide.md) | [Report issues](https://github.com/DollhouseMCP/mcp-server/issues)
 
 DollhouseMCP installs on any MCP-compatible AI client — Claude Code, Claude Desktop, Cursor, Gemini, Codex, and local LLMs. Core element management (create, activate, search, browse) works across all platforms. Advanced features (Gatekeeper confirmation flows, agentic loop execution) have been tested extensively on Claude Code and should work on any client that supports standard MCP tool call/response patterns.
 
@@ -86,7 +88,7 @@ Then start a conversation:
 "Activate the Dollhouse debug detective persona"
 ```
 
-DollhouseMCP ships with 38 Dollhouse elements across all 6 types. Just describe what you want in natural language.
+A fresh local stdio portfolio includes 41 bundled starter elements across all 6 types. A new hosted beta portfolio starts with 4 starter elements. To use one, describe what you want in natural language.
 
 > **First time?** The [Public Beta Onboarding Guide](docs/guides/public-beta-onboarding.md) walks you from install to your first activated Dollhouse persona in under 10 minutes.
 
@@ -213,14 +215,14 @@ Policies stack across all active elements. If one persona allows an operation bu
 
 ## Portfolio
 
-Your Dollhouse elements live in a local portfolio at `~/.dollhouse/portfolio/`. Ask your AI to "open the portfolio browser" (or call `open_portfolio_browser` via MCP-AQL) to browse them visually. Activation is done through the LLM — ask it to "activate the Dollhouse code review persona" and it handles the rest.
+Ask your AI to "open the portfolio browser" (or call `open_portfolio_browser` via MCP-AQL) to browse your local portfolio. To activate an element, ask your AI to "activate the Dollhouse code review persona".
 
 <div align="center">
   <img src="docs/assets/portfolio-browser.png" alt="DollhouseMCP Portfolio Browser" width="700" />
 </div>
 
 - **Local-first** — Everything works offline. No account required.
-- **37 bundled elements** — 7 personas, 7 skills, 8 templates, 7 agents, 3 memories, 5 ensembles ship with the server as starter content. Includes the **dollhouse-expert-suite** ensemble (persona + knowledge base memory) for guided help, and a **Session Monitor** agent that keeps your LLM synchronized with server state changes.
+- **41 bundled local elements** include 7 personas, 8 skills, 8 templates, 7 agents, 5 memories, and 6 ensembles. Includes the **dollhouse-expert-suite** ensemble (persona + knowledge base memory) for guided help, and a **Session Monitor** agent that keeps your LLM synchronized with server state changes.
 - **GitHub sync** — Optionally back up your portfolio to a GitHub repository and share elements with others.
 - **Community Collection** — [Browse the collection](https://dollhousemcp.github.io/collection/) to see what's available, then install elements directly from your AI. Or [submit your own](https://github.com/DollhouseMCP/collection).
 
@@ -281,7 +283,7 @@ This means a Dollhouse Agent can't silently escalate. Every action is visible, e
 - **NLP Discovery** — Jaccard similarity and Shannon entropy scoring for intelligent element search and discovery
 - **Cross-Element Relationships** — GraphRAG-style mapping between elements for finding related content
 - **Security Hardened** — Input sanitization, path traversal prevention, YAML injection protection, file locking, DOMPurify sanitization, content validation against hundreds of attack vectors. [Security docs](docs/security/README.md)
-- **Cross-Platform** — Tested on Windows, macOS, and Linux across Node.js 20+
+- **Cross-Platform** — Tested on Windows, macOS, and Linux
 
 ---
 
@@ -314,7 +316,7 @@ Then point your MCP client at `node <path>/node_modules/@dollhousemcp/mcp-server
 |----------|---------|-------------|
 | `MCP_AQL_ENDPOINT_MODE` | `crude` | Endpoint mode: `crude`, `single` |
 | `MCP_INTERFACE_MODE` | `mcpaql` | Interface style: `mcpaql`, `discrete` |
-| `DOLLHOUSE_PORTFOLIO_DIR` | `~/.dollhouse/portfolio/` | Custom portfolio location |
+| `DOLLHOUSE_PORTFOLIO_DIR` | Detected from install layout | Custom portfolio root |
 | `GITHUB_TOKEN` | — | Personal access token for GitHub operations |
 
 > [Full environment variable reference](docs/guides/environment-variables.md) · [MCP client setup for other platforms](docs/guides/mcp-client-setup.md)

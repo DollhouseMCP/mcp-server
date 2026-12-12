@@ -7,6 +7,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { tmpdir } from 'os';
 import { PortfolioManager, ElementType } from '../../../src/portfolio/PortfolioManager.js';
+import { logger } from '../../../src/utils/logger.js';
 import { createTestFileOperationsService } from '../../helpers/di-mocks.js';
 
 // Create shared file operations service for tests using di-mocks helper
@@ -41,6 +42,87 @@ describe('PortfolioManager', () => {
     }
   });
   
+  describe('honest directory probes', () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it.each(['exists', 'isFullyInitialized', 'hasLegacyPersonas'] as const)('%s distinguishes presence, absence and access failure', async method => {
+      const manager = new PortfolioManager(fileOperations, { baseDir: testDir });
+      jest.spyOn(manager, 'getLegacyPersonasDir').mockReturnValue(testDir);
+      const exists = jest.spyOn(fileOperations, method === 'hasLegacyPersonas' ? 'exists' : 'directoryExists').mockResolvedValue(true);
+      jest.spyOn(fileOperations, 'listDirectory').mockResolvedValue(['persona.md']);
+      await expect(manager[method]()).resolves.toBe(true);
+      exists.mockResolvedValue(false);
+      await expect(manager[method]()).resolves.toBe(false);
+      if (method === 'hasLegacyPersonas') {
+        exists.mockRejectedValue(Object.assign(new Error('gone'), { code: 'ENOENT' }));
+        await expect(manager[method]()).resolves.toBe(false);
+      } else {
+        // The strict directory probe answers absence itself; a file where the directory should be is a typed failure, never absence.
+        exists.mockRejectedValue(Object.assign(new Error('not a directory'), { code: 'ENOTDIR' }));
+        await expect(manager[method]()).rejects.toMatchObject({ message: expect.not.stringContaining(testDir), code: 'ENOTDIR' });
+      }
+      const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+      exists.mockRejectedValue(denied);
+      await expect(manager[method]()).rejects.toMatchObject({ message: expect.not.stringContaining(testDir), code: 'EACCES', cause: denied });
+    });
+
+    it('refuses a regular file at an element directory path as a typed failure, never as an uninitialized directory', async () => {
+      const manager = new PortfolioManager(fileOperations, { baseDir: testDir });
+      for (const type of Object.values(ElementType)) await fs.mkdir(path.join(testDir, type), { recursive: true });
+      await fs.mkdir(path.join(testDir, ElementType.AGENT, '.state'), { recursive: true });
+      await fs.rmdir(path.join(testDir, ElementType.PERSONA));
+      await fs.writeFile(path.join(testDir, ElementType.PERSONA), 'not a directory');
+      await expect(manager['isFullyInitialized']()).rejects.toMatchObject({ message: expect.not.stringContaining(testDir), code: 'ENOTDIR' });
+    });
+
+    it('propagates access failure in an element subdirectory during readiness checks', async () => {
+      const manager = new PortfolioManager(fileOperations, { baseDir: testDir });
+      const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+      jest.spyOn(fileOperations, 'directoryExists').mockResolvedValueOnce(true).mockRejectedValue(denied);
+      await expect(manager['isFullyInitialized']()).rejects.toMatchObject({
+        message: expect.not.stringContaining(testDir), code: 'EACCES', cause: denied,
+      });
+    });
+
+    it('propagates unreadable legacy directory listings and tolerates disappearance', async () => {
+      const manager = new PortfolioManager(fileOperations, { baseDir: testDir });
+      jest.spyOn(manager, 'getLegacyPersonasDir').mockReturnValue(testDir);
+      jest.spyOn(fileOperations, 'exists').mockResolvedValue(true);
+      const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+      const listing = jest.spyOn(fileOperations, 'listDirectory').mockRejectedValue(denied);
+      await expect(manager.hasLegacyPersonas()).rejects.toMatchObject({ message: expect.not.stringContaining(testDir), code: 'EACCES', cause: denied });
+      listing.mockRejectedValue(Object.assign(new Error('gone'), { code: 'ENOENT' }));
+      await expect(manager.hasLegacyPersonas()).resolves.toBe(false);
+    });
+  });
+
+  describe('directory migration destination checks', () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it.each(['probe', 'listing'])('does not rename over a destination with an unreadable %s', async kind => {
+      portfolioManager = new PortfolioManager(fileOperations, { baseDir: testDir });
+      const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+      const exists = jest.spyOn(fileOperations, 'exists').mockResolvedValue(true);
+      if (kind === 'probe') exists.mockResolvedValueOnce(true).mockRejectedValueOnce(denied);
+      else jest.spyOn(fileOperations, 'listDirectory').mockRejectedValue(denied);
+      const rename = jest.spyOn(fileOperations, 'renameFile').mockResolvedValue(undefined);
+      const log = jest.spyOn(logger, 'error').mockImplementation(() => {});
+      await portfolioManager['migrateSingularDirectory']('skill', 'skills');
+      expect(rename).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledWith('[PortfolioManager] Error during migration of skill:', denied);
+    });
+
+    it.each([false, true])('migrates only an absent destination (populated: %s)', async populated => {
+      portfolioManager = new PortfolioManager(fileOperations, { baseDir: testDir });
+      jest.spyOn(fileOperations, 'exists').mockResolvedValueOnce(true).mockResolvedValueOnce(populated);
+      jest.spyOn(fileOperations, 'listDirectory').mockResolvedValue(['existing.md']);
+      const rename = jest.spyOn(fileOperations, 'renameFile').mockResolvedValue(undefined);
+      await portfolioManager['migrateSingularDirectory']('skill', 'skills');
+      if (populated) expect(rename).not.toHaveBeenCalled();
+      else expect(rename).toHaveBeenCalledWith(path.join(testDir, 'skill'), path.join(testDir, 'skills'));
+    });
+  });
+
   describe('constructor', () => {
     it('should create independent instances', () => {
       const instance1 = new PortfolioManager(fileOperations, { baseDir: testDir });
@@ -245,8 +327,8 @@ describe('PortfolioManager', () => {
         expect(templates).toEqual([]);
       });
 
-      it.each(['EACCES', 'EPERM'])(
-        'should propagate %s when filesystem errors are requested',
+      it.each(['EACCES', 'EPERM', 'ENOTDIR'])(
+        'should propagate %s as a typed filesystem failure',
         async (code) => {
           const accessError = Object.assign(new Error(`${code}: portfolio unavailable`), {
             code
@@ -256,16 +338,14 @@ describe('PortfolioManager', () => {
             .mockRejectedValueOnce(accessError);
 
           await expect(
-            portfolioManager.listElements(ElementType.AGENT, {
-              throwOnFilesystemError: true
-            })
-          ).rejects.toBe(accessError);
+            portfolioManager.listElements(ElementType.AGENT)
+          ).rejects.toMatchObject({ name: 'ElementUnreadableError', code, cause: accessError });
 
           listDirectorySpy.mockRestore();
         }
       );
 
-      it('should preserve best-effort permission handling by default', async () => {
+      it('does not represent permission failure as an empty portfolio', async () => {
         const accessError = Object.assign(new Error('EACCES: portfolio unavailable'), {
           code: 'EACCES'
         });
@@ -275,21 +355,19 @@ describe('PortfolioManager', () => {
 
         await expect(
           portfolioManager.listElements(ElementType.AGENT)
-        ).resolves.toEqual([]);
+        ).rejects.toMatchObject({ code: 'EACCES' });
 
         listDirectorySpy.mockRestore();
       });
 
-      it('should propagate a missing directory when filesystem errors are requested', async () => {
+      it('treats a proven missing directory as an empty portfolio', async () => {
         await fs.rm(portfolioManager.getElementDir(ElementType.AGENT), {
           recursive: true
         });
 
         await expect(
-          portfolioManager.listElements(ElementType.AGENT, {
-            throwOnFilesystemError: true
-          })
-        ).rejects.toMatchObject({ code: 'ENOENT' });
+          portfolioManager.listElements(ElementType.AGENT)
+        ).resolves.toEqual([]);
       });
     });
     

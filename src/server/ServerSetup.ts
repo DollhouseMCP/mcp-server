@@ -2,34 +2,40 @@
  * Server setup and initialization
  */
 
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+type ProtocolServer = McpServer['server'];
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { ToolRegistry } from '../handlers/ToolRegistry.js';
+import type { ToolRegistry } from '../handlers/ToolRegistry.js';
 // import { getUserTools } from './tools/UserTools.js'; // DEPRECATED - replaced by dollhouse_config
 // import { getConfigTools } from './tools/ConfigTools.js'; // DEPRECATED - replaced by dollhouse_config
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { logger } from '../utils/logger.js';
+import { BestEffortDelivery } from '../logging/BestEffortDelivery.js';
 import { LRUCache } from '../cache/LRUCache.js';
 import { getValidatedToolCacheTTL } from '../config/performance-constants.js';
 import { generatePrescriptiveDigest } from './PrescriptiveDigest.js';
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ContextTracker } from '../security/encryption/ContextTracker.js';
 import type { ElementCRUDHandler } from '../handlers/ElementCRUDHandler.js';
+import type { SessionResolver } from '../context/SessionContext.js';
+import type { MemoryUpgradeLifecycle } from '../lifecycle/MemoryUpgradeLifecycle.js';
 // ConfigWizardCheck import removed - auto-trigger disabled for v1.8.0
 
 export class ServerSetup {
   private static readonly TOOL_CACHE_KEY = 'tool_discovery_list';
   /** Issue #706: Max ms to wait for deferred setup before proceeding anyway. */
   private static readonly DEFERRED_SETUP_TIMEOUT_MS = 10_000;
-  private toolCache: LRUCache<Tool[]>;
-  private contextTracker: ContextTracker;
+  private readonly toolCache: LRUCache<Tool[]>;
+  private readonly contextTracker: ContextTracker;
+  private readonly sessionResolver?: SessionResolver;
   private elementCrudHandler: ElementCRUDHandler | null = null;
   /** Issue #706 Phase 4: Promise that resolves when deferred setup completes. */
   private deferredSetupPromise: Promise<void> | null = null;
 
-  constructor(contextTracker: ContextTracker) {
+  constructor(contextTracker: ContextTracker, sessionResolver?: SessionResolver, private readonly memoryUpgrade?: MemoryUpgradeLifecycle) {
     this.contextTracker = contextTracker;
+    this.sessionResolver = sessionResolver;
     this.toolCache = new LRUCache<Tool[]>({
       name: 'tool-discovery',
       maxSize: 1,
@@ -66,61 +72,108 @@ export class ServerSetup {
   /**
    * Initialize the server with all tools and handlers
    */
-  setupServer(server: Server, toolRegistry: ToolRegistry, elementCrudHandler?: ElementCRUDHandler): void {
+  setupServer(server: ProtocolServer, toolRegistry: ToolRegistry, elementCrudHandler?: ElementCRUDHandler): void {
     this.elementCrudHandler = elementCrudHandler ?? null;
 
     // Setup request handlers
     this.setupListToolsHandler(server, toolRegistry);
     this.setupCallToolHandler(server, toolRegistry);
+    this.setupToolRegistryChangeHandler(server, toolRegistry);
+  }
+
+  private setupToolRegistryChangeHandler(server: ProtocolServer, toolRegistry: ToolRegistry): void {
+    toolRegistry.onChange((event) => {
+      this.invalidateToolCache('ToolRegistry change');
+      if (event.toolNames.length === 0) return;
+      // Best-effort client notification: a notification failure (sync or async)
+      // must never crash tool registration.
+      const delivery = new BestEffortDelivery('ToolDiscoveryCache', (_source, _suppressed, errorType) => {
+        logger.debug('ToolDiscoveryCache: Tool list changed notification was not delivered', {
+          error: errorType, reason: event.reason, toolNames: event.toolNames,
+        });
+      });
+      delivery.run(() => server.sendToolListChanged());
+    });
   }
   
   /**
    * Setup the ListToolsRequest handler with caching
    */
-  private setupListToolsHandler(server: Server, toolRegistry: ToolRegistry): void {
-    server.setRequestHandler(ListToolsRequestSchema, async () => {
-      const startTime = Date.now();
-      
-      // Try to get cached tools first
-      let tools = this.toolCache.get(ServerSetup.TOOL_CACHE_KEY);
+  private setupListToolsHandler(server: ProtocolServer, toolRegistry: ToolRegistry): void {
+    server.setRequestHandler(ListToolsRequestSchema, async (request) => {
+      const session = this.sessionResolver?.(request);
+      const context = session
+        ? this.contextTracker.createSessionContext('llm-request', session, { toolName: 'list_tools' })
+        : this.contextTracker.createContext('llm-request', { toolName: 'list_tools' });
 
-      if (!tools) {
-        // Cache miss - fetch tools from registry
-        tools = toolRegistry.getAllTools();
+      return this.contextTracker.runAsync(context, () => {
+        const startTime = Date.now();
 
-        // Cache the results for future requests
-        this.toolCache.set(ServerSetup.TOOL_CACHE_KEY, tools);
+        // Try to get cached tools first
+        let tools = this.toolCache.get(ServerSetup.TOOL_CACHE_KEY);
 
-        const duration = Date.now() - startTime;
-        logger.info('ToolDiscoveryCache: Cache miss - fetched and cached tools', {
-          toolCount: tools.length,
-          duration: `${duration}ms`,
-          source: 'registry'
-        });
-      } else {
-        const duration = Date.now() - startTime;
-        logger.debug('ToolDiscoveryCache: Cache hit - returned cached tools', {
-          toolCount: tools.length,
-          duration: `${duration}ms`,
-          source: 'cache'
-        });
-      }
-      
-      return { tools };
+        if (tools) {
+          const duration = Date.now() - startTime;
+          logger.debug('ToolDiscoveryCache: Cache hit - returned cached tools', {
+            toolCount: tools.length,
+            duration: `${duration}ms`,
+            source: 'cache'
+          });
+        } else {
+          // Cache miss - fetch tools from registry
+          tools = toolRegistry.getAllTools();
+
+          // Cache the results for future requests
+          this.toolCache.set(ServerSetup.TOOL_CACHE_KEY, tools);
+
+          const duration = Date.now() - startTime;
+          logger.info('ToolDiscoveryCache: Cache miss - fetched and cached tools', {
+            toolCount: tools.length,
+            duration: `${duration}ms`,
+            source: 'registry'
+          });
+        }
+
+        return Promise.resolve({ tools });
+      });
     });
   }
   
   /**
-   * Setup the CallToolRequest handler
+   * Issue #492: Prescriptive digest for active element context recovery.
+   * After context compaction, the LLM loses active element instructions;
+   * this digest tells it how to recover them. Best-effort — never fails a response.
    */
-  private setupCallToolHandler(server: Server, toolRegistry: ToolRegistry): void {
+  private async appendPrescriptiveDigest(response: any, toolName: string): Promise<void> {
+    if (!this.elementCrudHandler || toolName === 'get_active_elements') return;
+    try {
+      // Advisory: the digest may share an overlapping report; enforcement reads its own, fresh.
+      const report = await this.elementCrudHandler.getActiveElementsForPolicyReport({ allowCoalescing: true });
+      if (report.items.length === 0 && report.complete) return;
+      const digest = generatePrescriptiveDigest(report.items);
+      const failures = report.failures.map(failure => `${failure.type}: ${failure.reference ?? 'collection'}: ${failure.reason}`);
+      if (response?.content?.[0]?.type === 'text') {
+        response.content[0].text += '\n\n' + digest;
+        if (!report.complete) response.content[0].text += '\nPolicy context incomplete:\n' + failures.join('\n');
+      }
+    } catch (cause) {
+      if (response?.content?.[0]?.type === 'text') {
+        response.content[0].text += '\nPolicy context unavailable: ' + (cause instanceof Error ? cause.message : String(cause));
+      }
+    }
+  }
+
+  /** Setup the CallToolRequest handler */
+  private setupCallToolHandler(server: ProtocolServer, toolRegistry: ToolRegistry): void {
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const execute = async () => {
       // Issue #706 Phase 4: Hold first request(s) until deferred setup completes
       await this.awaitDeferredSetup();
 
-      const context = this.contextTracker.createContext('llm-request', {
-        toolName: request.params.name,
-      });
+      const session = this.sessionResolver?.(request);
+      const context = session
+        ? this.contextTracker.createSessionContext('llm-request', session, { toolName: request.params.name })
+        : this.contextTracker.createContext('llm-request', { toolName: request.params.name });
       return this.contextTracker.runAsync(context, async () => {
         const { name, arguments: args } = request.params;
 
@@ -139,22 +192,7 @@ export class ServerSetup {
 
           const response = await handler(normalizedArgs);
 
-          // Issue #492: Prescriptive digest for active element context recovery.
-          // After context compaction, the LLM loses active element instructions.
-          // This digest tells it how to recover them.
-          if (this.elementCrudHandler && name !== 'get_active_elements') {
-            try {
-              const activeElements = await this.elementCrudHandler.getActiveElementsForPolicy();
-              if (activeElements.length > 0) {
-                const digest = generatePrescriptiveDigest(activeElements);
-                if (response?.content?.[0]?.type === 'text') {
-                  response.content[0].text += '\n\n' + digest;
-                }
-              }
-            } catch {
-              // Best-effort — never fail a tool response for the digest
-            }
-          }
+          await this.appendPrescriptiveDigest(response, name);
 
           return response;
         } catch (error) {
@@ -168,6 +206,8 @@ export class ServerSetup {
           );
         }
       });
+      };
+      return this.memoryUpgrade ? this.memoryUpgrade.runRequest(execute) : execute();
     });
   }
   
@@ -219,16 +259,16 @@ export class ServerSetup {
   /**
    * Invalidate the tool discovery cache (useful for external tool changes)
    */
-  invalidateToolCache(): void {
+  invalidateToolCache(reason = 'manual invalidation'): void {
     this.toolCache.delete(ServerSetup.TOOL_CACHE_KEY);
-    logger.info('ToolDiscoveryCache: Cache manually invalidated');
+    logger.info('ToolDiscoveryCache: Cache invalidated', { reason });
 
     // Log security event for audit trail
     SecurityMonitor.logSecurityEvent({
       type: 'TOOL_CACHE_INVALIDATED',
       severity: 'LOW',
       source: 'ServerSetup.invalidateToolCache',
-      details: 'Tool discovery cache manually invalidated'
+      details: `Tool discovery cache invalidated: ${reason}`
     });
   }
 

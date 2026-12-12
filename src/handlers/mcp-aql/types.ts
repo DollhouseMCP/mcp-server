@@ -1,3 +1,4 @@
+import { isIntegrationRequestEnvelope, integrationRequestParams } from '../../security/IntegrationRequestEnvelope.js';
 /**
  * TypeScript type definitions for MCP-AQL (MCP Agent Query Language)
  * These types match the GraphQL schema defined in schema.graphql
@@ -156,6 +157,8 @@ export interface OperationSuccess {
  */
 export interface OperationFailure {
   success: false;
+  code?: string;
+  issues?: readonly {path: string; message: string}[];
   /** Human-readable error message */
   error: string;
   /** Request correlation and timing metadata (Issue #301) */
@@ -499,6 +502,7 @@ export class InputFormatMetrics {
  * @returns Normalized OperationInput or null if invalid
  */
 export function parseOperationInput(input: unknown): OperationInput | null {
+  if (isIntegrationRequestEnvelope(input) && !integrationRequestParams(input)) return null;
   // Primary path: proper MCP-AQL format
   if (isOperationInput(input)) {
     InputFormatMetrics.record('proper');

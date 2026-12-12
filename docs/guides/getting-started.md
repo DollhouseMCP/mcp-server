@@ -6,7 +6,7 @@ Welcome to the DollhouseMCP server! This guide will walk you through the process
 
 Install the following before you begin:
 
-- **Node.js 20 or later** (the project targets modern ECMAScript features).
+- **Node.js** `^20.20.0 || >=22.22.0` (20.20.0 or later in the 20.x line, or 22.22.0 or later).
 - **npm** (bundled with Node).
 - **Git** for cloning and contributing.
 
@@ -26,23 +26,10 @@ npm install
 ```
 
 ## 3. Configuration
-The server stores its settings in `~/.dollhouse/config.yml` (created automatically on first run). Run the interactive wizard once to populate GitHub credentials, portfolio details, and sync preferences:
 
-```bash
-# Launch the configuration wizard (safe to rerun any time)
-dollhouse_config action="wizard"
-```
+A new local stdio install uses `~/DollhouseMCP/users/local-user/portfolio/`. Existing flat installs keep `~/.dollhouse/portfolio/`.
 
-> **Verification:** After running the wizard, verify the directory was created: `ls -la ~/.dollhouse/`
-
-After the wizard completes you can inspect or tweak individual settings:
-
-```bash
-dollhouse_config action="get"                       # View everything
-dollhouse_config action="set" setting="sync.enabled" value=true
-```
-
-For a deeper dive, see [Configuration Basics](configuration-basics.md).
+On the first local startup, 2.1 imports legacy `~/.dollhouse/config.yml` settings into separate operator and user stores. The original YAML file remains available for reference. After migration, use the server’s configuration tools to change settings. Editing the old YAML file no longer changes the active settings.
 
 ## 4. Running the Server
 
@@ -100,8 +87,8 @@ Now that you have the server running, here are a few things you can do:
 
 ## 7. Troubleshooting
 
-* **`npm install` fails:** Verify Node.js ≥ 20. Tools like `nvm` make version switching simple.
-* **Server fails to start:** Rerun the wizard (`dollhouse_config action="wizard"`), then check client logs to confirm the MCP process is launching via stdio.
+* **`npm install` fails:** Run `node --version` and check the prerequisites above. Tools like `nvm` make version switching simple.
+* **Server fails to start:** Check client logs to confirm the MCP process is launching via stdio.
 * **Tests fail:** Remove `node_modules`, reinstall, and ensure no local environment variables (e.g., proxy settings) interfere with networked tests.
 
 Welcome to the DollhouseMCP community!

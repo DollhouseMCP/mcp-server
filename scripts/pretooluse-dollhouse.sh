@@ -10,13 +10,22 @@
 # Output: JSON on stdout (platform-specific hook response; Claude Code expects
 # hookSpecificOutput.permissionDecision for PreToolUse)
 #
-# Fail-open: if the server is unreachable or returns an error, the hook allows
-# the action rather than blocking the user.
+# If permission evaluation is unavailable, the hook asks for high-risk calls
+# where the host supports it, and defers low-risk calls to the host.
 #
 # Set DOLLHOUSE_HOOK_DEBUG=1 for debug logging to stderr.
 # Set DOLLHOUSE_HOOK_PLATFORM to override the platform sent to the server.
+# Set DOLLHOUSE_RUN_DIR to override the runtime-state directory (used by tests
+# to isolate port-file writes from the shared ~/.dollhouse/run/ location).
 
-RUN_DIR="$HOME/.dollhouse/run"
+# A profile credential belongs on curl stdin, never in xtrace, argv or an
+# inherited/export-all environment. Host settings contain only the wrapper path.
+set +x
+set +a
+HOOK_CURL_CONFIG=""
+export -n HOOK_CURL_CONFIG INPUT TOOL_INPUT PAYLOAD RESPONSE NORMALIZED_RESPONSE EMITTED_RESPONSE
+
+RUN_DIR="${DOLLHOUSE_RUN_DIR:-$HOME/.dollhouse/run}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # Resolved at runtime via SCRIPT_DIR.
 source "$SCRIPT_DIR/permission-hook-config.sh"
@@ -24,13 +33,25 @@ source "$SCRIPT_DIR/permission-hook-config.sh"
 PORT_FILE="$RUN_DIR/permission-server.port"
 AUTHORITY_FILE="$RUN_DIR/permission-authority.json"
 HOOK_PLATFORM="${DOLLHOUSE_HOOK_PLATFORM:-claude_code}"
+HOOK_RESPONSE_PLATFORM="$HOOK_PLATFORM"
+if [[ "$HOOK_PLATFORM" == "cursor" && "${DOLLHOUSE_HOOK_RESPONSE_FORMAT:-}" == "claude" ]]; then
+  HOOK_RESPONSE_PLATFORM="claude_code"
+fi
+readonly ANTIGRAVITY_PLATFORM="antigravity"
 permission_hook_load_runtime_config
-DIAGNOSTICS_LOG="${DOLLHOUSE_HOOK_DIAGNOSTICS_LOG:-$RUN_DIR/permission-hook-diagnostics.jsonl}"
-INVOCATION_ID="$(date +%s)-$$-${RANDOM:-0}"
+if [[ "$HOOK_PLATFORM" == "$ANTIGRAVITY_PLATFORM" ]]; then
+  MAX_RETRIES=0
+  (( INITIAL_TIMEOUT <= 5 )) || INITIAL_TIMEOUT=5
+  REQUEST_BUDGET_SECONDS=5
+fi
+LEGACY_DIAGNOSTICS_LOG="$RUN_DIR/permission-hook-diagnostics.jsonl"
+DIAGNOSTICS_LOG="${DOLLHOUSE_HOOK_DIAGNOSTICS_LOG:-$RUN_DIR/permission-hook-diagnostics/permission-hook-diagnostics.jsonl}"
+OUTAGE_WARNING_MARKER="$RUN_DIR/permission-hook-outage-warning"
 
 INPUT=""
 TOOL_NAME=""
-TOOL_INPUT=""
+MCP_TOOL=""
+HOOK_EVENT=""
 AUTHORITY_HOST=""
 AUTHORITY_MODE=""
 PAYLOAD=""
@@ -52,80 +73,21 @@ debug() {
 }
 
 append_diagnostic_record() {
-  local event="$1"
-  local stage="$2"
-  local outcome="${3:-}"
-  local reason="${4:-}"
-  local diagnostic_json
+  local stage="$1"
+  local outcome="$2"
+  local diagnostic_tool=""
+  local tool_pattern='^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$'
 
-  mkdir -p "$(dirname "$DIAGNOSTICS_LOG")" 2>/dev/null || return 0
-
-  diagnostic_json=$(
-    jq -cn \
-      --arg timestamp "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
-      --arg invocationId "$INVOCATION_ID" \
-      --arg event "$event" \
-      --arg platform "$HOOK_PLATFORM" \
-      --arg stage "$stage" \
-      --arg outcome "$outcome" \
-      --arg reason "$reason" \
-      --arg hookPath "$0" \
-      --arg diagnosticsLogPath "$DIAGNOSTICS_LOG" \
-      --arg sessionId "${DOLLHOUSE_SESSION_ID:-}" \
-      --arg toolName "${TOOL_NAME:-}" \
-      --arg toolInput "${TOOL_INPUT:-}" \
-      --arg rawInput "${INPUT:-}" \
-      --arg authorityHost "${AUTHORITY_HOST:-}" \
-      --arg authorityMode "${AUTHORITY_MODE:-}" \
-      --arg endpoint "${ENDPOINT:-}" \
-      --arg port "${PORT:-}" \
-      --arg payload "${PAYLOAD:-}" \
-      --arg response "${RESPONSE:-}" \
-      --arg normalizedResponse "${NORMALIZED_RESPONSE:-}" \
-      --arg emittedResponse "${EMITTED_RESPONSE:-}" \
-      --arg attempt "${LAST_ATTEMPT:-}" \
-      --arg maxRetries "${MAX_RETRIES:-}" \
-      --arg timeoutSeconds "${CURRENT_TIMEOUT:-}" \
-      --arg curlExit "${LAST_CURL_EXIT:-}" \
-      --argjson rawInputLength "${#INPUT}" \
-      --argjson normalizedResponseLength "${#NORMALIZED_RESPONSE}" \
-      --argjson emittedResponseLength "${#EMITTED_RESPONSE}" \
-      --argjson responseLength "${#RESPONSE}" \
-      '{
-        timestamp: $timestamp,
-        invocationId: $invocationId,
-        event: $event,
-        platform: $platform,
-        stage: $stage,
-        rawInputLength: $rawInputLength,
-        normalizedResponseLength: $normalizedResponseLength,
-        emittedResponseLength: $emittedResponseLength,
-        responseLength: $responseLength
-      }
-      + (if $outcome != "" then { outcome: $outcome } else {} end)
-      + (if $reason != "" then { reason: $reason } else {} end)
-      + (if $hookPath != "" then { hookPath: $hookPath } else {} end)
-      + (if $diagnosticsLogPath != "" then { diagnosticsLogPath: $diagnosticsLogPath } else {} end)
-      + (if $sessionId != "" then { sessionId: $sessionId } else {} end)
-      + (if $toolName != "" then { toolName: $toolName } else {} end)
-      + (if $toolInput != "" then { toolInput: $toolInput } else {} end)
-      + (if $rawInput != "" then { rawInput: $rawInput } else {} end)
-      + (if $authorityHost != "" then { authorityHost: $authorityHost } else {} end)
-      + (if $authorityMode != "" then { authorityMode: $authorityMode } else {} end)
-      + (if $endpoint != "" then { endpoint: $endpoint } else {} end)
-      + (if $port != "" then { port: $port } else {} end)
-      + (if $payload != "" then { payload: $payload } else {} end)
-      + (if $response != "" then { response: $response } else {} end)
-      + (if $normalizedResponse != "" then { normalizedResponse: $normalizedResponse } else {} end)
-      + (if $emittedResponse != "" then { emittedResponse: $emittedResponse } else {} end)
-      + (if $attempt != "" then { attempt: $attempt } else {} end)
-      + (if $maxRetries != "" then { maxRetries: $maxRetries } else {} end)
-      + (if $timeoutSeconds != "" then { timeoutSeconds: $timeoutSeconds } else {} end)
-      + (if $curlExit != "" then { curlExit: $curlExit } else {} end)'
-  ) || return 0
-
-  printf '%s\n' "$diagnostic_json" >> "$DIAGNOSTICS_LOG" 2>/dev/null || true
-  return 0
+  if [[ "$DIAGNOSTICS_LOG" == "$LEGACY_DIAGNOSTICS_LOG" || "$DIAGNOSTICS_LOG" -ef "$LEGACY_DIAGNOSTICS_LOG" ]]; then
+    return 0
+  fi
+  if [[ "$TOOL_NAME" =~ $tool_pattern ]]; then
+    diagnostic_tool="$TOOL_NAME"
+  fi
+  node "$SCRIPT_DIR/permission-hook-diagnostics.mjs" "$DIAGNOSTICS_LOG" \
+    "$HOOK_PLATFORM" "$stage" "$outcome" "$diagnostic_tool" \
+    "$((SECONDS * 1000))" "$LAST_ATTEMPT" "$CURRENT_TIMEOUT" "$LAST_CURL_EXIT" "$stage" \
+    >/dev/null 2>&1 || true
 }
 
 emit_response() {
@@ -139,36 +101,158 @@ emit_response() {
   return 0
 }
 
-build_allow_response() {
-  case "$HOOK_PLATFORM" in
-    claude_code|vscode)
-      printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'
-      ;;
-    codex)
-      printf '%s' ''
-      ;;
-    cursor)
-      printf '%s' '{"permission":"allow"}'
-      ;;
-    gemini)
-      printf '%s' '{"decision":"allow"}'
-      ;;
-    *)
-      printf '%s' '{}'
-      ;;
-  esac
+is_read_only_mcp_name() {
+  local tool="$1"
+  local separated expanded word
+  local -a words camel_words
+  [[ "$tool" =~ ^[A-Za-z0-9][A-Za-z0-9_.:/-]*$ ]] || return 1
+  separated="${tool//[_.:\/-]/ }"
+  expanded=$(LC_ALL=C sed -E \
+    -e 's/([a-z0-9])([A-Z])/\1 \2/g' \
+    -e 's/([A-Z])([A-Z][a-z])/\1 \2/g' <<< "$separated") || return 1
+  read -r -a words <<< "$separated"
+  read -r -a camel_words <<< "$expanded"
 
-  return 0
+  # Check both forms so mixed-case delimited words such as dElEtE still match.
+  for word in "${words[@]}" "${camel_words[@]}"; do
+    [[ " $OUTAGE_MCP_BLOCKING_WORDS " == *" $word "* ]] && return 1
+  done
+  [[ "${words[0]}" != "query" && "${camel_words[0]}" != "query" ]] || return 1
+  if [[ "${words[0]}" == "fetch" || "${camel_words[0]}" == "fetch" ]]; then
+    [[ "${words[*]}" == "fetch without side effects" ||
+       "${camel_words[*]}" == "fetch without side effects" ]] || return 1
+  fi
+  [[ "${words[0]}" =~ $OUTAGE_MCP_READ_ONLY_PATTERN ||
+     "${camel_words[0]}" =~ $OUTAGE_MCP_READ_ONLY_PATTERN ]]
 }
 
-fail_open() {
+is_outage_high_risk() (
+  local name configured_tool mcp_name match_status
+  local -a high_risk_tools
+  # Scope case-insensitive matching to this check, including user-supplied EREs.
+  shopt -s nocasematch
+  # A payload with no usable tool name cannot be shown to be low-risk.
+  [[ -n "${TOOL_NAME//[[:space:]]/}" ]] || return 0
+  name="$TOOL_NAME"
+  case "$HOOK_PLATFORM:$name" in
+    cursor:shell|codex:exec_command|codex:shell_command|gemini:run_shell_command) name="bash" ;;
+    cursor:delete|gemini:write_file) name="write" ;;
+    gemini:replace) name="edit" ;;
+    gemini:web_fetch) name="webfetch" ;;
+    *) ;;
+  esac
+  read -r -a high_risk_tools <<< "$OUTAGE_HIGH_RISK_TOOLS"
+  for configured_tool in "${high_risk_tools[@]}"; do
+    [[ "$name" == "$configured_tool" ]] && return 0
+  done
+
+  case "$name" in
+    mcp__?*__*)
+      mcp_name="${name:5}"
+      mcp_name="${mcp_name#*__}"
+      ;;
+    mcp:*) mcp_name="${name:4}" ;;
+    # These spellings identify MCP, but do not reliably delimit the tool name.
+    mcp_*|mcp/*) return 0 ;;
+    *)
+      [[ "$MCP_TOOL" == "true" ]] || return 1
+      mcp_name="$name"
+      ;;
+  esac
+  [[ -n "$mcp_name" ]] || return 0
+  if [[ -n "$OUTAGE_MCP_HIGH_RISK_PATTERN" ]]; then
+    [[ "$name" =~ $OUTAGE_MCP_HIGH_RISK_PATTERN ]]
+    match_status=$?
+    [[ "$match_status" == "1" ]] || return 0
+  fi
+  # A nonmatch or an invalid read-only expression both keep the call high-risk.
+  ! is_read_only_mcp_name "$mcp_name"
+)
+
+handle_outage() {
   local stage="$1"
-  local message="$2"
-  debug "$message"
-  EMITTED_RESPONSE=$(build_allow_response)
-  append_diagnostic_record "complete" "$stage" "fail_open" "$message"
+  local failure="$2"
+  local advice="${3:-Restart the DollhouseMCP server and check the port file at $PORT_FILE.}"
+  local reason="DollhouseMCP Gatekeeper unavailable: $failure."
+  local decision="ask"
+  debug "$reason"
+
+  if [[ "$HOOK_HANDOFF_ACTIVE" == "true" ]]; then
+    append_diagnostic_record "owner_handoff" "outage_deferred"
+    [[ "$HOOK_PLATFORM" != "$ANTIGRAVITY_PLATFORM" ]] || emit_response '{"decision":"allow"}'
+    return 0
+  fi
+
+  if ! is_outage_high_risk; then
+    append_diagnostic_record "$stage" "outage_deferred"
+    [[ "$HOOK_PLATFORM" != "$ANTIGRAVITY_PLATFORM" ]] || emit_response '{"decision":"allow"}'
+    return 0
+  fi
+
+  if [[ "$stage" == "parse_tool_name_failed" ]]; then
+    reason="$reason Check the client's hook configuration and see diagnostics at $DIAGNOSTICS_LOG."
+  # An atomic mkdir elects one full warning until a valid evaluation returns.
+  elif mkdir -p "$RUN_DIR" 2>/dev/null &&
+       (umask 077; mkdir "$OUTAGE_WARNING_MARKER") 2>/dev/null; then
+    reason="$reason $advice See diagnostics at $DIAGNOSTICS_LOG."
+  fi
+
+  # These installed hooks cannot request a native prompt.
+  case "$HOOK_RESPONSE_PLATFORM" in
+    codex|gemini|windsurf) decision="deny" ;;
+    cursor)
+      case "$HOOK_EVENT" in
+        beforeShellExecution|beforeMCPExecution) ;;
+        *) decision="deny" ;;
+      esac
+      ;;
+    *) ;;
+  esac
+
+  if [[ "$HOOK_PLATFORM" == "windsurf" ]]; then
+    append_diagnostic_record "$stage" "outage_$decision"
+    printf '%s\n' "$reason" >&2
+    return 2
+  fi
+
+  if ! EMITTED_RESPONSE=$(format_host_decision "$decision" "$reason" 2>/dev/null); then
+    printf '%s\n' "$reason" >&2
+    return 2
+  fi
+  append_diagnostic_record "$stage" "outage_$decision"
   emit_response "$EMITTED_RESPONSE"
-  return 0
+}
+
+handle_server_outage() {
+  local code="$1"
+  local failure advice
+  case "$code" in
+    rate_limited)
+      failure="permission evaluation is rate-limited"
+      advice="Wait before retrying the action."
+      ;;
+    invalid_request)
+      failure="the permission server requires a valid tool name"
+      advice="Check the client's permission hook configuration."
+      ;;
+    evaluation_failed)
+      failure="permission evaluation could not complete"
+      advice="Check the server logs and restart the DollhouseMCP server if evaluation keeps failing."
+      ;;
+    invalid_decision)
+      failure="permission evaluation returned an invalid decision"
+      advice="Check that the hook and the DollhouseMCP server are on compatible versions."
+      ;;
+    session_unavailable)
+      failure="the hook connection has no verified policy session"
+      advice="Check the hook's session authentication setup. The outage policy applies until the hook can supply verified session credentials."
+      ;;
+    *)
+      handle_outage "server_outage" "the permission server reported that evaluation is unavailable"
+      return $?
+      ;;
+  esac
+  handle_outage "server_outage" "$failure ($code)" "$advice"
 }
 
 authority_host_for_platform() {
@@ -179,6 +263,7 @@ authority_host_for_platform() {
     vscode) echo "vscode" ;;
     windsurf) echo "windsurf" ;;
     gemini) echo "gemini-cli" ;;
+    antigravity) echo "$ANTIGRAVITY_PLATFORM" ;;
     *) echo "" ;;
   esac
 
@@ -231,184 +316,192 @@ cache_file_age_seconds() {
   return 0
 }
 
-normalize_response() {
-  local response="$1"
+format_host_decision() {
+  local decision="$1"
+  local reason="$2"
+  jq -cn --arg platform "$HOOK_RESPONSE_PLATFORM" --arg decision "$decision" --arg reason "$reason" --arg antigravity "$ANTIGRAVITY_PLATFORM" '
+    if $platform == $antigravity then {decision: $decision, reason: $reason}
+    elif $platform == "cursor" then {permission: $decision, user_message: $reason}
+    elif $platform == "gemini" then {decision: $decision, reason: $reason}
+    else {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: $decision,
+        permissionDecisionReason: $reason
+      }
+    }
+    end
+  '
+}
 
-  case "$HOOK_PLATFORM" in
-    claude_code)
-      echo "$response" | jq -c '
-        if (.hookSpecificOutput.permissionDecision? | type) == "string" then
-          .
-        elif (.decision? | type) == "string" and (.decision | IN("allow", "deny", "ask")) then
-          {
-            hookSpecificOutput: {
-              hookEventName: "PreToolUse",
-              permissionDecision: .decision,
-              permissionDecisionReason: (.reason // .message // "")
-            }
-          }
-        else
-          empty
-        end
-      ' 2>/dev/null
-      ;;
-    codex)
-      echo "$response" | jq -c '
-        if type == "object" and (keys | length) == 0 then
-          empty
-        elif (.hookSpecificOutput.permissionDecision? | type) == "string" and .hookSpecificOutput.permissionDecision == "deny" then
-          {
-            hookSpecificOutput: {
-              hookEventName: "PreToolUse",
-              permissionDecision: "deny",
-              permissionDecisionReason: (.hookSpecificOutput.permissionDecisionReason // .hookSpecificOutput.reason // .reason // .message // "")
-            }
-          }
-        elif (.hookSpecificOutput.permissionDecision? | type) == "string" then
-          empty
-        elif (.decision? | type) == "string" and (.decision | IN("allow", "deny", "ask")) then
-          if .decision == "deny"
-            then {
-              hookSpecificOutput: {
-                hookEventName: "PreToolUse",
-                permissionDecision: "deny",
-                permissionDecisionReason: (.reason // .message // "")
-              }
-            }
-            else empty
-          end
-        else
-          empty
-        end
-      ' 2>/dev/null
-      ;;
-    *)
-      echo "$response"
-      ;;
-  esac
+# Validate the response before treating no output as intentional. The Codex
+# adapter uses an empty object for evaluated allows.
+read_hook_response() {
+  {
+    IFS= read -r -d '' RESPONSE_STATUS &&
+    IFS= read -r -d '' RESPONSE_CODE &&
+    IFS= read -r -d '' RESPONSE_BLOCKED &&
+    IFS= read -r -d '' RESPONSE_REASON &&
+    IFS= read -r -d '' NORMALIZED_RESPONSE
+  } < <(jq -Rjs --arg platform "$HOOK_PLATFORM" --arg response_platform "$HOOK_RESPONSE_PLATFORM" --arg installation_id "$HOOK_INSTALLATION_ID" \
+    -f "$SCRIPT_DIR/permission-hook-response.jq" <<< "$RESPONSE" 2>/dev/null)
+}
 
-  return 0
+read_hook_input() {
+  # A single JSON parse produces framed fields; no input is executed or evaluated.
+  {
+    IFS= read -r -d '' TOOL_NAME &&
+    IFS= read -r -d '' HOOK_EVENT &&
+    IFS= read -r -d '' MCP_TOOL &&
+    IFS= read -r -d '' PAYLOAD
+  } < <(jq -jes --arg platform "$HOOK_PLATFORM" -f "$SCRIPT_DIR/permission-hook-input.jq" <<< "$INPUT" 2>/dev/null) || return 1
+  [[ -n "${TOOL_NAME//[[:space:]]/}" && -n "$PAYLOAD" ]]
 }
 
 # shellcheck disable=SC1091 # Resolved at runtime via SCRIPT_DIR.
 source "$SCRIPT_DIR/permission-port-discovery.sh"
 
-# Read the hook input from stdin
 INPUT=$(cat)
-append_diagnostic_record "received_input" "received_input"
-
-# Extract tool_name and tool_input from the hook payload
-TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // .toolName // .tool // .name // empty' 2>/dev/null)
-TOOL_INPUT=$(echo "$INPUT" | jq -c '.tool_input // .toolInput // .input // {}' 2>/dev/null)
-HOOK_SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // .sessionId // empty' 2>/dev/null)
-TURN_ID=$(echo "$INPUT" | jq -r '.turn_id // .turnId // empty' 2>/dev/null)
-TOOL_USE_ID=$(echo "$INPUT" | jq -r '.tool_use_id // .toolUseId // empty' 2>/dev/null)
-TRANSCRIPT_PATH=$(echo "$INPUT" | jq -r '.transcript_path // .transcriptPath // empty' 2>/dev/null)
-CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
-MODEL=$(echo "$INPUT" | jq -r '.model // empty' 2>/dev/null)
-
-# If we can't parse the input, fail open
-if [[ -z "$TOOL_NAME" ]]; then
-  fail_open "parse_tool_name_failed" "Could not parse tool_name from input — fail open"
-  exit 0
-fi
-
-# Discover the port from the shared file or the newest live PID-keyed file
-if ! PORT=$(resolve_permission_port); then
-  fail_open "port_discovery_failed" "No usable permission server port file found — fail open"
-  exit 0
-fi
-
-ENDPOINT="http://127.0.0.1:${PORT}/api/evaluate_permission"
-debug "Endpoint: $ENDPOINT"
-
-debug "Evaluating: $TOOL_NAME"
-debug "Platform: $HOOK_PLATFORM"
-
 AUTHORITY_HOST=$(authority_host_for_platform)
 AUTHORITY_MODE=$(resolve_authority_mode "$AUTHORITY_HOST")
 debug "Authority mode for ${AUTHORITY_HOST:-unknown}: $AUTHORITY_MODE"
 
 if [[ "$AUTHORITY_MODE" == "off" ]]; then
-  fail_open "authority_off" "Authority mode is off — hook no-op"
+  append_diagnostic_record "authority_off" "no_decision"
+  [[ "$HOOK_PLATFORM" != "$ANTIGRAVITY_PLATFORM" ]] || emit_response '{"decision":"allow"}'
   exit 0
 fi
 
-SESSION_ID="${DOLLHOUSE_SESSION_ID:-$HOOK_SESSION_ID}"
-
-if [[ -n "$SESSION_ID" ]]; then
-  debug "Using DOLLHOUSE_SESSION_ID=$SESSION_ID"
+HOOK_HANDOFF_ACTIVE="false"
+HOOK_HANDOFF_PRESENT="false"
+HOOK_ENDPOINT=""
+HOOK_CONNECT_COOLDOWN="false"
+if ! { IFS= read -r -d '' HOOK_CURL_CONFIG && IFS= read -r -d '' HOOK_INSTALLATION_ID &&
+       IFS= read -r -d '' HOOK_HANDOFF_ACTIVE && IFS= read -r -d '' HOOK_HANDOFF_PRESENT &&
+       { IFS= read -r -d '' HOOK_ENDPOINT || true; } && { IFS= read -r -d '' HOOK_CONNECT_COOLDOWN || true; }; } \
+    < <(node "$SCRIPT_DIR/permission-hook-profile.mjs" curl-config 2>/dev/null); then
+  HOOK_CURL_CONFIG=""
+  HOOK_HANDOFF_ACTIVE="false"
+  HOOK_HANDOFF_PRESENT="false"
 fi
 
-PAYLOAD=$(jq -cn \
-  --arg tool_name "$TOOL_NAME" \
-  --arg platform "$HOOK_PLATFORM" \
-  --arg session_id "$SESSION_ID" \
-  --arg turn_id "$TURN_ID" \
-  --arg tool_use_id "$TOOL_USE_ID" \
-  --arg transcript_path "$TRANSCRIPT_PATH" \
-  --arg cwd "$CWD" \
-  --arg model "$MODEL" \
-  --argjson input "$TOOL_INPUT" \
-  '{
-    tool_name: $tool_name,
-    input: $input,
-    platform: $platform
-  }
-  + (if ($session_id | length) > 0 then { session_id: $session_id } else {} end)
-  + (if ($turn_id | length) > 0 then { turn_id: $turn_id } else {} end)
-  + (if ($tool_use_id | length) > 0 then { tool_use_id: $tool_use_id } else {} end)
-  + (if ($transcript_path | length) > 0 then { transcript_path: $transcript_path } else {} end)
-  + (if ($cwd | length) > 0 then { cwd: $cwd } else {} end)
-  + (if ($model | length) > 0 then { model: $model } else {} end)')
+if ! read_hook_input 2>/dev/null; then
+  handle_outage "parse_tool_name_failed" "could not parse the hook tool name or input"
+  exit $?
+fi
+
+if [[ -z "$HOOK_CURL_CONFIG" ]]; then
+  handle_server_outage "session_unavailable"
+  exit $?
+fi
+
+if [[ -n "$HOOK_ENDPOINT" ]]; then
+  ENDPOINT="$HOOK_ENDPOINT"
+  MAX_RETRIES=0
+  if [[ "$HOOK_CONNECT_COOLDOWN" == "true" ]]; then
+    handle_server_outage "session_unavailable"
+    exit $?
+  fi
+else
+  if ! PORT=$(resolve_permission_port); then
+    handle_outage "port_discovery_failed" "the permission server may not be running (no usable permission server port file was found)"
+    exit $?
+  fi
+  ENDPOINT="http://127.0.0.1:${PORT}/api/evaluate_permission"
+fi
+debug "Endpoint: $ENDPOINT"
+debug "Evaluating: $TOOL_NAME"
+debug "Platform: $HOOK_PLATFORM"
 
 # Call the DollhouseMCP permission evaluation endpoint with exponential backoff.
 # Retry on transient failures (connection refused, timeout) but not on HTTP errors.
 ATTEMPT=0
 TIMEOUT=$INITIAL_TIMEOUT
+REQUEST_DEADLINE=$((SECONDS + REQUEST_BUDGET_SECONDS))
 
 while [[ $ATTEMPT -le $MAX_RETRIES ]]; do
+  REMAINING=$((REQUEST_DEADLINE - SECONDS))
+  (( REMAINING > 0 )) || break
   LAST_ATTEMPT="$ATTEMPT"
-  CURRENT_TIMEOUT="$TIMEOUT"
-  RESPONSE=$(curl -s --max-time "$TIMEOUT" -X POST "$ENDPOINT" \
+  CURRENT_TIMEOUT=$((TIMEOUT < REMAINING ? TIMEOUT : REMAINING))
+  CURL_OUTPUT=$(printf '%s\n' "$HOOK_CURL_CONFIG" | curl -q --config - --connect-timeout 2 --noproxy '*' -s --max-time "$CURRENT_TIMEOUT" --write-out '\n%{http_code}' -X POST "$ENDPOINT" \
     -H "Content-Type: application/json" \
     -d "$PAYLOAD" \
     2>/dev/null)
   CURL_EXIT=$?
   LAST_CURL_EXIT="$CURL_EXIT"
+  if [[ -n "$HOOK_ENDPOINT" && ( "$CURL_EXIT" -eq 6 || "$CURL_EXIT" -eq 7 ) ]]; then
+    node "$SCRIPT_DIR/permission-hook-profile.mjs" remote-connect-failed >/dev/null 2>&1 || true
+  fi
+  HTTP_STATUS="${CURL_OUTPUT##*$'\n'}"
+  RESPONSE="${CURL_OUTPUT%$'\n'*}"
 
-  if [[ $CURL_EXIT -eq 0 ]] && [[ -n "$RESPONSE" ]]; then
-    debug "Response (attempt $((ATTEMPT+1))): $RESPONSE"
-    if ! echo "$RESPONSE" | jq -e . >/dev/null 2>&1; then
-      fail_open "response_not_json" "Non-JSON response for platform $HOOK_PLATFORM — fail open"
-      exit 0
+  if [[ $CURL_EXIT -eq 0 && -n "$RESPONSE" ]]; then
+    if ! read_hook_response; then
+      handle_outage "response_malformed" "the permission server returned a malformed decision"
+      exit $?
     fi
-    NORMALIZED_RESPONSE=$(normalize_response "$RESPONSE")
+    case "$RESPONSE_STATUS" in
+      not_json)
+        handle_outage "response_not_json" "the permission server returned non-JSON"
+        exit $? ;;
+      malformed)
+        handle_outage "response_malformed" "the permission server returned a malformed decision"
+        exit $? ;;
+      outage)
+        handle_server_outage "$RESPONSE_CODE"
+        exit $? ;;
+      success) ;;
+      *)
+        handle_outage "response_malformed" "the permission server returned an unrecognized decision status"
+        exit $? ;;
+    esac
+
+    if [[ "$HTTP_STATUS" != 2[0-9][0-9] ]]; then
+      handle_outage "response_http_error" "the permission server returned an HTTP error"
+      exit $?
+    fi
+
+    if [[ -n "$HOOK_ENDPOINT" ]]; then
+      node "$SCRIPT_DIR/permission-hook-profile.mjs" remote-recovered >/dev/null 2>&1 || true
+    fi
+    rmdir "$OUTAGE_WARNING_MARKER" 2>/dev/null || true
+    if [[ "$HOOK_HANDOFF_PRESENT" == "true" ]]; then
+      node "$SCRIPT_DIR/permission-hook-profile.mjs" clear-handoff >/dev/null 2>&1 || true
+    fi
+    if [[ "$RESPONSE_BLOCKED" == "true" ]]; then
+      append_diagnostic_record "response_normalized" "deny"
+      [[ -z "$RESPONSE_REASON" ]] || printf '%s\n' "$RESPONSE_REASON" >&2
+      exit 2
+    fi
+
+    EMITTED_RESPONSE="$NORMALIZED_RESPONSE"
     if [[ -n "$NORMALIZED_RESPONSE" ]]; then
-      EMITTED_RESPONSE="$NORMALIZED_RESPONSE"
-      append_diagnostic_record "complete" "response_normalized" "success"
-      emit_response "$NORMALIZED_RESPONSE"
-    elif [[ "$HOOK_PLATFORM" == "codex" ]]; then
-      EMITTED_RESPONSE=""
-      append_diagnostic_record "complete" "response_allowed_without_output" "success"
+      append_diagnostic_record "response_normalized" "success"
     else
-      fail_open "response_malformed" "Malformed response for platform $HOOK_PLATFORM — fail open"
-      exit 0
+      append_diagnostic_record "response_allowed_without_output" "success"
     fi
+    emit_response "$NORMALIZED_RESPONSE"
     exit 0
   fi
 
   ATTEMPT=$((ATTEMPT + 1))
   if [[ $ATTEMPT -le $MAX_RETRIES ]]; then
-    BACKOFF=$((TIMEOUT * ATTEMPT))
-    RETRY_MESSAGE="Attempt $ATTEMPT failed (curl exit $CURL_EXIT) — retrying in ${BACKOFF}s (timeout ${TIMEOUT}s → $((TIMEOUT * 2))s)"
+    BACKOFF=$((1 << (ATTEMPT - 1)))
+    (( BACKOFF < REQUEST_DEADLINE - SECONDS )) || break
+    RETRY_MESSAGE="Attempt $ATTEMPT failed (curl exit $CURL_EXIT) — retrying in ${BACKOFF}s"
     debug "$RETRY_MESSAGE"
-    append_diagnostic_record "retry" "curl_retry" "retrying" "$RETRY_MESSAGE"
+    append_diagnostic_record "curl_retry" "retrying"
     sleep "$BACKOFF"
     TIMEOUT=$((TIMEOUT * 2))
   fi
 done
 
-# All retries exhausted — fail open
-fail_open "curl_attempts_exhausted" "All $((MAX_RETRIES + 1)) attempts failed — fail open"
-exit 0
+case "$LAST_CURL_EXIT" in
+  7) transport_failure="the permission server is not running or is refusing connections" ;;
+  28) transport_failure="the permission server is not responding (timed out)" ;;
+  0) transport_failure="the permission server returned an empty response" ;;
+  *) transport_failure="the permission server could not be reached" ;;
+esac
+handle_outage "curl_attempts_exhausted" "$transport_failure. No policy decision arrived within the hook's request budget"
+exit $?

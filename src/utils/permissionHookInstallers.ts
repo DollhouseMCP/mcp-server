@@ -10,28 +10,28 @@ import {
   getAntigravityHookSettingsPath,
   getPermissionHookMarkerPath,
   getPrimaryHookScriptPath,
+  getInstalledHookCommand,
   getClaudeHookSettingsPath,
   getCodexConfigPath,
   getCodexHookSettingsPath,
   getCursorHookSettingsPath,
+  getGrokHookCommand,
+  getGrokHookSettingsPath,
   getGeminiHookSettingsPath,
   getHookWrapperBasename,
+  getHookWrapperPath,
   normalizeHooksRoot,
   getVsCodeHookSettingsPath,
   getVsCodeUserSettingsPath,
   getWindsurfHookSettingsPath,
+  getWindsurfHookSettingsPaths,
   installHookAssetsForHost,
   normalizeHookHost,
+  hasGrokHome,
   readOptionalUtf8,
   writeHookMarker,
   writeBackupIfPresent,
 } from './permissionHookShared.js';
-import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
-
-function normalizePermissionHookClient(client: string): string {
-  const normalizedClient = UnicodeValidator.normalize(client).normalizedContent;
-  return normalizeHookHost(normalizedClient);
-}
 
 export function ensureClaudePreToolUseHook(
   parsed: Record<string, unknown>,
@@ -162,6 +162,12 @@ async function mergeVsCodeHookSettings(settingsPath: string, command: string): P
   return { changed: true, backupPath };
 }
 
+export function hasVsCodeHookLocation(settings: Record<string, unknown>): boolean {
+  const locations = settings['chat.hookFilesLocations'];
+  return Boolean(locations && typeof locations === 'object' && '~/.copilot/hooks' in locations &&
+    locations['~/.copilot/hooks'] === true);
+}
+
 async function mergeVsCodeUserSettings(settingsPath: string): Promise<{ changed: boolean; backupPath?: string }> {
   await mkdir(dirname(settingsPath), { recursive: true });
 
@@ -173,7 +179,7 @@ async function mergeVsCodeUserSettings(settingsPath: string): Promise<{ changed:
     ? { ...(current as Record<string, unknown>) }
     : {};
 
-  if (locations['~/.copilot/hooks'] === true) {
+  if (hasVsCodeHookLocation(parsed)) {
     return { changed: false };
   }
 
@@ -299,7 +305,7 @@ function stripTrailingNewlines(value: string): string {
   return value.slice(0, end);
 }
 
-function ensureCodexHooksEnabled(raw: string): { changed: boolean; content: string } {
+export function ensureCodexHooksEnabled(raw: string): { changed: boolean; content: string } {
   const lines = raw.length > 0 ? raw.split('\n') : [];
   const dottedIndex = lines.findIndex((line) => parseTomlBooleanAssignment(line, 'features.codex_hooks') !== null);
   if (dottedIndex >= 0) {
@@ -416,7 +422,7 @@ async function installClaudeCodePermissionHook(
   const host = 'claude-code';
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getClaudeHookSettingsPath(homeDir);
-  const settingsResult = await mergeClaudeSettings(settingsPath, `bash ${scriptPath}`);
+  const settingsResult = await mergeClaudeSettings(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
@@ -449,7 +455,7 @@ async function installVsCodePermissionHook(
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getVsCodeHookSettingsPath(homeDir);
   const userSettingsPath = getVsCodeUserSettingsPath(homeDir);
-  const hookResult = await mergeVsCodeHookSettings(settingsPath, `bash ${scriptPath}`);
+  const hookResult = await mergeVsCodeHookSettings(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const userSettingsResult = await mergeVsCodeUserSettings(userSettingsPath);
   const markerPath = await writeHookMarker(homeDir, {
     host,
@@ -484,7 +490,7 @@ async function installGeminiCliPermissionHook(
   const host = 'gemini-cli';
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getGeminiHookSettingsPath(homeDir);
-  const settingsResult = await mergeGeminiSettings(settingsPath, `bash ${scriptPath}`);
+  const settingsResult = await mergeGeminiSettings(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
@@ -516,11 +522,18 @@ async function installCursorPermissionHook(
   const host = 'cursor';
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getCursorHookSettingsPath(homeDir);
-  const settingsResult = await mergeCursorHooks(settingsPath, `bash ${scriptPath}`);
+  const settingsResult = await mergeCursorHooks(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
+  let additionalPaths: string[] | undefined;
+  if (hasGrokHome(homeDir)) {
+    const grokSettings = getGrokHookSettingsPath(homeDir);
+    await mergeClaudeSettings(grokSettings, getGrokHookCommand(homeDir));
+    additionalPaths = [grokSettings];
+  }
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
     settingsPath,
+    additionalPaths,
     configured: true,
     assetsPrepared: true,
     installedAt,
@@ -534,10 +547,22 @@ async function installCursorPermissionHook(
     host,
     scriptPath,
     settingsPath,
+    additionalPaths,
     markerPath,
     backupPath: settingsResult.backupPath,
-    message: 'Installed Cursor permission hook and updated hooks.json.',
+    message: 'Installed Grok Build (Cursor) permission hooks.',
   };
+}
+
+/** Repair new Devin/legacy registration paths without changing unrelated hooks. */
+export async function repairWindsurfHookRegistration(homeDir: string): Promise<boolean> {
+  const scriptPath = getHookWrapperPath('windsurf', homeDir)!;
+  const results = await Promise.allSettled(getWindsurfHookSettingsPaths(homeDir)
+    .map(async settingsPath => mergeWindsurfHooks(settingsPath, await getInstalledHookCommand('windsurf', homeDir, scriptPath))));
+  // Distinct settings files can update independently, but every write must settle
+  // before installation/repair reports success or failure.
+  if (results.some(result => result.status === 'rejected')) throw new Error('Windsurf registration update did not complete');
+  return results.some(result => result.status === 'fulfilled' && result.value.changed);
 }
 
 async function installWindsurfPermissionHook(
@@ -548,11 +573,14 @@ async function installWindsurfPermissionHook(
   const host = 'windsurf';
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getWindsurfHookSettingsPath(homeDir);
-  const settingsResult = await mergeWindsurfHooks(settingsPath, `bash ${scriptPath}`);
+  const extraPaths = getWindsurfHookSettingsPaths(homeDir).filter(path => path !== settingsPath);
+  const settingsResult = await mergeWindsurfHooks(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
+  await repairWindsurfHookRegistration(homeDir);
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
     settingsPath,
+    additionalPaths: extraPaths,
     configured: true,
     assetsPrepared: true,
     installedAt,
@@ -566,6 +594,7 @@ async function installWindsurfPermissionHook(
     host,
     scriptPath,
     settingsPath,
+    additionalPaths: extraPaths,
     markerPath,
     backupPath: settingsResult.backupPath,
     message: 'Installed Windsurf permission hooks and updated hooks.json.',
@@ -581,7 +610,7 @@ async function installCodexPermissionHook(
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getCodexHookSettingsPath(homeDir);
   const configPath = getCodexConfigPath(homeDir);
-  const hooksResult = await mergeCodexHooks(settingsPath, `bash ${scriptPath}`);
+  const hooksResult = await mergeCodexHooks(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const configResult = await mergeCodexConfig(configPath);
   const markerPath = await writeHookMarker(homeDir, {
     host,
@@ -640,7 +669,7 @@ export async function installPermissionHook(
   client: string,
   options: InstallPermissionHookOptions = {},
 ): Promise<InstallPermissionHookResult> {
-  const normalizedClient = normalizePermissionHookClient(client);
+  const normalizedClient = normalizeHookHost(client);
   const homeDir = options.homeDir ?? homedir();
   const installedAt = (options.now ?? new Date()).toISOString();
 

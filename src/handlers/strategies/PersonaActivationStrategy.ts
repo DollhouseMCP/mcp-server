@@ -5,11 +5,11 @@
  * Uses the PersonaManager's unique API and PersonaIndicatorService for formatting.
  */
 
-import { PersonaManager } from '../../persona/PersonaManager.js';
-import { PersonaIndicatorService } from '../../services/PersonaIndicatorService.js';
+import type { PersonaManager } from '../../persona/PersonaManager.js';
+import type { PersonaIndicatorService } from '../../services/PersonaIndicatorService.js';
 import { ElementNotFoundError } from '../../utils/ErrorHandler.js';
 import { BaseActivationStrategy } from './BaseActivationStrategy.js';
-import { ElementActivationStrategy, MCPResponse } from './ElementActivationStrategy.js';
+import type { ElementActivationStrategy, MCPResponse } from './ElementActivationStrategy.js';
 
 export class PersonaActivationStrategy extends BaseActivationStrategy implements ElementActivationStrategy {
   constructor(
@@ -43,13 +43,18 @@ export class PersonaActivationStrategy extends BaseActivationStrategy implements
     }
 
     const persona = result.persona;
-    const instructions = persona.instructions?.trim() || persona.content?.trim() || 'No instructions provided.';
-    const referenceContent = persona.instructions?.trim() ? persona.content?.trim() : '';
+    const trimmedInstructions = persona.instructions.trim();
+    const trimmedContent = persona.content.trim();
+    const instructions = trimmedInstructions || trimmedContent || 'No instructions provided.';
+    const referenceContent = trimmedInstructions ? trimmedContent : '';
 
     let text = `${this.getPersonaIndicator()}Persona Activated: **${persona.metadata.name}**\n\n${persona.metadata.description}\n\n**Instructions:**\n${instructions}`;
     if (referenceContent) {
       text += `\n\n**Reference:**\n${referenceContent}`;
     }
+
+    const notices = result.notices?.join("\n");
+    if (notices) text += `\n\n${notices}`;
 
     // Issue #642: Fail-safe warning for CLI restrictions
     const restrictionWarning = this.formatRestrictionWarning(persona.metadata as unknown as Record<string, unknown>);
@@ -66,7 +71,12 @@ export class PersonaActivationStrategy extends BaseActivationStrategy implements
       content: [{
         type: "text",
         text
-      }]
+      }],
+      activationTarget: persona,
+      activationRecord: {
+        name: persona.metadata.name,
+        filename: persona.filename,
+      },
     };
   }
 
@@ -86,12 +96,10 @@ export class PersonaActivationStrategy extends BaseActivationStrategy implements
 
     // Issue #275: Verify the named persona exists before deactivating
     const persona = await this.personaManager.findPersonaAsync(name);
-    if (!persona) {
+    const result = this.personaManager.deactivatePersona(name);
+    if (!persona && !result.success) {
       throw new ElementNotFoundError('Persona', name);
     }
-
-    // Issue #281: Pass the name to deactivate the specific persona
-    const result = this.personaManager.deactivatePersona(name);
     const indicator = this.getPersonaIndicator();
 
     if (!result.success) {
@@ -107,7 +115,11 @@ export class PersonaActivationStrategy extends BaseActivationStrategy implements
       content: [{
         type: "text",
         text: `${indicator}✅ ${result.message}`
-      }]
+      }],
+      activationRecord: {
+        name: persona?.metadata.name ?? name,
+        filename: result.storedReference ?? persona?.filename ?? name,
+      },
     };
   }
 
@@ -116,20 +128,20 @@ export class PersonaActivationStrategy extends BaseActivationStrategy implements
    * Issue #281: Updated to show all active personas (supports multiple)
    */
   async getActiveElements(): Promise<MCPResponse> {
-    const activePersonas = await this.personaManager.resolveActivePersonas();
+    return this.renderCollectionReport(await this.personaManager.getActiveReferenceReport({ freshness: 'advisory' }), activePersonas => {
     const indicator = this.getPersonaIndicator();
 
     if (activePersonas.length === 0) {
-      return {
+      return Promise.resolve({
         content: [{
           type: "text",
           text: `${indicator}No personas are currently active.`
         }]
-      };
+      });
     }
 
     const personaList = activePersonas.map(p =>
-      `🔹 **${p.metadata.name}** (${p.unique_id})\n   ${p.metadata.description}\n   📁 ${p.metadata.category || 'general'} | 🎭 ${p.metadata.author || 'Unknown'}`
+      `🔹 **${p.metadata.name}**\n   ${p.metadata.description}\n   📁 ${p.metadata.category || 'general'} | 🎭 ${p.metadata.author || 'Unknown'}`
     ).join('\n\n');
 
     const header = activePersonas.length === 1
@@ -139,25 +151,22 @@ export class PersonaActivationStrategy extends BaseActivationStrategy implements
     let text = `${header}\n\n${personaList}`;
 
     // Issue #642: Restriction summary for active personas with externalRestrictions
-    const restrictedPersonas = activePersonas.filter(
-      p => (p.metadata as unknown as Record<string, unknown>)?.gatekeeper &&
-        ((p.metadata as unknown as Record<string, unknown>).gatekeeper as Record<string, unknown>)?.externalRestrictions
-    );
-    if (restrictedPersonas.length > 0) {
-      const summary = restrictedPersonas.map(p => {
-        const gk = (p.metadata as unknown as Record<string, unknown>).gatekeeper as Record<string, unknown>;
-        const r = gk.externalRestrictions as Record<string, unknown>;
-        return `  **${p.metadata.name}**: ${r.description}`;
-      }).join('\n');
+    const restrictionSummaries = activePersonas.flatMap(p => {
+      const restrictions = p.metadata.gatekeeper?.externalRestrictions;
+      return restrictions ? [`  **${p.metadata.name}**: ${restrictions.description}`] : [];
+    });
+    if (restrictionSummaries.length > 0) {
+      const summary = restrictionSummaries.join('\n');
       text += `\n\n**Loaded CLI Restrictions:**\n${summary}\n> Use \`get_effective_cli_policies\` for full details.`;
     }
 
-    return {
+    return Promise.resolve({
       content: [{
         type: "text",
         text
       }]
-    };
+    });
+    });
   }
 
   /**
@@ -176,7 +185,7 @@ export class PersonaActivationStrategy extends BaseActivationStrategy implements
     }
 
     const triggers = persona.metadata.triggers?.join(', ') || 'None';
-    const content = persona.content?.trim() || 'No instructions provided.';
+    const content = persona.content.trim() || 'No instructions provided.';
 
     return {
       content: [{

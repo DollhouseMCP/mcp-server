@@ -13,7 +13,9 @@ import { FileWatchService } from '../../../src/services/FileWatchService.js';
 import { ElementType } from '../../../src/portfolio/types.js';
 import { createPortfolioTestEnvironment, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 import { createTestMetadataService } from '../../helpers/di-mocks.js';
+import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
 import type { MetadataService } from '../../../src/services/MetadataService.js';
+import { createTestStorageFactory } from '../../helpers/createTestStorageFactory.js';
 
 // Create a shared MetadataService instance for all tests
 const metadataService: MetadataService = createTestMetadataService();
@@ -29,15 +31,17 @@ describe('MemoryManager integration', () => {
   let validationRegistry: ValidationRegistry;
 
   const createManager = () => {
-    return new MemoryManager(
-      env.portfolioManager,
+    return new MemoryManager({
+      portfolioManager: env.portfolioManager,
       fileLockManager,
       fileOperationsService,
       validationRegistry,
       serializationService,
       metadataService,
-      fileWatchService
-    );
+      eventDispatcher: new ElementEventDispatcher(),
+      fileWatchService,
+      storageLayerFactory: createTestStorageFactory(fileOperationsService),
+    });
   };
 
   beforeAll(async () => {
@@ -62,7 +66,7 @@ describe('MemoryManager integration', () => {
   afterAll(async () => {
     // Dispose manager to clean up file watchers
     if (manager) {
-      manager.dispose();
+      await manager.dispose();
     }
 
     await env.cleanup();
@@ -71,7 +75,7 @@ describe('MemoryManager integration', () => {
   afterEach(async () => {
     // Dispose current manager before creating a new one
     if (manager) {
-      manager.dispose();
+      await manager.dispose();
     }
 
     await fs.rm(memoriesDir, { recursive: true, force: true });

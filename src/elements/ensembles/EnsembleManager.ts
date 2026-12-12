@@ -17,12 +17,24 @@
  * - SecureYamlParser for safe YAML parsing
  */
 
-import { Ensemble, EnsembleMetadata, EnsembleElement } from './Ensemble.js';
-import { ElementValidationResult } from '../../types/elements/IElement.js';
+import type {ActivationStrategy, ConflictResolutionStrategy, ElementRole, ActivationMode} from './types.js';
+import {EnsembleMemberLifecycle} from './EnsembleMemberLifecycle.js';
+
+import type { ElementManagerLookup } from '../ElementManagerLookup.js';
+import { markContentRejection } from '../../security/contentRejection.js';
+import { effectiveEnsembleMemberName, normalizeEnsembleContextSharing } from './ensembleConfiguration.js';
+import { ELEMENT_FILE_EXTENSIONS, resolveNamedCandidate } from '../../storage/ElementNameKeys.js';
+import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
+import type { ActivationMetricsTracker } from '../../metrics/ActivationMetricsTracker.js';
+import { visitSequentially } from '../../utils/visitSequentially.js';
+import type { ElementSaveOptions } from '../../storage/IStorageLayer.js';
+import type { EnsembleMetadata, EnsembleElement } from './Ensemble.js';
+import { Ensemble } from './Ensemble.js';
+import type { ElementValidationResult } from '../../types/elements/IElement.js';
 import { ElementType } from '../../portfolio/types.js';
 import { toSingularLabel } from '../../utils/elementTypeNormalization.js';
+import type { ElementManagerDeps } from '../base/BaseElementManager.js';
 import { BaseElementManager } from '../base/BaseElementManager.js';
-import { FileLockManager } from '../../security/fileLockManager.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { logger } from '../../utils/logger.js';
 import {
@@ -35,28 +47,18 @@ import {
   ELEMENT_ROLES,
   ACTIVATION_MODES
 } from './constants.js';
-import type { ActivationStrategy, ConflictResolutionStrategy, ElementRole, ActivationMode } from './types.js';
-import { PortfolioManager } from '../../portfolio/PortfolioManager.js';
-import { ValidationRegistry } from '../../services/validation/ValidationRegistry.js';
-import { ValidationService } from '../../services/validation/ValidationService.js';
-import { SerializationService } from '../../services/SerializationService.js';
-import { MetadataService } from '../../services/MetadataService.js';
-import { FileOperationsService } from '../../services/FileOperationsService.js';
-import { FileWatchService } from '../../services/FileWatchService.js';
-import { ElementMessages } from '../../utils/elementMessages.js';
+import type { ValidationService } from '../../services/validation/ValidationService.js';
+import type { SerializationService } from '../../services/SerializationService.js';
+import type { MetadataService } from '../../services/MetadataService.js';
 import { VALIDATION_PATTERNS, SECURITY_LIMITS } from '../../security/constants.js';
 import { sanitizeGatekeeperPolicy } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 import { SecureYamlParser } from '../../security/secureYamlParser.js';
 
-// Issue #83: Centralized active element limits (configurable via env vars)
-import { getActiveElementLimitConfig, getMaxActiveLimit } from '../../config/active-element-limits.js';
-
 // Issue #466: Shared element type resolver — re-exported for backward compatibility
-import { resolveElementTypes } from '../../utils/elementTypeResolver.js';
 export { resolveElementTypes, type ElementManagersForResolution } from '../../utils/elementTypeResolver.js';
 
 /** @deprecated Use resolveElementTypes from '../../utils/elementTypeResolver.js' */
-export const resolveEnsembleElementTypes = resolveElementTypes;
+export { resolveElementTypes as resolveEnsembleElementTypes } from '../../utils/elementTypeResolver.js';
 
 const LEGACY_ELEMENT_FIELD_REPLACEMENTS = {
   name: 'element_name',
@@ -64,6 +66,19 @@ const LEGACY_ELEMENT_FIELD_REPLACEMENTS = {
 } as const;
 
 type LegacyElementField = keyof typeof LEGACY_ELEMENT_FIELD_REPLACEMENTS;
+
+const LEGACY_ELEMENT_ROLES: ReadonlyMap<string, ElementRole> = new Map([
+  ['foundation', 'primary'],
+  ['coordinator', 'primary'],
+  ['output', 'support'],
+]);
+
+export interface EnsembleManagerDeps extends ElementManagerDeps {
+  activationMetricsTracker: ActivationMetricsTracker;
+}
+
+// Eviction only permits another migration warning on the caller's next load.
+export const MAX_LEGACY_FIELD_WARNINGS = 1024;
 
 /**
  * EnsembleManager - Manages ensemble element lifecycle
@@ -75,27 +90,47 @@ type LegacyElementField = keyof typeof LEGACY_ELEMENT_FIELD_REPLACEMENTS;
  * - Import/export in multiple formats
  */
 export class EnsembleManager extends BaseElementManager<Ensemble> {
-  private readonly ensemblesDir: string;
-  private validationService: ValidationService;
-  private serializationService: SerializationService;
-  private activeEnsembleNames: Set<string> = new Set();
-  private readonly legacyElementFieldWarnings: Set<string> = new Set();
+  private readonly lifecycle: EnsembleMemberLifecycle;
+  private readonly validationService: ValidationService;
+  private readonly serializationService: SerializationService;
+  private readonly metadataService: MetadataService;
+  private readonly legacyElementFieldWarnings: BoundedDiagnosticMap<boolean> = new BoundedDiagnosticMap(MAX_LEGACY_FIELD_WARNINGS);
+  private readonly activationMetricsTracker: ActivationMetricsTracker;
 
-  constructor(
-    portfolioManager: PortfolioManager,
-    fileLockManager: FileLockManager,
-    fileOperationsService: FileOperationsService,
-    validationRegistry: ValidationRegistry,
-    serializationService: SerializationService,
-    private metadataService: MetadataService,
-    fileWatchService?: FileWatchService,
-    memoryBudget?: import('../../cache/CacheMemoryBudget.js').CacheMemoryBudget,
-    backupService?: import('../../services/BackupService.js').BackupService
-  ) {
-    super(ElementType.ENSEMBLE, portfolioManager, fileLockManager, { fileWatchService, memoryBudget, backupService }, fileOperationsService, validationRegistry);
-    this.ensemblesDir = this.elementDir;
-    this.validationService = validationRegistry.getValidationService();
-    this.serializationService = serializationService;
+  constructor(deps: EnsembleManagerDeps) {
+    super(
+      ElementType.ENSEMBLE,
+      deps.portfolioManager,
+      deps.fileLockManager,
+      {
+        eventDispatcher: deps.eventDispatcher,
+        fileWatchService: deps.fileWatchService,
+        memoryBudget: deps.memoryBudget,
+        backupService: deps.backupService,
+        backupServiceProvider: deps.backupServiceProvider,
+        contextTracker: deps.contextTracker,
+        activationRegistry: deps.activationRegistry,
+        storageLayerFactory: deps.storageLayerFactory,
+        getCurrentUserId: deps.getCurrentUserId,
+        publicElementDiscovery: deps.publicElementDiscovery,
+      },
+      deps.fileOperationsService,
+      deps.validationRegistry,
+    );
+    this.lifecycle = new EnsembleMemberLifecycle({manager: this, refresh: () => this.scanAndEvict(),
+      findForDeactivation: identifier => this.findForDeactivation(identifier),
+      isActive: name => this.getActivationSet().has(name), activeNames: () => this.getActivationSet().values(),
+      publish: name => this.getActivationSet().add(name), release: name => this.getActivationSet().delete(name),
+      pressure: () => this.reportActiveSetPressure(), metrics: deps.activationMetricsTracker}, () => this.resolveSessionState());
+    this.activationMetricsTracker = deps.activationMetricsTracker;
+    this.metadataService = deps.metadataService;
+    this.validationService = deps.validationRegistry.getValidationService();
+    this.serializationService = deps.serializationService;
+  }
+
+  /** Issue #1946: Per-session activation state via base class helper. */
+  private getActivationSet(): Set<string> {
+    return this.resolveActivationSet('ensembles');
   }
 
   protected override getElementLabel(): string {
@@ -112,8 +147,8 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     this.legacyElementFieldWarnings.clear();
   }
 
-  override dispose(): void {
-    super.dispose();
+  protected override clearCacheBookkeeping(): void {
+    super.clearCacheBookkeeping();
     this.clearLegacyElementWarningHistory();
   }
 
@@ -134,15 +169,20 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     field: LegacyElementField,
   ): void {
     const replacement = LEGACY_ELEMENT_FIELD_REPLACEMENTS[field];
-    const fingerprint = `${ensembleName}:${index}:${field}`;
-    if (this.legacyElementFieldWarnings.has(fingerprint)) {
+    this.warnOnceForLegacyElement(
+      [ensembleName, index, field],
+      `Ensemble '${ensembleName}' element at index ${index} uses deprecated '${field}' field. Use '${replacement}' instead.`,
+    );
+  }
+
+  private warnOnceForLegacyElement(parts: (string | number)[], message: string): void {
+    const fingerprint = this.getScopedCacheKey(JSON.stringify(parts));
+    if (this.legacyElementFieldWarnings.get(fingerprint)) {
       return;
     }
 
-    this.legacyElementFieldWarnings.add(fingerprint);
-    logger.warn(
-      `Ensemble '${ensembleName}' element at index ${index} uses deprecated '${field}' field. Use '${replacement}' instead.`,
-    );
+    this.legacyElementFieldWarnings.set(fingerprint, true);
+    logger.warn(message);
   }
 
   private hasLegacyElementFields(elementsRaw: unknown): boolean {
@@ -178,22 +218,23 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       repairedEnsembles: [] as Array<{ name: string; path: string }>,
     };
 
-    const elementType = this.getElementType();
-    const files = await this.portfolioManager.listElements(elementType);
-    for (const file of files) {
+    const snapshot = await this.readCollectionEvicting();
+    for (const [reference] of snapshot.unindexed) {
+      result.scanned++;
+      result.errors++;
+      logger.error(`[EnsembleManager] Cannot repair legacy element fields in '${reference}': the definition is not readable`);
+    }
+    await visitSequentially(snapshot.entries.map(entry => entry.filePath)[Symbol.iterator](), async (file) => {
       result.scanned++;
       try {
-        const absolutePath = this.resolveAbsolutePath(file);
-        const raw = await this.fileOperations.readElementFile(absolutePath, elementType, {
-          source: `${this.constructor.name}.repairLegacyElementFields`,
-        });
+        const raw = await this.storageLayer.readContent(file);
         const parsed = SecureYamlParser.safeMatter(raw);
 
-        if (!this.hasLegacyElementFields(parsed.data?.elements)) {
-          continue;
+        if (!this.hasLegacyElementFields(parsed.data.elements)) {
+          return;
         }
 
-        const ensemble = await this.load(file);
+        const ensemble = await this.loadStoredReference(file);
         await this.save(ensemble, file);
 
         result.repaired++;
@@ -205,7 +246,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
         result.errors++;
         logger.error(`[EnsembleManager] Failed to repair legacy element fields in '${file}':`, error);
       }
-    }
+    });
 
     return result;
   }
@@ -221,292 +262,263 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
    * @param data - Raw YAML data from frontmatter
    * @returns Validated EnsembleMetadata
    */
-  protected override async parseMetadata(data: any): Promise<EnsembleMetadata> {
-    // REFACTORED: Use validateMetadataField for field-aware error messages (#365)
-    const nameResult = this.validationService.validateMetadataField('name', data.name, {
-      required: true,
-      maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH
-    });
-    if (!nameResult.isValid) {
-      throw new Error(`Validation failed: ${nameResult.errors?.join(', ')}`);
-    }
-    const name = nameResult.sanitizedValue;
-
-    if (!name) {
-      throw new Error('Ensemble metadata must include a name');
-    }
-
-    // REFACTORED: Use validateMetadataField for field-aware error messages (#365)
-    let description: string | undefined;
-    if (data.description) {
-      const descResult = this.validationService.validateMetadataField('description', data.description, {
-        required: false,
-        maxLength: SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH,
-        pattern: VALIDATION_PATTERNS.SAFE_DESCRIPTION
-      });
-      if (!descResult.isValid) {
-        throw new Error(`Validation failed: ${descResult.errors?.join(', ')}`);
-      }
-      description = descResult.sanitizedValue;
-    }
-
-    // REFACTORED: Use ValidationService for activation strategy (support both snake_case and camelCase)
-    const activationStrategyRaw = data.activation_strategy || data.activationStrategy || ENSEMBLE_DEFAULTS.ACTIVATION_STRATEGY;
-    const activationStrategyResult = this.validationService.validateAndSanitizeInput(String(activationStrategyRaw), {
-      maxLength: SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH,
-      allowSpaces: false
-    });
-    if (!activationStrategyResult.isValid) {
-      throw new Error(`Invalid activation strategy: ${activationStrategyResult.errors?.join(', ')}`);
-    }
-    const activationStrategy = activationStrategyResult.sanitizedValue!;
-
-    // KEEP: Enum validation logic (add AFTER ValidationService sanitization)
-    if (!ACTIVATION_STRATEGIES.includes(activationStrategy as any)) {
-      throw new Error(`${ENSEMBLE_ERRORS.INVALID_STRATEGY}: ${activationStrategy}`);
-    }
-
-    // REFACTORED: Use ValidationService for conflict resolution strategy
-    const conflictResolutionRaw = data.conflict_resolution || data.conflictResolution || ENSEMBLE_DEFAULTS.CONFLICT_RESOLUTION;
-    const conflictResolutionResult = this.validationService.validateAndSanitizeInput(String(conflictResolutionRaw), {
-      maxLength: SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH,
-      allowSpaces: false
-    });
-    if (!conflictResolutionResult.isValid) {
-      throw new Error(`Invalid conflict resolution strategy: ${conflictResolutionResult.errors?.join(', ')}`);
-    }
-    const conflictResolution = conflictResolutionResult.sanitizedValue!;
-
-    // KEEP: Enum validation logic (add AFTER ValidationService sanitization)
-    if (!CONFLICT_STRATEGIES.includes(conflictResolution as any)) {
-      throw new Error(`${ENSEMBLE_ERRORS.INVALID_CONFLICT_RESOLUTION}: ${conflictResolution}`);
-    }
-
-    // REFACTORED: Use ValidationService for context sharing mode
-    const contextSharingRaw = data.context_sharing || data.contextSharing || ENSEMBLE_DEFAULTS.CONTEXT_SHARING;
-
-    // FIX: Handle boolean values (true -> 'full', false -> 'none')
-    let contextSharingValue: string;
-    if (typeof contextSharingRaw === 'boolean') {
-      contextSharingValue = contextSharingRaw ? 'full' : 'none';
-    } else {
-      contextSharingValue = String(contextSharingRaw);
-    }
-
-    const contextSharingResult = this.validationService.validateAndSanitizeInput(contextSharingValue, {
-      maxLength: SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH,
-      allowSpaces: false
-    });
-    if (!contextSharingResult.isValid) {
-      throw new Error(`Invalid context sharing mode: ${contextSharingResult.errors?.join(', ')}`);
-    }
-    const contextSharing = contextSharingResult.sanitizedValue!;
-
-    // KEEP: Enum validation logic (add AFTER ValidationService sanitization)
-    if (!['none', 'selective', 'full'].includes(contextSharing)) {
-      throw new Error(`Invalid context sharing mode: ${contextSharing}`);
-    }
-
-    // Parse resource limits (support snake_case)
-    const resourceLimitsRaw = data.resource_limits || data.resourceLimits;
-    let resourceLimits;
-
-    if (resourceLimitsRaw) {
-      resourceLimits = {
-        maxActiveElements: resourceLimitsRaw.max_active_elements || resourceLimitsRaw.maxActiveElements || ENSEMBLE_LIMITS.MAX_ELEMENTS,
-        maxMemoryMb: resourceLimitsRaw.max_memory_mb || resourceLimitsRaw.maxMemoryMb,
-        maxExecutionTimeMs: resourceLimitsRaw.max_execution_time_ms || resourceLimitsRaw.maxExecutionTimeMs || ENSEMBLE_LIMITS.MAX_ACTIVATION_TIME
-      };
-    }
-
-    // Parse elements array
-    const elementsRaw = data.elements || [];
-    if (!Array.isArray(elementsRaw)) {
-      throw new Error('Ensemble elements must be an array');
-    }
-
-    const elements: EnsembleElement[] = elementsRaw.map((elem: any, index: number) => {
-      // REFACTORED: Use ValidationService for element name
-      // Support both element_name (new standard) and name (legacy) for backwards compatibility
-      const rawElementName = elem.element_name || elem.name;
-      if (!rawElementName) {
-        throw new Error(`Element at index ${index} must have element_name (or name for backwards compatibility)`);
-      }
-      // Log deprecation warning if using legacy 'name' field
-      if (elem.name && !elem.element_name) {
-        this.warnOnceForLegacyElementField(name, index, 'name');
-      }
-      const elementNameResult = this.validationService.validateAndSanitizeInput(
-        String(rawElementName),
-        { maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH, allowSpaces: true }
-      );
-      if (!elementNameResult.isValid) {
-        throw new Error(`Invalid element name at index ${index}: ${elementNameResult.errors?.join(', ')}`);
-      }
-      const elementName = elementNameResult.sanitizedValue!;
-
-      // REFACTORED: Use ValidationService for element type
-      // Support both element_type (new standard) and type (legacy) for backwards compatibility
-      const rawElementType = elem.element_type || elem.type || 'skill';
-      // Log deprecation warning if using legacy 'type' field
-      if (elem.type && !elem.element_type) {
-        this.warnOnceForLegacyElementField(name, index, 'type');
-      }
-      const elementTypeResult = this.validationService.validateAndSanitizeInput(
-        String(rawElementType),
-        { maxLength: SECURITY_LIMITS.MAX_TAG_LENGTH, allowSpaces: false }
-      );
-      if (!elementTypeResult.isValid) {
-        throw new Error(`Invalid element type at index ${index}: ${elementTypeResult.errors?.join(', ')}`);
-      }
-      const elementType = elementTypeResult.sanitizedValue!;
-
-      // REFACTORED: Use ValidationService for element role
-      const elementRoleResult = this.validationService.validateAndSanitizeInput(
-        String(elem.role || ENSEMBLE_DEFAULTS.ELEMENT_ROLE),
-        { maxLength: SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH, allowSpaces: false }
-      );
-      if (!elementRoleResult.isValid) {
-        throw new Error(`Invalid element role at index ${index}: ${elementRoleResult.errors?.join(', ')}`);
-      }
-      const elementRole = elementRoleResult.sanitizedValue!;
-
-      // KEEP: Enum validation logic (add AFTER ValidationService sanitization)
-      if (!ELEMENT_ROLES.includes(elementRole as any)) {
-        throw new Error(`${ENSEMBLE_ERRORS.INVALID_ELEMENT_ROLE}: ${elementRole}`);
-      }
-
-      // REFACTORED: Use ValidationService for element activation
-      const elementActivationResult = this.validationService.validateAndSanitizeInput(
-        String(elem.activation || 'always'),
-        { maxLength: SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH, allowSpaces: false }
-      );
-      if (!elementActivationResult.isValid) {
-        throw new Error(`Invalid element activation at index ${index}: ${elementActivationResult.errors?.join(', ')}`);
-      }
-      const elementActivation = elementActivationResult.sanitizedValue!;
-
-      // KEEP: Enum validation logic (add AFTER ValidationService sanitization)
-      if (!ACTIVATION_MODES.includes(elementActivation as any)) {
-        throw new Error(`${ENSEMBLE_ERRORS.INVALID_ACTIVATION_MODE}: ${elementActivation}`);
-      }
-
-      // Parse priority (0-100, default 50)
-      let priority = elem.priority ?? ENSEMBLE_DEFAULTS.PRIORITY;
-      if (typeof priority === 'string') {
-        priority = parseInt(priority, 10);
-      }
-      priority = Math.max(0, Math.min(100, priority));
-
-      // REFACTORED: Use ValidationService for condition (if conditional activation)
-      // Conditions need special handling - they can contain operators like ==, !=, &&, ||
-      // So we use a custom pattern that allows these characters
-      let condition: string | undefined;
-      if (elementActivation === 'conditional' && elem.condition) {
-        const conditionResult = this.validationService.validateAndSanitizeInput(
-          String(elem.condition),
-          {
-            maxLength: ENSEMBLE_LIMITS.MAX_CONDITION_LENGTH,
-            allowSpaces: true,
-            customPattern: /^[a-zA-Z0-9\s\-_.=!&|<>()]+$/  // Allow comparison/logical operators
-          }
-        );
-        if (!conditionResult.isValid) {
-          throw new Error(`Invalid condition at index ${index}: ${conditionResult.errors?.join(', ')}`);
-        }
-        condition = conditionResult.sanitizedValue;
-      }
-
-      // REFACTORED: Use ValidationService for dependencies
-      let dependencies: string[] | undefined;
-      if (elem.dependencies && Array.isArray(elem.dependencies)) {
-        const validatedDependencies: string[] = [];
-        for (const dep of elem.dependencies.slice(0, ENSEMBLE_LIMITS.MAX_DEPENDENCIES)) {
-          const depResult = this.validationService.validateAndSanitizeInput(String(dep), {
-            maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH,
-            allowSpaces: true
-          });
-          if (!depResult.isValid) {
-            throw new Error(`Invalid dependency "${dep}" at index ${index}: ${depResult.errors?.join(', ')}`);
-          }
-          validatedDependencies.push(depResult.sanitizedValue!);
-        }
-        dependencies = validatedDependencies;
-      }
-
-      // REFACTORED: Use ValidationService for purpose
-      let purpose: string | undefined;
-      if (elem.purpose) {
-        const purposeResult = this.validationService.validateAndSanitizeInput(String(elem.purpose), {
-          maxLength: SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH,
-          allowSpaces: true,
-          fieldType: 'description'  // Allow full description punctuation (commas, em-dashes, etc.)
-        });
-        if (!purposeResult.isValid) {
-          throw new Error(`Invalid purpose at index ${index}: ${purposeResult.errors?.join(', ')}`);
-        }
-        purpose = purposeResult.sanitizedValue;
-      }
-
-      return {
-        element_name: elementName,
-        element_type: elementType,
-        role: elementRole as ElementRole,
-        priority,
-        activation: elementActivation as ActivationMode,
-        condition,
-        dependencies,
-        purpose
-      };
-    });
-
-    // Validate element count
+  protected override parseMetadata(data: any): Promise<EnsembleMetadata> {
+    const name = this.parseName(data);
+    const activationStrategy = this.parseActivationStrategy(data);
+    const conflictResolution = this.parseConflictResolution(data);
+    const contextSharing = this.parseContextSharing(data);
+    const elements = this.parseElements(data, name);
     if (elements.length > ENSEMBLE_LIMITS.MAX_ELEMENTS) {
-      throw new Error(ENSEMBLE_ERRORS.TOO_MANY_ELEMENTS);
+      throw markContentRejection(new Error(ENSEMBLE_ERRORS.TOO_MANY_ELEMENTS), 'elements');
     }
 
-    // Parse nesting configuration
-    const allowNested = data.allow_nested !== undefined ?
-      Boolean(data.allow_nested) :
-      (data.allowNested !== undefined ? Boolean(data.allowNested) : ENSEMBLE_DEFAULTS.ALLOW_NESTED);
-
-    const maxNestingDepth = data.max_nesting_depth || data.maxNestingDepth || ENSEMBLE_DEFAULTS.MAX_NESTING_DEPTH;
-
-    // REFACTORED: Use ValidationService for tags array
-    let tags: string[] = [];
-    if (Array.isArray(data.tags)) {
-      for (const tag of data.tags) {
-        const tagResult = this.validationService.validateAndSanitizeInput(String(tag), {
-          maxLength: SECURITY_LIMITS.MAX_TAG_LENGTH,
-          allowSpaces: true
-        });
-        if (!tagResult.isValid) {
-          throw new Error(`Invalid tag "${tag}": ${tagResult.errors?.join(', ')}`);
-        }
-        tags.push(tagResult.sanitizedValue!);
-      }
-    }
-
-    // Build metadata object (camelCase)
-    const metadata: EnsembleMetadata = {
+    return Promise.resolve({
+      unique_id: data.unique_id,
       name,
-      description: description || '',
+      description: this.parseDescription(data),
       version: data.version || '1.0.0',
       author: data.author,
       created: data.created,
       modified: data.modified || new Date().toISOString(),
-      tags,
-      activationStrategy: activationStrategy as ActivationStrategy,
-      conflictResolution: conflictResolution as ConflictResolutionStrategy,
-      contextSharing: contextSharing as 'none' | 'selective' | 'full',
-      resourceLimits,
-      allowNested,
-      maxNestingDepth,
+      tags: this.parseTags(data),
+      instructions: typeof data.instructions === 'string' ? data.instructions : undefined,
+      activationStrategy,
+      conflictResolution,
+      contextSharing,
+      resourceLimits: this.parseResourceLimits(data),
+      allowNested: this.parseAllowNested(data),
+      maxNestingDepth: data.max_nesting_depth || data.maxNestingDepth || ENSEMBLE_DEFAULTS.MAX_NESTING_DEPTH,
       elements,
-      gatekeeper: sanitizeGatekeeperPolicy(data.gatekeeper, name, 'ensemble', data as Record<string, unknown>),  // Issue #524
-    };
+      gatekeeper: sanitizeGatekeeperPolicy(data.gatekeeper, name, 'ensemble', data as Record<string, unknown>),
+    });
+  }
 
-    return metadata;
+  private parseName(data: any): string {
+    const nameResult = this.validationService.validateMetadataField('name', data.name, {
+      required: true,
+      maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH
+    });
+    const name = this.requireSanitizedValue(nameResult, 'Validation failed', 'name');
+    if (!name) {
+      throw markContentRejection(new Error('Ensemble metadata must include a name'), 'name');
+    }
+    return name;
+  }
+
+  private parseDescription(data: any): string {
+    if (!data.description) {
+      return '';
+    }
+    const result = this.validationService.validateMetadataField('description', data.description, {
+      required: false,
+      maxLength: SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH,
+      pattern: VALIDATION_PATTERNS.SAFE_DESCRIPTION
+    });
+    return this.requireSanitizedValue(result, 'Validation failed', 'description');
+  }
+
+  private parseActivationStrategy(data: any): ActivationStrategy {
+    const raw = data.activation_strategy || data.activationStrategy || ENSEMBLE_DEFAULTS.ACTIVATION_STRATEGY;
+    const activationStrategy = this.sanitizeEnumValue(raw, 'activation strategy');
+    if (!ACTIVATION_STRATEGIES.includes(activationStrategy as any)) {
+      throw markContentRejection(new Error(`${ENSEMBLE_ERRORS.INVALID_STRATEGY}: ${activationStrategy}`), 'activationStrategy');
+    }
+    return activationStrategy as ActivationStrategy;
+  }
+
+  private parseConflictResolution(data: any): ConflictResolutionStrategy {
+    const raw = data.conflict_resolution || data.conflictResolution || ENSEMBLE_DEFAULTS.CONFLICT_RESOLUTION;
+    const conflictResolution = this.sanitizeEnumValue(raw, 'conflict resolution strategy');
+    if (!CONFLICT_STRATEGIES.includes(conflictResolution as any)) {
+      throw markContentRejection(new Error(`${ENSEMBLE_ERRORS.INVALID_CONFLICT_RESOLUTION}: ${conflictResolution}`), 'conflictResolution');
+    }
+    return conflictResolution as ConflictResolutionStrategy;
+  }
+
+  private parseContextSharing(data: any): 'none' | 'selective' | 'full' {
+    const raw = data.context_sharing || data.contextSharing || ENSEMBLE_DEFAULTS.CONTEXT_SHARING;
+    const contextSharingValue = String(normalizeEnsembleContextSharing(raw));
+    const contextSharing = this.sanitizeEnumValue(contextSharingValue, 'context sharing mode');
+    if (!['none', 'selective', 'full'].includes(contextSharing)) {
+      throw markContentRejection(new Error(`Invalid context sharing mode: ${contextSharing}`), 'contextSharing');
+    }
+    return contextSharing as 'none' | 'selective' | 'full';
+  }
+
+  private sanitizeEnumValue(raw: unknown, label: string): string {
+    const result = this.validationService.validateAndSanitizeInput(String(raw), {
+      maxLength: SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH,
+      allowSpaces: false
+    });
+    return this.requireSanitizedValue(result, `Invalid ${label}`);
+  }
+
+  private parseResourceLimits(data: any): EnsembleMetadata['resourceLimits'] {
+    const resourceLimitsRaw = data.resource_limits || data.resourceLimits;
+    if (!resourceLimitsRaw) {
+      return undefined;
+    }
+    return {
+      maxActiveElements: resourceLimitsRaw.max_active_elements || resourceLimitsRaw.maxActiveElements || ENSEMBLE_LIMITS.MAX_ELEMENTS,
+      maxMemoryMb: resourceLimitsRaw.max_memory_mb || resourceLimitsRaw.maxMemoryMb,
+      maxExecutionTimeMs: resourceLimitsRaw.max_execution_time_ms || resourceLimitsRaw.maxExecutionTimeMs || ENSEMBLE_LIMITS.MAX_ACTIVATION_TIME
+    };
+  }
+
+  private parseElements(data: any, ensembleName: string): EnsembleElement[] {
+    const elementsRaw = data.elements || [];
+    if (!Array.isArray(elementsRaw)) {
+      throw markContentRejection(new TypeError('Ensemble elements must be an array'), 'elements');
+    }
+    return elementsRaw.map((element: any, index: number) =>
+      this.parseElement(element, index, ensembleName));
+  }
+
+  private parseElement(element: any, index: number, ensembleName: string): EnsembleElement {
+    const elementName = this.parseElementName(element, index, ensembleName);
+    const role = this.parseElementRole(element.role, index, ensembleName, elementName);
+    const activation = this.parseElementActivation(element, index);
+    return {
+      element_name: elementName,
+      element_type: this.parseElementType(element, index, ensembleName),
+      role,
+      priority: this.parseElementPriority(element),
+      activation,
+      condition: this.parseElementCondition(element, index, activation),
+      dependencies: this.parseElementDependencies(element, index),
+      purpose: this.parseElementPurpose(element, index)
+    };
+  }
+
+  private parseElementName(element: any, index: number, ensembleName: string): string {
+    const rawName = effectiveEnsembleMemberName(element);
+    if (!rawName) {
+      throw markContentRejection(new Error(`Element at index ${index} must have element_name (or name for backwards compatibility)`), 'elements');
+    }
+    if (element.name && !element.element_name) {
+      this.warnOnceForLegacyElementField(ensembleName, index, 'name');
+    }
+    return this.sanitizeText(rawName, SECURITY_LIMITS.MAX_NAME_LENGTH, true, `Invalid element name at index ${index}`);
+  }
+
+  private parseElementType(element: any, index: number, ensembleName: string): string {
+    const rawType = element.element_type || element.type || 'skill';
+    if (element.type && !element.element_type) {
+      this.warnOnceForLegacyElementField(ensembleName, index, 'type');
+    }
+    return this.sanitizeText(rawType, SECURITY_LIMITS.MAX_TAG_LENGTH, false, `Invalid element type at index ${index}`);
+  }
+
+  private parseElementRole(rawRole: unknown, index: number, ensembleName: string, elementName: string): ElementRole {
+    const role = this.sanitizeText(
+      rawRole || ENSEMBLE_DEFAULTS.ELEMENT_ROLE,
+      SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH,
+      false,
+      `Invalid element role at index ${index}`,
+    );
+    const replacement = LEGACY_ELEMENT_ROLES.get(role);
+    if (replacement) {
+      this.warnOnceForLegacyElement(
+        [ensembleName, elementName, role],
+        `Ensemble '${ensembleName}' element '${elementName}' uses deprecated role '${role}'. Use '${replacement}' instead.`,
+      );
+      return replacement;
+    }
+    if (!ELEMENT_ROLES.includes(role as any)) {
+      throw markContentRejection(new Error(`${ENSEMBLE_ERRORS.INVALID_ELEMENT_ROLE}: ${role}`), 'elements');
+    }
+    return role as ElementRole;
+  }
+
+  private parseElementActivation(element: any, index: number): ActivationMode {
+    const activation = this.sanitizeText(
+      element.activation || 'always',
+      SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH,
+      false,
+      `Invalid element activation at index ${index}`,
+    );
+    if (!ACTIVATION_MODES.includes(activation as any)) {
+      throw markContentRejection(new Error(`${ENSEMBLE_ERRORS.INVALID_ACTIVATION_MODE}: ${activation}`), 'elements');
+    }
+    return activation as ActivationMode;
+  }
+
+  private parseElementPriority(element: any): number {
+    const rawPriority = element.priority ?? ENSEMBLE_DEFAULTS.PRIORITY;
+    const priority = typeof rawPriority === 'string' ? Number.parseInt(rawPriority, 10) : rawPriority;
+    return Math.max(0, Math.min(100, priority));
+  }
+
+  private parseElementCondition(element: any, index: number, activation: ActivationMode): string | undefined {
+    if (activation !== 'conditional' || !element.condition) {
+      return undefined;
+    }
+    const result = this.validationService.validateAndSanitizeInput(String(element.condition), {
+      maxLength: ENSEMBLE_LIMITS.MAX_CONDITION_LENGTH,
+      allowSpaces: true,
+      customPattern: /^[a-zA-Z0-9\s\-_.=!&|<>()]+$/
+    });
+    return this.requireSanitizedValue(result, `Invalid condition at index ${index}`);
+  }
+
+  private parseElementDependencies(element: any, index: number): string[] | undefined {
+    if (!Array.isArray(element.dependencies)) {
+      return undefined;
+    }
+    return element.dependencies
+      .slice(0, ENSEMBLE_LIMITS.MAX_DEPENDENCIES)
+      .map((dependency: unknown) => this.sanitizeText(
+        dependency,
+        SECURITY_LIMITS.MAX_NAME_LENGTH,
+        true,
+        `Invalid dependency "${String(dependency)}" at index ${index}`,
+      ));
+  }
+
+  private parseElementPurpose(element: any, index: number): string | undefined {
+    if (!element.purpose) {
+      return undefined;
+    }
+    const result = this.validationService.validateAndSanitizeInput(String(element.purpose), {
+      maxLength: SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH,
+      allowSpaces: true,
+      fieldType: 'description'
+    });
+    return this.requireSanitizedValue(result, `Invalid purpose at index ${index}`);
+  }
+
+  private sanitizeText(raw: unknown, maxLength: number, allowSpaces: boolean, errorMessage: string): string {
+    const result = this.validationService.validateAndSanitizeInput(String(raw), { maxLength, allowSpaces });
+    return this.requireSanitizedValue(result, errorMessage);
+  }
+
+  private requireSanitizedValue(
+    result: { isValid: boolean; sanitizedValue?: string; errors?: string[] },
+    errorMessage: string,
+    fieldPath = 'metadata',
+  ): string {
+    if (!result.isValid || typeof result.sanitizedValue !== 'string') {
+      throw markContentRejection(new Error(`${errorMessage}: ${result.errors?.join(', ')}`), fieldPath);
+    }
+    return result.sanitizedValue;
+  }
+
+  private parseAllowNested(data: any): boolean {
+    if (data.allow_nested !== undefined) {
+      return Boolean(data.allow_nested);
+    }
+    if (data.allowNested !== undefined) {
+      return Boolean(data.allowNested);
+    }
+    return ENSEMBLE_DEFAULTS.ALLOW_NESTED;
+  }
+
+  private parseTags(data: any): string[] {
+    if (!Array.isArray(data.tags)) {
+      return [];
+    }
+    return data.tags.map((tag: unknown) =>
+      this.sanitizeText(tag, SECURITY_LIMITS.MAX_TAG_LENGTH, true, `Invalid tag "${String(tag)}"`));
   }
 
   /**
@@ -516,14 +528,16 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
    * @param content - Markdown content (ensemble instructions/documentation)
    * @returns New Ensemble instance
    */
-  protected override createElement(metadata: EnsembleMetadata, _content: string): Ensemble {
+  protected override createElement(metadata: EnsembleMetadata, content: string): Ensemble {
     delete (metadata as any).format_version;  // Fix #912: Strip marker from runtime metadata
+    const instructions = metadata.instructions;
+    delete metadata.instructions;
     const ensemble = new Ensemble(metadata, metadata.elements, this.metadataService);
     // Extract instructions from metadata if present (v2 dual-field)
-    if (metadata.instructions) {
-      ensemble.instructions = metadata.instructions;
-      delete metadata.instructions;
+    if (instructions) {
+      ensemble.instructions = instructions;
     }
+    ensemble.content = content;
     return ensemble;
   }
 
@@ -537,7 +551,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
    * @param element - Ensemble to serialize
    * @returns File content (markdown with frontmatter)
    */
-  protected override async serializeElement(element: Ensemble): Promise<string> {
+  protected override serializeElement(element: Ensemble): Promise<string> {
     const metadata = element.metadata;
 
     // Build frontmatter data (using camelCase)
@@ -602,24 +616,24 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     // Use SerializationService for frontmatter creation
     // Use CORE_SCHEMA to support numbers (priority) and booleans (allowNested)
     const body = element.content || this.buildDefaultBody(element);
-    return this.serializationService.createFrontmatter(frontmatter, body, {
+    return Promise.resolve(this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(frontmatter, { strategy: 'remove-both' }),
+        ...element.persistedExtensionFields() }, body, {
       method: 'manual',
       schema: 'json',  // Fix #914: standardize on JSON schema across all managers
-      cleanMetadata: true,  // Fix #913: standardize across all managers
+      cleanMetadata: false,  // Fix #913: standardize across all managers
       cleaningStrategy: 'remove-both',
       sortKeys: true,
       lineWidth: 100,
       skipInvalid: false  // Don't skip invalid - we want to catch errors
-    });
+    }));
   }
 
   private buildDefaultBody(element: Ensemble): string {
-    const name = (element.metadata.name ?? '').trim();
-    const description = (element.metadata.description ?? '').trim();
+    const name = element.metadata.name.trim();
+    const description = element.metadata.description.trim();
     const lines: string[] = [];
     if (name) {
-      lines.push(`# ${name}`);
-      lines.push('');
+      lines.push(`# ${name}`, '');
     }
     if (description) {
       lines.push(description);
@@ -631,7 +645,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
    * Get file extension for ensemble files
    */
   override getFileExtension(): string {
-    return '.md';
+    return ELEMENT_FILE_EXTENSIONS.ensembles;
   }
 
   /**
@@ -652,11 +666,13 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
   ): Promise<Ensemble> {
     try {
       let parsed: any;
+      let content = '';
 
       if (format === 'json') {
         parsed = this.serializationService.parseJson(data, {
           source: 'EnsembleManager.importElement'
         });
+        content = typeof parsed.content === 'string' ? parsed.content : '';
       } else {
         // Parse YAML/Markdown using SerializationService
         const result = this.serializationService.parseFrontmatter(data, {
@@ -666,14 +682,15 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
         });
 
         parsed = result.data;
-        // Content is parsed but not used in ensemble creation
+        content = result.content;
       }
 
       // Parse metadata
       const metadata = await this.parseMetadata(parsed);
 
       // Create ensemble
-      const ensemble = new Ensemble(metadata, metadata.elements, this.metadataService);
+      const ensemble = this.createElement(metadata, content);
+      ensemble.importDefinitionExtensions(parsed.extensions);
 
       // Log successful import
       SecurityMonitor.logSecurityEvent({
@@ -708,7 +725,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     format: 'json' | 'yaml' | 'markdown' = 'markdown'
   ): Promise<string> {
     if (format === 'json') {
-      return element.serializeToJSON();
+      return JSON.stringify(element.definitionExportData(JSON.parse(element.serializeToJSON())), null, 2);
     }
 
     // For YAML and Markdown, use the same format (frontmatter + content)
@@ -725,7 +742,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     // Use specialized validator for input validation
     // Note: element_type resolution is handled by the handler layer before calling create().
     // Elements should already have element_type set when they arrive here.
-    const validationResult = await this.validator.validateCreate({
+    const validationResult = await this.validateAuthoredCreate(metadata, {
       name: metadata.name,
       description: metadata.description,
       elements: metadata.elements || [],
@@ -738,7 +755,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     }
 
     // Log warnings if any
-    if (validationResult.warnings && validationResult.warnings.length > 0) {
+    if (validationResult.warnings.length > 0) {
       logger.warn(`Ensemble creation warnings: ${validationResult.warnings.join(', ')}`);
     }
 
@@ -754,8 +771,8 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     // This ensures backwards compatibility with API calls using old field names
     const migratedElements: EnsembleElement[] = rawElements.map((elem: any, index: number) => {
       // Support both element_name (new standard) and name (legacy)
-      const elementName = elem.element_name || elem.name;
-      if (!elementName) {
+      const elementName = effectiveEnsembleMemberName(elem);
+      if (typeof elementName !== 'string' || !elementName) {
         throw new Error(`Element at index ${index} must have element_name (or name for backwards compatibility)`);
       }
       // Log deprecation warning if using legacy 'name' field
@@ -807,20 +824,14 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       maxNestingDepth: metadata.maxNestingDepth || ENSEMBLE_DEFAULTS.MAX_NESTING_DEPTH,
       elements: migratedElements,
       // Issue #524 — Gatekeeper policy (symmetric with buildMetadata deserialization)
-      gatekeeper: sanitizeGatekeeperPolicy((metadata as any).gatekeeper, metadata.name!, 'ensemble', metadata as unknown as Record<string, unknown>),
+      gatekeeper: sanitizeGatekeeperPolicy((metadata as any).gatekeeper, metadata.name, 'ensemble', metadata as unknown as Record<string, unknown>),
     };
 
     // Use inherited getElementFilename() for consistent filename normalization
     const filename = this.getElementFilename(fullMetadata.name);
 
     // Issue #613: Check metadata name uniqueness (not just filename)
-    const existingEnsembles = await this.list();
-    const duplicate = existingEnsembles.find(e =>
-      e.metadata.name.toLowerCase() === fullMetadata.name.toLowerCase()
-    );
-    if (duplicate) {
-      throw new Error(`An ensemble named "${fullMetadata.name}" already exists`);
-    }
+    await this.assertNameAvailable(fullMetadata.name);
 
     // Create ensemble
     const ensemble = new Ensemble(fullMetadata, fullMetadata.elements, this.metadataService);
@@ -834,6 +845,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     }
 
     // Save to disk
+    await this.validatePreparedRequest(ensemble, filename, 'metadata.');
     await this.save(ensemble, filename);
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.
@@ -863,152 +875,71 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
   /**
    * Override save to validate before persisting
    */
-  override async save(element: Ensemble, filePath: string): Promise<void> {
+  protected override beforeSourceSave(element: Ensemble): Promise<void> {
     // Validate ensemble before saving
     const validationResult = this.validate(element);
     if (!validationResult.valid) {
       const errors = validationResult.errors?.map(e => e.message).join(', ') || 'Unknown validation error';
       throw new Error(`Cannot save invalid ensemble: ${errors}`);
     }
-
-    // Call base implementation
-    await super.save(element, filePath);
+    return Promise.resolve();
   }
 
-  /**
-   * Override delete to add ensemble-specific logging
-   */
-  override async delete(filePath: string): Promise<void> {
-    SecurityMonitor.logSecurityEvent({
-      type: ENSEMBLE_SECURITY_EVENTS.DELETED,
-      severity: 'MEDIUM',
-      source: 'EnsembleManager.delete',
-      details: `Deleting ensemble: ${filePath}`
-    });
+  override async save(element: Ensemble, filePath: string, options?: ElementSaveOptions): Promise<void> {
+    await this.beforeSourceSave(element);
 
-    await super.delete(filePath);
+    // Call base implementation
+    await super.save(element, filePath, options);
+  }
 
+  /** Emit the completed deletion once for every deletion entry point. */
+  protected override afterDelete(filePath: string, displayName?: string): Promise<void> {
+    const label = displayName ? `${displayName} (${filePath})` : filePath;
     SecurityMonitor.logSecurityEvent({
       type: ENSEMBLE_SECURITY_EVENTS.DELETED,
       severity: 'LOW',
-      source: 'EnsembleManager.delete',
-      details: `Successfully deleted ensemble: ${filePath}`
+      source: 'EnsembleManager.afterDelete',
+      details: `Successfully deleted ensemble: ${label}`
     });
+    return Promise.resolve();
   }
 
   /**
-   * Override list to apply active status based on activeEnsembleNames set
+   * Apply listed active status based on the per-session activation set
    */
-  override async list(): Promise<Ensemble[]> {
-    const ensembles = await super.list();
-
-    // Apply ACTIVE status to ensembles in the activeEnsembleNames set
-    for (const ensemble of ensembles) {
-      if (this.activeEnsembleNames.has(ensemble.metadata.name)) {
+  protected override async decorateListed(ensembles: Ensemble[]): Promise<void> {
+    // Apply ACTIVE status to ensembles in the per-session activation set
+    await visitSequentially(ensembles[Symbol.iterator](), async (ensemble) => {
+      if (this.getActivationSet().has(ensemble.metadata.name)) {
         // Call activate() to set status to ACTIVE
         await ensemble.activate();
       }
-    }
-
-    return ensembles;
+    });
   }
 
-  /**
-   * Activate an ensemble by name or identifier
-   *
-   * Issue #24 (LOW PRIORITY): Performance optimization using findByName()
-   * Issue #24 (LOW PRIORITY): Consistent error messages using ElementMessages
-   * Issue #24 (LOW PRIORITY): Cleanup trigger for memory leak prevention
-   *
-   * @param identifier - Ensemble name or identifier
-   * @returns Activation result with success status and message
-   */
-  async activateEnsemble(identifier: string): Promise<{ success: boolean; message: string; ensemble?: Ensemble }> {
-    // Evict stale cache before lookup so external file edits are picked up (#1895).
-    // findByName() hits the LRU cache first and never calls list(), so without this
-    // the scan cooldown prevents mtime-based eviction from running.
-    await this.scanAndEvict();
+  activateEnsemble(identifier: string, lookup: ElementManagerLookup) { return this.lifecycle.activate(identifier, lookup); }
+  deactivateEnsemble(identifier: string, lookup: ElementManagerLookup) { return this.lifecycle.deactivate(identifier, lookup); }
+  restoreEnsemble(identifier: string) { return this.lifecycle.restore(identifier); }
+  rebuildRestoredReceipts(lookup: ElementManagerLookup) { return this.lifecycle.rebuild(lookup); }
 
-    // PERFORMANCE FIX: Use findByName() instead of list()
-    const ensemble = await this.findByName(identifier);
-
-    if (!ensemble) {
-      return {
-        success: false,
-        // CONSISTENCY FIX: Use standardized error message format
-        message: ElementMessages.notFound(ElementType.ENSEMBLE, identifier)
-      };
-    }
-
-    // MEMORY LEAK FIX: Check if cleanup is needed before adding
-    this.checkAndCleanupActiveSet();
-
-    this.activeEnsembleNames.add(ensemble.metadata.name);
-
-    // Set ensemble status to active
-    await ensemble.activate();
-
-    SecurityMonitor.logSecurityEvent({
-      type: 'ELEMENT_CREATED',
-      severity: 'LOW',
-      source: 'EnsembleManager.activateEnsemble',
-      details: `Ensemble activated: ${ensemble.metadata.name}`
-    });
-
-    return {
-      success: true,
-      // CONSISTENCY FIX: Use standardized success message format
-      message: ElementMessages.activated(ElementType.ENSEMBLE, ensemble.metadata.name),
-      ensemble
+  override prepareDeletedActivation(locator: string, name: string): (() => boolean) | undefined {
+    const clear = super.prepareDeletedActivation(locator, this.lifecycle.getReceipt(locator)?.name ?? name);
+    const drop = this.lifecycle.captureReceiptDeletion(locator);
+    return () => {
+      const released = clear?.() ?? true;
+      if (released) drop();
+      return released;
     };
   }
 
-  /**
-   * Deactivate an ensemble by name or identifier
-   *
-   * Issue #24 (LOW PRIORITY): Performance optimization using findByName()
-   * Issue #24 (LOW PRIORITY): Consistent error messages using ElementMessages
-   *
-   * @param identifier - Ensemble name or identifier
-   * @returns Deactivation result with success status and message
-   */
-  async deactivateEnsemble(identifier: string): Promise<{ success: boolean; message: string; ensemble?: Ensemble }> {
-    // No scanAndEvict() here — intentional. Deactivation only needs the ensemble's
-    // name (to remove from activeEnsembleNames) and calls deactivate() which sets
-    // a status flag. It does not consume the elements list, so stale cached element
-    // data has no effect on correctness. Compare with activateEnsemble(), which
-    // ingests the full element list to orchestrate sub-element loading and must
-    // therefore see the latest on-disk definition. (#1895)
-
-    // PERFORMANCE FIX: Use findByName() instead of list()
-    const ensemble = await this.findByName(identifier);
-
-    if (!ensemble) {
-      return {
-        success: false,
-        // CONSISTENCY FIX: Use standardized error message format
-        message: ElementMessages.notFound(ElementType.ENSEMBLE, identifier)
-      };
-    }
-
-    this.activeEnsembleNames.delete(ensemble.metadata.name);
-
-    // Set ensemble status to inactive
-    await ensemble.deactivate();
-
-    SecurityMonitor.logSecurityEvent({
-      type: 'ELEMENT_CREATED',
-      severity: 'LOW',
-      source: 'EnsembleManager.deactivateEnsemble',
-      details: `Ensemble deactivated: ${ensemble.metadata.name}`
-    });
-
-    return {
-      success: true,
-      // CONSISTENCY FIX: Use standardized success message format
-      message: ElementMessages.deactivated(ElementType.ENSEMBLE, ensemble.metadata.name),
-      ensemble
-    };
+  protected override afterActivationReleased(key: string, result: ReturnType<BaseElementManager<Ensemble>['releaseActivationReference']>): ReturnType<BaseElementManager<Ensemble>['releaseActivationReference']> {
+    // The shared selector names the cached definition the key refers to; an ambiguous key gives no advice.
+    const cached = this.getCachedElementsForCurrentNamespace().map(item => ({ reference: item.id, name: item.metadata.name, item }));
+    const members = resolveNamedCandidate(key, cached).selected?.item.metadata.elements;
+    const memberNames = members?.map(member => `${member.element_type} ${JSON.stringify(member.element_name)}`).join(', ');
+    const memberAdvice = memberNames ? ` Known members: ${memberNames}.` : '';
+    return { ...result, message: `Ensemble ${JSON.stringify(key)} reference cleared, but its definition could not be loaded or no longer exists; ` +
+      `its members were NOT deactivated. Deactivate any you no longer need individually.${memberAdvice}` };
   }
 
   /**
@@ -1017,95 +948,17 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
    * @returns List of active ensembles
    */
   async getActiveEnsembles(): Promise<Ensemble[]> {
-    const results: Ensemble[] = [];
-    for (const name of this.activeEnsembleNames) {
-      const ensemble = await this.findByName(name);
-      if (ensemble) results.push(ensemble);
-    }
-    return results;
+    return this.resolveActiveReferences();
   }
 
-  /**
-   * Check if active set cleanup is needed and perform cleanup if necessary
-   * Issue #24 (LOW PRIORITY): Memory leak prevention
-   * @private
-   */
-  private checkAndCleanupActiveSet(): void {
-    const { max, cleanupThreshold } = getActiveElementLimitConfig('ensembles');
-
-    // Below threshold — no action needed
-    if (this.activeEnsembleNames.size < cleanupThreshold) {
-      return;
-    }
-
-    // At or above max — warn before cleanup
-    if (this.activeEnsembleNames.size >= max) {
-      logger.warn(
-        `Active ensembles limit reached (${max}). ` +
-        `Consider deactivating unused ensembles or setting DOLLHOUSE_MAX_ACTIVE_ENSEMBLES to a higher value.`
-      );
-
-      SecurityMonitor.logSecurityEvent({
-        type: 'ELEMENT_CREATED',
-        severity: 'MEDIUM',
-        source: 'EnsembleManager.checkAndCleanupActiveSet',
-        details: `Active ensembles limit reached: ${this.activeEnsembleNames.size}/${max}`
-      });
-    }
-
-    // At or above threshold — proactively clean stale entries
-    void this.cleanupStaleActiveEnsembles();
+  /** Report pressure and await retained-reference notices only at the cleanup threshold. */
+  private reportActiveSetPressure(): Promise<string[]> {
+    return this.reportActivationPressure('ensembles', 'EnsembleManager.reportActiveSetPressure', () => this.collectRetainedReferenceNotices(), true);
   }
 
-  /**
-   * Clean up stale entries from active ensembles set
-   * Issue #24 (LOW PRIORITY): Memory leak prevention
-   * @private
-   */
-  private async cleanupStaleActiveEnsembles(): Promise<void> {
-    try {
-      const startSize = this.activeEnsembleNames.size;
-      const ensembles = await this.list();
-      const existingEnsembleNames = new Set(ensembles.map(e => e.metadata.name));
-
-      const staleNames: string[] = [];
-      for (const activeName of this.activeEnsembleNames) {
-        if (!existingEnsembleNames.has(activeName)) {
-          this.activeEnsembleNames.delete(activeName);
-          staleNames.push(activeName);
-        }
-      }
-
-      const endSize = this.activeEnsembleNames.size;
-      const removed = startSize - endSize;
-
-      if (removed > 0) {
-        logger.info(
-          `Cleaned up ${removed} stale active ensemble reference(s). ` +
-          `Active ensembles: ${endSize}/${getMaxActiveLimit('ensembles')}`
-        );
-
-        SecurityMonitor.logSecurityEvent({
-          type: 'ELEMENT_DELETED',
-          severity: 'LOW',
-          source: 'EnsembleManager.cleanupStaleActiveEnsembles',
-          details: `Removed ${removed} stale active ensemble references`,
-          additionalData: {
-            removedCount: removed,
-            activeCount: endSize,
-            staleNames: staleNames.join(', ')
-          }
-        });
-      }
-    } catch (error) {
-      logger.error('Failed to cleanup stale active ensembles:', error);
-
-      SecurityMonitor.logSecurityEvent({
-        type: 'ELEMENT_DELETED',
-        severity: 'LOW',
-        source: 'EnsembleManager.cleanupStaleActiveEnsembles',
-        details: `Cleanup failed: ${error instanceof Error ? error.message : String(error)}`
-      });
-    }
+  /** A failed or empty lookup is uncertainty, never authority to deactivate a reference. */
+  private collectRetainedReferenceNotices(): Promise<string[]> {
+    return this.retainedReferenceNotices('ensemble', async key => !!await this.findByName(key), this.activationMetricsTracker,
+      'While it fails to load, policy evaluation is unavailable.');
   }
 }

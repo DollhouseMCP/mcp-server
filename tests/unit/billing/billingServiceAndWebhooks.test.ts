@@ -1,0 +1,690 @@
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it, jest } from '@jest/globals';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { Request, Response } from 'express';
+import {
+  DEFAULT_BILLING_PLAN_CATALOG,
+  parseStripePriceMapFromJson,
+} from '../../../src/billing/BillingConfig.js';
+import { BillingService } from '../../../src/billing/BillingService.js';
+import {
+  LIVE_CHECKOUT_BLOCKING_STATUSES,
+  PostgresBillingConsoleStore,
+  type BillingCustomerRecord,
+  type BillingSubscriptionSummary,
+  type BillingWebhookApplyInput,
+  type IBillingConsoleStore,
+} from '../../../src/billing/BillingStore.js';
+import { PromoRateLimiter } from '../../../src/billing/PromoRateLimiter.js';
+import { PostgresBilling } from '../../../src/billing/PostgresBilling.js';
+import {
+  StripeApiError,
+  signStripeWebhookPayload,
+  type IStripeClient,
+} from '../../../src/billing/StripeClient.js';
+import { createStripeWebhookRouter } from '../../../src/billing/StripeWebhookRouter.js';
+import { StripeWebhookService } from '../../../src/billing/StripeWebhookService.js';
+import { catalogDigest, deriveSnapshot, type Snapshot } from '../../../src/billing/model.js';
+import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import type { DatabaseInstance } from '../../../src/database/connection.js';
+
+const CONSOLE_ORIGIN = 'https://console.example.test';
+const WEBHOOK_SECRET = 'whsec_test_billing_webhooks_unit';
+
+function createPriceCatalog() {
+  return parseStripePriceMapFromJson(JSON.stringify({
+    'pro:month:dollhouse': 'price_pro_dh_m',
+    'pro:month:gateway': 'price_pro_gw_m',
+    'team:year:dollhouse': 'price_team_dh_y',
+  }));
+}
+
+function createMockStripe(): jest.Mocked<IStripeClient> {
+  return {
+    createCustomer: jest.fn<IStripeClient['createCustomer']>().mockResolvedValue({
+      id: 'cus_test_1',
+      email: 'member@example.test',
+    }),
+    createCheckoutSession: jest.fn<IStripeClient['createCheckoutSession']>().mockResolvedValue({
+      id: 'cs_test_1',
+      url: 'https://checkout.stripe.com/c/pay/cs_test_1',
+      mode: 'subscription',
+    }),
+    createBillingPortalSession: jest.fn<IStripeClient['createBillingPortalSession']>().mockResolvedValue({
+      id: 'bps_test_1',
+      url: 'https://billing.stripe.com/p/session/bps_test_1',
+    }),
+    retrieveSubscription: jest.fn<IStripeClient['retrieveSubscription']>(),
+    retrieveCheckoutSession: jest.fn<IStripeClient['retrieveCheckoutSession']>(),
+    listActiveSubscriptions: jest.fn<IStripeClient['listActiveSubscriptions']>().mockResolvedValue([]),
+    cancelSubscription: jest.fn<IStripeClient['cancelSubscription']>().mockResolvedValue(null),
+    deleteCustomer: jest.fn<IStripeClient['deleteCustomer']>().mockResolvedValue(undefined),
+    cancelAndDelete: jest.fn<IStripeClient['cancelAndDelete']>().mockResolvedValue(undefined),
+  };
+}
+
+function createStubStore(overrides: Partial<IBillingConsoleStore> = {}): IBillingConsoleStore {
+  const defaultSnapshot = deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, [], [], new Date('2026-12-03T12:00:00.000Z'));
+  const customer: BillingCustomerRecord = {
+    id: 'bc_1',
+    userId: '00000000-0000-4000-8000-000000000001',
+    orgId: null,
+    stripeCustomerId: 'cus_test_1',
+    overLimitPolicy: 'human_confirm_fallback',
+    monthlySpendCapCents: 0,
+    monthlySpendCapCurrency: 'usd',
+  };
+  return {
+    readFreshSnapshot: jest.fn<IBillingConsoleStore['readFreshSnapshot']>().mockResolvedValue(defaultSnapshot),
+    reconcileUser: jest.fn<IBillingConsoleStore['reconcileUser']>().mockResolvedValue(defaultSnapshot),
+    findLiveSubscriptionByUserId: jest.fn<IBillingConsoleStore['findLiveSubscriptionByUserId']>().mockResolvedValue(null),
+    getCustomerByUserId: jest.fn<IBillingConsoleStore['getCustomerByUserId']>().mockResolvedValue(customer),
+    getCustomerByStripeId: jest.fn<IBillingConsoleStore['getCustomerByStripeId']>().mockResolvedValue(customer),
+    getUserIdentity: jest.fn<IBillingConsoleStore['getUserIdentity']>().mockResolvedValue({
+      id: customer.userId!,
+      email: 'member@example.test',
+      displayName: 'Member',
+      username: 'member',
+    }),
+    ensureBillingCustomerRecord: jest.fn<IBillingConsoleStore['ensureBillingCustomerRecord']>().mockResolvedValue(customer),
+    updateBillingPolicy: jest.fn<IBillingConsoleStore['updateBillingPolicy']>().mockResolvedValue({
+      overLimitPolicy: 'human_confirm_fallback',
+      monthlySpendCapCents: 0,
+    }),
+    redeemPromoCode: jest.fn<IBillingConsoleStore['redeemPromoCode']>(),
+    getCurrentCreditUsage: jest.fn<IBillingConsoleStore['getCurrentCreditUsage']>().mockResolvedValue({
+      creditsUsed: 0,
+      periodStart: new Date('2026-12-01T00:00:00.000Z'),
+      periodEnd: new Date('2027-01-01T00:00:00.000Z'),
+    }),
+    getUserPortfolioStorageBytes: jest.fn<IBillingConsoleStore['getUserPortfolioStorageBytes']>().mockResolvedValue(0),
+    listWaitlistPlansByUser: jest.fn<IBillingConsoleStore['listWaitlistPlansByUser']>().mockResolvedValue([]),
+    joinPlanWaitlist: jest.fn<IBillingConsoleStore['joinPlanWaitlist']>().mockImplementation(async (_uid, plan) => [plan]),
+    recordSecurityAuditEvent: jest.fn<IBillingConsoleStore['recordSecurityAuditEvent']>().mockResolvedValue(undefined),
+    hasWebhookEvent: jest.fn<IBillingConsoleStore['hasWebhookEvent']>().mockResolvedValue(false),
+    applyStripeWebhookEvent: jest.fn<IBillingConsoleStore['applyStripeWebhookEvent']>().mockResolvedValue('ignored'),
+    ...overrides,
+  };
+}
+
+function invokeRouterPost(
+  router: ReturnType<typeof createStripeWebhookRouter>,
+  rawBody: Buffer,
+  signatureHeader: string,
+): Promise<{ status: number; body: unknown; cacheControl?: string }> {
+  return new Promise((resolve, reject) => {
+    const req = {
+      method: 'POST',
+      url: '/webhooks/stripe',
+      originalUrl: '/webhooks/stripe',
+      path: '/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(rawBody.length),
+        'stripe-signature': signatureHeader,
+      },
+      complete: true,
+      _body: true,
+      body: rawBody,
+      header(name: string) {
+        return name.toLowerCase() === 'stripe-signature' ? signatureHeader : undefined;
+      },
+      get(name: string) {
+        return name.toLowerCase() === 'stripe-signature' ? signatureHeader : undefined;
+      },
+    } as unknown as Request;
+
+    let responseStatus = 200;
+    const headers: Record<string, string> = {};
+    const res = {
+      set(field: string, value: string) {
+        headers[field.toLowerCase()] = value;
+        return res;
+      },
+      status(code: number) {
+        responseStatus = code;
+        return res;
+      },
+      json(payload: unknown) {
+        resolve({ status: responseStatus, body: payload, cacheControl: headers['cache-control'] });
+        return res;
+      },
+      send(payload: unknown) {
+        resolve({ status: responseStatus, body: payload, cacheControl: headers['cache-control'] });
+        return res;
+      },
+    } as unknown as Response;
+
+    router(req, res, (err?: unknown) => {
+      if (err) reject(err);
+      else resolve({ status: responseStatus, body: null, cacheControl: headers['cache-control'] });
+    });
+  });
+}
+
+describe('BillingService duplicate subscription guard & idempotency (#3396 Fix 1)', () => {
+  const userId = '00000000-0000-4000-8000-000000000001';
+
+  it.each(LIVE_CHECKOUT_BLOCKING_STATUSES)(
+    'returns 409 Conflict with Customer Portal guidance when user already has a %s subscription',
+    async status => {
+      const store = createStubStore({
+        findLiveSubscriptionByUserId: jest.fn<IBillingConsoleStore['findLiveSubscriptionByUserId']>()
+          .mockResolvedValue({ stripeSubscriptionId: `sub_${status}_1`, status }),
+      });
+      const stripe = createMockStripe();
+      const service = new BillingService({
+        store,
+        stripe,
+        priceCatalog: createPriceCatalog(),
+        publicBaseUrl: CONSOLE_ORIGIN,
+      });
+
+      const response = await service.createCheckout({
+        consoleAuthentication: { userId },
+        body: { plan: 'pro', interval: 'month', modules: ['dollhouse'] },
+      });
+
+      expect(response.status).toBe(409);
+      expect(response.body).toMatchObject({
+        status: 409,
+        code: 'active_subscription_exists',
+        title: 'Conflict',
+      });
+      expect(String((response.body as { detail?: string }).detail)).toContain('Customer Portal');
+      expect(String((response.body as { detail?: string }).detail)).toContain('/api/v1/me/billing/portal');
+      expect(stripe.createCheckoutSession).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows checkout when no live subscription exists (e.g. canceled or incomplete_expired) and sends deterministic Idempotency-Key', async () => {
+    let clockMs = Date.parse('2026-12-03T12:00:05.000Z');
+    const store = createStubStore({
+      findLiveSubscriptionByUserId: jest.fn<IBillingConsoleStore['findLiveSubscriptionByUserId']>().mockResolvedValue(null),
+    });
+    const stripe = createMockStripe();
+    const service = new BillingService({
+      store,
+      stripe,
+      priceCatalog: createPriceCatalog(),
+      publicBaseUrl: CONSOLE_ORIGIN,
+      now: () => new Date(clockMs),
+    });
+
+    const first = await service.createCheckout({
+      consoleAuthentication: { userId },
+      body: { plan: 'pro', interval: 'month', modules: ['gateway', 'dollhouse'] },
+    });
+    expect(first.status).toBe(200);
+
+    // Double-submit 5 seconds later within the same window -> identical Idempotency-Key even if module array order varies.
+    clockMs += 5_000;
+    const second = await service.createCheckout({
+      consoleAuthentication: { userId },
+      body: { plan: 'pro', interval: 'month', modules: ['dollhouse', 'gateway'] },
+    });
+    expect(second.status).toBe(200);
+
+    // Different plan or next window -> distinct Idempotency-Key.
+    clockMs += 60_000;
+    const third = await service.createCheckout({
+      consoleAuthentication: { userId },
+      body: { plan: 'team', interval: 'year', modules: ['dollhouse'] },
+    });
+    expect(third.status).toBe(200);
+
+    const key1 = stripe.createCheckoutSession.mock.calls[0][0].idempotencyKey;
+    const key2 = stripe.createCheckoutSession.mock.calls[1][0].idempotencyKey;
+    const key3 = stripe.createCheckoutSession.mock.calls[2][0].idempotencyKey;
+    expect(key1).toMatch(/^billing-checkout:user:/);
+    expect(key1).toBe(key2);
+    expect(key3).not.toBe(key1);
+  });
+
+  it('PostgresBillingConsoleStore.findLiveSubscriptionByUserId restricts live check to active, trialing, past_due and returns null for canceled/incomplete_expired', async () => {
+    let capturedRows: BillingSubscriptionSummary[] = [];
+    const tx = {
+      execute: jest.fn<() => Promise<Record<string, unknown>[]>>()
+        .mockResolvedValue([{ canBypassRls: true }]),
+      select: () => ({
+        from: () => ({
+          innerJoin: () => ({
+            where: () => ({
+              limit: async () => capturedRows,
+            }),
+          }),
+        }),
+      }),
+    };
+    const db = {
+      transaction: async (work: (t: unknown) => Promise<unknown>) => work(tx),
+    } as unknown as DatabaseInstance;
+    const pgStore = new PostgresBillingConsoleStore(
+      db,
+      DEFAULT_BILLING_PLAN_CATALOG,
+      new PromoRateLimiter(new InMemoryRateLimitStore()),
+    );
+
+    expect(LIVE_CHECKOUT_BLOCKING_STATUSES).toEqual(['active', 'trialing', 'past_due']);
+    capturedRows = [];
+    await expect(pgStore.findLiveSubscriptionByUserId(userId)).resolves.toBeNull();
+
+    capturedRows = [{ stripeSubscriptionId: 'sub_past_due_1', status: 'past_due' }];
+    await expect(pgStore.findLiveSubscriptionByUserId(userId)).resolves.toEqual({
+      stripeSubscriptionId: 'sub_past_due_1',
+      status: 'past_due',
+    });
+  });
+});
+
+describe('StripeWebhookService & router permanent 4xx handling (#3396 Fix 2)', () => {
+  const fixedNow = new Date('2026-12-03T12:00:00.000Z');
+  const nowSec = Math.floor(fixedNow.getTime() / 1000);
+
+  function makeSignedPayload(event: Record<string, unknown>) {
+    const raw = Buffer.from(JSON.stringify(event), 'utf8');
+    const sig = signStripeWebhookPayload(raw, WEBHOOK_SECRET, nowSec);
+    return { raw, sig };
+  }
+
+  it.each([
+    { label: 'checkout.session.completed 404 resource_missing', type: 'checkout.session.completed', data: { id: 'cs_missing_1' }, status: 404, stripeCode: 'resource_missing' },
+    { label: 'invoice.paid 404 resource_missing', type: 'invoice.paid', data: { customer: 'cus_1', subscription: 'sub_missing_1' }, status: 404, stripeCode: 'resource_missing' },
+    { label: 'customer.subscription.updated 400 invalid_request', type: 'customer.subscription.updated', data: { id: 'sub_bad_1', customer: 'cus_1' }, status: 400, stripeCode: undefined },
+    { label: 'customer.subscription.deleted 410 gone', type: 'customer.subscription.deleted', data: { id: 'sub_gone_1', customer: 'cus_1' }, status: 410, stripeCode: undefined },
+  ])(
+    'records ignored webhook + non-PII billing.webhook.ignored audit and returns HTTP 200 on permanent 4xx (%s)',
+    async ({ type, data, status, stripeCode }) => {
+      const applyCalls: BillingWebhookApplyInput[] = [];
+      const store = createStubStore({
+        applyStripeWebhookEvent: jest.fn<IBillingConsoleStore['applyStripeWebhookEvent']>(async input => {
+          applyCalls.push(input);
+          return 'ignored';
+        }),
+      });
+      const stripe = createMockStripe();
+      const apiErr = new StripeApiError(`Stripe returned ${status} user@secret.example`, status, stripeCode);
+      if (type === 'checkout.session.completed') {
+        stripe.retrieveCheckoutSession.mockRejectedValueOnce(apiErr);
+      } else {
+        stripe.retrieveSubscription.mockRejectedValueOnce(apiErr);
+      }
+
+      const webhookService = new StripeWebhookService({
+        store,
+        stripe,
+        webhookSecret: WEBHOOK_SECRET,
+        priceCatalog: createPriceCatalog(),
+        now: () => fixedNow,
+      });
+      const router = createStripeWebhookRouter(webhookService);
+      const { raw, sig } = makeSignedPayload({ id: `evt_perm${status}`, type, data: { object: data } });
+
+      const res = await invokeRouterPost(router, raw, sig);
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ received: true, status: 'ignored' });
+      expect(applyCalls).toHaveLength(1);
+      expect(applyCalls[0].ignoredAudit).toEqual({
+        reason: 'stripe_permanent_4xx',
+        httpStatus: status,
+        stripeCode,
+      });
+      expect(JSON.stringify(applyCalls[0])).not.toContain('user@secret.example');
+    },
+  );
+
+  it.each([
+    { label: '500 api_error', err: new StripeApiError('Internal server error', 500, 'api_error') },
+    { label: '503 unavailable', err: new StripeApiError('Service unavailable', 503) },
+    { label: '429 rate_limit', err: new StripeApiError('Rate limited', 429, 'rate_limit') },
+    { label: '408 timeout', err: new StripeApiError('Request timeout', 408) },
+    { label: '401 account_invalid (key rotation)', err: new StripeApiError('Invalid API key', 401, 'account_invalid') },
+    { label: '403 forbidden (restricted key / WAF)', err: new StripeApiError('Forbidden', 403, 'forbidden') },
+    { label: '409 conflict', err: new StripeApiError('Conflict', 409) },
+    { label: 'network TypeError', err: new TypeError('fetch failed') },
+  ])(
+    'keeps %s retryable by returning HTTP 500 without marking event ignored',
+    async ({ err }) => {
+      const store = createStubStore();
+      const stripe = createMockStripe();
+      stripe.retrieveSubscription.mockRejectedValueOnce(err);
+
+      const webhookService = new StripeWebhookService({
+        store,
+        stripe,
+        webhookSecret: WEBHOOK_SECRET,
+        priceCatalog: createPriceCatalog(),
+        now: () => fixedNow,
+      });
+      const router = createStripeWebhookRouter(webhookService);
+      const { raw, sig } = makeSignedPayload({
+        id: 'evt_retryable1',
+        type: 'customer.subscription.updated',
+        data: { object: { id: 'sub_retry_1', customer: 'cus_1' } },
+      });
+
+      const res = await invokeRouterPost(router, raw, sig);
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({
+        code: 'webhook_processing_failed',
+      });
+      expect(store.applyStripeWebhookEvent).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('BillingService promo code length guard (#3396 Fix 5)', () => {
+  it('rejects short promo codes (<32 chars) via PostgresBilling normalizePromoCode', async () => {
+    const store = createStubStore({
+      redeemPromoCode: jest.fn<IBillingConsoleStore['redeemPromoCode']>(async (uid, code) => {
+        // Real PostgresBilling normalizePromoCode throws 'Invalid promo code' for <32 chars.
+        const { hashPromoCode } = await import('../../../src/billing/PostgresBilling.js');
+        hashPromoCode(code);
+        return { redemptionId: randomUUID(), tier: 'pro', modules: ['dollhouse'], expiresAt: null };
+      }),
+    });
+    const service = new BillingService({
+      store,
+      stripe: createMockStripe(),
+      priceCatalog: createPriceCatalog(),
+      publicBaseUrl: CONSOLE_ORIGIN,
+    });
+
+    const shortRes = await service.redeemPromo({
+      consoleAuthentication: { userId: '00000000-0000-4000-8000-000000000001' },
+      body: { code: 'EVENT-DEMO-2026' },
+    });
+    expect(shortRes.status).toBe(400);
+    expect((shortRes.body as { code?: string }).code).toBe('invalid_promo_code');
+
+    const validRes = await service.redeemPromo({
+      consoleAuthentication: { userId: '00000000-0000-4000-8000-000000000001' },
+      body: { code: 'ABCDEFGH-JKLMNPQR-STUVWXYZ-23456789' },
+    });
+    expect(validRes.status).toBe(200);
+  });
+});
+
+describe('BillingService.getBilling & PostgresBilling.readFreshSnapshot (#3396 Fix 6)', () => {
+  const userId = '00000000-0000-4000-8000-000000000001';
+  const now = new Date('2026-12-03T12:00:00.000Z');
+  const future = new Date('2026-12-10T12:00:00.000Z');
+
+  it('serves GET /api/v1/me/billing from readFreshSnapshot without calling reconcileUser when fresh', async () => {
+    const freshSnapshot: Snapshot = deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, [{
+      id: 'sub_item_1',
+      tier: 'pro',
+      modules: ['dollhouse', 'gateway'],
+      source: 'subscription',
+      activeUntil: future,
+    }], [], now);
+    const readFreshSnapshot = jest.fn<IBillingConsoleStore['readFreshSnapshot']>().mockResolvedValue(freshSnapshot);
+    const reconcileUser = jest.fn<IBillingConsoleStore['reconcileUser']>();
+    const store = createStubStore({ readFreshSnapshot, reconcileUser });
+    const service = new BillingService({
+      store,
+      stripe: createMockStripe(),
+      priceCatalog: createPriceCatalog(),
+      publicBaseUrl: CONSOLE_ORIGIN,
+      now: () => now,
+    });
+
+    const response = await service.getBilling({ consoleAuthentication: { userId } });
+    expect(response.status).toBe(200);
+    expect((response.body as { effectiveTier?: string }).effectiveTier).toBe('pro');
+    expect(readFreshSnapshot).toHaveBeenCalledWith(userId, now);
+    expect(reconcileUser).not.toHaveBeenCalled();
+  });
+
+  it('calls reconcileUser when readFreshSnapshot returns null (missing, dirty, or expired snapshot)', async () => {
+    const reconciledSnapshot = deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, [], [], now);
+    const readFreshSnapshot = jest.fn<IBillingConsoleStore['readFreshSnapshot']>().mockResolvedValue(null);
+    const reconcileUser = jest.fn<IBillingConsoleStore['reconcileUser']>().mockResolvedValue(reconciledSnapshot);
+    const store = createStubStore({ readFreshSnapshot, reconcileUser });
+    const service = new BillingService({
+      store,
+      stripe: createMockStripe(),
+      priceCatalog: createPriceCatalog(),
+      publicBaseUrl: CONSOLE_ORIGIN,
+      now: () => now,
+    });
+
+    const response = await service.getBilling({ consoleAuthentication: { userId } });
+    expect(response.status).toBe(200);
+    expect(readFreshSnapshot).toHaveBeenCalledWith(userId, now);
+    expect(reconcileUser).toHaveBeenCalledWith(userId, now);
+  });
+
+  it('PostgresBilling.readFreshSnapshot performs select-only reads (zero advisory locks/writes) and returns null when missing, dirty, digest-mismatched, or expired', async () => {
+    const digest = catalogDigest(DEFAULT_BILLING_PLAN_CATALOG);
+    const entitlementId = 'ent_1';
+    const baseEntRow = {
+      id: entitlementId,
+      userId,
+      orgId: null,
+      effectiveTier: 'pro',
+      maxElements: 500,
+      maxStorageBytes: 1024,
+      maxSessions: 5,
+      retentionDays: 30,
+      supervisionCreditsMonthly: 0,
+      overLimitPolicy: 'human_confirm_fallback',
+      monthlySpendCapCents: 0,
+      currency: 'usd',
+      policyDigest: digest,
+      dirty: false,
+      authzVersion: 1,
+    };
+    const baseModules = [
+      { entitlementId, module: 'adapters', status: 'inactive', sourceType: 'free', sourceRef: null, grantedTier: 'free', activeUntil: null, graceUntil: null },
+      { entitlementId, module: 'dollhouse', status: 'active', sourceType: 'subscription', sourceRef: 'sub_1', grantedTier: 'pro', activeUntil: future, graceUntil: null },
+      { entitlementId, module: 'gateway', status: 'inactive', sourceType: 'free', sourceRef: null, grantedTier: 'free', activeUntil: null, graceUntil: null },
+    ];
+
+    let nextEntRows: typeof baseEntRow[] = [baseEntRow];
+    let nextModuleRows = [...baseModules];
+    const insertCalls: unknown[] = [];
+    const updateCalls: unknown[] = [];
+    const executeSqls: string[] = [];
+
+    let selectCounter = 0;
+    const dialect = new PgDialect();
+    const tx = {
+      execute: jest.fn(async (query: SQL) => {
+        executeSqls.push(dialect.sqlToQuery(query).sql);
+        return [{ canBypassRls: true }];
+      }),
+      select: () => {
+        selectCounter++;
+        // Single joined statement: entitlement + module rows come from one MVCC snapshot.
+        const joinedRows = () => nextEntRows.flatMap(entitlement => nextModuleRows.map(module => ({ entitlement, module })));
+        return {
+          from: () => ({
+            innerJoin: () => ({
+              where: () => {
+                const res = Promise.resolve(joinedRows());
+                return Object.assign(res, {
+                  for: () => {
+                    throw new Error('readFreshSnapshot must not acquire row share/update locks');
+                  },
+                });
+              },
+            }),
+          }),
+        };
+      },
+      insert: () => {
+        insertCalls.push(true);
+        throw new Error('readFreshSnapshot must not write');
+      },
+      update: () => {
+        updateCalls.push(true);
+        throw new Error('readFreshSnapshot must not write');
+      },
+    };
+    const db = {
+      transaction: async (work: (t: unknown) => Promise<unknown>) => {
+        selectCounter = 0;
+        return work(tx);
+      },
+    } as unknown as DatabaseInstance;
+
+    const pgBilling = new PostgresBilling(db, DEFAULT_BILLING_PLAN_CATALOG);
+
+    // Fresh snapshot -> returned in canonical module order without locks or writes.
+    const fresh = await pgBilling.readFreshSnapshot({ userId }, now);
+    expect(fresh).not.toBeNull();
+    expect(fresh!.modules.map(m => m.module)).toEqual(['dollhouse', 'gateway', 'adapters']);
+    // Tear-free: exactly one SELECT (joined), not separate entitlement/module reads.
+    expect(selectCounter).toBe(1);
+    expect(insertCalls).toHaveLength(0);
+    expect(updateCalls).toHaveLength(0);
+    // Only withSystemContext role check + actor reset; zero pg_advisory_xact_lock calls.
+    expect(executeSqls).toHaveLength(2);
+    expect(executeSqls.some(sqlText => sqlText.includes('pg_advisory_xact_lock'))).toBe(false);
+
+    // Missing row -> null
+    nextEntRows = [];
+    await expect(pgBilling.readFreshSnapshot({ userId }, now)).resolves.toBeNull();
+
+    // Dirty row -> null
+    nextEntRows = [{ ...baseEntRow, dirty: true }];
+    await expect(pgBilling.readFreshSnapshot({ userId }, now)).resolves.toBeNull();
+
+    // Policy digest mismatch -> null
+    nextEntRows = [{ ...baseEntRow, policyDigest: 'stale-digest' }];
+    await expect(pgBilling.readFreshSnapshot({ userId }, now)).resolves.toBeNull();
+
+    // Expired activeUntil -> null
+    nextEntRows = [baseEntRow];
+    nextModuleRows = baseModules.map(m => (m.module === 'dollhouse' ? { ...m, activeUntil: now } : m));
+    await expect(pgBilling.readFreshSnapshot({ userId }, now)).resolves.toBeNull();
+
+    // Expired graceUntil -> null
+    nextModuleRows = baseModules.map(m => (
+      m.module === 'dollhouse'
+        ? { ...m, status: 'grace', activeUntil: null, graceUntil: now }
+        : m
+    ));
+    await expect(pgBilling.readFreshSnapshot({ userId }, now)).resolves.toBeNull();
+  });
+});
+
+describe('BillingService.joinWaitlist', () => {
+  const userId = '00000000-0000-4000-8000-000000000001';
+
+  it.each(['team', 'business', 'enterprise'] as const)(
+    'records 1-click waitlist signup for %s and emits non-PII audit event',
+    async plan => {
+      const store = createStubStore({
+        joinPlanWaitlist: jest.fn<IBillingConsoleStore['joinPlanWaitlist']>().mockResolvedValue([plan]),
+      });
+      const service = new BillingService({
+        store,
+        stripe: createMockStripe(),
+        priceCatalog: createPriceCatalog(),
+        publicBaseUrl: CONSOLE_ORIGIN,
+      });
+
+      const res = await service.joinWaitlist({
+        consoleAuthentication: { userId },
+        body: { plan },
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        joined: true,
+        plan,
+        waitlistPlans: [plan],
+      });
+      expect(store.joinPlanWaitlist).toHaveBeenCalledWith(userId, plan);
+      expect(store.recordSecurityAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
+        eventType: 'billing.waitlist.joined',
+        actorId: userId,
+        targetId: userId,
+        metadata: { plan },
+      }));
+    },
+  );
+
+  it('rejects non-waitlist plans with 400 and propagates waitlistPlans in getBilling', async () => {
+    const store = createStubStore({
+      listWaitlistPlansByUser: jest.fn<IBillingConsoleStore['listWaitlistPlansByUser']>()
+        .mockResolvedValue(['team', 'enterprise']),
+    });
+    const service = new BillingService({
+      store,
+      stripe: createMockStripe(),
+      priceCatalog: createPriceCatalog(),
+      publicBaseUrl: CONSOLE_ORIGIN,
+    });
+
+    const snapshot = await service.getBilling({ consoleAuthentication: { userId } });
+    expect(snapshot.status).toBe(200);
+    expect((snapshot.body as { waitlistPlans?: string[] }).waitlistPlans).toEqual(['team', 'enterprise']);
+
+    for (const invalidPlan of ['free', 'pro', 'invalid', '', null]) {
+      const bad = await service.joinWaitlist({
+        consoleAuthentication: { userId },
+        body: { plan: invalidPlan },
+      });
+      expect(bad.status).toBe(400);
+      expect((bad.body as { code?: string }).code).toBe('invalid_waitlist_plan');
+    }
+    expect(store.joinPlanWaitlist).not.toHaveBeenCalled();
+  });
+
+  it('PostgresBillingConsoleStore.joinPlanWaitlist locks the billing principal before inserting and rejects tombstoned/missing users', async () => {
+    const dialect = new PgDialect();
+    const events: string[] = [];
+    let parentRows: Array<{ id: string }> = [{ id: userId }];
+
+    const tx = {
+      execute: jest.fn(async (query: SQL) => {
+        const sqlText = dialect.sqlToQuery(query).sql;
+        if (sqlText.includes('pg_advisory_xact_lock')) {
+          events.push('advisory_lock');
+        }
+        return [{ canBypassRls: true }];
+      }),
+      select: () => ({
+        from: () => ({
+          where: () => {
+            const rowsPromise = Promise.resolve([{ plan: 'team' }]);
+            return Object.assign(rowsPromise, {
+              for: async (mode: string) => {
+                events.push(`parent_lock:${mode}`);
+                return parentRows;
+              },
+            });
+          },
+        }),
+      }),
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: async () => {
+            events.push('insert_waitlist');
+          },
+        }),
+      }),
+    };
+    const db = {
+      transaction: async (work: (t: unknown) => Promise<unknown>) => work(tx),
+    } as unknown as DatabaseInstance;
+    const pgStore = new PostgresBillingConsoleStore(
+      db,
+      DEFAULT_BILLING_PLAN_CATALOG,
+      new PromoRateLimiter(new InMemoryRateLimitStore()),
+    );
+
+    await expect(pgStore.joinPlanWaitlist(userId, 'team')).resolves.toEqual(['team']);
+    expect(events).toEqual(['parent_lock:key share', 'advisory_lock', 'insert_waitlist']);
+
+    // Deleted / tombstoned user must fail before advisory lock or insert.
+    events.length = 0;
+    parentRows = [];
+    await expect(pgStore.joinPlanWaitlist(userId, 'business')).rejects.toThrow('Billing principal unavailable');
+    expect(events).toEqual(['parent_lock:key share']);
+  });
+});

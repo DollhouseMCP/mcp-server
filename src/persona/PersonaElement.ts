@@ -3,6 +3,7 @@
  * Represents a behavioral profile that defines AI personality and interaction style.
  */
 
+import { generateUniqueId } from '../utils/filesystem.js';
 import { BaseElement } from '../elements/BaseElement.js';
 import { IElement, IElementMetadata, ElementValidationResult } from '../types/elements/index.js';
 import { ElementType } from '../portfolio/types.js';
@@ -44,11 +45,13 @@ export class PersonaElement extends BaseElement implements IElement {
     this.id = value;
   }
 
-  constructor(metadata: Partial<PersonaElementMetadata>, instructions: string = '', filename: string = '', metadataService: MetadataService, content: string = '') {
-    super(ElementType.PERSONA, metadata, metadataService);
-    this.instructions = instructions;
+  constructor(metadata: Partial<PersonaElementMetadata>, instructions: string | undefined, filename: string | undefined, metadataService: MetadataService, content: string = '') {
+    // A persona keeps its name as written; a name nothing of which survives canonicalisation takes
+    // the persona default, as for every type.
+    super(ElementType.PERSONA, metadata, metadataService, 'stored');
+    this.instructions = instructions ?? '';
     this.content = content;
-    this.filename = filename;
+    this.filename = filename ?? '';
     
     // Ensure persona-specific metadata
     this.metadata = {
@@ -64,6 +67,11 @@ export class PersonaElement extends BaseElement implements IElement {
       license: metadata.license || 'CC-BY-SA-4.0',
       created_date: metadata.created_date || new Date().toISOString().split('T')[0]
     };
+  }
+
+  /** Match the persona create path's name/date/author identity format. */
+  public override generateNewId(): string {
+    return generateUniqueId(this.metadata.name, this.metadata.author);
   }
 
   /**
@@ -133,8 +141,8 @@ export class PersonaElement extends BaseElement implements IElement {
     const result = super.validate();
     
     // Initialize arrays if not present
-    if (!result.errors) result.errors = [];
-    if (!result.warnings) result.warnings = [];
+    result.errors ??= [];
+    result.warnings ??= [];
     
     // Add persona-specific validation rules
 
@@ -264,6 +272,8 @@ export class PersonaElement extends BaseElement implements IElement {
         created_date: metadata.created_date,
         gatekeeper: sanitizeGatekeeperPolicy((metadata as any).gatekeeper, metadata.name || 'unknown', 'persona', metadata as unknown as Record<string, unknown>),
       };
+
+      this.importDefinitionExtensions(parsed.data.extensions);
 
       // Dual-field loading: detect v2 format (instructions in YAML frontmatter)
       const bodyText = parsed.content.trim();

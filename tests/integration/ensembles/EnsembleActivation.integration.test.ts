@@ -1,3 +1,4 @@
+import { scheduleWithManagers } from '../../helpers/ensembleScheduler.js';
 /**
  * Integration tests for Ensemble activation with real components
  *
@@ -14,6 +15,7 @@
  * Uses real filesystem operations and actual managers (not mocked)
  */
 
+import { ActivationMetricsTracker } from '../../../src/metrics/ActivationMetricsTracker.js';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import { jest } from '@jest/globals';
@@ -37,6 +39,8 @@ import { ElementStatus } from '../../../src/types/elements/index.js';
 import { createPortfolioTestEnvironment, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 import { createTestMetadataService } from '../../helpers/di-mocks.js';
 import type { MetadataService } from '../../../src/services/MetadataService.js';
+import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../helpers/createTestStorageFactory.js';
 
 // Create a shared MetadataService instance for all tests
 const metadataService: MetadataService = createTestMetadataService();
@@ -68,27 +72,34 @@ describe('Ensemble Activation Integration Tests', () => {
     );
 
     // Initialize real managers with proper DI
-    ensembleManager = new EnsembleManager(
-      env.portfolioManager,
+    ensembleManager = new EnsembleManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
+      portfolioManager: env.portfolioManager,
       fileLockManager,
       fileOperationsService,
       validationRegistry,
       serializationService,
       metadataService,
-      fileWatchService
-    );
-    skillManager = new SkillManager(
-      env.portfolioManager,
+      eventDispatcher: new ElementEventDispatcher(),
+      fileWatchService,
+      storageLayerFactory: createTestStorageFactory(fileOperationsService),
+    });
+    skillManager = new SkillManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
+      portfolioManager: env.portfolioManager,
       fileLockManager,
       fileOperationsService,
       validationRegistry,
       serializationService,
       metadataService,
-      fileWatchService
-    );
-    personaManager = new PersonaManager(
-      env.portfolioManager,
-      {
+      eventDispatcher: new ElementEventDispatcher(),
+      fileWatchService,
+      storageLayerFactory: createTestStorageFactory(fileOperationsService),
+    });
+    personaManager = new PersonaManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
+      portfolioManager: env.portfolioManager,
+      indicatorConfig: {
         enabled: true,
         style: 'full',
         showEmoji: true,
@@ -99,15 +110,16 @@ describe('Ensemble Activation Integration Tests', () => {
         separator: ' | ',
         emoji: '🎭',
         bracketStyle: 'square'
-      }, // indicator config
+      },
       fileLockManager,
       fileOperationsService,
       validationRegistry,
+      serializationService,
       metadataService,
-      undefined, // personaImporter
-      undefined, // notifier
-      { fileWatchService } // baseOptions
-    );
+      eventDispatcher: new ElementEventDispatcher(),
+      fileWatchService,
+      storageLayerFactory: createTestStorageFactory(fileOperationsService),
+    });
 
     // Get element directories
     ensemblesDir = env.portfolioManager.getElementDir(ElementType.ENSEMBLE);
@@ -123,13 +135,13 @@ describe('Ensemble Activation Integration Tests', () => {
   afterAll(async () => {
     // Dispose managers to clean up file watchers and other resources
     if (ensembleManager) {
-      ensembleManager.dispose();
+      await ensembleManager.dispose();
     }
     if (skillManager) {
-      skillManager.dispose();
+      await skillManager.dispose();
     }
     if (personaManager) {
-      personaManager.dispose();
+      await personaManager.dispose();
     }
 
     // Clean up test environment
@@ -233,12 +245,12 @@ describe('Ensemble Activation Integration Tests', () => {
         personaManager
       };
 
-      const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Verify activation succeeded
       expect(result.success).toBe(true);
-      expect(result.activatedElements.length).toBe(3);
-      expect(result.failedElements.length).toBe(0);
+      expect(result.activatedElements).toHaveLength(3);
+      expect(result.failedElements).toHaveLength(0);
 
       // Verify activation order respects dependencies
       // Base Skill should come before Advanced Skill and Support Persona
@@ -334,11 +346,11 @@ describe('Ensemble Activation Integration Tests', () => {
         skillManager
       };
 
-      const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Verify activation succeeded
       expect(result.success).toBe(true);
-      expect(result.activatedElements.length).toBe(3);
+      expect(result.activatedElements).toHaveLength(3);
 
       // Verify activation order: High (90) -> Medium (60) -> Low (30)
       expect(result.activatedElements[0]).toBe('High-Priority');
@@ -412,10 +424,10 @@ describe('Ensemble Activation Integration Tests', () => {
           skillManager
         };
 
-        const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+        const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
         expect(result.success).toBe(true);
-        expect(result.activatedElements.length).toBe(2);
+        expect(result.activatedElements).toHaveLength(2);
 
         // Test context setting and retrieval
         ensemble.setContextValue('test-key', 'test-value', 'Skill-One');
@@ -461,7 +473,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       const ensemble = new Ensemble(ensembleMetadata, ensembleMetadata.elements, metadataService);
-      await ensemble.activateEnsemble(env.portfolioManager, { skillManager });
+      await ensemble.runActivation(scheduleWithManagers({skillManager}));
 
       // Both elements set the same context key
       ensemble.setContextValue('shared-key', 'value-from-skill-1', 'Conflict-Skill-1');
@@ -501,7 +513,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       const ensemble = new Ensemble(ensembleMetadata, ensembleMetadata.elements, metadataService);
-      await ensemble.activateEnsemble(env.portfolioManager, { skillManager });
+      await ensemble.runActivation(scheduleWithManagers({skillManager}));
 
       ensemble.setContextValue('shared-key', 'value-from-first', 'First-Skill');
       ensemble.setContextValue('shared-key', 'value-from-second', 'Second-Skill');
@@ -540,7 +552,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       const ensemble = new Ensemble(ensembleMetadata, ensembleMetadata.elements, metadataService);
-      await ensemble.activateEnsemble(env.portfolioManager, { skillManager });
+      await ensemble.runActivation(scheduleWithManagers({skillManager}));
 
       // Low priority sets first
       ensemble.setContextValue('priority-key', 'low-value', 'Low-Skill');
@@ -586,7 +598,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       const ensemble = new Ensemble(ensembleMetadata, ensembleMetadata.elements, metadataService);
-      await ensemble.activateEnsemble(env.portfolioManager, { skillManager });
+      await ensemble.runActivation(scheduleWithManagers({skillManager}));
 
       // Set object values that can be merged
       ensemble.setContextValue('merge-key', { a: 1, b: 2 }, 'Merge-Skill-1');
@@ -645,7 +657,7 @@ describe('Ensemble Activation Integration Tests', () => {
 
       // Should timeout with 1ms for 5 sequential activations
       await expect(
-        ensemble.activateEnsemble(env.portfolioManager, managers)
+        ensemble.runActivation(scheduleWithManagers(managers))
       ).rejects.toThrow(/timeout/i);
 
       // Verify ensemble is in error state
@@ -653,8 +665,8 @@ describe('Ensemble Activation Integration Tests', () => {
     });
   });
 
-  describe('Element instance caching across activations', () => {
-    it('should cache element instances across multiple activations', async () => {
+  describe('Independent scheduler invocations', () => {
+    it('should schedule members afresh across multiple invocations', async () => {
       // Create real skill
       const skill = new Skill(
         {
@@ -688,7 +700,7 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       // First activation
-      const result1 = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result1 = await ensemble.runActivation(scheduleWithManagers(managers));
       expect(result1.success).toBe(true);
       const duration1 = result1.elementResults[0].duration;
 
@@ -697,7 +709,7 @@ describe('Ensemble Activation Integration Tests', () => {
       expect(ensemble.status).toBe(ElementStatus.INACTIVE);
 
       // Second activation - should use cached instance (potentially faster)
-      const result2 = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result2 = await ensemble.runActivation(scheduleWithManagers(managers));
       expect(result2.success).toBe(true);
       const duration2 = result2.elementResults[0].duration;
 
@@ -713,10 +725,10 @@ describe('Ensemble Activation Integration Tests', () => {
       expect(result2.success).toBe(true);
 
       // Test cache clearing
-      ensemble.clearInstanceCache();
+      expect(Object.hasOwn(ensemble, 'elementInstances')).toBe(false);
 
       // Third activation after cache clear
-      const result3 = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result3 = await ensemble.runActivation(scheduleWithManagers(managers));
       expect(result3.success).toBe(true);
     });
   });
@@ -772,7 +784,7 @@ describe('Ensemble Activation Integration Tests', () => {
       // Load from file
       const loaded = await ensembleManager.load('lifecycle-ensemble.md');
       expect(loaded.metadata.name).toBe('Lifecycle Ensemble');
-      expect(loaded.getElements().length).toBe(2);
+      expect(loaded.getElements()).toHaveLength(2);
 
       // Activate with real managers
       const managers = {
@@ -780,11 +792,11 @@ describe('Ensemble Activation Integration Tests', () => {
         personaManager
       };
 
-      const result = await loaded.activateEnsemble(env.portfolioManager, managers);
+      const result = await loaded.runActivation(scheduleWithManagers(managers));
 
       // Verify all elements active
       expect(result.success).toBe(true);
-      expect(result.activatedElements.length).toBe(2);
+      expect(result.activatedElements).toHaveLength(2);
       expect(loaded.status).toBe(ElementStatus.ACTIVE);
 
       // Deactivate
@@ -843,12 +855,12 @@ describe('Ensemble Activation Integration Tests', () => {
       };
 
       // Attempt activation
-      const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Verify detailed error messages
       expect(result.success).toBe(false);
-      expect(result.activatedElements.length).toBe(1);
-      expect(result.failedElements.length).toBe(1);
+      expect(result.activatedElements).toHaveLength(1);
+      expect(result.failedElements).toHaveLength(1);
       expect(result.activatedElements).toContain('Existing-Skill');
       expect(result.failedElements).toContain('Non-Existent-Skill');
 
@@ -887,7 +899,7 @@ describe('Ensemble Activation Integration Tests', () => {
         // templateManager missing
       };
 
-      const result = await ensemble.activateEnsemble(env.portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Should fail with helpful error
       expect(result.success).toBe(false);

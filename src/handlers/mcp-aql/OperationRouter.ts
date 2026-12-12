@@ -166,6 +166,16 @@ export const OPERATION_ROUTES: Record<string, OperationRoute> = {
     handler: 'Gatekeeper.releaseDeadlock',
     description: 'Use out-of-band verification to deactivate all active elements and clear current-session activation state',
   },
+  request_blocked_agent_reset: {
+    endpoint: 'CREATE',
+    handler: 'Gatekeeper.requestBlockedAgentReset',
+    description: 'Request local recovery of unavailable blocked-agent state through a server-owned desktop prompt',
+  },
+  request_policy_override: {
+    endpoint: 'CREATE',
+    handler: 'Gatekeeper.requestPolicyOverride',
+    description: 'Ask the local operator to approve one refused MCP-AQL action',
+  },
   // Issue #503: Beetlejuice safe-trigger for danger zone verification testing
   beetlejuice_beetlejuice_beetlejuice: {
     endpoint: 'CREATE',
@@ -498,17 +508,17 @@ export const OPERATION_ROUTES: Record<string, OperationRoute> = {
  * Resolve an operation name to its canonical form, checking aliases.
  * Returns the canonical operation name, or the input if no alias matches.
  */
-export function resolveOperationName(operation: string): string {
-  if (operation in OPERATION_ROUTES) return operation;
-  for (const [canonical, route] of Object.entries(OPERATION_ROUTES)) {
+export function resolveOperationName(operation: string, routes: Readonly<Record<string, OperationRoute>> = OPERATION_ROUTES): string {
+  if (Object.hasOwn(routes, operation)) return operation;
+  for (const [canonical, route] of Object.entries(routes)) {
     if (route.aliases?.includes(operation)) return canonical;
   }
   return operation;
 }
 
-export function getRoute(operation: string): OperationRoute | undefined {
-  const canonical = resolveOperationName(operation);
-  return OPERATION_ROUTES[canonical];
+export function getRoute(operation: string, routes: Readonly<Record<string, OperationRoute>> = OPERATION_ROUTES): OperationRoute | undefined {
+  const canonical = resolveOperationName(operation, routes);
+  return Object.hasOwn(routes, canonical) ? routes[canonical] : undefined;
 }
 
 /**

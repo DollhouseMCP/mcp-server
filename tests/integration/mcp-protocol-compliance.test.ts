@@ -1,3 +1,4 @@
+import { isolatedServerEnv } from '../helpers/isolated-server-env.cjs';
 /**
  * Integration tests for MCP Protocol Compliance
  * Issue #10: Ensure server adheres to MCP protocol stdout/stderr requirements
@@ -53,13 +54,16 @@ describe('MCP Protocol Compliance', () => {
       DOLLHOUSE_PORTFOLIO_DIR: portfolioDir,
       LOG_LEVEL: 'error',
       HOME: testDir,
+      GITHUB_TOKEN: '',
+      GITHUB_TEST_TOKEN: '',
+      TEST_GITHUB_TOKEN: '',
     };
 
     let stdoutData = '';
     let stderrData = '';
 
     const proc: ChildProcess = spawn('node', [serverPath], {
-      env,
+      env: isolatedServerEnv(testDir, env),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -113,12 +117,15 @@ describe('MCP Protocol Compliance', () => {
       DOLLHOUSE_PORTFOLIO_DIR: portfolioDir,
       LOG_LEVEL: 'debug', // Enable debug logging to ensure dotenv runs
       HOME: testDir,
+      GITHUB_TOKEN: '',
+      GITHUB_TEST_TOKEN: '',
+      TEST_GITHUB_TOKEN: '',
     };
 
     let stdoutData = '';
 
     const proc: ChildProcess = spawn('node', [serverPath], {
-      env,
+      env: isolatedServerEnv(testDir, env),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -153,6 +160,9 @@ describe('MCP Protocol Compliance', () => {
       DOLLHOUSE_DISABLE_ENCRYPTION: 'true',
       DOLLHOUSE_PORTFOLIO_DIR: portfolioDir,
       HOME: testDir,
+      GITHUB_TOKEN: '',
+      GITHUB_TEST_TOKEN: '',
+      TEST_GITHUB_TOKEN: '',
     };
 
     let _stderrData = '';
@@ -160,7 +170,7 @@ describe('MCP Protocol Compliance', () => {
     let encryptionError = false;
 
     const proc: ChildProcess = spawn('node', [serverPath], {
-      env,
+      env: isolatedServerEnv(testDir, env),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -216,6 +226,9 @@ describe('MCP Protocol Compliance', () => {
       DOLLHOUSE_DISABLE_ENCRYPTION: 'false', // Explicitly enable encryption
       DOLLHOUSE_PORTFOLIO_DIR: portfolioDir,
       HOME: testDir,
+      GITHUB_TOKEN: '',
+      GITHUB_TEST_TOKEN: '',
+      TEST_GITHUB_TOKEN: '',
     };
 
     // Unset the encryption secret to trigger the error
@@ -225,7 +238,7 @@ describe('MCP Protocol Compliance', () => {
     let hasEncryptionError = false;
 
     const proc: ChildProcess = spawn('node', [serverPath], {
-      env,
+      env: isolatedServerEnv(testDir, env),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 

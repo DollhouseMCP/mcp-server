@@ -1,4 +1,5 @@
 import { homedir } from 'node:os';
+import { repairWindsurfHookRegistration } from './permissionHookInstallers.js';
 import { logger } from './logger.js';
 import {
   type PermissionHookAuditSummary,
@@ -10,6 +11,7 @@ import {
   type ReconcilePermissionHookOptions,
   AUTO_REPAIRABLE_HOOK_HOSTS,
   auditHookAssets,
+  auditHookCredential,
   collectHookMarkerPaths,
   collectHookMarkerPathsAsync,
   getPermissionHookDiagnosticsPath,
@@ -75,7 +77,8 @@ async function auditAndMaybeRepairHookAssets(
   let audit = await auditHookAssets(normalizedHost, homeDir, sourceScriptPath);
   let autoRepaired = false;
 
-  if (!audit.assetsCurrent && autoRepair && shouldAttemptHookAssetRepair(fallbackStatus, audit)) {
+  const credentialReady = await auditHookCredential(normalizedHost, homeDir);
+  if ((!audit.assetsCurrent || !credentialReady) && autoRepair && shouldAttemptHookAssetRepair(fallbackStatus, audit)) {
     await installHookAssetsForHost(normalizedHost, homeDir, sourceScriptPath);
     audit = await auditHookAssets(normalizedHost, homeDir, sourceScriptPath);
     autoRepaired = audit.assetsCurrent;
@@ -154,7 +157,7 @@ export async function reconcilePermissionHookStatus(
   const fallbackStatus = buildFallbackPermissionHookStatus(baseStatus, normalizedHost, homeDir);
 
   try {
-    const { audit, autoRepaired } = await auditAndMaybeRepairHookAssets(
+    const { audit, autoRepaired: repairedAssets } = await auditAndMaybeRepairHookAssets(
       normalizedHost,
       homeDir,
       sourceScriptPath,
@@ -162,12 +165,15 @@ export async function reconcilePermissionHookStatus(
       fallbackStatus,
     );
 
+    const repairedRegistration = normalizedHost === 'windsurf' && autoRepair && Boolean(baseStatus.scriptPath)
+      ? await repairWindsurfHookRegistration(homeDir) : false;
+    const autoRepaired = repairedAssets || repairedRegistration;
     return {
-      ...fallbackStatus,
+      ...(repairedRegistration ? readHostSpecificHookStatus(homeDir, normalizedHost) : fallbackStatus),
       assetsPrepared: audit.assetsPrepared,
       assetsCurrent: audit.assetsCurrent,
       autoRepaired,
-      needsRepair: !audit.assetsCurrent || (normalizedHost === 'antigravity' && Boolean(baseStatus.scriptPath) && !baseStatus.configured),
+      needsRepair: !audit.assetsCurrent || !(await auditHookCredential(normalizedHost, homeDir)) || (normalizedHost === 'antigravity' && Boolean(baseStatus.scriptPath) && !baseStatus.configured),
     };
   } catch (error) {
     return buildHookRepairFailureStatus(fallbackStatus, error);

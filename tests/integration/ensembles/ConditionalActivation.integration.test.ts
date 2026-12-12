@@ -1,3 +1,4 @@
+import { scheduleWithManagers } from '../../helpers/ensembleScheduler.js';
 /**
  * Integration tests for Ensemble Conditional Activation
  *
@@ -17,6 +18,7 @@
  * @see src/elements/ensembles/Ensemble.ts - activateEnsemble() and activateConditional()
  */
 
+import { ActivationMetricsTracker } from '../../../src/metrics/ActivationMetricsTracker.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { Ensemble } from '../../../src/elements/ensembles/Ensemble.js';
 import { EnsembleManager } from '../../../src/elements/ensembles/EnsembleManager.js';
@@ -34,6 +36,8 @@ import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import * as path from 'path';
 import * as fs from 'fs/promises';
 import * as os from 'os';
+import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../helpers/createTestStorageFactory.js';
 
 // Mock dependencies
 jest.mock('../../../src/security/securityMonitor.js');
@@ -55,7 +59,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
   const mockPersonaManager = {
     list: jest.fn(() => Promise.resolve([])),
-    findPersonaAsync: jest.fn().mockResolvedValue(undefined),
+    findPersonaAsync: jest.fn(() => Promise.resolve(undefined)),
     save: jest.fn()
   };
 
@@ -104,15 +108,18 @@ describe('Ensemble Conditional Activation Integration', () => {
       metadataService
     );
     portfolioManager = new PortfolioManager(fileOperations, { baseDir: testDir });
-    _ensembleManager = new EnsembleManager(
+    _ensembleManager = new EnsembleManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
       portfolioManager,
       fileLockManager,
-      fileOperations,
+      fileOperationsService: fileOperations,
       validationRegistry,
       serializationService,
       metadataService,
-      fileWatchService
-    );
+      eventDispatcher: new ElementEventDispatcher(),
+      fileWatchService,
+      storageLayerFactory: createTestStorageFactory(fileOperations),
+    });
 
     // Reset mock managers
     mockSkillManager.list.mockResolvedValue([]);
@@ -159,7 +166,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockSkill]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result.success).toBe(true);
       expect(result.activatedElements).toContain('always-skill');
@@ -194,7 +201,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockSkill]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // NOTE: Currently evaluateCondition() always returns true
       // When implemented, this test will verify actual condition evaluation
@@ -229,7 +236,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockSkill]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       // NOTE: Currently all conditional elements activate
       // When condition evaluation is implemented, this element should be skipped
@@ -290,7 +297,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockSkill1, mockSkill2, mockSkill3]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result.success).toBe(true);
       // Always elements should activate
@@ -363,7 +370,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockSkill1, mockSkill2, mockSkill3]);
 
-      await ensemble.activateEnsemble(portfolioManager, managers);
+      await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Verify all activated
       expect(activationOrder).toContain('first');
@@ -416,7 +423,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockSkill1, mockSkill2]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result.success).toBe(true);
       expect(ensemble.getContextValue('ready')).toBe(true);
@@ -505,7 +512,7 @@ describe('Ensemble Conditional Activation Integration', () => {
       // Mock element not found
       mockSkillManager.list.mockResolvedValue([]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result.success).toBe(false);
       expect(result.failedElements).toContain('missing-skill');
@@ -543,7 +550,7 @@ describe('Ensemble Conditional Activation Integration', () => {
       mockSkillManager.list.mockResolvedValue([mockSkill]);
 
       await expect(
-        ensemble.activateEnsemble(portfolioManager, managers)
+        ensemble.runActivation(scheduleWithManagers(managers))
       ).rejects.toThrow(/timeout/i);
     });
 
@@ -585,7 +592,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockFailingSkill, mockWorkingSkill]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result.success).toBe(false);
       expect(result.failedElements).toContain('failing-skill');
@@ -624,7 +631,7 @@ describe('Ensemble Conditional Activation Integration', () => {
       // Condition evaluation IS implemented - invalid conditions should fail-secure
       // The condition references nonexistent.property which will throw ReferenceError
       // Per fail-secure design, evaluation errors result in non-activation
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
       expect(result).toBeDefined();
       expect(result.success).toBe(true); // Ensemble activation completes successfully
       expect(result.activatedElements).not.toContain('test-element'); // But element is skipped due to invalid condition
@@ -680,7 +687,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockDependency, mockDependent]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result.success).toBe(true);
       expect(activationOrder).toEqual(['dependency', 'dependent']);
@@ -726,7 +733,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockOptional, mockMain]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result.success).toBe(true);
       // Both should activate (optional condition currently always true)
@@ -765,7 +772,7 @@ describe('Ensemble Conditional Activation Integration', () => {
       mockSkillManager.list.mockResolvedValue(mockElements);
 
       const startTime = Date.now();
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
       const duration = Date.now() - startTime;
 
       expect(result.success).toBe(true);
@@ -800,10 +807,10 @@ describe('Ensemble Conditional Activation Integration', () => {
       mockSkillManager.list.mockResolvedValue([mockSkill]);
 
       // First activation
-      await ensemble.activateEnsemble(portfolioManager, managers);
+      await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Second activation - instances are cached within ensemble
-      await ensemble.activateEnsemble(portfolioManager, managers);
+      await ensemble.runActivation(scheduleWithManagers(managers));
 
       // Activate should be called twice (once per activation)
       expect(mockSkill.activate).toHaveBeenCalledTimes(2);
@@ -838,7 +845,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockSkill]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result.totalDuration).toBeGreaterThan(40); // At least 50ms
       expect(result.elementResults).toHaveLength(1);
@@ -886,7 +893,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockSkill1, mockSkill2]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result).toMatchObject({
         success: true,
@@ -936,7 +943,7 @@ describe('Ensemble Conditional Activation Integration', () => {
 
       mockSkillManager.list.mockResolvedValue([mockSkill]);
 
-      const result = await ensemble.activateEnsemble(portfolioManager, managers);
+      const result = await ensemble.runActivation(scheduleWithManagers(managers));
 
       expect(result.success).toBe(false);
       expect(result.failedElements).toContain('failing-element');

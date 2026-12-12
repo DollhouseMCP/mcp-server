@@ -12,7 +12,7 @@
  * Zero external dependencies. Works with Node.js >= 20.
  *
  * @since v1.0.0
- * @license AGPL-3.0
+ * @license AGPL-3.0-or-later
  */
 
 // Type exports
@@ -52,7 +52,13 @@ export { VerificationStore } from './VerificationStore.js';
 // Display service
 export {
   showVerificationDialog,
+  showVerificationDialogAsync,
+  showBlockResetDialog,
+  showNativeApprovalDialog,
   isDialogAvailable,
+  type NativeApprovalDialogResult as BlockResetDialogResult,
+  type NativeApprovalDialogResult,
+  type AsyncDialogOptions,
   type DialogOptions,
   type DialogResult,
 } from './DisplayService.js';
