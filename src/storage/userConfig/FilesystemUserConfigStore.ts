@@ -6,8 +6,7 @@
  * via `FileOperationsService.writeFile`; reads tolerate ENOENT (returns
  * default) and malformed JSON (logs and returns default).
  *
- * UserId is validated as a UUID before being interpolated into the
- * filesystem path — defensive against accidental path traversal.
+ * Session identities must be safe, single directory names under users/.
  *
  * @module storage/userConfig/FilesystemUserConfigStore
  */
@@ -15,6 +14,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
+import { validateUserId } from '../../paths/validateUserId.js';
 import type { IFileOperationsService } from '../../services/FileOperationsService.js';
 import { logger } from '../../utils/logger.js';
 import type { IUserConfigStore, UserConfig } from './IUserConfigStore.js';
@@ -36,7 +36,6 @@ export class FilesystemUserConfigStore implements IUserConfigStore {
   }
 
   async load(userId: string): Promise<UserConfig> {
-    assertValidUserId(userId);
     const configPath = this.pathForUser(userId);
     try {
       const raw = await fs.readFile(configPath, 'utf8');
@@ -68,12 +67,11 @@ export class FilesystemUserConfigStore implements IUserConfigStore {
     config: Omit<UserConfig, 'updatedAt'> & { updatedAt?: number },
     options: { readonly expectedUpdatedAt?: number } = {},
   ): Promise<void> {
-    assertValidUserId(userId);
+    const configPath = this.pathForUser(userId);
     if (options.expectedUpdatedAt !== undefined) {
       const current = await this.load(userId);
       if (current.updatedAt !== options.expectedUpdatedAt) throw new UserConfigConflictError();
     }
-    const configPath = this.pathForUser(userId);
     const payload: UserConfig = {
       githubConfig: config.githubConfig,
       syncConfig: config.syncConfig,
@@ -86,26 +84,37 @@ export class FilesystemUserConfigStore implements IUserConfigStore {
       sourcePriorityConfig: config.sourcePriorityConfig,
       userIdentityConfig: config.userIdentityConfig,
       configVersion: config.configVersion,
-      updatedAt: Date.now(),
+      updatedAt: Math.max(Date.now(), (options.expectedUpdatedAt ?? 0) + 1),
     };
 
-    await this.ensureUserDir(userId);
+    await this.ensureUserDir(path.dirname(configPath));
     await this.fileOperations.writeFile(configPath, JSON.stringify(payload, null, 2), {
       source: 'FilesystemUserConfigStore.save',
     });
   }
 
   getUserConfigDirectory(userId: string): string | undefined {
-    return UUID_RE.test(userId) ? path.join(this.rootDir, 'users', userId) : undefined;
+    try {
+      return this.directoryForUser(userId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private directoryForUser(userId: string): string {
+    const usersRoot = path.resolve(this.rootDir, 'users');
+    const directory = path.resolve(usersRoot, validateUserId(userId));
+    if (!directory.startsWith(usersRoot + path.sep)) {
+      throw new Error('Invalid userId: outside the users directory');
+    }
+    return directory;
   }
 
   private pathForUser(userId: string): string {
-    // Already validated as UUID by assertValidUserId — safe to interpolate.
-    return path.join(this.rootDir, 'users', userId, 'config.json');
+    return path.join(this.directoryForUser(userId), 'config.json');
   }
 
-  private async ensureUserDir(userId: string): Promise<void> {
-    const dir = path.dirname(this.pathForUser(userId));
+  private async ensureUserDir(dir: string): Promise<void> {
     try {
       await this.fileOperations.createDirectory(dir);
       await this.fileOperations.chmod(dir, 0o700, {
@@ -156,12 +165,4 @@ function isUserConfig(value: unknown): value is UserConfig {
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
-}
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function assertValidUserId(userId: string): void {
-  if (typeof userId !== 'string' || !UUID_RE.test(userId)) {
-    const got = typeof userId === 'string' ? `"${userId}"` : typeof userId;
-    throw new Error(`IUserConfigStore: userId must be a UUID; got ${got}`);
-  }
 }

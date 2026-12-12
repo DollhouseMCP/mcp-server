@@ -8,6 +8,7 @@
  * @module config/sourcePriority
  */
 
+import type { ConfigManager, SourcePriorityConfigData } from './ConfigManager.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -142,10 +143,17 @@ export const DEFAULT_SOURCE_PRIORITY: SourcePriorityConfig = {
  *   }
  * }
  */
-export function getSourcePriorityConfig(): SourcePriorityConfig {
-  // Note: ConfigManager integration for source priority loading would require async support
-  // For now, we rely on environment variables and defaults
-  // Future enhancement: Add async getSourcePriorityConfigAsync() that can load from ConfigManager
+export function getSourcePriorityConfig(manager?: ConfigManager): SourcePriorityConfig {
+  const stored = manager?.getSetting<SourcePriorityConfigData>('source_priority');
+  if (stored?.order) {
+    const config = {
+      priority: stored.order as ElementSource[],
+      stopOnFirst: stored.stop_on_first ?? DEFAULT_SOURCE_PRIORITY.stopOnFirst,
+      checkAllForUpdates: stored.check_all_for_updates ?? DEFAULT_SOURCE_PRIORITY.checkAllForUpdates,
+      fallbackOnError: stored.fallback_on_error ?? DEFAULT_SOURCE_PRIORITY.fallbackOnError,
+    };
+    if (validateSourcePriority(config).isValid) return config;
+  }
 
   // Environment variable support for testing
   if (process.env.SOURCE_PRIORITY) {
@@ -297,13 +305,24 @@ export function validateSourcePriority(config: SourcePriorityConfig): Validation
  *   await saveSourcePriorityConfig(config);
  * }
  */
-export async function saveSourcePriorityConfig(config: SourcePriorityConfig): Promise<void> {
+export async function saveSourcePriorityConfig(config: SourcePriorityConfig, manager?: ConfigManager): Promise<void> {
   // Validate configuration before saving
   const validation = validateSourcePriority(config);
   if (!validation.isValid) {
     throw new Error(`Invalid source priority configuration: ${validation.errors.join(', ')}`);
   }
 
+  const configManager = manager ?? await standaloneManager();
+  const result = await configManager.updateSetting('source_priority', {
+    order: config.priority,
+    stop_on_first: config.stopOnFirst,
+    check_all_for_updates: config.checkAllForUpdates,
+    fallback_on_error: config.fallbackOnError,
+  } satisfies SourcePriorityConfigData);
+  if (!result.success) throw new Error(result.message);
+}
+
+async function standaloneManager(): Promise<ConfigManager> {
   // Dynamic imports to avoid circular dependency (ESM-compatible)
   const { ConfigManager } = await import('./ConfigManager.js');
   const { FileOperationsService } = await import('../services/FileOperationsService.js');
@@ -312,13 +331,10 @@ export async function saveSourcePriorityConfig(config: SourcePriorityConfig): Pr
 
   const fileLockManager = new FileLockManager();
   const fileOperations = new FileOperationsService(fileLockManager);
-  // Phase 4.5: legacy non-DI consumer uses createStandalone — picks env-driven
-  // backend (filesystem/postgres) without requiring a DI container.
   const configManager = await ConfigManager.createStandalone(fileOperations, os);
   await configManager.initialize();
 
-  // Save to config file using ConfigManager
-  await configManager.updateSetting('source_priority', config);
+  return configManager;
 }
 
 /**

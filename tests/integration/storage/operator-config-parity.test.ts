@@ -105,6 +105,17 @@ function runContractSuite(
       expect(loaded.consoleConfig.port).toBe(2222);
     });
 
+    it('admits exactly one concurrent first write at version zero', async () => {
+      const ports = [41001, 41002];
+      const results = await Promise.allSettled(ports.map(port =>
+        store.save(makeConfig({ consoleConfig: { port } }), { expectedUpdatedAt: 0 }),
+      ));
+      const winner = results.findIndex(result => result.status === 'fulfilled');
+      expect(winner).toBeGreaterThanOrEqual(0);
+      expect(results.find(result => result.status === 'rejected')?.reason).toBeInstanceOf(OperatorConfigConflictError);
+      expect((await store.load()).consoleConfig.port).toBe(ports[winner]);
+    });
+
     it('honours expectedUpdatedAt compare-and-swap preconditions', async () => {
       await store.save(makeConfig({ consoleConfig: { port: 1111 } }));
       const first = await store.load();

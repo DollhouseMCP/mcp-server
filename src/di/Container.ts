@@ -750,6 +750,9 @@ export class DollhouseContainer {
       if (multiUserConsole) {
         logger.debug('[Container] Multi-user web console — skipping per-user startup memory auto-load and activation restore.');
       } else {
+        // preparePortfolio runs outside the session. Warm the stdio user's
+        // cache here before either deferred step reads it synchronously.
+        await this.resolve<ConfigManager>('ConfigManager').initialize();
         await this.deferredMemoryAutoload(timer);
         await this.deferredActivationRestore(timer);
       }

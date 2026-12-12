@@ -14,6 +14,9 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import type { ConfigManager } from '../../src/config/ConfigManager.js';
+import { createStdioSession } from '../../src/context/StdioSession.js';
+import { DEFAULT_USER_CONFIG, type IUserConfigStore } from '../../src/storage/userConfig/IUserConfigStore.js';
 import { DollhouseContainer } from '../../src/di/Container.js';
 import type { IActivationStateStore } from '../../src/state/IActivationStateStore.js';
 import { createIsolatedContainer, type IsolatedContainer } from '../helpers/integration-container.js';
@@ -31,6 +34,27 @@ describe('Container Startup - Behavior (Non-Flaky)', () => {
     jest.restoreAllMocks();
     jest.clearAllMocks();
     await env.dispose();
+  });
+
+  it('loads the stdio user after out-of-session portfolio setup and before both warmups', async () => {
+    const userId = '00000000-0000-0000-0000-000000000123';
+    container.replace('StdioSession', () => ({ ...createStdioSession(), userId }));
+    await container.preparePortfolio();
+    const manager = container.resolve<ConfigManager>('ConfigManager');
+    const users = container.resolve<IUserConfigStore>('UserConfigStore');
+    await users.save(userId, { ...DEFAULT_USER_CONFIG, autoloadConfig: { maxTokenBudget: 1234 } });
+    expect(manager.getConfig().autoLoad.maxTokenBudget).not.toBe(1234);
+
+    const warmups = container as unknown as {
+      deferredMemoryAutoload(): Promise<void>;
+      deferredActivationRestore(): Promise<void>;
+    };
+    const budgets: number[] = [];
+    const readBudget = async () => { budgets.push(manager.getConfig().autoLoad.maxTokenBudget); };
+    jest.spyOn(warmups, 'deferredMemoryAutoload').mockImplementation(readBudget);
+    jest.spyOn(warmups, 'deferredActivationRestore').mockImplementation(readBudget);
+    await container.completeSinkSetup();
+    expect(budgets).toEqual([1234, 1234]);
   });
 
   describe('Parallel Check Behavior', () => {
