@@ -1587,6 +1587,7 @@ describe('credit admission boundaries', () => {
     const ledger = new UsageLedger(admin(), catalog, 10);
     const request = { idempotencyKey: 'k'.repeat(200), kind: 'x'.repeat(100), credits: 1 };
     await calendarGrant(p);
+    await expect(ledger.spend(p, request, new Date(Number.NaN))).rejects.toBeInstanceOf(TypeError);
     await expect(ledger.spend(p, { ...request, idempotencyKey: '' })).rejects.toThrow('Invalid credit request');
     await expect(ledger.spend(p, { ...request, kind: '' })).rejects.toThrow('Invalid credit request');
     await expect(ledger.spend(p, { ...request, kind: 'x'.repeat(101) })).rejects.toThrow('Invalid credit request');

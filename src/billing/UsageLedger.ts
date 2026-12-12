@@ -213,7 +213,7 @@ export class UsageLedger {
     validateText(input.idempotencyKey, 200);
     validateText(input.kind, 100);
     if (!Number.isFinite(now.getTime())) {
-      throw new Error('Invalid billing time');
+      throw new TypeError('Invalid billing time');
     }
     return withSystemContext(this.db, async tx => {
       await lockBillingParent(tx, p);
