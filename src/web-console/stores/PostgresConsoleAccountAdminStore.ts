@@ -606,7 +606,10 @@ export async function unlinkConsoleIdentityWithTx(
   input: IdentityUnlinkInput,
 ): Promise<IdentityMutationResult | null> {
   validateIdentityUnlinkInput(input);
-  // Serialize admin and self-service detaches, including simultaneous removals.
+  // Self-service locks the user before the initiating login. Take that same
+  // lock first, even when the initiating login would sort last here.
+  const [owner] = await tx.select({ id: users.id }).from(users).where(eq(users.id, input.userId)).for('update');
+  if (!owner) return null;
   const linked = await tx.select({ sub: authAccounts.sub }).from(authAccounts)
     .where(eq(authAccounts.userId, input.userId)).orderBy(authAccounts.sub).for('update');
   if (linked.length < 2) return null;
