@@ -23,6 +23,7 @@ import { FrontmatterParser, type FrontmatterData } from './FrontmatterParser.js'
 import { canonicalElementName } from './ElementNameKeys.js';
 import { RelationshipExtractor } from './RelationshipExtractor.js';
 import { AbstractDatabaseStorageLayer } from './AbstractDatabaseStorageLayer.js';
+import { importDateColumns } from './importDates.js';
 import type { ElementWriteMetadata, WriteContentOptions } from './IStorageLayer.js';
 import {
   NOOP_ELEMENT_WRITE_ADMISSION_PROVIDER,
@@ -217,7 +218,7 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
       return this.updateExpectedElementRow(tx, values, options.expectedIdentity, options.expectedStorageRevision, options.saveAttempt);
     }
     if (options?.exclusive) {
-      return this.insertElementRowExclusive(tx, values, options.elementLabel, options.saveAttempt);
+      return this.insertElementRowExclusive(tx, values, options);
     }
     return tx
       .insert(elements)
@@ -248,13 +249,13 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
   private async insertElementRowExclusive(
     tx: DrizzleTx,
     values: ElementWriteValues,
-    elementLabel?: string,
-    saveAttempt?: WriteContentOptions['saveAttempt'],
+    options: WriteContentOptions,
   ): Promise<ElementIdRow[]> {
+    const { elementLabel, saveAttempt } = options;
     // Atomic create-or-fail — mirrors file-mode createFileExclusive semantics.
     // Unique index on (user_id, element_type, name) raises 23505 on duplicate.
     try {
-      return await tx.insert(elements).values(values).returning({ id: elements.id });
+      return await tx.insert(elements).values({ ...values, ...importDateColumns(options.importDates) }).returning({ id: elements.id });
     } catch (error) {
       if (isUniqueViolation(error)) {
         if (saveAttempt) saveAttempt.refusedBeforeWrite = true;

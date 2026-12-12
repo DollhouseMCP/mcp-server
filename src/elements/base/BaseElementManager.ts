@@ -112,7 +112,7 @@ export interface ElementUpdateTarget<T extends IElement> {
 }
 
 export type ElementDefinitionWrite<T extends IElement> =
-  | { readonly kind: 'create'; readonly path?: string }
+  | { readonly kind: 'create'; readonly path?: string; readonly importDates?: ElementSaveOptions['importDates'] }
   | { readonly kind: 'replace'; readonly target: ElementUpdateTarget<T> };
 
 export interface BaseElementManagerOptions {
@@ -809,7 +809,9 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   private async writeGuardedDefinition<R>(element: T, write: ElementDefinitionWrite<T>,
     publish: (filePath: string, options?: ElementSaveOptions) => Promise<R>): Promise<R> {
     if (write.kind === 'create') {
-      return this.withNewElementClaim(element, () => publish(write.path ?? this.getElementFilename(element.metadata.name), { exclusive: true }));
+      return this.withNewElementClaim(element, () => publish(write.path ?? this.getElementFilename(element.metadata.name), {
+        exclusive: true, importDates: write.importDates,
+      }));
     }
     const { target } = write;
     assertDefinitionIdentity(target.observed.name, element.metadata.name);

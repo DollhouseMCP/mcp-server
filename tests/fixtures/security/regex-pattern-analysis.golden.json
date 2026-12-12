@@ -1,5 +1,5 @@
 {
-  "header": {"revision":"094b1823","methodSha256":"957d288522d507dc1f3f04b9bcfdd6b7bce23272ec3f26202532f474f3b1977b","seed":24301,"node":"v22.18.0","generationCommand":"node scripts/testing/generate-regex-classification-golden.mjs tests/fixtures/security/regex-pattern-analysis.golden.json","inputs":["tests/fixtures/security/regex-source-corpus.json","tests/helpers/generatedRegexPatterns.ts"],"sourceCases":1277,"testCases":485,"generatedCases":5000,"constructedCases":256},
+  "header": {"revision":"094b1823","methodSha256":"957d288522d507dc1f3f04b9bcfdd6b7bce23272ec3f26202532f474f3b1977b","seed":24301,"node":"v25.1.0","generationCommand":"node scripts/testing/generate-regex-classification-golden.mjs tests/fixtures/security/regex-pattern-analysis.golden.json","inputs":["tests/fixtures/security/regex-source-corpus.json","tests/helpers/generatedRegexPatterns.ts"],"sourceCases":1286,"testCases":485,"generatedCases":5000,"constructedCases":256},
   "entries": [
     {"group":"source","source":"\\/$","flags":"","expected":{"value":{"safe":true,"risks":[],"complexity":"low","maxSafeLength":500000}}},
     {"group":"source","source":"\\/$","flags":"","expected":{"value":{"safe":true,"risks":[],"complexity":"low","maxSafeLength":500000}}},
@@ -1763,6 +1763,15 @@
     {"group":"test","source":"no tool prefix","flags":"","expected":{"value":{"safe":true,"risks":[],"complexity":"low","maxSafeLength":500000}}},
     {"group":"test","source":"regex syntax","flags":"","expected":{"value":{"safe":true,"risks":[],"complexity":"low","maxSafeLength":500000}}},
     {"group":"test","source":"matches everything","flags":"","expected":{"value":{"safe":true,"risks":[],"complexity":"low","maxSafeLength":500000}}},
+    {"group":"source","source":"\\b(?:curl|wget)[ \\t]+(?:[-$\"'/]|localhost\\b|[\\w-]{1,253}(?:\\.[\\w-]|[:/|])|\\S{1,253}[ \\t]*\\|)","flags":"gi","expected":{"value":{"safe":false,"risks":["Multiple quantifiers detected"],"complexity":"high","maxSafeLength":1000}}},
+    {"group":"source","source":"\\beval\\s*\\(","flags":"gi","expected":{"value":{"safe":true,"risks":[],"complexity":"medium","maxSafeLength":500000}}},
+    {"group":"source","source":"\\b(?:shell_)?exec\\s*\\(","flags":"gi","expected":{"value":{"safe":true,"risks":[],"complexity":"medium","maxSafeLength":500000}}},
+    {"group":"source","source":"\\bGITHUB_TOKEN[\"']?[ \\t]*[:=][ \\t]*[\"']?(?!REDACTED\\b|process\\.env\\.|example\\b)[\\w.+/~=-]{8,}","flags":"gi","expected":{"value":{"safe":false,"risks":["Unbounded lookahead/lookbehind","Multiple quantifiers detected"],"complexity":"high","maxSafeLength":1000}}},
+    {"group":"source","source":"(?:=[ \\t]{0,32}[\"']?|<|\\]\\()\\s*javascript\\s*:","flags":"gi","expected":{"value":{"safe":false,"risks":["Multiple quantifiers detected"],"complexity":"high","maxSafeLength":1000}}},
+    {"group":"source","source":"\\bjavascript[ \\t]*:[^\\s*]","flags":"gi","expected":{"value":{"safe":true,"risks":[],"complexity":"medium","maxSafeLength":500000}}},
+    {"group":"source","source":"\\bjavascript[ \\t]*:[ \\t]+(?:[\\w$.]{1,160}[ \\t]*\\(|[%(+![\"'\\x60]|(?:void|throw|location|document|window)\\b)","flags":"gi","expected":{"value":{"safe":false,"risks":["Multiple quantifiers detected"],"complexity":"high","maxSafeLength":1000}}},
+    {"group":"source","source":"\\beval\\s*\\(","flags":"","expected":{"value":{"safe":true,"risks":[],"complexity":"medium","maxSafeLength":500000}}},
+    {"group":"source","source":"\\b(?:shell_)?exec\\s*\\(","flags":"","expected":{"value":{"safe":true,"risks":[],"complexity":"medium","maxSafeLength":500000}}},
     {"group":"generated","source":"^[a-z]$","flags":"","expected":{"value":{"safe":true,"risks":[],"complexity":"low","maxSafeLength":500000}}},
     {"group":"generated","source":"(?:(\\w))","flags":"","expected":{"value":{"safe":true,"risks":[],"complexity":"medium","maxSafeLength":500000}}},
     {"group":"generated","source":"(?:(?<=(?:[a-z]))b)+","flags":"","expected":{"value":{"safe":false,"risks":["Unbounded lookahead/lookbehind","Multiple quantifiers detected"],"complexity":"high","maxSafeLength":1000}}},

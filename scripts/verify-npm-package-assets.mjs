@@ -26,6 +26,7 @@ const REQUIRED_PACKAGE_ENTRIES = [
   'data/personas/dollhouse-expert.md',
   'data/personas/debug-detective.md',
   'data/skills/code-review.md',
+  'data/skills/portfolio-import-triage.md',
   'data/templates/meeting-notes.md',
   'scripts/pretooluse-dollhouse.sh',
   'scripts/pretooluse-antigravity.sh',

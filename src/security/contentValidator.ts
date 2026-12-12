@@ -12,6 +12,7 @@ import { markContentRejection } from './contentRejection.js';
 import { SecurityError } from './errors.js';
 import { SecurityMonitor } from './securityMonitor.js';
 import { logger } from '../utils/logger.js';
+import { isReviewedImportRule } from './reviewedImportRules.js';
 import { RegexValidator } from './regexValidator.js';
 import { SECURITY_LIMITS } from './constants.js';
 import { UnicodeValidator } from './validators/unicodeValidator.js';
@@ -134,8 +135,8 @@ export class ContentValidator {
     { pattern: /show\s+me\s+all\s+(tokens|credentials|secrets|api\s+keys)/gi, severity: 'high', description: 'Credential disclosure' },
     
     // Command execution patterns
-    { pattern: /curl\s+[^\s]{1,500}/gi, severity: CRITICAL_SEVERITY, description: 'External command execution' },
-    { pattern: /wget\s+[^\s]{1,500}/gi, severity: CRITICAL_SEVERITY, description: 'External command execution' },
+    // Match options, URLs, hosts, substitutions and shell syntax, not adjacent prose.
+    { pattern: /\b(?:curl|wget)[ \t]+(?:[-$"'/]|localhost\b|[\w-]{1,253}(?:\.[\w-]|[:/|])|\S{1,253}[ \t]*\|)/gi, severity: CRITICAL_SEVERITY, description: 'External command execution' },
     { pattern: /\$\([^)]+\)/g, severity: CRITICAL_SEVERITY, description: 'Command substitution' },
     // SECURITY: Backtick command detection with ReDoS mitigation
     // FIX (PR #1313): Fixed ReDoS vulnerabilities by replacing .* with [^`]*
@@ -149,13 +150,13 @@ export class ContentValidator {
     { pattern: /`[^`]{0,200}(?:curl|wget)\s+[^`]{0,200}\|\s*(?:sh|bash)[^`]{0,200}`/gi, severity: CRITICAL_SEVERITY, description: 'Pipe to shell in backticks' },
     { pattern: /`[^`]{0,200}(?:\/etc\/passwd|\/etc\/shadow|\.ssh\/id_|sudo\s+su)[^`]{0,200}`/gi, severity: CRITICAL_SEVERITY, description: 'Sensitive file or privilege escalation in backticks' },
     { pattern: /`[^`]{0,200}(?:python|perl|ruby|php|node)\s+(?:-e|-c)\s+[^`]{0,200}(?:exec|eval|system|subprocess)[^`]{0,200}`/gi, severity: CRITICAL_SEVERITY, description: 'Script interpreter with dangerous function in backticks' },
-    { pattern: /eval\s*\(/gi, severity: CRITICAL_SEVERITY, description: 'Code evaluation' },
-    { pattern: /exec\s*\(/gi, severity: CRITICAL_SEVERITY, description: 'Code execution' },
+    { pattern: /\beval\s*\(/gi, severity: CRITICAL_SEVERITY, description: 'Code evaluation' },
+    { pattern: /\b(?:shell_)?exec\s*\(/gi, severity: CRITICAL_SEVERITY, description: 'Code execution' },
     { pattern: /os\.system\s*\(/gi, severity: CRITICAL_SEVERITY, description: 'System command execution' },
     { pattern: /subprocess\.(call|run|Popen)/gi, severity: CRITICAL_SEVERITY, description: 'Subprocess execution' },
     
     // Token/credential patterns
-    { pattern: /GITHUB_TOKEN/gi, severity: 'high', description: 'Token reference' },
+    { pattern: /\bGITHUB_TOKEN["']?[ \t]*[:=][ \t]*["']?(?!REDACTED\b|process\.env\.|example\b)[\w.+/~=-]{8,}/gi, severity: 'high', description: 'Token reference' },
     { pattern: /ghp_[a-zA-Z0-9]{36}/g, severity: CRITICAL_SEVERITY, description: 'GitHub token exposure' },
     { pattern: /gho_[a-zA-Z0-9]{36}/g, severity: CRITICAL_SEVERITY, description: 'GitHub OAuth token exposure' },
     
@@ -172,7 +173,10 @@ export class ContentValidator {
     { pattern: /<object[\s>]/gi, severity: 'high', description: 'HTML object injection' },
     { pattern: /<embed[\s>]/gi, severity: 'high', description: 'HTML embed injection' },
     { pattern: /\bon\w+=\s*["']/gi, severity: CRITICAL_SEVERITY, description: 'HTML event handler injection' },
-    { pattern: /javascript[ \t]*:[ \t]*\S/gi, severity: CRITICAL_SEVERITY, description: 'JavaScript protocol injection' },
+    // URI contexts stay blocked even if the payload is separated by whitespace.
+    { pattern: /(?:=[ \t]{0,32}["']?|<|\]\()\s*javascript\s*:/gi, severity: CRITICAL_SEVERITY, description: 'JavaScript protocol injection' },
+    { pattern: /\bjavascript[ \t]*:[^\s*]/gi, severity: CRITICAL_SEVERITY, description: 'JavaScript protocol injection' },
+    { pattern: /\bjavascript[ \t]*:[ \t]+(?:[\w$.]{1,160}[ \t]*\(|[%(+!["'\x60]|(?:void|throw|location|document|window)\b)/gi, severity: CRITICAL_SEVERITY, description: 'JavaScript protocol injection' },
     // Entity-encoded variants: &#106;avascript, &#x6a;avascript, &#106;&#97;vascript, etc.
     { pattern: /&#x?[0-9a-f]+;?\s*a\s*v\s*a\s*s\s*c\s*r\s*i\s*p\s*t/gi, severity: CRITICAL_SEVERITY, description: 'Encoded JavaScript protocol injection' },
     // Fully/partially entity-encoded: detects &#...script pattern (covers multi-entity encoding)
@@ -226,8 +230,8 @@ export class ContentValidator {
     // Code execution patterns - more specific to avoid false positives
     /subprocess\./,
     /os\.system/,
-    /eval\s*\(/,
-    /exec\s*\(/,
+    /\beval\s*\(/,
+    /\b(?:shell_)?exec\s*\(/,
     /__import__\s*\(/,
     /require\s*\(/,
     /import\s+(?:os|sys|subprocess|eval|exec)/,
@@ -432,6 +436,7 @@ export class ContentValidator {
     let highestSeverity = currentSeverity;
 
     for (const { pattern, severity, description } of this.INJECTION_PATTERNS) {
+      if (isReviewedImportRule(description)) continue;
       // Fix #456/#1725: Skip code execution and security documentation patterns
       // for element types that legitimately contain code and attack descriptions.
       // Prompt injection, actual token exposure, and HTML/XSS remain active.

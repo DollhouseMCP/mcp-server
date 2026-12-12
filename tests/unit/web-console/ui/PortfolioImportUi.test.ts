@@ -310,7 +310,7 @@ describe('PortfolioImportUi', () => {
     expect(dialog().textContent).not.toContain(UNTRUSTED);
   });
 
-  it('maps rejected chunk indexes to local paths and caps the combined text-only issue list', async () => {
+  it('includes every rejected chunk index in the sortable text-only diagnostics list', async () => {
     const { importCalls } = routeFixture(true, body => {
       if (!body.items) return Response.json(importReport(1));
       const report = importReport(body.items.length);
@@ -344,12 +344,8 @@ describe('PortfolioImportUi', () => {
     previewButton().click();
     await settle();
 
-    const rows = dialog().querySelectorAll('[aria-label="Local files with import issues"] li');
-    expect(rows).toHaveLength(2);
-    expect(rows[0].textContent).toContain('blocked by security scan');
-    expect(rows[1].textContent).toContain('missing content');
     const diagnostics = dialog().querySelector('.portfolio-import-diagnostics')!;
-    expect(diagnostics.querySelectorAll('.portfolio-import-row-toggle[aria-expanded="false"]')).toHaveLength(21);
+    expect(diagnostics.querySelectorAll('.portfolio-import-row-toggle[aria-expanded="false"]')).toHaveLength(23);
     const titleRow = [...diagnostics.querySelectorAll('li')].find(item => item.textContent?.includes('personas/unreadable.md'))!;
     expect(titleRow.textContent).toContain('Needs title');
     const toggle = titleRow.querySelector<HTMLButtonElement>('.portfolio-import-row-toggle')!;
@@ -370,10 +366,13 @@ describe('PortfolioImportUi', () => {
     selectFolder([...sendable, unreadable, oversized[0]]);
     previewButton().click();
     await settle();
-    const details = [...dialog().querySelectorAll('.portfolio-import-issue-paths li')].map(row => row.textContent);
-    expect(details).toContain('skills/missing.md — missing content');
-    expect(details).toContain(`skills/${payload}.md — blocked by security scan`);
-    expect(setText).toHaveBeenCalledWith(`skills/${payload}.md — blocked by security scan`);
+    const details = [...dialog().querySelectorAll('.portfolio-import-diagnostics > li')].map(row => row.textContent);
+    expect(details).toEqual(expect.arrayContaining([
+      expect.stringMatching(/skills\/missing\.md.*missing content/u),
+      expect.stringContaining(payload),
+      expect.stringContaining('blocked by security scan'),
+    ]));
+    expect(setText).toHaveBeenCalledWith('skills/' + payload + '.md');
     expect(dialog().querySelector('img, [style], [onclick], [onerror]')).toBeNull();
     commit().click();
     await settle();

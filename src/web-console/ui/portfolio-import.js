@@ -15,7 +15,6 @@ const POLICIES = {
   overwrite: ['Overwrite existing', 'Replace matching elements in your hosted portfolio.'],
   rename: ['Keep both', 'Import matching elements as copies with new names.'],
 };
-const ISSUE_PATH_LIMIT = 20;
 const CHOOSE_SOURCE = 'Choose a source to preview your import.';
 
 function element(doc, tag, text = '') {
@@ -129,25 +128,10 @@ function addBreakdown(section, byType) {
   if (list.childElementCount) section.append(list);
 }
 
-function addIssuePaths(section, issues) {
-  const files = issues.filter(issue => issue.path);
-  if (!files.length) return;
-  const doc = section.ownerDocument;
-  const list = element(doc, 'ul');
-  list.className = 'portfolio-import-issue-paths';
-  list.setAttribute('aria-label', 'Local files with import issues');
-  for (const { path, label } of files.slice(0, ISSUE_PATH_LIMIT)) {
-    list.append(element(doc, 'li', `${path} — ${label}`));
-  }
-  const remaining = files.length - ISSUE_PATH_LIMIT;
-  if (remaining > 0) list.append(element(doc, 'li', `and ${remaining.toLocaleString()} more`));
-  section.append(list);
-}
-
 function readyFindings(summary, plan, rechecked) {
   return Array.from(summary.readyDefinitions, definition => ({
     path: plan.paths.get(definition) ?? maskCredentialText(definition.display_name ?? definition.name ?? 'Element'),
-    outcome: 'ready',
+    definition, outcome: 'ready',
     diagnostics: [],
     rechecked: rechecked.has(plan.originals.get(definition)),
   }));
@@ -180,8 +164,6 @@ function renderIssues(section, summary, plan, preview, report) {
   }
   for (const note of importIssueMessages(summary)) report.append(element(doc, 'p', note));
   if (summary.totals.invalid) report.append(element(doc, 'p', validationIssueText(summary)));
-  const detailedPaths = new Set(summary.findings.map(finding => finding.path));
-  addIssuePaths(section, summary.issues.filter(issue => !detailedPaths.has(issue.path)));
 }
 
 function readyCount(totals) {
@@ -217,7 +199,7 @@ function folderRelativePath(file) {
 function* folderEntries(files) {
   for (const file of files) {
     const path = folderRelativePath(file);
-    yield { path, displayPath: path, size: file.size, text: () => file.text() };
+    yield { path, displayPath: path, lastModified: file.lastModified, size: file.size, text: () => file.text() };
   }
 }
 

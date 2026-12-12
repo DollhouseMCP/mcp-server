@@ -4,6 +4,7 @@ import {
   chunkPortfolio, classifyPortfolioFile, importRequest, IMPORT_CHUNK_BYTES, IMPORT_FILE_BYTES,
   parsePortfolioBundle, readPortfolioFolder,
 } from '../../../../src/web-console/ui/portfolio-import-source.js';
+import { compareFindings, triageBundle, triagePrompt } from '../../../../src/web-console/ui/portfolio-import-triage.js';
 import { redactCredentialSource } from '../../../../src/web-console/ui/portfolio-import-secrets.js';
 import { parsePortfolioImport } from '../../../../src/web-console/modules/portfolio/PortfolioImportRequest.js';
 import { exportBundle } from '../../../helpers/web-console/portfolioImportClient.js';
@@ -18,6 +19,56 @@ function countNodes(value: unknown): number {
 }
 
 describe('portfolio import sources', () => {
+  it('sorts by date, category, type and name with a deterministic fallback for missing dates', () => {
+    const a = { definition: { name: 'Zulu', type: 'agents', source_modified_at: '2025-03-02' }, diagnostics: [{ category: 'A' }] };
+    const b = { definition: { name: 'Alpha', type: 'skills', updated_at: '2026-05-01' }, diagnostics: [{ category: 'C' }] };
+    const c = { type: 'memories', path: 'memories/middle.yaml', diagnostics: [{ category: 'B' }] };
+    const sorted = (sort: string) => [a, b, c].sort((left, right) => compareFindings(left, right, sort));
+    expect(sorted('date')).toEqual([b, a, c]);
+    expect(sorted('name')).toEqual([b, c, a]);
+    expect(sorted('type')).toEqual([a, c, b]);
+    expect(sorted('category')).toEqual([a, c, b]);
+  });
+
+  it('prefers frontmatter dates, keeps nested legacy entries and falls back to file modification time', async () => {
+    const lastModified = Date.parse('2025-03-01T00:00:00.000Z');
+    const source = await readPortfolioFolder([
+      { ...local('skills/guide.md', '---\ncreated: 2025-02-04\nmodified: 2026-07-11\n---\nText'), lastModified },
+      { ...local('skills/note.md', '---\nupdated: invalid\n---\nText'), lastModified },
+      local('memories/note.yaml', 'metadata:\n  updated: 2026-06-03\ndata:\n  entries:\n    - content: Original\n      date: 2025-03-01\n      tags: [2025, true]'),
+    ], yaml);
+    expect(source.items).toMatchObject([
+      { source_created_at: '2025-02-04T00:00:00.000Z', source_modified_at: '2026-07-11T00:00:00.000Z' },
+      { source_created_at: '2025-03-01T00:00:00.000Z', source_modified_at: '2025-03-01T00:00:00.000Z' },
+      { source_modified_at: '2026-06-03T00:00:00.000Z' },
+    ]);
+    expect(JSON.parse(source.items[2].content).entries).toMatchObject([
+      { content: 'Original', timestamp: '2025-03-01T00:00:00.000Z', tags: ['2025', 'true'] },
+    ]);
+  });
+
+  it('exports only flagged paths and masked diagnostics without credentials, PEM bodies, source or tokens', async () => {
+    const secret = 'ghp_' + 'a1B2'.repeat(9);
+    const pem = ['-----BEGIN PRIVATE KEY-----', 'OpaqueKeyMaterial', '-----END PRIVATE KEY-----'].join('\n');
+    const source = await readPortfolioFolder([
+      local('skills/' + secret + '.md', '---\nname: Local\n---\n' + secret),
+      local('memories/private.yaml', pem),
+      local('skills/assignment.md', 'SERVICE_SECRET=' + 'AbC234'.repeat(6)),
+    ], yaml);
+    const warning = { path: 'skills/guide.md', definition: { type: 'skills', content: 'curl example.test private prose' },
+      acknowledgment: 'sensitive-proof', diagnostics: [{ ruleId: 'command_reference', fieldPath: 'content',
+        category: 'Content policy', line: 7, endLine: 8, detail: 'Check the command.', excerpt: secret }] };
+    const bundle = triageBundle([...source.issues, warning, { ...warning, outcome: 'quarantined' }, { ...warning, outcome: 'ready' }]);
+    expect(bundle).toMatchObject({ schema_version: 1, summary: { total: 4, needs_review: 1, blocked: 3 } });
+    expect(bundle.items[3]).toMatchObject({ path: warning.path, status: 'needs_review',
+      diagnostics: [{ ruleId: 'command_reference', line: 7, endLine: 8, excerpt: '[redacted]' }] });
+    const prompt = triagePrompt(bundle);
+    expect(prompt).toContain('portfolio-import-triage.json');
+    for (const value of [secret, 'OpaqueKeyMaterial', 'PRIVATE KEY', 'AbC234', 'private prose', 'sensitive-proof']) {
+      expect(JSON.stringify(bundle) + prompt).not.toContain(value);
+    }
+  });
+
   it('classifies all six types and preserves Markdown, structured YAML, and JSON definitions', async () => {
     const result = await readPortfolioFolder([
       local('personas/friendly.md', '---\r\nname: Friendly\r\n---\r\nHello.\r\n'),
