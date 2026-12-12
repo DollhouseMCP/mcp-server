@@ -360,16 +360,20 @@ describe('Template', () => {
         ['<a href="java{{note}}">Open</a>', 'script:alert(1)'],
         ['<img alt={{note}} src=x>', 'x onerror=alert(1)'],
         ['<img {{note}} src=x>', 'onerror=alert(1)'],
-        ['<button onclick="{{note}}">Open</button>', 'alert(1)']
-      ])('rejects unsafe HTML attribute substitutions in %s', async (content, note) => {
+        ['<button onclick="{{note}}">Open</button>', 'alert(1)'],
+        ['<script type="text/javascript">{{note}}</script>', 'alert(1)'],
+        ['<style media="screen">{{note}}</style>', 'body { display: none }'],
+        ['<script src="{{note}}"></script>', 'https://example.com/code.js'],
+        ['<{{note}}>text</div>', 'script']
+      ])('rejects unsafe HTML substitutions in %s', async (content, note) => {
         const template = new Template({ name: 'Attributes', variables, output_format: 'html' }, content, metadataService);
-        await expect(template.render({ note })).rejects.toThrow('Unsafe HTML attribute substitution');
+        await expect(template.render({ note })).rejects.toThrow('Unsafe HTML substitution context');
       });
 
       it('checks section attributes and preserves safe links and quoted prose', async () => {
         const template = new Template({ name: 'Page', variables },
           '<template><a href="{{note}}" title="{{data.title}}">Open</a></template>', metadataService);
-        await expect(template.render({ note: 'java\tscript:alert(1)' })).rejects.toThrow('Unsafe HTML attribute substitution');
+        await expect(template.render({ note: 'java\tscript:alert(1)' })).rejects.toThrow('Unsafe HTML substitution context');
         const result = await template.render({ note: 'https://example.com/?a=1&b=2', data: { title: 'A "quote"' } });
         expect(result).toBe('<a href="https://example.com/?a=1&amp;b=2" title="A &quot;quote&quot;">Open</a>');
       });

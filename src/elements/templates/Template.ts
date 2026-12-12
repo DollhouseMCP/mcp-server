@@ -56,25 +56,48 @@ function isQuotedAttribute(source: string, location: ElementLocation | null | un
   return value.startsWith('"') || value.startsWith("'");
 }
 
+function rejectUnsafeHtmlContext(): never {
+  throw ErrorHandler.createError('Unsafe HTML substitution context', ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_INPUT);
+}
+
+function validateHtmlElement(
+  element: Element,
+  source: string,
+  location: ElementLocation | undefined,
+  values: ReadonlyMap<string, string>,
+  policy: ReturnType<typeof DOMPurify>
+): void {
+  // Attributed script/style tags are ordinary markup to parseSections().
+  // HTML entity escaping is not JavaScript or CSS encoding.
+  const executable = element.localName === 'script' || element.localName === 'style';
+  if (executable && element.textContent?.search(VARIABLE_PATTERN) !== -1) rejectUnsafeHtmlContext();
+
+  for (const { name, value } of element.attributes) {
+    if (name.includes('{{')) rejectUnsafeHtmlContext();
+    if (!value.includes('{{')) continue;
+    if (executable || !isQuotedAttribute(source, location, name)) rejectUnsafeHtmlContext();
+    const complete = value.replaceAll(VARIABLE_PATTERN, (_, key: string) => values.get(key) ?? '');
+    if (!policy.isValidAttribute(element.localName, name, complete)) rejectUnsafeHtmlContext();
+  }
+}
+
 /**
  * Parse only the size-bounded author source, without executing scripts. Text
  * escaping cannot protect unquoted attributes or block an executable URL.
  * Check the complete decoded value, including literal prefixes and other tokens.
  */
-function validateHtmlAttributes(source: string, values: ReadonlyMap<string, string>): void {
+function validateHtmlContext(source: string, values: ReadonlyMap<string, string>): void {
   if (!source.includes('<') || values.size === 0) return;
+  if (/<\/?[\w:-]*\{\{/.test(source)) rejectUnsafeHtmlContext();
   const dom = new JSDOM(source, { includeNodeLocations: true });
   try {
     const policy = DOMPurify(dom.window);
-    for (const element of dom.window.document.querySelectorAll('*')) {
-      for (const { name, value } of element.attributes) {
-        if (!name.includes('{{') && !value.includes('{{')) continue;
+    const roots: ParentNode[] = [dom.window.document];
+    for (const root of roots) {
+      for (const element of root.querySelectorAll('*')) {
+        if (element instanceof dom.window.HTMLTemplateElement) roots.push(element.content);
         const location = dom.nodeLocation(element) as ElementLocation | undefined;
-        const complete = value.replaceAll(VARIABLE_PATTERN, (_, key: string) => values.get(key) ?? '');
-        if (name.includes('{{') || !isQuotedAttribute(source, location, name) ||
-            !policy.isValidAttribute(element.localName, name, complete)) {
-          throw ErrorHandler.createError('Unsafe HTML attribute substitution', ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_INPUT);
-        }
+        validateHtmlElement(element, source, location, values, policy);
       }
     }
   } finally {
@@ -559,7 +582,7 @@ export class Template extends BaseElement implements IElement {
     }
     rendered += compiled.content.slice(offset);
     if (html) {
-      validateHtmlAttributes(compiled.content, attributeValues);
+      validateHtmlContext(compiled.content, attributeValues);
       return rendered;
     }
     return format === 'markdown' ? escapeMarkdownMarkup(rendered, substitutions) : rendered;
