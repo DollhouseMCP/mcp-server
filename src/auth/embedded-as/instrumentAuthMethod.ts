@@ -32,6 +32,7 @@ export function instrumentAuthMethod(
 
   return {
     id: method.id,
+    modeFingerprint: method.modeFingerprint,
     displayName: method.displayName,
     beginInteraction: (ctx) =>
       monitor.timeAuthOp(OP_BEGIN, () => method.beginInteraction(ctx), method.id),

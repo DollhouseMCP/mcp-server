@@ -142,6 +142,8 @@ export interface ContributeRoutesDeps {
 
 export interface IAuthMethod {
   readonly id: AuthMethodId;
+  /** Public provider settings whose changes must invalidate existing grants. */
+  readonly modeFingerprint?: string;
   /** Human-readable name for chooser UI / consent screen ("Sign in with GitHub"). */
   readonly displayName: string;
 

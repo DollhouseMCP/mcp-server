@@ -45,10 +45,14 @@ function validAuthorizationCode(code: unknown): code is string {
 export class OidcSocialMethod implements IAuthMethod {
   readonly id: OidcSocialProvider['id'];
   readonly displayName: string;
+  readonly modeFingerprint?: string;
   private readonly client: OidcSocialClient;
 
-  constructor(private readonly upstream: OidcSocialProvider, private readonly options: OidcSocialOptions) {
+  constructor(upstream: OidcSocialProvider, private readonly options: OidcSocialOptions) {
     this.id = upstream.id;
+    if (upstream.id === 'microsoft') {
+      this.modeFingerprint = `${this.id}:${upstream.tenant}:${options.clientId}`;
+    }
     this.displayName = upstream.displayName;
     this.client = new OidcSocialClient(upstream, options);
   }
@@ -117,17 +121,17 @@ export class OidcSocialMethod implements IAuthMethod {
     if (!await storage.genericConsume(STATE_MODEL, key)) return this.fail(req, res);
     await storage.genericDestroy(STATE_MODEL, key);
     if (error !== undefined || !validAuthorizationCode(code)) return this.fail(req, res);
-    if (iss !== undefined && (typeof iss !== 'string' || !this.upstream.issuers.includes(iss))) return this.fail(req, res);
+    if (iss !== undefined && typeof iss !== 'string') return this.fail(req, res);
 
     req.url = `/interaction/${flow.interactionId}`;
     const details = await provider.interactionDetails(req, res).catch(() => null);
     if (details?.uid !== flow.interactionId) return this.fail(req, res);
-    const profile = await this.client.exchange(code, flow.verifier, flow.nonce);
+    const profile = await this.client.exchange(code, flow.verifier, flow.nonce, iss);
     if (!profile) return this.fail(req, res);
     const intent = isSelfSignupActive(this.options.selfSignupEnabled)
       ? await verifySignupIntentForInteraction(req.headers.cookie, details.uid, this.id, storage)
       : null;
-    const result = await provisionSocialAccount(this.options, { provider: this.id, ...profile }, intent?.intentHash);
+    const result = await provisionSocialAccount(this.options, profile, intent?.intentHash);
     if (!result.allowed) {
       res.status(403).type('html').send(renderAllowlistDeniedPage());
       return;

@@ -1701,6 +1701,8 @@ function providerDisplayName(provider: string): string {
       return 'GitHub';
     case 'google':
       return 'Google';
+    case 'microsoft':
+      return 'Microsoft';
     case 'magic-link':
       return 'Email magic link';
     case 'local-password':

@@ -13,7 +13,7 @@
  *      providers, local is the no-OAuth dev shortcut.
  *   2. Inner: a list of IAuthMethod implementations the embedded AS
  *      exposes — any combination of trivial-consent, local-account,
- *      magic-link, github, google.
+ *      magic-link, github, google, microsoft.
  *
  * Provider selection:
  *   DOLLHOUSE_AUTH_PROVIDER=local     → LocalDevAuthProvider (dev-only JWT issuer)
@@ -23,6 +23,7 @@
  * @module auth/AuthProviderFactory
  */
 
+import type { Env } from '../config/env.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
 import { isSignupProvider, type SignupActivation } from './embedded-as/signupIntentStore.js';
 import * as path from 'node:path';
@@ -326,7 +327,7 @@ function assertTrivialConsentSafe(
     throw new Error(
       `trivial-consent auth method refuses to start with non-loopback bind ` +
       `'${bindHost}'. Set DOLLHOUSE_AUTH_METHODS to a real method ` +
-      `(github, google, local-password, magic-link) or bind to localhost / 127.0.0.0/8 / ::1.`,
+      `(github, google, microsoft, local-password, magic-link) or bind to localhost / 127.0.0.0/8 / ::1.`,
     );
   }
   if (!publicBaseUrl) return;
@@ -453,6 +454,35 @@ interface BuildAuthMethodCtx {
   config: AuthConfig;
 }
 
+async function buildOidcSocialMethod(
+  id: 'google' | 'microsoft',
+  { baseUrl, storage, config }: BuildAuthMethodCtx,
+  env: Env,
+): Promise<IAuthMethod> {
+  const { GOOGLE_OIDC } = await import('./embedded-as/methods/googleOidc.js');
+  const { microsoftOidc } = await import('./embedded-as/methods/microsoftOidc.js');
+  const [upstream, clientId, clientSecret] = id === 'google'
+    ? [GOOGLE_OIDC, env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID, env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET] as const
+    : [microsoftOidc(env.DOLLHOUSE_AUTH_MICROSOFT_TENANT),
+      env.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID, env.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET] as const;
+  if (!clientId || !clientSecret) {
+    const prefix = `DOLLHOUSE_AUTH_${id.toUpperCase()}`;
+    throw new Error(
+      `${upstream.displayName} sign-in requires ${prefix}_CLIENT_ID and ${prefix}_CLIENT_SECRET. ` +
+      `Set both or remove "${id}" from DOLLHOUSE_AUTH_METHODS.`,
+    );
+  }
+  if (!config.rateLimitStore) throw new Error(`${upstream.displayName} sign-in requires AuthConfig.rateLimitStore.`);
+  const { OidcSocialMethod } = await import('./embedded-as/methods/OidcSocialMethod.js');
+  return new OidcSocialMethod(upstream, {
+    clientId, clientSecret, baseUrl, storage,
+    rateLimitStore: config.rateLimitStore,
+    allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
+    signInAllowlistAuthority: config.signInAllowlistAuthority,
+    selfSignupEnabled: config.selfSignupEnabled,
+  });
+}
+
 /**
  * Per-method constructor dispatch. Replaces the prior monolithic
  * if/else chain so multi-method deployments build each method in turn
@@ -467,26 +497,9 @@ async function buildAuthMethod(
   const { env } = await import('../config/env.js');
 
   switch (id) {
-    case 'google': {
-      const clientId = env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID;
-      const clientSecret = env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET;
-      if (!clientId || !clientSecret) {
-        throw new Error(
-          'Google sign-in requires DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET. ' +
-          'Set both or remove "google" from DOLLHOUSE_AUTH_METHODS.',
-        );
-      }
-      if (!config.rateLimitStore) throw new Error('Google sign-in requires AuthConfig.rateLimitStore.');
-      const { OidcSocialMethod } = await import('./embedded-as/methods/OidcSocialMethod.js');
-      const { GOOGLE_OIDC } = await import('./embedded-as/methods/googleOidc.js');
-      return new OidcSocialMethod(GOOGLE_OIDC, {
-        clientId, clientSecret, baseUrl, storage,
-        rateLimitStore: config.rateLimitStore,
-        allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
-        signInAllowlistAuthority: config.signInAllowlistAuthority,
-        selfSignupEnabled: config.selfSignupEnabled,
-      });
-    }
+    case 'google':
+    case 'microsoft':
+      return buildOidcSocialMethod(id, ctx, env);
 
     case 'github': {
       const { GithubSocialMethod } = await import('./embedded-as/methods/GithubSocialMethod.js');

@@ -8,8 +8,10 @@ import {
 import {
   ALL_AUTH_METHOD_IDS,
   AuthMethodFactory,
+  type AuthMethodId,
   createDefaultAuthMethodFactory,
 } from '../../../src/auth/embedded-as/AuthMethodFactory.js';
+import { isSignupProvider } from '../../../src/auth/embedded-as/signupIntentStore.js';
 import { InMemoryAuthStorageLayer } from '../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { InMemorySigningKeyStore } from '../../../src/storage/signingKeys/InMemorySigningKeyStore.js';
@@ -121,8 +123,14 @@ describe('AuthProviderFactory two-level structure', () => {
       expect(factory.has(TRIVIAL_CONSENT_ID)).toBe(true);
     });
 
-    it('registers exactly the supported embedded methods, including Google', () => {
-      const expected = ['trivial-consent', 'github', 'google', 'local-password', 'magic-link'];
+    it('keeps the method type, registry and signup providers in sync', () => {
+      const expected = ['trivial-consent', 'github', 'google', 'microsoft', 'local-password', 'magic-link'] as const;
+      const signup: Record<AuthMethodId, boolean> = {
+        'trivial-consent': false, github: true, google: true, microsoft: true, 'local-password': false, 'magic-link': true,
+      };
+      expect(Object.keys(signup)).toEqual(expected);
+      for (const id of expected) expect(isSignupProvider(id)).toBe(signup[id]);
+      expect(isSignupProvider('unknown')).toBe(false);
       expect(ALL_AUTH_METHOD_IDS).toEqual(expected);
       expect(createDefaultAuthMethodFactory().list()).toEqual(expected);
     });
@@ -307,18 +315,27 @@ describe('AuthProviderFactory two-level structure', () => {
     });
   });
 
-  describe('Google OAuth configuration', () => {
-    const id = 'DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID';
-    const secret = 'DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET';
+  it('defaults Microsoft to common and rejects malformed tenant overrides', async () => {
+    const { envSchema } = await import('../../../src/config/env.js');
+    expect(envSchema.parse({}).DOLLHOUSE_AUTH_MICROSOFT_TENANT).toBe('common');
+    for (const value of ['', 'common ', '../common', 'example.org', 'consumers?x', 'https://evil.test']) {
+      expect(envSchema.safeParse({ DOLLHOUSE_AUTH_MICROSOFT_TENANT: value }).success).toBe(false);
+    }
+  });
+
+  describe.each(['google', 'microsoft'] as const)('%s OAuth configuration', method => {
+    const id = method === 'google' ? 'DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID' : 'DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID';
+    const secret = method === 'google' ? 'DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET' : 'DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET';
+    const required = `${id} and ${secret}`;
     const config: AuthConfig = {
-      enabled: true, provider: 'embedded', methods: ['google'], publicBaseUrl: LOOPBACK_BASE_URL,
+      enabled: true, provider: 'embedded', methods: [method], publicBaseUrl: LOOPBACK_BASE_URL,
       storage: new InMemoryAuthStorageLayer(), rateLimitStore: new InMemoryRateLimitStore(),
     };
 
     it.each([id, secret])('rejects the single setting %s without disclosing it', async name => {
       const { envSchema } = await import('../../../src/config/env.js');
       const parse = () => envSchema.parse({ [name]: 'sensitive-value' });
-      expect(parse).toThrow(/GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET/);
+      expect(parse).toThrow(required);
       expect(parse).not.toThrow(/sensitive-value/);
     });
 
@@ -329,7 +346,7 @@ describe('AuthProviderFactory two-level structure', () => {
         env[id] = undefined;
         env[secret] = undefined;
         await expect(createAuthProvider({ ...config, methods: [TRIVIAL_CONSENT_ID] })).resolves.toBeDefined();
-        await expect(createAuthProvider(config)).rejects.toThrow(/GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET/);
+        await expect(createAuthProvider(config)).rejects.toThrow(required);
         env[id] = 'web-client';
         env[secret] = 'test-secret';
         await expect(createAuthProvider({ ...config, rateLimitStore: undefined })).rejects.toThrow(/rateLimitStore/);

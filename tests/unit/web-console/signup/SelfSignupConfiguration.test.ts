@@ -52,14 +52,14 @@ describe('SelfSignupConfiguration & migration 0066', () => {
     })).toThrow(/https/);
   });
 
-  it('requires at least one supported auth method (github, google or magic-link)', () => {
+  it('requires at least one supported auth method (github, google, microsoft or magic-link)', () => {
     expect(() => resolveSelfSignupConfiguration({
       ...baseProdEnv,
       DOLLHOUSE_AUTH_METHODS: ['trivial-consent'],
-    })).toThrow(/github.*google.*magic-link/);
+    })).toThrow(/github.*google.*microsoft.*magic-link/);
     expect(resolveSelfSignupConfiguration({
-      ...baseProdEnv, DOLLHOUSE_AUTH_METHODS: ['google', 'github', 'google', 'magic-link', 'local-password'],
-    })?.providers).toEqual(['google', 'github', 'magic-link']);
+      ...baseProdEnv, DOLLHOUSE_AUTH_METHODS: ['google', 'github', 'microsoft', 'google', 'microsoft', 'magic-link', 'local-password'],
+    })?.providers).toEqual(['google', 'github', 'microsoft', 'magic-link']);
   });
 
   it('defaults to canonical legal URLs and a 30-day no-card Pro reverse trial, while allowing explicit 0-day and relative URL overrides', () => {
