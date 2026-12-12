@@ -22,6 +22,12 @@ describe('connect client configurations', () => {
     expect(mergeClientConfig(merged, target, 'dollhouse-beta')).toBe(merged);
     expect(() => mergeClientConfig(merged, clientTarget(client, 'https://different.test/mcp'), 'dollhouse-beta')).toThrow('already exists');
   });
+  it('preserves an inline Codex mcp_servers table and refuses to extend it', () => {
+    const original = 'mcp_servers = { other = { url = "https://other.test/mcp" } }\n';
+    const target = clientTarget('codex', 'https://mcp.example.test/mcp');
+    expect(mergeClientConfig(original, clientTarget('codex', 'https://other.test/mcp'), 'other')).toBe(original);
+    expect(() => mergeClientConfig(original, target, 'dollhouse')).toThrow('would produce invalid TOML');
+  });
   it.each(['{"mcpServers":1}', '{"mcpServers":{},"mcpServers":{}}', '[1]', '{bad'])('refuses invalid or ambiguous config %s', text => {
     expect(() => mergeClientConfig(text, clientTarget('cursor', 'https://mcp.example.test/mcp'), 'dollhouse')).toThrow();
   });

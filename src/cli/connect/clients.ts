@@ -54,7 +54,10 @@ export function mergeClientConfig(source: string | undefined, target: ClientTarg
     let root: Record<string, unknown>;
     try { root = parseToml(text); } catch { throw new ConnectError('The existing TOML config is invalid.'); }
     if (checkExisting(root, target, name)) return text;
-    return text + (text.endsWith('\n') || !text ? '' : '\n') + `\n[${target.key}.${name}]\nurl = ${JSON.stringify(target.value.url)}\n`;
+    const merged = text + (text.endsWith('\n') || !text ? '' : '\n') + `\n[${target.key}.${name}]\nurl = ${JSON.stringify(target.value.url)}\n`;
+    // An inline mcp_servers table cannot be extended by a later table header.
+    try { parseToml(merged); } catch { throw new ConnectError('Adding this server would produce invalid TOML. Use separate [mcp_servers.<name>] tables.'); }
+    return merged;
   }
   const text = source ?? '{}\n', errors: import('jsonc-parser').ParseError[] = [];
   const tree = parseTree(text, errors, { allowTrailingComma: true });
