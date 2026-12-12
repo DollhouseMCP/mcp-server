@@ -54,6 +54,7 @@ export function useOidcConsole(provider: OidcSocialProvider, tid?: string) {
     };
     const codes = new Map<string, { nonce: string; challenge: string; redirect: string }>();
     const mock = express();
+    mock.disable('x-powered-by');
     mock.get('/authorize', (req, res) => {
       const { scope, state, nonce, code_challenge: challenge, redirect_uri: redirect } = req.query;
       if (req.query.client_id !== clientId || req.query.response_type !== 'code' || scope !== (id === 'google' ? 'openid email profile' : 'openid profile email')

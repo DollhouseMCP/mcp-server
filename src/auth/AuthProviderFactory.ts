@@ -23,6 +23,7 @@
  * @module auth/AuthProviderFactory
  */
 
+import type { Env } from '../config/env.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
 import { isSignupProvider, type SignupActivation } from './embedded-as/signupIntentStore.js';
 import * as path from 'node:path';
@@ -453,6 +454,35 @@ interface BuildAuthMethodCtx {
   config: AuthConfig;
 }
 
+async function buildOidcSocialMethod(
+  id: 'google' | 'microsoft',
+  { baseUrl, storage, config }: BuildAuthMethodCtx,
+  env: Env,
+): Promise<IAuthMethod> {
+  const { GOOGLE_OIDC } = await import('./embedded-as/methods/googleOidc.js');
+  const { microsoftOidc } = await import('./embedded-as/methods/microsoftOidc.js');
+  const [upstream, clientId, clientSecret] = id === 'google'
+    ? [GOOGLE_OIDC, env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID, env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET] as const
+    : [microsoftOidc(env.DOLLHOUSE_AUTH_MICROSOFT_TENANT),
+      env.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID, env.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET] as const;
+  if (!clientId || !clientSecret) {
+    const prefix = `DOLLHOUSE_AUTH_${id.toUpperCase()}`;
+    throw new Error(
+      `${upstream.displayName} sign-in requires ${prefix}_CLIENT_ID and ${prefix}_CLIENT_SECRET. ` +
+      `Set both or remove "${id}" from DOLLHOUSE_AUTH_METHODS.`,
+    );
+  }
+  if (!config.rateLimitStore) throw new Error(`${upstream.displayName} sign-in requires AuthConfig.rateLimitStore.`);
+  const { OidcSocialMethod } = await import('./embedded-as/methods/OidcSocialMethod.js');
+  return new OidcSocialMethod(upstream, {
+    clientId, clientSecret, baseUrl, storage,
+    rateLimitStore: config.rateLimitStore,
+    allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
+    signInAllowlistAuthority: config.signInAllowlistAuthority,
+    selfSignupEnabled: config.selfSignupEnabled,
+  });
+}
+
 /**
  * Per-method constructor dispatch. Replaces the prior monolithic
  * if/else chain so multi-method deployments build each method in turn
@@ -468,30 +498,8 @@ async function buildAuthMethod(
 
   switch (id) {
     case 'google':
-    case 'microsoft': {
-      const { GOOGLE_OIDC } = await import('./embedded-as/methods/googleOidc.js');
-      const { microsoftOidc } = await import('./embedded-as/methods/microsoftOidc.js');
-      const [upstream, clientId, clientSecret] = id === 'google'
-        ? [GOOGLE_OIDC, env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID, env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET] as const
-        : [microsoftOidc(env.DOLLHOUSE_AUTH_MICROSOFT_TENANT),
-          env.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID, env.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET] as const;
-      if (!clientId || !clientSecret) {
-        const prefix = `DOLLHOUSE_AUTH_${id.toUpperCase()}`;
-        throw new Error(
-          `${upstream.displayName} sign-in requires ${prefix}_CLIENT_ID and ${prefix}_CLIENT_SECRET. ` +
-          `Set both or remove "${id}" from DOLLHOUSE_AUTH_METHODS.`,
-        );
-      }
-      if (!config.rateLimitStore) throw new Error(`${upstream.displayName} sign-in requires AuthConfig.rateLimitStore.`);
-      const { OidcSocialMethod } = await import('./embedded-as/methods/OidcSocialMethod.js');
-      return new OidcSocialMethod(upstream, {
-        clientId, clientSecret, baseUrl, storage,
-        rateLimitStore: config.rateLimitStore,
-        allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
-        signInAllowlistAuthority: config.signInAllowlistAuthority,
-        selfSignupEnabled: config.selfSignupEnabled,
-      });
-    }
+    case 'microsoft':
+      return buildOidcSocialMethod(id, ctx, env);
 
     case 'github': {
       const { GithubSocialMethod } = await import('./embedded-as/methods/GithubSocialMethod.js');
