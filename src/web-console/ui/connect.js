@@ -55,8 +55,12 @@ async function mountLocalHooks(ctx) {
   section.className = 'connect-status connect-hooks';
   if (hookDeviceCodeFromLocation()) page.prepend(section);
   else page.append(section);
+  const pair = document.createElement('section');
+  pair.className = 'connect-status';
+  page.append(pair);
+  const { initPairLocalHooks } = await import('./pair-local-hooks.js');
   const { initLocalHooks } = await import('./local-hooks.js');
-  await initLocalHooks(section, ctx);
+  await Promise.all([initLocalHooks(section, ctx), initPairLocalHooks(pair, ctx)]);
   const notice = host.querySelector('.connect-notice');
   if (notice) notice.textContent = 'Use Local Hooks to apply your hosted Gatekeeper rules to local tool calls.';
 }

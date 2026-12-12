@@ -4,7 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@je
 import { JSDOM } from 'jsdom';
 
 const get = jest.fn<(...args: any[]) => Promise<any>>();
-jest.unstable_mockModule('../../../../src/web-console/ui/api', () => ({ get, post: jest.fn() }));
+jest.unstable_mockModule('../../../../src/web-console/ui/api', () => ({ get, post: jest.fn(), patch: jest.fn(), del: jest.fn() }));
 
 let dom: JSDOM;
 let connect: typeof import('../../../../src/web-console/ui/connect');
@@ -133,6 +133,33 @@ describe('hosted connection endpoint validation', () => {
 });
 
 describe('hosted connection UI', () => {
+  it('keeps device approval first and offers account pairing alongside Local Hooks', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    dom.window.history.replaceState(null, '', '/ui/?hook_device=ABCD-2345');
+    get.mockImplementation(async path => {
+      if (path === '/me/hooks/device/ABCD-2345') {
+        return { status: 200, body: { status: 'pending', userCode: 'ABCD-2345', platforms: ['claude_code'] } };
+      }
+      return { status: 200, body: { sessions: [], installations: [], decisions: [] } };
+    });
+    jest.useFakeTimers();
+    try {
+      await connect.init(panel, { hasRoute: (method: string, path: string) => method === 'GET' && path === '/me/hooks' });
+      const first = panel.querySelector('.connect-page')!.firstElementChild!;
+      expect(first.querySelector('[data-hook-device-approve]')).not.toBeNull();
+      expect(first.querySelector('.connect-hooks-user-code')?.textContent).toBe('ABCD-2345');
+      expect(first.querySelector('[data-hook-setup-command] code')?.textContent).toContain('@dollhousemcp/hooks');
+      expect(panel.querySelectorAll('[data-pair-command]')).toHaveLength(1);
+      expect(panel.querySelector('[data-pair-command]')?.textContent).toContain('@dollhousemcp/mcp-server connect');
+      panel.replaceChildren();
+      jest.advanceTimersByTime(15_000);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+      dom.window.history.replaceState(null, '', '/ui/');
+    }
+  });
+
   it('renders honest empty and connected states from the current-user session API', async () => {
     const panel = document.querySelector<HTMLElement>('#panel')!;
     await connect.init(panel, { toast: jest.fn() });

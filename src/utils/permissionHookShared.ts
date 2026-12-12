@@ -254,7 +254,7 @@ export async function getInstalledHookCommand(host: string, homeDir: string, scr
   return profile?.mode === 'remote' ? quotedHookCommand(scriptPath) : `bash ${scriptPath}`;
 }
 
-function quotedHookCommand(scriptPath: string): string {
+export function quotedHookCommand(scriptPath: string): string {
   return "bash '" + scriptPath.replaceAll("'", String.raw`'\''`) + "'";
 }
 

@@ -1639,6 +1639,11 @@ async function startHttpMode(): Promise<void> {
  * and environment, then runs the appropriate async startup function.
  */
 async function main(): Promise<void> {
+  if (process.argv[2] === 'connect') {
+    const { runConnectCli } = await import('./cli/connect.js');
+    await runConnectCli(process.argv.slice(3));
+    return;
+  }
   // Hosted Streamable HTTP opt-in only. Reject unsupported modes before control I/O.
   // Any persisted hold is inspected before normal roots,
   // portfolio/bootstrap, backgrounds or public transports can be constructed.
