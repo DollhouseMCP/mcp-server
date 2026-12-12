@@ -244,6 +244,22 @@ describe('self-service login ownership in PostgreSQL', () => {
     }]);
   });
 
+  it('serializes admin and self-service removal on the same user before locking login rows', async () => {
+    if (!available) return;
+    const { actor, email } = await fixture();
+    const externalSub = randomUUID();
+    expect(await store.link(actor, 'google', { externalSub, email })).toBe('linked');
+    const other = await session(actor.userId, 'google_' + externalSub);
+    const [self, admin] = await Promise.all([
+      store.unlink(other, actor.authSub),
+      directory.unlinkIdentity({ userId: actor.userId, sub: other.authSub, unlinkedAt: new Date() }),
+    ]);
+    expect([self === 'unlinked', admin !== null].filter(Boolean)).toHaveLength(1);
+    const remaining = await store.list(actor.userId);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].active).toBe(true);
+  });
+
   it('counts the bootstrap login only when its subject and method match under a required allowlist', async () => {
     if (!available) return;
     const { actor } = await fixture();
