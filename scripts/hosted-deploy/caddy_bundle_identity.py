@@ -97,7 +97,7 @@ def bundle_identity(path):
     before = path.lstat()
     if not stat.S_ISDIR(before.st_mode):
         raise ValueError('bundle root must be a directory')
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # NOSONAR(pythonsecurity:S8707) Read-only bundle walk pins the absolute root by lstat/fstat identity.
     try:
         if identity(os.fstat(fd)) != identity(before):
             raise ValueError('bundle root changed')

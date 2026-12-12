@@ -140,7 +140,7 @@ def download_worker(slot, fd, url, maximum, expected):
     if (not stat.S_ISREG(initial.st_mode) or initial.st_uid != os.getuid() or initial.st_nlink != 1 or
             stat.S_IMODE(initial.st_mode) != 0o600 or initial.st_size != 0):
         raise ValueError('Worker destination FD is not a fresh owned regular file')
-    request = urllib.request.Request(url, headers={"User-Agent": "dollhouse-offline-scanner-review/2026-10-28"})
+    request = urllib.request.Request(url, headers={"User-Agent": "dollhouse-offline-scanner-review/2026-10-28"})  # NOSONAR(pythonsecurity:S8703) download_contract limits HTTPS inputs and TrustedRedirects checks each redirect.
     hosts = {GRYPE_HOST} if urllib.parse.urlsplit(url).hostname == GRYPE_HOST else {"github.com", "release-assets.githubusercontent.com"}
     started_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
     digest = hashlib.sha256(); count = 0
@@ -316,7 +316,7 @@ def isolation_evidence(value, inputs, runner):
     plan = isolated_container_command("review-only", inputs, runner)
     expected_command = plan[plan.index(runner["execution_reference"]) + 1:]
     expected_tmpfs = {WORK_DIR: "rw,noexec,nosuid,nodev,size=6g,mode=1777",
-                      "/tmp": "rw,noexec,nosuid,nodev,size=128m,mode=1777"}
+                      "/tmp": "rw,noexec,nosuid,nodev,size=128m,mode=1777"}  # NOSONAR(python:S5443) Matches Docker HostConfig.Tmpfs metadata without writing to the host.
     expected_manifest = runner.get("archive", {}).get("manifest_descriptor")
     actual_manifest = value.get("ImageManifestDescriptor")
     if expected_manifest and (not actual_manifest or any(
@@ -591,7 +591,7 @@ def extract_frozen_binary(root, expected_binary, deadline):
                         stable_identity(actual) != stable_identity(selected)):
                     raise ValueError('Frozen Grype binary identity changed')
                 tree.check_file(stream, identity, inputs, ARCHIVE_NAME)
-                os.fchmod(fd, 0o555)
+                os.fchmod(fd, 0o555)  # NOSONAR(python:S2612) Allow the unprivileged scanner to execute the SHA-256-verified read-only binary.
                 final = os.fstat(fd)
                 if stat.S_IMODE(final.st_mode) != 0o555 or stable_identity(final) != stable_identity(os.stat('grype', dir_fd=inputs, follow_symlinks=False)):
                     raise ValueError('Frozen Grype binary changed during chmod')

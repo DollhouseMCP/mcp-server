@@ -17,7 +17,8 @@
  *   npm run db:setup -- --reset    Drop and recreate the database
  */
 
-import { execSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 
 const args = process.argv.slice(2);
@@ -35,11 +36,12 @@ function buildDevUrl(user: string): string {
 const ADMIN_URL = process.env.DOLLHOUSE_DATABASE_ADMIN_URL ?? buildDevUrl('dollhouse');
 const APP_URL = process.env.DOLLHOUSE_DATABASE_URL ?? buildDevUrl('dollhouse_app');
 
-function run(cmd: string, opts?: { silent?: boolean }): string {
+function runDocker(argv: string[], input?: Buffer): string {
   try {
-    return execSync(cmd, { // NOSONAR — CLI setup script, commands are hardcoded constants
+    return execFileSync('docker', argv, {
       encoding: 'utf-8',
-      stdio: opts?.silent ? 'pipe' : ['pipe', 'pipe', 'pipe'],
+      stdio: 'pipe',
+      input,
       timeout: 30000,
     }).trim();
   } catch (err) {
@@ -62,7 +64,7 @@ function check(label: string, fn: () => boolean): boolean {
 function checkPrerequisites(): void {
   console.log('Checking prerequisites...');
   const hasDocker = check('Docker available', () => {
-    run('docker info', { silent: true });
+    runDocker(['info']);
     return true;
   });
   if (!hasDocker) {
@@ -71,7 +73,7 @@ function checkPrerequisites(): void {
   }
 
   const hasCompose = check('Docker Compose available', () => {
-    run('docker compose version', { silent: true });
+    runDocker(['compose', 'version']);
     return true;
   });
   if (!hasCompose) {
@@ -84,7 +86,7 @@ async function ensureContainer(): Promise<void> {
   console.log('\nPostgreSQL container...');
   const isRunning = (() => {
     try {
-      const status = run(`docker inspect -f '{{.State.Status}}' ${CONTAINER_NAME}`, { silent: true });
+      const status = runDocker(['inspect', '-f', '{{.State.Status}}', CONTAINER_NAME]);
       return status === 'running';
     } catch {
       return false;
@@ -96,7 +98,7 @@ async function ensureContainer(): Promise<void> {
   } else {
     console.log(`  → Starting PostgreSQL container...`);
     try {
-      run(`docker compose -f ${COMPOSE_FILE} up -d`);
+      runDocker(['compose', '-f', COMPOSE_FILE, 'up', '-d']);
       console.log(`  ✓ Container started`);
     } catch (err) {
       console.error(`  ✗ Failed to start container: ${err instanceof Error ? err.message : String(err)}`);
@@ -107,7 +109,7 @@ async function ensureContainer(): Promise<void> {
   console.log('\n  Waiting for PostgreSQL to be ready...');
   for (let i = 0; i < 30; i++) {
     try {
-      const health = run(`docker inspect -f '{{.State.Health.Status}}' ${CONTAINER_NAME}`, { silent: true });
+      const health = runDocker(['inspect', '-f', '{{.State.Health.Status}}', CONTAINER_NAME]);
       if (health === 'healthy') {
         console.log('  ✓ PostgreSQL is healthy');
         break;
@@ -121,12 +123,17 @@ async function ensureContainer(): Promise<void> {
   }
 }
 
+function runSql(database: string, statement: string): void {
+  runDocker(['exec', CONTAINER_NAME, 'psql', '-U', 'dollhouse', '-d', database, '-c', statement]);
+}
+
 function ensureDatabase(): void {
+  const createDatabase = `CREATE DATABASE ${DB_NAME} OWNER dollhouse`;
   if (reset) {
     console.log('\n  Resetting database...');
     try {
-      run(`docker exec ${CONTAINER_NAME} psql -U dollhouse -d postgres -c "DROP DATABASE IF EXISTS ${DB_NAME}"`, { silent: true });
-      run(`docker exec ${CONTAINER_NAME} psql -U dollhouse -d postgres -c "CREATE DATABASE ${DB_NAME} OWNER dollhouse"`, { silent: true });
+      runSql('postgres', `DROP DATABASE IF EXISTS ${DB_NAME}`);
+      runSql('postgres', createDatabase);
       console.log('  ✓ Database dropped and recreated');
     } catch (err) {
       console.error(`  ✗ Reset failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -136,12 +143,12 @@ function ensureDatabase(): void {
   }
 
   try {
-    run(`docker exec ${CONTAINER_NAME} psql -U dollhouse -d ${DB_NAME} -c "SELECT 1"`, { silent: true });
+    runSql(DB_NAME, 'SELECT 1');
     console.log(`  ✓ Database '${DB_NAME}' exists`);
   } catch {
     console.log(`  → Creating database '${DB_NAME}'...`);
     try {
-      run(`docker exec ${CONTAINER_NAME} psql -U dollhouse -d postgres -c "CREATE DATABASE ${DB_NAME} OWNER dollhouse"`);
+      runSql('postgres', createDatabase);
       console.log(`  ✓ Database created`);
     } catch (err) {
       console.error(`  ✗ Failed to create database: ${err instanceof Error ? err.message : String(err)}`);
@@ -153,7 +160,7 @@ function ensureDatabase(): void {
 function runInitSql(label: string): void {
   try {
     const initSql = path.join(process.cwd(), 'docker', 'init-db.sql');
-    run(`docker exec -i ${CONTAINER_NAME} psql -U dollhouse -d ${DB_NAME} < ${initSql}`, { silent: true });
+    runDocker(['exec', '-i', CONTAINER_NAME, 'psql', '-U', 'dollhouse', '-d', DB_NAME], readFileSync(initSql));
     console.log(`  ✓ ${label}`);
   } catch {
     // Best effort

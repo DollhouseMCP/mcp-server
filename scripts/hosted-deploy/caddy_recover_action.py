@@ -164,7 +164,7 @@ def public_snapshot(root, token, data):
                 if count <= 0:
                     raise ValueError('failed to create recovery Caddyfile')
                 view = view[count:]
-            os.fchmod(fd, 0o644)
+            os.fchmod(fd, 0o644)  # NOSONAR(python:S2612) Restore the admitted public Caddyfile mode for UID 1001 on a read-only mount.
             os.fsync(fd)
             os.lseek(fd, 0, os.SEEK_SET)
             digest = hashlib.sha256()

@@ -269,11 +269,13 @@ function initAccountMenu() {
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setOpen(false); });
   document.getElementById('account-security')?.addEventListener('click', () => {
     setOpen(false);
-    openSecurityPanel({ toast, hasRoute: consoleMetadata?.hasRoute });
+    openSecurityPanel({ toast, hasRoute: consoleMetadata?.hasRoute })
+      .catch(() => toast('Could not open security settings. Please try again.', 'error'));
   });
   document.getElementById('account-settings')?.addEventListener('click', () => {
     setOpen(false);
-    openAccountSettings({ toast, hasRoute: consoleMetadata?.hasRoute || (() => false) });
+    openAccountSettings({ toast, hasRoute: consoleMetadata?.hasRoute || (() => false) })
+      .catch(() => toast('Could not open account settings. Please try again.', 'error'));
   });
 }
 
@@ -396,7 +398,7 @@ function init() {
   if (hookSignIn) hookSignIn.hidden = !hookDeviceCodeFromLocation();
   document.getElementById('auth-gate-signin')?.addEventListener('click', () => login(hookDeviceReturnPath()));
   document.getElementById('logout-btn')?.addEventListener('click', () => logout());
-  runAuthGate();
+  runAuthGate().catch(() => showGate('The console could not start. Reload the page to retry.'));
 }
 
 if (document.readyState === 'loading') {
