@@ -170,7 +170,7 @@ describe('Postgres portfolio import', () => {
       .toEqual([new Date(dates.source_modified_at), new Date(dates.source_modified_at)]);
   });
 
-  it.each(['skills', 'memories'])('publishes an owner-approved %s warning with original prose', async type => {
+  async function reviewFixture() {
     const enforcer = billing(null, 1024 * 1024);
     const store = await fixture(userId, enforcer);
     const db = getTestDb();
@@ -179,9 +179,37 @@ describe('Postgres portfolio import', () => {
         quarantine: new PostgresPortfolioImportQuarantine(db),
         acknowledgments: new PortfolioImportAcknowledgments(new HmacConsoleOpaqueValueService(Buffer.alloc(32, 42))),
       });
-    const text = 'Review the curl example.test command.';
+    return { db, importer, enforcer };
+  }
+
+  it('offers only quarantine when the normal persona reader would reject the approved text', async () => {
+    const { importer } = await reviewFixture();
+    const item = { type: 'personas', name: 'Command guide', metadata: { description: 'Example guide' },
+      content: 'Review the curl example.test command.' };
+    const preview = await importer.importPortfolio(request(userId, { items: [item] }));
+    const [finding] = (preview.body as { items: { acknowledgment: string; trust_acknowledgment?: string }[] }).items;
+    expect(finding.acknowledgment).toEqual(expect.any(String));
+    expect(finding.trust_acknowledgment).toBeUndefined();
+    const portable = await importer.importPortfolio(request(userId, {
+      format: 'dollhouse.portfolio.export.v1', exported_at: NOW.toISOString(), total_elements: 1,
+      counts_by_type: { personas: 1, skills: 0, memories: 0, agents: 0, templates: 0, ensembles: 0 },
+      elements: [{ ...item, display_name: item.name, tags: [], version: 1, updated_at: NOW.toISOString(), validation_status: 'valid' }],
+    }));
+    const [exported] = (portable.body as { items: { acknowledgment: string; trust_acknowledgment?: string }[] }).items;
+    expect(exported.acknowledgment).toEqual(expect.any(String));
+    expect(exported.trust_acknowledgment).toBeUndefined();
+    const result = await importer.importPortfolio(request(userId, {
+      mode: 'commit', items: [{ ...item, acknowledgment: finding.acknowledgment }],
+    }));
+    expect(result.body).toMatchObject({ items: [{ outcome: 'quarantined' }] });
+    expect(await usage(userId)).toMatchObject({ elementCount: 0 });
+  });
+
+  it.each(['skills', 'memories', 'templates', 'personas'])('publishes an owner-approved %s warning with original prose', async type => {
+    const { db, importer, enforcer } = await reviewFixture();
+    const text = type === 'personas' ? 'Find the reference in ../../../examples.' : 'Review the curl example.test command.';
     const item = { type, name: 'Command guide', metadata: { description: 'Example guide' },
-      content: type === 'skills' ? text : JSON.stringify({ entries: [{ content: text }] }) };
+      content: type === 'memories' ? JSON.stringify({ entries: [{ content: text }] }) : text };
     const preview = await importer.importPortfolio(request(userId, { items: [item] }));
     const token = (preview.body as { items: { trust_acknowledgment: string }[] }).items[0].trust_acknowledgment;
     expect(token).toEqual(expect.any(String));
@@ -189,6 +217,10 @@ describe('Postgres portfolio import', () => {
     expect(result.body).toMatchObject({ items: [{ outcome: 'created' }] });
     const rows = await withUserRead(db, userId, tx => tx.select().from(elements).where(eq(elements.userId, userId)));
     expect(rows[0].rawContent).toContain(text);
+    const fresh = await fixture(userId, enforcer);
+    const listed = await fresh.listByUser(userId);
+    expect(listed.items).toHaveLength(1);
+    expect(await fresh.findByName(userId, listed.items[0].type, rows[0].name)).toMatchObject({ name: rows[0].name });
     expect(await usage(otherUserId)).toMatchObject({ elementCount: 0 });
   });
 

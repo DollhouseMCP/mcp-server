@@ -23,6 +23,7 @@
  */
 
 import {toSingularLabel} from '../../utils/elementTypeNormalization.js';
+import { verifyImportReadability } from '../../security/reviewedImportRules.js';
 import { contentRejectionIssue } from '../../security/contentRejection.js';
 import { authoredDefinitionFields } from '../../services/validation/definitionRequestFields.js';
 import { ElementRequestValidationError, refusedElementContent } from '../../services/validation/ElementRequestValidationError.js';
@@ -61,6 +62,7 @@ import type { FileOperationsService } from '../../services/FileOperationsService
 import type { ValidationRegistry } from '../../services/validation/ValidationRegistry.js';
 import {
   type IStorageLayer,
+  type ImportDates,
   type ElementSaveOptions,
   type ElementPublication,
   type StorageCacheVersion,
@@ -112,7 +114,7 @@ export interface ElementUpdateTarget<T extends IElement> {
 }
 
 export type ElementDefinitionWrite<T extends IElement> =
-  | { readonly kind: 'create'; readonly path?: string; readonly importDates?: ElementSaveOptions['importDates'] }
+  | { readonly kind: 'create'; readonly path?: string; readonly importDates?: ImportDates }
   | { readonly kind: 'replace'; readonly target: ElementUpdateTarget<T> };
 
 export interface BaseElementManagerOptions {
@@ -669,6 +671,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
     try {
       await this.validateDefinitionSource(content, reference);
+      await this.verifyImportRead(content, reference);
     } catch (error) {
       const issue = contentRejectionIssue(error);
       if (!issue) throw error;
@@ -680,7 +683,15 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const candidate = await this.prepareOrdinaryDefinition(content, write);
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
     await this.beforeSave?.(candidate, reference);
-    return Buffer.byteLength(await this.serializeElement(candidate), 'utf8');
+    const serialized = await this.serializeElement(candidate);
+    await this.verifyImportRead(serialized, reference);
+    return Buffer.byteLength(serialized, 'utf8');
+  }
+
+  private verifyImportRead(content: string, reference: string): Promise<void> {
+    return verifyImportReadability(() => this.hydrateDefinitionFromContent(content, reference, {
+      captureReadSnapshot: false, suppressLoadPolicy: true,
+    }));
   }
 
   /** Preserve accepted source bytes under the same create/replace guards as ordinary writes. */

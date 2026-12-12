@@ -4,6 +4,7 @@ import { indexMemoryEntries, memoryEntrySavedForm, memorySavedForm, prepareAutho
 import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
 import { isDeepStrictEqual } from 'node:util';
 import { DefinitionIdentityChangeError } from '../../elements/base/DefinitionIdentityChangeError.js';
+import type { ImportDates } from '../../storage/IStorageLayer.js';
 import { TenantMemoryOperationProvider } from '../../storage/TenantMemoryOperationProvider.js';
 import type { CollectionReport, CollectionFailure } from '../../elements/base/CollectionReport.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
@@ -921,7 +922,7 @@ const MEMORY_NON_CONFIG_KEYS = new Set(['entries', 'metadata', 'stats', 'extensi
  * (name/tags) and any config-only metadata fields are folded into the document.
  */
 function memoryYamlFromInput(input: {
-  readonly importDates?: ConsolePortfolioElementCreateInput['importDates'];
+  readonly importDates?: ImportDates;
   readonly name: string;
   readonly displayName: string | null;
   readonly metadata: Readonly<Record<string, unknown>>;

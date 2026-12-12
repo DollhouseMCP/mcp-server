@@ -503,8 +503,9 @@ test('portfolio import hands off flagged items locally and keeps choices when so
   expect(report.items).toContainEqual(expect.objectContaining({ path: 'memories/incomplete.yaml', status: 'blocked' }));
   expect(JSON.stringify(report)).not.toContain('project-notes.yaml');
   await page.evaluate(() => {
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (value: string) => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: (value: string) => {
       globalThis.document.documentElement.dataset.copied = value;
+      return Promise.resolve();
     } } });
   });
   await dialog.getByRole('button', { name: 'Copy AI agent prompt' }).click();
@@ -514,7 +515,10 @@ test('portfolio import hands off flagged items locally and keeps choices when so
   await trust.check();
   const commit = dialog.getByRole('button', { name: /^Commit import/u });
   await expect(commit).toHaveText('Commit import (3 items: 3 ready, 0 to Quarantine)');
-  for (const value of ['date', 'category', 'type', 'name']) await sort.selectOption(value);
+  await sort.selectOption('date');
+  await sort.selectOption('category');
+  await sort.selectOption('type');
+  await sort.selectOption('name');
   await dialog.getByRole('button', { name: 'memories/access-guide.yaml Needs review' }).click();
   const single = dialog.getByRole('checkbox', { name: 'Trust & import as-is', exact: true });
   await expect(single).toBeChecked();
