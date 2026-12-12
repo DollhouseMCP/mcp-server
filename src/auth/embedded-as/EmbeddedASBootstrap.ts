@@ -70,7 +70,7 @@ export class EmbeddedASBootstrap {
         "to claim the admin identity.",
       );
     }
-    if (lines.length === 0 && ids.has('google')) {
+    if (lines.length === 0 && (ids.has('google') || ids.has('microsoft'))) {
       return 'Enable a bootstrap method (GitHub, magic link or local password) to set up the first administrator.';
     }
     return lines.join(' OR ');

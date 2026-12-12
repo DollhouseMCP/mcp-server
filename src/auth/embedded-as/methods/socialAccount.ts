@@ -26,14 +26,15 @@ export interface SocialAccountOptions {
   emailVerifiedCacheTtlMs?: number;
 }
 
-interface VerifiedSocialProfile {
-  provider: SocialProvider;
+/** Microsoft never supplies a trusted email, including for allowlist matching. */
+export type VerifiedSocialProfile = {
   externalSub: string;
-  email: string;
   displayName?: string;
-  githubUsername?: string;
-  rawProfile?: Record<string, unknown>;
-}
+} & (
+  | { provider: 'github'; email: string; githubUsername: string; rawProfile: Record<string, unknown> }
+  | { provider: 'google'; email: string }
+  | { provider: 'microsoft'; email?: never }
+);
 
 const DEFAULT_EMAIL_VERIFIED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -66,7 +67,10 @@ export async function provisionSocialAccount(
   profile: VerifiedSocialProfile,
   verifiedSignupIntentHash?: string,
 ): Promise<SocialAccountResult> {
-  const { provider, externalSub, email, displayName, githubUsername } = profile;
+  const { provider, externalSub, displayName } = profile;
+  const email = provider === 'microsoft' ? undefined : profile.email;
+  const emailVerified = email !== undefined;
+  const githubUsername = provider === 'github' ? profile.githubUsername : undefined;
   const { storage } = options;
   const sub = `${provider}_${externalSub}`;
   const existing = await storage.findAccountByExternalId(provider, externalSub);
@@ -105,8 +109,8 @@ export async function provisionSocialAccount(
 
   const now = Date.now();
   const gate = await provisionAccountThroughAllowlistGate(gateIdentity, gateOptions, {
-    sub, provider, externalSub, email, emailVerified: true, displayName,
-    rawProfile: profile.rawProfile,
+    sub, provider, externalSub, email, emailVerified, displayName,
+    rawProfile: provider === 'github' ? profile.rawProfile : undefined,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   }, identityChangeEvent);
@@ -114,7 +118,7 @@ export async function provisionSocialAccount(
   return {
     allowed: true,
     identity: {
-      sub, displayName, email, emailVerified: true,
+      sub, displayName, email, emailVerified,
       ...(githubUsername ? { raw: { githubUsername } } : {}),
     },
   };

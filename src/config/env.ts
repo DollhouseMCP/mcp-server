@@ -14,6 +14,7 @@ import { defaultConnectionName } from './connection-name.js';
  */
 
 import { z } from 'zod';
+import { isMicrosoftTenant } from '../auth/embedded-as/methods/microsoftOidc.js';
 import { MAX_TIMER_DELAY_MS } from '../utils/timers.js';
 
 /**
@@ -192,6 +193,12 @@ export const envSchema = z.object({
   /** Web application credentials for the embedded Google OIDC method. */
   DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID: z.string().trim().optional().transform(value => value || undefined),
   DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET: z.string().trim().optional().transform(value => value || undefined),
+  /** Web application credentials and public-cloud audience for Microsoft OIDC. */
+  DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_MICROSOFT_TENANT: z.string().refine(isMicrosoftTenant, {
+    message: 'Expected common, consumers, organizations or a lowercase tenant GUID.',
+  }).default('common'),
   /**
    * GitHub App OAuth credentials for the web-console portfolio integration.
    * These are intentionally separate from console login GitHub credentials:
@@ -595,7 +602,7 @@ export const envSchema = z.object({
   /**
    * Comma-separated list of auth methods exposed by the embedded AS.
    * Recognized values (per docs/PRODUCTION-AUTH-ARCHITECTURE.md §8.1):
-   * 'trivial-consent', 'github', 'google', 'local-password', 'magic-link'.
+   * 'trivial-consent', 'github', 'google', 'microsoft', 'local-password', 'magic-link'.
    *
    * Multi-method is supported (Phase 2 shipped) — list any combination
    * and the AS exposes them all simultaneously via the LoginChooser
@@ -672,7 +679,7 @@ export const envSchema = z.object({
    * allowlist contents — operators cannot lock themselves out.
    *
    * A startup warning fires when this is `false` AND the AS binds to a
-   * non-loopback host AND a social method (github / google / magic-link) is
+   * non-loopback host AND a social method (github / google / microsoft / magic-link) is
    * configured — naming the open-sign-in risk.
    */
   DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED: envBool(false),
@@ -954,6 +961,9 @@ export const envSchema = z.object({
 }).refine(
   value => Boolean(value.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID) === Boolean(value.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET),
   { message: 'Set DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET together.' },
+).refine(
+  value => Boolean(value.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID) === Boolean(value.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET),
+  { message: 'Set DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID and DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET together.' },
 );
 
 /**

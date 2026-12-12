@@ -98,7 +98,7 @@ export function resolveSelfSignupConfiguration(
   const providers = configuredMethods.filter(isSignupProvider);
   if (providers.length === 0) {
     throw new Error(
-      'DOLLHOUSE_SELF_SIGNUP_ENABLED=true requires at least one of "github", "google" or "magic-link" in DOLLHOUSE_AUTH_METHODS.',
+      'DOLLHOUSE_SELF_SIGNUP_ENABLED=true requires at least one of "github", "google", "microsoft" or "magic-link" in DOLLHOUSE_AUTH_METHODS.',
     );
   }
 
