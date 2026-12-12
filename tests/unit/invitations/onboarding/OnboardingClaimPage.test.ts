@@ -300,6 +300,16 @@ it('rejects a late start after the claim expiry timer clears the session', async
   expect(b.button('claim-github').disabled).toBe(true);
 });
 
+it.each(['', '?client=unknown', '?client=cursor&client=codex'])('avoids creating cookies and clears a stale selection for %s', async search => {
+  const ordinary = await request(app()).get(path + search).set('Cookie', 'unrelated=value');
+  expect(ordinary.status).toBe(200);
+  expect(ordinary.headers['set-cookie']).toBeUndefined();
+  const stale = await request(app()).get(path + search).set('Cookie', '__Host-dh_connect_client=cursor');
+  expect(stale.status).toBe(200);
+  expect(stale.headers['set-cookie']).toEqual(['__Host-dh_connect_client=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax']);
+  expect(stale.text).toContain('"selectedClient":null');
+});
+
 it.each(['claude-code', 'cursor', 'vscode', 'claude', 'codex', 'antigravity'])('retains a safe %s signup choice without changing credential handling or CSP', async client => {
   const response = await request(app()).get(path).query({ client });
   expect(response.status).toBe(200);
