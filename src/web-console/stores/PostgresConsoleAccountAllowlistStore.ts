@@ -1,12 +1,12 @@
-import { and, asc, desc, eq, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 
+import { allowlistTombstoneKeyWithTx, tombstoneDigest } from '../../database/allowlistTombstone.js';
 import { withSystemContext } from '../../database/admin.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import type { DrizzleTx } from '../../database/db-utils.js';
 import {
   lockAuthAllowlistIdentitiesWithTx,
   lockAuthPrincipalsWithTx,
-  type AuthAllowlistLockIdentity,
 } from '../../database/authPrincipalLock.js';
 import { accountAllowlistEntries } from '../../database/schema/index.js';
 import { authIdentityEvents, authKv } from '../../database/schema/auth.js';
@@ -203,7 +203,7 @@ async function latestActiveIdentityGrantWithTx(
   values: AllowlistMatchValues,
   lockRow = false,
 ): Promise<number | null> {
-  const predicates = allowlistIdentityPredicates(values);
+  const predicates = allowlistIdentityPredicates(allowlistLockIdentities(values));
   if (predicates.length === 0) return null;
   const query = tx.select({ authorityOrder: accountAllowlistEntries.authorityOrder }).from(accountAllowlistEntries)
     .where(and(isNull(accountAllowlistEntries.revokedAt), or(...predicates)))
@@ -218,8 +218,10 @@ async function latestIdentityTombstoneWithTx(
   values: AllowlistMatchValues,
   lockRow = false,
 ): Promise<number | null> {
-  const predicates = allowlistIdentityPredicates(values);
-  if (predicates.length === 0) return null;
+  const identities = allowlistLockIdentities(values);
+  if (identities.length === 0) return null;
+  const key = await allowlistTombstoneKeyWithTx(tx);
+  const predicates = allowlistIdentityPredicates(identities, key);
   const query = tx.select({ authorityOrder: accountAllowlistEntries.authorityOrder }).from(accountAllowlistEntries)
     .where(and(isNotNull(accountAllowlistEntries.revokedAt), or(...predicates)))
     .orderBy(desc(accountAllowlistEntries.authorityOrder))
@@ -228,21 +230,15 @@ async function latestIdentityTombstoneWithTx(
   return rows[0]?.authorityOrder ?? null;
 }
 
-function allowlistIdentityPredicates(values: AllowlistMatchValues): SQL[] {
-  const predicates: SQL[] = [];
-  if (values.email) {
-    const pred = activeAllowlistValuePredicate('email', values.email);
-    if (pred) predicates.push(pred);
-  }
-  if (values.githubUsername) {
-    const pred = activeAllowlistValuePredicate('github_username', values.githubUsername);
-    if (pred) predicates.push(pred);
-  }
-  if (values.githubId) {
-    const pred = activeAllowlistValuePredicate('github_id', values.githubId);
-    if (pred) predicates.push(pred);
-  }
-  return predicates;
+// Only revoked rows can match digests. Active grants always use the
+// canonical plaintext value and retain their existing authority ordering.
+function allowlistIdentityPredicates(identities: readonly AllowlistIdentity[], key?: Buffer | null): (SQL | undefined)[] {
+  return identities.map(({ kind, normalizedValue }) => and(
+    eq(accountAllowlistEntries.kind, kind),
+    key
+      ? inArray(accountAllowlistEntries.normalizedValue, [normalizedValue, tombstoneDigest(key, kind, normalizedValue)])
+      : eq(accountAllowlistEntries.normalizedValue, normalizedValue),
+  ));
 }
 
 async function recordAllowlistDenialWithTx(
@@ -280,16 +276,6 @@ export async function findActiveAccountAllowlistEntryWithTx(
     .where(and(eq(accountAllowlistEntries.id, id), isNull(accountAllowlistEntries.revokedAt)))
     .limit(1);
   return rows[0] ? fromAllowlistRow(rows[0]) : null;
-}
-
-function activeAllowlistValuePredicate(
-  kind: ConsoleAccountAllowlistEntry['kind'],
-  value: string,
-): SQL | undefined {
-  return and(
-    eq(accountAllowlistEntries.kind, kind),
-    eq(accountAllowlistEntries.normalizedValue, normalizeAllowlistValue(kind, value)),
-  );
 }
 
 export async function addAccountAllowlistEntryWithTx(
@@ -354,8 +340,10 @@ export async function removeAccountAllowlistEntryWithTx(
   return rows[0] ? fromAllowlistRow(rows[0]) : null;
 }
 
-function allowlistLockIdentities(values: AllowlistMatchValues): AuthAllowlistLockIdentity[] {
-  const identities: AuthAllowlistLockIdentity[] = [];
+type AllowlistIdentity = Pick<ConsoleAccountAllowlistEntry, 'kind' | 'normalizedValue'>;
+
+function allowlistLockIdentities(values: AllowlistMatchValues): AllowlistIdentity[] {
+  const identities: AllowlistIdentity[] = [];
   const add = (
     kind: ConsoleAccountAllowlistEntry['kind'],
     value: string | undefined,

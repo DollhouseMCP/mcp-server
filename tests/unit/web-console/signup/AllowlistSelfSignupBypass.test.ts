@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { jest } from '@jest/globals';
 import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -5,6 +6,8 @@ import { checkAllowlistGate, type AtomicAccountProvisioningInput } from '../../.
 import { InMemoryAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import { authAccounts, authIdentityEvents, authKv } from '../../../../src/database/schema/auth.js';
+import { auditHmacKeys } from '../../../../src/database/schema/auditHmacKeys.js';
+import { tombstoneDigest } from '../../../../src/database/allowlistTombstone.js';
 import { accountAllowlistEntries } from '../../../../src/database/schema/webConsole.js';
 import { PostgresConsoleAccountAllowlistStore } from '../../../../src/web-console/stores/PostgresConsoleAccountAllowlistStore.js';
 
@@ -18,12 +21,14 @@ const account = {
 };
 
 function allowanceDb(tombstoned: boolean) {
+  const key = randomBytes(32);
+  const digest = tombstoneDigest(key, 'email', EMAIL);
   const dialect = new PgDialect();
   const accountWrites = jest.fn();
   const auditWrites = jest.fn((_event: Record<string, unknown>) => Promise.resolve());
   const handleIdentityLookup = (table: unknown, filter: SQL) => {
     const { sql, params } = dialect.sqlToQuery(filter);
-    if (table === accountAllowlistEntries && tombstoned && sql.includes('is not null') && params.includes(EMAIL)) {
+    if (table === accountAllowlistEntries && tombstoned && sql.includes('is not null') && params.includes(digest)) {
       return [{ authorityOrder: 1 }];
     }
     return [];
@@ -37,7 +42,7 @@ function allowanceDb(tombstoned: boolean) {
           orderBy: () => ({
             limit: () => ({ for: () => Promise.resolve(handleIdentityLookup(table, filter)) }),
           }),
-          limit: () => ({
+          limit: () => table === auditHmacKeys ? [{ secret: key.toString('base64') }] : ({
             for: () => {
               expect(table).toBe(authKv);
               return Promise.resolve([]);

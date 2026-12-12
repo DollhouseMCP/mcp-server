@@ -1,10 +1,12 @@
 import { describe, expect, it } from '@jest/globals';
+import { randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 
 import { WouldOrphanAccountsAdminError } from '../../../../src/web-console/stores/IConsoleAccountAdminStore.js';
 import { deleteConsolePrincipalWithTx } from '../../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
 import {
   accountAllowlistEntries,
+  auditHmacKeys,
   authKv,
   elements,
   portfolioSyncJobs,
@@ -39,9 +41,11 @@ function txMock({ hardDelete = false, transactionError, executeRows }: {
   const deletes: { readonly table: unknown; readonly predicate: unknown }[] = [];
   const inserts: { readonly table: unknown; readonly values: unknown }[] = [];
   const from = (table: unknown): SelectNode => {
-    let rows = ACCOUNTS;
+    let rows: unknown[] = ACCOUNTS;
     if (table === users) {
       rows = [{ id: USER_ID, email: 'a@b.com' }];
+    } else if (table === auditHmacKeys) {
+      rows = [{ secret: randomBytes(32).toString('base64') }];
     } else if (table === accountAllowlistEntries) {
       rows = [];
     }
@@ -135,10 +139,15 @@ describe('deleteConsolePrincipalWithTx', () => {
       .rejects.toMatchObject({ code: '40001' });
   });
 
-  it('keeps plaintext allowlist deny tombstones by default (admin deletion)', async () => {
+  it('retains only keyed allowlist deny tombstones by default (admin deletion)', async () => {
     const { tx, inserts } = txMock();
     await deleteConsolePrincipalWithTx(tx, { userId: USER_ID, deletedByUserId: ADMIN_ID, deletedAt: DELETED_AT });
-    expect(inserts.filter(entry => entry.table === accountAllowlistEntries)).toHaveLength(1);
+    const rows = inserts[0].values as { normalizedValue: string; displayValue: string }[];
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row.normalizedValue).toMatch(/^hmac-sha256:v1:[a-f0-9]{64}$/);
+      expect(row.displayValue).toBe(row.normalizedValue);
+    }
   });
 
   it('writes NO plaintext allowlist deny tombstone when createAllowlistDenyTombstone is false (self-serve GDPR Art. 17)', async () => {

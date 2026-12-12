@@ -108,7 +108,7 @@ export interface PrincipalDeletionInput {
   readonly deletedAt: Date;
   /**
    * Whether to retain revoked deny tombstones in `account_allowlist_entries` for the
-   * deleted user's plaintext identifiers. Defaults to `true` (admin deletion/bans so
+   * deleted user's HMAC-protected identifiers. Defaults to `true` (admin deletion/bans so
    * sign-in cannot silently recreate the account). Self-serve deletion passes `false`
    * so GDPR Art. 17 erasure keeps no plaintext `email`, `github_id`, or `github_username`.
    */

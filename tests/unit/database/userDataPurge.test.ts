@@ -1,4 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
+import { createHmac, randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 
 import {
@@ -10,6 +11,7 @@ import {
   unregisterUserScopedPurgeHook,
 } from '../../../src/database/userDataPurge.js';
 import {
+  auditHmacKeys,
   approvalAuditEvents,
   accountAllowlistEntries,
   authAllowlist,
@@ -38,9 +40,16 @@ const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
 const ADMIN_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb2';
 const DELETED_AT = new Date('2026-08-19T12:00:00.000Z');
 
+const key = randomBytes(32);
+
+function expectedDigest(kind: string, value: string) {
+  return 'hmac-sha256:v1:' + createHmac('sha256', key)
+    .update(`allowlist-deny-v1\0${kind}\0${value}`).digest('hex');
+}
+
 function captureTx(
   grantRows: readonly { id: string }[] = [],
-  accountAllowlistRows: readonly { kind: string; normalizedValue: string }[] = [],
+  keyRows: readonly { secret: string }[] = [{ secret: key.toString('base64') }],
 ) {
   const deletes: { readonly table: unknown; readonly predicate: unknown }[] = [];
   const updates: { readonly table: unknown; readonly values: unknown; readonly predicate: unknown }[] = [];
@@ -53,9 +62,11 @@ function captureTx(
     },
     select: () => ({
       from: (table: unknown) => ({
-        where: () => Promise.resolve(
-          table === accountAllowlistEntries ? accountAllowlistRows : grantRows,
-        ),
+        where: () => {
+          if (table === auditHmacKeys) return { limit: async () => keyRows };
+          if (table === accountAllowlistEntries) return { limit: async () => [{ id: 'deny' }] };
+          return Promise.resolve(grantRows);
+        },
       }),
     }),
     delete: (table: unknown) => ({
@@ -232,7 +243,7 @@ describe('purgeNonCascadeUserIdentity', () => {
       table: accountAllowlistEntries,
       values: [expect.objectContaining({
         kind: 'email',
-        normalizedValue: 'caf\u00c9@example.com',
+        normalizedValue: expectedDigest('email', 'caf\u00c9@example.com'),
         revokedAt: DELETED_AT,
       })],
     }]);
@@ -257,47 +268,30 @@ describe('purgeNonCascadeUserIdentity', () => {
     expect(deletes.filter(d => d.table === authKv)).toHaveLength(4);
     expect(deletes.filter(d => d.table === authIdentityEvents)).toHaveLength(1);
     expect(deletes.filter(d => d.table === authAllowlist)).toHaveLength(1);
-    expect(updates).toEqual([
-      expect.objectContaining({
-        table: accountAllowlistEntries,
-        values: expect.objectContaining({
-          revokedByUserId: ADMIN_ID,
-          revokedAt: DELETED_AT,
-          authorityOrder: expect.anything(),
-        }),
-      }),
-    ]);
+    expect(updates).toEqual([]);
+    expect(deletes.filter(d => d.table === accountAllowlistEntries)).toHaveLength(1);
     expect(inserts).toEqual([{
       table: accountAllowlistEntries,
-      values: expect.arrayContaining([
-        expect.objectContaining({ kind: 'email', normalizedValue: 'a@b.com', revokedAt: DELETED_AT }),
-        expect.objectContaining({ kind: 'github_id', normalizedValue: '42', revokedAt: DELETED_AT }),
-        expect.objectContaining({ kind: 'github_username', normalizedValue: 'octo', revokedAt: DELETED_AT }),
-      ]),
+      values: [
+        ['email', 'a@b.com'], ['github_id', '42'], ['github_username', 'octo'],
+      ].map(([kind, value]) => expect.objectContaining({
+        kind, normalizedValue: expectedDigest(kind, value), displayValue: expectedDigest(kind, value),
+        revokedAt: DELETED_AT, revokedByUserId: ADMIN_ID,
+      })),
     }]);
     // Two subject locks plus one lock for each canonical allowlist identity.
     expect(executes).toHaveLength(5);
   });
 
-  it('writes a current deny tombstone even when a historical row exists', async () => {
-    const { tx, inserts } = captureTx([], [{ kind: 'email', normalizedValue: 'a@b.com' }]);
-
-    await purgeNonCascadeUserIdentity(tx, {
-      subs: ['sub-1'],
-      emails: ['a@b.com'],
-      githubIds: [],
-      githubLogins: [],
-      accountAllowlistIdentities: [{ kind: 'email', normalizedValue: 'a@b.com' }],
-    }, ADMIN_ID, DELETED_AT);
-
-    expect(inserts).toEqual([{
-      table: accountAllowlistEntries,
-      values: [expect.objectContaining({
-        kind: 'email',
-        normalizedValue: 'a@b.com',
-        revokedAt: DELETED_AT,
-      })],
-    }]);
+  it.each([
+    [[], 'missing'],
+    [[{ secret: randomBytes(8).toString('base64') }], 'expected at least'],
+  ] as const)('fails closed if existing deny keys are missing or invalid (%s)', async (rows, message) => {
+    const { tx, inserts } = captureTx([], rows);
+    await expect(purgeNonCascadeUserIdentity(
+      tx, collectDeletionIdentity('a@b.com', []), ADMIN_ID, DELETED_AT,
+    )).rejects.toThrow(message);
+    expect(inserts).toEqual([]);
   });
 
   it('also purges auth_kv rows linked to the account\'s grants by grantId', async () => {
