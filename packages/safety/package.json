@@ -51,7 +51,7 @@
     "eslint": "^8.56.0",
     "jest": "30.3.0",
     "ts-jest": "^29.4.9",
-    "typescript": "^5.3.3"
+    "typescript": "^7.0.2"
   },
   "overrides": {
     "brace-expansion@^5.0.12": "5.0.12",
