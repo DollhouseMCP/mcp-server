@@ -26,6 +26,7 @@
  * @module auth/embedded-as/methods/MagicLinkMethod
  */
 
+import { finishAccountLink, isLinkState } from '../accountLink.js';
 import { ENVELOPE_ICON, escapeAuthHtml, renderAuthPage } from '../authPage.js';
 import { createHash } from 'node:crypto';
 import express, { type Router } from 'express';
@@ -40,7 +41,7 @@ import type {
   InteractionStep,
 } from '../IAuthMethod.js';
 import { renderInteractionBindingError, verifyInteractionCookieMatches } from '../interactionCookieBinding.js';
-import { renderClientConsentForIdentity } from '../InteractionRouter.js';
+import { continueAuthenticatedInteraction } from '../InteractionRouter.js';
 import type { IAuthStorageLayer } from '../storage/IAuthStorageLayer.js';
 import type { IRateLimitStore } from '../storage/IRateLimitStore.js';
 import type { InviteTokenStore } from '../inviteTokens.js';
@@ -130,6 +131,7 @@ interface RequestRateBucket {
 }
 
 export class MagicLinkMethod implements IAuthMethod {
+  readonly accountLink = { kind: 'email' } as const;
   readonly id = PROVIDER_NAME;
   readonly displayName = 'Email magic link';
 
@@ -257,6 +259,11 @@ export class MagicLinkMethod implements IAuthMethod {
             return;
           }
 
+          if (isLinkState(verified.interactionId)) {
+            await finishAccountLink(deps.accountLinks, req, res, verified.interactionId, this.id,
+              () => this.verifyLinkProof(token, verified.interactionId));
+            return;
+          }
           const { provider, cookieKeys } = await deps.ensureInitialized();
           if (verified.interactionId) {
             const binding = verifyInteractionCookieMatches(req, verified.interactionId, cookieKeys);
@@ -307,20 +314,8 @@ export class MagicLinkMethod implements IAuthMethod {
           // interactionDetails reads the correct interaction record.
           req.url = `/interaction/${consume.interactionId}`;
           const details = await provider.interactionDetails(req, res);
-          await renderClientConsentForIdentity(
-            res,
-            provider,
-            details,
-            consume.identity.sub,
-            deps.storage,
-            deps.defaultResource,
-            {
-              sub: consume.identity.sub,
-              displayName: consume.identity.displayName,
-              email: consume.identity.email,
-              provider: PROVIDER_NAME,
-            },
-          );
+          // Re-authentication for sensitive console changes must honor enrolled TOTP.
+          await continueAuthenticatedInteraction(req, res, details, this, consume.identity, { ...deps, provider });
         } catch (err) {
           next(err);
         }
@@ -346,6 +341,14 @@ export class MagicLinkMethod implements IAuthMethod {
       return { ok: false, reason: GENERIC_LINK_INVALID };
     }
     return { ok: true, interactionId: verified.payload.interactionId, email: verified.payload.email };
+  }
+
+  private async verifyLinkProof(token: string, state: string | undefined) {
+    const consumed = await this.options.invites.consume(token);
+    if (!consumed.ok || consumed.payload.purpose !== PROVIDER_NAME || consumed.payload.interactionId !== state) return null;
+    const { email, sub } = consumed.payload;
+    const externalSub = hashEmail(email);
+    return sub === `${PROVIDER_NAME}_${externalSub}` ? { email, externalSub, displayName: email } : null;
   }
 
   /**

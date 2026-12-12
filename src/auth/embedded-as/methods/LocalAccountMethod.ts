@@ -19,6 +19,7 @@
  * @module auth/embedded-as/methods/LocalAccountMethod
  */
 
+import { finishAccountLink, isLinkState } from '../accountLink.js';
 import { renderAuthPage } from '../authPage.js';
 import argon2 from 'argon2';
 import { randomBytes } from 'node:crypto';
@@ -104,12 +105,16 @@ export interface LocalAccountMethodOptions {
 }
 
 export class LocalAccountMethod implements IAuthMethod {
+  readonly accountLink = { kind: 'password', provider: LOCAL_PROVIDER } as const;
   readonly id = 'local-password' as const;
   readonly displayName = 'Local Account';
 
   constructor(private readonly options: LocalAccountMethodOptions) {}
 
-  beginInteraction(_ctx: InteractionContext): Promise<InteractionStep> {
+  beginInteraction(ctx: InteractionContext): Promise<InteractionStep> {
+    if (isLinkState(ctx.interactionId)) {
+      return Promise.resolve({ kind: 'redirect', url: `/auth/local/link?state=${encodeURIComponent(ctx.interactionId)}` });
+    }
     // Two render paths key off the OAuth request's resource/state — but
     // simpler: detect an invite token in the URL via the request URL's query.
     // The InteractionRouter's GET handler doesn't pass query through to begin;
@@ -359,9 +364,30 @@ export class LocalAccountMethod implements IAuthMethod {
    * password is set, the user signs in via their MCP client which starts
    * the normal OAuth flow.
    */
-  contributeRoutes(router: Router, _deps: ContributeRoutesDeps): void {
+  contributeRoutes(router: Router, deps: ContributeRoutesDeps): void {
     // Limit POST body to 4 KB so unauthenticated requests can't flood memory.
     const bodyParser = express.urlencoded({ extended: false, limit: '4kb' });
+    router.get('/auth/local/link', (req, res) => {
+      const state = req.query.state;
+      if (!isLinkState(state)) return res.sendStatus(400);
+      return res.type('html').send(renderAuthPage('Link local account', `<h1>Link local account</h1>
+        <form method="post" action="/auth/local/link">
+          <input type="hidden" name="state" value="${state}">
+          <label>Username <input name="username" autocomplete="username" required></label>
+          <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+          <button type="submit">Verify and link</button>
+        </form>`));
+    });
+    router.post('/auth/local/link', bodyParser, (req, res, next) => {
+      const state: unknown = req.body?.state;
+      if (!isLinkState(state)) { res.sendStatus(400); return; }
+      finishAccountLink(deps.accountLinks, req, res, state, this.id, async () => {
+        const result = await this.handleLogin(req.body, req.ip ?? 'unknown');
+        return result.kind === 'authenticated'
+          ? { externalSub: result.identity.sub.slice(LOCAL_PROVIDER.length + 1), email: result.identity.email }
+          : null;
+      }).catch(next);
+    });
 
     router.get('/auth/local/invite', (req, res, next) => {
       try {

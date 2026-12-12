@@ -184,7 +184,7 @@ export async function accountAllowlistMatchesIdentityWithTx(
   return (await latestActiveIdentityGrantWithTx(tx, values, lockMatch)) !== null;
 }
 
-async function accountAllowlistIdentityDecisionWithTx(
+export async function accountAllowlistIdentityDecisionWithTx(
   tx: DrizzleTx,
   values: AllowlistMatchValues,
   lockRows = false,
@@ -342,7 +342,7 @@ export async function removeAccountAllowlistEntryWithTx(
 
 type AllowlistIdentity = Pick<ConsoleAccountAllowlistEntry, 'kind' | 'normalizedValue'>;
 
-function allowlistLockIdentities(values: AllowlistMatchValues): AllowlistIdentity[] {
+export function allowlistLockIdentities(values: AllowlistMatchValues): AllowlistIdentity[] {
   const identities: AllowlistIdentity[] = [];
   const add = (
     kind: ConsoleAccountAllowlistEntry['kind'],

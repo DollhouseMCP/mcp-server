@@ -16,6 +16,7 @@ import {
 const SELF_CAPABILITY = 'console:self';
 
 export interface SelfSecurityModuleOptions {
+  readonly accountLinks?: import('./AccountLinkService.js').AccountLinkService;
   readonly factorStore: IConsoleFactorStore;
   readonly sessionStore: IConsoleSessionStore;
   readonly now?: () => Date;
@@ -31,6 +32,7 @@ export function createSelfSecurityModule(options: SelfSecurityModuleOptions): Co
       { type: 'self_security.factor_deep_link.v1', schemaId: 'self_security.factor_deep_link.v1' },
     ],
     routes: [
+      ...options.accountLinks?.routes() ?? [],
       {
         method: 'GET',
         path: '/api/v1/me/security/factors',

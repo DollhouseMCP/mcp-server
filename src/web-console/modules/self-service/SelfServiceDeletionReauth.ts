@@ -51,35 +51,8 @@ export class SelfDeletionReauthGuard {
       factorStore.getTotpStatus(authentication.userId),
       sessionStore.findActiveByIdHash(authentication.sessionIdHash, now),
     ]);
-    if (totp.enrolled) {
-      return this.hasFreshOtpProof(authentication, session, now) ? null : this.stepUpRequired();
-    }
-    return this.hasFreshAuthTime(session, now) ? null : this.recentLoginRequired();
-  }
-
-  private hasFreshOtpProof(
-    authentication: ConsoleAuthenticatedContext,
-    session: ConsoleSessionRecord | null,
-    now: Date,
-  ): boolean {
-    const proof = session?.reauthProof;
-    if (proof && this.isOtpProof(proof, now)) return true;
-    const elevation = authentication.elevation;
-    return !!elevation && elevation.expiresAt > now && this.isOtpProof(elevation, now);
-  }
-
-  private isOtpProof(proof: { acr: string; amr: readonly string[]; authTime: Date }, now: Date): boolean {
-    return proof.acr === CONSOLE_ADMIN_STEPUP_ACR && proof.amr.includes('otp') && this.isFresh(proof.authTime, now);
-  }
-
-  private hasFreshAuthTime(session: ConsoleSessionRecord | null, now: Date): boolean {
-    const candidates = [session?.authTime, session?.reauthProof?.authTime].filter((value): value is Date => !!value);
-    return candidates.some(authTime => this.isFresh(authTime, now));
-  }
-
-  private isFresh(authenticatedAt: Date, now: Date): boolean {
-    const ageMs = now.getTime() - new Date(authenticatedAt).getTime();
-    return ageMs >= 0 && ageMs < this.freshnessSeconds * 1000;
+    if (hasRecentAuthentication(session, totp.enrolled, now, authentication.elevation, this.freshnessSeconds)) return null;
+    return totp.enrolled ? this.stepUpRequired() : this.recentLoginRequired();
   }
 
   private stepUpRequired(): ConsoleHandlerResult {
@@ -142,4 +115,21 @@ function problem(
       ...(extensions ? { extensions } : {}),
     },
   };
+}
+
+/** Shared by account deletion and login changes. Session creation is never proof. */
+export function hasRecentAuthentication(
+  session: ConsoleSessionRecord | null, enrolled: boolean, now: Date,
+  elevation: ConsoleAuthenticatedContext['elevation'] = session?.elevation ?? null,
+  freshnessSeconds = elevationPolicySeconds('admin_5m'),
+): boolean {
+  const fresh = (time: Date | null | undefined) => {
+    const age = now.getTime() - (time?.getTime() ?? Number.NaN);
+    return age >= 0 && age < freshnessSeconds * 1000;
+  };
+  const proof = session?.reauthProof;
+  if (!enrolled) return fresh(session?.authTime) || fresh(proof?.authTime);
+  const otp = (value: typeof proof) => value?.acr === CONSOLE_ADMIN_STEPUP_ACR
+    && value.amr.includes('otp') && fresh(value.authTime);
+  return otp(proof) || (!!elevation && elevation.expiresAt > now && otp(elevation));
 }

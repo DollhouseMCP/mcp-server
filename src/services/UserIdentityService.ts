@@ -14,6 +14,7 @@
  * so canonical identity links and account eligibility cannot become stale.
  */
 
+import { lockAuthPrincipalsWithTx } from '../database/authPrincipalLock.js';
 import { isInternalUsername } from '../database/internalUsers.js';
 import { assertUserAccountAllowed, isSubjectAccountAllowed } from '../auth/AccountAccess.js';
 import { invitationIdentityAllowedSql } from '../auth/InvitationAuthenticationPolicy.js';
@@ -85,43 +86,30 @@ export class UserIdentityService {
         return account[0].userId;
       }
 
-      // 2. Find-or-create the users row (username defaults to the stable sub).
-      const inserted = await adminDb
-        .insert(users)
-        .values({ username: sub, displayName: displayName || sub })
-        .onConflictDoNothing()
-        .returning({ id: users.id });
-      let userId = inserted[0]?.id;
-      if (!userId) {
-        const existing = await adminDb
-          .select({ id: users.id })
-          .from(users)
-          .where(eq(users.username, sub))
-          .limit(1);
-        userId = existing[0]?.id;
-      }
-      if (!userId) throw new Error(`Failed to resolve user row for sub '${sub}'`);
+      // An explicit link can win while MCP is starting. Re-read under the
+      // same subject lock before creating a fallback principal.
+      const userId = await adminDb.transaction(async tx => {
+        await lockAuthPrincipalsWithTx(tx, [sub]);
+        const [login] = await tx.select({ userId: authAccounts.userId, detached: authAccounts.unlinkedAt })
+          .from(authAccounts).where(eq(authAccounts.sub, sub)).for('update');
+        if (login?.detached) throw new Error('Account is not available for authentication');
+        if (login?.userId) return login.userId;
 
-      await assertUserAccountAllowed(adminDb, userId);
-
-      // 3. Link the auth_account if it exists and is still unlinked. The
-      //    `IS NULL` guard makes the link atomic — a concurrent linker can't be
-      //    clobbered; re-read to honor whichever writer won.
-      if (account.length > 0) {
-        await adminDb
-          .update(authAccounts)
-          .set({ userId, updatedAt: new Date() })
-          .where(and(eq(authAccounts.sub, sub), isNull(authAccounts.userId),
-            invitationIdentityAllowedSql(sql`${userId}::uuid`, authAccounts)));
-        const relinked = await adminDb
-          .select({ userId: authAccounts.userId })
-          .from(authAccounts)
-          .where(eq(authAccounts.sub, sub))
-          .limit(1);
-        if (relinked[0]?.userId) userId = relinked[0].userId;
-      } else {
-        logger.warn(`[UserIdentityService] No auth_accounts row for sub '${sub}'; resolved an unlinked user row`, { userId });
-      }
+        const [inserted] = await tx.insert(users).values({ username: sub, displayName: displayName || sub })
+          .onConflictDoNothing().returning({ id: users.id });
+        const owner = inserted ?? (await tx.select({ id: users.id }).from(users).where(eq(users.username, sub)))[0];
+        if (!owner) throw new Error('Failed to resolve account owner');
+        await assertUserAccountAllowed(tx, owner.id);
+        if (login) {
+          const attached = await tx.update(authAccounts).set({ userId: owner.id, updatedAt: new Date() })
+            .where(and(eq(authAccounts.sub, sub), isNull(authAccounts.userId), isNull(authAccounts.unlinkedAt),
+              invitationIdentityAllowedSql(sql`${owner.id}::uuid`, authAccounts))).returning({ sub: authAccounts.sub });
+          if (!attached.length) throw new Error('Account is not available for authentication');
+        } else {
+          logger.warn('[UserIdentityService] Resolved a user without an auth account', { userId: owner.id });
+        }
+        return owner.id;
+      });
 
       await assertUserAccountAllowed(adminDb, userId);
       if (!await isSubjectAccountAllowed(adminDb, sub)) throw new Error('Account is not available for authentication');

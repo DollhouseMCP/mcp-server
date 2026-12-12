@@ -221,6 +221,9 @@ import { PostgresHookStore } from './modules/hooks/PostgresHookStore.js';
 import { createRuntimeSessionModule } from './modules/runtime-sessions/RuntimeSessionModule.js';
 import { createSelfServiceModule } from './modules/self-service/SelfServiceModule.js';
 import type { AccountDeletionBillingOptions } from './modules/account-admin/AccountAdminDeletionService.js';
+import type { AccountLinkRegistry } from '../auth/embedded-as/accountLink.js';
+import { AccountLinkService, loginProvider } from './modules/self-security/AccountLinkService.js';
+import { PostgresAccountLinkStore } from './stores/PostgresAccountLinkStore.js';
 import { createSelfSecurityModule } from './modules/self-security/SelfSecurityModule.js';
 import { createSecurityAdminModule } from './modules/security-admin/index.js';
 import type { AdminTotpService } from '../auth/embedded-as/totp/AdminTotpService.js';
@@ -1121,6 +1124,7 @@ export class WebConsoleRegistrar {
       now: this.options.now,
     }));
     registerRouteModule(registry, this.options, 'selfSecurity', () => createSelfSecurityModule({
+      accountLinks: createAccountLinks(container, database, authStorage, opaqueValues, stores.sessionStore, !!selfSignup),
       factorStore: stores.factorStore,
       sessionStore: stores.sessionStore,
       now: this.options.now,
@@ -3104,4 +3108,21 @@ function hasKnownUnsafeAdapterName(value: object): boolean {
     constructorName.startsWith('Empty') ||
     constructorName === 'GatekeeperSessionApprovalStore' ||
     constructorName === 'GatekeeperSessionStateReader';
+}
+
+function createAccountLinks(
+  container: DiContainerFacade, db: DatabaseInstance | undefined, storage: IAuthStorageLayer | null,
+  opaque: HmacConsoleOpaqueValueService, sessions: IConsoleSessionStore, selfSignup: boolean,
+): AccountLinkService | undefined {
+  // The embedded PostgreSQL registrar publishes this authority only after cutover.
+  if (!db || !storage || !resolveSignInAllowlistAuthority(container) || !container.hasRegistration('AuthProvider')) return;
+  const registry = container.resolve<{ accountLinks?: AccountLinkRegistry }>('AuthProvider').accountLinks;
+  if (!registry?.methods.length) return;
+  const providers = new Map(registry.methods.map(method => [loginProvider(method), {
+    displayName: method.displayName, kind: method.accountLink!.kind,
+  }]));
+  return new AccountLinkService({
+    registry, storage, opaque, sessions, rates: new PostgresRateLimitStore(db),
+    store: new PostgresAccountLinkStore(db, { providers, required: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED, selfSignup }),
+  });
 }

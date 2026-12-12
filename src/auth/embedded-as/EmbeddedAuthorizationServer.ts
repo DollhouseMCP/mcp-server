@@ -307,6 +307,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
   readonly name = 'embedded-oauth';
 
   private readonly methods: readonly IAuthMethod[];
+  readonly accountLinks: import('./accountLink.js').AccountLinkRegistry;
   private readonly storage: IAuthStorageLayer;
   private readonly mcpPath: string;
   private readonly keyFilePath: string;
@@ -349,6 +350,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
     // Defensive copy — caller may mutate the source array later (e.g. tests
     // that build the method list per-test). The AS holds a stable view.
     this.methods = [...options.methods];
+    this.accountLinks = { methods: this.methods.filter(method => method.accountLink) };
     this.storage = options.storage;
     this.mcpPath = normalizePath(options.mcpPath ?? env.DOLLHOUSE_HTTP_MCP_PATH);
     this.publicBaseUrl = resolvePublicBaseUrl({ publicBaseUrl: options.publicBaseUrl });
@@ -568,6 +570,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
     // earlier instanceof-checks-per-method dispatch — the AS no longer
     // needs to know which concrete method classes are active.
     const contributeDeps = {
+      accountLinks: this.accountLinks,
       storage: this.storage,
       ensureInitialized: () => this.ensureInitialized().then((s) => ({
         provider: s.provider,

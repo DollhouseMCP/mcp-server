@@ -189,18 +189,19 @@ interface DeletionAccountAllowlistIdentity {
   readonly normalizedValue: string;
 }
 
-function githubLogin(account: DeletionIdentityAccount): string | null {
+export function githubLogin(account: DeletionIdentityAccount): string | null {
   if (account.provider !== 'github' || !account.rawProfile || typeof account.rawProfile !== 'object') {
     return null;
   }
   const rawProfile = account.rawProfile as {
     readonly login?: unknown;
+    readonly githubUsername?: unknown;
     readonly user?: { readonly login?: unknown };
   };
   // Current GitHub profiles persist the explicitly projected upstream user
   // under rawProfile.user. Retain the legacy top-level fallback for accounts
   // written before that projection was introduced.
-  const login = rawProfile.user?.login ?? rawProfile.login;
+  const login = rawProfile.user?.login ?? rawProfile.login ?? rawProfile.githubUsername;
   if (typeof login !== 'string') return null;
   return login;
 }
@@ -308,17 +309,7 @@ export async function purgeNonCascadeUserIdentity(
     ));
   }), Promise.resolve());
   await identity.subs.reduce<Promise<void>>((previous, sub) => previous.then(async () => {
-    // OIDC storage: a Grant carries the subject as payload.accountId, while tokens/sessions/codes
-    // are linked to it via payload.grantId (this mirrors the adapter's own revokeByGrantId). Purge
-    // both, so no token or session survives even if it does not itself carry accountId. Pre-auth
-    // Interaction rows have no account linkage and self-expire. Looped: an account has one or two
-    // subjects, each with a handful of grants.
-    const grants = await tx.select({ id: authKv.id }).from(authKv)
-      .where(and(eq(authKv.model, 'Grant'), sql`${authKv.payload}->>'accountId' = ${sub}`));
-    await grants.reduce<Promise<void>>((previous, grant) => previous.then(async () => {
-      await tx.delete(authKv).where(sql`${authKv.payload}->>'grantId' = ${grant.id}`);
-    }), Promise.resolve());
-    await tx.delete(authKv).where(sql`${authKv.payload}->>'accountId' = ${sub}`);
+    await revokeSubjectGrantsWithTx(tx, sub);
   }), Promise.resolve());
   if (identity.subs.length > 0) {
     await tx.delete(authIdentityEvents).where(inArray(authIdentityEvents.sub, [...identity.subs]));
@@ -362,4 +353,19 @@ export async function purgeNonCascadeUserIdentity(
     revokedByUserId,
     revokedAt,
   })));
+}
+
+/** Invalidate old subject credentials before changing which principal they resolve to. */
+export async function revokeSubjectGrantsWithTx(tx: DrizzleTx, sub: string): Promise<void> {
+  // OIDC storage: a Grant carries the subject as payload.accountId, while tokens/sessions/codes
+  // are linked to it via payload.grantId (this mirrors the adapter's own revokeByGrantId). Purge
+  // both, so no token or session survives even if it does not itself carry accountId. Pre-auth
+  // Interaction rows have no account linkage and self-expire. Looped: an account has one or two
+  // subjects, each with a handful of grants.
+  const grants = await tx.select({ id: authKv.id }).from(authKv)
+    .where(and(eq(authKv.model, 'Grant'), sql`${authKv.payload}->>'accountId' = ${sub}`));
+  await grants.reduce<Promise<void>>((previous, grant) => previous.then(async () => {
+    await tx.delete(authKv).where(sql`${authKv.payload}->>'grantId' = ${grant.id}`);
+  }), Promise.resolve());
+  await tx.delete(authKv).where(sql`${authKv.payload}->>'accountId' = ${sub}`);
 }

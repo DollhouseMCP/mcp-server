@@ -1,3 +1,4 @@
+import { finishAccountLink, isLinkState } from '../accountLink.js';
 import { randomBytes } from 'node:crypto';
 import type { Request, Response, Router } from 'express';
 import { logger } from '../../../utils/logger.js';
@@ -43,6 +44,7 @@ function validAuthorizationCode(code: unknown): code is string {
 }
 
 export class OidcSocialMethod implements IAuthMethod {
+  readonly accountLink = { kind: 'redirect' } as const;
   readonly id: OidcSocialProvider['id'];
   readonly displayName: string;
   private readonly client: OidcSocialClient;
@@ -106,6 +108,12 @@ export class OidcSocialMethod implements IAuthMethod {
     const flow = await storage.genericGet(STATE_MODEL, key);
     if (!isPendingFlow(flow)) return this.fail(req, res);
 
+    if (isLinkState(flow.interactionId)) {
+      return finishAccountLink(deps.accountLinks, req, res, flow.interactionId, this.id, async () => {
+        if (!await this.spendCode(key, code, error, iss)) return null;
+        return this.client.exchange(String(code), flow.verifier, flow.nonce);
+      });
+    }
     const { provider, cookieKeys } = await deps.ensureInitialized();
     if (!verifyInteractionCookieMatches(req, flow.interactionId, cookieKeys).ok) {
       res.status(400).type('html').send(renderInteractionBindingError(`${this.displayName} sign-in`));
@@ -114,15 +122,12 @@ export class OidcSocialMethod implements IAuthMethod {
 
     // Only the bound browser can spend state. Consume atomically across
     // replicas, including cancellation and failed exchanges. Never retry a code.
-    if (!await storage.genericConsume(STATE_MODEL, key)) return this.fail(req, res);
-    await storage.genericDestroy(STATE_MODEL, key);
-    if (error !== undefined || !validAuthorizationCode(code)) return this.fail(req, res);
-    if (iss !== undefined && (typeof iss !== 'string' || !this.upstream.issuers.includes(iss))) return this.fail(req, res);
+    if (!await this.spendCode(key, code, error, iss)) return this.fail(req, res);
 
     req.url = `/interaction/${flow.interactionId}`;
     const details = await provider.interactionDetails(req, res).catch(() => null);
     if (details?.uid !== flow.interactionId) return this.fail(req, res);
-    const profile = await this.client.exchange(code, flow.verifier, flow.nonce);
+    const profile = await this.client.exchange(String(code), flow.verifier, flow.nonce);
     if (!profile) return this.fail(req, res);
     const intent = isSelfSignupActive(this.options.selfSignupEnabled)
       ? await verifySignupIntentForInteraction(req.headers.cookie, details.uid, this.id, storage)
@@ -133,6 +138,14 @@ export class OidcSocialMethod implements IAuthMethod {
       return;
     }
     await continueAuthenticatedInteraction(req, res, details, this, result.identity, { ...deps, provider });
+  }
+
+  private async spendCode(key: string, code: unknown, error: unknown, iss: unknown): Promise<boolean> {
+    const { storage } = this.options;
+    if (!await storage.genericConsume(STATE_MODEL, key)) return false;
+    await storage.genericDestroy(STATE_MODEL, key);
+    return error === undefined && validAuthorizationCode(code)
+      && (iss === undefined || (typeof iss === 'string' && this.upstream.issuers.includes(iss)));
   }
 
   private async callbackRetryAfter(ip: string): Promise<number> {

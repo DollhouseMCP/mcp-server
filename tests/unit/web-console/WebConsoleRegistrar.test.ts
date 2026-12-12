@@ -20,6 +20,7 @@ const TEST_PUBLIC_BASE_URL = 'https://console.example.test';
 const FIXED_NOW_ISO = '2026-05-26T12:00:00.000Z';
 
 jest.unstable_mockModule('../../../src/web-console/stores/PostgresConsoleSessionStore.js', () => ({
+  consoleSessionFromRow: jest.fn(),
   PostgresConsoleSessionStore: class PostgresConsoleSessionStore {
     constructor(readonly database: unknown) {}
   },
@@ -45,6 +46,9 @@ jest.unstable_mockModule('../../../src/web-console/stores/PostgresConsoleFactorS
   },
 }));
 jest.unstable_mockModule('../../../src/web-console/stores/PostgresConsoleAccountAllowlistStore.js', () => ({
+  accountAllowlistIdentityDecisionWithTx: jest.fn(),
+  allowlistLockIdentities: jest.fn(),
+  hasActiveAccountAllowlistEntriesWithTx: jest.fn(),
   accountAllowlistDeniesIdentityWithTx: jest.fn(),
   accountAllowlistMatchesIdentityWithTx: jest.fn(),
   addAccountAllowlistEntryWithTx: jest.fn(),
