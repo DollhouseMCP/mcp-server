@@ -594,7 +594,7 @@ export async function linkConsoleIdentityWithTx(
   // Only an UNLINKED login can be attached; the service rejects already-linked
   // targets up front, and this WHERE makes the write itself race-safe.
   const rows = await tx.update(authAccounts)
-    .set({ userId: input.userId, updatedAt: input.linkedAt })
+    .set({ userId: input.userId, unlinkedAt: null, updatedAt: input.linkedAt })
     .where(and(eq(authAccounts.sub, input.sub), isNull(authAccounts.userId),
       invitationIdentityAllowedSql(sql`${input.userId}::uuid`, authAccounts)))
     .returning({ sub: authAccounts.sub, userId: authAccounts.userId });
@@ -606,8 +606,15 @@ export async function unlinkConsoleIdentityWithTx(
   input: IdentityUnlinkInput,
 ): Promise<IdentityMutationResult | null> {
   validateIdentityUnlinkInput(input);
+  // Self-service locks the user before the initiating login. Take that same
+  // lock first, even when the initiating login would sort last here.
+  const [owner] = await tx.select({ id: users.id }).from(users).where(eq(users.id, input.userId)).for('update');
+  if (!owner) return null;
+  const linked = await tx.select({ sub: authAccounts.sub }).from(authAccounts)
+    .where(eq(authAccounts.userId, input.userId)).orderBy(authAccounts.sub).for('update');
+  if (linked.length < 2) return null;
   const rows = await tx.update(authAccounts)
-    .set({ userId: null, updatedAt: input.unlinkedAt })
+    .set({ userId: null, unlinkedAt: input.unlinkedAt, updatedAt: input.unlinkedAt })
     .where(and(eq(authAccounts.sub, input.sub), eq(authAccounts.userId, input.userId)))
     .returning({ sub: authAccounts.sub, userId: authAccounts.userId });
   return rows[0] ? { sub: rows[0].sub, linkedUserId: rows[0].userId } : null;

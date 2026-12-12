@@ -46,6 +46,8 @@ export interface AuthenticatedIdentity {
 export interface InteractionContext {
   /** oidc-provider's interaction uid; opaque to the method. */
   interactionId: string;
+  /** S256 verifier for account-link callbacks using the interaction ID as state. */
+  linkVerifier?: string;
   /** The OAuth client requesting authorization. */
   clientId: string;
   /** Scopes requested in this authorization request. */
@@ -106,6 +108,7 @@ export type InteractionResult =
  * a mocked router.
  */
 export interface ContributeRoutesDeps {
+  accountLinks?: import('./accountLink.js').AccountLinkRegistry;
   storage: IAuthStorageLayer;
   /**
    * Resolves to the initialized oidc-provider instance the AS owns +
@@ -142,6 +145,8 @@ export interface ContributeRoutesDeps {
 
 export interface IAuthMethod {
   readonly id: AuthMethodId;
+  /** Opt in only when the method can deliver proof without provisioning a login. */
+  readonly accountLink?: { readonly kind: 'redirect' | 'email' | 'password'; readonly provider?: string };
   /** Human-readable name for chooser UI / consent screen ("Sign in with GitHub"). */
   readonly displayName: string;
 

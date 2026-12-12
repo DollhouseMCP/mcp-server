@@ -30,6 +30,8 @@
  * @module auth/embedded-as/methods/GithubSocialMethod
  */
 
+import { createHash } from 'node:crypto';
+import { finishAccountLink, isLinkState, type VerifiedLogin } from '../accountLink.js';
 import type { Request, Response, Router } from 'express';
 import { sendAuthError } from '../browserErrorPage.js';
 import { logger } from '../../../utils/logger.js';
@@ -91,6 +93,7 @@ export type GithubCallbackResult =
   | { kind: 'error'; reason: string };
 
 export class GithubSocialMethod implements IAuthMethod {
+  readonly accountLink = { kind: 'redirect' } as const;
   readonly id = 'github' as const;
   readonly displayName = 'GitHub';
 
@@ -113,6 +116,10 @@ export class GithubSocialMethod implements IAuthMethod {
     url.searchParams.set('redirect_uri', this.options.callbackUrl);
     url.searchParams.set('scope', MIN_AUTHCODE_SCOPES.join(' '));
     url.searchParams.set('state', ctx.interactionId);
+    if (ctx.linkVerifier) {
+      url.searchParams.set('code_challenge', createHash('sha256').update(ctx.linkVerifier).digest('base64url'));
+      url.searchParams.set('code_challenge_method', 'S256');
+    }
     return Promise.resolve({ kind: 'redirect', url: url.toString() });
   }
 
@@ -165,6 +172,13 @@ export class GithubSocialMethod implements IAuthMethod {
   ): Promise<void> {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
+    if (isLinkState(state)) {
+      return finishAccountLink(deps.accountLinks, req, res, state, this.id, async verifier => {
+        if (!code || req.query.error !== undefined) return null;
+        const result = await this.verifiedProfile(code, verifier);
+        return 'error' in result ? null : result;
+      });
+    }
     if (!code || !state) {
       sendAuthError(res, req, 400, 'github_callback_failed', 'missing code or state');
       return;
@@ -240,31 +254,33 @@ export class GithubSocialMethod implements IAuthMethod {
       return { kind: 'error', reason: 'missing code or state' };
     }
 
-    const accessToken = await this.exchangeCodeForToken(input.code);
-    if (!accessToken) {
-      return { kind: 'error', reason: 'github token exchange failed' };
-    }
+    const profile = await this.verifiedProfile(input.code);
+    if ('error' in profile) return { kind: 'error', reason: profile.error };
+    const result = await provisionSocialAccount(this.options, { provider: GITHUB_PROVIDER, ...profile },
+      input.selfSignupVerified === true ? input.signupIntentHash : undefined);
+    if (!result.allowed) return { kind: 'denied', reason: result.reason };
+    return { kind: 'ok', interactionId: input.state, identity: result.identity };
+  }
 
+  private async verifiedProfile(code: string, codeVerifier?: string): Promise<
+    (VerifiedLogin & { email: string }) | { error: string }
+  > {
+    const accessToken = await this.exchangeCodeForToken(code, codeVerifier);
+    if (!accessToken) return { error: 'github token exchange failed' };
     const profile = await this.fetchProfile(accessToken);
-    if ('error' in profile) {
-      return { kind: 'error', reason: profile.error };
-    }
-
-    const result = await provisionSocialAccount(this.options, {
-      provider: GITHUB_PROVIDER,
+    if ('error' in profile) return profile;
+    return {
       externalSub: String(profile.id),
       email: profile.verifiedPrimaryEmail,
       displayName: profile.name ?? profile.login,
       githubUsername: profile.login,
       rawProfile: profile.raw,
-    }, input.selfSignupVerified === true ? input.signupIntentHash : undefined);
-    if (!result.allowed) return { kind: 'denied', reason: result.reason };
-    return { kind: 'ok', interactionId: input.state, identity: result.identity };
+    };
   }
 
   /** A bounded client sanitizes every upstream failure before this boundary. */
-  private async exchangeCodeForToken(code: string): Promise<string | null> {
-    try { return await this.tokenClient.exchangeCode({ code }); }
+  private async exchangeCodeForToken(code: string, codeVerifier?: string): Promise<string | null> {
+    try { return await this.tokenClient.exchangeCode({ code, codeVerifier }); }
     catch { return null; }
   }
 
