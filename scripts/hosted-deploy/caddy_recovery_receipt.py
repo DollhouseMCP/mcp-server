@@ -28,7 +28,7 @@ def private_directory(path):
     st = path.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
         raise ValueError('unsafe recovery directory')
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # NOSONAR(pythonsecurity:S8707) Owner-only 0700 receipt directory is rechecked by fstat before use.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # NOSONAR(S8707) Owner-only 0700 receipt directory is rechecked by fstat before use.
     if stable(os.fstat(fd)) != stable(st):
         os.close(fd)
         raise ValueError('recovery directory changed')

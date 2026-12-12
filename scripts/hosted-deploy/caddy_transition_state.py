@@ -168,7 +168,7 @@ def state_directory(root, create):
     root_stat = root.lstat()
     if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.geteuid() or root_stat.st_mode & 0o022:
         raise ValueError('deployment directory is not protected')
-    parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # NOSONAR(pythonsecurity:S8707) Verify the protected root inode before opening state relative to this descriptor.
+    parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # NOSONAR(S8707) Verify the protected root inode before opening state relative to this descriptor.
     try:
         opened = os.fstat(parent)
         if (opened.st_dev, opened.st_ino) != (root_stat.st_dev, root_stat.st_ino):

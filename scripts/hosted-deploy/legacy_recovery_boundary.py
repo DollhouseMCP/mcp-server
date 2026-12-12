@@ -87,7 +87,7 @@ def validate_configuration_stat(info, name):
 
 
 def read_configuration(root, name):
-    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # NOSONAR(pythonsecurity:S8707) Fixed filenames under the operator root are opened without following links and checked by inode.
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # NOSONAR(S8707) Fixed filenames under the operator root are opened without following links and checked by inode.
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         try:

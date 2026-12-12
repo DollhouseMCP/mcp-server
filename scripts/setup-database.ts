@@ -38,7 +38,7 @@ const APP_URL = process.env.DOLLHOUSE_DATABASE_URL ?? buildDevUrl('dollhouse_app
 
 function runDocker(argv: string[], input?: Buffer): string {
   try {
-    return execFileSync('docker', argv, {
+    return execFileSync('docker', argv, { // NOSONAR — S4036: local db:setup uses the developer's trusted Docker CLI on PATH, like npx below.
       encoding: 'utf-8',
       stdio: 'pipe',
       input,
