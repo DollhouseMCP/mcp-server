@@ -401,6 +401,7 @@ interface ConfigSnapshot {
   merged: DollhouseConfig;
   operatorUpdatedAt: number;
   userUpdatedAt: number;
+  legacyOwner?: string;
 }
 
 function configDirectory(osModule: typeof os): string {
@@ -690,7 +691,8 @@ export class ConfigManager {
       // Only bootstrap the owner's settings. An HTTP caller must never
       // inherit legacy credentials or trigger a first-run operator save.
       const owner = !session || (session.transport === 'stdio' && session.roles?.includes('admin'));
-      if (owner && snapshot.operatorUpdatedAt === 0 && snapshot.userUpdatedAt === 0) {
+      const canMigrate = snapshot.operatorUpdatedAt === 0 || snapshot.legacyOwner === userId;
+      if (owner && canMigrate && snapshot.userUpdatedAt === 0) {
         await this.initializeFreshConfig(userId, snapshot);
       } else {
         this.mergedCache.set(userId, snapshot);
@@ -727,8 +729,10 @@ export class ConfigManager {
       this.operatorStore.load(),
       this.userStore.load(userId),
     ]);
+    const legacyOwner = operator.defaultsConfig.legacyConfigOwner;
     return {
       merged: this.mergeStorePayloads(operator, user),
+      legacyOwner: typeof legacyOwner === 'string' ? legacyOwner : undefined,
       operatorUpdatedAt: operator.updatedAt,
       userUpdatedAt: user.updatedAt,
     };
@@ -748,8 +752,13 @@ export class ConfigManager {
       }
     }
     const migrated = this.migrateFromEnvironment(merged);
-    if (imported || migrated) {
-      await this.persistScope(userId, merged, imported ? 'both' : 'user', snapshot);
+    if (imported && snapshot.operatorUpdatedAt === 0) {
+      // Bind recovery to the original owner in the same atomic operator write.
+      // A different DOLLHOUSE_USER must never inherit legacy GitHub settings.
+      await this.persistScope(userId, merged, 'both', { ...snapshot, legacyOwner: userId });
+    } else if (imported || migrated) {
+      // Retry only the missing user file, preserving any later admin edits.
+      await this.persistScope(userId, merged, 'user', snapshot);
     } else {
       this.mergedCache.set(userId, snapshot);
     }
@@ -852,6 +861,7 @@ export class ConfigManager {
     if (!snapshot) throw new Error('Configuration not initialized');
     const split = this.splitForStores(merged);
     if (scope !== 'user') {
+      if (snapshot.legacyOwner) split.operator.defaultsConfig.legacyConfigOwner = snapshot.legacyOwner;
       await this.operatorStore.save(split.operator, { expectedUpdatedAt: snapshot.operatorUpdatedAt });
     }
     if (scope !== 'operator') {

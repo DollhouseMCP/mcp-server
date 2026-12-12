@@ -76,6 +76,31 @@ describe('ConfigManager filesystem startup', () => {
     expect(await operator.load()).toEqual(saved);
   });
 
+  it('retries a failed user migration only for the original owner without rewriting operator state', async () => {
+    await writeFile(yamlPath, 'user: { display_name: Owner }\nconsole: { port: 41000 }\nautoLoad: { enabled: false }');
+    const operator = new FilesystemOperatorConfigStore({ rootDir: dir });
+    const user = new FilesystemUserConfigStore({ rootDir: dir, fileOperations });
+    jest.spyOn(user, 'save').mockRejectedValueOnce(new Error('User directory is read-only'));
+    await new ConfigManager(fileOperations, os, operator, user, null).initialize();
+    expect((await operator.load()).consoleConfig.port).toBe(41000);
+    expect((await user.load('local-user')).updatedAt).toBe(0);
+
+    process.env.DOLLHOUSE_USER = 'another-owner';
+    const other = new ConfigManager(fileOperations, os, operator, user, null);
+    await other.initialize();
+    expect(other.getConfig().user.display_name).toBeNull();
+    await other.updateSetting('console.port', 42000);
+    const beforeRetry = await operator.load();
+
+    process.env.DOLLHOUSE_USER = 'local-user';
+    const retry = new ConfigManager(fileOperations, os, operator, user, null);
+    await retry.initialize();
+    expect(retry.getConfig().console.port).toBe(42000);
+    expect(retry.getConfig().autoLoad.enabled).toBe(false);
+    expect((await user.load('local-user')).userIdentityConfig.display_name).toBe('Owner');
+    expect(await operator.load()).toEqual(beforeRetry);
+  });
+
   it('creates production filesystem stores for standalone callers and saves source priority', async () => {
     const previous = process.env;
     // The factories use the schema snapshot captured when env.ts was imported.
