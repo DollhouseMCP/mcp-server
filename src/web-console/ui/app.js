@@ -9,10 +9,13 @@
 import { whoami, login, logout, get } from './api.js';
 import { hookDeviceCodeFromLocation, hookDeviceReturnPath } from './hook-device.js';
 import { loadConsoleMetadata } from './console-meta.js';
+import { bindGroupKeys, modalOpen, plainKey, shortcutAllowed, trapTab } from './keyboard-nav.js';
 import { initElevation } from './elevation.js';
 import { openSecurityPanel } from './security.js';
 import { openAccountSettings } from './account-settings.js';
 
+const TAB_SELECTOR = '.console-tab';
+const SHELL_ID = 'console-shell';
 const THEME_KEY = 'dh-console-theme';
 
 /* ── Theme ──────────────────────────────────────────────────────────────── */
@@ -22,8 +25,12 @@ function applyTheme(theme) {
   const toDark = theme === 'light';
   const icon = document.getElementById('theme-toggle-icon');
   const label = document.getElementById('theme-toggle-label');
-  if (icon) icon.innerHTML = toDark ? '&#9790;' : '&#9728;';
-  if (label) label.textContent = toDark ? 'Switch to dark mode' : 'Switch to light mode';
+  if (icon) icon.textContent = toDark ? '☾' : '☀';
+  const action = toDark ? 'Switch to dark mode' : 'Switch to light mode';
+  if (label) label.textContent = action;
+  const button = document.getElementById('theme-toggle');
+  button?.setAttribute('aria-label', action);
+  button?.setAttribute('title', action);
 }
 
 function initTheme() {
@@ -108,8 +115,23 @@ const TAB_MODULES = {
 const tabModulePromises = new Map();
 let consoleMetadata = null;
 
+function setTabActive(tab, active) {
+  tab.classList.toggle('active', active);
+  tab.setAttribute('aria-selected', String(active));
+  tab.tabIndex = active ? 0 : -1;
+}
+
 function initTabs() {
-  document.querySelectorAll('.console-tab').forEach(tab => {
+  bindGroupKeys(document.getElementById('console-tabs'), TAB_SELECTOR);
+  document.querySelectorAll(TAB_SELECTOR).forEach(tab => {
+    const panelId = `tab-${tab.dataset.tab}`;
+    tab.id = `control-${panelId}`;
+    tab.setAttribute('role', 'tab');
+    setTabActive(tab, false);
+    tab.setAttribute('aria-controls', panelId);
+    const panel = document.getElementById(panelId);
+    panel?.setAttribute('role', 'tabpanel');
+    panel?.setAttribute('aria-labelledby', tab.id);
     tab.addEventListener('click', () => activateTab(tab.dataset.tab));
   });
 }
@@ -118,14 +140,13 @@ function activateTab(name) {
   const requestedTab = document.querySelector(`.console-tab[data-tab="${CSS.escape(name)}"]`);
   if (!requestedTab || requestedTab.hidden) return;
   document.getElementById('console-empty-state')?.setAttribute('hidden', '');
-  document.querySelectorAll('.console-tab').forEach(t =>
-    t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll(TAB_SELECTOR).forEach(tab => setTabActive(tab, tab === requestedTab));
   document.querySelectorAll('.tab-panel').forEach(panel => {
     const match = panel.id === `tab-${name}`;
     panel.classList.toggle('active', match);
     panel.hidden = !match;
   });
-  ensureTabModule(name);
+  void ensureTabModule(name);
   globalThis.dispatchEvent(new CustomEvent('dh:tab-activated', { detail: { name } }));
 }
 
@@ -155,7 +176,7 @@ function ensureTabModule(name) {
 
 export function configureAvailableTabs(metadata) {
   consoleMetadata = metadata;
-  document.querySelectorAll('.console-tab').forEach(tab => {
+  document.querySelectorAll(TAB_SELECTOR).forEach(tab => {
     const definition = TAB_MODULES[tab.dataset.tab];
     const available = tabDefinitionAvailable(definition, metadata);
     tab.dataset.featureAvailable = String(available);
@@ -179,7 +200,7 @@ export function tabDefinitionAvailable(definition, metadata) {
 }
 
 function showNoAvailableFeatures() {
-  document.querySelectorAll('.console-tab').forEach(tab => tab.classList.remove('active'));
+  document.querySelectorAll(TAB_SELECTOR).forEach(tab => setTabActive(tab, false));
   document.querySelectorAll('.tab-panel').forEach(panel => {
     panel.classList.remove('active');
     panel.hidden = true;
@@ -266,14 +287,21 @@ function initAccountMenu() {
   document.addEventListener('click', (e) => {
     if (!menu.hidden && !menu.contains(e.target) && e.target !== trigger) setOpen(false);
   });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setOpen(false); });
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || menu.hidden || !plainKey(event) || modalOpen()) return;
+    event.preventDefault();
+    setOpen(false);
+    trigger.focus();
+  });
   document.getElementById('account-security')?.addEventListener('click', () => {
     setOpen(false);
+    trigger.focus();
     openSecurityPanel({ toast, hasRoute: consoleMetadata?.hasRoute })
       .catch(() => toast('Could not open security settings. Please try again.', 'error'));
   });
   document.getElementById('account-settings')?.addEventListener('click', () => {
     setOpen(false);
+    trigger.focus();
     openAccountSettings({ toast, hasRoute: consoleMetadata?.hasRoute || (() => false) })
       .catch(() => toast('Could not open account settings. Please try again.', 'error'));
   });
@@ -307,7 +335,7 @@ function initStepUp() {
 
 function showGate(message) {
   const gate = document.getElementById('auth-gate');
-  const shell = document.getElementById('console-shell');
+  const shell = document.getElementById(SHELL_ID);
   if (message) document.getElementById('auth-gate-text').textContent = message;
   if (gate) gate.hidden = false;
   if (shell) shell.hidden = true;
@@ -316,7 +344,7 @@ function showGate(message) {
 function showConsole(principal, metadata) {
   configureAvailableTabs(metadata);
   document.getElementById('auth-gate').hidden = true;
-  document.getElementById('console-shell').hidden = false;
+  document.getElementById(SHELL_ID).hidden = false;
   const account = document.getElementById('site-account');
   if (account && principal) {
     // /auth/me has no display name (only user_id + auth_sub); show a friendly
@@ -376,8 +404,22 @@ async function runAuthGate() {
 
 /* ── Bootstrap ──────────────────────────────────────────────────────────── */
 
+function initShortcutHelp() {
+  const help = document.getElementById('shortcut-help');
+  const shell = document.getElementById(SHELL_ID);
+  if (!help || !shell) return;
+  help.addEventListener('keydown', trapTab);
+  document.getElementById('shortcut-trigger').addEventListener('click', () => help.showModal());
+  document.addEventListener('keydown', event => {
+    if (event.key !== '?' || event.repeat || shell.hidden || !shortcutAllowed(event)) return;
+    event.preventDefault();
+    help.showModal();
+  });
+}
+
 function init() {
   initTheme();
+  initShortcutHelp();
   initTabs();
   initAccountMenu();
   initStepUp();

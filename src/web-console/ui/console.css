@@ -740,3 +740,34 @@
   .ua-row { grid-template-columns: 1.6fr 1fr 64px; }
   .ua-row > :nth-child(3), .ua-row > :nth-child(5) { display: none; }
 }
+
+/* Keyboard shortcuts */
+.shortcut-trigger { padding: 0.55rem 0.75rem; }
+.shortcut-help {
+  margin: auto;
+  width: min(34rem, 94vw);
+  max-height: 90vh;
+  padding: clamp(1rem, 4vw, 1.6rem);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  color: var(--ink-900);
+  background: var(--paper-strong);
+  font-size: var(--step--1);
+}
+.shortcut-help::backdrop { background: rgb(0 0 0 / 45%); }
+.shortcut-help form { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.shortcut-help h2 { margin: 0; font-size: var(--step-2); }
+.shortcut-help h3 { font-size: var(--step-0); color: var(--signal); margin: 1.2rem 0 0.6rem; }
+.shortcut-help dl { display: grid; grid-template-columns: 2fr 3fr; gap: 0.5rem 1rem; margin: 0; }
+.shortcut-help dd { margin: 0; }
+.shortcut-help kbd {
+  font: inherit;
+  font-family: var(--font-mono);
+  padding: 0.05rem 0.3rem;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 0.3rem;
+  background: var(--surface-1);
+}
+.shortcut-help p { color: var(--ink-500); margin: 1rem 0 0; }

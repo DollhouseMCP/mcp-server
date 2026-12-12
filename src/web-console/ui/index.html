@@ -39,6 +39,7 @@
 
   <!-- Console shell: revealed once authenticated. -->
   <div class="console-shell" id="console-shell" hidden>
+    <a class="skip-link" href="#console-main">Skip to main content</a>
     <!-- Persistent admin-mode band: shown only while elevation is active. -->
     <output class="admin-band" id="admin-band" hidden></output>
     <header class="site-header">
@@ -59,6 +60,9 @@
             <button class="account-menu-item" id="account-security" role="menuitem" type="button">Security</button>
           </div>
         </div>
+        <button class="btn btn-ghost shortcut-trigger" id="shortcut-trigger" type="button"
+          aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" aria-haspopup="dialog"
+          aria-controls="shortcut-help" aria-keyshortcuts="Shift+/">?</button>
         <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode">
           <span class="theme-toggle-icon" id="theme-toggle-icon" aria-hidden="true">&#9790;</span>
           <span class="sr-only" id="theme-toggle-label">Switch to dark mode</span>
@@ -66,7 +70,7 @@
         <button class="btn btn-ghost" id="logout-btn" type="button">Sign out</button>
       </div>
       <div class="header-nav-row">
-        <nav class="console-tabs" id="console-tabs" aria-label="Console tabs">
+        <div class="console-tabs" id="console-tabs" role="tablist" aria-label="Console views">
           <button class="console-tab" data-tab="connect" hidden>Connect</button>
           <button class="console-tab" data-tab="portfolio" hidden>Portfolio</button>
           <button class="console-tab" data-tab="sessions" hidden>Sessions</button>
@@ -78,11 +82,11 @@
           <button class="console-tab console-tab--admin" data-tab="operations" data-admin-cap="console:admin:operate" hidden>Operations</button>
           <button class="console-tab console-tab--admin" data-tab="audit" data-admin-cap="console:admin:audit" hidden>Audit</button>
           <button class="console-tab console-tab--admin" data-tab="security" data-admin-cap="console:admin:security" hidden>Security</button>
-        </nav>
+        </div>
       </div>
     </header>
 
-    <main class="site-main">
+    <main class="site-main" id="console-main" tabindex="-1" aria-label="Console content">
       <section id="console-empty-state" hidden aria-label="Console availability">
         <div class="panel-placeholder">No console features are available in this deployment.</div>
       </section>
@@ -118,6 +122,32 @@
       </section>
     </main>
   </div>
+
+  <dialog id="shortcut-help" class="shortcut-help" aria-labelledby="shortcut-title">
+    <form method="dialog">
+      <h2 id="shortcut-title">Keyboard shortcuts</h2>
+      <button class="btn btn-ghost" autofocus>Close</button>
+    </form>
+    <h3>Console</h3>
+    <dl>
+      <dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd>
+      <dt><kbd>Tab</kbd> / <kbd>Shift</kbd> + <kbd>Tab</kbd></dt><dd>Move between controls</dd>
+      <dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>Switch views or Portfolio filters</dd>
+      <dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>First or last choice in a group</dd>
+      <dt><kbd>Esc</kbd></dt><dd>Close a dialog or leave the editor</dd>
+    </dl>
+    <h3>Logs and Portfolio</h3>
+    <dl>
+      <dt><kbd>/</kbd> then <kbd>Esc</kbd></dt><dd>Focus search, then return</dd>
+      <dt><kbd>↓</kbd> / <kbd>j</kbd></dt><dd>Next entry or card</dd>
+      <dt><kbd>↑</kbd> / <kbd>k</kbd></dt><dd>Previous entry or card</dd>
+      <dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>First or last result on the page</dd>
+      <dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt><dd>Open details</dd>
+      <dt><kbd>Page Up</kbd> / <kbd>Page Down</kbd></dt><dd>Move one screen in Logs</dd>
+      <dt><kbd>→</kbd> / <kbd>←</kbd></dt><dd>Open or close log details</dd>
+    </dl>
+    <p>Single-key shortcuts pause in form fields, editable text and dialogs.</p>
+  </dialog>
 
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 

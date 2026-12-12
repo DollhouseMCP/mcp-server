@@ -6,6 +6,7 @@
  * modal fields and are never copied into module state or rendered back.
  */
 
+import { bindDialogKeys } from './keyboard-nav.js';
 import { del, get, post } from './api.js';
 import { noConsoleRoute } from './console-meta.js';
 import { createIntegrationDescriptorManager } from './integration-descriptors.js';
@@ -335,6 +336,7 @@ async function disconnect(providerId) {
 function credentialDialog(provider) {
   return new Promise(resolve => {
     document.getElementById('int-credential-modal')?.remove();
+    const previousFocus = document.activeElement;
     const basic = provider.descriptor?.static_api_key?.injection?.location === 'basic';
     const modal = document.createElement('div');
     modal.className = 'confirm-modal';
@@ -360,12 +362,10 @@ function credentialDialog(provider) {
     const close = value => {
       clearCredentialFields(form);
       modal.remove();
-      document.removeEventListener('keydown', onKey);
+      previousFocus?.focus();
       resolve(value);
     };
-    const onKey = event => {
-      if (event.key === 'Escape') close(null);
-    };
+    bindDialogKeys(modal, () => close(null));
     modal.querySelector('.confirm-backdrop').addEventListener('click', () => close(null));
     modal.querySelector('[data-credential-cancel]').addEventListener('click', () => close(null));
     form.addEventListener('submit', event => {
@@ -388,7 +388,6 @@ function credentialDialog(provider) {
       }
       close(payload);
     });
-    document.addEventListener('keydown', onKey);
     form.querySelector('input').focus();
   });
 }

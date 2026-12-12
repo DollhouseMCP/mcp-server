@@ -19,7 +19,7 @@
  */
 
 import { get } from './api.js';
-import { escapeHtml } from './ui-utils.js';
+import { bindListKeys, focusItem, modalOpen, nextIndex, plainKey, trapTab } from './keyboard-nav.js';
 
 const BUFFER_SIZE = 10000;
 const ROW_HEIGHT = 22;
@@ -64,13 +64,17 @@ let host;
 let viewport, scrollSpacer, jumpBtn, statusDot, statusText, entryCountEl;
 let sessionSelect, categorySelect, levelSelect, sourceInput, searchInput, pauseBtn, clearBtn;
 let detailModal, copySelectedBtn, selectCountEl;
-const rowPool = [];
+// Keep the actual focused button mounted as the virtual window moves.
+const rows = new Map();
+let cursor = null;
 
 // ── Entry point ────────────────────────────────────────────────────────────
 export async function init(panelEl, ctx = {}) {
   host = panelEl;
   toast = ctx.toast || toast;
 
+  rows.clear();
+  cursor = null;
   buildDOM(host);
   bindEvents();
   panelActive = true;
@@ -96,7 +100,7 @@ export async function init(panelEl, ctx = {}) {
 
   requestAnimationFrame(() => {
     renderViewport();
-    if (autoScroll) scrollToBottom();
+    followTail();
   });
 }
 
@@ -157,26 +161,25 @@ function buildDOM(container) {
         <span id="log-trace-count"></span>
         <button class="log-trace-clear" id="log-trace-clear">&#x2715; Clear trace</button>
       </div>
-      <div class="log-viewport" id="log-viewport">
+      <div class="log-viewport" id="log-viewport" role="region" aria-label="Log entries" tabindex="-1">
         <div class="log-scroll-spacer" id="log-scroll-spacer"></div>
       </div>
       <button class="log-jump-bottom" id="log-jump-bottom">Jump to bottom</button>
     </div>
 
-    <div class="log-detail-modal" id="log-detail-modal" hidden>
-      <div class="log-detail-backdrop" id="log-detail-backdrop"></div>
+    <dialog class="log-detail-modal" id="log-detail-modal" aria-labelledby="log-detail-title">
       <div class="log-detail-card">
         <div class="log-detail-card-header">
           <span class="log-detail-card-title" id="log-detail-title">Log Entry</span>
           <div class="log-detail-card-actions">
             <button class="log-action-btn" id="log-detail-copy-text">Copy Text</button>
             <button class="log-action-btn" id="log-detail-copy-json">Copy JSON</button>
-            <button class="log-detail-close" id="log-detail-close">&#x2715;</button>
+            <button class="log-detail-close" id="log-detail-close" aria-label="Close log entry" autofocus>&#x2715;</button>
           </div>
         </div>
-        <div class="log-detail-card-body" id="log-detail-body"></div>
+        <div class="log-detail-card-body" id="log-detail-body" tabindex="0"></div>
       </div>
-    </div>
+    </dialog>
   `;
 
   viewport = container.querySelector('#log-viewport');
@@ -200,6 +203,7 @@ function buildDOM(container) {
 
 function bindEvents() {
   viewport.addEventListener('scroll', onScroll);
+  bindListKeys(viewport, searchInput, moveLogCursor, restoreLogFocus);
   jumpBtn.addEventListener('click', () => {
     autoScroll = true;
     scrollToBottom();
@@ -233,16 +237,22 @@ function bindEvents() {
 
   // Detail modal
   host.querySelector('#log-detail-close').addEventListener('click', closeDetailModal);
-  host.querySelector('#log-detail-backdrop').addEventListener('click', closeDetailModal);
-  host.querySelector('#log-detail-copy-text').addEventListener('click', () => copyDetailAs('text'));
-  host.querySelector('#log-detail-copy-json').addEventListener('click', () => copyDetailAs('json'));
-
-  // Keyboard: Escape closes modal
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && detailModal && !detailModal.hidden) {
+  detailModal.addEventListener('click', event => {
+    if (event.target === detailModal) closeDetailModal();
+  });
+  detailModal.addEventListener('cancel', event => {
+    event.preventDefault();
+    closeDetailModal();
+  });
+  detailModal.addEventListener('keydown', trapTab);
+  detailModal.addEventListener('keydown', event => {
+    if (event.key === 'ArrowLeft' && plainKey(event) && !event.shiftKey) {
+      event.preventDefault();
       closeDetailModal();
     }
   });
+  host.querySelector('#log-detail-copy-text').addEventListener('click', () => copyDetailAs('text'));
+  host.querySelector('#log-detail-copy-json').addEventListener('click', () => copyDetailAs('json'));
 
   // category/source/message are client-side (instant); session/level/trace re-query.
   sessionSelect.addEventListener('change', () => { filterSessionId = sessionSelect.value; reload().catch(markPollFailed); });
@@ -337,15 +347,14 @@ function rebuildSessionOptions() {
   const ids = [...knownSessions.keys()].sort((a, b) =>
     knownSessions.get(a).label.localeCompare(knownSessions.get(b).label));
   if (filterSessionId && !knownSessions.has(filterSessionId)) ids.unshift(filterSessionId);
-  let html = '<option value="">All sessions</option>';
+  sessionSelect.replaceChildren(new Option('All sessions', ''));
   for (const id of ids) {
     const meta = knownSessions.get(id);
     const label = meta?.label || sessionLabel(id);
     const recency = sessionRecency(meta?.lastTs);
     const text = recency ? `${label} — ${recency}` : label;
-    html += `<option value="${escapeHtml(id)}">${escapeHtml(text)}</option>`;
+    sessionSelect.add(new Option(text, id));
   }
-  sessionSelect.innerHTML = html;
   sessionSelect.value = filterSessionId;
 }
 
@@ -388,7 +397,7 @@ async function reload() {
   setStatus(paused ? 'paused' : 'live');
   requestAnimationFrame(() => {
     renderViewport();
-    if (autoScroll) scrollToBottom();
+    followTail();
   });
 }
 
@@ -420,7 +429,7 @@ function applyFreshEntries(fresh) {
   if (added && !paused) {
     updateEntryCount();
     renderViewport();
-    if (autoScroll) scrollToBottom();
+    followTail();
   }
 }
 
@@ -478,6 +487,8 @@ function matchesFilters(entry) {
 }
 
 function applyFilters() {
+  clearTimeout(searchTimer);
+  searchTimer = null;
   const hasFilter = filterCategory || filterLevel || filterSource || filterMessage || filterCorrelationId || filterSessionId;
   if (hasFilter) {
     filteredIndices = [];
@@ -506,69 +517,132 @@ function getEntry(visibleIndex) {
   return buffer[bufferIndex];
 }
 
-function renderViewport() {
-  if (!viewport) return;
-  const totalItems = getVisibleCount();
-  scrollSpacer.style.height = (totalItems * ROW_HEIGHT) + 'px';
+function pageSize() {
+  return Math.max(1, Math.floor(viewport.clientHeight / ROW_HEIGHT));
+}
 
-  const scrollTop = viewport.scrollTop;
-  let viewHeight = viewport.clientHeight;
-  if (viewHeight === 0) viewHeight = 600;
+function moveLogCursor(event) {
+  const row = event.target.closest?.('.log-entry');
+  const index = row ? Number(row.dataset.visibleIndex) : -1;
+  const next = nextIndex(event.key, index, getVisibleCount(), pageSize());
+  if (next >= 0) {
+    event.preventDefault();
+    focusEntry(getEntry(next));
+  } else if (row && ['ArrowRight', 'Enter', ' '].includes(event.key)) {
+    event.preventDefault();
+    if (!event.repeat) row.click();
+  }
+}
 
-  const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-  const endIdx = Math.min(totalItems, Math.ceil((scrollTop + viewHeight) / ROW_HEIGHT) + OVERSCAN);
-  const needed = endIdx - startIdx;
+function focusEntry(entry) {
+  cursor = entry;
+  renderViewport(true);
+  focusItem(rows.get(entry));
+}
 
-  while (rowPool.length < needed) {
-    const row = document.createElement('div');
-    row.className = 'log-entry';
+function restoreLogFocus(previous) {
+  // Escape can beat the debounce, or the search may have temporarily removed
+  // the opener. Resolve it against the final filtered results before focusing.
+  if (searchTimer !== null) applyFilters();
+  if (previous?.isConnected && previous !== document.body) {
+    focusItem(previous);
+    return;
+  }
+  const id = previous?.dataset.entryId;
+  const original = id ? buffer.find(entry => entry.id === id && matchesFilters(entry)) : null;
+  const target = original ?? cursor;
+  if (target) focusEntry(target);
+  else viewport.focus();
+}
+
+// Pin one extra row during smooth jumps (including Home/End), live polling
+// and modal inspection. Identity survives filtering and buffer eviction.
+function pinCursor(visible) {
+  const index = buffer.indexOf(cursor);
+  const position = filteredIndices?.indexOf(index) ?? index;
+  if (position >= 0) visible.set(cursor, position);
+}
+
+function renderViewport(pin = false) {
+  const count = getVisibleCount();
+  scrollSpacer.style.height = (count * ROW_HEIGHT) + 'px';
+  const top = Math.min(Math.floor(viewport.scrollTop / ROW_HEIGHT), Math.max(0, count - 1));
+  const start = Math.max(0, top - OVERSCAN);
+  const end = Math.min(count, top + pageSize() + OVERSCAN + 2);
+  const visible = new Map();
+  for (let i = start; i < end; i++) visible.set(getEntry(i), i);
+
+  const focused = viewport.contains(document.activeElement);
+  if (cursor && !visible.has(cursor) && (pin || focused || modalOpen())) pinCursor(visible);
+  if (!visible.has(cursor)) cursor = getEntry(top) ?? null;
+  syncRows(visible);
+  if (!pin && focused && document.activeElement === document.body) (rows.get(cursor) ?? viewport).focus();
+}
+
+function syncRows(visible) {
+  for (const [entry, row] of rows) {
+    if (visible.has(entry)) continue;
+    row.remove();
+    rows.delete(entry);
+  }
+  // Insert new rows in reading order without moving an existing focused node.
+  let before = null;
+  for (const [entry, index] of [...visible].sort((a, b) => b[1] - a[1])) {
+    before = updateRow(entry, index, before);
+  }
+}
+
+function levelClass(entry) {
+  return Object.hasOwn(LEVEL_PRIORITY, entry.level) ? entry.level : 'unknown';
+}
+
+function updateRow(entry, index, before) {
+  let row = rows.get(entry);
+  if (!row) {
+    row = document.createElement('button');
+    row.type = 'button';
+    row.dataset.entryId = entry.id;
+    row.className = 'log-entry level-' + levelClass(entry);
+    row.setAttribute('aria-controls', detailModal.id);
+    row.setAttribute('aria-haspopup', 'dialog');
     row.addEventListener('click', onRowClick);
-    scrollSpacer.appendChild(row);
-    rowPool.push(row);
+    row.addEventListener('focus', () => {
+      if (cursor === entry) return;
+      cursor = entry;
+      renderViewport(true);
+    });
+    renderCompactEntry(row, entry);
+    scrollSpacer.insertBefore(row, before);
+    rows.set(entry, row);
   }
-
-  for (let i = 0; i < rowPool.length; i++) {
-    const row = rowPool[i];
-    if (i < needed) {
-      const visIdx = startIdx + i;
-      const entry = getEntry(visIdx);
-      if (entry) {
-        updateRow(row, entry, visIdx);
-        row.style.display = '';
-      } else {
-        row.style.display = 'none';
-      }
-    } else {
-      row.style.display = 'none';
-    }
-  }
+  row.tabIndex = entry === cursor ? 0 : -1;
+  row.setAttribute('aria-expanded', String(entry === activeDetailEntry));
+  row.style.top = (index * ROW_HEIGHT) + 'px';
+  row.dataset.visibleIndex = index;
+  const selected = selectedIds.has(entry.id);
+  row.classList.toggle('selected', selected);
+  row.firstElementChild.classList.toggle('checked', selected);
+  return row;
 }
 
-function updateRow(row, entry, visibleIndex) {
-  const isSelected = selectedIds.has(entry.id);
-  row.style.top = (visibleIndex * ROW_HEIGHT) + 'px';
-  row.style.height = ROW_HEIGHT + 'px';
-  row.dataset.entryId = entry.id;
-  row.dataset.visibleIndex = visibleIndex;
-  row.className = 'log-entry level-' + escapeHtml(entry.level) + (isSelected ? ' selected' : '');
-  row.innerHTML = renderCompactEntry(entry, isSelected);
+function span(className, value) {
+  const field = document.createElement('span');
+  field.className = className;
+  field.textContent = value ?? '';
+  return field;
 }
 
-function renderCompactEntry(entry, isSelected) {
-  const time = formatTime(entry.ts);
-  const src = escapeHtml(entry.source || '').slice(0, 30);
-  const msg = escapeHtml(entry.message || '').slice(0, 300);
-  const checkbox = '<span class="log-checkbox' + (isSelected ? ' checked' : '') + '"></span>';
-  const corrBadge = entry.correlation_id
-    ? '<span class="log-corr-badge" title="Click to trace this request" data-correlation-id="' + escapeHtml(entry.correlation_id) + '">' + escapeHtml(entry.correlation_id.slice(-8)) + '</span>'
-    : '<span class="log-corr-badge empty"></span>';
-  return checkbox +
-    '<span class="log-time">' + time + '</span>' +
-    '<span class="log-level ' + escapeHtml(entry.level) + '">' + escapeHtml(entry.level) + '</span>' +
-    '<span class="log-category">' + escapeHtml(entry.category) + '</span>' +
-    corrBadge +
-    '<span class="log-source">' + src + '</span>' +
-    '<span class="log-message">' + msg + '</span>';
+function renderCompactEntry(row, entry) {
+  const badge = span('log-corr-badge', entry.correlation_id?.slice(-8));
+  if (entry.correlation_id) {
+    badge.title = 'Click to trace this request';
+    badge.dataset.correlationId = entry.correlation_id;
+  } else badge.classList.add('empty');
+  row.append(
+    span('log-checkbox'), span('log-time', formatTime(entry.ts)),
+    span('log-level ' + levelClass(entry), entry.level), span('log-category', entry.category),
+    badge, span('log-source', entry.source?.slice(0, 30)), span('log-message', entry.message?.slice(0, 300)),
+  );
 }
 
 // ── Detail modal ─────────────────────────────────────────────────────────
@@ -576,55 +650,43 @@ let activeDetailEntry = null;
 
 function openDetailModal(entry) {
   activeDetailEntry = entry;
-  const title = host.querySelector('#log-detail-title');
   const body = host.querySelector('#log-detail-body');
-
-  title.textContent = (entry.level || '').toUpperCase() + ' — ' + (entry.source || 'unknown');
-
-  let html = '';
-  html += detailField('Timestamp', escapeHtml(entry.ts));
-  html += detailField('ID', escapeHtml(entry.id));
-  html += detailField('Category', escapeHtml(entry.category));
-  html += detailField('Level', '<span class="log-level ' + escapeHtml(entry.level) + '">' + escapeHtml(entry.level) + '</span>');
-  html += detailField('Source', escapeHtml(entry.source || ''));
-  html += detailField('Message', escapeHtml(entry.message || ''));
-
-  if (entry.session_id) {
-    html += detailField('Session ID', escapeHtml(entry.session_id));
-  }
+  host.querySelector('#log-detail-title').textContent = (entry.level || '').toUpperCase() + ' — ' + (entry.source || 'unknown');
+  body.replaceChildren(
+    detailField('Timestamp', entry.ts), detailField('ID', entry.id),
+    detailField('Category', entry.category), detailField('Level', span('log-level ' + levelClass(entry), entry.level)),
+    detailField('Source', entry.source), detailField('Message', entry.message),
+  );
+  if (entry.session_id) body.append(detailField('Session ID', entry.session_id));
   if (entry.correlation_id) {
-    html += detailField('Correlation ID',
-      '<a href="#" class="log-trace-link" data-correlation-id="' + escapeHtml(entry.correlation_id) + '">' +
-      '&#x1f517; ' + escapeHtml(entry.correlation_id) + '</a>');
-  }
-
-  body.innerHTML = html;
-  detailModal.hidden = false;
-
-  // Bind trace link click in modal
-  const traceLink = body.querySelector('.log-trace-link');
-  if (traceLink) {
-    traceLink.addEventListener('click', (e) => {
-      e.preventDefault();
-      const corrId = traceLink.dataset.correlationId;
-      if (corrId) {
-        closeDetailModal();
-        setTraceFilter(corrId);
-      }
+    const trace = document.createElement('button');
+    trace.className = 'log-trace-link';
+    trace.textContent = 'Trace ' + entry.correlation_id;
+    trace.addEventListener('click', () => {
+      closeDetailModal();
+      setTraceFilter(entry.correlation_id);
     });
+    body.append(detailField('Correlation ID', trace));
   }
+  renderViewport(true);
+  detailModal.showModal();
+  body.scrollTop = 0;
 }
 
 function closeDetailModal() {
-  detailModal.hidden = true;
+  detailModal.close();
   activeDetailEntry = null;
+  renderViewport();
+  restoreLogFocus();
 }
 
 function detailField(label, value) {
-  return '<div class="log-detail-field">' +
-    '<span class="log-detail-field-label">' + label + '</span>' +
-    '<span class="log-detail-field-value">' + value + '</span>' +
-    '</div>';
+  const field = document.createElement('div');
+  field.className = 'log-detail-field';
+  const content = span('log-detail-field-value');
+  content.append(value ?? '');
+  field.append(span('log-detail-field-label', label), content);
+  return field;
 }
 
 function copyDetailAs(format) {
@@ -648,21 +710,23 @@ function handleTraceClick(e) {
   return true;
 }
 
-function handleSelectionClick(e, entryId, visIdx) {
-  const clickedCheckbox = e.target.closest('.log-checkbox');
+function selectRange(visIdx) {
+  const start = Math.min(lastClickedIndex, visIdx);
+  const end = Math.max(lastClickedIndex, visIdx);
+  for (let i = start; i <= end; i++) {
+    const entry = getEntry(i);
+    if (entry) selectedIds.add(entry.id);
+  }
+}
 
+function handleSelectionClick(e, entryId, visIdx) {
   if (e.shiftKey && lastClickedIndex >= 0) {
-    const start = Math.min(lastClickedIndex, visIdx);
-    const end = Math.max(lastClickedIndex, visIdx);
-    for (let i = start; i <= end; i++) {
-      const entry = getEntry(i);
-      if (entry) selectedIds.add(entry.id);
-    }
-  } else if (clickedCheckbox || e.ctrlKey || e.metaKey) {
+    selectRange(visIdx);
+  } else if (e.target.closest('.log-checkbox') || e.ctrlKey || e.metaKey) {
     if (selectedIds.has(entryId)) selectedIds.delete(entryId);
     else selectedIds.add(entryId);
   } else {
-    const entry = buffer.find(en => en.id === entryId);
+    const entry = getEntry(visIdx);
     if (entry) openDetailModal(entry);
     return;
   }
@@ -676,6 +740,7 @@ function onRowClick(e) {
   const entryId = row.dataset.entryId;
   const visIdx = Number.parseInt(row.dataset.visibleIndex, 10);
   if (!entryId) return;
+  cursor = getEntry(visIdx);
   if (handleTraceClick(e)) return;
   handleSelectionClick(e, entryId, visIdx);
 }
@@ -707,11 +772,15 @@ function scheduleRender() {
   requestAnimationFrame(() => {
     updateEntryCount();
     renderViewport();
-    if (autoScroll) scrollToBottom();
+    followTail();
   });
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
+function followTail() {
+  if (autoScroll && !modalOpen() && !viewport.contains(document.activeElement)) scrollToBottom();
+}
+
 function scrollToBottom() {
   viewport.scrollTop = viewport.scrollHeight;
 }
