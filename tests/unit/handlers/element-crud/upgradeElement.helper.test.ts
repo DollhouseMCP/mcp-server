@@ -1,3 +1,4 @@
+import { ElementType } from '../../../../src/portfolio/types.js';
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 
 const { upgradeElement } = await import('../../../../src/handlers/element-crud/upgradeElement.js');
@@ -30,9 +31,12 @@ describe('upgradeElement helper', () => {
 
   function makeManager(element: any = null) {
     return {
+      findForUpdate: jest.fn().mockResolvedValue(element ? { element, path: element.filename || 'stored-reference.md', options: {}, observed: { name: element.metadata.name } } : undefined),
       list: jest.fn().mockResolvedValue(element ? [element] : []),
+      findByName: jest.fn().mockResolvedValue(element),
       load: jest.fn().mockResolvedValue(element),
-      save: jest.fn().mockResolvedValue(undefined),
+      validateEditRequest: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
+        replaceEditedElement: jest.fn().mockResolvedValue(undefined),
     };
   }
 
@@ -47,23 +51,79 @@ describe('upgradeElement helper', () => {
       ensureInitialized: jest.fn().mockResolvedValue(undefined),
       getPersonaIndicator: jest.fn().mockReturnValue(''),
     } as any;
+    mockContext.getManagerForType = (type: string) => ({
+      [ElementType.PERSONA]: mockContext.personaManager, [ElementType.SKILL]: mockContext.skillManager,
+      [ElementType.TEMPLATE]: mockContext.templateManager, [ElementType.AGENT]: mockContext.agentManager,
+      [ElementType.MEMORY]: mockContext.memoryManager, [ElementType.ENSEMBLE]: mockContext.ensembleManager,
+    } as Record<string, unknown>)[type];
+  });
+
+  it('clears a v1 override with an explicitly checked empty string', async () => {
+    const element = makeElement({instructions: 'Old instructions'});
+    const manager = makeManager(element);
+    mockContext.skillManager = manager as any;
+    const result = await upgradeElement(mockContext, {name: 'test-element', type: 'skills', instructions_override: ''});
+    expect(getText(result)).toContain('✅');
+    expect(element.instructions).toBe('');
+    expect(manager.validateEditRequest).toHaveBeenCalledWith(element, {instructions: ''});
+    expect(manager.replaceEditedElement).toHaveBeenCalled();
+  });
+  it('treats an empty v2 override as absent for the early return', async () => {
+    const element = makeElement({instructions: 'Old instructions', content: 'Existing reference'});
+    const manager = makeManager(element);
+    manager.validateEditRequest.mockImplementation(async (_element: unknown, fields: Record<string, unknown>) => ({
+      isValid: fields.instructions !== '', errors: fields.instructions === '' ? ['Empty instructions refused'] : [], warnings: [],
+    }));
+    mockContext.skillManager = manager as any;
+    expect(getText(await upgradeElement(mockContext, {name: 'test-element', type: 'skills', instructions_override: '', content_override: ''}))).toContain('already in v2');
+    expect(element.instructions).toBe('Old instructions');
+    expect(manager.validateEditRequest).not.toHaveBeenCalled();
+    expect(manager.replaceEditedElement).not.toHaveBeenCalled();
+  });
+
+  it.each([null, false, 0])('still validates a malformed v2 override: %j', async value => {
+    const element = makeElement({instructions: 'Old instructions', content: 'Existing reference'});
+    const manager = makeManager(element);
+    manager.validateEditRequest.mockResolvedValue({isValid: false, errors: ['Instructions must be text'], warnings: []});
+    mockContext.skillManager = manager as any;
+    await expect(upgradeElement(mockContext, {name: 'test-element', type: 'skills', instructions_override: value as unknown as string}))
+      .rejects.toMatchObject({code: 'element_request_invalid'});
+    expect(manager.validateEditRequest).toHaveBeenCalledWith(element, {instructions: value});
+    expect(manager.replaceEditedElement).not.toHaveBeenCalled();
+  });
+
+  describe('guard error mapping', () => {
+    it('maps a conflict during lookup to retry without publishing', async () => {
+      const manager = makeManager();
+      manager.findForUpdate.mockRejectedValue(Object.assign(new Error('inode changed'), { code: 'ECONTENTCONFLICT' }));
+      mockContext.skillManager = manager as any;
+      const result = await upgradeElement(mockContext, { name: 'test-element', type: 'skills' });
+      expect(getText(result)).toContain('changed since read; retry');
+      expect(manager.replaceEditedElement).not.toHaveBeenCalled();
+    });
+
+    it.each(['ECONTENTCONFLICT', 'ENOENT', 'ESTALE'])('maps %s during publication', async code => {
+      const manager = makeManager(makeElement({ instructions: 'Original instructions' }));
+      manager.replaceEditedElement.mockRejectedValue(Object.assign(new Error('storage failure'), { code }));
+      mockContext.skillManager = manager as any;
+      const result = await upgradeElement(mockContext, { name: 'test-element', type: 'skills' });
+      expect(getText(result)).toContain(code === 'ECONTENTCONFLICT' ? 'changed since read; retry' : 'not found or moved');
+    });
   });
 
   describe('input validation', () => {
     it('should return error when name is missing', async () => {
-      const result = await upgradeElement(mockContext, {
+      await expect(upgradeElement(mockContext, {
         name: '',
         type: 'persona',
-      });
-      expect(getText(result)).toContain('Missing required parameter');
+      })).rejects.toMatchObject({code:'element_request_invalid',issues:[{path:'name',message:expect.stringContaining('Missing required parameter')}]});
     });
 
     it('should return error for invalid element type', async () => {
-      const result = await upgradeElement(mockContext, {
+      await expect(upgradeElement(mockContext, {
         name: 'test',
         type: 'invalid-type',
-      });
-      expect(getText(result)).toContain('Invalid element type');
+      })).rejects.toMatchObject({code:'element_request_invalid',issues:[{path:'type',message:expect.stringContaining('Invalid element type')}]});
     });
 
     it('should throw when element is not found', async () => {
@@ -94,7 +154,7 @@ describe('upgradeElement helper', () => {
       expect(text).toContain('Upgraded');
       expect(text).toContain('v2 dual-field format');
       // Save should have been called
-      expect((mockContext.personaManager as any).save).toHaveBeenCalled();
+      expect((mockContext.personaManager as any).replaceEditedElement).toHaveBeenCalled();
     });
 
     it('should map skill body text to instructions', async () => {
@@ -112,7 +172,7 @@ describe('upgradeElement helper', () => {
       });
 
       expect(getText(result)).toContain('Upgraded');
-      expect((mockContext.skillManager as any).save).toHaveBeenCalled();
+      expect((mockContext.skillManager as any).replaceEditedElement).toHaveBeenCalled();
     });
 
     it('should map agent body text to instructions', async () => {
@@ -240,7 +300,7 @@ describe('upgradeElement helper', () => {
       const text = getText(result);
       // Should show preview, not save
       expect(text).toMatch(/no field changes needed|Dry run/i);
-      expect((mockContext.personaManager as any).save).not.toHaveBeenCalled();
+      expect((mockContext.personaManager as any).replaceEditedElement).not.toHaveBeenCalled();
     });
 
     it('should show field changes in dry_run when overrides differ', async () => {
@@ -262,7 +322,7 @@ describe('upgradeElement helper', () => {
       const text = getText(result);
       expect(text).toContain('Dry run');
       expect(text).toContain('instructions');
-      expect((mockContext.personaManager as any).save).not.toHaveBeenCalled();
+      expect((mockContext.personaManager as any).replaceEditedElement).not.toHaveBeenCalled();
     });
   });
 
@@ -282,7 +342,7 @@ describe('upgradeElement helper', () => {
         instructions_override: 'Custom instructions.',
       });
 
-      const savedElement = (mockContext.skillManager as any).save.mock.calls[0][0];
+      const savedElement = (mockContext.skillManager as any).replaceEditedElement.mock.calls[0][0];
       expect(savedElement.instructions).toBe('Custom instructions.');
     });
 
@@ -301,7 +361,7 @@ describe('upgradeElement helper', () => {
         content_override: 'New reference material.',
       });
 
-      const savedElement = (mockContext.templateManager as any).save.mock.calls[0][0];
+      const savedElement = (mockContext.templateManager as any).replaceEditedElement.mock.calls[0][0];
       expect(savedElement.content).toBe('New reference material.');
     });
 
@@ -322,7 +382,7 @@ describe('upgradeElement helper', () => {
 
       // Should save despite being v2 — overrides force re-save
       expect(getText(result)).toContain('Upgraded');
-      expect((mockContext.personaManager as any).save).toHaveBeenCalled();
+      expect((mockContext.personaManager as any).replaceEditedElement).toHaveBeenCalled();
     });
   });
 
@@ -335,7 +395,7 @@ describe('upgradeElement helper', () => {
         filename: 'save-fail.md',
       });
       const manager = makeManager(element);
-      manager.save.mockRejectedValue(new Error('Disk full'));
+      manager.replaceEditedElement.mockRejectedValue(new Error('Disk full'));
       mockContext.personaManager = manager as any;
 
       const result = await upgradeElement(mockContext, {
@@ -347,7 +407,7 @@ describe('upgradeElement helper', () => {
       expect(getText(result)).toContain('Disk full');
     });
 
-    it('should return error when filename cannot be determined', async () => {
+    it('uses the captured target even when the element has no filename', async () => {
       const element = {
         metadata: { name: 'NoFile' },
         instructions: 'Text.',
@@ -361,7 +421,8 @@ describe('upgradeElement helper', () => {
         type: 'skill',
       });
 
-      expect(getText(result)).toContain('Cannot determine file path');
+      expect(getText(result)).toContain('✅');
+      expect(mockContext.skillManager.replaceEditedElement).toHaveBeenCalledWith(element, expect.objectContaining({ path: 'stored-reference.md' }));
     });
   });
 });

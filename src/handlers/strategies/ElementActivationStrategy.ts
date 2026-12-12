@@ -6,6 +6,9 @@
  * implements this interface to provide custom activation logic.
  */
 
+import type { ResolvedActivationTarget } from '../../state/PendingActivationDeletions.js';
+import type { PersistedActivationIdentity } from '../../state/IActivationStateStore.js';
+
 /**
  * Standard MCP response format
  */
@@ -14,8 +17,14 @@ export interface MCPResponse {
     type: string;
     text: string;
   }>;
-  /** Internal stable identity consumed by ElementCRUDHandler before response return. */
-  stableIdentity?: string;
+  /** Exact element resolved by activation; internal deletion coordination only. */
+  activationTarget?: ResolvedActivationTarget;
+  /** Internal persistence metadata; not rendered into the MCP response body. */
+  activationRecord?: {
+    name: string;
+    filename?: string;
+    identity?: PersistedActivationIdentity;
+  };
 }
 
 /**

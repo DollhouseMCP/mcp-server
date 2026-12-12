@@ -44,13 +44,15 @@
  */
 
 import { homedir, hostname, platform } from 'node:os';
-import { join } from 'node:path';
-import { mkdir, readFile, rename, writeFile, chmod, unlink, copyFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { mkdir, readFile, rename, writeFile, chmod, unlink, lstat } from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Secret, TOTP } from 'otpauth';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { logger } from '../../utils/logger.js';
+import { withRecoverableFileWriteLock } from '../../utils/RecoverableFileWriteLock.js';
+import { acquireSlidingWindow } from '../../utils/SlidingWindowRateLimiter.js';
 
 /** Directory for runtime state files — same as LeaderElection. */
 const RUN_DIR = join(homedir(), '.dollhouse', 'run');
@@ -77,6 +79,10 @@ const TOKEN_BYTES = 32;
 
 /** File mode for the token file — owner read/write only. */
 const TOKEN_FILE_MODE = 0o600;
+const TOKEN_FILE_RECOVERY_MESSAGE = 'Console token file needs recovery. Restart the console to recover or restore a valid enrolled token file.';
+const APPROVAL_ATTEMPT_LIMIT = 10;
+const APPROVAL_WINDOW_MS = 60_000;
+export const DIALOG_APPROVAL_TTL_MS = 300_000;
 
 /**
  * TOTP configuration — RFC 6238 defaults. These are compiled-in so the
@@ -252,11 +258,16 @@ export interface TotpState {
  * Returned from the status endpoint and from store methods that need to
  * report enrollment state to callers.
  */
-export interface TotpStatus {
+export type TotpStatus = {
   enrolled: boolean;
   enrolledAt: string | null;
   backupCodesRemaining: number;
-}
+} | {
+  enrollmentState: 'recovering';
+  enrolled: null;
+  enrolledAt: null;
+  backupCodesRemaining: 0;
+};
 
 /**
  * Result of `beginTotpEnrollment` — the caller needs all of these to show a
@@ -308,6 +319,7 @@ interface PendingEnrollment {
   secret: string;
   label: string;
   expiresAt: number;
+  tokenId?: string;
 }
 
 /**
@@ -340,6 +352,32 @@ export interface ConsoleTokenFile {
   version: typeof TOKEN_FILE_VERSION;
   tokens: ConsoleTokenEntry[];
   totp: TotpState;
+  enrollmentState?: 'recovering';
+  /** Once set, a missing approval state file requires recovery. */
+  approvalStateInitialized?: true;
+}
+
+export type ApprovalEnrollment = 'enrolled' | 'unenrolled' | 'unknown';
+
+/** Metadata supplied by the server from a pending request. */
+export interface DialogApprovalRequest {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly operationDigest: string;
+  readonly expiresAt: number;
+}
+
+export type ApprovalDialog = (
+  request: DialogApprovalRequest,
+  enrollment: Exclude<ApprovalEnrollment, 'unknown'>,
+) => Promise<{ confirmed: false } | { confirmed: true; code?: string }>;
+
+export type DialogApprovalResult =
+  'approved' | 'refused' | 'unavailable' | 'rate_limited' | 'spent' | 'expired';
+
+interface DialogApprovalState {
+  attempts: number[];
+  spent: Record<string, number>;
 }
 
 /**
@@ -444,41 +482,94 @@ function isValidTokenEntry(raw: unknown): boolean {
   return (
     typeof e.id === 'string' && e.id.length > 0 &&
     typeof e.name === 'string' &&
-    typeof e.token === 'string' && e.token.length > 0 &&
+    typeof e.token === 'string' && TOKEN_FORMAT.test(e.token) &&
     typeof e.kind === 'string' &&
     Array.isArray(e.scopes) &&
     typeof e.createdAt === 'string'
   );
 }
 
+function isValidTotpState(raw: unknown): raw is TotpState {
+  if (!raw || typeof raw !== 'object') return false;
+  const { enrolled, secret, backupCodes, enrolledAt } = raw as Record<string, unknown>;
+  if (enrolledAt != null && typeof enrolledAt !== 'string') return false;
+  if (!Array.isArray(backupCodes) || !backupCodes.every(
+    (hash: unknown) => typeof hash === 'string' && /^[0-9a-f]{64}$/i.test(hash),
+  )) return false;
+  if (enrolled === false) return secret === null && backupCodes.length === 0;
+  // Both current and legacy enrollment use a 20-byte Base32 secret.
+  return enrolled === true && typeof secret === 'string' && /^[A-Z2-7]{32}$/i.test(secret);
+}
+
+function isValidEnrollmentState(state: unknown, totp: TotpState): boolean {
+  return state === undefined || (state === 'recovering' && totp.enrolled === false);
+}
+
 /**
  * Validate that a parsed JSON object conforms to the expected token file schema.
  * Returns a typed ConsoleTokenFile or null if invalid.
- *
- * Strict validation — an unrecognized version or missing required fields
- * causes the file to be treated as corrupt so a fresh one can be written.
  */
 function validateTokenFile(raw: unknown): ConsoleTokenFile | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
 
   if (obj.version !== TOKEN_FILE_VERSION) return null;
-  if (!Array.isArray(obj.tokens)) return null;
-  if (!obj.totp || typeof obj.totp !== 'object') return null;
+  if (!Array.isArray(obj.tokens) || obj.tokens.length === 0) return null;
+  if (!isValidTotpState(obj.totp)) return null;
+  if (!isValidEnrollmentState(obj.enrollmentState, obj.totp)) return null;
   if (!obj.tokens.every(isValidTokenEntry)) return null;
+  if (obj.approvalStateInitialized !== undefined && obj.approvalStateInitialized !== true) return null;
 
   return raw as ConsoleTokenFile;
+}
+
+type TotpVerification =
+  | { ok: true; method: 'totp' | 'backup'; backupCodesRemaining: number }
+  | { ok: false };
+
+function isTimestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function parseDialogApprovalState(content: string): DialogApprovalState {
+  const raw: unknown = JSON.parse(content);
+  if (!raw || typeof raw !== 'object') throw new Error('Invalid dialog approval state');
+  const { attempts, spent } = raw as Record<string, unknown>;
+  if (!Array.isArray(attempts) || !attempts.every(isTimestamp) ||
+      !spent || typeof spent !== 'object' || Array.isArray(spent)) {
+    throw new Error('Invalid dialog approval state');
+  }
+  const entries = Object.entries(spent);
+  if (!entries.every(([hash, expiry]) => TOKEN_FORMAT.test(hash) && isTimestamp(expiry))) {
+    throw new Error('Invalid dialog approval spend records');
+  }
+  return { attempts, spent: Object.fromEntries(entries) };
+}
+
+async function writePrivateJson(filePath: string, value: object): Promise<void> {
+  const tmpFile = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmpFile, JSON.stringify(value, null, 2), {
+      encoding: 'utf8', flag: 'wx', mode: TOKEN_FILE_MODE,
+    });
+    await chmod(tmpFile, TOKEN_FILE_MODE);
+    await rename(tmpFile, filePath);
+  } catch (err) {
+    try { await unlink(tmpFile); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 /**
  * Stateful store that owns the console token file and verifies presented tokens.
  *
- * Designed to live on the leader process. Followers should not construct this —
- * they read the file directly via `readTokenFileRaw()` for their own HTTP calls.
+ * The leader keeps a verification cache for HTTP requests. Token-file writers
+ * in every process take the same lock and base their changes on a fresh read.
  */
 export class ConsoleTokenStore {
   private readonly filePath: string;
   private data: ConsoleTokenFile | null = null;
+  private tokenFileNeedsRecovery = false;
   /**
    * Pre-converted Buffer cache keyed by entry id. Populated whenever `this.data`
    * is assigned (load, create, future rotation). Verify() reuses the stored
@@ -519,6 +610,68 @@ export class ConsoleTokenStore {
     }
   }
 
+  private async withTokenFileLock<T>(operation: () => Promise<T>): Promise<T> {
+    await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
+    return withRecoverableFileWriteLock(`${this.filePath}.lock`, operation);
+  }
+
+  private async withCurrentTokenFile<T>(operation: (file: ConsoleTokenFile) => Promise<T>): Promise<T> {
+    this.assertTokenFileNotRecovering();
+    if (!this.data) {
+      throw new TotpError('Token store not initialized', 'STORE_NOT_INITIALIZED');
+    }
+    return this.withTokenFileLock(async () => {
+      const latest = await this.readWithStatus();
+      if (latest.status !== 'ok') this.rejectTokenFile(latest.status === 'missing' ? 'file disappeared' : latest.reason);
+      this.retainLastUsedAt(latest.data);
+      return operation(latest.data);
+    });
+  }
+
+  private assertTokenFileNotRecovering(): void {
+    if (this.tokenFileNeedsRecovery) {
+      throw new TotpError(TOKEN_FILE_RECOVERY_MESSAGE, 'STORE_NOT_INITIALIZED');
+    }
+  }
+
+  private rejectTokenFile(reason: string): never {
+    this.clearCachedCredentials();
+    logger.warn('[ConsoleToken] Token file needs recovery', { path: this.filePath, reason });
+    throw new TotpError(TOKEN_FILE_RECOVERY_MESSAGE, 'STORE_NOT_INITIALIZED');
+  }
+
+  private clearCachedCredentials(): void {
+    this.tokenFileNeedsRecovery = true;
+    this.data = null;
+    this.rebuildTokenBuffers();
+    this.pendingEnrollments.clear();
+    this.graceEntries.length = 0;
+  }
+
+  private retainLastUsedAt(file: ConsoleTokenFile): void {
+    // Local bearer verification updates usage in memory. Carry it forward
+    // only if the durable token still represents the same credential.
+    const cached = new Map(this.data?.tokens.map(entry => [entry.id, entry]));
+    for (const entry of file.tokens) {
+      const previous = cached.get(entry.id);
+      if (previous?.token === entry.token && previous.lastUsedAt &&
+        (!entry.lastUsedAt || previous.lastUsedAt > entry.lastUsedAt)) {
+        entry.lastUsedAt = previous.lastUsedAt;
+      }
+    }
+  }
+
+  private publishTokenFile(file: ConsoleTokenFile): void {
+    this.retainLastUsedAt(file);
+    this.data = file;
+    this.rebuildTokenBuffers();
+  }
+
+  private async commitTokenFile(file: ConsoleTokenFile): Promise<void> {
+    await this.write(file);
+    this.publishTokenFile(file);
+  }
+
   /**
    * Read the existing token file, or create a new one with a single initial
    * token if none exists. Idempotent — safe to call on every leader election.
@@ -528,11 +681,41 @@ export class ConsoleTokenStore {
    * @returns The primary (first) token entry — convenient for server startup
    *          to inject into HTML and stamp on followers.
    */
-  async ensureInitialized(puppetName: string): Promise<ConsoleTokenEntry> {
+  ensureInitialized(puppetName: string): Promise<ConsoleTokenEntry>;
+  ensureInitialized(puppetName: string, options: { readonly onlyIfBothAbsent: true }): Promise<ConsoleTokenEntry | undefined>;
+  async ensureInitialized(
+    puppetName: string, options?: { readonly onlyIfBothAbsent: true },
+  ): Promise<ConsoleTokenEntry | undefined> {
+    if (!options) return this.withTokenFileLock(() => this.initializeTokenFile(puppetName));
+    // Trusted stdio startup may provision a basic-tier file. Existing or
+    // inaccessible state belongs to the console's distinct recovery flow.
+    if (!await this.bothFilesAbsent()) return undefined;
+    return this.withTokenFileLock(async () => {
+      if (!await this.bothFilesAbsent()) return undefined;
+      const entry = await this.createTokenFile(puppetName, false, false);
+      logger.info('[ConsoleToken] Initialized basic-tier approvals during local stdio startup');
+      return entry;
+    });
+  }
+
+  private async bothFilesAbsent(): Promise<boolean> {
+    const absent = await Promise.all([
+      this.fileIsAbsent(this.filePath), this.fileIsAbsent(this.dialogApprovalStatePath()),
+    ]);
+    return absent.every(Boolean);
+  }
+
+  private async initializeTokenFile(puppetName: string): Promise<ConsoleTokenEntry> {
     const readResult = await this.readWithStatus();
-    if (readResult.status === 'ok' && readResult.data.tokens.length > 0) {
-      this.data = readResult.data;
-      this.rebuildTokenBuffers();
+    if (readResult.status === 'ok') {
+      const file = readResult.data;
+      if (this.requiresRecovery(file) && file.enrollmentState !== 'recovering') {
+        file.enrollmentState = 'recovering';
+        await this.commitTokenFile(file);
+      } else {
+        this.publishTokenFile(file);
+      }
+      this.tokenFileNeedsRecovery = false;
       logger.debug('[ConsoleToken] Loaded existing token file', {
         path: this.filePath,
         count: readResult.data.tokens.length,
@@ -540,14 +723,34 @@ export class ConsoleTokenStore {
       return readResult.data.tokens[0];
     }
 
-    // If the file existed but was corrupt, back it up before overwriting.
-    // Users may have hand-edited the file with custom names/labels — don't
-    // destroy their data silently. A timestamped copy lets them recover.
+    if (readResult.status === 'unreadable') this.rejectTokenFile(readResult.reason);
+    const approvalStateKnown = this.data?.approvalStateInitialized === true ||
+      !await this.fileIsAbsent(this.dialogApprovalStatePath());
+    const recovering = readResult.status === 'corrupt' || this.data !== null ||
+      this.tokenFileNeedsRecovery || approvalStateKnown;
+    if (recovering) this.clearCachedCredentials();
     if (readResult.status === 'corrupt') {
-      await this.backupCorruptFile();
+      await this.preserveDamagedTokenFile(readResult.bytes, readResult.reason);
     }
 
-    // Create a fresh file with one initial token
+    return this.createTokenFile(puppetName, recovering, approvalStateKnown);
+  }
+
+  private requiresRecovery(file: ConsoleTokenFile): boolean {
+    return file.enrollmentState === 'recovering' ||
+      (!file.totp.enrolled && (this.tokenFileNeedsRecovery ||
+        (this.data?.enrollmentState === 'recovering' && this.data.tokens[0].id !== file.tokens[0].id)));
+  }
+
+  private async preserveDamagedTokenFile(bytes: Buffer, reason: string): Promise<void> {
+    const evidencePath = `${this.filePath}.corrupt-${randomUUID()}`;
+    await writeFile(evidencePath, bytes, { flag: 'wx', mode: TOKEN_FILE_MODE });
+    logger.warn('[ConsoleToken] Preserved damaged token file before console recovery', { evidencePath, reason });
+  }
+
+  private async createTokenFile(
+    puppetName: string, recovering: boolean, approvalStateKnown: boolean,
+  ): Promise<ConsoleTokenEntry> {
     const now = new Date().toISOString();
     const initial: ConsoleTokenEntry = {
       id: randomUUID(),
@@ -568,11 +771,12 @@ export class ConsoleTokenStore {
       version: TOKEN_FILE_VERSION,
       tokens: [initial],
       totp: { enrolled: false, secret: null, backupCodes: [], enrolledAt: null },
+      ...(recovering ? { enrollmentState: 'recovering' } : {}),
+      ...(approvalStateKnown ? { approvalStateInitialized: true } : {}),
     };
 
-    await this.write(file);
-    this.data = file;
-    this.rebuildTokenBuffers();
+    await this.commitTokenFile(file);
+    this.tokenFileNeedsRecovery = false;
     logger.info('[ConsoleToken] Created new token file', {
       path: this.filePath,
       id: initial.id,
@@ -668,6 +872,10 @@ export class ConsoleTokenStore {
    * the secret or any backup code material.
    */
   getTotpStatus(): TotpStatus {
+    this.assertTokenFileNotRecovering();
+    if (this.data?.enrollmentState === 'recovering') {
+      return { enrollmentState: 'recovering', enrolled: null, enrolledAt: null, backupCodesRemaining: 0 };
+    }
     const totp = this.data?.totp;
     if (!totp?.enrolled) {
       return { enrolled: false, enrolledAt: null, backupCodesRemaining: 0 };
@@ -681,7 +889,84 @@ export class ConsoleTokenStore {
 
   /** Convenience: true if the user has a confirmed TOTP secret. */
   isTotpEnrolled(): boolean {
+    this.assertTokenFileNotRecovering();
     return Boolean(this.data?.totp?.enrolled && this.data.totp.secret);
+  }
+
+  /** Read enrollment from storage, independently of the lifetime of any web server. */
+  async lookupApprovalEnrollment(): Promise<ApprovalEnrollment> {
+    if (this.tokenFileNeedsRecovery) return 'unknown';
+    const snapshot = await this.readWithStatus();
+    if (snapshot.status !== 'ok' || this.requiresRecovery(snapshot.data)) return 'unknown';
+    return snapshot.data.totp.enrolled ? 'enrolled' : 'unenrolled';
+  }
+
+  /**
+   * Collect proof directly in a server-owned dialog, then recheck the current
+   * enrollment and spend the request under the token writer lock.
+   */
+  async confirmApprovalFromDialog(request: DialogApprovalRequest, dialog: ApprovalDialog): Promise<DialogApprovalResult> {
+    const pending = Object.freeze({ ...request });
+    const remainingMs = pending.expiresAt - Date.now();
+    if (!isTimestamp(pending.expiresAt) || remainingMs <= 0 || remainingMs > DIALOG_APPROVAL_TTL_MS) return 'expired';
+    const enrollment = await this.lookupApprovalEnrollment();
+    if (enrollment === 'unknown') return 'unavailable';
+    try {
+      const decision = await dialog(pending, enrollment);
+      if (decision.confirmed !== true) return 'refused';
+      return await this.withTokenFileLock(() => this.spendDialogApproval(pending, enrollment, decision.code));
+    } catch {
+      // Neither proof values nor file/parser errors belong in a response or log.
+      logger.warn('[ConsoleToken] Dialog approval proof or state unavailable');
+      return 'unavailable';
+    }
+  }
+
+  private async spendDialogApproval(
+    request: DialogApprovalRequest, enrollment: 'enrolled' | 'unenrolled', code?: string,
+  ): Promise<DialogApprovalResult> {
+    const snapshot = await this.readWithStatus();
+    if (snapshot.status !== 'ok' || this.tokenFileNeedsRecovery) return 'unavailable';
+    const file = snapshot.data;
+    if (this.requiresRecovery(file)) return 'unavailable';
+    if (file.totp.enrolled !== (enrollment === 'enrolled')) return 'unavailable';
+    const state = await this.readDialogApprovalState(file);
+    const now = Date.now();
+    if (request.expiresAt <= now) return 'expired';
+    const key = createHash('sha256').update(JSON.stringify([request.sessionId, request.requestId])).digest('hex');
+    state.spent = Object.fromEntries(Object.entries(state.spent).filter(([, expiry]) => expiry > now));
+    if (Object.hasOwn(state.spent, key)) return 'spent';
+    const attempts = acquireSlidingWindow(state.attempts, APPROVAL_ATTEMPT_LIMIT, APPROVAL_WINDOW_MS, now);
+    if (!attempts) return 'rate_limited';
+    state.attempts = attempts;
+
+    const proof = file.totp.enrolled && code !== undefined ? this.verifyTotpInFile(file, code) : { ok: false } as const;
+    const approved = proof.ok || (!file.totp.enrolled && code === undefined);
+    if (approved) state.spent[key] = request.expiresAt;
+    // Persist the spend before consuming a backup code or allowing a decision.
+    // Failure between writes may refuse a request without approving it.
+    await writePrivateJson(this.dialogApprovalStatePath(), state);
+    if (!file.approvalStateInitialized || (proof.ok && proof.method === 'backup')) {
+      file.approvalStateInitialized = true;
+      await this.commitTokenFile(file);
+    }
+    if (proof.ok) this.recordBackupConsumption(proof);
+    return approved ? 'approved' : 'refused';
+  }
+
+  private dialogApprovalStatePath(): string {
+    return `${this.filePath}.approval-state`;
+  }
+
+  private async readDialogApprovalState(file: ConsoleTokenFile): Promise<DialogApprovalState> {
+    const statePath = this.dialogApprovalStatePath();
+    try {
+      return parseDialogApprovalState(await readFile(statePath, 'utf8'));
+    } catch (err) {
+      if (!file.approvalStateInitialized && (err as NodeJS.ErrnoException).code === 'ENOENT' &&
+          await this.fileIsAbsent(statePath)) return { attempts: [], spent: {} };
+      throw new Error('Dialog approval state is unavailable');
+    }
   }
 
   /**
@@ -728,6 +1013,7 @@ export class ConsoleTokenStore {
       secret: secret.base32,
       label: displayLabel,
       expiresAt,
+      tokenId: this.data?.tokens[0].id,
     });
 
     logger.debug('[ConsoleToken] TOTP enrollment begun', { pendingId, label: displayLabel });
@@ -754,14 +1040,23 @@ export class ConsoleTokenStore {
    *
    * @throws Error if pendingId is unknown, expired, or code invalid.
    */
-  async confirmTotpEnrollment(pendingId: string, code: string): Promise<TotpEnrollmentConfirm> {
-    if (!this.data) {
-      throw new TotpError('Token store not initialized', 'STORE_NOT_INITIALIZED');
-    }
+  confirmTotpEnrollment(pendingId: string, code: string): Promise<TotpEnrollmentConfirm> {
+    return this.withCurrentTokenFile(file => this.confirmTotpEnrollmentInFile(file, pendingId, code));
+  }
+
+  private async confirmTotpEnrollmentInFile(
+    file: ConsoleTokenFile,
+    pendingId: string,
+    code: string,
+  ): Promise<TotpEnrollmentConfirm> {
     this.sweepExpiredEnrollments();
     const pending = this.pendingEnrollments.get(pendingId);
-    if (!pending) {
+    if (!pending || (this.requiresRecovery(file) && pending.tokenId !== file.tokens[0].id)) {
       throw new TotpError('Pending enrollment not found or expired', 'PENDING_NOT_FOUND');
+    }
+
+    if (file.totp.enrolled) {
+      throw new TotpError('TOTP is already enrolled — disable existing enrollment before enrolling again', 'ALREADY_ENROLLED');
     }
 
     // Verify the presented code against the pending secret. `validate` returns
@@ -791,13 +1086,14 @@ export class ConsoleTokenStore {
     const hashedCodes = plaintextCodes.map(hashBackupCode);
     const enrolledAt = new Date().toISOString();
 
-    this.data.totp = {
+    file.totp = {
       enrolled: true,
       secret: pending.secret,
       backupCodes: hashedCodes,
       enrolledAt,
     };
-    await this.write(this.data);
+    delete file.enrollmentState;
+    await this.commitTokenFile(file);
     this.pendingEnrollments.delete(pendingId);
 
     logger.info('[ConsoleToken] TOTP enrollment confirmed', {
@@ -823,27 +1119,51 @@ export class ConsoleTokenStore {
    * Returns a discriminated result so the caller can distinguish "consumed
    * a backup code" (which the UI should surface with a warning about
    * remaining count) from "valid TOTP code" (normal case). Returns
-   * `{ ok: false }` on any failure — the caller should not retry within
-   * the same request lifecycle.
+   * `{ ok: false }` when the proof does not match. Unavailable storage
+   * rejects the operation.
    */
-  async verifyTotp(code: string): Promise<{ ok: true; method: 'totp' | 'backup'; backupCodesRemaining: number } | { ok: false }> {
-    if (!this.data?.totp?.enrolled || !this.data.totp.secret) {
-      return { ok: false };
-    }
+  /** Load existing owner enrollment for an offline privileged command; never provisions or repairs it. */
+  async loadEnrolledOwner(): Promise<void> {
+    await this.withTokenFileLock(async () => {
+      const state = await this.readWithStatus();
+      if (state.status !== 'ok' || !state.data.totp.enrolled || this.requiresRecovery(state.data)) {
+        throw new TotpError('Existing owner enrollment is required', 'STORE_NOT_INITIALIZED');
+      }
+      this.publishTokenFile(state.data);
+    });
+  }
+
+  async verifyTotp(code: string): Promise<TotpVerification> {
+    this.assertTokenFileNotRecovering();
+    if (!this.data) return { ok: false };
+    return this.withCurrentTokenFile(async file => {
+      const result = this.verifyTotpInFile(file, code);
+      if (result.ok && result.method === 'backup') {
+        await this.commitTokenFile(file);
+        this.recordBackupConsumption(result);
+      } else {
+        this.publishTokenFile(file);
+      }
+      return result;
+    });
+  }
+
+  private verifyTotpInFile(file: ConsoleTokenFile, code: string): TotpVerification {
+    if (!file.totp.enrolled || !file.totp.secret) return { ok: false };
     const sanitized = code.replaceAll(/\s/g, '');
     if (!sanitized) return { ok: false };
 
     // Try live TOTP first — fast path, no disk write.
     const totp = new TOTP({
       issuer: TOTP_ISSUER,
-      label: this.data.tokens[0]?.name ?? 'console',
+      label: file.tokens[0]?.name ?? 'console',
       algorithm: TOTP_ALGORITHM,
       digits: TOTP_DIGITS,
       period: TOTP_PERIOD_SECONDS,
-      secret: Secret.fromBase32(this.data.totp.secret),
+      secret: Secret.fromBase32(file.totp.secret),
     });
     if (totp.validate({ token: sanitized, window: TOTP_VALIDATE_WINDOW }) !== null) {
-      return { ok: true, method: 'totp', backupCodesRemaining: this.data.totp.backupCodes.length };
+      return { ok: true, method: 'totp', backupCodesRemaining: file.totp.backupCodes.length };
     }
 
     // Fall back to backup code — normalize, hash, constant-time search.
@@ -851,8 +1171,8 @@ export class ConsoleTokenStore {
     const inputHash = hashBackupCode(normalizedInput);
     const inputHashBuf = Buffer.from(inputHash, 'hex');
     let matchIndex = -1;
-    for (let i = 0; i < this.data.totp.backupCodes.length; i++) {
-      const storedBuf = Buffer.from(this.data.totp.backupCodes[i], 'hex');
+    for (let i = 0; i < file.totp.backupCodes.length; i++) {
+      const storedBuf = Buffer.from(file.totp.backupCodes[i], 'hex');
       if (storedBuf.length === inputHashBuf.length && timingSafeEqual(inputHashBuf, storedBuf)) {
         matchIndex = i;
         break;
@@ -872,20 +1192,21 @@ export class ConsoleTokenStore {
       return { ok: false };
     }
 
-    // Consume the matched backup code — remove from storage and persist.
-    this.data.totp.backupCodes.splice(matchIndex, 1);
-    await this.write(this.data);
-    logger.info('[ConsoleToken] Backup code consumed', {
-      remaining: this.data.totp.backupCodes.length,
-    });
+    // The caller commits this removal together with any other token change.
+    file.totp.backupCodes.splice(matchIndex, 1);
+    return { ok: true, method: 'backup', backupCodesRemaining: file.totp.backupCodes.length };
+  }
+
+  private recordBackupConsumption(result: Extract<TotpVerification, { ok: true }>): void {
+    if (result.method !== 'backup') return;
+    logger.info('[ConsoleToken] Backup code consumed', { remaining: result.backupCodesRemaining });
     SecurityMonitor.logSecurityEvent({
       type: 'TOTP_BACKUP_CODE_CONSUMED',
       severity: 'MEDIUM',
       source: 'ConsoleTokenStore.verifyTotp',
       details: 'TOTP backup code consumed for console authentication',
-      additionalData: { remaining: this.data.totp.backupCodes.length },
+      additionalData: { remaining: result.backupCodesRemaining },
     });
-    return { ok: true, method: 'backup', backupCodesRemaining: this.data.totp.backupCodes.length };
   }
 
   /**
@@ -895,24 +1216,26 @@ export class ConsoleTokenStore {
    *
    * @throws Error if not enrolled or code invalid.
    */
-  async disableTotp(code: string): Promise<void> {
-    if (!this.data) {
-      throw new TotpError('Token store not initialized', 'STORE_NOT_INITIALIZED');
-    }
-    if (!this.isTotpEnrolled()) {
+  disableTotp(code: string): Promise<void> {
+    return this.withCurrentTokenFile(file => this.disableTotpInFile(file, code));
+  }
+
+  private async disableTotpInFile(file: ConsoleTokenFile, code: string): Promise<void> {
+    if (!file.totp.enrolled || !file.totp.secret) {
       throw new TotpError('TOTP is not currently enrolled', 'NOT_ENROLLED');
     }
-    const result = await this.verifyTotp(code);
+    const result = this.verifyTotpInFile(file, code);
     if (!result.ok) {
       throw new TotpError(INVALID_TOTP_MESSAGE, 'INVALID_TOTP_CODE');
     }
-    this.data.totp = {
+    file.totp = {
       enrolled: false,
       secret: null,
       backupCodes: [],
       enrolledAt: null,
     };
-    await this.write(this.data);
+    await this.commitTokenFile(file);
+    this.recordBackupConsumption(result);
     logger.info('[ConsoleToken] TOTP disabled');
     SecurityMonitor.logSecurityEvent({
       type: 'TOTP_DISABLED',
@@ -961,41 +1284,35 @@ export class ConsoleTokenStore {
    * @throws TotpError TOTP_REQUIRED — TOTP not enrolled, rotation requires second-factor confirmation
    * @throws TotpError INVALID_TOTP_CODE — wrong code
    */
-  async rotatePrimary(confirmationCode: string): Promise<RotationResult> {
-    if (!this.data) {
-      throw new TotpError('Token store not initialized', 'STORE_NOT_INITIALIZED');
-    }
-    if (!this.isTotpEnrolled()) {
+  rotatePrimary(confirmationCode: string): Promise<RotationResult> {
+    return this.withCurrentTokenFile(file => this.rotatePrimaryInFile(file, confirmationCode));
+  }
+
+  private async rotatePrimaryInFile(file: ConsoleTokenFile, confirmationCode: string): Promise<RotationResult> {
+    if (!file.totp.enrolled || !file.totp.secret) {
       throw new TotpError(
         'Token rotation requires TOTP enrollment — enroll a second factor before rotating',
         'TOTP_REQUIRED',
       );
     }
-
-    // Step 1: verify the confirmation code.
-    const verification = await this.verifyTotp(confirmationCode);
+    const verification = this.verifyTotpInFile(file, confirmationCode);
     if (!verification.ok) {
       throw new TotpError(INVALID_TOTP_MESSAGE, 'INVALID_TOTP_CODE');
     }
 
-    // Step 2: stash the old token in the grace buffer.
-    const primary = this.data.tokens[0];
-    const graceDeadline = Date.now() + ROTATION_GRACE_MS;
-    this.sweepExpiredGraceEntries();
-    this.graceEntries.push({
-      buf: Buffer.from(primary.token, 'utf8'),
-      expiresAt: graceDeadline,
-    });
-
-    // Step 3: generate a new token, mutate the primary entry, persist.
+    const primary = file.tokens[0];
+    const previousToken = Buffer.from(primary.token, 'utf8');
     const rotatedAt = new Date().toISOString();
     primary.token = generateTokenValue();
     primary.createdAt = rotatedAt;
     primary.lastUsedAt = null;
     primary.createdVia = 'rotation';
 
-    await this.write(this.data);
-    this.rebuildTokenBuffers();
+    await this.commitTokenFile(file);
+    this.recordBackupConsumption(verification);
+    const graceDeadline = Date.now() + ROTATION_GRACE_MS;
+    this.sweepExpiredGraceEntries();
+    this.graceEntries.push({ buf: previousToken, expiresAt: graceDeadline });
 
     logger.info('[ConsoleToken] Primary token rotated', {
       id: primary.id,
@@ -1040,50 +1357,41 @@ export class ConsoleTokenStore {
   // --------------------------------------------------------------------
 
   /**
-   * Read the token file and distinguish missing from corrupt.
-   *
-   * Returning a tagged union lets `ensureInitialized()` back up corrupt files
-   * before overwriting them — users who hand-edited their tokens with custom
-   * names or labels deserve a recovery path instead of a silent destroy.
+   * Distinguish an absent file from invalid or unreadable state. Error messages
+   * from JSON.parse can contain file contents, so keep rejection reasons fixed.
    */
   private async readWithStatus(): Promise<
     | { status: 'ok'; data: ConsoleTokenFile }
     | { status: 'missing' }
-    | { status: 'corrupt'; reason: string }
+    | { status: 'corrupt'; reason: string; bytes: Buffer }
+    | { status: 'unreadable'; reason: string }
   > {
-    let content: string;
+    let bytes: Buffer;
     try {
-      content = await readFile(this.filePath, 'utf8');
+      bytes = await readFile(this.filePath);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' };
-      return { status: 'corrupt', reason: err instanceof Error ? err.message : String(err) };
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT' && await this.fileIsAbsent(this.filePath)) {
+        return { status: 'missing' };
+      }
+      return { status: 'unreadable', reason: 'file could not be read' };
     }
     try {
-      const parsed = JSON.parse(content);
+      const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
       const validated = validateTokenFile(parsed);
-      if (!validated) return { status: 'corrupt', reason: 'schema validation failed' };
+      if (!validated) return { status: 'corrupt', reason: 'schema validation failed', bytes };
       return { status: 'ok', data: validated };
-    } catch (err) {
-      return { status: 'corrupt', reason: err instanceof Error ? err.message : String(err) };
+    } catch {
+      return { status: 'corrupt', reason: 'invalid JSON', bytes };
     }
   }
 
-  /**
-   * Copy the current (presumed corrupt) token file to a timestamped backup
-   * alongside it so the user can recover hand-edited data after an accidental
-   * syntax error. Best-effort — failure to back up does not block creating
-   * a fresh file, since the primary goal is keeping the console usable.
-   */
-  private async backupCorruptFile(): Promise<void> {
-    const timestamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
-    const backupPath = `${this.filePath}.corrupt-${timestamp}`;
+  private async fileIsAbsent(filePath: string): Promise<boolean> {
+    // readFile also reports ENOENT for a dangling symlink. Preserve it in place.
     try {
-      await copyFile(this.filePath, backupPath);
-      logger.warn(`[ConsoleToken] Corrupt token file backed up to ${backupPath} — a fresh token will be created`);
+      await lstat(filePath);
+      return false;
     } catch (err) {
-      logger.warn('[ConsoleToken] Could not back up corrupt token file, will overwrite in place', {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      return (err as NodeJS.ErrnoException).code === 'ENOENT';
     }
   }
 
@@ -1098,17 +1406,8 @@ export class ConsoleTokenStore {
    * permissions, or a different storage location).
    */
   private async write(file: ConsoleTokenFile): Promise<void> {
-    await mkdir(RUN_DIR, { recursive: true });
-    const tmpFile = `${this.filePath}.${process.pid}.tmp`;
-    try {
-      await writeFile(tmpFile, JSON.stringify(file, null, 2), 'utf8');
-      await chmod(tmpFile, TOKEN_FILE_MODE);
-      await rename(tmpFile, this.filePath);
-      this.warnIfWindowsPermissions();
-    } catch (err) {
-      try { await unlink(tmpFile); } catch { /* ignore */ }
-      throw err;
-    }
+    await writePrivateJson(this.filePath, file);
+    this.warnIfWindowsPermissions();
   }
 
   /** One-shot flag so the Windows permissions warning is logged at most once. */

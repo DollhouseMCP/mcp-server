@@ -8,19 +8,31 @@
  * a full Memory object.
  */
 
-import { SecureYamlParser } from '../security/secureYamlParser.js';
+import { SecureYamlParser, matchFrontmatterFrame, hasFrontmatterFraming } from '../security/secureYamlParser.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
-import { MEMORY_CONSTANTS } from '../elements/memories/constants.js';
+import { MEMORY_CONSTANTS, DEFAULT_MEMORY_NAME } from '../elements/memories/constants.js';
 import { validateMemoryControlFields } from '../elements/memories/memoryYamlValidation.js';
 import type { ElementIndexEntry } from './types.js';
-import { logger } from '../utils/logger.js';
+import { isContentRejection, markContentRejection } from '../security/contentRejection.js';
+import { SecurityError } from '../errors/SecurityError.js';
+
+/** Metadata rejected by parsing or validation must not be indexed with defaults. */
+export class MemoryMetadataExtractionError extends Error {
+  constructor(relativePath: string, cause: unknown) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    super(`Cannot extract memory metadata from ${relativePath}: ${reason}`, { cause });
+    this.name = 'MemoryMetadataExtractionError';
+  }
+}
 
 export class MemoryMetadataExtractor {
   /**
-   * Align with the memory save/load limit (256KB). Issue #2329: this was 64KB,
-   * so memories that grew past it indexed as 'unnamed' with default metadata.
+   * Align with the memory load limit. Issue #2329: this was 64KB, so memories
+   * that grew past it indexed as 'unnamed' with default metadata. Issue #2864:
+   * uses the legacy recovery limit so a memory written before the 256KB save
+   * cap still lists under its own name; it loads read-only.
    */
-  private static readonly MAX_YAML_SIZE = MEMORY_CONSTANTS.MAX_YAML_SIZE;
+  private static readonly MAX_YAML_SIZE = MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE;
 
   /**
    * Extract index-relevant metadata from raw YAML memory content.
@@ -30,112 +42,99 @@ export class MemoryMetadataExtractor {
    * @returns Partial ElementIndexEntry with extracted fields
    */
   static extractMetadata(rawContent: string, relativePath: string): Partial<ElementIndexEntry> {
+    // Empty documents have no metadata yet; parser rejections are never defaults.
     if (!rawContent || typeof rawContent !== 'string' || rawContent.trim().length === 0) {
       return MemoryMetadataExtractor.defaultEntry(relativePath);
     }
 
-    const primaryParse = MemoryMetadataExtractor.tryParseYamlObject(rawContent);
-    let yamlData = primaryParse.data;
-    if (!yamlData) {
-      // Multi-document streams (frontmatter + content) fail single-doc parsing.
-      // Extract just the frontmatter block and retry parsing safely.
-      const fmContent = MemoryMetadataExtractor.extractFrontmatter(rawContent);
-      if (!fmContent) {
-        if (primaryParse.errorMessage) {
-          logger.debug('MemoryMetadataExtractor: failed to parse YAML, returning default metadata', {
-            relativePath,
-            stage: 'primary',
-            error: primaryParse.errorMessage,
-          });
-        }
-        return MemoryMetadataExtractor.defaultEntry(relativePath);
-      }
-      const fallbackParse = MemoryMetadataExtractor.tryParseYamlObject(fmContent);
-      yamlData = fallbackParse.data;
-      if (!yamlData) {
-        logger.debug('MemoryMetadataExtractor: failed to parse YAML (primary + frontmatter fallback), returning default metadata', {
-          relativePath,
-          primaryError: primaryParse.errorMessage,
-          fallbackError: fallbackParse.errorMessage,
-        });
-        return MemoryMetadataExtractor.defaultEntry(relativePath);
-      }
-    }
+    const yamlData = MemoryMetadataExtractor.parseMetadataYaml(rawContent, relativePath);
 
     // Memory files store metadata under a top-level `metadata` key or directly as top-level keys
-    const metadataSource = (
-      yamlData.metadata && typeof yamlData.metadata === 'object' && !Array.isArray(yamlData.metadata)
-        ? yamlData.metadata
-        : yamlData
-    ) as Record<string, unknown>;
-
-    const normalizedName = typeof metadataSource.name === 'string'
-      ? MemoryMetadataExtractor.normalizeText(metadataSource.name)
-      : '';
-    const name = normalizedName.length > 0
-      ? normalizedName
-      : 'unnamed';
-
-    const description = typeof metadataSource.description === 'string'
-      ? MemoryMetadataExtractor.normalizeText(metadataSource.description)
-      : '';
-
-    const normalizedVersion = typeof metadataSource.version === 'string'
-      ? MemoryMetadataExtractor.normalizeText(metadataSource.version)
-      : '';
-    const version = normalizedVersion.length > 0
-      ? normalizedVersion
-      : '1.0.0';
-
-    const author = typeof metadataSource.author === 'string'
-      ? MemoryMetadataExtractor.normalizeText(metadataSource.author)
-      : '';
-
-    const tags = Array.isArray(metadataSource.tags) && metadataSource.tags.every((t: unknown) => typeof t === 'string')
-      ? (metadataSource.tags as string[])
-        .map(tag => MemoryMetadataExtractor.normalizeText(tag))
-        .filter(tag => tag.length > 0)
-      : [];
-
-    const autoLoad = typeof metadataSource.autoLoad === 'boolean'
-      ? metadataSource.autoLoad
-      : undefined;
-
-    const priority = typeof metadataSource.priority === 'number'
-      ? metadataSource.priority
-      : undefined;
-
-    const normalizedMemoryType = typeof metadataSource.memoryType === 'string'
-      ? MemoryMetadataExtractor.normalizeText(metadataSource.memoryType)
-      : '';
-    const memoryType = normalizedMemoryType.length > 0
-      ? normalizedMemoryType
-      : MemoryMetadataExtractor.inferMemoryType(relativePath);
-
-    // totalEntries: prefer stats.totalEntries, fall back to entries array length
-    let totalEntries: number | undefined;
-    const stats = yamlData.stats as Record<string, unknown> | undefined;
-    if (stats && typeof stats === 'object' && typeof stats.totalEntries === 'number') {
-      totalEntries = stats.totalEntries;
-    } else if (Array.isArray(yamlData.entries)) {
-      totalEntries = yamlData.entries.length;
-    }
+    const metadataSource = MemoryMetadataExtractor.getMetadataSource(yamlData);
+    const memoryType = MemoryMetadataExtractor.normalizedString(metadataSource.memoryType)
+      || MemoryMetadataExtractor.inferMemoryType(relativePath);
 
     const entry: Partial<ElementIndexEntry> = {
       filePath: relativePath,
-      name,
-      description,
-      version,
-      author,
-      tags,
+      name: MemoryMetadataExtractor.normalizedString(metadataSource.name) || DEFAULT_MEMORY_NAME,
+      description: MemoryMetadataExtractor.normalizedString(metadataSource.description),
+      version: MemoryMetadataExtractor.normalizedString(metadataSource.version) || '1.0.0',
+      author: MemoryMetadataExtractor.normalizedString(metadataSource.author),
+      tags: MemoryMetadataExtractor.normalizedTags(metadataSource.tags),
       memoryType,
     };
 
+    const autoLoad = MemoryMetadataExtractor.booleanValue(metadataSource.autoLoad);
+    const priority = MemoryMetadataExtractor.numberValue(metadataSource.priority);
+    const totalEntries = MemoryMetadataExtractor.getTotalEntries(yamlData);
     if (autoLoad !== undefined) entry.autoLoad = autoLoad;
     if (priority !== undefined) entry.priority = priority;
     if (totalEntries !== undefined) entry.totalEntries = totalEntries;
 
     return entry;
+  }
+
+  private static parseMetadataYaml(rawContent: string, relativePath: string): Record<string, unknown> {
+    try {
+      // After empty input, bound the whole file before selecting its framing.
+      // No frame means default metadata; only parsed metadata gets Unicode validation.
+      // Framed prose is not metadata, matching the loader content policy.
+      if (rawContent.length > MemoryMetadataExtractor.MAX_YAML_SIZE) {
+        throw markContentRejection(SecurityError.contentValidation('Memory document exceeds size limits'));
+      }
+      let yamlContent = rawContent;
+      if (hasFrontmatterFraming(rawContent)) {
+        const frame = matchFrontmatterFrame(rawContent);
+        if (!frame) return {};
+        yamlContent = frame.frontmatter;
+      }
+      const data = SecureYamlParser.parseRawYaml(yamlContent, {
+        maxSize: MemoryMetadataExtractor.MAX_YAML_SIZE,
+        contentPolicy: 'structure-only',
+      });
+      if (!validateMemoryControlFields(data)) {
+        throw markContentRejection(SecurityError.contentValidation('Malicious memory control content detected'));
+      }
+      return data;
+    } catch (error) {
+      if (!isContentRejection(error)) throw error;
+      throw new MemoryMetadataExtractionError(relativePath, error);
+    }
+  }
+
+  private static getMetadataSource(yamlData: Record<string, unknown>): Record<string, unknown> {
+    const metadata = yamlData.metadata;
+    return metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+      ? metadata as Record<string, unknown>
+      : yamlData;
+  }
+
+  private static normalizedString(value: unknown): string {
+    return typeof value === 'string' ? MemoryMetadataExtractor.normalizeText(value) : '';
+  }
+
+  private static normalizedTags(value: unknown): string[] {
+    if (!Array.isArray(value) || !value.every(tag => typeof tag === 'string')) return [];
+    return value
+      .map(tag => MemoryMetadataExtractor.normalizeText(tag))
+      .filter(tag => tag.length > 0);
+  }
+
+  private static booleanValue(value: unknown): boolean | undefined {
+    return typeof value === 'boolean' ? value : undefined;
+  }
+
+  private static numberValue(value: unknown): number | undefined {
+    return typeof value === 'number' ? value : undefined;
+  }
+
+  private static getTotalEntries(yamlData: Record<string, unknown>): number | undefined {
+    const stats = yamlData.stats;
+    if (stats && typeof stats === 'object' && !Array.isArray(stats)) {
+      const totalEntries = (stats as Record<string, unknown>).totalEntries;
+      if (typeof totalEntries === 'number') return totalEntries;
+    }
+    return Array.isArray(yamlData.entries) ? yamlData.entries.length : undefined;
   }
 
   /**
@@ -146,54 +145,18 @@ export class MemoryMetadataExtractor {
    */
   static inferMemoryType(relativePath: string): string {
     // Normalize separators to forward slash for consistent matching
-    const normalized = relativePath.replace(/\\/g, '/');
+    const normalized = relativePath.replaceAll('\\', '/');
 
     if (normalized.startsWith('system/')) return 'system';
     if (normalized.startsWith('adapters/')) return 'adapter';
     return 'user';
   }
 
-  /**
-   * Extract YAML content between --- frontmatter markers.
-   * Returns null if no valid frontmatter block found.
-   */
-  private static extractFrontmatter(rawContent: string): string | null {
-    const trimmed = rawContent.trim();
-    if (!trimmed.startsWith('---')) return null;
-
-    const endIndex = trimmed.indexOf('\n---', 3);
-    if (endIndex === -1) return null;
-
-    return trimmed.substring(3, endIndex).trim();
-  }
-
-  /**
-   * Parse raw YAML using the centralized secure parser.
-   * Returns parse diagnostics so callers can fail closed while preserving error context.
-   */
-  private static tryParseYamlObject(content: string): { data?: Record<string, unknown>; errorMessage?: string } {
-    try {
-      const data = SecureYamlParser.parseRawYaml(
-        content,
-        MemoryMetadataExtractor.MAX_YAML_SIZE,
-        { detectContentPatterns: false },
-      );
-      if (!validateMemoryControlFields(data)) {
-        return { errorMessage: 'Malicious memory control content detected' };
-      }
-      return { data };
-    } catch (error) {
-      return {
-        errorMessage: error instanceof Error ? error.message : String(error),
-      };
-    }
-  }
-
-  /** Return a minimal default entry for empty/corrupt content. */
+  /** Return a minimal default entry for an empty document. */
   private static defaultEntry(relativePath: string): Partial<ElementIndexEntry> {
     return {
       filePath: relativePath,
-      name: 'unnamed',
+      name: DEFAULT_MEMORY_NAME,
       description: '',
       version: '1.0.0',
       author: '',

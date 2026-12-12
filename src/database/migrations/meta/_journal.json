@@ -1,0 +1,510 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1776280075579,
+      "tag": "0000_icy_mephistopheles",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1776299954999,
+      "tag": "0001_spotty_ken_ellis",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1776315074208,
+      "tag": "0002_tense_warhawk",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1776315876202,
+      "tag": "0003_flat_rattler",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1776316000000,
+      "tag": "0004_fts_and_rls",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1776700000000,
+      "tag": "0005_visibility_rls",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1776800000000,
+      "tag": "0006_tags_public_visibility",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1776810000000,
+      "tag": "0007_relationships_public_visibility",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1776900000000,
+      "tag": "0008_shared_pool_provenance",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1778198400000,
+      "tag": "0009_auth_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1778544000000,
+      "tag": "0010_auth_accounts_roles",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1778803200000,
+      "tag": "0011_auth_kv_grant_id_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1778900000000,
+      "tag": "0012_operator_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1778910000000,
+      "tag": "0013_user_settings_extension",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1778920000000,
+      "tag": "0014_shared_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1778930000000,
+      "tag": "0015_auth_signing_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1778940000000,
+      "tag": "0016_user_identity_config",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1778950000000,
+      "tag": "0017_user_oauth_tokens",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1778960000000,
+      "tag": "0018_agent_states_session_scope",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1778970000000,
+      "tag": "0019_auth_allowlist",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1778975000000,
+      "tag": "0020_rate_limit_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1778980000000,
+      "tag": "0021_security_audit_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1778985000000,
+      "tag": "0022_audit_hmac_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1778990000000,
+      "tag": "0023_web_console_platform_foundations",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1778995000000,
+      "tag": "0024_web_console_account_admin_invalidation",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1779000000000,
+      "tag": "0025_web_console_admin_audit",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1779005000000,
+      "tag": "0026_web_console_account_allowlist",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1779010000000,
+      "tag": "0027_web_console_runtime_control",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1779015000000,
+      "tag": "0028_web_console_user_integrations",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1779020000000,
+      "tag": "0029_web_console_user_integration_error_reason",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1779025000000,
+      "tag": "0030_web_console_portfolio_sync_jobs",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1779030000000,
+      "tag": "0031_auth_signing_key_lifecycle",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1779035000000,
+      "tag": "0032_web_console_auth_policy",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1779040000000,
+      "tag": "0033_web_console_portfolio_elements",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1779045000000,
+      "tag": "0034_web_console_session_activation_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1779050000000,
+      "tag": "0035_web_console_session_activity_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1779055000000,
+      "tag": "0036_web_console_approval_audit_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1779060000000,
+      "tag": "0037_drop_web_console_portfolio_elements",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1779065000000,
+      "tag": "0038_drop_auth_accounts_roles",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1779070000000,
+      "tag": "0039_add_users_deleted_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1779075000000,
+      "tag": "0040_web_console_integration_provider_generalization",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1779080000000,
+      "tag": "0041_web_console_integration_descriptors",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1779085000000,
+      "tag": "0042_web_console_integration_token_refresh",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1787490000000,
+      "tag": "0043_integration_oauth_client_id_compatibility",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1787580000000,
+      "tag": "0044_integration_oauth_account_label_compatibility",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1787580100000,
+      "tag": "0045_drop_portfolio_sync_cancelled_status",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1787580200000,
+      "tag": "0046_web_console_list_keyset_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1787580300000,
+      "tag": "0047_normalize_allowlist_identities",
+      "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1787580400000,
+      "tag": "0048_bind_integrations_to_descriptors",
+      "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "7",
+      "when": 1787580500000,
+      "tag": "0049_bind_oauth_flows_to_descriptor_routing",
+      "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1787580600000,
+      "tag": "0050_allowlist_authority_order",
+      "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "7",
+      "when": 1787580700000,
+      "tag": "0051_integration_descriptor_secret_revision",
+      "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1787580800000,
+      "tag": "0052_integration_credential_cleanup_pending",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1788069000000,
+      "tag": "0053_integration_cleanup_descriptor_fingerprint",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1789948800000,
+      "tag": "0054_invitation_lifecycle",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1790553600000,
+      "tag": "0055_memory_volumes",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1790553601000,
+      "tag": "0056_memory_head_revision",
+      "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "7",
+      "when": 1790553602000,
+      "tag": "0057_memory_tag_revision",
+      "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "7",
+      "when": 1790812800000,
+      "tag": "0058_memory_head_invalidation_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1791417600000,
+      "tag": "0059_memory_backend_modes",
+      "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "7",
+      "when": 1791504000000,
+      "tag": "0060_memory_legacy_mutation_permission",
+      "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1791504001000,
+      "tag": "0061_memory_candidate_handoff",
+      "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "7",
+      "when": 1791504001001,
+      "tag": "0062_agent_block_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1796100000000,
+      "tag": "0063_hosted_permission_hooks",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1796169600000,
+      "tag": "0064_billing_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1796169600001,
+      "tag": "0065_billing_atomic_operations",
+      "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1796169600002,
+      "tag": "0066_console_reauth_proof",
+      "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1796256000000,
+      "tag": "0067_users_tos_accepted_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "7",
+      "when": 1796676000000,
+      "tag": "0068_billing_plan_waitlist",
+      "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1796762400000,
+      "tag": "0069_hook_device_authorizations",
+      "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "7",
+      "when": 1796763600000,
+      "tag": "0070_storage_based_portfolio_quotas",
+      "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1797008400000,
+      "tag": "0071_portfolio_import_quarantine",
+      "breakpoints": true
+    }
+  ]
+}

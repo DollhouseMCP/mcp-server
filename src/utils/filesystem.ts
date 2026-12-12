@@ -2,8 +2,9 @@
  * Filesystem and string manipulation utilities
  */
 
-import * as fs from 'fs/promises';
-import * as path from 'path';
+import { randomInt } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { ADJECTIVES, ANIMALS } from '../config/constants.js';
 import { logger } from './logger.js';
 import { IFileOperationsService, FileOperationsService } from '../services/FileOperationsService.js';
@@ -12,10 +13,16 @@ import { FileLockManager } from '../security/fileLockManager.js';
 // Singleton file operations service for utility functions
 let fileOperationsService: IFileOperationsService | null = null;
 
+const ID_SUFFIX_LENGTH = 4;
+const BASE36_RADIX = 36;
+const ID_SUFFIX_SPACE = BASE36_RADIX ** ID_SUFFIX_LENGTH;
+
+function generateIdSuffix(): string {
+  return randomInt(ID_SUFFIX_SPACE).toString(BASE36_RADIX).padStart(ID_SUFFIX_LENGTH, '0');
+}
+
 function getFileOperationsService(): IFileOperationsService {
-  if (!fileOperationsService) {
-    fileOperationsService = new FileOperationsService(new FileLockManager());
-  }
+  fileOperationsService ??= new FileOperationsService(new FileLockManager());
   return fileOperationsService;
 }
 
@@ -23,9 +30,9 @@ function getFileOperationsService(): IFileOperationsService {
  * Generate an anonymous ID for users without identity
  */
 export function generateAnonymousId(): string {
-  const adjective = ADJECTIVES[Math.floor(Math.random() * ADJECTIVES.length)];
-  const animal = ANIMALS[Math.floor(Math.random() * ANIMALS.length)];
-  const random = Math.random().toString(36).substring(2, 6);
+  const adjective = ADJECTIVES[randomInt(ADJECTIVES.length)];
+  const animal = ANIMALS[randomInt(ANIMALS.length)];
+  const random = generateIdSuffix();
   return `anon-${adjective}-${animal}-${random}`;
 }
 
@@ -67,18 +74,20 @@ export function generateUniqueId(personaName: string, author?: string): string {
   // Issue #848: Add milliseconds + random suffix for sub-second uniqueness.
   // Critical for copy-on-write, swarm operations, and rapid programmatic creation.
   const msStr = now.getMilliseconds().toString().padStart(3, '0');
-  const rand = Math.random().toString(36).substring(2, 6);
+  const rand = generateIdSuffix();
   // SECURITY FIX: Prevent ReDoS by using a single-pass approach
   // Previously: Multiple replace() operations with unbounded quantifiers could cause exponential backtracking
   // Now: Single-pass transformation with built-in length limit
   const normalized = personaName.toLowerCase();
-  const sanitizedName = normalized
+  const collapsedName = normalized
     .split('')
     .map(char => ALPHANUMERIC_REGEX.test(char) ? char : '-')
     .join('')
     .substring(0, 100) // Limit after transformation to preserve structure
-    .replaceAll(/(^-+)|(-+$)/g, '') // Only trim leading/trailing hyphens
     .replaceAll(/-{2,}/g, '-'); // Collapse multiple hyphens
+  const start = collapsedName.startsWith('-') ? 1 : 0;
+  const end = collapsedName.endsWith('-') ? -1 : undefined;
+  const sanitizedName = collapsedName.slice(start, end);
   const whoMadeIt = author || generateAnonymousId();
 
   return `${sanitizedName}_${dateStr}-${timeStr}${msStr}-${rand}_${whoMadeIt}`;

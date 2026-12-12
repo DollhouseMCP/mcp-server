@@ -720,7 +720,7 @@ export abstract class BaseElementManager<T extends IElement> {
     // Sanitize inputs
     const sanitizedName = sanitizeInput(metadata.name, 100);
     const sanitizedDesc = metadata.description ?
-      sanitizeInput(metadata.description, 500) : '';
+      sanitizeInput(metadata.description, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) : '';
     const sanitizedContent = content ?
       sanitizeInput(content, 50000) : '';
 
@@ -1094,7 +1094,7 @@ const skillConfig: ElementTypeConfig = {
   },
   validation: {
     namePattern: /^[a-zA-Z0-9-]+$/,
-    descriptionMaxLength: 500,
+    descriptionMaxLength: SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH,
     contentMaxLength: 50000,
     customValidation: (element) => {
       const skill = element as Skill;
@@ -1126,7 +1126,7 @@ const agentConfig: ElementTypeConfig = {
   },
   validation: {
     namePattern: /^[a-zA-Z0-9_-]+$/,
-    descriptionMaxLength: 500,
+    descriptionMaxLength: SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH,
     contentMaxLength: 50000
   },
   fileExtension: '.md',
@@ -1502,11 +1502,27 @@ export class SkillManager extends BaseElementManager<Skill> {
 
 ---
 
+## Ensemble member lifecycle
+
+`EnsembleManager.activateEnsemble(identifier, lookup)` and `deactivateEnsemble(identifier, lookup)` delegate to `EnsembleMemberLifecycle`. Recursive ancestry, undo state and cleanup traversal stay private to that collaborator. `Ensemble.runActivation` schedules invocation-local callbacks; it does not resolve managers or retain member instances.
+
+The base manager owns activation fencing, publication and non-ensemble `deactivateByActivationKey` cleanup. Type managers supply resolution, activation keys and per-type effects through `resolveForEnsemble`, `activationKeyOf`, `activationReferenceOf` and lifecycle hooks. Nested ensemble cleanup stays in the ensemble lifecycle. Persona resolution remains storage-first and its live key is the filename. Agents use the exact key their activation method uses, including the name fallback without a stored identity. Templates prepare once and have no persistent activation state.
+
+Session receipts contain member identities only. A session-owned per-reference queue serializes lifecycle operations and rejects nested lock cycles. Timeout cancellation returns control to the caller after rollback under the same lock, without waiting for stalled member calls. The shared base activation protocol checks `assertCurrent` after preflight, before mutating the shared element, and again before adding a live key. Failed or cancelled skill/memory/agent preparation publishes no key and does not deactivate the shared definition: another session may own it. Before publication these activation methods only set advisory status (skill validation can throw before that); no parameters or durable session state are changed. Agent session accounting runs only after live-key publication, never on list/getActiveAgents status refresh. Exact-key non-ensemble cleanup performs no storage reads; nested and no-receipt cleanup, plus activation's queued definition re-resolution, can read storage under the queue lock. That re-resolution precedes the activation timeout and is not fenced, so another invocation's rollback can wait on it. Non-ensemble cleanup shares cached-element lifecycle cleanup and events with direct deactivation for released lifetimes, including their pending finish. Templates have no live key: explicit ensemble deactivation clears their cached compilation and sections, while rollback preserves their preparation. A throwing skill/memory/agent activation propagates without publishing a new live key or emitting deactivation effects. Queue waits observe abort, but cancelled waiters retain their FIFO tail until the previous holder releases. An invocation-local commit stack restores nested changes in reverse commit order, including parallel diamonds, preserving activations that predated the invocation. Deletion discards the exact receipt, without deactivating its retained members; reference-only recovery does not mutate receipts. Activation re-resolves the definition after entering its per-reference queue and refuses a missing or changed storage reference; before publishing its live key it checks that its receipt is still current, so deletion that removed that receipt causes rollback of members introduced by that invocation. Restore reconstructs receipts only from already-restored live keys, never by orchestrating members. Rebuild publishes only into an empty receipt slot while the ensemble is still active in the session, and never drops a live receipt; a lookup failure leaves an otherwise empty slot for current-definition fallback, and an incomplete nested receipt is never linked.
+
+Memory auto-load also uses the base protocol with validation/token preflight; failure or cancellation before publication leaves no new active memory. Only the base pendingDeactivationFinishes map owns an owed finisher, by session set/key and released lifetime. Base publication through publishActivation cancels it; a later deactivation through releaseThenFinish runs it. Non-deletion raw reference clearing leaves it alone. A committed member deletion discards the pending record in the deleting session; the captured clear cannot discard a newer pending lifetime. The web console's RegistrySessionActivationStateAdapter adds/removes keys directly on session sets, so its additions neither cancel nor run an owed finisher and its removals leave it alone. Rollback removes ownership before awaiting release and restores the identical surviving prior receipt or drops it. Explicit ensemble deactivation drops its receipt and persists the root off, with response-only member failure notices and no retry instructions. Templates have no pending record because deactivation only clears caches. Owed finishers do not survive restart.
+
+#### Ensemble rollback ownership and pending finishes
+
+See [the cache-coherence lifecycle contract](element-cache-coherence.md#ensemble-rollback-ownership-and-pending-finishes) for publication attribution, partial cleanup, persistence and deletion policy.
+
+The production registrar injects `SessionActivationRegistry`. A single base resolver selects both activation sets and receipts/queue state; standalone fixtures use that resolver’s manager-local state. Activation, deactivation and handler construction require an explicit manager lookup; bound-memory operations pass their operation-scoped lookup. There is no manager-constructor lookup fallback.
+
 ## Appendix A: Current Duplication Analysis
 
 ### Exact Code Duplication
 
-**activateSkill/activateAgent/activateMemory/activateEnsemble:**
+**Historical activateSkill/activateAgent/activateMemory pattern (ensembles now delegate):**
 
 ```typescript
 // Pattern repeated 4 times with only type names different

@@ -2,6 +2,8 @@
  * Unit tests for ElementStorageLayer
  */
 
+import path from 'node:path';
+import { MAX_CACHED_DIRECTORY_STATES } from '../../../src/storage/DirectoryStateCache.js';
 import { describe, it, expect, jest, beforeEach } from '@jest/globals';
 import { ElementStorageLayer } from '../../../src/storage/ElementStorageLayer.js';
 import type { IStorageBackend } from '../../../src/storage/IStorageBackend.js';
@@ -18,9 +20,10 @@ function makeContent(name: string, description = ''): string {
 
 function createMockBackend(overrides: Partial<IStorageBackend> = {}): IStorageBackend {
   return {
+    listDirectories: jest.fn<any>().mockResolvedValue([]),
     listFiles: jest.fn<any>().mockResolvedValue([]),
     stat: jest.fn<any>().mockResolvedValue(makeMeta('test.md', 1000)),
-    statMany: jest.fn<any>().mockResolvedValue(new Map()),
+    statMany: jest.fn<any>().mockResolvedValue({ stats: new Map(), failures: new Map() }),
     readFile: jest.fn<any>().mockResolvedValue(makeContent('Test')),
     directoryExists: jest.fn<any>().mockResolvedValue(true),
     ...overrides,
@@ -36,10 +39,10 @@ describe('ElementStorageLayer', () => {
   beforeEach(() => {
     backend = createMockBackend({
       listFiles: jest.fn<any>().mockResolvedValue(['alpha.md', 'beta.md']),
-      statMany: jest.fn<any>().mockResolvedValue(new Map([
+      statMany: jest.fn<any>().mockResolvedValue({ stats: new Map([
         ['alpha.md', makeMeta('alpha.md', 1000)],
         ['beta.md', makeMeta('beta.md', 2000)],
-      ])),
+      ]), failures: new Map() }),
       readFile: jest.fn<any>().mockImplementation((absPath: string) => {
         if (absPath.includes('alpha')) return Promise.resolve(makeContent('Alpha', 'Alpha desc'));
         if (absPath.includes('beta')) return Promise.resolve(makeContent('Beta', 'Beta desc'));
@@ -53,6 +56,30 @@ describe('ElementStorageLayer', () => {
       scanCooldownMs: 100,
       storageBackend: backend,
     });
+  });
+
+  it('reads cold index status without scanning', async () => {
+    expect(await layer.readIndexedPath(['Alpha'])).toMatchObject({ path: undefined, indexComplete: false, authoritative: false, unindexed: [] });
+    expect(backend.statMany).not.toHaveBeenCalled();
+    await layer.scan();
+    expect(await layer.readIndexedPath(['Alpha'])).toMatchObject({ path: 'alpha.md', indexComplete: true, authoritative: true, unindexed: [] });
+  });
+
+  it.each([false, true])('leaves warm modified diffs for refresh (invalidated: %s)', async invalidate => {
+    await layer.scan();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+    try {
+      (backend.statMany as jest.Mock<any>).mockResolvedValue({ stats: new Map([
+        ['alpha.md', makeMeta('alpha.md', 3000)],
+        ['beta.md', makeMeta('beta.md', 2000)],
+      ]), failures: new Map() });
+      if (invalidate) layer.invalidate();
+      expect(await layer.readIndexedPath(['Alpha'])).toMatchObject({ path: 'alpha.md', indexComplete: true, authoritative: !invalidate });
+      const diff = await layer.scan();
+      expect(diff.modified).toContain('alpha.md');
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   describe('cold start scan', () => {
@@ -75,6 +102,63 @@ describe('ElementStorageLayer', () => {
   });
 
   describe('cooldown behavior', () => {
+    it('reports the directory members a collection read finds now, while unchanged members keep the cooldown', async () => {
+      await layer.readCollection();
+      expect(backend.statMany).toHaveBeenCalledTimes(1);
+
+      // Unchanged membership inside the cooldown: one enumeration, no re-stat of the members.
+      expect((await layer.readCollection()).entries.map(entry => entry.filePath).sort()).toEqual(['alpha.md', 'beta.md']);
+      expect(backend.statMany).toHaveBeenCalledTimes(1);
+
+      // A member removed outside this layer leaves the very next collection read.
+      (backend.listFiles as jest.Mock<any>).mockResolvedValue(['beta.md']);
+      (backend.statMany as jest.Mock<any>).mockResolvedValue({ stats: new Map([['beta.md', makeMeta('beta.md', 2000)]]), failures: new Map() });
+      const removed = await layer.readCollection();
+      expect(removed.entries.map(entry => entry.filePath)).toEqual(['beta.md']);
+      expect(removed.diff.removed).toEqual(['alpha.md']);
+
+      // A member added outside this layer joins it.
+      (backend.listFiles as jest.Mock<any>).mockResolvedValue(['alpha.md', 'beta.md']);
+      (backend.statMany as jest.Mock<any>).mockResolvedValue({ stats: new Map([
+        ['alpha.md', makeMeta('alpha.md', 1000)], ['beta.md', makeMeta('beta.md', 2000)],
+      ]), failures: new Map() });
+      expect((await layer.readCollection()).entries.map(entry => entry.filePath).sort()).toEqual(['alpha.md', 'beta.md']);
+    });
+
+    it('keeps concurrent collection reads authoritative when both observe the same membership change', async () => {
+      await layer.readCollection();
+      const later = <T>(ms: number, value: T) => new Promise<T>(resolve => setTimeout(() => resolve(value), ms));
+      // The second reader's enumeration settles while the first reader's scan is still statting.
+      let enumerations = 0;
+      (backend.listFiles as jest.Mock<any>).mockImplementation(() => later(++enumerations === 2 ? 20 : 0, ['beta.md']));
+      (backend.statMany as jest.Mock<any>).mockImplementation(() => later(40, {
+        stats: new Map([['beta.md', makeMeta('beta.md', 2000)]]), failures: new Map() }));
+
+      const snapshots = await Promise.all([layer.readCollection(), layer.readCollection()]);
+
+      for (const snapshot of snapshots) {
+        expect(snapshot).toMatchObject({ authoritative: true, complete: true });
+        expect(snapshot.entries.map(entry => entry.filePath)).toEqual(['beta.md']);
+      }
+      expect((await layer.readIndexedPath(['Beta'])).authoritative).toBe(true);
+    });
+
+    it('answers a collection read from the scan it began when a change is signalled during that scan', async () => {
+      await layer.readCollection();
+      layer.invalidate();
+      const stats = { stats: new Map([['alpha.md', makeMeta('alpha.md', 1000)], ['beta.md', makeMeta('beta.md', 2000)]]), failures: new Map() };
+      (backend.statMany as jest.Mock<any>).mockImplementationOnce(() => {
+        layer.invalidate();
+        return Promise.resolve(stats);
+      });
+
+      const snapshot = await layer.readCollection();
+
+      expect(snapshot).toMatchObject({ authoritative: true, complete: true });
+      expect(snapshot.entries.map(entry => entry.name).sort((a, b) => a.localeCompare(b))).toEqual(['Alpha', 'Beta']);
+      expect((await layer.readIndexedPath(['Beta'])).authoritative).toBe(false);
+    });
+
     it('should return empty diff within cooldown period', async () => {
       await layer.scan(); // first scan
       const secondDiff = await layer.scan(); // within cooldown
@@ -134,7 +218,7 @@ describe('ElementStorageLayer', () => {
       expect(backend.listFiles).toHaveBeenCalledTimes(1);
     });
 
-    it('runs a trailing scan for freshness-sensitive callers', async () => {
+    it('runs one trailing scan for freshness-sensitive callers', async () => {
       await layer.scan();
       layer.invalidate();
 
@@ -150,15 +234,15 @@ describe('ElementStorageLayer', () => {
         .mockImplementationOnce(async () => {
           markOlderScanStarted();
           await olderScanBlocked;
-          return new Map([
+          return { stats: new Map([
             ['alpha.md', makeMeta('alpha.md', 1000)],
             ['beta.md', makeMeta('beta.md', 5000)],
-          ]);
+          ]), failures: new Map() };
         })
-        .mockResolvedValue(new Map([
+        .mockResolvedValue({ stats: new Map([
           ['alpha.md', makeMeta('alpha.md', 1000)],
           ['beta.md', makeMeta('beta.md', 5000)],
-        ]));
+        ]), failures: new Map() });
       (backend.readFile as jest.Mock<any>).mockImplementation((absPath: string) => {
         if (absPath.includes('alpha')) return Promise.resolve(makeContent('Alpha', 'Alpha desc'));
         if (absPath.includes('beta')) return Promise.resolve(makeContent('Beta Updated', 'New desc'));
@@ -167,12 +251,16 @@ describe('ElementStorageLayer', () => {
 
       const olderScan = layer.scan();
       await olderScanStarted;
-      const freshScan = layer.scan({ freshAfterInFlight: true });
+      const freshScans = [
+        layer.scan({ freshAfterInFlight: true }),
+        layer.scan({ freshAfterInFlight: true }),
+      ];
       releaseOlderScan();
-      const [, freshDiff] = await Promise.all([olderScan, freshScan]);
+      const [, firstFreshDiff, secondFreshDiff] = await Promise.all([olderScan, ...freshScans]);
 
       expect(backend.listFiles).toHaveBeenCalledTimes(3);
-      expect(freshDiff.modified).toContain('beta.md');
+      expect(firstFreshDiff.modified).toContain('beta.md');
+      expect(secondFreshDiff.modified).toContain('beta.md');
       expect(layer.getPathByName('Beta Updated')).toBe('beta.md');
     });
   });
@@ -186,10 +274,10 @@ describe('ElementStorageLayer', () => {
       layer.invalidate();
 
       // Backend now returns modified mtime for beta
-      (backend.statMany as jest.Mock<any>).mockResolvedValue(new Map([
+      (backend.statMany as jest.Mock<any>).mockResolvedValue({ stats: new Map([
         ['alpha.md', makeMeta('alpha.md', 1000)],
         ['beta.md', makeMeta('beta.md', 5000)], // changed mtime
-      ]));
+      ]), failures: new Map() });
       (backend.readFile as jest.Mock<any>).mockImplementation((absPath: string) => {
         if (absPath.includes('alpha')) return Promise.resolve(makeContent('Alpha', 'Alpha desc'));
         if (absPath.includes('beta')) return Promise.resolve(makeContent('Beta Updated', 'New desc'));
@@ -215,9 +303,9 @@ describe('ElementStorageLayer', () => {
 
       // Only alpha remains
       (backend.listFiles as jest.Mock<any>).mockResolvedValue(['alpha.md']);
-      (backend.statMany as jest.Mock<any>).mockResolvedValue(new Map([
+      (backend.statMany as jest.Mock<any>).mockResolvedValue({ stats: new Map([
         ['alpha.md', makeMeta('alpha.md', 1000)],
-      ]));
+      ]), failures: new Map() });
 
       const diff = await layer.scan();
 
@@ -265,9 +353,9 @@ describe('ElementStorageLayer', () => {
     it('should resolve canonical-equivalent Unicode names', async () => {
       const unicodeBackend = createMockBackend({
         listFiles: jest.fn<any>().mockResolvedValue(['cafe.md']),
-        statMany: jest.fn<any>().mockResolvedValue(new Map([
+        statMany: jest.fn<any>().mockResolvedValue({ stats: new Map([
           ['cafe.md', makeMeta('cafe.md', 1000)],
-        ])),
+        ]), failures: new Map() }),
         readFile: jest.fn<any>().mockResolvedValue(makeContent('Cafe\u0301', 'Unicode test')),
       });
 
@@ -304,10 +392,10 @@ describe('ElementStorageLayer', () => {
     it('should skip files that fail to parse without crashing', async () => {
       const badBackend = createMockBackend({
         listFiles: jest.fn<any>().mockResolvedValue(['good.md', 'bad.md']),
-        statMany: jest.fn<any>().mockResolvedValue(new Map([
+        statMany: jest.fn<any>().mockResolvedValue({ stats: new Map([
           ['good.md', makeMeta('good.md', 1000)],
           ['bad.md', makeMeta('bad.md', 2000)],
-        ])),
+        ]), failures: new Map() }),
         readFile: jest.fn<any>().mockImplementation((absPath: string) => {
           if (absPath.includes('bad')) return Promise.reject(new Error('read error'));
           return Promise.resolve(makeContent('Good'));
@@ -329,6 +417,64 @@ describe('ElementStorageLayer', () => {
     });
   });
 
+  describe('reference policy at scan', () => {
+    const directory = path.resolve('policy-elements');
+    const named = (reference: string, name: string) => ({ reference, name });
+    function policyLayer(files: Record<string, string>) {
+      const names = Object.keys(files);
+      const policyBackend = createMockBackend({
+        listFiles: jest.fn<any>().mockResolvedValue(names),
+        statMany: jest.fn<any>().mockResolvedValue({ stats: new Map(names.map((file, index) => [file, makeMeta(file, 1000 + index)])), failures: new Map() }),
+        readFile: jest.fn<any>().mockImplementation((absPath: string) => Promise.resolve(makeContent(files[path.basename(absPath)]))),
+      });
+      return { backend: policyBackend, layer: new ElementStorageLayer(dummyFileOps, { elementDir: directory, fileExtension: '.md', storageBackend: policyBackend }) };
+    }
+
+    it('audits a definition read through the file service and refuses it under the scan policy', async () => {
+      const audit = jest.fn();
+      const { backend: readBackend } = policyLayer({ 'healthy.md': 'Healthy' });
+      const audited = new ElementStorageLayer({ auditElementRead: audit } as unknown as FileOperationsService,
+        { elementDir: directory, fileExtension: '.md', storageBackend: readBackend, elementType: 'skills' });
+      expect(await audited.readContent('healthy.md')).toContain('Healthy');
+      expect(audit).toHaveBeenCalledWith(path.join(directory, 'healthy.md'), 'skills', 'ElementStorageLayer.readContent');
+      await expect(audited.readContent(path.join('..', 'outside.md'))).rejects.toMatchObject({ name: 'ValidationError' });
+      expect(audit).toHaveBeenCalledTimes(1);
+    });
+
+    it('records a traversal filename as a failed record with the validator reason and keeps the sibling', async () => {
+      const { backend: policyBackend, layer: policed } = policyLayer({ 'healthy.md': 'Healthy', 'v1..2.md': 'Traversal' });
+      await policed.scan();
+      expect(await policed.getIndexedPaths()).toEqual(['healthy.md']);
+      // The policy runs before the read, exactly where the loader would refuse the file.
+      expect(jest.mocked(policyBackend.readFile).mock.calls.map(([target]) => target)).toEqual([path.join(directory, 'healthy.md')]);
+      const refused = await policed.readIndexedPath(['v1-2']);
+      expect(refused).toMatchObject({ path: undefined, authoritative: true, unindexed: ['v1..2.md'], candidates: [] });
+      expect(refused.failures.get('v1..2.md')).toMatchObject({ name: 'ValidationError', reason: 'Path traversal detected', candidateNames: ['v1-2'], unattributed: true });
+      expect(await policed.readIndexedPath(['Healthy'])).toMatchObject({ path: 'healthy.md', candidates: [named('healthy.md', 'Healthy')] });
+    });
+
+    it('refuses a stored reference the input sanitiser would rewrite, under its real name', async () => {
+      const { backend: policyBackend, layer: policed } = policyLayer({ 'healthy.md': 'Healthy', 'Q&A.md': 'Questions', 'notes(draft).md': 'Draft' });
+      await policed.scan();
+      expect(await policed.getIndexedPaths()).toEqual(['healthy.md']);
+      expect(jest.mocked(policyBackend.readFile).mock.calls.map(([target]) => target)).toEqual([path.join(directory, 'healthy.md')]);
+      const refused = await policed.readIndexedPath(['Questions']);
+      expect(refused.failures.get('Q&A.md')).toMatchObject({ name: 'ValidationError', reason: expect.stringContaining('not allowed'), candidateNames: ['q-a'] });
+      expect(refused.failures.get('notes(draft).md')).toMatchObject({ name: 'ValidationError', candidateNames: ['notes-draft'] });
+    });
+
+    it('offers every healthy entry a name could select beside the owner hint', async () => {
+      const { layer: duplicates } = policyLayer({ 'first.md': 'Other', 'second.md': 'Other', 'camel.md': 'FooBar' });
+      await duplicates.scan();
+      expect(await duplicates.readIndexedPath(['Other'])).toMatchObject({ path: 'second.md', candidates: [named('first.md', 'Other'), named('second.md', 'Other')] });
+      expect((await duplicates.readIndexedPath(['first.md'])).candidates).toEqual([named('first.md', 'Other')]);
+      expect((await duplicates.readIndexedPath(['foo-bar'])).candidates).toEqual([named('camel.md', 'FooBar')]);
+      expect((await duplicates.readIndexedPath(['foobar'])).candidates).toEqual([named('camel.md', 'FooBar')]);
+      expect((await duplicates.readIndexedPath(['missing', 'Other'])).candidates).toHaveLength(2);
+      expect((await duplicates.readIndexedPath(['missing'])).candidates).toEqual([]);
+    });
+  });
+
   describe('non-existent directory', () => {
     it('should handle missing directory gracefully', async () => {
       const missingBackend = createMockBackend({
@@ -346,5 +492,49 @@ describe('ElementStorageLayer', () => {
       expect(diff.added).toEqual([]);
       expect(diff.removed).toEqual([]);
     });
+  });
+});
+
+describe('bounded directory state', () => {
+  it('bounds idle churn, rebuilds evicted directories and retains a flat directory', async () => {
+    let dir = '/users/original';
+    const backend = createMockBackend();
+    const layer = new ElementStorageLayer(dummyFileOps, { elementDir: dir, elementDirResolver: () => dir, fileExtension: '.md', storageBackend: backend });
+    const original = layer['getState']();
+    for (let i = 0; i < MAX_CACHED_DIRECTORY_STATES + 5; i++) await layer.scan();
+    expect(layer['dirStates'].size).toBe(1);
+    expect(layer['getState']()).toBe(original);
+    for (let i = 0; i < MAX_CACHED_DIRECTORY_STATES + 5; i++) {
+      dir = `/users/${i}`;
+      await layer.scan();
+    }
+    expect(layer['dirStates'].size).toBe(MAX_CACHED_DIRECTORY_STATES);
+    dir = '/users/original';
+    expect(layer['getState']()).not.toBe(original);
+    await layer.scan();
+    expect(layer.hasCompletedScan()).toBe(true);
+    const rebuilt = layer['getState']();
+    for (let i = 0; i < MAX_CACHED_DIRECTORY_STATES + 5; i++) await layer.scan();
+    expect(layer['getState']()).toBe(rebuilt);
+  });
+  it('pins a scan and its trailing waiter while other directories churn', async () => {
+    let dir = '/users/busy';
+    let release!: (exists: boolean) => void;
+    const waiting = new Promise<boolean>(resolve => { release = resolve; });
+    const backend = createMockBackend({ directoryExists: jest.fn<any>().mockImplementation((location: string) => location === '/users/busy' ? waiting : Promise.resolve(false)) });
+    const layer = new ElementStorageLayer(dummyFileOps, { elementDir: dir, elementDirResolver: () => dir, fileExtension: '.md', storageBackend: backend });
+    const busy = layer['getState']();
+    const scan = layer.scan();
+    const trailing = layer.scan({ freshAfterInFlight: true });
+    for (let i = 0; i < MAX_CACHED_DIRECTORY_STATES + 5; i++) {
+      dir = `/users/${i}`;
+      await layer.scan();
+    }
+    dir = '/users/busy';
+    expect(layer['getState']()).toBe(busy);
+    release(false);
+    await Promise.all([scan, trailing]);
+    expect(layer['getState']()).toBe(busy);
+    expect(layer['dirStates'].size).toBe(MAX_CACHED_DIRECTORY_STATES);
   });
 });

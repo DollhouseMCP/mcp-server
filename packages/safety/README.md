@@ -16,8 +16,7 @@ Tiered safety infrastructure for MCP servers with zero external dependencies.
 
 - **Zero Dependencies**: Uses only Node.js built-in modules
 - **TypeScript**: Full type definitions included
-- **ESM-Only**: Modern ES module support
-- **Lightweight**: ~20KB package size
+- **ESM-Only**: Requires Node.js 20 or later
 - **Cross-Platform**: Works on macOS, Linux, and Windows
 
 ## Installation
@@ -147,8 +146,16 @@ const result = determineSafetyTier(
 
 ### Display Service
 
-- `showVerificationDialog(code, reason, options?)`: Show OS-native dialog (macOS/Linux/Windows)
-- `isDialogAvailable()`: Check if dialogs are available on current platform
+- `showVerificationDialog(code, reason, options?)` blocks until the verification dialog closes and returns a `DialogResult`.
+- `showVerificationDialogAsync(code, reason, options?)` returns a promise for the same result shape. The dialog keeps Node running while it is open and the event loop can continue processing other work. For fire-and-forget calls, set `options.unref` to `true` to allow Node to exit while the dialog is open.
+- `showNativeApprovalDialog(prompt, requireCode, timeoutMs)` requests explicit approval with Cancel as the default. Provide a `title`, `summary`, `approveLabel`, and optional `reviewDetails`. When `requireCode` is true, the dialog collects masked authenticator or backup proof. The promise resolves to `{ confirmed: true, code? }` or `{ confirmed: false, reason }`, where `reason` is `cancelled`, `timeout`, or `unavailable`.
+- `showBlockResetDialog(requireCode, timeoutMs)` uses the same approval flow with a preset prompt to reset blocked-agent state.
+- `isDialogAvailable()` checks platform support and, on Linux, whether a verification dialog tool is installed.
+- Set `DOLLHOUSE_SUPPRESS_VERIFICATION_DIALOG=true` to suppress verification and approval dialogs and make `isDialogAvailable()` return false.
+
+Successful verification results include `buttonClicked`. The synchronous API returns `Dialog cancelled or error occurred` when the dialog process fails or is cancelled. The async API returns `Dialog cancelled` on a nonzero exit and a generic failure if the dialog cannot start or its input pipe fails.
+
+On Linux, macOS, and Windows, verification messages and codes are sent to the dialog over stdin. The codes stay out of argv and the process list. Verification dialog output is discarded. When native approval collects masked proof, it reads the proof from the child's private output pipe.
 
 ### Confirmation & Danger Zone
 
@@ -178,21 +185,17 @@ const result = determineSafetyTier(
 
 ## Platform Support
 
-### macOS
-- Uses `osascript` for native dialogs
-- Always available
+| Platform | Verification | Native approval and block reset |
+| --- | --- | --- |
+| macOS | `osascript` reads the message from stdin and supports the icon and button labels. | `osascript` supports review details and masked proof. |
+| Linux | Tries Zenity (`--text-info`), KDialog (`--textbox -`), then `xmessage` (`-file -`). These stdin-backed text views use their own styling and report `OK` on success. | Uses Zenity or KDialog and requires a graphical session. |
+| Windows | PowerShell reads the message as JSON from stdin and shows a Windows Forms message box. | PowerShell opens a Windows Forms dialog with optional review and masked proof. |
 
-### Linux
-- Tries `zenity`, `kdialog`, `xmessage` in order
-- Graceful fallback if no GUI available
-
-### Windows
-- Uses PowerShell `MessageBox`
-- Always available
+Native approval is unavailable in SSH sessions. Displaying any dialog requires a usable desktop and its platform tools.
 
 ## License
 
-AGPL-3.0
+[AGPL-3.0-or-later](LICENSE) with [additional terms](LICENSE-ADDITIONAL-TERMS.md) under Section 7. Both files ship with the package.
 
 ## Contributing
 

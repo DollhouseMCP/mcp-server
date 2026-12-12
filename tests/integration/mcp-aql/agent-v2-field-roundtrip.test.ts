@@ -20,7 +20,6 @@ import { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import {
   createPortfolioTestEnvironment,
   preConfirmAllOperations,
-  waitForCacheSettle,
   type PortfolioTestEnvironment,
 } from '../../helpers/portfolioTestHelper.js';
 import path from 'path';
@@ -171,10 +170,10 @@ describe('Agent V2 field round-trip (Issue #722)', () => {
     // --- V1 top-level fields should NOT be present on V2 agents ---
     // Note: riskTolerance also appears as a nested autonomy sub-field (valid V2),
     // so we check for it as a top-level YAML key (no leading whitespace).
-    expect(fileContent).not.toContain('decisionFramework:');
+    expect(fileContent).not.toMatch(/^decisionFramework:/m);
     expect(fileContent).not.toMatch(/^riskTolerance:/m);
-    expect(fileContent).not.toContain('learningEnabled:');
-    expect(fileContent).not.toContain('maxConcurrentGoals:');
+    expect(fileContent).not.toMatch(/^learningEnabled:/m);
+    expect(fileContent).not.toMatch(/^maxConcurrentGoals:/m);
   });
 
   it('should return all V2 fields via get_element_details after creation', async () => {
@@ -183,8 +182,6 @@ describe('Agent V2 field round-trip (Issue #722)', () => {
       params: V2_AGENT_PARAMS,
     });
     expect(createResult.success).toBe(true);
-
-    await waitForCacheSettle();
 
     const detailsResult = await mcpAqlHandler.handleRead({
       operation: 'get_element_details',
@@ -298,7 +295,7 @@ describe('Agent V2 field round-trip (Issue #722)', () => {
     expect(fileContent).not.toContain('systemPrompt:');
     expect(fileContent).not.toContain('autonomy:');
     expect(fileContent).not.toContain('resilience:');
-    expect(fileContent).not.toContain('decisionFramework:');
+    expect(fileContent).not.toMatch(/^decisionFramework:/m);
   });
 
   it('should create a minimal V2 agent with only goal (no optional V2 fields)', async () => {
@@ -325,10 +322,10 @@ describe('Agent V2 field round-trip (Issue #722)', () => {
     expect(fileContent).toContain('goal:');
     expect(fileContent).toContain('Complete {task}');
 
-    // V1 defaults should NOT be present (has goal → is V2)
-    expect(fileContent).not.toContain('decisionFramework:');
-    expect(fileContent).not.toContain('riskTolerance:');
-    expect(fileContent).not.toContain('learningEnabled:');
+    // V1 defaults must not be top-level fields (extensions retain their own payload).
+    expect(fileContent).not.toMatch(/^decisionFramework:/m);
+    expect(fileContent).not.toMatch(/^riskTolerance:/m);
+    expect(fileContent).not.toMatch(/^learningEnabled:/m);
 
     // Optional V2 fields should NOT appear if not provided
     expect(fileContent).not.toContain('activates:');
@@ -406,12 +403,10 @@ describe('Agent V2 field round-trip (Issue #722)', () => {
       },
     });
 
-    // createElement returns {content, isError: true} which MCPAQLHandler wraps as success.
-    // The error is surfaced via isError flag and the text content.
-    const data = result.data as any;
-    expect(data?.isError).toBe(true);
-    const text = data?.content?.[0]?.text ?? '';
-    expect(text).toMatch(/yolo|risk.?tolerance|explode|onStepLimitReached/i);
+    expect(result).toMatchObject({success: false, code: 'element_request_invalid',
+      issues: expect.arrayContaining([expect.objectContaining({path: expect.any(String), message: expect.stringMatching(/yolo|risk.?tolerance|explode|onStepLimitReached/i)})])});
+    if (result.success) throw new Error('Invalid enum create unexpectedly succeeded');
+    expect(result.error).toMatch(/yolo|risk.?tolerance|explode|onStepLimitReached/i);
   });
 
   it('should normalize snake_case V2 fields and create successfully via MCP pipeline', async () => {

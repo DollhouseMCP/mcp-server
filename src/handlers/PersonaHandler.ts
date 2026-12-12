@@ -15,6 +15,7 @@
  * @security-audit-suppress DMCP-SEC-006
  */
 
+import { ElementRequestValidationError } from '../services/validation/ElementRequestValidationError.js';
 import { PersonaExporter, PersonaImporter } from '../persona/export-import/index.js';
 import { SecureErrorHandler } from '../security/errorHandler.js';
 import { MCPInputValidator } from '../security/InputValidator.js';
@@ -26,6 +27,8 @@ import { sanitizeMetadata } from './element-crud/helpers.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { formatNotFoundError } from './element-crud/responseFormatter.js';
 import { ElementType } from '../portfolio/PortfolioManager.js';
+import { collectionReportNotice } from '../elements/base/CollectionReport.js';
+import { clientReadFailureReason } from '../elements/base/ElementReadError.js';
 
 /**
  * Handles all persona-related MCP tool operations
@@ -48,7 +51,8 @@ export class PersonaHandler {
    * Extracted from index.ts:515-557
    */
   async listPersonas() {
-    const personaList = (await this.personaManager.list()).map(persona => ({
+    const report = await this.personaManager.listReport();
+    const personaList = report.items.map(persona => ({
       filename: persona.filename,
       unique_id: persona.unique_id,
       name: persona.metadata.name,
@@ -63,7 +67,7 @@ export class PersonaHandler {
       active: this.activePersona.get() === persona.filename,
     }));
 
-    if (personaList.length === 0) {
+    if (personaList.length === 0 && report.complete) {
       return {
         content: [
           {
@@ -85,7 +89,7 @@ export class PersonaHandler {
               `   📁 ${p.category} | 🎭 ${p.author} | 🔖 ${p.price} | ${p.ai_generated ? '🤖 AI' : '👤 Human'}\n` +
               `   Age: ${p.age_rating} | Version: ${p.version}\n` +
               `   Triggers: ${p.triggers.join(', ') || 'None'}\n`
-            ).join('\n'),
+            ).join('\n') + '\n' + collectionReportNotice(report),
         },
       ],
     };
@@ -186,7 +190,7 @@ export class PersonaHandler {
     const indicator = this.indicatorService.getPersonaIndicator();
     this.activePersona.set(null);
 
-    return {
+    return await Promise.resolve({
       content: [
         {
           type: "text",
@@ -195,7 +199,7 @@ export class PersonaHandler {
             : "No persona was active.",
         },
       ],
-    };
+    });
   }
 
   /**
@@ -313,10 +317,10 @@ export class PersonaHandler {
               `🎭 **${newPersona.metadata.name}** by ${newPersona.metadata.author}\n` +
               `🆔 Unique ID: ${newPersona.unique_id}\n` +
               `📄 Saved as: ${newPersona.filename}\n` +
-              `📊 Total personas: ${(await this.personaManager.list()).length}\n\n` +
+              `📊 ${await this.postImportListingNotice()}\n\n` +
               `🎯 **Ready to use:** \`activate_persona "${newPersona.metadata.name}"\`\n` +
               `📤 **Share it:** \`submit_collection_content "${newPersona.metadata.name}"\`\n` +
-              `✏️ **Edit it:** \`edit_persona "${newPersona.metadata.name}" "field" "new value"\``,
+              `✏️ **Edit it:** \`mcp_aql_update({ operation: "edit_element", element_type: "personas", params: { element_name: ${JSON.stringify(newPersona.metadata.name)}, input: { description: "new value" } } })\``,
           },
         ],
       };
@@ -378,15 +382,15 @@ export class PersonaHandler {
    */
   async exportAllPersonas(includeDefaults = true) {
     try {
-      const personasArray = await this.personaManager.list();
-      const bundle = this.personaExporter.exportBundle(personasArray, includeDefaults);
+      const report = await this.personaManager.listReport();
+      const bundle = this.personaExporter.exportBundle(report.items, includeDefaults);
       const base64 = this.personaExporter.toBase64(bundle);
       const result = this.personaExporter.formatBundleResult(bundle, base64);
 
       return {
         content: [{
           type: "text",
-          text: `${this.indicatorService.getPersonaIndicator()}${result}`
+          text: `${this.indicatorService.getPersonaIndicator()}${result}\n${collectionReportNotice(report)}`
         }]
       };
     } catch (error) {
@@ -403,7 +407,7 @@ export class PersonaHandler {
    * Import a persona from file path or JSON string
    * Extracted from index.ts:4701-4739
    */
-  async importPersona(source: string, overwrite = false) {
+  async importPersona(source: string, overwrite = false, errorFormat: 'text' | 'typed' = 'text') {
     try {
       if (!this.personaImporter) {
         return {
@@ -426,16 +430,20 @@ export class PersonaHandler {
 
       const importedPersona = importResult.persona!;
 
-      // After successful import, reload personas to update the cache
-      await this.reloadPersonas();
+      const listing = await this.postImportListingNotice();
 
       return {
         content: [{
           type: "text",
-          text: `${this.indicatorService.getPersonaIndicator()}✅ Persona "${importedPersona.metadata.name}" imported successfully.\nTotal personas: ${(await this.personaManager.list()).length}`
+          text: `${this.indicatorService.getPersonaIndicator()}✅ Persona "${importedPersona.metadata.name}" imported successfully.\n${listing}`
         }]
       };
     } catch (error) {
+      if (error instanceof ElementRequestValidationError) {
+        if (errorFormat === 'typed') throw error;
+        return {isError: true, structuredContent: {code: error.code, issues: error.issues},
+          content: [{type: 'text', text: `❌ Import refused: ${error.message}`} ]};
+      }
       return {
         content: [{
           type: "text",
@@ -445,82 +453,13 @@ export class PersonaHandler {
     }
   }
 
-  async editPersona(personaIdentifier: string, field: string, value: string) {
-    if (!personaIdentifier || !field || !value) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}❌ **Missing Parameters**\n\n` +
-              `Usage: \`edit_persona "persona_name" "field" "new_value"\`\n\n` +
-              `**Editable fields:**\n` +
-              `• **name** - Display name\n` +
-              `• **description** - Brief description\n` +
-              `• **instructions** - Main persona content\n` +
-              `• **triggers** - Comma-separated keywords\n` +
-              `• **version** - Version number`,
-          },
-        ],
-      };
-    }
-
-    const persona = await this.personaManager.find(p =>
-      p.filename === personaIdentifier ||
-      p.metadata.name.toLowerCase() === personaIdentifier.toLowerCase() ||
-      slugify(p.metadata.name || '') === slugify(personaIdentifier)
-    );
-
-    if (!persona) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}❌ **Persona Not Found**\n\n` +
-              `Could not find persona: "${personaIdentifier}"\n\n` +
-              `Use \`list_personas\` to see available personas.`,
-          },
-        ],
-      };
-    }
-
-      const fieldAliasMap: Record<string, string> = {
-        content: 'instructions'
-      };
-      const normalizedField = field.toLowerCase();
-      const canonicalField = fieldAliasMap[normalizedField] ?? normalizedField;
-      const fieldDisplay = fieldAliasMap[normalizedField]
-        ? `${canonicalField} (alias: ${field})`
-        : field;
-
-      try {
-        const updatedPersona = await this.personaManager.editExistingPersona(persona, field, value);
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: `${this.indicatorService.getPersonaIndicator()}✅ **Persona Updated Successfully!**\n\n` +
-                `🎭 **${MCPInputValidator.sanitizeForDisplay(updatedPersona.metadata.name || '')}**\n` +
-                `📝 **Field Updated:** ${fieldDisplay}\n` +
-                `🔄 **New Value:** ${canonicalField === 'instructions' ? 'Content updated' : MCPInputValidator.sanitizeForDisplay(value)}\n` +
-                `📊 **Version:** ${updatedPersona.version}\n` +
-                `\n` +
-                `Use \`get_persona_details "${MCPInputValidator.sanitizeForDisplay(updatedPersona.metadata.name || '')}"\` to see all changes.`,
-            },
-          ],
-      };
-    } catch (error) {
-      const sanitized = SecureErrorHandler.sanitizeError(error);
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}❌ **Error Updating Persona**\n\n` +
-              `Failed to update persona: ${sanitized.message}\n\n` +
-              `Please check file permissions and try again.`,
-          },
-        ],
-      };
+  private async postImportListingNotice(): Promise<string> {
+    try {
+      await this.personaManager.reload();
+      const report = await this.personaManager.listReport();
+      return report.complete ? `Total personas: ${report.items.length}` : collectionReportNotice(report);
+    } catch (cause) {
+      return `Listing incomplete: ${clientReadFailureReason(cause)}`;
     }
   }
 
@@ -558,7 +497,7 @@ export class PersonaHandler {
     }
 
     const indicator = this.indicatorService.getPersonaIndicator();
-    const validationResult = this.personaManager.validatePersona(personaIdentifier);
+    const validationResult = await this.personaManager.validatePersona(personaIdentifier);
     const issues = validationResult.report.errors ?? [];
     const warnings = validationResult.report.warnings ?? [];
     const statusLine = validationResult.success ? '✅ Status: Valid' : '❌ Status: Invalid';
@@ -594,7 +533,7 @@ export class PersonaHandler {
 
       if (issues.length > 0) {
         report += `**Recommendation:** Fix the issues above before using this persona.\n`;
-        report += `Use \`edit_persona "${persona.metadata.name}" "field" "value"\` to make corrections.`;
+        report += `Use \`mcp_aql_update({ operation: "edit_element", element_type: "personas", params: { element_name: ${JSON.stringify(persona.metadata.name)}, input: { description: "new value" } } })\` to make corrections.`;
       } else {
         report += `**Status:** Persona is functional but could be improved.\n`;
         report += `Address warnings above for optimal performance.`;
@@ -637,15 +576,7 @@ export class PersonaHandler {
     }
 
     try {
-      const deleteResult = await this.personaManager.deletePersona(persona.filename);
-      if (!deleteResult.success) {
-        return {
-          content: [{
-            type: "text",
-            text: `❌ ${deleteResult.message}`
-          }]
-        };
-      }
+      await this.personaManager.delete(persona.filename);
 
       if (this.activePersona.get() === persona.filename) {
         this.activePersona.set(null);
@@ -666,7 +597,8 @@ export class PersonaHandler {
           }]
         };
       }
-      throw error;
+      const sanitized = SecureErrorHandler.sanitizeError(error);
+      throw new Error(`Failed to delete persona: ${sanitized.message}`);
     }
   }
 }

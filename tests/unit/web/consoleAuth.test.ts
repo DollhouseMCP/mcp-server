@@ -13,7 +13,6 @@ import { join } from 'node:path';
 
 /** Load consoleAuth.js source once for all tests. */
 let consoleAuthSource: string;
-type EventSourceListener = (event: Event) => void;
 
 async function loadSource(): Promise<string> {
   if (!consoleAuthSource) {
@@ -61,9 +60,9 @@ async function createBrowserEnv(token: string = ''): Promise<{
       static readonly CLOSED = 2;
       url: string;
       readyState = 1;
-      private readonly listeners: Record<string, EventSourceListener[]> = {};
+      private readonly listeners: Record<string, EventListener[]> = {};
       constructor(url: string) { this.url = url; }
-      addEventListener(type: string, fn: EventSourceListener) {
+      addEventListener(type: string, fn: EventListener) {
         if (!this.listeners[type]) { this.listeners[type] = []; }
         this.listeners[type].push(fn);
       }

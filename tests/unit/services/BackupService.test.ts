@@ -36,6 +36,13 @@ describe('BackupService', () => {
     service = new BackupService(fileOps as unknown as IFileOperationsService, createConfig());
   });
 
+  it.each(['backupBeforeSave', 'backupBeforeDelete'] as const)('reports a denied probe from %s without copying or moving', async method => {
+    fileOps.exists.mockRejectedValue(Object.assign(new Error('access denied'), { code: 'EACCES' }));
+    await expect(service[method]('/portfolio/personas/writer.md', 'personas')).resolves.toMatchObject({ success: false, error: 'access denied' });
+    expect(fileOps.copyFile).not.toHaveBeenCalled();
+    expect(fileOps.renameFile).not.toHaveBeenCalled();
+  });
+
   describe('backupBeforeSave', () => {
     it('copies the file when it exists', async () => {
       fileOps.exists.mockResolvedValue(true);
@@ -135,6 +142,27 @@ describe('BackupService', () => {
       // for the original that hasn't been deleted yet
       expect(fileOps.listDirectory).not.toHaveBeenCalled();
     });
+  });
+
+  it('signals the committed move before pruning', async () => {
+    fileOps.exists.mockResolvedValue(true);
+    const onMoved = jest.fn();
+    const prune = jest.spyOn(service, 'pruneBackups').mockImplementation(async () => {
+      expect(onMoved).toHaveBeenCalledTimes(1);
+    });
+    const result = await service.backupBeforeDelete('/portfolio/skills/p.md', 'skills', onMoved);
+    expect(result.movedOriginal).toBe(true);
+    expect(prune).toHaveBeenCalledTimes(1);
+    expect(fileOps.copyFile).not.toHaveBeenCalled();
+  });
+
+  it('does not signal deletion when a failed move only copies the source', async () => {
+    fileOps.exists.mockResolvedValue(true);
+    fileOps.renameFile.mockRejectedValue(new Error('cross device'));
+    const onMoved = jest.fn();
+    const result = await service.backupBeforeDelete('/portfolio/skills/p.md', 'skills', onMoved);
+    expect(result.movedOriginal).toBe(false);
+    expect(onMoved).not.toHaveBeenCalled();
   });
 
   describe('pruneBackups', () => {

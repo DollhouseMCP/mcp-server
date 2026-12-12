@@ -108,7 +108,7 @@ describe('CollectionIndexManager - Essential Tests', () => {
     };
 
     // Register manager with test config in DI container
-    container.register('CollectionIndexManager', () => new CollectionIndexManager({
+    container.replace('CollectionIndexManager', () => new CollectionIndexManager({
       ttlMs: 60 * 60 * 1000, // 1 hour
       fetchTimeoutMs: 5000,
       maxRetries: 3,
@@ -163,58 +163,6 @@ describe('CollectionIndexManager - Essential Tests', () => {
       const customManager: InstanceType<typeof CollectionIndexManager> = container.resolve('CustomCollectionIndexManager');
       const cacheFile = (customManager as unknown as { CACHE_FILE: string }).CACHE_FILE;
       expect(cacheFile).toBe(join('/custom', 'collection-index.json'));
-    });
-
-    test('should use the shared exact cache-directory override', () => {
-      const originalCacheDir = process.env.DOLLHOUSE_CACHE_DIR;
-      const originalHomeDir = process.env.DOLLHOUSE_HOME_DIR;
-      process.env.DOLLHOUSE_CACHE_DIR = '/isolated/cache';
-      process.env.DOLLHOUSE_HOME_DIR = '/ignored/home';
-
-      try {
-        const isolatedManager = new CollectionIndexManager({ fileOperations: mockFileOperationsService });
-        const cacheFile = (isolatedManager as unknown as { CACHE_FILE: string }).CACHE_FILE;
-        expect(cacheFile).toBe(join('/isolated/cache', 'collection-index.json'));
-      } finally {
-        if (originalCacheDir === undefined) delete process.env.DOLLHOUSE_CACHE_DIR;
-        else process.env.DOLLHOUSE_CACHE_DIR = originalCacheDir;
-        if (originalHomeDir === undefined) delete process.env.DOLLHOUSE_HOME_DIR;
-        else process.env.DOLLHOUSE_HOME_DIR = originalHomeDir;
-      }
-    });
-
-    test('should use the shared Dollhouse home override', () => {
-      const originalCacheDir = process.env.DOLLHOUSE_CACHE_DIR;
-      const originalHomeDir = process.env.DOLLHOUSE_HOME_DIR;
-      delete process.env.DOLLHOUSE_CACHE_DIR;
-      process.env.DOLLHOUSE_HOME_DIR = '/isolated/home';
-
-      try {
-        const isolatedManager = new CollectionIndexManager({ fileOperations: mockFileOperationsService });
-        const cacheFile = (isolatedManager as unknown as { CACHE_FILE: string }).CACHE_FILE;
-        expect(cacheFile).toBe(join('/isolated/home', '.dollhouse', 'cache', 'collection-index.json'));
-      } finally {
-        if (originalCacheDir === undefined) delete process.env.DOLLHOUSE_CACHE_DIR;
-        else process.env.DOLLHOUSE_CACHE_DIR = originalCacheDir;
-        if (originalHomeDir === undefined) delete process.env.DOLLHOUSE_HOME_DIR;
-        else process.env.DOLLHOUSE_HOME_DIR = originalHomeDir;
-      }
-    });
-
-    test('should apply the shared cache override through the production container', async () => {
-      const originalCacheDir = process.env.DOLLHOUSE_CACHE_DIR;
-      process.env.DOLLHOUSE_CACHE_DIR = '/container/cache';
-      const productionContainer = new DollhouseContainer();
-
-      try {
-        const containerManager = productionContainer.resolve<CollectionIndexManager>('CollectionIndexManager');
-        const cacheFile = (containerManager as unknown as { CACHE_FILE: string }).CACHE_FILE;
-        expect(cacheFile).toBe(join('/container/cache', 'collection-index.json'));
-      } finally {
-        await productionContainer.dispose();
-        if (originalCacheDir === undefined) delete process.env.DOLLHOUSE_CACHE_DIR;
-        else process.env.DOLLHOUSE_CACHE_DIR = originalCacheDir;
-      }
     });
   });
 

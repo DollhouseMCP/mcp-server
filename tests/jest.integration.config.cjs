@@ -14,7 +14,7 @@ if (!hasVMModules) {
 const config = {
   displayName: 'Integration Tests',
   rootDir: '../',
-  testEnvironment: 'node',
+  testEnvironment: '<rootDir>/tests/helpers/isolated-node-environment.cjs',
   transformIgnorePatterns: ESM_TRANSFORM_IGNORE,
   resolver: 'ts-jest-resolver',
 
@@ -30,6 +30,8 @@ const config = {
 
   // Run tests sequentially to avoid conflicts
   maxWorkers: 1,
+  // Jest retains ESM module registries across suites; use its worker recycling mitigation.
+  workerIdleMemoryLimit: '1800MB',
 
   // Clear mocks between tests
   clearMocks: true,
@@ -47,7 +49,11 @@ const config = {
 
   // Setup and teardown
   globalSetup: '<rootDir>/tests/setup.ts',
-  globalTeardown: '<rootDir>/tests/teardown.ts'
+  globalTeardown: '<rootDir>/tests/teardown.ts',
+
+  // Per-worker env setup — runs before any test imports so LOG_LEVEL is
+  // visible to module-level env config evaluation (src/config/env.ts).
+  setupFiles: ['<rootDir>/tests/setupEnv.integration.cjs']
 };
 
 if (hasVMModules) {

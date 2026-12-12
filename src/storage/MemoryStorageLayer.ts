@@ -7,23 +7,29 @@
  *   YYYY-MM-DD/   — User-created date-folder memories
  *   (root)        — Legacy root-level memories
  *
- * Reuses the same internal components as ElementStorageLayer (MetadataIndex,
- * StorageManifest, FileStorageBackend) but with fundamentally different scan
- * logic: multi-directory enumeration + _index.json cold-start persistence.
+ * Shares the file scan lifecycle with ElementStorageLayer while retaining
+ * multi-directory enumeration and _index.json cold-start persistence.
  */
 
-import * as path from 'path';
+import { DEFAULT_MEMORY_NAME } from '../elements/memories/constants.js';
+import { sanitizeStorageError } from './StorageScanError.js';
+import { visitSequentially } from '../utils/visitSequentially.js';
+import { FileStorageLayerBase, type DirScanState } from './FileStorageLayerBase.js';
+import { DirectoryStateCache, MAX_CACHED_DIRECTORY_STATES } from './DirectoryStateCache.js';
+import * as path from 'node:path';
 import { logger } from '../utils/logger.js';
-import type { IStorageLayer, StorageScanOptions } from './IStorageLayer.js';
 import type { IStorageBackend } from './IStorageBackend.js';
-import { mergeManifestDiffResults, type ElementIndexEntry, type ManifestDiffResult } from './types.js';
-import { StorageManifest } from './StorageManifest.js';
-import { MetadataIndex } from './MetadataIndex.js';
+import { type ElementIndexEntry, type ManifestDiffResult } from './types.js';
 import { FileStorageBackend } from './FileStorageBackend.js';
 import { MemoryMetadataExtractor } from './MemoryMetadataExtractor.js';
 import { MemoryIndexFile } from './MemoryIndexFile.js';
-import type { FileOperationsService } from '../services/FileOperationsService.js';
-import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
+import { MemoryIndexPersistence } from './MemoryIndexPersistence.js';
+import { FileStateTable } from './FileStateTable.js';
+import { type FileOperationsService, isAbsentPathError } from '../services/FileOperationsService.js';
+import type { FreshCollectionSnapshot, UnindexedEntry } from './IStorageLayer.js';
+import { ELEMENT_FILE_EXTENSIONS, filenameKey } from './ElementNameKeys.js';
+import { ValidationError } from '../security/errors.js';
+
 
 export interface MemoryStorageLayerOptions {
   /** Absolute path to the memories directory */
@@ -32,418 +38,280 @@ export interface MemoryStorageLayerOptions {
   scanCooldownMs?: number;
   /** Override the storage backend (useful for testing) */
   storageBackend?: IStorageBackend;
+  retainDirectoryState?: (dir: string) => boolean;
+  onFailedRecordRecovered?: (reference: string) => void;
   /** Debounce interval for _index.json writes (default: 2000) */
   indexDebounceMs?: number;
+  /** Maximum total wait for all final persistence flushes (default: 5000). */
+  shutdownFlushTimeoutMs?: number;
   /** File filter predicate (e.g., exclude backup files) */
   fileFilter?: (filename: string) => boolean;
+  /**
+   * Dynamic per-user directory resolver. Same pattern as
+   * ElementStorageLayer.elementDirResolver — when present, overrides the
+   * static `memoriesDir` at call time for multi-user HTTP mode.
+   */
+  memoriesDirResolver?: () => string;
 }
 
-const EMPTY_DIFF: ManifestDiffResult = { added: [], modified: [], removed: [], unchanged: [] };
 const DATE_FOLDER_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-export class MemoryStorageLayer implements IStorageLayer {
-  private readonly backend: IStorageBackend;
-  private readonly manifest = new StorageManifest();
-  private readonly index = new MetadataIndex();
-  private readonly indexFile: MemoryIndexFile;
-  private readonly memoriesDir: string;
-  private readonly scanCooldownMs: number;
-  private readonly fileFilter?: (filename: string) => boolean;
+/**
+ * Per-directory scan state for multi-user mode. Each user's memories
+ * directory gets its own independent manifest, index, cooldown, and
+ * index file — no cross-user data leakage.
+ */
+interface MemoryDirScanState extends DirScanState {
+  persistence: MemoryIndexPersistence;
+}
 
-  private lastScanTimestamp = 0;
-  private scanInProgress: Promise<ManifestDiffResult> | null = null;
-  private coldStartDone = false;
+export class MemoryStorageLayer extends FileStorageLayerBase<MemoryDirScanState> {
+  protected readonly fileExtension = ELEMENT_FILE_EXTENSIONS.memories;
+  private shutdown: Promise<void> | undefined;
+  private readonly warnedDirtyStates = new WeakSet<MemoryDirScanState>();
+  private readonly retainDirectoryState?: (dir: string) => boolean;
+  private readonly staticMemoriesDir: string;
+  private readonly memoriesDirResolver?: () => string;
+  private readonly indexDebounceMs: number;
+  private readonly shutdownFlushTimeoutMs: number;
+  private readonly fileFilter?: (filename: string) => boolean;
 
   constructor(
     private readonly fileOps: FileOperationsService,
     options: MemoryStorageLayerOptions
   ) {
-    this.memoriesDir = options.memoriesDir;
-    this.scanCooldownMs = options.scanCooldownMs ?? 1000;
+    super(options.storageBackend ?? new FileStorageBackend(fileOps),
+      new DirectoryStateCache<MemoryDirScanState>(
+        (state, dir) => this.isIdleDirectory(state, dir),
+        state => state.persistence.dispose(),
+      ), options.scanCooldownMs, options.onFailedRecordRecovered);
+    this.retainDirectoryState = options.retainDirectoryState;
+    this.staticMemoriesDir = options.memoriesDir;
+    this.memoriesDirResolver = options.memoriesDirResolver;
+    this.indexDebounceMs = options.indexDebounceMs ?? 2000;
+    this.shutdownFlushTimeoutMs = options.shutdownFlushTimeoutMs ?? 5000;
     this.fileFilter = options.fileFilter;
+  }
 
-    if (options.storageBackend) {
-      this.backend = options.storageBackend;
-    } else {
-      this.backend = new FileStorageBackend(fileOps);
+  private isIdleDirectory(state: MemoryDirScanState, dir: string): boolean {
+    if (state.table.hasUnsavedChanges()) {
+      if (this.dirStates.size > MAX_CACHED_DIRECTORY_STATES && !this.warnedDirtyStates.has(state)) {
+        this.warnedDirtyStates.add(state);
+        logger.warn('MemoryStorageLayer: retaining unsaved directory state beyond cache capacity');
+      }
+      return false;
     }
+    return !state.persistence.hasPendingWrite() && !this.retainDirectoryState?.(dir);
+  }
 
-    const indexPath = path.join(this.memoriesDir, '_index.json');
-    this.indexFile = new MemoryIndexFile(indexPath, fileOps, {
-      debounceMs: options.indexDebounceMs ?? 2000,
-    });
+  /** The active memories directory — dynamic when a resolver is present. */
+  private get memoriesDir(): string {
+    return this.memoriesDirResolver ? this.memoriesDirResolver() : this.staticMemoriesDir;
   }
 
   // ---- IStorageLayer implementation ----
 
-  async scan(options: StorageScanOptions = {}): Promise<ManifestDiffResult> {
-    let drainedDiff: ManifestDiffResult | undefined;
-    const existingScan = this.scanInProgress;
-    if (existingScan) {
-      if (!options.freshAfterInFlight) {
-        return existingScan;
-      }
-
-      drainedDiff = await this.drainInFlightScan(existingScan);
-      this.invalidate();
-    }
-
-    // Cold start: try loading from _index.json first
-    let scan: Promise<ManifestDiffResult>;
-    if (!this.coldStartDone) {
-      this.coldStartDone = true;
-      scan = this.coldStart();
-    } else {
-      const now = Date.now();
-      if (now - this.lastScanTimestamp < this.scanCooldownMs) {
-        logger.debug(`MemoryStorageLayer.scan: COOLDOWN ACTIVE — skipping disk I/O (${this.scanCooldownMs - (now - this.lastScanTimestamp)}ms remaining)`);
-        return EMPTY_DIFF;
-      }
-
-      if (this.scanInProgress) {
-        const result = await this.scanInProgress;
-        return drainedDiff ? mergeManifestDiffResults(drainedDiff, result) : result;
-      }
-      scan = this.performScan();
-    }
-
-    this.scanInProgress = scan;
-    try {
-      const result = await scan;
-      return drainedDiff ? mergeManifestDiffResults(drainedDiff, result) : result;
-    } finally {
-      if (this.scanInProgress === scan) {
-        this.scanInProgress = null;
-      }
-    }
-  }
-
-  private async drainInFlightScan(
-    existingScan: Promise<ManifestDiffResult>,
-  ): Promise<ManifestDiffResult | undefined> {
-    let drainedDiff: ManifestDiffResult | undefined;
-    try {
-      drainedDiff = await existingScan;
-    } catch {
-      // The trailing scan gets an independent chance to recover.
-    }
-    if (this.scanInProgress === existingScan) {
-      this.scanInProgress = null;
-    }
-    return drainedDiff;
-  }
-
-  async listSummaries(): Promise<ElementIndexEntry[]> {
+  async listSummaries(options?: { includePublic?: boolean; preserveDuplicates?: boolean; freshMetadata?: boolean }): Promise<ElementIndexEntry[]> {
+    if (options?.freshMetadata) return this.readFreshSummariesAtDirectory(this.memoriesDir, options.preserveDuplicates === true);
+    // File-mode memories are single-user per installation; includePublic is a
+    // no-op here until Step 4.5 delivers the per-user layout + shared/ dir.
+    const state = this.getState();
     await this.scan();
-    return this.deduplicateByName(this.index.getAll());
+    return options?.preserveDuplicates ? state.table.entries() : state.table.ownerEntries();
+  }
+
+  /** The fresh inventory as a typed snapshot: readable entries plus every unreadable file's evidence. */
+  override async readFreshCollection(options: { preserveDuplicates?: boolean } = {}): Promise<FreshCollectionSnapshot> {
+    const { entries, unindexed } = await this.readFreshAtDirectory(this.memoriesDir, options.preserveDuplicates === true);
+    return { entries, unindexed };
+  }
+
+  /** Internal scoped discovery using the injected backend/filter, without index publication; any unreadable file refuses. */
+  async readFreshSummariesAtDirectory(dir: string, preserveDuplicates = false): Promise<ElementIndexEntry[]> {
+    const snapshot = await this.readFreshAtDirectory(dir, preserveDuplicates);
+    if (snapshot.refusal !== undefined) throw snapshot.refusal;
+    return snapshot.entries;
+  }
+
+  private async readFreshAtDirectory(dir: string, preserveDuplicates: boolean):
+    Promise<{ entries: ElementIndexEntry[]; unindexed: ReadonlyMap<string, UnindexedEntry>; refusal?: unknown }> {
+    this.assertActive();
+    let paths: string[];
+    try {
+      const subdirs = await this.discoverSubdirectoriesForDir(dir);
+      paths = await this.enumerateYamlFiles(dir, subdirs, true);
+    } catch (error) { throw sanitizeStorageError(error, dir); }
+    const entries: ElementIndexEntry[] = [];
+    const failures = new Map<string, UnindexedEntry>();
+    let refusal: unknown;
+    // Keep each read/stat pair ordered; a failed file is recorded with its evidence, never skipped.
+    await visitSequentially(paths.values(), async filePath => {
+      const absolutePath = path.join(dir, filePath);
+      try {
+        const content = await this.readEntryContent(dir, filePath);
+        const meta = await this.backend.stat(absolutePath);
+        entries.push(this.buildEntry(content, filePath, meta));
+      } catch (error) {
+        if (isAbsentPathError(error)) return;
+        const safe = sanitizeStorageError(error, dir, absolutePath);
+        refusal ??= safe;
+        failures.set(filePath, this.freshFailure(error, safe, filePath));
+      }
+    });
+    this.assertActive();
+    const result = preserveDuplicates ? entries : MemoryStorageLayer.ownersOf(entries);
+    return { entries: result, unindexed: failures, refusal };
+  }
+
+  private static ownersOf(entries: readonly ElementIndexEntry[]): ElementIndexEntry[] {
+    const table = new FileStateTable();
+    for (const entry of entries) table.applySaved(entry.filePath, entry.mtimeMs, entry);
+    return table.ownerEntries();
+  }
+
+  /** A never-parsed fresh-inventory failure: it could hold only its filename key, and it is logged here. */
+  private freshFailure(error: unknown, safe: unknown, filePath: string): UnindexedEntry {
+    const reason = safe instanceof Error ? safe.message : String(safe);
+    const code = (error as NodeJS.ErrnoException)?.code;
+    const details = { reference: filePath, reason, ...(code === undefined ? {} : { code }) };
+    // A reference-policy refusal is a security signal; a parse or storage failure is a warning.
+    if (error instanceof ValidationError) logger.error('MemoryStorageLayer: fresh inventory refused a stored memory reference', details);
+    else logger.warn('MemoryStorageLayer: fresh inventory could not read a memory', details);
+    return { reason, name: error instanceof Error ? error.name : typeof error, candidateNames: [filenameKey(filePath)],
+      unattributed: true, ...(code === undefined ? {} : { code }) };
   }
 
   async getIndexedPaths(): Promise<string[]> {
+    const state = this.getState();
     await this.scan();
-    const deduplicated = this.deduplicateByName(this.index.getAll());
-    return deduplicated.map(entry => entry.filePath);
+    return state.table.ownerEntries().map(entry => entry.filePath);
   }
 
-  /**
-   * Deduplicate index entries by normalized name.
-   * When the same memory appears in multiple date folders, keep the one
-   * with the highest mtimeMs (most recently modified).
-   *
-   * Issue #654: Same memory files duplicated across ~150 date folders
-   * inflated counts from ~750 unique to ~3,100+ loaded memories.
-   */
-  private deduplicateByName(entries: ElementIndexEntry[]): ElementIndexEntry[] {
-    const byName = new Map<string, ElementIndexEntry>();
-    for (const entry of entries) {
-      const key = UnicodeValidator.normalize(entry.name).normalizedContent.toLowerCase();
-      const existing = byName.get(key);
-      if (!existing || entry.mtimeMs > existing.mtimeMs) {
-        byName.set(key, entry);
-      }
-    }
-    return [...byName.values()];
+  /** A definition read is audited by the layer that performs it. */
+  override async readContent(reference: string): Promise<string> {
+    const content = await super.readContent(reference);
+    this.fileOps.auditElementRead(path.join(this.memoriesDir, reference), 'memories', 'MemoryStorageLayer.readContent');
+    return content;
   }
 
-  getPathByName(name: string): string | undefined {
-    const normalizedName = UnicodeValidator.normalize(name).normalizedContent;
-    return this.index.getPathByName(normalizedName);
+  protected override collectionEntries(state: MemoryDirScanState): ElementIndexEntry[] {
+    return state.table.ownerEntries();
   }
 
-  hasCompletedScan(): boolean {
-    return this.lastScanTimestamp > 0;
+  /** Newest-owner rule: a copy of a name in any date folder, parsed or not, may own that name. */
+  protected override failureShadowsSurvivors(): boolean { return true; }
+
+  /** Name lookups offer the same newest-owner entries the collection snapshot lists. */
+  protected override candidateEntries(state: MemoryDirScanState, name: string): ElementIndexEntry[] {
+    return super.candidateEntries(state, name).filter(entry => state.table.isOwner(entry.filePath));
   }
 
-  async notifySaved(relativePath: string, absolutePath: string): Promise<void> {
+  /** Fence scans immediately, then flush all directories under one deadline. */
+  override dispose(): Promise<void> {
+    this.shutdown ??= super.dispose().then(() => this.flushForShutdown([...this.dirStates.values()]));
+    return this.shutdown;
+  }
+
+  private async flushForShutdown(states: MemoryDirScanState[]): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>(resolve => {
+      timer = setTimeout(() => resolve('timeout'), this.shutdownFlushTimeoutMs);
+    });
     try {
-      const content = await this.backend.readFile(absolutePath);
-      const meta = await this.backend.stat(absolutePath);
-      const extracted = MemoryMetadataExtractor.extractMetadata(content, relativePath);
-
-      const entry: ElementIndexEntry = {
-        filePath: relativePath,
-        name: extracted.name ?? 'unnamed',
-        description: extracted.description ?? '',
-        version: extracted.version ?? '1.0.0',
-        author: extracted.author ?? '',
-        tags: extracted.tags ?? [],
-        mtimeMs: meta.mtimeMs,
-        sizeBytes: meta.sizeBytes,
-        autoLoad: extracted.autoLoad,
-        priority: extracted.priority,
-        memoryType: extracted.memoryType,
-        totalEntries: extracted.totalEntries,
-      };
-
-      this.index.set(entry);
-      this.manifest.set(relativePath, meta.mtimeMs);
-      this.indexFile.scheduleWrite(this.index.getAll());
-    } catch (error) {
-      logger.debug('MemoryStorageLayer.notifySaved failed, invalidating', {
-        relativePath,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      this.invalidate();
-    }
-  }
-
-  notifyDeleted(relativePath: string): void {
-    this.index.remove(relativePath);
-    this.manifest.remove(relativePath);
-    this.indexFile.scheduleWrite(this.index.getAll());
-  }
-
-  invalidate(): void {
-    this.lastScanTimestamp = 0;
-  }
-
-  clear(): void {
-    this.indexFile.dispose();  // Cancel pending debounced write (prevents ENOTEMPTY in tests)
-    this.index.clear();
-    this.manifest.clear();
-    this.lastScanTimestamp = 0;
-  }
-
-  // ---- Memory-specific methods ----
-
-  /**
-   * Return index entries where autoLoad === true, sorted by priority ascending.
-   * Pure in-memory — does NOT trigger a scan.
-   */
-  getAutoLoadEntries(): ElementIndexEntry[] {
-    return this.index.getAll()
-      .filter(entry => entry.autoLoad === true)
-      .sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
-  }
-
-  /**
-   * Full disk scan of all subdirectories + write _index.json.
-   */
-  async rebuildIndex(): Promise<void> {
-    logger.info('MemoryStorageLayer: rebuilding index from disk...');
-    this.index.clear();
-    this.manifest.clear();
-
-    await this.performScan();
-    await this.indexFile.write(this.index.getAll());
-
-    logger.info(`MemoryStorageLayer: rebuild complete — ${this.index.size} entries indexed`);
-  }
-
-  /**
-   * Flush pending _index.json write and release resources.
-   */
-  async dispose(): Promise<void> {
-    await this.indexFile.flush();
-    this.indexFile.dispose();
-  }
-
-  // ---- Private ----
-
-  /**
-   * Cold start: try to restore from _index.json, then run incremental scan.
-   * Falls back to full rebuild if index is missing/corrupt.
-   */
-  private async coldStart(): Promise<ManifestDiffResult> {
-    try {
-      const cached = await this.indexFile.read();
-
-      if (cached) {
-        // Populate index and manifest from cached data
-        for (const [relPath, entry] of Object.entries(cached.entries)) {
-          this.index.set(entry);
-          this.manifest.set(relPath, entry.mtimeMs);
-        }
-        logger.info(`MemoryStorageLayer: cold start — loaded ${Object.keys(cached.entries).length} entries from _index.json`);
-
-        // Run incremental scan to catch changes since _index.json was written
-        return this.performScan();
+      const flushes = Promise.allSettled(states.map(state => state.persistence.flush()));
+      const result = await Promise.race([flushes, timeout]);
+      if (result === 'timeout') logger.error('MemoryStorageLayer: index persistence flush timed out');
+      else if (result.some(item => item.status === 'rejected' || !item.value)) {
+        logger.error('MemoryStorageLayer: index persistence flush failed');
       }
-    } catch (error) {
-      logger.debug('MemoryStorageLayer: cold start _index.json read failed, rebuilding', {
-        error: error instanceof Error ? error.message : String(error),
-      });
+    } finally {
+      clearTimeout(timer);
+      for (const state of states) state.persistence.dispose();
     }
-
-    // No valid _index.json — full rebuild
-    await this.rebuildIndex();
-    return EMPTY_DIFF;
   }
 
   /**
    * Discover all subdirectories to scan.
    * Returns ['system', 'adapters', ...dateFolders, ''] where '' = root.
    */
-  private async discoverSubdirectories(): Promise<string[]> {
-    const subdirs: string[] = [];
-
-    try {
-      const entries = await this.fileOps.listDirectory(this.memoriesDir);
-
-      const dateFolders: string[] = [];
-      for (const entry of entries) {
-        // Include known fixed directories
-        if (entry === 'system' || entry === 'adapters') {
-          subdirs.push(entry);
-        } else if (DATE_FOLDER_PATTERN.test(entry)) {
-          dateFolders.push(entry);
-        }
-        // Skip backups/, _index.json, and other non-memory directories
-      }
-      // Sort date folders chronologically (oldest first → newest last)
-      // so that nameToPath in MetadataIndex ends up pointing to the newest copy
-      dateFolders.sort((a, b) => a.localeCompare(b));
-      subdirs.push(...dateFolders);
-    } catch (error) {
-      if ((error as any).code !== 'ENOENT') {
-        logger.debug('MemoryStorageLayer: failed to list subdirectories', {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+  private async discoverSubdirectoriesForDir(dir: string): Promise<string[]> {
+    const entries = await this.backend.listDirectories(dir);
+    const subdirs = ['system', 'adapters'].filter(name => entries.includes(name));
+    const dateFolders: string[] = [];
+    for (const entry of entries) {
+      if (DATE_FOLDER_PATTERN.test(entry)) dateFolders.push(entry);
     }
-
-    // Always include root (empty string = root directory)
-    subdirs.push('');
-
-    return subdirs;
+    // Keep discovery order stable; name ownership is determined by file mtime.
+    dateFolders.sort((a, b) => a.localeCompare(b));
+    return [...subdirs, ...dateFolders, ''];
   }
 
-  /**
-   * Perform a full incremental scan across all subdirectories.
-   */
-  private async performScan(): Promise<ManifestDiffResult> {
+  private async enumerateYamlFiles(dir: string, subdirs: string[], strict = false): Promise<string[]> {
+    const allRelativePaths: string[] = [];
+    // Collection order and first-error behavior also serve the legacy inventory path.
+    await visitSequentially(subdirs.values(), subdir =>
+      this.collectYamlFilesFromSubdir(dir, subdir, allRelativePaths, strict));
+    return allRelativePaths;
+  }
+
+  private async collectYamlFilesFromSubdir(dir: string, subdir: string, out: string[], strict = false): Promise<void> {
+    const absDir = subdir ? path.join(dir, subdir) : dir;
     try {
-      const exists = await this.backend.directoryExists(this.memoriesDir);
-      if (!exists) {
-        const removedPaths = this.index.getPaths();
-        this.index.clear();
-        this.manifest.clear();
-        this.lastScanTimestamp = Date.now();
-        return {
-          added: [],
-          modified: [],
-          removed: removedPaths,
-          unchanged: [],
-        };
+      const files = await this.backend.listFiles(absDir, this.fileExtension);
+      for (const file of files) {
+        if (this.fileFilter && !this.fileFilter(file)) continue;
+        out.push(subdir ? `${subdir}/${file}` : file);
       }
-
-      // 1. Discover subdirectories
-      const subdirs = await this.discoverSubdirectories();
-
-      // 2. Enumerate all .yaml files across subdirectories
-      const allRelativePaths: string[] = [];
-
-      for (const subdir of subdirs) {
-        const absDir = subdir ? path.join(this.memoriesDir, subdir) : this.memoriesDir;
-
-        try {
-          const files = await this.backend.listFiles(absDir, '.yaml');
-
-          for (const file of files) {
-            // Apply file filter (e.g., exclude backup files)
-            if (this.fileFilter && !this.fileFilter(file)) {
-              continue;
-            }
-
-            // Prefix with subdir for relative path
-            const relPath = subdir ? `${subdir}/${file}` : file;
-            allRelativePaths.push(relPath);
-          }
-        } catch (error) {
-          // Directory might not exist (e.g., no system/ folder yet)
-          if ((error as any).code !== 'ENOENT') {
-            logger.debug(`MemoryStorageLayer: failed to list ${absDir}`, {
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        }
-      }
-
-      // 3. Stat all files
-      const stats = await this.backend.statMany(this.memoriesDir, allRelativePaths);
-
-      // 4. Diff against manifest
-      const diff = this.manifest.diff(stats);
-
-      const hasChanges = diff.added.length > 0 || diff.modified.length > 0 || diff.removed.length > 0;
-      if (hasChanges) {
-        logger.debug(`MemoryStorageLayer.scan: DISK SCAN — ${allRelativePaths.length} files, ${diff.added.length} added, ${diff.modified.length} modified, ${diff.removed.length} removed`);
-      }
-
-      // 5. For added/modified: read file, extract metadata, update index
-      const toIndex = [...diff.added, ...diff.modified];
-      let indexUpdated = false;
-
-      await Promise.all(
-        toIndex.map(async (relPath) => {
-          try {
-            const absPath = path.join(this.memoriesDir, relPath);
-            const content = await this.backend.readFile(absPath);
-            const extracted = MemoryMetadataExtractor.extractMetadata(content, relPath);
-            const meta = stats.get(relPath);
-
-            this.index.set({
-              filePath: relPath,
-              name: extracted.name ?? 'unnamed',
-              description: extracted.description ?? '',
-              version: extracted.version ?? '1.0.0',
-              author: extracted.author ?? '',
-              tags: extracted.tags ?? [],
-              mtimeMs: meta?.mtimeMs ?? 0,
-              sizeBytes: meta?.sizeBytes ?? 0,
-              autoLoad: extracted.autoLoad,
-              priority: extracted.priority,
-              memoryType: extracted.memoryType,
-              totalEntries: extracted.totalEntries,
-            });
-            indexUpdated = true;
-          } catch (error) {
-            logger.debug(`MemoryStorageLayer: failed to index ${relPath}`, {
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        })
-      );
-
-      // 6. For removed: remove from index
-      for (const relPath of diff.removed) {
-        this.index.remove(relPath);
-        indexUpdated = true;
-      }
-
-      // 7. Update manifest and timestamp
-      this.manifest.update(stats);
-      this.lastScanTimestamp = Date.now();
-
-      // 8. Schedule debounced _index.json write if index changed
-      if (indexUpdated) {
-        this.indexFile.scheduleWrite(this.index.getAll());
-      }
-
-      return diff;
     } catch (error) {
-      logger.error('MemoryStorageLayer.performScan failed', error);
-      this.lastScanTimestamp = Date.now(); // Prevent retry storms
-      return EMPTY_DIFF;
+      // Only a discovered subdirectory may vanish; strict inventory and root failures reject.
+      if (strict || !subdir || !isAbsentPathError(error)) throw error;
     }
+  }
+
+  // ---- scan hooks (FileStorageLayerBase) ----
+
+  /** Extend shared directory state with memory index persistence. */
+  protected extendState(dir: string, base: DirScanState): MemoryDirScanState {
+    const indexPath = path.join(dir, '_index.json');
+    return {
+      ...base,
+      persistence: new MemoryIndexPersistence(new MemoryIndexFile(indexPath, this.fileOps), { debounceMs: this.indexDebounceMs, onIdle: () => this.dirStates.trim() }),
+    };
+  }
+
+  protected readonly scanLabel = 'MemoryStorageLayer';
+
+  protected get directory(): string { return this.memoriesDir; }
+
+  protected async enumerate(dir: string): Promise<string[]> {
+    const subdirs = await this.discoverSubdirectoriesForDir(dir);
+    return this.enumerateYamlFiles(dir, subdirs);
+  }
+
+  protected logCooldown(_dir: string, _remainingMs: number): void {
+    // Memory scans retain their silent cooldown behavior.
+  }
+
+  protected logDiskScan(_dir: string, fileCount: number, diff: ManifestDiffResult): void {
+    logger.debug(`MemoryStorageLayer.scan: DISK SCAN — ${fileCount} files, ${diff.added.length} added, ${diff.modified.length} modified, ${diff.removed.length} removed`);
+  }
+
+  protected readIndexEntry(content: string, relPath: string, stats: Map<string, { mtimeMs: number; sizeBytes: number }>): ElementIndexEntry {
+    return this.buildEntry(content, relPath, stats.get(relPath));
+  }
+
+  private buildEntry(content: string, filePath: string, meta?: { mtimeMs: number; sizeBytes: number }): ElementIndexEntry {
+    const extracted = MemoryMetadataExtractor.extractMetadata(content, filePath);
+    return {
+      ...extracted,
+      filePath,
+      name: extracted.name ?? DEFAULT_MEMORY_NAME,
+      description: extracted.description ?? '',
+      version: extracted.version ?? '1.0.0',
+      author: extracted.author ?? '',
+      tags: extracted.tags ?? [],
+      mtimeMs: meta?.mtimeMs ?? 0,
+      sizeBytes: meta?.sizeBytes ?? 0,
+    };
   }
 }

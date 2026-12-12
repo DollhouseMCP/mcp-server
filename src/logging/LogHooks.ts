@@ -1,5 +1,5 @@
 /**
- * Phase 4: Integration Hooks for Unified Logging System.
+ * Integration hooks for the unified logging system.
  *
  * Maps native events from 10 monitoring/logging systems into UnifiedLogEntry
  * objects and routes them through LogManager.  Each source system exposes a
@@ -12,8 +12,10 @@
  *   cleanups.forEach(fn => fn());
  */
 
+import { BestEffortDelivery } from './BestEffortDelivery.js';
 import type { LogManager } from './LogManager.js';
-import type { LogLevel, UnifiedLogEntry } from './types.js';
+import type { LogCategory, LogLevel, UnifiedLogEntry } from './types.js';
+import type { SessionContext } from '../context/SessionContext.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { DefaultElementProvider } from '../portfolio/DefaultElementProvider.js';
 import { LRUCache } from '../cache/LRUCache.js';
@@ -35,10 +37,44 @@ const SEVERITY_TO_LEVEL: Record<string, LogLevel> = {
 };
 
 // ---------------------------------------------------------------------------
-// CorrelationId provider interface (subset of ContextTracker)
+// Request context provider interface (subset of ContextTracker)
 // ---------------------------------------------------------------------------
 
-type CorrelationIdProvider = { getCorrelationId(): string | undefined };
+type RequestContextProvider = {
+  getCorrelationId(): string | undefined;
+  getSessionContext(): SessionContext | undefined;
+};
+
+/** Capture correlationId, userId, and sessionId from the current request context. */
+function getRequestAttribution(tracker: RequestContextProvider | null): {
+  correlationId?: string;
+  userId?: string;
+  sessionId?: string;
+} {
+  const session = tracker?.getSessionContext();
+  return {
+    correlationId: tracker?.getCorrelationId(),
+    userId: session?.userId,
+    sessionId: session?.sessionId,
+  };
+}
+
+function getCapturedSecurityAttribution(entry: {
+  correlationId?: string;
+  userId?: string;
+  sessionId?: string;
+}): {
+  correlationId?: string;
+  userId?: string;
+  sessionId?: string;
+} | null {
+  const attribution = {
+    ...(entry.correlationId ? { correlationId: entry.correlationId } : {}),
+    ...(entry.userId ? { userId: entry.userId } : {}),
+    ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+  };
+  return Object.keys(attribution).length > 0 ? attribution : null;
+}
 
 // ---------------------------------------------------------------------------
 // Exported factory for TriggerMetricsTracker (created outside DI container)
@@ -46,21 +82,9 @@ type CorrelationIdProvider = { getCorrelationId(): string | undefined };
 
 export function getTriggerMetricsLogListener(
   logManager: LogManager,
-  contextTracker?: CorrelationIdProvider,
+  contextTracker?: RequestContextProvider,
 ): (level: 'debug' | 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>) => void {
-  return (level, message, data) => {
-    const entry: UnifiedLogEntry = {
-      id: logManager.generateId(),
-      timestamp: new Date().toISOString(),
-      category: 'telemetry',
-      level,
-      source: 'TriggerMetricsTracker',
-      message,
-      data,
-      correlationId: contextTracker?.getCorrelationId(),
-    };
-    logManager.log(entry);
-  };
+  return getMessageLogListener(logManager, 'telemetry', 'TriggerMetricsTracker', contextTracker);
 }
 
 // ---------------------------------------------------------------------------
@@ -69,21 +93,9 @@ export function getTriggerMetricsLogListener(
 
 export function getSecurityAuditorLogListener(
   logManager: LogManager,
-  contextTracker?: CorrelationIdProvider,
+  contextTracker?: RequestContextProvider,
 ): (level: 'debug' | 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>) => void {
-  return (level, message, data) => {
-    const entry: UnifiedLogEntry = {
-      id: logManager.generateId(),
-      timestamp: new Date().toISOString(),
-      category: 'security',
-      level,
-      source: 'SecurityAuditor',
-      message,
-      data,
-      correlationId: contextTracker?.getCorrelationId(),
-    };
-    logManager.log(entry);
-  };
+  return getMessageLogListener(logManager, 'security', 'SecurityAuditor', contextTracker);
 }
 
 // ---------------------------------------------------------------------------
@@ -104,9 +116,9 @@ export function wireLogHooks(
   const cleanups: (() => void)[] = [];
 
   // Resolve ContextTracker for correlationId injection
-  let contextTracker: CorrelationIdProvider | null = null;
+  let contextTracker: RequestContextProvider | null = null;
   try {
-    contextTracker = container.resolve<CorrelationIdProvider>('ContextTracker');
+    contextTracker = container.resolve<RequestContextProvider>('ContextTracker');
   } catch { /* ContextTracker not registered */ }
 
   // --- MCPLogger (application) -------------------------------------------
@@ -114,7 +126,7 @@ export function wireLogHooks(
     const mcpLogger = container.resolve<{
       addLogListener(fn: (entry: { timestamp: Date; level: string; message: string; data?: any }) => void): () => void;
     }>('MCPLogger');
-    const unsub = mcpLogger.addLogListener((logEntry) => {
+    const unsub = mcpLogger.addLogListener(guardTranslation((logEntry) => {
       const entry: UnifiedLogEntry = {
         id: logManager.generateId(),
         timestamp: logEntry.timestamp.toISOString(),
@@ -122,17 +134,18 @@ export function wireLogHooks(
         level: logEntry.level as LogLevel,
         source: 'MCPLogger',
         message: logEntry.message,
-        data: logEntry.data != null ? logEntry.data : undefined,
-        correlationId: contextTracker?.getCorrelationId(),
+        data: logEntry.data ?? undefined,
+        ...getRequestAttribution(contextTracker),
       };
       logManager.log(entry);
-    });
+    }));
     cleanups.push(unsub);
   } catch { /* MCPLogger not registered */ }
 
   // --- SecurityMonitor (security, static) ---------------------------------
   {
-    const unsub = SecurityMonitor.addLogListener((logEntry) => {
+    const unsub = SecurityMonitor.addLogListener(guardTranslation((logEntry, delivery) => {
+      const capturedAttribution = getCapturedSecurityAttribution(logEntry);
       const entry: UnifiedLogEntry = {
         id: logManager.generateId(),
         timestamp: logEntry.timestamp,
@@ -146,10 +159,13 @@ export function wireLogHooks(
           severity: logEntry.severity,
           sourceComponent: logEntry.source,
         },
-        correlationId: contextTracker?.getCorrelationId(),
+        // SecurityMonitor captures attribution when the event occurs. That
+        // preserves request identity across delayed listener setup without
+        // assigning the registration context to true startup events.
+        ...(capturedAttribution ?? (delivery.replayed ? {} : getRequestAttribution(contextTracker))),
       };
       logManager.log(entry);
-    });
+    }), { replayExisting: true });
     cleanups.push(unsub);
   }
 
@@ -161,7 +177,7 @@ export function wireLogHooks(
         severity: string; source: string; metadata?: Record<string, any>;
       }) => void): () => void;
     }>('SecurityTelemetry');
-    const unsub = secTelemetry.addLogListener((telEntry) => {
+    const unsub = secTelemetry.addLogListener(guardTranslation((telEntry) => {
       const entry: UnifiedLogEntry = {
         id: logManager.generateId(),
         timestamp: telEntry.timestamp,
@@ -170,10 +186,10 @@ export function wireLogHooks(
         source: 'SecurityTelemetry',
         message: `Blocked ${telEntry.attackType}: ${telEntry.pattern}`,
         data: telEntry.metadata,
-        correlationId: contextTracker?.getCorrelationId(),
+        ...getRequestAttribution(contextTracker),
       };
       logManager.log(entry);
-    });
+    }));
     cleanups.push(unsub);
   } catch { /* SecurityTelemetry not registered */ }
 
@@ -182,19 +198,7 @@ export function wireLogHooks(
     const perfMonitor = container.resolve<{
       addLogListener(fn: (level: string, message: string, data?: Record<string, unknown>) => void): () => void;
     }>('PerformanceMonitor');
-    const unsub = perfMonitor.addLogListener((level, message, data) => {
-      const entry: UnifiedLogEntry = {
-        id: logManager.generateId(),
-        timestamp: new Date().toISOString(),
-        category: 'performance',
-        level: level as LogLevel,
-        source: 'PerformanceMonitor',
-        message,
-        data,
-        correlationId: contextTracker?.getCorrelationId(),
-      };
-      logManager.log(entry);
-    });
+    const unsub = perfMonitor.addLogListener(getMessageLogListener(logManager, 'performance', 'PerformanceMonitor', contextTracker));
     cleanups.push(unsub);
   } catch { /* PerformanceMonitor not registered */ }
 
@@ -222,9 +226,14 @@ export function wireLogHooks(
     const loggedEvents = Object.keys(eventLevelMap);
 
     for (const eventName of loggedEvents) {
-      const unsub = dispatcher.on(eventName, (payload: any) => {
+      const unsub = dispatcher.on(eventName, guardTranslation((payload: any) => {
         const level = eventLevelMap[eventName] ?? 'debug';
-        const requestCorrelationId = contextTracker?.getCorrelationId();
+        const requestAttribution = getRequestAttribution(contextTracker);
+        const attribution = {
+          correlationId: requestAttribution.correlationId ?? payload.correlationId,
+          userId: requestAttribution.userId ?? payload.userId,
+          sessionId: requestAttribution.sessionId ?? payload.sessionId,
+        };
         // Use elementId if available, fall back to filename from filePath
         const elementName = payload.elementId
           || (payload.filePath ? payload.filePath.replace(/\.[^.]+$/, '') : '');
@@ -240,10 +249,10 @@ export function wireLogHooks(
             ...(payload.correlationId ? { operationId: payload.correlationId } : {}),
             ...(payload.filePath ? { filePath: payload.filePath } : {}),
           },
-          correlationId: requestCorrelationId ?? payload.correlationId,
+          ...attribution,
         };
         logManager.log(entry);
-      });
+      }));
       cleanups.push(unsub);
     }
   } catch { /* ElementEventDispatcher not registered */ }
@@ -253,19 +262,7 @@ export function wireLogHooks(
     const opsTelemetry = container.resolve<{
       addLogListener(fn: (level: string, message: string, data?: Record<string, unknown>) => void): () => void;
     }>('OperationalTelemetry');
-    const unsub = opsTelemetry.addLogListener((level, message, data) => {
-      const entry: UnifiedLogEntry = {
-        id: logManager.generateId(),
-        timestamp: new Date().toISOString(),
-        category: 'telemetry',
-        level: level as LogLevel,
-        source: 'OperationalTelemetry',
-        message,
-        data,
-        correlationId: contextTracker?.getCorrelationId(),
-      };
-      logManager.log(entry);
-    });
+    const unsub = opsTelemetry.addLogListener(getMessageLogListener(logManager, 'telemetry', 'OperationalTelemetry', contextTracker));
     cleanups.push(unsub);
   } catch { /* OperationalTelemetry not registered */ }
 
@@ -274,55 +271,19 @@ export function wireLogHooks(
     const lockManager = container.resolve<{
       addLogListener(fn: (level: string, message: string, data?: Record<string, unknown>) => void): () => void;
     }>('FileLockManager');
-    const unsub = lockManager.addLogListener((level, message, data) => {
-      const entry: UnifiedLogEntry = {
-        id: logManager.generateId(),
-        timestamp: new Date().toISOString(),
-        category: 'performance',
-        level: level as LogLevel,
-        source: 'FileLockManager',
-        message,
-        data,
-        correlationId: contextTracker?.getCorrelationId(),
-      };
-      logManager.log(entry);
-    });
+    const unsub = lockManager.addLogListener(getMessageLogListener(logManager, 'performance', 'FileLockManager', contextTracker));
     cleanups.push(unsub);
   } catch { /* FileLockManager not registered */ }
 
   // --- DefaultElementProvider (performance, static) -----------------------
   {
-    const unsub = DefaultElementProvider.addLogListener((level, message, data) => {
-      const entry: UnifiedLogEntry = {
-        id: logManager.generateId(),
-        timestamp: new Date().toISOString(),
-        category: 'performance',
-        level: level as LogLevel,
-        source: 'DefaultElementProvider',
-        message,
-        data,
-        correlationId: contextTracker?.getCorrelationId(),
-      };
-      logManager.log(entry);
-    });
+    const unsub = DefaultElementProvider.addLogListener(getMessageLogListener(logManager, 'performance', 'DefaultElementProvider', contextTracker));
     cleanups.push(unsub);
   }
 
   // --- LRUCache (performance, static) ------------------------------------
   {
-    const unsub = LRUCache.addLogListener((level, message, data) => {
-      const entry: UnifiedLogEntry = {
-        id: logManager.generateId(),
-        timestamp: new Date().toISOString(),
-        category: 'performance',
-        level: level as LogLevel,
-        source: 'LRUCache',
-        message,
-        data,
-        correlationId: contextTracker?.getCorrelationId(),
-      };
-      logManager.log(entry);
-    });
+    const unsub = LRUCache.addLogListener(getMessageLogListener(logManager, 'performance', 'LRUCache', contextTracker));
     cleanups.push(unsub);
   }
 
@@ -332,7 +293,7 @@ export function wireLogHooks(
       on(event: string, handler: (...args: any[]) => void): any;
       removeListener(event: string, handler: (...args: any[]) => void): any;
     }>('StateChangeNotifier');
-    const handler = (event: { type: string; previousValue: string | null; newValue: string | null }) => {
+    const handler = guardTranslation((event: { type: string; previousValue: string | null; newValue: string | null }) => {
       const entry: UnifiedLogEntry = {
         id: logManager.generateId(),
         timestamp: new Date().toISOString(),
@@ -341,13 +302,32 @@ export function wireLogHooks(
         source: 'StateChangeNotifier',
         message: `State change: ${event.type}`,
         data: { previousValue: event.previousValue, newValue: event.newValue },
-        correlationId: contextTracker?.getCorrelationId(),
+        ...getRequestAttribution(contextTracker),
       };
       logManager.log(entry);
-    };
+    });
     notifier.on('state-change', handler);
     cleanups.push(() => notifier.removeListener('state-change', handler));
   } catch { /* StateChangeNotifier not registered */ }
 
   return cleanups;
+}
+
+function guardTranslation<Args extends unknown[]>(translate: (...args: Args) => void): (...args: Args) => void {
+  return new BestEffortDelivery('LogHooks').wrap(translate);
+}
+
+function getMessageLogListener(
+  logManager: LogManager,
+  category: LogCategory,
+  source: string,
+  contextTracker?: RequestContextProvider | null,
+): (level: string, message: string, data?: Record<string, unknown>) => void {
+  return guardTranslation((level, message, data) => {
+    logManager.log({
+      id: logManager.generateId(), timestamp: new Date().toISOString(),
+      category, level: level as LogLevel, source, message, data,
+      ...getRequestAttribution(contextTracker ?? null),
+    });
+  });
 }

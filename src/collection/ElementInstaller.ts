@@ -1,3 +1,4 @@
+import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 /**
  * Install AI customization elements from collection with source priority support
  * Supports all element types: personas, skills, templates, agents, memories, ensembles
@@ -23,24 +24,36 @@
  */
 
 import * as path from 'node:path';
-import { GitHubClient } from './GitHubClient.js';
-import { IElementMetadata } from '../types/elements/IElement.js';
+import { type ElementManagerLookup, withMemoryManager } from '../elements/ElementManagerLookup.js';
+import type { GitHubClient } from './GitHubClient.js';
+import type { IElementMetadata } from '../types/elements/IElement.js';
 import { validatePath, validateFilename, validateContentSize } from '../security/InputValidator.js';
 import { SECURITY_LIMITS } from '../security/constants.js';
 import { ContentValidator } from '../security/contentValidator.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { SecurityError } from '../errors/SecurityError.js';
-import { PortfolioManager, ElementType } from '../portfolio/PortfolioManager.js';
+import { SecureErrorHandler } from '../security/errorHandler.js';
+import {
+  CollectionContentInvalidError,
+  CollectionElementNotFoundError,
+  CollectionPathInvalidError,
+} from './CollectionErrors.js';
+import type { PortfolioManager } from '../portfolio/PortfolioManager.js';
+import { ElementType } from '../portfolio/PortfolioManager.js';
+import type { SourcePriorityConfig } from '../config/sourcePriority.js';
 import {
   getSourcePriorityConfig,
-  SourcePriorityConfig,
   ElementSource,
   getSourceDisplayName
 } from '../config/sourcePriority.js';
 import { createSafeObject, FORBIDDEN_KEYS } from '../utils/securityUtils.js';
-import { UnifiedIndexManager } from '../portfolio/UnifiedIndexManager.js';
+import type { UnifiedIndexManager } from '../portfolio/UnifiedIndexManager.js';
 import { logger } from '../utils/logger.js';
-import { IFileOperationsService } from '../services/FileOperationsService.js';
+import type { IFileOperationsService } from '../services/FileOperationsService.js';
+import type { ISharedPoolInstaller } from '../collection/shared-pool/ISharedPoolInstaller.js';
+import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
+import type { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryRegistry.js';
+import { selectNamedCandidate } from '../elements/base/ElementNameEvidence.js';
 
 /**
  * Result of an element installation operation
@@ -82,38 +95,128 @@ export interface InstallOptions {
   fallbackOnError?: boolean;
 }
 
+/**
+ * A collection element fetched and fully validated but NOT written — the output
+ * of `ElementInstaller.fetchAndValidate`. `content` is what a caller should
+ * persist: the frontmatter-stripped body for markdown types, and the whole
+ * sanitized YAML document for memories.
+ */
+export interface CollectionFetchAndValidateResult {
+  readonly elementType: ElementType;
+  readonly name: string;
+  readonly metadata: IElementMetadata;
+  readonly content: string;
+}
+
+/** Path second-segment → element type, covering all six collection types. */
+const COLLECTION_ELEMENT_TYPE_BY_SEGMENT: Readonly<Partial<Record<string, ElementType>>> = {
+  personas: ElementType.PERSONA,
+  skills: ElementType.SKILL,
+  templates: ElementType.TEMPLATE,
+  agents: ElementType.AGENT,
+  memories: ElementType.MEMORY,
+  ensembles: ElementType.ENSEMBLE,
+};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Canonical on-disk extension per element type: memories are YAML, the rest markdown. */
+function elementFileExtension(elementType: ElementType): string {
+  return elementType === ElementType.MEMORY ? '.yaml' : '.md';
+}
+
 export class ElementInstaller {
-  private githubClient: GitHubClient;
-  private portfolioManager: PortfolioManager;
-  private baseUrl = 'https://api.github.com/repos/DollhouseMCP/collection/contents';
+  private memoryOperation?: { readonly provider: TenantMemoryOperationProvider; readonly operation: BoundMemoryOperation };
+
+  bindMemoryOperation(provider: TenantMemoryOperationProvider, operation: BoundMemoryOperation,
+    unifiedIndexManager: UnifiedIndexManager): ElementInstaller {
+    if (!(provider instanceof TenantMemoryOperationProvider)) throw new TypeError('Actual memory provider required');
+    if (this.memoryRegistry) provider.assertRegistry(this.memoryRegistry);
+    provider.assertOperation(operation);
+    const bound = new ElementInstaller(this.githubClient, { portfolioManager: this.portfolioManager,
+      managerLookup: withMemoryManager(this.managerLookup, () => operation.manager),
+      unifiedIndexManager, fileOperations: this.fileOperations, sharedPoolInstaller: this.sharedPoolInstaller,
+      memoryRegistry: this.memoryRegistry });
+    bound.memoryOperation = Object.freeze({ provider, operation });
+    return bound;
+  }
+
+  private originalBindingFailure?: { readonly cause: unknown };
+  private assertMemoryOperation(): void {
+    if (this.originalBindingFailure) throw this.originalBindingFailure.cause;
+    if (!this.memoryOperation) return;
+    try { this.memoryOperation.provider.assertOperation(this.memoryOperation.operation); }
+    catch (cause) { this.originalBindingFailure = { cause }; throw cause; }
+  }
+
+  private assertMutationType(type: ElementType): void {
+    this.assertMemoryOperation();
+    if (this.memoryRegistry && !this.memoryOperation) throw new Error('Authentic selected collection operation required');
+    if (!this.memoryOperation) return;
+    if (!Object.values(ElementType).includes(type)) throw new Error('Unknown collection mutation type');
+    if (type === ElementType.MEMORY && this.memoryOperation.operation.manager.isGuardedHeadUpdateEnabled()) {
+      throw new Error('Guarded database memories support admitted UPDATE only; collection installation cannot create or replace them');
+    }
+  }
+
+  private readonly githubClient: GitHubClient;
+  private readonly portfolioManager: PortfolioManager;
+  /** Local existence is certified by the owning manager, on both backends. */
+  private readonly managerLookup: ElementManagerLookup;
+  private readonly baseUrl = 'https://api.github.com/repos/DollhouseMCP/collection/contents';
 
   // Source priority support (Issue #1447)
   private readonly sourcePriorityConfig: SourcePriorityConfig;
-  private readonly unifiedIndexManager: UnifiedIndexManager;
+  private readonly fixedIndex?: UnifiedIndexManager;
+  private readonly memoryRegistry?: DatabaseTenantMemoryRegistry;
+  private get unifiedIndexManager(): UnifiedIndexManager {
+    this.assertMemoryOperation();
+    if (!this.fixedIndex) throw new Error('Authentic selected collection index required');
+    return this.fixedIndex;
+  }
 
   // File operations service for secure file I/O
   private readonly fileOperations: IFileOperationsService;
 
+  // Step 4.6: Optional shared-pool installer for collection content.
+  // When set, installContent() routes through the shared pool instead
+  // of writing to the user's per-user portfolio.
+  private readonly sharedPoolInstaller?: ISharedPoolInstaller;
+
   constructor(
     githubClient: GitHubClient,
     options: {
-      portfolioManager: PortfolioManager;
-      unifiedIndexManager: UnifiedIndexManager;
+      portfolioManager?: PortfolioManager;
+      managerLookup?: ElementManagerLookup;
+      unifiedIndexManager?: UnifiedIndexManager;
       fileOperations?: IFileOperationsService;
+      sharedPoolInstaller?: ISharedPoolInstaller;
+      memoryRegistry?: DatabaseTenantMemoryRegistry;
     }
   ) {
     this.githubClient = githubClient;
-    if (!options?.portfolioManager) {
+    if (!options.portfolioManager) {
       throw new Error('ElementInstaller requires a PortfolioManager instance');
     }
-    if (!options?.unifiedIndexManager) {
+    if (!options.managerLookup) {
+      throw new Error('ElementInstaller requires an ElementManagerLookup instance');
+    }
+    if (!options.unifiedIndexManager && !options.memoryRegistry) {
       throw new Error('ElementInstaller requires a UnifiedIndexManager instance');
     }
+    if (!options.fileOperations) {
+      throw new Error('ElementInstaller requires a FileOperationsService instance');
+    }
     this.portfolioManager = options.portfolioManager;
-    this.unifiedIndexManager = options.unifiedIndexManager;
+    this.managerLookup = options.managerLookup;
+    this.fixedIndex = options.unifiedIndexManager;
+    this.memoryRegistry = options.memoryRegistry;
     this.sourcePriorityConfig = getSourcePriorityConfig();
     // Initialize file operations service
-    this.fileOperations = options.fileOperations!;
+    this.fileOperations = options.fileOperations;
+    this.sharedPoolInstaller = options.sharedPoolInstaller;
   }
 
   /**
@@ -156,6 +259,7 @@ export class ElementInstaller {
     collectionPath: string,
     options: InstallOptions = {}
   ): Promise<InstallResult> {
+    this.assertMutationType(elementType);
     // ENHANCEMENT: Validate elementName is not empty/null before processing
     // This prevents errors during filename generation and provides clear feedback
     if (!elementName || elementName.trim().length === 0) {
@@ -184,6 +288,7 @@ export class ElementInstaller {
 
     // Step 1: Check if element already exists locally (unless force = true)
     const localCheckResult = await this.checkLocalElementIfNeeded(elementName, elementType, force);
+    this.assertMemoryOperation();
     if (localCheckResult) {
       logger.debug('Element already exists locally', { elementName, elementType });
       return localCheckResult;
@@ -199,7 +304,8 @@ export class ElementInstaller {
       elementName,
       elementType,
       collectionPath,
-      fallbackOnError
+      fallbackOnError,
+      force
     );
   }
 
@@ -223,6 +329,7 @@ export class ElementInstaller {
     }
 
     const localExists = await this.checkLocalElement(elementName, elementType);
+    this.assertMemoryOperation();
     if (localExists) {
       return {
         success: false,
@@ -272,7 +379,8 @@ export class ElementInstaller {
     elementName: string,
     elementType: ElementType,
     collectionPath: string,
-    fallbackOnError: boolean
+    fallbackOnError: boolean,
+    force = false
   ): Promise<InstallResult> {
     const errors: Array<{ source: ElementSource; error: Error }> = [];
 
@@ -282,18 +390,21 @@ export class ElementInstaller {
         elementName,
         elementType,
         collectionPath,
-        fallbackOnError
+        fallbackOnError,
+        force
       );
+      this.assertMemoryOperation();
 
-      if (installResult.success) {
+      if (installResult.success || (!force && installResult.alreadyExists)) {
         installResult.source = source;
         installResult.message = `${installResult.message}\n\nSource: ${getSourceDisplayName(source)}`;
+        if (installResult.alreadyExists && errors.length > 0) {
+          installResult.message += `\n\nEarlier source failures:\n${this.formatSourceFailures(errors)}`;
+        }
         return installResult;
       }
 
-      if (installResult.error) {
-        errors.push(installResult.error);
-      }
+      errors.push(installResult.error ?? { source, error: new Error(installResult.message) });
     }
 
     // All sources failed
@@ -320,7 +431,8 @@ export class ElementInstaller {
     elementName: string,
     elementType: ElementType,
     collectionPath: string,
-    fallbackOnError: boolean
+    fallbackOnError: boolean,
+    force = false
   ): Promise<InstallResult & { error?: { source: ElementSource; error: Error } }> {
     // ENHANCEMENT (PR #1453): Log attempt to install from source
     logger.debug('Attempting installation from source', {
@@ -335,8 +447,10 @@ export class ElementInstaller {
         source,
         elementName,
         elementType,
-        collectionPath
+        collectionPath,
+        force
       );
+      this.assertMemoryOperation();
 
       // ENHANCEMENT (PR #1453): Log successful installation
       if (installResult.success) {
@@ -349,6 +463,7 @@ export class ElementInstaller {
 
       return installResult;
     } catch (error) {
+      this.assertMemoryOperation();
       const err = error instanceof Error ? error : new Error(String(error));
 
       // ENHANCEMENT (PR #1453): Log installation failure
@@ -431,6 +546,11 @@ export class ElementInstaller {
     return message;
   }
 
+  private formatSourceFailures(errors: Array<{ source: ElementSource; error: Error }>): string {
+    return errors.map(({ source, error }) =>
+      `  • ${getSourceDisplayName(source)}: ${SecureErrorHandler.sanitizeErrorMessage(error.message)}`).join('\n');
+  }
+
   /**
    * Create comprehensive error for when all sources fail
    * Extracted to reduce cognitive complexity
@@ -444,9 +564,7 @@ export class ElementInstaller {
   private createAllSourcesFailedError(
     errors: Array<{ source: ElementSource; error: Error }>
   ): Error {
-    const errorSummary = errors
-      .map(({ source, error }) => `  • ${getSourceDisplayName(source)}: ${error.message}`)
-      .join('\n');
+    const errorSummary = this.formatSourceFailures(errors);
 
     // ENHANCEMENT: Provide helpful next steps when all sources fail
     const suggestions = [
@@ -478,7 +596,8 @@ export class ElementInstaller {
     source: ElementSource,
     elementName: string,
     elementType: ElementType,
-    collectionPath: string
+    collectionPath: string,
+    force = false
   ): Promise<InstallResult> {
     switch (source) {
       case ElementSource.LOCAL:
@@ -489,7 +608,7 @@ export class ElementInstaller {
         };
 
       case ElementSource.GITHUB:
-        return await this.installFromGitHub(elementName, elementType);
+        return await this.installFromGitHub(elementName, elementType, force);
 
       case ElementSource.COLLECTION:
         return await this.installFromCollection(collectionPath);
@@ -500,68 +619,14 @@ export class ElementInstaller {
   }
 
   /**
-   * Check if element exists locally
-   *
-   * ENHANCEMENT (PR #1453): Added optional chaining for robustness
-   *
-   * @param elementName - Name of element to check
-   * @param elementType - Type of element
-   * @returns true if element exists locally
-   * @private
+   * Whether the owning manager certifies that a definition with this name exists locally.
+   * Absence comes only from the manager's certified result; an unreadable or indeterminate
+   * collection propagates so the install never overwrites what it could not see.
    */
   private async checkLocalElement(elementName: string, elementType: ElementType): Promise<boolean> {
-    try {
-      // Use UnifiedIndexManager to search local portfolio
-      const results = await this.unifiedIndexManager.search({
-        query: elementName,
-        includeLocal: true,
-        includeGitHub: false,
-        includeCollection: false,
-        elementType
-      });
-
-      // ENHANCEMENT (PR #1453): Use optional chaining for safer property access
-      // Check if any result matches the element name exactly
-      return results.some(
-        result =>
-          result?.source === 'local' &&
-          result?.entry?.name?.toLowerCase() === elementName.toLowerCase()
-      );
-    } catch (error) {
-      // FIX (SonarCloud L511): Log error before fallback to filesystem check
-      // If index check fails, fall back to filesystem check
-      // This is a graceful degradation when the index is unavailable
-      logger.debug('Index check failed, falling back to filesystem check', {
-        elementName,
-        elementType,
-        error: error instanceof Error ? error.message : String(error)
-      });
-
-      try {
-        const elementDir = this.portfolioManager.getElementDir(elementType);
-        let files: string[];
-        try {
-          files = await this.fileOperations.listDirectory(elementDir);
-        } catch {
-          files = [];
-        }
-
-        // Check if any file matches the element name
-        return files.some(file => {
-          const nameWithoutExt = file.replace(/\.(md|yaml|yml)$/, '');
-          return nameWithoutExt.toLowerCase() === elementName.toLowerCase();
-        });
-      } catch (fallbackError) {
-        // FIX (SonarCloud L523): Log fallback error before returning
-        // Both index and filesystem checks failed - assume element doesn't exist
-        logger.debug('Filesystem check also failed, assuming element does not exist', {
-          elementName,
-          elementType,
-          fallbackError: fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
-        });
-        return false;
-      }
-    }
+    const element = await this.managerLookup.managerFor(elementType).findByName(elementName);
+    this.assertMemoryOperation();
+    return element !== undefined;
   }
 
   /**
@@ -580,7 +645,8 @@ export class ElementInstaller {
    */
   private async installFromGitHub(
     elementName: string,
-    elementType: ElementType
+    elementType: ElementType,
+    force = false
   ): Promise<InstallResult> {
     try {
       // ENHANCEMENT: Validate elementName before using it for filename generation
@@ -603,16 +669,14 @@ export class ElementInstaller {
         includeCollection: false,
         elementType
       });
+      this.assertMemoryOperation();
 
-      // ENHANCEMENT (PR #1453): Use optional chaining for safer property access
-      // Find exact match
-      const match = results.find(
-        result =>
-          result?.source === 'github' &&
-          result?.entry?.name?.toLowerCase() === elementName.toLowerCase()
-      );
+      // The remote entry is selected by the shared name rule, as portfolio sync selects it.
+      const match = selectNamedCandidate(elementName, results
+        .filter(result => result.source === 'github')
+        .map(result => ({ reference: result.entry.filename ?? result.entry.name, name: result.entry.name, result })))?.result;
 
-      if (!match?.entry?.githubDownloadUrl) {
+      if (!match?.entry.githubDownloadUrl) {
         logger.debug('Element not found in GitHub portfolio', {
           elementName,
           elementType,
@@ -631,13 +695,21 @@ export class ElementInstaller {
         downloadUrl: match.entry.githubDownloadUrl
       });
 
+      // Capture the matched local definition before downloading, so force cannot replace a later edit.
+      this.assertMutationType(elementType);
+      const manager = this.managerLookup.managerFor(elementType);
+      const target = force ? await manager.findForUpdate(elementName) : undefined;
+      this.assertMemoryOperation();
+
       // Fetch content from GitHub
       const response = await fetch(match.entry.githubDownloadUrl);
+      this.assertMemoryOperation();
       if (!response.ok) {
         throw new Error(`Failed to fetch from GitHub: ${response.statusText}`);
       }
 
       const content = await response.text();
+      this.assertMemoryOperation();
 
       // SECURITY: Validate content size
       validateContentSize(content, SECURITY_LIMITS.MAX_PERSONA_SIZE_BYTES);
@@ -650,6 +722,7 @@ export class ElementInstaller {
       try {
         parsed = SecureYamlParser.safeMatter(sanitizedContent);
       } catch (error) {
+        this.assertMemoryOperation();
         if (error instanceof SecurityError) {
           throw new Error(`Security threat in content: ${error.message}`);
         }
@@ -677,7 +750,14 @@ export class ElementInstaller {
       const localPath = path.join(elementDir, filename);
 
       // SECURITY: Atomic write
-      await this.atomicWriteFile(localPath, sanitizedContent);
+      this.assertMutationType(elementType);
+      try {
+        await manager.writeDefinitionContent(sanitizedContent, target
+          ? { kind: 'replace', target } : { kind: 'create', path: filename });
+      } catch (error) {
+        return this.installCollisionResult(error, filename, metadata.name, force, { metadata, filename, elementType });
+      }
+      this.assertMemoryOperation();
 
       // ENHANCEMENT (PR #1453): Log successful installation
       logger.debug('Element installed successfully from GitHub', {
@@ -695,6 +775,7 @@ export class ElementInstaller {
         elementType
       };
     } catch (error) {
+      this.assertMemoryOperation();
       const err = error instanceof Error ? error : new Error(String(error));
 
       // ENHANCEMENT (PR #1453): Log installation error
@@ -709,6 +790,19 @@ export class ElementInstaller {
         message: `Failed to install from GitHub: ${err.message}`
       };
     }
+  }
+
+  private installCollisionResult(error: unknown, filename: string, incomingName: string, force = false,
+    committed?: Pick<InstallResult, 'metadata' | 'filename' | 'elementType'>): InstallResult {
+    this.assertMemoryOperation();
+    if (error instanceof DefinitionCommittedReadbackError) return { success: true, message: `Warning: ${error.message}`, ...committed };
+    if (force) throw error;
+    const conflict = error as NodeJS.ErrnoException & { occupantName?: string };
+    if (conflict?.code !== 'EEXIST') throw error;
+    const detail = conflict.occupantName !== undefined && conflict.occupantName !== incomingName
+      ? `The destination is occupied by '${conflict.occupantName}'.` : 'The element has already been installed.';
+    return { success: false, alreadyExists: true,
+      message: `AI customization element already exists: ${filename}\n\n${detail}` };
   }
 
   /**
@@ -730,36 +824,35 @@ export class ElementInstaller {
     // SECURITY: Validate and sanitize the input path first
     const sanitizedPath = validatePath(collectionPath);
     const elementType = this.validateAndExtractElementType(sanitizedPath);
+    this.assertMutationType(elementType);
 
     // STEP 1: FETCH CONTENT INTO MEMORY (NO DISK OPERATIONS YET)
     const content = await this.fetchCollectionContent(sanitizedPath);
+    this.assertMutationType(elementType);
 
     // STEP 2: PERFORM ALL VALIDATION BEFORE ANY DISK OPERATIONS
-    const { sanitizedContent, metadata } = await this.validateCollectionContent(content);
+    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(content, {kind: 'create'}, 'authoring');
+    const { sanitizedContent, metadata } = this.validateCollectionElement(elementType, content);
 
     // STEP 3: PREPARE FILE PATH AND CHECK EXISTENCE
     // FIX (SonarCloud L704): Remove unused elementDir variable
     const { filename, localPath } = this.prepareFilePath(sanitizedPath, elementType);
 
-    // SECURITY: Check if file already exists before any write operations
-    const existsResult = await this.checkFileExists(localPath, filename);
-    if (existsResult) {
-      logger.debug('Element already exists in collection', {
-        filename,
-        elementType
-      });
-      return existsResult;
+    this.assertMutationType(elementType);
+    try {
+      await this.managerLookup.managerFor(elementType).writeDefinitionContent(sanitizedContent, { kind: 'create', path: filename });
+    } catch (error) {
+      return this.installCollisionResult(error, filename, metadata.name, false, { metadata, filename, elementType });
     }
-
-    // STEP 4: ALL VALIDATION COMPLETE - NOW PERFORM ATOMIC WRITE OPERATION
-    await this.atomicWriteFile(localPath, sanitizedContent);
+    this.assertMemoryOperation();
 
     // ENHANCEMENT (PR #1453): Log successful installation
     logger.debug('Element installed successfully from collection', {
       elementName: metadata.name,
       elementType,
       filename,
-      localPath
+      localPath,
+      target: 'element-manager',
     });
 
     return {
@@ -768,6 +861,113 @@ export class ElementInstaller {
       metadata,
       filename,
       elementType
+    };
+  }
+
+  /**
+   * Fetch a collection element and run the full install-grade validation
+   * pipeline WITHOUT writing it anywhere. This is the no-write seam the web
+   * console uses so it can route the validated element through its own
+   * (backend-honest, per-user) portfolio write path instead of this class's
+   * filesystem/storage-layer write.
+   *
+   * Supports all six element types: the five markdown types validate via the
+   * frontmatter pipeline; memories are pure YAML and validate via a dedicated
+   * secure branch. Throws on invalid path/type, fetch failure, or any security
+   * or required-field validation failure — the caller never sees an element
+   * that would not pass a normal install.
+   *
+   * @param collectionPath - Path in the collection (e.g. `library/skills/x.md`)
+   */
+  async fetchAndValidate(collectionPath: string): Promise<CollectionFetchAndValidateResult> {
+    const sanitizedPath = validatePath(collectionPath);
+    const elementType = this.resolveCollectionElementType(sanitizedPath);
+    const raw = await this.fetchCollectionContent(sanitizedPath);
+    this.assertMemoryOperation();
+
+    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(raw, {kind: 'create'}, 'authoring');
+
+    if (elementType === ElementType.MEMORY) {
+      return this.validateCollectionMemory(elementType, raw);
+    }
+    const { metadata, body } = this.validateCollectionContent(raw);
+    return {
+      elementType,
+      name: metadata.name,
+      metadata,
+      content: body,
+    };
+  }
+
+  /**
+   * Resolve the element type from a collection path for the no-write seam,
+   * covering all six element types and enforcing the per-type file extension
+   * (memories are `.yaml`/`.yml`; every other type is `.md`). Rejecting the
+   * mismatch keeps a `.md` payload from being treated as a memory and vice
+   * versa.
+   */
+  private resolveCollectionElementType(sanitizedPath: string): ElementType {
+    const pathParts = sanitizedPath.split('/');
+    if (pathParts.length < 3 || pathParts[0] !== 'library') {
+      throw new CollectionPathInvalidError('Invalid collection path format. Expected: library/[element-type]/[element].[ext]');
+    }
+    const elementType = COLLECTION_ELEMENT_TYPE_BY_SEGMENT[pathParts[1]];
+    if (!elementType) {
+      throw new CollectionPathInvalidError(`Unknown element type: ${pathParts[1]}. Valid types: ${Object.keys(COLLECTION_ELEMENT_TYPE_BY_SEGMENT).join(', ')}`);
+    }
+    const isMemory = elementType === ElementType.MEMORY;
+    const hasMemoryExtension = sanitizedPath.endsWith('.yaml') || sanitizedPath.endsWith('.yml');
+    const hasMarkdownExtension = sanitizedPath.endsWith('.md');
+    if (isMemory ? !hasMemoryExtension : !hasMarkdownExtension) {
+      throw new CollectionPathInvalidError(`Invalid file type for ${pathParts[1]}. Expected ${isMemory ? '.yaml/.yml' : '.md'}.`);
+    }
+    return elementType;
+  }
+
+  /**
+   * Validate a pure-YAML memory document from the collection (memories carry no
+   * markdown frontmatter). Runs the same security gates as the markdown path —
+   * size limit, content sanitization, YAML-bomb detection, metadata injection
+   * validation, required fields — then returns the sanitized document as the
+   * install content (the console portfolio store parses the memory document on
+   * the write side).
+   */
+  private validateCollectionMemory(elementType: ElementType, content: string): CollectionFetchAndValidateResult {
+    validateContentSize(content, SECURITY_LIMITS.MAX_PERSONA_SIZE_BYTES);
+    const sanitizedContent = ContentValidator.sanitizePersonaContent(content);
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = SecureYamlParser.parseRawYaml(sanitizedContent, SECURITY_LIMITS.MAX_PERSONA_SIZE_BYTES);
+    } catch (error) {
+      this.assertMemoryOperation();
+      if (error instanceof SecurityError) {
+        throw new CollectionContentInvalidError(`Security threat in content: ${error.message}`);
+      }
+      throw error;
+    }
+
+    // Memory documents nest identity under `metadata:`; fall back to the
+    // top-level object for flatter shapes.
+    const rawMetadata = isPlainRecord(parsed.metadata) ? parsed.metadata : parsed;
+    const metadata = this.sanitizeMetadata(rawMetadata as unknown as IElementMetadata);
+    this.validateMetadataSecurity(metadata);
+    // The parsed YAML is untrusted: unlike the markdown path (whose parser
+    // enforces string-typed identity fields), parseRawYaml happily yields
+    // `name: 2024` as a number — which would escape here typed as string and
+    // TypeError deep in the portfolio store. Require real non-empty strings.
+    const name: unknown = metadata.name;
+    const description: unknown = metadata.description;
+    if (typeof name !== 'string' || name.trim() === '' ||
+        typeof description !== 'string' || description.trim() === '') {
+      throw new CollectionContentInvalidError('Invalid content: missing required name or description');
+    }
+
+    return {
+      elementType,
+      name,
+      metadata,
+      content: sanitizedContent,
     };
   }
 
@@ -781,20 +981,11 @@ export class ElementInstaller {
    * @private
    */
   private validateAndExtractElementType(sanitizedPath: string): ElementType {
-    // SECURITY: Detect element type from path structure and validate format
-    // Expected format: library/[element-type]/[category]/[element].md
-    const pathParts = sanitizedPath.split('/');
-    if (pathParts.length < 3 || pathParts[0] !== 'library') {
-      throw new Error('Invalid collection path format. Expected: library/[element-type]/[category]/[element].md');
-    }
-
-    // SECURITY: Ensure the path ends with .md to prevent arbitrary file types
-    if (!sanitizedPath.endsWith('.md')) {
-      throw new Error('Invalid file type. Only .md files are allowed.');
-    }
-
-    const elementTypeStr = pathParts[1];
-    return this.getElementTypeFromString(elementTypeStr);
+    // All six element types with per-type extension enforcement (memories are
+    // .yaml/.yml, everything else .md) — the same resolution the web-console
+    // seam uses, so the MCP install path and the console path can never
+    // disagree about what is installable.
+    return this.resolveCollectionElementType(sanitizedPath);
   }
 
   /**
@@ -809,14 +1000,15 @@ export class ElementInstaller {
   private async fetchCollectionContent(sanitizedPath: string): Promise<string> {
     const url = `${this.baseUrl}/${sanitizedPath}`;
     const data = await this.githubClient.fetchFromGitHub(url);
+    this.assertMemoryOperation();
 
     if (data.type !== 'file') {
-      throw new Error('Path does not point to a file');
+      throw new CollectionElementNotFoundError('Path does not point to a file');
     }
 
     // SECURITY: Check file size before downloading to prevent DoS attacks
     if (data.size > SECURITY_LIMITS.MAX_PERSONA_SIZE_BYTES) {
-      throw new Error(`File too large (${data.size} bytes, max ${SECURITY_LIMITS.MAX_PERSONA_SIZE_BYTES} bytes)`);
+      throw new CollectionContentInvalidError(`File too large (${data.size} bytes, max ${SECURITY_LIMITS.MAX_PERSONA_SIZE_BYTES} bytes)`);
     }
 
     // Decode Base64 content into memory only
@@ -824,18 +1016,36 @@ export class ElementInstaller {
   }
 
   /**
-   * Validate and sanitize collection content
-   * Extracted from installFromCollection() to reduce cognitive complexity
+   * Type-aware validation dispatch for the install paths: memories are pure
+   * YAML with their own secure branch; every other type runs the markdown
+   * frontmatter pipeline. Keeps the MCP install paths and the web-console
+   * seam validating identically for all six element types.
+   */
+  private validateCollectionElement(elementType: ElementType, content: string): {
+    sanitizedContent: string;
+    metadata: IElementMetadata;
+  } {
+    if (elementType === ElementType.MEMORY) {
+      const validated = this.validateCollectionMemory(elementType, content);
+      return { sanitizedContent: validated.content, metadata: validated.metadata };
+    }
+    const { sanitizedContent, metadata } = this.validateCollectionContent(content);
+    return { sanitizedContent, metadata };
+  }
+
+  /**
+   * Validate and sanitize collection content (markdown frontmatter pipeline)
    *
    * @param content - Raw content from collection
    * @returns Sanitized content and parsed metadata
    * @throws Error if validation fails
    * @private
    */
-  private async validateCollectionContent(content: string): Promise<{
+  private validateCollectionContent(content: string): {
     sanitizedContent: string;
     metadata: IElementMetadata;
-  }> {
+    body: string;
+  } {
     // SECURITY: Validate content size after decoding
     validateContentSize(content, SECURITY_LIMITS.MAX_PERSONA_SIZE_BYTES);
 
@@ -844,17 +1054,17 @@ export class ElementInstaller {
 
     // SECURITY: Use secure YAML parser to prevent YAML bombs and injection
     const parsed = this.parseSecureYaml(sanitizedContent);
-    const metadata = this.sanitizeMetadata(parsed.data as IElementMetadata);
+    const metadata = this.sanitizeMetadata(parsed.data);
 
     // SECURITY: Additional metadata validation for injection attacks
     this.validateMetadataSecurity(metadata);
 
     // SECURITY: Validate required metadata fields
     if (!metadata.name || !metadata.description) {
-      throw new Error('Invalid content: missing required name or description');
+      throw new CollectionContentInvalidError('Invalid content: missing required name or description');
     }
 
-    return { sanitizedContent, metadata };
+    return { sanitizedContent, metadata, body: parsed.content };
   }
 
   /**
@@ -888,8 +1098,9 @@ export class ElementInstaller {
       const parsed = SecureYamlParser.safeMatter(content);
       return { data: parsed.data as IElementMetadata, content: parsed.content };
     } catch (error) {
+      this.assertMemoryOperation();
       if (error instanceof SecurityError) {
-        throw new Error(`Security threat in content: ${error.message}`);
+        throw new CollectionContentInvalidError(`Security threat in content: ${error.message}`);
       }
       throw error;
     }
@@ -906,7 +1117,7 @@ export class ElementInstaller {
   private validateMetadataSecurity(metadata: IElementMetadata): void {
     const metadataValidation = ContentValidator.validateMetadata(metadata);
     if (!metadataValidation.isValid) {
-      throw new Error(`Security validation failed: ${metadataValidation.detectedPatterns?.join(', ')}`);
+      throw new CollectionContentInvalidError(`Security validation failed: ${metadataValidation.detectedPatterns?.join(', ')}`);
     }
   }
 
@@ -926,7 +1137,10 @@ export class ElementInstaller {
   } {
     // SECURITY: Generate and validate local filename to prevent path traversal
     const originalFilename = sanitizedPath.split('/').pop() || 'downloaded-element.md';
-    const filename = validateFilename(originalFilename);
+    const validatedFilename = validateFilename(originalFilename);
+    const filename = elementType === ElementType.MEMORY && validatedFilename.endsWith('.yml')
+      ? `${validatedFilename.slice(0, -4)}.yaml`
+      : validatedFilename;
 
     // Get appropriate directory for element type
     const elementDir = this.portfolioManager.getElementDir(elementType);
@@ -935,27 +1149,6 @@ export class ElementInstaller {
     return { filename, localPath, elementDir };
   }
 
-  /**
-   * Check if file already exists
-   * Extracted from installFromCollection() to reduce cognitive complexity
-   *
-   * @param localPath - Local file path to check
-   * @param filename - Filename for error message
-   * @returns InstallResult if file exists, null otherwise
-   * @private
-   */
-  private async checkFileExists(localPath: string, filename: string): Promise<InstallResult | null> {
-    const exists = await this.fileOperations.exists(localPath);
-    if (exists) {
-      return {
-        success: false,
-        message: `AI customization element already exists: ${filename}\n\nThe element has already been installed.`,
-        alreadyExists: true
-      };
-    }
-    // File doesn't exist, proceed with installation
-    return null;
-  }
 
   /**
    * Install AI customization element from the collection (backward compatible)
@@ -974,71 +1167,71 @@ export class ElementInstaller {
     elementType?: ElementType;
     filename?: string;
   }> {
+    this.assertMemoryOperation();
+    if (this.memoryRegistry && !this.memoryOperation) throw new Error('Authentic selected collection operation required');
+    if (this.sharedPoolInstaller) {
+      return this.installViaSharedPool(inputPath);
+    }
     return await this.installFromCollection(inputPath);
   }
 
   /**
-   * Atomic file write operation with guaranteed cleanup on failure
-   *
-   * SECURITY FIX: This method ensures that file writes are atomic and any
-   * failures during the write process will not leave partial or corrupted
-   * files on the filesystem. Uses temporary file + rename for atomicity.
-   *
-   * @param destination - Final destination path for the file
-   * @param content - Content to write to the file
-   * @throws Error if write operation fails (with guaranteed cleanup)
+   * Shared-pool install path — reuses the existing fetch+validate pipeline
+   * but writes to the shared pool instead of the user's portfolio.
    */
-  private async atomicWriteFile(destination: string, content: string): Promise<void> {
-    // Generate unique temporary file name to avoid collisions
-    const tempFile = `${destination}.tmp.${Date.now()}.${Math.random().toString(36).substring(2)}`;
-
-    try {
-      // SECURITY: Write to temporary file first
-      // If this fails, no files are left on disk
-      await this.fileOperations.writeFile(tempFile, content, {
-        source: 'ElementInstaller.atomicWriteFile'
-      });
-
-      // SECURITY: Atomic rename operation
-      // On most filesystems, rename is atomic - the file appears with complete content
-      // or doesn't appear at all. This prevents partial file corruption.
-      await this.fileOperations.renameFile(tempFile, destination);
-
-    } catch (error) {
-      // SECURITY: Guaranteed cleanup of temporary file on ANY failure
-      // This ensures no temporary files are left behind even if the
-      // rename operation fails after successful write
-      try {
-        await this.fileOperations.deleteFile(tempFile, undefined, {
-          source: 'ElementInstaller.atomicWriteFile.cleanup'
-        });
-      } catch {
-        // Ignore cleanup errors - the file may not exist if writeFile failed
-        // The original error is more important to propagate
-      }
-
-      // Re-throw the original error to maintain error handling semantics
-      throw error;
+  private async installViaSharedPool(collectionPath: string): Promise<InstallResult> {
+    const sharedPoolInstaller = this.sharedPoolInstaller;
+    if (!sharedPoolInstaller) {
+      throw new Error('installViaSharedPool called without a shared-pool installer');
     }
-  }
+    const sanitizedPath = validatePath(collectionPath);
+    const elementType = this.validateAndExtractElementType(sanitizedPath);
+    this.assertMutationType(elementType);
+    const content = await this.fetchCollectionContent(sanitizedPath);
+    this.assertMutationType(elementType);
+    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(content, {kind: 'create'}, 'authoring');
+    const { sanitizedContent, metadata } = this.validateCollectionElement(elementType, content);
 
-  /**
-   * Get ElementType from string
-   */
-  private getElementTypeFromString(typeStr: string): ElementType {
-    const typeMap: Record<string, ElementType> = {
-      'personas': ElementType.PERSONA,
-      'skills': ElementType.SKILL,
-      'templates': ElementType.TEMPLATE,
-      'agents': ElementType.AGENT
-    };
+    const sourceUrl = `github://DollhouseMCP/collection/${sanitizedPath}`;
+    this.assertMutationType(elementType);
+    const result = await sharedPoolInstaller.install({
+      content: sanitizedContent,
+      elementType,
+      name: metadata.name,
+      origin: 'collection',
+      sourceUrl,
+      sourceVersion: metadata.version ?? null,
+    });
 
-    const elementType = typeMap[typeStr];
-    if (!elementType) {
-      throw new Error(`Unknown element type: ${typeStr}. Valid types: ${Object.keys(typeMap).join(', ')}`);
+    this.assertMemoryOperation();
+    switch (result.action) {
+      case 'installed':
+        return {
+          success: true,
+          message: 'AI customization element installed to shared pool!',
+          metadata,
+          filename: `${metadata.name}${elementFileExtension(elementType)}`,
+          elementType,
+        };
+
+      case 'skipped':
+        return {
+          success: true,
+          message: result.reason,
+          metadata,
+          filename: `${metadata.name}${elementFileExtension(elementType)}`,
+          elementType,
+          alreadyExists: true,
+        };
+
+      case 'rejected':
+        return {
+          success: false,
+          message: result.reason,
+          metadata,
+          elementType,
+        };
     }
-
-    return elementType;
   }
 
   /**
@@ -1056,9 +1249,10 @@ export class ElementInstaller {
 
     const emoji = typeEmojis[elementType] || '📦';
     const typeName = elementType.charAt(0).toUpperCase() + elementType.slice(1);
+    const authorSuffix = metadata.author ? `by ${metadata.author}` : '';
 
     return `✅ **AI Customization Element Installed Successfully!**\n\n` +
-      `${emoji} **${metadata.name}** ${metadata.author ? `by ${metadata.author}` : ''}\n` +
+      `${emoji} **${metadata.name}** ${authorSuffix}\n` +
       `📁 Type: ${typeName}\n` +
       `📄 Saved as: ${filename}\n\n` +
       `🚀 **Ready to use!**`;

@@ -23,6 +23,8 @@ import { ValidationService } from '../../../src/services/validation/ValidationSe
 import { ElementType } from '../../../src/portfolio/types.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import { createTestFileOperationsService } from '../../helpers/di-mocks.js';
+import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../helpers/createTestStorageFactory.js';
 
 describe('Empty Directory Handling', () => {
   let testDir: string;
@@ -69,10 +71,10 @@ describe('Empty Directory Handling', () => {
 
     // Setup container and register mocks
     container = new DollhouseContainer();
-    container.register<PortfolioManager>('PortfolioManager', () => mockPortfolioManager as any);
+    container.replace<PortfolioManager>('PortfolioManager', () => mockPortfolioManager as any);
     // Register FileOperationsService using di-mocks helper - required by BaseElementManager
     const fileOperationsService = createTestFileOperationsService();
-    container.register('FileOperationsService', () => fileOperationsService);
+    container.replace('FileOperationsService', () => fileOperationsService);
   });
 
   afterEach(async () => {
@@ -100,28 +102,27 @@ describe('Empty Directory Handling', () => {
         new TriggerValidationService(),
         metadataService
       );
-      container.register('AgentManager', () => new AgentManager(
-        container.resolve('PortfolioManager'),
-        container.resolve('FileLockManager'),
-        nonExistentDir,
-        container.resolve('FileOperationsService'),
+      container.replace('AgentManager', () => new AgentManager({
+        portfolioManager: container.resolve('PortfolioManager'),
+        fileLockManager: container.resolve('FileLockManager'),
+        baseDir: nonExistentDir,
+        fileOperationsService: container.resolve('FileOperationsService'),
         validationRegistry,
         serializationService,
-        metadataService
-      ));
+        metadataService,
+        eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(),
+      }));
       const manager = container.resolve<AgentManager>('AgentManager');
       
       // list() should return empty array
       const agents = await manager.list();
       expect(agents).toEqual([]);
       
-      // Should log debug message
-      expect(logger.debug).toHaveBeenCalledWith(
-        'Agents directory does not exist yet, returning empty array'
-      );
+      expect(await manager.listReport()).toMatchObject({ items: [], complete: true });
     });
 
-    it('should handle EACCES permission errors gracefully', async () => {
+    it('refuses an inaccessible existing agents directory', async () => {
       // Mock PortfolioManager to throw EACCES for listElements
       mockPortfolioManager.listElements.mockRejectedValueOnce(
         Object.assign(new Error('Permission denied'), { code: 'EACCES' })
@@ -134,20 +135,22 @@ describe('Empty Directory Handling', () => {
         new TriggerValidationService(),
         metadataService
       );
-      container.register('AgentManager', () => new AgentManager(
-        container.resolve('PortfolioManager'),
-        container.resolve('FileLockManager'),
-        testDir,
-        container.resolve('FileOperationsService'),
+      container.replace('AgentManager', () => new AgentManager({
+        portfolioManager: container.resolve('PortfolioManager'),
+        fileLockManager: container.resolve('FileLockManager'),
+        baseDir: testDir,
+        fileOperationsService: container.resolve('FileOperationsService'),
         validationRegistry,
         serializationService,
-        metadataService
-      ));
+        metadataService,
+        eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(),
+      }));
       const manager = container.resolve<AgentManager>('AgentManager');
-
-      const agents = await manager.list();
-      expect(agents).toEqual([]);
-      expect(logger.error).toHaveBeenCalled();
+      jest.spyOn(manager['storageLayer'], 'readCollection').mockRejectedValue(
+        Object.assign(new Error('Permission denied'), { code: 'EACCES' }));
+      await expect(manager.list()).rejects.toThrow('EACCES');
+      expect(await manager.listReport()).toMatchObject({ complete: false });
     });
   });
 
@@ -178,15 +181,17 @@ describe('Empty Directory Handling', () => {
         new TriggerValidationService(),
         metadataService
       );
-      container.register('AgentManager', () => new AgentManager(
-        container.resolve('PortfolioManager'),
-        container.resolve('FileLockManager'),
-        testDir,
-        container.resolve('FileOperationsService'),
+      container.replace('AgentManager', () => new AgentManager({
+        portfolioManager: container.resolve('PortfolioManager'),
+        fileLockManager: container.resolve('FileLockManager'),
+        baseDir: testDir,
+        fileOperationsService: container.resolve('FileOperationsService'),
         validationRegistry,
         serializationService,
-        metadataService
-      ));
+        metadataService,
+        eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(),
+      }));
       const agentManager = container.resolve<AgentManager>('AgentManager');
       const templateManager = container.resolve<TemplateManager>('TemplateManager');
       

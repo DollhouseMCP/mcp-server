@@ -14,13 +14,15 @@
  * ```
  */
 
+import { ActivationMetricsTracker } from '../../src/metrics/ActivationMetricsTracker.js';
+import type { IStorageLayerFactory } from '../../src/storage/IStorageLayerFactory.js';
 // This file intentionally uses the `?? new Service()` pattern for test factories.
 // Test helpers need to create default instances when no override is provided.
 // This is the correct pattern for test builders, not production DI code.
 
 import { jest } from '@jest/globals';
-import * as os from 'os';
-import * as path from 'path';
+import * as os from 'node:os';
+import * as path from 'node:path';
 
 // Real service imports for integration test factories
 import { FileLockManager } from '../../src/security/fileLockManager.js';
@@ -38,11 +40,13 @@ import { MemoryManager } from '../../src/elements/memories/MemoryManager.js';
 import { EnsembleManager } from '../../src/elements/ensembles/EnsembleManager.js';
 import { PersonaManager } from '../../src/persona/PersonaManager.js';
 import { FileWatchService } from '../../src/services/FileWatchService.js';
+import { createTestStorageFactory } from './createTestStorageFactory.js';
 import { TokenManager } from '../../src/security/tokenManager.js';
 import { PortfolioRepoManager } from '../../src/portfolio/PortfolioRepoManager.js';
 import type { IndicatorConfig } from '../../src/config/indicator-config.js';
 import type { PersonaImporter } from '../../src/persona/export-import/PersonaImporter.js';
 import type { StateChangeNotifier } from '../../src/services/StateChangeNotifier.js';
+import { ElementEventDispatcher } from '../../src/events/ElementEventDispatcher.js';
 
 /**
  * Create a real MetadataService for tests.
@@ -68,7 +72,6 @@ export function createMockPersonaManager(overrides: Partial<any> = {}) {
     reload: jest.fn().mockResolvedValue(undefined),
     // v2: Use unified create() instead of createNewPersona
     create: jest.fn().mockResolvedValue({ metadata: { name: 'test-persona' } }),
-    editExistingPersona: jest.fn().mockResolvedValue(undefined),
     exportElement: jest.fn().mockResolvedValue(undefined),
     importPersona: jest.fn().mockResolvedValue(undefined),
     validatePersona: jest.fn().mockResolvedValue({ isValid: true, errors: [], warnings: [] }),
@@ -163,6 +166,7 @@ export function createMockFileOperationsService(overrides: Partial<any> = {}) {
   return {
     readFile: jest.fn().mockResolvedValue(''),
     readElementFile: jest.fn().mockResolvedValue(''),
+    auditElementRead: jest.fn(),
     writeFile: jest.fn().mockResolvedValue(undefined),
     deleteFile: jest.fn().mockResolvedValue(undefined),
     createDirectory: jest.fn().mockResolvedValue(undefined),
@@ -170,6 +174,7 @@ export function createMockFileOperationsService(overrides: Partial<any> = {}) {
     listDirectoryWithTypes: jest.fn().mockResolvedValue([]),
     renameFile: jest.fn().mockResolvedValue(undefined),
     exists: jest.fn().mockResolvedValue(false),
+    directoryExists: jest.fn().mockResolvedValue(false),
     stat: jest.fn().mockResolvedValue({} as any),
     resolvePath: jest.fn().mockReturnValue(''),
     validatePath: jest.fn().mockReturnValue(true),
@@ -461,6 +466,8 @@ export function createHandlerMocks() {
  * Common dependencies shared across all managers
  */
 export interface CommonManagerDependencies {
+  activationMetricsTracker?: ActivationMetricsTracker;
+  storageLayerFactory?: IStorageLayerFactory;
   portfolioManager?: PortfolioManager;
   fileLockManager?: FileLockManager;
   fileOperationsService?: FileOperationsService;
@@ -509,15 +516,18 @@ export function createRealSkillManager(
     metadataService
   );
 
-  return new SkillManager(
+  return new SkillManager({
+    activationMetricsTracker: overrides?.activationMetricsTracker ?? new ActivationMetricsTracker(() => 'local-user'),
     portfolioManager,
     fileLockManager,
-    fileOperations,
+    fileOperationsService: fileOperations,
     validationRegistry,
     serializationService,
     metadataService,
-    fileWatchService
-  );
+    eventDispatcher: new ElementEventDispatcher(),
+    fileWatchService,
+    storageLayerFactory: overrides?.storageLayerFactory ?? createTestStorageFactory(fileOperations),
+  });
 }
 
 /**
@@ -544,15 +554,17 @@ export function createRealTemplateManager(
     metadataService
   );
 
-  return new TemplateManager(
+  return new TemplateManager({
     portfolioManager,
     fileLockManager,
-    fileOperations,
+    fileOperationsService: fileOperations,
     validationRegistry,
     serializationService,
     metadataService,
-    fileWatchService
-  );
+    eventDispatcher: new ElementEventDispatcher(),
+    fileWatchService,
+    storageLayerFactory: overrides?.storageLayerFactory ?? createTestStorageFactory(fileOperations),
+  });
 }
 
 /**
@@ -579,15 +591,17 @@ export function createRealMemoryManager(
     metadataService
   );
 
-  return new MemoryManager(
+  return new MemoryManager({
     portfolioManager,
     fileLockManager,
-    fileOperations,
+    fileOperationsService: fileOperations,
     validationRegistry,
     serializationService,
     metadataService,
-    fileWatchService
-  );
+    eventDispatcher: new ElementEventDispatcher(),
+    fileWatchService,
+    storageLayerFactory: overrides?.storageLayerFactory ?? createTestStorageFactory(fileOperations),
+  });
 }
 
 /**
@@ -614,15 +628,18 @@ export function createRealEnsembleManager(
     metadataService
   );
 
-  return new EnsembleManager(
+  return new EnsembleManager({
+    activationMetricsTracker: overrides?.activationMetricsTracker ?? new ActivationMetricsTracker(() => 'local-user'),
     portfolioManager,
     fileLockManager,
-    fileOperations,
+    fileOperationsService: fileOperations,
     validationRegistry,
     serializationService,
     metadataService,
-    fileWatchService
-  );
+    eventDispatcher: new ElementEventDispatcher(),
+    fileWatchService,
+    storageLayerFactory: overrides?.storageLayerFactory ?? createTestStorageFactory(fileOperations),
+  });
 }
 
 /**
@@ -662,16 +679,18 @@ export function createRealAgentManager(
   // Use portfolioDir as baseDir if not specified
   const agentBaseDir = baseDir ?? portfolioDir;
 
-  return new AgentManager(
+  return new AgentManager({
     portfolioManager,
     fileLockManager,
-    agentBaseDir,
-    fileOperations,
+    baseDir: agentBaseDir,
+    fileOperationsService: fileOperations,
     validationRegistry,
     serializationService,
     metadataService,
-    fileWatchService
-  );
+    eventDispatcher: new ElementEventDispatcher(),
+    fileWatchService,
+    storageLayerFactory: overrides?.storageLayerFactory ?? createTestStorageFactory(fileOperations),
+  });
 }
 
 /**
@@ -721,17 +740,21 @@ export function createRealPersonaManager(
     bracketStyle: 'square'
   };
 
-  return new PersonaManager(
+  return new PersonaManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
     portfolioManager,
     indicatorConfig,
     fileLockManager,
-    fileOperations,
+    fileOperationsService: fileOperations,
     validationRegistry,
+    serializationService: new SerializationService(),
     metadataService,
-    overrides?.personaImporter,
-    overrides?.notifier,
-    { fileWatchService } // baseOptions
-  );
+    eventDispatcher: new ElementEventDispatcher(),
+    fileWatchService,
+    personaImporter: overrides?.personaImporter,
+    notifier: overrides?.notifier,
+    storageLayerFactory: overrides?.storageLayerFactory ?? createTestStorageFactory(fileOperations),
+  });
 }
 
 /**
@@ -741,7 +764,7 @@ export function createRealPersonaManager(
  * @param portfolioDir - Root directory for the portfolio
  * @returns Object containing all real managers and shared dependencies
  */
-export function createRealManagerSuite(portfolioDir: string, options?: { enableFileWatcher?: boolean }) {
+export function createRealManagerSuite(portfolioDir: string, options?: { enableFileWatcher?: boolean; storageLayerFactory?: IStorageLayerFactory }) {
   // Create shared dependencies
   const fileLockManager = new FileLockManager();
   const fileOperationsService = new FileOperationsService(fileLockManager);
@@ -757,6 +780,7 @@ export function createRealManagerSuite(portfolioDir: string, options?: { enableF
   );
 
   const sharedDeps: CommonManagerDependencies = {
+    storageLayerFactory: options?.storageLayerFactory,
     fileLockManager,
     fileOperationsService,
     portfolioManager,

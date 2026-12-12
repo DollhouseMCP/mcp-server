@@ -19,13 +19,13 @@ import { sanitizeInput } from '../../security/InputValidator.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { logger } from '../../utils/logger.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
+import { SECURITY_LIMITS } from '../../security/constants.js';
 
 /**
  * Validation constants shared across element types
  */
 export const VALIDATION_CONSTANTS = {
   MAX_NAME_LENGTH: 100,
-  MAX_DESCRIPTION_LENGTH: 500,
   MAX_CATEGORY_LENGTH: 50,
   MAX_TAG_LENGTH: 50,
   MAX_AUTHOR_LENGTH: 100,
@@ -76,12 +76,12 @@ export class ElementValidation {
    * Validate and sanitize a description field
    *
    * @param description - Raw description value
-   * @param maxLength - Maximum length (default: 500)
+   * @param maxLength - Maximum length (default: frontmatter-aware description limit)
    * @returns Sanitized description or undefined
    */
   static validateDescription(
     description: any,
-    maxLength: number = VALIDATION_CONSTANTS.MAX_DESCRIPTION_LENGTH
+    maxLength: number = SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH
   ): string | undefined {
     if (!description) {
       return undefined;
@@ -133,7 +133,7 @@ export class ElementValidation {
     return tags
       .filter(tag => tag !== null && tag !== undefined && tag !== '') // Filter out null/undefined/empty BEFORE converting
       .map(tag => sanitizeInput(String(tag), VALIDATION_CONSTANTS.MAX_TAG_LENGTH))
-      .filter((tag): tag is string => tag !== null && tag.length > 0);
+      .filter(tag => tag.length > 0);
   }
 
   /**
@@ -296,13 +296,13 @@ export class ElementValidation {
   ): number {
     // Reject null/undefined explicitly
     if (value === null || value === undefined) {
-      throw new Error(`Invalid number: ${value}`);
+      throw new TypeError(`Invalid number: ${value}`);
     }
 
     const num = Number(value);
 
-    if (isNaN(num)) {
-      throw new Error(`Invalid number: ${value}`);
+    if (Number.isNaN(num)) {
+      throw new TypeError(`Invalid number: ${value}`);
     }
 
     if (num < min || num > max) {

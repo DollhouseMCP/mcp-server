@@ -63,6 +63,12 @@ describe('evaluatePermission', () => {
         });
     });
 
+    it.each(['allow', 'deny', 'ask'] as const)('formats Antigravity %s without changing its decision', decision => {
+      expect(formatPermissionResponse(decision, 'antigravity', input, 'fixture'))
+        .toEqual({ decision, reason: 'fixture' });
+      expect(formatPermissionResponse(decision, 'antigravity', input)).toEqual({ decision });
+    });
+
     it('should format gemini response (maps ask to deny)', () => {
       expect(formatPermissionResponse('ask', 'gemini', input, 'Needs approval'))
         .toEqual({ decision: 'deny', reason: 'Needs approval' });
@@ -121,8 +127,10 @@ describe('evaluatePermission', () => {
   });
 
   describe('evaluatePermission pipeline', () => {
-    it('should deny when rate limited', async () => {
+    it('should report an outage without evaluating policy when rate limited', async () => {
+      const classifyTool = jest.fn<EvaluatePermissionDeps['classifyTool']>();
       const deps = createMockDeps({
+        classifyTool,
         permissionPromptLimiter: {
           checkLimit: () => ({ allowed: false, remainingTokens: 0, resetTime: new Date(), retryAfterMs: 1000 }),
           consumeToken: jest.fn(),
@@ -135,12 +143,11 @@ describe('evaluatePermission', () => {
       );
 
       expect(result).toEqual({
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'deny',
-          permissionDecisionReason: 'Rate limit exceeded',
-        },
+        status: 'outage',
+        code: 'rate_limited',
+        reason: 'Permission evaluation is rate-limited.',
       });
+      expect(classifyTool).not.toHaveBeenCalled();
     });
 
     it('should allow when static classification allows', async () => {
@@ -357,7 +364,8 @@ describe('evaluatePermission', () => {
       expect(SUPPORTED_PLATFORMS).toContain('windsurf');
       expect(SUPPORTED_PLATFORMS).toContain('codex');
       expect(SUPPORTED_PLATFORMS).toContain('vscode');
-      expect(SUPPORTED_PLATFORMS.length).toBe(6);
+      expect(SUPPORTED_PLATFORMS).toContain('antigravity');
+      expect(SUPPORTED_PLATFORMS).toHaveLength(7);
     });
 
     it('should default to claude_code format for unknown platform', () => {

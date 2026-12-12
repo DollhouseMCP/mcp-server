@@ -240,6 +240,7 @@ describe('permissionHooks', () => {
 
       const markerRaw = await readFile(getPermissionHookMarkerPath(tempHome, 'claude-code'), 'utf-8');
       expect(JSON.parse(markerRaw)).toEqual({
+        credentialProfileVersion: 1,
         host: 'claude-code',
         scriptPath: getPermissionHookScriptPath(tempHome),
         settingsPath: join(tempHome, '.claude', 'settings.json'),
@@ -340,11 +341,16 @@ describe('permissionHooks', () => {
       });
     });
 
-    it('installs Cursor hook settings and writes a host-specific marker', async () => {
+    it('installs the Agents Window hook and preserves legacy Cursor settings when using the Grok alias', async () => {
       const sourceScript = join(tempHome, 'pretooluse-dollhouse.sh');
       await writeFile(sourceScript, '#!/bin/bash\necho ok\n', 'utf-8');
+      const legacyHooks = [{ command: 'bash /path/to/legacy-hook.sh' }];
+      await mkdir(join(tempHome, '.cursor'));
+      await writeFile(getCursorHookSettingsPath(tempHome), JSON.stringify({
+        version: 1, hooks: { beforeShellExecution: legacyHooks },
+      }));
 
-      const result = await installPermissionHook('cursor', {
+      const result = await installPermissionHook('grok-build', {
         homeDir: tempHome,
         sourceScriptPath: sourceScript,
         now: new Date('2026-04-14T12:20:00.000Z'),
@@ -362,6 +368,7 @@ describe('permissionHooks', () => {
       expect(settings).toEqual({
         version: 1,
         hooks: {
+          beforeShellExecution: legacyHooks,
           preToolUse: [
             {
               type: 'command',
@@ -425,6 +432,7 @@ describe('permissionHooks', () => {
         host: 'windsurf',
         scriptPath: join(tempHome, '.dollhouse', 'hooks', 'pretooluse-windsurf.sh'),
         settingsPath: getWindsurfHookSettingsPath(tempHome),
+        additionalPaths: [join(tempHome, '.windsurf', 'hooks.json'), join(tempHome, '.devin', 'hooks.json')],
       });
     });
 

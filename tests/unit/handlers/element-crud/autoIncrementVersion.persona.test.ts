@@ -5,6 +5,7 @@
  * where the bug was originally discovered (TypeScript-Pro going 1.0 -> 1.2)
  */
 
+import { ActivationMetricsTracker } from '../../../../src/metrics/ActivationMetricsTracker.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { editElement } from '../../../../src/handlers/element-crud/editElement.js';
 import { ElementCrudContext } from '../../../../src/handlers/element-crud/types.js';
@@ -23,6 +24,9 @@ import fs from 'fs/promises';
 import os from 'os';
 import { createTestMetadataService } from '../../../helpers/di-mocks.js';
 import type { MetadataService } from '../../../../src/services/MetadataService.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
+import { SerializationService } from '../../../../src/services/SerializationService.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
 
 // Mock dependencies
 jest.mock('../../../../src/security/fileLockManager.js');
@@ -79,14 +83,18 @@ describe('autoIncrementVersion for PersonaManager', () => {
     );
 
     // Initialize PersonaManager
-    personaManager = new PersonaManager(
+    personaManager = new PersonaManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
       portfolioManager,
-      DEFAULT_INDICATOR_CONFIG,
+      indicatorConfig: DEFAULT_INDICATOR_CONFIG,
       fileLockManager,
       fileOperationsService,
       validationRegistry,
-      metadataService
-    );
+      serializationService: new SerializationService(),
+      metadataService,
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(),
+    });
 
     // Create mock context
     context = {
@@ -94,6 +102,11 @@ describe('autoIncrementVersion for PersonaManager', () => {
       ensureInitialized: async () => {},
       getPersonaIndicator: () => '🎭'
     } as any;
+    context.getManagerForType = (type: string) => ({
+      [ElementType.PERSONA]: context.personaManager, [ElementType.SKILL]: context.skillManager,
+      [ElementType.TEMPLATE]: context.templateManager, [ElementType.AGENT]: context.agentManager,
+      [ElementType.MEMORY]: context.memoryManager, [ElementType.ENSEMBLE]: context.ensembleManager,
+    } as Record<string, unknown>)[type];
   });
 
   afterEach(async () => {

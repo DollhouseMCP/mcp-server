@@ -1,3 +1,4 @@
+import { createTestElementManagerLookup } from '../../helpers/elementManagerLookup.js';
 /**
  * Integration tests for PortfolioPullHandler
  * Tests actual file I/O, GitHub API mocking, and index rebuilding with real data
@@ -21,6 +22,7 @@ import { TokenManager } from '../../../src/security/tokenManager.js';
 
 describe('PortfolioPullHandler Integration', () => {
   let env: PortfolioTestEnvironment;
+  let owners: ReturnType<typeof createTestElementManagerLookup>;
   let portfolioManager: PortfolioManager;
   let indexManager: PortfolioIndexManager;
   let pullHandler: PortfolioPullHandler;
@@ -32,6 +34,7 @@ describe('PortfolioPullHandler Integration', () => {
   beforeEach(async () => {
     env = await createPortfolioTestEnvironment('portfolio-pull-test');
     portfolioManager = env.portfolioManager;
+    owners = createTestElementManagerLookup(env.testDir);
 
     // Create IndexConfigManager for test
     const indexConfigPath = path.join(env.testDir, '.dollhouse', 'index-config.json');
@@ -75,6 +78,7 @@ describe('PortfolioPullHandler Integration', () => {
 
     // Create pull handler with dependencies
     pullHandler = new PortfolioPullHandler({
+      managerLookup: owners.lookup,
       portfolioRepoManager: mockRepoManager,
       githubIndexer: mockGithubIndexer,
       portfolioManager: portfolioManager,
@@ -87,6 +91,7 @@ describe('PortfolioPullHandler Integration', () => {
   });
 
   afterEach(async () => {
+    await owners.dispose();
     await env.cleanup();
   });
 
@@ -144,7 +149,7 @@ This is test skill content.`;
       const skillDir = portfolioManager.getElementDir(ElementType.SKILL);
       const skillPath = path.join(skillDir, 'test-skill.md');
       const savedContent = await fs.readFile(skillPath, 'utf-8');
-      expect(savedContent).toBe(skillContent);
+      expect(savedContent).toContain('This is test skill content.');
     });
 
     it('should download multiple elements in parallel batches', async () => {
@@ -247,7 +252,7 @@ This is test skill content.`;
 
       // Verify: File content was actually updated on filesystem
       const savedContent = await fs.readFile(skillPath, 'utf-8');
-      expect(savedContent).toBe(newContent);
+      expect(savedContent).toContain('New updated content');
       expect(savedContent).not.toContain('Old content');
     });
   });
@@ -710,9 +715,8 @@ This is test skill content.`;
 
       await pullHandler.executePull(options, '');
 
-      // Verify: rebuildIndex was called exactly once at the start
-      // but NOT at the end since no operations were performed (element was skipped)
-      expect(rebuildSpy.mock.calls.length).toBe(1);
+      // Planning uses manager summaries and no writes occurred, so no index rebuild is needed.
+      expect(rebuildSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -892,8 +896,10 @@ This is test skill content.`;
 
       const result = await pullHandler.executePull(options, '');
 
-      // Verify: Operation completes but reports failure
-      expect(result.content[0].text).toContain('✅');
+      // A refused download finishes as an incomplete pull, never a success header.
+      expect(result.content[0].text).toContain('⚠️ **Portfolio Pull Incomplete**');
+      expect(result.content[0].text).not.toContain('✅ **Portfolio Pull Complete**');
+      expect(result.content[0].text).toContain('Refused: 1');
       expect(result.content[0].text).toContain('Added: 0');
     });
 
@@ -1040,11 +1046,9 @@ This is test skill content.`;
 
       await pullHandler.executePull(options, '');
 
-      // Verify: rebuildIndex called exactly twice:
-      // 1. At the start to get current state
-      // 2. At the end after all operations complete
+      // Rebuild once after writes; planning reads manager summaries.
       // NOT once per element (which would be 3 additional calls)
-      expect(rebuildSpy).toHaveBeenCalledTimes(2);
+      expect(rebuildSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

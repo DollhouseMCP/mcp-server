@@ -5,27 +5,16 @@
  * Ensembles coordinate multiple elements and require all managers for activation.
  */
 
+import { ActivationLookupError } from './ActivationLookupError.js';
 import { EnsembleManager } from '../../elements/ensembles/EnsembleManager.js';
-import { SkillManager } from '../../elements/skills/index.js';
-import { TemplateManager } from '../../elements/templates/TemplateManager.js';
-import { AgentManager } from '../../elements/agents/AgentManager.js';
-import { MemoryManager } from '../../elements/memories/MemoryManager.js';
-import { PersonaManager } from '../../persona/PersonaManager.js';
-import { PortfolioManager } from '../../portfolio/PortfolioManager.js';
 import { BaseActivationStrategy } from './BaseActivationStrategy.js';
 import { ElementActivationStrategy, MCPResponse } from './ElementActivationStrategy.js';
-import type { Ensemble } from '../../elements/ensembles/Ensemble.js';
-import type { ElementManagers, EnsembleElement } from '../../elements/ensembles/types.js';
+import type { ElementManagerLookup } from '../../elements/ElementManagerLookup.js';
 
 export class EnsembleActivationStrategy extends BaseActivationStrategy implements ElementActivationStrategy {
   constructor(
     private readonly ensembleManager: EnsembleManager,
-    private readonly portfolioManager: PortfolioManager,
-    private readonly skillManager: SkillManager,
-    private readonly templateManager: TemplateManager,
-    private readonly agentManager: AgentManager,
-    private readonly memoryManager: MemoryManager,
-    private readonly personaManager: PersonaManager
+    private readonly managerLookup: ElementManagerLookup
   ) {
     super();
   }
@@ -36,17 +25,18 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
    */
   async activate(name: string): Promise<MCPResponse> {
     // Activate via manager (which handles name tracking)
-    const activationResult = await this.ensembleManager.activateEnsemble(name);
-
-    if (!activationResult.success) {
-      return this.createNotFoundResponse(name, 'Ensemble');
-    }
-
-    const ensemble = activationResult.ensemble!;
-
-    // Activate the ensemble with all managers (orchestration)
+    const activationResult = await this.ensembleManager.activateEnsemble(name, this.getManagers());
     try {
-      const result = await ensemble.activateEnsemble(this.portfolioManager, this.getManagers());
+      if (activationResult.orchestrationError) throw activationResult.orchestrationError;
+
+      if (!activationResult.success) {
+        return this.createErrorResponse(activationResult.ensemble
+          ? `❌ ${activationResult.message}` : `❌ Ensemble '${name}' not found`);
+      }
+
+      const ensemble = activationResult.ensemble!;
+
+      const result = activationResult.activation!;
 
       const statusEmoji = result.success ? '✅' : '⚠️';
       const details = [
@@ -85,17 +75,23 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
         details.push(gatekeeperWarning);
       }
 
+      if (activationResult.notices?.length) details.push('', ...activationResult.notices);
+
       return {
         content: [{
           type: "text",
           text: details.join('\n')
-        }]
+        }],
+        // The ensemble is active even when individual members fail.
+        activationTarget: ensemble,
+        activationRecord: { name, filename: undefined, identity: undefined },
       };
     } catch (activationError) {
       return {
         content: [{
           type: "text",
-          text: `❌ Failed to activate ensemble: ${activationError instanceof Error ? activationError.message : 'Unknown error'}`
+          text: [`❌ Failed to activate ensemble: ${activationError instanceof Error ? activationError.message : 'Unknown error'}`,
+            ...activationResult.notices ?? []].join('\n')
         }]
       };
     }
@@ -110,66 +106,21 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
    */
   async deactivate(name: string): Promise<MCPResponse> {
     // Deactivate via manager (which handles name tracking)
-    const deactivationResult = await this.ensembleManager.deactivateEnsemble(name);
+    const deactivationResult = await this.ensembleManager.deactivateEnsemble(name, this.getManagers());
 
+    if (deactivationResult.incomplete) {
+      return this.createErrorResponse(`⚠️ ${deactivationResult.message}`);
+    }
     if (!deactivationResult.success) {
+      if (deactivationResult.lookupFailed) throw new ActivationLookupError(deactivationResult.message);
       this.throwNotFoundError(name, 'Ensemble');
     }
 
-    if (deactivationResult.ensemble) {
-      await this.deactivateMembers(deactivationResult.ensemble);
-    }
-
-    return this.createSuccessResponse(`✅ Ensemble '${name}' deactivated`);
+    return this.createSuccessResponse(deactivationResult.ensemble ? `✅ ${deactivationResult.message}` : deactivationResult.message);
   }
 
-  private getManagers(): ElementManagers {
-    return {
-      skillManager: this.skillManager,
-      templateManager: this.templateManager,
-      agentManager: this.agentManager,
-      memoryManager: this.memoryManager,
-      personaManager: this.personaManager,
-      ensembleManager: this.ensembleManager
-    };
-  }
-
-  private async deactivateMembers(ensemble: Ensemble): Promise<void> {
-    const deactivationPromises = (ensemble.metadata.elements || []).map((element) =>
-      this.deactivateMember(element)
-    );
-    await Promise.all(deactivationPromises);
-  }
-
-  private async deactivateMember(element: EnsembleElement): Promise<void> {
-    const normalizedType = element.element_type.toLowerCase();
-
-    switch (normalizedType) {
-      case 'skill':
-      case 'skills':
-        await this.skillManager.deactivateSkill(element.element_name);
-        return;
-      case 'persona':
-      case 'personas':
-        await Promise.resolve(this.personaManager.deactivatePersona(element.element_name));
-        return;
-      case 'agent':
-      case 'agents':
-        await this.agentManager.deactivateAgent(element.element_name);
-        return;
-      case 'memory':
-      case 'memories':
-        await this.memoryManager.deactivateMemory(element.element_name);
-        return;
-      case 'ensemble':
-      case 'ensembles':
-        await this.ensembleManager.deactivateEnsemble(element.element_name);
-        return;
-      case 'template':
-      case 'templates':
-      default:
-        return;
-    }
+  private getManagers(): ElementManagerLookup {
+    return this.managerLookup;
   }
 
   /**
@@ -177,7 +128,7 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
    * NOTE: This was missing in the original implementation - adding basic version
    */
   async getActiveElements(): Promise<MCPResponse> {
-    const activeEnsembles = await this.ensembleManager.getActiveEnsembles();
+    return this.renderCollectionReport(await this.ensembleManager.getActiveReferenceReport({ freshness: 'advisory' }), activeEnsembles => {
 
     if (activeEnsembles.length === 0) {
       return {
@@ -199,6 +150,7 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
         text: `Active ensembles:\n${ensembleList}`
       }]
     };
+    });
   }
 
   /**
@@ -206,12 +158,11 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
    * Extracted from ElementCRUDHandler.ts lines 807-846
    */
   async getElementDetails(name: string): Promise<MCPResponse> {
-    // Use flexible finding to support both display name and filename
-    const allEnsembles = await this.ensembleManager.list();
-    const ensemble = await this.findElementFlexibly(name, allEnsembles);
+    const ensemble = await this.ensembleManager.findByName(name);
     if (!ensemble) {
       this.throwNotFoundError(name, 'Ensemble');
     }
+    await this.ensembleManager.projectForDisplay(ensemble);
 
     const elementsList = ensemble.metadata.elements?.map((elem: any) =>
       `- ${elem.element_name} (${elem.element_type}) - ${elem.role}, priority: ${elem.priority}, activation: ${elem.activation}`

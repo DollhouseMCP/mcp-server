@@ -75,6 +75,7 @@ describe('PortfolioHandler', () => {
       checkPortfolioExists: jest.fn(),
       getRepositoryName: jest.fn().mockReturnValue('dollhouse-portfolio'),
       createPortfolio: jest.fn(),
+      ensurePortfolio: jest.fn(),
       setToken: jest.fn(),
       saveElement: jest.fn()
     };
@@ -118,6 +119,21 @@ describe('PortfolioHandler', () => {
 
   afterEach(async () => {
     await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('refuses an unreadable sync count without recording an empty type', async () => {
+    const failure = new Error('Collection unavailable');
+    const progress = { elementCounts: {}, totalElements: 0 };
+    const host = { getElementsList: async () => { throw failure; }, assertMemoryOperation: () => {} };
+    await expect(PortfolioHandler.prototype['countSyncType'].call(host as any, progress as any, 'skills')).rejects.toBe(failure);
+    expect(progress.elementCounts).not.toHaveProperty('skills');
+  });
+
+  it('refuses to report zero elements when directory enumeration fails', async () => {
+    fileOperationsService.exists.mockResolvedValue(true);
+    fileOperationsService.listDirectory.mockRejectedValue(Object.assign(new Error('denied'), { code: 'EACCES' }));
+    await expect((handler as any).countElementsInDir(path.join(tempDir, 'skills')))
+      .rejects.toMatchObject({ name: 'ElementUnreadableError' });
   });
 
   describe('portfolioStatus', () => {
@@ -165,13 +181,26 @@ describe('PortfolioHandler', () => {
 
     it('returns success when portfolio created', async () => {
       authManager.getAuthStatus.mockResolvedValue({ isAuthenticated: true, username: 'tester' });
-      mockRepoManagerInstance.checkPortfolioExists.mockResolvedValue(false);
-      mockRepoManagerInstance.createPortfolio.mockResolvedValue(undefined);
+      const url = 'https://github.com/tester/dollhouse-portfolio';
+      mockRepoManagerInstance.ensurePortfolio.mockResolvedValue({ url, created: true });
 
       const result = await handler.initPortfolio({});
 
-      expect(mockRepoManagerInstance.createPortfolio).toHaveBeenCalledWith('tester', true);
+      expect(mockRepoManagerInstance.ensurePortfolio).toHaveBeenCalledWith('tester', true, {});
       expect(result.content[0].text).toContain('Portfolio Created Successfully');
+      expect(result.content[0].text).toContain(url);
+    });
+
+    it('forwards all creation options and reports the selected existing repository', async () => {
+      authManager.getAuthStatus.mockResolvedValue({ isAuthenticated: true, username: 'tester' });
+      const url = 'https://github.com/tester/private-portfolio';
+      mockRepoManagerInstance.ensurePortfolio.mockResolvedValue({ url, created: false });
+      const options = { repositoryName: 'private-portfolio', private: true, description: 'My notes' };
+
+      const result = await handler.initPortfolio(options);
+
+      expect(mockRepoManagerInstance.ensurePortfolio).toHaveBeenCalledWith('tester', true, options);
+      expect(result.content[0].text).toContain(`Portfolio already exists at ${url}`);
     });
   });
 
@@ -191,4 +220,20 @@ describe('PortfolioHandler', () => {
       expect(text).toContain('Repository name: custom-portfolio');
     });
   });
+
+  describe('searchPortfolio report notice', () => {
+    it('adds the listing notice only when the report is incomplete', async () => {
+      const report = { items: [], failures: [] as any[], complete: true };
+      portfolioIndexManager.searchReport = jest.fn(async () => report);
+      const complete = await handler.searchPortfolio({ query: 'anything' });
+      expect(complete.content).toHaveLength(1);
+      expect(complete.content.every(block => block.text.length > 0)).toBe(true);
+      report.complete = false;
+      report.failures = [{ reference: 'broken.md', error: new Error('Element read failed') }];
+      const incomplete = await handler.searchPortfolio({ query: 'anything' });
+      expect(incomplete.content).toHaveLength(2);
+      expect(incomplete.content[1].text).toContain('Listing incomplete');
+    });
+  });
+
 });

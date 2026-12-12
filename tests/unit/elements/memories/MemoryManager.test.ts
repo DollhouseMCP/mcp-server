@@ -2,8 +2,13 @@
  * Unit tests for MemoryManager
  */
 
+import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
+import { ValidationError } from '../../../../src/security/errors.js';
+import { MEMORY_SECURITY_EVENTS } from '../../../../src/elements/memories/constants.js';
+import { jest } from '@jest/globals';
 import { MemoryManager } from '../../../../src/elements/memories/MemoryManager.js';
 import { Memory } from '../../../../src/elements/memories/Memory.js';
+import { MemorySaveHandler } from '../../../../src/handlers/mcp-aql/MemorySaveHandler.js';
 import { ElementType } from '../../../../src/portfolio/types.js';
 import { PortfolioManager } from '../../../../src/portfolio/PortfolioManager.js';
 import { FileLockManager } from '../../../../src/security/fileLockManager.js';
@@ -17,11 +22,14 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { createTestMetadataService } from '../../../helpers/di-mocks.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
 
 // Create a shared MetadataService instance for all tests
 const metadataService = createTestMetadataService();
 
 describe('MemoryManager', () => {
+  beforeEach(() => SecurityMonitor.clearAllEventsForTesting());
   let container: InstanceType<typeof DollhouseContainer>;
   let manager: InstanceType<typeof MemoryManager>;
   let testDir: string;
@@ -36,23 +44,25 @@ describe('MemoryManager', () => {
     container = new DollhouseContainer();
 
     // Register PortfolioManager, FileLockManager, FileOperationsService, and MemoryManager in DI container
-    container.register('FileLockManager', () => new FileLockManager());
-    container.register('FileOperationsService', () => new FileOperationsService(container.resolve('FileLockManager')));
-    container.register('PortfolioManager', () => new PortfolioManager(container.resolve('FileOperationsService'), { baseDir: testDir }));
-    container.register('SerializationService', () => new SerializationService());
-    container.register('ValidationRegistry', () => new ValidationRegistry(
+    container.replace('FileLockManager', () => new FileLockManager());
+    container.replace('FileOperationsService', () => new FileOperationsService(container.resolve('FileLockManager')));
+    container.replace('PortfolioManager', () => new PortfolioManager(container.resolve('FileOperationsService'), { baseDir: testDir }));
+    container.replace('SerializationService', () => new SerializationService());
+    container.replace('ValidationRegistry', () => new ValidationRegistry(
       new ValidationService(),
       new TriggerValidationService(),
       metadataService
     ));
-    container.register('MemoryManager', () => new MemoryManager(
-      container.resolve('PortfolioManager'),
-      container.resolve('FileLockManager'),
-      container.resolve('FileOperationsService'),
-      container.resolve('ValidationRegistry'),
-      container.resolve('SerializationService'),
-      metadataService
-    ));
+    container.replace('MemoryManager', () => new MemoryManager({
+      portfolioManager: container.resolve('PortfolioManager'),
+      fileLockManager: container.resolve('FileLockManager'),
+      fileOperationsService: container.resolve('FileOperationsService'),
+      validationRegistry: container.resolve('ValidationRegistry'),
+      serializationService: container.resolve('SerializationService'),
+      metadataService,
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(),
+    }));
 
     // Resolve instances from container
     manager = container.resolve('MemoryManager');
@@ -90,6 +100,74 @@ describe('MemoryManager', () => {
     manager.clearCache();
   });
 
+  it('returns a rejected promise instead of throwing for guarded findForUpdate', async () => {
+    const original = (manager as any).guardedUpdateAdapter;
+    (manager as any).guardedUpdateAdapter = {};
+    try {
+      let pending!: ReturnType<typeof manager.findForUpdate>;
+      expect(() => { pending = manager.findForUpdate('guarded-memory'); }).not.toThrow();
+      await expect(pending.catch(cause => cause.message)).resolves.toBe('Memory updates require the memory head contract');
+    } finally { (manager as any).guardedUpdateAdapter = original; }
+  });
+
+  it('propagates a denied system probe without trying later memory locations', async () => {
+    const denied = Object.assign(new Error('system access denied'), { code: 'EACCES' });
+    const fileOperations = container.resolve<FileOperationsService>('FileOperationsService');
+    const exists = jest.spyOn(fileOperations, 'exists').mockRejectedValue(denied);
+    const dates = jest.spyOn(manager as unknown as { getDateFolders(): Promise<string[]> }, 'getDateFolders');
+    try {
+      await expect(manager['resolveMemoryPath']('missing.yaml')).rejects.toBe(denied);
+      expect(exists).toHaveBeenCalledTimes(1);
+      expect(exists).toHaveBeenCalledWith(path.join(memoriesDir, 'system', 'missing.yaml'));
+      expect(dates).not.toHaveBeenCalled();
+    } finally {
+      exists.mockRestore();
+      dates.mockRestore();
+    }
+  });
+
+  it('audits the stored parse reason without reloading an unindexed memory', async () => {
+    await fs.writeFile(path.join(memoriesDir, 'parse-reason.yaml'), 'metadata: [unfinished');
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    const load = jest.spyOn(manager, 'load');
+    try {
+      expect(await manager.listReport()).toMatchObject({ items: [], complete: false });
+      expect(load).not.toHaveBeenCalled();
+      const failures = audit.mock.calls.filter(([event]) => event.type === MEMORY_SECURITY_EVENTS.MEMORY_LIST_ITEM_FAILED);
+      expect(failures).toHaveLength(1);
+      expect(failures[0][0].details).toContain('parse-reason.yaml');
+      // The list reports the same classified reason a direct load gives: a content rejection, not a storage failure.
+      expect(failures[0][0].details).toContain('Definition content could not be read or validated');
+      expect(failures[0][0].details).toMatch(/unexpected end|flow collection/);
+      expect(failures[0][0].details).not.toContain(memoriesDir);
+    } finally {
+      load.mockRestore();
+      audit.mockRestore();
+    }
+  });
+
+  it('emits a memory-list failure once for each caller sharing a path', async () => {
+    await fs.writeFile(path.join(memoriesDir, 'broken.yaml'), 'metadata: [unfinished');
+    let namespace = 'alice';
+    const scope = jest.spyOn(manager as any, 'getCacheNamespace').mockImplementation(() => namespace);
+    const failures = () => SecurityMonitor.getEventsByType(MEMORY_SECURITY_EVENTS.MEMORY_LIST_ITEM_FAILED);
+    try {
+      await manager.listReport();
+      // Per-user suppression prevents another event for this caller's repeated failure.
+      await manager.listReport();
+      expect(failures()).toHaveLength(1);
+      namespace = 'bob';
+      await manager.listReport();
+      await manager.listReport();
+      expect(failures()).toHaveLength(2);
+      namespace = 'alice';
+      await manager.listReport();
+      expect(failures()).toHaveLength(2);
+    } finally {
+      scope.mockRestore();
+    }
+  });
+
   describe('save and load', () => {
     it('should save and load a memory', async () => {
       const memory = new Memory({
@@ -114,6 +192,61 @@ describe('MemoryManager', () => {
       expect(contents).toContain('Second entry');
     });
     
+    it('should keep an explicit onFull policy across save and load (#2859)', async () => {
+      const cache = new Memory({ name: 'Cache Memory', onFull: 'evict_oldest' }, metadataService);
+      await cache.addEntry('Cached value');
+      await manager.save(cache, 'cache-memory.yaml');
+
+      const loaded = await manager.load('cache-memory.yaml');
+
+      expect(loaded.getOnFullPolicy()).toBe('evict_oldest');
+      expect(loaded.metadata.onFull).toBe('evict_oldest');
+    });
+
+    it('should default a reloaded permanent memory to onFull error (#2859)', async () => {
+      const log = new Memory({ name: 'Permanent Memory' }, metadataService);
+      await log.addEntry('Logged value');
+      await manager.save(log, 'permanent-memory.yaml');
+
+      const loaded = await manager.load('permanent-memory.yaml');
+
+      expect(loaded.getOnFullPolicy()).toBe('error');
+    });
+
+    it('fails closed for invalid policies at create, import, and legacy load boundaries', async () => {
+      const created = await manager.create({
+        name: 'Invalid Create Policy', description: 'Create-boundary policy test',
+        retentionDays: 30, maxEntries: 1, onFull: 'errorr' as never,
+      });
+      expect(created.metadata.onFull).toBe('error');
+      const kept = await created.addEntry('Kept');
+      await expect(created.addEntry('Blocked')).rejects.toThrow('is full');
+      expect(created.getEntries().has(kept.id)).toBe(true);
+
+      const createdAlias = await manager.create({
+        name: 'Invalid Create Alias', description: 'Create alias policy test',
+        retentionDays: 30, maxEntries: 1, on_full: 'errorr',
+      } as never);
+      expect(createdAlias.metadata.onFull).toBe('error');
+
+      const imported = await manager.importElement(JSON.stringify({
+        metadata: { name: 'Invalid Import Alias', retentionDays: 30, maxEntries: 1, on_full: 123 },
+        entries: [{ id: 'imported-entry', content: 'Imported kept', timestamp: new Date().toISOString() }],
+      }), 'json');
+      expect(imported.metadata.onFull).toBe('error');
+      await expect(imported.addEntry('Blocked')).rejects.toThrow('is full');
+      expect(imported.getEntries().has('imported-entry')).toBe(true);
+
+      const relativePath = '2026-09-28/invalid-legacy-policy.yaml';
+      const fullPath = path.join(memoriesDir, relativePath);
+      await fs.mkdir(path.dirname(fullPath), { recursive: true });
+      await fs.writeFile(fullPath, `metadata:\n  name: Invalid Legacy Policy\n  retentionDays: 30\n  maxEntries: 1\n  onFull: null\n  on_full: evict_oldest\nentries:\n  - id: legacy-entry\n    content: Legacy kept\n    timestamp: ${new Date().toISOString()}\n`);
+      const loaded = await manager.load(relativePath);
+      expect(loaded.metadata.onFull).toBe('error');
+      await expect(loaded.addEntry('Blocked')).rejects.toThrow('is full');
+      expect(loaded.getEntries().has('legacy-entry')).toBe(true);
+    });
+
     it('should handle file not found', async () => {
       await expect(manager.load('non-existent.yaml')).rejects.toThrow();
     });
@@ -188,7 +321,7 @@ describe('MemoryManager', () => {
       // Simulates addEntry debounce path: manager.save(memory) without explicit filePath
       await manager.save(loaded);
 
-      expect(loaded.getFilePath()).toBe(existingRelativePath);
+      expect(loaded.getFilePath().replaceAll('\\', '/')).toBe(existingRelativePath);
 
       const dateFolders = (await fs.readdir(memoriesDir, { withFileTypes: true }))
         .filter(entry => entry.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(entry.name))
@@ -386,6 +519,55 @@ entries:
       expect(loaded.metadata.version).toBe('2.0.0');
     });
 
+    it('preserves a full legacy memory body above the ordinary entry limit through save and reload', async () => {
+      const body = 'Legacy body content. '.repeat(8_000); // >100KB, <256KB serialized
+      const relativePath = '2026-09-28/full-legacy-body.yaml';
+      const fullPath = path.join(memoriesDir, relativePath);
+      await fs.mkdir(path.dirname(fullPath), { recursive: true });
+      await fs.writeFile(fullPath, `---\nmetadata:\n  name: Full Legacy Body\n  maxEntries: 1\n  onFull: error\nentries:\n  - id: original\n    content: original entry\n    timestamp: 2026-09-28T00:00:00.000Z\n---\n\n${body}`);
+
+      const loaded = await manager.load(relativePath);
+      expect(loaded.getEntries().size).toBe(2);
+      expect(loaded.getAllEntries().find(entry => entry.source === 'file')?.content).toBe(body.trim());
+      expect(loaded.getAllEntries().find(entry => entry.source === 'file')?.trustLevel).toBe('untrusted');
+      await expect(loaded.addEntry('new entry')).rejects.toThrow('is full');
+
+      await manager.save(loaded);
+      manager.clearCache();
+      const reloaded = await manager.load(relativePath);
+      expect(reloaded.getEntries().size).toBe(2);
+      expect(reloaded.getAllEntries().find(entry => entry.source === 'file')?.content).toBe(body.trim());
+      expect(reloaded.getAllEntries().some(entry => entry.id === 'original')).toBe(true);
+
+      const ordinary = new Memory({ name: 'Ordinary limit' }, metadataService);
+      const added = await ordinary.addEntry('x'.repeat(120 * 1024));
+      expect(added.content).toHaveLength(100 * 1024);
+    });
+
+    it('restores an eviction when the real YAML-size preflight rejects a new entry', async () => {
+      const memory = new Memory({ name: 'Near YAML limit', maxEntries: 2, onFull: 'evict_oldest' }, metadataService);
+      const oldest = await memory.addEntry('oldest');
+      memory.appendLoadedMarkdownBody('b'.repeat(200 * 1024));
+      await manager.assertPersistable(memory);
+      const save = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
+      const handler = new MemorySaveHandler({
+        memoryManager: {
+          find: async () => memory,
+          assertPersistable: manager.assertPersistable.bind(manager),
+          save,
+        },
+      } as unknown as ConstructorParameters<typeof MemorySaveHandler>[0], name => name);
+
+      await expect(handler.dispatch('addEntry', {
+        element_name: 'Near YAML limit',
+        content: 'n'.repeat(100 * 1024),
+      })).rejects.toThrow('maximum serialized size');
+      expect(memory.getEntries().size).toBe(2);
+      expect(memory.getEntries().has(oldest.id)).toBe(true);
+      expect(memory.getPolicyRemovedCount()).toBe(0);
+      expect(save).not.toHaveBeenCalled();
+    });
+
     // Test edge case: empty file
     it('should handle empty memory files gracefully', async () => {
       const dateFolder = new Date().toISOString().split('T')[0];
@@ -510,6 +692,22 @@ entries: []
     it('should return false for non-existent file', async () => {
       const exists = await manager.exists('does-not-exist.yaml');
       expect(exists).toBe(false);
+    });
+
+    it('answers absence by construction for a non-memory extension and refuses a caller traversal directly', async () => {
+      await expect(manager.exists('note.txt')).resolves.toBe(false);
+      const refusal = await manager.exists(path.join('..', 'outside.yaml')).then(() => undefined, (error: Error) => error);
+      expect(refusal?.message).toContain('Path traversal detected');
+      expect(refusal?.name).not.toBe('ElementUnreadableError');
+    });
+  });
+
+  describe('delete by name', () => {
+    it('resolves a stored name containing dots through the index instead of refusing it as a path', async () => {
+      const memory = new Memory({ name: 'v1..2' }, metadataService);
+      await manager.save(memory, 'v1-2.yaml');
+      await manager.delete('v1..2');
+      await expect(manager.exists('v1-2.yaml')).resolves.toBe(false);
     });
   });
   
@@ -785,11 +983,7 @@ data:
 
       // Save both memories - the second should detect a duplicate
       await manager.save(memory1);
-      await manager.save(memory2);
-
-      // Test passes if no exception is thrown during duplicate detection
-      // The actual SecurityMonitor logging is tested implicitly
-      expect(true).toBe(true);
+      await expect(manager.save(memory2)).resolves.toBeUndefined();
     });
   });
 
@@ -805,6 +999,7 @@ data:
         { content: 'no-whitespace---', expectedStart: 'no-' },
         { content: '', expectedStart: '' }
       ];
+      const loadSpy = jest.spyOn(manager, 'load');
 
       for (const testCase of testCases) {
         // Create a temporary file to test
@@ -824,8 +1019,7 @@ data:
         await fs.unlink(testFile);
       }
 
-      // Test passes if all cases are handled without errors
-      expect(true).toBe(true);
+      expect(loadSpy).toHaveBeenCalledTimes(5);
     });
 
     it('should handle large files with leading whitespace efficiently', async () => {
@@ -866,6 +1060,20 @@ data:
         await expect(manager.save(new Memory({}, metadataService), maliciousPath)).rejects.toThrow('Path traversal detected');
         await expect(manager.delete(maliciousPath)).rejects.toThrow('Path traversal detected');
       }
+    });
+
+    it('accepts every storage reference shape the memory layer owns, .yml included', async () => {
+      const folder = path.join(memoriesDir, '2026-01-01');
+      await fs.mkdir(folder, { recursive: true });
+      await fs.writeFile(path.join(folder, 'legacy.yml'), 'metadata:\n  name: legacy-notes\n  description: legacy\nentries: []\n');
+      const found = await manager.findByStorageIdentity('2026-01-01/legacy.yml');
+      expect(found?.metadata.name).toBe('legacy-notes');
+    });
+
+    it('refuses path-shaped caller text by name with the validation error every type raises', async () => {
+      const refusal = await manager.findByName('../../../etc/passwd').then(() => undefined, (error: Error) => error);
+      expect(refusal).toBeInstanceOf(ValidationError);
+      expect(refusal?.message).toBe('Invalid memory path: Invalid file path: Path traversal detected');
     });
 
     it('should prevent absolute path access', async () => {
@@ -1032,9 +1240,9 @@ data:
 
       // Create files with "backup" in various cases
       const backupVariants = [
-        'my-backup-file.yaml',
-        'my-BACKUP-file.yaml',
-        'my-Backup-file.yaml',
+        'a-backup-file.yaml',
+        'b-BACKUP-file.yaml',
+        'c-Backup-file.yaml',
         'myBackupFile.yaml'
       ];
 
@@ -1050,7 +1258,7 @@ data:
 
       // Should only have the normal memory
       expect(memoryNames).toContain('normal-memory');
-      expect(memoryNames.length).toBe(1);
+      expect(memoryNames).toHaveLength(1);
     });
 
     it('should not load backup files even if marked as auto-load', async () => {

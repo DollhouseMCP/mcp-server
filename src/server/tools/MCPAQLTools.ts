@@ -80,7 +80,7 @@
 
 import type { MCPAQLHandler } from '../../handlers/mcp-aql/MCPAQLHandler.js';
 import { UnifiedEndpoint } from '../../handlers/mcp-aql/UnifiedEndpoint.js';
-import { getOperationsForEndpoint, type CRUDEndpoint } from '../../handlers/mcp-aql/OperationRouter.js';
+import { type CRUDEndpoint } from '../../handlers/mcp-aql/OperationRouter.js';
 import { ElementType } from '../../handlers/mcp-aql/types.js';
 import type { ToolDefinition, ToolHandler } from '../../handlers/types/ToolTypes.js';
 import { env } from '../../config/env.js';
@@ -102,8 +102,8 @@ function getElementTypesString(): string {
  * Get operations for an endpoint as a comma-separated string.
  * Derived from OPERATION_ROUTES to ensure consistency.
  */
-function getOperationsString(endpoint: CRUDEndpoint): string {
-  return getOperationsForEndpoint(endpoint).join(', ');
+function getOperationsString(endpoint: CRUDEndpoint, handler: MCPAQLHandler): string {
+  return handler.operations.getOperationsForEndpoint(endpoint).join(', ');
 }
 
 // ============================================================================
@@ -182,11 +182,11 @@ function getUnifiedTools(handler: MCPAQLHandler): Array<{ tool: ToolDefinition; 
   const description = `DollhouseMCP unified API - GraphQL-style query interface for AI element management.
 
 CRUDE Operations:
-- CREATE: ${getOperationsString('CREATE')}
-- READ: ${getOperationsString('READ')}
-- UPDATE: ${getOperationsString('UPDATE')}
-- DELETE: ${getOperationsString('DELETE')}
-- EXECUTE: ${getOperationsString('EXECUTE')}
+- CREATE: ${getOperationsString('CREATE', handler)}
+- READ: ${getOperationsString('READ', handler)}
+- UPDATE: ${getOperationsString('UPDATE', handler)}
+- DELETE: ${getOperationsString('DELETE', handler)}
+- EXECUTE: ${getOperationsString('EXECUTE', handler)}
 
 Element types: ${getElementTypesString()}
 
@@ -256,7 +256,7 @@ function getCRUDETools(handler: MCPAQLHandler): Array<{ tool: ToolDefinition; ha
         name: "mcp_aql_create",
         description: `Additive, non-destructive operations.
 
-Supported operations: ${getOperationsString('CREATE')}
+Supported operations: ${getOperationsString('CREATE', handler)}
 
 Element types: ${elementTypes}
 
@@ -281,15 +281,19 @@ Import & portfolio:
 { operation: "import_persona", params: { source: "/path/to/persona.md" } }
 { operation: "install_collection_content", params: { element_type: "persona", element_name: "Creative-Writer" } }
 { operation: "submit_collection_content", params: { element_type: "skill", element_name: "code-formatter" } }
-{ operation: "init_portfolio" }
+{ operation: "init_portfolio" }  // New GitHub portfolio repositories are public by default
 { operation: "sync_portfolio" }
 { operation: "portfolio_element_manager", params: { action: "push", element_type: "persona", element_name: "Tech-Writer" } }
 
 Auth & verification:
 { operation: "setup_github_auth" }
 { operation: "configure_oauth", params: { client_id: "your-client-id" } }
-{ operation: "verify_challenge", params: { code: "ABC123" } }
+{ operation: "verify_challenge", params: { challenge_id: "550e8400-e29b-41d4-a716-446655440000" } }
+On stdio, request approval with the challenge ID and enter any authenticator proof in the server-owned dialog. Legacy HTTP verification still takes the challenge ID and verification code.
 { operation: "release_deadlock" }
+{ operation: "request_blocked_agent_reset" }
+{ operation: "request_policy_override", params: { request_id: "550e8400-e29b-41d4-a716-446655440000" } }
+Use the request ID from an eligible stdio refusal. The operator enters authenticator proof in the desktop dialog.
 { operation: "beetlejuice_beetlejuice_beetlejuice" }
 
 Batch operations: Use the operations array to execute multiple operations sequentially in a single request.
@@ -322,9 +326,9 @@ Discover element format specs (required fields, syntax, examples) — use mcp_aq
     {
       tool: {
         name: "mcp_aql_read",
-        description: `Safe, read-only operations.
+        description: String.raw`Safe, read-only operations.
 
-Supported operations: ${getOperationsString('READ')}
+Supported operations: ${getOperationsString('READ', handler)}
 
 Element types: ${elementTypes}
 
@@ -378,9 +382,9 @@ System:
 { operation: "query_logs", params: { level: "error", limit: 10 } }
 { operation: "query_metrics" }
 { operation: "query_metrics", params: { names: ["system.memory.*"], type: "gauge" } }
-{ operation: "convert_skill_format", params: { direction: "agent_to_dollhouse", agent_skill: { "SKILL.md": "---\\nname: my-skill\\ndescription: test\\n---\\n\\nUse this skill." } } }
-{ operation: "convert_skill_format", params: { direction: "agent_to_dollhouse", security_mode: "warn", path_mode: "lossless", agent_skill: { "SKILL.md": "---\\nname: my-skill\\ndescription: test\\n---\\n\\nUse this skill." } } }
-{ operation: "convert_skill_format", params: { direction: "dollhouse_to_agent", path_mode: "lossless", dollhouse_markdown: "---\\nname: my-skill\\ndescription: test\\ninstructions: Use this skill.\\n---\\n\\n### binaries/logo.png\\n(binary link: ./skills/binaries/logo.png)" } }
+{ operation: "convert_skill_format", params: { direction: "agent_to_dollhouse", agent_skill: { "SKILL.md": "---\nname: my-skill\ndescription: test\n---\n\nUse this skill." } } }
+{ operation: "convert_skill_format", params: { direction: "agent_to_dollhouse", security_mode: "warn", path_mode: "lossless", agent_skill: { "SKILL.md": "---\nname: my-skill\ndescription: test\n---\n\nUse this skill." } } }
+{ operation: "convert_skill_format", params: { direction: "dollhouse_to_agent", path_mode: "lossless", dollhouse_markdown: "---\nname: my-skill\ndescription: test\ninstructions: Use this skill.\n---\n\n### binaries/logo.png\n(binary link: ./skills/binaries/logo.png)" } }
 
 Auth:
 { operation: "check_github_auth" }
@@ -429,7 +433,7 @@ Discover all operations and parameters:
         name: "mcp_aql_update",
         description: `Modifying operations that overwrite data.
 
-Supported operations: ${getOperationsString('UPDATE')}
+Supported operations: ${getOperationsString('UPDATE', handler)}
 
 Element types: ${elementTypes}
 
@@ -470,7 +474,7 @@ Discover required parameters — use mcp_aql_read:
         name: "mcp_aql_delete",
         description: `Destructive operations that remove data.
 
-Supported operations: ${getOperationsString('DELETE')}
+Supported operations: ${getOperationsString('DELETE', handler)}
 
 Element types: ${elementTypes}
 
@@ -510,7 +514,7 @@ Discover required parameters — use mcp_aql_read:
         name: "mcp_aql_execute",
         description: `Execution lifecycle operations for executable elements (agents, workflows, pipelines).
 
-Supported operations: ${getOperationsString('EXECUTE')}
+Supported operations: ${getOperationsString('EXECUTE', handler)}
 
 These operations manage runtime execution state. Unlike CRUD operations (which manage definitions), Execute operations handle the execution lifecycle:
 - execute_agent: Start a new execution (returns goalId and stateVersion for tracking)

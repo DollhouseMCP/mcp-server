@@ -28,6 +28,9 @@ jest.mock('../../../src/utils/logger.js', () => ({
 
 import { ServerSetup } from '../../../src/server/ServerSetup.js';
 import { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
+import type { SessionContext } from '../../../src/context/SessionContext.js';
+import { createStdioSession } from '../../../src/context/StdioSession.js';
+import { ElementUnreadableError } from '../../../src/elements/base/ElementReadError.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -39,7 +42,11 @@ function createMockServer() {
     setRequestHandler: jest.fn((schema: any, handler: any) => {
       registeredHandlers.push({ schema, handler });
     }),
+    sendToolListChanged: jest.fn(() => Promise.resolve()),
     _registeredHandlers: registeredHandlers,
+    getListToolsHandler(): (request: any) => Promise<any> {
+      return registeredHandlers[0].handler;
+    },
     getCallToolHandler(): (request: any) => Promise<any> {
       // CallToolRequest is the second handler registered (after ListTools)
       return registeredHandlers[1].handler;
@@ -48,9 +55,17 @@ function createMockServer() {
 }
 
 function createMockToolRegistry(tools: Record<string, (args: any) => Promise<any>> = {}) {
+  const listeners = new Set<(event: any) => void>();
   return {
     getAllTools: jest.fn(() => []),
     getHandler: jest.fn((name: string) => tools[name] ?? null),
+    onChange: jest.fn((listener: (event: any) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    }),
+    emitChange(event: any) {
+      for (const listener of listeners) listener(event);
+    },
   };
 }
 
@@ -63,11 +78,63 @@ describe('ServerSetup', () => {
     serverSetup = new ServerSetup(contextTracker);
   });
 
+  it.each(['report', 'throw'])('discloses unavailable digest policy context (%s)', async mode => {
+    const server = createMockServer();
+    const registry = createMockToolRegistry();
+    const failure = new ElementUnreadableError('Definition storage unavailable');
+    const getActiveElementsForPolicyReport = async () => {
+      if (mode === 'throw') throw failure;
+      return { items: [{ type: 'skill', name: 'healthy', metadata: { description: 'Healthy policy' } }],
+        complete: false, failures: [{ type: 'skill', reference: 'broken.md', reason: failure.message }] };
+    };
+    serverSetup.setupServer(server as any, registry as any, { getActiveElementsForPolicyReport } as any);
+    const response = { content: [{ type: 'text', text: 'Operation completed' }] };
+    await serverSetup['appendPrescriptiveDigest'](response, 'list_elements');
+    expect(response.content[0].text).toContain('Operation completed');
+    expect(response.content[0].text).toContain('Definition storage unavailable');
+    if (mode === 'report') {
+      expect(response.content[0].text).toContain('broken.md');
+      expect(response.content[0].text).toContain('healthy');
+    }
+  });
+
+  describe('tool list change notifications', () => {
+    it('invalidates cached tools and sends a tools/list_changed notification on registry changes', async () => {
+      const server = createMockServer();
+      const registry = createMockToolRegistry();
+      const firstTools = [{
+        name: 'first_tool',
+        description: 'First',
+        inputSchema: { type: 'object', properties: {} },
+      }];
+      const secondTools = [{
+        name: 'second_tool',
+        description: 'Second',
+        inputSchema: { type: 'object', properties: {} },
+      }];
+      registry.getAllTools
+        .mockReturnValueOnce(firstTools)
+        .mockReturnValueOnce(secondTools);
+
+      serverSetup.setupServer(server as any, registry as any);
+      const listHandler = server.getListToolsHandler();
+
+      await expect(listHandler({})).resolves.toEqual({ tools: firstTools });
+      await expect(listHandler({})).resolves.toEqual({ tools: firstTools });
+      registry.emitChange({ reason: 'registered', toolNames: ['second_tool'] });
+      await Promise.resolve();
+      await expect(listHandler({})).resolves.toEqual({ tools: secondTools });
+
+      expect(server.sendToolListChanged).toHaveBeenCalledTimes(1);
+      expect(registry.getAllTools).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe('setupCallToolHandler', () => {
     it('should wrap tool execution in ContextTracker runAsync', async () => {
       const capturedCorrelationIds: (string | undefined)[] = [];
       const mockTools = {
-        test_tool: jest.fn(async () => {
+        test_tool: jest.fn(() => {
           capturedCorrelationIds.push(contextTracker.getCorrelationId());
           return { content: [{ type: 'text', text: 'ok' }] };
         }),
@@ -89,7 +156,7 @@ describe('ServerSetup', () => {
     it('should create context with llm-request type and toolName metadata', async () => {
       let capturedContext: any;
       const mockTools = {
-        my_tool: jest.fn(async () => {
+        my_tool: jest.fn(() => {
           capturedContext = contextTracker.getContext();
           return { content: [{ type: 'text', text: 'ok' }] };
         }),
@@ -111,8 +178,8 @@ describe('ServerSetup', () => {
     it('should generate different correlationIds for different calls', async () => {
       const ids: string[] = [];
       const mockTools = {
-        test_tool: jest.fn(async () => {
-          ids.push(contextTracker.getCorrelationId()!);
+        test_tool: jest.fn(() => {
+          ids.push(contextTracker.getCorrelationId() ?? '');
           return { content: [{ type: 'text', text: 'ok' }] };
         }),
       };
@@ -145,7 +212,7 @@ describe('ServerSetup', () => {
 
     it('should clear context after handler completes', async () => {
       const mockTools = {
-        test_tool: jest.fn(async () => {
+        test_tool: jest.fn(() => {
           return { content: [{ type: 'text', text: 'ok' }] };
         }),
       };
@@ -170,7 +237,7 @@ describe('ServerSetup', () => {
 
       const callOrder: string[] = [];
       const mockTools = {
-        test_tool: jest.fn(async () => {
+        test_tool: jest.fn(() => {
           callOrder.push('tool_executed');
           return { content: [{ type: 'text', text: 'ok' }] };
         }),
@@ -198,7 +265,7 @@ describe('ServerSetup', () => {
       const hangingPromise = new Promise<void>(() => {});
 
       const mockTools = {
-        test_tool: jest.fn(async () => {
+        test_tool: jest.fn(() => {
           return { content: [{ type: 'text', text: 'ok' }] };
         }),
       };
@@ -226,7 +293,7 @@ describe('ServerSetup', () => {
 
     it('should proceed immediately when no deferred promise is set', async () => {
       const mockTools = {
-        test_tool: jest.fn(async () => {
+        test_tool: jest.fn(() => {
           return { content: [{ type: 'text', text: 'ok' }] };
         }),
       };
@@ -247,7 +314,7 @@ describe('ServerSetup', () => {
       deferredPromise.catch(() => {});
 
       const mockTools = {
-        test_tool: jest.fn(async () => {
+        test_tool: jest.fn(() => {
           return { content: [{ type: 'text', text: 'ok' }] };
         }),
       };
@@ -271,11 +338,11 @@ describe('ServerSetup', () => {
 
       const callOrder: string[] = [];
       const mockTools = {
-        tool_a: jest.fn(async () => {
+        tool_a: jest.fn(() => {
           callOrder.push('a');
           return { content: [{ type: 'text', text: 'a' }] };
         }),
-        tool_b: jest.fn(async () => {
+        tool_b: jest.fn(() => {
           callOrder.push('b');
           return { content: [{ type: 'text', text: 'b' }] };
         }),
@@ -310,7 +377,7 @@ describe('ServerSetup', () => {
       resolveDeferred(); // Resolve immediately
 
       const mockTools = {
-        test_tool: jest.fn(async () => {
+        test_tool: jest.fn(() => {
           return { content: [{ type: 'text', text: 'ok' }] };
         }),
       };
@@ -332,6 +399,121 @@ describe('ServerSetup', () => {
       await callHandler({ params: { name: 'test_tool', arguments: {} } });
 
       expect(mockTools.test_tool).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('session context propagation', () => {
+    it('should return undefined getSessionContext when no resolver is provided', async () => {
+      let capturedSession: SessionContext | undefined;
+      const mockTools = {
+        test_tool: jest.fn(() => {
+          capturedSession = contextTracker.getSessionContext();
+          return { content: [{ type: 'text', text: 'ok' }] };
+        }),
+      };
+
+      const server = createMockServer();
+      const registry = createMockToolRegistry(mockTools);
+      serverSetup.setupServer(server as any, registry as any);
+
+      const callHandler = server.getCallToolHandler();
+      await callHandler({ params: { name: 'test_tool', arguments: {} } });
+
+      expect(capturedSession).toBeUndefined();
+    });
+
+    it('should provide SessionContext inside handler when resolver is given', async () => {
+      const stdioSession = createStdioSession();
+      const setupWithSession = new ServerSetup(contextTracker, () => stdioSession);
+
+      let capturedSession: SessionContext | undefined;
+      const mockTools = {
+        test_tool: jest.fn(() => {
+          capturedSession = contextTracker.getSessionContext();
+          return { content: [{ type: 'text', text: 'ok' }] };
+        }),
+      };
+
+      const server = createMockServer();
+      const registry = createMockToolRegistry(mockTools);
+      setupWithSession.setupServer(server as any, registry as any);
+
+      const callHandler = server.getCallToolHandler();
+      await callHandler({ params: { name: 'test_tool', arguments: {} } });
+
+      expect(capturedSession).toBeDefined();
+      expect(capturedSession?.transport).toBe('stdio');
+      expect(capturedSession?.tenantId).toBeNull();
+      expect(Object.isFrozen(capturedSession)).toBe(true);
+    });
+
+    it('should clear session context after handler completes', async () => {
+      const stdioSession = createStdioSession();
+      const setupWithSession = new ServerSetup(contextTracker, () => stdioSession);
+
+      const mockTools = {
+        test_tool: jest.fn(() => {
+          return { content: [{ type: 'text', text: 'ok' }] };
+        }),
+      };
+
+      const server = createMockServer();
+      const registry = createMockToolRegistry(mockTools);
+      setupWithSession.setupServer(server as any, registry as any);
+
+      const callHandler = server.getCallToolHandler();
+      await callHandler({ params: { name: 'test_tool', arguments: {} } });
+
+      expect(contextTracker.getSessionContext()).toBeUndefined();
+    });
+
+    it('should preserve llm-request type and toolName metadata with session', async () => {
+      const stdioSession = createStdioSession();
+      const setupWithSession = new ServerSetup(contextTracker, () => stdioSession);
+
+      let capturedContext: any;
+      const mockTools = {
+        my_tool: jest.fn(() => {
+          capturedContext = contextTracker.getContext();
+          return { content: [{ type: 'text', text: 'ok' }] };
+        }),
+      };
+
+      const server = createMockServer();
+      const registry = createMockToolRegistry(mockTools);
+      setupWithSession.setupServer(server as any, registry as any);
+
+      const callHandler = server.getCallToolHandler();
+      await callHandler({ params: { name: 'my_tool', arguments: {} } });
+
+      expect(capturedContext.type).toBe('llm-request');
+      expect(capturedContext.metadata).toEqual({ toolName: 'my_tool' });
+      expect(capturedContext.session).toBeDefined();
+    });
+
+    it('should return the same session across multiple calls', async () => {
+      const stdioSession = createStdioSession();
+      const setupWithSession = new ServerSetup(contextTracker, () => stdioSession);
+
+      const sessions: (SessionContext | undefined)[] = [];
+      const mockTools = {
+        test_tool: jest.fn(() => {
+          sessions.push(contextTracker.getSessionContext());
+          return { content: [{ type: 'text', text: 'ok' }] };
+        }),
+      };
+
+      const server = createMockServer();
+      const registry = createMockToolRegistry(mockTools);
+      setupWithSession.setupServer(server as any, registry as any);
+
+      const callHandler = server.getCallToolHandler();
+      await callHandler({ params: { name: 'test_tool', arguments: {} } });
+      await callHandler({ params: { name: 'test_tool', arguments: {} } });
+
+      expect(sessions).toHaveLength(2);
+      expect(sessions[0]?.userId).toBe(sessions[1]?.userId);
+      expect(sessions[0]?.sessionId).toBe(sessions[1]?.sessionId);
     });
   });
 });

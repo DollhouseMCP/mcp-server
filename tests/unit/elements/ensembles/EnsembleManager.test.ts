@@ -1,7 +1,11 @@
+import {TemplateManager} from '../../../../src/elements/templates/TemplateManager.js';
+import { SessionActivationRegistry } from '../../../../src/state/SessionActivationState.js';
+import type { ElementManagerLookup } from '../../../../src/elements/ElementManagerLookup.js';
 /**
  * Unit tests for EnsembleManager implementation
  */
 
+import { ActivationMetricsTracker } from '../../../../src/metrics/ActivationMetricsTracker.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { promises as fs, realpathSync } from 'fs';
 import * as path from 'path';
@@ -13,10 +17,10 @@ jest.mock('../../../../src/security/securityMonitor.js');
 jest.mock('../../../../src/utils/logger.js');
 
 // Import after mocking
-import { EnsembleManager } from '../../../../src/elements/ensembles/EnsembleManager.js';
+import { EnsembleManager, MAX_LEGACY_FIELD_WARNINGS } from '../../../../src/elements/ensembles/EnsembleManager.js';
 import { resolveElementTypes } from '../../../../src/utils/elementTypeResolver.js';
 import { Ensemble } from '../../../../src/elements/ensembles/Ensemble.js';
-import { EnsembleMetadata } from '../../../../src/elements/ensembles/types.js';
+import type { EnsembleMetadata } from '../../../../src/elements/ensembles/types.js';
 import { ElementType } from '../../../../src/portfolio/types.js';
 import { FileLockManager } from '../../../../src/security/fileLockManager.js';
 import { FileOperationsService } from '../../../../src/services/FileOperationsService.js';
@@ -26,7 +30,19 @@ import { createTestMetadataService } from '../../../helpers/di-mocks.js';
 import { ValidationRegistry } from '../../../../src/services/validation/ValidationRegistry.js';
 import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
 import { logger } from '../../../../src/utils/logger.js';
+
+const LEGACY_SKILL_NAME = 'legacy-skill';
+
+function atomicReadFileMock(manager: FileLockManager): jest.MockedFunction<FileLockManager['atomicReadFile']> {
+  return manager.atomicReadFile as jest.MockedFunction<FileLockManager['atomicReadFile']>;
+}
+
+function atomicWriteFileMock(manager: FileLockManager): jest.MockedFunction<FileLockManager['atomicWriteFile']> {
+  return manager.atomicWriteFile as jest.MockedFunction<FileLockManager['atomicWriteFile']>;
+}
 
 describe('EnsembleManager', () => {
   let ensembleManager: EnsembleManager;
@@ -59,20 +75,24 @@ describe('EnsembleManager', () => {
       new TriggerValidationService(),
       metadataService
     );
-    ensembleManager = new EnsembleManager(
-      mockPortfolioManager as any,
+    ensembleManager = new EnsembleManager({
+      activationRegistry: new SessionActivationRegistry('unit-session'),
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
+      portfolioManager: mockPortfolioManager as any,
       fileLockManager,
       fileOperationsService,
       validationRegistry,
       serializationService,
-      metadataService
-    );
+      metadataService,
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(fileOperationsService),
+    });
 
     // Set up mocks
     jest.clearAllMocks();
 
     // Set default mock implementations
-    fileLockManager.atomicWriteFile = jest.fn(() => Promise.resolve(undefined)) as any;
+    fileLockManager.atomicWriteFile = jest.fn(() => Promise.resolve()) as any;
     fileLockManager.atomicReadFile = jest.fn(() => Promise.resolve('')) as any;
     fileLockManager.withLock = jest.fn((resource: string, operation: () => Promise<any>) => operation()) as any;
     (SecurityMonitor as any).logSecurityEvent = jest.fn();
@@ -84,6 +104,13 @@ describe('EnsembleManager', () => {
   afterEach(async () => {
     // Clean up test directory
     await fs.rm(testDir, { recursive: true, force: true });
+  });
+
+  it('shares manager-local state between receipts and live keys', () => {
+    Object.assign(ensembleManager, {activationRegistry: undefined});
+    const first = ensembleManager['resolveSessionState']();
+    expect(ensembleManager['resolveSessionState']()).toBe(first);
+    expect(ensembleManager['getActivationSet']()).toBe(first.ensembles);
   });
 
   describe('Create', () => {
@@ -109,11 +136,11 @@ describe('EnsembleManager', () => {
       expect(ensemble).toBeInstanceOf(Ensemble);
       expect(ensemble.metadata.name).toBe('Test Ensemble');
       expect(ensemble.metadata.activationStrategy).toBe('sequential');
-      expect(ensemble.metadata.elements.length).toBe(1);
+      expect(ensemble.metadata.elements).toHaveLength(1);
 
       // CRITICAL: Verify file was saved to disk
       expect(fileLockManager.atomicWriteFile).toHaveBeenCalled();
-      const writeCall = (fileLockManager.atomicWriteFile as jest.Mock).mock.calls[0];
+      const writeCall = atomicWriteFileMock(fileLockManager).mock.calls[0];
       const [actualPath, content] = writeCall as [string, string];
 
       // Verify the filename
@@ -142,7 +169,7 @@ describe('EnsembleManager', () => {
         description: 'Testing legacy field migration',
         elements: [
           {
-            name: 'legacy-skill',  // Legacy field
+            name: LEGACY_SKILL_NAME,  // Legacy field
             type: 'skill',         // Legacy field
             role: 'primary',
             priority: 80,
@@ -154,19 +181,21 @@ describe('EnsembleManager', () => {
       const ensemble = await ensembleManager.create(metadata);
 
       expect(ensemble).toBeInstanceOf(Ensemble);
-      expect(ensemble.metadata.elements.length).toBe(1);
+      expect(ensemble.metadata.elements).toHaveLength(1);
       // Verify migration happened - element should have element_name/element_type
-      expect(ensemble.metadata.elements[0].element_name).toBe('legacy-skill');
+      expect(ensemble.metadata.elements[0].element_name).toBe(LEGACY_SKILL_NAME);
       expect(ensemble.metadata.elements[0].element_type).toBe('skill');
     });
 
-    it('should warn once for repeated legacy field parsing on the same ensemble', async () => {
+    it('warns once for repeated legacy fields in each namespace', async () => {
+      let namespace = 'alice';
+      const namespaceSpy = jest.spyOn(ensembleManager as any, 'getCacheNamespace').mockImplementation(() => namespace);
       const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => {});
       const legacyMetadata = {
         name: 'Legacy Parse Ensemble',
         elements: [
           {
-            name: 'legacy-skill',
+            name: LEGACY_SKILL_NAME,
             type: 'skill',
             role: 'primary',
             priority: 80,
@@ -178,6 +207,7 @@ describe('EnsembleManager', () => {
       await (ensembleManager as any).parseMetadata(legacyMetadata);
       await (ensembleManager as any).parseMetadata(legacyMetadata);
 
+      // Alice emits one warning for each of the two legacy fields, then suppresses repeats.
       expect(warnSpy).toHaveBeenCalledTimes(2);
       expect(warnSpy).toHaveBeenNthCalledWith(
         1,
@@ -187,7 +217,62 @@ describe('EnsembleManager', () => {
         2,
         "Ensemble 'Legacy Parse Ensemble' element at index 0 uses deprecated 'type' field. Use 'element_type' instead."
       );
+      namespace = 'bob';
+      await (ensembleManager as any).parseMetadata(legacyMetadata);
+      await (ensembleManager as any).parseMetadata(legacyMetadata);
+      // Bob adds two warnings; Alice returning below adds none.
+      expect(warnSpy).toHaveBeenCalledTimes(4);
+      namespace = 'alice';
+      await (ensembleManager as any).parseMetadata(legacyMetadata);
+      expect(warnSpy).toHaveBeenCalledTimes(4);
+      namespaceSpy.mockRestore();
       warnSpy.mockRestore();
+    });
+
+    it('resets legacy warning suppression for every namespace on clearCache', async () => {
+      let namespace = 'alice';
+      const scope = jest.spyOn(ensembleManager as any, 'getCacheNamespace').mockImplementation(() => namespace);
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      const metadata = { name: 'Legacy Reset Ensemble', elements: [{ name: LEGACY_SKILL_NAME, type: 'skill' }] };
+      try {
+        await ensembleManager['parseMetadata'](metadata);
+        namespace = 'bob';
+        await ensembleManager['parseMetadata'](metadata);
+        // Both callers have emitted two warnings before the reset.
+        expect(warn).toHaveBeenCalledTimes(4);
+        ensembleManager.clearCache();
+        namespace = 'alice';
+        await ensembleManager['parseMetadata'](metadata);
+        // Alice adds two fresh warnings after reset.
+        expect(warn).toHaveBeenCalledTimes(6);
+        namespace = 'bob';
+        await ensembleManager['parseMetadata'](metadata);
+        // Bob also adds two fresh warnings after reset.
+        expect(warn).toHaveBeenCalledTimes(8);
+      } finally {
+        scope.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
+    it('bounds legacy warning history and warns again after eviction', () => {
+      let namespace = 'first';
+      const scope = jest.spyOn(ensembleManager as any, 'getCacheNamespace').mockImplementation(() => namespace);
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        ensembleManager['warnOnceForLegacyElementField']('Legacy', 0, 'name');
+        for (let index = 0; index < MAX_LEGACY_FIELD_WARNINGS; index++) {
+          namespace = `user-${index}`;
+          ensembleManager['warnOnceForLegacyElementField']('Legacy', 0, 'name');
+        }
+        expect(ensembleManager['legacyElementFieldWarnings'].size).toBe(MAX_LEGACY_FIELD_WARNINGS);
+        namespace = 'first';
+        ensembleManager['warnOnceForLegacyElementField']('Legacy', 0, 'name');
+        expect(warn).toHaveBeenCalledTimes(MAX_LEGACY_FIELD_WARNINGS + 2);
+      } finally {
+        scope.mockRestore();
+        warn.mockRestore();
+      }
     });
 
     it('should not re-warn for the same legacy fields across create and parse paths', async () => {
@@ -197,7 +282,7 @@ describe('EnsembleManager', () => {
         description: 'Testing bounded legacy warnings',
         elements: [
           {
-            name: 'legacy-skill',
+            name: LEGACY_SKILL_NAME,
             type: 'skill',
             role: 'primary',
             priority: 80,
@@ -219,7 +304,7 @@ describe('EnsembleManager', () => {
         name: 'Legacy Resettable Warning Ensemble',
         elements: [
           {
-            name: 'legacy-skill',
+            name: LEGACY_SKILL_NAME,
             type: 'skill',
             role: 'primary',
             priority: 80,
@@ -237,13 +322,10 @@ describe('EnsembleManager', () => {
     });
 
     it('should reject duplicate metadata name even with different filename (Issue #613)', async () => {
-      // Create a mock ensemble that list() will return
-      const mockEnsemble = {
-        metadata: { name: 'My Ensemble', description: 'First ensemble' },
-        id: 'my-ensemble',
-        elements: []
-      };
-      jest.spyOn(ensembleManager, 'list').mockResolvedValue([mockEnsemble as any]);
+      // A stored ensemble named "My Ensemble" under another filename; the selector certifies its metadata name.
+      jest.spyOn((ensembleManager as any).storageLayer, 'readIndexedPath').mockResolvedValue({ path: 'first-ensemble.md',
+        indexComplete: true, authoritative: true, unindexed: [], failures: new Map(),
+        candidates: [{ reference: 'first-ensemble.md', name: 'My Ensemble' }] });
 
       // Try to create another ensemble with the same metadata name
       await expect(
@@ -260,6 +342,7 @@ describe('EnsembleManager', () => {
       const yamlContent = `---
 name: Imported Ensemble
 description: Imported from YAML
+instructions: Coordinate the imported elements.
 activationStrategy: all
 conflictResolution: priority
 elements:
@@ -283,8 +366,15 @@ This is ensemble documentation.
 
       expect(ensemble.metadata.name).toBe('Imported Ensemble');
       expect(ensemble.metadata.activationStrategy).toBe('all');
-      expect(ensemble.metadata.elements.length).toBe(2);
+      expect(ensemble.metadata.elements).toHaveLength(2);
       expect(ensemble.metadata.elements[0].element_name).toBe('element1');
+      expect(ensemble.instructions).toBe('Coordinate the imported elements.');
+      expect(ensemble.metadata.instructions).toBeUndefined();
+      expect(ensemble.content).toContain('This is ensemble documentation.');
+
+      const exported = await ensembleManager.exportElement(ensemble, 'yaml');
+      expect(exported).toContain('instructions: Coordinate the imported elements.');
+      expect(exported).toContain('This is ensemble documentation.');
     });
 
     it('should import ensemble from JSON', async () => {
@@ -363,14 +453,14 @@ This is ensemble documentation.
       const fullPath = path.join(portfolioPath, 'ensembles', filePath);
 
       // Mock successful save
-      (fileLockManager.atomicWriteFile as jest.Mock).mockResolvedValueOnce(undefined);
+      atomicWriteFileMock(fileLockManager).mockImplementationOnce(() => Promise.resolve());
 
       await ensembleManager.save(ensemble, filePath);
 
-      const calls = (fileLockManager.atomicWriteFile as jest.Mock).mock.calls;
+      const calls = atomicWriteFileMock(fileLockManager).mock.calls;
       expect(calls.length).toBeGreaterThan(0);
 
-      const [actualPath, content, options] = calls[calls.length - 1] as [string, string, { encoding: string }];
+      const [actualPath, content, options] = calls.at(-1) as [string, string, { encoding: string }];
 
       // Normalize paths for cross-platform comparison (handles /var → /private/var on macOS)
       // Since the file hasn't been written yet (mocked), normalize parent directories
@@ -413,13 +503,13 @@ Test instructions.
       await fs.writeFile(fullPath, fileContent, 'utf-8');
 
       // Mock file read
-      (fileLockManager.atomicReadFile as jest.Mock).mockResolvedValueOnce(fileContent);
+      atomicReadFileMock(fileLockManager).mockResolvedValue(fileContent);
 
       const ensemble = await ensembleManager.load(filePath);
 
       expect(ensemble.metadata.name).toBe('Load Test');
       expect(ensemble.metadata.activationStrategy).toBe('priority');
-      expect(ensemble.metadata.elements.length).toBe(1);
+      expect(ensemble.metadata.elements).toHaveLength(1);
       expect(ensemble.metadata.elements[0].element_name).toBe('loaded-element');
     });
 
@@ -444,9 +534,8 @@ elements:
       const fullPath = path.join(portfolioPath, 'ensembles', filePath);
       await fs.writeFile(fullPath, fileContent, 'utf-8');
       mockPortfolioManager.listElements.mockResolvedValue([filePath]);
-      (fileLockManager.atomicReadFile as jest.Mock).mockImplementation(async (targetPath: string) =>
-        fs.readFile(targetPath, 'utf-8')
-      );
+      atomicReadFileMock(fileLockManager).mockImplementation((targetPath: string) =>
+        fs.readFile(targetPath, 'utf-8'));
 
       await ensembleManager.load(filePath);
       await ensembleManager.load(filePath);
@@ -474,12 +563,12 @@ elements:
       const filePath = 'repair-legacy-ensemble.md';
       const fullPath = path.join(portfolioPath, 'ensembles', filePath);
       await fs.writeFile(fullPath, fileContent, 'utf-8');
-      mockPortfolioManager.listElements.mockResolvedValue([filePath]);
-      (fileLockManager.atomicReadFile as jest.Mock).mockImplementation(async (targetPath: string) =>
-        fs.readFile(targetPath, 'utf-8')
-      );
+      atomicReadFileMock(fileLockManager).mockImplementation((targetPath: string) =>
+        fs.readFile(targetPath, 'utf-8'));
 
       const result = await ensembleManager.repairLegacyElementFields();
+      // The repair iterates the layer's collection; the manager lists no directory of its own.
+      expect(mockPortfolioManager.listElements).not.toHaveBeenCalled();
 
       expect(result).toEqual({
         scanned: 1,
@@ -493,9 +582,9 @@ elements:
         ]
       });
 
-      const writes = (fileLockManager.atomicWriteFile as jest.Mock).mock.calls;
+      const writes = atomicWriteFileMock(fileLockManager).mock.calls;
       expect(writes.length).toBeGreaterThan(0);
-      const [, content] = writes[writes.length - 1] as [string, string];
+      const [, content] = writes.at(-1) as [string, string];
       const contentLines = content.split('\n').map((line) => line.trim());
       expect(content).toContain('element_name: repair-skill');
       expect(content).toContain('element_type: skill');
@@ -621,7 +710,7 @@ elements:
       const yamlContent = `---
 name: Too Many Elements
 elements:
-${tooManyElements.map(e => `  - name: ${e.element_name}
+${tooManyElements.map(e => `  - name: ${e.name}
     type: ${e.element_type}
     role: ${e.role}
     priority: ${e.priority}
@@ -711,7 +800,7 @@ elements:
     it('should resolve element_type when found in exactly one manager', async () => {
       const mockManagers = {
         skillManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockResolvedValue({ metadata: { name: 'found-skill' } }) },
-        templateManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockResolvedValue(undefined) },
+        templateManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockReturnValue(Promise.resolve()) },
       };
 
       const elements = [
@@ -741,10 +830,22 @@ elements:
       expect(result.ambiguous[0].found_in).toEqual(['skill', 'template']);
     });
 
+    it('preserves the invalid reference if the canonical name selects a different element', async () => {
+      const displayNamed = { id: 'display', metadata: { name: 'Review Code', description: '' } };
+      const canonicalNamed = { id: 'canonical', metadata: { name: 'review-code', description: '' } };
+      const skillManager = {
+        findByName: async (name: string) => name === 'Review Code' ? displayNamed : canonicalNamed,
+      };
+      const member = { element_name: 'Review Code', element_type: 'skill' };
+      const result = await resolveElementTypes([member], { skillManager });
+
+      expect(result.resolved).toEqual([member]);
+    });
+
     it('should report elements not found in any manager', async () => {
       const mockManagers = {
-        skillManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockResolvedValue(undefined) },
-        templateManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockResolvedValue(undefined) },
+        skillManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockReturnValue(Promise.resolve()) },
+        templateManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockReturnValue(Promise.resolve()) },
       };
 
       const elements = [
@@ -756,10 +857,10 @@ elements:
       expect(result.notFound).toEqual(['ghost-element']);
     });
 
-    it('should resolve persona via findPersona method', async () => {
+    it('should resolve persona via findPersonaAsync method', async () => {
       const mockManagers = {
-        skillManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockResolvedValue(undefined) },
-        personaManager: { findPersona: jest.fn<(name: string) => any>().mockReturnValue({ metadata: { name: 'my-persona' } }) },
+        skillManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockReturnValue(Promise.resolve()) },
+        personaManager: { findPersonaAsync: jest.fn<(name: string) => Promise<any>>().mockResolvedValue({ metadata: { name: 'my-persona' } }) },
       };
 
       const elements = [
@@ -773,10 +874,11 @@ elements:
 
     it('should handle mixed elements: some with type, some needing resolution', async () => {
       const mockManagers = {
-        skillManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockResolvedValue(undefined) },
-        templateManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockImplementation(async (name: string) => {
-          return name === 'found-template' ? { metadata: { name: 'found-template' } } : undefined;
-        }) },
+        skillManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockReturnValue(Promise.resolve()) },
+        templateManager: {
+          findByName: jest.fn<(name: string) => Promise<any>>().mockImplementation((name: string) =>
+            Promise.resolve(name === 'found-template' ? { metadata: { name: 'found-template' } } : undefined)),
+        },
       };
 
       const elements = [
@@ -804,15 +906,13 @@ elements:
         { element_name: 'found', role: 'primary', priority: 80, activation: 'always' }
       ];
 
-      const result = await resolveElementTypes(elements, mockManagers);
-      expect(result.resolved).toHaveLength(1);
-      expect(result.resolved[0].element_type).toBe('template');
+      await expect(resolveElementTypes(elements, mockManagers)).rejects.toMatchObject({ cause: expect.objectContaining({ message: 'manager error' }) });
     });
 
     it('should validate resolved types against canonical element type map', async () => {
       const mockManagers = {
         skillManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockResolvedValue({ metadata: { name: 'valid-skill' } }) },
-        templateManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockResolvedValue(undefined) },
+        templateManager: { findByName: jest.fn<(name: string) => Promise<any>>().mockReturnValue(Promise.resolve()) },
       };
 
       const elements = [
@@ -864,6 +964,13 @@ elements:
   });
 
   describe('List', () => {
+    beforeEach(() => {
+      jest.spyOn(ensembleManager['storageLayer'], 'readCollection').mockImplementation(async () => ({
+        entries: (await mockPortfolioManager.listElements()).map(filePath => ({ filePath })),
+        unindexed: new Map(), authoritative: true, complete: true, includesPublic: false,
+        diff: { added: [], modified: [], removed: [], unchanged: [] },
+      } as any));
+    });
     it('should list all ensembles', async () => {
       const testFiles = ['ensemble1.md', 'ensemble2.md'];
       mockPortfolioManager.listElements.mockResolvedValue(testFiles);
@@ -883,7 +990,7 @@ elements: []
       // Use mockImplementation to return based on filename for deterministic ordering
       // BaseElementManager.list() uses Promise.all() which executes in parallel,
       // so mockResolvedValueOnce may return in unpredictable order
-      (fileLockManager.atomicReadFile as jest.Mock).mockImplementation((filePath: string) => {
+      atomicReadFileMock(fileLockManager).mockImplementation((filePath: string) => {
         if (filePath.includes('ensemble1')) return Promise.resolve(fileContent1);
         if (filePath.includes('ensemble2')) return Promise.resolve(fileContent2);
         return Promise.reject(new Error('Unknown file'));
@@ -891,13 +998,13 @@ elements: []
 
       const ensembles = await ensembleManager.list();
 
-      expect(ensembles.length).toBe(2);
+      expect(ensembles).toHaveLength(2);
       expect(ensembles[0].metadata.name).toBe('Ensemble 1');
       expect(ensembles[1].metadata.name).toBe('Ensemble 2');
     });
 
     it('should return empty array when directory does not exist', async () => {
-      mockPortfolioManager.listElements.mockRejectedValue({ code: 'ENOENT' });
+      mockPortfolioManager.listElements.mockResolvedValue([]);
 
       const ensembles = await ensembleManager.list();
 
@@ -928,7 +1035,7 @@ elements: []
 
       expect(SecurityMonitor.logSecurityEvent).toHaveBeenCalledWith(
         expect.objectContaining({
-          source: expect.stringContaining('EnsembleManager.delete')
+          source: 'EnsembleManager.afterDelete'
         })
       );
     });
@@ -981,25 +1088,25 @@ elements:
       // Write initial file and warm the cache
       await fs.writeFile(filePath, originalContent, 'utf-8');
       mockPortfolioManager.listElements.mockResolvedValue([fileName]);
-      (fileLockManager.atomicReadFile as jest.Mock).mockResolvedValue(originalContent);
+      atomicReadFileMock(fileLockManager).mockResolvedValue(originalContent);
 
       // list() triggers a scan that stores the mtime and populates the LRU cache
       const initial = await ensembleManager.list();
-      expect(initial[0].metadata.elements.length).toBe(2);
+      expect(initial[0].metadata.elements).toHaveLength(2);
 
       // Simulate external edit: overwrite file on disk (changing mtime) and update mock
       await fs.writeFile(filePath, updatedContent, 'utf-8');
       // Advance mtime explicitly to guarantee the scan sees a change
       const futureTime = new Date(Date.now() + 5000);
       await fs.utimes(filePath, futureTime, futureTime);
-      (fileLockManager.atomicReadFile as jest.Mock).mockResolvedValue(updatedContent);
+      atomicReadFileMock(fileLockManager).mockResolvedValue(updatedContent);
 
       // activateEnsemble must call scanAndEvict() so the LRU entry is flushed
-      const result = await ensembleManager.activateEnsemble('DQM Stack');
+      const result = await ensembleManager.activateEnsemble('DQM Stack', {managerFor: () => { throw new Error('No fixture members'); }});
 
       expect(result.success).toBe(true);
       // Without the fix, this returns 2 (stale cache). With the fix, it returns 3.
-      expect(result.ensemble?.metadata.elements.length).toBe(3);
+      expect(result.ensemble?.metadata.elements).toHaveLength(3);
     });
 
     it('should not return stale data on repeated activate-deactivate-activate cycle', async () => {
@@ -1012,24 +1119,24 @@ elements:
 
       await fs.writeFile(filePath, v1, 'utf-8');
       mockPortfolioManager.listElements.mockResolvedValue([fileName]);
-      (fileLockManager.atomicReadFile as jest.Mock).mockResolvedValue(v1);
+      atomicReadFileMock(fileLockManager).mockResolvedValue(v1);
       await ensembleManager.list();
 
       // First activation: should get v1 (1 element)
-      const r1 = await ensembleManager.activateEnsemble('Cycle Ensemble');
-      expect(r1.ensemble?.metadata.elements.length).toBe(1);
+      const r1 = await ensembleManager.activateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
+      expect(r1.ensemble?.metadata.elements).toHaveLength(1);
 
-      await ensembleManager.deactivateEnsemble('Cycle Ensemble');
+      await ensembleManager.deactivateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
 
       // External edit between cycles
       await fs.writeFile(filePath, v2, 'utf-8');
       const futureTime = new Date(Date.now() + 5000);
       await fs.utimes(filePath, futureTime, futureTime);
-      (fileLockManager.atomicReadFile as jest.Mock).mockResolvedValue(v2);
+      atomicReadFileMock(fileLockManager).mockResolvedValue(v2);
 
       // Second activation: must NOT serve stale 1-element cache
-      const r2 = await ensembleManager.activateEnsemble('Cycle Ensemble');
-      expect(r2.ensemble?.metadata.elements.length).toBe(2);
+      const r2 = await ensembleManager.activateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
+      expect(r2.ensemble?.metadata.elements).toHaveLength(2);
     });
   });
 
@@ -1046,13 +1153,15 @@ elements:
       expect(ensemble.metadata.name).toBe('Body Test');
 
       // Verify the written content includes a markdown body
-      const writeCall = (fileLockManager.atomicWriteFile as jest.Mock).mock.calls[
-        (fileLockManager.atomicWriteFile as jest.Mock).mock.calls.length - 1
-      ];
+      const writeCall = atomicWriteFileMock(fileLockManager).mock.calls.at(
+        -1
+      );
       const [, content] = writeCall as [string, string];
 
       // File should have content after the closing ---
-      expect(content).toMatch(/---\s*\n[\s\S]+\n---\s*\n[\s\S]+/);
+      const closingDelimiter = content.indexOf('\n---\n');
+      expect(closingDelimiter).toBeGreaterThan(0);
+      expect(content.slice(closingDelimiter + 5).trim()).not.toBe('');
       expect(content).toContain('Body Test');
     });
 
@@ -1079,12 +1188,64 @@ elements:
 `;
       const ensemblesDir = path.join(portfolioPath, 'ensembles');
       await fs.writeFile(path.join(ensemblesDir, 'legacy-ensemble.md'), fileContent, 'utf-8');
-      (fileLockManager.atomicReadFile as jest.Mock).mockResolvedValueOnce(fileContent);
+      atomicReadFileMock(fileLockManager).mockResolvedValue(fileContent);
 
       // Should load without throwing
       const loaded = await ensembleManager.load('legacy-ensemble.md');
       expect(loaded.metadata.name).toBe('Legacy Ensemble');
       expect(loaded.metadata.elements[0].role).toBe('core');
+    });
+
+    it.each([
+      ['foundation', 'primary'],
+      ['coordinator', 'primary'],
+      ['output', 'support'],
+    ])('loads legacy role %s, warns once, and saves it as %s', async (alias, canonical) => {
+      const filename = 'legacy-role.md';
+      const content = `---
+name: Legacy Role Ensemble
+elements:
+  - element_name: starter-member
+    element_type: skill
+    role: ${alias}
+---
+`;
+      await fs.writeFile(path.join(portfolioPath, 'ensembles', filename), content, 'utf-8');
+      atomicReadFileMock(fileLockManager).mockResolvedValue(content);
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const ensemble = await ensembleManager.load(filename);
+        expect(ensemble.metadata.elements[0].role).toBe(canonical);
+        ensembleManager['uncacheByPath'](filename);
+        await ensembleManager.load(filename);
+        expect(warn.mock.calls.filter(([message]) => String(message).includes('uses deprecated role'))).toEqual([[
+          `Ensemble 'Legacy Role Ensemble' element 'starter-member' uses deprecated role '${alias}'. Use '${canonical}' instead.`,
+        ]]);
+
+        await ensembleManager.save(ensemble, filename);
+        const [, saved] = atomicWriteFileMock(fileLockManager).mock.calls.at(-1) as [string, string];
+        expect(saved).toContain(`role: ${canonical}`);
+        expect(saved).not.toContain(`role: ${alias}`);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('rejects an unknown role in a portfolio ensemble', async () => {
+      const filename = 'unknown-role.md';
+      const content = `---
+name: Unknown Role Ensemble
+elements:
+  - element_name: starter-member
+    element_type: skill
+    role: spectator
+---
+`;
+      await fs.writeFile(path.join(portfolioPath, 'ensembles', filename), content, 'utf-8');
+      atomicReadFileMock(fileLockManager).mockResolvedValue(content);
+      await expect(ensembleManager.load(filename)).rejects.toMatchObject({
+        cause: { message: 'Invalid element role: spectator' },
+      });
     });
 
     it('loads ensemble with em-dash in description (#695)', async () => {
@@ -1108,10 +1269,255 @@ elements:
 `;
       const ensemblesDir = path.join(portfolioPath, 'ensembles');
       await fs.writeFile(path.join(ensemblesDir, 'emdash-ensemble.md'), fileContent, 'utf-8');
-      (fileLockManager.atomicReadFile as jest.Mock).mockResolvedValueOnce(fileContent);
+      atomicReadFileMock(fileLockManager).mockResolvedValue(fileContent);
 
       const loaded = await ensembleManager.load('emdash-ensemble.md');
       expect(loaded.metadata.description).toContain('—');
     });
   });
+  describe('receipt orchestration', () => {
+    async function receiptFixture(failed = false) {
+      const ensemble = new Ensemble({name: 'outer'}, [{element_name: 'member-x', element_type: 'skills',
+        role: 'primary', priority: 50, activation: 'always'}], createTestMetadataService());
+      jest.spyOn(ensembleManager, 'scanAndEvict').mockResolvedValue(undefined);
+      jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(ensemble);
+      jest.spyOn(ensembleManager, 'storageReferenceOf').mockReturnValue('outer.md');
+      const skills = {
+        findByName: jest.fn(async (_name: string) => ({metadata: {name: 'member-x'}})),
+        storageReferenceOf: jest.fn((_item: {metadata: {name: string}}) => 'member-x.md'),
+        activateSkill: jest.fn(async () => ({success: !failed, message: failed ? 'Member refused' : 'Activated'})),
+        deactivateSkill: jest.fn(async () => ({success: true, message: 'Deactivated'})),
+      };
+      Object.assign(skills, {
+        resolveForEnsemble: (name: string) => skills.findByName(name),
+        activationReferenceOf: (element: {metadata: {name: string}}) => skills.storageReferenceOf(element),
+        activationKeyOf: (element: {metadata: {name: string}}) => element.metadata.name,
+        activateForEnsemble: async (_element: unknown, fence: import('../../../../src/elements/base/BaseElementManager.js').MemberActivationFence) => {
+          const result = await skills.activateSkill();
+          if (result.success) {
+            const active = ensembleManager['resolveSessionState']().skills;
+            const previous = active.lifetimeOf('member-x');
+            active.add('member-x');
+            fence.onPublished?.({introduced: previous === undefined, previous, lifetime: active.lifetimeOf('member-x')!});
+          }
+          return result;
+        },
+        deactivateByActivationKey: async (key: string) => {
+          const result = await (skills.deactivateSkill as any)(key);
+          if (result.success) ensembleManager['resolveSessionState']().skills.delete(key);
+          return {...result, outcome: result.success ? 'released' : 'failed'};
+        },
+        isActivationKeyActive: (key: string) => ensembleManager['resolveSessionState']().skills.has(key),
+      });
+      const lookup = {managerFor: () => skills} as unknown as ElementManagerLookup;
+      const result = await ensembleManager.activateEnsemble('outer', lookup);
+      return {ensemble, skills, lookup, result};
+    }
+
+    it('restores own status without orchestration or pending activation records', async () => {
+      const {ensemble, lookup} = await receiptFixture();
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      const pending = jest.spyOn(ensembleManager, 'recordPendingActivation');
+      const run = jest.spyOn(ensemble, 'runActivation');
+      expect(await ensembleManager.restoreEnsemble('outer')).toEqual({success: true});
+      expect(ensemble.getStatus()).toBe('active');
+      expect(ensembleManager['getActivationSet']().has('outer')).toBe(true);
+      expect(pending).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.size).toBe(0);
+    });
+
+    it('lists available members only when resolution fails', async () => {
+      const {skills, lookup} = await receiptFixture();
+      const list = jest.fn(async () => [{metadata: {name: 'available-skill'}}]);
+      Object.assign(skills, {list});
+      await ensembleManager.activateEnsemble('outer', lookup);
+      expect(list).not.toHaveBeenCalled();
+      skills.findByName.mockResolvedValue(undefined as any);
+      const result = await ensembleManager.activateEnsemble('outer', lookup);
+      expect(result.activation!.elementResults[0].error?.message).toContain('Available skills: available-skill');
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it('lists available ensembles for a missing nested member', async () => {
+      const {ensemble, skills} = await receiptFixture();
+      ensemble.metadata.elements[0].element_name = 'missing-inner';
+      ensemble.metadata.elements[0].element_type = 'ensemble';
+      jest.spyOn(ensembleManager, 'findByName').mockImplementation(async name => name === 'outer' ? ensemble : undefined);
+      const list = jest.spyOn(ensembleManager, 'list').mockResolvedValue([ensemble]);
+      const lookup = {managerFor: (type: ElementType) => type === ElementType.ENSEMBLE ? ensembleManager : skills} as unknown as ElementManagerLookup;
+      const result = await ensembleManager.activateEnsemble('outer', lookup);
+      expect(result.activation!.elementResults[0].error?.message).toContain('Available ensembles: outer');
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([false, true])('preserves template preparation, including failures (%s)', async fails => {
+      const prepare = jest.fn(async () => { if (fails) throw new Error('Invalid template'); });
+      const template = {metadata: {name: 'template'}, activate: prepare, deactivate: jest.fn(async () => {})};
+      const action = TemplateManager.prototype.activateForEnsemble.call({activateResolved: async (element: typeof template) => element.activate()} as any, template as any, {assertCurrent() {}});
+      if (fails) await expect(action).rejects.toThrow('Invalid template');
+      else await expect(action).resolves.toMatchObject({success: true});
+      expect(prepare).toHaveBeenCalledTimes(1);
+    });
+
+    it('cleans receipts even after an activation record was removed externally', async () => {
+      const {skills, lookup, result} = await receiptFixture();
+      expect(result.receipt!.members.size).toBe(1);
+      ensembleManager['getActivationSet']().delete('outer');
+      expect((await ensembleManager.deactivateEnsemble('outer', lookup)).success).toBe(true);
+      expect(skills.deactivateSkill).toHaveBeenCalledTimes(1);
+      expect(skills.deactivateSkill).toHaveBeenCalledWith('member-x');
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.size).toBe(0);
+    });
+
+    it('records cleanup authority before an unsuccessful member activation', async () => {
+      const {skills, lookup, result} = await receiptFixture(true);
+      expect(result.activation!.failedElements).toEqual(['member-x']);
+      expect(result.receipt!.members.size).toBe(1);
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      expect(skills.deactivateSkill).toHaveBeenCalledWith('member-x');
+    });
+
+    it('cleans a member that throws after adding live state', async () => {
+      const {skills, lookup} = await receiptFixture();
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      const live = new Set<string>();
+      skills.activateSkill.mockImplementation(async () => { live.add('member-x'); throw new Error('after add'); });
+      skills.deactivateSkill.mockImplementation(async () => { live.delete('member-x'); return {success: true, message: 'Removed'}; });
+      const result = await ensembleManager.activateEnsemble('outer', lookup);
+      expect(result.activation!.failedElements).toEqual(['member-x']);
+      expect(live.size).toBe(1);
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      expect(live.size).toBe(0);
+    });
+
+
+    it('passes the parent lock for identifier-only cleanup', async () => {
+      const {lookup} = await receiptFixture();
+      jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(undefined);
+      const queue = jest.spyOn(ensembleManager['resolveSessionState']().ensembleOperations, 'run');
+      await ensembleManager['lifecycle']['deactivateNested']('unknown-reference', lookup, new Set(), undefined, 'parent-reference');
+      expect(queue).toHaveBeenCalledWith('unknown-reference', 'parent-reference', expect.any(Function));
+    });
+
+
+    it('preserves a newer activation that completes during an older cleanup walk', async () => {
+      const {ensemble, skills, lookup, result: first} = await receiptFixture();
+      const live = new Set(['member-x']);
+      let finishCleanup!: () => void;
+      let started!: () => void;
+      const blocked = new Promise<void>(resolve => { finishCleanup = resolve; });
+      const entered = new Promise<void>(resolve => { started = resolve; });
+      skills.deactivateSkill.mockImplementation(async () => { live.delete('member-x'); return {success: true, message: 'Removed'}; });
+      skills.deactivateSkill.mockImplementationOnce(async () => {
+        live.delete('member-x'); started(); await blocked; return {success: true, message: 'Removed'};
+      });
+      skills.activateSkill.mockImplementation(async () => { live.add('member-x'); return {success: true, message: 'Activated'}; });
+      const deactivate = jest.spyOn(ensemble, 'deactivate');
+      const forget = jest.spyOn(ensembleManager['activationMetricsTracker'], 'forget');
+      const cleanup = ensembleManager.deactivateEnsemble('outer', lookup);
+      await entered;
+      const pending = ensembleManager.activateEnsemble('outer', lookup);
+      finishCleanup();
+      expect((await cleanup).success).toBe(true);
+      const newer = await pending;
+      expect(newer.activation!.success).toBe(true);
+      expect(newer.receipt).not.toBe(first.receipt);
+      expect(ensembleManager['getActivationSet']().has('outer')).toBe(true);
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.get('outer.md')).toBe(newer.receipt);
+      expect(live.has('member-x')).toBe(true);
+      expect(ensemble.getStatus()).toBe('active');
+      expect(deactivate).toHaveBeenCalledTimes(1);
+      expect(forget).toHaveBeenCalled();
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      expect(live.size).toBe(0);
+      expect(ensembleManager['getActivationSet']().size).toBe(0);
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.size).toBe(0);
+      expect(deactivate).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['findByName', 'storageReferenceOf'])('contains restore %s failures per ensemble and member', async failure => {
+      const {ensemble, skills, lookup} = await receiptFixture();
+      jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      const unreadable = new Ensemble({name: 'unreadable'}, [], createTestMetadataService());
+      const healthy = new Ensemble({name: 'healthy'}, ensemble.metadata.elements, createTestMetadataService());
+      ensemble.metadata.elements.unshift({...ensemble.metadata.elements[0], element_name: 'unreadable-member'});
+      const state = ensembleManager['resolveSessionState']();
+      state.ensembleReceipts.clear();
+      state.ensembles.clear();
+      ['unreadable', 'outer', 'healthy'].forEach(name => state.ensembles.add(name));
+      state.skills.add('member-x');
+      state.skills.add('unreadable-member');
+      jest.spyOn(ensembleManager, 'findByName').mockImplementation(async name => {
+        if (name === 'unreadable' && failure === 'findByName') throw new Error('ensemble unreadable');
+        return name === 'outer' ? ensemble : name === 'healthy' ? healthy : unreadable;
+      });
+      jest.spyOn(ensembleManager, 'storageReferenceOf').mockImplementation(item => {
+        if (item.metadata.name === 'unreadable') throw new Error('ensemble identity missing');
+        return `${item.metadata.name}.md`;
+      });
+      skills.findByName.mockImplementation(async name => {
+        if (name === 'unreadable-member' && failure === 'findByName') throw new Error('member unreadable');
+        return {metadata: {name}};
+      });
+      skills.storageReferenceOf.mockImplementation(item => {
+        if (item.metadata.name === 'unreadable-member') throw new Error('member identity missing');
+        return `${item.metadata.name}.md`;
+      });
+      await expect(ensembleManager.rebuildRestoredReceipts(lookup)).resolves.toBeUndefined();
+      expect(state.ensembleReceipts.has('unreadable.md')).toBe(false);
+      expect(state.ensembleReceipts.has('outer.md')).toBe(false);
+      expect([...state.ensembleReceipts.get('healthy.md')!.members.values()].map(member => member.name)).toEqual(['member-x']);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("ensemble 'unreadable'"), expect.any(Error));
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("member 'unreadable-member'"), expect.any(Error));
+    });
+
+    it('returns timeout with rollback notices for a never-settling member and releases the lock', async () => {
+      const {ensemble, skills, lookup} = await receiptFixture();
+      await ensembleManager.deactivateEnsemble('outer', lookup);
+      skills.activateSkill.mockImplementationOnce(() => new Promise(() => {}));
+
+      jest.spyOn(ensemble as any, 'getEffectiveLimits').mockReturnValue({...ensemble['getEffectiveLimits'](), MAX_ACTIVATION_TIME: 20});
+      const bounded = <T>(work: Promise<T>) => Promise.race([work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Call hung')), 200))]);
+      const result = await bounded(ensembleManager.activateEnsemble('outer', lookup));
+      expect(result.orchestrationError).toEqual(new Error('Ensemble activation timeout after 20ms'));
+      expect(result.notices).toEqual([]);
+      expect(ensembleManager['resolveSessionState']().ensembleReceipts.size).toBe(0);
+      expect((await bounded(ensembleManager.activateEnsemble('outer', lookup))).success).toBe(true);
+      expect((await bounded(ensembleManager.deactivateEnsemble('outer', lookup))).success).toBe(true);
+      expect(ensembleManager['getActivationSet']().size).toBe(0);
+    });
+
+
+    it('reports a nested rollback lock failure and still cleans the outer additions', async () => {
+      const {ensemble, skills, result} = await receiptFixture();
+      const receipts = ensembleManager['resolveSessionState']().ensembleReceipts;
+      const receipt = result.receipt!;
+      const child = {...receipt, reference: 'inner.md', name: 'inner'};
+      const queue = ensembleManager['resolveSessionState']().ensembleOperations;
+      jest.spyOn(queue, 'run').mockRejectedValueOnce(new Error('Ensemble operation cycle'));
+      const invocation = {changes: [] as any[], activeBefore: new Set<string>(), owned: new Map()};
+      const change = {ensemble, receipt, alreadyActive: false, rolledBack: false, invocation};
+      const member = [...receipt.members.values()][0];
+      invocation.owned.set('skills/member-x', {manager: skills, member,
+        lifetime: ensembleManager['resolveSessionState']().skills.lifetimeOf('member-x'), touchers: new Set([change])});
+      invocation.changes.push(change, {ensemble, receipt: child, alreadyActive: false, invocation, parent: change});
+      const notices: string[] = [];
+      await ensembleManager['lifecycle']['rollback'](change, notices);
+      expect(notices).toEqual(["Failed to roll back ensemble 'inner': Ensemble operation cycle"]);
+      expect(skills.deactivateSkill).toHaveBeenCalledWith('member-x');
+      expect(receipts.size).toBe(0);
+    });
+
+    it('cleans receipt members after the ensemble definition disappears', async () => {
+      const {skills, lookup} = await receiptFixture();
+      jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(undefined);
+      const result = await ensembleManager.deactivateEnsemble('outer', lookup);
+      expect(result.success).toBe(true);
+      expect(result.message).toContain('activation receipt');
+      expect(skills.deactivateSkill).toHaveBeenCalledWith('member-x');
+      expect(ensembleManager['getActivationSet']().size).toBe(0);
+    });
+  });
+
 });
