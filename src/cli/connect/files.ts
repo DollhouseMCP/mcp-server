@@ -23,7 +23,10 @@ async function parents(home: string, path: string, create: boolean): Promise<voi
     try {
       const stat = await lstat(current);
       if (!stat.isDirectory() || typeof process.getuid === 'function' && (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0)) throw new ConnectError('Setup requires owner-controlled directories without symlinks.');
-    } catch (error) { if (!create && absent(error)) return; throw error; }
+    } catch (error) {
+      if (!create && absent(error)) return;
+      throw error;
+    }
   });
 }
 export async function readLocalFile(home: string, name: string): Promise<LocalFile> {
@@ -37,7 +40,10 @@ export async function readLocalFile(home: string, name: string): Promise<LocalFi
           typeof process.getuid === 'function' && stat.uid !== process.getuid() || stat.size > 2_097_152) throw new ConnectError('Setup requires small regular owner files without links.');
       return { relative: name, before: await handle.readFile(), mode: stat.mode & 0o777 };
     } finally { await handle.close(); }
-  } catch (error) { if (absent(error)) return { relative: name }; throw error; }
+  } catch (error) {
+    if (absent(error)) return { relative: name };
+    throw error;
+  }
 }
 function equal(a: Buffer | undefined, b: Buffer | undefined): boolean { return a === undefined ? b === undefined : b !== undefined && a.equals(b); }
 async function replace(home: string, file: LocalFile, bytes: Buffer, mode: number): Promise<void> {
@@ -66,12 +72,15 @@ async function commitUnderLock(home: string, files: LocalFile[]): Promise<void> 
   try {
     await visitSequentially(files.values(), async file => {
       if (file.after === undefined || equal(file.before, file.after) && (!file.private || file.mode === 0o600)) return;
-      await replace(home, file, file.after, file.private ? 0o600 : file.mode ?? (file.executable ? 0o700 : 0o600));
+      const defaultMode = file.executable ? 0o700 : 0o600;
+      const mode = file.private ? 0o600 : file.mode ?? defaultMode;
+      await replace(home, file, file.after, mode);
       written.push(file);
     });
   } catch {
     let restored = true;
-    await visitSequentially(written.reverse().values(), async file => {
+    written.reverse();
+    await visitSequentially(written.values(), async file => {
       try {
         const current = await readLocalFile(home, file.relative);
         if (!equal(current.before, file.after)) throw new ConnectError('Concurrent change');

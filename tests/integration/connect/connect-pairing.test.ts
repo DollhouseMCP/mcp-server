@@ -6,6 +6,9 @@ import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 let cli: typeof import('../../../src/cli/connect.js');
 import { CONNECT_CLIENTS } from '../../../src/cli/connect/clients.js';
+import { commitLocalFiles } from '../../../src/cli/connect/files.js';
+import { antigravityHookCommand } from '../../../src/utils/antigravityHooks.js';
+import { getPrimaryHookScriptPath, quotedHookCommand } from '../../../src/utils/permissionHookShared.js';
 import { prepareLocalSetup } from '../../../src/cli/connect/staging.js';
 import { createHostedHookRouter } from '../../../src/web-console/modules/hooks/HostedHookRouter.js';
 import { createHookPairingRouter } from '../../../src/web-console/modules/hooks/HookPairingRouter.js';
@@ -103,6 +106,41 @@ shell('connect: real PKCE, account pairing, staged installed hooks and productio
     expect(await readFile(diagnostic, 'utf8')).not.toContain('PRIVATE_FILE_BODY');
     expect((await stat(diagnostic)).mode & 0o777).toBe(0o600);
     expect(await readFile(capture, 'utf8')).toContain('--config');
+  }, 60_000);
+  it('upgrades local registrations and re-pairs all hosts without duplicating commands or changing other settings', async () => {
+    const setup: typeof import('../../../src/cli/connect/staging.js') = await import(new URL('../../../dist/cli/connect/staging.js', import.meta.url).href);
+    const owner = join(root, "another owner's home");
+    await mkdir(join(owner, '.claude'), { recursive: true, mode: 0o700 });
+    const script = getPrimaryHookScriptPath('claude-code', owner);
+    const unrelated = { type: 'command', command: 'bash ' + script + ' --custom' };
+    const claude = join(owner, '.claude/settings.json');
+    const existing = { type: 'command', command: 'bash ' + script };
+    const otherEvent = [{ hooks: [existing] }];
+    await writeFile(claude, JSON.stringify({
+      hooks: { PreToolUse: [{ matcher: 'Write', hooks: [existing, unrelated] }], SessionStart: otherEvent },
+    }));
+    const install = async () => {
+      const hooks = Object.values(HOOK_PLATFORMS).map(platform => ({ platform, profile: {
+        version: 1 as const, mode: 'remote' as const, token: randomUUID(), installationId: randomUUID(),
+        endpoint: harness.baseUrl + '/hooks/v1/evaluate',
+      } }));
+      const files = await setup.prepareLocalSetup(owner, [...CONNECT_CLIENTS], harness.baseUrl + '/mcp', 'dollhouse', hooks);
+      await commitLocalFiles(owner, files);
+    };
+    await install();
+    const { hooks } = JSON.parse(await readFile(claude, 'utf8'));
+    expect(hooks.SessionStart).toEqual(otherEvent);
+    expect(hooks.PreToolUse).toEqual([{
+      matcher: 'Write', hooks: [{ type: 'command', command: quotedHookCommand(script) }, unrelated],
+    }]);
+    const gravity = JSON.parse(await readFile(join(owner, '.gemini/config/hooks.json'), 'utf8'));
+    expect(gravity['dollhouse-gatekeeper'].PreToolUse[0].hooks[0].command)
+      .toBe(antigravityHookCommand(getPrimaryHookScriptPath('antigravity', owner)));
+    const settings = (await allFiles(owner)).filter(path => path.endsWith('.json') && !path.includes('/.dollhouse/'));
+    const snapshot = () => Promise.all(settings.map(path => readFile(path, 'utf8')));
+    const before = await snapshot();
+    await install();
+    expect(await snapshot()).toEqual(before);
   }, 60_000);
   it('rejects a wrong PKCE verifier at the real AS, before issuing credentials or editing clients', async () => {
     const isolated = join(root, 'bad-verifier'); await mkdir(isolated);
