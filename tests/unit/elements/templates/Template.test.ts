@@ -281,7 +281,10 @@ describe('Template', () => {
       expect(result).toContain('Object: {\n  "key": "value"\n}');
     });
 
-    it.each(['markdown', 'html'])('escapes script injection in %s variables', async output_format => {
+    it.each([
+      ['markdown', '&lt;script&gt;alert("xss")&lt;/script&gt;'],
+      ['html', '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;']
+    ])('escapes script injection in %s variables', async (output_format, expected) => {
       const template = new Template({
         name: 'XSS Test',
         output_format,
@@ -289,8 +292,22 @@ describe('Template', () => {
       }, 'Content: {{content}}', metadataService);
 
       const result = await template.render({ content: '<script>alert("xss")</script>' });
-      expect(result).toBe('Content: &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
+      expect(result).toBe(`Content: ${expected}`);
       expect(result).not.toContain('<script>');
+    });
+
+    it.each([
+      ['{{left}}{{right}}', '<img', ' src=x onerror=alert(1)>'],
+      ['<img {{left}}>', 'src=x onerror=alert(1)', ''],
+      ['{{left}} src=x onerror=alert(1)>', '<img', ''],
+      ['<i{{left}}mg src=x onerror=alert(1)>', '', '']
+    ])('escapes active markup assembled in Markdown from %s', async (body, left, right) => {
+      const template = new Template({
+        name: 'Split markup',
+        variables: [{ name: 'left', type: 'string' }, { name: 'right', type: 'string' }]
+      }, `<p class="note">${body}</p>`, metadataService);
+
+      expect(await template.render({ left, right })).toBe('<p class="note">&lt;img src=x onerror=alert(1)&gt;</p>');
     });
 
     describe('prose substitution (#3402, #2371)', () => {

@@ -39,6 +39,28 @@ function escapeHtml(value: string): string {
     .replaceAll("'", '&#39;');
 }
 
+interface Substitution {
+  start: number;
+  end: number;
+}
+
+/**
+ * Inspect the assembled Markdown so a tag split across placeholders or
+ * literal text cannot bypass escaping. Both spans and matches are ordered,
+ * so each substitution is visited at most once. Leave author-only tags alone.
+ */
+function escapeMarkdownMarkup(content: string, substitutions: Substitution[]): string {
+  let next = 0;
+  return content.replaceAll(/<[^>]*>?/g, (fragment: string, start: number) => {
+    while (next < substitutions.length && substitutions[next].end <= start) next++;
+    const span = substitutions[next];
+    if (span && span.start < start + fragment.length && ACTIVE_MARKUP.test(fragment)) {
+      return escapeHtml(fragment);
+    }
+    return fragment;
+  });
+}
+
 // Extend IElementMetadata with template-specific fields
 export interface TemplateMetadata extends IElementMetadata {
   type?: ElementType.TEMPLATE;             // Template type constraint for type safety
@@ -446,28 +468,8 @@ export class Template extends BaseElement implements IElement {
     // Validate and sanitize all provided variables
     const sanitizedVariables = this.validateAndSanitizeVariables(variables);
     
-    // Start with the template content
-    let rendered = compiled.content;
-    
-    // Replace tokens in reverse order to maintain positions
-    const sortedTokens = [...compiled.tokens].sort((a, b) => b.position - a.position);
-    
-    // Section templates contain HTML even when output_format is omitted.
-    const html = this.metadata.output_format?.toLowerCase() === 'html' || this.getSections().isSectionMode;
-    for (const token of sortedTokens) {
-      const value = this.resolveVariable(token.variable, sanitizedVariables);
-      // Encode once, after validation and formatting (including JSON quotes).
-      const formatted = this.formatValue(value);
-      const stringValue = html || (this.metadata.output_format === 'markdown' && ACTIVE_MARKUP.test(formatted))
-        ? escapeHtml(formatted)
-        : formatted;
-      
-      // Replace the token with the sanitized value
-      rendered = rendered.substring(0, token.position) + 
-                 stringValue + 
-                 rendered.substring(token.position + token.token.length);
-    }
-    
+    let rendered = this.substitute(compiled, sanitizedVariables);
+
     // Process includes if any
     if (this.metadata.includes && this.metadata.includes.length > 0) {
       rendered = this.processIncludes(rendered, includeDepth);
@@ -489,6 +491,28 @@ export class Template extends BaseElement implements IElement {
     });
     
     return rendered;
+  }
+
+  /** Append tokens in source order, without ever reinterpreting inserted text. */
+  private substitute(compiled: CompiledTemplate, variables: Record<string, unknown>): string {
+    // Section templates contain HTML even when output_format is omitted.
+    const format = this.metadata.output_format?.toLowerCase();
+    const html = format === 'html' || this.getSections().isSectionMode;
+    const substitutions: Substitution[] = [];
+    let rendered = '';
+    let offset = 0;
+
+    for (const { position, variable, token } of compiled.tokens) {
+      rendered += compiled.content.slice(offset, position);
+      const start = rendered.length;
+      const formatted = this.formatValue(this.resolveVariable(variable, variables));
+      // HTML encoding comes after validation and formatting, including JSON quotes.
+      rendered += html ? escapeHtml(formatted) : formatted;
+      substitutions.push({ start, end: rendered.length });
+      offset = position + token.length;
+    }
+    rendered += compiled.content.slice(offset);
+    return !html && format === 'markdown' ? escapeMarkdownMarkup(rendered, substitutions) : rendered;
   }
 
   /**
