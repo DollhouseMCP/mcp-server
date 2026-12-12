@@ -32,7 +32,7 @@ import { approveClientConsentPage, CookieJar, getFreePort, pkceS256, startASHarn
 export function useOidcConsole(provider: OidcSocialProvider, tid?: string) {
   const { id } = provider;
   const clientId = `${id}-web-app`;
-  const clientSecret = 'mock-web-app-secret';
+  const clientSecret = randomBytes(32).toString('base64url');
   const callbackPath = `/auth/social/${id}/callback`;
   const email = `${randomUUID()}@example.test`;
   const subject = '109876543210123456789';
@@ -81,7 +81,7 @@ export function useOidcConsole(provider: OidcSocialProvider, tid?: string) {
         .setProtectedHeader({ alg: 'RS256', kid: jwk.kid }).setIssuer(id === 'google' ? upstream : issuer)
         .setSubject(subject).setNotBefore('0s')
         .setAudience(clientId).setIssuedAt().setExpirationTime('5m').sign(keys.privateKey)
-        .then(idToken => { res.json({ id_token: idToken, access_token: 'discard-me' }); })
+        .then(idToken => { res.json({ id_token: idToken, access_token: randomUUID() }); })
         .catch(() => { res.sendStatus(500); });
     });
     mock.get('/keys', (_req, res) => {
