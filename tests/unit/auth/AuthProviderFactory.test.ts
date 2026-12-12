@@ -1,4 +1,6 @@
 import { describe, it, expect, afterEach } from '@jest/globals';
+import { exportPKCS8, generateKeyPair } from 'jose';
+import { isSignupProvider } from '../../../src/auth/embedded-as/signupIntentStore.js';
 import {
   selectAuthMode,
   resolveAuthMethods,
@@ -121,10 +123,11 @@ describe('AuthProviderFactory two-level structure', () => {
       expect(factory.has(TRIVIAL_CONSENT_ID)).toBe(true);
     });
 
-    it('registers exactly the supported embedded methods, including Google', () => {
-      const expected = ['trivial-consent', 'github', 'google', 'local-password', 'magic-link'];
+    it('registers exactly the supported embedded methods, including Apple and Google', () => {
+      const expected = ['trivial-consent', 'github', 'google', 'apple', 'local-password', 'magic-link'];
       expect(ALL_AUTH_METHOD_IDS).toEqual(expected);
       expect(createDefaultAuthMethodFactory().list()).toEqual(expected);
+      expect(ALL_AUTH_METHOD_IDS.filter(isSignupProvider)).toEqual(['github', 'google', 'apple', 'magic-link']);
     });
 
     it('registers github (C7)', () => {
@@ -305,6 +308,44 @@ describe('AuthProviderFactory two-level structure', () => {
         methods: ['github'],
       })).rejects.toThrow(/DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/);
     });
+  });
+
+  it('invalidates grants on Apple public identifier changes through the instrumented factory', async () => {
+    const { env } = await import('../../../src/config/env.js');
+    const settings = {
+      DOLLHOUSE_AUTH_APPLE_CLIENT_ID: 'org.example.web',
+      DOLLHOUSE_AUTH_APPLE_TEAM_ID: 'TESTTEAM01',
+      DOLLHOUSE_AUTH_APPLE_KEY_ID: 'EXAMPLEKEY',
+      DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY: await exportPKCS8((await generateKeyPair('ES256', { extractable: true })).privateKey),
+      DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE: undefined,
+    };
+    const original = { ...env };
+    const storage = new InMemoryAuthStorageLayer();
+    const config: AuthConfig = {
+      enabled: true, provider: 'embedded', methods: ['apple'], publicBaseUrl: LOOPBACK_BASE_URL, storage,
+      rateLimitStore: new InMemoryRateLimitStore(), signingKeyStore: new InMemorySigningKeyStore(),
+      performanceMonitor: new PerformanceMonitor(),
+    };
+    const initialize = async () => {
+      const provider = await createAuthProvider(config);
+      await provider!.validate('warmup');
+    };
+    try {
+      Object.assign(env, settings);
+      await expect(createAuthProvider({ ...config, rateLimitStore: undefined })).rejects.toThrow(/rateLimitStore/);
+      await initialize();
+      await storage.genericSet('Grant', 'prior', {});
+      await initialize();
+      expect(await storage.genericGet('Grant', 'prior')).toEqual({});
+      for (const field of ['DOLLHOUSE_AUTH_APPLE_CLIENT_ID', 'DOLLHOUSE_AUTH_APPLE_TEAM_ID', 'DOLLHOUSE_AUTH_APPLE_KEY_ID'] as const) {
+        await storage.genericSet('Grant', 'prior', {});
+        env[field] = 'NEWVALUE01';
+        await initialize();
+        expect(await storage.genericGet('Grant', 'prior')).toBeNull();
+      }
+    } finally {
+      for (const name of Object.keys(settings) as Array<keyof typeof settings>) env[name] = original[name];
+    }
   });
 
   describe('Google OAuth configuration', () => {

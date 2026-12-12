@@ -23,7 +23,7 @@ import {
   userOauthTokens,
   userSettings,
 } from './schema/index.js';
-import { allowlistTombstoneKeyWithTx, tombstoneDigest } from './allowlistTombstone.js';
+import { allowlistTombstoneKeyWithTx, denyAppleSubjectsWithTx, tombstoneDigest } from './allowlistTombstone.js';
 import type { DrizzleTx } from './db-utils.js';
 import { normalizeAuthAllowlistValue } from '../auth/embedded-as/allowlistIdentity.js';
 import type { AuthAllowlistKind } from '../auth/embedded-as/storage/IAuthStorageLayer.js';
@@ -338,6 +338,11 @@ export async function purgeNonCascadeUserIdentity(
     await tx.delete(authAllowlist).where(or(...allowlistMatches));
   }
 
+  // A relay or managed Apple ID may have no usable email. The embedded
+  // apple_ namespace is stable across email changes and exclusive to Apple.
+  if (createAllowlistDenyTombstone) {
+    await denyAppleSubjectsWithTx(tx, identity.subs.filter(sub => sub.startsWith('apple_')));
+  }
   if (tombstones.length === 0) return;
   const key = await allowlistTombstoneKeyWithTx(tx, createAllowlistDenyTombstone);
   const digests = key ? tombstones.map(({ kind, normalizedValue }) => ({

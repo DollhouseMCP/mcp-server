@@ -364,9 +364,32 @@ User accounts created in filesystem auth-storage mode do NOT follow over — tho
 | `local-password` | Solo, small team, fully self-hosted | None at the env level — admin uses `dollhouse-create-user` to issue invite URLs |
 | `magic-link` | Hosted, email-based, no GitHub dependency | SMTP env vars (`DOLLHOUSE_SMTP_HOST/USER/PASSWORD/FROM/PORT`) |
 | `github` | Hosted, users have GitHub accounts | Register GitHub OAuth app (web flow); set `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/SECRET` |
+| `apple` | Hosted, users have Apple Accounts | [Configure Sign in with Apple](#sign-in-with-apple) |
 | `google` | Hosted, users have Google accounts | [Configure a Google Web application client](#google-sign-in) |
 
 You can offer several methods together. For example, `DOLLHOUSE_AUTH_METHODS=github,google,magic-link` presents all three on the sign-in page.
+
+### Sign in with Apple
+
+1. In [Apple Developer](https://developer.apple.com/help/account/capabilities/configure-sign-in-with-apple-for-the-web/), enable Sign in with Apple on a primary App ID. Register a **Services ID** for the website and associate it with that App ID. Record the Services ID and your Apple Developer Team ID.
+2. Register your public HTTPS host. If Apple supplies a domain verification file, serve its exact contents at `https://<host>/.well-known/apple-developer-domain-association.txt` from the web server or edge, without login or redirects. Register `https://<host>/auth/social/apple/callback` as the exact Return URL. The host must match `DOLLHOUSE_PUBLIC_BASE_URL`. Loopback HTTP works only with a simulated provider.
+3. Create a Sign in with Apple key for the primary App ID. Record the **Key ID** and move the downloaded `.p8` file directly into secret storage. Mount it read-only for the server account, outside the web root and repository. Disable request-body logging and tracing of token exchanges.
+4. Bootstrap the administrator with GitHub, magic link or local password. Keep that method enabled. Set the following on every replica, replacing the placeholders with your public identifiers and mounted secret path.
+
+```dotenv
+DOLLHOUSE_AUTH_PROVIDER=embedded
+DOLLHOUSE_AUTH_METHODS=github,apple
+DOLLHOUSE_AUTH_APPLE_CLIENT_ID=<Services ID>
+DOLLHOUSE_AUTH_APPLE_TEAM_ID=<Team ID>
+DOLLHOUSE_AUTH_APPLE_KEY_ID=<Key ID>
+DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE=/run/secrets/apple-signin.p8
+```
+
+Use exactly one key source. Instead of the file setting, a secret manager can inject the full PKCS#8 PEM with real line breaks into `DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY`. The server validates the P-256 key at startup, signs ES256 client secrets on demand for ten minutes and refreshes them after nine minutes. It rereads the mounted file before reusing a secret. For rotation, create a replacement key, deploy the new file and matching Key ID together on every replica, check sign-in, then revoke the old key. Restart for environment changes. Changing the Services ID, Team ID or Key ID invalidates existing OAuth grants and sessions. Coordinate the switch across replicas.
+
+Allow [Apple's cross-site form POST](https://developer.apple.com/documentation/signinwithapple/incorporating-sign-in-with-apple-into-other-platforms) through the reverse proxy. Preserve the Origin header and the 303 redirect to the same site's continuation. The server checks its original signed interaction cookie on that GET. Keep the browser cookies at `SameSite=Lax`.
+
+Accounts use the signed Apple subject. The first authorization can supply a display name. Later logins keep it. Email never links accounts. Only a verified public email can match an email allowlist entry. Private Relay aliases may stop forwarding and are discarded, as are unverified addresses. For relay or email-less accounts, enable the existing public signup flow if your access policy permits it. In PostgreSQL, administrator deletion blocks the Apple subject even if its email changes. Self-service erasure leaves no subject ban.
 
 ### Google sign-in
 

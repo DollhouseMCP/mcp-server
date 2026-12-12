@@ -142,6 +142,8 @@ export interface ContributeRoutesDeps {
 
 export interface IAuthMethod {
   readonly id: AuthMethodId;
+  /** Public, stable provider configuration included in the authorization mode. */
+  readonly modeIdentity?: string;
   /** Human-readable name for chooser UI / consent screen ("Sign in with GitHub"). */
   readonly displayName: string;
 

@@ -111,7 +111,9 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
       if (isBootstrapAdmin || (!decision.denied && (
         decision.matched || selfSignupAllowed || (!input.required && !hasAnyEntries)
       ))) {
-        await upsertAuthAccountWithTx(tx, input.account);
+        if (!await upsertAuthAccountWithTx(tx, input.account)) {
+          return { allowed: false, reason: 'This identity is not on the sign-in allowlist.' };
+        }
         if (input.successAuditEvent) {
           const event = input.successAuditEvent;
           await tx.insert(authIdentityEvents).values({

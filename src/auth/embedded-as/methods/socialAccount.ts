@@ -29,7 +29,7 @@ export interface SocialAccountOptions {
 interface VerifiedSocialProfile {
   provider: SocialProvider;
   externalSub: string;
-  email: string;
+  email?: string;
   displayName?: string;
   githubUsername?: string;
   rawProfile?: Record<string, unknown>;
@@ -66,10 +66,12 @@ export async function provisionSocialAccount(
   profile: VerifiedSocialProfile,
   verifiedSignupIntentHash?: string,
 ): Promise<SocialAccountResult> {
-  const { provider, externalSub, email, displayName, githubUsername } = profile;
+  const { provider, externalSub, email, githubUsername } = profile;
   const { storage } = options;
   const sub = `${provider}_${externalSub}`;
   const existing = await storage.findAccountByExternalId(provider, externalSub);
+  const displayName = provider === 'apple' ? existing?.displayName ?? profile.displayName : profile.displayName;
+  const emailVerified = email !== undefined;
   const gateIdentity: AllowlistGateIdentity = {
     sub, method: provider, provider, externalSub, email,
     ...(provider === 'github' ? { githubUsername, githubId: externalSub } : {}),
@@ -105,7 +107,7 @@ export async function provisionSocialAccount(
 
   const now = Date.now();
   const gate = await provisionAccountThroughAllowlistGate(gateIdentity, gateOptions, {
-    sub, provider, externalSub, email, emailVerified: true, displayName,
+    sub, provider, externalSub, email, emailVerified, displayName,
     rawProfile: profile.rawProfile,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
@@ -114,7 +116,7 @@ export async function provisionSocialAccount(
   return {
     allowed: true,
     identity: {
-      sub, displayName, email, emailVerified: true,
+      sub, displayName, email, emailVerified,
       ...(githubUsername ? { raw: { githubUsername } } : {}),
     },
   };

@@ -11,6 +11,7 @@
  * Method IDs:
  *   - 'trivial-consent' — solo localhost auto-consent
  *   - 'github'          — Stage B social, configured via DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/SECRET
+ *   - 'apple'           — Sign in with Apple, DOLLHOUSE_AUTH_APPLE_*
  *   - 'google'          — OIDC, configured via DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID/SECRET
  *   - 'local-password'  — argon2id + invite token (CLI-issued)
  *   - 'magic-link'      — SMTP-required, requires durable storage
@@ -34,6 +35,7 @@ export type AuthMethodId =
   | 'trivial-consent'
   | 'github'
   | 'google'
+  | 'apple'
   | 'local-password'
   | 'magic-link';
 
@@ -41,6 +43,7 @@ export const ALL_AUTH_METHOD_IDS: readonly AuthMethodId[] = [
   'trivial-consent',
   'github',
   'google',
+  'apple',
   'local-password',
   'magic-link',
 ];

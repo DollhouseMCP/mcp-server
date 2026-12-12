@@ -13,7 +13,7 @@
  *      providers, local is the no-OAuth dev shortcut.
  *   2. Inner: a list of IAuthMethod implementations the embedded AS
  *      exposes — any combination of trivial-consent, local-account,
- *      magic-link, github, google.
+ *      magic-link, github, google, apple.
  *
  * Provider selection:
  *   DOLLHOUSE_AUTH_PROVIDER=local     → LocalDevAuthProvider (dev-only JWT issuer)
@@ -326,7 +326,7 @@ function assertTrivialConsentSafe(
     throw new Error(
       `trivial-consent auth method refuses to start with non-loopback bind ` +
       `'${bindHost}'. Set DOLLHOUSE_AUTH_METHODS to a real method ` +
-      `(github, google, local-password, magic-link) or bind to localhost / 127.0.0.0/8 / ::1.`,
+      `(github, google, apple, local-password, magic-link) or bind to localhost / 127.0.0.0/8 / ::1.`,
     );
   }
   if (!publicBaseUrl) return;
@@ -467,6 +467,20 @@ async function buildAuthMethod(
   const { env } = await import('../config/env.js');
 
   switch (id) {
+    case 'apple': {
+      if (!config.rateLimitStore) throw new Error('Apple sign-in requires AuthConfig.rateLimitStore.');
+      const { OidcSocialMethod } = await import('./embedded-as/methods/OidcSocialMethod.js');
+      const { APPLE_OIDC } = await import('./embedded-as/methods/appleOidc.js');
+      const { appleCredentials } = await import('./embedded-as/methods/appleClientSecret.js');
+      return new OidcSocialMethod(APPLE_OIDC, {
+        ...await appleCredentials(env), baseUrl, storage,
+        rateLimitStore: config.rateLimitStore,
+        allowlistRequired: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED,
+        signInAllowlistAuthority: config.signInAllowlistAuthority,
+        selfSignupEnabled: config.selfSignupEnabled,
+      });
+    }
+
     case 'google': {
       const clientId = env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID;
       const clientSecret = env.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET;

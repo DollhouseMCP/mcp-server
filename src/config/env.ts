@@ -189,6 +189,13 @@ export const envSchema = z.object({
     .transform(v => (v && v.length > 0) ? v : undefined),
   DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Sign in with Apple Services ID and exactly one PKCS#8 key source. */
+  DOLLHOUSE_AUTH_APPLE_CLIENT_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_APPLE_TEAM_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_APPLE_KEY_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE: z.string().trim().optional().transform(value => value || undefined),
+
   /** Web application credentials for the embedded Google OIDC method. */
   DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID: z.string().trim().optional().transform(value => value || undefined),
   DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET: z.string().trim().optional().transform(value => value || undefined),
@@ -595,7 +602,7 @@ export const envSchema = z.object({
   /**
    * Comma-separated list of auth methods exposed by the embedded AS.
    * Recognized values (per docs/PRODUCTION-AUTH-ARCHITECTURE.md §8.1):
-   * 'trivial-consent', 'github', 'google', 'local-password', 'magic-link'.
+   * 'trivial-consent', 'github', 'google', 'apple', 'local-password', 'magic-link'.
    *
    * Multi-method is supported (Phase 2 shipped) — list any combination
    * and the AS exposes them all simultaneously via the LoginChooser
@@ -672,7 +679,7 @@ export const envSchema = z.object({
    * allowlist contents — operators cannot lock themselves out.
    *
    * A startup warning fires when this is `false` AND the AS binds to a
-   * non-loopback host AND a social method (github / google / magic-link) is
+   * non-loopback host AND a social method (github / google / apple / magic-link) is
    * configured — naming the open-sign-in risk.
    */
   DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED: envBool(false),
@@ -952,6 +959,15 @@ export const envSchema = z.object({
    */
   DOLLHOUSE_BILLING_PORTAL_URL: z.string().trim().min(1).default('/ui?tab=billing'),
 }).refine(
+  value => {
+    const { DOLLHOUSE_AUTH_APPLE_CLIENT_ID: clientId, DOLLHOUSE_AUTH_APPLE_TEAM_ID: teamId,
+      DOLLHOUSE_AUTH_APPLE_KEY_ID: keyId, DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY: key,
+      DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE: file } = value;
+    if (!clientId && !teamId && !keyId && !key && !file && !value.DOLLHOUSE_AUTH_METHODS?.includes('apple')) return true;
+    return !!clientId && !!teamId && !!keyId && Boolean(key) !== Boolean(file);
+  },
+  { message: 'Set DOLLHOUSE_AUTH_APPLE_CLIENT_ID, TEAM_ID, KEY_ID and exactly one of PRIVATE_KEY or PRIVATE_KEY_FILE.' },
+).refine(
   value => Boolean(value.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID) === Boolean(value.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET),
   { message: 'Set DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET together.' },
 );
