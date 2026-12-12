@@ -6,10 +6,11 @@ import type { IAuthStorageLayer } from './storage/IAuthStorageLayer.js';
 export const SIGNUP_INTENT_COOKIE_NAME = 'dh_signup_intent';
 
 const VALID_SIGNUP_PROVIDERS = ['github', 'google', 'magic-link'] as const;
+const VALID_SIGNUP_PROVIDER_SET: ReadonlySet<unknown> = new Set(VALID_SIGNUP_PROVIDERS);
 export type SignupIntentProvider = typeof VALID_SIGNUP_PROVIDERS[number];
 
 export function isSignupProvider(value: unknown): value is SignupIntentProvider {
-  return VALID_SIGNUP_PROVIDERS.some(provider => provider === value);
+  return VALID_SIGNUP_PROVIDER_SET.has(value);
 }
 
 export interface SignupIntentParams {

@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, jest } from '@jest/globals';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import express from 'express';
+import Keygrip from 'keygrip';
 import request from 'supertest';
 import { exportJWK, generateKeyPair, SignJWT, UnsecuredJWT, type JWTPayload } from 'jose';
 import type { ContributeRoutesDeps } from '../../../../../src/auth/embedded-as/IAuthMethod.js';
@@ -100,7 +101,7 @@ describe('Google ID token verification', () => {
 
 function cookie(uid = ctx.interactionId): string {
   const value = `_interaction=${uid}`;
-  const signature = createHmac('sha1', cookieKey).update(value).digest('base64url'); // Keygrip wire format
+  const signature = new Keygrip([cookieKey]).sign(value);
   return `${value}; _interaction.sig=${signature}`;
 }
 

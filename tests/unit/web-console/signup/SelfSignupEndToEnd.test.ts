@@ -424,7 +424,7 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       expect(getRes.status).toBe(200);
       const getHtml = await getRes.text();
       expect(getHtml).toMatch(/<script nonce="[A-Za-z0-9_-]+" src="\/signup\/form.js" defer><\/script>/);
-      expect(getHtml).not.toMatch(/<script[^>]*>[^<]+/);
+      expect(getHtml).not.toMatch(/<script[^>]*>[^<]+/i);
       const script = await sendExpressRequest(app, '/signup/form.js');
       expect(script.status).toBe(200);
       expect(script.headers.get('content-type')).toContain('javascript');
