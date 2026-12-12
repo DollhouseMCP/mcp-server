@@ -65,6 +65,9 @@ export interface EnforceInput {
    * to prevent cascading confirmation loops. Issue #758.
    */
   skipElementPolicies?: boolean;
+  /** Arguments for exact one-shot retries. Inspection must not consume a retry. */
+  params?: Record<string, unknown>;
+  inspectConfirmation?: boolean;
 }
 
 /**
@@ -383,7 +386,9 @@ export class Gatekeeper {
     }
 
     // Layer 3: Check session confirmations (per-session via registry)
-    const confirmation = session.checkConfirmation(operation, elementType);
+    const confirmation = session.checkConfirmation(operation, elementType, {
+      params: input.params, inspect: input.inspectConfirmation, level: policyResult.permissionLevel,
+    });
     if (confirmation) {
       const decision: GatekeeperDecision = {
         allowed: true,
@@ -412,10 +417,11 @@ export class Gatekeeper {
   recordConfirmation(
     operation: string,
     level: PermissionLevel.CONFIRM_SESSION | PermissionLevel.CONFIRM_SINGLE_USE,
-    elementType?: string
+    elementType?: string,
+    params?: Record<string, unknown>,
   ): void {
     const session = this.resolveSession();
-    session.recordConfirmation(operation, level, elementType);
+    session.recordConfirmation(operation, level, elementType, params);
 
     SecurityMonitor.logSecurityEvent({
       type: 'CONFIRMATION_RECORDED',
@@ -505,33 +511,13 @@ export class Gatekeeper {
   }
 
   /**
-   * Check if a CLI tool call has a valid approval.
-   */
-  checkCliApproval(toolName: string, toolInput: Record<string, unknown>): CliApprovalRecord | undefined {
-    const session = this.resolveSession();
-    const record = session.checkCliApproval(toolName, toolInput);
-
-    if (record) {
-      SecurityMonitor.logSecurityEvent({
-        type: 'CLI_APPROVAL_CONSUMED',
-        severity: 'LOW',
-        source: 'Gatekeeper.checkCliApproval',
-        details: `CLI approval consumed for ${toolName} (scope: ${record.scope})`,
-        additionalData: { requestId: record.requestId, toolName, scope: record.scope, sessionId: session.sessionId, entry_point: record.entry_point },
-      });
-    }
-
-    return record;
-  }
-
-  /**
    * Check if a CLI tool call has a valid approval for this exact input.
    * Use for server-side tools where approval granularity matters.
    */
   async checkCliApprovalForInput(
     toolName: string,
     toolInput: Record<string, unknown>,
-    options: { readonly allowToolSession?: boolean; readonly allowInputSession?: boolean; readonly entry_point?: IntegrationEntryPoint } = {},
+    options: { readonly policySource?: string; readonly allowToolSession?: boolean; readonly allowInputSession?: boolean; readonly entry_point?: IntegrationEntryPoint } = {},
   ): Promise<CliApprovalRecord | undefined> {
     const session = this.resolveSession();
     const record = await session.checkCliApprovalForInput(toolName, toolInput, options);

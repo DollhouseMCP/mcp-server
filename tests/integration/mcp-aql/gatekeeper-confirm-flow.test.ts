@@ -14,7 +14,7 @@
  * 9. Confirming an already-approved operation returns informative response
  */
 
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { DollhouseMCPServer } from '../../../src/index.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
@@ -137,18 +137,63 @@ describe('Gatekeeper Confirm/Retry Flow (Issue #1601)', () => {
         },
       });
 
+      const enforcement = jest.spyOn(gatekeeper, 'enforce');
+      const before = gatekeeper.getSessionSummary().confirmationCount;
       // #1653: Both deletes succeed — auto-confirm handles each one
       const delete1 = await mcpAqlHandler.handleDelete({
         operation: 'delete_element',
         params: { element_name: 'delete-me-1', element_type: 'skills' },
       });
       expect(delete1.success).toBe(true);
+      expect(gatekeeper.getSessionSummary().confirmationCount).toBe(before);
 
       const delete2 = await mcpAqlHandler.handleDelete({
         operation: 'delete_element',
         params: { element_name: 'delete-me-2', element_type: 'skills' },
       });
       expect(delete2.success).toBe(true);
+      expect(gatekeeper.getSessionSummary().confirmationCount).toBe(before);
+      expect(enforcement.mock.results.map(result => result.value)).toMatchObject([
+        { confirmationPending: true, permissionLevel: 'CONFIRM_SINGLE_USE' },
+        { confirmationPending: true, permissionLevel: 'CONFIRM_SINGLE_USE' },
+      ]);
+    });
+
+    it('leaves no future approval when dispatch fails after auto-confirm', async () => {
+      const before = gatekeeper.getSessionSummary().confirmationCount;
+      const enforcement = jest.spyOn(gatekeeper, 'enforce');
+      const result = await mcpAqlHandler.handleDelete({
+        operation: 'delete_element', params: { element_type: 'skill' },
+      });
+      expect(result.success).toBe(false);
+      expect(enforcement.mock.results[0].value).toMatchObject({ confirmationPending: true });
+      expect(gatekeeper.getSessionSummary().confirmationCount).toBe(before);
+    });
+
+    it('inspects repeated confirmations and spends only the normalized exact retry, even if dispatch fails', async () => {
+      const confirm = () => mcpAqlHandler.handleExecute({
+        operation: 'confirm_operation',
+        params: { operation: 'delete_element', element_type: 'skills',
+          params: { element_name: 'absent', options: { first: 1, second: 2 } } },
+      });
+      const before = gatekeeper.getSessionSummary().confirmationCount;
+      await expect(confirm()).resolves.toMatchObject({ success: true, data: { level: 'single_use' } });
+      await expect(confirm()).resolves.toMatchObject({ success: true, data: { message: expect.stringContaining('already approved') } });
+      expect(gatekeeper.getSessionSummary().confirmationCount).toBe(before + 1);
+      const enforcement = jest.spyOn(gatekeeper, 'enforce');
+      const remove = (name: string, first = 1) => mcpAqlHandler.handleDelete({
+        operation: 'delete_element', params: { element_type: 'skill', element_name: name, options: { second: 2, first } },
+      });
+      await remove('other');
+      await remove('absent', 3);
+      expect(gatekeeper.getSessionSummary().confirmationCount).toBe(before + 1);
+      await remove('absent');
+      expect(gatekeeper.getSessionSummary().confirmationCount).toBe(before);
+      await remove('absent');
+      expect(enforcement.mock.results.map(result => result.value)).toMatchObject([
+        { confirmationPending: true }, { confirmationPending: true },
+        { allowed: true, policySource: 'session_confirmation' }, { confirmationPending: true },
+      ]);
     });
   });
 
@@ -217,7 +262,7 @@ describe('Gatekeeper Confirm/Retry Flow (Issue #1601)', () => {
       // Revoke all confirmations
       gatekeeper.revokeAllConfirmations();
 
-      // #1653: Create still succeeds after revoke — auto-confirm re-records
+      // #1653: Create still succeeds after revoke — auto-confirm authorizes the current invocation
       const create2 = await mcpAqlHandler.handleCreate({
         operation: 'create_element',
         params: {

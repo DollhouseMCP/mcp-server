@@ -3,6 +3,15 @@
  */
 
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Gatekeeper } from '../../../../src/handlers/mcp-aql/Gatekeeper.js';
+import { GatekeeperHandler, type GatekeeperHandlerDeps } from '../../../../src/handlers/mcp-aql/GatekeeperHandler.js';
+import { RateLimiterFactory } from '../../../../src/utils/RateLimiter.js';
+import { FileConfirmationStore } from '../../../../src/state/FileConfirmationStore.js';
+import { FileOperationsService } from '../../../../src/services/FileOperationsService.js';
+import { FileLockManager } from '../../../../src/security/fileLockManager.js';
 import { GatekeeperSession } from '../../../../src/handlers/mcp-aql/GatekeeperSession.js';
 import type { CreateCliApprovalArgs , CliApprovalRecord } from '../../../../src/handlers/mcp-aql/GatekeeperTypes.js';
 import { StaticAuditHmacKeyResolver } from '../../../../src/security/auditHmacKey.js';
@@ -29,6 +38,16 @@ const moderateArgs = (
 
 const TEST_SESSION_ID = 'test-session';
 
+function deferredWrite() {
+  let resolve!: () => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<void>((success, failure) => {
+    resolve = success;
+    reject = failure;
+  });
+  return { promise, resolve, reject };
+}
+
 function requireRecord(record: CliApprovalRecord | undefined): CliApprovalRecord {
   if (!record) throw new Error('expected CLI approval record');
   return record;
@@ -40,6 +59,58 @@ describe('GatekeeperSession CLI approval store', () => {
 
   beforeEach(() => {
     session = new GatekeeperSession(undefined, 100, 50, undefined, undefined, auditResolver);
+  });
+
+  function promptFixture(reason: 'risk' | 'element' | 'ownership', current = session) {
+    const gatekeeper = new Gatekeeper(undefined, undefined, undefined, current.sessionId, auditResolver);
+    gatekeeper.registerSession(current.sessionId, current);
+    const restrictions = {
+      description: 'review edits',
+      confirmPatterns: reason === 'element' ? ['Edit'] : [],
+      approvalPolicy: { requireApproval: reason === 'risk' ? ['moderate'] : [] },
+      denyPatterns: [] as string[],
+    };
+    const handler = new GatekeeperHandler({
+      gatekeeper,
+      resolvePermissionPromptLimiter: () => RateLimiterFactory.createPermissionPromptLimiter(),
+      resolveCliApprovalLimiter: () => RateLimiterFactory.createCliApprovalLimiter(),
+      getActiveElements: async () => [{ name: 'review', type: 'skill', metadata: {
+        name: 'review', gatekeeper: { externalRestrictions: restrictions },
+      } }],
+      ownershipPolicy: { evaluate: async () => reason === 'ownership'
+        ? { behavior: 'confirm', reason: 'review ownership', policySource: 'ownership_policy' } : undefined },
+    } as GatekeeperHandlerDeps);
+    const prompt = (file: string) => handler.dispatch('permissionPrompt', {
+      tool_name: 'Edit', input: { file_path: file, new_string: 'value' },
+    });
+    return { prompt, restrictions };
+  }
+
+  it.each(['ownership', 'risk', 'element'] as const)('checks the exact retry once for %s confirmation', async reason => {
+    const { prompt, restrictions } = promptFixture(reason);
+    await expect(prompt('one.ts')).resolves.toMatchObject({ classification: { stage: 'approval_required' } });
+    const [{ requestId }] = session.getPendingCliApprovals();
+    await session.approveCliRequest(requestId);
+    await expect(prompt('two.ts')).resolves.toMatchObject({ classification: { stage: 'approval_required' } });
+    restrictions.denyPatterns.push('Edit');
+    await expect(prompt('one.ts')).resolves.toMatchObject({ behavior: 'deny', classification: { stage: 'element_policy' } });
+    expect(session.getCliApproval(requestId)?.consumed).toBe(false);
+    restrictions.denyPatterns.pop();
+    await expect(prompt('one.ts')).resolves.toMatchObject({
+      behavior: 'allow', classification: { stage: 'cli_approval' }, approvalContext: { requestId },
+    });
+    expect(session.getPendingCliApprovals()).toHaveLength(1);
+    expect(session.getCliApproval(requestId)?.consumed).toBe(true);
+    await expect(prompt('one.ts')).resolves.toMatchObject({ classification: { stage: 'approval_required' } });
+  });
+
+  it('does not promote a risk approval to a new ownership approval', async () => {
+    await promptFixture('risk').prompt('one.ts');
+    const [{ requestId }] = session.getPendingCliApprovals();
+    await session.approveCliRequest(requestId, 'tool_session');
+    await expect(promptFixture('ownership').prompt('one.ts')).resolves.toMatchObject({
+      classification: { stage: 'approval_required' },
+    });
   });
 
   describe('createCliApprovalRequest', () => {
@@ -292,11 +363,11 @@ describe('GatekeeperSession CLI approval store', () => {
       await session.approveCliRequest(requestId, 'single');
 
       // First check returns the approval
-      const first = requireRecord(session.checkCliApproval(TOOL_BASH, NPM_INSTALL));
+      const first = requireRecord(await session.checkCliApprovalForInput(TOOL_BASH, NPM_INSTALL));
       expect(first.consumed).toBe(true);
 
       // Second check returns nothing (consumed)
-      const second = session.checkCliApproval(TOOL_BASH, NPM_INSTALL);
+      const second = await session.checkCliApprovalForInput(TOOL_BASH, NPM_INSTALL);
       expect(second).toBeUndefined();
     });
 
@@ -501,6 +572,75 @@ describe('GatekeeperSession CLI approval store', () => {
       getRawApprovalDetail: jest.fn().mockResolvedValue(null),
       savePermissionPromptActive: jest.fn(),
       getSessionId: jest.fn().mockReturnValue(TEST_SESSION_ID),
+    });
+
+    it.each(['single', 'tool_session'] as const)('quarantines a rejected %s approval before promotion', async scope => {
+      const store = decisionStore(async () => undefined);
+      const live = new GatekeeperSession(undefined, 100, 50, store, TEST_SESSION_ID, auditResolver);
+      const requestId = await live.createCliApprovalRequest(dangerousArgs(TOOL_BASH, NPM_INSTALL));
+      const saved = live.getCliApproval(requestId);
+      const write = deferredWrite();
+      store.persist.mockReturnValueOnce(write.promise);
+      const decision = live.approveCliRequest(requestId, scope);
+      expect(saved?.approvedAt).toBeUndefined();
+      expect(await live.approveCliRequest(requestId, scope)).toBeUndefined();
+      expect(await live.checkCliApprovalForInput(TOOL_BASH, NPM_INSTALL)).toBeUndefined();
+      write.reject(new Error('disk full'));
+      await expect(decision).rejects.toThrow('disk full');
+      expect(await live.checkCliApprovalForInput(TOOL_BASH, NPM_INSTALL)).toBeUndefined();
+      expect(live.checkCliApproval(TOOL_BASH, {})).toBeUndefined();
+      expect(store.saveCliSessionApproval).not.toHaveBeenCalled();
+      expect(store.saveCliApproval).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['resume', 'reject'] as const)('permits only one dispatch during a blocked claim and restart (%s)', async mode => {
+      const directory = await mkdtemp(join(tmpdir(), 'gatekeeper-claim-'));
+      const open = async () => {
+        const fileOps = new FileOperationsService(new FileLockManager());
+        const store = new FileConfirmationStore(fileOps, directory, TEST_SESSION_ID, auditResolver);
+        const live = new GatekeeperSession(undefined, 100, 50, store, TEST_SESSION_ID, auditResolver);
+        await live.initialize();
+        return { store, live };
+      };
+      try {
+        const { store, live } = await open();
+        const id = await live.createCliApprovalRequest({ ...dangerousArgs(TOOL_BASH, NPM_INSTALL), persistBeforeReturning: true });
+        await live.approveCliRequest(id);
+        const entered = deferredWrite();
+        const release = deferredWrite();
+        const persist = store.persist.bind(store);
+        jest.spyOn(store, 'persist').mockImplementationOnce(async transition => {
+          entered.resolve();
+          await release.promise;
+          return persist(transition);
+        });
+        const dispatch = jest.fn();
+        const attempt = async (owner: GatekeeperSession) => {
+          const grant = await owner.checkCliApprovalForInput(TOOL_BASH, NPM_INSTALL);
+          if (grant) {
+            dispatch(grant.requestId);
+          }
+        };
+        const blocked = attempt(live);
+        await entered.promise;
+        expect(live.getCliApproval(id)?.consumed).toBe(false);
+        await attempt(live);
+        expect(dispatch).not.toHaveBeenCalled();
+        const restarted = await open();
+        await attempt(restarted.live);
+        if (mode === 'resume') {
+          release.resolve();
+        } else {
+          release.reject(new Error('disk full'));
+        }
+        await expect(blocked).rejects.toThrow(/disk full|Concurrent/);
+        await attempt(live);
+        await attempt((await open()).live);
+        expect(dispatch).toHaveBeenCalledTimes(1);
+        expect(dispatch).toHaveBeenCalledWith(id);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
     });
 
     it('awaits the store persist before acknowledging an approval', async () => {

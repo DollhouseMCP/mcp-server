@@ -109,20 +109,21 @@ export class ConfirmationSessionApprovalStore implements SessionApprovalStore {
   ): Promise<void> {
     const store = await this.openStore(userId, sessionId);
     const original = store.getCliApproval(approvalId);
-    const allowedScopes = original ? effectiveCliApprovalScopes(original) : undefined;
+    if (!original || original.approvedAt || original.deniedAt || original.expiredAt || original.cancelledAt || original.consumed) {
+      throw new Error('Approval request is no longer pending.');
+    }
+    const allowedScopes = effectiveCliApprovalScopes(original);
     if (record.approvedAt && (
       (record.scope === 'input_session' && !allowedScopes?.includes('input_session')) ||
       (allowedScopes && !allowedScopes.includes(record.scope))
     )) {
       throw new Error(`Approval scope "${record.scope}" is not allowed for this request.`);
     }
-    // Scope permissions belong to the original request, not the decision payload.
-    const cliRecord = toCliApprovalRecord({ ...record, allowedScopes });
-    store.saveCliApproval(approvalId, cliRecord);
-    if (record.scope === 'tool_session' && record.approvedAt) {
-      store.saveCliSessionApproval(record.toolName, cliRecord);
-    }
-    await store.persist();
+    // Only the decision fields come from the console. Keep the reviewed input and scope constraints.
+    const next = toCliApprovalRecord({
+      ...original, allowedScopes, scope: record.scope, approvedAt: record.approvedAt, deniedAt: record.deniedAt,
+    });
+    await store.persist({ previous: original, next });
   }
 
   private async openStore(userId: string, sessionId: string): Promise<IConfirmationStore> {

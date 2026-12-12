@@ -19,19 +19,20 @@ import { env } from '../config/env.js';
 import { normalizeCliApprovalRecord, type AuditHmacResolver } from '../security/toolRedaction.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import { withUserContext } from '../database/rls.js';
-import { emptyConfirmationSnapshot, mergeConfirmationSnapshot, type ConfirmationSnapshot } from './confirmationSnapshot.js';
+import { ConfirmationWriter, mergeConfirmationSnapshot, type ConfirmationSnapshot } from './confirmationSnapshot.js';
 import { withSystemContext } from '../database/admin.js';
 import { sessions } from '../database/schema/index.js';
 import { and, eq, type SQL } from 'drizzle-orm';
-import type { ApprovalRef, ApprovalSearchFilter, IConfirmationStore } from './IConfirmationStore.js';
+import type { CliDecision, ApprovalRef, ApprovalSearchFilter, IConfirmationStore } from './IConfirmationStore.js';
 import { approvalMatches, toApprovalRef } from './approvalSearch.js';
 import {
+  DB_PERSIST_MAX_RETRIES, DB_PERSIST_RETRY_DELAY_MS,
   validateDbStoreParams,
   handleDbInitializeError,
   loadSessionRow,
   ensureSessionRow,
 } from './db-persistence-utils.js';
-import { PersistQueue } from './PersistQueue.js';
+import { withRetry } from './persistence-utils.js';
 
 // ── Constants ───────────────────────────────────────────────────────
 
@@ -63,8 +64,7 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
   private permissionPromptActive = false;
   private permissionPromptWritten = false;
   private initialized = false;
-  private persistedSnapshot: ConfirmationSnapshot = emptyConfirmationSnapshot();
-  private readonly persistQueue: PersistQueue;
+  private readonly writer = new ConfirmationWriter();
 
   private readonly auditHmacResolver?: AuditHmacResolver;
 
@@ -79,11 +79,6 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
     this.userId = userId;
     this.sessionId = sessionId;
     this.auditHmacResolver = auditHmacResolver;
-    this.persistQueue = new PersistQueue({
-      storeName: STORE_NAME,
-      stateType: 'confirmation state',
-      sessionId,
-    });
   }
 
   async initialize(): Promise<void> {
@@ -95,7 +90,7 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
 
       const row = await loadSessionRow(this.db, this.userId, this.sessionId);
       if (!row) return;
-      this.persistedSnapshot = structuredClone({ confirmations: row.confirmations, cliApprovals: row.cliApprovals,
+      this.writer.baseline = structuredClone({ confirmations: row.confirmations, cliApprovals: row.cliApprovals,
         cliSessionApprovals: row.cliSessionApprovals, permissionPromptActive: row.permissionPromptActive });
 
       // Clear before populating to prevent duplicates on re-initialization
@@ -119,10 +114,11 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
     }
   }
 
-  async persist(): Promise<void> {
-    await this.persistQueue.enqueue(
-      () => this.persistToDb(),
-    );
+  persist(decision?: CliDecision): Promise<void> {
+    return this.writer.persist({
+      confirmations: this.confirmations, cliApprovals: this.cliApprovals, cliSessionApprovals: this.cliSessionApprovals,
+      permissionPromptActive: this.permissionPromptWritten ? this.permissionPromptActive : this.writer.baseline.permissionPromptActive,
+    }, next => withRetry(() => this.persistToDb(next, decision), DB_PERSIST_MAX_RETRIES, DB_PERSIST_RETRY_DELAY_MS), decision);
   }
 
   // ── Confirmation Records ──────────────────────────────────────────
@@ -255,20 +251,14 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
     }
   }
 
-  private async persistToDb(): Promise<void> {
-    const next = structuredClone({ confirmations: Array.from(this.confirmations.entries()),
-      cliApprovals: Array.from(this.cliApprovals.entries()), cliSessionApprovals: Array.from(this.cliSessionApprovals.entries()),
-      permissionPromptActive: this.permissionPromptWritten ? this.permissionPromptActive : this.persistedSnapshot.permissionPromptActive });
+  private async persistToDb(next: ConfirmationSnapshot, decision?: CliDecision): Promise<void> {
     await withUserContext(this.db, this.userId, async tx => {
       const where = and(eq(sessions.userId, this.userId), eq(sessions.sessionId, this.sessionId));
       const rows = await tx.select().from(sessions).where(where).for('update');
       if (!rows[0]) throw new Error('Confirmation session unavailable');
-      const merged = mergeConfirmationSnapshot(this.persistedSnapshot, next, rows[0]);
+      const merged = mergeConfirmationSnapshot(this.writer.baseline, next, rows[0], decision);
       await tx.update(sessions).set({ ...merged, updatedAt: new Date(), lastActive: new Date() }).where(where);
     });
-    // Track this instance's last snapshot, not unseen concurrent changes. A
-    // later write from its stale hot cache must not turn those into deletions.
-    this.persistedSnapshot = next;
   }
 
   /**

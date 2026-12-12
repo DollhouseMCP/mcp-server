@@ -1434,6 +1434,7 @@ export const GATEKEEPER_SCHEMAS: OperationSchemaMap = {
     params: {
       operation: { type: 'string', required: true, description: 'Operation name to confirm (e.g., "create_element")' },
       element_type: { type: 'string', description: 'Optional element type scope for the confirmation' },
+      params: { type: 'object', description: 'Exact target operation parameters, including the target name and arguments, for a single-use retry.' },
     },
     returns: { name: 'ConfirmResult', kind: 'object', description: 'Confirmation status: { confirmed, operation, element_type?, message }' },
     examples: [

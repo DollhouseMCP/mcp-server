@@ -3,6 +3,8 @@
  * Runs against real Docker PostgreSQL.
  */
 
+import { GatekeeperSession } from '../../../src/handlers/mcp-aql/GatekeeperSession.js';
+import { StaticAuditHmacKeyResolver } from '../../../src/security/auditHmacKey.js';
 import { DatabaseConfirmationStore } from '../../../src/state/DatabaseConfirmationStore.js';
 import type { ConfirmationRecord, CliApprovalRecord } from '../../../src/handlers/mcp-aql/GatekeeperTypes.js';
 import {
@@ -57,6 +59,33 @@ function makeCliApproval(requestId: string): CliApprovalRecord {
 }
 
 describe('DatabaseConfirmationStore', () => {
+  it('serializes identical single-use claims across two clients and restart', async () => {
+    if (!dbAvailable) {
+      expect(process.env.DOLLHOUSE_REQUIRE_TEST_DATABASE).not.toBe('1');
+      return;
+    }
+    const userId = await ensureTestUser();
+    const resolver = new StaticAuditHmacKeyResolver('77'.repeat(32));
+    const open = async () => {
+      const store = new DatabaseConfirmationStore(getTestDb(), userId, TEST_SESSION_ID, resolver);
+      const session = new GatekeeperSession(undefined, 100, 50, store, TEST_SESSION_ID, resolver);
+      await session.initialize();
+      return session;
+    };
+    const left = await open();
+    const input = { file_path: 'review.ts' };
+    const id = await left.createCliApprovalRequest({ toolName: 'Edit', toolInput: input, riskLevel: 'moderate',
+      riskScore: 40, irreversible: false, denyReason: 'review', persistBeforeReturning: true });
+    await left.approveCliRequest(id);
+    const right = await open();
+    const claims = await Promise.allSettled([left, right].map(session => session.checkCliApprovalForInput('Edit', input)));
+    expect(claims.filter(result => result.status === 'fulfilled' && result.value?.consumed)).toHaveLength(1);
+    expect(claims.filter(result => result.status === 'rejected')).toHaveLength(1);
+    const restarted = await open();
+    expect(restarted.getCliApproval(id)?.consumed).toBe(true);
+    expect(await restarted.checkCliApprovalForInput('Edit', input)).toBeUndefined();
+  });
+
   it('should initialize and create session row', async () => {
     if (!dbAvailable) return;
     const userId = await ensureTestUser();
