@@ -50,7 +50,7 @@ async function checkLogs(page: Page) {
   await expect(row).toBeInViewport();
   await press('ArrowUp');
   await expect(row).toHaveAttribute('data-entry-id', '138');
-  for (const [open, close] of [['Enter', 'Space'], ['Space', 'Enter'], ['ArrowRight', 'ArrowLeft'], ['Enter', 'Escape']]) {
+  const checkDetail = async (open: string, close: string) => {
     await press(open);
     await expect(row).toHaveAttribute('aria-expanded', 'true');
     await expect(page.locator(LOG_DETAIL)).toContainText('Entry 138 <img src=x>');
@@ -60,7 +60,11 @@ async function checkLogs(page: Page) {
     await press(close);
     await expect(row).toHaveAttribute('aria-expanded', 'false');
     await expect(row).toBeFocused();
-  }
+  };
+  await checkDetail('Enter', 'Space');
+  await checkDetail('Space', 'Enter');
+  await checkDetail('ArrowRight', 'ArrowLeft');
+  await checkDetail('Enter', 'Escape');
   await press('/');
   await expect(page.locator('#log-search')).toBeFocused();
   await page.keyboard.type('jk/?');

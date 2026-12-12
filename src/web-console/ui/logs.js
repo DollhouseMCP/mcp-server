@@ -596,7 +596,7 @@ function levelClass(entry) {
   return Object.hasOwn(LEVEL_PRIORITY, entry.level) ? entry.level : 'unknown';
 }
 
-function updateRow(entry, index, before) {
+function updateRow(entry, index, nextRow) {
   let row = rows.get(entry);
   if (!row) {
     row = document.createElement('button');
@@ -612,7 +612,8 @@ function updateRow(entry, index, before) {
       renderViewport(true);
     });
     renderCompactEntry(row, entry);
-    scrollSpacer.insertBefore(row, before);
+    if (nextRow) nextRow.before(row);
+    else scrollSpacer.append(row);
     rows.set(entry, row);
   }
   row.tabIndex = entry === cursor ? 0 : -1;
