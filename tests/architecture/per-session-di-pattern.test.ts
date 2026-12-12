@@ -49,7 +49,8 @@ describe('Per-session DI architecture', () => {
 
     const userOwnedServices = ['BackupService', 'DangerZoneEnforcer'];
     const userScopeSource = await fs.readFile(path.join(projectRoot, 'src', 'di', 'UserScope.ts'), 'utf8');
-    expect(sessionBody).toContain("getUserScope(sessionContext.userId)");
+    expect(sessionBody).toContain('const httpUserId = validateUserId(sessionContext.userId);');
+    expect(sessionBody).toContain('getUserScope(httpUserId)');
     expect(sessionBody).toContain('new SessionContainer(userScope, sid)');
     const root = new DollhouseContainer();
     try {
