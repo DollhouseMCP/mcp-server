@@ -4,10 +4,10 @@
     {
       "file": "purify.min.js",
       "package": "dompurify",
-      "packageVersion": "3.4.17",
+      "packageVersion": "3.5.0",
       "license": "Apache-2.0 OR MPL-2.0",
-      "source": "https://registry.npmjs.org/dompurify/-/dompurify-3.4.17.tgz",
-      "sha256": "cd37898f9782adf54820c413191b5691803f0f137c799d6edcfd38523b4c2c31"
+      "source": "https://registry.npmjs.org/dompurify/-/dompurify-3.5.0.tgz",
+      "sha256": "f69a46022ab1f53e969c8ebbca98172c8995785a9b3be72ea4a12d25b1a1bf67"
     },
     {
       "file": "marked.min.js",
