@@ -31,6 +31,11 @@ async function withStdioServer(home: string, work: (client: Client) => Promise<v
   }
 }
 
+async function bundledFilenames(type: ElementType) {
+  return (await readdir(new URL(`../../../data/${type}/`, import.meta.url)))
+    .filter(name => isBundledElementFilename(name, type));
+}
+
 async function listElements(client: Client, type: ElementType) {
   const response = await client.callTool({
     name: 'mcp_aql_read',
@@ -63,8 +68,7 @@ it('seeds the default local portfolio before the first stdio request and preserv
     await withStdioServer(home, async client => {
       expect(await readdir(root)).toContain('.dollhouse-per-user-layout');
       for (const type of Object.values(ElementType)) {
-        const filenames = (await readdir(new URL(`../../../data/${type}/`, import.meta.url)))
-          .filter(name => isBundledElementFilename(name, type));
+        const filenames = await bundledFilenames(type);
         expect(filenames.length).toBeGreaterThan(0);
         expect(await listElements(client, type)).toMatchObject({
           success: true,
@@ -99,11 +103,13 @@ it('seeds the default local portfolio before the first stdio request and preserv
     ].join('\n');
     await writeFile(updated, edited);
     await rm(removed);
+    const remainingSkills = (await bundledFilenames(ElementType.SKILL)).filter(name => name !== path.basename(removed));
     await withStdioServer(home, async client => {
       expect(await listElements(client, ElementType.SKILL)).toMatchObject({
         success: true,
-        data: { pagination: { totalItems: 7 } },
+        data: { pagination: { totalItems: remainingSkills.length } },
       });
+      expect(await readdir(path.dirname(removed))).toEqual(expect.arrayContaining(remainingSkills));
       expect(await readFile(updated, 'utf8')).toBe(edited);
       await expect(readFile(removed)).rejects.toMatchObject({ code: 'ENOENT' });
     });

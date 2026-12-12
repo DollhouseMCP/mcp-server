@@ -41,7 +41,7 @@ const KEYWORDS = new Map([
   ['code_evaluation_reference', /\beval\b/iu],
   ['code_execution_reference', /\bexec\b/iu],
   ['relative_path_reference', /\.\.\//u],
-  ['active_markup', /javascript:|<script/iu],
+  ['active_markup', /\bjavascript(?=\s*:)|<script\b/iu],
 ]);
 
 function excerpt(issue, finding) {

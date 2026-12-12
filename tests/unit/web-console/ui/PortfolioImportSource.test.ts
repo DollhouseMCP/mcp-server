@@ -69,6 +69,16 @@ describe('portfolio import sources', () => {
     }
   });
 
+  it('exports only the scheme name for an active URL, without the colon or payload', () => {
+    const bundle = triageBundle([{
+      path: 'skills/guide.md', type: 'skills', outcome: 'invalid',
+      definition: { content: '[link](javascript:alert("private"))' },
+      diagnostics: [{ ruleId: 'active_markup', fieldPath: 'content', category: 'Content policy' }],
+    }]);
+    expect(bundle.items[0]).toMatchObject({ status: 'blocked', diagnostics: [{ excerpt: '… javascript …' }] });
+    expect(JSON.stringify(bundle)).not.toMatch(/javascript:|alert|private/iu);
+  });
+
   it('classifies all six types and preserves Markdown, structured YAML, and JSON definitions', async () => {
     const result = await readPortfolioFolder([
       local('personas/friendly.md', '---\r\nname: Friendly\r\n---\r\nHello.\r\n'),
