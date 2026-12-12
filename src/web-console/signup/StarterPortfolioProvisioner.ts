@@ -2,7 +2,8 @@ import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { PackageResourceLocator } from '../../paths/PackageResourceLocator.js';
 import { FrontmatterParser } from '../../storage/FrontmatterParser.js';
-import { logger } from '../../utils/logger.js';
+import { MemoryMetadataExtractor } from '../../storage/MemoryMetadataExtractor.js';
+import { DEFAULT_STARTER_ELEMENT_SPECS, type StarterElementSpec } from './StarterElementSpecs.js';
 
 import { visitSequentially } from '../../utils/visitSequentially.js';
 import {
@@ -13,24 +14,11 @@ import {
 
 const FRONTMATTER_REGEX = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/;
 
-export interface StarterElementSpec {
-  readonly elementType: 'personas' | 'skills' | 'templates';
-  readonly name: string;
-  readonly relativePath: string;
-}
+export { DEFAULT_STARTER_ELEMENT_SPECS, STARTER_ELEMENT_COUNT, type StarterElementSpec } from './StarterElementSpecs.js';
 
-export interface StarterElementContent {
-  readonly elementType: 'personas' | 'skills' | 'templates';
-  readonly name: string;
+export interface StarterElementContent extends Omit<StarterElementSpec, 'relativePath'> {
   readonly rawContent: string;
 }
-
-export const DEFAULT_STARTER_ELEMENT_SPECS: readonly StarterElementSpec[] = Object.freeze([
-  { elementType: 'personas', name: 'dollhouse-expert', relativePath: 'data/personas/dollhouse-expert.md' },
-  { elementType: 'personas', name: 'debug-detective', relativePath: 'data/personas/debug-detective.md' },
-  { elementType: 'skills', name: 'code-review', relativePath: 'data/skills/code-review.md' },
-  { elementType: 'templates', name: 'meeting-notes', relativePath: 'data/templates/meeting-notes.md' },
-]);
 
 export interface StarterPortfolioProvisionResult {
   readonly provisionedCount: number;
@@ -90,7 +78,10 @@ export class PortfolioStoreStarterPortfolioProvisioner implements IStarterPortfo
     if (!existing.complete) throw new Error('Could not list the starter portfolio');
 
     const now = this.now();
-    const creates = items.map(item => starterCreateInput(userId, item, now));
+    // Also order custom loaders without mutating their input. A failed member
+    // must stop the sequence before any ensemble can refer to it.
+    const creates = items.map(item => starterCreateInput(userId, item, now))
+      .sort((a, b) => Number(a.type === 'ensembles') - Number(b.type === 'ensembles'));
     if (!progress?.resume) await progress?.recordStarted();
 
     let provisionedCount = 0;
@@ -104,6 +95,16 @@ export class PortfolioStoreStarterPortfolioProvisioner implements IStarterPortfo
 }
 
 function starterCreateInput(userId: string, item: StarterElementContent, now: Date): ConsolePortfolioElementCreateInput {
+  if (item.elementType === 'memories') {
+    // Pure YAML has no Markdown frontmatter. Leave entries and extensions in
+    // the document for the store, and keep index-only fields out of metadata.
+    const { name, tags, author, description, version } = MemoryMetadataExtractor.extractMetadata(item.rawContent, item.name);
+    return {
+      userId, writeIntent: 'authoring', type: item.elementType, name: item.name,
+      displayName: name ?? item.name, metadata: { author, description, version },
+      content: item.rawContent, tags: [...new Set(tags)], now,
+    };
+  }
   const frontmatter = FrontmatterParser.extractMetadata(item.rawContent, item.elementType);
   const { name, tags, ...metadata } = frontmatter;
   return {
@@ -134,44 +135,15 @@ export async function loadBundledStarterElements(
   locator: Pick<PackageResourceLocator, 'locate' | 'getPackageRoot'> = new PackageResourceLocator(),
 ): Promise<StarterElementContent[]> {
   const packageRoot = locator.getPackageRoot();
-  const loaded = await Promise.all(
-    specs.map(spec => loadSingleBundledStarterElement(packageRoot, spec, locator)),
-  );
-  return loaded.filter((item): item is StarterElementContent => item !== null);
-}
-
-async function loadSingleBundledStarterElement(
-  packageRoot: string,
-  spec: StarterElementSpec,
-  locator: Pick<PackageResourceLocator, 'locate'>,
-): Promise<StarterElementContent | null> {
-  try {
-    // Bundled `data/` assets ship at the package root (alongside package.json),
-    // outside `src/` and `dist/`. Check package root first with strict containment,
-    // then fall back to locator.locate() for tree-relative or custom locators.
+  // Resolve the complete pack before recording progress. Silently omitting a
+  // missing file would leave dangling references and mark signup complete.
+  return Promise.all(specs.map(async spec => {
     const locatedPath = await locatePackageRootAsset(packageRoot, spec.relativePath)
       ?? await locator.locate(spec.relativePath);
-    if (!locatedPath) {
-      logger.warn('[StarterPortfolioProvisioner] Starter element asset not found; skipping', {
-        elementType: spec.elementType,
-        name: spec.name,
-      });
-      return null;
-    }
+    if (!locatedPath) throw new Error(`Starter element asset not found: ${spec.relativePath}`);
     const rawContent = await readFile(locatedPath, 'utf8');
-    return {
-      elementType: spec.elementType,
-      name: spec.name,
-      rawContent,
-    };
-  } catch (error) {
-    logger.warn('[StarterPortfolioProvisioner] Failed to read starter element asset; skipping', {
-      elementType: spec.elementType,
-      name: spec.name,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
-  }
+    return { elementType: spec.elementType, name: spec.name, rawContent };
+  }));
 }
 
 async function locatePackageRootAsset(

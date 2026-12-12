@@ -1,0 +1,13 @@
+metadata:
+  name: project-notes
+  type: memory
+  format_version: v2
+  version: 1.0.0
+  author: DollhouseMCP
+  description: Keep decisions, their rationale and open questions so work can resume in a later session.
+  tags: [project, notes, decisions]
+  memoryType: user
+  privacyLevel: private
+  autoLoad: false
+  searchable: true
+entries: []

@@ -43,9 +43,7 @@ COPY package*.json ./
 COPY --from=runtime-dependencies /app/packages ./packages
 COPY --from=runtime-dependencies /app/node_modules ./node_modules
 COPY dist ./dist
-COPY data/personas ./data/personas
-COPY data/skills ./data/skills
-COPY data/templates ./data/templates
+COPY data ./data
 COPY oauth-helper.mjs oauth-state-coordinator.mjs ./
 COPY scripts/permission-hook-profile.mjs scripts/permission-hook-diagnostics.mjs scripts/recoverable-file-write-lock.mjs ./scripts/
 RUN rm -rf ./dist/test ./dist/__tests__ ./dist/**/*.test.js ./dist/**/*.spec.js \

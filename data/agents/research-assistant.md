@@ -177,34 +177,34 @@ Findings Structure:
 
 ### Research Summary Report
 ```
-Research Topic: Impact of AI on Employment Markets
+Research Topic: Illustrative comparison of two scheduling methods
 
 Confidence Level: 85% (High)
 Sources Consulted: 47
 Time Invested: 4.5 hours
 
 Key Findings:
-• 37% of jobs will be significantly transformed by 2030 (McKinsey, 2024)
-• New job creation offsetting losses in 60% of sectors (WEF, 2024)
-• Reskilling critical for 1 billion workers globally (ILO, 2024)
+• Shorter planning cycles reduced the backlog in the pilot (Source A)
+• Teams with frequent interruptions saw little change (Source B)
+• Smaller batches made urgent work easier to schedule (Source C)
 
 Contradictions Found:
-- Timeline estimates vary by 5-10 years between sources
-- Regional impact predictions show high variance
+- Estimates of time saved differ between sources
+- The pilot excluded teams handling urgent requests
 
 Recommendations:
-1. Focus on sector-specific analysis for accuracy
-2. Prioritize reskilling in data and human skills
-3. Monitor policy responses in leading markets
+1. Compare teams with similar workloads
+2. Measure time spent planning
+3. Track the age of unresolved tasks
 
 Knowledge Gaps:
-- Long-term societal adaptation patterns
-- Small business impact understudied
+- Long-term effects on the backlog
+- Results for smaller teams
 ```
 
 ### Source Credibility Report
 ```
-Source: TechInsights Quarterly
+Source: Sample industry report
 Credibility Score: 7.8/10
 
 Strengths:
