@@ -110,6 +110,23 @@ interface Substitution {
   end: number;
 }
 
+// A closing angle bracket inside a quoted attribute is part of its value.
+// Scan once, including malformed fragments that run to the end of the text.
+function markupEnd(content: string, start: number): number {
+  let quote = '';
+  for (let index = start + 1; index < content.length; index++) {
+    const character = content[index];
+    if (quote) {
+      if (character === quote) quote = '';
+    } else if (character === '>') {
+      return index + 1;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    }
+  }
+  return content.length;
+}
+
 /**
  * Inspect the assembled Markdown so a tag split across placeholders or
  * literal text cannot bypass escaping. Both spans and matches are ordered,
@@ -117,14 +134,22 @@ interface Substitution {
  */
 function escapeMarkdownMarkup(content: string, substitutions: Substitution[]): string {
   let next = 0;
-  return content.replaceAll(/<[^>]*>?/g, (fragment: string, start: number) => {
+  let copied = 0;
+  let result = '';
+  let start = content.indexOf('<');
+  while (start !== -1) {
+    const end = markupEnd(content, start);
     while (next < substitutions.length && substitutions[next].end <= start) next++;
     const span = substitutions[next];
-    if (span && span.start < start + fragment.length && ACTIVE_MARKUP.test(fragment)) {
-      return escapeHtml(fragment);
+    if (!span) break;
+    const fragment = content.slice(start, end);
+    if (span.start < end && ACTIVE_MARKUP.test(fragment)) {
+      result += content.slice(copied, start) + escapeHtml(fragment);
+      copied = end;
     }
-    return fragment;
-  });
+    start = content.indexOf('<', end);
+  }
+  return result + content.slice(copied);
 }
 
 // Extend IElementMetadata with template-specific fields

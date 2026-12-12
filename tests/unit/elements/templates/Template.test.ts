@@ -310,6 +310,18 @@ describe('Template', () => {
       expect(await template.render({ left, right })).toBe('<p class="note">&lt;img src=x onerror=alert(1)&gt;</p>');
     });
 
+    it.each([
+      ['<img title=">" {{note}}>', '&quot;&gt;&quot;'],
+      [`<img title='>' {{note}}>`, '&#39;&gt;&#39;']
+    ])('scans past a quoted delimiter in %s', async (body, title) => {
+      const template = new Template({
+        name: 'Quoted delimiter',
+        variables: [{ name: 'note', type: 'string' }]
+      }, body, metadataService);
+      const result = await template.render({ note: 'src=x onerror=alert(1)' });
+      expect(result).toBe(`&lt;img title=${title} src=x onerror=alert(1)&gt;`);
+    });
+
     describe('prose substitution (#3402, #2371)', () => {
       const variables: TemplateVariable[] = [
         { name: 'note', type: 'string' },
