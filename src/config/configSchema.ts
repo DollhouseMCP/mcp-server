@@ -174,6 +174,7 @@ export const CONFIG_SCHEMA: Readonly<Record<string, ConfigFieldSpec>> = {
   'console.port': { type: 'number', min: 1024, max: 65535, description: 'Web console port (1024..65535)' },
 
   // ── Source priority (top-level path also accepted but handled by source_priority handler) ──
+  'source_priority': { type: 'object', description: 'Source priority preferences' },
   'source_priority.order': { type: 'array', arrayOf: 'string', description: 'Source resolution order (local, github, collection)' },
   'source_priority.stop_on_first': { type: 'boolean', description: 'Stop at the first source that returns a hit' },
   'source_priority.check_all_for_updates': { type: 'boolean', description: 'Always check all sources for updates' },

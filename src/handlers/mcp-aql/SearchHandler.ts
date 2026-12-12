@@ -1,4 +1,5 @@
 import { isSearchMatch } from '../../utils/searchUtils.js';
+import { SECURITY_LIMITS } from '../../security/constants.js';
 import { PaginationService } from '../../services/query/PaginationService.js';
 import { normalizeElementType, ALL_ELEMENT_TYPES, formatElementTypesList } from '../../utils/elementTypeNormalization.js';
 import { aggregateElements, validateAggregationOptions } from '../../services/query/AggregationService.js';
@@ -196,11 +197,11 @@ export class SearchHandler {
     const metadata = (element.metadata as Record<string, unknown>) || {};
     const checks = [
       ['name', metadata.name],
-      ['description', metadata.description],
-      ['content', element.content],
+      ['description', metadata.description, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH],
+      ['content', element.content, SECURITY_LIMITS.MAX_CONTENT_LENGTH],
     ] as const;
     return checks
-      .filter(([, value]) => typeof value === 'string' && value && isSearchMatch(query, value))
+      .filter(([, value, limit]) => typeof value === 'string' && value && isSearchMatch(query, value, limit))
       .map(([field]) => field);
   }
 

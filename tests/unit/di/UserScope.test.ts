@@ -182,10 +182,11 @@ describe('User-owned contextual services', () => {
       await expect(config.save(other, DEFAULT_USER_CONFIG)).rejects.toThrow();
     });
     expect(await fs.readFile(otherFile, 'utf8')).toBe(before);
-    expect(config.getUserConfigDirectory('alice')).toBeUndefined();
+    expect(config.getUserConfigDirectory('alice')).toBe(path.resolve(directory, 'custom-settings', 'users', 'alice'));
+    expect(config.getUserConfigDirectory('../alice')).toBeUndefined();
   });
 
-  it('keeps self-service and merged settings writes at their existing store destinations', async () => {
+  it('keeps self-service and ConfigManager display updates in the current user store', async () => {
     await config.save(user, DEFAULT_USER_CONFIG);
     await config.save(other, DEFAULT_USER_CONFIG);
     const otherPath = path.join(directory, 'custom-settings', 'users', other, 'config.json');
@@ -202,7 +203,8 @@ describe('User-owned contextual services', () => {
       const manager = new ConfigManager(files, os, operator, config, tracker, user);
       expect((await manager.updateSetting('display.verbose_logging', true)).success).toBe(true);
       expect((await config.load(user)).displayConfig.verbose_logging).toBe(true);
-      expect(JSON.parse(await fs.readFile(path.join(operatorDir, 'operator-config.json'), 'utf8'))).toHaveProperty('updatedAt');
+      expect((await config.load(user)).displayConfig.theme).toBe('dark');
+      await expect(fs.access(path.join(operatorDir, 'operator-config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     });
     expect(await fs.readFile(otherPath, 'utf8')).toBe(otherBefore);
   });

@@ -70,6 +70,7 @@ function makeConfig(overrides: Partial<UserConfig> = {}): Omit<UserConfig, 'upda
 function runContractSuite(
   factory: () => Promise<{ store: IUserConfigStore; userId: string }>,
   cleanup: (handle: { store: IUserConfigStore; userId: string }) => Promise<void>,
+  invalidId = 'not-a-uuid',
 ): void {
   let handle: { store: IUserConfigStore; userId: string };
 
@@ -179,14 +180,9 @@ function runContractSuite(
   });
 
   describe('input validation', () => {
-    it('rejects non-UUID userId on load', async () => {
-      await expect(handle.store.load('not-a-uuid')).rejects.toThrow(/UUID/);
-    });
-
-    it('rejects non-UUID userId on save', async () => {
-      await expect(
-        handle.store.save('not-a-uuid', makeConfig()),
-      ).rejects.toThrow(/UUID/);
+    it('rejects an invalid userId on load and save', async () => {
+      await expect(handle.store.load(invalidId)).rejects.toThrow(/UUID|Invalid userId/);
+      await expect(handle.store.save(invalidId, makeConfig())).rejects.toThrow(/UUID|Invalid userId/);
     });
   });
 }
@@ -219,6 +215,7 @@ describe('IUserConfigStore contract: FilesystemUserConfigStore', () => {
       const rootDir = (fsStore as unknown as { rootDir: string }).rootDir;
       await fs.rm(rootDir, { recursive: true, force: true });
     },
+    '../x',
   );
 });
 
@@ -325,6 +322,23 @@ describe('FilesystemUserConfigStore — durable across instances', () => {
   afterEach(async () => {
     await fs.rm(dir, { recursive: true, force: true });
   });
+
+  it.each(['local-user', 'http-user', 'github_123', randomUUID()])('persists session %s', async userId => {
+    const store = new FilesystemUserConfigStore({ rootDir: dir, fileOperations: createFileOperationsService() });
+    expect(store.getUserConfigDirectory(userId)).toBe(path.resolve(dir, 'users', userId));
+    await store.save(userId, makeConfig());
+    expect((await store.load(userId)).syncConfig).toEqual(makeConfig().syncConfig);
+  });
+
+  it.each(['../x', 'a/b', 'a\\b', '..', 'a..b', '.hidden', '', 'a\0b', 'a\nb', 'NUL', 'a'.repeat(65)])(
+    'rejects an unsafe filesystem identity %j everywhere', async userId => {
+      const store = new FilesystemUserConfigStore({ rootDir: dir, fileOperations: createFileOperationsService() });
+      expect(store.getUserConfigDirectory(userId)).toBeUndefined();
+      await expect(store.load(userId)).rejects.toThrow(/Invalid userId/);
+      await expect(store.save(userId, makeConfig())).rejects.toThrow(/Invalid userId/);
+      expect(await fs.readdir(dir)).toEqual([]);
+    },
+  );
 
   it('config survives a fresh instance pointed at the same directory', async () => {
     const userId = randomUUID();

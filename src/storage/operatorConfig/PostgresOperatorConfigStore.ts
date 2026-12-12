@@ -73,6 +73,14 @@ export class PostgresOperatorConfigStore implements IOperatorConfigStore {
     };
 
     await withSystemContext(this.db, async (tx) => {
+      // SELECT FOR UPDATE cannot lock an absent row. A first writer must
+      // win the unique insert, never update a concurrent writer's new row.
+      if (expectedUpdatedAt === DEFAULT_OPERATOR_CONFIG.updatedAt) {
+        const inserted = await tx.insert(operatorSettings).values(writeRow)
+          .onConflictDoNothing().returning({ id: operatorSettings.id });
+        if (!inserted.length) throw new OperatorConfigConflictError();
+        return;
+      }
       if (expectedUpdatedAt === undefined) {
         const rows = await tx
           .select({ updatedAt: operatorSettings.updatedAt })
