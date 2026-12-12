@@ -1,0 +1,39 @@
+entries:
+  - content: Stored entry
+    expiresAt: 2119-12-08T00:00:00.000Z
+    id: fixture-entry
+    privacyLevel: private
+    source: unknown
+    tags:
+      - fixture
+    timestamp: 2020-01-01T00:00:00.000Z
+    trustLevel: untrusted
+extensions:
+  compatibility:
+    kept: true
+  encryptionEnabled: false
+  maxEntries: 1000
+  privacyLevel: private
+  retentionDays: 36500
+  searchable: true
+  storageBackend: memory
+metadata:
+  author: fixture
+  created: 2020-01-01T00:00:00.000Z
+  description: Beta compatibility
+  format_version: v2
+  modified: 2020-01-01T00:00:00.000Z
+  name: Beta Fixture
+  retentionDays: 36500
+  tags: []
+  type: memory
+  unique_id: beta-fixture
+  version: 1.0.0
+stats:
+  newestEntry: 2020-01-01T00:00:00.000Z
+  oldestEntry: 2020-01-01T00:00:00.000Z
+  topTags:
+    - count: 1
+      tag: fixture
+  totalEntries: 1
+  totalSize: 12

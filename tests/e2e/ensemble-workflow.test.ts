@@ -14,9 +14,10 @@
  * not direct service methods. This ensures we test the complete user-facing workflow.
  */
 
+import { ActivationMetricsTracker } from '../../src/metrics/ActivationMetricsTracker.js';
 import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from '@jest/globals';
 import { createIntegrationContainer, IntegrationContainer } from '../helpers/integration-container.js';
-import { ElementCRUDHandler } from '../../src/handlers/ElementCRUDHandler.js';
+import {TestElementCRUDHandler, ElementCRUDHandler} from '../helpers/TestElementCRUDHandler.js';
 import { PersonaManager } from '../../src/persona/PersonaManager.js';
 import { SkillManager } from '../../src/elements/skills/index.js';
 import { TemplateManager } from '../../src/elements/templates/TemplateManager.js';
@@ -74,7 +75,7 @@ describe('Ensemble Workflow E2E Tests', () => {
     const elementQueryService = integrationContext.container.resolve('ElementQueryService');
     const validationRegistry = integrationContext.container.resolve('ValidationRegistry');
 
-    elementCrudHandler = new ElementCRUDHandler(
+    elementCrudHandler = new TestElementCRUDHandler(
       skillManager,
       templateManager,
       templateRenderer,
@@ -87,7 +88,7 @@ describe('Ensemble Workflow E2E Tests', () => {
       indicatorService,
       fileOperations,
       elementQueryService,
-      validationRegistry
+      validationRegistry, new ActivationMetricsTracker(() => 'local-user')
     );
 
     // Ensure portfolio directories exist
@@ -216,7 +217,7 @@ version: 1.0.0
 specializations:
   - planning
   - organization
-decisionFramework: rule-based
+decisionFramework: rule_based
 riskTolerance: low
 ---
 
@@ -363,27 +364,9 @@ Test project context for ensemble testing.`;
 
       expect(isSuccess(updateResult)).toBe(true);
 
-      // Verify update persisted (retry with exponential backoff for filesystem sync)
-      let updateVerified = false;
-      const backoffDelays = [0, 50, 150, 500, 1500]; // ms — escalating backoff
-      for (let attempt = 0; attempt < backoffDelays.length; attempt++) {
-        if (backoffDelays[attempt] > 0) {
-          await new Promise(r => setTimeout(r, backoffDelays[attempt]));
-        }
-        const getAfterUpdate = await elementCrudHandler.getElementDetails('test-ensemble', 'ensembles');
-        const updateText = extractText(getAfterUpdate);
-        if (updateText.includes('Updated description for E2E test')) {
-          updateVerified = true;
-          if (attempt > 0) {
-            console.log(`[ensemble-workflow] Update verified after ${attempt + 1} attempts (backoff: ${backoffDelays[attempt]}ms). Platform: ${process.platform}, Node: ${process.version}`);
-          }
-          break;
-        }
-        if (attempt === backoffDelays.length - 1) {
-          console.warn(`[ensemble-workflow] Update NOT verified after ${backoffDelays.length} attempts (total backoff: ${backoffDelays.reduce((a, b) => a + b, 0)}ms). Platform: ${process.platform}, Node: ${process.version}. Got: ${updateText.substring(0, 200)}`);
-        }
-      }
-      expect(updateVerified).toBe(true);
+      // An awaited edit publishes the updated cache and storage index before returning.
+      const getAfterUpdate = await elementCrudHandler.getElementDetails('test-ensemble', 'ensembles');
+      expect(extractText(getAfterUpdate)).toContain('Updated description for E2E test');
 
       // Step 5: Delete ensemble via MCP tool
       const deleteResult = await elementCrudHandler.deleteElement({
@@ -742,9 +725,6 @@ Test project context for ensemble testing.`;
       const creationSucceeded = isSuccess(createResult);
 
       if (creationSucceeded) {
-        // Brief delay to allow cache to update (Issue #276)
-        await new Promise(resolve => setTimeout(resolve, 500));
-
         // Validate
         const validateResult = await elementCrudHandler.validateElement({
           name: 'circular-ensemble',

@@ -1,5 +1,101 @@
 # Changelog
 
+## [Unreleased]
+
+## [2.1.0-beta.3] - Unreleased
+
+Includes the main 2.0.43 hotfix merge (#3137), including the #3128 legacy-memory reconciliation, and beta activation fixes (#3135).
+
+### security
+
+- Upgrade the MCP SDK to 1.32.0 (GHSA-22jm-h49p-29qw, GHSA-46jr-4wx8-v453, GHSA-rvq5-wwqv-78pq, GHSA-6prh-2h8m-c8cw) and Hono to 4.13.11 (GHSA-5r4p-p66f-jhc7), with regression coverage that stored OAuth credentials and refresh tokens stay bound to their issuer. (#3066, #3129)
+- Remove `gray-matter` and `install-mcp`, replacing them with bounded MIT-licensed source adaptations (front-matter parser, client config installer). The `gray-matter → js-yaml 3 → argparse 1 → sprintf-js` and `install-mcp → giget → tar 6` chains are gone for repository and downstream installs. Historical #3129 root, standalone Safety and exact-artifact consumer audits reported 0 critical / 0 high / 0 moderate; the historical 2026-10-22 root audit reported 1 critical / 0 high / 3 moderate package entries against an earlier lockfile; The current local candidate root audit reported six accepted low-severity development entries; a clean packed-server consumer resolved published Safety 1.0.6 and reported zero production vulnerabilities. Fresh registry resolution is not guaranteed. (#3129)
+- Update application, browser-sanitizer and build/test dependencies (DOMPurify 3.4.17, smol-toml 1.9.0, Jest 30.3.0, TypeScript-ESLint 8.48.1); require `@dollhousemcp/safety` ^1.0.6. (#3070, #3077, #3129)
+- Pin the Node 24.22.1 Trixie container base by digest with selected Debian security updates; patch global npm leaves and cache validation, and remove `infocmp`, `nsenter`, `mount` and `umount` in the final-image recipe (#3167). Saved-image graph verification supports the reviewed direct-manifest platform binding (#3187), and frozen scanner-input source is integrated (#3186). Exact final native image scanning and hosted acquisition and migration qualification remain required.
+- Incorporate the main 2.0.43 hotfix merge (#3137): retain restricted exported frontmatter handling, private ZIP extraction with symlink refusal, serialized DangerZone persistence and `proxy-addr`/`shell-quote` pins; include #3128’s legacy-memory reconciliation and regression coverage.
+
+- Verify Caddy saved-image graphs against the retained source and wire a digest-qualified source-built proxy with a UID 1001 profile, offline volume cloning, proxy-only recovery and remote Caddy selectors (#3188, #3189). Native SSE qualification now reports incomplete client termination as a failure. The selected historical Caddy image still requires registry publication and hosted runtime qualification; the final application image requires its own qualification.
+
+### client setup
+
+- Accept valid VS Code/Zed JSONC while preserving comments, unrelated settings and custom environment text. Generate noninteractive `npx -y` commands and recognize nested VS Code `mcp.servers` entries in setup status, NVM patching and startup repair. Unparseable configs are refused rather than replaced; writes are atomic and preserve managed symlinks. (#3129)
+
+### hosted/HTTP
+
+- Keep quiet SSE sessions and runtime presence alive with configurable keepalive, stream lifetime and credential-expiry grace. Stop payload delivery on expired-credential streams; renew only matching credential bindings. (#3061)
+- Add memory-aware graceful replacement that retains admitted work and refuses replacement when drain or closure is unknown. (#3050, #3109)
+
+### OAuth
+
+- Preserve eligible offline-access consent. Serialize helper PID publication and cleanup by generation; standalone helpers now require a flow ID with matching prepared state. (#3061, #3116)
+
+### Gatekeeper
+
+- Classify infrastructure operations before active-policy collection; return an audited denial when policy collection fails. (#3126)
+
+### personas/memory
+
+- Resolve active personas by storage identity after cache eviction; preserve activations when restoration fails or persona caches miss. (#3121, #3135)
+- Add authenticated, tenant-bound database-memory composition with fail-closed mutation and read-fidelity guards. Dormant: not enabled by this release. (#3012, #3014, #3015, #3016, #3017, #3018, #3020, #3023, #3029, #3032, #3034, #3035, #3037, #3038, #3042, #3043)
+
+### CI/test
+
+- Isolate PostgreSQL and Core shards, run storage and helper proofs in required serial lanes, and recycle integration workers. Track async fixtures and owned processes through teardown; add credential-comparison, Argon2, PID-publication, cache-counter and sanitized failure diagnostics. (#3039, #3045, #3048, #3076, #3083, #3084, #3086, #3089, #3093, #3096, #3098, #3099, #3101, #3102, #3112, #3115, #3119, #3125)
+
+Candidate preparation incorporates beta through `dfd88aa8`, including #3129 dependency and installer follow-ups, #3135 activation fixes and the main 2.0.43 hotfixes. Safety 1.0.6 publication is recorded with provenance; the local packed-server consumer resolved it from the registry and passed its production audit and signature check. The server pack is unpublished. Known Windows trace flake #3132 is tracked separately. No server publication, deployment or database-memory activation is announced.
+
+## [2.1.0-beta.2] - 2026-10-09
+
+Published [2026-10-09](https://github.com/DollhouseMCP/mcp-server/releases/tag/v2.1.0-beta.2); the prior 2026-09-04 heading predated publication. The following preparation bullets were already present in the beta.2 tag.
+
+- Prepare `@dollhousemcp/safety` 1.0.4 and require `^1.0.4` for the beta npm package so the reviewed UUID challenge producer is delivered through the registry dependency. Preserve exact legacy challenge acceptance during migration; publication and consumer qualification remain separate release gates. (#3000, #2656)
+
+- Refuse unsupported frontmatter languages before element loading/import and Skill serialization, including configured languages and custom delimiters. Preserve ordinary Markdown and YAML/JSON body handling with restricted parsers; bound frontmatter graph traversal before cleaning or expansion. Derived index caches reject default-only YAML tags and rebuild safely.
+
+- Add browser handoff links for Cursor and VS Code hosted MCP setup, editable connection names, and manual configuration fallbacks. (#2809, #2828)
+- Add a hosted-console Connect guide for Claude Code, Codex, Claude web/Desktop, and Cursor, with deployment-owned endpoint discovery and current-user connection status. (#2803)
+- Incorporate the 2.0.42 macOS verification dialog security fix and prepare safety package 1.0.3, retaining beta’s timing-safe challenge comparison. (#2686)
+- Publish the safety package before the server and retain beta channel protection during version-safe release dry runs. (#2686)
+
+- Deployment candidate following the main-to-beta reconciliation in PR #2653.
+- Includes the current hosted HTTP, PostgreSQL, OAuth, console, and agent-runtime updates.
+- Known AgentManager identity follow-ups remain tracked separately.
+
+## [2.1.0-beta.1] - 2026-07-04
+
+First versioned build of the 2.1 beta line. Not published to npm; deployed to the hosted beta environment.
+
+- Package the web console UI: `src/web-console/ui` is copied into `dist/web-console/ui` during postbuild, included in the package file list, and required by the asset verifier - `/ui/` no longer depends on a manual hot-copy into the running image. (#2312)
+- Port the memory silent-save-loss fix (#2329) with hardened recovery paths and deleted-memory ledger guards. (#2336, #2337)
+- Port the OAuth helper token handoff hardening. (#2325 ports)
+- Port the NVM launcher config self-heal and test isolation. (#2338, #2340)
+- Port the symlink containment fixes for convert CLI output paths, including canonical containment. (#2342, #2344, #2345, #2347)
+
+## [2.1.0-beta] - 2026-06-25
+
+Start beta line for 2.1 hosted HTTP and expanded description limits.
+
+## [2.0.45] - 2026-11-30
+
+- Add Google Antigravity PreToolUse permission-hook support, with session-aware evaluation and non-destructive hook installation. (#3361, #3362)
+
+## [2.0.44] - 2026-11-25
+
+- Fix ensemble activation so it can still find and activate personas after they leave the cache. (#3295, #3299)
+
+## [2.0.43] - Unreleased
+
+- Harden the shipped element file helper with the same nonexecuting frontmatter admission and restricted YAML/JSON serialization used by element managers. Preserve ordinary Markdown/body handling; reject unsupported metadata values before writing.
+- Extract converted ZIP input into a private temporary directory, refuse archive symlinks before extraction, and clean only the owned directory after conversion completes.
+- Serialize overlapping DangerZone persistence operations so an older snapshot cannot overwrite newer retained blocks.
+- Pin the transitive `proxy-addr` override to 2.0.8 and `shell-quote` to 1.11.0. Other dependency audit findings remain subject to the documented release profile assessment.
+- Pin the direct YAML parser to 4.3.2 to bound merge work and collection depth while retaining the supported DEFAULT-schema timestamp, merge and ordered-map types. Documents exceeding those parser budgets are refused. (#3031)
+
+- Refuse unsupported frontmatter languages before element loading/import and Skill serialization, including configured languages and custom delimiters. Preserve ordinary Markdown and YAML/JSON body handling with restricted parsers; bound frontmatter graph traversal before cleaning or expansion. Derived index caches reject default-only YAML tags and rebuild safely.
+
+- **Behavior change:** permanent memories now default to `onFull: error`. Adding an entry at the 1,000-entry default capacity rejects with an actionable error and preserves existing entries. Set `onFull: evict_oldest` explicitly to retain cache-style eviction; memories with an expiring `retentionDays` policy retain their eviction default. (#2859, #2999)
+- Preserve all valid entries when loading legacy memories above the entry count limit. Recover older YAML/frontmatter memory files up to 2 × 1024 × 1024 JavaScript string units with an oversized-memory warning; additions to files above the ordinary limit are rejected until split. The ordinary 256 × 1024 string-unit save/import limit remains unchanged. This release does not add rollover or cross-session/process conditional memory persistence. (#2864, #2999)
+
 ## [2.0.42] - 2026-09-04
 
 - Harden macOS verification dialogs by keeping dynamic display values out of AppleScript source and passing them as direct process arguments.

@@ -1,3 +1,4 @@
+import {effectiveEnsembleMemberName} from './ensembleConfiguration.js';
 /**
  * Ensemble Element - Orchestrates multiple elements working together
  *
@@ -7,7 +8,7 @@
  * ARCHITECTURE:
  * - Extends BaseElement for standard element behavior
  * - Pure business logic (no file operations)
- * - Portfolio-agnostic (PortfolioManager passed to activate())
+ * - Member lifecycle delegated to an invocation callback from EnsembleManager
  *
  * SECURITY MEASURES:
  * 1. Circular dependency detection with DFS algorithm
@@ -20,6 +21,7 @@
  */
 
 import { BaseElement } from '../BaseElement.js';
+import { visitSequentially } from '../../utils/visitSequentially.js';
 import {
   IElement,
   ElementValidationResult,
@@ -27,12 +29,13 @@ import {
   ValidationWarning,
   ElementStatus
 } from '../../types/elements/index.js';
+import * as vm from 'node:vm';
 import { ElementType } from '../../portfolio/types.js';
-import * as vm from 'vm';
-import { PortfolioManager } from '../../portfolio/PortfolioManager.js';
+import { normalizeElementType } from '../../utils/elementTypeNormalization.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
+import { SECURITY_LIMITS } from '../../security/constants.js';
 import { logger } from '../../utils/logger.js';
 import { MetadataService } from '../../services/MetadataService.js';
 import {
@@ -69,24 +72,29 @@ import {
  * - Status tracking
  */
 export class Ensemble extends BaseElement implements IElement {
+  protected override definitionTextFields(): Record<string, unknown> {
+    return { ...(this.instructions ? { instructions: this.instructions } : {}),
+      ...(this.content ? { content: this.content } : {}) };
+  }
+
+  protected override computedExtensionFields(): Record<string, unknown> {
+    return { elementCount: this.elements.length };
+  }
+
   public declare metadata: EnsembleMetadata;
   // instructions and content inherited from BaseElement (v2.0 dual-field architecture)
 
   // Element management - using array for single source of truth
   private elements: EnsembleElement[] = [];
-  private elementInstances: Map<string, IElement> = new Map();
-  private readonly MAX_INSTANCE_CACHE_SIZE = 100;
-  private instanceAccessTimes: Map<string, number> = new Map();
 
   // Shared context for inter-element communication
-  private sharedContext: SharedContext;
+  private readonly sharedContext: SharedContext;
 
   // Activation state
-  private activationInProgress: boolean = false;
   private lastActivationResult?: EnsembleActivationResult;
 
   // Activation metrics for performance monitoring
-  private activationMetrics: EnsembleActivationMetrics = {
+  private readonly activationMetrics: EnsembleActivationMetrics = {
     totalActivations: 0,
     successfulActivations: 0,
     failedActivations: 0,
@@ -114,42 +122,41 @@ export class Ensemble extends BaseElement implements IElement {
    * @returns Resolved limits object
    */
   public getEffectiveLimits(): ResolvedEnsembleLimits {
-    if (this._effectiveLimits === null) {
-      // Convert ResourceLimits (per-ensemble API) to EnsembleLimitsConfig (internal config format)
-      //
-      // Field name mapping (historical reasons - ResourceLimits predates configurable limits):
-      //   ResourceLimits.maxActiveElements  -> EnsembleLimitsConfig.maxElements
-      //   ResourceLimits.maxExecutionTimeMs -> EnsembleLimitsConfig.maxActivationTime
-      //   Other fields have matching names (maxNestingDepth, maxContextSize, etc.)
-      const overrides: Partial<EnsembleLimitsConfig> = {};
-      const resourceLimits = this.metadata.resourceLimits;
-
-      if (resourceLimits) {
-        if (resourceLimits.maxActiveElements !== undefined) {
-          overrides.maxElements = resourceLimits.maxActiveElements;
-        }
-        if (resourceLimits.maxExecutionTimeMs !== undefined) {
-          overrides.maxActivationTime = resourceLimits.maxExecutionTimeMs;
-        }
-        if (resourceLimits.maxNestingDepth !== undefined) {
-          overrides.maxNestingDepth = resourceLimits.maxNestingDepth;
-        }
-        if (resourceLimits.maxContextSize !== undefined) {
-          overrides.maxContextSize = resourceLimits.maxContextSize;
-        }
-        if (resourceLimits.maxContextValueSize !== undefined) {
-          overrides.maxContextValueSize = resourceLimits.maxContextValueSize;
-        }
-        if (resourceLimits.maxDependencies !== undefined) {
-          overrides.maxDependencies = resourceLimits.maxDependencies;
-        }
-        if (resourceLimits.maxConditionLength !== undefined) {
-          overrides.maxConditionLength = resourceLimits.maxConditionLength;
-        }
-      }
-
-      this._effectiveLimits = getEffectiveLimits(overrides);
+    if (this._effectiveLimits !== null) {
+      return this._effectiveLimits;
     }
+    // Convert ResourceLimits (per-ensemble API) to EnsembleLimitsConfig (internal config format)
+    //
+    // Field name mapping (historical reasons - ResourceLimits predates configurable limits):
+    //   ResourceLimits.maxActiveElements  -> EnsembleLimitsConfig.maxElements
+    //   ResourceLimits.maxExecutionTimeMs -> EnsembleLimitsConfig.maxActivationTime
+    //   Other fields have matching names (maxNestingDepth, maxContextSize, etc.)
+    const overrides: Partial<EnsembleLimitsConfig> = {};
+    const resourceLimits = this.metadata.resourceLimits ?? {};
+
+    if (resourceLimits.maxActiveElements !== undefined) {
+      overrides.maxElements = resourceLimits.maxActiveElements;
+    }
+    if (resourceLimits.maxExecutionTimeMs !== undefined) {
+      overrides.maxActivationTime = resourceLimits.maxExecutionTimeMs;
+    }
+    if (resourceLimits.maxNestingDepth !== undefined) {
+      overrides.maxNestingDepth = resourceLimits.maxNestingDepth;
+    }
+    if (resourceLimits.maxContextSize !== undefined) {
+      overrides.maxContextSize = resourceLimits.maxContextSize;
+    }
+    if (resourceLimits.maxContextValueSize !== undefined) {
+      overrides.maxContextValueSize = resourceLimits.maxContextValueSize;
+    }
+    if (resourceLimits.maxDependencies !== undefined) {
+      overrides.maxDependencies = resourceLimits.maxDependencies;
+    }
+    if (resourceLimits.maxConditionLength !== undefined) {
+      overrides.maxConditionLength = resourceLimits.maxConditionLength;
+    }
+
+    this._effectiveLimits = getEffectiveLimits(overrides);
     return this._effectiveLimits;
   }
 
@@ -160,19 +167,20 @@ export class Ensemble extends BaseElement implements IElement {
     this._effectiveLimits = null;
   }
 
-  constructor(metadata: Partial<EnsembleMetadata>, elements: EnsembleElement[] = [], metadataService: MetadataService) {
+  private static sanitizeMetadataText(value: string | undefined, maxLength: number): string | undefined {
+    if (value === undefined || value === '') {
+      return value;
+    }
+    return sanitizeInput(UnicodeValidator.normalize(value).normalizedContent, maxLength);
+  }
+
+  constructor(metadata: Partial<EnsembleMetadata>, elements: EnsembleElement[] | undefined, metadataService: MetadataService) {
     // SECURITY: Sanitize all inputs
     // NOTE: We preserve empty strings so validation can catch them
     const sanitizedMetadata: Partial<EnsembleMetadata> = {
       ...metadata,
-      name: metadata.name !== undefined ? (
-        metadata.name === '' ? '' :  // Preserve empty string for validation
-        sanitizeInput(UnicodeValidator.normalize(metadata.name).normalizedContent, 100)
-      ) : undefined,
-      description: metadata.description !== undefined ? (
-        metadata.description === '' ? '' :  // Preserve empty string for validation
-        sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, 500)
-      ) : undefined
+      name: Ensemble.sanitizeMetadataText(metadata.name, 100),
+      description: Ensemble.sanitizeMetadataText(metadata.description, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH)
     };
 
     // Validate activation strategy
@@ -195,7 +203,8 @@ export class Ensemble extends BaseElement implements IElement {
     // NOTE: resourceLimits is optional - per-ensemble overrides are resolved via getEffectiveLimits()
     this.metadata = {
       ...this.metadata,
-      name: sanitizedMetadata.name !== undefined ? sanitizedMetadata.name : this.metadata.name,
+      // The base's canonical name wins; an empty name is restored so validation catches it.
+      name: sanitizedMetadata.name === '' ? '' : this.metadata.name,
       activationStrategy: strategy,
       conflictResolution: conflictRes,
       contextSharing: metadata.contextSharing || ENSEMBLE_DEFAULTS.CONTEXT_SHARING,
@@ -221,7 +230,7 @@ export class Ensemble extends BaseElement implements IElement {
     };
 
     // Add elements from metadata
-    if (elements.length > 0) {
+    if (elements && elements.length > 0) {
       this.loadElementsFromMetadata(elements);
     }
 
@@ -347,18 +356,11 @@ export class Ensemble extends BaseElement implements IElement {
       // Issue #507: Validate each element is a plain object before accessing properties.
       // When users pass strings (e.g., ["my-skill"]) instead of objects, the old code
       // produced confusing "Element 'undefined' has no element_type" errors.
-      if (typeof element !== 'object' || element === null || Array.isArray(element)) {
-        const valueType = element === null ? 'null' : Array.isArray(element) ? 'array' : typeof element;
-        throw new Error(
-          `Element at index ${i} is a ${valueType} ("${String(element).substring(0, 50)}"), ` +
-          `but must be an object with { element_name, element_type }. ` +
-          `Example: { element_name: "my-skill", element_type: "skill", role: "support", priority: 50, activation: "always" }`
-        );
-      }
+      this.validateElementObject(element, i);
 
       // Migrate legacy field names: name→element_name, type→element_type (mirrors
       // EnsembleManager.create() lines 586-602 to keep create and edit paths consistent)
-      const elementName = element.element_name || (element as any).name;
+      const elementName = effectiveEnsembleMemberName(element);
       const elementType = element.element_type || (element as any).type;
 
       // Issue #466: Require explicit element_type — callers must resolve via portfolio
@@ -372,7 +374,7 @@ export class Ensemble extends BaseElement implements IElement {
 
       // Validate and sanitize element, applying defaults for optional fields
       const sanitized: EnsembleElement = {
-        element_name: sanitizeInput(elementName, 100),
+        element_name: sanitizeInput(typeof elementName === 'string' ? elementName : '', 100),
         element_type: sanitizeInput(elementType, 50),
         role: element.role || ENSEMBLE_DEFAULTS.ELEMENT_ROLE,
         priority: element.priority ?? ENSEMBLE_DEFAULTS.PRIORITY,
@@ -394,13 +396,38 @@ export class Ensemble extends BaseElement implements IElement {
 
       // Validate element name pattern
       if (!ENSEMBLE_PATTERNS.ELEMENT_NAME_PATTERN.test(sanitized.element_name)) {
-        throw new Error(`Invalid element name format: ${sanitized.element_name}`);
+        throw new Error(
+          `Invalid element name format: ${sanitized.element_name}. ` +
+          `Use a listed display name or a canonical name matching ${ENSEMBLE_PATTERNS.ELEMENT_NAME_PATTERN.source}, ` +
+          'for example technical-analyst.'
+        );
       }
 
       this.setElement(sanitized);
     }
 
     this.syncElementsToMetadata();
+  }
+
+  private validateElementObject(element: unknown, index: number): void {
+    if (typeof element === 'object' && element !== null && !Array.isArray(element)) {
+      return;
+    }
+
+    let valueType: string = typeof element;
+    if (element === null) {
+      valueType = 'null';
+    } else if (Array.isArray(element)) {
+      valueType = 'array';
+    }
+    const preview = typeof element === 'object' && element !== null || typeof element === 'function'
+      ? ''
+      : ` ("${String(element).substring(0, 50)}")`;
+    throw new Error(
+      `Element at index ${index} is a ${valueType}${preview}, ` +
+      `but must be an object with { element_name, element_type }. ` +
+      `Example: { element_name: "my-skill", element_type: "skill", role: "support", priority: 50, activation: "always" }`
+    );
   }
 
   /**
@@ -472,21 +499,9 @@ export class Ensemble extends BaseElement implements IElement {
 
     // Validate and sanitize activation condition if provided
     if (element.condition) {
-      // Trim and enforce length limit (don't use sanitizeInput as it removes < > operators)
-      const conditionToValidate = element.condition
-        .trim()
-        .substring(0, limits.MAX_CONDITION_LENGTH);
-
-      if (!this.isValidCondition(conditionToValidate)) {
-        SecurityMonitor.logSecurityEvent({
-          type: ENSEMBLE_SECURITY_EVENTS.SUSPICIOUS_CONDITION,
-          severity: 'HIGH',
-          source: 'Ensemble.addElement',
-          details: `Suspicious activation condition: ${conditionToValidate}`
-        });
-        throw new Error('Invalid activation condition syntax');
-      }
-      sanitizedElement.condition = conditionToValidate;
+      sanitizedElement.condition = this.sanitizeActivationCondition(
+        element.condition, limits.MAX_CONDITION_LENGTH, 'Ensemble.addElement'
+      );
     }
 
     // Validate and sanitize dependencies
@@ -536,17 +551,12 @@ export class Ensemble extends BaseElement implements IElement {
    *
    * @param elementName - Name of element to update
    * @param updates - Partial element configuration to merge with existing
-   * @throws Error if element not found or activation in progress
+   * @throws Error if element not found
    */
   public updateElement(
     elementName: string,
     updates: Partial<EnsembleElement>
   ): void {
-    // Prevent updates during activation
-    if (this.activationInProgress) {
-      throw new Error('Cannot update elements while ensemble activation is in progress');
-    }
-
     const limits = this.getEffectiveLimits();
     const sanitizedName = sanitizeInput(elementName, 100);
 
@@ -559,10 +569,10 @@ export class Ensemble extends BaseElement implements IElement {
     // Sanitize and validate updates
     const sanitizedUpdates: Partial<EnsembleElement> = {};
 
+    if (updates.role !== undefined && !ELEMENT_ROLES.includes(updates.role as any)) {
+      throw new Error(`${ENSEMBLE_ERRORS.INVALID_ELEMENT_ROLE}: ${updates.role}. Valid roles: ${ELEMENT_ROLES.join(', ')}`);
+    }
     if (updates.role !== undefined) {
-      if (!ELEMENT_ROLES.includes(updates.role as any)) {
-        throw new Error(`${ENSEMBLE_ERRORS.INVALID_ELEMENT_ROLE}: ${updates.role}. Valid roles: ${ELEMENT_ROLES.join(', ')}`);
-      }
       sanitizedUpdates.role = updates.role;
     }
 
@@ -575,21 +585,9 @@ export class Ensemble extends BaseElement implements IElement {
     }
 
     if (updates.condition !== undefined) {
-      // Trim and enforce length limit (don't use sanitizeInput as it removes < > operators)
-      const conditionToValidate = updates.condition
-        .trim()
-        .substring(0, limits.MAX_CONDITION_LENGTH);
-
-      if (!this.isValidCondition(conditionToValidate)) {
-        SecurityMonitor.logSecurityEvent({
-          type: ENSEMBLE_SECURITY_EVENTS.SUSPICIOUS_CONDITION,
-          severity: 'HIGH',
-          source: 'Ensemble.updateElement',
-          details: `Suspicious activation condition: ${conditionToValidate}`
-        });
-        throw new Error('Invalid activation condition syntax');
-      }
-      sanitizedUpdates.condition = conditionToValidate;
+      sanitizedUpdates.condition = this.sanitizeActivationCondition(
+        updates.condition, limits.MAX_CONDITION_LENGTH, 'Ensemble.updateElement'
+      );
     }
 
     if (updates.dependencies !== undefined) {
@@ -644,31 +642,16 @@ export class Ensemble extends BaseElement implements IElement {
    * Remove an element from the ensemble
    *
    * @param elementName - Name of element to remove
-   * @throws Error if element not found or activation in progress
+   * @throws Error if element not found
    */
   public removeElement(elementName: string): void {
-    // Prevent removal during activation
-    if (this.activationInProgress) {
-      throw new Error('Cannot remove elements while ensemble activation is in progress');
-    }
-
     const sanitizedName = sanitizeInput(elementName, 100);
 
     if (!this.hasElement(sanitizedName)) {
       throw new Error(ENSEMBLE_ERRORS.ELEMENT_NOT_FOUND);
     }
 
-    // Check if element is currently active
-    if (this.elementInstances.has(sanitizedName)) {
-      logger.warn(
-        `Removing active element '${sanitizedName}' from ensemble. ` +
-        `Consider deactivating the ensemble first.`
-      );
-    }
-
-    // Remove element and its instance
     this.removeElementByName(sanitizedName);
-    this.elementInstances.delete(sanitizedName);
 
     // Clean up dependencies pointing to this element
     for (const element of this.elements) {
@@ -692,71 +675,66 @@ export class Ensemble extends BaseElement implements IElement {
 
   /**
    * Activate the element (BaseElement interface implementation)
-   * For ensembles, this is a no-op. Use activateEnsemble() for full activation.
+   * For ensembles, this is a no-op. The manager runs the member scheduler for full activation.
    */
-  public override async activate(): Promise<void> {
+  public override activate(): Promise<void> {
     this._status = ElementStatus.ACTIVE;
-    logger.debug(`Ensemble ${this.id} activated (use activateEnsemble() for full orchestration)`);
+    logger.debug(`Ensemble ${this.id} activated (member orchestration belongs to the manager)`);
+    return Promise.resolve();
   }
 
   /**
    * Activate the ensemble and all its elements based on strategy
    *
-   * @param portfolioManager - Portfolio manager for loading element instances
-   * @param managers - Element managers for loading different element types
+   * @param activateMember - Invocation-local member lifecycle owned by EnsembleManager
    * @param nestingDepth - Current nesting depth (0 for top-level, increments for nested)
    * @returns Activation result with success status and element results
    */
-  public async activateEnsemble(
-    portfolioManager: PortfolioManager,
-    managers: import('./types.js').ElementManagers,
-    nestingDepth: number = 0
+  public async runActivation(
+    activateMember: (element: EnsembleElement, signal: AbortSignal, assertCurrent: () => void) => Promise<void>,
+    nestingDepth: number = 0,
+    parentSignal?: AbortSignal
   ): Promise<EnsembleActivationResult> {
-    if (this.activationInProgress) {
-      throw new Error('Activation already in progress');
-    }
-
-    this.activationInProgress = true;
     const startTime = Date.now();
     const limits = this.getEffectiveLimits();
     const timeout = limits.MAX_ACTIVATION_TIME;
 
-    let timeoutHandle: NodeJS.Timeout | undefined;
+    const cancellation = new AbortController();
+    const cancel = () => cancellation.abort(new Error('Ensemble activation cancelled'));
+    const assertCurrent = () => {
+      if (cancellation.signal.aborted) throw cancellation.signal.reason;
+    };
+    let abort!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      abort = () => reject(cancellation.signal.reason);
+      cancellation.signal.addEventListener('abort', abort, {once: true});
+    });
+    if (parentSignal?.aborted) cancel();
+    else parentSignal?.addEventListener('abort', cancel, {once: true});
+    const timeoutHandle = setTimeout(() => cancellation.abort(new Error(`Ensemble activation timeout after ${timeout}ms`)), timeout);
+    let activationPromise: Promise<EnsembleActivationResult> | undefined;
     try {
-      // Create timeout promise
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(() => {
-          reject(new Error(`Ensemble activation timeout after ${timeout}ms`));
-        }, timeout);
-      });
-
-      // Create activation promise
-      const activationPromise = this.performActivation(
-        portfolioManager,
-        managers,
-        startTime,
-        nestingDepth
-      );
-
-      // Race activation against timeout
-      const result = await Promise.race([activationPromise, timeoutPromise]);
-      return result;
+      activationPromise = this.performActivation(member => {
+        assertCurrent();
+        return activateMember(member, cancellation.signal, assertCurrent);
+      }, startTime, nestingDepth, assertCurrent);
+      return await Promise.race([activationPromise, aborted]);
     } catch (error) {
+      cancellation.abort(error);
+      // Return control at the timeout. Type-manager fences prevent late live-state writes.
+      void activationPromise?.catch(lateError => logger.warn('Ensemble activation settled after cancellation', lateError));
       this._status = ElementStatus.ERROR;
-
       SecurityMonitor.logSecurityEvent({
         type: ENSEMBLE_SECURITY_EVENTS.ACTIVATION_FAILED,
         severity: 'HIGH',
-        source: 'Ensemble.activateEnsemble',
+        source: 'Ensemble.runActivation',
         details: `Activation failed after ${Date.now() - startTime}ms: ${error instanceof Error ? error.message : 'Unknown error'}`
       });
-
       throw error;
     } finally {
-      if (timeoutHandle) {
-        clearTimeout(timeoutHandle);
-      }
-      this.activationInProgress = false;
+      parentSignal?.removeEventListener('abort', cancel);
+      cancellation.signal.removeEventListener('abort', abort);
+      clearTimeout(timeoutHandle);
     }
   }
 
@@ -781,11 +759,12 @@ export class Ensemble extends BaseElement implements IElement {
    * Extracted to separate method for timeout handling
    */
   private async performActivation(
-    portfolioManager: PortfolioManager,
-    managers: import('./types.js').ElementManagers,
+    activateMember: (element: EnsembleElement) => Promise<void>,
     startTime: number,
-    nestingDepth: number
+    nestingDepth: number,
+    assertCurrent: () => void
   ): Promise<EnsembleActivationResult> {
+    assertCurrent();
     // Set status
     this._status = ElementStatus.ACTIVE;
 
@@ -807,7 +786,7 @@ export class Ensemble extends BaseElement implements IElement {
     };
 
     // Get activation order based on strategy
-    const activationOrder = this.getActivationOrder();
+    const activationOrder = this.getActivationOrder().map(name => structuredClone(this.findElementByName(name)!));
 
     // Activate elements according to strategy
     switch (this.metadata.activationStrategy) {
@@ -815,8 +794,7 @@ export class Ensemble extends BaseElement implements IElement {
         await this.activateSequential(
           activationOrder,
           result,
-          portfolioManager,
-          managers,
+          activateMember,
           nestingDepth
         );
         break;
@@ -825,8 +803,7 @@ export class Ensemble extends BaseElement implements IElement {
         await this.activateAll(
           activationOrder,
           result,
-          portfolioManager,
-          managers,
+          activateMember,
           nestingDepth
         );
         break;
@@ -835,8 +812,7 @@ export class Ensemble extends BaseElement implements IElement {
         await this.activatePriority(
           activationOrder,
           result,
-          portfolioManager,
-          managers,
+          activateMember,
           nestingDepth
         );
         break;
@@ -845,8 +821,7 @@ export class Ensemble extends BaseElement implements IElement {
         await this.activateConditional(
           activationOrder,
           result,
-          portfolioManager,
-          managers,
+          activateMember,
           nestingDepth
         );
         break;
@@ -857,6 +832,7 @@ export class Ensemble extends BaseElement implements IElement {
         break;
     }
 
+    assertCurrent();
     result.totalDuration = Date.now() - startTime;
     this.lastActivationResult = result;
     this.extensions!.lastActivation = new Date().toISOString();
@@ -864,7 +840,7 @@ export class Ensemble extends BaseElement implements IElement {
     // Count nested ensembles in results
     const nestedEnsembleCount = result.activatedElements.filter(name => {
       const elem = this.findElementByName(name);
-      return elem?.element_type === 'ensemble';
+      return normalizeElementType(elem?.element_type) === ElementType.ENSEMBLE;
     }).length;
 
     // Update activation metrics with actual nesting depth
@@ -910,23 +886,8 @@ export class Ensemble extends BaseElement implements IElement {
   /**
    * Deactivate the ensemble and all its elements
    */
-  public override async deactivate(): Promise<void> {
+  public override deactivate(): Promise<void> {
     this._status = ElementStatus.INACTIVE;
-
-    // Deactivate all element instances
-    const deactivationPromises: Promise<void>[] = [];
-
-    for (const [elementName, instance] of this.elementInstances) {
-      if (instance.deactivate) {
-        deactivationPromises.push(
-          instance.deactivate().catch(error => {
-            logger.error(`Failed to deactivate element ${elementName}:`, error);
-          })
-        );
-      }
-    }
-
-    await Promise.all(deactivationPromises);
 
     // Clear shared context
     this.sharedContext.values.clear();
@@ -934,6 +895,7 @@ export class Ensemble extends BaseElement implements IElement {
     this.sharedContext.timestamps.clear();
 
     logger.info(`Ensemble ${this.id} deactivated`);
+    return Promise.resolve();
   }
 
   /**
@@ -945,19 +907,17 @@ export class Ensemble extends BaseElement implements IElement {
     const result = super.validate();
 
     // Initialize arrays if they don't exist
-    if (!result.errors) result.errors = [];
-    if (!result.warnings) result.warnings = [];
+    result.errors ??= [];
+    result.warnings ??= [];
 
     // Check for circular dependencies
     const circular = this.detectAllCircularDependencies();
-    if (circular.length > 0) {
-      for (const cycle of circular) {
-        result.errors.push({
-          field: 'dependencies',
-          message: cycle.message,
-          severity: 'high'
-        } as ValidationError);
-      }
+    for (const cycle of circular) {
+      result.errors.push({
+        field: 'dependencies',
+        message: cycle.message,
+        severity: 'high'
+      } as ValidationError);
     }
 
     // Validate element count
@@ -972,15 +932,13 @@ export class Ensemble extends BaseElement implements IElement {
 
     // Check for orphaned dependencies
     for (const element of this.elements) {
-      if (element.dependencies) {
-        for (const dep of element.dependencies) {
-          if (!this.hasElement(dep)) {
-            result.errors.push({
-              field: `${element.element_name}.dependencies`,
-              message: `Dependency '${dep}' not found in ensemble`,
-              severity: 'medium'
-            } as ValidationError);
-          }
+      for (const dep of element.dependencies ?? []) {
+        if (!this.hasElement(dep)) {
+          result.errors.push({
+            field: `${element.element_name}.dependencies`,
+            message: `Dependency '${dep}' not found in ensemble`,
+            severity: 'medium'
+          } as ValidationError);
         }
       }
     }
@@ -1058,29 +1016,27 @@ export class Ensemble extends BaseElement implements IElement {
    * Activate elements sequentially in dependency order
    */
   private async activateSequential(
-    order: string[],
+    order: EnsembleElement[],
     result: EnsembleActivationResult,
-    portfolioManager: PortfolioManager,
-    managers: import('./types.js').ElementManagers,
+    activateMember: (element: EnsembleElement) => Promise<void>,
     nestingDepth: number
   ): Promise<void> {
-    for (const elementName of order) {
-      await this.activateSingleElement(elementName, result, portfolioManager, managers, nestingDepth);
-    }
+    // One element at a time, in dependency order.
+    await visitSequentially(order.values(), element =>
+      this.activateSingleElement(element, result, activateMember, nestingDepth));
   }
 
   /**
    * Activate all elements simultaneously
    */
   private async activateAll(
-    order: string[],
+    order: EnsembleElement[],
     result: EnsembleActivationResult,
-    portfolioManager: PortfolioManager,
-    managers: import('./types.js').ElementManagers,
+    activateMember: (element: EnsembleElement) => Promise<void>,
     nestingDepth: number
   ): Promise<void> {
-    const activationPromises = order.map(elementName =>
-      this.activateSingleElement(elementName, result, portfolioManager, managers, nestingDepth)
+    const activationPromises = order.map(element =>
+      this.activateSingleElement(element, result, activateMember, nestingDepth)
     );
 
     await Promise.all(activationPromises);
@@ -1090,26 +1046,22 @@ export class Ensemble extends BaseElement implements IElement {
    * Activate elements by priority (highest first)
    */
   private async activatePriority(
-    order: string[],
+    order: EnsembleElement[],
     result: EnsembleActivationResult,
-    portfolioManager: PortfolioManager,
-    managers: import('./types.js').ElementManagers,
+    activateMember: (element: EnsembleElement) => Promise<void>,
     nestingDepth: number
   ): Promise<void> {
     // order is already sorted by priority from getActivationOrder()
-    for (const elementName of order) {
-      await this.activateSingleElement(elementName, result, portfolioManager, managers, nestingDepth);
-    }
+    await this.activateSequential(order, result, activateMember, nestingDepth);
   }
 
   /**
    * Activate elements based on conditions
    */
   private async activateConditional(
-    order: string[],
+    order: EnsembleElement[],
     result: EnsembleActivationResult,
-    portfolioManager: PortfolioManager,
-    managers: import('./types.js').ElementManagers,
+    activateMember: (element: EnsembleElement) => Promise<void>,
     nestingDepth: number
   ): Promise<void> {
     logger.warn(
@@ -1120,8 +1072,9 @@ export class Ensemble extends BaseElement implements IElement {
     // Track activation start time for context building
     const activationStartTime = Date.now();
 
-    for (const elementName of order) {
-      const element = this.findElementByName(elementName)!;
+    // One element at a time, in dependency order.
+    await visitSequentially(order.values(), async element => {
+      const elementName = element.element_name;
 
       // Determine if element should be activated
       let shouldActivate = false;
@@ -1147,65 +1100,32 @@ export class Ensemble extends BaseElement implements IElement {
       } else if (element.activation === 'on-demand') {
         // On-demand elements are not activated automatically in conditional strategy
         logger.debug(`Skipping ${elementName}: on-demand activation mode`);
-        shouldActivate = false;
       } else {
         // Default behavior for unspecified activation mode
         shouldActivate = true;
       }
 
       if (shouldActivate) {
-        await this.activateSingleElement(elementName, result, portfolioManager, managers, nestingDepth);
+        await this.activateSingleElement(element, result, activateMember, nestingDepth);
       }
-    }
+    });
   }
 
   /**
    * Activate a single element and track results
    */
   private async activateSingleElement(
-    elementName: string,
+    elementConfig: EnsembleElement,
     result: EnsembleActivationResult,
-    portfolioManager: PortfolioManager,
-    managers: import('./types.js').ElementManagers,
+    activateMember: (element: EnsembleElement) => Promise<void>,
     nestingDepth: number
   ): Promise<void> {
     const startTime = Date.now();
-    const elementConfig = this.findElementByName(elementName)!;
-    const isNestedEnsemble = elementConfig.element_type === 'ensemble';
+    const elementName = elementConfig.element_name;
+    const isNestedEnsemble = normalizeElementType(elementConfig.element_type) === ElementType.ENSEMBLE;
 
     try {
-      // Load element instance if not already loaded
-      if (!this.elementInstances.has(elementName)) {
-        const instance = await this.loadElementInstance(elementConfig, portfolioManager, managers);
-        this.elementInstances.set(elementName, instance);
-        this.instanceAccessTimes.set(elementName, Date.now());
-
-        // Evict if cache is too large
-        this.evictOldestInstance();
-      } else {
-        // Update access time
-        this.instanceAccessTimes.set(elementName, Date.now());
-      }
-
-      const instance = this.elementInstances.get(elementName)!;
-
-      // Activate via the type manager's activation method, which both sets the
-      // instance status AND registers the element in the manager's active set.
-      // Using instance.activate() alone only sets the status flag — the manager
-      // won't know the element is active, so get_active_elements returns nothing.
-      // @see Issue #1769 - Ensemble activation not registering with type managers
-      const activated = await this.activateViaManager(elementName, elementConfig.element_type, managers);
-      if (!activated) {
-        // Fallback: activate the instance directly if no manager available
-        if (instance.activate) {
-          await instance.activate();
-        }
-      }
-
-      // If this is a nested ensemble, call activateEnsemble with incremented depth
-      if (isNestedEnsemble && 'activateEnsemble' in instance && typeof instance.activateEnsemble === 'function') {
-        await (instance as any).activateEnsemble(portfolioManager, managers, nestingDepth + 1);
-      }
+      await activateMember(elementConfig);
 
       const duration = Date.now() - startTime;
       result.activatedElements.push(elementName);
@@ -1235,255 +1155,6 @@ export class Ensemble extends BaseElement implements IElement {
 
       logger.error(`Failed to activate element ${elementName}:`, error);
     }
-  }
-
-  /**
-   * Activate an element via its type manager's activation method.
-   * This registers the element in the manager's active set so that
-   * get_active_elements correctly reports it.
-   *
-   * @returns true if activation went through a manager, false if no manager available
-   * @see Issue #1769 - Ensemble activation not registering with type managers
-   */
-  private async activateViaManager(
-    elementName: string,
-    elementType: string,
-    managers: import('./types.js').ElementManagers
-  ): Promise<boolean> {
-    const normalized = this.normalizeElementType(elementType);
-
-    switch (normalized) {
-      case 'skill': {
-        const mgr = managers.skillManager as any;
-        if (mgr?.activateSkill) { await mgr.activateSkill(elementName); return true; }
-        return false;
-      }
-      case 'persona': {
-        const mgr = managers.personaManager;
-        if (mgr?.activatePersona) { await mgr.activatePersona(elementName); return true; }
-        return false;
-      }
-      case 'agent': {
-        const mgr = managers.agentManager as any;
-        if (mgr?.activateAgent) { await mgr.activateAgent(elementName); return true; }
-        return false;
-      }
-      case 'memory': {
-        const mgr = managers.memoryManager as any;
-        if (mgr?.activateMemory) { await mgr.activateMemory(elementName); return true; }
-        return false;
-      }
-      case 'ensemble': {
-        const mgr = managers.ensembleManager as any;
-        if (mgr?.activateEnsemble) { await mgr.activateEnsemble(elementName); return true; }
-        return false;
-      }
-      case 'template': {
-        // Templates don't have activation state — just activate the instance
-        return false;
-      }
-      default:
-        return false;
-    }
-  }
-
-  /**
-   * Load an element instance from portfolio
-   */
-  private async loadElementInstance(
-    element: EnsembleElement,
-    portfolioManager: PortfolioManager,
-    managers: import('./types.js').ElementManagers
-  ): Promise<IElement> {
-    const elementType = element.element_type.toLowerCase();
-    const isNestedEnsemble = elementType === 'ensemble' || elementType === 'ensembles';
-
-    // Structured logging: Element loading with nesting detection
-    logger.debug('Loading element for ensemble', this.getLogContext({
-      elementName: element.element_name,
-      elementType: elementType,
-      isNestedEnsemble,
-      role: element.role,
-      priority: element.priority
-    }));
-
-    const normalizedType = this.normalizeElementType(elementType);
-    const manager = this.getManagerForType(normalizedType, managers);
-
-    if (!manager) {
-      const ensembleContext = `in ensemble "${this.metadata.name}" (${this.id})`;
-      const nestedHint = normalizedType === 'ensemble'
-        ? '\n  → For nested ensembles, ensure EnsembleManager is provided in managers parameter'
-        : '';
-
-      throw new Error(
-        `Failed to load element "${element.element_name}" of type "${normalizedType}" ${ensembleContext}.\n` +
-        `  Reason: No manager available for element type "${normalizedType}".\n` +
-        `  Available managers: ${this.getAvailableManagerTypes(managers).join(', ')}${nestedHint}`
-      );
-    }
-
-    return await this.findElementInManager(manager, element.element_name, normalizedType);
-  }
-
-  /**
-   * Normalize element type to singular form
-   */
-  private normalizeElementType(type: string): string {
-    const typeMap: Record<string, string> = {
-      'skills': 'skill',
-      'templates': 'template',
-      'agents': 'agent',
-      'memories': 'memory',
-      'personas': 'persona',
-      'ensembles': 'ensemble'
-    };
-
-    return typeMap[type] || type;
-  }
-
-  /**
-   * Get the appropriate manager for an element type
-   */
-  private getManagerForType(
-    type: string,
-    managers: import('./types.js').ElementManagers
-  ): any {
-    const managerMap: Record<string, any> = {
-      'skill': managers.skillManager,
-      'template': managers.templateManager,
-      'agent': managers.agentManager,
-      'memory': managers.memoryManager,
-      'persona': managers.personaManager,
-      'ensemble': managers.ensembleManager
-    };
-
-    return managerMap[type];
-  }
-
-  /**
-   * Get list of available manager types
-   */
-  private getAvailableManagerTypes(managers: import('./types.js').ElementManagers): string[] {
-    const availableTypes: string[] = [];
-
-    if (managers.skillManager) availableTypes.push('skill');
-    if (managers.templateManager) availableTypes.push('template');
-    if (managers.agentManager) availableTypes.push('agent');
-    if (managers.memoryManager) availableTypes.push('memory');
-    if (managers.personaManager) availableTypes.push('persona');
-    if (managers.ensembleManager) availableTypes.push('ensemble');
-
-    return availableTypes;
-  }
-
-  /**
-   * Find an element in the manager using fuzzy name matching
-   */
-  private async findElementInManager(
-    manager: any,
-    elementName: string,
-    elementType: string
-  ): Promise<IElement> {
-    // Special handling for PersonaManager which has findPersona method
-    if (elementType === 'persona' && manager.findPersona) {
-      const persona = manager.findPersona(elementName);
-      if (!persona) {
-        throw new Error(`${this.capitalizeFirst(elementType)} '${elementName}' not found`);
-      }
-      return persona as any;
-    }
-
-    // Standard handling for other managers with list() method
-    const elements = await manager.list();
-    const foundElement = elements.find((el: any) =>
-      this.matchesElementName(el.metadata.name, elementName)
-    );
-
-    if (!foundElement) {
-      const availableNames = elements.map((el: any) => el.metadata.name).join(', ');
-      const ensembleContext = `in ensemble "${this.metadata.name}"`;
-      const nestedHint = elementType === 'ensemble'
-        ? `\n  → Tip: Nested ensembles must exist in the portfolio before being referenced.`
-        : '';
-
-      throw new Error(
-        `${this.capitalizeFirst(elementType)} "${elementName}" not found ${ensembleContext}.\n` +
-        `  Available ${elementType}s: ${availableNames || '(none)'}${nestedHint}`
-      );
-    }
-
-    return foundElement;
-  }
-
-  /**
-   * Check if element name matches target using fuzzy matching
-   * Handles exact match, slugified match, and bidirectional slug matching
-   *
-   * SECURITY: Normalizes Unicode to prevent composed vs decomposed character mismatches.
-   * This is defense-in-depth; element names are already validated by ELEMENT_NAME_PATTERN
-   * which blocks non-ASCII characters.
-   *
-   * @param actualName - Name from element manager (filesystem)
-   * @param targetName - Name from ensemble configuration (user input)
-   * @returns true if names match exactly or after slugification
-   */
-  private matchesElementName(actualName: string, targetName: string): boolean {
-    // Normalize Unicode to handle composed vs decomposed characters (defense-in-depth)
-    const normalizedActual = UnicodeValidator.normalize(actualName).normalizedContent;
-    const normalizedTarget = UnicodeValidator.normalize(targetName).normalizedContent;
-
-    const exactMatch = normalizedActual === normalizedTarget;
-    const slugifiedMatch = normalizedActual.toLowerCase().replace(/\s+/g, '-') === normalizedTarget;
-    const reverseMatch = normalizedTarget.toLowerCase().replace(/\s+/g, '-') ===
-                         normalizedActual.toLowerCase().replace(/\s+/g, '-');
-
-    return exactMatch || slugifiedMatch || reverseMatch;
-  }
-
-  /**
-   * Capitalize first letter of a string
-   */
-  private capitalizeFirst(str: string): string {
-    return str.charAt(0).toUpperCase() + str.slice(1);
-  }
-
-  /**
-   * Evict the oldest accessed instance from the cache
-   * Implements LRU (Least Recently Used) eviction policy
-   */
-  private evictOldestInstance(): void {
-    if (this.elementInstances.size <= this.MAX_INSTANCE_CACHE_SIZE) {
-      return;
-    }
-
-    // Find oldest accessed instance
-    let oldestName = '';
-    let oldestTime = Date.now();
-
-    for (const [name, time] of this.instanceAccessTimes.entries()) {
-      if (time < oldestTime) {
-        oldestTime = time;
-        oldestName = name;
-      }
-    }
-
-    if (oldestName) {
-      this.elementInstances.delete(oldestName);
-      this.instanceAccessTimes.delete(oldestName);
-      logger.debug(`Evicted element instance from cache: ${oldestName}`);
-    }
-  }
-
-  /**
-   * Clear the element instance cache
-   * Useful for freeing memory or forcing reload of elements
-   */
-  public clearInstanceCache(): void {
-    const size = this.elementInstances.size;
-    this.elementInstances.clear();
-    this.instanceAccessTimes.clear();
-    logger.debug(`Cleared instance cache (${size} instances)`);
   }
 
   /**
@@ -1549,7 +1220,7 @@ export class Ensemble extends BaseElement implements IElement {
     // Calculate resource usage
     const executionTimeMs = Date.now() - activationStartTime;
     const contextSize = this.sharedContext.values.size;
-    const cachedInstances = this.elementInstances.size;
+    const cachedInstances = result.activatedElements.length;
 
     // Warn if approaching resource limits
     if (contextSize > limits.MAX_CONTEXT_SIZE * 0.8) {
@@ -1802,6 +1473,21 @@ export class Ensemble extends BaseElement implements IElement {
     }
 
     return true;
+  }
+
+  private sanitizeActivationCondition(condition: string, maxLength: number, source: string): string {
+    // Preserve comparison operators that sanitizeInput would remove.
+    const sanitizedCondition = condition.trim().substring(0, maxLength);
+    if (!this.isValidCondition(sanitizedCondition)) {
+      SecurityMonitor.logSecurityEvent({
+        type: ENSEMBLE_SECURITY_EVENTS.SUSPICIOUS_CONDITION,
+        severity: 'HIGH',
+        source,
+        details: `Suspicious activation condition: ${sanitizedCondition}`
+      });
+      throw new Error('Invalid activation condition syntax');
+    }
+    return sanitizedCondition;
   }
 
   /**
@@ -2072,17 +1758,8 @@ export class Ensemble extends BaseElement implements IElement {
    * Clear all or specific context values
    *
    * @param ownerElementName - Optional: only clear values owned by this element
-   * @throws Error if trying to clear during activation
    */
   public clearContext(ownerElementName?: string): void {
-    // Prevent clearing during activation
-    if (this.activationInProgress) {
-      logger.warn(
-        'Attempting to clear context during ensemble activation. ' +
-        'This operation will proceed but may cause unexpected behavior.'
-      );
-    }
-
     if (ownerElementName) {
       const sanitizedOwner = sanitizeInput(ownerElementName, 100);
 
@@ -2219,7 +1896,7 @@ export class Ensemble extends BaseElement implements IElement {
     // Track nested ensemble count
     const nestedCount = result.activatedElements.filter(name => {
       const elem = this.findElementByName(name);
-      return elem?.element_type === 'ensemble';
+      return normalizeElementType(elem?.element_type) === ElementType.ENSEMBLE;
     }).length;
     this.activationMetrics.nestedEnsembleCount += nestedCount;
 

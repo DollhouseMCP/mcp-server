@@ -32,8 +32,10 @@
  */
 
 import * as yaml from 'js-yaml';
-import matter from 'gray-matter';
-import { SecureYamlParser } from '../security/secureYamlParser.js';
+import { markContentRejection } from '../security/contentRejection.js';
+import matter from '../security/frontmatter.js';
+import { assertSupportedFrontmatterLanguage } from '../security/frontmatterLanguage.js';
+import { SecureYamlParser, hasFrontmatterFraming } from '../security/secureYamlParser.js';
 import { SecurityMonitor, SecurityEvent } from '../security/securityMonitor.js';
 import { logger } from '../utils/logger.js';
 
@@ -237,18 +239,6 @@ export interface AutoParsedResult {
 // ============================================================================
 
 /**
- * Service for centralized serialization operations
- *
- * This service provides unified serialization functionality to eliminate code
- * duplication across element managers. Supports:
- * - YAML parsing and dumping
- * - JSON parsing and stringification
- * - Frontmatter creation and parsing
- * - Metadata cleaning
- * - Format detection
- * - Security validation
- */
-/**
  * Fix #910: Canonical metadata field order for deterministic YAML output.
  * Fields are ordered: identity → format → content → type-specific → infrastructure.
  * Fields not listed appear after all listed fields, sorted alphabetically.
@@ -304,14 +294,24 @@ export function orderMetadataFields(metadata: Record<string, unknown>): Record<s
   return ordered;
 }
 
+/**
+ * Service for centralized serialization operations
+ *
+ * This service provides unified serialization functionality to eliminate code
+ * duplication across element managers. Supports:
+ * - YAML parsing and dumping
+ * - JSON parsing and stringification
+ * - Frontmatter creation and parsing
+ * - Metadata cleaning
+ * - Format detection
+ * - Security validation
+ */
 export class SerializationService {
   // Default limits
   private static readonly DEFAULT_MAX_YAML_SIZE = 64 * 1024; // 64KB
   private static readonly DEFAULT_MAX_CONTENT_SIZE = 1024 * 1024; // 1MB
-
-  constructor() {
-    // No configuration needed - stateless service
-  }
+  private static readonly MAX_FRONTMATTER_NODES = 10000;
+  private static readonly MAX_FRONTMATTER_DEPTH = 40;
 
   // ========================================================================
   // YAML PARSING
@@ -351,7 +351,7 @@ export class SerializationService {
 
     // Size validation
     if (data.length > maxSize) {
-      throw new Error(`YAML content exceeds allowed size of ${maxSize} bytes`);
+      throw markContentRejection(new Error(`YAML content exceeds allowed size of ${maxSize} bytes`));
     }
 
     // Select YAML schema
@@ -375,20 +375,21 @@ export class SerializationService {
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       logger.warn(`YAML parsing failed in ${source}: ${errorMessage}`);
-      throw new Error(`Failed to parse YAML: ${errorMessage}`);
+      const refusal = new Error(`Failed to parse YAML: ${errorMessage}`, { cause: error });
+      throw error instanceof yaml.YAMLException ? markContentRejection(refusal) : refusal;
     }
 
     // Structure validation
     if (validateStructure) {
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        throw new Error('YAML must contain an object at root level');
+        throw markContentRejection(new Error('YAML must contain an object at root level'));
       }
 
       // Check for malicious keys
       const keys = Object.keys(parsed);
       for (const key of keys) {
         if (key.includes('[object Object]') || key.includes('function')) {
-          throw new Error('Invalid YAML structure detected');
+          throw markContentRejection(new Error('Invalid YAML structure detected'));
         }
       }
     }
@@ -620,6 +621,8 @@ export class SerializationService {
       noRefs = true
     } = options;
 
+    if (method === 'matter') this.validateFrontmatterGraph(metadata);
+
     // Clean metadata if requested
     let processedMetadata = cleanMetadata
       ? this.cleanMetadata(metadata, { strategy: cleaningStrategy })
@@ -629,8 +632,9 @@ export class SerializationService {
     processedMetadata = orderMetadataFields(processedMetadata);
 
     if (method === 'matter') {
-      // Use matter.stringify() (SkillManager pattern)
-      return matter.stringify(content, processedMetadata);
+      return this.stringifySafeFrontmatter(content, processedMetadata, {
+        schema: options.schema ?? 'json', skipInvalid, noRefs
+      });
     } else {
       // Manual construction (other managers)
       const yamlString = this.dumpYaml(processedMetadata, {
@@ -647,6 +651,60 @@ export class SerializationService {
         return `---\n${yamlString}---\n`;
       }
     }
+  }
+
+  /** Retain body unwrapping while the service owns both safe parsing engines. */
+  stringifySafeFrontmatter(content: string, metadata: any, options: YamlDumpOptions): string {
+    if (options.schema === 'default') {
+      throw new Error('Default YAML schema is not supported for frontmatter serialization');
+    }
+    // Validate language declarations before parsing an existing frontmatter body.
+    assertSupportedFrontmatterLanguage(content);
+    const yamlEngine = {
+      parse: (input: string) => {
+        const parsed = this.parsePureYaml(input, { schema: options.schema, validateStructure: false });
+        this.validateFrontmatterGraph(parsed);
+        return parsed;
+      },
+      stringify: (data: any) => {
+        this.validateFrontmatterGraph(data);
+        return this.dumpYaml(data, { ...options, sortKeys: false });
+      }
+    };
+    const jsonEngine = {
+      parse: (input: string) => {
+        this.validateSize(input, SerializationService.DEFAULT_MAX_YAML_SIZE, 'JSON frontmatter');
+        const parsed: any = JSON.parse(input);
+        this.validateFrontmatterGraph(parsed);
+        return parsed;
+      },
+      stringify: (data: any) => {
+        this.validateFrontmatterGraph(data);
+        return JSON.stringify(data, null, 2);
+      }
+    };
+    return matter.stringify(content, metadata, { engines: { yaml: yamlEngine, json: jsonEngine } });
+  }
+
+  /** Count aliases as expanded occurrences; text uses UTF-16 units, including object/array keys. */
+  private validateFrontmatterGraph(value: unknown): void {
+    let remainingNodes = SerializationService.MAX_FRONTMATTER_NODES;
+    let remainingText = SerializationService.DEFAULT_MAX_CONTENT_SIZE;
+    const ancestors = new Set<object>();
+    const visit = (current: unknown, depth: number): void => {
+      if (--remainingNodes < 0 || depth > SerializationService.MAX_FRONTMATTER_DEPTH) throw new Error('Frontmatter structure limit exceeded');
+      if (typeof current === 'string') remainingText -= current.length;
+      if (remainingText < 0) throw new Error('Frontmatter structure limit exceeded');
+      if (typeof current !== 'object' || current === null) return;
+      if (ancestors.has(current)) throw new Error('Frontmatter contains a cyclic structure');
+      ancestors.add(current);
+      for (const [key, child] of Object.entries(current)) {
+        remainingText -= key.length;
+        visit(child, depth + 1);
+      }
+      ancestors.delete(current);
+    };
+    visit(value, 0);
   }
 
   // ========================================================================
@@ -777,18 +835,7 @@ export class SerializationService {
 
     // Handle arrays
     if (Array.isArray(metadata)) {
-      // Filter out null/undefined based on strategy
-      let cleaned = metadata.map(item => this.cleanMetadata(item, options));
-
-      if (strategy === 'remove-undefined') {
-        cleaned = cleaned.filter(item => item !== undefined);
-      } else if (strategy === 'remove-null') {
-        cleaned = cleaned.filter(item => item !== null);
-      } else if (strategy === 'remove-both') {
-        cleaned = cleaned.filter(item => item !== undefined && item !== null);
-      }
-
-      return cleaned;
+      return this.cleanMetadataArray(metadata, options, strategy);
     }
 
     // Clean object based on strategy
@@ -805,29 +852,51 @@ export class SerializationService {
         (strategy === 'remove-both' && (value === undefined || value === null));
 
       if (!shouldRemove) {
-        // Recursively clean nested objects/arrays
-        if (typeof value === 'object' && value !== null) {
-          const cleanedValue = this.cleanMetadata(value, options);
-
-          // Check if we should remove empty arrays/objects
-          if (removeEmpty) {
-            const isEmpty = Array.isArray(cleanedValue)
-              ? cleanedValue.length === 0
-              : Object.keys(cleanedValue).length === 0;
-
-            if (!isEmpty) {
-              cleaned[key] = cleanedValue;
-            }
-          } else {
-            cleaned[key] = cleanedValue;
-          }
-        } else {
-          cleaned[key] = value;
-        }
+        this.copyCleanMetadataField(cleaned, key, value, options, removeEmpty);
       }
     }
 
     return cleaned;
+  }
+
+  private cleanMetadataArray(metadata: unknown[], options: MetadataCleanOptions, strategy: CleaningStrategy): unknown[] {
+    // Filter out null/undefined based on strategy
+    let cleaned = metadata.map(item => this.cleanMetadata(item, options));
+
+    if (strategy === 'remove-undefined') {
+      cleaned = cleaned.filter(item => item !== undefined);
+    } else if (strategy === 'remove-null') {
+      cleaned = cleaned.filter(item => item !== null);
+    } else if (strategy === 'remove-both') {
+      cleaned = cleaned.filter(item => item !== undefined && item !== null);
+    }
+
+    return cleaned;
+  }
+
+  private copyCleanMetadataField(
+    cleaned: Record<string, unknown>, key: string, value: unknown,
+    options: MetadataCleanOptions, removeEmpty: boolean,
+  ): void {
+    // Recursively clean nested objects/arrays
+    if (typeof value === 'object' && value !== null) {
+      const cleanedValue = this.cleanMetadata(value, options);
+
+      // Check if we should remove empty arrays/objects
+      if (removeEmpty) {
+        const isEmpty = Array.isArray(cleanedValue)
+          ? cleanedValue.length === 0
+          : Object.keys(cleanedValue).length === 0;
+
+        if (!isEmpty) {
+          cleaned[key] = cleanedValue;
+        }
+      } else {
+        cleaned[key] = cleanedValue;
+      }
+    } else {
+      cleaned[key] = value;
+    }
   }
 
   // ========================================================================
@@ -904,8 +973,7 @@ export class SerializationService {
    * ```
    */
   hasFrontmatter(data: string): boolean {
-    const trimmed = data.trim();
-    return trimmed.startsWith('---');
+    return hasFrontmatterFraming(data);
   }
 
   // ========================================================================

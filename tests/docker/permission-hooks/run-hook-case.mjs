@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ensureHookProfile, HOOK_PLATFORMS } from '../../../scripts/permission-hook-profile.mjs';
 import { spawn } from 'node:child_process';
 
 const BASH_BIN = '/bin/bash';
@@ -34,7 +35,8 @@ const runDir = join(tempHome, '.dollhouse', 'run');
 const sharedPortFile = join(runDir, 'permission-server.port');
 const pidPortFile = join(runDir, `permission-server-${process.pid}.port`);
 
-await mkdir(runDir, { recursive: true });
+await mkdir(runDir, { recursive: true, mode: 0o700 });
+const profiles = await Promise.all(Object.keys(HOOK_PLATFORMS).map(platform => ensureHookProfile(runDir, platform)));
 
 if (portDiscoveryMode === 'shared' || portDiscoveryMode === 'both') {
   await writeFile(sharedPortFile, String(port), 'utf-8');
@@ -59,11 +61,13 @@ const server = createServer((req, res) => {
     try {
       capturedRequestBody = JSON.parse(body);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(mockResponse));
-    } catch (error) {
+      const profile = profiles.find(value => req.headers.authorization === `Bearer ${value.token}`);
+      if (!profile) { res.statusCode = 503; res.end('{"status":"outage","code":"session_unavailable"}'); return; }
+      res.end(JSON.stringify({ ...mockResponse, _dollhouseHook: { version: 1, installationId: profile.installationId } }));
+    } catch {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        error: `Malformed JSON request body: ${error instanceof Error ? error.message : String(error)}`,
+        error: 'malformed_fixture_request',
       }));
     }
   });
@@ -147,7 +151,7 @@ function buildHookEnvironment(hookEnv, tempHomePath) {
   return {
     ...filteredHookEnv,
     HOME: tempHomePath,
-    DOLLHOUSE_SESSION_ID: 'docker-hook-session',
+    DOLLHOUSE_SESSION_ID: filteredHookEnv.DOLLHOUSE_SESSION_ID ?? 'docker-hook-session',
   };
 }
 

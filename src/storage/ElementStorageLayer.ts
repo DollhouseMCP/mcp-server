@@ -5,20 +5,19 @@
  * diff-based incremental index updates, and notifications from save/delete.
  */
 
-import * as path from 'path';
+import { FileStorageLayerBase, type DirScanState } from './FileStorageLayerBase.js';
+import { DirectoryStateCache } from './DirectoryStateCache.js';
+import * as path from 'node:path';
 import { logger } from '../utils/logger.js';
 import type { IStorageBackend } from './IStorageBackend.js';
-import type { IStorageLayer, StorageScanOptions } from './IStorageLayer.js';
-import { mergeManifestDiffResults, type ElementIndexEntry, type ManifestDiffResult } from './types.js';
-import { StorageManifest } from './StorageManifest.js';
-import { MetadataIndex } from './MetadataIndex.js';
+import { type ElementIndexEntry, type ManifestDiffResult } from './types.js';
 import { FrontmatterParser } from './FrontmatterParser.js';
 import { FileStorageBackend } from './FileStorageBackend.js';
 import type { FileOperationsService } from '../services/FileOperationsService.js';
-import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 
 export interface ElementStorageLayerOptions {
-  /** Absolute path to the element directory */
+  elementType?: string;
+  /** Absolute path to the element directory (static; used when no resolver is provided) */
   elementDir: string;
   /** File extension to filter (e.g. '.md') */
   fileExtension: string;
@@ -26,248 +25,110 @@ export interface ElementStorageLayerOptions {
   scanCooldownMs?: number;
   /** Override the storage backend (useful for testing) */
   storageBackend?: IStorageBackend;
+  retainDirectoryState?: (dir: string) => boolean;
+  onFailedRecordRecovered?: (reference: string) => void;
+  /**
+   * Dynamic per-user directory resolver. When present, overrides the static
+   * `elementDir` at call time. Used in HTTP multi-user mode where each
+   * session resolves to a different user's portfolio directory. The
+   * resolver reads userId from ContextTracker's active session scope.
+   *
+   * Scan results are keyed by the resolved dir so different users get
+   * independent caches.
+   */
+  elementDirResolver?: () => string;
 }
 
-const EMPTY_DIFF: ManifestDiffResult = { added: [], modified: [], removed: [], unchanged: [] };
-
-export class ElementStorageLayer implements IStorageLayer {
-  private readonly backend: IStorageBackend;
-  private readonly manifest = new StorageManifest();
-  private readonly index = new MetadataIndex();
-  private readonly elementDir: string;
-  private readonly fileExtension: string;
-  private readonly scanCooldownMs: number;
-
-  private lastScanTimestamp = 0;
-  private scanInProgress: Promise<ManifestDiffResult> | null = null;
+export class ElementStorageLayer extends FileStorageLayerBase<DirScanState> {
+  private readonly retainDirectoryState?: (dir: string) => boolean;
+  private readonly staticElementDir: string;
+  private readonly elementDirResolver?: () => string;
+  protected readonly fileExtension: string;
+  private readonly elementType?: string;
 
   constructor(
-    fileOperationsService: FileOperationsService,
+    private readonly fileOperationsService: FileOperationsService,
     options: ElementStorageLayerOptions
   ) {
-    this.elementDir = options.elementDir;
+    super(options.storageBackend ?? new FileStorageBackend(fileOperationsService),
+      new DirectoryStateCache<DirScanState>(
+        (_state, dir) => !this.retainDirectoryState?.(dir),
+      ), options.scanCooldownMs, options.onFailedRecordRecovered);
+    this.retainDirectoryState = options.retainDirectoryState;
+    this.staticElementDir = options.elementDir;
+    this.elementDirResolver = options.elementDirResolver;
     this.fileExtension = options.fileExtension;
-    this.scanCooldownMs = options.scanCooldownMs ?? 1000;
-
-    if (options.storageBackend) {
-      this.backend = options.storageBackend;
-    } else {
-      this.backend = new FileStorageBackend(fileOperationsService);
-    }
+    this.elementType = options.elementType;
   }
 
-  /**
-   * Scan the element directory for changes.
-   * - No-op if within cooldown period (returns empty diff)
-   * - Deduplicates concurrent calls (returns same promise)
-   * - Updates index and manifest based on diff
-   */
-  async scan(options: StorageScanOptions = {}): Promise<ManifestDiffResult> {
-    let drainedDiff: ManifestDiffResult | undefined;
-    const existingScan = this.scanInProgress;
-    if (existingScan) {
-      if (!options.freshAfterInFlight) {
-        return existingScan;
-      }
-
-      // A security-sensitive caller must not inherit a directory snapshot that
-      // began before the caller. Drain it, then force a trailing disk scan.
-      try {
-        drainedDiff = await existingScan;
-      } catch {
-        // The trailing scan gets an independent chance to recover.
-      }
-      if (this.scanInProgress === existingScan) {
-        this.scanInProgress = null;
-      }
-      this.invalidate();
-    }
-
-    const now = Date.now();
-    if (now - this.lastScanTimestamp < this.scanCooldownMs) {
-      logger.debug(`ElementStorageLayer.scan: COOLDOWN ACTIVE for ${path.basename(this.elementDir)} — skipping disk I/O (${this.scanCooldownMs - (now - this.lastScanTimestamp)}ms remaining)`);
-      return EMPTY_DIFF;
-    }
-
-    // Deduplicate a scan that started after the freshness wait above. Such a
-    // scan is new enough for this caller and can safely be shared.
-    if (this.scanInProgress) {
-      const result = await this.scanInProgress;
-      return drainedDiff ? mergeManifestDiffResults(drainedDiff, result) : result;
-    }
-
-    const scan = this.performScan();
-    this.scanInProgress = scan;
-    try {
-      const result = await scan;
-      return drainedDiff ? mergeManifestDiffResults(drainedDiff, result) : result;
-    } finally {
-      if (this.scanInProgress === scan) {
-        this.scanInProgress = null;
-      }
-    }
+  /** The active element directory — dynamic when a resolver is present. */
+  private get elementDir(): string {
+    return this.elementDirResolver ? this.elementDirResolver() : this.staticElementDir;
   }
 
   /**
    * Trigger scan and return all index entries.
+   *
+   * File mode today is single-user per installation with no shared/
+   * directory, so the includePublic flag is a no-op. Once Step 4.5 lands the
+   * per-user file layout and `shared/` sibling, this implementation will
+   * grow a union-enumeration of the current user's subtree plus `shared/`.
    */
-  async listSummaries(): Promise<ElementIndexEntry[]> {
+  async listSummaries(_options?: { includePublic?: boolean }): Promise<ElementIndexEntry[]> {
+    const state = this.getState();
     await this.scan();
-    return this.index.getAll();
+    return state.table.entries();
   }
 
-  /**
-   * Trigger scan and return all indexed file paths.
-   */
   async getIndexedPaths(): Promise<string[]> {
+    const state = this.getState();
     await this.scan();
-    return this.index.getPaths();
+    return state.table.entries().map(entry => entry.filePath);
   }
 
-  /**
-   * O(1) name-to-path lookup from the index. Does not trigger a scan.
-   */
-  getPathByName(name: string): string | undefined {
-    const normalizedName = UnicodeValidator.normalize(name).normalizedContent;
-    return this.index.getPathByName(normalizedName);
+  /** A definition read is audited by the layer that performs it. */
+  override async readContent(reference: string): Promise<string> {
+    const content = await super.readContent(reference);
+    this.fileOperationsService.auditElementRead(path.join(this.elementDir, reference), this.elementType ?? 'element', 'ElementStorageLayer.readContent');
+    return content;
   }
 
-  /**
-   * Returns true if at least one scan has completed (index is authoritative).
-   */
-  hasCompletedScan(): boolean {
-    return this.lastScanTimestamp > 0;
+  // ---- scan hooks (FileStorageLayerBase) ----
+
+  /** Elements need only the shared directory state. */
+  protected extendState(_dir: string, base: DirScanState): DirScanState {
+    return base;
   }
 
-  /**
-   * Notify the storage layer that a file was saved.
-   * Re-stats and re-parses the file to update index/manifest.
-   */
-  async notifySaved(relativePath: string, absolutePath: string): Promise<void> {
-    try {
-      const meta = await this.backend.stat(absolutePath);
-      const content = await this.backend.readFile(absolutePath);
-      const fm = FrontmatterParser.extractMetadata(content);
+  protected readonly scanLabel = 'ElementStorageLayer';
 
-      this.index.set({
-        filePath: relativePath,
-        name: fm.name,
-        description: fm.description,
-        version: fm.version,
-        author: fm.author,
-        tags: fm.tags,
-        mtimeMs: meta.mtimeMs,
-        sizeBytes: meta.sizeBytes,
-      });
-      this.manifest.set(relativePath, meta.mtimeMs);
-    } catch (error) {
-      logger.debug('ElementStorageLayer.notifySaved failed, invalidating', {
-        relativePath,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      this.invalidate();
-    }
+  protected get directory(): string { return this.elementDir; }
+
+  protected enumerate(dir: string): Promise<string[]> {
+    return this.backend.listFiles(dir, this.fileExtension);
   }
 
-  /**
-   * Notify the storage layer that a file was deleted.
-   * Removes the entry from index and manifest.
-   */
-  notifyDeleted(relativePath: string): void {
-    this.index.remove(relativePath);
-    this.manifest.remove(relativePath);
+  protected logCooldown(dir: string, remainingMs: number): void {
+    logger.debug(`ElementStorageLayer.scan: COOLDOWN ACTIVE for ${path.basename(dir)} — skipping disk I/O (${remainingMs}ms remaining)`);
   }
 
-  /**
-   * Force the next scan() to hit disk by resetting the cooldown timer.
-   */
-  invalidate(): void {
-    this.lastScanTimestamp = 0;
+  protected logDiskScan(dir: string, fileCount: number, diff: ManifestDiffResult): void {
+    logger.debug(`ElementStorageLayer.scan: DISK SCAN for ${path.basename(dir)} — ${fileCount} files, ${diff.added.length} added, ${diff.modified.length} modified, ${diff.removed.length} removed`);
   }
 
-  /**
-   * Reset all state (index, manifest, cooldown).
-   */
-  clear(): void {
-    this.index.clear();
-    this.manifest.clear();
-    this.lastScanTimestamp = 0;
-  }
+  protected readIndexEntry(content: string, relPath: string, stats: Map<string, { mtimeMs: number; sizeBytes: number }>): ElementIndexEntry {
+    const fm = FrontmatterParser.extractMetadata(content, this.elementType, relPath);
+    const meta = stats.get(relPath);
 
-  // ---- private ----
-
-  private async performScan(): Promise<ManifestDiffResult> {
-    try {
-      const exists = await this.backend.directoryExists(this.elementDir);
-      if (!exists) {
-        // Directory doesn't exist — clear everything and return
-        const removedPaths = this.index.getPaths();
-        this.index.clear();
-        this.manifest.clear();
-        this.lastScanTimestamp = Date.now();
-        return {
-          added: [],
-          modified: [],
-          removed: removedPaths,
-          unchanged: [],
-        };
-      }
-
-      // 1. List + stat
-      const files = await this.backend.listFiles(this.elementDir, this.fileExtension);
-      const stats = await this.backend.statMany(this.elementDir, files);
-
-      // 2. Diff against manifest
-      const diff = this.manifest.diff(stats);
-
-      const hasChanges = diff.added.length > 0 || diff.modified.length > 0 || diff.removed.length > 0;
-      if (hasChanges) {
-        logger.debug(`ElementStorageLayer.scan: DISK SCAN for ${path.basename(this.elementDir)} — ${files.length} files, ${diff.added.length} added, ${diff.modified.length} modified, ${diff.removed.length} removed`);
-      }
-
-      // 3. For added/modified: read frontmatter, update index
-      const toIndex = [...diff.added, ...diff.modified];
-      await Promise.all(
-        toIndex.map(async (relPath) => {
-          try {
-            const absPath = path.join(this.elementDir, relPath);
-            const content = await this.backend.readFile(absPath);
-            const fm = FrontmatterParser.extractMetadata(content);
-            const meta = stats.get(relPath);
-
-            this.index.set({
-              filePath: relPath,
-              name: fm.name,
-              description: fm.description,
-              version: fm.version,
-              author: fm.author,
-              tags: fm.tags,
-              mtimeMs: meta?.mtimeMs ?? 0,
-              sizeBytes: meta?.sizeBytes ?? 0,
-            });
-          } catch (error) {
-            // Parse failure is non-fatal — skip this entry
-            logger.debug(`ElementStorageLayer: failed to index ${relPath}`, {
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        })
-      );
-
-      // 4. For removed: remove from index
-      for (const relPath of diff.removed) {
-        this.index.remove(relPath);
-      }
-
-      // 5. Update manifest and timestamp
-      this.manifest.update(stats);
-      this.lastScanTimestamp = Date.now();
-
-      return diff;
-    } catch (error) {
-      logger.error('ElementStorageLayer.performScan failed', error);
-      this.lastScanTimestamp = Date.now(); // Prevent retry storms
-      return EMPTY_DIFF;
-    }
+    return {
+      filePath: relPath,
+      name: fm.name,
+      description: fm.description,
+      version: fm.version,
+      author: fm.author,
+      tags: fm.tags,
+      mtimeMs: meta?.mtimeMs ?? 0,
+      sizeBytes: meta?.sizeBytes ?? 0,
+    };
   }
 }

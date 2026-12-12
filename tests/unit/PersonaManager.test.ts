@@ -1,8 +1,9 @@
+import { publishCachedElement } from '../helpers/cache-publication.js';
 import { describe, it, expect, beforeEach, jest, afterEach } from '@jest/globals';
+import { ActivationMetricsTracker } from '../../src/metrics/ActivationMetricsTracker.js';
 import * as os from 'os';
 import * as path from 'path';
 import { PersonaManager } from '../../src/persona/PersonaManager.js';
-import { BaseElementManager } from '../../src/elements/base/BaseElementManager.js';
 import type { PortfolioManager } from '../../src/portfolio/PortfolioManager.js';
 import type { FileLockManager } from '../../src/security/fileLockManager.js';
 import type { FileOperationsService } from '../../src/services/FileOperationsService.js';
@@ -14,6 +15,9 @@ import { createMockPortfolioManager, createTestMetadataService } from '../helper
 import { ValidationRegistry } from '../../src/services/validation/ValidationRegistry.js';
 import { TriggerValidationService } from '../../src/services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../src/services/validation/ValidationService.js';
+import { ElementEventDispatcher } from '../../src/events/ElementEventDispatcher.js';
+import { SerializationService } from '../../src/services/SerializationService.js';
+import { createTestStorageFactory } from '../helpers/createTestStorageFactory.js';
 
 /**
  * PersonaManager Unit Tests
@@ -35,6 +39,7 @@ describe('PersonaManager', () => {
 
     // Create mock portfolio manager using DI mock helper
     mockPortfolioManager = createMockPortfolioManager({
+      listElements: jest.fn().mockResolvedValue([]),
       getElementDir: jest.fn().mockReturnValue(mockPersonasDir)
     });
 
@@ -49,8 +54,9 @@ describe('PersonaManager', () => {
 
     // Mock FileOperationsService
     mockFileOperationsService = {
-      readFile: jest.fn().mockResolvedValue(''),
+      readFile: jest.fn((...args: unknown[]) => mockFileOperationsService.readElementFile(...args)),
       readElementFile: jest.fn().mockResolvedValue(''),
+      auditElementRead: jest.fn(),
       writeFile: jest.fn().mockResolvedValue(undefined),
       deleteFile: jest.fn().mockResolvedValue(undefined),
       exists: jest.fn().mockResolvedValue(false),
@@ -81,16 +87,28 @@ describe('PersonaManager', () => {
     );
 
     // Create PersonaManager instance
-    personaManager = new PersonaManager(
-      mockPortfolioManager as unknown as PortfolioManager,
-      DEFAULT_INDICATOR_CONFIG,
-      mockFileLockManager,
-      mockFileOperationsService,
+    personaManager = new PersonaManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
+      portfolioManager: mockPortfolioManager as unknown as PortfolioManager,
+      indicatorConfig: DEFAULT_INDICATOR_CONFIG,
+      fileLockManager: mockFileLockManager,
+      fileOperationsService: mockFileOperationsService,
       validationRegistry,
+      serializationService: new SerializationService(),
       metadataService,
-      mockPersonaImporter,
-      mockNotifier
-    );
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(mockFileOperationsService as any),
+      personaImporter: mockPersonaImporter,
+      notifier: mockNotifier,
+    });
+    jest.spyOn(personaManager['storageLayer'], 'readCollection').mockImplementation(async () => ({
+      entries: (await mockPortfolioManager.listElements()).map(filePath => ({ filePath })),
+      unindexed: new Map(), authoritative: true, complete: true, includesPublic: false,
+      diff: { added: [], modified: [], removed: [], unchanged: [] },
+    } as any));
+    jest.spyOn(personaManager['storageLayer'], 'readIndexedPath').mockResolvedValue({
+      path: undefined, authoritative: true, indexComplete: true, unindexed: [], failures: new Map(), candidates: [],
+    });
   });
 
   afterEach(() => {
@@ -98,31 +116,34 @@ describe('PersonaManager', () => {
   });
 
 const seedPersonaCache = (entries: Array<[string, Persona]>) => {
-  // Seed the BaseElementManager cache directly
-  const elementsCache = (personaManager as any).elements;
-  const filenames: string[] = [];
+  const filenames = new Set<string>();
   const fileContents: Record<string, string> = {};
 
   for (const [filename, persona] of entries) {
-    // Use persona.id as the cache key (BaseElementManager uses ID-based caching)
-    elementsCache.set(persona.id || persona.unique_id || persona.metadata.unique_id, persona);
-    filenames.push(filename);
+    const cachePath = filename.endsWith('.md') ? filename : persona.filename;
+    const personaWithIdentity = persona as Persona & { id?: string; filePath?: string };
+    personaWithIdentity.id = personaWithIdentity.id || persona.unique_id || persona.metadata.unique_id || cachePath;
+    personaWithIdentity.filename = cachePath;
+    personaWithIdentity.filePath = cachePath;
+    publishCachedElement(personaManager, personaWithIdentity, cachePath);
+    filenames.add(cachePath);
 
     // Create mock file content for this persona
     const frontmatter = Object.entries(persona.metadata)
       .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
       .join('\n');
-    fileContents[filename] = `---\n${frontmatter}\n---\n\n${persona.instructions || persona.content}`;
+    fileContents[cachePath] = `---\n${frontmatter}\n---\n\n${persona.instructions || persona.content}`;
   }
 
   // Mock PortfolioManager to return these filenames when listElements is called
-  mockPortfolioManager.listElements = jest.fn().mockResolvedValue(filenames);
+  mockPortfolioManager.listElements = jest.fn().mockResolvedValue([...filenames]);
 
   // Mock FileOperationsService.readElementFile to return persona content when files are read
   // BaseElementManager.load() uses fileOperations.readElementFile(), not fileLockManager.atomicReadFile()
   mockFileOperationsService.readElementFile.mockImplementation(async (filepath: string) => {
     const filename = path.basename(filepath);
-    return fileContents[filename] || '';
+    if (fileContents[filename]) return fileContents[filename];
+    throw Object.assign(new Error(`ENOENT: no such file: ${filename}`), { code: 'ENOENT' });
   });
 };
 
@@ -163,7 +184,8 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
 
       expect(result.success).toBe(true);
       expect(result.message).toContain('Test Persona');
-      expect(personaManager.getActivePersona()).toBe(testPersona);
+      // The active persona is the definition the read contract selected for the name.
+      expect(personaManager.getActivePersona()).toMatchObject({ filename: 'test-persona.md', metadata: expect.objectContaining({ name: 'Test Persona' }) });
     });
 
     it('should activate a persona by filename', async () => {
@@ -173,11 +195,12 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       expect(result.message).toContain('Activated');
     });
 
-    it('should activate a persona by unique_id', async () => {
+    it('does not activate a persona by its unique_id: a generated id is not a name', async () => {
       const result = await personaManager.activatePersona('test-persona_20250101-120000_tester');
 
-      expect(result.success).toBe(true);
-      expect(result.message).toContain('Activated');
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('not found');
+      expect(personaManager.getActivePersonas()).toEqual([]);
     });
 
     it('should return error for non-existent persona', async () => {
@@ -224,7 +247,7 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       mockFileOperationsService.readElementFile.mockImplementation(async (filepath: string) => {
         const filename = path.basename(filepath);
         if (fileContents[filename]) return fileContents[filename];
-        throw new Error(`ENOENT: no such file: ${filename}`);
+        throw Object.assign(new Error(`ENOENT: no such file: ${filename}`), { code: 'ENOENT' });
       });
     });
 
@@ -277,9 +300,7 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       // Make disk reads throw
       mockFileOperationsService.readElementFile.mockRejectedValue(new Error('Disk failure'));
 
-      const found = await (personaManager as any).findPersonaAsync('Evicted Persona');
-      // Should return undefined, not throw
-      expect(found).toBeUndefined();
+      await expect(personaManager.findPersonaAsync('Evicted Persona')).rejects.toMatchObject({ cause: expect.objectContaining({ message: 'Disk failure' }) });
     });
 
     it('should deduplicate concurrent lookups for the same identifier', async () => {
@@ -430,11 +451,8 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       expect(result?.metadata.name).toBe('Persona 1');
     });
 
-    it('should find persona by unique_id', () => {
-      const result = personaManager.findPersona('p1');
-
-      expect(result).toBeDefined();
-      expect(result?.unique_id).toBe('p1');
+    it('does not find a persona by its unique_id: a generated id is not a name', () => {
+      expect(personaManager.findPersona('p1')).toBeUndefined();
     });
   });
 
@@ -457,15 +475,21 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
 
     let saveSpy: jest.SpyInstance;
     let reloadSpy: jest.SpyInstance;
+    let targetSpy: jest.SpyInstance;
 
     beforeEach(() => {
       (personaManager as any).personasHydrated = true;
-      saveSpy = jest.spyOn(BaseElementManager.prototype as any, 'save').mockResolvedValue(undefined);
+      targetSpy = jest.spyOn(personaManager, 'findForUpdate').mockResolvedValue(undefined);
+      saveSpy = jest.spyOn(personaManager, 'writeDefinitionContent').mockImplementation(async (content, intent) => {
+        const element = await personaManager.hydrateDefinitionFromContent(content, intent.kind === 'create' ? intent.path! : intent.target.path);
+        return element;
+      });
       reloadSpy = jest.spyOn(personaManager, 'reload').mockResolvedValue(undefined);
     });
 
     afterEach(() => {
       saveSpy.mockRestore();
+      targetSpy.mockRestore();
       reloadSpy.mockRestore();
     });
 
@@ -483,11 +507,12 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       expect(mockPersonaImporter.importPersona).toHaveBeenCalledWith(
         'source-data',
         expect.any(Map),
-        false
+        false,
+        expect.any(Function)
       );
       expect(saveSpy).toHaveBeenCalled();
       // Issue #491: reload() intentionally removed from importPersona —
-      // import only adds files, no active persona cleanup needed.
+      // guarded publication handles cache updates.
       expect(reloadSpy).not.toHaveBeenCalled();
     });
 
@@ -504,6 +529,8 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
     });
 
     it('should allow overwrite when specified', async () => {
+      const target = { element: importedPersona, path: 'existing-persona.md', options: {}, observed: { name: importedPersona.metadata.name } };
+      targetSpy.mockResolvedValue(target);
       mockPersonaImporter.importPersona.mockResolvedValue({
         success: true,
         message: 'Overwritten successfully',
@@ -517,9 +544,10 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       expect(mockPersonaImporter.importPersona).toHaveBeenCalledWith(
         'source-data',
         expect.any(Map),
-        true
+        true,
+        expect.any(Function)
       );
-      expect(saveSpy).toHaveBeenCalled();
+      expect(saveSpy).toHaveBeenCalledWith(expect.any(String), { kind: 'replace', target });
     });
 
     it('should handle v1 import with bold markdown without YAML corruption (#906)', async () => {
@@ -594,16 +622,20 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
         );
 
         // Create a fresh PersonaManager with the clean metadata service
-        const freshPersonaManager = new PersonaManager(
-          mockPortfolioManager as unknown as PortfolioManager,
-          DEFAULT_INDICATOR_CONFIG,
-          mockFileLockManager,
-          mockFileOperationsService,
-          freshValidationRegistry,
-          freshMetadataService,
-          mockPersonaImporter,
-          mockNotifier
-        );
+        const freshPersonaManager = new PersonaManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
+          portfolioManager: mockPortfolioManager as unknown as PortfolioManager,
+          indicatorConfig: DEFAULT_INDICATOR_CONFIG,
+          fileLockManager: mockFileLockManager,
+          fileOperationsService: mockFileOperationsService,
+          validationRegistry: freshValidationRegistry,
+          serializationService: new SerializationService(),
+          metadataService: freshMetadataService,
+          eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(mockFileOperationsService as any),
+          personaImporter: mockPersonaImporter,
+          notifier: mockNotifier,
+        });
 
         const user = freshPersonaManager.getCurrentUserForAttribution();
 
@@ -635,7 +667,7 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
 
       const active = personaManager.getActivePersona();
 
-      expect(active).toBe(testPersona);
+      expect(active).toMatchObject({ filename: 'test.md', metadata: expect.objectContaining({ name: 'Test' }) });
     });
 
     it('should return null when no persona is active', () => {
@@ -644,7 +676,7 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       expect(active).toBeNull();
     });
 
-    it('should get all personas as readonly map', () => {
+    it('should get all personas as readonly map', async () => {
       const testPersona: Persona = {
         metadata: { name: 'Test', description: 'Test', unique_id: 'test' },
         instructions: 'Content',
@@ -655,7 +687,7 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
 
       seedPersonaCache([['test.md', testPersona]]);
 
-      const personas = personaManager.getPersonas();
+      const personas = await personaManager.getAllPersonas();
 
       expect(personas).toBeInstanceOf(Map);
       expect(personas.size).toBe(1);
@@ -673,8 +705,9 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
         unique_id: 'test'
       };
 
-      jest.spyOn(personaManager, 'reload').mockResolvedValue(undefined);
-      jest.spyOn(personaManager, 'list').mockResolvedValue([testPersona]);
+      // reload() returns the collection it read; reloadPersonas reports it without a second read.
+      jest.spyOn(personaManager, 'reload').mockResolvedValue([testPersona] as any);
+      const list = jest.spyOn(personaManager, 'list');
 
       const result = await personaManager.reloadPersonas();
 
@@ -683,11 +716,12 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       expect(result.content[0]).toHaveProperty('type', 'text');
       expect(result.content[0].text).toContain('Reloaded');
       expect(result.content[0].text).toContain('1 persona');
+      expect(list).not.toHaveBeenCalled();
     });
   });
 
   describe('Persona Validation', () => {
-    it('should validate a persona and return validation result', () => {
+    it('should validate a persona and return validation result', async () => {
       // Arrange: Create a test persona using the real createElement flow
       const metadata = {
         name: 'Test Persona',
@@ -704,10 +738,10 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       const persona = (personaManager as any).createElement(metadata, content);
 
       // Add the persona to cache so findPersona can retrieve it
-      (personaManager as any).cacheElement(persona, 'test-persona.md');
+      publishCachedElement(personaManager, persona, 'test-persona.md');
 
       // Now validate the persona
-      const result = personaManager.validatePersona('test-persona.md');
+      const result = await personaManager.validatePersona('test-persona.md');
 
       // Assert: Should return a validation result
       expect(result).toBeDefined();
@@ -715,10 +749,13 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
       expect(result).toHaveProperty('report');
     });
 
-    it('should throw error when validating non-existent persona', () => {
-      expect(() => {
-        personaManager.validatePersona('non-existent-persona');
-      }).toThrow('Persona not found');
+    it('should throw error when validating non-existent persona', async () => {
+      mockFileOperationsService.readElementFile.mockRejectedValue(Object.assign(new Error('File not found'), { code: 'ENOENT' }));
+      await expect(personaManager.validatePersona('non-existent-persona')).rejects.toThrow('Persona not found');
+    });
+
+    it('should reject validation without an identifier', async () => {
+      await expect(personaManager.validatePersona('')).rejects.toThrow('Missing Persona Identifier. Usage: validate_persona "persona_name"');
     });
   });
 });

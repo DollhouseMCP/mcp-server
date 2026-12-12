@@ -163,6 +163,8 @@ Then retry the original operation.
 
 Individual operations may override their endpoint default. When in doubt, just call the operation — if confirmation is needed, the response will tell you.
 
+Integration operations handle approval themselves: instead of asking for `confirm_operation`, the response says the request needs human approval and gives a request ID. Ask the user, and once they approve, retry the identical call.
+
 Do not try to bypass the Gatekeeper. It is a security feature that protects the user's portfolio.
 
 ---
@@ -231,6 +233,11 @@ mcp_aql_create {
 }
 ```
 
+The response is a receipt containing `id`, `timestamp`, and `trustLevel`, plus an
+optional `warning` when retention or an explicit `onFull: evict_oldest` policy
+removed existing entries. Entry content is not echoed because new entries begin
+as untrusted and are validated asynchronously before their trust level can be promoted.
+
 ---
 
 ## Templates
@@ -264,6 +271,24 @@ mcp_aql_create { "operation": "install_collection_content", "params": { "path": 
 ```
 
 The `path` parameter uses the format `{type}/{filename}` as shown in collection browse results.
+
+---
+
+## Integrations
+
+When integrations are configured, connected REST APIs are available through MCP-AQL. List what a provider offers:
+
+```json
+mcp_aql_read { "operation": "list_integration_operations", "params": { "provider": "github" } }
+```
+
+Then call an operation:
+
+```json
+mcp_aql_execute { "operation": "integration_request", "params": { "provider": "github", "method": "GET", "path": "/user" } }
+```
+
+Use `introspect` for the other integration operations: `describe_integration_operation`, plus creating and updating specs and skills. Writes need the user's approval (see The Gatekeeper).
 
 ---
 
@@ -306,7 +331,7 @@ mcp_aql_execute { "operation": "continue_execution", "params": { "element_name":
 ### Reviewing Gathered Data
 
 ```json
-mcp_aql_read { "operation": "get_gathered_data", "params": { "element_name": "my-agent" } }
+mcp_aql_read { "operation": "get_gathered_data", "params": { "element_name": "my-agent", "goalId": "goal_abc123" } }
 ```
 
 ### Exporting and Importing Elements

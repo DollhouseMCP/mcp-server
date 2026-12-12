@@ -24,6 +24,7 @@ import {
 } from '../utils/permissionHooks.js';
 
 export interface BuildInfo {
+  blockedAgentState?: 'loading' | 'ready' | 'unavailable';
   sessionId: string;
   runtimeSessionId: string;
   sessionSource: 'env' | 'derived';
@@ -83,8 +84,13 @@ export class BuildInfoService {
   private startupTimer: StartupTimer | null = null;
   /** Issue #706: Callback to check deferred setup status. */
   private deferredSetupChecker: (() => boolean) | null = null;
+  /** Issue #1948: Cache git info (constant for process lifetime). */
+  private _cachedGitInfo: { commit?: string; branch?: string } | null = null;
+  private _pendingGitInfo: Promise<{ commit?: string; branch?: string }> | null = null;
+  /** Issue #1948: Cache docker info (constant for process lifetime). */
+  private _cachedDockerInfo: { isDocker: boolean; info?: string } | null = null;
 
-  constructor(fileOperations: IFileOperationsService) {
+  constructor(fileOperations: IFileOperationsService, private readonly blockStateStatus?: () => BuildInfo['blockedAgentState']) {
     this.startTime = new Date();
     this.fileOperations = fileOperations;
   }
@@ -175,11 +181,13 @@ export class BuildInfoService {
       startupTimingMs: this.startupTimer?.getReport(),
     };
     const sessionIdentity = resolveSessionIdentity();
+    const blockedAgentState = this.blockStateStatus?.();
 
     return {
       sessionId: sessionIdentity.sessionId,
       runtimeSessionId: sessionIdentity.runtimeSessionId,
       sessionSource: sessionIdentity.source,
+      ...(blockedAgentState ? { blockedAgentState } : {}),
       package: packageInfo,
       build: {
         timestamp: buildTimestamp,
@@ -282,6 +290,7 @@ export class BuildInfoService {
     lines.push('## 🚀 Server');
     lines.push(`- **Started**: ${info.server.startTime.toISOString()}`);
     lines.push(`- **Uptime**: ${this.formatUptime(info.server.uptime / 1000)}`);
+    if (info.blockedAgentState) lines.push(`- **Blocked-agent state**: ${info.blockedAgentState}`);
     lines.push(`- **MCP Connection**: ${info.server.mcpConnection ? '✅ Connected' : '❌ Disconnected'}`);
 
     if (info.permissionHooks) {
@@ -325,18 +334,15 @@ export class BuildInfoService {
 
       if (info.permissionHooks.lastDiagnostic) {
         const lastDiagnostic = info.permissionHooks.lastDiagnostic;
-        const diagnosticOutcome = lastDiagnostic.outcome
-          ? `${lastDiagnostic.event} / ${lastDiagnostic.outcome}`
-          : lastDiagnostic.event;
         lines.push(
-          `- **Last Diagnostic Event**: ${lastDiagnostic.timestamp} (${diagnosticOutcome})`,
+          `- **Last Diagnostic Event**: ${lastDiagnostic.timestamp} (${lastDiagnostic.outcome})`,
           `- **Last Diagnostic Stage**: ${lastDiagnostic.stage}`,
-          `- **Last Diagnostic Input Bytes**: ${lastDiagnostic.rawInputLength ?? 0}`,
-          `- **Last Diagnostic Normalized Bytes**: ${lastDiagnostic.normalizedResponseLength ?? 0}`,
-          `- **Last Diagnostic Emitted Bytes**: ${lastDiagnostic.emittedResponseLength ?? 0}`,
         );
-        if (lastDiagnostic.reason) {
-          lines.push(`- **Last Diagnostic Reason**: ${lastDiagnostic.reason}`);
+        if (lastDiagnostic.elapsedMs !== undefined) {
+          lines.push(`- **Last Diagnostic Elapsed Time**: ${lastDiagnostic.elapsedMs}ms`);
+        }
+        if (lastDiagnostic.curlExit !== undefined) {
+          lines.push(`- **Last Diagnostic Curl Exit**: ${lastDiagnostic.curlExit}`);
         }
       }
     }
@@ -373,16 +379,32 @@ export class BuildInfoService {
    * Data source: Git CLI output (system-controlled), no user input
    */
   private async getGitInfo(): Promise<{ commit?: string; branch?: string }> {
+    // Issue #1948: Cache on first call — git info is constant for process lifetime.
+    if (this._cachedGitInfo) return this._cachedGitInfo;
+    if (this._pendingGitInfo) return this._pendingGitInfo;
+
+    this._pendingGitInfo = (async () => {
+      try {
+        // These system-controlled commands retain their individual timeout and run in order.
+        const execGit = (command: string): Promise<string> => new Promise((resolve, reject) => {
+          child_process.exec(command, { encoding: 'utf-8', timeout: 5000 }, (error, stdout) => {
+            if (error) reject(error);
+            else resolve(stdout.trim());
+          });
+        });
+        const commit = await execGit('git rev-parse --short HEAD');
+        const branch = await execGit('git rev-parse --abbrev-ref HEAD');
+        this._cachedGitInfo = { commit, branch };
+      } catch {
+        // Not in a git repository, git not available, or a command failed/timed out.
+        this._cachedGitInfo = {};
+      }
+      return this._cachedGitInfo;
+    })();
     try {
-      // SECURITY NOTE: Git commands return system-controlled data - not user input
-      // Git commit hashes and branch names are controlled by git, no Unicode normalization needed
-      const commit = child_process.execSync('git rev-parse --short HEAD', { encoding: 'utf-8' }).trim();
-      const branch = child_process.execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf-8' }).trim();
-      
-      return { commit, branch };
-    } catch {
-      // Not in a git repository or git not available
-      return {};
+      return await this._pendingGitInfo;
+    } finally {
+      this._pendingGitInfo = null;
     }
   }
 
@@ -391,6 +413,8 @@ export class BuildInfoService {
    * Data source: System cgroup files (container-controlled), no user input
    */
   private async getDockerInfo(): Promise<{ isDocker: boolean; info?: string }> {
+    // Issue #1948: Cache on first call — docker info is constant for process lifetime
+    if (this._cachedDockerInfo) return this._cachedDockerInfo;
     try {
       // SECURITY NOTE: Reading system cgroup file - controlled by container runtime, not user input
       // Container runtime generates this file content, no Unicode normalization needed
@@ -408,16 +432,19 @@ export class BuildInfoService {
           .pop()
           ?.substring(0, 12);
         
-        return {
+        this._cachedDockerInfo = {
           isDocker: true,
           info: containerId ? `Container ID: ${containerId}` : 'Running in Docker'
         };
+        return this._cachedDockerInfo;
       }
-      
-      return { isDocker: false };
+
+      this._cachedDockerInfo = { isDocker: false };
+      return this._cachedDockerInfo;
     } catch {
       // Not in Docker or /proc not available
-      return { isDocker: false };
+      this._cachedDockerInfo = { isDocker: false };
+      return this._cachedDockerInfo;
     }
   }
 

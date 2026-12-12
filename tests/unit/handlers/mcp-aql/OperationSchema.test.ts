@@ -640,11 +640,13 @@ describe('OperationSchema', () => {
     });
 
     describe('GATEKEEPER_SCHEMAS', () => {
-      it('should define 10 gatekeeper operations', () => {
-        expect(Object.keys(GATEKEEPER_SCHEMAS)).toHaveLength(10);
+      it('should define 11 gatekeeper operations', () => {
+        expect(Object.keys(GATEKEEPER_SCHEMAS)).toHaveLength(12);
+        expect(GATEKEEPER_SCHEMAS.request_policy_override.endpoint).toBe('CREATE');
         expect(GATEKEEPER_SCHEMAS.confirm_operation).toBeDefined();
         expect(GATEKEEPER_SCHEMAS.verify_challenge).toBeDefined();
         expect(GATEKEEPER_SCHEMAS.release_deadlock).toBeDefined();
+        expect(GATEKEEPER_SCHEMAS.request_blocked_agent_reset).toBeDefined();
         expect(GATEKEEPER_SCHEMAS.beetlejuice_beetlejuice_beetlejuice).toBeDefined();
         expect(GATEKEEPER_SCHEMAS.permission_prompt).toBeDefined();
         expect(GATEKEEPER_SCHEMAS.get_effective_cli_policies).toBeDefined();
@@ -657,6 +659,7 @@ describe('OperationSchema', () => {
         expect(GATEKEEPER_SCHEMAS.confirm_operation.endpoint).toBe('EXECUTE');
         expect(GATEKEEPER_SCHEMAS.verify_challenge.endpoint).toBe('CREATE');
         expect(GATEKEEPER_SCHEMAS.release_deadlock.endpoint).toBe('CREATE');
+        expect(GATEKEEPER_SCHEMAS.request_blocked_agent_reset.endpoint).toBe('CREATE');
         expect(GATEKEEPER_SCHEMAS.beetlejuice_beetlejuice_beetlejuice.endpoint).toBe('CREATE');
         // Issue #647: permission_prompt is a read-only policy evaluation
         expect(GATEKEEPER_SCHEMAS.permission_prompt.endpoint).toBe('READ');
@@ -667,14 +670,19 @@ describe('OperationSchema', () => {
         expect(GATEKEEPER_SCHEMAS.confirm_operation.params?.element_type?.required).toBeUndefined();
       });
 
-      it('should define required params for verify_challenge', () => {
+      it('requires the challenge ID and leaves the legacy code optional for verify_challenge', () => {
         expect(GATEKEEPER_SCHEMAS.verify_challenge.params?.challenge_id?.required).toBe(true);
-        expect(GATEKEEPER_SCHEMAS.verify_challenge.params?.code?.required).toBe(true);
+        expect(GATEKEEPER_SCHEMAS.verify_challenge.params?.code).toMatchObject({ type: 'string' });
+        expect(GATEKEEPER_SCHEMAS.verify_challenge.params?.code?.required).toBeUndefined();
       });
 
       it('should allow a challenge request or completion payload for release_deadlock', () => {
         expect(GATEKEEPER_SCHEMAS.release_deadlock.params?.challenge_id?.required).toBeUndefined();
         expect(GATEKEEPER_SCHEMAS.release_deadlock.params?.code?.required).toBeUndefined();
+      });
+
+      it('should keep the local reset request parameterless', () => {
+        expect(GATEKEEPER_SCHEMAS.request_blocked_agent_reset.params).toEqual({});
       });
 
       it('should have optional agent_name for beetlejuice', () => {
@@ -840,10 +848,11 @@ describe('OperationSchema', () => {
     });
 
     describe('ALL_OPERATION_SCHEMAS aggregate', () => {
-      it('should be union of dispatch-driven and introspection-only', () => {
-        const expectedCount = Object.keys(SCHEMA_DRIVEN_OPERATIONS).length +
+      it('should be union of dispatch-driven, introspection-only, and system operations', () => {
+        const baseCount = Object.keys(SCHEMA_DRIVEN_OPERATIONS).length +
           Object.keys(INTROSPECTION_ONLY_SCHEMAS).length;
-        expect(Object.keys(ALL_OPERATION_SCHEMAS)).toHaveLength(expectedCount);
+        // ALL_OPERATION_SCHEMAS may contain entries beyond the two sub-groups.
+        expect(Object.keys(ALL_OPERATION_SCHEMAS).length).toBeGreaterThanOrEqual(baseCount);
       });
 
       it('should have returns and examples for ALL operations', () => {

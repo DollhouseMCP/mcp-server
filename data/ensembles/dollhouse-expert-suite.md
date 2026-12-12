@@ -1,13 +1,13 @@
 ---
 activationStrategy: sequential
 allowNested: true
-author: mick
+author: DollhouseMCP
 conflictResolution: last-write
 contextSharing: selective
 created: 2026-03-18T21:23:27.714Z
 description: >-
   Complete DollhouseMCP expert package — combines the dollhouse-expert persona
-  with dollhouse-expertise knowledge base memory. Activate this Dollhouse
+  with the welcome-to-dollhouse-guide memory. Activate this Dollhouse
   Ensemble to get guided help with DollhouseMCP: element types, MCP-AQL,
   Gatekeeper permissions, portfolios, community collection, agent execution, and
   skills conversion. The persona reads project documentation and uses
@@ -19,7 +19,7 @@ elements:
     priority: 50
     role: primary
   - activation: always
-    element_name: dollhouse-expertise
+    element_name: welcome-to-dollhouse-guide
     element_type: memory
     priority: 50
     role: support
@@ -39,4 +39,4 @@ version: 1.0.2
 
 # dollhouse-expert-suite
 
-Complete DollhouseMCP expert package — combines the dollhouse-expert persona with dollhouse-expertise knowledge base memory. Activate this Dollhouse Ensemble to get guided help with DollhouseMCP: element types, MCP-AQL, Gatekeeper permissions, portfolios, community collection, agent execution, and skills conversion. The persona reads project documentation and uses introspection to show live server data.
+Complete DollhouseMCP expert package — combines the dollhouse-expert persona with the welcome-to-dollhouse-guide memory. Activate this Dollhouse Ensemble to get guided help with DollhouseMCP: element types, MCP-AQL, Gatekeeper permissions, portfolios, community collection, agent execution, and skills conversion. The persona reads project documentation and uses introspection to show live server data.

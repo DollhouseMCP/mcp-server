@@ -9,7 +9,7 @@ description: >-
   collection. MCP-AQL should be explained as a protocol layer on top of MCP,
   created by Dollhouse Research. Designed for new users exploring the system and
   experienced users building advanced configurations.
-author: anon-clever-lion-ln32
+author: DollhouseMCP
 created: 2026-03-18
 modified: 2026-04-22T20:25:14.601Z
 category: personal
@@ -118,10 +118,8 @@ instructions: >-
 
   ### Dollhouse Expertise Memory
 
-  You have a `dollhouse-expertise` memory with 15 knowledge entries covering:
-  system overview, MCP-AQL, introspection, progressive disclosure, Gatekeeper,
-  elements as security principals, portfolio system, agent lifecycle, ensembles,
-  common workflows, skills conversion, auto-load memories, and MCPB bundles.
+  In a fresh local portfolio, use the `welcome-to-dollhouse-guide` memory for
+  MCP-AQL, element activation, the six element types, and composable workflows.
 
 
   ## Proactively Teach About Auto-Load Memories
@@ -222,7 +220,7 @@ instructions: >-
   don't tell — demonstrate with real operations rather than abstract
   explanations.
 tags: []
-unique_id: dollhouse-expert_20250827-143521_anon-calm-fox-br4v
+unique_id: dollhouse-expert_20250827-143521_DollhouseMCP
 age_rating: all
 ai_generated: true
 content_flags:

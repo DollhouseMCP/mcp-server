@@ -1,25 +1,39 @@
+import { normalizeAgentAliases } from './agentFields.js';
+import { agentGoalShapeIssues, normalizeAgentGoalDefaults } from './agentGoalInput.js';
+import { markContentRejection } from '../../security/contentRejection.js';
+import { ElementRequestValidationError, refuseElementRequest } from '../../services/validation/ElementRequestValidationError.js';
+import { hasFrontmatterFraming, matchFrontmatterFrame } from '../../security/secureYamlParser.js';
+import type { DefinitionSourceFrame } from '../base/ElementPersister.js';
+import { certifyNamedReference } from '../base/ElementNameEvidence.js';
+import { foldedNameKey } from '../../storage/ElementNameKeys.js';
+import { ElementMissingError, identityResolutionFailure } from '../base/ElementReadError.js';
+import type { DeletionReport, ElementDeletionTarget } from '../base/ElementDeletion.js';
 /**
  * AgentManager - Refactored to extend BaseElementManager
  * Manages agent CRUD operations, metadata sanitization, and state persistence.
  */
 
-import { FileOperationsService } from '../../services/FileOperationsService.js';
-import * as path from 'path';
+import { visitSequentially } from '../../utils/visitSequentially.js';
+import type { Memory } from '../memories/Memory.js';
+import * as path from 'node:path';
 
 import { Agent } from './Agent.js';
 import {
   COMMIT_PERSISTED_VERSION,
+  MARK_STATE_FOR_PERSISTENCE,
+  EVICT_TERMINAL_GOAL,
+  EVICT_OLDEST_UNREFERENCED_TERMINAL_GOAL,
+  CAPTURE_AGENT_SNAPSHOT,
+  RESTORE_AGENT_SNAPSHOT,
+  DISCARD_AGENT_SNAPSHOT,
   AGENT_LIMITS,
   RISK_TOLERANCE_LEVELS,
   STEP_LIMIT_ACTIONS,
   EXECUTION_FAILURE_ACTIONS,
   BACKOFF_STRATEGIES,
   isOneOf,
-  normalizeAutonomyKeys,
-  normalizeResilienceKeys,
-  normalizeGoalKeys,
 } from './constants.js';
-import {
+import type {
   AgentMetadata,
   AgentState,
   ExecuteAgentResult,
@@ -27,9 +41,13 @@ import {
   AgentGoalParameter,
   AgentMetadataV2,
   AgentGoal,
-  DEFAULT_SAFETY_CONFIG,
   ExecutionContext,
   AutonomyDirective,
+  AutonomyContext,
+  DangerZoneBlocker,
+} from './types.js';
+import {
+  DEFAULT_SAFETY_CONFIG
 } from './types.js';
 import { getGatheredData, type GatheredData } from './gatheredData.js';
 import { evaluateAutonomy } from './autonomyEvaluator.js';
@@ -44,41 +62,90 @@ import {
   createDangerZoneOperation,
   createExecutionContext,
 } from './safetyTierService.js';
-import { BaseElementManager } from '../base/BaseElementManager.js';
+import { BaseElementManager, type ElementManagerDeps, type MemberActivationFence, type ActivationPublication } from '../base/BaseElementManager.js';
+import { isWritableStorageLayer, type DatabaseStorageIdentity, type ElementSaveOptions, type IWritableStorageLayer, type StorageScanOptions } from '../../storage/IStorageLayer.js';
+import {
+  AGENT_STATE_MAX_YAML_SIZE,
+  AgentStateReductionRequiredError,
+  AgentStateSizeLimitError,
+  FileAgentStateStore,
+} from '../../storage/FileAgentStateStore.js';
+import type { IAgentStateStore } from '../../storage/IAgentStateStore.js';
+
+/**
+ * Minimal interface for an element manager resolved by name.
+ * The resolver returns heterogeneous managers (PersonaManager, SkillManager, etc.)
+ * — this captures the common surface needed by getElementContent().
+ */
+export interface ResolvedElement {
+  metadata: { name: string; [key: string]: unknown };
+  content?: string;
+  instructions?: string;
+  getEntries?: () => unknown[];
+  elements?: Record<string, unknown>;
+  extensions?: Record<string, unknown>;
+}
+
+export interface ResolvedElementManager {
+  findByName(name: string): Promise<ResolvedElement | undefined>;
+}
+
+export interface AgentMemoryOperationBinding {
+  readonly provider: TenantMemoryOperationProvider;
+  readonly operation: BoundMemoryOperation;
+}
+interface AgentMemoryReadScope {
+  readonly manager: MemoryManager;
+  readonly assertCurrent: () => void;
+}
+
+export interface AgentManagerDeps extends ElementManagerDeps {
+  /** Actual trusted composition identity; never a mutable current invocation. */
+  memoryRegistry?: DatabaseTenantMemoryRegistry;
+  baseDir: string;
+  stateStore?: IAgentStateStore;
+  /** Issue #1948: Resolves any element manager by name (for element-agnostic activation). */
+  elementManagerResolver?: (managerName: string) => ResolvedElementManager | null;
+  /** Issue #1948: DangerZoneEnforcer for autonomy evaluation. */
+  dangerZoneEnforcer?: DangerZoneBlocker;
+  /** Issue #1948: VerificationStore/ChallengeStore for danger zone verification codes. */
+  verificationStore?: NonNullable<AutonomyContext['verificationStore']>;
+}
+
+interface AgentExecutionInvocationContext {
+  operationName?: 'execute_agent' | 'continue_execution';
+  resumedGoalId?: string;
+  executionIdentity?: PersistedActivationIdentity;
+}
 import { ElementType } from '../../portfolio/types.js';
+import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../../storage/TenantMemoryOperationProvider.js';
+import { DatabaseTenantMemoryRegistry } from '../../storage/DatabaseTenantMemoryRegistry.js';
+import type { MemoryManager } from '../memories/MemoryManager.js';
 import { toSingularLabel } from '../../utils/elementTypeNormalization.js';
-import { sanitizeInput, validatePath } from '../../security/InputValidator.js';
+import { sanitizeInput } from '../../security/InputValidator.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { ContentValidator } from '../../security/contentValidator.js';
 import { InputNormalizer } from '../../security/InputNormalizer.js';
 import { SafeRegex } from '../../security/dosProtection.js';
-import { FileLockManager } from '../../security/fileLockManager.js';
 import { logger } from '../../utils/logger.js';
-import { PortfolioManager } from '../../portfolio/PortfolioManager.js';
-import { ValidationRegistry } from '../../services/validation/ValidationRegistry.js';
-import { TriggerValidationService } from '../../services/validation/TriggerValidationService.js';
-import { ValidationService } from '../../services/validation/ValidationService.js';
-import { SerializationService } from '../../services/SerializationService.js';
-import { MetadataService } from '../../services/MetadataService.js';
-import { FileWatchService } from '../../services/FileWatchService.js';
+import { AsyncKeyedLock } from '../../utils/AsyncKeyedLock.js';
+import type { TriggerValidationService } from '../../services/validation/TriggerValidationService.js';
+import type { ValidationService } from '../../services/validation/ValidationService.js';
+import type { SerializationService } from '../../services/SerializationService.js';
+import type { MetadataService } from '../../services/MetadataService.js';
 import { ElementMessages } from '../../utils/elementMessages.js';
-import { ElementNotFoundError } from '../../utils/ErrorHandler.js';
-import { normalizeElementStorageIdentity } from '../../utils/filesystem.js';
+import { ElementNotFoundError, ErrorCategory, ErrorHandler } from '../../utils/ErrorHandler.js';
+import { ValidationErrorCodes } from '../../utils/errorCodes.js';
 import { sanitizeGatekeeperPolicy } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { ElementStatus } from '../../types/elements/IElement.js';
+import type { PersistedActivationIdentity } from '../../state/IActivationStateStore.js';
 
 const AGENT_FILE_EXTENSION = '.md';
 const STATE_DIRECTORY = '.state';
-const STATE_FILE_EXTENSION = '.state.yaml';
-const MAX_YAML_SIZE = 64 * 1024;
+const MAX_YAML_SIZE = AGENT_STATE_MAX_YAML_SIZE;
 const MAX_FILE_SIZE = 100 * 1024;
-
-/** Match the sanitized storage identity used by agent definition lookup. */
-export function normalizeAgentExecutionIdentity(name: string): string {
-  return normalizeElementStorageIdentity(sanitizeInput(name, 100));
-}
 
 // Issue #83: Centralized active element limits (configurable via env vars)
 import { getActiveElementLimitConfig, getMaxActiveLimit } from '../../config/active-element-limits.js';
@@ -89,20 +156,27 @@ interface ElementCreationResult {
   element?: Agent;
 }
 
-interface ParsedAgentFile {
-  metadata: AgentMetadata;
-  content: string;
+type AgentCreateMetadata = (Partial<AgentMetadata> & Partial<AgentMetadataV2>) & {
+  content?: string;
+};
+
+interface PreparedCreateInput {
+  referenceContent: unknown;
+  normalizedMetadata: Partial<AgentMetadataV2>;
 }
 
-interface FlexibleReadCandidate {
-  agent: Agent;
-  filePath: string;
+interface SanitizedCreateInput {
+  name: string;
+  description: string;
+  instructions: string;
 }
 
-interface FlexibleReadCandidates {
-  candidates: FlexibleReadCandidate[];
-  loadFailures: unknown[];
+interface ActivationResult {
+  activeElements: Record<string, Array<{ name: string; content: string }>>;
+  activationWarnings: Array<{ elementType: string; elementName: string; error: string }>;
 }
+
+type AgentStepOutcome = 'success' | 'failure' | 'partial';
 
 interface ExecutionGenerationEntry {
   token: object;
@@ -110,61 +184,160 @@ interface ExecutionGenerationEntry {
   observers: number;
 }
 
+/** The one definition a name selects: its storage identity and whether it lives under another filename. */
+interface ResolvedAgentDefinition {
+  storagePath: string;
+  /** File backend only: stored under a filename other than the name's own, so recovery must verify durable state. */
+  flexible: boolean;
+  /** The one definition read of the call, at that storage identity. */
+  definition: Agent;
+}
+
+export interface AgentActivationResult {
+  success: boolean;
+  message: string;
+  agent?: Agent;
+  identity?: PersistedActivationIdentity;
+}
+
 export interface ExecutionGenerationObservation {
   token: object;
   release: () => void;
 }
 
-type AgentCreateMetadata = (Partial<AgentMetadata> & Partial<AgentMetadataV2>) & {
-  content?: string;
-};
-
-type AgentActivationResult = { success: boolean; message: string; agent?: Agent };
-
 export class AgentManager extends BaseElementManager<Agent> {
-  private readonly stateDir: string;
   private readonly stateCache: Map<string, AgentState> = new Map();
+  private readonly stateStore: IAgentStateStore;
+  private readonly hydratedAgents = new WeakSet<Agent>();
+  private readonly recoverySourceAgents = new WeakMap<Agent, Agent>();
+  private readonly agentStorageIdentities = new WeakMap<Agent, string>();
+  private readonly executionGenerations = new Map<string, ExecutionGenerationEntry>();
+  // Covers direct/legacy manager entry points that bypass AgentExecutionHandler.
+  private readonly stateOperationLock = new AsyncKeyedLock();
   private readonly triggerValidationService: TriggerValidationService;
   private readonly validationService: ValidationService;
   private readonly serializationService: SerializationService;
   private readonly metadataService: MetadataService;
-  /** Per-agent tokens retained only while execution or recovery is in flight. */
-  private readonly executionGenerations = new Map<string, ExecutionGenerationEntry>();
-  // Fallback identities for agents without attached storage metadata.
-  private readonly activeAgentNames: Set<string> = new Set();
-  // Stable filename -> name used at activation. Filenames are authoritative;
-  // the retained name remains a valid deactivation alias after metadata edits.
-  private readonly activeAgentsByFilename: Map<string, string> = new Map();
+  // Fallback for tests/callers that don't inject the registry
+  private readonly _localAgentNamesByIdentity = new Map<string, string>();
 
-  // Static resolver for element manager lookup (DI pattern)
-  // This allows Agent instances to resolve managers without tight coupling
-  private static elementManagerResolver?: (managerName: string) => any;
+  // Issue #1948: Instance-injected dependencies (replaces static resolvers)
+  private readonly memoryRegistry?: DatabaseTenantMemoryRegistry;
+  private _elementManagerResolver?: (managerName: string) => ResolvedElementManager | null;
+  private _dangerZoneEnforcer?: DangerZoneBlocker;
+  private _verificationStore: AutonomyContext['verificationStore'];
+  private static warnedDbModeOrphanedStateFiles = false;
 
-  // Issue #402: Static resolver for DangerZoneEnforcer (DI pattern)
-  private static dangerZoneEnforcerResolver?: () => import('./types.js').DangerZoneBlocker;
+  constructor(deps: AgentManagerDeps) {
+    if (Object.hasOwn(deps, 'memoryRegistry') && !(deps.memoryRegistry instanceof DatabaseTenantMemoryRegistry)) {
+      throw new TypeError('Actual tenant memory registry required');
+    }
+    const elementDirOverride = path.join(deps.baseDir, ElementType.AGENT);
+    super(
+      ElementType.AGENT,
+      deps.portfolioManager,
+      deps.fileLockManager,
+      {
+        elementDirOverride,
+        eventDispatcher: deps.eventDispatcher,
+        fileWatchService: deps.fileWatchService,
+        memoryBudget: deps.memoryBudget,
+        backupService: deps.backupService,
+        backupServiceProvider: deps.backupServiceProvider,
+        contextTracker: deps.contextTracker,
+        activationRegistry: deps.activationRegistry,
+        storageLayerFactory: deps.storageLayerFactory,
+        getCurrentUserId: deps.getCurrentUserId,
+        publicElementDiscovery: deps.publicElementDiscovery,
+      },
+      deps.fileOperationsService,
+      deps.validationRegistry,
+    );
+    this.triggerValidationService = deps.validationRegistry.getTriggerValidationService();
+    this.validationService = deps.validationRegistry.getValidationService();
+    this.serializationService = deps.serializationService;
+    this.metadataService = deps.metadataService;
+    this.stateStore = deps.stateStore || this.createDefaultStateStore(deps);
+    // Issue #1948: Instance-injected dependencies (replaces static resolvers)
+    if (Object.hasOwn(deps, 'memoryRegistry')) {
+      this.memoryRegistry = deps.memoryRegistry;
+    }
+    this._elementManagerResolver = deps.elementManagerResolver;
+    this._dangerZoneEnforcer = deps.dangerZoneEnforcer;
+    this._verificationStore = deps.verificationStore;
+  }
 
-  // Issue #142: Static resolver for VerificationStore (DI pattern)
-  private static verificationStoreResolver?: () => { set: (id: string, challenge: { code: string; expiresAt: number; reason: string }) => void };
+  /** Validate caller composition before an outer execution handler reads or mutates state. */
+  assertMemoryOperationBinding(binding?: AgentMemoryOperationBinding): void {
+    this.captureMemoryReadScope(binding);
+  }
 
-  constructor(
-    portfolioManager: PortfolioManager,
-    fileLockManager: FileLockManager,
-    baseDir: string,
-    fileOperationsService: FileOperationsService,
-    validationRegistry: ValidationRegistry,
-    serializationService: SerializationService,
-    metadataService: MetadataService,
-    fileWatchService?: FileWatchService,
-    memoryBudget?: import('../../cache/CacheMemoryBudget.js').CacheMemoryBudget,
-    backupService?: import('../../services/BackupService.js').BackupService
-  ) {
-    const elementDirOverride = path.join(baseDir, ElementType.AGENT);
-    super(ElementType.AGENT, portfolioManager, fileLockManager, { elementDirOverride, fileWatchService, memoryBudget, backupService }, fileOperationsService, validationRegistry);
-    this.stateDir = path.join(this.elementDir, STATE_DIRECTORY);
-    this.triggerValidationService = validationRegistry.getTriggerValidationService();
-    this.validationService = validationRegistry.getValidationService();
-    this.serializationService = serializationService;
-    this.metadataService = metadataService;
+  private captureMemoryReadScope(binding?: AgentMemoryOperationBinding): AgentMemoryReadScope | undefined {
+    if (!this.memoryRegistry) {
+      if (binding !== undefined) throw new Error('Agent memory binding requires configured composition');
+      return undefined;
+    }
+    const provider = binding?.provider;
+    const operation = binding?.operation;
+    if (!(provider instanceof TenantMemoryOperationProvider) || !operation) throw new Error('Authentic agent memory operation required');
+    const registry = this.memoryRegistry;
+    const assertCurrent = () => {
+      provider.assertRegistry(registry);
+      provider.assertContextTracker(this.contextTracker);
+      provider.assertOperation(operation);
+    };
+    assertCurrent();
+    return Object.freeze({ manager: operation.manager, assertCurrent });
+  }
+
+  /**
+   * State sidecars live under the active element directory. This must resolve
+   * dynamically because HTTP sessions route elementDir to a per-user subtree.
+   */
+  private get stateDir(): string {
+    return path.join(this.elementDir, STATE_DIRECTORY);
+  }
+
+  private createDefaultStateStore(deps: AgentManagerDeps): IAgentStateStore {
+    return new FileAgentStateStore({
+      stateDir: () => this.stateDir,
+      fileLockManager: deps.fileLockManager,
+      fileOperations: deps.fileOperationsService,
+      serializationService: deps.serializationService,
+      stateCache: this.stateCache,
+      maxYamlSize: MAX_YAML_SIZE,
+    });
+  }
+
+  /** Issue #1946: Per-session activation state via base class helper. */
+  override activationKeyOf(agent: Agent): string { return this.getActivationIdentity(agent)?.value ?? agent.metadata.name; }
+  override activationReferenceOf(agent: Agent): string { return this.activationKeyOf(agent); }
+  override activateForEnsemble(agent: Agent, fence: MemberActivationFence) { return this.activateResolvedAgent(agent, agent.metadata.name, fence.assertCurrent, fence.onPublished); }
+
+
+  private getActivationSet(): Set<string> {
+    return this.resolveActivationSet('agents');
+  }
+
+  protected override deletedActivationKey(locator: string, _name: string): string {
+    return locator;
+  }
+
+  override prepareDeletedActivation(locator: string, name: string): () => boolean {
+    const clear = super.prepareDeletedActivation(locator, name)!;
+    const aliases = this.getActivationNameMap();
+    return () => {
+      if (!clear()) return false;
+      aliases.delete(locator);
+      return true;
+    };
+  }
+
+  private getActivationNameMap(): Map<string, string> {
+    if (!this.activationRegistry) return this._localAgentNamesByIdentity;
+    const sessionId = this.contextTracker?.getSessionContext()?.sessionId
+      ?? this.activationRegistry.getDefaultSessionId();
+    return this.activationRegistry.getOrCreate(sessionId).agentNamesByIdentity;
   }
 
   protected override getElementLabel(): string {
@@ -172,49 +345,25 @@ export class AgentManager extends BaseElementManager<Agent> {
   }
 
   /**
-   * Configure the element manager resolver for element-agnostic activation
-   * This is called by the DI container during initialization
-   * Follows the same pattern as Memory.configureMemoryManagerResolver
-   *
-   * @param resolver Function that takes a manager name and returns the manager instance
+   * Issue #1948: Set element manager resolver on this instance.
+   * Primarily for tests that need to configure after construction.
    */
-  public static setElementManagerResolver(resolver: (managerName: string) => any): void {
-    AgentManager.elementManagerResolver = resolver;
+  setElementManagerResolver(resolver: (managerName: string) => ResolvedElementManager | null): void {
+    this._elementManagerResolver = resolver;
   }
 
-  /**
-   * Issue #402: Set DangerZoneEnforcer resolver for DI injection.
-   * Called by the DI container during initialization.
-   */
-  public static setDangerZoneEnforcerResolver(resolver: () => import('./types.js').DangerZoneBlocker): void {
-    AgentManager.dangerZoneEnforcerResolver = resolver;
+  /** Issue #1948: Set DangerZoneEnforcer on this instance. */
+  setDangerZoneEnforcerInstance(enforcer: DangerZoneBlocker): void {
+    this._dangerZoneEnforcer = enforcer;
   }
 
-  /**
-   * Issue #142: Set VerificationStore resolver for DI injection.
-   * Called by the DI container during initialization.
-   */
-  public static setVerificationStoreResolver(resolver: () => { set: (id: string, challenge: { code: string; expiresAt: number; reason: string }) => void }): void {
-    AgentManager.verificationStoreResolver = resolver;
+  /** Issue #1948: Set VerificationStore on this instance. */
+  setVerificationStoreInstance(store: AutonomyContext['verificationStore']): void {
+    this._verificationStore = store;
   }
 
-  /**
-   * Get the element manager resolver
-   * @private
-   */
-  private static getElementManagerResolver(): ((managerName: string) => any) | undefined {
-    return AgentManager.elementManagerResolver;
-  }
-
-  /**
-   * Reset static resolvers (for test cleanup)
-   * Call this in afterEach hooks to prevent test isolation issues
-   */
-  public static resetResolvers(): void {
-    AgentManager.elementManagerResolver = undefined;
-    AgentManager.dangerZoneEnforcerResolver = undefined;
-    AgentManager.verificationStoreResolver = undefined;
-  }
+  /** @deprecated Issue #1948: Static resolvers removed. Use constructor injection. */
+  public static resetResolvers(): void { /* no-op */ }
 
   /**
    * Prepare directory structure for agents and state files.
@@ -236,94 +385,30 @@ export class AgentManager extends BaseElementManager<Agent> {
   ): Promise<ElementCreationResult> {
     try {
       await this.initialize();
-
-      // Normalize goal input before validation - LLMs may pass string or object
-      // Strip 'content' from metadata to prevent it from overwriting the positional
-      // content param (which is the agent's instructions text) in the validation call.
-      const { content: referenceContent, ...metadataWithoutContent } = metadata ?? {};
-      const normalizedMetadata: Partial<AgentMetadataV2> = {
-        ...metadataWithoutContent
-      };
-      if (metadata?.goal !== undefined) {
-        normalizedMetadata.goal = this.normalizeGoalInput(
-          metadata.goal as string | Partial<AgentGoalConfig>
-        );
-      }
-
-      // Use specialized validator for input validation.
-      // Agents support dual-field creation: behavioral instructions and optional
-      // reference content. Validation prefers behavioral instructions when both
-      // fields are present so existing instruction-first agents keep their
-      // current semantics while content-only agents still validate correctly.
-      const validationInput: Record<string, unknown> = {
+      const goalIssues = agentGoalShapeIssues(metadata ?? {});
+      if (goalIssues.length) throw new ElementRequestValidationError(goalIssues.map(issue => issue.message), goalIssues);
+      const preparedInput = this.prepareCreateInput(metadata);
+      const validationFailure = await this.validateAgentCreateInput(
         name,
         description,
-        ...normalizedMetadata
-      };
-      const primaryText = this.getPrimaryValidationText(content, referenceContent);
-      validationInput.content = primaryText ?? '';
-      const validationResult = await this.validator.validateCreate(validationInput);
-
-      if (!validationResult.isValid) {
-        return {
-          success: false,
-          message: `Validation failed: ${validationResult.errors.join(', ')}`
-        };
+        content,
+        preparedInput, metadata
+      );
+      if (validationFailure) {
+        return validationFailure;
       }
 
-      // Log warnings if any
-      if (validationResult.warnings && validationResult.warnings.length > 0) {
-        logger.warn(`Agent creation warnings: ${validationResult.warnings.join(', ')}`);
-      }
-
-      // Sanitize inputs for element creation
-      const sanitizedName = sanitizeInput(UnicodeValidator.normalize(name).normalizedContent, 100);
-      const sanitizedDescription = sanitizeInput(UnicodeValidator.normalize(description).normalizedContent, 500);
-      // Use ContentValidator for multi-line content to preserve formatting (newlines, tabs)
-      // while still detecting prompt injection attacks
-      const contentValidation = ContentValidator.validateAndSanitize(content, { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'agent' });
-      const sanitizedInstructions = contentValidation.sanitizedContent || '';
-
-      if (!this.validateElementName(sanitizedName)) {
-        return {
-          success: false,
-          message: 'Invalid agent name. Use only letters, numbers, hyphens, and underscores.'
-        };
-      }
-
-      const filename = this.getFilename(sanitizedName);
-      const agent = new Agent({
-        ...normalizedMetadata,
-        name: sanitizedName,
-        description: sanitizedDescription
-      }, this.metadataService);
-
-      agent.metadata.author = normalizedMetadata?.author ?? this.getCurrentUserForAttribution();
-      agent.extensions = {
-        ...agent.extensions,
-        specializations: normalizedMetadata?.specializations ?? agent.extensions?.specializations ?? [],
-        decisionFramework: normalizedMetadata?.decisionFramework ?? agent.extensions?.decisionFramework,
-        riskTolerance: normalizedMetadata?.riskTolerance ?? agent.extensions?.riskTolerance,
-        learningEnabled: normalizedMetadata?.learningEnabled ?? agent.extensions?.learningEnabled,
-      };
-      // Promote instructions to first-class property (no longer in extensions)
-      agent.instructions = sanitizedInstructions;
-      // Also keep in extensions for backward compat during transition
-      agent.extensions.instructions = sanitizedInstructions;
-
-      // Set reference content if provided (v2.0 dual-field architecture)
-      if (typeof referenceContent === 'string' && referenceContent.trim().length > 0) {
-        const contentValidationResult = ContentValidator.validateAndSanitize(
-          referenceContent,
-          { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'agent' }
+      const sanitizedInput = this.sanitizeAgentCreateInput(name, description, content);
+      if (!this.validateElementName(sanitizedInput.name)) {
+        return AgentManager.createFailure(
+          'Invalid agent name. Use only letters, numbers, hyphens, and underscores.', 'name'
         );
-        if (!contentValidationResult.isValid) {
-          return {
-            success: false,
-            message: `Validation failed: ${(contentValidationResult.detectedPatterns || ['Content validation failed']).join(', ')}`
-          };
-        }
-        agent.content = contentValidationResult.sanitizedContent || '';
+      }
+
+      const agent = this.buildAgentFromCreateInput(sanitizedInput, preparedInput.normalizedMetadata);
+      const referenceFailure = this.assignReferenceContent(agent, preparedInput.referenceContent);
+      if (referenceFailure) {
+        return referenceFailure;
       }
 
       // Issue #727: Validate and normalize V2 fields BEFORE assignment.
@@ -331,92 +416,43 @@ export class AgentManager extends BaseElementManager<Agent> {
       // this.validator.validateCreate) is the first. The validator catches camelCase
       // invalid values; this method also normalizes snake_case keys (which the validator
       // doesn't see) and validates them. Both layers are needed. See Issue #730.
-      const metadataV2 = normalizedMetadata as Partial<AgentMetadataV2> | undefined;
-      if (metadataV2) {
-        const v2Errors = this.validateV2FieldsForCreate(metadataV2);
-        if (v2Errors.length > 0) {
-          return {
-            success: false,
-            message: `V2 field validation failed: ${v2Errors.join('; ')}`
-          };
-        }
+      const metadataV2 = preparedInput.normalizedMetadata;
+      const v2Errors = this.validateV2FieldsForCreate(metadataV2);
+      if (v2Errors.length > 0) {
+        return AgentManager.createFailure(`V2 field validation failed: ${v2Errors.join('; ')}`);
       }
 
       // V2 FIELDS: Store V2-specific fields in agent metadata (not just extensions)
       // This enables V2 agent creation via MCP-AQL create_element operation
-      if (metadataV2?.goal) {
-        (agent.metadata as AgentMetadataV2).goal = metadataV2.goal;
-      }
-      if (metadataV2?.activates) {
-        (agent.metadata as AgentMetadataV2).activates = metadataV2.activates;
-      }
-      if (metadataV2?.tools) {
-        (agent.metadata as AgentMetadataV2).tools = metadataV2.tools;
-      }
-      if (metadataV2?.systemPrompt) {
-        (agent.metadata as AgentMetadataV2).systemPrompt = metadataV2.systemPrompt;
-      }
-      if (metadataV2?.autonomy) {
-        (agent.metadata as AgentMetadataV2).autonomy = metadataV2.autonomy;
-      }
-      // Issue #449: Persist gatekeeper policy for Gatekeeper enforcement during execution
-      if (metadataV2?.gatekeeper) {
-        (agent.metadata as AgentMetadataV2).gatekeeper = metadataV2.gatekeeper;
-      }
-      // Issue #722: Persist resilience policy (was missing from V2 field assignments)
-      if (metadataV2?.resilience) {
-        (agent.metadata as AgentMetadataV2).resilience = metadataV2.resilience;
-      }
+      this.assignV2MetadataFields(agent, metadataV2);
 
       // Issue #613: Check metadata name uniqueness (not just filename)
-      const existingAgents = await this.list();
-      const duplicate = existingAgents.find(a =>
-        a.metadata.name.toLowerCase() === sanitizedName.toLowerCase()
-      );
-      if (duplicate) {
-        return {
-          success: false,
-          message: `Agent '${sanitizedName}' already exists`
-        };
-      }
+      const duplicate = await this.duplicateNameRefusal(sanitizedInput.name);
+      if (duplicate) return { success: false, message: duplicate };
 
-      // Serialize the agent content first
-      const serializedContent = await this.serializeElement(agent);
-      const absolutePath = this.resolveAbsolutePath(filename);
-
-      // Use atomic file creation to prevent TOCTOU race conditions
-      // This replaces the previous check-then-write pattern with a single atomic operation
-      const created = await this.fileOperations.createFileExclusive(absolutePath, serializedContent, {
-        source: 'AgentManager.create'
-      });
-
-      if (!created) {
-        return {
-          success: false,
-          message: `Agent '${sanitizedName}' already exists`
-        };
-      }
-
-      // Cache the element after successful creation
-      this.cacheElement(agent, filename);
-      await this.storageLayer.notifySaved(filename, absolutePath);
-      // Note: No reload() here — cacheElement() stores the element correctly.
-      // See Issue #491 for why PersonaManager's reload-after-create was removed.
+      // Save through the standard pipeline with exclusive flag for atomic create-or-fail.
+      // In file mode, this uses createFileExclusive (wx flag) to prevent TOCTOU races.
+      // In DB mode, the storage layer does a plain INSERT and converts the 23505 unique-
+      // constraint violation into an "already exists" error. The duplicate-name refusal above
+      // (duplicateNameRefusal) catches the common case; exclusive handles concurrent-create races.
+      await this.validatePreparedRequest(agent, this.getFilename(sanitizedInput.name), 'metadata.');
+      await this.saveNewElement(agent, this.getFilename(sanitizedInput.name));
 
       SecurityMonitor.logSecurityEvent({
         type: 'ELEMENT_CREATED',
         severity: 'LOW',
         source: 'AgentManager.create',
-        details: `Agent '${sanitizedName}' created`,
+        details: `Agent '${sanitizedInput.name}' created`,
         additionalData: { agentId: agent.id }
       });
 
       return {
         success: true,
-        message: `🤖 **${sanitizedName}** by ${agent.metadata.author || 'anonymous'}`,
+        message: `🤖 **${sanitizedInput.name}** by ${agent.metadata.author || 'anonymous'}`,
         element: agent
       };
     } catch (error) {
+      if (error instanceof ElementRequestValidationError) throw error;
       logger.error('Failed to create agent', error);
       return {
         success: false,
@@ -425,214 +461,199 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
   }
 
+  private static createFailure(message: string, path = 'metadata'): never {
+    refuseElementRequest(path, message);
+  }
+
+  private prepareCreateInput(metadata?: AgentCreateMetadata): PreparedCreateInput {
+    // Strip 'content' from metadata to prevent it from overwriting the positional
+    // content param, which is the agent's behavioral instructions text.
+    const { content: referenceContent, ...metadataWithoutContent } = metadata ?? {};
+    const normalizedMetadata: Partial<AgentMetadataV2> = {
+      ...metadataWithoutContent
+    };
+    normalizeAgentAliases(normalizedMetadata);
+    if (normalizedMetadata.goal !== undefined) {
+      normalizedMetadata.goal = this.normalizeGoalInput(normalizeAgentGoalDefaults(normalizedMetadata.goal) as AgentGoalConfig);
+    }
+    return { referenceContent, normalizedMetadata };
+  }
+
+  private async validateAgentCreateInput(
+    name: string,
+    description: string,
+    content: string,
+    preparedInput: PreparedCreateInput, rawMetadata?: AgentCreateMetadata
+  ): Promise<ElementCreationResult | null> {
+    const validationInput: Record<string, unknown> = {
+      name,
+      description,
+      ...preparedInput.normalizedMetadata,
+      content: this.getPrimaryValidationText(content, preparedInput.referenceContent) ?? '',
+    };
+    const validationResult = await this.validateAuthoredCreate({name, description, instructions: content, metadata: rawMetadata}, validationInput);
+
+    if (!validationResult.isValid) {
+      return AgentManager.createFailure(`Validation failed: ${validationResult.errors.join(', ')}`);
+    }
+    if (validationResult.warnings.length > 0) {
+      logger.warn(`Agent creation warnings: ${validationResult.warnings.join(', ')}`);
+    }
+    return null;
+  }
+
+  private sanitizeAgentCreateInput(
+    name: string,
+    description: string,
+    content: string
+  ): SanitizedCreateInput {
+    const contentValidation = ContentValidator.validateAndSanitize(
+      content,
+      { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'agent' }
+    );
+    return {
+      name: sanitizeInput(UnicodeValidator.normalize(name).normalizedContent, 100),
+      description: sanitizeInput(UnicodeValidator.normalize(description).normalizedContent, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH),
+      instructions: contentValidation.sanitizedContent || '',
+    };
+  }
+
+  private buildAgentFromCreateInput(
+    sanitizedInput: SanitizedCreateInput,
+    normalizedMetadata: Partial<AgentMetadataV2>
+  ): Agent {
+    const agent = new Agent({
+      ...normalizedMetadata,
+      unique_id: undefined, // Creation must not restore a caller-supplied identity.
+      name: sanitizedInput.name,
+      description: sanitizedInput.description
+    }, this.metadataService);
+
+    agent.metadata.author = normalizedMetadata.author ?? this.getCurrentUserForAttribution();
+    agent.extensions = {
+      ...agent.extensions,
+      specializations: normalizedMetadata.specializations ?? agent.extensions?.specializations ?? [],
+      decisionFramework: (normalizedMetadata as Record<string, unknown>).decisionFramework ??
+        (agent.extensions as Record<string, unknown>).decisionFramework,
+      riskTolerance: normalizedMetadata.riskTolerance ?? agent.extensions?.riskTolerance,
+      learningEnabled: (normalizedMetadata as Record<string, unknown>).learningEnabled ??
+        (agent.extensions as Record<string, unknown>).learningEnabled,
+    };
+    agent.instructions = sanitizedInput.instructions;
+    agent.extensions.instructions = sanitizedInput.instructions;
+    return agent;
+  }
+
+  private assignReferenceContent(agent: Agent, referenceContent: unknown): ElementCreationResult | null {
+    if (typeof referenceContent !== 'string' || referenceContent.trim().length === 0) {
+      return null;
+    }
+
+    const contentValidationResult = ContentValidator.validateAndSanitize(
+      referenceContent,
+      { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'agent' }
+    );
+    if (!contentValidationResult.isValid) {
+      return AgentManager.createFailure(
+        `Validation failed: ${(contentValidationResult.detectedPatterns || ['Content validation failed']).join(', ')}`,
+        'content'
+      );
+    }
+    agent.content = contentValidationResult.sanitizedContent || '';
+    return null;
+  }
+
+  private assignV2MetadataFields(agent: Agent, metadataV2: Partial<AgentMetadataV2>): void {
+    const target = agent.metadata as AgentMetadataV2;
+    if (metadataV2.goal) target.goal = metadataV2.goal;
+    if (metadataV2.activates) target.activates = metadataV2.activates;
+    if (metadataV2.tools) target.tools = metadataV2.tools;
+    if (metadataV2.systemPrompt) target.systemPrompt = metadataV2.systemPrompt;
+    if (metadataV2.autonomy) target.autonomy = metadataV2.autonomy;
+    if (metadataV2.gatekeeper) target.gatekeeper = metadataV2.gatekeeper;
+    if (metadataV2.resilience) target.resilience = metadataV2.resilience;
+  }
+
   /**
    * Read an agent by name (without extension).
    *
-   * @param name - Agent name (without extension)
-   * @returns Agent instance or null if not found
+   * @param name - Agent name (without extension), used as given
+   * @returns Agent instance or null when absence is certified
    */
   async read(name: string): Promise<Agent | null> {
-    return this.readWithStatePolicy(name, false);
+    // The resolved storage identity is loaded by the same rule as findByStorageIdentity.
+    const resolved = await this.resolveAgentDefinition(name, reference => this.loadByStorageReference(reference));
+    if (!resolved) return null;
+    this.bindAgentStorageIdentity(resolved.definition, resolved.storagePath);
+    this.noteFlexibleMatch(name, resolved);
+    await this.ensureStateHydrated(resolved.definition);
+    return resolved.definition;
   }
 
   /**
-   * Read an agent while selecting whether state-storage failures are fatal.
-   * Security-sensitive callers use strict state reads so unavailable durable
-   * state cannot be mistaken for an agent with no active goals.
+   * Resolve a name without allowing cached state into strict recovery. The strict flag changes
+   * only state hydration and recovery, never which definition is served.
    */
   private async readWithStatePolicy(name: string, strictStateErrors: boolean): Promise<Agent | null> {
+    if (!strictStateErrors) return this.read(name);
+    const resolved = await this.resolveAgentDefinition(name, reference => this.loadElementDefinition(reference));
+    if (!resolved) return null;
+    this.noteFlexibleMatch(name, resolved);
+    return this.createRecoveryAgent(resolved.definition, name, resolved.flexible, resolved.storagePath);
+  }
+
+  /**
+   * One resolution for every agent read, lock and execution, one rule per backend. File: the
+   * shared resolver rule (path-shaped refusal, certification, then the slug and raw filenames
+   * accepted only by the shared selection rule). Database: the in-transaction identity read on
+   * the shared selector, so a competing row another process inserted is seen on every read; its
+   * ambiguity is indeterminate, naming the competing rows. A definition that vanished before it
+   * loaded is absent. `load` is the one definition read of the call: cache-publishing for
+   * ordinary reads, fresh for recovery.
+   */
+  private async resolveAgentDefinition(name: string, load: (reference: string) => Promise<Agent>): Promise<ResolvedAgentDefinition | undefined> {
+    if (isWritableStorageLayer(this.storageLayer)) {
+      // The shared caller-text classifier runs first, as for every name lookup; the database then
+      // resolves the identity by the shared name rule over its callerNames, in its transaction.
+      await this.classifyCallerText(name);
+      return this.resolveDatabaseAgentDefinition(this.storageLayer, name, load);
+    }
+    const resolved = await this.resolveDefinition(name, load);
+    if (!resolved) return undefined;
+    return { storagePath: resolved.reference, flexible: resolved.reference !== this.getFilename(name), definition: resolved.definition };
+  }
+
+  /**
+   * Database agents resolve their identity inside a transaction on every read, so an edit or
+   * rename by another process is seen on the next read. This backend branch stays until
+   * storage-revision observations give every type the same freshness.
+   */
+  private async resolveDatabaseAgentDefinition(storage: IWritableStorageLayer, name: string,
+    load: (reference: string) => Promise<Agent>): Promise<ResolvedAgentDefinition | undefined> {
+    let identity: DatabaseStorageIdentity | undefined;
     try {
-      const sanitizedName = sanitizeInput(name, 100);
-      const filename = this.getFilename(sanitizedName);
-      return await this.loadAgentFile(filename, true, strictStateErrors, !strictStateErrors);
+      identity = await storage.resolveContentIdentity(ElementType.AGENT, name);
+    } catch (cause) {
+      throw identityResolutionFailure(cause, name);
+    }
+    if (!identity) return undefined;
+    let definition: Agent;
+    try {
+      definition = await load(identity.id);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        // Fallback: flexible matching via list scan (#607)
-        return this.readFlexibly(name, strictStateErrors);
-      }
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     }
+    return { storagePath: identity.id, flexible: false, definition };
   }
 
-  /**
-   * Fallback for read() when direct file lookup fails.
-   * Searches loaded agents by metadata name using case-insensitive and slug matching.
-   * Logs a warning when a match is found (indicates filename/name mismatch needing cleanup).
-   *
-   * @example
-   * // File on disk: "legacy-poster-agent.md"
-   * // Metadata name: "legacy-poster"
-   * // Direct lookup for "legacy-poster.md" fails (ENOENT)
-   * // Flexible fallback matches via metadata name:
-   * const agent = await read("legacy-poster"); // resolves via fallback
-   */
-  private async readFlexibly(name: string, strictStateErrors = false): Promise<Agent | null> {
-    try {
-      const { candidates, loadFailures } = await this.listForFlexibleRead(strictStateErrors);
-
-      const searchLower = name.toLowerCase();
-      const searchSlug = this.normalizeFilename(name);
-
-      // Pass 1: exact case-insensitive match on metadata name
-      let match = candidates.find(
-        ({ agent }) => agent.metadata.name.toLowerCase() === searchLower
-      );
-
-      // Pass 2: slug match (handles dashes, underscores, casing differences)
-      if (!match) {
-        match = candidates.find(({ agent }) => {
-          const slug = this.normalizeFilename(agent.metadata.name);
-          return slug === searchSlug || slug === searchLower;
-        });
-      }
-
-      if (match) {
-        // Strict recovery verifies the caller-requested identity. Ordinary legacy
-        // reads preserve the state identity associated with the matched file.
-        const stateIdentity = strictStateErrors ? name : this.stripExtension(match.filePath);
-        const requestedStateFound = await this.hydrateAgentState(
-          match.agent,
-          stateIdentity,
-          strictStateErrors,
-        );
-        if (strictStateErrors && !requestedStateFound) {
-          throw new Error(
-            `Cannot verify durable state for flexibly matched agent "${name}" under its requested identity`
-          );
-        }
-        logger.warn(
-          `Agent "${name}" resolved via flexible matching to file with metadata name "${match.agent.metadata.name}". ` +
-          `Consider renaming the file to match the expected convention (#607).`
-        );
-        return match.agent;
-      }
-
-      if (loadFailures.length > 0) {
-        throw loadFailures[0];
-      }
-
-      return null;
-    } catch (lookupError) {
-      logger.debug(`Flexible agent lookup failed for "${name}": ${lookupError}`);
-      throw lookupError;
-    }
-  }
-
-  /**
-   * Enumerate fallback candidates without creating missing storage. Strict
-   * recovery propagates listing failures; ordinary reads retain the portfolio
-   * API's empty-directory and unavailable-directory compatibility behavior.
-   */
-  private async listForFlexibleRead(strictStateErrors: boolean): Promise<FlexibleReadCandidates> {
-    const files = strictStateErrors
-      ? await this.portfolioManager.listElements(ElementType.AGENT, { throwOnFilesystemError: true })
-      : await this.portfolioManager.listElements(ElementType.AGENT);
-    // Load definitions without candidate-filename state. Once a match is known,
-    // readFlexibly() hydrates it using the requested logical identity.
-    const results = await Promise.allSettled(
-      files.map(file => this.loadAgentFile(file, false, false, false))
+  /** A definition served from a filename other than the name's own is worth a cleanup hint (#607). */
+  private noteFlexibleMatch(name: string, resolved: ResolvedAgentDefinition): void {
+    if (!resolved.flexible) return;
+    logger.warn(
+      `Agent "${name}" resolved via flexible matching to file with metadata name "${resolved.definition.metadata.name}". ` +
+      `Consider renaming the file to match the expected convention (#607).`
     );
-    const candidates: FlexibleReadCandidates = {
-      candidates: [],
-      loadFailures: []
-    };
-
-    for (const [index, result] of results.entries()) {
-      if (result.status === 'fulfilled') {
-        candidates.candidates.push({ agent: result.value, filePath: files[index] });
-      } else {
-        candidates.loadFailures.push(result.reason);
-      }
-    }
-
-    return candidates;
-  }
-
-  /**
-   * Update metadata/content for an existing agent.
-   */
-  async update(
-    name: string,
-    updates: Partial<AgentMetadata>,
-    content?: string
-  ): Promise<boolean> {
-    const sanitizedName = sanitizeInput(name, 100);
-    const agent = await this.read(sanitizedName);
-    if (!agent) {
-      logger.warn(`Agent not found for update: ${name}`);
-      return false;
-    }
-
-    // Use specialized validator for edit validation
-    const validationResult = await this.validator.validateEdit(agent, {
-      ...updates,
-      content
-    });
-
-    if (!validationResult.isValid) {
-      logger.error(`Agent update validation failed: ${validationResult.errors.join(', ')}`);
-      return false;
-    }
-
-    // Log warnings if any
-    if (validationResult.warnings && validationResult.warnings.length > 0) {
-      logger.warn(`Agent update warnings: ${validationResult.warnings.join(', ')}`);
-    }
-
-    if (updates.description !== undefined) {
-      agent.metadata.description = sanitizeInput(
-        UnicodeValidator.normalize(updates.description).normalizedContent,
-        500
-      );
-    }
-
-    if (updates.specializations !== undefined) {
-      agent.extensions = {
-        ...agent.extensions,
-        specializations: updates.specializations.map(item => sanitizeInput(item, 50))
-      };
-    }
-
-    if (updates.decisionFramework !== undefined) {
-      agent.extensions = {
-        ...agent.extensions,
-        decisionFramework: updates.decisionFramework
-      };
-    }
-
-    if (updates.riskTolerance !== undefined) {
-      agent.extensions = {
-        ...agent.extensions,
-        riskTolerance: updates.riskTolerance
-      };
-    }
-
-    if (updates.learningEnabled !== undefined) {
-      agent.extensions = {
-        ...agent.extensions,
-        learningEnabled: updates.learningEnabled
-      };
-    }
-
-    if (updates.maxConcurrentGoals !== undefined) {
-      agent.metadata.maxConcurrentGoals = updates.maxConcurrentGoals;
-    }
-
-    agent.metadata.modified = new Date().toISOString();
-
-    if (content !== undefined) {
-      // Use ContentValidator for multi-line content to preserve formatting (newlines, tabs)
-      // while still detecting prompt injection attacks
-      const contentValidation = ContentValidator.validateAndSanitize(content, { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'agent' });
-      agent.extensions = {
-        ...agent.extensions,
-        instructions: contentValidation.sanitizedContent || ''
-      };
-    }
-
-    await this.save(agent, this.getFilename(sanitizedName));
-    logger.info(`Agent updated: ${sanitizedName}`);
-    return true;
   }
 
   /**
@@ -660,7 +681,7 @@ export class AgentManager extends BaseElementManager<Agent> {
   /**
    * Import an agent from serialized content.
    */
-  async importElement(data: string, format: 'json' | 'yaml' | 'markdown' = 'markdown'): Promise<Agent> {
+  importElement(data: string, format: 'json' | 'yaml' | 'markdown' = 'markdown'): Promise<Agent> {
     if (format === 'json') {
       const parsed = this.serializationService.parseJson(data, {
         source: 'AgentManager.importElement'
@@ -673,7 +694,10 @@ export class AgentManager extends BaseElementManager<Agent> {
         ...agent.extensions,
         instructions: parsed.instructions || ''
       };
-      return agent;
+      agent.instructions = parsed.instructions ?? agent.instructions;
+      agent.importDefinitionExtensions(parsed.extensions);
+      agent.content = parsed.content ?? agent.content;
+      return Promise.resolve(agent);
     }
 
     // Use SerializationService for frontmatter parsing
@@ -684,11 +708,17 @@ export class AgentManager extends BaseElementManager<Agent> {
     });
 
     const agent = new Agent(result.data as AgentMetadata, this.metadataService);
+    const metadataInstructions = typeof result.data.instructions === 'string'
+      ? result.data.instructions
+      : undefined;
+    agent.instructions = metadataInstructions ?? result.content.trim();
+    agent.content = metadataInstructions !== undefined ? result.content.trim() : '';
     agent.extensions = {
       ...agent.extensions,
-      instructions: result.content.trim()
+      instructions: agent.instructions
     };
-    return agent;
+    agent.importDefinitionExtensions(result.data.extensions);
+    return Promise.resolve(agent);
   }
 
   /**
@@ -696,97 +726,109 @@ export class AgentManager extends BaseElementManager<Agent> {
    */
   async exportElement(agent: Agent, format: 'json' | 'yaml' | 'markdown' = 'markdown'): Promise<string> {
     if (format === 'json') {
-      return agent.serializeToJSON();
+      return JSON.stringify(agent.definitionExportData(JSON.parse(agent.serializeToJSON())), null, 2);
     }
 
     return this.serializeElement(agent);
   }
 
   /**
-   * Load an agent file, enforcing size and format checks.
+   * Agent-specific content parser.
+   *
+   * Uses SerializationService.parseFrontmatter (strict) rather than the base
+   * class's SecureYamlParser.safeMatter (lenient). Agents require the file to
+   * contain a YAML object at the frontmatter position; SerializationService
+   * throws "YAML must contain an object" when the content is malformed — a
+   * diagnostic we want to preserve for operators and callers.
    */
-  override async load(filePath: string): Promise<Agent> {
-    return this.loadAgentFile(filePath, true, false);
+  protected override definitionSourceFrame(content: string): DefinitionSourceFrame {
+    return { metadata: hasFrontmatterFraming(content) ? matchFrontmatterFrame(content)?.frontmatter ?? '' : content,
+      maxSourceLength: MAX_FILE_SIZE, maxMetadataLength: MAX_YAML_SIZE };
   }
 
-  private async loadAgentFile(
+  protected override parseContent(content: string): { data: Record<string, unknown>; content: string } {
+    if (content.length > MAX_FILE_SIZE) {
+      throw new Error(`Agent file exceeds maximum size of ${MAX_FILE_SIZE} bytes`);
+    }
+    const result = this.serializationService.parseFrontmatter(content, {
+      maxYamlSize: MAX_YAML_SIZE,
+      validateContent: false,
+      source: 'AgentManager.parseContent',
+    });
+    return {
+      data: result.data as Record<string, unknown>,
+      content: result.content.trim(),
+    };
+  }
+
+  /**
+   * Post-load hook: hydrate runtime state from the .state.yaml sidecar
+   * (DB-mode state persistence lands in a later Phase 4 step). Size is
+   * enforced in parseContent, which runs before this hook.
+   */
+  protected override async afterLoad(
+    agent: Agent,
     filePath: string,
-    hydrateState: boolean,
-    strictStateErrors: boolean,
-    cacheLoadedElement = true,
-  ): Promise<Agent> {
-    const sanitizedInput = sanitizeInput(filePath, 255);
-    const relativePath = sanitizedInput.endsWith(AGENT_FILE_EXTENSION)
-      ? sanitizedInput
-      : this.getFilename(sanitizeInput(sanitizedInput, 100));
-
-    try {
-      validatePath(relativePath, this.elementDir);
-    } catch (error) {
-      logger.error(`Invalid agent path: ${error}`);
-      throw new Error(`Invalid agent path: ${error instanceof Error ? error.message : 'Invalid path'}`);
+  ): Promise<void> {
+    const definitionPath = filePath || this.getElementFilename(agent.metadata.name);
+    this.bindAgentStorageIdentity(agent, definitionPath);
+    if (isWritableStorageLayer(this.storageLayer)) {
+      await this.warnOnceForDbModeOrphanedStateFiles();
+    } else {
+      await this.hydrateAgentState(agent, this.stripExtension(definitionPath));
     }
 
-    const fullPath = this.resolveAbsolutePath(relativePath);
-
-    try {
-      const content = await this.fileOperations.readFile(fullPath, { encoding: 'utf-8' });
-
-      if (content.length > MAX_FILE_SIZE) {
-        throw new Error(`Agent file exceeds maximum size of ${MAX_FILE_SIZE} bytes`);
+    SecurityMonitor.logSecurityEvent({
+      type: 'ELEMENT_LOADED',
+      severity: 'LOW',
+      source: `${this.constructor.name}.afterLoad`,
+      details: `${this.getElementLabelCapitalized()} loaded: ${agent.metadata.name} v${agent.metadata.version || 'unknown'}`,
+      additionalData: {
+        agentId: agent.id,
+        agentName: agent.metadata.name,
+        version: agent.metadata.version,
+        author: agent.metadata.author,
       }
+    });
+  }
 
-      const parsed = this.parseAgentFile(content);
-      const metadata = await this.parseMetadata(parsed.metadata);
-      const agent = this.createElement(metadata, parsed.content);
-
-      if (hydrateState) {
-        await this.hydrateAgentState(
-          agent,
-          this.stripExtension(relativePath),
-          strictStateErrors,
-        );
-      }
-      if (cacheLoadedElement) {
-        this.cacheElement(agent, relativePath);
-      }
-
-      SecurityMonitor.logSecurityEvent({
-        type: 'ELEMENT_LOADED',
-        severity: 'LOW',
-        source: `${this.constructor.name}.load`,
-        details: `${this.getElementLabelCapitalized()} loaded: ${agent.metadata.name} v${agent.metadata.version || 'unknown'}`,
-        additionalData: {
-          agentId: agent.id,
-          agentName: agent.metadata.name,
-          version: agent.metadata.version,
-          author: agent.metadata.author,
-        }
-      });
-
-      return agent;
-    } catch (error) {
-      logger.error(`Failed to load agent from ${fullPath}:`, error);
-      throw error;
-    }
+  protected override afterSave(agent: Agent, filePath: string): Promise<void> {
+    this.bindAgentStorageIdentity(agent, filePath);
+    return Promise.resolve();
   }
 
   /**
    * Override BaseElementManager.save to persist state when required.
    */
-  override async save(agent: Agent, filePath: string): Promise<void> {
-    const sanitizedPath = filePath.endsWith(AGENT_FILE_EXTENSION)
-      ? sanitizeInput(filePath, 255)
-      : this.getFilename(sanitizeInput(filePath, 100));
+  override async save(agent: Agent, filePath: string, options?: ElementSaveOptions): Promise<void> {
+    await this.withAgentSave(agent, filePath, savePath => super.save(agent, savePath, options));
+  }
 
-    await this.ensureStateDirectory();
-    await super.save(agent, sanitizedPath);
+  protected override saveDefinitionSource(agent: Agent, filePath: string, content: string, options?: ElementSaveOptions): Promise<string> {
+    return this.withAgentSave(agent, filePath, savePath => super.saveDefinitionSource(agent, savePath, content, options));
+  }
 
+  private async withAgentSave<R>(agent: Agent, filePath: string, publish: (savePath: string) => Promise<R>): Promise<R> {
+    // In DB mode, filePath is a UUID — pass it through unchanged. Appending
+    // `.md` would break storage-layer lookups which index by UUID, not path.
+    // In file mode, normalize to a `<name>.md` filename for on-disk storage.
+    const isDb = isWritableStorageLayer(this.storageLayer);
+    const savePath = isDb ? filePath : this.normalizeAgentFilePath(filePath);
+
+    const result = await publish(savePath);
+
+    // State persistence uses the agent's logical name (not path/UUID) so that
+    // .state.yaml sidecar files stay stable across file/DB mode.
     if (agent.needsStatePersistence()) {
-      const newVersion = await this.saveAgentState(this.stripExtension(sanitizedPath), agent.getState());
+      const stateName = isDb
+        ? agent.metadata.name
+        : this.stripExtension(savePath);
+      const newVersion = await this.saveAgentState(agent, stateName, agent.getState());
       agent[COMMIT_PERSISTED_VERSION](newVersion);  // Sync agent's internal version (Issue #123 fix)
       agent.markStatePersisted();
+      this.hydratedAgents.add(agent);
     }
+    return result;
   }
 
   /**
@@ -810,9 +852,10 @@ export class AgentManager extends BaseElementManager<Agent> {
       return false;
     }
 
-    const newVersion = await this.saveAgentState(name, agent.getState());
+    const newVersion = await this.saveAgentState(agent, name, agent.getState());
     agent[COMMIT_PERSISTED_VERSION](newVersion);
     agent.markStatePersisted();
+    this.hydratedAgents.add(agent);
     return true;
   }
 
@@ -822,44 +865,70 @@ export class AgentManager extends BaseElementManager<Agent> {
    * FIX: Uses normalizeFilename() to ensure state file deletion matches
    * the normalized filename used for state file creation/loading.
    */
-  override async delete(filePath: string): Promise<void> {
-    const sanitizedPath = filePath.endsWith(AGENT_FILE_EXTENSION)
-      ? sanitizeInput(filePath, 255)
-      : this.getFilename(sanitizeInput(filePath, 100));
-    const name = this.stripExtension(sanitizedPath);
-    await super.delete(sanitizedPath);
-
-    // FIX: Normalize name for consistent state file deletion
-    const normalizedName = this.normalizeFilename(name);
-    const statePath = path.join(this.stateDir, `${normalizedName}${STATE_FILE_EXTENSION}`);
+  override async delete(filePath: string, onCommitted?: () => void): Promise<void> {
+    let target: ElementDeletionTarget<Agent>;
     try {
-      // Back up the state file before deleting it
-      if (this.backupService) {
-        const result = await this.backupService.backupBeforeDelete(statePath, ElementType.AGENT);
-        if (!result.movedOriginal) {
-          await this.fileOperations.deleteFile(statePath, ElementType.AGENT, {
-            source: 'AgentManager.delete (state file)'
-          });
-        }
-      } else {
-        await this.fileOperations.deleteFile(statePath, ElementType.AGENT, {
-          source: 'AgentManager.delete (state file)'
-        });
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error;
-      }
+      target = await this.resolveDeletionTarget(filePath);
+    } catch (cause) {
+      if (cause instanceof ElementMissingError) return;
+      throw cause;
     }
-    // FIX: Use normalized name as cache key for consistent cache cleanup
-    this.stateCache.delete(normalizedName);
+    await this.deleteResolved(target, onCommitted);
   }
 
-  override async exists(filePath: string): Promise<boolean> {
-    const sanitizedPath = filePath.endsWith(AGENT_FILE_EXTENSION)
-      ? sanitizeInput(filePath, 255)
-      : this.getFilename(sanitizeInput(filePath, 100));
-    return super.exists(sanitizedPath);
+  override async resolveDeletionTarget(identifier: string): Promise<ElementDeletionTarget<Agent>> {
+    try {
+      const target = await super.resolveDeletionTarget(identifier);
+      if (target.kind === 'element') this.bindAgentStorageIdentity(target.element, target.storageIdentity);
+      return target;
+    } catch (cause) {
+      if (!(cause instanceof ElementMissingError) ||
+        !this.storageLayer.isExactStorageReference(identifier, this.getFileExtension())) throw cause;
+      const { relativePath } = await this.normalizeAndValidatePath(identifier);
+      const state = await this.stateStore.load({ name: this.stripExtension(relativePath), agentElementId: relativePath }, { strict: true });
+      if (!state) throw cause;
+      return { kind: 'repair', repair: 'orphaned-state', storageIdentity: relativePath,
+        reason: 'The definition is absent but its filename-derived agent state remains' };
+    }
+  }
+
+  override async deleteResolved(target: ElementDeletionTarget<Agent>, onCommitted?: () => void): Promise<DeletionReport> {
+    const sanitizedPath = target.storageIdentity;
+    if (isWritableStorageLayer(this.storageLayer)) {
+      // The shared DB persister refreshes and resolves the authoritative row
+      // identity before validation/deletion. agent_states has an ON DELETE
+      // CASCADE foreign key, so a second state deletion here would create a
+      // dangerous partial-success path if definition deletion affected no row.
+      return super.deleteResolved(target, onCommitted);
+    }
+
+    const name = this.stripExtension(sanitizedPath);
+    const stateKey = target.kind === 'element'
+      ? await this.getAgentStateKey(target.element, name)
+      : { name, agentElementId: sanitizedPath };
+    const orphaned = target.kind === 'repair' && target.repair === 'orphaned-state';
+    const report = orphaned ? { storageIdentity: sanitizedPath, notices: [] as string[] }
+      : await super.deleteResolved(target, onCommitted);
+    await this.stateStore.delete(stateKey);
+    if (orphaned) {
+      try {
+        onCommitted?.();
+      } catch (error) {
+        logger.warn('Post-delete commit observer failed', { type: this.elementType, name: sanitizedPath, error });
+      }
+      SecurityMonitor.logSecurityEvent({ type: 'ELEMENT_DELETED', severity: 'MEDIUM',
+        source: 'AgentManager.deleteResolved', details: `Removed orphaned agent state: ${name}` });
+    }
+    if (target.kind === 'repair') {
+      report.notices.push(`Removed agent state under filename-derived key '${name}'. State under a different metadata-derived key was not touched.`);
+      if (orphaned) report.notices.unshift('The definition was absent; removed its orphaned agent state.');
+    }
+    return report;
+  }
+
+  /** A reference is used as given (the base refuses what the sanitiser would change); a name gets its filename. */
+  private normalizeAgentFilePath(filePath: string): string {
+    return filePath.endsWith(AGENT_FILE_EXTENSION) ? filePath : this.getFilename(filePath);
   }
 
   override validatePath(targetPath: string): boolean {
@@ -876,25 +945,20 @@ export class AgentManager extends BaseElementManager<Agent> {
     return AGENT_FILE_EXTENSION;
   }
 
-  /**
-   * Override list to apply active status based on activeAgentNames set
-   */
-  override async list(): Promise<Agent[]> {
-    const agents = await super.list();
-
-    // Apply active status by display name or, when available, stable filename.
-    for (const agent of agents) {
-      const filename = this.getStableFilename(agent);
+  /** Apply per-session active status using durable storage identity. */
+  protected override async decorateListed(agents: Agent[]): Promise<void> {
+    await visitSequentially(agents[Symbol.iterator](), async (agent) => {
+      const identity = this.getActivationIdentity(agent);
+      const shouldBeActive =
+        (identity && this.getActivationSet().has(identity.value)) ||
+        this.getActivationSet().has(agent.metadata.name);
       if (
-        (filename && this.activeAgentsByFilename.has(filename)) ||
-        this.activeAgentNames.has(agent.metadata.name)
+        shouldBeActive &&
+        (typeof agent.getStatus !== 'function' || agent.getStatus() !== ElementStatus.ACTIVE)
       ) {
-        // Activate the agent to set status to ACTIVE
         await agent.activate();
       }
-    }
-
-    return agents;
+    });
   }
 
   /**
@@ -905,43 +969,45 @@ export class AgentManager extends BaseElementManager<Agent> {
    * Issue #24 (LOW PRIORITY): Cleanup trigger for memory leak prevention
    */
   async activateAgent(identifier: string): Promise<AgentActivationResult> {
-    // PERFORMANCE FIX: Use findByName() instead of list()
     const agent = await this.findByName(identifier);
     return this.activateResolvedAgent(agent, identifier);
   }
 
-  /**
-   * Activate an agent through its authoritative storage filename.
-   * Used for persisted activation restore when metadata.name may have changed.
-   */
-  async activateAgentByFilename(filename: string): Promise<AgentActivationResult> {
-    const agent = await this.findByFilename(filename);
-    return this.activateResolvedAgent(agent, filename);
+  /** Restore or address an agent through its backend-owned durable key. */
+  async activateAgentByStorageIdentity(
+    identity: PersistedActivationIdentity,
+    legacyName?: string,
+  ): Promise<AgentActivationResult> {
+    await this.scanAndEvict({ freshAfterInFlight: true });
+    const expectedKind = isWritableStorageLayer(this.storageLayer) ? 'database' : 'file';
+    const agent = identity.kind === expectedKind
+      ? await this.findByStorageIdentity(identity.value)
+      : undefined;
+    if (agent) return this.activateResolvedAgent(agent, legacyName ?? agent.metadata.name);
+    if (legacyName) return this.activateAgent(legacyName);
+    return this.activateResolvedAgent(undefined, identity.value);
   }
 
-  private async activateResolvedAgent(agent: Agent | undefined, identifier: string): Promise<AgentActivationResult> {
+  private async activateResolvedAgent(
+    agent: Agent | undefined,
+    activationName: string,
+    assertCurrent?: () => void,
+    onPublished?: (publication: ActivationPublication) => void,
+  ): Promise<AgentActivationResult> {
     if (!agent) {
       return {
         success: false,
         // CONSISTENCY FIX: Use standardized error message format
-        message: ElementMessages.notFound(ElementType.AGENT, identifier)
+        message: ElementMessages.notFound(ElementType.AGENT, activationName)
       };
     }
 
-    // MEMORY LEAK FIX: Check if cleanup is needed before adding
-    this.checkAndCleanupActiveSet();
-
-    // Prefer stable storage identity so external display-name edits cannot
-    // collapse or orphan active agents.
-    const filename = this.getStableFilename(agent);
-    if (filename) {
-      this.activeAgentsByFilename.set(filename, agent.metadata.name);
-    } else {
-      this.activeAgentNames.add(agent.metadata.name);
-    }
-
-    // Update agent status in memory
-    await agent.activate();
+    let identity: PersistedActivationIdentity | undefined;
+    await this.activateResolved(agent, {assertCurrent, onPublished}, () => this.checkAndCleanupActiveSet(), () => {
+      identity = this.getActivationIdentity(agent);
+      if (identity) this.getActivationNameMap().set(identity.value, agent.metadata.name);
+      agent.recordSession();
+    });
 
     SecurityMonitor.logSecurityEvent({
       type: 'AGENT_ACTIVATED',
@@ -964,17 +1030,122 @@ export class AgentManager extends BaseElementManager<Agent> {
       success: true,
       // CONSISTENCY FIX: Use standardized success message format
       message: ElementMessages.activated(ElementType.AGENT, agent.metadata.name),
-      agent
+      agent,
+      ...(identity ? { identity } : {}),
     };
   }
 
-  /**
-   * Resolve the stable storage identity used to persist an agent activation.
-   * The filename remains unchanged when metadata.name is edited externally.
-   */
-  async getStableActivationFilename(identifier: string): Promise<string | undefined> {
-    const agent = await this.findByName(identifier);
-    return agent ? this.getStableFilename(agent) : undefined;
+  /** Return the durable key attached by the cache/storage pipeline. */
+  getActivationIdentity(agent: Agent): PersistedActivationIdentity | undefined {
+    const storagePath = (agent as Agent & { filePath?: unknown }).filePath;
+    if (typeof storagePath !== 'string' || storagePath.trim() === '') return undefined;
+    return {
+      kind: isWritableStorageLayer(this.storageLayer) ? 'database' : 'file',
+      value: storagePath,
+    };
+  }
+
+  /** Resolve a caller-facing name to the backend-owned identity used for locks: the same certification every read uses. */
+  async resolveExecutionIdentity(name: string): Promise<PersistedActivationIdentity> {
+    const resolved = await this.resolveAgentDefinition(name, reference => this.loadElementDefinition(reference));
+    if (!resolved) throw new ElementNotFoundError('Agent', name);
+    return { kind: isWritableStorageLayer(this.storageLayer) ? 'database' : 'file', value: resolved.storagePath };
+  }
+
+  private async resolveCurrentExecutionIdentity(
+    name: string,
+    expectedIdentity: PersistedActivationIdentity,
+  ): Promise<void> {
+    let currentIdentity: PersistedActivationIdentity;
+    try {
+      currentIdentity = await this.resolveExecutionIdentity(name);
+    } catch (error) {
+      throw this.createStaleExecutionIdentityError(name, expectedIdentity, error);
+    }
+    this.assertExecutionIdentityMatches(name, currentIdentity, expectedIdentity);
+  }
+
+  private assertExecutionIdentityMatches(
+    name: string,
+    actualIdentity: PersistedActivationIdentity,
+    expectedIdentity: PersistedActivationIdentity,
+  ): void {
+    if (this.executionIdentityKey(actualIdentity) !== this.executionIdentityKey(expectedIdentity)) {
+      throw this.createStaleExecutionIdentityError(name, expectedIdentity);
+    }
+  }
+
+  private getAttachedAgentStorageIdentity(agent: Agent): string | undefined {
+    return this.agentStorageIdentities.get(agent)
+      ?? (typeof (agent as Agent & { filePath?: unknown }).filePath === 'string'
+        ? (agent as Agent & { filePath: string }).filePath
+        : undefined);
+  }
+
+  private async reloadAgentForExecutionIdentity(
+    agent: Agent,
+    name: string,
+    identity: PersistedActivationIdentity,
+    strictStateErrors: boolean,
+  ): Promise<Agent> {
+    const attachedIdentity = this.getAttachedAgentStorageIdentity(agent);
+    if (attachedIdentity === undefined || attachedIdentity === identity.value) return agent;
+
+    if (strictStateErrors) {
+      const definition = await this.loadElementDefinition(identity.value);
+      return this.createRecoveryAgent(definition, name, false, identity.value);
+    }
+
+    const identityAgent = await this.findByStorageIdentity(identity.value);
+    if (!identityAgent) throw new ElementNotFoundError('Agent', name);
+    this.bindAgentStorageIdentity(identityAgent, identity.value);
+    await this.ensureStateHydrated(identityAgent);
+    return identityAgent;
+  }
+
+  private async readAgentForExecutionIdentity(
+    name: string,
+    identity: PersistedActivationIdentity,
+    strictStateErrors: boolean,
+  ): Promise<Agent> {
+    await this.resolveCurrentExecutionIdentity(name, identity);
+
+    const backendKind = isWritableStorageLayer(this.storageLayer) ? 'database' : 'file';
+    if (identity.kind !== backendKind) {
+      throw this.createStaleExecutionIdentityError(name, identity);
+    }
+
+    try {
+      let agent = await this.readWithStatePolicy(name, strictStateErrors);
+      if (!agent) throw new ElementNotFoundError('Agent', name);
+
+      agent = await this.reloadAgentForExecutionIdentity(
+        agent,
+        name,
+        identity,
+        strictStateErrors,
+      );
+
+      const finalIdentity = await this.resolveExecutionIdentity(name);
+      this.assertExecutionIdentityMatches(name, finalIdentity, identity);
+      return agent;
+    } catch (error) {
+      if ((error as { code?: unknown }).code === 'ESTALE') throw error;
+      throw this.createStaleExecutionIdentityError(name, identity, error);
+    }
+  }
+
+  private createStaleExecutionIdentityError(
+    name: string,
+    identity: PersistedActivationIdentity,
+    cause?: unknown,
+  ) {
+    return ErrorHandler.createError(
+      `Agent '${name}' changed identity during execution; expected ${this.executionIdentityKey(identity)}`,
+      ErrorCategory.USER_ERROR,
+      'ESTALE',
+      cause,
+    );
   }
 
   /**
@@ -983,120 +1154,98 @@ export class AgentManager extends BaseElementManager<Agent> {
    * Issue #24 (LOW PRIORITY): Performance optimization using findByName()
    * Issue #24 (LOW PRIORITY): Consistent error messages using ElementMessages
    */
-  async deactivateAgent(identifier: string): Promise<{ success: boolean; message: string; filename?: string }> {
-    // Deactivation is a security-sensitive lifecycle change. Refresh first,
-    // then fall back to stable active filenames when external metadata edits
-    // have made the current display name diverge from its storage path.
+  async deactivateAgent(identifier: string): Promise<AgentActivationResult> {
     await this.scanAndEvict({ freshAfterInFlight: true });
-    let agent: Agent | undefined;
     const normalizedIdentifier = identifier.toLowerCase();
-    for (const [filename, activationName] of this.activeAgentsByFilename) {
-      const candidate = await this.findByFilename(filename);
+    let agent: Agent | undefined;
+    let activeKey: string | undefined;
+
+    for (const key of this.getActivationSet()) {
+      const alias = this.getActivationNameMap().get(key);
+      const candidate = alias === undefined
+        ? await this.findByName(key)
+        : await this.findByStorageIdentity(key);
       if (
-        filename.toLowerCase() === normalizedIdentifier ||
-        activationName.toLowerCase() === normalizedIdentifier ||
+        key.toLowerCase() === normalizedIdentifier ||
+        alias?.toLowerCase() === normalizedIdentifier ||
         candidate?.metadata.name.toLowerCase() === normalizedIdentifier
       ) {
         agent = candidate;
+        activeKey = key;
         if (agent) break;
       }
     }
     agent ??= await this.findByName(identifier);
 
-    if (!agent) {
-      return {
-        success: false,
-        // CONSISTENCY FIX: Use standardized error message format
-        message: ElementMessages.notFound(ElementType.AGENT, identifier)
-      };
-    }
+    if (!agent) return this.deactivateMissingAgent(identifier);
 
-    const filename = this.getStableFilename(agent);
-
-    // Remove the current display name and any pre-rename key that points at
-    // the same stable file, so explicit deactivation cannot be undone by a
-    // later policy refresh.
-    this.removeActiveAgentIdentity(agent, identifier);
-
-    // Update agent status in memory
-    await agent.deactivate();
-
-    SecurityMonitor.logSecurityEvent({
-      type: 'AGENT_DEACTIVATED',
-      severity: 'LOW',
-      source: 'AgentManager.deactivateAgent',
-      details: `Agent deactivated: ${agent.metadata.name} v${agent.metadata.version || 'unknown'}`,
-      additionalData: {
-        agentId: agent.id,
-        agentName: agent.metadata.name,
-        version: agent.metadata.version,
-        author: agent.metadata.author,
-      }
-    });
-
-    logger.info(`Agent deactivated: ${agent.metadata.name}`);
+    const identity = this.getActivationIdentity(agent);
+    const key = activeKey ?? identity?.value ?? agent.metadata.name;
+    await this.releaseThenFinish(key, agent);
 
     return {
       success: true,
       // CONSISTENCY FIX: Use standardized success message format
       message: ElementMessages.deactivated(ElementType.AGENT, agent.metadata.name),
-      ...(filename ? { filename } : {}),
+      agent,
+      ...(identity ? { identity } : {}),
+    };
+  }
+
+  protected override afterElementDeactivated(key: string, agent?: Agent): void {
+    SecurityMonitor.logSecurityEvent({
+      type: 'AGENT_DEACTIVATED', severity: 'LOW', source: 'AgentManager.deactivateAgent',
+      details: agent ? `Agent deactivated: ${agent.metadata.name} v${agent.metadata.version || 'unknown'}` : `Agent reference deactivated: ${key}`,
+      additionalData: agent ? {agentId: agent.id, agentName: agent.metadata.name, version: agent.metadata.version, author: agent.metadata.author} : {reference: key}
+    });
+    logger.info(`Agent deactivated: ${agent?.metadata.name ?? key}`);
+  }
+
+  protected override beforeActivationRelease(key: string) {
+    const names = this.getActivationNameMap();
+    const identity: PersistedActivationIdentity | undefined = names.has(key)
+      ? { kind: isWritableStorageLayer(this.storageLayer) ? 'database' : 'file', value: key }
+      : undefined;
+    return {identity, name: names.get(key), details: names};
+  }
+
+  protected override afterActivationReleased(key: string, result: ReturnType<BaseElementManager<Agent>['releaseActivationReference']>,
+    context: ReturnType<AgentManager['beforeActivationRelease']>): ReturnType<BaseElementManager<Agent>['releaseActivationReference']> {
+    if (result.released) context.details.delete(key);
+    return {...result, identity: context.identity};
+  }
+
+  private async deactivateMissingAgent(identifier: string): Promise<AgentActivationResult> {
+    const release = await this.releaseThenFinish(identifier);
+    if (release.success) {
+      return { success: true, message: ElementMessages.deactivated(ElementType.AGENT, identifier), identity: release.identity };
+    }
+    return {
+      success: false,
+      // CONSISTENCY FIX: Use standardized error message format
+      message: ElementMessages.notFound(ElementType.AGENT, identifier)
     };
   }
 
   /**
    * Get all active agents
    */
-  async getActiveAgents(options: { freshAfterInFlight?: boolean } = {}): Promise<Agent[]> {
-    await this.scanAndEvict(options);
-    const agents: Agent[] = [];
-    // Stable filenames remain distinct even if externally edited metadata
-    // names collide, so every active agent continues contributing policy.
-    for (const filename of Array.from(this.activeAgentsByFilename.keys())) {
-      const agent = await this.findByFilename(filename);
-      if (agent) {
-        // scanAndEvict() can discard an externally modified active agent. Its
-        // replacement starts inactive, so restore the lifecycle state once.
-        // Avoid reactivating unchanged instances: Agent.activate() advances
-        // session tracking and must not run on every policy/status poll.
-        if (agent.getStatus() !== ElementStatus.ACTIVE) {
-          await agent.activate();
-        }
-        agents.push(agent);
-      }
-    }
-
-    // Compatibility fallback for synthetic or legacy instances that did not
-    // have filename metadata when activated.
-    for (const name of Array.from(this.activeAgentNames)) {
-      const agent = await this.findByName(name);
-      if (!agent) continue;
-      if (agent.getStatus() !== ElementStatus.ACTIVE) {
-        await agent.activate();
-      }
-      agents.push(agent);
-    }
-    return agents;
+  async getActiveAgents(options: StorageScanOptions = {}): Promise<Agent[]> {
+    return this.resolveActiveReferences({
+      scanOptions: options,
+      resolve: key => this.getActivationNameMap().has(key) ? this.findByStorageIdentity(key) : this.findByName(key, { refreshed: true }),
+      afterLookup: async agent => {
+        if (typeof agent.getStatus === 'function' && agent.getStatus() !== ElementStatus.ACTIVE) await agent.activate();
+      },
+    });
   }
 
-  private getStableFilename(agent: Agent): string | undefined {
-    const filename = (agent as Agent & { filename?: unknown }).filename;
-    return typeof filename === 'string' && filename.trim() !== ''
-      ? filename
-      : undefined;
+  protected override findActiveReference(reference: string): Promise<Agent | undefined> {
+    return this.getActivationNameMap().has(reference) ? this.findByStorageIdentity(reference) : this.findByName(reference, { refreshed: true });
   }
 
-  private removeActiveAgentIdentity(agent: Agent, identifier: string): void {
-    const filename = this.getStableFilename(agent);
-    this.activeAgentNames.delete(agent.metadata.name);
-    this.activeAgentNames.delete(identifier);
-    if (filename) {
-      this.activeAgentsByFilename.delete(filename);
-    }
-  }
-
-  private getActiveAgentCount(): number {
-    return this.activeAgentsByFilename.size + this.activeAgentNames.size;
+  protected override async afterActiveReferenceLookup(agent: Agent): Promise<void> {
+    if (agent.getStatus() !== ElementStatus.ACTIVE) await agent.activate();
   }
 
   /**
@@ -1119,262 +1268,157 @@ export class AgentManager extends BaseElementManager<Agent> {
     parameters: Record<string, unknown>,
     // Thread the triggering MCP lifecycle op through validation so error messages
     // can distinguish a fresh execute_agent call from a misused continue_execution.
-    context: {
-      operationName?: 'execute_agent' | 'continue_execution';
-    } = {}
+    context: AgentExecutionInvocationContext = {},
+    memoryBinding?: AgentMemoryOperationBinding,
   ): Promise<ExecuteAgentResult> {
-    // Must happen before any await so recovery sees starts from MCP-AQL, legacy
-    // tools, and any future caller that uses the shared manager entry point.
-    this.beginExecutionAttempt(name);
+    const memoryScope = this.captureMemoryReadScope(memoryBinding);
+    return this.runSerializedAgentStateOperation(
+      name,
+      identity => this.executeAgentWithinStateOperation(name, parameters, context, identity, memoryScope),
+      context.executionIdentity,
+      memoryScope?.assertCurrent,
+    );
+  }
+
+  private async executeAgentWithinStateOperation(
+    name: string,
+    parameters: Record<string, unknown>,
+    context: AgentExecutionInvocationContext,
+    identity: PersistedActivationIdentity,
+    memoryScope?: AgentMemoryReadScope,
+  ): Promise<ExecuteAgentResult> {
+    memoryScope?.assertCurrent();
+    // Register before the first await so abort recovery can detect every caller,
+    // including continue_execution and legacy entry points.
+    this.beginExecutionAttempt(identity);
     try {
-      // 1. Load agent by name
-      const agent = await this.read(name);
-      if (!agent) {
-        // FIX: Issue #275 - Throw ElementNotFoundError for consistent error handling
-        throw new ElementNotFoundError('Agent', name);
-      }
-
-      // Get metadata as v2 (may have goal config)
-      let metadata = agent.metadata as AgentMetadataV2;
-
-      // Check if this is a v2.0 agent with goal configuration
-      // If not, auto-convert V1 to V2 in place (Issue #587)
-      if (!metadata.goal || !metadata.goal.template) {
-        if (isV1Agent(metadata)) {
-          const instructions = agent.extensions?.instructions || '';
-          const conversionResult = convertV1ToV2(metadata, instructions);
-
-          if (conversionResult.converted) {
-            // Merge converted metadata onto the existing agent (in-place)
-            Object.assign(metadata, conversionResult.metadata);
-            Object.assign(agent.metadata, conversionResult.metadata);
-
-            // Log conversion warnings
-            if (conversionResult.warnings.length > 0) {
-              logger.warn(`Agent '${name}' auto-converted from V1 to V2 in place`, {
-                warnings: conversionResult.warnings,
-              });
-            }
-
-            // Save the upgraded agent back to its original file
-            const upgradedFilename = this.getFilename(sanitizeInput(name, 100));
-            await this.save(agent, upgradedFilename);
-            logger.info(`Agent '${name}' converted from V1 to V2 and saved in place`);
-          } else {
-            throw new Error(
-              `Agent '${name}' cannot be executed: missing goal.template and conversion failed.`
-            );
-          }
-        } else {
-          throw new Error(
-            `Agent '${name}' is not a v2.0 agent. Missing goal.template configuration.`
-          );
-        }
-      }
+      const agent = await this.loadExecutableAgent(name, identity, memoryScope);
+      memoryScope?.assertCurrent();
+      const metadata = agent.metadata as AgentMetadataV2;
 
       // 2. Clone parameters to prevent mutation of caller's object (Issue #118)
       const clonedParameters = structuredClone(parameters);
-
-      // 2b. Security validation of template parameters (Issue #103)
-      this.validateParameterSecurity(clonedParameters);
-
-      // 3. Validate parameters against goal.parameters schema
-      this.validateParameters(metadata.goal, clonedParameters, {
+      this.validateExecutionParameters(metadata.goal, clonedParameters, {
         agentName: name,
         operationName: context.operationName ?? 'execute_agent',
       });
-
-      // 4. Render goal template by replacing {parameter} placeholders
       const renderedGoal = this.renderGoalTemplate(metadata.goal.template, clonedParameters);
-
-      // 4b. Detect unmatched placeholders after rendering (Issue #126)
       const unmatchedPlaceholders = this.detectUnmatchedPlaceholders(renderedGoal);
-      if (unmatchedPlaceholders.length > 0) {
-        logger.warn('Unmatched template placeholders detected after rendering', {
-          agentName: name,
-          unmatched: unmatchedPlaceholders,
-        });
-      }
-
-      // 5. Create execution context BEFORE activating elements (Issue #109 - circular activation detection)
+      this.logUnmatchedPlaceholders(name, unmatchedPlaceholders);
       const executionContext = createExecutionContext(name);
-
-      // 5b. Static activation cycle detection (Issue #374)
-      if (metadata.activates?.agents?.length) {
-        const cyclePath = await this.detectActivationCycles(name, metadata.activates.agents);
-        if (cyclePath) {
-          const cycleStart = cyclePath.indexOf(cyclePath[cyclePath.length - 1]);
-          const cycle = cyclePath.slice(cycleStart);
-          throw new Error(AgentManager.formatCircularActivationError(cycle));
-        }
+      await this.assertNoStaticActivationCycle(name, metadata);
+      memoryScope?.assertCurrent();
+      const resumedGoal = context.resumedGoalId
+        ? agent.getState().goals.find(goal =>
+          goal.id === context.resumedGoalId && goal.status === 'in_progress'
+        )
+        : undefined;
+      if (context.resumedGoalId && !resumedGoal) {
+        throw new Error(`Cannot resume missing or inactive goal '${context.resumedGoalId}'`);
+      }
+      const admission = resumedGoal
+        ? agent.evaluateConstraints(resumedGoal, resumedGoal.id)
+        : agent.evaluateExecutionAdmission();
+      if (!admission.canProceed) {
+        const action = resumedGoal
+          ? `resume goal '${resumedGoal.id}'`
+          : 'start another goal';
+        throw ErrorHandler.createError(
+          `Agent '${name}' cannot ${action}: ${admission.blockers.join('; ')}`,
+          ErrorCategory.VALIDATION_ERROR,
+          resumedGoal
+            ? ValidationErrorCodes.INVALID_GOAL_STATUS
+            : ValidationErrorCodes.MAX_GOALS_EXCEEDED,
+        );
       }
 
-      // 6. Activate elements (element-agnostic)
-      const activeElements: Record<string, Array<{ name: string; content: string }>> = {};
-      const activationWarnings: Array<{ elementType: string; elementName: string; error: string }> = [];
-
-      if (metadata.activates) {
-        for (const [elementType, elementNames] of Object.entries(metadata.activates)) {
-          if (!elementNames || elementNames.length === 0) {
-            continue;
-          }
-
-          activeElements[elementType] = [];
-
-          for (const elementName of elementNames) {
-            try {
-              const elementContent = await this.getElementContent(elementType, elementName, executionContext);
-              activeElements[elementType].push({
-                name: elementName,
-                content: elementContent
-              });
-            } catch (error) {
-              // HIGH-1: Re-throw circular activation errors immediately (Issue #109)
-              if (error instanceof Error && error.message.includes('Circular agent activation detected')) {
-                throw error;
-              }
-              const errorMessage = error instanceof Error ? error.message : String(error);
-              activationWarnings.push({ elementType, elementName, error: errorMessage });
-              logger.warn(`Agent '${name}': failed to activate ${elementType} '${elementName}' — ${errorMessage}`);
-              // Continue with other elements rather than failing completely
-            }
-          }
-        }
-      }
-
-      // 7. Build the result with all context (initialize with default safety tier)
-      const result: ExecuteAgentResult = {
-        agentName: name,
-        goal: renderedGoal,
-        activeElements,
-        activationWarnings: activationWarnings.length > 0 ? activationWarnings : undefined,
-        // Issue #126: Warn about unmatched template placeholders
-        templateWarnings: unmatchedPlaceholders.length > 0
-          ? unmatchedPlaceholders.map(p => `Unmatched template placeholder: {${p}}`)
-          : undefined,
-        availableTools: metadata.tools?.allowed || [],
-        successCriteria: metadata.goal.successCriteria || [],
-        systemPrompt: metadata.systemPrompt,
-        safetyTier: 'advisory', // Default, will be updated below
-      };
-
-      // 8. Create and persist the goal for LLM tracking
-      // This allows record_agent_step to find and update the goal
-
-      // Create the goal using agent.addGoal() which handles validation and sanitization
-      const newGoal = agent.addGoal({
-        description: renderedGoal,
-        priority: 'medium',
-        importance: 5,
-        urgency: 5,
-      });
-
-      // Set goal status to in_progress since execution has started
-      newGoal.status = 'in_progress';
-
-      const execSanitizedName = sanitizeInput(name, 100);
-      await this.save(agent, this.getFilename(execSanitizedName));
-
-      // Store goalId in result for LLM to use with record_agent_step
-      result.goalId = newGoal.id;
-
-      // Fix #445: Include stateVersion so subsequent calls can do version-aware operations
-      const postSaveState = agent.getState();
-      result.stateVersion = postSaveState.stateVersion || 1;
-
-      // Call validateGoalSecurity and add warnings to result
-      const securityValidation = agent.validateGoalSecurity(renderedGoal);
-      if (securityValidation.warnings && securityValidation.warnings.length > 0) {
-        result.securityWarnings = securityValidation.warnings;
-      }
-
-      // Call evaluateConstraints and add to result
-      result.constraints = agent.evaluateConstraints(newGoal);
-
-      // Call assessRisk and add to result
-      result.riskAssessment = agent.assessRisk('execute', newGoal, {});
-
-      // Call calculatePriorityScore and add to result
-      result.priorityScore = agent.calculatePriorityScore(newGoal);
-
-      // 9. Determine safety tier based on risk assessment and security warnings
-      // (Note: executionContext already created earlier for circular detection)
-      const safetyTierResult = determineSafetyTier(
-        result.riskAssessment?.score || 0,
-        result.securityWarnings || [],
+      const activationResult = await this.activateAgentElements(name, metadata, executionContext, memoryScope);
+      memoryScope?.assertCurrent();
+      const result = this.createExecuteAgentResult(
+        name,
         renderedGoal,
-        DEFAULT_SAFETY_CONFIG,
-        executionContext
+        metadata,
+        unmatchedPlaceholders,
+        activationResult
       );
-
-      // 10. Set safety tier and related fields
-      result.safetyTier = safetyTierResult.tier;
-      result.safetyTierResult = safetyTierResult;
-      result.executionContext = executionContext;
-
-      // 11. Add tier-specific responses
-      switch (safetyTierResult.tier) {
-        case 'confirm':
-          result.confirmationRequired = createConfirmationRequest(
-            'Operation requires confirmation',
-            safetyTierResult.factors
-          );
-          break;
-
-        case 'verify':
-          result.verificationRequired = createVerificationChallenge(
-            safetyTierResult.factors.join('; '),
-            'display_code'
-          );
-          break;
-
-        case 'danger_zone':
-          result.dangerZoneBlocked = createDangerZoneOperation(
-            'agent_execution',
-            safetyTierResult.factors.join('; '),
-            DEFAULT_SAFETY_CONFIG.dangerZone.enabled
-          );
-          // Also add verification if not blocked
-          if (!result.dangerZoneBlocked.blocked) {
-            result.verificationRequired = result.dangerZoneBlocked.verificationRequired;
-          }
-          break;
-
-        case 'advisory':
-        default:
-          // No additional action needed for advisory tier
-          break;
+      const executionGoal = resumedGoal
+        ?? await this.persistExecutionGoal(agent, name, renderedGoal, result, identity);
+      memoryScope?.assertCurrent();
+      if (resumedGoal) {
+        result.goalId = resumedGoal.id;
+        result.stateVersion = agent.getState().stateVersion || 1;
       }
+      this.populateExecutionAnalysis(agent, executionGoal, renderedGoal, admission, result);
+      this.applySafetyTier(renderedGoal, executionContext, result);
+      const safetyTierResult = result.safetyTierResult;
 
       SecurityMonitor.logSecurityEvent({
         type: 'AGENT_EXECUTED',
         severity: 'LOW',
         source: 'AgentManager.executeAgent',
-        details: `Agent executed: ${name} v${agent.metadata.version || 'unknown'} (safety: ${safetyTierResult.tier})`,
+        details: `Agent executed: ${name} v${agent.metadata.version || 'unknown'} (safety: ${result.safetyTier})`,
         additionalData: {
           agentId: agent.id,
           agentName: name,
           version: agent.metadata.version,
           author: agent.metadata.author,
-          safetyTier: safetyTierResult.tier,
-          riskScore: safetyTierResult.riskScore,
-          parameterKeys: Object.keys(parameters || {}),
-          goalCount: (metadata as any).goal?.parameters?.length || 0,
+          safetyTier: result.safetyTier,
+          riskScore: safetyTierResult?.riskScore,
+          parameterKeys: Object.keys(parameters),
+          goalCount: (metadata.goal as Partial<AgentGoalConfig>).parameters?.length ?? 0,
         }
       });
 
       return result;
     } catch (error) {
+      if (memoryScope) throw error;
       logger.error(`Failed to execute agent '${name}':`, error);
       throw error;
     } finally {
-      this.endExecutionAttempt(name);
+      this.endExecutionAttempt(identity);
     }
   }
 
-  /** Hold a bounded observation lease while stale-policy recovery is in flight. */
-  observeExecutionGeneration(name: string): ExecutionGenerationObservation {
-    const key = normalizeAgentExecutionIdentity(name);
+  private async runSerializedAgentStateOperation<T>(
+    name: string,
+    operation: (identity: PersistedActivationIdentity) => Promise<T>,
+    resolvedIdentity?: PersistedActivationIdentity,
+    assertCurrent?: () => void,
+  ): Promise<T> {
+    assertCurrent?.();
+    const identity = resolvedIdentity ?? await this.resolveExecutionIdentity(name);
+    assertCurrent?.();
+    const operationKey = this.getAgentStateOperationKey(identity);
+    if (!assertCurrent) return this.stateOperationLock.runExclusive(operationKey, () => operation(identity));
+    return this.stateOperationLock.runExclusive(operationKey, async () => {
+      assertCurrent();
+      const result = await operation(identity);
+      assertCurrent?.();
+      return result;
+    });
+  }
+
+  private getAgentStateOperationKey(identity: PersistedActivationIdentity): string {
+    const userId = this.contextTracker?.getSessionContext()?.userId ?? 'local-user';
+    return `${userId}:${this.executionIdentityKey(identity)}`;
+  }
+
+  /**
+   * Agent definitions are user-scoped, but DB-backed runtime state is scoped
+   * to an individual transport session. Keep each session's hydrated Agent
+   * instance separate while preserving the existing shared cache in file mode.
+   */
+  protected override getCacheNamespace(): string {
+    const userNamespace = super.getCacheNamespace();
+    if (!isWritableStorageLayer(this.storageLayer)) {
+      return userNamespace;
+    }
+    const sessionId = this.contextTracker?.getSessionContext()?.sessionId ?? 'no-session';
+    return `${userNamespace}:agent-session:${sessionId}`;
+  }
+
+  observeExecutionGeneration(identity: PersistedActivationIdentity): ExecutionGenerationObservation {
+    const key = this.getExecutionGenerationKey(identity);
     const entry = this.getOrCreateExecutionGeneration(key);
     entry.observers += 1;
     let released = false;
@@ -1390,20 +1434,20 @@ export class AgentManager extends BaseElementManager<Agent> {
     };
   }
 
-  hasExecutionGenerationChanged(name: string, observedToken: object): boolean {
-    const entry = this.executionGenerations.get(normalizeAgentExecutionIdentity(name));
+  hasExecutionGenerationChanged(identity: PersistedActivationIdentity, observedToken: object): boolean {
+    const entry = this.executionGenerations.get(this.getExecutionGenerationKey(identity));
     return !entry || entry.activeExecutions > 0 || entry.token !== observedToken;
   }
 
-  private beginExecutionAttempt(name: string): void {
-    const key = normalizeAgentExecutionIdentity(name);
+  private beginExecutionAttempt(identity: PersistedActivationIdentity): void {
+    const key = this.getExecutionGenerationKey(identity);
     const entry = this.getOrCreateExecutionGeneration(key);
     entry.token = {};
     entry.activeExecutions += 1;
   }
 
-  private endExecutionAttempt(name: string): void {
-    const key = normalizeAgentExecutionIdentity(name);
+  private endExecutionAttempt(identity: PersistedActivationIdentity): void {
+    const key = this.getExecutionGenerationKey(identity);
     const entry = this.executionGenerations.get(key);
     if (!entry) return;
     entry.activeExecutions = Math.max(0, entry.activeExecutions - 1);
@@ -1425,6 +1469,302 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
   }
 
+  private executionIdentityKey(identity: PersistedActivationIdentity): string {
+    return `${identity.kind}:${identity.value}`;
+  }
+
+  private getExecutionGenerationKey(identity: PersistedActivationIdentity): string {
+    const sessionId = this.contextTracker?.getSessionContext()?.sessionId ?? 'default';
+    return `${sessionId}:${this.executionIdentityKey(identity)}`;
+  }
+
+  private async loadExecutableAgent(
+    name: string,
+    identity: PersistedActivationIdentity,
+    memoryScope?: AgentMemoryReadScope,
+  ): Promise<Agent> {
+    memoryScope?.assertCurrent();
+    const agent = await this.readAgentForExecutionIdentity(name, identity, false);
+    memoryScope?.assertCurrent();
+
+    const metadata = agent.metadata as AgentMetadataV2;
+    const goal = (metadata as Partial<AgentMetadataV2>).goal;
+    if (!goal?.template) {
+      await this.convertLegacyAgentForExecution(agent, name, metadata, identity);
+      memoryScope?.assertCurrent();
+    }
+    return agent;
+  }
+
+  private async convertLegacyAgentForExecution(
+    agent: Agent,
+    name: string,
+    metadata: AgentMetadataV2,
+    identity: PersistedActivationIdentity,
+  ): Promise<void> {
+    if (!isV1Agent(metadata)) {
+      throw new Error(
+        `Agent '${name}' is not a v2.0 agent. Missing goal.template configuration.`
+      );
+    }
+
+    const conversionResult = convertV1ToV2(metadata, agent.extensions?.instructions || '');
+    if (!conversionResult.converted) {
+      throw new Error(
+        `Agent '${name}' cannot be executed: missing goal.template and conversion failed.`
+      );
+    }
+
+    Object.assign(metadata, conversionResult.metadata);
+    Object.assign(agent.metadata, conversionResult.metadata);
+    if (conversionResult.warnings.length > 0) {
+      logger.warn(`Agent '${name}' auto-converted from V1 to V2`, {
+        warnings: conversionResult.warnings,
+      });
+    }
+    const saveTarget = this.getAgentSaveTarget(agent, name);
+    await this.save(agent, saveTarget, this.getLifecycleSaveOptions(agent, identity));
+    logger.info(`Agent '${name}' converted from V1 to V2 and saved to '${saveTarget}'`);
+  }
+
+  private validateExecutionParameters(
+    goal: AgentGoalConfig,
+    parameters: Record<string, unknown>,
+    context: {
+      agentName?: string;
+      operationName?: 'execute_agent' | 'continue_execution';
+    }
+  ): void {
+    this.validateParameterSecurity(parameters);
+    this.validateParameters(goal, parameters, context);
+  }
+
+  private logUnmatchedPlaceholders(name: string, unmatchedPlaceholders: string[]): void {
+    if (unmatchedPlaceholders.length === 0) {
+      return;
+    }
+    logger.warn('Unmatched template placeholders detected after rendering', {
+      agentName: name,
+      unmatched: unmatchedPlaceholders,
+    });
+  }
+
+  private async assertNoStaticActivationCycle(
+    name: string,
+    metadata: AgentMetadataV2
+  ): Promise<void> {
+    if (!metadata.activates?.agents?.length) {
+      return;
+    }
+    const cyclePath = await this.detectActivationCycles(name, metadata.activates.agents);
+    if (!cyclePath) {
+      return;
+    }
+    const cycleEnd = cyclePath.at(-1);
+    if (cycleEnd === undefined) {
+      return;
+    }
+    const cycleStart = cyclePath.indexOf(cycleEnd);
+    const cycle = cyclePath.slice(cycleStart);
+    throw new Error(AgentManager.formatCircularActivationError(cycle));
+  }
+
+  private async activateAgentElements(
+    agentName: string,
+    metadata: AgentMetadataV2,
+    executionContext: ExecutionContext,
+    memoryScope?: AgentMemoryReadScope,
+  ): Promise<ActivationResult> {
+    memoryScope?.assertCurrent();
+    if (!metadata.activates) {
+      return { activeElements: {}, activationWarnings: [] };
+    }
+
+    const activeElements: ActivationResult['activeElements'] = {};
+    const activationWarnings: ActivationResult['activationWarnings'] = [];
+
+    await visitSequentially(Object.entries(metadata.activates)[Symbol.iterator](), async ([elementType, elementNames]) => {
+      if (!elementNames || elementNames.length === 0) return;
+      const group = await this.activateElementGroup(agentName, elementType, elementNames, executionContext, memoryScope);
+      memoryScope?.assertCurrent();
+      activeElements[elementType] = group.items;
+      activationWarnings.push(...group.warnings);
+    });
+    return { activeElements, activationWarnings };
+  }
+
+  private async activateElementGroup(
+    agentName: string,
+    elementType: string,
+    elementNames: string[],
+    executionContext: ExecutionContext,
+    memoryScope?: AgentMemoryReadScope,
+  ): Promise<{ items: ActivationResult['activeElements'][string]; warnings: ActivationResult['activationWarnings'] }> {
+    const items: ActivationResult['activeElements'][string] = [];
+    const warnings: ActivationResult['activationWarnings'] = [];
+
+    await visitSequentially(elementNames[Symbol.iterator](), async (elementName) => {
+      const outcome = await this.activateSingleElement(agentName, elementType, elementName, executionContext, memoryScope);
+      memoryScope?.assertCurrent();
+      if (outcome.item) items.push(outcome.item);
+      if (outcome.warning) warnings.push(outcome.warning);
+    });
+    return { items, warnings };
+  }
+
+  private async activateSingleElement(
+    agentName: string,
+    elementType: string,
+    elementName: string,
+    executionContext: ExecutionContext,
+    memoryScope?: AgentMemoryReadScope,
+  ): Promise<{ item?: ActivationResult['activeElements'][string][number]; warning?: ActivationResult['activationWarnings'][number] }> {
+    try {
+      const elementContent = await this.getElementContent(elementType, elementName, executionContext, memoryScope);
+      memoryScope?.assertCurrent();
+      return { item: { name: elementName, content: elementContent } };
+    } catch (error) {
+      if (memoryScope && elementType === 'memories') throw error;
+      memoryScope?.assertCurrent();
+      if (error instanceof Error && error.message.includes('Circular agent activation detected')) {
+        throw error;
+      }
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      logger.warn(`Agent '${agentName}': failed to activate ${elementType} '${elementName}' — ${errorMessage}`);
+      return { warning: { elementType, elementName, error: errorMessage } };
+    }
+  }
+
+  private createExecuteAgentResult(
+    name: string,
+    renderedGoal: string,
+    metadata: AgentMetadataV2,
+    unmatchedPlaceholders: string[],
+    activationResult: ActivationResult
+  ): ExecuteAgentResult {
+    return {
+      agentName: name,
+      goal: renderedGoal,
+      activeElements: activationResult.activeElements,
+      activationWarnings: activationResult.activationWarnings.length > 0
+        ? activationResult.activationWarnings
+        : undefined,
+      templateWarnings: unmatchedPlaceholders.length > 0
+        ? unmatchedPlaceholders.map(p => `Unmatched template placeholder: {${p}}`)
+        : undefined,
+      availableTools: metadata.tools?.allowed || [],
+      successCriteria: metadata.goal.successCriteria || [],
+      systemPrompt: metadata.systemPrompt,
+      safetyTier: 'advisory',
+    };
+  }
+
+  private async persistExecutionGoal(
+    agent: Agent,
+    name: string,
+    renderedGoal: string,
+    result: ExecuteAgentResult,
+    identity: PersistedActivationIdentity,
+  ): Promise<AgentGoal> {
+    const stateSnapshot = agent[CAPTURE_AGENT_SNAPSHOT]();
+    const hadPendingState = agent.needsStatePersistence();
+    let newGoal: AgentGoal;
+    try {
+      newGoal = agent.addGoal({
+        description: renderedGoal,
+        priority: 'medium',
+        importance: 5,
+        urgency: 5,
+      });
+      newGoal.status = 'in_progress';
+      await this.save(
+        agent,
+        this.getAgentSaveTarget(agent, name),
+        this.getLifecycleSaveOptions(agent, identity),
+      );
+    } catch (error) {
+      agent[RESTORE_AGENT_SNAPSHOT](stateSnapshot);
+      if (hadPendingState) {
+        agent[MARK_STATE_FOR_PERSISTENCE]();
+      }
+      throw error;
+    } finally {
+      agent[DISCARD_AGENT_SNAPSHOT](stateSnapshot);
+    }
+
+    result.goalId = newGoal.id;
+    result.stateVersion = agent.getState().stateVersion || 1;
+    return newGoal;
+  }
+
+  private populateExecutionAnalysis(
+    agent: Agent,
+    newGoal: AgentGoal,
+    renderedGoal: string,
+    admission: ExecuteAgentResult['constraints'],
+    result: ExecuteAgentResult
+  ): void {
+    const securityValidation = agent.validateGoalSecurity(renderedGoal);
+    if (securityValidation.warnings && securityValidation.warnings.length > 0) {
+      result.securityWarnings = securityValidation.warnings;
+    }
+    result.constraints = admission;
+    result.riskAssessment = agent.assessRisk('execute', newGoal, {});
+    result.priorityScore = agent.calculatePriorityScore(newGoal);
+  }
+
+  private applySafetyTier(
+    renderedGoal: string,
+    executionContext: ExecutionContext,
+    result: ExecuteAgentResult
+  ): void {
+    const safetyTierResult = determineSafetyTier(
+      result.riskAssessment?.score || 0,
+      result.securityWarnings || [],
+      renderedGoal,
+      DEFAULT_SAFETY_CONFIG,
+      executionContext
+    );
+
+    result.safetyTier = safetyTierResult.tier;
+    result.safetyTierResult = safetyTierResult;
+    result.executionContext = executionContext;
+    this.applySafetyTierResponse(safetyTierResult, result);
+  }
+
+  private applySafetyTierResponse(
+    safetyTierResult: ReturnType<typeof determineSafetyTier>,
+    result: ExecuteAgentResult
+  ): void {
+    switch (safetyTierResult.tier) {
+      case 'confirm':
+        result.confirmationRequired = createConfirmationRequest(
+          'Operation requires confirmation',
+          safetyTierResult.factors
+        );
+        break;
+      case 'verify':
+        result.verificationRequired = createVerificationChallenge(
+          safetyTierResult.factors.join('; '),
+          'display_code'
+        );
+        break;
+      case 'danger_zone':
+        result.dangerZoneBlocked = createDangerZoneOperation(
+          'agent_execution',
+          safetyTierResult.factors.join('; '),
+          DEFAULT_SAFETY_CONFIG.dangerZone.enabled
+        );
+        if (!result.dangerZoneBlocked.blocked) {
+          result.verificationRequired = result.dangerZoneBlocked.verificationRequired;
+        }
+        break;
+      case 'advisory':
+      default:
+        break;
+    }
+  }
+
   /**
    * Security validation for template parameters (Issue #103).
    * Checks for prototype pollution, Unicode injection, and oversized payloads.
@@ -1433,9 +1773,9 @@ export class AgentManager extends BaseElementManager<Agent> {
    */
   private validateParameterSecurity(parameters: Record<string, unknown>): void {
     // 1. Prototype pollution check — reject dangerous keys
-    const FORBIDDEN_KEYS = ['__proto__', 'constructor', 'prototype'];
+    const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
     for (const key of Object.keys(parameters)) {
-      if (FORBIDDEN_KEYS.includes(key)) {
+      if (FORBIDDEN_KEYS.has(key)) {
         SecurityMonitor.logSecurityEvent({
           type: 'TOKEN_VALIDATION_FAILURE',
           severity: 'HIGH',
@@ -1461,7 +1801,7 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
 
     // Apply normalized values back (in-place, since we already cloned)
-    const normalizedData = normalized.data as Record<string, unknown>;
+    const normalizedData = normalized.data;
     for (const [key, value] of Object.entries(normalizedData)) {
       parameters[key] = value;
     }
@@ -1485,60 +1825,71 @@ export class AgentManager extends BaseElementManager<Agent> {
       operationName?: 'execute_agent' | 'continue_execution';
     } = {}
   ): void {
-    const paramDefs = goalConfig.parameters || [];
+    const paramDefs = (goalConfig as Partial<AgentGoalConfig>).parameters ?? [];
+    this.assertRequiredParametersPresent(paramDefs, parameters, context);
+    for (const [key, value] of Object.entries(parameters)) {
+      this.validateProvidedParameter(key, value, paramDefs);
+    }
+    this.applyParameterDefaults(paramDefs, parameters);
+  }
+
+  private assertRequiredParametersPresent(
+    paramDefs: AgentGoalParameter[],
+    parameters: Record<string, unknown>,
+    context: {
+      agentName?: string;
+      operationName?: 'execute_agent' | 'continue_execution';
+    }
+  ): void {
     const requiredParamNames = paramDefs
       .filter(paramDef => paramDef.required)
       .map(paramDef => paramDef.name);
-
-    // Check all required parameters are present
     const missingRequired = requiredParamNames.filter(paramName => !(paramName in parameters));
-    if (missingRequired.length > 0) {
-      throw new Error(
-        this.formatMissingRequiredParametersError(
-          missingRequired,
-          requiredParamNames,
-          context
-        )
-      );
+    if (missingRequired.length === 0) {
+      return;
+    }
+    throw new Error(
+      this.formatMissingRequiredParametersError(
+        missingRequired,
+        requiredParamNames,
+        context
+      )
+    );
+  }
+
+  private validateProvidedParameter(
+    key: string,
+    value: unknown,
+    paramDefs: AgentGoalParameter[]
+  ): void {
+    const paramDef = paramDefs.find(p => p.name === key);
+    if (!paramDef) {
+      logger.warn(`Unknown parameter '${key}' provided to agent`);
+      return;
     }
 
-    // Type check provided parameters
-    for (const [key, value] of Object.entries(parameters)) {
-      const paramDef = paramDefs.find(p => p.name === key);
-      if (!paramDef) {
-        logger.warn(`Unknown parameter '${key}' provided to agent`);
-        continue;
-      }
-
-      // Type validation
-      const actualType = typeof value;
-      if (paramDef.type === 'string' && actualType !== 'string') {
-        throw new Error(
-          `Parameter '${key}' must be a string, got ${actualType}`
-        );
-      }
-      if (paramDef.type === 'number' && actualType !== 'number') {
-        throw new Error(
-          `Parameter '${key}' must be a number, got ${actualType}`
-        );
-      }
-      if (paramDef.type === 'boolean' && actualType !== 'boolean') {
-        throw new Error(
-          `Parameter '${key}' must be a boolean, got ${actualType}`
-        );
-      }
-
-      // Advisory length warning for string values (defense-in-depth, does not throw)
-      if (actualType === 'string' && (value as string).length > AGENT_LIMITS.MAX_GOAL_LENGTH) {
-        logger.warn('Parameter string value exceeds MAX_GOAL_LENGTH (advisory)', {
-          paramName: key,
-          valueLength: (value as string).length,
-          maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH,
-        });
-      }
+    const actualType = typeof value;
+    if (paramDef.type !== actualType) {
+      throw new Error(`Parameter '${key}' must be a ${paramDef.type}, got ${actualType}`);
     }
+    this.warnForOversizedStringParameter(key, value, actualType);
+  }
 
-    // Apply defaults for optional parameters not provided
+  private warnForOversizedStringParameter(key: string, value: unknown, actualType: string): void {
+    if (actualType !== 'string' || (value as string).length <= AGENT_LIMITS.MAX_GOAL_LENGTH) {
+      return;
+    }
+    logger.warn('Parameter string value exceeds MAX_GOAL_LENGTH (advisory)', {
+      paramName: key,
+      valueLength: (value as string).length,
+      maxLength: AGENT_LIMITS.MAX_GOAL_LENGTH,
+    });
+  }
+
+  private applyParameterDefaults(
+    paramDefs: AgentGoalParameter[],
+    parameters: Record<string, unknown>
+  ): void {
     for (const paramDef of paramDefs) {
       if (!paramDef.required && !(paramDef.name in parameters) && paramDef.default !== undefined) {
         parameters[paramDef.name] = paramDef.default;
@@ -1591,7 +1942,7 @@ export class AgentManager extends BaseElementManager<Agent> {
     for (const [key, value] of Object.entries(parameters)) {
       // Escape key to prevent regex metacharacters from causing ReDoS (Issue #103)
       const escapedKey = SafeRegex.escape(key);
-      rendered = rendered.replace(new RegExp(`\\{${escapedKey}\\}`, 'g'), String(value));
+      rendered = rendered.replaceAll(new RegExp(String.raw`\{${escapedKey}\}`, 'g'), String(value));
     }
 
     // Cap rendered goal length to prevent oversized payloads
@@ -1613,7 +1964,7 @@ export class AgentManager extends BaseElementManager<Agent> {
    * @private
    */
   private detectUnmatchedPlaceholders(rendered: string): string[] {
-    const placeholderPattern = /\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g;
+    const placeholderPattern = /\{([a-zA-Z_]\w*)\}/g;
     const unmatched: string[] = [];
     let match: RegExpExecArray | null;
     while ((match = placeholderPattern.exec(rendered)) !== null) {
@@ -1627,7 +1978,7 @@ export class AgentManager extends BaseElementManager<Agent> {
    * Used by both the static pre-flight check and the runtime chain check.
    */
   private static formatCircularActivationError(cyclePath: string[]): string {
-    const agentName = cyclePath[cyclePath.length - 1];
+    const agentName = cyclePath.at(-1);
     return (
       `Circular agent activation detected (cycle of ${cyclePath.length - 1}): ` +
       `${cyclePath.join(' → ')}. ` +
@@ -1665,120 +2016,179 @@ export class AgentManager extends BaseElementManager<Agent> {
   ): Promise<string[] | null> {
     // Cache loaded agents to avoid redundant I/O during DFS
     const agentCache = new Map<string, string[] | null>();
-
-    // Helper: load an agent's activates.agents list (cached)
-    const getActivatedAgents = async (name: string): Promise<string[]> => {
-      const cacheKey = name.toLowerCase();
-      if (agentCache.has(cacheKey)) {
-        return agentCache.get(cacheKey) || [];
-      }
-      try {
-        const agent = await this.read(name);
-        if (!agent) {
-          logger.warn(`Agent '${name}' referenced in activates.agents could not be resolved during cycle detection`);
-          agentCache.set(cacheKey, null);
-          return [];
-        }
-        const meta = agent.metadata as AgentMetadataV2;
-        const agents = meta.activates?.agents || [];
-        agentCache.set(cacheKey, agents);
-        return agents;
-      } catch {
-        logger.warn(`Agent '${name}' referenced in activates.agents could not be resolved during cycle detection`);
-        agentCache.set(cacheKey, null);
-        return [];
-      }
-    };
-
-    // Tracks nodes whose entire subtree has been explored without finding a cycle.
-    // Prevents exponential re-exploration in diamond/convergent graphs.
     const fullyExplored = new Set<string>();
     let nodesVisited = 0;
-
-    // DFS — stack entries: [currentAgent, pathSoFar, pathSetLower]
-    // pathSetLower is a Set<string> of lowercased names for O(1) cycle checks
-    const stack: Array<[string, string[], Set<string>]> = [];
-
-    const rootLower = rootName.toLowerCase();
-    for (const child of activatedAgents) {
-      // Self-loop: agent directly activates itself
-      if (child.toLowerCase() === rootLower) {
-        return [rootName, child];
-      }
-      const pathSet = new Set<string>([rootLower, child.toLowerCase()]);
-      stack.push([child, [rootName, child], pathSet]);
+    const initial = AgentManager.createActivationCycleStack(rootName, activatedAgents);
+    if (initial.selfLoop) {
+      return initial.selfLoop;
     }
 
-    while (stack.length > 0) {
-      const [current, currentPath, pathSet] = stack.pop()!;
-
+    while (initial.stack.length > 0) {
+      const entry = initial.stack.pop();
+      if (!entry) {
+        continue;
+      }
       nodesVisited++;
-      if (nodesVisited > AgentManager.MAX_NODES_VISITED) {
-        logger.warn(
-          `Activation cycle detection for '${rootName}' aborted: exceeded ${AgentManager.MAX_NODES_VISITED} nodes visited. ` +
-          `The activation graph may be too large.`
-        );
+      const decision = AgentManager.getCycleDetectionDecision(rootName, entry.path, nodesVisited);
+      if (decision === 'abort') {
         return null;
       }
-
-      if (currentPath.length > AgentManager.MAX_ACTIVATION_DEPTH + 1) {
-        logger.warn(
-          `Activation cycle detection for '${rootName}' hit depth limit of ${AgentManager.MAX_ACTIVATION_DEPTH}. ` +
-          `Skipping deeper branches.`
-        );
+      if (decision === 'skip') {
         continue;
       }
-
-      const currentLower = current.toLowerCase();
-      if (fullyExplored.has(currentLower)) {
-        continue;
-      }
-
-      // Load this agent's activations
-      const children = await getActivatedAgents(current);
-
-      let foundCycle = false;
-      for (const child of children) {
-        const childLower = child.toLowerCase();
-
-        // Check for cycle: does this child appear earlier in the path?
-        if (pathSet.has(childLower)) {
-          return [...currentPath, child];
-        }
-
-        if (!fullyExplored.has(childLower)) {
-          const newPathSet = new Set(pathSet);
-          newPathSet.add(childLower);
-          stack.push([child, [...currentPath, child], newPathSet]);
-          foundCycle = true; // has children to explore, not fully explored yet
-        }
-      }
-
-      // If no unexplored children, this node's subtree is cycle-free
-      if (!foundCycle) {
-        fullyExplored.add(currentLower);
+      const cycle = await this.expandActivationCycleEntry(entry, fullyExplored, agentCache, initial.stack);
+      if (cycle) {
+        return cycle;
       }
     }
 
     return null;
   }
 
-  /**
-   * Get content from an element (element-agnostic)
-   * @private
-   */
-  private async getElementContent(
-    elementType: string,
-    elementName: string,
-    executionContext?: ExecutionContext
-  ): Promise<string> {
-    // Get the static resolver
-    const resolver = AgentManager.getElementManagerResolver();
-    if (!resolver) {
-      logger.warn(`Element manager resolver not configured - cannot activate ${elementType}/${elementName}`);
-      return `[Element manager resolver not configured for ${elementType}/${elementName}]`;
+  private static createActivationCycleStack(
+    rootName: string,
+    activatedAgents: string[]
+  ): {
+    stack: Array<{ current: string; path: string[]; pathSet: Set<string> }>;
+    selfLoop: string[] | null;
+  } {
+    const stack: Array<{ current: string; path: string[]; pathSet: Set<string> }> = [];
+    const rootLower = foldedNameKey(rootName);
+    for (const child of activatedAgents) {
+      if (foldedNameKey(child) === rootLower) {
+        return { stack, selfLoop: [rootName, child] };
+      }
+      stack.push({
+        current: child,
+        path: [rootName, child],
+        pathSet: new Set<string>([rootLower, foldedNameKey(child)]),
+      });
+    }
+    return { stack, selfLoop: null };
+  }
+
+  private static getCycleDetectionDecision(
+    rootName: string,
+    currentPath: string[],
+    nodesVisited: number
+  ): 'continue' | 'skip' | 'abort' {
+    if (nodesVisited > AgentManager.MAX_NODES_VISITED) {
+      logger.warn(
+        `Activation cycle detection for '${rootName}' aborted: exceeded ${AgentManager.MAX_NODES_VISITED} nodes visited. ` +
+        `The activation graph may be too large.`
+      );
+      return 'abort';
     }
 
+    if (currentPath.length > AgentManager.MAX_ACTIVATION_DEPTH + 1) {
+      logger.warn(
+        `Activation cycle detection for '${rootName}' hit depth limit of ${AgentManager.MAX_ACTIVATION_DEPTH}. ` +
+        `Skipping deeper branches.`
+      );
+      return 'skip';
+    }
+    return 'continue';
+  }
+
+  private async expandActivationCycleEntry(
+    entry: { current: string; path: string[]; pathSet: Set<string> },
+    fullyExplored: Set<string>,
+    agentCache: Map<string, string[] | null>,
+    stack: Array<{ current: string; path: string[]; pathSet: Set<string> }>
+  ): Promise<string[] | null> {
+    const currentLower = foldedNameKey(entry.current);
+    if (fullyExplored.has(currentLower)) {
+      return null;
+    }
+
+    const children = await this.getCachedActivatedAgents(entry.current, agentCache);
+    const expansion = AgentManager.enqueueActivationChildren(entry, children, fullyExplored, stack);
+    if (!expansion.foundUnexplored) {
+      fullyExplored.add(currentLower);
+    }
+    return expansion.cyclePath;
+  }
+
+  private async getCachedActivatedAgents(
+    name: string,
+    agentCache: Map<string, string[] | null>
+  ): Promise<string[]> {
+    const cacheKey = foldedNameKey(name);
+    if (agentCache.has(cacheKey)) {
+      return agentCache.get(cacheKey) || [];
+    }
+    // A certified-absent child has no children; a failed read is not "no children" and propagates.
+    const agent = await this.read(name);
+    const agents = agent ? (agent.metadata as AgentMetadataV2).activates?.agents || [] : null;
+    if (!agents) {
+      logger.warn(`Agent '${name}' referenced in activates.agents could not be resolved during cycle detection`);
+    }
+    agentCache.set(cacheKey, agents);
+    return agents || [];
+  }
+
+  private static enqueueActivationChildren(
+    entry: { current: string; path: string[]; pathSet: Set<string> },
+    children: string[],
+    fullyExplored: Set<string>,
+    stack: Array<{ current: string; path: string[]; pathSet: Set<string> }>
+  ): { cyclePath: string[] | null; foundUnexplored: boolean } {
+    let foundUnexplored = false;
+    for (const child of children) {
+      const childLower = foldedNameKey(child);
+      if (entry.pathSet.has(childLower)) {
+        return { cyclePath: [...entry.path, child], foundUnexplored: true };
+      }
+      if (!fullyExplored.has(childLower)) {
+        const newPathSet = new Set(entry.pathSet);
+        newPathSet.add(childLower);
+        stack.push({ current: child, path: [...entry.path, child], pathSet: newPathSet });
+        foundUnexplored = true;
+      }
+    }
+    return { cyclePath: null, foundUnexplored };
+  }
+
+  private formatActivationElementContent(
+    element: ResolvedElement | Memory,
+    elementType: string,
+    elementName: string,
+  ): string {
+      // Return appropriate content based on element type
+      switch (elementType) {
+        case 'personas':
+          return element.content || '';
+
+        case 'skills':
+          return element.instructions || '';
+
+        case 'memories': {
+          const entries = element.getEntries?.() ?? [];
+          const count = entries instanceof Map ? entries.size : entries.length;
+          return `Memory '${elementName}' with ${count} entries`;
+        }
+
+        case 'templates':
+          return element.content || '';
+
+        case 'ensembles': {
+          const elementList = Object.entries(('elements' in element ? element.elements : undefined) || {})
+            .map(([type, names]) => `${type}: ${Array.isArray(names) ? names.join(', ') : String(names)}`)
+            .join('; ');
+          return `Ensemble '${elementName}' activates: ${elementList}`;
+        }
+
+        case 'agents': {
+          const raw = element.extensions?.instructions;
+          return typeof raw === 'string' ? raw : '';
+        }
+
+        default:
+          return `[Content not available for ${elementType}]`;
+      }
+  }
+
+  private assertNoRuntimeActivationCycle(elementType: string, elementName: string, executionContext?: ExecutionContext): void {
     // Layer 2 (defense-in-depth): Runtime circular activation detection (Issue #109)
     // The static pre-flight check (detectActivationCycles, layer 1) catches most cycles
     // before execution begins. This runtime check guards against edge cases such as
@@ -1795,6 +2205,28 @@ export class AgentManager extends BaseElementManager<Agent> {
         throw new Error(AgentManager.formatCircularActivationError(cyclePath));
       }
     }
+
+  }
+
+  /**
+   * Get content from an element (element-agnostic)
+   * @private
+   */
+  private async getElementContent(
+    elementType: string,
+    elementName: string,
+    executionContext?: ExecutionContext,
+    memoryScope?: AgentMemoryReadScope,
+  ): Promise<string> {
+    memoryScope?.assertCurrent();
+    // Issue #1948: Use instance-injected resolver instead of static
+    const resolver = this._elementManagerResolver;
+    if (!resolver && !(memoryScope && elementType === 'memories')) {
+      logger.warn(`Element manager resolver not configured - cannot activate ${elementType}/${elementName}`);
+      return `[Element manager resolver not configured for ${elementType}/${elementName}]`;
+    }
+
+    this.assertNoRuntimeActivationCycle(elementType, elementName, executionContext);
 
     try {
       // Map plural element types to manager names
@@ -1813,75 +2245,21 @@ export class AgentManager extends BaseElementManager<Agent> {
         return `[Unknown element type: ${elementType}]`;
       }
 
-      const manager = resolver(managerName);
+      const manager = memoryScope && elementType === 'memories' ? memoryScope.manager : resolver?.(managerName);
       if (!manager) {
         logger.warn(`Manager not found for element type: ${elementType}`);
         return `[Manager not found: ${managerName}]`;
       }
 
-      // Get all elements of this type
-      const elements = await manager.list();
-      // Issue #2432: activates: references use canonical filename slugs (e.g.
-      // 'security-analyst', 'bug-report') while element metadata carries display
-      // names ('Security Analyst', 'BugReport'). Exact-name matches win across the
-      // full list; otherwise both sides map through the same slug derivation
-      // getElementFilename() uses when saving — normalizeFilename with its
-      // empty-result 'unnamed' fallback — so a reference resolves exactly when it
-      // matches the element's on-disk filename (including camelCase splits and
-      // separator-only names like '---' that save as unnamed.md).
-      const canonicalSlug = (name: string): string => this.normalizeFilename(name) || 'unnamed';
-      // The 'unnamed' fallback applies only to candidate elements (mirroring how
-      // they were saved). A reference that is empty or normalizes to nothing
-      // ('', '   ', '---') can never name a saved file — validateActivates() only
-      // warns on such entries, so exclude them here or they would ride the
-      // fallback onto arbitrary separator-only-named elements.
-      const trimmedReference = elementName.trim();
-      const normalizedTarget = trimmedReference ? this.normalizeFilename(trimmedReference) : '';
-      const element =
-        elements.find((e: any) => e.metadata.name === elementName) ??
-        (normalizedTarget
-          ? elements.find((e: any) =>
-              typeof e.metadata.name === 'string' &&
-              canonicalSlug(e.metadata.name) === normalizedTarget
-            )
-          : undefined);
-
-      if (!element) {
-        throw new Error(`${elementType} '${elementName}' not found`);
-      }
-
-      // Return appropriate content based on element type
-      switch (elementType) {
-        case 'personas':
-          return element.content || '';
-
-        case 'skills':
-          return element.instructions || '';
-
-        case 'memories': {
-          const entries = element.getEntries();
-          return `Memory '${elementName}' with ${entries.length} entries`;
-        }
-
-        case 'templates':
-          return element.content || '';
-
-        case 'ensembles': {
-          const elementList = Object.entries(element.elements || {})
-            .map(([type, names]) => `${type}: ${Array.isArray(names) ? names.join(', ') : String(names)}`)
-            .join('; ');
-          return `Ensemble '${elementName}' activates: ${elementList}`;
-        }
-
-        case 'agents': {
-          const instructions = element.extensions?.instructions || '';
-          return instructions;
-        }
-
-        default:
-          return `[Content not available for ${elementType}]`;
-      }
+      // The reference resolves through the manager's one name rule (exact, folded or slug name;
+      // activates: references use filename slugs, #2432), never a first-match list scan.
+      const element = memoryScope && elementType === 'memories'
+        ? await memoryScope.manager.findByName(elementName) : await manager.findByName(elementName);
+      memoryScope?.assertCurrent();
+      if (!element) throw new Error(`${elementType} '${elementName}' not found`);
+      return this.formatActivationElementContent(element, elementType, elementName);
     } catch (error) {
+      if (memoryScope) throw error;
       logger.error(`Error getting content for ${elementType} '${elementName}':`, error);
       throw error;
     }
@@ -1896,13 +2274,12 @@ export class AgentManager extends BaseElementManager<Agent> {
     const { max, cleanupThreshold } = getActiveElementLimitConfig('agents');
 
     // Below threshold — no action needed
-    const activeCount = this.getActiveAgentCount();
-    if (activeCount < cleanupThreshold) {
+    if (this.getActivationSet().size < cleanupThreshold) {
       return;
     }
 
     // At or above max — warn before cleanup
-    if (activeCount >= max) {
+    if (this.getActivationSet().size >= max) {
       logger.warn(
         `Active agents limit reached (${max}). ` +
         `Consider deactivating unused agents or setting DOLLHOUSE_MAX_ACTIVE_AGENTS to a higher value.`
@@ -1912,14 +2289,11 @@ export class AgentManager extends BaseElementManager<Agent> {
         type: 'AGENT_ACTIVATED',
         severity: 'MEDIUM',
         source: 'AgentManager.checkAndCleanupActiveSet',
-        details: `Active agents limit reached (${activeCount}/${max})`,
+        details: `Active agents limit reached (${this.getActivationSet().size}/${max})`,
         additionalData: {
-          activeCount,
+          activeCount: this.getActivationSet().size,
           maxAllowed: max,
-          activeAgentNames: [
-            ...this.activeAgentsByFilename.values(),
-            ...this.activeAgentNames,
-          ],
+          activeAgentNames: Array.from(this.getActivationSet()),
         }
       });
     }
@@ -1935,28 +2309,21 @@ export class AgentManager extends BaseElementManager<Agent> {
    */
   private async cleanupStaleActiveAgents(): Promise<void> {
     try {
-      const startSize = this.getActiveAgentCount();
-      const agents = await this.list();
-      const existingAgentNames = new Set(agents.map(a => a.metadata.name));
-      const existingAgentFilenames = new Set(
-        agents.map(agent => this.getStableFilename(agent)).filter((filename): filename is string => Boolean(filename)),
-      );
-
+      const startSize = this.getActivationSet().size;
       const staleNames: string[] = [];
-      for (const [filename, activationName] of this.activeAgentsByFilename) {
-        if (!existingAgentFilenames.has(filename)) {
-          this.activeAgentsByFilename.delete(filename);
-          staleNames.push(activationName);
+      await visitSequentially(this.getActivationSet()[Symbol.iterator](), async (activeKey) => {
+        const alias = this.getActivationNameMap().get(activeKey);
+        const agent = alias === undefined
+          ? await this.findByName(activeKey)
+          : await this.findByStorageIdentity(activeKey);
+        if (!agent) {
+          this.getActivationSet().delete(activeKey);
+          this.getActivationNameMap().delete(activeKey);
+          staleNames.push(alias ?? activeKey);
         }
-      }
-      for (const activeName of this.activeAgentNames) {
-        if (!existingAgentNames.has(activeName)) {
-          this.activeAgentNames.delete(activeName);
-          staleNames.push(activeName);
-        }
-      }
+      });
 
-      const endSize = this.getActiveAgentCount();
+      const endSize = this.getActivationSet().size;
       const removed = startSize - endSize;
 
       if (removed > 0) {
@@ -1995,9 +2362,8 @@ export class AgentManager extends BaseElementManager<Agent> {
    * IMPROVEMENT: Optimistic locking with version checking (Issue #24)
    * Prevents state corruption from concurrent updates by comparing versions
    *
-   * FIX: Uses normalizeFilename() for consistent state file naming
-   * This ensures state files use kebab-case (e.g., "crudv-agent-delta.state.yaml")
-   * regardless of input name format (e.g., "CRUDV-Agent-Delta")
+   * File-backed state follows the resolved definition's durable storage stem,
+   * then FileAgentStateStore normalizes it consistently for sidecar naming.
    *
    * FIX (Issue #107 - CRIT-2): Wrap read-compare-write sequence in file lock
    * to prevent TOCTOU race condition from concurrent agent executions
@@ -2007,89 +2373,37 @@ export class AgentManager extends BaseElementManager<Agent> {
    * @returns The new state version after successful save
    * @protected Only accessible by subclasses (e.g., TestableAgentManager for testing)
    */
+  protected async saveAgentState(name: string, state: AgentState): Promise<number>;
+  protected async saveAgentState(agent: Agent, name: string, state: AgentState): Promise<number>;
   protected async saveAgentState(
-    name: string,
-    state: AgentState,
-    strictExistingStateErrors = false,
+    agentOrName: Agent | string,
+    nameOrState: string | AgentState,
+    maybeState?: AgentState,
   ): Promise<number> {
-    if (strictExistingStateErrors) {
-      await this.assertStateDirectoryAvailable();
-    } else {
-      await this.ensureStateDirectory();
+    const agent = typeof agentOrName === 'string' ? null : agentOrName;
+    const name = typeof agentOrName === 'string' ? agentOrName : nameOrState as string;
+    const state = typeof agentOrName === 'string' ? nameOrState as AgentState : maybeState;
+    if (!state) {
+      throw new Error('Agent state is required when saving state for an agent instance');
     }
+    const key = agent
+      ? await this.getAgentStateKey(agent, name)
+      : { name, agentElementId: name };
+    return this.stateStore.save(
+      key,
+      state,
+      state.stateVersion ?? 0,
+    );
+  }
 
-    // FIX: Normalize name for consistent state file naming
-    const normalizedName = normalizeElementStorageIdentity(name);
-    const filePath = path.join(this.stateDir, `${normalizedName}${STATE_FILE_EXTENSION}`);
-
-    // FIX (Issue #107 - CRIT-2): Acquire file lock to prevent TOCTOU race condition
-    // The lock covers the entire read-compare-write sequence to ensure atomicity
-    await this.fileLockManager.withLock(`agent-state:${normalizedName}`, async () => {
-      // FIX: Optimistic locking check (Issue #24)
-      // Load existing state to compare versions before overwriting
-      const existingState = await this.loadAgentState(name, strictExistingStateErrors);
-      if (strictExistingStateErrors && !existingState) {
-        throw new Error(`Agent state disappeared while completing goal for '${name}'`);
-      }
-      if (existingState && existingState.stateVersion !== undefined && state.stateVersion !== undefined) {
-        // Check if our state is based on the current version
-        // If versions don't match, it means another process updated the state
-        if (existingState.stateVersion > state.stateVersion) {
-          logger.warn(`State version conflict detected for agent ${name}`, {
-            existingVersion: existingState.stateVersion,
-            attemptedVersion: state.stateVersion
-          });
-
-          SecurityMonitor.logSecurityEvent({
-            type: 'MEMORY_SAVE_FAILED',
-            severity: 'MEDIUM',
-            source: 'AgentManager.saveAgentState',
-            details: `State version conflict: attempted to save stale state`,
-            additionalData: {
-              agentName: name,
-              existingVersion: existingState.stateVersion,
-              attemptedVersion: state.stateVersion
-            }
-          });
-
-          throw new Error(
-            `State version conflict: current version is ${existingState.stateVersion}, ` +
-            `but attempted to save version ${state.stateVersion}. ` +
-            `State may have been modified concurrently.`
-          );
-        }
-      }
-
-      // FIX (Issue #123): Increment version BEFORE serialization, not during operations
-      // This ensures version only increments on successful save
-      state.stateVersion = (state.stateVersion || 0) + 1;
-
-      const serializedState = this.prepareStateForSerialization(state);
-
-      const yamlContent = this.serializationService.dumpYaml(serializedState, {
-        schema: 'json',  // Fix #914: failsafe corrupts booleans/numbers in agent state
-        noRefs: true,
-        sortKeys: true
-      });
-
-      // Validate size
-      this.serializationService.validateSize(yamlContent, MAX_YAML_SIZE, 'Agent state');
-
-      await this.fileOperations.writeFile(filePath, yamlContent, { encoding: 'utf-8' });
-      // FIX: Use normalized name as cache key for consistent lookups
-      this.stateCache.set(normalizedName, state);
-
-      logger.debug(`Agent state saved successfully`, {
-        agentName: name,
-        normalizedName,
-        stateVersion: state.stateVersion,
-        goalCount: state.goals?.length ?? 0
-      });
-    });
-
-    // Return the new version for caller to sync agent's internal state
-    // stateVersion is guaranteed to be a number after the increment above
-    return state.stateVersion!;
+  private async saveAgentStateForRecovery(agent: Agent, name: string): Promise<number> {
+    const state = agent.getState();
+    return this.stateStore.save(
+      await this.getAgentStateKey(agent, name),
+      state,
+      state.stateVersion ?? 0,
+      { requireExisting: true, allowOversizedReduction: true },
+    );
   }
 
   /**
@@ -2101,120 +2415,330 @@ export class AgentManager extends BaseElementManager<Agent> {
       : filePath;
   }
 
-  private async hydrateAgentState(
-    agent: Agent,
-    name: string,
-    strictStateErrors = false,
-  ): Promise<boolean> {
-    const state = await this.loadAgentState(name, strictStateErrors);
+  private async hydrateAgentState(agent: Agent, name: string): Promise<void> {
+    const state = await this.stateStore.load(await this.getAgentStateKey(agent, name));
     if (!state) {
-      return false;
+      if (isWritableStorageLayer(this.storageLayer)) {
+        agent[COMMIT_PERSISTED_VERSION](0);
+      }
+      this.hydratedAgents.add(agent);
+      return;
     }
 
-    const serialized = JSON.parse(agent.serializeToJSON());
-    serialized.state = state;
-    agent.deserialize(JSON.stringify(serialized));
-    agent.markStatePersisted();
-    return true;
+    this.applyPersistedAgentState(agent, state);
   }
 
-  private async loadAgentState(name: string, strictStateErrors = false): Promise<AgentState | null> {
-    // FIX: Normalize name for consistent state file lookups
-    const normalizedName = normalizeElementStorageIdentity(name);
+  private applyPersistedAgentState(agent: Agent, state: AgentState): void {
+    const serialized = JSON.parse(agent.serializeToJSON());
+    serialized.state = state;
+    agent.deserializeRuntimeState(JSON.stringify(serialized));
+    agent[COMMIT_PERSISTED_VERSION](state.stateVersion ?? 0);
+    agent.markStatePersisted();
+    this.hydratedAgents.add(agent);
+  }
 
-    // Security-sensitive state checks must re-read durable storage rather than
-    // trusting a possibly stale process cache.
-    if (!strictStateErrors && this.stateCache.has(normalizedName)) {
-      return this.stateCache.get(normalizedName)!;
+  private async createRecoveryAgent(
+    agent: Agent,
+    name: string,
+    requireDurableState: boolean,
+    storageIdentity: string,
+  ): Promise<Agent> {
+    this.bindAgentStorageIdentity(agent, storageIdentity);
+    const state = await this.stateStore.load(
+      await this.getAgentStateKey(agent, name),
+      { strict: true, allowOversizedRecovery: true },
+    );
+    if (requireDurableState && !state) {
+      throw new Error(
+        `Cannot verify durable state for flexibly matched agent "${name}" at storage identity "${storageIdentity}"`
+      );
+    }
+    const recoveryAgent = new Agent(agent.metadata, this.metadataService);
+    const serialized = JSON.parse(agent.serializeToJSON());
+    serialized.state = state ?? {
+      goals: [],
+      decisions: [],
+      context: {},
+      lastActive: new Date(),
+      sessionCount: 0,
+      stateVersion: 0,
+    };
+    recoveryAgent.deserializeRuntimeState(JSON.stringify(serialized), agent);
+    recoveryAgent[COMMIT_PERSISTED_VERSION](state?.stateVersion ?? 0);
+    recoveryAgent.markStatePersisted();
+    this.bindAgentStorageIdentity(recoveryAgent, storageIdentity);
+    // Bind the recovery clone to the live instance backing the SAME storage
+    // identity. `agent` is a fresh parse whose id is timestamped, so an id
+    // comparison never matches the cached instance, and display names may be
+    // shared by distinct files; only the storage identity selects the instance
+    // that synchronizeRecoveryState must update.
+    const cachedSource = this.getCachedElementByStorageIdentity(storageIdentity);
+    this.recoverySourceAgents.set(recoveryAgent, cachedSource ?? agent);
+    return recoveryAgent;
+  }
+
+  private synchronizeRecoveryState(
+    agent: Agent,
+    persistedVersion: number,
+    completedGoalId: string,
+    archivedGoalIds: readonly string[] = [],
+    archivedGoalSnapshots: readonly AgentGoal[] = [],
+  ): void {
+    const sourceAgent = this.recoverySourceAgents.get(agent);
+    if (!sourceAgent) {
+      return;
     }
 
-    const stateFilename = `${normalizedName}${STATE_FILE_EXTENSION}`;
-    const statePath = path.join(this.stateDir, stateFilename);
-
+    const sourceHadPendingState = sourceAgent.needsStatePersistence();
+    const synchronizedState = sourceHadPendingState
+      ? this.mergeRecoveryCompletion(
+          sourceAgent.getState(),
+          agent.getState(),
+          completedGoalId,
+          persistedVersion,
+          archivedGoalIds,
+          archivedGoalSnapshots,
+        )
+      : agent.getState();
+    const serialized = JSON.parse(sourceAgent.serializeToJSON());
+    serialized.state = synchronizedState;
     try {
-      const content = await this.fileOperations.readFile(statePath, { encoding: 'utf-8' });
-
-      // Use SerializationService for YAML parsing
-      // State files are pure YAML but parseFrontmatter handles both formats
-      const result = this.serializationService.parseFrontmatter(content, {
-        maxYamlSize: MAX_YAML_SIZE,
-        validateContent: true,
-        source: 'AgentManager.loadAgentState'
-      });
-
-      const state = result.data as AgentState;
-      this.normalizeLoadedState(state);
-      // FIX: Use normalized name as cache key for consistent lookups
-      if (!strictStateErrors) {
-        this.stateCache.set(normalizedName, state);
+      const synchronizationCandidate = new Agent(sourceAgent.metadata, this.metadataService);
+      synchronizationCandidate.deserializeRuntimeState(JSON.stringify(serialized), sourceAgent);
+      sourceAgent.deserializeRuntimeState(synchronizationCandidate.serializeToJSON(), synchronizationCandidate);
+      sourceAgent[COMMIT_PERSISTED_VERSION](persistedVersion);
+      if (sourceHadPendingState) {
+        sourceAgent[MARK_STATE_FOR_PERSISTENCE]();
+      } else {
+        sourceAgent.markStatePersisted();
       }
-      return state;
+      this.hydratedAgents.add(sourceAgent);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        if (strictStateErrors) {
-          await this.assertStateDirectoryAvailable();
-        }
-        return null;
-      }
-      logger.error(`Failed to load agent state: ${name}`, error);
-      if (strictStateErrors) {
-        throw error;
-      }
-      return null;
+      this.hydratedAgents.delete(sourceAgent);
+      logger.error('Durable recovery succeeded but live agent synchronization failed', error);
+      SecurityMonitor.logSecurityEvent({
+        type: 'OPERATION_FAILED',
+        severity: 'HIGH',
+        source: 'AgentManager.synchronizeRecoveryState',
+        details: 'Durable recovery succeeded but live agent synchronization failed',
+        additionalData: { agentName: sourceAgent.metadata.name, completedGoalId },
+      });
     }
+    this.recoverySourceAgents.delete(agent);
+  }
+
+  private mergeRecoveryCompletion(
+    sourceState: Readonly<AgentState>,
+    recoveryState: Readonly<AgentState>,
+    completedGoalId: string,
+    persistedVersion: number,
+    archivedGoalIds: readonly string[],
+    archivedGoalSnapshots: readonly AgentGoal[],
+  ): AgentState {
+    const archivedGoalIdSet = new Set(archivedGoalIds);
+    const survivingSourceGoals = sourceState.goals
+      .filter(goal => !archivedGoalIdSet.has(goal.id));
+    const sourceReferencedGoalIds = new Set(
+      survivingSourceGoals
+        .filter(goal => goal.status === 'pending' || goal.status === 'in_progress')
+        .flatMap(goal => goal.dependencies ?? []),
+    );
+    const archivedGoalSnapshotById = new Map(
+      archivedGoalSnapshots.map(goal => [goal.id, goal]),
+    );
+    const recoveredGoal = recoveryState.goals.find(goal => goal.id === completedGoalId);
+    const goals = survivingSourceGoals
+      .map(goal => goal.id === completedGoalId && recoveredGoal ? recoveredGoal : goal);
+    if (recoveredGoal && !goals.some(goal => goal.id === completedGoalId)) {
+      goals.push(recoveredGoal);
+    }
+    // Pending live goals may reference history that looked unreferenced to the older recovery copy.
+    for (const archivedGoalId of archivedGoalIdSet) {
+      if (!sourceReferencedGoalIds.has(archivedGoalId)
+          || goals.some(goal => goal.id === archivedGoalId)) {
+        continue;
+      }
+      const archivedGoal = recoveryState.goals.find(goal => goal.id === archivedGoalId)
+        ?? archivedGoalSnapshotById.get(archivedGoalId);
+      if (archivedGoal) {
+        goals.push(this.createArchivedGoalTombstone(archivedGoal));
+      }
+    }
+
+    const recoveredDecisions = new Map(
+      recoveryState.decisions
+        .filter(decision => decision.goalId === completedGoalId)
+        .map(decision => [decision.id, decision]),
+    );
+    const sourceDecisionIds = new Set(sourceState.decisions.map(decision => decision.id));
+    const decisions = sourceState.decisions
+      .filter(decision => !decision.goalId || !archivedGoalIdSet.has(decision.goalId))
+      .map(decision => recoveredDecisions.get(decision.id) ?? decision);
+    for (const decision of recoveredDecisions.values()) {
+      if (!sourceDecisionIds.has(decision.id)) {
+        decisions.push(decision);
+      }
+    }
+
+    return {
+      ...sourceState,
+      goals,
+      decisions: decisions.slice(-AGENT_LIMITS.MAX_DECISION_HISTORY),
+      lastActive: sourceState.lastActive > recoveryState.lastActive
+        ? sourceState.lastActive
+        : recoveryState.lastActive,
+      stateVersion: persistedVersion,
+    };
+  }
+
+  private createArchivedGoalTombstone(goal: AgentGoal): AgentGoal {
+    return {
+      id: goal.id,
+      description: 'Archived terminal goal',
+      priority: goal.priority,
+      status: goal.status,
+      importance: goal.importance,
+      urgency: goal.urgency,
+      createdAt: goal.createdAt,
+      updatedAt: goal.updatedAt,
+      completedAt: goal.completedAt,
+    };
+  }
+
+  private async getAgentElementId(agent: Agent, name: string): Promise<string> {
+    if (!isWritableStorageLayer(this.storageLayer)) {
+      return agent.id;
+    }
+    const attachedIdentity = this.agentStorageIdentities.get(agent);
+    if (attachedIdentity) {
+      return attachedIdentity;
+    }
+    // The durable identity comes from a certified selection, never from the owner hint.
+    const resolvedIdentity = (await certifyNamedReference(this.nameEvidence, agent.metadata.name)).selected?.reference
+      ?? (name === agent.metadata.name ? undefined : (await certifyNamedReference(this.nameEvidence, name)).selected?.reference);
+    if (!resolvedIdentity) {
+      throw new Error(`Cannot resolve durable database identity for agent "${name}"`);
+    }
+    this.bindAgentStorageIdentity(agent, resolvedIdentity);
+    return resolvedIdentity;
   }
 
   /**
-   * Distinguish a legitimately absent per-agent state file from unavailable
-   * state storage. Strict recovery may treat only the former as empty state.
+   * Build the backend-specific durable state key for an already resolved agent.
+   * File state follows the definition's actual storage path, while database
+   * state is keyed by the authoritative element UUID.
    */
-  private async assertStateDirectoryAvailable(): Promise<void> {
-    try {
-      const stats = await this.fileOperations.stat(this.stateDir);
-      if (!stats.isDirectory()) {
-        throw new Error('Agent state storage path is not a directory');
-      }
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`Agent state directory unavailable: ${reason}`);
+  private async getAgentStateKey(agent: Agent, requestedName: string): Promise<{
+    name: string;
+    agentElementId: string;
+  }> {
+    const storageIdentity = this.getAttachedAgentStorageIdentity(agent);
+    const name = !isWritableStorageLayer(this.storageLayer) && storageIdentity
+      ? this.stripExtension(storageIdentity)
+      : requestedName;
+    return {
+      name,
+      agentElementId: await this.getAgentElementId(agent, requestedName),
+    };
+  }
+
+  private bindAgentStorageIdentity(agent: Agent, storageIdentity: string): void {
+    if (storageIdentity) {
+      this.agentStorageIdentities.set(agent, storageIdentity);
     }
   }
 
-  private async ensureStateDirectory(): Promise<void> {
-    await this.fileOperations.createDirectory(this.stateDir);
+  private getAgentSaveTarget(agent: Agent, requestedName: string): string {
+    // Database persistence is name-keyed inside ElementPersister; preserve its
+    // existing filename-shaped argument. File mode must instead write back to
+    // the durable path from which this specific agent instance was loaded.
+    if (isWritableStorageLayer(this.storageLayer)) {
+      return this.getFilename(requestedName);
+    }
+    return this.agentStorageIdentities.get(agent) ?? this.getFilename(requestedName);
   }
 
-  protected override async parseMetadata(data: any): Promise<AgentMetadata> {
-    const metadata = { ...(data as any) };
+  private getLifecycleSaveOptions(
+    agent: Agent,
+    identity?: PersistedActivationIdentity,
+  ): ElementSaveOptions | undefined {
+    if (identity?.kind !== 'database') return undefined;
+    const expectedIdentity: DatabaseStorageIdentity = {
+      id: identity.value,
+      name: agent.metadata.name,
+    };
+    return { expectedIdentity };
+  }
 
-    // --- START: Backward Compatibility Fix for Legacy Agent Types ---
-    // Legacy agent definition files might use 'agent' (singular) instead of
-    // ElementType.AGENT ('agents'). This converts the singular form to the
-    // correct plural enum value to ensure backward compatibility.
+  async ensureStateHydrated(agent: Agent): Promise<void> {
+    if (!isWritableStorageLayer(this.storageLayer) || this.hydratedAgents.has(agent)) {
+      return;
+    }
+    await this.hydrateAgentState(agent, agent.metadata.name);
+  }
+
+  private async warnOnceForDbModeOrphanedStateFiles(): Promise<void> {
+    if (AgentManager.warnedDbModeOrphanedStateFiles) {
+      return;
+    }
+    AgentManager.warnedDbModeOrphanedStateFiles = true;
+    const defaultFileStore = new FileAgentStateStore({
+      stateDir: () => this.stateDir,
+      fileLockManager: this.fileLockManager,
+      fileOperations: this.fileOperations,
+      serializationService: this.serializationService,
+      stateCache: this.stateCache,
+      maxYamlSize: MAX_YAML_SIZE,
+    });
+    await defaultFileStore.warnIfOrphanedStateFiles();
+  }
+
+  protected override parseMetadata(data: any): Promise<AgentMetadata> {
+    const metadata = { ...data };
+    this.normalizeAndValidateMetadataHeader(metadata);
+    this.validateMetadataTextFields(metadata);
+    this.validateMetadataSpecializations(metadata);
+    this.validateMetadataTriggersAndPolicy(metadata);
+    const agentName = metadata.name || 'unknown';
+    const promoted = normalizeAgentAliases(metadata);
+    if (promoted.includes('goalRoot')) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': migrated 'goals' (plural) to 'goal'`);
+    }
+    if (promoted.includes('rootAutonomy')) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': promoted root-level autonomy fields into autonomy block`);
+    }
+    this.normalizeAndValidateGoal(metadata, agentName);
+    this.validateActivatesMetadata(metadata, agentName);
+    this.validateToolsMetadata(metadata, agentName);
+    this.normalizeAndValidateSystemPrompt(metadata, agentName);
+    this.validateAutonomyMetadata(metadata, agentName);
+    this.validateResilienceMetadata(metadata, agentName);
+    this.validateTagsMetadata(metadata, agentName);
+
+    return Promise.resolve(metadata as AgentMetadata);
+  }
+
+  private normalizeAndValidateMetadataHeader(metadata: Record<string, any>): void {
     if (metadata.type === 'agent') {
       metadata.type = ElementType.AGENT;
     }
-    // --- END: Backward Compatibility Fix ---
-
-    // Validate that the type is now ElementType.AGENT (plural)
     if (metadata.type && metadata.type !== ElementType.AGENT) {
-      throw new Error(`Invalid element type: expected '${ElementType.AGENT}', got '${metadata.type}'`);
+      throw markContentRejection(new Error(`Invalid element type: expected '${ElementType.AGENT}', got '${metadata.type}'`), 'type');
     }
+  }
 
-    // REFACTORED: Use ValidationService for name validation
+  private validateMetadataTextFields(metadata: Record<string, any>): void {
     if (metadata.name) {
       const nameResult = this.validationService.validateAndSanitizeInput(metadata.name, {
         maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH,
         allowSpaces: true
       });
       if (!nameResult.isValid) {
-        throw new Error(`Invalid agent name: ${nameResult.errors?.join(', ')}`);
+        throw markContentRejection(new Error(`Invalid agent name: ${nameResult.errors?.join(', ')}`), 'name');
       }
       metadata.name = nameResult.sanitizedValue;
     }
 
-    // REFACTORED: Use ValidationService for description validation
-    // FIX: Must specify fieldType: 'description' to allow punctuation like colons, semicolons, etc.
     if (metadata.description) {
       const descResult = this.validationService.validateAndSanitizeInput(metadata.description, {
         maxLength: SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH,
@@ -2222,28 +2746,32 @@ export class AgentManager extends BaseElementManager<Agent> {
         fieldType: 'description'
       });
       if (!descResult.isValid) {
-        throw new Error(`Invalid agent description: ${descResult.errors?.join(', ')}`);
+        throw markContentRejection(new Error(`Invalid agent description: ${descResult.errors?.join(', ')}`), 'description');
       }
       metadata.description = descResult.sanitizedValue;
     }
+  }
 
-    // REFACTORED: Use ValidationService for specializations array
-    if (Array.isArray(metadata.specializations)) {
-      const validatedSpecializations: string[] = [];
-      for (const value of metadata.specializations) {
-        const result = this.validationService.validateAndSanitizeInput(String(value), {
-          maxLength: SECURITY_LIMITS.MAX_TAG_LENGTH,
-          allowSpaces: true
-        });
-        if (!result.isValid) {
-          throw new Error(`Invalid specialization "${value}": ${result.errors?.join(', ')}`);
-        }
-        validatedSpecializations.push(result.sanitizedValue!);
-      }
-      metadata.specializations = validatedSpecializations;
+  private validateMetadataSpecializations(metadata: Record<string, any>): void {
+    if (!Array.isArray(metadata.specializations)) {
+      return;
     }
 
-    // KEEP: TriggerValidationService (already using service pattern)
+    const validatedSpecializations: string[] = [];
+    for (const value of metadata.specializations) {
+      const result = this.validationService.validateAndSanitizeInput(String(value), {
+        maxLength: SECURITY_LIMITS.MAX_TAG_LENGTH,
+        allowSpaces: true
+      });
+      if (!result.isValid || result.sanitizedValue === undefined) {
+        throw markContentRejection(new Error(`Invalid specialization "${value}": ${result.errors?.join(', ')}`), 'specializations');
+      }
+      validatedSpecializations.push(result.sanitizedValue);
+    }
+    metadata.specializations = validatedSpecializations;
+  }
+
+  private validateMetadataTriggersAndPolicy(metadata: Record<string, any>): void {
     if (metadata.triggers && Array.isArray(metadata.triggers)) {
       const validationResult = this.triggerValidationService.validateTriggers(
         metadata.triggers,
@@ -2252,215 +2780,169 @@ export class AgentManager extends BaseElementManager<Agent> {
       );
       metadata.triggers = validationResult.validTriggers;
     }
-
-    // Issue #676: Sanitize gatekeeper policy on load to prevent prompt-injection attacks
-    // Malformed policies are stripped and logged as security events (never reach enforcement)
     if (metadata.gatekeeper) {
-      metadata.gatekeeper = sanitizeGatekeeperPolicy(metadata.gatekeeper, metadata.name || 'unknown', 'agent', metadata as Record<string, unknown>);
+      metadata.gatekeeper = sanitizeGatekeeperPolicy(
+        metadata.gatekeeper,
+        metadata.name || 'unknown',
+        'agent',
+        metadata as Record<string, unknown>
+      );
     }
+  }
 
-    // Issue #722: Validate V2 agent fields on load — structural checks, strip malformed data.
-    // Fail-open: corrupted fields are removed and logged, not thrown. This prevents
-    // bad data from reaching execution time while keeping the agent loadable.
-    const agentName = metadata.name || 'unknown';
-
-    // Issue #697: Normalize `goals` (plural) → `goal` (singular)
-    if (metadata.goals !== undefined && metadata.goal === undefined) {
-      metadata.goal = metadata.goals;
-      delete metadata.goals;
-      logger.warn(`[parseMetadata] Agent '${agentName}': migrated 'goals' (plural) to 'goal'`);
-    } else if (metadata.goals !== undefined) {
-      // `goal` already set — drop the redundant plural form
-      delete metadata.goals;
+  private normalizeAndValidateGoal(metadata: Record<string, any>, agentName: string): void {
+    if (!metadata.goal) {
+      return;
     }
+    if (typeof metadata.goal === 'object' && typeof metadata.goal.template === 'string') {
+      this.stripMalformedGoalArrays(metadata.goal, agentName);
+      return;
+    }
+    if (typeof metadata.goal !== 'string') {
+      logger.warn(`[parseMetadata] Agent '${agentName}': goal is malformed (no template), stripping`);
+      delete metadata.goal;
+    }
+  }
 
-    if (metadata.goal) {
-      if (typeof metadata.goal === 'object' && typeof metadata.goal.template === 'string') {
-        // Issue #725: Normalize snake_case goal sub-fields
-        normalizeGoalKeys(metadata.goal as unknown as Record<string, unknown>);
+  private stripMalformedGoalArrays(goal: Record<string, any>, agentName: string): void {
+    if (goal.parameters && !Array.isArray(goal.parameters)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': goal.parameters is not an array, stripping`);
+      delete goal.parameters;
+    }
+    if (goal.successCriteria && !Array.isArray(goal.successCriteria)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': goal.successCriteria is not an array, stripping`);
+      delete goal.successCriteria;
+    }
+  }
 
-        // Validate parameters array if present
-        if (metadata.goal.parameters && !Array.isArray(metadata.goal.parameters)) {
-          logger.warn(`[parseMetadata] Agent '${agentName}': goal.parameters is not an array, stripping`);
-          delete metadata.goal.parameters;
-        }
-        // Validate successCriteria array if present
-        if (metadata.goal.successCriteria && !Array.isArray(metadata.goal.successCriteria)) {
-          logger.warn(`[parseMetadata] Agent '${agentName}': goal.successCriteria is not an array, stripping`);
-          delete metadata.goal.successCriteria;
-        }
-      } else if (typeof metadata.goal !== 'string') {
-        // goal must be a string or an object with template — anything else is invalid
-        logger.warn(`[parseMetadata] Agent '${agentName}': goal is malformed (no template), stripping`);
-        delete metadata.goal;
+  private validateActivatesMetadata(metadata: Record<string, any>, agentName: string): void {
+    if (!metadata.activates) {
+      return;
+    }
+    if (typeof metadata.activates !== 'object' || Array.isArray(metadata.activates)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': activates is not an object, stripping`);
+      delete metadata.activates;
+      return;
+    }
+    for (const [key, value] of Object.entries(metadata.activates)) {
+      if (value !== undefined && !Array.isArray(value)) {
+        logger.warn(`[parseMetadata] Agent '${agentName}': activates.${key} is not an array, stripping`);
+        delete metadata.activates[key];
       }
     }
+  }
 
-    if (metadata.activates) {
-      if (typeof metadata.activates !== 'object' || Array.isArray(metadata.activates)) {
-        logger.warn(`[parseMetadata] Agent '${agentName}': activates is not an object, stripping`);
-        delete metadata.activates;
-      } else {
-        // Each key should map to a string array
-        for (const [key, value] of Object.entries(metadata.activates)) {
-          if (value !== undefined && !Array.isArray(value)) {
-            logger.warn(`[parseMetadata] Agent '${agentName}': activates.${key} is not an array, stripping`);
-            delete metadata.activates[key];
-          }
-        }
-      }
+  private validateToolsMetadata(metadata: Record<string, any>, agentName: string): void {
+    if (!metadata.tools) {
+      return;
     }
-
-    if (metadata.tools) {
-      if (typeof metadata.tools !== 'object' || Array.isArray(metadata.tools)) {
-        logger.warn(`[parseMetadata] Agent '${agentName}': tools is not an object, stripping`);
-        delete metadata.tools;
-      } else if (!Array.isArray(metadata.tools.allowed)) {
-        logger.warn(`[parseMetadata] Agent '${agentName}': tools.allowed is not an array, stripping tools`);
-        delete metadata.tools;
-      } else {
-        // Gap 3: Validate tools.denied is an array if present
-        if (metadata.tools.denied !== undefined && !Array.isArray(metadata.tools.denied)) {
-          logger.warn(`[parseMetadata] Agent '${agentName}': tools.denied is not an array, stripping`);
-          delete metadata.tools.denied;
-        }
-      }
+    if (typeof metadata.tools !== 'object' || Array.isArray(metadata.tools)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': tools is not an object, stripping`);
+      delete metadata.tools;
+      return;
     }
-
-    // Issue #725: Normalize system_prompt → systemPrompt (LLMs commonly use snake_case)
-    const anyMeta = metadata as Record<string, unknown>;
-    if (anyMeta.system_prompt !== undefined && metadata.systemPrompt === undefined) {
-      anyMeta.systemPrompt = anyMeta.system_prompt;
+    if (!Array.isArray(metadata.tools.allowed)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': tools.allowed is not an array, stripping tools`);
+      delete metadata.tools;
+      return;
     }
-    delete anyMeta.system_prompt;
+    if (metadata.tools.denied !== undefined && !Array.isArray(metadata.tools.denied)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': tools.denied is not an array, stripping`);
+      delete metadata.tools.denied;
+    }
+  }
 
+  private normalizeAndValidateSystemPrompt(metadata: Record<string, any>, agentName: string): void {
     if (metadata.systemPrompt !== undefined && typeof metadata.systemPrompt !== 'string') {
       logger.warn(`[parseMetadata] Agent '${agentName}': systemPrompt is not a string, stripping`);
       delete metadata.systemPrompt;
     }
+  }
 
-    // Issue #697: Promote root-level V1 autonomy fields into the `autonomy` block.
-    // V1 agents stored riskTolerance and maxAutonomousSteps at the metadata root.
-    // V2 nests them under `autonomy`. This promotion ensures downstream code only
-    // checks one location. The existing autonomy validation below validates values.
-    // Precedence: camelCase variants are listed before snake_case/short forms, so
-    // e.g. `riskTolerance` wins over `risk_tolerance` if both appear at root.
-    {
-      const rootAutonomyFields: ReadonlyArray<readonly [string, string]> = [
-        ['riskTolerance', 'riskTolerance'],
-        ['risk_tolerance', 'riskTolerance'],
-        ['maxAutonomousSteps', 'maxAutonomousSteps'],
-        ['max_autonomous_steps', 'maxAutonomousSteps'],
-        ['maxSteps', 'maxAutonomousSteps'],
-      ] as const;
-      let promoted = false;
-      for (const [rootKey, autonomyKey] of rootAutonomyFields) {
-        if (anyMeta[rootKey] !== undefined) {
-          if (!metadata.autonomy) {
-            metadata.autonomy = {};
-          }
-          const aBlock = metadata.autonomy as Record<string, unknown>;
-          if (aBlock[autonomyKey] === undefined) {
-            aBlock[autonomyKey] = anyMeta[rootKey];
-            promoted = true;
-          }
-          delete anyMeta[rootKey];
-        }
-      }
-      if (promoted) {
-        logger.warn(`[parseMetadata] Agent '${agentName}': promoted root-level autonomy fields into autonomy block`);
-      }
+  private validateAutonomyMetadata(metadata: Record<string, any>, agentName: string): void {
+    if (!metadata.autonomy) {
+      return;
+    }
+    if (typeof metadata.autonomy !== 'object' || Array.isArray(metadata.autonomy)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': autonomy is not an object, stripping`);
+      delete metadata.autonomy;
+      return;
     }
 
-    if (metadata.autonomy) {
-      if (typeof metadata.autonomy !== 'object' || Array.isArray(metadata.autonomy)) {
-        logger.warn(`[parseMetadata] Agent '${agentName}': autonomy is not an object, stripping`);
-        delete metadata.autonomy;
-      } else {
-        // Issue #730: Shared normalization (was duplicated in parseMetadata + validateV2FieldsForCreate)
-        const a = metadata.autonomy as Record<string, unknown>;
-        normalizeAutonomyKeys(a);
+    const a = metadata.autonomy as Record<string, unknown>;
+    this.stripInvalidEnumField(a, 'riskTolerance', RISK_TOLERANCE_LEVELS, `autonomy.riskTolerance`, agentName);
+    this.stripInvalidTypedField(a, 'maxAutonomousSteps', 'number', `autonomy.maxAutonomousSteps`, agentName);
+    this.stripInvalidArrayField(a, 'requiresApproval', `autonomy.requiresApproval`, agentName);
+    this.stripInvalidArrayField(a, 'autoApprove', `autonomy.autoApprove`, agentName);
+  }
 
-        // Validate specific fields
-        // Gap 4: Validate riskTolerance enum (uses shared constants from Issue #727)
-        if (a.riskTolerance !== undefined &&
-            !isOneOf(a.riskTolerance, RISK_TOLERANCE_LEVELS)) {
-          logger.warn(`[parseMetadata] Agent '${agentName}': autonomy.riskTolerance '${a.riskTolerance}' is invalid, stripping`);
-          delete a.riskTolerance;
-        }
-        if (a.maxAutonomousSteps !== undefined &&
-            typeof a.maxAutonomousSteps !== 'number') {
-          logger.warn(`[parseMetadata] Agent '${agentName}': autonomy.maxAutonomousSteps is not a number, stripping`);
-          delete a.maxAutonomousSteps;
-        }
-        if (a.requiresApproval !== undefined &&
-            !Array.isArray(a.requiresApproval)) {
-          logger.warn(`[parseMetadata] Agent '${agentName}': autonomy.requiresApproval is not an array, stripping`);
-          delete a.requiresApproval;
-        }
-        if (a.autoApprove !== undefined &&
-            !Array.isArray(a.autoApprove)) {
-          logger.warn(`[parseMetadata] Agent '${agentName}': autonomy.autoApprove is not an array, stripping`);
-          delete a.autoApprove;
-        }
-      }
+  private validateResilienceMetadata(metadata: Record<string, any>, agentName: string): void {
+    if (!metadata.resilience) {
+      return;
+    }
+    if (typeof metadata.resilience !== 'object' || Array.isArray(metadata.resilience)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': resilience is not an object, stripping`);
+      delete metadata.resilience;
+      return;
     }
 
-    if (metadata.resilience) {
-      if (typeof metadata.resilience !== 'object' || Array.isArray(metadata.resilience)) {
-        logger.warn(`[parseMetadata] Agent '${agentName}': resilience is not an object, stripping`);
-        delete metadata.resilience;
-      } else {
-        // Issue #730: Shared normalization (was duplicated in parseMetadata + validateV2FieldsForCreate)
-        const r = metadata.resilience as Record<string, unknown>;
-        normalizeResilienceKeys(r);
+    const r = metadata.resilience as Record<string, unknown>;
+    this.stripInvalidEnumField(r, 'onStepLimitReached', STEP_LIMIT_ACTIONS, `resilience.onStepLimitReached`, agentName);
+    this.stripInvalidEnumField(r, 'onExecutionFailure', EXECUTION_FAILURE_ACTIONS, `resilience.onExecutionFailure`, agentName);
+    this.stripInvalidTypedField(r, 'maxRetries', 'number', `resilience.maxRetries`, agentName);
+    this.stripInvalidTypedField(r, 'maxContinuations', 'number', `resilience.maxContinuations`, agentName);
+    this.stripInvalidEnumField(r, 'retryBackoff', BACKOFF_STRATEGIES, `resilience.retryBackoff`, agentName);
+    this.stripInvalidTypedField(r, 'preserveState', 'boolean', `resilience.preserveState`, agentName);
+  }
 
-        // Issue #727: Use shared enum constants for resilience validation
-        if (r.onStepLimitReached !== undefined &&
-            !isOneOf(r.onStepLimitReached, STEP_LIMIT_ACTIONS)) {
-          logger.warn(`[parseMetadata] Agent '${agentName}': resilience.onStepLimitReached '${r.onStepLimitReached}' is invalid, stripping`);
-          delete r.onStepLimitReached;
-        }
-        if (r.onExecutionFailure !== undefined &&
-            !isOneOf(r.onExecutionFailure, EXECUTION_FAILURE_ACTIONS)) {
-          logger.warn(`[parseMetadata] Agent '${agentName}': resilience.onExecutionFailure '${r.onExecutionFailure}' is invalid, stripping`);
-          delete r.onExecutionFailure;
-        }
-        if (r.maxRetries !== undefined &&
-            typeof r.maxRetries !== 'number') {
-          logger.warn(`[parseMetadata] Agent '${agentName}': resilience.maxRetries is not a number, stripping`);
-          delete r.maxRetries;
-        }
-        if (r.maxContinuations !== undefined &&
-            typeof r.maxContinuations !== 'number') {
-          logger.warn(`[parseMetadata] Agent '${agentName}': resilience.maxContinuations is not a number, stripping`);
-          delete r.maxContinuations;
-        }
-        // Gap 5: Validate retryBackoff enum and preserveState boolean (shared constants from Issue #727)
-        if (r.retryBackoff !== undefined &&
-            !isOneOf(r.retryBackoff, BACKOFF_STRATEGIES)) {
-          logger.warn(`[parseMetadata] Agent '${agentName}': resilience.retryBackoff '${r.retryBackoff}' is invalid, stripping`);
-          delete r.retryBackoff;
-        }
-        if (r.preserveState !== undefined &&
-            typeof r.preserveState !== 'boolean') {
-          logger.warn(`[parseMetadata] Agent '${agentName}': resilience.preserveState is not a boolean, stripping`);
-          delete r.preserveState;
-        }
-      }
+  private stripInvalidEnumField(
+    record: Record<string, unknown>,
+    key: string,
+    allowedValues: readonly string[],
+    label: string,
+    agentName: string
+  ): void {
+    if (record[key] !== undefined && !isOneOf(record[key], allowedValues)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': ${label} ${JSON.stringify(record[key])} is invalid, stripping`);
+      delete record[key];
     }
+  }
 
-    // Tags: validate as string array (common field, all element types)
-    if (metadata.tags !== undefined) {
-      if (!Array.isArray(metadata.tags)) {
-        logger.warn(`[parseMetadata] Agent '${agentName}': tags is not an array, stripping`);
-        delete metadata.tags;
-      } else {
-        metadata.tags = metadata.tags.filter((t: unknown) => typeof t === 'string');
-      }
+  private stripInvalidTypedField(
+    record: Record<string, unknown>,
+    key: string,
+    expectedType: 'number' | 'boolean',
+    label: string,
+    agentName: string
+  ): void {
+    if (record[key] !== undefined && typeof record[key] !== expectedType) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': ${label} is not a ${expectedType}, stripping`);
+      delete record[key];
     }
+  }
 
-    return metadata as AgentMetadata;
+  private stripInvalidArrayField(
+    record: Record<string, unknown>,
+    key: string,
+    label: string,
+    agentName: string
+  ): void {
+    if (record[key] !== undefined && !Array.isArray(record[key])) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': ${label} is not an array, stripping`);
+      delete record[key];
+    }
+  }
+
+  private validateTagsMetadata(metadata: Record<string, any>, agentName: string): void {
+    if (metadata.tags === undefined) {
+      return;
+    }
+    if (!Array.isArray(metadata.tags)) {
+      logger.warn(`[parseMetadata] Agent '${agentName}': tags is not an array, stripping`);
+      delete metadata.tags;
+      return;
+    }
+    metadata.tags = metadata.tags.filter((t: unknown) => typeof t === 'string');
   }
 
   protected override createElement(metadata: AgentMetadata, bodyContent: string): Agent {
@@ -2486,82 +2968,12 @@ export class AgentManager extends BaseElementManager<Agent> {
     return agent;
   }
 
-  protected override async serializeElement(agent: Agent): Promise<string> {
-    // Start with base metadata fields (always present)
-    const metadata: Record<string, unknown> = {
-      name: agent.metadata.name,
-      type: toSingularLabel(ElementType.AGENT),
-      unique_id: agent.id,
-      version: agent.metadata.version,
-      author: agent.metadata.author,
-      created: agent.metadata.created ?? new Date().toISOString(),
-      modified: agent.metadata.modified ?? new Date().toISOString(),
-      description: agent.metadata.description,
-      format_version: 'v2',  // Fix #912: Explicit format marker
-    };
-
-    // Cast to check for v2 fields
+  protected override serializeElement(agent: Agent): Promise<string> {
+    const metadata = this.buildBaseSerializedMetadata(agent);
     const metadataV2 = agent.metadata as AgentMetadataV2;
-
-    // Add v2 fields if present (goal is required in v2, others optional)
-    if (metadataV2.goal) {
-      metadata.goal = metadataV2.goal;
-    }
-    if (metadataV2.activates) {
-      metadata.activates = metadataV2.activates;
-    }
-    if (metadataV2.tools) {
-      metadata.tools = metadataV2.tools;
-    }
-    if (metadataV2.systemPrompt) {
-      metadata.systemPrompt = metadataV2.systemPrompt;
-    }
-    if (metadataV2.autonomy) {
-      metadata.autonomy = metadataV2.autonomy;
-    }
-    // Issue #449: Serialize gatekeeper policy to YAML frontmatter
-    if (metadataV2.gatekeeper) {
-      metadata.gatekeeper = metadataV2.gatekeeper;
-    }
-    // Issue #526: Serialize resilience policy to YAML frontmatter
-    if (metadataV2.resilience) {
-      metadata.resilience = metadataV2.resilience;
-    }
-
-    // Issue #722: Only serialize v1 fields for agents WITHOUT a goal (legacy v1 agents).
-    // V2 agents (with goal) should not carry deprecated v1 baggage like
-    // decisionFramework, riskTolerance, learningEnabled, maxConcurrentGoals.
-    // The Agent constructor still applies these defaults at runtime for backward
-    // compat when reading old files — but we don't write them into new v2 agents.
-    const isV2Agent = !!metadataV2.goal;
-    if (!isV2Agent) {
-      if (metadataV2.decisionFramework) {
-        metadata.decisionFramework = metadataV2.decisionFramework;
-      }
-      if (metadataV2.riskTolerance) {
-        metadata.riskTolerance = metadataV2.riskTolerance;
-      }
-      if (metadataV2.learningEnabled !== undefined) {
-        metadata.learningEnabled = metadataV2.learningEnabled;
-      }
-      if (metadataV2.maxConcurrentGoals !== undefined) {
-        metadata.maxConcurrentGoals = metadataV2.maxConcurrentGoals;
-      }
-    }
-    // specializations is not a deprecated v1 field — always serialize
-    if (metadataV2.specializations) {
-      metadata.specializations = metadataV2.specializations;
-    }
-    // Issue #722: Serialize tags and triggers to YAML frontmatter
-    if (metadataV2.tags && Array.isArray(metadataV2.tags) && metadataV2.tags.length > 0) {
-      metadata.tags = metadataV2.tags;
-    }
-    if (metadataV2.triggers) {
-      metadata.triggers = metadataV2.triggers;
-    }
-    if (metadataV2.ruleEngineConfig !== undefined) {
-      metadata.ruleEngineConfig = metadataV2.ruleEngineConfig;
-    }
+    this.addSerializedV2Metadata(metadata, metadataV2);
+    this.addSerializedLegacyMetadata(metadata, metadataV2);
+    this.addSerializedCommonMetadata(metadata, metadataV2);
 
     // v2.0 format: instructions in YAML frontmatter, content as body
     const instructions = agent.instructions ||
@@ -2572,28 +2984,83 @@ export class AgentManager extends BaseElementManager<Agent> {
     }
     const body = agent.content || this.buildDefaultBody(agent);
 
-    return this.serializationService.createFrontmatter(metadata, body, {
+    return Promise.resolve(this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+        ...agent.persistedExtensionFields() }, body, {
       method: 'manual',
       schema: 'json',  // Use JSON schema to preserve booleans/numbers in v2 metadata
-      cleanMetadata: true,
+      cleanMetadata: false,
       cleaningStrategy: 'remove-both',  // Remove both null and undefined
       sortKeys: true
-    });
+    }));
+  }
+
+  private buildBaseSerializedMetadata(agent: Agent): Record<string, unknown> {
+    return {
+      name: agent.metadata.name,
+      type: toSingularLabel(ElementType.AGENT),
+      unique_id: agent.id,
+      version: agent.metadata.version,
+      author: agent.metadata.author,
+      created: agent.metadata.created ?? new Date().toISOString(),
+      modified: agent.metadata.modified ?? new Date().toISOString(),
+      description: agent.metadata.description,
+      format_version: 'v2',
+    };
+  }
+
+  private addSerializedV2Metadata(
+    metadata: Record<string, unknown>,
+    metadataV2: AgentMetadataV2
+  ): void {
+    const goal = (metadataV2 as unknown as Record<string, unknown>).goal;
+    if (goal) metadata.goal = goal;
+    if (metadataV2.activates) metadata.activates = metadataV2.activates;
+    if (metadataV2.tools) metadata.tools = metadataV2.tools;
+    if (metadataV2.systemPrompt) metadata.systemPrompt = metadataV2.systemPrompt;
+    if (metadataV2.autonomy) metadata.autonomy = metadataV2.autonomy;
+    if (metadataV2.gatekeeper) metadata.gatekeeper = metadataV2.gatekeeper;
+    if (metadataV2.resilience) metadata.resilience = metadataV2.resilience;
+  }
+
+  private addSerializedLegacyMetadata(
+    metadata: Record<string, unknown>,
+    metadataV2: AgentMetadataV2
+  ): void {
+    const legacyMetadata = metadataV2 as unknown as Record<string, unknown>;
+    if (legacyMetadata.goal) {
+      return;
+    }
+    if (legacyMetadata.decisionFramework) metadata.decisionFramework = legacyMetadata.decisionFramework;
+    if (legacyMetadata.riskTolerance) metadata.riskTolerance = legacyMetadata.riskTolerance;
+    if (legacyMetadata.learningEnabled !== undefined) metadata.learningEnabled = legacyMetadata.learningEnabled;
+    if (legacyMetadata.maxConcurrentGoals !== undefined) metadata.maxConcurrentGoals = legacyMetadata.maxConcurrentGoals;
+  }
+
+  private addSerializedCommonMetadata(
+    metadata: Record<string, unknown>,
+    metadataV2: AgentMetadataV2
+  ): void {
+    if (metadataV2.specializations) metadata.specializations = metadataV2.specializations;
+    if (metadataV2.tags && Array.isArray(metadataV2.tags) && metadataV2.tags.length > 0) {
+      metadata.tags = metadataV2.tags;
+    }
+    if (metadataV2.triggers) metadata.triggers = metadataV2.triggers;
+    const legacyRuleEngineConfig = (metadataV2 as unknown as Record<string, unknown>).ruleEngineConfig;
+    if (legacyRuleEngineConfig !== undefined) metadata.ruleEngineConfig = legacyRuleEngineConfig;
   }
 
   private buildDefaultInstructions(agent: Agent): string {
     const nameHeader = agent.metadata.name ? `# ${agent.metadata.name}\n\n` : '';
-    const description = agent.metadata.description ?? '';
+    const description = agent.metadata.description;
     return `${nameHeader}${description}`.trim();
   }
 
   private buildDefaultBody(agent: Agent): string {
-    const name = (agent.metadata.name ?? '').trim();
-    const description = (agent.metadata.description ?? '').trim();
-    const lines: string[] = [];
-    if (name) {
-      lines.push(`# ${name}`);
-      lines.push('');
+    const name = agent.metadata.name.trim();
+    const description = agent.metadata.description.trim();
+      const lines: string[] = [];
+      if (name) {
+        lines.push(`# ${name}`, '');
     }
     if (description) {
       lines.push(description);
@@ -2619,112 +3086,125 @@ export class AgentManager extends BaseElementManager<Agent> {
   /**
    * Issue #727: Validate V2 agent fields at write time.
    *
-   * Normalizes snake_case → camelCase (same as parseMetadata) and then validates
-   * structural constraints. Unlike parseMetadata (which silently strips for
+   * Validates structural constraints after prepareCreateInput normalizes aliases.
+   * Unlike parseMetadata (which silently strips for
    * backward compat), this returns errors so the caller can reject the create.
    *
-   * Mutates the metadata in place (normalization), returns validation errors.
+   * Returns validation errors without stripping fields.
    */
   private validateV2FieldsForCreate(metadata: Partial<AgentMetadataV2>): string[] {
     const errors: string[] = [];
+    this.validateCreateTools(metadata, errors);
+    this.validateCreateSystemPrompt(metadata, errors);
+    this.validateCreateAutonomy(metadata, errors);
+    this.validateCreateResilience(metadata, errors);
+    this.validateCreateActivates(metadata, errors);
+    return errors;
+  }
 
-    // --- tools ---
-    if (metadata.tools !== undefined) {
-      if (typeof metadata.tools !== 'object' || Array.isArray(metadata.tools) || metadata.tools === null) {
-        errors.push('tools must be an object with allowed/denied arrays');
-      } else {
-        if (!Array.isArray(metadata.tools.allowed)) {
-          errors.push('tools.allowed is required and must be an array of strings');
-        }
-        if (metadata.tools.denied !== undefined && !Array.isArray(metadata.tools.denied)) {
-          errors.push('tools.denied must be an array of strings');
-        }
-      }
+  private validateCreateTools(metadata: Partial<AgentMetadataV2>, errors: string[]): void {
+    const tools = (metadata as Record<string, unknown>).tools;
+    if (tools === undefined) {
+      return;
     }
+    if (typeof tools !== 'object' || Array.isArray(tools) || tools === null) {
+      errors.push('tools must be an object with allowed/denied arrays');
+      return;
+    }
+    const toolConfig = tools as Record<string, unknown>;
+    if (!Array.isArray(toolConfig.allowed)) {
+      errors.push('tools.allowed is required and must be an array of strings');
+    }
+    if (toolConfig.denied !== undefined && !Array.isArray(toolConfig.denied)) {
+      errors.push('tools.denied must be an array of strings');
+    }
+  }
 
-    // --- systemPrompt ---
+  private validateCreateSystemPrompt(metadata: Partial<AgentMetadataV2>, errors: string[]): void {
     if (metadata.systemPrompt !== undefined && typeof metadata.systemPrompt !== 'string') {
       errors.push('systemPrompt must be a string');
     }
-    // snake_case variant (Issue #725: normalized at dispatcher level eventually)
-    const anyMeta = metadata as Record<string, unknown>;
-    if (anyMeta.system_prompt !== undefined && metadata.systemPrompt === undefined) {
-      if (typeof anyMeta.system_prompt === 'string') {
-        metadata.systemPrompt = anyMeta.system_prompt as string;
-      } else {
-        errors.push('system_prompt must be a string');
-      }
-      delete anyMeta.system_prompt;
+  }
+
+  private validateCreateAutonomy(metadata: Partial<AgentMetadataV2>, errors: string[]): void {
+    const autonomy = (metadata as Record<string, unknown>).autonomy;
+    if (autonomy === undefined) {
+      return;
+    }
+    if (typeof autonomy !== 'object' || Array.isArray(autonomy) || autonomy === null) {
+      errors.push('autonomy must be an object');
+      return;
     }
 
-    // --- autonomy ---
-    if (metadata.autonomy !== undefined) {
-      if (typeof metadata.autonomy !== 'object' || Array.isArray(metadata.autonomy) || metadata.autonomy === null) {
-        errors.push('autonomy must be an object');
-      } else {
-        // Issue #730: Shared normalization
-        const a = metadata.autonomy as Record<string, unknown>;
-        normalizeAutonomyKeys(a);
+    const a = autonomy as Record<string, unknown>;
+    this.addEnumValidationError(a, 'riskTolerance', RISK_TOLERANCE_LEVELS, 'autonomy.riskTolerance', errors);
+    this.addTypeValidationError(a, 'maxAutonomousSteps', 'number', 'autonomy.maxAutonomousSteps', errors);
+    this.addArrayValidationError(a, 'requiresApproval', 'autonomy.requiresApproval', errors);
+    this.addArrayValidationError(a, 'autoApprove', 'autonomy.autoApprove', errors);
+  }
 
-        // Validate after normalization
-        if (a.riskTolerance !== undefined &&
-            !isOneOf(a.riskTolerance, RISK_TOLERANCE_LEVELS)) {
-          errors.push(`autonomy.riskTolerance must be one of: ${RISK_TOLERANCE_LEVELS.join(', ')} (got '${a.riskTolerance}')`);
-        }
-        if (a.maxAutonomousSteps !== undefined && typeof a.maxAutonomousSteps !== 'number') {
-          errors.push('autonomy.maxAutonomousSteps must be a number');
-        }
-        if (a.requiresApproval !== undefined && !Array.isArray(a.requiresApproval)) {
-          errors.push('autonomy.requiresApproval must be an array of strings');
-        }
-        if (a.autoApprove !== undefined && !Array.isArray(a.autoApprove)) {
-          errors.push('autonomy.autoApprove must be an array of strings');
-        }
-      }
+  private validateCreateResilience(metadata: Partial<AgentMetadataV2>, errors: string[]): void {
+    const resilience = (metadata as Record<string, unknown>).resilience;
+    if (resilience === undefined) {
+      return;
+    }
+    if (typeof resilience !== 'object' || Array.isArray(resilience) || resilience === null) {
+      errors.push('resilience must be an object');
+      return;
     }
 
-    // --- resilience ---
-    if (metadata.resilience !== undefined) {
-      if (typeof metadata.resilience !== 'object' || Array.isArray(metadata.resilience) || metadata.resilience === null) {
-        errors.push('resilience must be an object');
-      } else {
-        // Issue #730: Shared normalization
-        const r = metadata.resilience as Record<string, unknown>;
-        normalizeResilienceKeys(r);
+    const r = resilience as Record<string, unknown>;
+    this.addEnumValidationError(r, 'onStepLimitReached', STEP_LIMIT_ACTIONS, 'resilience.onStepLimitReached', errors);
+    this.addEnumValidationError(r, 'onExecutionFailure', EXECUTION_FAILURE_ACTIONS, 'resilience.onExecutionFailure', errors);
+    this.addTypeValidationError(r, 'maxRetries', 'number', 'resilience.maxRetries', errors);
+    this.addTypeValidationError(r, 'maxContinuations', 'number', 'resilience.maxContinuations', errors);
+    this.addEnumValidationError(r, 'retryBackoff', BACKOFF_STRATEGIES, 'resilience.retryBackoff', errors);
+    this.addTypeValidationError(r, 'preserveState', 'boolean', 'resilience.preserveState', errors);
+  }
 
-        // Validate after normalization
-        if (r.onStepLimitReached !== undefined &&
-            !isOneOf(r.onStepLimitReached, STEP_LIMIT_ACTIONS)) {
-          errors.push(`resilience.onStepLimitReached must be one of: ${STEP_LIMIT_ACTIONS.join(', ')} (got '${r.onStepLimitReached}')`);
-        }
-        if (r.onExecutionFailure !== undefined &&
-            !isOneOf(r.onExecutionFailure, EXECUTION_FAILURE_ACTIONS)) {
-          errors.push(`resilience.onExecutionFailure must be one of: ${EXECUTION_FAILURE_ACTIONS.join(', ')} (got '${r.onExecutionFailure}')`);
-        }
-        if (r.maxRetries !== undefined && typeof r.maxRetries !== 'number') {
-          errors.push('resilience.maxRetries must be a number');
-        }
-        if (r.maxContinuations !== undefined && typeof r.maxContinuations !== 'number') {
-          errors.push('resilience.maxContinuations must be a number');
-        }
-        if (r.retryBackoff !== undefined &&
-            !isOneOf(r.retryBackoff, BACKOFF_STRATEGIES)) {
-          errors.push(`resilience.retryBackoff must be one of: ${BACKOFF_STRATEGIES.join(', ')} (got '${r.retryBackoff}')`);
-        }
-        if (r.preserveState !== undefined && typeof r.preserveState !== 'boolean') {
-          errors.push('resilience.preserveState must be a boolean');
-        }
-      }
+  private validateCreateActivates(metadata: Partial<AgentMetadataV2>, errors: string[]): void {
+    const activates = (metadata as Record<string, unknown>).activates;
+    if (
+      activates !== undefined &&
+      (typeof activates !== 'object' || Array.isArray(activates) || activates === null)
+    ) {
+      errors.push('activates must be an object with skills/personas/memories/templates/ensembles arrays');
     }
+  }
 
-    // --- activates ---
-    if (metadata.activates !== undefined) {
-      if (typeof metadata.activates !== 'object' || Array.isArray(metadata.activates) || metadata.activates === null) {
-        errors.push('activates must be an object with skills/personas/memories/templates/ensembles arrays');
-      }
+  private addEnumValidationError(
+    record: Record<string, unknown>,
+    key: string,
+    allowedValues: readonly string[],
+    label: string,
+    errors: string[]
+  ): void {
+    if (record[key] !== undefined && !isOneOf(record[key], allowedValues)) {
+      errors.push(`${label} must be one of: ${allowedValues.join(', ')} (got ${JSON.stringify(record[key])})`);
     }
+  }
 
-    return errors;
+  private addTypeValidationError(
+    record: Record<string, unknown>,
+    key: string,
+    expectedType: 'number' | 'boolean',
+    label: string,
+    errors: string[]
+  ): void {
+    if (record[key] !== undefined && typeof record[key] !== expectedType) {
+      errors.push(`${label} must be a ${expectedType}`);
+    }
+  }
+
+  private addArrayValidationError(
+    record: Record<string, unknown>,
+    key: string,
+    label: string,
+    errors: string[]
+  ): void {
+    if (record[key] !== undefined && !Array.isArray(record[key])) {
+      errors.push(`${label} must be an array of strings`);
+    }
   }
 
   /**
@@ -2751,14 +3231,11 @@ export class AgentManager extends BaseElementManager<Agent> {
 
     // If it's already an object with template, normalize parameters
     if (typeof goal === 'object' && 'template' in goal && typeof goal.template === 'string') {
-      // Issue #725: Normalize snake_case goal sub-fields before accessing
-      normalizeGoalKeys(goal as unknown as Record<string, unknown>);
-
       const validParamTypes = ['string', 'number', 'boolean'] as const;
       const validatedParams: AgentGoalParameter[] = (goal.parameters || []).map((p, index) => {
         const name = typeof p.name === 'string' ? p.name : `param_${index}`;
-        const type = validParamTypes.includes(p.type as typeof validParamTypes[number])
-          ? p.type as 'string' | 'number' | 'boolean'
+        const type = validParamTypes.includes(p.type)
+          ? p.type
           : 'string';
         const required = typeof p.required === 'boolean' ? p.required : false;
 
@@ -2787,21 +3264,6 @@ export class AgentManager extends BaseElementManager<Agent> {
     // Object without template - cannot convert
     logger.warn('Goal object missing template field, cannot convert to V2', { goal });
     return undefined;
-  }
-
-  private parseAgentFile(content: string): ParsedAgentFile {
-    // Use SerializationService for frontmatter parsing
-    const result = this.serializationService.parseFrontmatter(content, {
-      maxYamlSize: MAX_YAML_SIZE,
-      validateContent: false,
-      source: 'AgentManager.parseAgentFile'
-    });
-
-    // SerializationService ensures frontmatter exists, or throws error
-    return {
-      metadata: result.data as AgentMetadata,
-      content: result.content.trim()
-    };
   }
 
 
@@ -2834,93 +3296,6 @@ export class AgentManager extends BaseElementManager<Agent> {
     return this.metadataService.getCurrentUser();
   }
 
-  private prepareStateForSerialization(state: AgentState): Record<string, unknown> {
-    return {
-      ...state,
-      lastActive: state.lastActive instanceof Date ? state.lastActive.toISOString() : state.lastActive,
-      sessionCount: String(state.sessionCount ?? 0),
-      stateVersion: state.stateVersion !== undefined ? String(state.stateVersion) : '1',  // Include version for optimistic locking
-      goals: state.goals.map(goal => ({
-        ...goal,
-        createdAt: goal.createdAt instanceof Date ? goal.createdAt.toISOString() : goal.createdAt,
-        updatedAt: goal.updatedAt instanceof Date ? goal.updatedAt.toISOString() : goal.updatedAt,
-        completedAt: goal.completedAt instanceof Date ? goal.completedAt.toISOString() : goal.completedAt,
-        importance: goal.importance !== undefined ? String(goal.importance) : undefined,
-        urgency: goal.urgency !== undefined ? String(goal.urgency) : undefined,
-        estimatedEffort: goal.estimatedEffort !== undefined ? String(goal.estimatedEffort) : undefined
-      })),
-      decisions: state.decisions.map(decision => ({
-        ...decision,
-        timestamp: decision.timestamp instanceof Date ? decision.timestamp.toISOString() : decision.timestamp,
-        confidence: decision.confidence !== undefined ? String(decision.confidence) : undefined
-      }))
-    };
-  }
-
-  private normalizeLoadedState(state: AgentState): void {
-    // FIX (Issue #123): Default missing arrays to prevent TypeError
-    // If state file is missing goals/decisions/context, default to empty arrays/objects
-    if (!state.goals) {
-      state.goals = [];
-    }
-    if (!state.decisions) {
-      state.decisions = [];
-    }
-    if (!state.context) {
-      state.context = {};
-    }
-
-    if (state.sessionCount !== undefined) {
-      state.sessionCount = Number.parseInt(String(state.sessionCount), 10);
-    }
-
-    // Parse stateVersion for optimistic locking (Issue #24)
-    if (state.stateVersion !== undefined) {
-      state.stateVersion = Number.parseInt(String(state.stateVersion), 10);
-    } else {
-      // Default to version 1 if not present (for backward compatibility)
-      state.stateVersion = 1;
-    }
-
-    if (state.lastActive) {
-      state.lastActive = new Date(state.lastActive);
-    }
-
-    if (state.goals) {
-      state.goals.forEach(goal => {
-        if (goal.importance !== undefined) {
-          goal.importance = Number.parseInt(String(goal.importance), 10);
-        }
-        if (goal.urgency !== undefined) {
-          goal.urgency = Number.parseInt(String(goal.urgency), 10);
-        }
-        if (goal.estimatedEffort !== undefined) {
-          goal.estimatedEffort = Number.parseFloat(String(goal.estimatedEffort));
-        }
-        if (goal.createdAt) {
-          goal.createdAt = new Date(goal.createdAt);
-        }
-        if (goal.updatedAt) {
-          goal.updatedAt = new Date(goal.updatedAt);
-        }
-        if (goal.completedAt) {
-          goal.completedAt = new Date(goal.completedAt);
-        }
-      });
-    }
-
-    if (state.decisions) {
-      state.decisions.forEach(decision => {
-        if (decision.confidence !== undefined) {
-          decision.confidence = Number.parseFloat(String(decision.confidence));
-        }
-        if (decision.timestamp) {
-          decision.timestamp = new Date(decision.timestamp);
-        }
-      });
-    }
-  }
-
   /**
    * Record a step in agent execution
    * Wraps Agent.recordDecision() for the MCP tool interface
@@ -2929,8 +3304,10 @@ export class AgentManager extends BaseElementManager<Agent> {
    */
   async recordAgentStep(params: {
     agentName: string;
+    /** Internal lifecycle owner selected by AgentExecutionHandler. */
+    goalId?: string;
     stepDescription: string;
-    outcome: "success" | "failure" | "partial";
+    outcome: AgentStepOutcome;
     /** Optional findings or results from this step */
     findings?: string;
     confidence?: number;
@@ -2940,6 +3317,7 @@ export class AgentManager extends BaseElementManager<Agent> {
     riskScore?: number;
     /** Runtime override for maxAutonomousSteps (Issue #447) */
     maxStepsOverride?: number;
+    executionIdentity?: PersistedActivationIdentity;
   }): Promise<{
     success: boolean;
     message: string;
@@ -2951,7 +3329,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       reasoning: string;
       framework: string;
       confidence: number;
-      outcome: "success" | "failure" | "partial";
+      outcome: AgentStepOutcome;
     };
     state: {
       goalCount: number;
@@ -2962,21 +3340,24 @@ export class AgentManager extends BaseElementManager<Agent> {
     /** Autonomy directive indicating whether to continue or pause */
     autonomy: AutonomyDirective;
   }> {
+    return this.runSerializedAgentStateOperation(params.agentName, async identity => {
     // 1. Load agent by name
-    const agent = await this.read(params.agentName);
-    if (!agent) {
-      // FIX: Issue #275 - Throw ElementNotFoundError for consistent error handling
-      throw new ElementNotFoundError('Agent', params.agentName);
-    }
+    const agent = await this.readAgentForExecutionIdentity(params.agentName, identity, false);
 
     // 2. Get agent state to find active goals
     const state = agent.getState();
-    const activeGoal = state.goals.find(g => g.status === 'in_progress');
+    const activeGoal = params.goalId
+      ? state.goals.find(g => g.id === params.goalId && g.status === 'in_progress')
+      : state.goals.find(g => g.status === 'in_progress');
 
     if (!activeGoal) {
       const goalStatuses = state.goals.map(g => `${g.id}: ${g.status}`).join(', ');
+      const missingGoalMessage = params.goalId
+        ? `Active goal '${params.goalId}' was not found`
+        : 'No active goal found';
       throw new Error(
-        `No active goal found for agent '${params.agentName}'. ` +
+        `${missingGoalMessage} ` +
+        `for agent '${params.agentName}'. ` +
         `Available goals: ${goalStatuses || 'none'}. ` +
         `Use execute_agent to start a new goal first.`
       );
@@ -2992,8 +3373,11 @@ export class AgentManager extends BaseElementManager<Agent> {
     });
 
     // 4. Save agent state
-    const sanitizedName = sanitizeInput(params.agentName, 100);
-    await this.save(agent, this.getFilename(sanitizedName));
+    await this.save(
+      agent,
+      this.getAgentSaveTarget(agent, params.agentName),
+      this.getLifecycleSaveOptions(agent, identity),
+    );
 
     // 5. Get updated state for step count and autonomy evaluation
     const updatedState = agent.getState();
@@ -3011,10 +3395,11 @@ export class AgentManager extends BaseElementManager<Agent> {
     // 8. Evaluate autonomy - should we continue or pause?
     // Issue #402: Pass DI-injected DangerZoneEnforcer via context
     // Issue #447: Apply runtime maxAutonomousSteps override if provided
-    const autonomyConfig = params.maxStepsOverride !== undefined
-      ? { ...agentMetadata.autonomy, maxAutonomousSteps: params.maxStepsOverride }
-      : agentMetadata.autonomy;
+    const autonomyConfig = params.maxStepsOverride === undefined
+      ? agentMetadata.autonomy
+      : { ...agentMetadata.autonomy, maxAutonomousSteps: params.maxStepsOverride };
 
+    const session = this.contextTracker?.getSessionContext();
     const autonomyDirective = evaluateAutonomy({
       agentName: params.agentName,
       autonomyConfig,
@@ -3023,14 +3408,16 @@ export class AgentManager extends BaseElementManager<Agent> {
       currentStepOutcome: params.outcome,
       nextActionHint: params.nextActionHint,
       riskScore: params.riskScore,
-      dangerZoneEnforcer: AgentManager.dangerZoneEnforcerResolver?.(),
-      verificationStore: AgentManager.verificationStoreResolver?.(),
+      dangerZoneEnforcer: this._dangerZoneEnforcer,
+      verificationStore: this._verificationStore,
+      sessionId: session?.sessionId,
+      sessionTransport: session?.transport,
       goalDescription: activeGoal.description,
       goalId: activeGoal.id,
     });
 
     // 9. Return decision, state summary, and autonomy directive
-    return {
+      return {
       success: true,
       message: `Step recorded for agent '${params.agentName}'`,
       decision: {
@@ -3050,7 +3437,8 @@ export class AgentManager extends BaseElementManager<Agent> {
         stateVersion: updatedState.stateVersion || 1
       },
       autonomy: autonomyDirective
-    };
+      };
+    }, params.executionIdentity);
   }
 
   /**
@@ -3062,20 +3450,29 @@ export class AgentManager extends BaseElementManager<Agent> {
   async completeAgentGoal(params: {
     agentName: string;
     goalId?: string;
-    outcome: "success" | "failure" | "partial";
+    outcome: AgentStepOutcome;
     summary: string;
+    executionIdentity?: PersistedActivationIdentity;
   }) {
-    return this.completeAgentGoalWithStatePolicy(params, false);
+    return this.runSerializedAgentStateOperation(
+      params.agentName,
+      identity => this.completeAgentGoalWithStatePolicy(params, false, identity),
+      params.executionIdentity,
+    );
   }
 
-  /** Complete an exact durable goal without consulting ordinary state caches. */
   async completeAgentGoalForRecovery(params: {
     agentName: string;
     goalId: string;
     outcome: "success" | "failure" | "partial";
     summary: string;
+    executionIdentity?: PersistedActivationIdentity;
   }) {
-    return this.completeAgentGoalWithStatePolicy(params, true);
+    return this.runSerializedAgentStateOperation(
+      params.agentName,
+      identity => this.completeAgentGoalWithStatePolicy(params, true, identity),
+      params.executionIdentity,
+    );
   }
 
   private async completeAgentGoalWithStatePolicy(params: {
@@ -3083,7 +3480,7 @@ export class AgentManager extends BaseElementManager<Agent> {
     goalId?: string;
     outcome: "success" | "failure" | "partial";
     summary: string;
-  }, strictStateErrors: boolean): Promise<{
+  }, strictState: boolean, identity: PersistedActivationIdentity): Promise<{
     success: boolean;
     message: string;
     goal: {
@@ -3110,13 +3507,11 @@ export class AgentManager extends BaseElementManager<Agent> {
     };
   }> {
     // 1. Load agent by name
-    const agent = strictStateErrors
-      ? await this.readWithStatePolicy(params.agentName, true)
-      : await this.read(params.agentName);
-    if (!agent) {
-      // FIX: Issue #275 - Throw ElementNotFoundError for consistent error handling
-      throw new ElementNotFoundError('Agent', params.agentName);
-    }
+    const agent = await this.readAgentForExecutionIdentity(
+      params.agentName,
+      identity,
+      strictState,
+    );
 
     // 2. Find goal to complete
     const state = agent.getState();
@@ -3138,11 +3533,15 @@ export class AgentManager extends BaseElementManager<Agent> {
           : `No in-progress goal found for agent '${params.agentName}'`
       );
     }
-    if (strictStateErrors && goal.status !== 'in_progress') {
+    if (goal.status !== 'in_progress') {
       throw new Error(
-        `Goal '${goal.id}' changed while aborting agent '${params.agentName}'`
+        strictState
+          ? `Goal '${goal.id}' changed while aborting agent '${params.agentName}'`
+          : `Goal '${goal.id}' is not in progress for agent '${params.agentName}'`
       );
     }
+    const stateSnapshot = agent[CAPTURE_AGENT_SNAPSHOT]();
+    const hadPendingState = agent.needsStatePersistence();
 
     // 3. Record final decision with summary
     agent.recordDecision({
@@ -3158,24 +3557,30 @@ export class AgentManager extends BaseElementManager<Agent> {
 
     // 5. Get performance metrics
     const metrics = agent.getPerformanceMetrics();
+    const completedGoalSnapshot = structuredClone(goal);
 
     // 6. Save agent state
-    const completeSanitizedName = sanitizeInput(params.agentName, 100);
-    if (strictStateErrors) {
-      const newVersion = await this.saveAgentState(
-        completeSanitizedName,
-        agent.getState(),
-        true,
-      );
-      agent[COMMIT_PERSISTED_VERSION](newVersion);
-      agent.markStatePersisted();
-    } else {
-      await this.save(agent, this.getFilename(completeSanitizedName));
+    try {
+      await this.persistTerminalGoalState({
+        agent,
+        agentName: params.agentName,
+        requestedName: params.agentName,
+        goalId: goal.id,
+        strictState,
+        identity,
+        stateSnapshot,
+        hadPendingState,
+      });
+    } finally {
+      agent[DISCARD_AGENT_SNAPSHOT](stateSnapshot);
     }
 
     // 7. Return goal, metrics, and state
     const updatedState = agent.getState();
-    const completedGoal = updatedState.goals.find(g => g.id === goal.id)!;
+    const completedGoal = completedGoalSnapshot;
+    if (!completedGoal.completedAt) {
+      throw new Error(`Completed goal '${goal.id}' is missing its completion timestamp`);
+    }
 
     return {
       success: true,
@@ -3185,7 +3590,7 @@ export class AgentManager extends BaseElementManager<Agent> {
         description: completedGoal.description,
         status: completedGoal.status as "completed" | "failed",
         createdAt: completedGoal.createdAt.toISOString(),
-        completedAt: completedGoal.completedAt!.toISOString(),
+        completedAt: completedGoal.completedAt.toISOString(),
         estimatedEffort: completedGoal.estimatedEffort,
         actualEffort: completedGoal.actualEffort
       },
@@ -3205,6 +3610,151 @@ export class AgentManager extends BaseElementManager<Agent> {
     };
   }
 
+  private async persistTerminalGoalState(params: {
+    agent: Agent;
+    agentName: string;
+    requestedName: string;
+    goalId: string;
+    strictState: boolean;
+    stateSnapshot: object;
+    hadPendingState: boolean;
+    identity: PersistedActivationIdentity;
+  }): Promise<void> {
+    try {
+      if (params.strictState) {
+        await this.persistStrictTerminalGoalState(params.agent, params.requestedName, params.goalId);
+      } else {
+        await this.save(
+          params.agent,
+          this.getAgentSaveTarget(params.agent, params.requestedName),
+          this.getLifecycleSaveOptions(params.agent, params.identity),
+        );
+      }
+    } catch (error) {
+      const canShrink = params.strictState
+        ? error instanceof AgentStateReductionRequiredError
+        : error instanceof AgentStateSizeLimitError;
+      if (!canShrink) {
+        this.restoreFailedTerminalUpdate(params.agent, params.stateSnapshot, params.hadPendingState);
+        throw error;
+      }
+      await this.archiveTerminalGoalAndShrink(params);
+    }
+  }
+
+  private async persistStrictTerminalGoalState(
+    agent: Agent,
+    requestedName: string,
+    goalId: string,
+  ): Promise<void> {
+    const newVersion = await this.saveAgentStateForRecovery(agent, requestedName);
+    agent[COMMIT_PERSISTED_VERSION](newVersion);
+    agent.markStatePersisted();
+    this.synchronizeRecoveryState(agent, newVersion, goalId);
+  }
+
+  private async archiveTerminalGoalAndShrink(params: {
+    agent: Agent;
+    agentName: string;
+    requestedName: string;
+    goalId: string;
+    strictState: boolean;
+    stateSnapshot: object;
+    hadPendingState: boolean;
+  }): Promise<void> {
+    const archivedGoalIds = [params.goalId];
+    const archivedGoalSnapshots: AgentGoal[] = [];
+    try {
+      this.captureArchivedGoalSnapshot(params.agent, params.goalId, archivedGoalSnapshots);
+      params.agent[EVICT_TERMINAL_GOAL](params.goalId);
+      const newVersion = await this.persistCompactedRecoveryState(
+        params.agent,
+        params.requestedName,
+        archivedGoalIds,
+        archivedGoalSnapshots,
+      );
+      params.agent[COMMIT_PERSISTED_VERSION](newVersion);
+      params.agent.markStatePersisted();
+      if (params.strictState) {
+        this.synchronizeRecoveryState(
+          params.agent,
+          newVersion,
+          params.goalId,
+          archivedGoalIds,
+          archivedGoalSnapshots,
+        );
+      }
+    } catch (error) {
+      this.restoreFailedTerminalUpdate(params.agent, params.stateSnapshot, params.hadPendingState);
+      throw error;
+    }
+
+    SecurityMonitor.logSecurityEvent({
+      type: 'AGENT_STATE_COMPACTED',
+      severity: 'MEDIUM',
+      source: params.strictState
+        ? 'AgentManager.completeAgentGoalForRecovery'
+        : 'AgentManager.completeAgentGoal',
+      details: `Archived terminal goal '${params.goalId}' while shrinking oversized agent state`,
+      additionalData: {
+        agentName: params.agentName,
+        goalId: params.goalId,
+        archivedGoalIds,
+      },
+    });
+  }
+
+  private async persistCompactedRecoveryState(
+    agent: Agent,
+    requestedName: string,
+    archivedGoalIds: string[],
+    archivedGoalSnapshots: AgentGoal[],
+  ): Promise<number> {
+    try {
+      return await this.saveAgentStateForRecovery(agent, requestedName);
+    } catch (error) {
+      if (!(error instanceof AgentStateReductionRequiredError)) {
+        throw error;
+      }
+      const stateBeforeEviction = agent.getState();
+      const additionalGoalId = agent[EVICT_OLDEST_UNREFERENCED_TERMINAL_GOAL]();
+      if (!additionalGoalId) {
+        throw error;
+      }
+      archivedGoalIds.push(additionalGoalId);
+      this.captureArchivedGoalSnapshot(
+        agent,
+        additionalGoalId,
+        archivedGoalSnapshots,
+        stateBeforeEviction.goals,
+      );
+    }
+    return this.persistCompactedRecoveryState(agent, requestedName, archivedGoalIds, archivedGoalSnapshots);
+  }
+
+  private captureArchivedGoalSnapshot(
+    agent: Agent,
+    goalId: string,
+    snapshots: AgentGoal[],
+    goals: readonly AgentGoal[] = agent.getState().goals,
+  ): void {
+    const goal = goals.find(candidate => candidate.id === goalId);
+    if (goal) {
+      snapshots.push(structuredClone(goal));
+    }
+  }
+
+  private restoreFailedTerminalUpdate(
+    agent: Agent,
+    stateSnapshot: object,
+    hadPendingState: boolean,
+  ): void {
+    agent[RESTORE_AGENT_SNAPSHOT](stateSnapshot);
+    if (hadPendingState) {
+      agent[MARK_STATE_FOR_PERSISTENCE]();
+    }
+  }
+
   /**
    * Get agent state
    * Wraps Agent.getState() for the MCP tool interface
@@ -3215,24 +3765,58 @@ export class AgentManager extends BaseElementManager<Agent> {
     agentName: string;
     includeDecisionHistory?: boolean;
     includeContext?: boolean;
+    executionIdentity?: PersistedActivationIdentity;
   }) {
     return this.getAgentStateWithPolicy(params, false);
   }
 
-  /** Strict durable-state variant reserved for stale-policy recovery. */
   async getAgentStateForRecovery(params: {
     agentName: string;
     includeDecisionHistory?: boolean;
     includeContext?: boolean;
+    executionIdentity?: PersistedActivationIdentity;
   }) {
     return this.getAgentStateWithPolicy(params, true);
+  }
+
+  /**
+   * Claim state abandoned by a disconnected transport session and hydrate the
+   * manager's live agent with that durable state for subsequent lifecycle calls.
+   */
+  async reclaimOrphanedAgentState(params: {
+    agentName: string;
+    excludedGoalIds?: readonly string[];
+    executionIdentity?: PersistedActivationIdentity;
+  }): Promise<Readonly<AgentState> | null> {
+    return this.runSerializedAgentStateOperation(params.agentName, async identity => {
+      const agent = await this.readAgentForExecutionIdentity(params.agentName, identity, false);
+
+      const generation = this.observeExecutionGeneration(identity);
+      try {
+        const state = await this.stateStore.reclaimOrphaned(
+          await this.getAgentStateKey(agent, params.agentName),
+          {
+            excludedGoalIds: params.excludedGoalIds,
+          },
+        );
+        if (!state || this.hasExecutionGenerationChanged(identity, generation.token)) {
+          return null;
+        }
+
+        this.applyPersistedAgentState(agent, state);
+        return agent.getState();
+      } finally {
+        generation.release();
+      }
+    }, params.executionIdentity);
   }
 
   private async getAgentStateWithPolicy(params: {
     agentName: string;
     includeDecisionHistory?: boolean;
     includeContext?: boolean;
-  }, strictStateErrors: boolean): Promise<{
+    executionIdentity?: PersistedActivationIdentity;
+  }, strictState: boolean): Promise<{
     success: boolean;
     agentName: string;
     state: {
@@ -3281,7 +3865,13 @@ export class AgentManager extends BaseElementManager<Agent> {
     };
   }> {
     // 1. Load agent by name
-    const agent = await this.readWithStatePolicy(params.agentName, strictStateErrors);
+    const agent = params.executionIdentity
+      ? await this.readAgentForExecutionIdentity(
+        params.agentName,
+        params.executionIdentity,
+        strictState,
+      )
+      : await this.readWithStatePolicy(params.agentName, strictState);
     if (!agent) {
       // FIX: Issue #275 - Throw ElementNotFoundError for consistent error handling
       throw new ElementNotFoundError('Agent', params.agentName);
@@ -3366,8 +3956,11 @@ export class AgentManager extends BaseElementManager<Agent> {
   async getGatheredData(params: {
     agentName: string;
     goalId: string;
+    executionIdentity?: PersistedActivationIdentity;
   }): Promise<GatheredData> {
-    const agent = await this.read(params.agentName);
+    const agent = params.executionIdentity
+      ? await this.readAgentForExecutionIdentity(params.agentName, params.executionIdentity, false)
+      : await this.read(params.agentName);
     if (!agent) {
       throw new ElementNotFoundError('Agent', params.agentName);
     }
@@ -3393,9 +3986,11 @@ export class AgentManager extends BaseElementManager<Agent> {
    */
   async continueAgentExecution(params: {
     agentName: string;
+    goalId?: string;
     parameters?: Record<string, unknown>;
     previousStepResult?: string;
-  }): Promise<ExecuteAgentResult & {
+    executionIdentity?: PersistedActivationIdentity;
+  }, memoryBinding?: AgentMemoryOperationBinding): Promise<ExecuteAgentResult & {
     previousState: {
       goals: Array<{
         id: string;
@@ -3419,85 +4014,102 @@ export class AgentManager extends BaseElementManager<Agent> {
       suggestedNextSteps?: string[];
     };
   }> {
-    // 1. Load agent by name
-    const agent = await this.read(params.agentName);
-    if (!agent) {
-      // FIX: Issue #275 - Throw ElementNotFoundError for consistent error handling
-      throw new ElementNotFoundError('Agent', params.agentName);
-    }
+    const memoryScope = this.captureMemoryReadScope(memoryBinding);
+    return this.runSerializedAgentStateOperation(params.agentName, async identity => {
+      // 1. Load agent by name
+      const agent = await this.readAgentForExecutionIdentity(params.agentName, identity, false);
+      memoryScope?.assertCurrent();
 
-    // 2. Get current state
-    const state = agent.getState();
-    const activeGoal = state.goals.find(goal => goal.status === 'in_progress');
+      // 2. Get current state
+      const state = agent.getState();
+      const activeGoal = params.goalId
+        ? state.goals.find(goal => goal.id === params.goalId && goal.status === 'in_progress')
+        : state.goals.find(goal => goal.status === 'in_progress');
 
-    if (!activeGoal) {
-      throw new Error(
-        `continue_execution requires an in-progress goal for agent '${params.agentName}'. ` +
-        `Use execute_agent to start a new goal. If you are reporting progress for ` +
-        `the current goal, use mcp_aql_create record_execution_step.`
-      );
-    }
-
-    const activeGoalDecisions = state.decisions.filter(decision => decision.goalId === activeGoal.id);
-    if (activeGoalDecisions.length === 0) {
-      throw new Error(
-        `continue_execution is only for resuming a paused execution after at least ` +
-        `one recorded step for agent '${params.agentName}'. After execute_agent, the ` +
-        `next lifecycle call is mcp_aql_create record_execution_step.`
-      );
-    }
-
-    // 3. Check if agent has been executed before
-    const isResuming = state.sessionCount > 0 || state.decisions.length > 0;
-
-    // 4. Execute agent normally (this activates elements and gets context)
-    const executionParams = params.parameters || {};
-
-    const executionResult = await this.executeAgent(
-      params.agentName,
-      executionParams,
-      { operationName: 'continue_execution' }
-    );
-
-    // 5. Build previous state summary
-    const recentDecisions = state.decisions.slice(-5).map(d => ({
-      decision: d.decision,
-      reasoning: d.reasoning,
-      outcome: d.outcome,
-      timestamp: d.timestamp.toISOString()
-    }));
-
-    const goalSummary = state.goals.map(g => ({
-      id: g.id,
-      description: g.description,
-      status: g.status,
-      progress: undefined // Could add progress tracking in future
-    }));
-
-    // 6. Generate suggested next steps based on state
-    const suggestedNextSteps = this.generateNextSteps(state);
-
-    // 7. Merge execution result with continuation context
-    return {
-      // Include all fields from execute_agent result
-      ...executionResult,
-
-      // Add previous state information
-      previousState: {
-        goals: goalSummary,
-        recentDecisions,
-        sessionCount: state.sessionCount,
-        lastActive: state.lastActive.toISOString(),
-        stateVersion: state.stateVersion || 1
-      },
-
-      // Add continuation context
-      continuation: {
-        isResuming,
-        previousStepResult: params.previousStepResult,
-        suggestedNextSteps
+      if (!activeGoal) {
+        if (params.goalId) {
+          throw new Error(
+            `Goal '${params.goalId}' is not an in-progress goal for agent '${params.agentName}'. ` +
+            'Use execute_agent to start a new goal.'
+          );
+        }
+        throw new Error(
+          `continue_execution requires an in-progress goal for agent '${params.agentName}'. ` +
+          `Use execute_agent to start a new goal. If you are reporting progress for ` +
+          `the current goal, use mcp_aql_create record_execution_step.`
+        );
       }
-    };
+
+      const activeGoalDecisions = state.decisions.filter(
+        decision => decision.goalId === activeGoal.id,
+      );
+      if (activeGoalDecisions.length === 0) {
+        throw new Error(
+          `continue_execution is only for resuming a paused execution after at least ` +
+          `one recorded step for agent '${params.agentName}'. After execute_agent, the ` +
+          `next lifecycle call is mcp_aql_create record_execution_step.`
+        );
+      }
+
+      // 3. Check if agent has been executed before
+      const isResuming = state.sessionCount > 0 || state.decisions.length > 0;
+
+      // 4. Execute agent normally (this activates elements and gets context)
+      const executionParams = params.parameters || {};
+
+      const executionResult = await this.executeAgentWithinStateOperation(
+        params.agentName,
+        executionParams,
+        {
+          operationName: 'continue_execution',
+          resumedGoalId: activeGoal.id,
+          executionIdentity: identity,
+        },
+        identity,
+        memoryScope,
+      );
+      memoryScope?.assertCurrent();
+
+      // 5. Build previous state summary
+      const recentDecisions = state.decisions.slice(-5).map(d => ({
+        decision: d.decision,
+        reasoning: d.reasoning,
+        outcome: d.outcome,
+        timestamp: d.timestamp.toISOString()
+      }));
+
+      const goalSummary = state.goals.map(g => ({
+        id: g.id,
+        description: g.description,
+        status: g.status,
+        progress: undefined // Could add progress tracking in future
+      }));
+
+      // 6. Generate suggested next steps based on state
+      const suggestedNextSteps = this.generateNextSteps(state);
+
+      // 7. Merge execution result with continuation context
+      return {
+        // Include all fields from execute_agent result
+        ...executionResult,
+
+        // Add previous state information
+        previousState: {
+          goals: goalSummary,
+          recentDecisions,
+          sessionCount: state.sessionCount,
+          lastActive: state.lastActive.toISOString(),
+          stateVersion: state.stateVersion || 1
+        },
+
+        // Add continuation context
+        continuation: {
+          isResuming,
+          previousStepResult: params.previousStepResult,
+          suggestedNextSteps
+        }
+      };
+    }, params.executionIdentity, memoryScope?.assertCurrent);
   }
 
   /**

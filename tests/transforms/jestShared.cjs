@@ -30,11 +30,11 @@ const hasVMModules = (
 // Shared constants
 // ---------------------------------------------------------------------------
 
-/** Module-name mapper shared by all Jest projects (maps .js imports → .ts).
- * @type {Record<string, string>}
+/** Module-name mapper shared by all Jest projects (prefers TypeScript sources and falls back to native JavaScript).
+ * @type {Record<string, string | string[]>}
  */
 const MODULE_NAME_MAPPER = {
-  '^(\\.{1,2}/(?:[^/]+/)*src/.*)\\.js$': '$1.ts',
+  '^(\\.{1,2}/(?:[^/]+/)*src/.*)\\.js$': ['$1.ts', '$1.js'],
   '^(\\.{1,2}/(?:[^/]+/)*tests/.*)\\.js$': '$1.ts',
   '^(\\.{1,2}/(?:[^/]+/)*integration/.*)\\.js$': '$1.ts'
 };

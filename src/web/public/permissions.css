@@ -28,17 +28,17 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--ink-300, #94a3b8);
+  background: var(--ink-500);
   transition: background 0.3s;
 }
 
 .perm-status-dot[data-status="active"] {
-  background: #22c55e;
+  background: var(--success-ink);
   box-shadow: 0 0 6px rgba(34, 197, 94, 0.5);
 }
 
 .perm-status-dot[data-status="inactive"] {
-  background: var(--ink-300, #94a3b8);
+  background: var(--ink-500);
 }
 
 .perm-status-dot[data-status="error"] {
@@ -252,7 +252,7 @@
 .perm-authority-reason-input {
   width: 100%;
   margin-top: 0.35rem;
-  border: 1px solid var(--ink-100, #cbd5e1);
+  border: 1px solid var(--control-line);
   border-radius: 0.75rem;
   background: var(--paper-strong, #fff);
   color: var(--ink-800, #1e293b);
@@ -581,9 +581,15 @@
   color: var(--ink-900, #0f172a);
 }
 
-.perm-stat-value--allow { color: #22c55e; }
-.perm-stat-value--deny { color: #ef4444; }
-.perm-stat-value--ask { color: #f97316; }
+/* The larger summary counters retain their existing dark-mode colors. */
+[data-theme="dark"] .perm-stat-grid {
+  --perm-stat-allow-ink: #22c55e;
+  --perm-stat-deny-ink: #ef4444;
+}
+
+.perm-stat-value--allow { color: var(--perm-stat-allow-ink, var(--success-ink)); }
+.perm-stat-value--deny { color: var(--perm-stat-deny-ink, var(--danger-ink)); }
+.perm-stat-value--ask { color: var(--accent-ink); }
 .perm-stat-value--active { color: var(--signal-2, #3b82f6); }
 
 .perm-stat-label {
@@ -712,9 +718,9 @@
   font-size: 0.75rem;
 }
 
-.perm-feed-decision--allow { color: #22c55e; }
-.perm-feed-decision--deny { color: #ef4444; }
-.perm-feed-decision--ask { color: #f97316; }
+.perm-feed-decision--allow { color: var(--success-ink); }
+.perm-feed-decision--deny { color: var(--danger-ink); }
+.perm-feed-decision--ask { color: var(--accent-ink); }
 
 @media (max-width: 900px) {
   .perm-selected-grid {
@@ -1072,7 +1078,7 @@
 
 [data-theme="dark"] .perm-authority-reason-input {
   background: color-mix(in srgb, var(--surface-2) 62%, var(--paper-strong));
-  border-color: color-mix(in srgb, var(--line, #2b3445) 94%, transparent);
+  border-color: var(--control-line);
 }
 
 [data-theme="dark"] .perm-authority-save-shell {

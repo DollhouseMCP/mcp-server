@@ -24,10 +24,17 @@ export function validateMemoryControlFields(parsedYaml: Record<string, unknown>)
         );
       })
     : parsedYaml.entries;
-  const controlYaml = yaml.dump(
-    { ...controlFields, entries },
-    { schema: yaml.JSON_SCHEMA, noRefs: true, skipInvalid: true, sortKeys: true }
-  );
+  let controlYaml: string;
+  try {
+    controlYaml = yaml.dump(
+      { ...controlFields, entries },
+      { schema: yaml.JSON_SCHEMA, noRefs: true, sortKeys: true }
+    );
 
+  } catch (error) {
+    if (!(error instanceof yaml.YAMLException)) throw error;
+    // Unsupported values must not disappear from the security validation input.
+    return false;
+  }
   return ContentValidator.validateYamlContent(controlYaml, MEMORY_CONSTANTS.MAX_YAML_SIZE);
 }

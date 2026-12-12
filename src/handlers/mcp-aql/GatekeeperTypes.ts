@@ -1,3 +1,4 @@
+import type { IntegrationEntryPoint } from '../../security/IntegrationEntryPoint.js';
 /**
  * Gatekeeper Type Definitions
  *
@@ -7,6 +8,7 @@
  */
 
 import type { CRUDEndpoint } from './OperationRouter.js';
+import type { PersistedActivationIdentity } from '../../state/IActivationStateStore.js';
 
 /**
  * Permission levels for operation access control.
@@ -86,6 +88,8 @@ export interface GatekeeperDecision {
   confirmationPending?: boolean;
   /** The policy source that determined this decision */
   policySource?: 'operation_default' | 'element_policy' | 'safety_tier' | 'session_confirmation';
+  /** Durable identity of the active agent whose policy produced the decision. */
+  sourceIdentity?: PersistedActivationIdentity;
 }
 
 /**
@@ -148,8 +152,9 @@ export interface ElementGatekeeperPolicy {
  * Scope for CLI approval records.
  * - 'single': consumed after one use
  * - 'tool_session': all uses of that tool for the session
+ * - 'input_session': exact-input reuse for the session, explicitly permitted by the request
  */
-export type CliApprovalScope = 'single' | 'tool_session';
+export type CliApprovalScope = 'single' | 'tool_session' | 'input_session';
 
 /**
  * Approval policy for CLI tool operations.
@@ -165,16 +170,43 @@ export interface CliApprovalPolicy {
 }
 
 /**
+ * Caller-supplied inputs for creating a CLI approval request. Bundled
+ * into one object so the Gatekeeper / GatekeeperSession entry points
+ * stay under the static-analysis parameter cap and so adding new
+ * approval-policy fields doesn't require breaking every call site.
+ */
+export interface CreateCliApprovalArgs {
+  entry_point?: IntegrationEntryPoint;
+  toolName: string;
+  toolInput: Record<string, unknown>;
+  riskLevel: string;
+  riskScore: number;
+  irreversible: boolean;
+  denyReason: string;
+  policySource?: string;
+  ttlMs?: number;
+  /** Wait for the request to reach the backing store before returning its ID. */
+  persistBeforeReturning?: boolean;
+  /** Scopes this request may be approved with. Omit to allow every scope. */
+  allowedScopes?: readonly CliApprovalScope[];
+}
+
+/**
  * Record of a CLI tool approval request.
  * Created when permission_prompt encounters a tool that requires approval.
  */
 export interface CliApprovalRecord {
+  entry_point?: IntegrationEntryPoint;
   /** Unique request identifier (format: cli-<UUIDv4>) */
   requestId: string;
   /** The tool that was requested */
   toolName: string;
-  /** The tool input parameters */
-  toolInput: Record<string, unknown>;
+  /** Safe redacted digest of the tool input parameters */
+  toolInputDigest: Record<string, unknown>;
+  /** HMAC-SHA256 over canonical raw tool input, prefixed with key id */
+  toolInputHash: string;
+  /** Raw tool input parameters. Present only when explicitly retained. */
+  toolInputDetail?: Record<string, unknown>;
   /** Risk level from classification */
   riskLevel: string;
   /** Numeric risk score (0-100) */
@@ -185,10 +217,18 @@ export interface CliApprovalRecord {
   requestedAt: string;
   /** When the request was approved (undefined if pending) */
   approvedAt?: string;
+  /** When the request was denied by the owner through a console approval surface */
+  deniedAt?: string;
+  /** When the pending request became terminal due to TTL expiry */
+  expiredAt?: string;
+  /** When the request was cancelled because its owning session terminated */
+  cancelledAt?: string;
   /** Whether this approval has been consumed */
   consumed: boolean;
   /** Approval scope */
   scope: CliApprovalScope;
+  /** Scopes this request may be approved with. Absent on unrestricted legacy records. */
+  allowedScopes?: readonly CliApprovalScope[];
   /** Reason the tool was denied (pending approval) */
   denyReason: string;
   /** Which policy source triggered the approval requirement */

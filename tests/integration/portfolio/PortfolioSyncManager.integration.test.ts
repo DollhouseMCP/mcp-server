@@ -1,3 +1,4 @@
+import { createTestElementManagerLookup } from '../../helpers/elementManagerLookup.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { PortfolioSyncManager } from '../../../src/portfolio/PortfolioSyncManager.js';
 import { ElementType } from '../../../src/portfolio/types.js';
@@ -36,11 +37,11 @@ function createMockConfigManager(overrides?: Partial<DollhouseConfig>) {
 
 function createMockPortfolioManager(tempDir: string) {
   const getElementPath = (type: ElementType, filename: string) =>
-    `${tempDir}/${type}/${filename}`;
+    path.join(tempDir, type, filename);
 
   return {
     getElementPath: jest.fn(getElementPath),
-    getElementDir: jest.fn((type: ElementType) => `${tempDir}/${type}`),
+    getElementDir: jest.fn((type: ElementType) => path.join(tempDir, type)),
     saveElement: jest.fn(),
     initialize: jest.fn()
   } as unknown as PortfolioManager;
@@ -64,16 +65,19 @@ function createMockIndexer(entries: Map<ElementType, GitHubIndexEntry[]>) {
 
 describe('PortfolioSyncManager Integration', () => {
   let tempDir: string;
+  let owners: ReturnType<typeof createTestElementManagerLookup>;
   const originalFetch = globalThis.fetch;
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'portfolio-sync-test-'));
+    owners = createTestElementManagerLookup(tempDir);
     for (const type of Object.values(ElementType)) {
       await fs.mkdir(path.join(tempDir, type), { recursive: true }).catch(() => {});
     }
   });
 
   afterEach(async () => {
+    await owners.dispose();
     if (tempDir) {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
@@ -99,6 +103,7 @@ describe('PortfolioSyncManager Integration', () => {
             [
               {
                 name: 'Test Persona',
+                path: 'personas/test-persona.md',
                 type: ElementType.PERSONA,
                 version: '1.0.0',
                 downloadUrl: 'https://example.com/test-persona.md',
@@ -145,6 +150,7 @@ describe('PortfolioSyncManager Integration', () => {
 
     return {
       manager: new PortfolioSyncManager({
+      managerLookup: owners.lookup,
         configManager: configManager as any,
         portfolioManager,
         portfolioRepoManager: repoManager,
@@ -298,6 +304,7 @@ describe('PortfolioSyncManager Integration', () => {
 
       expect(result.success).toBe(true);
       expect(result.data?.downloaded.length).toBeGreaterThan(0);
+      expect(await fs.readFile(path.join(tempDir, 'personas', 'test-persona.md'), 'utf8')).toContain('Test Persona');
     });
   });
 });

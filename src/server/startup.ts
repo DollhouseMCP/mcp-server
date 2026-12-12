@@ -26,9 +26,11 @@
  * See docs/architecture/memory-autoload-architectures.md for detailed comparison.
  */
 
+import type { CollectionFailure } from '../elements/base/CollectionReport.js';
 import { PortfolioManager, ElementType } from '../portfolio/PortfolioManager.js';
 import { MigrationManager } from '../portfolio/MigrationManager.js';
 import { FileLockManager } from '../security/fileLockManager.js';
+import type { Memory, MemoryMetadata } from '../elements/memories/Memory.js';
 import { MemoryManager } from '../elements/memories/MemoryManager.js';
 import { ConfigManager } from '../config/ConfigManager.js';
 import { OperationalTelemetry } from '../telemetry/OperationalTelemetry.js';
@@ -45,12 +47,12 @@ export interface StartupOptions {
 }
 
 export class ServerStartup {
-  private portfolioManager: PortfolioManager;
-  private migrationManager: MigrationManager;
-  private fileLockManager: FileLockManager;
-  private memoryManager: MemoryManager;
-  private configManager: ConfigManager;
-  private operationalTelemetry: OperationalTelemetry;
+  private readonly portfolioManager: PortfolioManager;
+  private readonly migrationManager: MigrationManager;
+  private readonly fileLockManager: FileLockManager;
+  private readonly memoryManager: MemoryManager;
+  private readonly configManager: ConfigManager;
+  private readonly operationalTelemetry: OperationalTelemetry;
 
   constructor(
     portfolioManager: PortfolioManager,
@@ -124,7 +126,7 @@ export class ServerStartup {
    * @private
    */
   private async processAutoLoadMemory(
-    memory: any,
+    memory: Memory & { metadata: MemoryMetadata },
     memoryManager: any,
     options: {
       totalTokens: number;
@@ -284,6 +286,12 @@ export class ServerStartup {
     }
   }
 
+  private reportAutoLoadFailures(failures: readonly CollectionFailure[]): void {
+    for (const failure of failures) {
+      logger.warn(`[ServerStartup] Auto-load discovery failed for ${failure.reference ?? 'collection'}: ${failure.error.message}`);
+    }
+  }
+
   /**
    * Initialize auto-load memories
    * Issue #1430: Automatically load baseline memories on server startup
@@ -331,10 +339,13 @@ export class ServerStartup {
       logger.info('[ServerStartup] ✅ Seed installation complete');
 
       logger.info('[ServerStartup] 🔍 Fetching auto-load memories...');
-      const autoLoadMemories = await memoryManager.getAutoLoadMemories();
+      const autoLoadReport = await memoryManager.getAutoLoadMemoryReport();
+      const autoLoadMemories = autoLoadReport.items;
+      warningCount += autoLoadReport.failures.length;
+      this.reportAutoLoadFailures(autoLoadReport.failures);
       logger.info(`[ServerStartup] 📋 Auto-load memories found: ${autoLoadMemories.length}`);
 
-      if (autoLoadMemories.length === 0) {
+      if (autoLoadMemories.length === 0 && autoLoadReport.complete) {
         logger.warn('[ServerStartup] ⚠️  No auto-load memories configured - baseline knowledge may not be available');
         return;
       }
@@ -397,7 +408,7 @@ export class ServerStartup {
         type: 'MEMORY_LOADED',
         severity: 'LOW',
         source: 'ServerStartup.initializeAutoLoadMemories',
-        details: `Auto-load complete: ${loadedCount} loaded, ${skippedCount} skipped`,
+        details: `Auto-load complete: ${loadedCount} loaded, ${skippedCount} skipped, ${warningCount} warnings`,
         additionalData: {
           loadedCount,
           skippedCount,
@@ -473,7 +484,7 @@ export class ServerStartup {
    */
   async dispose(): Promise<void> {
     // Dispose MemoryManager (cleans up file watchers)
-    this.memoryManager.dispose();
+    await this.memoryManager.dispose();
 
     // Shutdown telemetry (flushes PostHog events)
     await this.operationalTelemetry.shutdown();

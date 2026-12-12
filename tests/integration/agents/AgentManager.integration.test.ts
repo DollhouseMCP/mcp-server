@@ -1,3 +1,4 @@
+import { jest } from '@jest/globals';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 
@@ -14,6 +15,8 @@ import { ElementType } from '../../../src/portfolio/types.js';
 import { createPortfolioTestEnvironment, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 import { createTestMetadataService } from '../../helpers/di-mocks.js';
 import type { MetadataService } from '../../../src/services/MetadataService.js';
+import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../helpers/createTestStorageFactory.js';
 
 // Create a shared MetadataService instance for all tests
 const metadataService: MetadataService = createTestMetadataService();
@@ -37,16 +40,18 @@ describe('AgentManager integration', () => {
       metadataService
     );
 
-    manager = new AgentManager(
-      env.portfolioManager,
+    manager = new AgentManager({
+      portfolioManager: env.portfolioManager,
       fileLockManager,
-      env.testDir,
+      baseDir: env.testDir,
       fileOperationsService,
       validationRegistry,
       serializationService,
       metadataService,
-      fileWatchService
-    );
+      eventDispatcher: new ElementEventDispatcher(),
+      fileWatchService,
+      storageLayerFactory: createTestStorageFactory(fileOperationsService),
+    });
     await manager.initialize();
 
     agentsDir = path.join(env.testDir, ElementType.AGENT);
@@ -55,7 +60,7 @@ describe('AgentManager integration', () => {
 
   afterAll(async () => {
     // Dispose manager to stop file watchers and prevent open handles
-    manager.dispose();
+    await manager.dispose();
     await env.cleanup();
   });
 
@@ -150,6 +155,27 @@ describe('AgentManager integration', () => {
    * step counting behavior, not just the evaluator in isolation.
    */
   describe('Step count integration (autonomy directive)', () => {
+    it('records a step against an explicitly selected active goal', async () => {
+      const agent = new Agent({
+        name: 'Owned Goal Agent',
+        description: 'Tests explicit lifecycle goal routing',
+      }, metadataService);
+      await manager.save(agent, 'owned-goal-agent.md');
+
+      const first = await manager.executeAgent('owned-goal-agent', { objective: 'First goal' });
+      const second = await manager.executeAgent('owned-goal-agent', { objective: 'Second goal' });
+
+      const step = await manager.recordAgentStep({
+        agentName: 'owned-goal-agent',
+        goalId: second.goalId,
+        stepDescription: 'Work only on the second goal',
+        outcome: 'success',
+      });
+
+      expect(step.decision.goalId).toBe(second.goalId);
+      expect(step.decision.goalId).not.toBe(first.goalId);
+    });
+
     it('should use default maxAutonomousSteps (10) and track steps correctly', async () => {
       // Create agent (V1 style - will be auto-converted to V2 with defaults)
       const agent = new Agent({
@@ -354,7 +380,8 @@ describe('AgentManager integration', () => {
     });
 
     it('should reject agent with invalid autonomy configuration', async () => {
-      const result = await manager.create(
+      const save = jest.spyOn(manager, 'save');
+      await expect(manager.create(
         'Invalid-Autonomy-Agent',
         'Agent with invalid autonomy',
         'Instructions',
@@ -367,11 +394,11 @@ describe('AgentManager integration', () => {
             maxAutonomousSteps: -5 // Invalid: must be non-negative
           }
         }
-      );
-
-      // Should fail validation
-      expect(result.success).toBe(false);
-      expect(result.message).toContain('non-negative');
+      )).rejects.toMatchObject({code: 'element_request_invalid', message: expect.stringContaining('non-negative'),
+        issues: expect.arrayContaining([expect.objectContaining({path: expect.any(String), message: expect.stringContaining('non-negative')})])});
+      expect(save).not.toHaveBeenCalled();
+      expect(await manager.findForUpdate('Invalid-Autonomy-Agent')).toBeUndefined();
+      save.mockRestore();
     });
 
     it('should normalize string goal to V2 format', async () => {
@@ -396,8 +423,9 @@ describe('AgentManager integration', () => {
       expect(goal.parameters).toEqual([]);
     });
 
-    it('should sanitize parameter defaults during normalization', async () => {
-      const result = await manager.create(
+    it('should refuse unsafe raw parameter defaults before normalization', async () => {
+      const save = jest.spyOn(manager, 'save');
+      await expect(manager.create(
         'Sanitized-Defaults-Agent',
         'Agent with sanitized defaults',
         'Instructions',
@@ -414,16 +442,12 @@ describe('AgentManager integration', () => {
             ]
           }
         }
-      );
-
-      expect(result.success).toBe(true);
-
-      const loaded = await manager.read('Sanitized-Defaults-Agent');
-      const defaultValue = (loaded!.metadata as any).goal.parameters[0].default;
-
-      // Default should be sanitized (no script tags)
-      expect(defaultValue).not.toContain('<script>');
-      expect(defaultValue).not.toContain('</script>');
+      )).rejects.toMatchObject({code: 'element_request_invalid', issues: expect.arrayContaining([
+        expect.objectContaining({path: 'goal.parameters[0].default'}),
+      ])});
+      expect(save).not.toHaveBeenCalled();
+      expect(await manager.findForUpdate('Sanitized-Defaults-Agent')).toBeUndefined();
+      save.mockRestore();
     });
   });
 

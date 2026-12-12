@@ -2,17 +2,18 @@
  * Tests for input length validation (Issue #165)
  */
 
-import { describe, test, expect } from '@jest/globals';
+import { describe, test, expect, jest } from '@jest/globals';
 import { 
   validateInputLengths, 
   validateContentSize,
-  ContentValidationOptions 
+  type ContentValidationOptions,
 } from '../../src/security/InputValidator.js';
 import { ContentValidator } from '../../src/security/contentValidator.js';
 import { SecureYamlParser } from '../../src/security/secureYamlParser.js';
 import { YamlValidator } from '../../src/security/yamlValidator.js';
 import { SECURITY_LIMITS } from '../../src/security/constants.js';
 import { SecurityError } from '../../src/security/errors.js';
+import { RegexValidator } from '../../src/security/regexValidator.js';
 
 describe('Input Length Validation', () => {
   describe('validateInputLengths', () => {
@@ -81,26 +82,45 @@ describe('Input Length Validation', () => {
     test('rejects metadata fields exceeding metadata field limit', () => {
       const metadata = {
         name: 'Test',
-        notes: 'a'.repeat(SECURITY_LIMITS.MAX_METADATA_FIELD_LENGTH + 1)
+        customField: 'a'.repeat(SECURITY_LIMITS.MAX_METADATA_FIELD_LENGTH + 1)
       };
 
       const result = ContentValidator.validateMetadata(metadata);
       expect(result.isValid).toBe(false);
+      // Phase 4.5 PoC fix: the error message now includes the actual
+      // got-length for operator diagnostics ("(got 1025)"). Match the
+      // stable prefix instead of pinning the exact string.
       expect(result.detectedPatterns).toEqual(
-        expect.arrayContaining([`notes: Field exceeds maximum length of ${SECURITY_LIMITS.MAX_METADATA_FIELD_LENGTH} characters`])
+        expect.arrayContaining([
+          expect.stringContaining(`customField: Field exceeds maximum length of ${SECURITY_LIMITS.MAX_METADATA_FIELD_LENGTH} characters`),
+        ]),
       );
     });
 
-    test('rejects description fields exceeding element description limit', () => {
+    test('allows descriptions beyond short metadata field limit', () => {
       const metadata = {
         name: 'Test',
-        description: 'a'.repeat(SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH + 1)
+        description: 'a'.repeat(SECURITY_LIMITS.MAX_METADATA_FIELD_LENGTH + 1)
       };
 
       const result = ContentValidator.validateMetadata(metadata);
+
+      expect(result.isValid).toBe(true);
+    });
+
+    test('rejects descriptions exceeding YAML frontmatter limit', () => {
+      const metadata = {
+        name: 'Test',
+        description: 'a'.repeat(SECURITY_LIMITS.MAX_YAML_LENGTH + 1)
+      };
+
+      const result = ContentValidator.validateMetadata(metadata);
+
       expect(result.isValid).toBe(false);
       expect(result.detectedPatterns).toEqual(
-        expect.arrayContaining([`description: Field exceeds maximum length of ${SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH} characters`])
+        expect.arrayContaining([
+          expect.stringContaining(`description: Field exceeds maximum length of ${SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH} characters`),
+        ]),
       );
     });
   });
@@ -169,11 +189,12 @@ This is the content of the persona.`;
       expect(contentResult.isValid).toBe(true);
     });
 
-    test('large persona file is rejected early', () => {
-      // Should fail on metadata field length
+    test('large non-description metadata field is rejected early', () => {
+      // Description is allowed to be substantive; other metadata fields still use
+      // the short field-size guard.
       const result = ContentValidator.validateMetadata({
         name: 'Test',
-        description: 'a'.repeat(2000)
+        customField: 'a'.repeat(2000)
       });
       expect(result.isValid).toBe(false);
     });
@@ -182,20 +203,14 @@ This is the content of the persona.`;
   describe('Performance considerations', () => {
     test('length checks happen before expensive operations', () => {
       const largeContent = 'a'.repeat(SECURITY_LIMITS.MAX_CONTENT_LENGTH + 1);
-      
-      // These should fail fast without running regex patterns
-      const start = performance.now();
-
+      const scanPattern = jest.spyOn(RegexValidator, 'validate');
       try {
-        ContentValidator.validateAndSanitize(largeContent);
-      } catch {
-        // Expected
+        expect(() => ContentValidator.validateAndSanitize(largeContent))
+          .toThrow(/Content exceeds maximum length/);
+        expect(scanPattern).not.toHaveBeenCalled();
+      } finally {
+        scanPattern.mockRestore();
       }
-
-      const elapsed = performance.now() - start;
-      
-      // Should fail very quickly — use generous threshold to avoid flaky results on loaded CI runners
-      expect(elapsed).toBeLessThan(100);
     });
   });
 });

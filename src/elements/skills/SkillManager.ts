@@ -4,22 +4,21 @@
  * and creation workflows while eliminating duplicated file handling code.
  */
 
-import { BaseElementManager } from '../base/BaseElementManager.js';
-import { Skill, SkillMetadata } from './Skill.js';
+import type { ActivationMetricsTracker } from '../../metrics/ActivationMetricsTracker.js';
+import { ELEMENT_FILE_EXTENSIONS } from '../../storage/ElementNameKeys.js';
+import { visitSequentially } from '../../utils/visitSequentially.js';
+import { BaseElementManager, type MemberActivationFence, type ActivationPublication, type ElementManagerDeps } from '../base/BaseElementManager.js';
+import { Skill } from './Skill.js';
+import type { SkillMetadata } from './Skill.js';
 import { ElementType } from '../../portfolio/types.js';
 import { toSingularLabel } from '../../utils/elementTypeNormalization.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
-import { FileLockManager } from '../../security/fileLockManager.js';
 import { logger } from '../../utils/logger.js';
-import { PortfolioManager } from '../../portfolio/PortfolioManager.js';
-import { ValidationRegistry } from '../../services/validation/ValidationRegistry.js';
-import { TriggerValidationService } from '../../services/validation/TriggerValidationService.js';
-import { ValidationService } from '../../services/validation/ValidationService.js';
-import { SerializationService } from '../../services/SerializationService.js';
-import { MetadataService } from '../../services/MetadataService.js';
-import { FileOperationsService } from '../../services/FileOperationsService.js';
-import { FileWatchService } from '../../services/FileWatchService.js';
+import type { TriggerValidationService } from '../../services/validation/TriggerValidationService.js';
+import type { ValidationService } from '../../services/validation/ValidationService.js';
+import type { SerializationService } from '../../services/SerializationService.js';
+import type { MetadataService } from '../../services/MetadataService.js';
 import { ElementMessages } from '../../utils/elementMessages.js';
 import { sanitizeGatekeeperPolicy } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
@@ -29,31 +28,55 @@ const MAX_TRIGGER_LENGTH = 50;
 // Allows alphanumeric, hyphens, underscores, @ (mentions/emails), . (domains)
 const TRIGGER_VALIDATION_REGEX = /^[a-zA-Z0-9\-_@.]+$/;
 
-// Issue #83: Centralized active element limits (configurable via env vars)
-import { getActiveElementLimitConfig, getMaxActiveLimit } from '../../config/active-element-limits.js';
+export interface SkillManagerDeps extends ElementManagerDeps {
+  activationMetricsTracker: ActivationMetricsTracker;
+}
 
 export class SkillManager extends BaseElementManager<Skill> {
-  private triggerValidationService: TriggerValidationService;
-  private validationService: ValidationService;
-  private serializationService: SerializationService;
-  // Track active skills by name (stable identifier)
-  private activeSkillNames: Set<string> = new Set();
+  private readonly triggerValidationService: TriggerValidationService;
+  private readonly validationService: ValidationService;
+  private readonly serializationService: SerializationService;
+  private readonly metadataService: MetadataService;
+  private readonly activationMetricsTracker: ActivationMetricsTracker;
 
-  constructor(
-    portfolioManager: PortfolioManager,
-    fileLockManager: FileLockManager,
-    fileOperationsService: FileOperationsService,
-    validationRegistry: ValidationRegistry,
-    serializationService: SerializationService,
-    private metadataService: MetadataService,
-    fileWatchService?: FileWatchService,
-    memoryBudget?: import('../../cache/CacheMemoryBudget.js').CacheMemoryBudget,
-    backupService?: import('../../services/BackupService.js').BackupService
-  ) {
-    super(ElementType.SKILL, portfolioManager, fileLockManager, { fileWatchService, memoryBudget, backupService }, fileOperationsService, validationRegistry);
-    this.triggerValidationService = validationRegistry.getTriggerValidationService();
-    this.validationService = validationRegistry.getValidationService();
-    this.serializationService = serializationService;
+  constructor(deps: SkillManagerDeps) {
+    super(
+      ElementType.SKILL,
+      deps.portfolioManager,
+      deps.fileLockManager,
+      {
+        eventDispatcher: deps.eventDispatcher,
+        fileWatchService: deps.fileWatchService,
+        memoryBudget: deps.memoryBudget,
+        backupService: deps.backupService,
+        backupServiceProvider: deps.backupServiceProvider,
+        contextTracker: deps.contextTracker,
+        activationRegistry: deps.activationRegistry,
+        storageLayerFactory: deps.storageLayerFactory,
+        getCurrentUserId: deps.getCurrentUserId,
+        publicElementDiscovery: deps.publicElementDiscovery,
+      },
+      deps.fileOperationsService,
+      deps.validationRegistry,
+    );
+    this.activationMetricsTracker = deps.activationMetricsTracker;
+    this.metadataService = deps.metadataService;
+    this.triggerValidationService = deps.validationRegistry.getTriggerValidationService();
+    this.validationService = deps.validationRegistry.getValidationService();
+    this.serializationService = deps.serializationService;
+  }
+
+  override activateForEnsemble(element: Skill, fence: MemberActivationFence) { return this.activateResolvedSkill(element, fence.assertCurrent, undefined, fence.onPublished); }
+
+  protected override afterElementDeactivated(key: string, skill?: Skill): void {
+    this.activationMetricsTracker.forget('skill', key);
+    if (skill && skill.metadata.name !== key) this.activationMetricsTracker.forget('skill', skill.metadata.name);
+    logger.info(`Skill deactivated: ${skill?.metadata.name ?? key}`);
+  }
+
+  /** Issue #1946: Per-session activation state via base class helper. */
+  private getActivationSet(): Set<string> {
+    return this.resolveActivationSet('skills');
   }
 
   protected override getElementLabel(): string {
@@ -66,14 +89,14 @@ export class SkillManager extends BaseElementManager<Skill> {
    */
   async create(data: Partial<SkillMetadata> & { content?: string; instructions?: string }): Promise<Skill> {
     // Use specialized validator for input validation
-    const validationResult = await this.validator.validateCreate(data);
+    const validationResult = await this.validateAuthoredCreate(data, data);
 
     if (!validationResult.isValid) {
       throw new Error(`Validation failed: ${validationResult.errors.join(', ')}`);
     }
 
     // Log warnings if any
-    if (validationResult.warnings && validationResult.warnings.length > 0) {
+    if (validationResult.warnings.length > 0) {
       logger.warn(`Skill creation warnings: ${validationResult.warnings.join(', ')}`);
     }
 
@@ -83,22 +106,20 @@ export class SkillManager extends BaseElementManager<Skill> {
       maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH,
       allowSpaces: true
     });
-    const sanitizedName = nameResult.sanitizedValue!;
+    const sanitizedName = nameResult.sanitizedValue;
+    if (!sanitizedName) {
+      throw new Error('Skill name validation did not return a sanitized value');
+    }
 
     // Use inherited getElementFilename() for consistent filename normalization
     const filename = this.getElementFilename(sanitizedName);
 
     // FIX: Issue #20 - Check for duplicate before creating
-    const existingSkills = await this.list();
-    const duplicate = existingSkills.find(s =>
-      s.metadata.name.toLowerCase() === sanitizedName.toLowerCase()
-    );
-
-    if (duplicate) {
-      throw new Error(`A skill named "${sanitizedName}" already exists`);
-    }
+    await this.assertNameAvailable(sanitizedName);
 
     const { content, instructions, ...metadata } = data;
+    // Creation always assigns a fresh identity; only loading restores one.
+    delete metadata.unique_id;
     // Dual-field: instructions = behavioral directives, content = reference material
     // For skills, instructions is the primary field (how to apply the skill)
     const effectiveInstructions = instructions || content || '';
@@ -114,6 +135,7 @@ export class SkillManager extends BaseElementManager<Skill> {
       effectiveContent
     );
 
+    await this.validatePreparedRequest(skill, filename, 'metadata.');
     await this.save(skill, filename);
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.
@@ -129,36 +151,39 @@ export class SkillManager extends BaseElementManager<Skill> {
   }
 
   /**
-   * Import a skill from YAML or JSON input formats.
+   * Import a skill from Markdown/YAML frontmatter or JSON input formats.
    */
-  async importElement(data: string, format: 'yaml' | 'json' = 'yaml'): Promise<Skill> {
+  async importElement(data: string, format: 'yaml' | 'json' | 'markdown' = 'yaml'): Promise<Skill> {
+    await Promise.resolve();
     try {
       let metadata: any;
       let instructions: string;
+      let extensions: Record<string, unknown> | undefined;
+      let content = '';
 
-      if (format === 'yaml') {
-        // Use SerializationService for YAML parsing
+      if (format === 'yaml' || format === 'markdown') {
+        // Use SerializationService for YAML frontmatter parsing
         const result = this.serializationService.parseFrontmatter(data, {
           maxYamlSize: 64 * 1024,
           validateContent: true,
           source: 'SkillManager.importElement'
         });
 
-        // Extract metadata and instructions
-        if (result.data.metadata) {
-          metadata = result.data.metadata;
-          instructions = result.data.instructions || result.content || '';
-        } else {
-          metadata = result.data;
-          instructions = result.data.instructions || result.content || '';
-          delete metadata.instructions;
-        }
+        metadata = result.data.metadata ?? result.data;
+        extensions = result.data.extensions ?? metadata.extensions;
+        const explicitInstructions = result.data.instructions ?? metadata.instructions;
+        const isV2 = typeof explicitInstructions === 'string';
+        instructions = isV2 ? (explicitInstructions ?? '') : (result.content || '');
+        content = isV2 ? result.content : '';
+        delete metadata.instructions;
       } else {
         // Use SerializationService for JSON parsing
         const parsed = this.serializationService.parseJson(data, {
           source: 'SkillManager.importElement'
         });
 
+        extensions = parsed.extensions ?? parsed.metadata?.extensions;
+        if (typeof parsed.content === 'string') content = parsed.content;
         if (parsed.metadata) {
           metadata = parsed.metadata;
           instructions = parsed.instructions || '';
@@ -169,7 +194,9 @@ export class SkillManager extends BaseElementManager<Skill> {
         }
       }
 
-      return new Skill(metadata, instructions, this.metadataService);
+      const skill = new Skill(metadata, instructions, this.metadataService, content);
+      skill.importDefinitionExtensions(extensions);
+      return skill;
     } catch (error) {
       logger.error('Failed to import skill:', error);
       throw error;
@@ -177,12 +204,16 @@ export class SkillManager extends BaseElementManager<Skill> {
   }
 
   /**
-   * Export a skill to YAML or JSON.
+   * Export a skill to Markdown/YAML frontmatter, YAML, or JSON.
    */
-  async exportElement(element: Skill, format: 'yaml' | 'json' = 'yaml'): Promise<string> {
+  async exportElement(element: Skill, format: 'yaml' | 'json' | 'markdown' = 'yaml'): Promise<string> {
+    if (format === 'markdown') {
+      return this.serializeElement(element);
+    }
+
     if (format === 'yaml') {
       const data = {
-        metadata: element.metadata,
+        metadata: element.definitionExportData().metadata,
         instructions: element.instructions,
         parameters: Object.fromEntries(element.parameters)
       };
@@ -196,7 +227,7 @@ export class SkillManager extends BaseElementManager<Skill> {
 
     // For JSON, spread metadata properties directly (maintain backward compatibility)
     const data = {
-      ...element.metadata,
+      ...element.definitionExportData().metadata,
       instructions: element.instructions,
       parameters: Object.fromEntries(element.parameters)
     };
@@ -208,31 +239,40 @@ export class SkillManager extends BaseElementManager<Skill> {
   }
 
   getFileExtension(): string {
-    return '.md';
+    return ELEMENT_FILE_EXTENSIONS.skills;
   }
 
   /**
    * Validate and normalize metadata parsed from frontmatter.
    */
-  protected async parseMetadata(data: any): Promise<SkillMetadata> {
+  protected parseMetadata(data: any): Promise<SkillMetadata> {
     const metadata = { ...(data as SkillMetadata) };
 
-    if (Array.isArray(data?.triggers)) {
-      const validationResult = this.triggerValidationService.validateTriggers(
-        data.triggers,
-        ElementType.SKILL,
-        metadata.name || 'unknown'
-      );
-      metadata.triggers = validationResult.validTriggers;
-    }
+    if (Array.isArray(data?.triggers)) metadata.triggers = this.storedTriggers(data.triggers, metadata.name);
 
     // Issue #676: Sanitize gatekeeper policy on load to prevent prompt-injection attacks
     // Malformed policies are stripped and logged as security events (never reach enforcement)
     if (metadata.gatekeeper) {
-      metadata.gatekeeper = sanitizeGatekeeperPolicy(metadata.gatekeeper, metadata.name || 'unknown', 'skill', metadata as Record<string, unknown>);
+      metadata.gatekeeper = sanitizeGatekeeperPolicy(metadata.gatekeeper, metadata.name || 'unknown', 'skill', metadata);
     }
 
-    return metadata;
+    return Promise.resolve(metadata);
+  }
+
+  /**
+   * A skill is stored with the triggers its reader keeps, so the saved instance the cache publishes
+   * is the definition every later read of it returns.
+   */
+  protected override beforeSave(element: Skill): Promise<void> {
+    if (Array.isArray(element.metadata.triggers)) {
+      element.metadata.triggers = this.storedTriggers(element.metadata.triggers, element.metadata.name);
+    }
+    return Promise.resolve();
+  }
+
+  /** The one trigger rule for skills, applied when a definition is read and when it is written. */
+  private storedTriggers(triggers: string[], name: string | undefined): string[] {
+    return this.triggerValidationService.validateTriggers(triggers, ElementType.SKILL, name || 'unknown').validTriggers;
   }
 
   /**
@@ -240,16 +280,17 @@ export class SkillManager extends BaseElementManager<Skill> {
    * Dual-field: detects v2 format (instructions in YAML frontmatter) vs v1 (body = instructions).
    */
   protected createElement(metadata: SkillMetadata, bodyContent: string): Skill {
-    // Fix #912: Prefer explicit format_version marker, fall back to instructions-presence check
-    const isV2 = (metadata as any).format_version === 'v2' || !!metadata.instructions;
+    // An explicit instructions field (including empty) separates reference content.
+    // Legacy v2 files without that field still use their body as instructions.
+    const isV2 = typeof metadata.instructions === 'string';
     delete (metadata as any).format_version;  // Strip marker from runtime metadata
     const metadataInstructions = metadata.instructions;
     let instructions: string;
     let content: string;
 
-    if (isV2 && metadataInstructions) {
+    if (isV2) {
       // v2 format: instructions from YAML, body is reference content
-      instructions = metadataInstructions;
+      instructions = metadataInstructions ?? '';
       content = bodyContent;
       delete metadata.instructions;
     } else {
@@ -265,7 +306,7 @@ export class SkillManager extends BaseElementManager<Skill> {
    * Serialize a skill to markdown with frontmatter.
    * v2.0 format: instructions in YAML frontmatter, content as body.
    */
-  protected async serializeElement(element: Skill): Promise<string> {
+  protected serializeElement(element: Skill): Promise<string> {
     // Prepare metadata with version and instructions
     const metadata: Record<string, any> = { ...element.metadata };
     // Issue #755: Serialize type as singular and persist unique_id
@@ -274,31 +315,30 @@ export class SkillManager extends BaseElementManager<Skill> {
     if (element.version) {
       metadata.version = element.version;
     }
-    // Fix #912: Explicit format marker replaces fragile instructions-presence detection
+    // Mark the dual-field serialization format.
     metadata.format_version = 'v2';
     // Write instructions to YAML frontmatter (v2.0 dual-field format)
-    if (element.instructions) {
-      metadata.instructions = element.instructions;
-    }
+    metadata.instructions = element.instructions;
 
     // Body is the reference content
     const body = element.content || this.buildDefaultBody(element);
 
-    return this.serializationService.createFrontmatter(metadata, body, {
+    return Promise.resolve(this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+        ...element.persistedExtensionFields() }, body, {
       method: 'matter',
-      cleanMetadata: true,
+      cleanMetadata: false,
       cleaningStrategy: 'remove-both',  // Fix #913: standardize across all managers
       schema: 'json'  // Fix #914: failsafe corrupts booleans/numbers to strings
-    });
+    }));
   }
 
   private buildDefaultBody(skill: Skill): string {
-    const name = (skill.metadata.name ?? '').trim();
-    const description = (skill.metadata.description ?? '').trim();
+    const metadata = skill.metadata as Partial<SkillMetadata>;
+    const name = (metadata.name ?? '').trim();
+    const description = (metadata.description ?? '').trim();
     const lines: string[] = [];
     if (name) {
-      lines.push(`# ${name}`);
-      lines.push('');
+      lines.push(`# ${name}`, '');
     }
     if (description) {
       lines.push(description);
@@ -307,20 +347,16 @@ export class SkillManager extends BaseElementManager<Skill> {
   }
 
   /**
-   * Override list() to apply active status to skills
+   * Apply listed active status to skills
    */
-  override async list(): Promise<Skill[]> {
-    const skills = await super.list();
-
+  protected override async decorateListed(skills: Skill[]): Promise<void> {
     // Apply active status to skills that are in the active set (by name)
-    for (const skill of skills) {
-      if (this.activeSkillNames.has(skill.metadata.name)) {
+    await visitSequentially(skills[Symbol.iterator](), async (skill) => {
+      if (this.getActivationSet().has(skill.metadata.name)) {
         // Access the protected _status field and set to ACTIVE (value 2)
         await skill.activate();
       }
-    }
-
-    return skills;
+    });
   }
 
   /**
@@ -328,11 +364,12 @@ export class SkillManager extends BaseElementManager<Skill> {
    *
    * Issue #24 (LOW PRIORITY): Performance optimization using findByName()
    * Issue #24 (LOW PRIORITY): Consistent error messages using ElementMessages
-   * Issue #24 (LOW PRIORITY): Cleanup trigger for memory leak prevention
+   * Issue #24 (LOW PRIORITY): Report pressure and retained references at the activation threshold
    */
-  async activateSkill(identifier: string): Promise<{ success: boolean; message: string; skill?: Skill }> {
+  async activateSkill(identifier: string, assertCurrent?: () => void): Promise<{ success: boolean; message: string; skill?: Skill; notices?: string[] }> {
     // PERFORMANCE FIX: Use findByName() instead of list() to avoid loading all skills
     // This provides O(1) or O(log n) lookup instead of O(n) for large portfolios
+    const notices = await this.reportActiveSetPressure();
     const skill = await this.findByName(identifier);
 
     if (!skill) {
@@ -343,14 +380,13 @@ export class SkillManager extends BaseElementManager<Skill> {
       };
     }
 
-    // MEMORY LEAK FIX: Check if cleanup is needed before adding
-    this.checkAndCleanupActiveSet();
+    return this.activateResolvedSkill(skill, assertCurrent, notices);
+  }
 
-    // Add to active set (by name, which is stable across reloads)
-    this.activeSkillNames.add(skill.metadata.name);
-
-    // Update skill status in memory
-    await skill.activate();
+  private async activateResolvedSkill(skill: Skill, assertCurrent?: () => void, notices?: string[], onPublished?: (publication: ActivationPublication) => void) {
+    await this.activateResolved(skill, {assertCurrent, onPublished}, async () => {
+      notices ??= await this.reportActiveSetPressure();
+    });
 
     SecurityMonitor.logSecurityEvent({
       type: 'ELEMENT_CREATED',
@@ -364,7 +400,8 @@ export class SkillManager extends BaseElementManager<Skill> {
     return {
       success: true,
       // CONSISTENCY FIX: Use standardized success message format
-      message: ElementMessages.activated(ElementType.SKILL, skill.metadata.name),
+      message: [ElementMessages.activated(ElementType.SKILL, skill.metadata.name), ...notices ?? []].join("\n"),
+      notices,
       skill
     };
   }
@@ -375,25 +412,23 @@ export class SkillManager extends BaseElementManager<Skill> {
    * Issue #24 (LOW PRIORITY): Performance optimization using findByName()
    * Issue #24 (LOW PRIORITY): Consistent error messages using ElementMessages
    */
-  async deactivateSkill(identifier: string): Promise<{ success: boolean; message: string }> {
+  async deactivateSkill(identifier: string): Promise<{ success: boolean; message: string; lookupFailed?: boolean }> {
     // PERFORMANCE FIX: Use findByName() instead of list()
-    const skill = await this.findByName(identifier);
+    const { element: skill, lookupFailed } = await this.findForDeactivation(identifier);
 
     if (!skill) {
+      if ((await this.releaseThenFinish(identifier)).success) {
+        return { success: true, message: ElementMessages.deactivated(ElementType.SKILL, identifier) };
+      }
       return {
-        success: false,
+        success: false, lookupFailed,
         // CONSISTENCY FIX: Use standardized error message format
-        message: ElementMessages.notFound(ElementType.SKILL, identifier)
+        message: lookupFailed ? `${JSON.stringify(identifier)} could not be loaded (storage or definition error)`
+          : ElementMessages.notFound(ElementType.SKILL, identifier)
       };
     }
 
-    // Remove from active set
-    this.activeSkillNames.delete(skill.metadata.name);
-
-    // Update skill status in memory
-    await skill.deactivate();
-
-    logger.info(`Skill deactivated: ${skill.metadata.name}`);
+    await this.releaseThenFinish(skill.metadata.name, skill);
 
     return {
       success: true,
@@ -406,116 +441,18 @@ export class SkillManager extends BaseElementManager<Skill> {
    * Get all active skills
    */
   async getActiveSkills(): Promise<Skill[]> {
-    const results: Skill[] = [];
-    for (const name of this.activeSkillNames) {
-      const skill = await this.findByName(name);
-      if (skill) results.push(skill);
-    }
-    return results;
+    return this.resolveActiveReferences();
   }
 
-  /**
-   * Check if active set cleanup is needed and perform cleanup if necessary
-   *
-   * Issue #24 (LOW PRIORITY): Memory leak prevention
-   *
-   * CLEANUP STRATEGY:
-   * - Triggers when set reaches 90% of maximum capacity
-   * - Validates that all active skills still exist in portfolio
-   * - Removes stale references (skills that were deleted)
-   * - Logs cleanup operations for monitoring
-   *
-   * PERFORMANCE NOTES:
-   * - Only runs when threshold is reached (not on every activation)
-   * - Uses efficient Set operations
-   * - Minimal impact on activation performance
-   *
-   * @private
-   */
-  private checkAndCleanupActiveSet(): void {
-    const { max, cleanupThreshold } = getActiveElementLimitConfig('skills');
-
-    // Below threshold — no action needed
-    if (this.activeSkillNames.size < cleanupThreshold) {
-      return;
-    }
-
-    // At or above max — warn before cleanup
-    if (this.activeSkillNames.size >= max) {
-      logger.warn(
-        `Active skills limit reached (${max}). ` +
-        `Consider deactivating unused skills or setting DOLLHOUSE_MAX_ACTIVE_SKILLS to a higher value.`
-      );
-
-      SecurityMonitor.logSecurityEvent({
-        type: 'ELEMENT_CREATED',
-        severity: 'MEDIUM',
-        source: 'SkillManager.checkAndCleanupActiveSet',
-        details: `Active skills limit reached: ${this.activeSkillNames.size}/${max}`
-      });
-    }
-
-    // At or above threshold — proactively clean stale entries
-    void this.cleanupStaleActiveSkills();
+  /** Report pressure and await retained-reference notices only at the cleanup threshold. */
+  private reportActiveSetPressure(): Promise<string[]> {
+    return this.reportActivationPressure('skills', 'SkillManager.reportActiveSetPressure', () => this.collectRetainedReferenceNotices());
   }
 
-  /**
-   * Clean up stale entries from active skills set
-   *
-   * Issue #24 (LOW PRIORITY): Memory leak prevention
-   *
-   * Validates that all active skills still exist and removes orphaned references.
-   * This prevents memory leaks from deleted skills that weren't properly deactivated.
-   *
-   * @private
-   */
-  private async cleanupStaleActiveSkills(): Promise<void> {
-    try {
-      const startSize = this.activeSkillNames.size;
-      const skills = await this.list();
-      const existingSkillNames = new Set(skills.map(s => s.metadata.name));
-
-      // Remove any active skill names that no longer exist in portfolio
-      const staleNames: string[] = [];
-      for (const activeName of this.activeSkillNames) {
-        if (!existingSkillNames.has(activeName)) {
-          this.activeSkillNames.delete(activeName);
-          staleNames.push(activeName);
-        }
-      }
-
-      const endSize = this.activeSkillNames.size;
-      const removed = startSize - endSize;
-
-      if (removed > 0) {
-        logger.info(
-          `Cleaned up ${removed} stale active skill reference(s). ` +
-          `Active skills: ${endSize}/${getMaxActiveLimit('skills')}`
-        );
-
-        SecurityMonitor.logSecurityEvent({
-          type: 'ELEMENT_DELETED',
-          severity: 'LOW',
-          source: 'SkillManager.cleanupStaleActiveSkills',
-          details: `Removed ${removed} stale active skill references`,
-          additionalData: {
-            removedCount: removed,
-            activeCount: endSize,
-            staleNames: staleNames.join(', ')
-          }
-        });
-      }
-    } catch (error) {
-      // Log error but don't throw - cleanup failures shouldn't break activation
-      logger.error('Failed to cleanup stale active skills:', error);
-
-      SecurityMonitor.logSecurityEvent({
-        type: 'ELEMENT_DELETED',
-        severity: 'LOW',
-        source: 'SkillManager.cleanupStaleActiveSkills',
-        details: `Cleanup failed: ${error instanceof Error ? error.message : String(error)}`
-      });
-    }
+  /** A failed or empty lookup is uncertainty, never authority to deactivate a reference. */
+  private collectRetainedReferenceNotices(): Promise<string[]> {
+    return this.retainedReferenceNotices('skill', async key => !!await this.findByName(key), this.activationMetricsTracker,
+      'While it fails to load, policy evaluation is unavailable.');
   }
 
   /**

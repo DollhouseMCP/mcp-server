@@ -1,6 +1,6 @@
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import matter from 'gray-matter';
+import matter from '../../../src/security/frontmatter.js';
 import { jest } from '@jest/globals';
 
 import { TemplateManager } from '../../../src/elements/templates/TemplateManager.js';
@@ -17,6 +17,8 @@ import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import { createPortfolioTestEnvironment, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 import { createTestMetadataService } from '../../helpers/di-mocks.js';
 import type { MetadataService } from '../../../src/services/MetadataService.js';
+import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../helpers/createTestStorageFactory.js';
 
 // Create a shared MetadataService instance for all tests
 const metadataService: MetadataService = createTestMetadataService();
@@ -40,15 +42,17 @@ describe('TemplateManager (BaseElementManager integration)', () => {
       metadataService
     );
 
-    manager = new TemplateManager(
-      env.portfolioManager,
+    manager = new TemplateManager({
+      portfolioManager: env.portfolioManager,
       fileLockManager,
       fileOperationsService,
       validationRegistry,
       serializationService,
       metadataService,
-      fileWatchService
-    );
+      eventDispatcher: new ElementEventDispatcher(),
+      fileWatchService,
+      storageLayerFactory: createTestStorageFactory(fileOperationsService),
+    });
 
     templatesDir = env.portfolioManager.getElementDir(ElementType.TEMPLATE);
     await fs.mkdir(templatesDir, { recursive: true });
@@ -57,7 +61,7 @@ describe('TemplateManager (BaseElementManager integration)', () => {
   afterAll(async () => {
     // Dispose manager to clean up file watchers
     if (manager) {
-      manager.dispose();
+      await manager.dispose();
     }
 
     await env.cleanup();
@@ -93,6 +97,8 @@ describe('TemplateManager (BaseElementManager integration)', () => {
     );
 
     await manager.save(template, 'refactor-template.md');
+    expect(await manager.load('refactor-template.md')).toBe(template);
+    manager.clearCache();
     const loaded = await manager.load('refactor-template.md');
 
     expect(loaded.metadata.name).toBe('Refactor Template');
@@ -160,7 +166,7 @@ describe('TemplateManager (BaseElementManager integration)', () => {
     await manager.save(templateC, 'template-c.md');
 
     const mostUsed = await manager.getMostUsed(2);
-    expect(mostUsed.map(t => t.metadata.name)).toEqual(['Template B', 'Template A']);
+    expect(mostUsed.items.map(t => t.metadata.name)).toEqual(['Template B', 'Template A']);
   });
 
   it('findByTag filters templates by sanitized tag', async () => {
@@ -173,6 +179,6 @@ describe('TemplateManager (BaseElementManager integration)', () => {
     await manager.save(templateC, 'template-c.md');
 
     const filtered = await manager.findByTag('refactor');
-    expect(filtered.map(t => t.metadata.name).sort()).toEqual(['Template A', 'Template B']);
+    expect(filtered.items.map(t => t.metadata.name).sort()).toEqual(['Template A', 'Template B']);
   });
 });

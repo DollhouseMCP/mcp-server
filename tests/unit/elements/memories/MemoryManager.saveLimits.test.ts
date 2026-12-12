@@ -21,6 +21,8 @@ import { DollhouseContainer } from '../../../../src/di/Container.js';
 import { ValidationRegistry } from '../../../../src/services/validation/ValidationRegistry.js';
 import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
 import { MEMORY_CONSTANTS, TRUST_LEVELS } from '../../../../src/elements/memories/constants.js';
 import * as fs from 'fs/promises';
 import * as path from 'path';
@@ -58,23 +60,25 @@ describe('MemoryManager save size limits (#2329)', () => {
     process.env.DOLLHOUSE_PORTFOLIO_DIR = testDir;
 
     container = new DollhouseContainer();
-    container.register('FileLockManager', () => new FileLockManager());
-    container.register('FileOperationsService', () => new FileOperationsService(container.resolve('FileLockManager')));
-    container.register('PortfolioManager', () => new PortfolioManager(container.resolve('FileOperationsService'), { baseDir: testDir }));
-    container.register('SerializationService', () => new SerializationService());
-    container.register('ValidationRegistry', () => new ValidationRegistry(
+    container.replace('FileLockManager', () => new FileLockManager());
+    container.replace('FileOperationsService', () => new FileOperationsService(container.resolve('FileLockManager')));
+    container.replace('PortfolioManager', () => new PortfolioManager(container.resolve('FileOperationsService'), { baseDir: testDir }));
+    container.replace('SerializationService', () => new SerializationService());
+    container.replace('ValidationRegistry', () => new ValidationRegistry(
       new ValidationService(),
       new TriggerValidationService(),
       metadataService
     ));
-    container.register('MemoryManager', () => new MemoryManager(
-      container.resolve('PortfolioManager'),
-      container.resolve('FileLockManager'),
-      container.resolve('FileOperationsService'),
-      container.resolve('ValidationRegistry'),
-      container.resolve('SerializationService'),
-      metadataService
-    ));
+    container.replace('MemoryManager', () => new MemoryManager({
+      portfolioManager: container.resolve('PortfolioManager'),
+      fileLockManager: container.resolve('FileLockManager'),
+      fileOperationsService: container.resolve('FileOperationsService'),
+      validationRegistry: container.resolve('ValidationRegistry'),
+      serializationService: container.resolve('SerializationService'),
+      metadataService,
+      eventDispatcher: new ElementEventDispatcher(),
+      storageLayerFactory: createTestStorageFactory(),
+    }));
 
     manager = container.resolve('MemoryManager');
     memoriesDir = path.join(testDir, 'memories');
@@ -113,6 +117,59 @@ describe('MemoryManager save size limits (#2329)', () => {
 
     await expect(fs.stat(path.join(memoriesDir, 'oversized-memory-2329.yaml')))
       .rejects.toThrow();
+  });
+
+  describe('legacy memories over MAX_YAML_SIZE (#2864)', () => {
+    /** Write serialized YAML directly, as the pre-#2329 2MB save cap allowed. */
+    async function writeLegacyMemory(name: string, filename: string, targetBytes: number): Promise<number> {
+      const memory = await buildMemoryOfSize(name, targetBytes);
+      const yaml: string = await (manager as unknown as { serializeElement(m: Memory): Promise<string> })
+        .serializeElement(memory);
+      await fs.writeFile(path.join(memoriesDir, filename), yaml, 'utf-8');
+      return yaml.length;
+    }
+
+    it('loads a legacy memory over MAX_YAML_SIZE instead of reporting it missing', async () => {
+      const size = await writeLegacyMemory('Legacy Oversized 2864', 'legacy-oversized-2864.yaml',
+        MEMORY_CONSTANTS.MAX_YAML_SIZE + 64 * 1024);
+      expect(size).toBeGreaterThan(MEMORY_CONSTANTS.MAX_YAML_SIZE);
+      expect(size).toBeLessThan(MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE);
+
+      const loaded = await manager.load('legacy-oversized-2864.yaml');
+
+      expect(loaded.metadata.name).toBe('Legacy Oversized 2864');
+      expect((await loaded.search({})).length).toBeGreaterThan(0);
+    });
+
+    it('loads a frontmatter memory with a 1–2 MB markdown body for read-only recovery', async () => {
+      const body = 'legacy body '.repeat(110_000);
+      const filename = 'legacy-frontmatter-body-2864.yaml';
+      const file = `---\nmetadata:\n  name: Legacy Frontmatter Body\n---\n\n${body}`;
+      expect(file.length).toBeGreaterThan(1024 * 1024);
+      expect(file.length).toBeLessThan(MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE);
+      await fs.writeFile(path.join(memoriesDir, filename), file, 'utf-8');
+
+      const loaded = await manager.load(filename);
+      const bodyEntry = loaded.getAllEntries().find(entry => entry.source === 'file');
+      expect(bodyEntry?.content).toBe(body.trim());
+      expect(bodyEntry?.trustLevel).toBe(TRUST_LEVELS.UNTRUSTED);
+      await expect(manager.assertPersistable(loaded)).rejects.toThrow('maximum serialized size');
+    });
+
+    it('keeps a loaded legacy memory read-only: it still cannot be saved', async () => {
+      await writeLegacyMemory('Legacy Read Only 2864', 'legacy-read-only-2864.yaml',
+        MEMORY_CONSTANTS.MAX_YAML_SIZE + 64 * 1024);
+      const loaded = await manager.load('legacy-read-only-2864.yaml');
+
+      await expect(manager.assertPersistable(loaded)).rejects.toThrow('maximum serialized size');
+    });
+
+    it('still rejects a memory file over LEGACY_MAX_YAML_SIZE', async () => {
+      await writeLegacyMemory('Beyond Legacy 2864', 'beyond-legacy-2864.yaml',
+        MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE + 64 * 1024);
+
+      await expect(manager.load('beyond-legacy-2864.yaml')).rejects.toThrow();
+    });
   });
 
   it('assertPersistable passes for a >64KB memory without writing anything', async () => {

@@ -6,7 +6,7 @@
  * 2. Case-insensitive matching
  * 3. Strategy priority and fallback order
  * 4. Edge cases (special chars, Unicode, emoji)
- * 5. Performance benchmarks with large datasets
+ * 5. Deterministic single-scan work bounds at 10/100/1000 personas
  *
  * Phase 3.3: Day 2/3 of test coverage expansion
  * Target: 150-200 lines with performance testing
@@ -14,147 +14,19 @@
  */
 
 import { describe, it, expect, beforeEach, jest, afterEach } from '@jest/globals';
-import * as os from 'os';
-import * as path from 'path';
-import { PersonaManager } from '../../../src/persona/PersonaManager.js';
-import type { PortfolioManager } from '../../../src/portfolio/PortfolioManager.js';
-import type { FileLockManager } from '../../../src/security/fileLockManager.js';
-import type { FileOperationsService } from '../../../src/services/FileOperationsService.js';
-import { Persona } from '../../../src/types/persona.js';
-import { DEFAULT_INDICATOR_CONFIG } from '../../../src/config/indicator-config.js';
-import { createMockPortfolioManager, createTestMetadataService } from '../../helpers/di-mocks.js';
-import { ValidationRegistry } from '../../../src/services/validation/ValidationRegistry.js';
-import { TriggerValidationService } from '../../../src/services/validation/TriggerValidationService.js';
-import { ValidationService } from '../../../src/services/validation/ValidationService.js';
+import type { PersonaManager } from '../../../src/persona/PersonaManager.js';
+import type { Persona } from '../../../src/types/persona.js';
 import { ElementType } from '../../../src/portfolio/types.js';
+import { createPersonaFindingFixture } from '../../helpers/persona-finding-fixture.js';
 
 describe('PersonaFinding - Multi-Strategy Search', () => {
   let personaManager: PersonaManager;
-  let mockPortfolioManager: ReturnType<typeof createMockPortfolioManager>;
-  let mockFileLockManager: jest.Mocked<FileLockManager>;
-  const mockPersonasDir = path.join(os.tmpdir(), 'test-personas');
-
-  // Test personas with various naming patterns
-  const testPersonas: Persona[] = [
-    {
-      id: 'creative-writer-abc123',
-      type: ElementType.PERSONA,
-      version: '1.0',
-      metadata: {
-        name: 'Creative Writer',
-        description: 'A creative writing assistant',
-        unique_id: 'creative-writer-abc123',
-        category: 'creative',
-        version: '1.0',
-        author: 'test',
-        created_date: '2025-01-01'
-      },
-      content: 'Test content',
-      filename: 'Creative-Writer.md',
-      unique_id: 'creative-writer-abc123'
-    } as Persona,
-    {
-      id: 'test-special-chars-def456',
-      type: ElementType.PERSONA,
-      version: '1.0',
-      metadata: {
-        name: 'Test & Test',
-        description: 'Persona with special characters',
-        unique_id: 'test-special-chars-def456',
-        category: 'personal',
-        version: '1.0',
-        author: 'test',
-        created_date: '2025-01-01'
-      },
-      content: 'Test content',
-      filename: 'Test-And-Test.md',
-      unique_id: 'test-special-chars-def456'
-    } as Persona,
-    {
-      id: 'test-unicode-ghi789',
-      type: ElementType.PERSONA,
-      version: '1.0',
-      metadata: {
-        name: 'Tëst Përsoñä',
-        description: 'Persona with Unicode characters',
-        unique_id: 'test-unicode-ghi789',
-        category: 'personal',
-        version: '1.0',
-        author: 'test',
-        created_date: '2025-01-01'
-      },
-      content: 'Test content',
-      filename: 'Test-Unicode.md',
-      unique_id: 'test-unicode-ghi789'
-    } as Persona,
-    {
-      id: 'test-emoji-jkl012',
-      type: ElementType.PERSONA,
-      version: '1.0',
-      metadata: {
-        name: 'Test 😀 Persona',
-        description: 'Persona with emoji',
-        unique_id: 'test-emoji-jkl012',
-        category: 'personal',
-        version: '1.0',
-        author: 'test',
-        created_date: '2025-01-01'
-      },
-      content: 'Test content',
-      filename: 'Test-Emoji.md',
-      unique_id: 'test-emoji-jkl012'
-    } as Persona
-  ];
-
+  let fixture: ReturnType<typeof createPersonaFindingFixture>;
+  const seedPersona = (persona: Persona): void => fixture.seedPersona(persona);
   beforeEach(() => {
     jest.clearAllMocks();
-
-    mockPortfolioManager = createMockPortfolioManager({
-      getElementDir: jest.fn().mockReturnValue(mockPersonasDir)
-    });
-
-    mockFileLockManager = {
-      withLock: jest.fn().mockImplementation(async (_path, callback) => await callback()),
-      acquire: jest.fn().mockResolvedValue({ release: jest.fn() }),
-      release: jest.fn(),
-      atomicWriteFile: jest.fn().mockResolvedValue(undefined),
-      atomicReadFile: jest.fn().mockResolvedValue(''),
-    } as any;
-
-    // Mock FileOperationsService
-    const mockFileOperationsService: jest.Mocked<FileOperationsService> = {
-      readFile: jest.fn().mockResolvedValue(''),
-      readElementFile: jest.fn().mockResolvedValue(''),
-      writeFile: jest.fn().mockResolvedValue(undefined),
-      deleteFile: jest.fn().mockResolvedValue(undefined),
-      exists: jest.fn().mockResolvedValue(false),
-      listDirectory: jest.fn().mockResolvedValue([]),
-      createDirectory: jest.fn().mockResolvedValue(undefined),
-      resolvePath: jest.fn((p: string) => p),
-      validatePath: jest.fn().mockReturnValue(true),
-    } as any;
-
-    // Create service instances for DI
-    const metadataService = createTestMetadataService();
-    const validationRegistry = new ValidationRegistry(
-      new ValidationService(),
-      new TriggerValidationService(),
-      metadataService
-    );
-
-    personaManager = new PersonaManager(
-      mockPortfolioManager as unknown as PortfolioManager,
-      DEFAULT_INDICATOR_CONFIG,
-      mockFileLockManager,
-      mockFileOperationsService,
-      validationRegistry,
-      metadataService
-    );
-
-    // Populate cache with test personas
-    for (const persona of testPersonas) {
-      (personaManager as any).elements.set(persona.filename, persona);
-    }
+    fixture = createPersonaFindingFixture();
+    personaManager = fixture.personaManager;
   });
 
   afterEach(() => {
@@ -190,12 +62,16 @@ describe('PersonaFinding - Multi-Strategy Search', () => {
       expect(found?.unique_id).toBe('creative-writer-abc123');
     });
 
-    it('should find persona by unique_id', () => {
-      const found = personaManager.findPersona('creative-writer-abc123');
+    it('does not find a persona by its unique_id: a generated id is not a name', () => {
+      expect(personaManager.findPersona('creative-writer-abc123')).toBeUndefined();
+    });
 
-      expect(found).toBeDefined();
-      expect(found?.metadata.name).toBe('Creative Writer');
-      expect(found?.unique_id).toBe('creative-writer-abc123');
+    it('still finds a persona whose unique_id is also its filename stem, through the shared rule', () => {
+      seedPersona({ id: 'stem-persona', type: ElementType.PERSONA, version: '1.0', unique_id: 'stem-persona', filename: 'stem-persona.md',
+        content: 'Test content', metadata: { name: 'Stem Persona', description: 'Stem fixture', unique_id: 'stem-persona',
+          category: 'personal', version: '1.0', author: 'test', created_date: '2025-01-01' } } as Persona);
+      expect(personaManager.findPersona('stem-persona')?.filename).toBe('stem-persona.md');
+      expect(personaManager.findPersona('stem-persona.md')?.filename).toBe('stem-persona.md');
     });
   });
 
@@ -204,23 +80,8 @@ describe('PersonaFinding - Multi-Strategy Search', () => {
   // ============================================================================
 
   describe('Case-Insensitive Matching', () => {
-    it('should find persona by lowercase name', () => {
-      const found = personaManager.findPersona('creative writer');
-
-      expect(found).toBeDefined();
-      expect(found?.metadata.name).toBe('Creative Writer');
-    });
-
-    it('should find persona by uppercase name', () => {
-      const found = personaManager.findPersona('CREATIVE WRITER');
-
-      expect(found).toBeDefined();
-      expect(found?.metadata.name).toBe('Creative Writer');
-    });
-
-    it('should find persona by mixed case name', () => {
-      const found = personaManager.findPersona('CrEaTiVe WrItEr');
-
+    it.each(['creative writer', 'CREATIVE WRITER', 'CrEaTiVe WrItEr'])('finds persona by case-insensitive name %s', identifier => {
+      const found = personaManager.findPersona(identifier);
       expect(found).toBeDefined();
       expect(found?.metadata.name).toBe('Creative Writer');
     });
@@ -251,7 +112,7 @@ describe('PersonaFinding - Multi-Strategy Search', () => {
         unique_id: 'test-priority-001'
       } as Persona;
 
-      (personaManager as any).elements.set(ambiguousPersona.filename, ambiguousPersona);
+      seedPersona(ambiguousPersona);
 
       // Search by filename - should find by filename strategy first
       const found = personaManager.findPersona('Test-Priority.md');
@@ -266,12 +127,8 @@ describe('PersonaFinding - Multi-Strategy Search', () => {
       expect(found?.metadata.name).toBe('Creative Writer');
     });
 
-    it('should fallback to unique_id match when filename and name do not match', () => {
-      const found = personaManager.findPersona('test-special-chars-def456');
-
-      expect(found).toBeDefined();
-      expect(found?.unique_id).toBe('test-special-chars-def456');
-      expect(found?.metadata.name).toBe('Test & Test');
+    it('does not fall back to a unique_id match when filename and name do not match', () => {
+      expect(personaManager.findPersona('test-special-chars-def456')).toBeUndefined();
     });
   });
 
@@ -290,41 +147,26 @@ describe('PersonaFinding - Multi-Strategy Search', () => {
       expect(found).toBeUndefined();
     });
 
-    it('should find persona with special characters in name', () => {
-      const found = personaManager.findPersona('Test & Test');
-
+    it.each(['Test & Test', 'Tëst Përsoñä', 'Test 😀 Persona'])('finds persona with non-ASCII or special name %s', name => {
+      const found = personaManager.findPersona(name);
       expect(found).toBeDefined();
-      expect(found?.metadata.name).toBe('Test & Test');
-    });
-
-    it('should find persona with Unicode characters in name', () => {
-      const found = personaManager.findPersona('Tëst Përsoñä');
-
-      expect(found).toBeDefined();
-      expect(found?.metadata.name).toBe('Tëst Përsoñä');
-    });
-
-    it('should find persona with emoji in name', () => {
-      const found = personaManager.findPersona('Test 😀 Persona');
-
-      expect(found).toBeDefined();
-      expect(found?.metadata.name).toBe('Test 😀 Persona');
+      expect(found?.metadata.name).toBe(name);
     });
   });
 
   // ============================================================================
-  // 5. Performance Tests (3 tests)
+  // 5. Deterministic bounded scale tests
   // ============================================================================
 
-  describe('Performance Benchmarks', () => {
+  describe('Bounded scale lookup', () => {
     beforeEach(() => {
       // Clear existing test personas
-      (personaManager as any).elements.clear();
+      personaManager.clearCache();
     });
 
-    it('should find in 10 personas < 1ms', () => {
-      // Generate 10 test personas
-      for (let i = 0; i < 10; i++) {
+    it.each([10, 100, 1000])('finds the exact persona among %i cached personas within one scan', count => {
+      // Preserve the same workload at each scale.
+      for (let i = 0; i < count; i++) {
         const persona: Persona = {
           id: `persona-${i}`,
           type: ElementType.PERSONA,
@@ -342,81 +184,40 @@ describe('PersonaFinding - Multi-Strategy Search', () => {
           filename: `persona-${i}.md`,
           unique_id: `persona-${i}`
         } as Persona;
-        (personaManager as any).elements.set(persona.filename, persona);
+        seedPersona(persona);
       }
 
-      const start = performance.now();
-      const found = personaManager.findPersona('persona-5');
-      const duration = performance.now() - start;
+      // An exact storage reference is one cache lookup; any other text is one pass of the shared selector.
+      const passes = jest.spyOn(personaManager as any, 'getCachedElementsForCurrentNamespace');
+      const found = personaManager.findPersona(`persona-${count / 2}.md`);
 
       expect(found).toBeDefined();
-      expect(found?.unique_id).toBe('persona-5');
-      expect(duration).toBeLessThan(1);
+      expect(found?.unique_id).toBe(`persona-${count / 2}`);
+      expect(passes).not.toHaveBeenCalled();
+      passes.mockClear();
+      expect(personaManager.findPersona('absent-persona')).toBeUndefined();
+      expect(passes).toHaveBeenCalledTimes(1);
+      expect(fixture.mockFileOperationsService.readFile).not.toHaveBeenCalled();
+      expect(fixture.mockFileOperationsService.readElementFile).not.toHaveBeenCalled();
+      expect(fixture.mockFileOperationsService.listDirectory).not.toHaveBeenCalled();
     });
+  });
 
-    it('should find in 100 personas < 5ms', () => {
-      // Generate 100 test personas
-      for (let i = 0; i < 100; i++) {
-        const persona: Persona = {
-          id: `persona-${i}`,
-          type: ElementType.PERSONA,
-          version: '1.0',
-          metadata: {
-            name: `Test Persona ${i}`,
-            description: `Test persona number ${i}`,
-            unique_id: `persona-${i}`,
-            category: 'personal',
-            version: '1.0',
-            author: 'test',
-            created_date: '2025-01-01'
-          },
-          content: `Test content for persona ${i}`,
-          filename: `persona-${i}.md`,
-          unique_id: `persona-${i}`
-        } as Persona;
-        (personaManager as any).elements.set(persona.filename, persona);
-      }
-
-      const start = performance.now();
-      const found = personaManager.findPersona('persona-50');
-      const duration = performance.now() - start;
-
-      expect(found).toBeDefined();
-      expect(found?.unique_id).toBe('persona-50');
-      expect(duration).toBeLessThan(5);
+  it('detects a deliberately regressed repeated scan without timing measurements', () => {
+    const passes = jest.spyOn(personaManager as any, 'getCachedElementsForCurrentNamespace');
+    const assertOneMissScan = (): void => {
+      passes.mockClear();
+      expect(personaManager.findPersona('absent-persona')).toBeUndefined();
+      expect(passes).toHaveBeenCalledTimes(1);
+    };
+    assertOneMissScan();
+    // A lookup that scanned the cache twice is caught by the same one-pass assertion.
+    const lookup = jest.spyOn(personaManager, 'findPersona');
+    lookup.mockImplementation(() => {
+      for (let pass = 0; pass < 2; pass++) (personaManager as any).getCachedElementsForCurrentNamespace();
+      return undefined;
     });
-
-    it('should find in 1000 personas < 20ms', () => {
-      // Generate 1000 test personas
-      for (let i = 0; i < 1000; i++) {
-        const persona: Persona = {
-          id: `persona-${i}`,
-          type: ElementType.PERSONA,
-          version: '1.0',
-          metadata: {
-            name: `Test Persona ${i}`,
-            description: `Test persona number ${i}`,
-            unique_id: `persona-${i}`,
-            category: 'personal',
-            version: '1.0',
-            author: 'test',
-            created_date: '2025-01-01'
-          },
-          content: `Test content for persona ${i}`,
-          filename: `persona-${i}.md`,
-          unique_id: `persona-${i}`
-        } as Persona;
-        (personaManager as any).elements.set(persona.filename, persona);
-      }
-
-      const start = performance.now();
-      const found = personaManager.findPersona('persona-500');
-      const duration = performance.now() - start;
-
-      expect(found).toBeDefined();
-      expect(found?.unique_id).toBe('persona-500');
-      expect(duration).toBeLessThan(20);
-    });
+    expect(assertOneMissScan).toThrow();
   });
 
   // ============================================================================
@@ -444,7 +245,7 @@ describe('PersonaFinding - Multi-Strategy Search', () => {
         unique_id: 'creative-writer-xyz999'
       } as Persona;
 
-      (personaManager as any).elements.set(similarPersona.filename, similarPersona);
+      seedPersona(similarPersona);
 
       // Search by name - should return first match found
       const found = personaManager.findPersona('Creative Writer');

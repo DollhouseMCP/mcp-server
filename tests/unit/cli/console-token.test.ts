@@ -318,9 +318,9 @@ describe('console token CLI operations', () => {
       const store = new ConsoleTokenStore(tokenFilePath);
       await store.ensureInitialized('Kermit');
 
-      const operation = store.rotatePrimary('123456');
-      await expect(operation).rejects.toBeInstanceOf(TotpError);
-      await expect(operation).rejects.toMatchObject({ code: 'TOTP_REQUIRED' });
+      const rotation = store.rotatePrimary('123456');
+      await expect(rotation).rejects.toBeInstanceOf(TotpError);
+      await expect(rotation).rejects.toMatchObject({ code: 'TOTP_REQUIRED' });
     });
 
     it('INVALID_TOTP_CODE has the correct error code', async () => {
@@ -328,9 +328,9 @@ describe('console token CLI operations', () => {
       await store.ensureInitialized('Kermit');
       await enrollTotp(store);
 
-      const operation = store.rotatePrimary('000000');
-      await expect(operation).rejects.toBeInstanceOf(TotpError);
-      await expect(operation).rejects.toMatchObject({ code: 'INVALID_TOTP_CODE' });
+      const rotation = store.rotatePrimary('000000');
+      await expect(rotation).rejects.toBeInstanceOf(TotpError);
+      await expect(rotation).rejects.toMatchObject({ code: 'INVALID_TOTP_CODE' });
     });
   });
 });

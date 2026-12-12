@@ -2,9 +2,12 @@
  * Unit tests for AgentManager implementation
  */
 
+import { publishCachedElement } from '../../../helpers/cache-publication.js';
+
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
-import * as path from 'path';
-import * as os from 'os';
+import { randomUUID } from 'node:crypto';
+import * as os from 'node:os';
+import * as path from 'node:path';
 
 // Mock the security modules before importing anything that uses them
 jest.mock('../../../../src/security/fileLockManager.js');
@@ -13,24 +16,67 @@ jest.mock('../../../../src/utils/logger.js');
 jest.mock('../../../../src/services/FileOperationsService.js');
 
 // Import after mocking
-import { AgentManager } from '../../../../src/elements/agents/AgentManager.js';
 import { Agent } from '../../../../src/elements/agents/Agent.js';
+import type { AgentManager } from '../../../../src/elements/agents/AgentManager.js';
 import { ElementType } from '../../../../src/portfolio/types.js';
 import { FileLockManager } from '../../../../src/security/fileLockManager.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { DollhouseContainer } from '../../../../src/di/Container.js';
-import { PortfolioManager } from '../../../../src/portfolio/PortfolioManager.js';
-import { FileOperationsService } from '../../../../src/services/FileOperationsService.js';
+import type { PortfolioManager } from '../../../../src/portfolio/PortfolioManager.js';
+import type { FileOperationsService } from '../../../../src/services/FileOperationsService.js';
 import { createTestMetadataService, TestableAgentManager } from '../../../helpers/di-mocks.js';
 import type { MetadataService } from '../../../../src/services/MetadataService.js';
 import { ValidationRegistry } from '../../../../src/services/validation/ValidationRegistry.js';
 import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
 import { SerializationService } from '../../../../src/services/SerializationService.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
 import { SECURITY_LIMITS } from '../../../../src/security/constants.js';
-import { ElementStatus } from '../../../../src/types/elements/IElement.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
+import type { SessionContext } from '../../../../src/context/SessionContext.js';
+import {
+  AgentStateReductionRequiredError,
+  AgentStateSizeLimitError,
+} from '../../../../src/storage/FileAgentStateStore.js';
+import { EVICT_TERMINAL_GOAL } from '../../../../src/elements/agents/constants.js';
+import { SessionActivationRegistry } from '../../../../src/state/SessionActivationState.js';
+
+const RECOVERY_AGENT_NAME = 'recovery-agent';
+const OPERATOR_ABORT_SUMMARY = 'Operator abort';
+const ORIGINAL_EXECUTION_DESCRIPTION = 'Original execution';
 
 const metadataService: MetadataService = createTestMetadataService();
+const TEST_AGENT_NAME = 'test-agent';
+const STATE_FILE_SUFFIX = '.state.yaml';
+
+function asAsyncRead(
+  implementation: (filePath: string) => string
+): FileOperationsService['readFile'] {
+  return (filePath) => Promise.resolve().then(() => implementation(filePath));
+}
+
+function requireLoadedAgent(agent: Agent | null): Agent {
+  if (!agent) {
+    throw new Error('Expected agent to load');
+  }
+  return agent;
+}
+
+interface AgentManagerExecutionInternals {
+  executeAgentWithinStateOperation(
+    name: string,
+    parameters: Record<string, unknown>,
+    context: {
+      operationName?: 'execute_agent' | 'continue_execution';
+      resumedGoalId?: string;
+    },
+  ): ReturnType<AgentManager['executeAgent']>;
+  contextTracker?: { getSessionContext: () => SessionContext | undefined };
+}
+
+function getExecutionInternals(manager: AgentManager): AgentManagerExecutionInternals {
+  return manager as unknown as AgentManagerExecutionInternals;
+}
 
 describe('AgentManager', () => {
   let agentManager: TestableAgentManager;
@@ -51,7 +97,7 @@ describe('AgentManager', () => {
 
     // Create temporary test directory
 
-    testDir = path.join(os.tmpdir(), 'agent-test-' + Math.random().toString(36).substring(7));
+    testDir = path.join(os.tmpdir(), `agent-test-${randomUUID()}`);
     portfolioPath = testDir;
     
     mockPortfolioManager = {
@@ -61,45 +107,52 @@ describe('AgentManager', () => {
     };
     
     container = new DollhouseContainer();
-    container.register<PortfolioManager>('PortfolioManager', () => mockPortfolioManager as any);
-    container.register<FileLockManager>('FileLockManager', () => new FileLockManager());
+    container.replace<PortfolioManager>('PortfolioManager', () => mockPortfolioManager as any);
+    container.replace<FileLockManager>('FileLockManager', () => new FileLockManager());
     
-    // Mock FileOperationsService
-    const mockFileOperations = {
-      createDirectory: jest.fn().mockResolvedValue(undefined),
-      exists: jest.fn().mockResolvedValue(false),
-      readFile: jest.fn().mockResolvedValue(''),
-      writeFile: jest.fn().mockResolvedValue(undefined),
-      deleteFile: jest.fn().mockResolvedValue(undefined),
-      listDirectory: jest.fn().mockResolvedValue([]),
-      resolvePath: jest.fn((p: string) => path.resolve(portfolioPath, p)),
-      validatePath: jest.fn().mockReturnValue(true),
-      createFileExclusive: jest.fn().mockResolvedValue(true)
+      const mockFileOperations: any = {
+        createDirectory: jest.fn<FileOperationsService['createDirectory']>().mockResolvedValue(),
+        exists: jest.fn<FileOperationsService['exists']>().mockResolvedValue(false),
+        readFile: jest.fn<FileOperationsService['readFile']>().mockResolvedValue(''),
+        writeFile: jest.fn<FileOperationsService['writeFile']>().mockResolvedValue(),
+        deleteFile: jest.fn<FileOperationsService['deleteFile']>().mockResolvedValue(),
+        listDirectory: jest.fn<FileOperationsService['listDirectory']>().mockResolvedValue([]),
+        resolvePath: jest.fn<FileOperationsService['resolvePath']>((p: string) => path.resolve(portfolioPath, p)),
+        validatePath: jest.fn<FileOperationsService['validatePath']>().mockReturnValue(true),
+        createFileExclusive: jest.fn<FileOperationsService['createFileExclusive']>().mockResolvedValue(true)
     };
-    container.register<FileOperationsService>('FileOperationsService', () => mockFileOperations as any);
+    // BaseElementManager.load uses readElementFile. Wire dynamically so tests
+    // that reassign readFile via mockResolvedValue still flow through.
+    mockFileOperations.readElementFile = jest.fn((...args: unknown[]) => mockFileOperations.readFile(...args));
+    // The storage layer shares this service: definition reads go through it under the scan policy.
+    mockFileOperations.auditElementRead = jest.fn();
+    mockFileOperations.stat = mockFileOperations.stat ?? jest.fn().mockResolvedValue({ isDirectory: () => true, isFile: () => false, mtimeMs: 0, size: 0 });
+    mockFileOperations.listDirectoryWithTypes = mockFileOperations.listDirectoryWithTypes ?? jest.fn().mockResolvedValue([]);
+    container.replace<FileOperationsService>('FileOperationsService', () => mockFileOperations);
 
     // Register DI services
-    container.register('SerializationService', () => new SerializationService());
-    container.register('MetadataService', () => metadataService);
-    container.register('ValidationRegistry', () => new ValidationRegistry(
+    container.replace('SerializationService', () => new SerializationService());
+    container.replace('MetadataService', () => metadataService);
+    container.replace('ValidationRegistry', () => new ValidationRegistry(
       new ValidationService(),
       new TriggerValidationService(),
       metadataService
     ));
 
-    // The main container expects (portfolioManager, fileLockManager, baseDir, fileOperationsService, validationRegistry, serializationService, metadataService)
     // Using TestableAgentManager to expose protected saveAgentState for testing (Issue #123)
-    container.register('AgentManager', () => new TestableAgentManager(
-      container.resolve('PortfolioManager'),
-      container.resolve('FileLockManager'),
-      portfolioPath,
-      container.resolve('FileOperationsService'),
-      container.resolve('ValidationRegistry'),
-      container.resolve('SerializationService'),
-      container.resolve('MetadataService')
-    ));
+    container.replace('AgentManager', () => new TestableAgentManager({
+      portfolioManager: container.resolve('PortfolioManager'),
+      fileLockManager: container.resolve('FileLockManager'),
+      baseDir: portfolioPath,
+      fileOperationsService: container.resolve('FileOperationsService'),
+      validationRegistry: container.resolve('ValidationRegistry'),
+      serializationService: container.resolve('SerializationService'),
+      metadataService: container.resolve('MetadataService'),
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(container.resolve('FileOperationsService')),
+    }));
 
-    agentManager = container.resolve<AgentManager>('AgentManager');
+    agentManager = container.resolve<TestableAgentManager>('AgentManager');
     _fileLockManager = container.resolve<FileLockManager>('FileLockManager');
     fileOperationsService = container.resolve<FileOperationsService>('FileOperationsService') as jest.Mocked<FileOperationsService>;
 
@@ -112,207 +165,870 @@ describe('AgentManager', () => {
   });
 
   describe('Initialization', () => {
-    it('should create agents directory structure', async () => {
+    it('should create agents directory structure', () => {
       expect(fileOperationsService.createDirectory).toHaveBeenCalledTimes(2); // agents dir + state dir
+    });
+
+    it('uses separate cache namespaces for DB-backed transport sessions', () => {
+      let currentSession: SessionContext = {
+        userId: 'shared-user',
+        sessionId: 'session-a',
+        tenantId: null,
+        transport: 'http',
+        createdAt: Date.now(),
+      };
+      const internals = agentManager as unknown as {
+        contextTracker?: { getSessionContext: () => SessionContext | undefined };
+        storageLayer: { writeContent?: () => Promise<string> };
+        getCacheNamespace: () => string;
+      };
+      internals.contextTracker = { getSessionContext: () => currentSession };
+      internals.storageLayer.writeContent = () => Promise.resolve('unused-test-id');
+
+      const sessionANamespace = internals.getCacheNamespace();
+      currentSession = { ...currentSession, sessionId: 'session-b' };
+      const sessionBNamespace = internals.getCacheNamespace();
+
+      expect(sessionANamespace).toBe('shared-user:agent-session:session-a');
+      expect(sessionBNamespace).toBe('shared-user:agent-session:session-b');
+      expect(sessionANamespace).not.toBe(sessionBNamespace);
     });
   });
 
   describe('Active agents', () => {
-    it('exposes the stable filename used for activation persistence', async () => {
-      const agent = {
-        metadata: { name: 'Renamed Agent' },
-        filename: 'stable-agent.md',
-      } as Agent;
-      const findByName = jest.spyOn(agentManager, 'findByName').mockResolvedValue(agent);
-
-      await expect(agentManager.getStableActivationFilename('Renamed Agent'))
-        .resolves.toBe('stable-agent.md');
-      expect(findByName).toHaveBeenCalledWith('Renamed Agent');
-    });
-
-    it('restores an externally renamed agent through its stable filename', async () => {
-      const activate = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
-      const renamedAgent = {
-        id: 'renamed-agent-id',
-        metadata: { name: 'Renamed Agent', version: '1.0.0' },
-        filename: 'stable-agent.md',
-        activate,
-      } as unknown as Agent;
-      const findByFilename = jest.spyOn(agentManager, 'findByFilename').mockResolvedValue(renamedAgent);
-      const findByName = jest.spyOn(agentManager, 'findByName');
-
-      const result = await agentManager.activateAgentByFilename('stable-agent.md');
-
-      expect(result.success).toBe(true);
-      expect(result.agent).toBe(renamedAgent);
-      expect(findByFilename).toHaveBeenCalledWith('stable-agent.md');
-      expect(findByName).not.toHaveBeenCalled();
-      expect(activate).toHaveBeenCalledTimes(1);
-    });
-
-    it('resolves only active names without listing the full agent catalog', async () => {
-      const activate = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
-      const activeAgent = {
-        metadata: { name: 'active-agent' },
-        getStatus: () => ElementStatus.ACTIVE,
-        activate,
-      } as Agent;
-      (agentManager as any).activeAgentNames.add('active-agent');
-      const scanAndEvict = jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue(undefined);
+    it('resolves only active names without listing the full catalog', async () => {
+      const activeAgent = { metadata: { name: 'active-agent' } } as Agent;
+      (agentManager as any).getActivationSet().add('active-agent');
+      const refresh = jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue();
       const findByName = jest.spyOn(agentManager, 'findByName').mockResolvedValue(activeAgent);
       const list = jest.spyOn(agentManager, 'list');
 
-      const result = await agentManager.getActiveAgents();
+      const result = await agentManager.getActiveAgents({ freshAfterInFlight: true });
 
       expect(result).toEqual([activeAgent]);
-      expect(scanAndEvict).toHaveBeenCalledTimes(1);
-      expect(findByName).toHaveBeenCalledWith('active-agent');
-      expect(activate).not.toHaveBeenCalled();
+      expect(refresh).toHaveBeenCalledWith({ freshAfterInFlight: true });
+      expect(findByName).toHaveBeenCalledWith('active-agent', { refreshed: true });
       expect(list).not.toHaveBeenCalled();
     });
 
-    it('restores active status when a refreshed active agent was evicted and reloaded', async () => {
-      const activate = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
-      const reloadedAgent = {
-        metadata: { name: 'active-agent' },
-        getStatus: () => ElementStatus.INACTIVE,
-        activate,
-      } as Agent;
-      (agentManager as any).activeAgentNames.add('active-agent');
-      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue(undefined);
-      jest.spyOn(agentManager, 'findByName').mockResolvedValue(reloadedAgent);
+    it('keeps an active agent addressable after its display name changes', async () => {
+      const agent = new Agent({ name: 'Original Name' }, metadataService);
+      Object.defineProperty(agent, 'filePath', { value: 'stable-agent.md', configurable: true });
+      jest.spyOn(agentManager, 'findByName').mockResolvedValue(agent);
+      const findByStorageIdentity = jest.spyOn(agentManager, 'findByStorageIdentity').mockResolvedValue(agent);
+      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue();
 
-      const result = await agentManager.getActiveAgents();
+      const activated = await agentManager.activateAgent('Original Name');
+      agent.metadata.name = 'Renamed Agent';
+      const active = await agentManager.getActiveAgents({ freshAfterInFlight: true });
 
-      expect(result).toEqual([reloadedAgent]);
-      expect(activate).toHaveBeenCalledTimes(1);
+      expect(activated.identity).toEqual({ kind: 'file', value: 'stable-agent.md' });
+      expect(findByStorageIdentity).toHaveBeenCalledWith('stable-agent.md');
+      expect(active).toEqual([agent]);
+      expect(active[0].metadata.name).toBe('Renamed Agent');
     });
 
-    it('resolves a renamed active agent through its stable filename', async () => {
-      const activate = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
-      const reloadedAgent = {
-        metadata: { name: 'renamed-agent' },
-        filename: 'original-agent.md',
-        getStatus: () => ElementStatus.INACTIVE,
-        activate,
-      } as Agent;
-      const activeByFilename = (agentManager as any).activeAgentsByFilename as Map<string, string>;
-      activeByFilename.set('original-agent.md', 'original-agent');
-      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue(undefined);
-      const findByName = jest.spyOn(agentManager, 'findByName').mockResolvedValue(undefined);
-      const findByFilename = jest.spyOn(agentManager, 'findByFilename').mockResolvedValue(reloadedAgent);
-
-      await agentManager.getActiveAgents();
-
-      expect(findByFilename).toHaveBeenCalledWith('original-agent.md');
-      expect(findByName).not.toHaveBeenCalled();
-      expect(activeByFilename.get('original-agent.md')).toBe('original-agent');
-      expect(activate).toHaveBeenCalledTimes(1);
-    });
-
-    it('reuses the cached active agent for stable filename policy reads', async () => {
+    it('reuses the cached active agent for durable-identity policy reads', async () => {
       const cachedAgent = new Agent({
-        name: 'cached-agent',
+        name: 'Cached Agent',
         description: 'Cached active agent',
       }, metadataService);
-      await cachedAgent.activate();
-      (agentManager as any).cacheElement(cachedAgent, 'cached-agent.md');
-      (agentManager as any).activeAgentsByFilename.set('cached-agent.md', 'cached-agent');
-      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue(undefined);
+      publishCachedElement(agentManager, cachedAgent, 'cached-agent.md');
+      // The file is unchanged since the agent was cached: the storage layer vouches for the entry.
+      const vouch = jest.spyOn((agentManager as any).storageLayer, 'isCachedReferenceCurrent').mockResolvedValue(true);
+      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue();
       fileOperationsService.readFile.mockClear();
 
+      const activated = await agentManager.activateAgentByStorageIdentity({
+        kind: 'file',
+        value: 'cached-agent.md',
+      });
       const first = await agentManager.getActiveAgents();
       const second = await agentManager.getActiveAgents();
 
+      expect(activated.success).toBe(true);
       expect(first).toEqual([cachedAgent]);
       expect(second).toEqual([cachedAgent]);
       expect(first[0]).toBe(cachedAgent);
       expect(second[0]).toBe(cachedAgent);
       expect(cachedAgent.getState().sessionCount).toBe(1);
       expect(fileOperationsService.readFile).not.toHaveBeenCalled();
+      expect(vouch).toHaveBeenCalled();
     });
 
-    it('deactivates a renamed agent using its pre-rename activation name', async () => {
-      const deactivate = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
-      const renamedAgent = {
-        metadata: { name: 'renamed-agent', version: '1.0.0' },
-        filename: 'original-agent.md',
-        id: 'renamed-agent-id',
-        deactivate,
-      } as unknown as Agent;
-      const activeByFilename = (agentManager as any).activeAgentsByFilename as Map<string, string>;
-      activeByFilename.set('original-agent.md', 'original-agent');
-      const scanAndEvict = jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue(undefined);
-      jest.spyOn(agentManager, 'findByName').mockResolvedValue(undefined);
-      const findByFilename = jest.spyOn(agentManager, 'findByFilename').mockResolvedValue(renamedAgent);
+    it('preserves same-name agents with distinct storage identities', async () => {
+      const first = new Agent({ name: 'Shared Name' }, metadataService);
+      const second = new Agent({ name: 'Shared Name' }, metadataService);
+      Object.defineProperty(first, 'filePath', { value: 'first.md', configurable: true });
+      Object.defineProperty(second, 'filePath', { value: 'second.md', configurable: true });
+      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue();
+      jest.spyOn(agentManager, 'findByStorageIdentity').mockImplementation((identity) => {
+        if (identity === 'first.md') return Promise.resolve(first);
+        if (identity === 'second.md') return Promise.resolve(second);
+        return Promise.resolve<Agent | undefined>();
+      });
 
-      const result = await agentManager.deactivateAgent('original-agent');
+      await agentManager.activateAgentByStorageIdentity({ kind: 'file', value: 'first.md' }, 'Shared Name');
+      await agentManager.activateAgentByStorageIdentity({ kind: 'file', value: 'second.md' }, 'Shared Name');
 
-      expect(result.success).toBe(true);
-      expect(result.filename).toBe('original-agent.md');
-      expect(scanAndEvict).toHaveBeenCalledWith({ freshAfterInFlight: true });
-      expect(findByFilename).toHaveBeenCalledWith('original-agent.md');
-      expect(activeByFilename.size).toBe(0);
-      expect(deactivate).toHaveBeenCalledTimes(1);
+      expect(await agentManager.getActiveAgents()).toEqual([first, second]);
     });
 
-    it('keeps colliding renamed active agents distinct by stable filename', async () => {
-      const firstActivate = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
-      const secondActivate = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
-      const firstAgent = {
-        metadata: { name: 'colliding-name' },
-        filename: 'first-agent.md',
-        getStatus: () => ElementStatus.INACTIVE,
-        activate: firstActivate,
-      } as Agent;
-      const secondAgent = {
-        metadata: { name: 'colliding-name' },
-        filename: 'second-agent.md',
-        getStatus: () => ElementStatus.INACTIVE,
-        activate: secondActivate,
-      } as Agent;
-      const activeByFilename = (agentManager as any).activeAgentsByFilename as Map<string, string>;
-      activeByFilename.set('first-agent.md', 'first-agent');
-      activeByFilename.set('second-agent.md', 'second-agent');
-      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue(undefined);
-      jest.spyOn(agentManager, 'findByFilename').mockImplementation(async (filename: string) =>
-        filename === 'first-agent.md' ? firstAgent : secondAgent,
+    it('deactivates only the resolved identity when another identity matches its display name', async () => {
+      const first = new Agent({ name: 'second.md' }, metadataService);
+      const second = new Agent({ name: 'Other Agent' }, metadataService);
+      Object.defineProperty(first, 'filePath', { value: 'first.md', configurable: true });
+      Object.defineProperty(second, 'filePath', { value: 'second.md', configurable: true });
+      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue();
+      jest.spyOn(agentManager, 'findByStorageIdentity').mockImplementation((identity) => {
+        if (identity === 'first.md') return Promise.resolve(first);
+        if (identity === 'second.md') return Promise.resolve(second);
+        return Promise.resolve<Agent | undefined>();
+      });
+
+      await agentManager.activateAgentByStorageIdentity({ kind: 'file', value: 'first.md' });
+      await agentManager.activateAgentByStorageIdentity({ kind: 'file', value: 'second.md' });
+      await agentManager.deactivateAgent('first.md');
+
+      expect([...(agentManager as any).getActivationSet()]).toEqual(['second.md']);
+      expect(await agentManager.getActiveAgents()).toEqual([second]);
+    });
+
+    it('keeps durable agent identities isolated between sessions', async () => {
+      const registry = new SessionActivationRegistry('session-a');
+      let sessionId = 'session-a';
+      (agentManager as any).activationRegistry = registry;
+      (agentManager as any).contextTracker = {
+        getSessionContext: () => ({ sessionId }),
+      };
+      const agent = new Agent({ name: 'Session Agent' }, metadataService);
+      Object.defineProperty(agent, 'filePath', { value: 'session-agent.md', configurable: true });
+      jest.spyOn(agentManager, 'findByName').mockResolvedValue(agent);
+      jest.spyOn(agentManager, 'findByStorageIdentity').mockResolvedValue(agent);
+      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue();
+
+      await agentManager.activateAgent('Session Agent');
+      expect([...registry.getOrCreate('session-a').agents]).toEqual(['session-agent.md']);
+
+      sessionId = 'session-b';
+      expect(await agentManager.getActiveAgents()).toEqual([]);
+      expect(registry.getOrCreate('session-b').agents.size).toBe(0);
+    });
+  });
+
+  describe('Recovery state synchronization', () => {
+    beforeEach(() => {
+      jest.spyOn(agentManager, 'resolveExecutionIdentity').mockImplementation((name) =>
+        Promise.resolve({
+          kind: 'file',
+          value: `${name}.md`,
+        }));
+    });
+
+    it('rejects a step when the display name resolves to a replacement identity inside the lock', async () => {
+      const replacement = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const goal = replacement.addGoal({ description: ORIGINAL_EXECUTION_DESCRIPTION });
+      goal.status = 'in_progress';
+      jest.spyOn(agentManager, 'read').mockResolvedValue(replacement);
+      jest.spyOn(agentManager, 'resolveExecutionIdentity').mockResolvedValue({
+        kind: 'file',
+        value: 'replacement-agent.md',
+      });
+
+      await expect(agentManager.recordAgentStep({
+        agentName: RECOVERY_AGENT_NAME,
+        goalId: goal.id,
+        stepDescription: 'Must not reach replacement',
+        outcome: 'success',
+        executionIdentity: { kind: 'file', value: 'original-agent.md' },
+      })).rejects.toMatchObject({ code: 'ESTALE' });
+
+      expect(replacement.getState().decisions).toEqual([]);
+    });
+
+    it('rejects completion when the display name resolves to a replacement identity inside the lock', async () => {
+      const replacement = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const goal = replacement.addGoal({ description: ORIGINAL_EXECUTION_DESCRIPTION });
+      goal.status = 'in_progress';
+      jest.spyOn(agentManager, 'read').mockResolvedValue(replacement);
+      jest.spyOn(agentManager, 'resolveExecutionIdentity').mockResolvedValue({
+        kind: 'file',
+        value: 'replacement-agent.md',
+      });
+
+      await expect(agentManager.completeAgentGoal({
+        agentName: RECOVERY_AGENT_NAME,
+        goalId: goal.id,
+        outcome: 'success',
+        summary: 'Must not complete replacement',
+        executionIdentity: { kind: 'file', value: 'original-agent.md' },
+      })).rejects.toMatchObject({ code: 'ESTALE' });
+
+      expect(replacement.getState().goals[0]?.status).toBe('in_progress');
+    });
+
+    it('allows normal completion to shrink legacy oversized state', async () => {
+      const agent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const target = agent.addGoal({ description: 'Stuck execution' });
+      target.status = 'in_progress';
+      agent.markStatePersisted();
+      jest.spyOn(agentManager, 'read').mockResolvedValue(agent);
+      jest.spyOn(agentManager, 'save').mockRejectedValueOnce(new AgentStateSizeLimitError());
+      jest.spyOn((agentManager as any).stateStore, 'save').mockResolvedValueOnce(2);
+
+      const result = await agentManager.completeAgentGoal({
+        agentName: RECOVERY_AGENT_NAME,
+        goalId: target.id,
+        outcome: 'success',
+        summary: 'Completed normally',
+      });
+
+      expect(result.goal).toEqual(expect.objectContaining({ id: target.id, status: 'completed' }));
+      expect(agent.getState().goals).toEqual([]);
+      expect(agent.getState().stateVersion).toBe(2);
+    });
+
+    it('restores normal completion state when oversized cleanup cannot be saved', async () => {
+      const agent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const target = agent.addGoal({ description: 'Stuck execution' });
+      target.status = 'in_progress';
+      agent.markStatePersisted();
+      agent.getState().context.payload = 'x'.repeat(101 * 1024);
+      const before = agent.serializeToJSON();
+      jest.spyOn(agentManager, 'read').mockResolvedValue(agent);
+      jest.spyOn(agentManager, 'save').mockRejectedValueOnce(new AgentStateSizeLimitError());
+      jest.spyOn((agentManager as any).stateStore, 'save')
+        .mockRejectedValueOnce(new Error('version conflict'));
+
+      await expect(agentManager.completeAgentGoal({
+        agentName: RECOVERY_AGENT_NAME,
+        goalId: target.id,
+        outcome: 'failure',
+        summary: 'Failed cleanup',
+      })).rejects.toThrow('version conflict');
+
+      expect(agent.serializeToJSON()).toBe(before);
+      expect(agent.needsStatePersistence()).toBe(false);
+    });
+
+    it('archives only the terminal goal when oversized recovery must shrink', async () => {
+      const recoveryAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const target = recoveryAgent.addGoal({ description: 'Stuck execution' });
+      target.status = 'in_progress';
+      const survivor = recoveryAgent.addGoal({ description: 'Other execution' });
+      survivor.status = 'in_progress';
+      recoveryAgent.markStatePersisted();
+
+      jest.spyOn(agentManager as any, 'readWithStatePolicy').mockResolvedValue(recoveryAgent);
+      const save = jest.spyOn((agentManager as any).stateStore, 'save')
+        .mockRejectedValueOnce(new AgentStateReductionRequiredError())
+        .mockResolvedValueOnce(2);
+
+      const result = await agentManager.completeAgentGoalForRecovery({
+        agentName: RECOVERY_AGENT_NAME,
+        goalId: target.id,
+        outcome: 'failure',
+        summary: OPERATOR_ABORT_SUMMARY,
+      });
+
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(result.goal).toEqual(expect.objectContaining({ id: target.id, status: 'failed' }));
+      expect(recoveryAgent.getState().goals.map(goal => goal.id)).toEqual([survivor.id]);
+      expect(recoveryAgent.getState().decisions).not.toContainEqual(
+        expect.objectContaining({ goalId: target.id }),
+      );
+      expect(SecurityMonitor.logSecurityEvent).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'AGENT_STATE_COMPACTED',
+        source: 'AgentManager.completeAgentGoalForRecovery',
+        details: expect.stringContaining(target.id),
+      }));
+    });
+
+    it('continues compacting safe terminal history until recovery fits', async () => {
+      const recoveryAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const oldTerminal = recoveryAgent.addGoal({ description: 'Old completed history' });
+      oldTerminal.status = 'completed';
+      const target = recoveryAgent.addGoal({ description: 'Stuck execution' });
+      target.status = 'in_progress';
+      const survivor = recoveryAgent.addGoal({ description: 'Other execution' });
+      survivor.status = 'in_progress';
+      recoveryAgent.markStatePersisted();
+
+      jest.spyOn(agentManager as any, 'readWithStatePolicy').mockResolvedValue(recoveryAgent);
+      const save = jest.spyOn((agentManager as any).stateStore, 'save')
+        .mockRejectedValueOnce(new AgentStateReductionRequiredError())
+        .mockRejectedValueOnce(new AgentStateReductionRequiredError())
+        .mockResolvedValueOnce(2);
+
+      await expect(agentManager.completeAgentGoalForRecovery({
+        agentName: RECOVERY_AGENT_NAME,
+        goalId: target.id,
+        outcome: 'failure',
+        summary: OPERATOR_ABORT_SUMMARY,
+      })).resolves.toEqual(expect.objectContaining({ success: true }));
+
+      expect(save).toHaveBeenCalledTimes(3);
+      expect(recoveryAgent.getState().goals.map(goal => goal.id)).toEqual([survivor.id]);
+      expect(SecurityMonitor.logSecurityEvent).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'AGENT_STATE_COMPACTED',
+        additionalData: expect.objectContaining({
+          goalId: target.id,
+          archivedGoalIds: [target.id, oldTerminal.id],
+        }),
+      }));
+    });
+
+    it('retains a referenced failure tombstone during oversized recovery', async () => {
+      const recoveryAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const target = recoveryAgent.addGoal({ description: 'Detailed stuck execution' });
+      target.status = 'in_progress';
+      const dependent = recoveryAgent.addGoal({
+        description: 'Dependent execution',
+        dependencies: [target.id],
+      });
+      recoveryAgent.markStatePersisted();
+
+      jest.spyOn(agentManager as any, 'readWithStatePolicy').mockResolvedValue(recoveryAgent);
+      jest.spyOn((agentManager as any).stateStore, 'save')
+        .mockRejectedValueOnce(new AgentStateReductionRequiredError())
+        .mockResolvedValueOnce(2);
+
+      const result = await agentManager.completeAgentGoalForRecovery({
+        agentName: RECOVERY_AGENT_NAME,
+        goalId: target.id,
+        outcome: 'failure',
+        summary: OPERATOR_ABORT_SUMMARY,
+      });
+
+      expect(result.goal).toEqual(expect.objectContaining({
+        id: target.id,
+        description: 'Detailed stuck execution',
+        status: 'failed',
+      }));
+      expect(recoveryAgent.getState().goals).toContainEqual(expect.objectContaining({
+        id: target.id,
+        description: 'Archived terminal goal',
+        status: 'failed',
+      }));
+      expect(recoveryAgent.evaluateConstraints(dependent).blockers)
+        .toContain('1 incomplete dependencies');
+    });
+
+    it('continues the requested in-progress goal instead of another session goal', async () => {
+      const agent = new Agent({ name: TEST_AGENT_NAME }, metadataService);
+      const otherGoal = agent.addGoal({ description: 'Other session execution' });
+      otherGoal.status = 'in_progress';
+      const ownedGoal = agent.addGoal({ description: 'Calling session execution' });
+      ownedGoal.status = 'in_progress';
+      agent.recordDecision({
+        goalId: ownedGoal.id,
+        decision: 'pause',
+        reasoning: 'Paused for an external dependency',
+        confidence: 1,
+        outcome: 'partial',
+      });
+      jest.spyOn(agentManager, 'read').mockResolvedValue(agent);
+      const executeSpy = jest.spyOn(
+        getExecutionInternals(agentManager),
+        'executeAgentWithinStateOperation',
+      ).mockResolvedValue({
+        agentName: TEST_AGENT_NAME,
+        goal: 'Continued execution',
+        goalId: 'goal-continuation',
+        activeElements: {},
+        availableTools: [],
+        successCriteria: [],
+        safetyTier: 'advisory',
+      });
+
+      await expect(agentManager.continueAgentExecution({
+        agentName: TEST_AGENT_NAME,
+        goalId: ownedGoal.id,
+      })).resolves.toEqual(expect.objectContaining({
+        previousState: expect.objectContaining({
+          goals: expect.arrayContaining([
+            expect.objectContaining({ id: ownedGoal.id }),
+          ]),
+        }),
+      }));
+
+      expect(executeSpy).toHaveBeenCalledWith(
+        TEST_AGENT_NAME,
+        {},
+        {
+          operationName: 'continue_execution',
+          resumedGoalId: ownedGoal.id,
+          executionIdentity: { kind: 'file', value: 'test-agent.md' },
+        },
+        { kind: 'file', value: 'test-agent.md' },
+        undefined,
+      );
+    });
+
+    it('rejects a requested goal that is not in progress', async () => {
+      const agent = new Agent({ name: TEST_AGENT_NAME }, metadataService);
+      const activeGoal = agent.addGoal({ description: 'Another active execution' });
+      activeGoal.status = 'in_progress';
+      jest.spyOn(agentManager, 'read').mockResolvedValue(agent);
+      const executeSpy = jest.spyOn(
+        getExecutionInternals(agentManager),
+        'executeAgentWithinStateOperation',
       );
 
-      const result = await agentManager.getActiveAgents();
+      await expect(agentManager.continueAgentExecution({
+        agentName: TEST_AGENT_NAME,
+        goalId: 'goal-not-owned',
+      })).rejects.toThrow("Goal 'goal-not-owned' is not an in-progress goal");
 
-      expect(result).toEqual([firstAgent, secondAgent]);
-      expect(activeByFilename.size).toBe(2);
-      expect(firstActivate).toHaveBeenCalledTimes(1);
-      expect(secondActivate).toHaveBeenCalledTimes(1);
+      expect(executeSpy).not.toHaveBeenCalled();
     });
 
-    it('deactivates an active agent by stable filename', async () => {
-      const deactivate = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
-      const agent = {
-        metadata: { name: 'colliding-name', version: '1.0.0' },
-        filename: 'stable-agent.md',
-        id: 'stable-agent-id',
-        deactivate,
-      } as unknown as Agent;
-      const activeByFilename = (agentManager as any).activeAgentsByFilename as Map<string, string>;
-      activeByFilename.set('stable-agent.md', 'original-name');
-      jest.spyOn(agentManager as any, 'scanAndEvict').mockResolvedValue(undefined);
-      jest.spyOn(agentManager, 'findByFilename').mockResolvedValue(agent);
+    it('rejects a second completion of an explicitly identified finalized goal', async () => {
+      const agent = new Agent({ name: TEST_AGENT_NAME }, metadataService);
+      const completedGoal = agent.addGoal({ description: 'Already completed execution' });
+      completedGoal.status = 'in_progress';
+      agent.completeGoal(completedGoal.id, 'success');
+      const originalDecisionCount = agent.getState().decisions.length;
+      jest.spyOn(agentManager, 'read').mockResolvedValue(agent);
 
-      const result = await agentManager.deactivateAgent('stable-agent.md');
+      await expect(agentManager.completeAgentGoal({
+        agentName: TEST_AGENT_NAME,
+        goalId: completedGoal.id,
+        outcome: 'failure',
+        summary: 'Attempted duplicate completion',
+      })).rejects.toThrow(`Goal '${completedGoal.id}' is not in progress`);
 
-      expect(result.success).toBe(true);
-      expect(result.filename).toBe('stable-agent.md');
-      expect(activeByFilename.size).toBe(0);
-      expect(deactivate).toHaveBeenCalledTimes(1);
+      const unchangedGoal = agent.getState().goals.find(goal => goal.id === completedGoal.id);
+      expect(unchangedGoal?.status).toBe('completed');
+      expect(agent.getState().decisions).toHaveLength(originalDecisionCount);
+    });
+
+    it('serializes continuation and completion across sessions for the same user', async () => {
+      let currentSession = {
+        userId: 'shared-user',
+        sessionId: 'session-a',
+        tenantId: null,
+        transport: 'http' as const,
+        createdAt: Date.now(),
+      };
+      getExecutionInternals(agentManager).contextTracker = {
+        getSessionContext: () => currentSession,
+      };
+
+      const agent = new Agent({ name: TEST_AGENT_NAME }, metadataService);
+      const sourceGoal = agent.addGoal({ description: 'Paused execution' });
+      sourceGoal.status = 'in_progress';
+      agent.recordDecision({
+        goalId: sourceGoal.id,
+        decision: 'pause',
+        reasoning: 'Waiting for continuation',
+        confidence: 1,
+        outcome: 'partial',
+      });
+      const readSpy = jest.spyOn(agentManager, 'read').mockResolvedValue(agent);
+
+      let markContinuationStarted: (() => void) | undefined;
+      const continuationStarted = new Promise<void>((resolve) => {
+        markContinuationStarted = resolve;
+      });
+      let releaseContinuation: (() => void) | undefined;
+      const continuationRelease = new Promise<void>((resolve) => {
+        releaseContinuation = resolve;
+      });
+      jest.spyOn(getExecutionInternals(agentManager), 'executeAgentWithinStateOperation')
+        .mockImplementation(async () => {
+          markContinuationStarted?.();
+          await continuationRelease;
+          return {
+            agentName: TEST_AGENT_NAME,
+            goal: 'Continued execution',
+            goalId: 'goal-continuation',
+            activeElements: {},
+            availableTools: [],
+            successCriteria: [],
+            safetyTier: 'advisory',
+          };
+        });
+
+      const continuation = agentManager.continueAgentExecution({
+        agentName: TEST_AGENT_NAME,
+        goalId: sourceGoal.id,
+      });
+      await continuationStarted;
+
+      currentSession = { ...currentSession, sessionId: 'session-b' };
+      const completion = agentManager.completeAgentGoal({
+        agentName: TEST_AGENT_NAME,
+        goalId: sourceGoal.id,
+        outcome: 'success',
+        summary: 'Completed from another session',
+      });
+      await Promise.resolve();
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
+      releaseContinuation?.();
+      await expect(continuation).resolves.toEqual(expect.objectContaining({
+        goalId: 'goal-continuation',
+      }));
+      await expect(completion).resolves.toEqual(expect.objectContaining({ success: true }));
+      expect(readSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('serializes execute_agent behind an in-flight orphan reclaim', async () => {
+      fileOperationsService.readFile.mockImplementation((filePath: string) => {
+        if (filePath.includes('.state.yaml')) {
+          return Promise.reject(Object.assign(new Error('missing state'), { code: 'ENOENT' }));
+        }
+        return Promise.resolve(`---
+name: test-agent
+---
+Content`);
+      });
+      const agent = await agentManager.read(TEST_AGENT_NAME);
+      expect(agent).not.toBeNull();
+
+      let markReclaimStarted: (() => void) | undefined;
+      const reclaimStarted = new Promise<void>((resolve) => {
+        markReclaimStarted = resolve;
+      });
+      let resolveReclaim: ((state: null) => void) | undefined;
+      jest.spyOn((agentManager as any).stateStore, 'reclaimOrphaned')
+        .mockImplementation(() => new Promise((resolve) => {
+          markReclaimStarted?.();
+          resolveReclaim = resolve;
+        }));
+      const loadExecutable = jest.spyOn(agentManager as any, 'loadExecutableAgent')
+        .mockRejectedValue(new Error('execution reached serialized boundary'));
+
+      const reclaim = agentManager.reclaimOrphanedAgentState({ agentName: TEST_AGENT_NAME });
+      await reclaimStarted;
+      const execute = agentManager.executeAgent(TEST_AGENT_NAME, {});
+      await Promise.resolve();
+      expect(loadExecutable).not.toHaveBeenCalled();
+
+      resolveReclaim?.(null);
+      await expect(reclaim).resolves.toBeNull();
+      await expect(execute).rejects.toThrow('execution reached serialized boundary');
+      expect(loadExecutable).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not hydrate reclaimed state over an execution started during the read', async () => {
+      fileOperationsService.readFile.mockImplementation((filePath: string) => {
+        if (filePath.includes('.state.yaml')) {
+          return Promise.reject(Object.assign(new Error('missing state'), { code: 'ENOENT' }));
+        }
+        return Promise.resolve(`---
+name: test-agent
+---
+Content`);
+      });
+      const agent = await agentManager.read(TEST_AGENT_NAME);
+      expect(agent).not.toBeNull();
+
+      let markReadStarted: (() => void) | undefined;
+      const readStarted = new Promise<void>((resolve) => {
+        markReadStarted = resolve;
+      });
+      let resolveState: ((state: any) => void) | undefined;
+      jest.spyOn((agentManager as any).stateStore, 'reclaimOrphaned')
+        .mockImplementation(() => new Promise((resolve) => {
+          markReadStarted?.();
+          resolveState = resolve;
+        }));
+
+      const reclaim = agentManager.reclaimOrphanedAgentState({ agentName: TEST_AGENT_NAME });
+      await readStarted;
+      const identity = { kind: 'file' as const, value: `${TEST_AGENT_NAME}.md` };
+      (agentManager as any).beginExecutionAttempt(identity);
+      resolveState?.({
+        goals: [{
+          id: 'goal-orphan',
+          description: 'Orphaned execution',
+          priority: 'medium',
+          status: 'in_progress',
+          importance: 5,
+          urgency: 5,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }],
+        decisions: [],
+        context: {},
+        lastActive: new Date(),
+        sessionCount: 1,
+        stateVersion: 1,
+      });
+      (agentManager as any).endExecutionAttempt(identity);
+
+      await expect(reclaim).resolves.toBeNull();
+      expect(agent?.getState().goals).toEqual([]);
+    });
+
+    it('preserves a concurrently-created goal while applying a recovery completion', () => {
+      const sourceAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const originalGoal = sourceAgent.addGoal({ description: ORIGINAL_EXECUTION_DESCRIPTION });
+      originalGoal.status = 'in_progress';
+      sourceAgent.markStatePersisted();
+
+      const recoveryAgent = new Agent(sourceAgent.metadata, metadataService);
+      recoveryAgent.deserialize(sourceAgent.serializeToJSON());
+
+      const concurrentGoal = sourceAgent.addGoal({ description: 'Concurrent execution' });
+      concurrentGoal.status = 'in_progress';
+      recoveryAgent.recordDecision({
+        goalId: originalGoal.id,
+        decision: 'goal_complete',
+        reasoning: 'Execution aborted during recovery',
+        confidence: 1,
+        outcome: 'failure',
+      });
+      recoveryAgent.completeGoal(originalGoal.id, 'failure');
+
+      (agentManager as any).recoverySourceAgents.set(recoveryAgent, sourceAgent);
+      (agentManager as any).synchronizeRecoveryState(recoveryAgent, 2, originalGoal.id);
+
+      const synchronizedState = sourceAgent.getState();
+      expect(synchronizedState.goals.find(goal => goal.id === originalGoal.id)?.status)
+        .toBe('failed');
+      expect(synchronizedState.goals.find(goal => goal.id === concurrentGoal.id)?.status)
+        .toBe('in_progress');
+      expect(synchronizedState.decisions.some(decision =>
+        decision.goalId === originalGoal.id && decision.decision === 'goal_complete'
+      )).toBe(true);
+      expect(synchronizedState.stateVersion).toBe(2);
+      expect(sourceAgent.needsStatePersistence()).toBe(true);
+    });
+
+    it('removes an archived recovery goal while preserving concurrent state', () => {
+      const sourceAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const originalGoal = sourceAgent.addGoal({ description: ORIGINAL_EXECUTION_DESCRIPTION });
+      originalGoal.status = 'in_progress';
+      sourceAgent.markStatePersisted();
+
+      const recoveryAgent = new Agent(sourceAgent.metadata, metadataService);
+      recoveryAgent.deserialize(sourceAgent.serializeToJSON());
+      const concurrentGoal = sourceAgent.addGoal({ description: 'Concurrent execution' });
+      concurrentGoal.status = 'in_progress';
+      recoveryAgent.completeGoal(originalGoal.id, 'failure');
+      recoveryAgent[EVICT_TERMINAL_GOAL](originalGoal.id);
+
+      (agentManager as any).recoverySourceAgents.set(recoveryAgent, sourceAgent);
+      (agentManager as any).synchronizeRecoveryState(
+        recoveryAgent,
+        2,
+        originalGoal.id,
+        [originalGoal.id],
+      );
+
+      const synchronizedState = sourceAgent.getState();
+      expect(synchronizedState.goals.map(goal => goal.id)).toEqual([concurrentGoal.id]);
+      expect(synchronizedState.stateVersion).toBe(2);
+      expect(sourceAgent.needsStatePersistence()).toBe(true);
+    });
+
+    it('removes every recovery eviction from pending live state', async () => {
+      const sourceAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const oldTerminal = sourceAgent.addGoal({ description: 'Old completed history' });
+      sourceAgent.recordDecision({
+        goalId: oldTerminal.id,
+        decision: 'completed_history',
+        reasoning: 'Old outcome retained before recovery compaction',
+        confidence: 1,
+      });
+      sourceAgent.completeGoal(oldTerminal.id, 'success');
+      const originalGoal = sourceAgent.addGoal({
+        description: ORIGINAL_EXECUTION_DESCRIPTION,
+        dependencies: [oldTerminal.id],
+      });
+      originalGoal.status = 'in_progress';
+      sourceAgent.markStatePersisted();
+
+      const recoveryAgent = new Agent(sourceAgent.metadata, metadataService);
+      recoveryAgent.deserialize(sourceAgent.serializeToJSON());
+      const concurrentGoal = sourceAgent.addGoal({ description: 'Concurrent execution' });
+      concurrentGoal.status = 'in_progress';
+
+      (agentManager as any).recoverySourceAgents.set(recoveryAgent, sourceAgent);
+      jest.spyOn(agentManager as any, 'readWithStatePolicy').mockResolvedValue(recoveryAgent);
+      jest.spyOn((agentManager as any).stateStore, 'save')
+        .mockRejectedValueOnce(new AgentStateReductionRequiredError())
+        .mockRejectedValueOnce(new AgentStateReductionRequiredError())
+        .mockResolvedValueOnce(2);
+
+      await expect(agentManager.completeAgentGoalForRecovery({
+        agentName: RECOVERY_AGENT_NAME,
+        goalId: originalGoal.id,
+        outcome: 'failure',
+        summary: OPERATOR_ABORT_SUMMARY,
+      })).resolves.toEqual(expect.objectContaining({ success: true }));
+
+      const synchronizedState = sourceAgent.getState();
+      expect(synchronizedState.goals.map(goal => goal.id)).toEqual([concurrentGoal.id]);
+      expect(synchronizedState.decisions).not.toContainEqual(
+        expect.objectContaining({ goalId: oldTerminal.id }),
+      );
+      expect(synchronizedState.stateVersion).toBe(2);
+      expect(sourceAgent.needsStatePersistence()).toBe(true);
+    });
+
+    it('retains tombstones for evicted prerequisites of pending live work', async () => {
+      const sourceAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const oldTerminal = sourceAgent.addGoal({ description: 'Old failed prerequisite' });
+      sourceAgent.completeGoal(oldTerminal.id, 'failure');
+      const originalGoal = sourceAgent.addGoal({ description: ORIGINAL_EXECUTION_DESCRIPTION });
+      originalGoal.status = 'in_progress';
+      sourceAgent.markStatePersisted();
+
+      const recoveryAgent = new Agent(sourceAgent.metadata, metadataService);
+      recoveryAgent.deserialize(sourceAgent.serializeToJSON());
+      const pendingDependent = sourceAgent.addGoal({
+        description: 'Pending dependent execution',
+        dependencies: [oldTerminal.id, originalGoal.id],
+      });
+
+      (agentManager as any).recoverySourceAgents.set(recoveryAgent, sourceAgent);
+      jest.spyOn(agentManager as any, 'readWithStatePolicy').mockResolvedValue(recoveryAgent);
+      jest.spyOn((agentManager as any).stateStore, 'save')
+        .mockRejectedValueOnce(new AgentStateReductionRequiredError())
+        .mockRejectedValueOnce(new AgentStateReductionRequiredError())
+        .mockResolvedValueOnce(2);
+
+      await expect(agentManager.completeAgentGoalForRecovery({
+        agentName: RECOVERY_AGENT_NAME,
+        goalId: originalGoal.id,
+        outcome: 'failure',
+        summary: OPERATOR_ABORT_SUMMARY,
+      })).resolves.toEqual(expect.objectContaining({ success: true }));
+
+      expect(sourceAgent.getState().goals).toContainEqual(expect.objectContaining({
+        id: oldTerminal.id,
+        description: 'Archived terminal goal',
+        status: 'failed',
+      }));
+      expect(sourceAgent.getState().goals).toContainEqual(expect.objectContaining({
+        id: originalGoal.id,
+        description: 'Archived terminal goal',
+        status: 'failed',
+      }));
+      expect(sourceAgent.evaluateConstraints(pendingDependent).blockers)
+        .toContain('2 incomplete dependencies');
+      expect(sourceAgent.needsStatePersistence()).toBe(true);
+    });
+
+    it('synchronizes a referenced recovery tombstone into the live source state', () => {
+      const sourceAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const originalGoal = sourceAgent.addGoal({ description: ORIGINAL_EXECUTION_DESCRIPTION });
+      originalGoal.status = 'in_progress';
+      const dependent = sourceAgent.addGoal({
+        description: 'Dependent execution',
+        dependencies: [originalGoal.id],
+      });
+      sourceAgent.markStatePersisted();
+
+      const recoveryAgent = new Agent(sourceAgent.metadata, metadataService);
+      recoveryAgent.deserialize(sourceAgent.serializeToJSON());
+      recoveryAgent.completeGoal(originalGoal.id, 'failure');
+      recoveryAgent[EVICT_TERMINAL_GOAL](originalGoal.id);
+
+      (agentManager as any).recoverySourceAgents.set(recoveryAgent, sourceAgent);
+      (agentManager as any).synchronizeRecoveryState(
+        recoveryAgent,
+        2,
+        originalGoal.id,
+        [originalGoal.id],
+      );
+
+      expect(sourceAgent.getState().goals).toContainEqual(expect.objectContaining({
+        id: originalGoal.id,
+        description: 'Archived terminal goal',
+        status: 'failed',
+      }));
+      expect(sourceAgent.evaluateConstraints(dependent).blockers)
+        .toContain('1 incomplete dependencies');
+    });
+
+    it('marks a recovery-only synchronization as fully persisted', () => {
+      const sourceAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const originalGoal = sourceAgent.addGoal({ description: ORIGINAL_EXECUTION_DESCRIPTION });
+      originalGoal.status = 'in_progress';
+      sourceAgent.markStatePersisted();
+
+      const recoveryAgent = new Agent(sourceAgent.metadata, metadataService);
+      recoveryAgent.deserialize(sourceAgent.serializeToJSON());
+      recoveryAgent.completeGoal(originalGoal.id, 'failure');
+
+      (agentManager as any).recoverySourceAgents.set(recoveryAgent, sourceAgent);
+      (agentManager as any).synchronizeRecoveryState(recoveryAgent, 2, originalGoal.id);
+
+      expect(sourceAgent.getState().goals[0]?.status).toBe('failed');
+      expect(sourceAgent.getState().stateVersion).toBe(2);
+      expect(sourceAgent.needsStatePersistence()).toBe(false);
+    });
+
+    it('keeps the durable recovery committed when live synchronization fails', () => {
+      const sourceAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const originalGoal = sourceAgent.addGoal({ description: ORIGINAL_EXECUTION_DESCRIPTION });
+      originalGoal.status = 'in_progress';
+      sourceAgent.markStatePersisted();
+      const sourceSnapshot = sourceAgent.serializeToJSON();
+
+      const recoveryAgent = new Agent(sourceAgent.metadata, metadataService);
+      recoveryAgent.deserialize(sourceSnapshot);
+      recoveryAgent.completeGoal(originalGoal.id, 'failure');
+
+      (agentManager as any).recoverySourceAgents.set(recoveryAgent, sourceAgent);
+      (agentManager as any).hydratedAgents.add(sourceAgent);
+      jest.spyOn(sourceAgent, 'deserialize')
+        .mockImplementationOnce(() => { throw new Error('live synchronization failed'); });
+
+      expect(() => (agentManager as any).synchronizeRecoveryState(
+        recoveryAgent,
+        2,
+        originalGoal.id,
+      )).not.toThrow();
+
+      expect(sourceAgent.serializeToJSON()).toBe(sourceSnapshot);
+      expect((agentManager as any).hydratedAgents.has(sourceAgent)).toBe(false);
+      expect((agentManager as any).recoverySourceAgents.has(recoveryAgent)).toBe(false);
+      expect(SecurityMonitor.logSecurityEvent).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'OPERATION_FAILED',
+        source: 'AgentManager.synchronizeRecoveryState',
+      }));
+    });
+
+    it('does not deserialize an oversized live snapshot during failed synchronization', () => {
+      const sourceAgent = new Agent({ name: RECOVERY_AGENT_NAME }, metadataService);
+      const originalGoal = sourceAgent.addGoal({ description: ORIGINAL_EXECUTION_DESCRIPTION });
+      originalGoal.status = 'in_progress';
+      sourceAgent.markStatePersisted();
+
+      const recoveryAgent = new Agent(sourceAgent.metadata, metadataService);
+      recoveryAgent.deserialize(sourceAgent.serializeToJSON());
+      recoveryAgent.completeGoal(originalGoal.id, 'failure');
+
+      sourceAgent.getState().context.payload = 'x'.repeat(101 * 1024);
+      sourceAgent.addGoal({ description: 'Concurrent unsaved work' }).status = 'in_progress';
+      (agentManager as any).recoverySourceAgents.set(recoveryAgent, sourceAgent);
+      (agentManager as any).hydratedAgents.add(sourceAgent);
+
+      expect(() => (agentManager as any).synchronizeRecoveryState(
+        recoveryAgent,
+        2,
+        originalGoal.id,
+      )).not.toThrow();
+
+      expect(String(sourceAgent.getState().context.payload)).toHaveLength(101 * 1024);
+      expect(sourceAgent.getState().goals).toContainEqual(
+        expect.objectContaining({ description: 'Concurrent unsaved work' }),
+      );
+      expect((agentManager as any).hydratedAgents.has(sourceAgent)).toBe(false);
+      expect((agentManager as any).recoverySourceAgents.has(recoveryAgent)).toBe(false);
     });
   });
 
   describe('Create', () => {
     it('should create a new agent', async () => {
       const result = await agentManager.create(
-        'test-agent',
+        TEST_AGENT_NAME,
         'A test agent',
         'Agent instructions here',
         {
@@ -322,12 +1038,12 @@ describe('AgentManager', () => {
       );
 
       expect(result.success).toBe(true);
-      expect(result.message).toContain('test-agent');
+      expect(result.message).toContain(TEST_AGENT_NAME);
       expect(result.element).toBeInstanceOf(Agent);
       expect(fileOperationsService.createFileExclusive).toHaveBeenCalledWith(
         expect.stringContaining('test-agent.md'),
         expect.any(String),
-        expect.objectContaining({ source: 'AgentManager.create' })
+        expect.objectContaining({ source: expect.stringContaining('.save') })
       );
     });
 
@@ -386,7 +1102,7 @@ describe('AgentManager', () => {
     });
 
     it('should reject agent creation when both instructions and reference content are empty', async () => {
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'empty-content-agent',
         'An invalid empty-content agent',
         '   ',
@@ -395,15 +1111,14 @@ describe('AgentManager', () => {
         }
       );
 
-      expect(result.success).toBe(false);
-      expect(result.message).toContain('Validation failed');
-      expect(result.message).toMatch(/Content is required|Content is too short/);
+      await expect(failure).rejects.toMatchObject({code: 'element_request_invalid', issues: expect.any(Array)});
+      await expect(failure).rejects.toThrow(/Content is required|Content is too short/);
     });
 
     it('should reject content-only agent creation when reference content exceeds the maximum length', async () => {
       const oversizedReferenceContent = 'a'.repeat(SECURITY_LIMITS.MAX_CONTENT_LENGTH + 1);
 
-      const result = await agentManager.create(
+      const failure = agentManager.create(
         'oversized-content-agent',
         'An invalid oversized content-only agent',
         '',
@@ -412,19 +1127,16 @@ describe('AgentManager', () => {
         }
       );
 
-      expect(result.success).toBe(false);
-      expect(result.message).toMatch(/maximum length|Content validation failed/);
+      await expect(failure).rejects.toMatchObject({code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({path: 'content'})])});
+      await expect(failure).rejects.toThrow(/maximum length|Content validation failed/);
     });
 
     it('should reject invalid agent names', async () => {
-      const result = await agentManager.create(
+      await expect(agentManager.create(
         'invalid name!',
         'Description',
         'Valid content for testing agent creation'
-      );
-
-      expect(result.success).toBe(false);
-      expect(result.message).toMatch(/Invalid|invalid characters/);
+      )).rejects.toMatchObject({code:'element_request_invalid',issues:[{path:'name',message:expect.stringMatching(/Invalid|invalid characters/)}]});
     });
 
     it('should detect existing agents', async () => {
@@ -438,13 +1150,15 @@ describe('AgentManager', () => {
     });
 
     it('should reject duplicate metadata name even with different filename (Issue #613)', async () => {
-      // Create a mock agent with name "my-agent" that list() will return
+      // A stored agent named "my-agent"
       const mockAgent = {
         metadata: { name: 'my-agent', description: 'First agent' },
         id: 'my-agent',
         extensions: {}
       };
-      jest.spyOn(agentManager, 'list').mockResolvedValue([mockAgent as any]);
+      // The stored definition lives under another filename; the selector certifies its metadata name.
+      jest.spyOn((agentManager as any).storageLayer, 'readIndexedPath').mockResolvedValue({ path: 'first-agent.md', indexComplete: true,
+        authoritative: true, unindexed: [], failures: new Map(), candidates: [{ reference: 'first-agent.md', name: mockAgent.metadata.name }] });
 
       // Try to create another agent with the same metadata name
       const result = await agentManager.create('my-agent', 'Second agent', 'Valid content for testing agent creation');
@@ -469,7 +1183,7 @@ describe('AgentManager', () => {
   });
 
   describe('Read', () => {
-    beforeEach(async () => {
+    beforeEach(() => {
       fileOperationsService.readFile.mockResolvedValue(`---
 name: test-agent
 type: agent
@@ -486,11 +1200,17 @@ Agent instructions here`);
     });
 
     it('should read an existing agent', async () => {
-      const agent = await agentManager.read('test-agent');
+      const agent = await agentManager.read(TEST_AGENT_NAME);
 
       expect(agent).not.toBeNull();
-      expect(agent?.metadata.name).toBe('test-agent');
+      expect(agent?.metadata.name).toBe(TEST_AGENT_NAME);
       expect(agent?.extensions?.decisionFramework).toBe('rule_based');
+    });
+
+    it('reports an auxiliary state-file ENOENT as unreadable and preserves the cause', async () => {
+      const cause = Object.assign(new Error('Missing auxiliary state file'), { code: 'ENOENT' });
+      jest.spyOn(agentManager['stateStore'], 'load').mockRejectedValue(cause);
+      await expect(agentManager.read(TEST_AGENT_NAME)).rejects.toMatchObject({ kind: 'unreadable', cause });
     });
 
     it('should return null for non-existent agent', async () => {
@@ -504,13 +1224,13 @@ Agent instructions here`);
       fileOperationsService.readFile.mockResolvedValue('x'.repeat(200 * 1024)); // 200KB
 
       await expect(agentManager.read('huge-agent'))
-        .rejects.toThrow('exceeds maximum size');
+        .rejects.toMatchObject({ cause: expect.objectContaining({ message: expect.stringContaining('exceeds maximum size') }) });
     });
 
     it('should load agent state if available', async () => {
       // Mock both agent file and state file
-      fileOperationsService.readFile.mockImplementation(async (path: string) => {
-          if (path.includes('.state.yaml')) {
+      fileOperationsService.readFile.mockImplementation(asAsyncRead((path: string) => {
+          if (path.includes(STATE_FILE_SUFFIX)) {
             // Return state file content in YAML frontmatter format
             return `---
 goals:
@@ -531,9 +1251,9 @@ type: agent
 ---
 Content`;
           }
-        });
+        }));
 
-      const agent = await agentManager.read('test-agent');
+      const agent = await agentManager.read(TEST_AGENT_NAME);
       const state = agent?.getState();
 
       // Note: sessionCount is stored as string in YAML and parsed back as number
@@ -542,88 +1262,14 @@ Content`;
     });
   });
 
-  describe('Update', () => {
-    it('should update agent metadata', async () => {
-      fileOperationsService.readFile.mockResolvedValue(`---
-name: test-agent
-description: Old description
----
-Content`);
-
-      const success = await agentManager.update('test-agent', {
-        description: 'New description',
-        specializations: ['updated', 'skills']
-      });
-
-      expect(success).toBe(true);
-      expect(fileOperationsService.writeFile).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.stringContaining('New description'),
-        expect.any(Object)
-      );
-    });
-
-    it('should return false for non-existent agent', async () => {
-      fileOperationsService.readFile.mockRejectedValue({ code: 'ENOENT' });
-
-      const success = await agentManager.update('non-existent', {
-        description: 'New'
-      });
-
-      expect(success).toBe(false);
-    });
-
-    it('should save agent state if dirty', async () => {
-      // Create a mock agent with dirty state
-      const agent = new Agent({ name: 'test-agent' }, metadataService);
-      agent.addGoal({ description: 'New goal' }); // This makes state dirty
-
-      // Mock the read to return our agent
-      fileOperationsService.readFile.mockResolvedValue(`---
-name: test-agent
----
-Content`);
-
-      // Mock the manager's read method to return our agent
-      jest.spyOn(agentManager, 'read').mockImplementation(() => Promise.resolve(agent));
-
-      await agentManager.update('test-agent', {});
-
-      // Should have written both the agent file and state file
-      expect(fileOperationsService.writeFile).toHaveBeenCalledTimes(2);
-    });
-
-    it('should not call saveAgentState when state is not dirty (Issue #123)', async () => {
-      // Create a fresh agent WITHOUT making any state changes
-      const agent = new Agent({ name: 'test-agent' }, metadataService);
-      // Note: NOT calling addGoal, recordDecision, or any state-modifying method
-      // so needsStatePersistence() should return false
-
-      // Mock the read to return our agent
-      fileOperationsService.readFile.mockResolvedValue(`---
-name: test-agent
----
-Content`);
-
-      // Mock the manager's read method to return our fresh (clean) agent
-      jest.spyOn(agentManager, 'read').mockImplementation(() => Promise.resolve(agent));
-
-      await agentManager.update('test-agent', { description: 'Updated description' });
-
-      // Should have written ONLY the agent file, NOT the state file
-      // because needsStatePersistence() returns false for clean state
-      expect(fileOperationsService.writeFile).toHaveBeenCalledTimes(1);
-      const writePath = (fileOperationsService.writeFile as jest.Mock).mock.calls[0][0];
-      expect(writePath).toMatch(/test-agent\.md$/);
-      expect(writePath).not.toMatch(/\.state\.yaml$/);
-    });
-  });
-
   describe('Delete', () => {
+    beforeEach(() => {
+      fileOperationsService.readFile.mockResolvedValue('---\nname: test-agent\n---\nReadable agent definition.');
+    });
     it('should delete agent and state files', async () => {
       fileOperationsService.exists.mockResolvedValue(true);
 
-      await agentManager.delete('test-agent');
+      await agentManager.delete(TEST_AGENT_NAME);
 
       expect(fileOperationsService.deleteFile).toHaveBeenCalledTimes(2); // Main file + state file
       expect(fileOperationsService.deleteFile).toHaveBeenCalledWith(
@@ -633,7 +1279,7 @@ Content`);
       );
       expect(fileOperationsService.deleteFile).toHaveBeenCalledWith(
         expect.stringContaining('test-agent.state.yaml'),
-        'agents',
+        ElementType.AGENT,
         expect.objectContaining({ source: 'AgentManager.delete (state file)' })
       );
     });
@@ -641,7 +1287,7 @@ Content`);
     it('should log security event on deletion', async () => {
       fileOperationsService.exists.mockResolvedValue(true);
 
-      await agentManager.delete('test-agent');
+      await agentManager.delete(TEST_AGENT_NAME);
 
       // Security logging is now handled by FileOperationsService, but BaseElementManager might still log high-level events?
       // Actually, BaseElementManager.delete calls super.delete which calls fileOperations.deleteFile.
@@ -663,14 +1309,29 @@ Content`);
       
       await expect(agentManager.delete('non-existent')).resolves.not.toThrow();
     });
+
+    it('preserves direct deletion idempotence when neither definition nor state exists', async () => {
+      fileOperationsService.exists.mockResolvedValue(false);
+      fileOperationsService.readFile.mockRejectedValue(Object.assign(new Error('Missing'), { code: 'ENOENT' }));
+      jest.spyOn(agentManager['stateStore'], 'load').mockResolvedValue(null);
+      await expect(agentManager.delete('non-existent.md')).resolves.toBeUndefined();
+      await expect(agentManager.resolveDeletionTarget('non-existent.md')).rejects.toMatchObject({ code: 'ENOENT' });
+    });
   });
 
   describe('List', () => {
+    beforeEach(() => {
+      jest.spyOn(agentManager['storageLayer'], 'readCollection').mockImplementation(async () => ({
+        entries: (await mockPortfolioManager.listElements()).map(filePath => ({ filePath })),
+        unindexed: new Map(), authoritative: true, complete: true, includesPublic: false,
+        diff: { added: [], modified: [], removed: [], unchanged: [] },
+      } as any));
+    });
     it('should list all agents', async () => {
       // Configure the mock to return agent files
       mockPortfolioManager.listElements.mockResolvedValue(['agent1.md', 'agent2.md']);
 
-      fileOperationsService.readFile.mockImplementation(async (path: any) => {
+      fileOperationsService.readFile.mockImplementation(asAsyncRead((path: any) => {
         if (path.includes('agent1')) {
           return `---
 name: agent1
@@ -682,7 +1343,7 @@ name: agent2
 ---
 Content`;
         }
-      });
+      }));
 
       const agents = await agentManager.list();
 
@@ -696,8 +1357,7 @@ Content`;
       mockPortfolioManager.listElements.mockResolvedValue(['bad.md']);
       fileOperationsService.readFile.mockRejectedValue(new Error('Read error'));
 
-      const agents = await agentManager.list();
-      expect(agents).toHaveLength(0);
+      await expect(agentManager.list()).rejects.toThrow('could not be read completely');
     });
   });
 
@@ -720,7 +1380,7 @@ Content`;
       expect(agentManager.validatePath('../traversal')).toBe(false);
       expect(agentManager.validatePath('~/home')).toBe(false);
       expect(agentManager.validatePath('/absolute/path')).toBe(false);
-      expect(agentManager.validatePath('C:\\windows')).toBe(false);
+      expect(agentManager.validatePath(String.raw`C:\windows`)).toBe(false);
     });
   });
 
@@ -769,6 +1429,8 @@ This is the agent content.`;
 
       expect(agent.metadata.name).toBe('markdown-agent');
       expect(agent.extensions?.decisionFramework).toBe('programmatic');
+      expect(agent.instructions).toContain('This is the agent content.');
+      await expect(agentManager.exportElement(agent, 'markdown')).resolves.toContain('This is the agent content.');
     });
 
     it('should export agent to JSON', async () => {
@@ -800,6 +1462,21 @@ This is the agent content.`;
   });
 
   describe('State Management', () => {
+    it('tracks execution generation changes for one durable identity', () => {
+      const identity = { kind: 'file' as const, value: 'my-agent.md' };
+      const observation = agentManager.observeExecutionGeneration(identity);
+      const internals = agentManager as unknown as {
+        beginExecutionAttempt(identity: typeof identity): void;
+        endExecutionAttempt(identity: typeof identity): void;
+      };
+
+      internals.beginExecutionAttempt(identity);
+      expect(agentManager.hasExecutionGenerationChanged(identity, observation.token)).toBe(true);
+
+      internals.endExecutionAttempt(identity);
+      observation.release();
+    });
+
     it('should save agent state', async () => {
       const state = {
         goals: [],
@@ -809,7 +1486,7 @@ This is the agent content.`;
         sessionCount: 1
       };
 
-      await agentManager.exposedSaveAgentState('test-agent', state as any);
+      await agentManager.exposedSaveAgentState(TEST_AGENT_NAME, state as any);
 
       // Check that the path contains the expected components (cross-platform)
       const firstCallArgs = (fileOperationsService.writeFile as jest.Mock).mock.calls[0];
@@ -828,15 +1505,15 @@ This is the agent content.`;
         sessionCount: 1
       };
 
-      await expect(agentManager.exposedSaveAgentState('test-agent', hugeState as any))
+      await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, hugeState as any))
         .rejects.toThrow('exceeds allowed size');
     });
 
     it('should cache loaded state', async () => {
       let callCount = 0;
-      fileOperationsService.readFile.mockImplementation(async (path: string) => {
+      fileOperationsService.readFile.mockImplementation(asAsyncRead((path: string) => {
           callCount++;
-          if (path.includes('.state.yaml')) {
+          if (path.includes(STATE_FILE_SUFFIX)) {
             return `---
 goals: []
 decisions: []
@@ -850,16 +1527,26 @@ name: test-agent
 ---
 Content`;
           }
-        });
+        }));
 
-      // First read loads from file
-      await agentManager.read('test-agent');
-      const firstCallCount = callCount;
-      expect(firstCallCount).toBe(2); // Agent file + state file
+      // First read: element is not cached, so both the agent file and its
+      // .state.yaml sidecar are read from disk (callCount = 2).
+      await agentManager.read(TEST_AGENT_NAME);
+      expect(callCount).toBe(2);
 
-      // Second read should use cache
-      await agentManager.read('test-agent');
-      expect(callCount).toBe(3); // Only agent file read again
+      // Second read: the element cache (populated by BaseElementManager.load())
+      // serves the agent, and its already-hydrated state is returned as-is —
+      // neither file is re-read. This is the desired steady-state behavior.
+      await agentManager.read(TEST_AGENT_NAME);
+      expect(callCount).toBe(2);
+
+      // Force an element-cache miss by clearing the base-class LRU. The state
+      // cache lives on AgentManager and is independent of the element cache —
+      // so the next read should re-fetch the agent file but reuse the cached
+      // AgentState, confirming the two layers are separate.
+      agentManager.clearCache();
+      await agentManager.read(TEST_AGENT_NAME);
+      expect(callCount).toBe(3); // +1 agent file read; state came from stateCache
     });
 
     it('should acquire file lock during state save to prevent TOCTOU race (Issue #107)', async () => {
@@ -875,7 +1562,7 @@ Content`;
         stateVersion: 1
       };
 
-      await agentManager.exposedSaveAgentState('test-agent', state as any);
+      await agentManager.exposedSaveAgentState(TEST_AGENT_NAME, state as any);
 
       // Verify that withLock was called with the correct resource identifier
       expect(withLockSpy).toHaveBeenCalledWith(
@@ -929,8 +1616,8 @@ Content`;
 
       // Execute concurrent saves
       await Promise.all([
-        agentManager.exposedSaveAgentState('test-agent', state1 as any).then(() => executionOrder.push(1)),
-        agentManager.exposedSaveAgentState('test-agent', state2 as any).then(() => executionOrder.push(2))
+        agentManager.exposedSaveAgentState(TEST_AGENT_NAME, state1 as any).then(() => executionOrder.push(1)),
+        agentManager.exposedSaveAgentState(TEST_AGENT_NAME, state2 as any).then(() => executionOrder.push(2))
       ]);
 
       // Both should complete successfully (serialized by lock)
@@ -950,7 +1637,7 @@ Content`;
 
       // SerializationService provides more specific error messages
       await expect(agentManager.read('bad-agent'))
-        .rejects.toThrow('YAML must contain an object');
+        .rejects.toMatchObject({ cause: expect.objectContaining({ message: expect.stringContaining('YAML must contain an object') }) });
     });
 
     it('should validate element type in files', async () => {
@@ -961,7 +1648,7 @@ type: persona
 Content`);
 
       await expect(agentManager.read('wrong-type'))
-        .rejects.toThrow("Invalid element type: expected 'agents', got 'persona'");
+        .rejects.toMatchObject({ cause: expect.objectContaining({ message: "Invalid element type: expected 'agents', got 'persona'" }) });
     });
   });
 
@@ -979,8 +1666,8 @@ Content`);
     describe('Corruption Recovery', () => {
       it('should handle malformed YAML state file gracefully', async () => {
         // Mock agent file to exist
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             // Return malformed YAML (unclosed brace, invalid syntax)
             return `---
 goals: [
@@ -992,11 +1679,11 @@ decisions: []
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
         // Should not throw - graceful degradation returns null for corrupt state
         // Agent should still load, just without persisted state
-        const agent = await agentManager.read('test-agent');
+        const agent = await agentManager.read(TEST_AGENT_NAME);
 
         // Agent loads but state is default (no goals from corrupt file)
         expect(agent).not.toBeNull();
@@ -1004,8 +1691,8 @@ Content`;
       });
 
       it('should handle truncated state file', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             // Truncated YAML - incomplete content
             return `---
 goals:
@@ -1017,16 +1704,16 @@ goals:
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
         // Should handle gracefully
-        const agent = await agentManager.read('test-agent');
+        const agent = await agentManager.read(TEST_AGENT_NAME);
         expect(agent).not.toBeNull();
       });
 
       it('should handle state file with invalid stateVersion type', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             return `---
 goals: []
 decisions: []
@@ -1040,9 +1727,9 @@ stateVersion: "not-a-number"
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
-        const agent = await agentManager.read('test-agent');
+        const agent = await agentManager.read(TEST_AGENT_NAME);
         expect(agent).not.toBeNull();
 
         // stateVersion should be coerced or defaulted, not NaN
@@ -1055,8 +1742,8 @@ Content`;
        * normalizeLoadedState() defaults missing goals/decisions to empty arrays.
        */
       it('should default missing goals/decisions arrays in state file', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             // Missing goals, decisions, context - only has sessionCount and lastActive
             return `---
 lastActive: 2025-01-01T00:00:00Z
@@ -1068,9 +1755,9 @@ stateVersion: 1
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
-        const agent = await agentManager.read('test-agent');
+        const agent = await agentManager.read(TEST_AGENT_NAME);
         expect(agent).not.toBeNull();
 
         // CORRECT BEHAVIOR: Missing fields should be defaulted to empty arrays
@@ -1083,8 +1770,8 @@ Content`;
       });
 
       it('should handle state file with invalid date format', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             return `---
 goals: []
 decisions: []
@@ -1098,10 +1785,10 @@ stateVersion: 1
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
         // Should handle gracefully
-        const agent = await agentManager.read('test-agent');
+        const agent = await agentManager.read(TEST_AGENT_NAME);
         expect(agent).not.toBeNull();
       });
     });
@@ -1124,7 +1811,7 @@ Content`;
         };
 
         // Should succeed without throwing
-        await expect(agentManager.exposedSaveAgentState('test-agent', state as any))
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, state as any))
           .resolves.not.toThrow();
       });
 
@@ -1142,8 +1829,8 @@ Content`;
           stateVersion: 1
         };
 
-        await expect(agentManager.exposedSaveAgentState('test-agent', state as any))
-          .rejects.toThrow('exceeds allowed size');
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, state as any))
+          .rejects.toThrow('normal persistence limit');
       });
 
       it('should handle state with many small goals near size limit', async () => {
@@ -1172,14 +1859,14 @@ Content`;
         };
 
         // Should succeed - 50 small goals is under size limit
-        await expect(agentManager.exposedSaveAgentState('test-agent', state as any))
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, state as any))
           .resolves.not.toThrow();
       });
     });
 
     describe('State Version Rollback on Failed Save', () => {
       it('should not increment stateVersion when write fails', async () => {
-        const agent = new Agent({ name: 'test-agent' }, metadataService);
+        const agent = new Agent({ name: TEST_AGENT_NAME }, metadataService);
         const initialVersion = agent.getState().stateVersion;
 
         // Add a goal - with Option C fix, version does NOT increment during operation
@@ -1192,7 +1879,7 @@ Content`;
         fileOperationsService.writeFile.mockRejectedValueOnce(new Error('Disk full'));
 
         // Attempt save - should fail
-        await expect(agentManager.exposedSaveAgentState('test-agent', agent.getState() as any))
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, agent.getState() as any))
           .rejects.toThrow('Disk full');
 
         // FIX (Issue #123): Version should NOT have incremented because save failed
@@ -1209,7 +1896,7 @@ Content`;
        * This test verifies the Option C pattern is working correctly.
        */
       it('stateVersion should only increment on successful save', async () => {
-        const agent = new Agent({ name: 'test-agent' }, metadataService);
+        const agent = new Agent({ name: TEST_AGENT_NAME }, metadataService);
         const initialVersion = agent.getState().stateVersion;
         expect(initialVersion).toBe(1);
 
@@ -1222,24 +1909,24 @@ Content`;
         expect(agent.getState().stateVersion).toBe(1); // Will fail with current bug
 
         // Mock successful save
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             const error = new Error('ENOENT') as NodeJS.ErrnoException;
             error.code = 'ENOENT';
             throw error;
           }
           return `---\nname: test-agent\n---\nContent`;
-        });
+        }));
 
         // Save should increment version
-        await agentManager.exposedSaveAgentState('test-agent', agent.getState() as any);
+        await agentManager.exposedSaveAgentState(TEST_AGENT_NAME, agent.getState() as any);
 
         // After successful save, version should be 2
         // Note: The agent object won't automatically update - this tests the pattern
       });
 
       it('should not increment stateVersion when size validation fails', async () => {
-        const agent = new Agent({ name: 'test-agent' }, metadataService);
+        const agent = new Agent({ name: TEST_AGENT_NAME }, metadataService);
         const initialVersion = agent.getState().stateVersion;
 
         // Add goal - with Option C fix, version does NOT change during operation
@@ -1255,7 +1942,7 @@ Content`;
         };
 
         // Attempt save - should fail due to size
-        await expect(agentManager.exposedSaveAgentState('test-agent', oversizedState as any))
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, oversizedState as any))
           .rejects.toThrow('exceeds allowed size');
 
         // FIX (Issue #123): Version should NOT have changed because save failed
@@ -1264,8 +1951,8 @@ Content`;
 
       it('should not persist stateVersion increment when version conflict occurs', async () => {
         // Setup: Load an agent with version 1
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             return `---
 goals: []
 decisions: []
@@ -1279,7 +1966,7 @@ stateVersion: 5
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
         // Create a state with lower version (simulating stale state)
         const staleState = {
@@ -1292,7 +1979,7 @@ Content`;
         };
 
         // Attempt to save stale state - should fail with version conflict
-        await expect(agentManager.exposedSaveAgentState('test-agent', staleState as any))
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, staleState as any))
           .rejects.toThrow('State version conflict');
 
         // Verify no write occurred
@@ -1302,8 +1989,8 @@ Content`;
 
     describe('Issue #697: V2 Field Normalization on Load', () => {
       it('should normalize goals (plural) to goal on load', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             const error = new Error('ENOENT') as NodeJS.ErrnoException;
             error.code = 'ENOENT';
             throw error;
@@ -1319,20 +2006,20 @@ goals:
       required: true
 ---
 Agent with plural goals field`;
-        });
+        }));
 
         const agent = await agentManager.read('plural-goal-agent');
         expect(agent).not.toBeNull();
         // goal should be set from goals
-        expect((agent!.metadata as any).goal).toBeDefined();
-        expect((agent!.metadata as any).goal.template).toBe('Do {{task}}');
+        expect((requireLoadedAgent(agent).metadata as any).goal).toBeDefined();
+        expect((requireLoadedAgent(agent).metadata as any).goal.template).toBe('Do {{task}}');
         // goals (plural) should be removed
-        expect((agent!.metadata as any).goals).toBeUndefined();
+        expect((requireLoadedAgent(agent).metadata as any).goals).toBeUndefined();
       });
 
       it('should not clobber existing goal when goals (plural) also present', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             const error = new Error('ENOENT') as NodeJS.ErrnoException;
             error.code = 'ENOENT';
             throw error;
@@ -1346,19 +2033,19 @@ goals:
   template: "Legacy {{task}}"
 ---
 Agent with both goal and goals`;
-        });
+        }));
 
         const agent = await agentManager.read('both-goal-agent');
         expect(agent).not.toBeNull();
         // Original goal should be preserved
-        expect((agent!.metadata as any).goal.template).toBe('Primary {{task}}');
+        expect((requireLoadedAgent(agent).metadata as any).goal.template).toBe('Primary {{task}}');
         // goals should be cleaned up
-        expect((agent!.metadata as any).goals).toBeUndefined();
+        expect((requireLoadedAgent(agent).metadata as any).goals).toBeUndefined();
       });
 
       it('should normalize maxSteps to maxAutonomousSteps inside autonomy', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             const error = new Error('ENOENT') as NodeJS.ErrnoException;
             error.code = 'ENOENT';
             throw error;
@@ -1371,18 +2058,18 @@ autonomy:
   riskTolerance: moderate
 ---
 Agent with maxSteps shorthand`;
-        });
+        }));
 
         const agent = await agentManager.read('maxsteps-agent');
         expect(agent).not.toBeNull();
-        const autonomy = (agent!.metadata as any).autonomy;
+        const autonomy = (requireLoadedAgent(agent).metadata as any).autonomy;
         expect(autonomy.maxAutonomousSteps).toBe(5);
         expect(autonomy.maxSteps).toBeUndefined();
       });
 
       it('should promote root-level riskTolerance into autonomy block', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             const error = new Error('ENOENT') as NodeJS.ErrnoException;
             error.code = 'ENOENT';
             throw error;
@@ -1393,18 +2080,18 @@ type: agent
 riskTolerance: conservative
 ---
 Agent with root-level riskTolerance`;
-        });
+        }));
 
         const agent = await agentManager.read('root-risk-agent');
         expect(agent).not.toBeNull();
-        const autonomy = (agent!.metadata as any).autonomy;
+        const autonomy = (requireLoadedAgent(agent).metadata as any).autonomy;
         expect(autonomy).toBeDefined();
         expect(autonomy.riskTolerance).toBe('conservative');
       });
 
       it('should promote root-level maxAutonomousSteps into autonomy block', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             const error = new Error('ENOENT') as NodeJS.ErrnoException;
             error.code = 'ENOENT';
             throw error;
@@ -1415,19 +2102,19 @@ type: agent
 maxAutonomousSteps: 10
 ---
 Agent with root-level maxAutonomousSteps`;
-        });
+        }));
 
         const agent = await agentManager.read('root-steps-agent');
         expect(agent).not.toBeNull();
-        const autonomy = (agent!.metadata as any).autonomy;
+        const autonomy = (requireLoadedAgent(agent).metadata as any).autonomy;
         expect(autonomy).toBeDefined();
         expect(autonomy.maxAutonomousSteps).toBe(10);
-        expect((agent!.metadata as any).maxAutonomousSteps).toBeUndefined();
+        expect((requireLoadedAgent(agent).metadata as any).maxAutonomousSteps).toBeUndefined();
       });
 
       it('should not clobber existing autonomy.riskTolerance with root-level value', async () => {
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             const error = new Error('ENOENT') as NodeJS.ErrnoException;
             error.code = 'ENOENT';
             throw error;
@@ -1441,11 +2128,11 @@ autonomy:
   maxAutonomousSteps: 3
 ---
 Agent with both root and nested riskTolerance`;
-        });
+        }));
 
         const agent = await agentManager.read('noclobber-agent');
         expect(agent).not.toBeNull();
-        const autonomy = (agent!.metadata as any).autonomy;
+        const autonomy = (requireLoadedAgent(agent).metadata as any).autonomy;
         // Nested value should win
         expect(autonomy.riskTolerance).toBe('conservative');
         expect(autonomy.maxAutonomousSteps).toBe(3);
@@ -1455,8 +2142,8 @@ Agent with both root and nested riskTolerance`;
     describe('Version Conflict Detection', () => {
       it('should detect version conflict when disk version is higher', async () => {
         // Mock disk state with version 10
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             return `---
 goals: []
 decisions: []
@@ -1470,7 +2157,7 @@ stateVersion: 10
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
         // Try to save with version 5 (stale)
         const staleState = {
@@ -1482,14 +2169,14 @@ Content`;
           stateVersion: 5
         };
 
-        await expect(agentManager.exposedSaveAgentState('test-agent', staleState as any))
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, staleState as any))
           .rejects.toThrow(/State version conflict.*current version is 10.*attempted to save version 5/);
       });
 
       it('should allow save when disk version matches attempted version', async () => {
         // Mock disk state with version 5
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             return `---
 goals: []
 decisions: []
@@ -1503,7 +2190,7 @@ stateVersion: 5
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
         // Save with version 5 (matches disk) - should increment to 6
         // Note: Current implementation allows equal versions (not just greater)
@@ -1517,14 +2204,14 @@ Content`;
         };
 
         // Should succeed - versions match
-        await expect(agentManager.exposedSaveAgentState('test-agent', matchingState as any))
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, matchingState as any))
           .resolves.not.toThrow();
       });
 
       it('should allow save when disk version is lower (normal progression)', async () => {
         // Mock disk state with version 3
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             return `---
 goals: []
 decisions: []
@@ -1538,7 +2225,7 @@ stateVersion: 3
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
         // Save with version 5 (higher than disk 3) - normal case
         const newerState = {
@@ -1551,14 +2238,14 @@ Content`;
         };
 
         // Should succeed
-        await expect(agentManager.exposedSaveAgentState('test-agent', newerState as any))
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, newerState as any))
           .resolves.not.toThrow();
       });
 
       it('should handle first save when no state file exists', async () => {
         // Mock: no state file exists (ENOENT)
-        fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-          if (filePath.includes('.state.yaml')) {
+        fileOperationsService.readFile.mockImplementation(asAsyncRead((filePath: string) => {
+          if (filePath.includes(STATE_FILE_SUFFIX)) {
             const error = new Error('ENOENT') as NodeJS.ErrnoException;
             error.code = 'ENOENT';
             throw error;
@@ -1567,7 +2254,7 @@ Content`;
 name: test-agent
 ---
 Content`;
-        });
+        }));
 
         const newState = {
           goals: [{ id: 'goal_1', description: 'First goal', status: 'pending' }],
@@ -1579,7 +2266,7 @@ Content`;
         };
 
         // Should succeed - no existing state to conflict with
-        await expect(agentManager.exposedSaveAgentState('test-agent', newState as any))
+        await expect(agentManager.exposedSaveAgentState(TEST_AGENT_NAME, newState as any))
           .resolves.not.toThrow();
       });
     });

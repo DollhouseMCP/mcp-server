@@ -4,6 +4,55 @@ import { logger } from '../utils/logger.js';
 
 export type FileChangeHandler = (relativePath: string) => void;
 
+function isUnpublishedWriteStage(filename: string): boolean {
+  const basename = path.basename(filename);
+  return basename.startsWith('.') && basename.endsWith('.tmp');
+}
+
+function snapshotDirectory(directory: string): Map<string, number> {
+  const snapshot = new Map<string, number>();
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (!entry.isFile() || isUnpublishedWriteStage(entry.name)) continue;
+    try { snapshot.set(entry.name, statSync(path.join(directory, entry.name)).mtimeMs); }
+    catch { /* A file may disappear between enumeration and observation. */ }
+  }
+  return snapshot;
+}
+
+function changedFilenames(previous: Map<string, number>, next: Map<string, number>): string[] {
+  const changed = new Set<string>();
+  for (const [name, modified] of next) if (previous.get(name) !== modified) changed.add(name);
+  for (const name of previous.keys()) if (!next.has(name)) changed.add(name);
+  return [...changed];
+}
+
+function notifyWatchHandlers(filenames: string[], handlers: Set<FileChangeHandler>, directory: string): void {
+  for (const filename of filenames) {
+    for (const handler of handlers) {
+      try { handler(filename); }
+      catch (error) {
+        logger.warn('FileWatchService handler failed', { directory, error: error instanceof Error ? error.message : error });
+      }
+    }
+  }
+}
+
+function prepareWatchDirectory(directory: string): boolean {
+  try { accessSync(directory); }
+  catch {
+    try {
+      mkdirSync(directory, { recursive: true });
+      logger.debug('Created directory for watching', { directory });
+    } catch (error) {
+      logger.warn('Failed to create directory for watching - watcher will not be set up', {
+        directory, error: error instanceof Error ? error.message : error,
+      });
+      return false;
+    }
+  }
+  return true;
+}
+
 interface WatchEntry {
   watcher: FSWatcher | PollingWatcher;
   handlers: Set<FileChangeHandler>;
@@ -68,44 +117,12 @@ export class FileWatchService {
       return () => this.detachHandler(absoluteDir, handler);
     }
 
-    // Ensure directory exists before watching
-    // fs.watch throws ENOENT if directory doesn't exist, so we create it first
-    try {
-      accessSync(absoluteDir);
-    } catch (_error) {
-      // Directory doesn't exist - create it
-      try {
-        mkdirSync(absoluteDir, { recursive: true });
-        logger.debug('Created directory for watching', { directory: absoluteDir });
-      } catch (mkdirError) {
-        // Failed to create directory - log and return no-op cleanup
-        logger.warn('Failed to create directory for watching - watcher will not be set up', {
-          directory: absoluteDir,
-          error: mkdirError instanceof Error ? mkdirError.message : String(mkdirError)
-        });
-        // Return a no-op cleanup function since watcher was not created
-        return () => {};
-      }
-    }
+    if (!prepareWatchDirectory(absoluteDir)) return () => {};
 
     const handlers = new Set<FileChangeHandler>([handler]);
 
     const startPollingWatcher = (reason: { error: unknown; phase: 'setup' | 'runtime' } | undefined): PollingWatcher | undefined => {
-      const snapshot = (): Map<string, number> => {
-        const next = new Map<string, number>();
-        for (const entry of readdirSync(absoluteDir, { withFileTypes: true })) {
-          if (!entry.isFile()) {
-            continue;
-          }
-          try {
-            const stats = statSync(path.join(absoluteDir, entry.name));
-            next.set(entry.name, stats.mtimeMs);
-          } catch {
-            // Ignore races (file removed between readdir and stat, etc.)
-          }
-        }
-        return next;
-      };
+      const snapshot = () => snapshotDirectory(absoluteDir);
 
       let previous: Map<string, number>;
       try {
@@ -147,39 +164,7 @@ export class FileWatchService {
             return;
           }
 
-          // Collect all changed files before notifying handlers
-          const changedFiles: string[] = [];
-
-          for (const [filename, mtimeMs] of next) {
-            const priorMtime = previous.get(filename);
-            if (priorMtime === undefined || priorMtime !== mtimeMs) {
-              changedFiles.push(filename);
-            }
-          }
-
-          // Deletions
-          for (const filename of previous.keys()) {
-            if (!next.has(filename)) {
-              changedFiles.push(filename);
-            }
-          }
-
-          // Notify handlers once per changed file (deduplicated)
-          if (changedFiles.length > 0) {
-            const uniqueChanges = [...new Set(changedFiles)];
-            for (const filename of uniqueChanges) {
-              for (const h of handlers) {
-                try {
-                  h(filename);
-                } catch (error) {
-                  logger.warn('FileWatchService polling handler failed', {
-                    directory: absoluteDir,
-                    error: error instanceof Error ? error.message : error
-                  });
-                }
-              }
-            }
-          }
+          notifyWatchHandlers(changedFilenames(previous, next), handlers, absoluteDir);
 
           previous = next;
         } finally {
@@ -194,6 +179,7 @@ export class FileWatchService {
         code: reason?.error && isNodeError(reason.error) ? reason.error.code : undefined
       });
 
+      interval.unref();
       return new PollingWatcher(interval);
     };
 
@@ -205,7 +191,7 @@ export class FileWatchService {
       const pendingChanges = new Set<string>();
 
       watcher = watch(absoluteDir, { recursive: false }, (_eventType, filename) => {
-        if (!filename) {
+        if (!filename || isUnpublishedWriteStage(filename.toString())) {
           return;
         }
         pendingChanges.add(filename.toString());
@@ -216,18 +202,7 @@ export class FileWatchService {
           this.debounceTimers.delete(absoluteDir);
           const files = [...pendingChanges];
           pendingChanges.clear();
-          for (const relative of files) {
-            for (const h of handlers) {
-              try {
-                h(relative);
-              } catch (error) {
-                logger.warn('FileWatchService handler failed', {
-                  directory: absoluteDir,
-                  error: error instanceof Error ? error.message : error
-                });
-              }
-            }
-          }
+          notifyWatchHandlers(files, handlers, absoluteDir);
         }, 500));
       });
     } catch (watchError) {
@@ -252,7 +227,7 @@ export class FileWatchService {
     // Handle error events from the watcher (required for Windows)
     // On Windows, fs.watch emits error events for permission issues (EPERM)
     // Without this handler, Node.js throws "Unhandled 'error' event"
-    let earlyWatchError: unknown | undefined;
+    let earlyWatchError: unknown;
     watcher.on('error', (error) => {
       // If the watcher errors immediately (before we store it), record and handle after setup.
       if (!this.watchers.has(absoluteDir)) {
@@ -284,24 +259,25 @@ export class FileWatchService {
       }
     });
 
+    watcher.unref();
     this.watchers.set(absoluteDir, { watcher, handlers });
     logger.debug('Started directory watcher', { directory: absoluteDir });
 
-    if (earlyWatchError) {
-      logger.warn('File watcher error during initialization - switching to polling', {
-        directory: absoluteDir,
-        error: earlyWatchError instanceof Error ? earlyWatchError.message : String(earlyWatchError),
-        code: isNodeError(earlyWatchError) ? earlyWatchError.code : undefined
-      });
-      const pollingWatcher = startPollingWatcher({ error: earlyWatchError, phase: 'runtime' });
-      if (pollingWatcher) {
-        this.watchers.set(absoluteDir, { watcher: pollingWatcher, handlers });
-      } else {
-        this.watchers.delete(absoluteDir);
-      }
-    }
+    this.recoverEarlyWatchError(earlyWatchError, absoluteDir, handlers, startPollingWatcher);
 
     return () => this.detachHandler(absoluteDir, handler);
+  }
+
+  private recoverEarlyWatchError(error: unknown, directory: string, handlers: Set<FileChangeHandler>,
+    startPollingWatcher: (reason: { error: unknown; phase: 'setup' | 'runtime' }) => PollingWatcher | undefined): void {
+    if (!error) return;
+    logger.warn('File watcher error during initialization - switching to polling', {
+      directory, error: error instanceof Error ? error.message : error,
+      code: isNodeError(error) ? error.code : undefined,
+    });
+    const watcher = startPollingWatcher({ error, phase: 'runtime' });
+    if (watcher) this.watchers.set(directory, { watcher, handlers });
+    else this.watchers.delete(directory);
   }
 
   private detachHandler(dir: string, handler: FileChangeHandler): void {

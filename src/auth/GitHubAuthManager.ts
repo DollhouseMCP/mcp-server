@@ -3,13 +3,15 @@
  * Handles authentication for MCP servers without requiring client secrets
  */
 
-import { TokenManager } from '../security/tokenManager.js';
+import type { TokenManager } from '../security/tokenManager.js';
 import { logger } from '../utils/logger.js';
-import { APICache } from '../cache/APICache.js';
+import type { APICache } from '../cache/APICache.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { ErrorHandler, ErrorCategory } from '../utils/ErrorHandler.js';
-import { ConfigManager } from '../config/ConfigManager.js';
+import type { ConfigManager } from '../config/ConfigManager.js';
+import { env } from '../config/env.js';
+import { createHash } from 'node:crypto';
 
 export interface DeviceCodeResponse {
   device_code: string;
@@ -58,9 +60,14 @@ export class GitHubAuthManager {
   private readonly MAX_POLL_ATTEMPTS = 180; // 15 minutes total
   
   private readonly configManager: ConfigManager;
-  private apiCache: APICache;
+  private readonly apiCache: APICache;
   private activePolling: AbortController | null = null;
-  private tokenManager: TokenManager;
+  private readonly tokenManager: TokenManager;
+
+  private userInfoCacheKey(token: string): string {
+    const tokenHash = createHash('sha256').update(token).digest('hex').slice(0, 16);
+    return `${this.USER_URL}:token:${tokenHash}`;
+  }
 
   constructor(apiCache: APICache, configManager: ConfigManager, tokenManager: TokenManager) {
     this.apiCache = apiCache;
@@ -75,8 +82,12 @@ export class GitHubAuthManager {
    * @returns The OAuth Client ID to use for authentication
    */
   private async getClientId(): Promise<string | null> {
-    // Check environment variable first (for backward compatibility)
-    const envClientId = process.env.DOLLHOUSE_GITHUB_CLIENT_ID;
+    // Cycle 24 / cycle-23 security MEDIUM-1: route through env.X
+    // (Zod-validated) instead of raw process.env. Same sibling-fix-miss
+    // class as cycle 21's cookieSecret/inviteTokens sweep — a typo in
+    // the env name would previously fall through to the default client
+    // ID with no operator signal.
+    const envClientId = env.DOLLHOUSE_GITHUB_CLIENT_ID;
     if (envClientId) {
       logger.debug('Using OAuth Client ID from environment variable');
       return envClientId;
@@ -268,120 +279,142 @@ export class GitHubAuthManager {
     logger.debug('OAUTH_STEP_2: Initiating device flow', { url: this.DEVICE_CODE_URL });
     
     try {
-      const response = await this.fetchWithRetry(this.DEVICE_CODE_URL, {
-        method: 'POST',
-        headers: {
-          'Accept': 'application/json',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          client_id: clientId,
-          scope: 'public_repo read:user'
-        })
-      });
-      
-      logger.debug('OAUTH_STEP_3: GitHub response', { 
-        status: response.status, 
-        statusText: response.statusText,
-        headers: {
-          'x-github-request-id': response.headers.get('x-github-request-id'),
-          'x-ratelimit-remaining': response.headers.get('x-ratelimit-remaining')
-        }
-      });
-      
+      const response = await this.requestDeviceCode(clientId);
+      this.logDeviceFlowResponse(response);
       if (!response.ok) {
-        const responseText = await response.text();
-        logger.error('GitHub OAuth endpoint error', { 
-          status: response.status,
-          statusText: response.statusText,
-          responseBody: responseText,
-          clientId: clientId?.substring(0, 8) + '...'
-        });
-        
-        // Parse GitHub's error response for specific error codes
-        try {
-          const errorData = JSON.parse(responseText);
-          
-          if (errorData.error === 'unauthorized_client') {
-            throw new Error(`OAUTH_CLIENT_UNAUTHORIZED: OAuth app '${clientId?.substring(0, 8)}...' is not authorized for device flow. The app may need reconfiguration.`);
-          }
-          
-          if (errorData.error === 'invalid_client') {
-            throw new Error(`OAUTH_CLIENT_INVALID: GitHub rejected OAuth client ID '${clientId?.substring(0, 8)}...'. The app may not exist or be disabled.`);
-          }
-          
-          if (errorData.error_description) {
-            throw new Error(`OAUTH_API_ERROR: ${errorData.error_description}`);
-          }
-        } catch {
-          // If we can't parse the error, provide HTTP status specific error
-          if (response.status === 401) {
-            throw new Error(`OAUTH_CLIENT_INVALID: GitHub rejected OAuth client ID '${clientId?.substring(0, 8)}...'. The app may not exist or be disabled.`);
-          }
-          
-          if (response.status === 403) {
-            throw new Error(`OAUTH_DEVICE_FLOW_DISABLED: This OAuth app doesn't have device flow enabled. Contact administrator.`);
-          }
-          
-          if (response.status === 429) {
-            throw new Error(`OAUTH_RATE_LIMITED: Too many authentication attempts. Please wait before trying again.`);
-          }
-          
-          throw new Error(`OAUTH_HTTP_${response.status}: GitHub OAuth failed - ${response.statusText}`);
-        }
+        await this.handleDeviceFlowHttpError(response, clientId);
       }
       
       const data = await response.json();
-      
-      // Validate response
-      if (!data.device_code || !data.user_code || !data.verification_uri) {
-        logger.error('Invalid device flow response structure', { 
-          hasDeviceCode: !!data.device_code,
-          hasUserCode: !!data.user_code,
-          hasVerificationUri: !!data.verification_uri
-        });
-        throw new Error('OAUTH_INVALID_RESPONSE: Invalid device flow response from GitHub - missing required fields');
-      }
-      
-      // Log security event for audit trail
-      SecurityMonitor.logSecurityEvent({
-        type: 'TOKEN_VALIDATION_SUCCESS',
-        severity: 'LOW',
-        source: 'GitHubAuthManager.initiateDeviceFlow',
-        details: 'GitHub OAuth device flow initiated successfully',
-        metadata: {
-          userCode: data.user_code,
-          expiresIn: data.expires_in,
-          interval: data.interval
-        }
-      });
-      
+      this.validateDeviceFlowResponse(data);
+      this.logDeviceFlowSuccess(data as DeviceCodeResponse);
       return data as DeviceCodeResponse;
     } catch (error) {
-      ErrorHandler.logError('GitHubAuthManager.initiateDeviceFlow', error);
-      
-      // Check if it's a network error
-      if (error instanceof Error) {
-        // Re-throw if it's already a properly formatted error with code
-        if (error.message.startsWith('OAUTH_')) {
-          throw error;
-        }
-        
-        // Format network errors
-        if (error.message.includes('ECONNREFUSED') || 
-            error.message.includes('ETIMEDOUT') || 
-            error.message.includes('ENOTFOUND')) {
-          throw new Error(`OAUTH_NETWORK_ERROR: Unable to reach GitHub servers (https://github.com/login/device/code). Check your internet connection.`);
-        }
-        
-        if (error.message.includes('network')) {
-          throw new Error(`OAUTH_NETWORK_ERROR: Network error while connecting to GitHub. Please check your internet connection.`);
-        }
-      }
-      
-      // Generic fallback (should rarely happen)
-      throw new Error(`OAUTH_UNKNOWN_ERROR: Failed to start GitHub authentication - ${error instanceof Error ? error.message : 'Unknown error'}`);
+      this.handleDeviceFlowError(error);
     }
+  }
+
+  private async requestDeviceCode(clientId: string): Promise<Response> {
+    return this.fetchWithRetry(this.DEVICE_CODE_URL, {
+      method: 'POST',
+      headers: {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        scope: 'public_repo read:user'
+      })
+    });
+  }
+
+  private logDeviceFlowResponse(response: Response): void {
+    logger.debug('OAUTH_STEP_3: GitHub response', {
+      status: response.status,
+      statusText: response.statusText,
+      headers: {
+        'x-github-request-id': response.headers.get('x-github-request-id'),
+        'x-ratelimit-remaining': response.headers.get('x-ratelimit-remaining')
+      }
+    });
+  }
+
+  private async handleDeviceFlowHttpError(response: Response, clientId: string): Promise<void> {
+    const responseText = await response.text();
+    logger.error('GitHub OAuth endpoint error', {
+      status: response.status,
+      statusText: response.statusText,
+      responseBody: responseText,
+      clientId: clientId.substring(0, 8) + '...'
+    });
+
+    try {
+      const errorData = JSON.parse(responseText);
+      this.throwDeviceFlowApiError(errorData, clientId);
+    } catch {
+      this.throwDeviceFlowStatusError(response, clientId);
+    }
+  }
+
+  private throwDeviceFlowApiError(errorData: { error?: string; error_description?: string }, clientId: string): void {
+    if (errorData.error === 'unauthorized_client') {
+      throw new Error(`OAUTH_CLIENT_UNAUTHORIZED: OAuth app '${clientId.substring(0, 8)}...' is not authorized for device flow. The app may need reconfiguration.`);
+    }
+
+    if (errorData.error === 'invalid_client') {
+      throw new Error(`OAUTH_CLIENT_INVALID: GitHub rejected OAuth client ID '${clientId.substring(0, 8)}...'. The app may not exist or be disabled.`);
+    }
+
+    if (errorData.error_description) {
+      throw new Error(`OAUTH_API_ERROR: ${errorData.error_description}`);
+    }
+  }
+
+  private throwDeviceFlowStatusError(response: Response, clientId: string): never {
+    if (response.status === 401) {
+      throw new Error(`OAUTH_CLIENT_INVALID: GitHub rejected OAuth client ID '${clientId.substring(0, 8)}...'. The app may not exist or be disabled.`);
+    }
+
+    if (response.status === 403) {
+      throw new Error(`OAUTH_DEVICE_FLOW_DISABLED: This OAuth app doesn't have device flow enabled. Contact administrator.`);
+    }
+
+    if (response.status === 429) {
+      throw new Error(`OAUTH_RATE_LIMITED: Too many authentication attempts. Please wait before trying again.`);
+    }
+
+    throw new Error(`OAUTH_HTTP_${response.status}: GitHub OAuth failed - ${response.statusText}`);
+  }
+
+  private validateDeviceFlowResponse(data: any): void {
+    if (!data.device_code || !data.user_code || !data.verification_uri) {
+      logger.error('Invalid device flow response structure', {
+        hasDeviceCode: !!data.device_code,
+        hasUserCode: !!data.user_code,
+        hasVerificationUri: !!data.verification_uri
+      });
+      throw new Error('OAUTH_INVALID_RESPONSE: Invalid device flow response from GitHub - missing required fields');
+    }
+  }
+
+  private logDeviceFlowSuccess(data: DeviceCodeResponse): void {
+    SecurityMonitor.logSecurityEvent({
+      type: 'TOKEN_VALIDATION_SUCCESS',
+      severity: 'LOW',
+      source: 'GitHubAuthManager.initiateDeviceFlow',
+      details: 'GitHub OAuth device flow initiated successfully',
+      metadata: {
+        userCode: data.user_code,
+        expiresIn: data.expires_in,
+        interval: data.interval
+      }
+    });
+  }
+
+  private handleDeviceFlowError(error: unknown): never {
+    ErrorHandler.logError('GitHubAuthManager.initiateDeviceFlow', error);
+
+    if (error instanceof Error) {
+      if (error.message.startsWith('OAUTH_')) {
+        throw error;
+      }
+
+      if (this.isConnectionError(error.message)) {
+        throw new Error(`OAUTH_NETWORK_ERROR: Unable to reach GitHub servers (https://github.com/login/device/code). Check your internet connection.`);
+      }
+
+      if (error.message.includes('network')) {
+        throw new Error(`OAUTH_NETWORK_ERROR: Network error while connecting to GitHub. Please check your internet connection.`);
+      }
+    }
+
+    throw new Error(`OAUTH_UNKNOWN_ERROR: Failed to start GitHub authentication - ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+
+  private isConnectionError(message: string): boolean {
+    return message.includes('ECONNREFUSED') ||
+      message.includes('ETIMEDOUT') ||
+      message.includes('ENOTFOUND');
   }
   
   /**
@@ -450,64 +483,10 @@ export class GitHubAuthManager {
         });
         
         const data = await response.json();
-
-        // RFC 8628 Section 3.5: Handle OAuth device flow responses
-        if (data.error) {
-          const errorCode = data.error;  // Extract error code for robust detection
-
-          switch (errorCode) {
-            case 'authorization_pending': {
-              // Transient: User hasn't authorized yet, continue polling
-              logger.debug('Authorization pending, continuing to poll', { attempt: attempts });
-              break;
-            }
-
-            case 'slow_down': {
-              // Transient: Server requests slower polling, adjust interval
-              interval = Math.min(interval * 1.5, 30000); // Max 30 seconds
-              logger.debug('Slowing down polling interval per server request', {
-                newInterval: interval,
-                attempt: attempts
-              });
-              break;
-            }
-
-            case 'expired_token': {
-              // TERMINAL: Authorization code expired (RFC 8628 Section 3.5)
-              throw new Error('The authorization code has expired. Please start over.');
-            }
-
-            case 'access_denied': {
-              // TERMINAL: User explicitly denied authorization (RFC 8628 Section 3.5)
-              throw new Error('Authorization was denied. Please try again.');
-            }
-
-            case 'unsupported_grant_type':
-            case 'invalid_grant': {
-              // TERMINAL: Configuration or code issue (RFC 6749 Section 5.2)
-              logger.error('OAuth grant error', {
-                error: errorCode,
-                description: data.error_description
-              });
-              throw new Error('Authentication failed. Please try starting the process again.');
-            }
-
-            default: {
-              // Unknown error - treat as terminal to avoid infinite polling
-              logger.debug('Unknown OAuth error, treating as terminal', {
-                error: errorCode,
-                description: data.error_description
-              });
-              // Embed error code in Error object for isTerminalOAuthError detection
-              const unknownError = new Error('Authentication failed. Please try starting the process again.');
-              (unknownError as any).code = errorCode;
-              throw unknownError;
-            }
-          }
-        } else if (data.access_token) {
-          // Success! User authorized and token is ready
-          logger.info('OAuth device flow completed successfully', { attempts });
-          return data as TokenResponse;
+        const pollResult = this.classifyTokenPollResponse(data, attempts, interval);
+        interval = pollResult.interval;
+        if (pollResult.token) {
+          return pollResult.token;
         }
 
         // No error and no token - wait and continue polling
@@ -541,6 +520,55 @@ export class GitHubAuthManager {
     } finally {
       // Clear active polling reference
       this.activePolling = null;
+    }
+  }
+
+  private classifyTokenPollResponse(
+    data: Record<string, any>,
+    attempts: number,
+    interval: number
+  ): { interval: number; token?: TokenResponse } {
+    if (!data.error) {
+      if (data.access_token) {
+        logger.info('OAuth device flow completed successfully', { attempts });
+        return { interval, token: data as TokenResponse };
+      }
+      return { interval };
+    }
+
+    const errorCode = data.error;
+    switch (errorCode) {
+      case 'authorization_pending':
+        logger.debug('Authorization pending, continuing to poll', { attempt: attempts });
+        return { interval };
+      case 'slow_down': {
+        const slowerInterval = Math.min(interval * 1.5, 30000);
+        logger.debug('Slowing down polling interval per server request', {
+          newInterval: slowerInterval,
+          attempt: attempts,
+        });
+        return { interval: slowerInterval };
+      }
+      case 'expired_token':
+        throw new Error('The authorization code has expired. Please start over.');
+      case 'access_denied':
+        throw new Error('Authorization was denied. Please try again.');
+      case 'unsupported_grant_type':
+      case 'invalid_grant':
+        logger.error('OAuth grant error', {
+          error: errorCode,
+          description: data.error_description,
+        });
+        throw new Error('Authentication failed. Please try starting the process again.');
+      default: {
+        logger.debug('Unknown OAuth error, treating as terminal', {
+          error: errorCode,
+          description: data.error_description,
+        });
+        const unknownError = new Error('Authentication failed. Please try starting the process again.');
+        (unknownError as any).code = errorCode;
+        throw unknownError;
+      }
     }
   }
   
@@ -628,13 +656,39 @@ export class GitHubAuthManager {
       throw ErrorHandler.wrapError(error, 'Failed to store GitHub token', ErrorCategory.AUTH_ERROR);
     }
   }
-  
+
+  /**
+   * Store a token obtained by the detached OAuth device-flow helper, then confirm
+   * it is retrievable through this session's TokenManager before reporting
+   * success. The helper runs outside the DI/session context and cannot write the
+   * session's ITokenStore (in database mode it has no DB pool, master key, or RLS
+   * context), so the server performs the authoritative write here for both file
+   * and database token stores. A helper result file alone is never proof of
+   * storage — only a successful read-back through the session store is.
+   */
+  async importOAuthHelperToken(token: string): Promise<void> {
+    await this.storeToken(token);
+    // Verify through the STORE ONLY (retrieveGitHubToken), not getGitHubTokenAsync
+    // which is env-first: if the operator has GITHUB_TOKEN set in the process
+    // environment, an env hit would mask a failed session-store write (e.g. a
+    // silently-failed database write) and we would falsely report success.
+    const stored = await this.tokenManager.retrieveGitHubToken();
+    if (!stored) {
+      throw ErrorHandler.wrapError(
+        new Error('token was not retrievable from the session token store after storage'),
+        'OAuth helper token import failed',
+        ErrorCategory.AUTH_ERROR,
+      );
+    }
+  }
+
   /**
    * Fetch user information from GitHub
    */
   private async fetchUserInfo(token: string): Promise<any> {
     // Check cache first
-    const cached = this.apiCache.get(this.USER_URL);
+    const cacheKey = this.userInfoCacheKey(token);
+    const cached = this.apiCache.get(cacheKey);
     if (cached) {
       return cached;
     }
@@ -704,7 +758,7 @@ export class GitHubAuthManager {
     });
     
     // Cache the result
-    this.apiCache.set(this.USER_URL, data);
+    this.apiCache.set(cacheKey, data);
     
     return data;
   }
@@ -770,7 +824,8 @@ Don't have a GitHub account? You'll be prompted to create one (it's free!)
   /**
    * Clean up any active operations (called on server shutdown)
    */
-  async cleanup(): Promise<void> {
+  cleanup(): Promise<void> {
+    try {
     // Abort any active polling
     if (this.activePolling) {
       this.activePolling.abort();
@@ -791,6 +846,10 @@ Don't have a GitHub account? You'll be prompted to create one (it's free!)
     
     // Clear API cache
     this.apiCache.clear();
+    return Promise.resolve();
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
   
   /**

@@ -13,6 +13,7 @@ import { MemoryElementValidator } from '../../../../src/services/validation/Memo
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
 import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
 import { MetadataService } from '../../../../src/services/MetadataService.js';
+import { MEMORY_CONSTANTS } from '../../../../src/elements/memories/constants.js';
 import { ElementType } from '../../../../src/portfolio/types.js';
 
 jest.mock('../../../../src/services/validation/ValidationService.js');
@@ -64,6 +65,27 @@ describe('MemoryElementValidator', () => {
       mockTriggerService,
       mockMetadataService
     );
+  });
+
+  it('checks raw entry characters at their field path before normalization can erase them', async () => {
+    mockValidationService.validateContent.mockImplementation(content => ({
+      isValid: !content.includes('\uFEFF'), sanitizedContent: content,
+      detectedPatterns: content.includes('\uFEFF') ? ['Invisible entry character'] : [],
+    }));
+    const result = await validator.validateEdit({metadata: {name: 'Fixture'}}, {entries: [{content: 'Raw \uFEFF entry'}]});
+    expect(result.isValid).toBe(false);
+    expect(result.issues).toContainEqual({path: 'entries[0].content', message: 'Invisible entry character', reason: 'security_content_rejected'});
+    expect(mockValidationService.validateContent).toHaveBeenCalledWith('Raw \uFEFF entry', {
+      maxLength: MEMORY_CONSTANTS.MAX_ENTRY_SIZE, contentContext: 'memory',
+    });
+  });
+
+  it('uses the save document limit while attributing oversized entries separately', async () => {
+    const valid = await validator.validateCreate({name: 'Large memory', description: 'Memory limit fixture', content: 'Document reference', entries: [{content: 'a'.repeat(60 * 1024)}, {content: 'b'.repeat(60 * 1024)}]});
+    expect(valid.isValid).toBe(true);
+    expect(mockValidationService.validateContent).toHaveBeenCalledWith('Document reference', expect.objectContaining({maxLength: MEMORY_CONSTANTS.MAX_YAML_SIZE}));
+    expect(await validator.validateEdit({metadata: {}}, {entries: [{content: 'a'.repeat(MEMORY_CONSTANTS.MAX_ENTRY_SIZE + 1)}]})).toMatchObject({isValid: false, issues: [{path: 'entries[0].content', message: expect.any(String)}]});
+    expect(await validator.validateEdit({metadata: {}}, {serializedDefinitionSize: MEMORY_CONSTANTS.MAX_YAML_SIZE + 1})).toMatchObject({isValid: false, issues: [{path: 'content', message: expect.any(String)}]});
   });
 
   describe('Constructor', () => {
@@ -166,125 +188,17 @@ describe('MemoryElementValidator', () => {
 
     describe('Retention Days Validation', () => {
       describe('Numeric Format', () => {
-        it('should accept valid retention days number', async () => {
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retentionDays: 30
-          };
-
-          const result = await validator.validateCreate(data);
-
-          expect(result.isValid).toBe(true);
+        it.each([[30, true], [0, true], [-1, false], [30.5, false], [999999, true]])('validates numeric retention %s', async (retentionDays, valid) => {
+          const result = await validator.validateCreate({name: 'Test Memory', description: 'A test memory', content: 'Memory content', retentionDays});
+          expect(result.isValid).toBe(valid);
+          if (!valid) expect(result.errors).toContain('Retention days must be a positive integer');
         });
 
-        it('should accept zero retention days', async () => {
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retentionDays: 0
-          };
-
-          const result = await validator.validateCreate(data);
-
-          expect(result.isValid).toBe(true);
-        });
-
-        it('should reject negative retention days', async () => {
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retentionDays: -1
-          };
-
-          const result = await validator.validateCreate(data);
-
-          expect(result.isValid).toBe(false);
-          expect(result.errors.some(e => e.includes('positive integer'))).toBe(true);
-        });
-
-        it('should reject non-integer retention days', async () => {
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retentionDays: 30.5
-          };
-
-          const result = await validator.validateCreate(data);
-
-          expect(result.isValid).toBe(false);
-        });
-
-        it('should accept very long retention (permanent is default)', async () => {
-          // Memories are permanent by default, so long retention is expected behavior
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retentionDays: 999999  // Permanent retention
-          };
-
-          const result = await validator.validateCreate(data);
-
-          expect(result.isValid).toBe(true);
-          // No warnings for long retention - permanent is the expected default
-        });
       });
 
       describe('String Format', () => {
-        it('should accept "30d" format', async () => {
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retention_days: '30d'
-          };
-
-          const result = await validator.validateCreate(data);
-
-          expect(result.isValid).toBe(true);
-        });
-
-        it('should accept "1w" format', async () => {
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retention_days: '1w'
-          };
-
-          const result = await validator.validateCreate(data);
-
-          expect(result.isValid).toBe(true);
-        });
-
-        it('should accept "6m" format', async () => {
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retention_days: '6m'
-          };
-
-          const result = await validator.validateCreate(data);
-
-          expect(result.isValid).toBe(true);
-        });
-
-        it('should accept "1y" format', async () => {
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retention_days: '1y'
-          };
-
-          const result = await validator.validateCreate(data);
-
+        it.each(['30d', '1w', '6m', '1y', '20y'])('accepts retention %s', async retention_days => {
+          const result = await validator.validateCreate({name: 'Test Memory', description: 'A test memory', content: 'Memory content', retention_days});
           expect(result.isValid).toBe(true);
         });
 
@@ -302,20 +216,6 @@ describe('MemoryElementValidator', () => {
           expect(result.errors.some(e => e.includes('Invalid retention format'))).toBe(true);
         });
 
-        it('should accept long string retention (permanent is default)', async () => {
-          // Memories are permanent by default, so long retention is expected behavior
-          const data = {
-            name: 'Test Memory',
-            description: 'A test memory',
-            content: 'Memory content',
-            retention_days: '20y'  // 20 years - valid, no warning
-          };
-
-          const result = await validator.validateCreate(data);
-
-          expect(result.isValid).toBe(true);
-          // No warnings for long retention - permanent is the expected default
-        });
       });
 
       it('should suggest adding retention policy when not present', async () => {
@@ -451,46 +351,9 @@ describe('MemoryElementValidator', () => {
     });
 
     describe('Priority Validation', () => {
-      it('should accept valid priority (1-99)', async () => {
-        const data = {
-          name: 'Test Memory',
-          description: 'A test memory',
-          content: 'Memory content',
-          autoLoad: true,
-          priority: 50
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.isValid).toBe(true);
-      });
-
-      it('should accept priority 1', async () => {
-        const data = {
-          name: 'Test Memory',
-          description: 'A test memory',
-          content: 'Memory content',
-          autoLoad: true,
-          priority: 1
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.isValid).toBe(true);
-      });
-
-      it('should accept priority 99', async () => {
-        const data = {
-          name: 'Test Memory',
-          description: 'A test memory',
-          content: 'Memory content',
-          autoLoad: true,
-          priority: 99
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.isValid).toBe(true);
+      it.each([[50, true], [1, true], [99, true], [50.5, false]])('validates priority %s', async (priority, valid) => {
+        const result = await validator.validateCreate({name: 'Test Memory', description: 'A test memory', content: 'Memory content', autoLoad: true, priority});
+        expect(result.isValid).toBe(valid);
       });
 
       it('should reject priority below 1', async () => {
@@ -521,20 +384,6 @@ describe('MemoryElementValidator', () => {
 
         expect(result.isValid).toBe(false);
         expect(result.errors.some(e => e.includes('between 1 and 99'))).toBe(true);
-      });
-
-      it('should reject non-integer priority', async () => {
-        const data = {
-          name: 'Test Memory',
-          description: 'A test memory',
-          content: 'Memory content',
-          autoLoad: true,
-          priority: 50.5
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.isValid).toBe(false);
       });
 
       it('should reject non-number priority', async () => {

@@ -3,8 +3,13 @@ import { access, chmod, copyFile, mkdir, readFile, readdir, writeFile } from 'no
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
-import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
-import { logger } from './logger.js';
+import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
+import { HOOK_PLATFORMS, ensureHookProfile, readHookProfile, resolveHookPlatformAlias } from '../../scripts/permission-hook-profile.mjs';
+import {
+  getPermissionDiagnosticPath, readLatestPermissionDiagnostic, type PermissionHookDiagnosticRecord,
+} from '../../scripts/permission-hook-diagnostics.mjs';
+
+export type { PermissionHookDiagnosticRecord } from '../../scripts/permission-hook-diagnostics.mjs';
 
 export interface PermissionHookMarker {
   host: string;
@@ -14,6 +19,7 @@ export interface PermissionHookMarker {
   configured?: boolean;
   assetsPrepared?: boolean;
   installedAt: string;
+  credentialProfileVersion?: 1;
 }
 
 export interface PermissionHookStatus {
@@ -28,39 +34,6 @@ export interface PermissionHookStatus {
   scriptPath?: string;
   settingsPath?: string;
   additionalPaths?: string[];
-}
-
-/** Latest JSONL diagnostic event emitted by a local permission hook wrapper. */
-export interface PermissionHookDiagnosticRecord {
-  timestamp: string;
-  invocationId: string;
-  event: string;
-  platform: string;
-  stage: string;
-  outcome?: string;
-  reason?: string;
-  hookPath?: string;
-  diagnosticsLogPath?: string;
-  sessionId?: string;
-  toolName?: string;
-  toolInput?: string;
-  rawInput?: string;
-  authorityHost?: string;
-  authorityMode?: string;
-  endpoint?: string;
-  port?: string;
-  payload?: string;
-  response?: string;
-  normalizedResponse?: string;
-  emittedResponse?: string;
-  attempt?: string;
-  maxRetries?: string;
-  timeoutSeconds?: string;
-  curlExit?: string;
-  rawInputLength?: number;
-  normalizedResponseLength?: number;
-  emittedResponseLength?: number;
-  responseLength?: number;
 }
 
 export interface InstallPermissionHookResult {
@@ -80,6 +53,8 @@ export interface InstallPermissionHookResult {
 export interface InstallPermissionHookOptions {
   homeDir?: string;
   sourceScriptPath?: string;
+  /** Explicit project-local Antigravity registration; otherwise use global settings. */
+  workspaceDir?: string;
   now?: Date;
 }
 
@@ -125,7 +100,7 @@ export interface PermissionHookStartupRepairSummary {
 }
 
 export interface HookAssetDescriptor {
-  kind: 'bridge' | 'port-helper' | 'config-helper' | 'wrapper';
+  kind: 'bridge' | 'port-helper' | 'config-helper' | 'input-helper' | 'response-helper' | 'profile-helper' | 'diagnostics-helper' | 'lock-helper' | 'wrapper';
   sourcePath: string;
   targetPath: string;
 }
@@ -137,6 +112,7 @@ export interface HookAssetAuditResult {
 }
 
 export const MANAGED_HOOK_WRAPPER_BASENAMES = {
+  'antigravity': 'pretooluse-antigravity.sh',
   'vscode': 'pretooluse-vscode.sh',
   'cursor': 'pretooluse-cursor.sh',
   'windsurf': 'pretooluse-windsurf.sh',
@@ -178,16 +154,16 @@ export function getPermissionHookScriptPath(homeDir = homedir()): string {
   return join(homeDir, '.dollhouse', 'hooks', 'pretooluse-dollhouse.sh');
 }
 
-function getPermissionHookRunDir(homeDir = homedir()): string {
-  return join(homeDir, '.dollhouse', 'run');
+export function getPermissionHookRunDir(homeDir = homedir()): string {
+  return process.env.DOLLHOUSE_RUN_DIR || join(homeDir, '.dollhouse', 'run');
 }
 
 export function getPermissionHookDiagnosticsPath(homeDir = homedir()): string {
-  return join(getPermissionHookRunDir(homeDir), 'permission-hook-diagnostics.jsonl');
+  return getPermissionDiagnosticPath(getPermissionHookRunDir(homeDir));
 }
 
 export function normalizeHookHost(host: string): string {
-  return UnicodeValidator.normalize(host).normalizedContent.trim().toLowerCase();
+  return resolveHookPlatformAlias(host.normalize('NFKC').trim().toLowerCase());
 }
 
 function isHookMarkerFilename(entry: string): boolean {
@@ -271,54 +247,26 @@ export function getPrimaryHookScriptPath(host: string, homeDir = homedir()): str
   return getHookWrapperPath(host, homeDir) ?? getPermissionHookScriptPath(homeDir);
 }
 
+/** Keep remote registrations stable across explicit install and startup repair. */
+export async function getInstalledHookCommand(host: string, homeDir: string, scriptPath: string): Promise<string> {
+  const id = Object.keys(HOOK_PLATFORMS).find(key => HOOK_PLATFORMS[key] === normalizeHookHost(host));
+  const profile = id ? await readHookProfile(getPermissionHookRunDir(homeDir), id) : null;
+  return profile?.mode === 'remote' ? quotedHookCommand(scriptPath) : `bash ${scriptPath}`;
+}
+
+function quotedHookCommand(scriptPath: string): string {
+  return "bash '" + scriptPath.replaceAll("'", String.raw`'\''`) + "'";
+}
+
+export function getGrokHookCommand(homeDir: string): string {
+  return 'DOLLHOUSE_HOOK_PLATFORM=cursor DOLLHOUSE_HOOK_RESPONSE_FORMAT=claude ' +
+    quotedHookCommand(getPermissionHookScriptPath(homeDir));
+}
+
 export async function readLastPermissionHookDiagnostic(
   homeDir = homedir(),
 ): Promise<PermissionHookDiagnosticRecord | null> {
-  const diagnosticsPath = getPermissionHookDiagnosticsPath(homeDir);
-
-  try {
-    const raw = await readFile(diagnosticsPath, 'utf-8');
-    const lines = raw
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    const lastLine = lines.at(-1);
-    if (!lastLine) {
-      return null;
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(lastLine) as unknown;
-    } catch (error) {
-      logger.warn(
-        `[PermissionHooks] Failed to parse hook diagnostics JSON from ${diagnosticsPath}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return null;
-    }
-
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      logger.warn(
-        `[PermissionHooks] Ignoring malformed hook diagnostics entry from ${diagnosticsPath}: expected JSON object.`,
-      );
-      return null;
-    }
-
-    return parsed as PermissionHookDiagnosticRecord;
-  } catch (error) {
-    if (isMissingFileError(error)) {
-      return null;
-    }
-
-    logger.warn(
-      `[PermissionHooks] Failed to read hook diagnostics from ${diagnosticsPath}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-    return null;
-  }
+  return readLatestPermissionDiagnostic(getPermissionHookDiagnosticsPath(homeDir));
 }
 
 export function getManagedHookAssets(
@@ -330,11 +278,6 @@ export function getManagedHookAssets(
   const hooksDir = dirname(getPermissionHookScriptPath(homeDir));
   const assets: HookAssetDescriptor[] = [
     {
-      kind: 'bridge',
-      sourcePath: sourceScriptPath ?? join(repoRootFromModule(), 'scripts', 'pretooluse-dollhouse.sh'),
-      targetPath: getPermissionHookScriptPath(homeDir),
-    },
-    {
       kind: 'port-helper',
       sourcePath: join(repoRootFromModule(), 'scripts', 'permission-port-discovery.sh'),
       targetPath: join(hooksDir, 'permission-port-discovery.sh'),
@@ -343,6 +286,36 @@ export function getManagedHookAssets(
       kind: 'config-helper',
       sourcePath: join(repoRootFromModule(), 'scripts', 'permission-hook-config.sh'),
       targetPath: join(hooksDir, 'permission-hook-config.sh'),
+    },
+    {
+      kind: 'input-helper',
+      sourcePath: join(repoRootFromModule(), 'scripts', 'permission-hook-input.jq'),
+      targetPath: join(hooksDir, 'permission-hook-input.jq'),
+    },
+    {
+      kind: 'response-helper',
+      sourcePath: join(repoRootFromModule(), 'scripts', 'permission-hook-response.jq'),
+      targetPath: join(hooksDir, 'permission-hook-response.jq'),
+    },
+    {
+      kind: 'diagnostics-helper',
+      sourcePath: join(repoRootFromModule(), 'scripts', 'permission-hook-diagnostics.mjs'),
+      targetPath: join(hooksDir, 'permission-hook-diagnostics.mjs'),
+    },
+    {
+      kind: 'lock-helper',
+      sourcePath: join(repoRootFromModule(), 'scripts', 'recoverable-file-write-lock.mjs'),
+      targetPath: join(hooksDir, 'recoverable-file-write-lock.mjs'),
+    },
+    {
+      kind: 'profile-helper',
+      sourcePath: join(repoRootFromModule(), 'scripts', 'permission-hook-profile.mjs'),
+      targetPath: join(hooksDir, 'permission-hook-profile.mjs'),
+    },
+    {
+      kind: 'bridge',
+      sourcePath: sourceScriptPath ?? join(repoRootFromModule(), 'scripts', 'pretooluse-dollhouse.sh'),
+      targetPath: getPermissionHookScriptPath(homeDir),
     },
   ];
 
@@ -425,6 +398,10 @@ export function getVsCodeUserSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.config', 'Code', 'User', 'settings.json');
 }
 
+export function getAntigravityHookSettingsPath(homeDir = homedir(), workspaceDir?: string): string {
+  return workspaceDir ? join(workspaceDir, '.agents', 'hooks.json') : join(homeDir, '.gemini', 'config', 'hooks.json');
+}
+
 export function getGeminiHookSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.gemini', 'settings.json');
 }
@@ -433,8 +410,24 @@ export function getCursorHookSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.cursor', 'hooks.json');
 }
 
+export function getGrokHomePath(homeDir: string): string {
+  return join(homeDir, '.grok');
+}
+
+export function getGrokHookSettingsPath(homeDir: string): string {
+  return join(getGrokHomePath(homeDir), 'hooks', 'dollhouse-gatekeeper.json');
+}
+
+export function hasGrokHome(homeDir: string): boolean {
+  return existsSync(getGrokHomePath(homeDir));
+}
+
 export function getWindsurfHookSettingsPath(homeDir = homedir()): string {
   return join(homeDir, '.codeium', 'windsurf', 'hooks.json');
+}
+
+export function getWindsurfHookSettingsPaths(homeDir = homedir()): string[] {
+  return [getWindsurfHookSettingsPath(homeDir), join(homeDir, '.windsurf', 'hooks.json'), join(homeDir, '.devin', 'hooks.json')];
 }
 
 export function getCodexHookSettingsPath(homeDir = homedir()): string {
@@ -454,7 +447,15 @@ function toPermissionHookStatus(raw: PermissionHookMarker): PermissionHookStatus
   }
 
   const scriptReady = existsSync(raw.scriptPath);
-  const settingsReady = !raw.settingsPath || existsSync(raw.settingsPath);
+  let settingsReady = !raw.settingsPath || existsSync(raw.settingsPath);
+  if (raw.host === 'antigravity') {
+    try {
+      settingsReady = Boolean(raw.settingsPath && hasAntigravityHook(
+        JSON.parse(readFileSync(raw.settingsPath, 'utf-8')),
+        antigravityHookCommand(raw.scriptPath),
+      ));
+    } catch { settingsReady = false; }
+  }
   const additionalPathsReady = !raw.additionalPaths || raw.additionalPaths.every((path) => existsSync(path));
   const assetsPrepared = (raw.assetsPrepared ?? raw.configured ?? true) && scriptReady;
   const configured = (raw.configured ?? true) && scriptReady && settingsReady && additionalPathsReady;
@@ -476,7 +477,7 @@ function readMarkerStatus(markerPath: string): PermissionHookStatus {
     return toPermissionHookStatus(JSON.parse(raw) as PermissionHookMarker);
   } catch (error) {
     if (!isMissingFileError(error)) {
-      logger.warn(`[Permissions] Failed to read hook marker at ${markerPath}: ${String(error)}`);
+      process.emitWarning('A Dollhouse permission hook marker could not be read.');
     }
     return { installed: false };
   }
@@ -590,7 +591,7 @@ export async function writeHookMarker(
 ): Promise<string> {
   const markerPath = getPermissionHookMarkerPath(homeDir, marker.host);
   await mkdir(dirname(markerPath), { recursive: true });
-  await writeFile(markerPath, JSON.stringify(marker, null, 2) + '\n', 'utf-8');
+  await writeFile(markerPath, JSON.stringify({ ...marker, credentialProfileVersion: 1 }, null, 2) + '\n', 'utf-8');
   return markerPath;
 }
 
@@ -599,47 +600,32 @@ export async function installHookAssetsForHost(
   homeDir: string,
   sourceScriptPath?: string,
 ): Promise<{ scriptPath: string }> {
-  const normalizedClient = normalizeHookHost(client);
-  const hooksDir = dirname(getPermissionHookScriptPath(homeDir));
-  const sharedTargetPath = getPermissionHookScriptPath(homeDir);
-  const sharedSourcePath = sourceScriptPath ?? join(repoRootFromModule(), 'scripts', 'pretooluse-dollhouse.sh');
-  const portHelperSourcePath = join(repoRootFromModule(), 'scripts', 'permission-port-discovery.sh');
-  const portHelperTargetPath = join(hooksDir, 'permission-port-discovery.sh');
-  const configHelperSourcePath = join(repoRootFromModule(), 'scripts', 'permission-hook-config.sh');
-  const configHelperTargetPath = join(hooksDir, 'permission-hook-config.sh');
-
-  const sharedStat = statSync(sharedSourcePath);
-  if (!sharedStat.isFile()) {
-    logger.warn(`[PermissionHooks] Shared hook bridge missing for ${normalizedClient}: ${sharedSourcePath}`);
-    throw new Error(`Permission hook source script not found: ${sharedSourcePath}`);
+  // Keep writes ordered and fail fast: no later asset may still be publishing
+  // when an earlier copy fails and installation/repair returns to its caller.
+  for (const asset of getManagedHookAssets(client, homeDir, sourceScriptPath)) {
+    if (!statSync(asset.sourcePath).isFile()) {
+      throw new Error(`Permission hook ${asset.kind} is not a file: ${asset.sourcePath}`);
+    }
+    await copyHookAsset(asset.sourcePath, asset.targetPath);
   }
-  await copyHookAsset(sharedSourcePath, sharedTargetPath);
-
-  const portHelperStat = statSync(portHelperSourcePath);
-  if (!portHelperStat.isFile()) {
-    logger.warn(`[PermissionHooks] Port discovery helper missing for ${normalizedClient}: ${portHelperSourcePath}`);
-    throw new Error(`Permission hook helper script not found: ${portHelperSourcePath}`);
+  const platformId = Object.keys(HOOK_PLATFORMS).find(platform => HOOK_PLATFORMS[platform] === normalizeHookHost(client));
+  if (platformId) {
+    const runDir = getPermissionHookRunDir(homeDir);
+    const markerPath = getPermissionHookMarkerPath(homeDir, normalizeHookHost(client));
+    const markerRaw = await readOptionalUtf8File(markerPath) ?? (client === 'claude-code' ? await readOptionalUtf8File(getPermissionHookMarkerPath(homeDir)) : undefined);
+    const marker = markerRaw ? JSON.parse(markerRaw) as PermissionHookMarker : undefined;
+    if (marker?.credentialProfileVersion === 1 && !(await readHookProfile(runDir, platformId))) {
+      throw new Error('Owner credential restoration is required; an issued binding cannot be replaced automatically');
+    }
+    await ensureHookProfile(runDir, platformId);
+    if (marker && marker.credentialProfileVersion !== 1) await writeHookMarker(homeDir, marker);
   }
-  await copyHookAsset(portHelperSourcePath, portHelperTargetPath);
+  return { scriptPath: getPrimaryHookScriptPath(client, homeDir) };
+}
 
-  const configHelperStat = statSync(configHelperSourcePath);
-  if (!configHelperStat.isFile()) {
-    logger.warn(`[PermissionHooks] Config helper missing for ${normalizedClient}: ${configHelperSourcePath}`);
-    throw new Error(`Permission hook config helper not found: ${configHelperSourcePath}`);
-  }
-  await copyHookAsset(configHelperSourcePath, configHelperTargetPath);
-
-  const wrapperTargetPath = getHookWrapperPath(normalizedClient, homeDir);
-  if (!wrapperTargetPath) {
-    return { scriptPath: sharedTargetPath };
-  }
-
-  const wrapperSourcePath = getHookSourcePath(normalizedClient);
-  const wrapperStat = statSync(wrapperSourcePath);
-  if (!wrapperStat.isFile()) {
-    logger.warn(`[PermissionHooks] Wrapper hook script missing for ${normalizedClient}: ${wrapperSourcePath}`);
-    throw new Error(`Permission hook wrapper script not found: ${wrapperSourcePath}`);
-  }
-  await copyHookAsset(wrapperSourcePath, wrapperTargetPath);
-  return { scriptPath: wrapperTargetPath };
+export async function auditHookCredential(host: string, homeDir: string): Promise<boolean> {
+  const platformId = Object.keys(HOOK_PLATFORMS).find(platform => HOOK_PLATFORMS[platform] === normalizeHookHost(host));
+  if (!platformId) return false;
+  const profile = await readHookProfile(getPermissionHookRunDir(homeDir), platformId);
+  return Boolean(profile && !profile.revoked);
 }

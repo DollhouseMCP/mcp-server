@@ -28,6 +28,8 @@ import { ValidationRegistry } from '../../../../src/services/validation/Validati
 import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
 import { SerializationService } from '../../../../src/services/SerializationService.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
 
 const metadataService: MetadataService = createTestMetadataService();
 
@@ -232,18 +234,13 @@ This agent activates personas (no cycles).
     };
 
     container = new DollhouseContainer();
-    container.register<PortfolioManager>('PortfolioManager', () => mockPortfolioManager as any);
-    container.register<FileLockManager>('FileLockManager', () => new FileLockManager());
+    container.replace<PortfolioManager>('PortfolioManager', () => mockPortfolioManager as any);
+    container.replace<FileLockManager>('FileLockManager', () => new FileLockManager());
 
     // Mock FileOperationsService
     const fileStore = new Map<string, string>(); // Track written files
 
-    const mockFileOperations = {
-      createDirectory: jest.fn().mockResolvedValue(undefined),
-      exists: jest.fn().mockImplementation((filePath: string) => {
-        return Promise.resolve(fileStore.has(filePath));
-      }),
-      readFile: jest.fn().mockImplementation((filePath: string) => {
+    const readFileImpl = jest.fn().mockImplementation((filePath: string) => {
         // Check if file was written to fileStore first
         if (fileStore.has(filePath)) {
           return Promise.resolve(fileStore.get(filePath)!);
@@ -309,8 +306,15 @@ activates:
 # Empty Activates Agent
 `);
         }
-        return Promise.reject(new Error('File not found'));
+        // A missing file is ENOENT, as the real file service reports it.
+        return Promise.reject(Object.assign(new Error('File not found'), { code: 'ENOENT' }));
+      });
+    const mockFileOperations: any = {
+      createDirectory: jest.fn().mockResolvedValue(undefined),
+      exists: jest.fn().mockImplementation((filePath: string) => {
+        return Promise.resolve(fileStore.has(filePath));
       }),
+      readFile: readFileImpl,
       writeFile: jest.fn().mockImplementation((filePath: string, content: string) => {
         fileStore.set(filePath, content);
         return Promise.resolve(undefined);
@@ -321,30 +325,28 @@ activates:
       validatePath: jest.fn().mockReturnValue(true),
       createFileExclusive: jest.fn().mockResolvedValue(true)
     };
-    container.register<FileOperationsService>('FileOperationsService', () => mockFileOperations as any);
+    // BaseElementManager.load uses readElementFile. Wire it dynamically so tests
+    // that replace mockFileOperations.readFile later still take effect.
+    mockFileOperations.readElementFile = jest.fn((...args: unknown[]) => mockFileOperations.readFile(...args));
+    // The storage layer shares this service: definition reads go through it under the scan policy.
+    mockFileOperations.auditElementRead = jest.fn();
+    mockFileOperations.stat = mockFileOperations.stat ?? jest.fn().mockResolvedValue({ isDirectory: () => true, isFile: () => false, mtimeMs: 0, size: 0 });
+    mockFileOperations.listDirectoryWithTypes = mockFileOperations.listDirectoryWithTypes ?? jest.fn().mockResolvedValue([]);
+    container.replace<FileOperationsService>('FileOperationsService', () => mockFileOperations as any);
 
     // Register DI services
-    container.register('SerializationService', () => new SerializationService());
-    container.register('MetadataService', () => metadataService);
-    container.register('ValidationRegistry', () => new ValidationRegistry(
+    container.replace('SerializationService', () => new SerializationService());
+    container.replace('MetadataService', () => metadataService);
+    container.replace('ValidationRegistry', () => new ValidationRegistry(
       new ValidationService(),
       new TriggerValidationService(),
       metadataService
     ));
 
-    // Create AgentManager instance
-    const agentManagerInstance = new AgentManager(
-      container.resolve('PortfolioManager'),
-      container.resolve('FileLockManager'),
-      portfolioPath,
-      container.resolve('FileOperationsService'),
-      container.resolve('ValidationRegistry'),
-      container.resolve('SerializationService'),
-      container.resolve('MetadataService')
-    );
-
-    // Set up element manager resolver for activating elements
-    AgentManager.setElementManagerResolver((managerName: string) => {
+    // Issue #1948: Element manager resolver passed via constructor deps.
+    // Uses lazy reference to agentManagerInstance for self-referential activation.
+    let agentManagerInstance: AgentManager;
+    const elementManagerResolver = (managerName: string) => {
       if (managerName === 'PersonaManager') {
         return {
           list: async () => [{
@@ -354,13 +356,25 @@ activates:
         } as any;
       }
       if (managerName === 'AgentManager') {
-        // Return the same agent manager to enable agent-to-agent activation
         return agentManagerInstance;
       }
       return null;
+    };
+
+    agentManagerInstance = new AgentManager({
+      portfolioManager: container.resolve('PortfolioManager'),
+      fileLockManager: container.resolve('FileLockManager'),
+      baseDir: portfolioPath,
+      fileOperationsService: container.resolve('FileOperationsService'),
+      validationRegistry: container.resolve('ValidationRegistry'),
+      serializationService: container.resolve('SerializationService'),
+      metadataService: container.resolve('MetadataService'),
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(container.resolve('FileOperationsService')),
+      elementManagerResolver,
     });
 
-    container.register('AgentManager', () => agentManagerInstance);
+    container.replace('AgentManager', () => agentManagerInstance);
 
     agentManager = container.resolve<AgentManager>('AgentManager');
 
@@ -376,9 +390,9 @@ activates:
 
   describe('Self-referential activation', () => {
     it('should block agent that activates itself', async () => {
-      // Create the agent
+      // The fixture is supplied by the mocked storage read.
       const agentData = createSelfReferencingAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // Try to execute - should throw with circular detection error
       await expect(
@@ -388,7 +402,7 @@ activates:
 
     it('should provide clear error message with cycle path', async () => {
       const agentData = createSelfReferencingAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       try {
         await agentManager.executeAgent('recursive-agent', {});
@@ -406,8 +420,8 @@ activates:
     it('should detect circular activation between two agents', async () => {
       const agentAData = createAgentA();
       const agentBData = createAgentB();
-      await agentManager.create(agentAData.name, agentAData.content);
-      await agentManager.create(agentBData.name, agentBData.content);
+      await expect(agentManager.findForUpdate(agentAData.name)).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate(agentBData.name)).resolves.toBeDefined();
 
       // Static cycle detection should catch A→B→A before any activation occurs
       await expect(
@@ -431,9 +445,9 @@ activates:
       const agentCData = createAgentC();
       const agentDData = createAgentD();
       const agentEData = createAgentE();
-      await agentManager.create(agentCData.name, agentCData.content);
-      await agentManager.create(agentDData.name, agentDData.content);
-      await agentManager.create(agentEData.name, agentEData.content);
+      await expect(agentManager.findForUpdate(agentCData.name)).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate(agentDData.name)).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate(agentEData.name)).resolves.toBeDefined();
 
       // Static cycle detection should catch C→D→E→C
       await expect(
@@ -461,7 +475,7 @@ activates:
       // This test documents the design decision
 
       const agentData = createSelfReferencingAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // Should detect self-reference and throw error
       await expect(
@@ -474,7 +488,7 @@ activates:
     it('should allow agents that do not form cycles', async () => {
       // Create an agent that activates personas (no cycle)
       const agentData = createNormalAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // Should execute successfully
       const result = await agentManager.executeAgent('normal-agent', {});
@@ -485,7 +499,7 @@ activates:
 
     it('should track agent chain depth correctly', async () => {
       const agentData = createNormalAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       const result = await agentManager.executeAgent('normal-agent', {});
       expect(result.executionContext).toBeDefined();
@@ -497,7 +511,7 @@ activates:
   describe('Non-circular multi-agent chains', () => {
     it('should allow agents that activate non-agent elements only', async () => {
       const agentData = createNormalAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // normal-agent only activates personas, no cycles possible
       const result = await agentManager.executeAgent('normal-agent', {});
@@ -589,10 +603,10 @@ goal:
         return originalReadFile(filePath);
       });
 
-      await agentManager.create('diamond-a', '');
-      await agentManager.create('diamond-b', '');
-      await agentManager.create('diamond-c', '');
-      await agentManager.create('diamond-d', '');
+      await expect(agentManager.findForUpdate('diamond-a')).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate('diamond-b')).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate('diamond-c')).resolves.toBeDefined();
+      await expect(agentManager.findForUpdate('diamond-d')).resolves.toBeDefined();
 
       // Diamond graph has no cycles, should execute successfully
       const result = await agentManager.executeAgent('diamond-a', {});
@@ -603,7 +617,7 @@ goal:
 
   describe('Edge cases', () => {
     it('should handle agents with no activates configuration', async () => {
-      await agentManager.create('minimal-agent', ''); // Content loaded from mock
+      await expect(agentManager.findForUpdate('minimal-agent')).resolves.toBeDefined(); // Content loaded from mock
 
       // Should execute without error
       const result = await agentManager.executeAgent('minimal-agent', {});
@@ -612,7 +626,7 @@ goal:
     });
 
     it('should handle empty activates.agents array', async () => {
-      await agentManager.create('empty-activates-agent', ''); // Content loaded from mock
+      await expect(agentManager.findForUpdate('empty-activates-agent')).resolves.toBeDefined(); // Content loaded from mock
 
       // Should execute without error
       const result = await agentManager.executeAgent('empty-activates-agent', {});
@@ -622,7 +636,7 @@ goal:
 
     it('should warn when an activated agent cannot be resolved', async () => {
       const agentData = createGhostActivatorAgent();
-      await agentManager.create(agentData.name, agentData.content);
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
 
       // ghost-agent does not exist, so cycle detection should warn but not throw
       const result = await agentManager.executeAgent('ghost-activator', {});
@@ -633,6 +647,20 @@ goal:
       const mockedWarn = logger.warn as jest.MockedFunction<typeof logger.warn>;
       const warnCalls = mockedWarn.mock.calls.map(call => String(call[0]));
       expect(warnCalls.some(msg => msg.includes('could not be resolved during cycle detection'))).toBe(true);
+    });
+
+    it('propagates a failed read of an activated agent instead of treating it as having no children', async () => {
+      const agentData = createGhostActivatorAgent();
+      await expect(agentManager.findForUpdate(agentData.name)).resolves.toBeDefined();
+      const mockFileOps = (agentManager as any).fileOperations;
+      const read = mockFileOps.readFile;
+      mockFileOps.readFile = jest.fn().mockImplementation((filePath: string) => path.basename(filePath) === 'ghost-agent.md'
+        ? Promise.reject(Object.assign(new Error('I/O error'), { code: 'EIO' })) : read(filePath));
+      try {
+        await expect(agentManager.executeAgent('ghost-activator', {})).rejects.toMatchObject({ kind: 'unreadable' });
+      } finally {
+        mockFileOps.readFile = read;
+      }
     });
   });
 
@@ -676,7 +704,7 @@ activates:
 
       // Create all 13 chain agents
       for (let i = 0; i <= 12; i++) {
-        await agentManager.create(`chain-${i}`, '');
+        await expect(agentManager.findForUpdate(`chain-${i}`)).resolves.toBeDefined();
       }
 
       // The cycle is at depth 13 but the DFS limit is 10, so no cycle should be detected

@@ -18,7 +18,7 @@ import { DollhouseMCPServer } from '../../../src/index.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import { AgentManager } from '../../../src/elements/agents/AgentManager.js';
-import { createPortfolioTestEnvironment, preConfirmAllOperations, waitForCacheSettle, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
+import { createPortfolioTestEnvironment, preConfirmAllOperations, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 
 describe('Agent execution lifecycle edge cases', () => {
   let env: PortfolioTestEnvironment;
@@ -65,8 +65,6 @@ describe('Agent execution lifecycle edge cases', () => {
       console.log(`createAgent('${name}') failed:`, result.message);
     }
     expect(result.success).toBe(true);
-    // Issue #276: Allow cache to settle
-    await waitForCacheSettle();
   }
 
   async function executeAgent(name: string, params: Record<string, unknown> = {}) {
@@ -147,7 +145,8 @@ describe('Agent execution lifecycle edge cases', () => {
       expect(result.success).toBe(false);
       if (!result.success) {
         expect(result.error).toContain('edge-noexec-2');
-        expect(result.error).toContain('No in-progress goal found');
+        expect(result.error).toContain('No active execution found');
+        expect(result.error).toContain('in this session');
       }
     });
 
@@ -217,7 +216,8 @@ describe('Agent execution lifecycle edge cases', () => {
       expect(result.success).toBe(false);
       if (!result.success) {
         expect(result.error).toContain('edge-postcomplete-2');
-        expect(result.error).toContain('No in-progress goal found');
+        expect(result.error).toContain('No active execution found');
+        expect(result.error).toContain('in this session');
       }
     });
 
@@ -485,7 +485,8 @@ describe('Agent execution lifecycle edge cases', () => {
       expect(result.success).toBe(false);
       if (!result.success) {
         expect(result.error).toContain('edge-nonexistent-3');
-        expect(result.error).toContain('not found');
+        expect(result.error).toContain('No active execution found');
+        expect(result.error).toContain('in this session');
       }
     });
   });
