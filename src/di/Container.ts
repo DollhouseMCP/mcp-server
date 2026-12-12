@@ -56,7 +56,7 @@ import { PortfolioRepoManager } from "../portfolio/PortfolioRepoManager.js";
 import { GitHubPortfolioIndexer } from "../portfolio/GitHubPortfolioIndexer.js";
 import { PortfolioSyncManager } from "../portfolio/PortfolioSyncManager.js";
 import { getPortfolioRepositoryName } from "../config/portfolioConfig.js";
-import type { ConfigManager } from "../config/ConfigManager.js";
+import type { CapabilityIndexResourcesConfig, ConfigManager } from "../config/ConfigManager.js";
 import type { IndexConfigManager } from "../portfolio/config/IndexConfig.js";
 import type { PerformanceMonitor } from "../utils/PerformanceMonitor.js";
 import { BuildInfoService } from "../services/BuildInfoService.js";
@@ -1538,8 +1538,13 @@ export class DollhouseContainer {
     const contextTracker = this.resolve<ContextTracker>('ContextTracker');
     const sid = sessionContext.sessionId;
 
+    // Memory deserialization reads retention synchronously on the first tool call.
+    const httpUserId = validateUserId(sessionContext.userId);
+    const configManager = this.resolve<ConfigManager>('ConfigManager');
+    await configManager.ensureUserConfigLoaded(httpUserId);
+
     // Issue #1948: Create a child container for this session's scoped services
-    const userScope = this.resolve<SessionContainerRegistry>('SessionContainerRegistry').getUserScope(sessionContext.userId);
+    const userScope = this.resolve<SessionContainerRegistry>('SessionContainerRegistry').getUserScope(httpUserId);
     const child = new SessionContainer(userScope, sid);
 
     // ── Per-user path resolution for this session ────────────────────
@@ -1547,7 +1552,6 @@ export class DollhouseContainer {
     // These are used to scope file-mode stores and the session-scoped
     // PathValidator to this user's subtree.
     const userPathResolver = this.resolve<IUserPathResolver>('UserPathResolver');
-    const httpUserId = validateUserId(sessionContext.userId);
     const userStateDir = userPathResolver.getUserStateDir(httpUserId);
     const userAuthDir = userPathResolver.getUserAuthDir(httpUserId);
     const userBackupsDir = userPathResolver.getUserBackupsDir(httpUserId);
@@ -1729,18 +1733,11 @@ export class DollhouseContainer {
     child.resolve<MCPAQLHandler>('mcpAqlHandler');
 
     // Per-session Server, ServerSetup, ToolRegistry — registered in child container
-    const capabilities: Record<string, Record<string, unknown>> = { tools: {} };
-    try {
-      const configManager = this.resolve<ConfigManager>('ConfigManager');
-      const resourcesConfig = configManager.getSetting<Record<string, unknown>>('elements.enhanced_index.resources');
-      if (resourcesConfig?.advertise_resources === true) {
-        capabilities.resources = {};
-      }
-    } catch (configError) {
-      logger.debug('[HTTP Session] Config not available for resources capability, using safe default', {
-        error: configError instanceof Error ? configError.message : String(configError),
-      });
-    }
+    // Use the same operator-sourced snapshot for advertisement and registration.
+    const resources = contextTracker.run(contextTracker.createSessionContext('background-task', sessionContext),
+      () => configManager.getSetting<CapabilityIndexResourcesConfig>('elements.enhanced_index.resources'));
+    const httpResources = resources?.advertise_resources === true ? { resources, portfolioDir: userPortfolioDir } : undefined;
+    const capabilities = httpResources ? { tools: {}, resources: {} } : { tools: {} };
 
     const serverModule = await import('@modelcontextprotocol/sdk/server/index.js') as Record<string, unknown>;
     const LowLevelServer = serverModule['Server'] as new (
@@ -1760,10 +1757,14 @@ export class DollhouseContainer {
     });
 
     // Wire up: setup server with tools
-    const server = child.resolve<LowLevelMcpServer>('Server');
+    const server = child.resolve<Parameters<ServerSetup['setupServer']>[0]>('Server');
     const toolRegistry = child.resolve<ToolRegistry>('ToolRegistry');
     const serverSetup = child.resolve<ServerSetup>('ServerSetup');
-    serverSetup.setupServer(server as unknown as Parameters<ServerSetup['setupServer']>[0], toolRegistry, bundle.elementCrudHandler);
+    serverSetup.setupServer(server, toolRegistry, bundle.elementCrudHandler);
+    if (httpResources) {
+      const { ResourceHandler } = await import('../handlers/ResourceHandler.js');
+      await new ResourceHandler(configManager).initialize(server, httpResources);
+    }
     await this.registerSessionIntegrationTools(toolRegistry, bundle, contextTracker, sessionContext);
     this.resolve<SessionContainerRegistry>('SessionContainerRegistry').register(sid, child);
 

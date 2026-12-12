@@ -4,56 +4,10 @@
  * Exposes the capability index as an MCP resource for injection into LLM context.
  * Provides both summary (action_triggers only) and full index variants.
  *
- * ⚠️ MERGE STATUS: PORTED BUT NOT INTEGRATED (October 2025)
- *
- * This file was ported from main branch (v1.9.18-v1.9.24) but is NOT currently
- * integrated into the refactored DI architecture. Integration is planned for a
- * future phase once the Enhanced Index system is fully operational.
- *
- * CURRENT STATE:
- * - ✅ File ported and preserved for future use
- * - ❌ NOT registered in DI Container
- * - ❌ NOT registered with MCP server
- * - ❌ NOT accessible to users
- *
- * ⚠️ ORIGINAL STATUS: NON-FUNCTIONAL IN CLAUDE CODE (October 2025)
- *
- * This is a FUTURE-PROOF implementation. MCP Resources are currently:
- * - ✅ Fully implemented and MCP specification compliant
- * - ❌ NOT working in Claude Code (discovery only, never read)
- * - ⚠️ Manual attachment only in Claude Desktop/VS Code
- *
- * WHY IMPLEMENT NOW?
- * - Early adopter advantage when clients add full support
- * - Manual attachment works in Claude Desktop/VS Code
- * - Zero overhead when disabled (default configuration)
- *
- * DEFAULT: DISABLED FOR SAFETY
- * Resources are disabled by default to avoid token overhead and ensure
- * no surprises for users. Must be explicitly enabled in configuration.
- *
- * WHEN WILL THIS BE USEFUL?
- * When Claude Code and other MCP clients implement the missing
- * resources/read functionality and automatic resource injection.
- * Expected timeline: Unknown.
- *
- * For detailed research, see:
- * docs/development/MCP_RESOURCES_SUPPORT_RESEARCH_2025-10-16.md
- *
- * For user documentation, see:
- * docs/configuration/MCP_RESOURCES.md
- *
- * FUTURE INTEGRATION TASKS:
- * - [ ] Register in DI Container (src/di/Container.ts)
- * - [ ] Add configuration option for enabling resources
- * - [ ] Register resource handlers with MCP server when enabled
- * - [ ] Add unit tests for resource generation
- * - [ ] Add integration tests for MCP resource protocol
+ * ResourceHandler registers this opt-in resource for stdio and HTTP.
+ * HTTP sessions use the portfolio directory resolved for their user.
  */
 
-// FIX: Added node: prefix to built-in Node.js imports
-// Previously: import fs from 'fs/promises'; etc.
-// Now: import fs from 'node:fs/promises'; for Node.js convention
 import path from 'node:path';
 import yaml from 'js-yaml';
 import os from 'node:os';
@@ -139,12 +93,7 @@ interface MCPResourceReadResponse {
  * 2. Avoids unexpected token overhead when clients do implement reading
  * 3. Provides opt-in behavior for users who want to test manually in Claude Desktop
  *
- * TO ENABLE:
- * Set in config: resources.enabled = true
- * Or environment: DOLLHOUSE_RESOURCES_ENABLED=true
- *
- * NOTE: This class always provides resource handlers for MCP protocol compliance,
- * but the resources are only registered with the MCP server if explicitly enabled.
+ * Enabled by elements.enhanced_index.resources.advertise_resources.
  */
 export class CapabilityIndexResource {
   private readonly capabilityIndexPath: string;
@@ -153,17 +102,12 @@ export class CapabilityIndexResource {
   private readonly CACHE_TTL = 60000; // 60 seconds
   private readonly fileOperations: IFileOperationsService;
 
-  constructor(fileOperations: IFileOperationsService) {
+  constructor(
+    fileOperations: IFileOperationsService,
+    portfolioDir = process.env.DOLLHOUSE_PORTFOLIO_DIR || path.join(os.homedir(), '.dollhouse', 'portfolio'),
+  ) {
     this.fileOperations = fileOperations;
-
-    // Respect environment variable if set (for testing), otherwise use default
-    const portfolioDir = process.env.DOLLHOUSE_PORTFOLIO_DIR
-      || path.join(os.homedir(), '.dollhouse', 'portfolio');
-
-    this.capabilityIndexPath = path.join(
-      portfolioDir,
-      'capability-index.yaml'
-    );
+    this.capabilityIndexPath = path.join(portfolioDir, 'capability-index.yaml');
   }
 
   /**

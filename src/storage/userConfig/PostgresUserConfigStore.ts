@@ -12,9 +12,8 @@
  * A `load(userIdA)` call CANNOT see `userIdB`'s row — guaranteed at
  * the database layer, not just by application logic.
  *
- * Atomicity: `save()` issues a single `INSERT ... ON CONFLICT (user_id)
- * DO UPDATE` statement. Per-user, so even if two writes race for the
- * same user, the database serializes them.
+ * Conditional saves use the unique key to arbitrate first writes and a
+ * row lock to check existing versions. Unconditional saves remain upserts.
  *
  * Foreign key: `user_settings.user_id → users.id ON DELETE CASCADE`,
  * so callers MUST ensure the user row exists before calling `save()`.
@@ -75,7 +74,7 @@ export class PostgresUserConfigStore implements IUserConfigStore {
     options: { readonly expectedUpdatedAt?: number } = {},
   ): Promise<void> {
     assertValidUserId(userId);
-    const now = new Date();
+    const { expectedUpdatedAt } = options;
     const writeRow = {
       userId,
       githubConfig: config.githubConfig,
@@ -88,18 +87,26 @@ export class PostgresUserConfigStore implements IUserConfigStore {
       autoActivateConfig: config.autoActivateConfig,
       sourcePriorityConfig: config.sourcePriorityConfig,
       userIdentityConfig: config.userIdentityConfig,
-      updatedAt: now,
+      updatedAt: new Date(Math.max(Date.now(), (expectedUpdatedAt ?? 0) + 1)),
     };
 
     await withUserContext(this.db, userId, async (tx) => {
-      if (options.expectedUpdatedAt !== undefined) {
+      // SELECT FOR UPDATE cannot lock an absent row.
+      if (expectedUpdatedAt === DEFAULT_USER_CONFIG.updatedAt) {
+        const inserted = await tx.insert(userSettings).values(writeRow)
+          .onConflictDoNothing({ target: userSettings.userId })
+          .returning({ userId: userSettings.userId });
+        if (inserted.length === 0) throw new UserConfigConflictError();
+        return;
+      }
+      if (expectedUpdatedAt !== undefined) {
         const lockedRows = await tx
           .select({ updatedAt: userSettings.updatedAt })
           .from(userSettings)
           .where(eq(userSettings.userId, userId))
           .for('update');
-        const currentUpdatedAt = lockedRows[0]?.updatedAt.getTime() ?? DEFAULT_USER_CONFIG.updatedAt;
-        if (currentUpdatedAt !== options.expectedUpdatedAt) throw new UserConfigConflictError();
+        const currentUpdatedAt = lockedRows.at(0)?.updatedAt.getTime();
+        if (currentUpdatedAt !== expectedUpdatedAt) throw new UserConfigConflictError();
       }
       await tx
         .insert(userSettings)
