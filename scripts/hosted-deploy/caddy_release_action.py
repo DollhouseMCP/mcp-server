@@ -24,6 +24,8 @@ from caddy_unchanged_action import no_other_writers
 from caddy_volume_migration import inspect_one, inspect_volumes
 from image_scan_intake import unique_object
 
+DEFAULT_TLS_MIN_VERSION = 'TLSv1.2'
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -50,8 +52,8 @@ def validate_renderer(renderer):
         raise ValueError('invalid fixed Caddy renderer inputs')
     if renderer['PROXY_MODE'] not in ('caddy-http', 'caddy-tls') or renderer['CADDY_ACCESS_LOG'] not in ('true', 'false'):
         raise ValueError('invalid fixed Caddy renderer mode')
-    minimum = renderer.get('TLS_MIN_VERSION', 'TLSv1.2')
-    if minimum not in ('TLSv1.2', 'TLSv1.3') or (minimum == 'TLSv1.3' and renderer['PROXY_MODE'] != 'caddy-tls'):
+    minimum = renderer.get('TLS_MIN_VERSION', DEFAULT_TLS_MIN_VERSION)
+    if minimum not in (DEFAULT_TLS_MIN_VERSION, 'TLSv1.3') or (minimum == 'TLSv1.3' and renderer['PROXY_MODE'] != 'caddy-tls'):
         raise ValueError('invalid fixed Caddy TLS minimum')
     if (not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?', renderer['HOSTNAME'])
             or '..' in renderer['HOSTNAME']):
@@ -71,7 +73,7 @@ def render_profiles(renderer, token):
         raise ValueError('invalid Caddy verification token')
     command = ['/bin/bash', '-e', '-c', 'source "$1"; caddyfile_content "$2" "$3"', 'caddy-render', script]
     # Supply the historical default only to Bash, leaving the receipt input intact.
-    env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'TLS_MIN_VERSION': 'TLSv1.2', **renderer}
+    env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'TLS_MIN_VERSION': DEFAULT_TLS_MIN_VERSION, **renderer}
     normal = bounded_input([*command, 'false', token], env=env)
     verification = bounded_input([*command, 'true', token], env=env)
     return normal, verification

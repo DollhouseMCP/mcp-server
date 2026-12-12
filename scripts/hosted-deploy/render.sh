@@ -234,7 +234,7 @@ EOF
 }
 
 caddy_site_open() {
-  printf '%s {\n' "$1"
+  printf '{\n'
   if [[ "${PROXY_MODE}" == caddy-tls && "${TLS_MIN_VERSION-TLSv1.2}" == TLSv1.3 ]]; then
     printf '\ttls {\n\t\tprotocols tls1.3\n\t}\n'
   fi
@@ -260,7 +260,7 @@ caddyfile_content() {
     [[ "${token}" =~ ^[0-9a-f]{32}$ ]] || die 'invalid Caddy verification token'
     cat <<EOF
 $(caddy_global_options_block true)
-$(caddy_site_open "${site_address}")
+${site_address} $(caddy_site_open)
 	encode gzip
 
 $(caddy_access_log_block)
@@ -297,7 +297,7 @@ EOF
 
   cat <<EOF
 $(caddy_global_options_block)
-$(caddy_site_open "${site_address}")
+${site_address} $(caddy_site_open)
 	encode gzip
 
 $(caddy_access_log_block)
