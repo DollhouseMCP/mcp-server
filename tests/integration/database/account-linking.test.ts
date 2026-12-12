@@ -11,6 +11,7 @@ import { hashEmail } from '../../../src/auth/embedded-as/methods/MagicLinkMethod
 import { PostgresAuthStorageLayer } from '../../../src/auth/embedded-as/storage/PostgresAuthStorageLayer.js';
 import { PostgresRateLimitStore } from '../../../src/auth/embedded-as/storage/PostgresRateLimitStore.js';
 import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../src/billing/BillingConfig.js';
+import { lockAuthAllowlistIdentitiesWithTx, lockAuthPrincipalsWithTx } from '../../../src/database/authPrincipalLock.js';
 import { authAccounts, authIdentityEvents, users } from '../../../src/database/schema/index.js';
 import { promoRedemptions } from '../../../src/database/schema/billing.js';
 import { PostgresConsoleIdentityResolver } from '../../../src/web-console/identity/PostgresConsoleIdentityResolver.js';
@@ -192,6 +193,38 @@ describe('self-service login ownership in PostgreSQL', () => {
     const mcp = new UserIdentityService({ db, appConnectionUrl: TEST_DB_ADMIN_URL, ssl: 'disable' });
     await expect(mcp.resolveUserForSub(actor.authSub)).rejects.toThrow('Account is not available');
     expect(await mcp.resolveUserForSub('google_' + externalSub)).toBe(actor.userId);
+  });
+
+  it('lets sign-in lock a remaining login row while unlink waits for its identity locks', async () => {
+    if (!available) return;
+    const { actor } = await fixture();
+    const externalSub = randomUUID();
+    const email = randomUUID() + '@example.test';
+    const sub = 'google_' + externalSub;
+    expect(await store.link(actor, 'google', { externalSub, email })).toBe('linked');
+    let unlink: Promise<string> | undefined;
+    await db.transaction(async tx => {
+      // Pause provisioning just before its upsert, then observe the competing
+      // transaction in PostgreSQL instead of relying on a scheduling delay.
+      await lockAuthPrincipalsWithTx(tx, [sub]);
+      await lockAuthAllowlistIdentitiesWithTx(tx, [{ kind: 'email', normalizedValue: email }]);
+      unlink = store.unlink(actor, actor.authSub);
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const waiting = await tx.execute(sql`
+          SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'advisory'
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+        `);
+        if (waiting.length > 0) {
+          const rows = await tx.select().from(authAccounts).where(eq(authAccounts.sub, sub)).for('update', { noWait: true });
+          expect(rows).toHaveLength(1);
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      throw new Error('Unlink did not wait for the remaining sign-in');
+    });
+    expect(await unlink).toBe('unlinked');
   });
 
   it('serializes concurrent detaches and refuses the last working login', async () => {
