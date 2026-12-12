@@ -170,7 +170,7 @@ export class FileMemoryOwnedErasure {
       { cause: failures[0] }), { code: evidenceCauseCode(failures[0]) });
   }
   /** Start the next observation only after the caller has checked the preceding result. */
-  private *proofBatches<T>(items: Iterable<T>, prove: (item: T) => Promise<void>) {
+  private async *proofBatches<T>(items: Iterable<T>, prove: (item: T) => Promise<void>) {
     if (this.protocol.schema !== 2) {
       for (const item of items) yield prove(item);
       return;
@@ -207,7 +207,7 @@ export class FileMemoryOwnedErasure {
     }
     return observed.children.find(item => item.name === name);
   }
-  private *registryAdditions(observed: ErasureDirectoryCapture, added: Map<string, ErasureArtifact>) {
+  private async *registryAdditions(observed: ErasureDirectoryCapture, added: Map<string, ErasureArtifact>) {
     for (const [locator, artifact] of added) {
       const name = locator.split('/').at(-1)!;
       yield this.registryChild(observed, locator, name).then(child => ({ child, artifact }));
@@ -526,8 +526,9 @@ export class FileMemoryOwnedErasure {
     }
     return selected;
   }
-  private *namespaceExclusions(observations: { namespace: ErasureNamespace; observed: ErasureDirectoryCapture }[],
-    selected: Set<string>, replacement?: ErasureReplacementSnapshot) {
+  private async *namespaceExclusions(observations: { namespace: ErasureNamespace; observed: ErasureDirectoryCapture }[],
+    selected: Set<string>) {
+    const replacement = await this.proveHead();
     for (const { namespace, observed } of observations) {
       const registry = namespace.locator === '.memory-owners/owners';
       const excluded = registry ? selected : new Set<string>();
@@ -547,8 +548,7 @@ export class FileMemoryOwnedErasure {
       if (!erasureSameDirectory(namespace, observed)) erasureFail();
       observations.push({ namespace, observed });
     }
-    const replacement = await this.proveHead();
-    for await (const { namespace, observed, excluded } of this.namespaceExclusions(observations, selected, replacement)) {
+    for await (const { namespace, observed, excluded } of this.namespaceExclusions(observations, selected)) {
       const parts = this.record.head.locator.split('/'), name = parts.pop()!, parent = parts.join('/') || '.';
       const ignored = namespace.locator === parent ? new Set([...excluded, name,
         `.${evidenceDigest(name)}.memory-owner.json`, `.${evidenceDigest(name)}.memory-write.json`]) : excluded;
