@@ -349,7 +349,7 @@ function showConsole(principal, metadata) {
 function initialTab() {
   const available = [...document.querySelectorAll('.console-tab:not([hidden])')].map(t => t.dataset.tab);
   if (hookDeviceCodeFromLocation() && available.includes('connect')) return 'connect';
-  return initialConsoleTab(available, globalThis.location.search, connectBootstrap?.connect?.first_run === true);
+  return initialConsoleTab(available, globalThis.location.search);
 }
 
 // Strip a provider prefix (e.g. "local_live_user" → "live_user") for a friendlier

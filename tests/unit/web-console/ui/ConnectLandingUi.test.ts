@@ -33,7 +33,11 @@ async function launch(search: string, firstRun: boolean, authenticated = true) {
   await new Promise(resolve => setTimeout(resolve, 0));
 }
 describe('actual Console shell first-run landing and sign-in handoff', () => {
-  it('overrides an ordinary landing tab for a fresh account and loads its three-step Connect checklist', async () => {
+  it('honors ?tab=portfolio for a first-run account', async () => {
+    await launch('?tab=portfolio', true);
+    expect(document.querySelector('.tab-panel.active')!.id).toBe('tab-portfolio');
+  });
+  it('prioritizes a valid client hint over the requested tab and loads the first-run Connect checklist', async () => {
     await launch('?tab=portfolio&client=cursor', true);
     expect(document.querySelector('.tab-panel.active')!.id).toBe('tab-connect');
     expect(document.querySelectorAll('[data-connect-step]')).toHaveLength(3);

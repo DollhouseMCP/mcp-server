@@ -8,8 +8,8 @@ const CLIENT_NAMES = {
   codex: ['codex', 'codex-cli', 'codex desktop', 'codex_cli_rs', 'codex-desktop'],
   antigravity: ['antigravity', 'google-antigravity', 'google antigravity'],
 };
-export function initialConsoleTab(available, search, firstRun = false) {
-  if (available.includes('connect') && (firstRun || connectClientFromSearch(search))) return 'connect';
+export function initialConsoleTab(available, search) {
+  if (available.includes('connect') && connectClientFromSearch(search)) return 'connect';
   const requested = new URLSearchParams(search).get('tab');
   if (available.includes(requested)) return requested;
   return available.includes('connect') ? 'connect' : available[0];

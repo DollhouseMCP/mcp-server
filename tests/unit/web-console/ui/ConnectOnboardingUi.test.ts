@@ -116,11 +116,14 @@ describe('first-run Connect checklist and safe client hints', () => {
     get.mockResolvedValueOnce({ status: 200, body: { ...fresh, connect: { ...fresh.connect, default_connection_name: 'other-default' } } });
     (root().querySelector('#connect-refresh') as HTMLButtonElement).click(); await tick(); expect(input.value).toBe('keep-my-name');
   });
-  it('routes fresh accounts into Connect while retaining ordinary landing choices for existing accounts', () => {
-    expect(onboarding.initialConsoleTab(['connect', 'portfolio'], '?tab=portfolio', true)).toBe('connect');
-    expect(onboarding.initialConsoleTab(['connect', 'portfolio'], '?tab=portfolio', false)).toBe('portfolio');
-    expect(onboarding.initialConsoleTab(['connect', 'portfolio'], '?tab=portfolio&client=cursor', false)).toBe('connect');
-    expect(onboarding.initialConsoleTab(['portfolio'], '?client=cursor', true)).toBe('portfolio');
+  it('defaults to Connect when the requested tab is missing or unavailable', () => {
+    expect(onboarding.initialConsoleTab(['portfolio', 'connect'], '')).toBe('connect');
+    expect(onboarding.initialConsoleTab(['portfolio', 'connect'], '?tab=billing')).toBe('connect');
+  });
+  it('respects available tabs and prioritizes valid client hints', () => {
+    expect(onboarding.initialConsoleTab(['connect', 'portfolio'], '?tab=portfolio')).toBe('portfolio');
+    expect(onboarding.initialConsoleTab(['connect', 'portfolio'], '?tab=portfolio&client=cursor')).toBe('connect');
+    expect(onboarding.initialConsoleTab(['portfolio'], '?client=cursor')).toBe('portfolio');
     expect(intent.consoleLoginReturnPath('?client=cursor&return_to=https://evil.test')).toBe('/ui?tab=connect&client=cursor');
     expect(intent.consoleLoginReturnPath('?client=%3Cscript%3E&tab=logs')).toBe('/ui?tab=logs');
   });
