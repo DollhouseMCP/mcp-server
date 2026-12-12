@@ -50,6 +50,44 @@ describe('standalone entitlement derivation', () => {
       expect(deriveSnapshot(catalog,[grant({source,activeUntil:now})],[],now).modules[1].status).toBe('inactive');
     }
   });
+  it.each([
+    { activeUntil: null, endedAt: now },
+    { activeUntil: now, endedAt: null },
+    { activeUntil: future, endedAt: now },
+    { activeUntil: now, endedAt: future },
+  ])('anchors grace to the first end for %j, even after the grant disappears', boundaries => {
+    const ended = grant(boundaries);
+    const expiry = new Date('2030-02-14T00:00:00Z');
+    const before = new Date(expiry.getTime() - 1);
+    const initial = deriveSnapshot(catalog, [ended], [], now);
+    expect(initial.modules[1]).toMatchObject({ status: 'grace', activeUntil: now, graceUntil: expiry });
+    const repeated = deriveSnapshot(catalog, [ended], initial.modules, before);
+    expect(repeated.modules[1]).toEqual(initial.modules[1]);
+    expect(deriveSnapshot(catalog, [], repeated.modules, before).modules[1]).toEqual(initial.modules[1]);
+    expect(deriveSnapshot(catalog, [], repeated.modules, expiry).modules[1].status).toBe('expired');
+    const expired = deriveSnapshot(catalog, [ended], [], expiry);
+    expect(expired.modules[1]).toMatchObject({ status: 'expired', graceUntil: null });
+    expect(expired.modules[0]).toMatchObject({ status: 'active', sourceType: 'free' });
+  });
+  it('uses the most recent loss of access across grants despite a later cancellation sync', () => {
+    const earlier = grant({ id: 'earlier', activeUntil: new Date('2030-01-01T00:00:00Z'), endedAt: future });
+    const latest = grant({ id: 'latest', activeUntil: now });
+    const snapshot = deriveSnapshot(catalog, [earlier, latest], [], future);
+    expect(snapshot.modules[1]).toMatchObject({ status: 'grace', sourceRef: latest.id, activeUntil: now,
+      graceUntil: new Date('2030-02-14T00:00:00Z') });
+    expect(deriveSnapshot(catalog, [earlier], [], future).modules[1].status).toBe('expired');
+  });
+  it('ignores a default USD currency only for a zero cap on a EUR catalog', () => {
+    const eur = { ...catalog, currency: 'eur' };
+    const budget = { overLimitPolicy: 'metered_cap', monthlySpendCapCents: 0, monthlySpendCapCurrency: 'usd' } as const;
+    expect(deriveSnapshot(eur, [], [], now, budget)).toMatchObject({ currency: 'eur', monthlySpendCapCents: 0 });
+    expect(() => deriveSnapshot(eur, [], [], now, { ...budget, monthlySpendCapCents: 1 })).toThrow('Billing currency mismatch');
+  });
+  it.each([-1, 0.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])('rejects invalid cap %s before currency checks', monthlySpendCapCents => {
+    expect(() => deriveSnapshot(catalog, [], [], now, {
+      overLimitPolicy: 'metered_cap', monthlySpendCapCents, monthlySpendCapCurrency: 'eur',
+    })).toThrow('Invalid spend cap');
+  });
   it('validates explicit catalog prices/limits, spend-cap currency, and principal XOR', () => {
     expect(() => catalogDigest({...catalog,currency:'USD'})).toThrow();
     expect(() => catalogDigest({...catalog,tiers:{...catalog.tiers,free:limits(1)}})).toThrow();
@@ -85,19 +123,38 @@ describe('standalone entitlement derivation', () => {
 });
 
 describe('entitlement policy version', () => {
-  // Digest as computed before the policy version existed (policy version 1).
-  const legacyDigest = (c: PlanCatalog) => createHash('sha256').update(JSON.stringify([c.currency,
+  // Policy 1 was unversioned. Recreate older digests without the current policy constant.
+  const legacyDigest = (c: PlanCatalog, ...version: [] | [number]) => createHash('sha256').update(JSON.stringify([...version, c.currency,
     (['free', 'pro', 'team', 'business', 'enterprise'] as const).map(tier => [tier, c.tiers[tier].maxElements, c.tiers[tier].maxStorageBytes,
       c.tiers[tier].maxSessions, c.tiers[tier].retentionDays, c.tiers[tier].supervisionCreditsMonthly])])).digest('hex');
 
   it('folds the policy version into the digest so snapshots from older rules are never fresh', () => {
-    expect(ENTITLEMENT_POLICY_VERSION).toBeGreaterThanOrEqual(3);
+    expect(ENTITLEMENT_POLICY_VERSION).toBeGreaterThanOrEqual(4);
     expect(catalogDigest(catalog)).not.toBe(legacyDigest(catalog));
+    expect(catalogDigest(catalog)).not.toBe(legacyDigest(catalog, 3));
     expect(catalogDigest(catalog)).toBe(catalogDigest(structuredClone(catalog)));
     expect(deriveSnapshot(catalog, [], [], now).policyDigest).toBe(catalogDigest(catalog));
   });
 
-  it('treats a snapshot persisted under the previous policy as stale and reconciles it on read', async () => {
+  it('discards a v3 grace window extended by a late cancellation before granting export access', async () => {
+    const stale = deriveSnapshot(catalog, [grant({ endedAt: now })], [], now);
+    stale.policyDigest = legacyDigest(catalog, 3);
+    const expired = grant({ activeUntil: new Date('2029-12-01T00:00:00Z'), endedAt: now });
+    let saved = stale;
+    const store: EntitlementStore = {
+      policyDigest: catalogDigest(catalog),
+      version: async () => ({ version: 1, dirty: false, policyDigest: saved.policyDigest }),
+      snapshot: async () => saved,
+    };
+    const reader = new EntitlementReader(store, () => now, {
+      ensureSnapshot: async () => { saved = deriveSnapshot(catalog, [expired], saved.modules, now); },
+    });
+    expect(stale.modules[1].status).toBe('grace');
+    expect((await reader.read(p)).readExportModules).toEqual(['dollhouse']);
+    expect(saved.modules[1].status).toBe('expired');
+  });
+
+  it('treats a snapshot persisted under the original dunning policy as stale and reconciles it on read', async () => {
     const stale = deriveSnapshot(catalog, [], [], now); // what the old rules persisted for a past_due subscriber (free)
     const fresh = deriveSnapshot(catalog, [grant()], [], now); // what the new rules derive
     let reconciled = false;

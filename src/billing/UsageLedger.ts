@@ -10,14 +10,62 @@ import {
   supervisionUsageEvents,
   supervisionUsagePeriods,
 } from '../database/schema/billing.js';
-import { getErrorCode } from '../database/db-utils.js';
+import { getErrorCode, type DrizzleTx } from '../database/db-utils.js';
 import { lockBillingParent, principalWhere } from './PostgresBilling.js';
-import { catalogDigest, snapshotExpired, MODULES, type PlanCatalog, type Principal } from './model.js';
+import { catalogDigest, principalKey, snapshotExpired, MODULES, type PlanCatalog, type Principal } from './model.js';
 
 function requirePaidGateway(modules: typeof moduleEntitlements.$inferSelect[], now: Date): void {
   if (modules.length !== MODULES.length || snapshotExpired(modules, now)) throw new Error('Billing unavailable');
   const gateway = modules.find(module => module.module === 'gateway');
   if (!gateway || gateway.grantedTier === 'free' || !['active', 'trialing'].includes(gateway.status)) throw new Error('Paid supervision unavailable');
+}
+
+class MissingUsagePeriodError extends Error {
+  readonly code = 'PB009';
+}
+
+async function currentUsagePeriod(tx: DrizzleTx, p: Principal, now: Date) {
+  const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, p));
+  const periods = customer ? await tx.select().from(subscriptions).where(eq(subscriptions.billingCustomerId, customer.id)) : [];
+  const active = periods.filter(s => ['active', 'trialing'].includes(s.status) && s.currentPeriodStart && s.currentPeriodEnd && s.currentPeriodStart <= now && s.currentPeriodEnd > now);
+  if (active.length > 1) throw new Error('Ambiguous billing period');
+  const desired = active[0] ? usagePeriod(active[0].currentPeriodStart!, active[0].currentPeriodEnd!, active[0].billingInterval as 'month' | 'year', now)
+    : { start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)) };
+  const overlapping = await tx
+    .select({ periodStart: supervisionUsagePeriods.periodStart, periodEnd: supervisionUsagePeriods.periodEnd })
+    .from(supervisionUsagePeriods)
+    .where(and(
+      principalWhere(supervisionUsagePeriods, p),
+      lt(supervisionUsagePeriods.periodStart, desired.end),
+      gt(supervisionUsagePeriods.periodEnd, desired.start),
+    ));
+  return resolveNonOverlappingPeriod(desired, overlapping, now);
+}
+
+async function resolveSpendPeriod(tx: DrizzleTx, p: Principal, key: string, now: Date) {
+  // Match billing_spend_credits' lock order and PostgreSQL's lowercase UUIDs.
+  const principalScope = principalKey(p).slice('billing:'.length);
+  const periodLockKey = `billing:usage-period:${principalScope}`;
+  const idempotencyLockKey = `billing:usage:${principalScope}:${key}`;
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${periodLockKey},0))`);
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${idempotencyLockKey},0))`);
+
+  // A left join distinguishes a new key from a replay whose bucket is missing.
+  // The RPC still checks the caller's amount and kind against the original event.
+  const [event] = await tx.select({
+    periodStart: supervisionUsageEvents.periodStart,
+    creditsDelta: supervisionUsageEvents.creditsDelta,
+    eventKind: supervisionUsageEvents.eventKind,
+    periodEnd: supervisionUsagePeriods.periodEnd,
+  }).from(supervisionUsageEvents)
+    .leftJoin(supervisionUsagePeriods, and(
+      principalWhere(supervisionUsagePeriods, p),
+      eq(supervisionUsagePeriods.periodStart, supervisionUsageEvents.periodStart),
+    ))
+    .where(and(principalWhere(supervisionUsageEvents, p), eq(supervisionUsageEvents.idempotencyKey, key)));
+  if (!event) return { ...await currentUsagePeriod(tx, p, now), replayed: false };
+  if (!event.periodEnd) throw new MissingUsagePeriodError('Idempotency period conflict');
+  return { start: event.periodStart, end: event.periodEnd, replayed: true };
 }
 
 /** No entitlement UPDATE occurs here. Pricing is supplied by the trusted catalog owner. */
@@ -42,36 +90,12 @@ export class UsageLedger {
         if (!snapshot || snapshot.dirty || snapshot.policyDigest !== this.policyDigest) throw new Error('Billing unavailable');
         const modules = await tx.select().from(moduleEntitlements).where(eq(moduleEntitlements.entitlementId, snapshot.id));
         requirePaidGateway(modules, now);
-        const [customer] = await tx.select().from(billingCustomers).where(principalWhere(billingCustomers, p));
-        const periods = customer ? await tx.select().from(subscriptions).where(eq(subscriptions.billingCustomerId, customer.id)) : [];
-        const active = periods.filter(s => ['active', 'trialing'].includes(s.status) && s.currentPeriodStart && s.currentPeriodEnd && s.currentPeriodStart <= now && s.currentPeriodEnd > now);
-        if (active.length > 1) throw new Error('Ambiguous billing period');
-        const desired = active[0] ? usagePeriod(active[0].currentPeriodStart!, active[0].currentPeriodEnd!, active[0].billingInterval as 'month' | 'year', now)
-          : { start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)) };
-        const overlapping = await tx
-          .select({ periodStart: supervisionUsagePeriods.periodStart, periodEnd: supervisionUsagePeriods.periodEnd })
-          .from(supervisionUsagePeriods)
-          .where(and(
-            principalWhere(supervisionUsagePeriods, p),
-            lt(supervisionUsagePeriods.periodStart, desired.end),
-            gt(supervisionUsagePeriods.periodEnd, desired.start),
-          ));
-        const { start, end } = resolveNonOverlappingPeriod(desired, overlapping, now);
+        const { start, end, replayed } = await resolveSpendPeriod(tx, p, input.idempotencyKey, now);
         const overage = snapshot.overLimitPolicy === 'metered_cap' ? Math.floor(snapshot.monthlySpendCapCents / this.creditPriceCents) : 0;
         const cap = Math.min(2_147_483_647, snapshot.supervisionCreditsMonthly + overage);
-        const principalScope = p.userId ? `user:${p.userId}` : `org:${p.orgId!}`;
-        const periodLockKey = `billing:usage-period:${principalScope}`;
-        const idempotencyLockKey = `billing:usage:${principalScope}:${input.idempotencyKey}`;
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${periodLockKey},0))`);
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${idempotencyLockKey},0))`);
-        const existingEvent = await tx
-          .select({ id: supervisionUsageEvents.id })
-          .from(supervisionUsageEvents)
-          .where(and(principalWhere(supervisionUsageEvents, p), eq(supervisionUsageEvents.idempotencyKey, input.idempotencyKey)))
-          .limit(1);
         const [row] = await tx.execute(sql`SELECT public.billing_spend_credits(${p.userId ?? null}::uuid,${p.orgId ?? null}::uuid,${input.idempotencyKey},${start.toISOString()}::timestamptz,${end.toISOString()}::timestamptz,${input.credits},${input.kind},${cap}) AS used`);
         const creditsUsed = Number(row.used);
-        return existingEvent.length > 0
+        return replayed
           ? { status: 'spent' as const, creditsUsed, replayed: true }
           : { status: 'spent' as const, creditsUsed };
       });

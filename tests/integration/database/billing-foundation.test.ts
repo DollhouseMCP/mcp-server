@@ -4,7 +4,7 @@ import { eq, inArray, sql } from 'drizzle-orm';
 import { withSystemContext } from '../../../src/database/admin.js';
 import { withUserContext } from '../../../src/database/rls.js';
 import { getErrorCode } from '../../../src/database/db-utils.js';
-import { users, userAdminRoles } from '../../../src/database/schema/index.js';
+import { adminAuditEvents, users, userAdminRoles } from '../../../src/database/schema/index.js';
 import * as b from '../../../src/database/schema/billing.js';
 import { PostgresBilling, PromoService, UserScopedPostgresBillingReader, generatePromoCode } from '../../../src/billing/PostgresBilling.js';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
@@ -21,15 +21,13 @@ import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.
 import { measureElementStorageUsage } from '../../../src/storage/ElementStorageUsageReporter.js';
 import { UsageLedger } from '../../../src/billing/UsageLedger.js';
 import { syncSubscription, type VerifiedSubscriptionSnapshot } from '../../../src/billing/SubscriptionSync.js';
-import { AdminComps, type AdminCompAuditContext } from '../../../src/billing/AdminComps.js';
+import { AdminComps, type AdminCompAuditContext, type AdminCompGrantInput } from '../../../src/billing/AdminComps.js';
 import { BillingCleanup } from '../../../src/billing/BillingCleanup.js';
 import { applyBillingEvent } from '../../../src/billing/WebhookLedger.js';
 import { purgeBillingUserDataWithTx } from '../../../src/billing/purge.js';
 import { deleteConsolePrincipalWithTx } from '../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
 import { PostgresAdminAuditWriter } from '../../../src/web-console/audit/PostgresAdminAuditWriter.js';
-import { verifyAdminAuditRow } from '../../../src/web-console/audit/AdminAuditChain.js';
-import type { ConsoleAdminActorRole, ConsoleAdminAuditResult } from '../../../src/web-console/audit/IAdminAuditWriter.js';
-import type { ConsoleCapability } from '../../../src/web-console/platform/ConsolePlatformTypes.js';
+import { verifyAdminAuditRow, type AdminAuditChainMaterial } from '../../../src/web-console/audit/AdminAuditChain.js';
 import { buildSkillContent, closeTestDb, fixedUserId, getTestAdminDb, getTestDb, isDatabaseAvailable } from './test-db-helpers.js';
 
 const limits = (n: number) => ({ maxElements: n, maxStorageBytes: n * 1000, maxSessions: n, retentionDays: n, supervisionCreditsMonthly: n });
@@ -52,6 +50,20 @@ function billingConsole(at: Date, fetchFn = jest.fn<StripeFetchFn>()) {
   });
 }
 const compAuditWriter = () => new PostgresAdminAuditWriter(admin(), { resolve: async () => auditKeyMaterial });
+async function compAuditRows(compId: string): Promise<AdminAuditChainMaterial[]> {
+  const rows = await admin().select().from(adminAuditEvents)
+    .where(eq(adminAuditEvents.resourceId, compId)).orderBy(adminAuditEvents.sequenceId);
+  // Preserve the database's JSONB key order when verifying the signed payload.
+  return rows.map(row => ({
+    ...row,
+    actorRole: row.actorRole as AdminAuditChainMaterial['actorRole'],
+    actorCapabilityRole: row.actorCapabilityRole as AdminAuditChainMaterial['actorCapabilityRole'],
+    capability: row.capability as AdminAuditChainMaterial['capability'],
+    argsRedacted: row.argsRedacted as AdminAuditChainMaterial['argsRedacted'],
+    result: row.result as AdminAuditChainMaterial['result'],
+    resultDetailRedacted: row.resultDetailRedacted as AdminAuditChainMaterial['resultDetailRedacted'],
+  }));
+}
 const compAuditContext = (actorUserId: string): AdminCompAuditContext => ({
   actorUserId,
   actorSub: `billing-test:${actorUserId}`,
@@ -68,6 +80,11 @@ const compAuditContext = (actorUserId: string): AdminCompAuditContext => ({
   userAgent: 'billing-integration-test',
 });
 async function user(): Promise<string> { const id = randomUUID(); await admin().insert(users).values({ id, username: `billing-test-${id}` }); ownedUsers.push(id); return id; }
+async function organization(): Promise<string> {
+  const [org] = await admin().insert(b.organizations).values({}).returning();
+  ownedOrgs.push(org.id);
+  return org.id;
+}
 async function customer(userId: string) { const stripeCustomerId = `cus_${randomUUID().replaceAll('-', '')}`; ownedCustomers.push(stripeCustomerId); const [row] = await admin().insert(b.billingCustomers).values({ userId, stripeCustomerId }).returning(); return row; }
 async function promo(overrides: Partial<typeof b.promoCodes.$inferInsert> = {}) { const code = generatePromoCode(); const [row] = await admin().insert(b.promoCodes).values({ codeHash: code.codeHash, codePrefix: code.codePrefix, tier: 'pro', modules: ['gateway'], durationDays: 30, ...overrides }).returning(); ownedPromos.push(row.id); return { row, code }; }
 async function sqlCode(work: Promise<unknown>, code: string) { try { await work; throw new Error('Expected PostgreSQL refusal'); } catch (error) { expect(getErrorCode(error)).toBe(code); } }
@@ -208,6 +225,42 @@ describe('billing migrations and real tenant role', () => {
     await sqlCode(withUserContext(getTestDb(), a, tx => tx.insert(b.organizations).values({})), '42501');
     await sqlCode(withUserContext(getTestDb(), a, tx => tx.execute(sql`SELECT public.billing_redeem_promo(${code.codeHash},${a}::uuid,NULL,false)`)), '42501');
     await sqlCode(withUserContext(getTestDb(), a, tx => tx.execute(sql`SELECT public.billing_spend_credits(${a}::uuid,NULL,'forbidden',NOW(),NOW()+INTERVAL '1 month',1,'llm',1)`)), '42501');
+  });
+  it('rejects an unprivileged purge with PB011 even when RLS permits the fixture delete', async () => {
+    if (!available) return;
+    const userId = await user();
+    const [event] = await admin().insert(b.supervisionUsageEvents).values({
+      userId, idempotencyKey: randomUUID(), periodStart: prior, creditsDelta: 1, eventKind: 'llm',
+    }).returning();
+    const policies = sql`SELECT policyname, cmd, roles, qual FROM pg_policies
+      WHERE schemaname = 'public' AND tablename = 'supervision_usage_events' ORDER BY policyname`;
+    const original = await admin().execute(policies);
+    expect(original).toHaveLength(0);
+
+    const attempt = withSystemContext(admin(), async tx => {
+      // Transactional DDL lets the tenant reach the trigger without changing deployed privileges.
+      await tx.execute(sql`CREATE POLICY billing_test_read ON public.supervision_usage_events
+        FOR SELECT TO dollhouse_app USING (user_id = current_setting('app.current_user_id')::uuid)`);
+      await tx.execute(sql`CREATE POLICY billing_test_delete ON public.supervision_usage_events
+        FOR DELETE TO dollhouse_app USING (user_id = current_setting('app.current_user_id')::uuid)`);
+      await tx.execute(sql`SET LOCAL ROLE dollhouse_app`);
+      await tx.execute(sql`SELECT set_config('app.current_user_id', ${userId}, true),
+        set_config('app.billing_user_purge', ${userId}, true)`);
+      const [role] = await tx.execute(sql`SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`);
+      expect(role).toMatchObject({ current_user: 'dollhouse_app', rolsuper: false, rolbypassrls: false });
+      expect(await tx.select().from(b.supervisionUsageEvents)).toEqual([event]);
+      // An invisible parent would incorrectly exercise the account-deletion cascade escape.
+      expect(await tx.select({ id: users.id, deletedAt: users.deletedAt }).from(users).where(eq(users.id, userId)))
+        .toEqual([{ id: userId, deletedAt: null }]);
+      await tx.delete(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.id, event.id));
+      throw new Error('Expected the append-only trigger to reject DELETE');
+    });
+    const code = await attempt.catch((error: unknown) => getErrorCode(error) ?? Promise.reject(error));
+    expect(code).toBe('PB011');
+    await withSystemContext(admin(), async tx => {
+      expect(await tx.execute(policies)).toEqual(original);
+      expect(await tx.select().from(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.id, event.id))).toEqual([event]);
+    });
   });
   it('supports an org FK from day one while denying all org tenant access', async () => {
     if (!available) return; const [org] = await admin().insert(b.organizations).values({}).returning(); ownedOrgs.push(org.id);
@@ -409,15 +462,77 @@ describe('usage cap and append-only ledger', () => {
     await expect(ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 20, kind: 'llm' }, expiry)).rejects.toThrow('Billing unavailable');
     expect((await admin().select().from(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.userId, u)))).toHaveLength(1);
   });
-  it('resets monthly credits within annual subscriptions without sharing an annual cap', async () => {
+  it('replays a lost response across an annual plan’s monthly reset without spending the new cap', async () => {
     if (!available) return; const u = await user(); const { input } = await subscription(u);
     const first = new Date('2030-01-31T12:00:00Z'), second = new Date('2030-02-28T12:00:00Z'), end = new Date('2031-01-31T12:00:00Z');
     await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, billingInterval: 'year', currentPeriodStart: first, currentPeriodEnd: end }, fetchedAt: new Date(now.getTime() + 1) });
     await service().reconcile({ userId: u }, first); const ledger = new UsageLedger(admin(), catalog, 1);
-    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 10, kind: 'llm' }, first)).toEqual({ status: 'spent', creditsUsed: 10 });
-    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 1, kind: 'llm' }, first)).toEqual({ status: 'human_confirmation_required' });
-    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 10, kind: 'llm' }, second)).toEqual({ status: 'spent', creditsUsed: 10 });
-    const buckets = await admin().select().from(b.supervisionUsagePeriods).where(eq(b.supervisionUsagePeriods.userId, u)); expect(buckets).toHaveLength(2);
+    const request = { idempotencyKey: randomUUID(), credits: 10, kind: 'llm' };
+    const before = new Date(second.getTime() - 1);
+    expect(await ledger.spend({ userId: u }, request, before)).toEqual({ status: 'spent', creditsUsed: 10 });
+    expect(await ledger.spend({ userId: u }, { ...request, idempotencyKey: randomUUID(), credits: 1 }, before))
+      .toEqual({ status: 'human_confirmation_required' });
+
+    const retries = await Promise.all([u, u.toUpperCase(), u].map(userId => ledger.spend({ userId }, request, second)));
+    expect(retries).toEqual(Array(3).fill({ status: 'spent', creditsUsed: 10, replayed: true }));
+    await sqlCode(ledger.spend({ userId: u }, { ...request, kind: 'other' }, second), 'PB009');
+    await sqlCode(ledger.spend({ userId: u }, { ...request, credits: 9 }, second), 'PB009');
+    // SQL callers supply an explicit period, so changing it remains a conflict.
+    await sqlCode(admin().execute(sql`SELECT public.billing_spend_credits(${u}::uuid,NULL,${request.idempotencyKey},
+      ${second.toISOString()}::timestamptz,${end.toISOString()}::timestamptz,10,'llm',10)`), 'PB009');
+    const buckets = () => admin().select().from(b.supervisionUsagePeriods)
+      .where(eq(b.supervisionUsagePeriods.userId, u)).orderBy(b.supervisionUsagePeriods.periodStart);
+    expect(await admin().select().from(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.userId, u)))
+      .toMatchObject([{ idempotencyKey: request.idempotencyKey, periodStart: first, creditsDelta: 10 }]);
+    expect(await buckets()).toMatchObject([{ periodStart: first, periodEnd: second, creditsUsed: 10 }]);
+
+    expect(await ledger.spend({ userId: u }, { ...request, idempotencyKey: randomUUID() }, second))
+      .toEqual({ status: 'spent', creditsUsed: 10 });
+    expect(await buckets()).toMatchObject([
+      { periodStart: first, periodEnd: second, creditsUsed: 10 },
+      { periodStart: second, periodEnd: new Date('2030-03-31T12:00:00Z'), creditsUsed: 10 },
+    ]);
+  });
+  it('scopes replays to the user or organization and returns the original bucket’s current total', async () => {
+    if (!available) return;
+    const userId = await user(), orgId = await organization();
+    const { code } = await promo({ durationDays: null });
+    const promos = new PromoService(admin(), { consume: async () => true });
+    await promos.redeem({ userId }, code.code);
+    await promos.redeem({ orgId }, code.code);
+    await service().reconcile({ userId });
+    await service().reconcile({ orgId });
+    const ledger = new UsageLedger(admin(), catalog, 1);
+    const request = { idempotencyKey: randomUUID(), credits: 2, kind: 'llm' };
+    const orgRequest = { ...request, credits: 4 };
+    const january = new Date('2030-01-15T00:00:00Z'), february = new Date('2030-02-01T00:00:00Z');
+    expect(await ledger.spend({ userId }, request, january)).toEqual({ status: 'spent', creditsUsed: 2 });
+    expect(await ledger.spend({ orgId }, orgRequest, january)).toEqual({ status: 'spent', creditsUsed: 4 });
+    await ledger.spend({ orgId }, { ...request, idempotencyKey: randomUUID() }, january);
+    expect(await ledger.spend({ orgId }, orgRequest, february)).toEqual({ status: 'spent', creditsUsed: 6, replayed: true });
+    expect(await ledger.spend({ userId }, request, february)).toEqual({ status: 'spent', creditsUsed: 2, replayed: true });
+    // Leave the org's identically dated bucket in place. It cannot repair a missing user bucket.
+    await admin().delete(b.supervisionUsagePeriods).where(eq(b.supervisionUsagePeriods.userId, userId));
+    await sqlCode(ledger.spend({ userId }, request, february), 'PB009');
+    expect(await admin().select().from(b.supervisionUsagePeriods).where(eq(b.supervisionUsagePeriods.userId, userId))).toHaveLength(0);
+  });
+  it('checks current paid access before replaying an existing event', async () => {
+    if (!available) return;
+    const userId = await user();
+    const { input } = await subscription(userId);
+    await service().reconcile({ userId }, now);
+    const ledger = new UsageLedger(admin(), catalog, 1);
+    const request = { idempotencyKey: randomUUID(), credits: 1, kind: 'llm' };
+    await ledger.spend({ userId }, request, now);
+    await expect(ledger.spend({ userId }, request, later)).rejects.toThrow('Billing unavailable');
+    const stale = new UsageLedger(admin(), { ...catalog, currency: 'eur' }, 1);
+    await expect(stale.spend({ userId }, request, now)).rejects.toThrow('Billing unavailable');
+    const fetchedAt = new Date(now.getTime() + 1);
+    await syncSubscription(admin(), { userId }, { ...input, subscription: { ...input.subscription, status: 'canceled' }, fetchedAt });
+    await expect(ledger.spend({ userId }, request, fetchedAt)).rejects.toThrow('Billing unavailable');
+    await service().reconcile({ userId }, fetchedAt);
+    await expect(ledger.spend({ userId }, request, fetchedAt)).rejects.toThrow('Paid supervision unavailable');
+    expect(await admin().select().from(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.userId, userId))).toHaveLength(1);
   });
   it('prevents overlapping usage buckets on a mid-month grant-to-paid upgrade and rejects direct overlaps', async () => {
     if (!available) return;
@@ -626,81 +741,63 @@ describe('idempotent reconciliation, invalidation and source sync', () => {
     const [row] = await admin().select().from(b.subscriptions).where(eq(b.subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId));
     expect(row.inactiveSince).toEqual(at(2));
   });
-  it('handles trial and paused subscriptions, and refuses subscription or spend-cap currency ambiguity', async () => {
+  it('does not restart expired grace when a cancellation arrives after the paid period ended', async () => {
+    if (!available) return;
+    const userId = await user();
+    const { input } = await subscription(userId);
+    const expiry = new Date(later.getTime() + 30 * 86_400_000);
+    const before = await service().reconcile({ userId }, new Date(expiry.getTime() - 1));
+    expect(before.modules[1]).toMatchObject({ status: 'grace', activeUntil: later, graceUntil: expiry });
+    expect((await service().reconcile({ userId }, expiry)).modules[1].status).toBe('expired');
+    const fetchedAt = new Date(expiry.getTime() + 86_400_000);
+    await syncSubscription(admin(), { userId }, {
+      ...input, subscription: { ...input.subscription, status: 'canceled' }, fetchedAt,
+    });
+    const canceled = await service().reconcile({ userId }, fetchedAt);
+    expect(canceled.modules[1]).toMatchObject({ status: 'expired', graceUntil: null });
+    expect((await service().reconcile({ userId }, fetchedAt)).authzVersion).toBe(canceled.authzVersion);
+  });
+  it('handles trial and paused subscriptions, and refuses subscription or positive spend-cap currency ambiguity', async () => {
     if (!available) return; const u = await user(); const { c, input } = await subscription(u);
     await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'trialing' }, fetchedAt: new Date(now.getTime() + 1) });
     expect((await service().reconcile({ userId: u })).modules[1].status).toBe('trialing');
     await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'paused' }, fetchedAt: new Date(now.getTime() + 2) });
     const grace = await service().reconcile({ userId: u }, new Date(now.getTime() + 2)); expect(grace.modules[1].status).toBe('grace');
     await admin().update(b.billingCustomers).set({ monthlySpendCapCurrency: 'eur' }).where(eq(b.billingCustomers.id, c.id));
+    await expect(service().reconcile({ userId: u })).resolves.toMatchObject({ currency: 'usd', monthlySpendCapCents: 0 });
+    await admin().update(b.billingCustomers).set({ monthlySpendCapCents: 1 }).where(eq(b.billingCustomers.id, c.id));
     await expect(service().reconcile({ userId: u })).rejects.toThrow('Billing currency mismatch');
-    await admin().update(b.billingCustomers).set({ monthlySpendCapCurrency: 'usd' }).where(eq(b.billingCustomers.id, c.id));
+    await admin().update(b.billingCustomers).set({ monthlySpendCapCents: 0, monthlySpendCapCurrency: 'usd' }).where(eq(b.billingCustomers.id, c.id));
     await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, currency: 'eur' }, fetchedAt: new Date(now.getTime() + 3) });
     await expect(service().reconcile({ userId: u })).rejects.toThrow('Billing currency mismatch');
   });
-  it('audits admin comp grant/revocation in the HMAC-chained admin_audit_events trail, rejects non-admin access and immutable edits', async () => {
+  it.each(['user', 'org'] as const)('verifies the persisted %s comp grant and revocation HMACs', async kind => {
     if (!available) return;
-    const actor = await user(), u = await user();
+    const actor = await user();
+    const principal = kind === 'user' ? { userId: await user() } : { orgId: await organization() };
     const comps = new AdminComps(admin(), compAuditWriter());
-    await expect(comps.grant(compAuditContext(actor), { userId: u }, { tier: 'enterprise', modules: ['adapters'], reason: 'test' })).rejects.toThrow('administrator');
+    const grant = { tier: 'enterprise', modules: ['adapters'], reason: 'private grant reason' } satisfies AdminCompGrantInput;
+    await expect(comps.grant(compAuditContext(actor), principal, grant)).rejects.toThrow('administrator');
     await admin().insert(userAdminRoles).values({ userId: actor, role: 'admin' });
-    const id = await comps.grant(compAuditContext(actor), { userId: u }, { tier: 'enterprise', modules: ['adapters'], reason: 'private grant reason' }, now);
-    expect((await service().reconcile({ userId: u })).effectiveTier).toBe('enterprise');
+    const id = await comps.grant(compAuditContext(actor), principal, grant, now);
+    expect((await service().reconcile(principal)).effectiveTier).toBe('enterprise');
     await sqlCode(admin().update(b.adminComps).set({ tier: 'pro' }).where(eq(b.adminComps.id, id)), 'PB012');
     expect(await comps.revoke(compAuditContext(actor), id, new Date(now.getTime() + 1000))).toBe(true);
     expect(await comps.revoke(compAuditContext(actor), id, new Date(now.getTime() + 2000))).toBe(false);
-    expect((await service().reconcile({ userId: u })).effectiveTier).toBe('free');
+    expect((await service().reconcile(principal)).effectiveTier).toBe('free');
 
-    const audit = await admin().execute(sql`
-      SELECT sequence_id, occurred_at, actor_user_id, actor_sub, actor_role, actor_capability_role,
-             actor_console_session_hash, capability, elevation_acr, elevation_amr, elevation_auth_time,
-             endpoint, operation, resource_kind, resource_id, target_user_id, args_redacted, result,
-             error_code, result_detail_redacted, correlation_id, client_ip, user_agent,
-             chain_key_id, chain_prev, chain_hmac
-      FROM admin_audit_events
-      WHERE resource_id = ${id}
-      ORDER BY sequence_id ASC
-    `);
-    expect(audit).toHaveLength(2);
+    const audit = await compAuditRows(id);
     expect(audit.map(row => row.operation)).toEqual(['billing.comp.granted', 'billing.comp.revoked']);
-    expect(JSON.stringify(audit)).not.toContain('private grant reason');
+    expect(JSON.stringify(audit)).not.toContain(grant.reason);
+    const target = kind === 'org' ? { orgId: principal.orgId } : {};
     for (const row of audit) {
-      const parsedArgs = typeof row.args_redacted === 'string'
-        ? JSON.parse(row.args_redacted) as Record<string, unknown>
-        : row.args_redacted as Record<string, unknown>;
-      const parsedResultDetail = typeof row.result_detail_redacted === 'string'
-        ? JSON.parse(row.result_detail_redacted) as Record<string, unknown>
-        : row.result_detail_redacted as Record<string, unknown> | null;
-      const verification = verifyAdminAuditRow({
-        sequenceId: Number(row.sequence_id),
-        occurredAt: new Date(row.occurred_at as string | Date),
-        actorUserId: String(row.actor_user_id),
-        actorSub: String(row.actor_sub),
-        actorRole: row.actor_role as ConsoleAdminActorRole | null,
-        actorCapabilityRole: String(row.actor_capability_role) as ConsoleAdminActorRole,
-        actorConsoleSessionHash: Buffer.from(row.actor_console_session_hash as Uint8Array),
-        capability: String(row.capability) as ConsoleCapability,
-        elevationAcr: row.elevation_acr ? String(row.elevation_acr) : null,
-        elevationAmr: row.elevation_amr as string[],
-        elevationAuthTime: row.elevation_auth_time ? new Date(row.elevation_auth_time as string | Date) : null,
-        endpoint: String(row.endpoint),
-        operation: String(row.operation),
-        resourceKind: row.resource_kind ? String(row.resource_kind) : null,
-        resourceId: row.resource_id ? String(row.resource_id) : null,
-        targetUserId: row.target_user_id ? String(row.target_user_id) : null,
-        argsRedacted: parsedArgs,
-        result: String(row.result) as ConsoleAdminAuditResult,
-        errorCode: row.error_code ? String(row.error_code) : null,
-        resultDetailRedacted: parsedResultDetail,
-        correlationId: String(row.correlation_id),
-        clientIp: row.client_ip ? String(row.client_ip) : null,
-        userAgent: row.user_agent ? String(row.user_agent) : null,
-        chainKeyId: String(row.chain_key_id),
-        chainPrev: row.chain_prev ? Buffer.from(row.chain_prev as Uint8Array) : null,
-        chainHmac: Buffer.from(row.chain_hmac as Uint8Array),
-      }, auditKeyMaterial);
-      expect(verification).toEqual({ status: 'verified', reason: null });
+      expect(row.targetUserId).toBe(principal.userId ?? null);
+      expect(row.argsRedacted).toMatchObject({ ...target, principalKind: kind, compId: id });
     }
+    const [granted, revoked] = audit;
+    expect(verifyAdminAuditRow(granted, auditKeyMaterial)).toEqual({ status: 'verified', reason: null });
+    expect(verifyAdminAuditRow(revoked, auditKeyMaterial, granted.chainHmac, granted.sequenceId))
+      .toEqual({ status: 'verified', reason: null });
   });
 });
 

@@ -38,8 +38,7 @@ const DAY = 86_400_000;
  * Stripe subscription statuses that keep paid entitlements live. `past_due` is
  * included on purpose: a failed renewal enters Stripe Smart Retries (dunning)
  * and the subscriber must keep access while it runs. Read-only grace starts
- * only when Stripe moves the subscription to canceled / unpaid /
- * incomplete_expired. Access stays bounded by the Stripe `currentPeriodEnd`.
+ * at the earlier of access ending and the Stripe `currentPeriodEnd`.
  */
 export const LIVE_SUBSCRIPTION_STATUSES = ['active', 'trialing', 'past_due'] as const;
 export function isLiveSubscriptionStatus(status: string): boolean {
@@ -62,8 +61,9 @@ export function principalKey(principal: Principal): string {
  *   1 - original rules (a past_due subscription dropped to read-only grace immediately)
  *   2 - past_due is a live status during Stripe dunning (#3405)
  *   3 - paid subscriptions always take precedence over trials (#3406)
+ *   4 - anchor grace at the first loss of access and ignore currency for zero caps (#3395)
  */
-export const ENTITLEMENT_POLICY_VERSION = 3;
+export const ENTITLEMENT_POLICY_VERSION = 4;
 
 export function catalogDigest(catalog: PlanCatalog): string {
   if (!/^[a-z]{3}$/.test(catalog.currency)) throw new Error('Invalid billing currency');
@@ -99,20 +99,16 @@ function grantsSubscriptionGrace(grant: Grant): boolean {
   return grant.source === 'subscription' || (grant.source === 'trial' && !grant.reverseTrial);
 }
 
-function graceSnapshot(module: Module, relevant: readonly Grant[], old: ModuleSnapshot | undefined, now: Date): ModuleSnapshot | null {
-  // Only paid/trial subscription loss grants read/export grace. Revoked comps and
-  // promos do not create grace, and repeated reconciliation never moves its anchor.
-  const ended = relevant.filter(grantsSubscriptionGrace)
-    .map(g => ({ g, end: g.endedAt ?? g.activeUntil }))
-    .filter((x): x is { g: Grant; end: Date } => x.end !== null && x.end <= now)
-    .sort((a, b) => b.end.getTime() - a.end.getTime())[0];
-  const graceUntil = ended ? new Date(ended.end.getTime() + 30 * DAY) : old?.graceUntil;
-  if (!graceUntil || graceUntil <= now) return null;
-  return {
-    module, status: 'grace', sourceType: ended?.g.source ?? old!.sourceType,
-    sourceRef: ended?.g.id ?? old!.sourceRef, grantedTier: ended?.g.tier ?? old!.grantedTier,
-    activeUntil: ended?.end ?? old!.activeUntil, graceUntil,
-  };
+function latestEndedGrant(relevant: readonly Grant[], now: Date) {
+  // Each subscription loses access at its first boundary. A delayed cancellation
+  // must not move that boundary past the end of a different subscription.
+  let latest: { grant: Grant; end: Date } | undefined;
+  for (const grant of relevant) {
+    if (!grantsSubscriptionGrace(grant)) continue;
+    const end = earliestEnd(grant.activeUntil, grant.endedAt);
+    if (end && end <= now && (!latest || end > latest.end)) latest = { grant, end };
+  }
+  return latest;
 }
 
 function earliestEnd(activeUntil: Date | null, endedAt?: Date | null): Date | null {
@@ -130,11 +126,18 @@ function deriveModule(module: Module, grants: readonly Grant[], previous: readon
     sourceRef: active.id, grantedTier: active.tier, activeUntil: earliestEnd(active.activeUntil, active.endedAt), graceUntil: null,
   };
   const old = previous.find(m => m.module === module);
-  const grace = graceSnapshot(module, relevant, old, now);
-  if (grace) return grace;
-  const hasEnded = relevant.some(g => grantsSubscriptionGrace(g)
-    && (g.endedAt ?? g.activeUntil) !== null && (g.endedAt ?? g.activeUntil)! <= now) || Boolean(old?.graceUntil);
-  const inactiveStatus = hasEnded ? 'expired' : 'inactive';
+  const ended = latestEndedGrant(relevant, now);
+  if (ended) {
+    const { grant, end } = ended;
+    const graceUntil = new Date(end.getTime() + 30 * DAY);
+    if (graceUntil > now) return {
+      module, status: 'grace', sourceType: grant.source, sourceRef: grant.id, grantedTier: grant.tier,
+      activeUntil: end, graceUntil,
+    };
+  } else if (old?.graceUntil && old.graceUntil > now) {
+    return { ...old, status: 'grace' };
+  }
+  const inactiveStatus = ended || old?.graceUntil ? 'expired' : 'inactive';
   return { module, status: module === 'dollhouse' ? 'active' : inactiveStatus,
     sourceType: 'free', sourceRef: null, grantedTier: 'free', activeUntil: null, graceUntil: null };
 }
@@ -156,7 +159,7 @@ export function deriveSnapshot(
 ): Snapshot {
   const policyDigest = catalogDigest(catalog);
   if (!Number.isSafeInteger(budget.monthlySpendCapCents) || budget.monthlySpendCapCents < 0) throw new Error('Invalid spend cap');
-  if (budget.monthlySpendCapCurrency !== undefined && budget.monthlySpendCapCurrency !== catalog.currency) {
+  if (budget.monthlySpendCapCents > 0 && budget.monthlySpendCapCurrency !== undefined && budget.monthlySpendCapCurrency !== catalog.currency) {
     throw new Error('Billing currency mismatch');
   }
   const modules = MODULES.map(module => deriveModule(module, grants, previous, now));
