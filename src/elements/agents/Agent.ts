@@ -15,6 +15,7 @@ import { IElement, ElementValidationResult, ValidationError, ValidationWarning }
 import { ElementType } from '../../portfolio/types.js';
 import { randomBytes } from 'node:crypto';
 import { sanitizeInput } from '../../security/InputValidator.js';
+import { sanitizeProseContent } from '../../security/proseContent.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
@@ -166,18 +167,10 @@ export class Agent extends BaseElement implements IElement {
    * @since v2.0.0 - Security validation is advisory by default (Issue #112)
    */
   public addGoal(goal: Partial<AgentGoal>, options?: { strict?: boolean }): AgentGoal {
-    // Normalize and validate BEFORE sanitization (Issue #112)
-    const normalizedDescription = UnicodeValidator.normalize(goal.description || '').normalizedContent;
-
-    // Validate goal for security threats on ORIGINAL input before sanitization
-    // This ensures patterns like backticks, $, etc. are detected before being stripped
+    // Check the full normalized goal before truncating it for storage (#112).
+    const normalizedDescription = sanitizeProseContent(goal.description ?? '');
     const securityCheck = this.validateGoalSecurity(normalizedDescription);
-
-    // Now sanitize for storage (removes shell metacharacters)
-    const sanitizedDescription = sanitizeInput(
-      normalizedDescription,
-      AGENT_LIMITS.MAX_GOAL_LENGTH
-    );
+    const sanitizedDescription = normalizedDescription.slice(0, AGENT_LIMITS.MAX_GOAL_LENGTH).trim();
 
     if (!sanitizedDescription || sanitizedDescription.length < 3) {
       throw ErrorHandler.createError('Goal description must be at least 3 characters', ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.GOAL_TOO_SHORT);
@@ -279,8 +272,8 @@ export class Agent extends BaseElement implements IElement {
       id: `decision_${Date.now()}_${randomBytes(6).toString('hex')}`,
       goalId: decision.goalId,
       timestamp: new Date(),
-      decision: sanitizeInput(decision.decision, 500),
-      reasoning: sanitizeInput(decision.reasoning, 1000),
+      decision: sanitizeProseContent(decision.decision, 500),
+      reasoning: sanitizeProseContent(decision.reasoning, 1000),
       framework: 'llm_driven',  // v2.0 agents are LLM-driven
       confidence: Math.max(0, Math.min(1, decision.confidence)),
       riskAssessment: decision.riskAssessment || {

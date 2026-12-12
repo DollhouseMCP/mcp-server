@@ -306,6 +306,12 @@ describe('UnicodeValidator', () => {
 
   describe('Utility Methods', () => {
     describe('containsDangerousUnicode', () => {
+      it.each(['\x07', '\u200B', '\u2066'])('keeps normalization effective after checking %j', control => {
+        const input = `A${control}B`;
+        expect(UnicodeValidator.containsDangerousUnicode(input)).toBe(true);
+        expect(UnicodeValidator.normalize(input).normalizedContent).toBe('AB');
+      });
+
       test('should detect dangerous Unicode patterns quickly', () => {
         expect(UnicodeValidator.containsDangerousUnicode('safe text')).toBe(false);
         expect(UnicodeValidator.containsDangerousUnicode('text\u202Ewith RLO')).toBe(true);

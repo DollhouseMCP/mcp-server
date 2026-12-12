@@ -18,12 +18,26 @@ import { logger } from '../../utils/logger.js';
 import { ErrorHandler, ErrorCategory } from '../../utils/ErrorHandler.js';
 import { ValidationErrorCodes } from '../../utils/errorCodes.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
+import { sanitizeProseContent } from '../../security/proseContent.js';
+import { safeSetProperty } from '../../utils/securityUtils.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { ContentValidator } from '../../security/contentValidator.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import * as path from 'node:path';
 import { MetadataService } from '../../services/MetadataService.js';
+
+// Markdown can embed active HTML. Encode scriptable tags and tags with
+// attributes while preserving ordinary comparisons such as A<B>C&D.
+const ACTIVE_MARKUP = /<[a-z][\w-]*[\s/]|<\/?(?:script|style|iframe|object|embed)\b/i;
+
+function escapeHtml(value: string): string {
+  return value.replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
 
 // Extend IElementMetadata with template-specific fields
 export interface TemplateMetadata extends IElementMetadata {
@@ -438,9 +452,15 @@ export class Template extends BaseElement implements IElement {
     // Replace tokens in reverse order to maintain positions
     const sortedTokens = [...compiled.tokens].sort((a, b) => b.position - a.position);
     
+    // Section templates contain HTML even when output_format is omitted.
+    const html = this.metadata.output_format?.toLowerCase() === 'html' || this.getSections().isSectionMode;
     for (const token of sortedTokens) {
       const value = this.resolveVariable(token.variable, sanitizedVariables);
-      const stringValue = this.formatValue(value);
+      // Encode once, after validation and formatting (including JSON quotes).
+      const formatted = this.formatValue(value);
+      const stringValue = html || (this.metadata.output_format === 'markdown' && ACTIVE_MARKUP.test(formatted))
+        ? escapeHtml(formatted)
+        : formatted;
       
       // Replace the token with the sanitized value
       rendered = rendered.substring(0, token.position) + 
@@ -481,38 +501,25 @@ export class Template extends BaseElement implements IElement {
   ): Record<string, unknown> {
     const sanitized: Record<string, unknown> = {};
     
-    // Check required variables
-    for (const varDef of this.metadata.variables || []) {
-      if (varDef.required && !(varDef.name in variables)) {
-        if (varDef.default !== undefined) {
-          sanitized[varDef.name] = varDef.default;
-        } else {
-          throw ErrorHandler.createError(`Required variable '${varDef.name}' not provided`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.REQUIRED_VARIABLE);
-        }
+    // Defaults and caller-supplied values share the same limits and key guards.
+    const definitions = this.metadata.variables ?? [];
+    for (const varDef of definitions) {
+      const { name } = varDef;
+      if (Object.hasOwn(variables, name)) {
+        safeSetProperty(sanitized, name, this.sanitizeVariableValue(variables[name], varDef));
+      } else if (varDef.default !== undefined) {
+        safeSetProperty(sanitized, name, this.sanitizeVariableValue(varDef.default, varDef));
+      } else if (varDef.required) {
+        throw ErrorHandler.createError(`Required variable '${name}' not provided`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.REQUIRED_VARIABLE);
       }
     }
-    
-    // Validate and sanitize provided variables
-    for (const [name, value] of Object.entries(variables)) {
-      const varDef = this.metadata.variables?.find(v => v.name === name);
-      
-      if (!varDef) {
-        // Skip unknown variables (they won't be used anyway)
+
+    for (const name of Object.keys(variables)) {
+      if (!Object.hasOwn(sanitized, name)) {
         logger.warn(`Unknown variable '${name}' provided to template`);
-        continue;
-      }
-      
-      // Type validation and sanitization
-      sanitized[name] = this.sanitizeVariableValue(value, varDef);
-    }
-    
-    // Apply defaults for missing optional variables
-    for (const varDef of this.metadata.variables || []) {
-      if (!varDef.required && !(varDef.name in sanitized) && varDef.default !== undefined) {
-        sanitized[varDef.name] = varDef.default;
       }
     }
-    
+
     return sanitized;
   }
 
@@ -545,7 +552,10 @@ export class Template extends BaseElement implements IElement {
       }
 
       case 'array':
-        return this.sanitizeArrayVariable(value, varDef);
+        if (!Array.isArray(value)) {
+          throw ErrorHandler.createError(`Variable '${varDef.name}' must be an array`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_ARRAY);
+        }
+        return this.sanitizeObject(value);
 
       case 'object':
         if (typeof value !== 'object' || value === null) {
@@ -561,9 +571,7 @@ export class Template extends BaseElement implements IElement {
 
   /** A string variable: Unicode-normalised and sanitised, then checked against its pattern and options. */
   private sanitizeStringVariable(value: unknown, varDef: TemplateVariable): string {
-    // SECURITY FIX #6: Unicode normalization
-    const normalized = UnicodeValidator.normalize(String(value));
-    const stringValue = sanitizeInput(normalized.normalizedContent, this.MAX_STRING_LENGTH);
+    const stringValue = sanitizeProseContent(String(value), this.MAX_STRING_LENGTH);
     if (varDef.validation) this.assertMatchesValidation(stringValue, varDef, varDef.validation);
     // Check enum options if specified
     if (varDef.options && !varDef.options.includes(stringValue)) {
@@ -612,31 +620,8 @@ export class Template extends BaseElement implements IElement {
     }
   }
 
-  /** An array variable, bounded in size, with its string items sanitised. */
-  private sanitizeArrayVariable(value: unknown, varDef: TemplateVariable): unknown[] {
-    if (!Array.isArray(value)) {
-      throw ErrorHandler.createError(`Variable '${varDef.name}' must be an array`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_ARRAY);
-    }
-    // SECURITY FIX: Limit array size to prevent memory exhaustion attacks
-    // Previously: No limit on array size could lead to DoS
-    // Now: Enforces reasonable size limit with logging
-    const MAX_ARRAY_SIZE = 1000;
-    let items: unknown[] = value;
-    if (items.length > MAX_ARRAY_SIZE) {
-      SecurityMonitor.logSecurityEvent({
-        type: 'CONTENT_SIZE_EXCEEDED',
-        severity: 'MEDIUM',
-        source: 'Template.sanitizeVariableValue',
-        details: `Array variable '${varDef.name}' has ${items.length} items, limiting to ${MAX_ARRAY_SIZE}`
-      });
-      items = items.slice(0, MAX_ARRAY_SIZE);
-    }
-    // Sanitize string elements in arrays
-    return items.map(item => typeof item === 'string' ? sanitizeInput(item, 1000) : item);
-  }
-
   /**
-   * Recursively sanitize string values in objects
+   * Recursively sanitize array items and object values with the same limits.
    * SECURITY FIX: Truncate deep nesting instead of throwing to prevent DoS
    */
   private sanitizeObject(obj: any, depth: number = 0): any {
@@ -653,6 +638,9 @@ export class Template extends BaseElement implements IElement {
       return '[Object too deeply nested]';
     }
     
+    if (typeof obj === 'string') {
+      return sanitizeProseContent(obj, 1000);
+    }
     if (typeof obj !== 'object' || obj === null) {
       return obj;
     }
@@ -688,13 +676,7 @@ export class Template extends BaseElement implements IElement {
     for (let i = 0; i < Math.min(entries.length, MAX_OBJECT_KEYS); i++) {
       const [key, value] = entries[i];
       const sanitizedKey = sanitizeInput(key, 50);
-      if (typeof value === 'string') {
-        sanitized[sanitizedKey] = sanitizeInput(value, 1000);
-      } else if (typeof value === 'object') {
-        sanitized[sanitizedKey] = this.sanitizeObject(value, depth + 1);
-      } else {
-        sanitized[sanitizedKey] = value;
-      }
+      safeSetProperty(sanitized, sanitizedKey, this.sanitizeObject(value, depth + 1));
     }
     
     return sanitized;
@@ -709,7 +691,7 @@ export class Template extends BaseElement implements IElement {
     let value: unknown = variables;
     
     for (const part of parts) {
-      if (value && typeof value === 'object' && value !== null && part in value) {
+      if (value !== null && typeof value === 'object' && Object.hasOwn(value, part)) {
         // Type assertion with runtime check - safe because we verified the property exists
         value = (value as Record<string, unknown>)[part];
       } else {
