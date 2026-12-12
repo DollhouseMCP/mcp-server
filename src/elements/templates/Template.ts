@@ -586,6 +586,9 @@ export class Template extends BaseElement implements IElement {
     // Section templates contain HTML even when output_format is omitted.
     const format = this.metadata.output_format?.toLowerCase();
     const html = format === 'html' || this.getSections().isSectionMode;
+    // Raw script/style bodies in Markdown have the same execution context as
+    // HTML, even when neither tag overlaps a placeholder.
+    const embeddedCode = format === 'markdown' && /<(?:script|style)\b/i.test(compiled.content);
     const substitutions: Substitution[] = [];
     const attributeValues = new Map<string, string>();
     let rendered = '';
@@ -596,8 +599,8 @@ export class Template extends BaseElement implements IElement {
       const start = rendered.length;
       const formatted = this.formatValue(this.resolveVariable(variable, variables));
       // HTML encoding comes after validation and formatting, including JSON quotes.
+      if (html || embeddedCode) attributeValues.set(variable, formatted);
       if (html) {
-        attributeValues.set(variable, formatted);
         rendered += escapeHtml(formatted);
       } else {
         rendered += formatted;
@@ -606,11 +609,8 @@ export class Template extends BaseElement implements IElement {
       offset = position + token.length;
     }
     rendered += compiled.content.slice(offset);
-    if (html) {
-      validateHtmlContext(compiled.content, attributeValues);
-      return rendered;
-    }
-    return format === 'markdown' ? escapeMarkdownMarkup(rendered, substitutions) : rendered;
+    if (html || embeddedCode) validateHtmlContext(compiled.content, attributeValues);
+    return !html && format === 'markdown' ? escapeMarkdownMarkup(rendered, substitutions) : rendered;
   }
 
   /**

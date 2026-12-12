@@ -382,6 +382,12 @@ describe('Template', () => {
         await expect(template.render({ note })).rejects.toThrow('Unsafe HTML substitution context');
       });
 
+      it.each(['script', 'style'])('rejects placeholders in embedded Markdown %s bodies', async tag => {
+        const template = new Template({ name: 'Embedded code', variables },
+          `<${tag} type="text/javascript">{{note}}</${tag}>`, metadataService);
+        await expect(template.render({ note: 'alert(1)' })).rejects.toThrow('Unsafe HTML substitution context');
+      });
+
       it('checks section attributes and preserves safe links and quoted prose', async () => {
         const template = new Template({ name: 'Page', variables },
           '<template><a href="{{note}}" title="{{data.title}}">Open</a></template>', metadataService);
