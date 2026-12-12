@@ -10,7 +10,7 @@ const secrets = ['private-code', 'private-state', 'private-provider-token', 'pri
 const callback = `/auth/social/github/callback?code=${secrets[0]}&state=${secrets[1]}`;
 const error = () => new Error(secrets.join(' '), { cause: new Error('private-cause') });
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
-afterEach(() => jest.restoreAllMocks());
+afterEach(() => { jest.restoreAllMocks(); });
 
 function fixture(emailFailure = false) {
   const storage = new InMemoryAuthStorageLayer();
@@ -38,7 +38,7 @@ describe('ordinary GitHub callback credential redaction', () => {
     const { storage, method, fetchImpl } = fixture();
     const logged = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
     const app = express(); const router = express.Router();
-    method.contributeRoutes(router, { storage, ensureInitialized: async () => { throw error(); } });
+    method.contributeRoutes(router, { storage, defaultResource: 'https://example.com/mcp', ensureInitialized: async () => { throw error(); } });
     app.use(router);
     const downstream = jest.fn();
     app.use((failure: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
@@ -57,13 +57,13 @@ describe('ordinary GitHub callback credential redaction', () => {
     const logged = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
     const key = 'test-cookie-signing-key';
     // Fixed Keygrip fixture: _interaction=private-state under test-cookie-signing-key.
-    // Real verification below must pass before the three provider calls and late failure.
+    // The live lookup must fail before any upstream request.
     const sig = 'L1NnG9ncVXl7lII8E6UR7DZi3oc';
     const provider = { interactionDetails: async (_req: express.Request, res: express.Response) => {
       res.write('safe prefix'); throw error();
     } } as unknown as Awaited<ReturnType<ContributeRoutesDeps['ensureInitialized']>>['provider'];
     const app = express(); const router = express.Router();
-    method.contributeRoutes(router, { storage, ensureInitialized: async () => ({ provider, cookieKeys: [key] }) });
+    method.contributeRoutes(router, { storage, defaultResource: 'https://example.com/mcp', ensureInitialized: async () => ({ provider, cookieKeys: [key] }) });
     app.use(router);
     const downstream = jest.fn();
     app.use((failure: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
@@ -71,7 +71,7 @@ describe('ordinary GitHub callback credential redaction', () => {
     });
     await expect(request(app).get(callback).set('Cookie', `_interaction=${secrets[1]}; _interaction.sig=${sig}`))
       .rejects.toMatchObject({ code: 'ECONNRESET' });
-    expect(downstream).not.toHaveBeenCalled(); expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(downstream).not.toHaveBeenCalled(); expect(fetchImpl).not.toHaveBeenCalled();
     expect(logged).toHaveBeenCalledTimes(1); assertPrivate(logged.mock.calls);
   });
 
