@@ -475,8 +475,11 @@ async function persistAuthorityUpdate(
     await writePermissionAuthorityState(state, homeDir);
   } catch (error) {
     // Keep the old state retryable without overwriting an intervening edit.
-    if (change && await readSettingsFile(change.path) === change.after) {
-      await replaceSettings(change.path, change.before);
+    if (change) {
+      const current = await readSettingsFile(change.path);
+      if (current === change.after) {
+        await replaceSettings(change.path, change.before);
+      }
     }
     throw error;
   }
