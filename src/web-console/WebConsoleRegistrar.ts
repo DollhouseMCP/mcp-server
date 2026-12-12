@@ -215,7 +215,7 @@ import {
   PostgresPortfolioActivityEventSink,
   type IPortfolioActivityEventSink,
 } from './modules/portfolio/PortfolioActivityEvents.js';
-import { PostgresConsoleSessionActivityStore } from './stores/IConsoleSessionActivityStore.js';
+import { PostgresConsoleAuditRetentionStore, type AuditRetentionTarget } from './stores/PostgresConsoleAuditRetentionStore.js';
 import { PostgresHookStore } from './modules/hooks/PostgresHookStore.js';
 import { createRuntimeSessionModule } from './modules/runtime-sessions/RuntimeSessionModule.js';
 import { createSelfServiceModule } from './modules/self-service/SelfServiceModule.js';
@@ -1264,12 +1264,16 @@ export class WebConsoleRegistrar {
     if (!container.hasRegistration('LifecycleService')) {
       throw new Error('Web console cleanup registration requires LifecycleService');
     }
+    const retentionStore = (target: AuditRetentionTarget) => database
+      ? markProductionAdapter(new PostgresConsoleAuditRetentionStore(database, target), 'PostgresConsoleAuditRetentionStore')
+      : undefined;
     const scheduler = new ConsoleStoreCleanupScheduler({
       stores: {
         ...stores,
-        sessionActivityStore: database
-          ? markProductionAdapter(new PostgresConsoleSessionActivityStore(database), 'PostgresConsoleSessionActivityStore')
-          : undefined,
+        sessionActivityStore: retentionStore('sessionActivityEvents'),
+        approvalAuditStore: retentionStore('approvalAuditEvents'),
+        sessionActivationStore: retentionStore('sessionActivationEvents'),
+        dangerZoneBlockStore: retentionStore('dangerZoneBlocks'),
       },
       intervalMs: this.options.cleanupIntervalMs,
       now: this.options.now,

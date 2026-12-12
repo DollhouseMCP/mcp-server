@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
@@ -3071,6 +3071,7 @@ describe('PostgresConsoleAccountAllowlistStore', () => {
     transaction.select = jest.fn()
       .mockReturnValueOnce(bootstrapSelect)
       .mockReturnValueOnce(allowlistSelect)
+      .mockReturnValueOnce(selectingChain([{ secret: randomBytes(32).toString('base64') }]))
       .mockReturnValueOnce(tombstoneSelect);
     transaction.insert = jest.fn()
       .mockReturnValueOnce(accountInsert)
@@ -3121,6 +3122,7 @@ describe('PostgresConsoleAccountAllowlistStore', () => {
     transaction.select = jest.fn()
       .mockReturnValueOnce(selectingForUpdateChain([]))
       .mockReturnValueOnce(selectingForUpdateChain([]))
+      .mockReturnValueOnce(selectingChain([{ secret: randomBytes(32).toString('base64') }]))
       .mockReturnValueOnce(selectingForUpdateChain([{ authorityOrder: 2 }]));
     const inserts: ReturnType<typeof insertChain>[] = [];
     transaction.insert = jest.fn(() => {
@@ -3162,6 +3164,7 @@ describe('PostgresConsoleAccountAllowlistStore', () => {
     transaction.select = jest.fn()
       .mockReturnValueOnce(selectingForUpdateChain([]))
       .mockReturnValueOnce(selectingForUpdateChain([{ authorityOrder: 4 }]))
+      .mockReturnValueOnce(selectingChain([{ secret: randomBytes(32).toString('base64') }]))
       .mockReturnValueOnce(selectingForUpdateChain([{ authorityOrder: 5 }]));
     const denialAudit = insertChain();
     transaction.insert = jest.fn(() => denialAudit);

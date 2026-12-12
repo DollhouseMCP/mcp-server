@@ -169,7 +169,7 @@ async function readKeyById(database: DatabaseInstance, keyId: string): Promise<A
   return decodeAuditHmacDbKey(row.kid, row.secret);
 }
 
-function decodeAuditHmacDbKey(kid: string, secret: string): AuditHmacKeyMaterial {
+export function decodeAuditHmacDbKey(kid: string, secret: string): AuditHmacKeyMaterial {
   const key = Buffer.from(secret, 'base64');
   // Same length thresholds parseHexSecret enforces on env/file paths. An
   // operator who manually inserts a rotation row with a truncated or empty

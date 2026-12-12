@@ -1,6 +1,6 @@
 import { hookCredentials } from './schema/hookCredentials.js';
 import { hookDeviceAuthorizations } from './schema/hookDeviceAuthorizations.js';
-import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import {
   accountAllowlistEntries,
   approvalAuditEvents,
@@ -23,6 +23,7 @@ import {
   userOauthTokens,
   userSettings,
 } from './schema/index.js';
+import { allowlistTombstoneKeyWithTx, tombstoneDigest } from './allowlistTombstone.js';
 import type { DrizzleTx } from './db-utils.js';
 import { normalizeAuthAllowlistValue } from '../auth/embedded-as/allowlistIdentity.js';
 import type { AuthAllowlistKind } from '../auth/embedded-as/storage/IAuthStorageLayer.js';
@@ -269,15 +270,8 @@ export function collectDeletionIdentity(
 /** Options controlling non-cascade identity cleanup behavior. */
 export interface PurgeNonCascadeUserIdentityOptions {
   /**
-   * Whether to retain/append revoked `account_allowlist_entries` deny tombstones
-   * for the deleted user's plaintext `email`, `github_id`, and `github_username`.
-   *
-   * - `true` (default): admin account deletion / bans — revokes active allowlist
-   *   rows and appends a deny tombstone so sign-in cannot recreate the account
-   *   without explicit admin re-approval.
-   * - `false`: self-serve account deletion (GDPR Art. 17 right to erasure) —
-   *   deletes matching `account_allowlist_entries` rows and writes zero plaintext
-   *   PII deny tombstones.
+   * Admin deletion (default) replaces all matching allowlist history with
+   * keyed deny digests. Self-service erasure deletes it without a tombstone.
    */
   readonly createAllowlistDenyTombstone?: boolean;
 }
@@ -288,13 +282,9 @@ export interface PurgeNonCascadeUserIdentityOptions {
  * on BOTH deletion paths. `auth_kv` holds the OIDC grants/tokens (email/profile in the payload,
  * keyed by the subject as `accountId`); `auth_identity_events` is the account's own auth-event
  * log; `auth_allowlist` is the legacy pre-approval entry (a direct identifier + re-onboarding
- * vector). When `createAllowlistDenyTombstone` is `true` (default, for admin deletion/bans),
- * matching active `account_allowlist_entries` are revoked and deny tombstones are appended so
- * the current sign-in authority cannot recreate the account while its administrative history
- * remains intact. When `createAllowlistDenyTombstone` is `false` (self-serve GDPR Art. 17
- * erasure), matching `account_allowlist_entries` rows are deleted and NO plaintext PII
- * tombstones are written. `security_audit_events` is intentionally NOT purged here — it is the
- * operator security-audit sink and is retained (see docs).
+ * vector). Both deletion modes remove plaintext allowlist entries, including
+ * revoked history and notes. Only admin deletion writes new deny tombstones.
+ * `security_audit_events` is retained as the operator security-audit sink.
  */
 export async function purgeNonCascadeUserIdentity(
   tx: DrizzleTx,
@@ -348,40 +338,28 @@ export async function purgeNonCascadeUserIdentity(
     await tx.delete(authAllowlist).where(or(...allowlistMatches));
   }
 
-  const accountAllowlistMatches = tombstones.map(entry => and(
+  if (tombstones.length === 0) return;
+  const key = await allowlistTombstoneKeyWithTx(tx, createAllowlistDenyTombstone);
+  const digests = key ? tombstones.map(({ kind, normalizedValue }) => ({
+    kind,
+    normalizedValue: tombstoneDigest(key, kind, normalizedValue),
+  })) : [];
+  const matches = [...tombstones, ...digests].map(entry => and(
     eq(accountAllowlistEntries.kind, entry.kind),
     eq(accountAllowlistEntries.normalizedValue, entry.normalizedValue),
   ));
-  if (accountAllowlistMatches.length > 0) {
-    if (createAllowlistDenyTombstone) {
-      await tx.update(accountAllowlistEntries).set({
-        revokedByUserId,
-        revokedAt,
-        authorityOrder: sql`nextval('account_allowlist_authority_order_seq')`,
-      }).where(and(
-        isNull(accountAllowlistEntries.revokedAt),
-        or(...accountAllowlistMatches),
-      ));
+  await tx.delete(accountAllowlistEntries).where(or(...matches));
+  if (!createAllowlistDenyTombstone) return;
 
-      // Always append a fresh revoked row. Historical revoked rows are
-      // intentionally non-unique. The shared identity lock above makes this
-      // tombstone and a concurrent explicit re-add commit in authority order.
-      if (tombstones.length > 0) {
-        await tx.insert(accountAllowlistEntries).values(tombstones.map(entry => ({
-          kind: entry.kind,
-          normalizedValue: entry.normalizedValue,
-          displayValue: entry.normalizedValue,
-          note: 'Deny tombstone created by account deletion',
-          createdByUserId: revokedByUserId,
-          createdAt: revokedAt,
-          revokedByUserId,
-          revokedAt,
-        })));
-      }
-    } else {
-      // Self-serve GDPR Art. 17 erasure: remove matching allowlist rows rather
-      // than retaining or appending plaintext PII deny tombstones.
-      await tx.delete(accountAllowlistEntries).where(or(...accountAllowlistMatches));
-    }
-  }
+  // The shared identity locks serialize the fresh authority_order with
+  // explicit re-approval. Do not copy display values or notes from old rows.
+  await tx.insert(accountAllowlistEntries).values(digests.map(entry => ({
+    ...entry,
+    displayValue: entry.normalizedValue,
+    note: 'Deny tombstone created by account deletion',
+    createdByUserId: revokedByUserId,
+    createdAt: revokedAt,
+    revokedByUserId,
+    revokedAt,
+  })));
 }

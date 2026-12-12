@@ -1,7 +1,6 @@
 import type { IConsoleSessionStore } from '../stores/IConsoleSessionStore.js';
 import type { IIdempotencyStore } from '../stores/IIdempotencyStore.js';
 import type { ILoginTransactionStore } from '../stores/ILoginTransactionStore.js';
-import type { IConsoleSessionActivityStore } from '../stores/IConsoleSessionActivityStore.js';
 import type { IRuntimeSessionControlStore } from '../services/runtime/IRuntimeSessionControlStore.js';
 
 export const DEFAULT_CONSOLE_STORE_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
@@ -12,7 +11,10 @@ export interface ConsoleStoreCleanupStores {
   readonly loginTransactionStore: Pick<ILoginTransactionStore, 'sweepExpired'>;
   readonly idempotencyStore: Pick<IIdempotencyStore, 'sweepExpired'>;
   readonly runtimeSessionControlStore?: Pick<IRuntimeSessionControlStore, 'sweepStalePresence'>;
-  readonly sessionActivityStore?: Pick<IConsoleSessionActivityStore, 'sweepExpired'>;
+  readonly sessionActivityStore?: SweepStore;
+  readonly approvalAuditStore?: SweepStore;
+  readonly sessionActivationStore?: SweepStore;
+  readonly dangerZoneBlockStore?: SweepStore;
   // account_factors is intentionally excluded; disabled factor rows remain for status history and audit context.
 }
 
@@ -43,7 +45,10 @@ type ConsoleStoreCleanupStoreName =
   | 'loginTransactions'
   | 'idempotencyRecords'
   | 'runtimeSessionPresence'
-  | 'sessionActivityEvents';
+  | 'sessionActivityEvents'
+  | 'approvalAuditEvents'
+  | 'sessionActivationEvents'
+  | 'dangerZoneBlocks';
 
 type SweepStore = Pick<IConsoleSessionStore, 'sweepExpired'>;
 type RuntimePresenceSweepStore = Pick<IRuntimeSessionControlStore, 'sweepStalePresence'>;
@@ -86,6 +91,9 @@ export class ConsoleStoreCleanupScheduler {
       idempotencyRecords: 0,
       runtimeSessionPresence: 0,
       sessionActivityEvents: 0,
+      approvalAuditEvents: 0,
+      sessionActivationEvents: 0,
+      dangerZoneBlocks: 0,
     };
     const errors: ConsoleStoreCleanupError[] = [];
 
@@ -93,14 +101,10 @@ export class ConsoleStoreCleanupScheduler {
       removed.consoleSessions = await this.sweep('consoleSessions', this.stores.sessionStore, before, errors);
       removed.loginTransactions = await this.sweep('loginTransactions', this.stores.loginTransactionStore, before, errors);
       removed.idempotencyRecords = await this.sweep('idempotencyRecords', this.stores.idempotencyStore, before, errors);
-      if (this.stores.sessionActivityStore) {
-        removed.sessionActivityEvents = await this.sweep(
-          'sessionActivityEvents',
-          this.stores.sessionActivityStore,
-          before,
-          errors,
-        );
-      }
+      removed.sessionActivityEvents = await this.sweep('sessionActivityEvents', this.stores.sessionActivityStore, before, errors);
+      removed.approvalAuditEvents = await this.sweep('approvalAuditEvents', this.stores.approvalAuditStore, before, errors);
+      removed.sessionActivationEvents = await this.sweep('sessionActivationEvents', this.stores.sessionActivationStore, before, errors);
+      removed.dangerZoneBlocks = await this.sweep('dangerZoneBlocks', this.stores.dangerZoneBlockStore, before, errors);
       if (this.stores.runtimeSessionControlStore) {
         removed.runtimeSessionPresence = await this.sweepRuntimePresence(
           this.stores.runtimeSessionControlStore,
@@ -116,12 +120,12 @@ export class ConsoleStoreCleanupScheduler {
 
   private async sweep(
     storeName: ConsoleStoreCleanupStoreName,
-    store: SweepStore,
+    store: SweepStore | undefined,
     before: Date,
     errors: ConsoleStoreCleanupError[],
   ): Promise<number> {
     try {
-      return await store.sweepExpired(before);
+      return store ? await store.sweepExpired(before) : 0;
     } catch (error) {
       const cleanupError = { store: storeName, error };
       errors.push(cleanupError);
