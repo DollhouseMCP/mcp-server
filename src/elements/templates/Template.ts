@@ -11,6 +11,8 @@
  * 6. MEDIUM: Unicode normalization to prevent homograph attacks
  */
 
+import DOMPurify from 'dompurify';
+import { JSDOM } from 'jsdom';
 import { BaseElement, normalizeVersion } from '../BaseElement.js';
 import { IElement, IElementMetadata, ElementValidationResult } from '../../types/elements/index.js';
 import { ElementType } from '../../portfolio/types.js';
@@ -18,12 +20,137 @@ import { logger } from '../../utils/logger.js';
 import { ErrorHandler, ErrorCategory } from '../../utils/ErrorHandler.js';
 import { ValidationErrorCodes } from '../../utils/errorCodes.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
+import { sanitizeProseContent } from '../../security/proseContent.js';
+import { safeSetProperty } from '../../utils/securityUtils.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { ContentValidator } from '../../security/contentValidator.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import * as path from 'node:path';
 import { MetadataService } from '../../services/MetadataService.js';
+
+const VARIABLE_PATTERN = /\{\{\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\}\}/g;
+
+// Markdown can embed active HTML. Encode scriptable tags and tags with
+// attributes while preserving ordinary comparisons such as A<B>C&D.
+const ACTIVE_MARKUP = /<[a-z][\w-]*[\s/]|<\/?(?:script|style|iframe|object|embed)\b/i;
+
+function escapeHtml(value: string): string {
+  return value.replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+// JSDOM types expose only the base node location, omitting attribute spans.
+interface ElementLocation {
+  attrs?: Record<string, { startOffset: number; endOffset: number }>;
+}
+
+function isQuotedAttribute(source: string, location: ElementLocation | null | undefined, name: string): boolean {
+  const range = location?.attrs?.[name];
+  if (!range) return false;
+  const attribute = source.slice(range.startOffset, range.endOffset);
+  const value = attribute.slice(attribute.indexOf('=') + 1).trimStart();
+  return value.startsWith('"') || value.startsWith("'");
+}
+
+function rejectUnsafeHtmlContext(): never {
+  throw ErrorHandler.createError('Unsafe HTML substitution context', ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_INPUT);
+}
+
+function validateHtmlElement(
+  element: Element,
+  source: string,
+  location: ElementLocation | undefined,
+  values: ReadonlyMap<string, string>,
+  policy: ReturnType<typeof DOMPurify>
+): void {
+  // Attributed script/style tags are ordinary markup to parseSections().
+  // HTML entity escaping is not JavaScript or CSS encoding.
+  const executable = element.localName === 'script' || element.localName === 'style';
+  if (executable && element.textContent?.search(VARIABLE_PATTERN) !== -1) rejectUnsafeHtmlContext();
+
+  for (const { name, value } of element.attributes) {
+    if (name.includes('{{')) rejectUnsafeHtmlContext();
+    if (!value.includes('{{')) continue;
+    if (executable || !isQuotedAttribute(source, location, name)) rejectUnsafeHtmlContext();
+    const complete = value.replaceAll(VARIABLE_PATTERN, (_, key: string) => values.get(key) ?? '');
+    if (!policy.isValidAttribute(element.localName, name, complete)) rejectUnsafeHtmlContext();
+  }
+}
+
+/**
+ * Parse only the size-bounded author source, without executing scripts. Text
+ * escaping cannot protect unquoted attributes or block an executable URL.
+ * Check the complete decoded value, including literal prefixes and other tokens.
+ */
+function validateHtmlContext(source: string, values: ReadonlyMap<string, string>): void {
+  if (!source.includes('<') || values.size === 0) return;
+  if (/<\/?[\w:-]*\{\{/.test(source)) rejectUnsafeHtmlContext();
+  const dom = new JSDOM(source, { includeNodeLocations: true });
+  try {
+    const policy = DOMPurify(dom.window);
+    const roots: ParentNode[] = [dom.window.document];
+    for (const root of roots) {
+      for (const element of root.querySelectorAll('*')) {
+        if (element instanceof dom.window.HTMLTemplateElement) roots.push(element.content);
+        const location = dom.nodeLocation(element) as ElementLocation | undefined;
+        validateHtmlElement(element, source, location, values, policy);
+      }
+    }
+  } finally {
+    dom.window.close();
+  }
+}
+
+interface Substitution {
+  start: number;
+  end: number;
+}
+
+// A closing angle bracket inside a quoted attribute is part of its value.
+// Scan once, including malformed fragments that run to the end of the text.
+function markupEnd(content: string, start: number): number {
+  let quote = '';
+  for (let index = start + 1; index < content.length; index++) {
+    const character = content[index];
+    if (quote) {
+      if (character === quote) quote = '';
+    } else if (character === '>') {
+      return index + 1;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    }
+  }
+  return content.length;
+}
+
+/**
+ * Inspect the assembled Markdown so a tag split across placeholders or
+ * literal text cannot bypass escaping. Both spans and matches are ordered,
+ * so each substitution is visited at most once. Leave author-only tags alone.
+ */
+function escapeMarkdownMarkup(content: string, substitutions: Substitution[]): string {
+  let next = 0;
+  let copied = 0;
+  let result = '';
+  let start = content.indexOf('<');
+  while (start !== -1) {
+    const end = markupEnd(content, start);
+    while (next < substitutions.length && substitutions[next].end <= start) next++;
+    const span = substitutions[next];
+    if (!span) break;
+    const fragment = content.slice(start, end);
+    if (span.start < end && ACTIVE_MARKUP.test(fragment)) {
+      result += content.slice(copied, start) + escapeHtml(fragment);
+      copied = end;
+    }
+    start = content.indexOf('<', end);
+  }
+  return result + content.slice(copied);
+}
 
 // Extend IElementMetadata with template-specific fields
 export interface TemplateMetadata extends IElementMetadata {
@@ -375,11 +502,8 @@ export class Template extends BaseElement implements IElement {
 
     // Extract all variable tokens from the template
     // FIX: Use \w shorthand instead of [a-zA-Z0-9_] (SonarCloud S6353)
-    const variablePattern = /\{\{\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\}\}/g;
     const tokens: TemplateToken[] = [];
-    let match;
-
-    while ((match = variablePattern.exec(compileContent)) !== null) {
+    for (const match of compileContent.matchAll(VARIABLE_PATTERN)) {
       tokens.push({
         token: match[0],
         variable: match[1],
@@ -432,22 +556,8 @@ export class Template extends BaseElement implements IElement {
     // Validate and sanitize all provided variables
     const sanitizedVariables = this.validateAndSanitizeVariables(variables);
     
-    // Start with the template content
-    let rendered = compiled.content;
-    
-    // Replace tokens in reverse order to maintain positions
-    const sortedTokens = [...compiled.tokens].sort((a, b) => b.position - a.position);
-    
-    for (const token of sortedTokens) {
-      const value = this.resolveVariable(token.variable, sanitizedVariables);
-      const stringValue = this.formatValue(value);
-      
-      // Replace the token with the sanitized value
-      rendered = rendered.substring(0, token.position) + 
-                 stringValue + 
-                 rendered.substring(token.position + token.token.length);
-    }
-    
+    let rendered = this.substitute(compiled, sanitizedVariables);
+
     // Process includes if any
     if (this.metadata.includes && this.metadata.includes.length > 0) {
       rendered = this.processIncludes(rendered, includeDepth);
@@ -471,6 +581,38 @@ export class Template extends BaseElement implements IElement {
     return rendered;
   }
 
+  /** Append tokens in source order, without ever reinterpreting inserted text. */
+  private substitute(compiled: CompiledTemplate, variables: Record<string, unknown>): string {
+    // Section templates contain HTML even when output_format is omitted.
+    const format = this.metadata.output_format?.toLowerCase();
+    const html = format === 'html' || this.getSections().isSectionMode;
+    // Raw script/style bodies in Markdown have the same execution context as
+    // HTML, even when neither tag overlaps a placeholder.
+    const embeddedCode = format === 'markdown' && /<(?:script|style)\b/i.test(compiled.content);
+    const substitutions: Substitution[] = [];
+    const attributeValues = new Map<string, string>();
+    let rendered = '';
+    let offset = 0;
+
+    for (const { position, variable, token } of compiled.tokens) {
+      rendered += compiled.content.slice(offset, position);
+      const start = rendered.length;
+      const formatted = this.formatValue(this.resolveVariable(variable, variables));
+      // HTML encoding comes after validation and formatting, including JSON quotes.
+      if (html || embeddedCode) attributeValues.set(variable, formatted);
+      if (html) {
+        rendered += escapeHtml(formatted);
+      } else {
+        rendered += formatted;
+        substitutions.push({ start, end: rendered.length });
+      }
+      offset = position + token.length;
+    }
+    rendered += compiled.content.slice(offset);
+    if (html || embeddedCode) validateHtmlContext(compiled.content, attributeValues);
+    return !html && format === 'markdown' ? escapeMarkdownMarkup(rendered, substitutions) : rendered;
+  }
+
   /**
    * Validate and sanitize variables according to their definitions
    * SECURITY FIX #3: Comprehensive validation of all input variables
@@ -481,38 +623,25 @@ export class Template extends BaseElement implements IElement {
   ): Record<string, unknown> {
     const sanitized: Record<string, unknown> = {};
     
-    // Check required variables
-    for (const varDef of this.metadata.variables || []) {
-      if (varDef.required && !(varDef.name in variables)) {
-        if (varDef.default !== undefined) {
-          sanitized[varDef.name] = varDef.default;
-        } else {
-          throw ErrorHandler.createError(`Required variable '${varDef.name}' not provided`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.REQUIRED_VARIABLE);
-        }
+    // Defaults and caller-supplied values share the same limits and key guards.
+    const definitions = this.metadata.variables ?? [];
+    for (const varDef of definitions) {
+      const { name } = varDef;
+      if (Object.hasOwn(variables, name)) {
+        safeSetProperty(sanitized, name, this.sanitizeVariableValue(variables[name], varDef));
+      } else if (varDef.default !== undefined) {
+        safeSetProperty(sanitized, name, this.sanitizeVariableValue(varDef.default, varDef));
+      } else if (varDef.required) {
+        throw ErrorHandler.createError(`Required variable '${name}' not provided`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.REQUIRED_VARIABLE);
       }
     }
-    
-    // Validate and sanitize provided variables
-    for (const [name, value] of Object.entries(variables)) {
-      const varDef = this.metadata.variables?.find(v => v.name === name);
-      
-      if (!varDef) {
-        // Skip unknown variables (they won't be used anyway)
+
+    for (const name of Object.keys(variables)) {
+      if (!Object.hasOwn(sanitized, name)) {
         logger.warn(`Unknown variable '${name}' provided to template`);
-        continue;
-      }
-      
-      // Type validation and sanitization
-      sanitized[name] = this.sanitizeVariableValue(value, varDef);
-    }
-    
-    // Apply defaults for missing optional variables
-    for (const varDef of this.metadata.variables || []) {
-      if (!varDef.required && !(varDef.name in sanitized) && varDef.default !== undefined) {
-        sanitized[varDef.name] = varDef.default;
       }
     }
-    
+
     return sanitized;
   }
 
@@ -545,7 +674,10 @@ export class Template extends BaseElement implements IElement {
       }
 
       case 'array':
-        return this.sanitizeArrayVariable(value, varDef);
+        if (!Array.isArray(value)) {
+          throw ErrorHandler.createError(`Variable '${varDef.name}' must be an array`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_ARRAY);
+        }
+        return this.sanitizeObject(value);
 
       case 'object':
         if (typeof value !== 'object' || value === null) {
@@ -561,9 +693,7 @@ export class Template extends BaseElement implements IElement {
 
   /** A string variable: Unicode-normalised and sanitised, then checked against its pattern and options. */
   private sanitizeStringVariable(value: unknown, varDef: TemplateVariable): string {
-    // SECURITY FIX #6: Unicode normalization
-    const normalized = UnicodeValidator.normalize(String(value));
-    const stringValue = sanitizeInput(normalized.normalizedContent, this.MAX_STRING_LENGTH);
+    const stringValue = sanitizeProseContent(String(value), this.MAX_STRING_LENGTH);
     if (varDef.validation) this.assertMatchesValidation(stringValue, varDef, varDef.validation);
     // Check enum options if specified
     if (varDef.options && !varDef.options.includes(stringValue)) {
@@ -612,31 +742,8 @@ export class Template extends BaseElement implements IElement {
     }
   }
 
-  /** An array variable, bounded in size, with its string items sanitised. */
-  private sanitizeArrayVariable(value: unknown, varDef: TemplateVariable): unknown[] {
-    if (!Array.isArray(value)) {
-      throw ErrorHandler.createError(`Variable '${varDef.name}' must be an array`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_ARRAY);
-    }
-    // SECURITY FIX: Limit array size to prevent memory exhaustion attacks
-    // Previously: No limit on array size could lead to DoS
-    // Now: Enforces reasonable size limit with logging
-    const MAX_ARRAY_SIZE = 1000;
-    let items: unknown[] = value;
-    if (items.length > MAX_ARRAY_SIZE) {
-      SecurityMonitor.logSecurityEvent({
-        type: 'CONTENT_SIZE_EXCEEDED',
-        severity: 'MEDIUM',
-        source: 'Template.sanitizeVariableValue',
-        details: `Array variable '${varDef.name}' has ${items.length} items, limiting to ${MAX_ARRAY_SIZE}`
-      });
-      items = items.slice(0, MAX_ARRAY_SIZE);
-    }
-    // Sanitize string elements in arrays
-    return items.map(item => typeof item === 'string' ? sanitizeInput(item, 1000) : item);
-  }
-
   /**
-   * Recursively sanitize string values in objects
+   * Recursively sanitize array items and object values with the same limits.
    * SECURITY FIX: Truncate deep nesting instead of throwing to prevent DoS
    */
   private sanitizeObject(obj: any, depth: number = 0): any {
@@ -653,6 +760,9 @@ export class Template extends BaseElement implements IElement {
       return '[Object too deeply nested]';
     }
     
+    if (typeof obj === 'string') {
+      return sanitizeProseContent(obj, 1000);
+    }
     if (typeof obj !== 'object' || obj === null) {
       return obj;
     }
@@ -688,13 +798,7 @@ export class Template extends BaseElement implements IElement {
     for (let i = 0; i < Math.min(entries.length, MAX_OBJECT_KEYS); i++) {
       const [key, value] = entries[i];
       const sanitizedKey = sanitizeInput(key, 50);
-      if (typeof value === 'string') {
-        sanitized[sanitizedKey] = sanitizeInput(value, 1000);
-      } else if (typeof value === 'object') {
-        sanitized[sanitizedKey] = this.sanitizeObject(value, depth + 1);
-      } else {
-        sanitized[sanitizedKey] = value;
-      }
+      safeSetProperty(sanitized, sanitizedKey, this.sanitizeObject(value, depth + 1));
     }
     
     return sanitized;
@@ -709,7 +813,7 @@ export class Template extends BaseElement implements IElement {
     let value: unknown = variables;
     
     for (const part of parts) {
-      if (value && typeof value === 'object' && value !== null && part in value) {
+      if (value !== null && typeof value === 'object' && Object.hasOwn(value, part)) {
         // Type assertion with runtime check - safe because we verified the property exists
         value = (value as Record<string, unknown>)[part];
       } else {

@@ -281,18 +281,139 @@ describe('Template', () => {
       expect(result).toContain('Object: {\n  "key": "value"\n}');
     });
 
-    it('should sanitize XSS attempts in variables', async () => {
+    it.each([
+      ['markdown', '&lt;script&gt;alert("xss")&lt;/script&gt;'],
+      ['html', '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;']
+    ])('escapes script injection in %s variables', async (output_format, expected) => {
       const template = new Template({
         name: 'XSS Test',
-        variables: [
-          { name: 'content', type: 'string' }
-        ]
+        output_format,
+        variables: [{ name: 'content', type: 'string' }]
       }, 'Content: {{content}}', metadataService);
-      
-      // The sanitization removes the dangerous characters, so it won't throw
-      // Instead, check that the content is sanitized
+
       const result = await template.render({ content: '<script>alert("xss")</script>' });
-      expect(result).toBe('Content: scriptalertxss/script');
+      expect(result).toBe(`Content: ${expected}`);
+      expect(result).not.toContain('<script>');
+    });
+
+    it.each([
+      ['{{left}}{{right}}', '<img', ' src=x onerror=alert(1)>'],
+      ['<img {{left}}>', 'src=x onerror=alert(1)', ''],
+      ['{{left}} src=x onerror=alert(1)>', '<img', ''],
+      ['<i{{left}}mg src=x onerror=alert(1)>', '', '']
+    ])('escapes active markup assembled in Markdown from %s', async (body, left, right) => {
+      const template = new Template({
+        name: 'Split markup',
+        variables: [{ name: 'left', type: 'string' }, { name: 'right', type: 'string' }]
+      }, `<p class="note">${body}</p>`, metadataService);
+
+      expect(await template.render({ left, right })).toBe('<p class="note">&lt;img src=x onerror=alert(1)&gt;</p>');
+    });
+
+    it.each([
+      ['<img title=">" {{note}}>', '&quot;&gt;&quot;'],
+      [`<img title='>' {{note}}>`, '&#39;&gt;&#39;']
+    ])('scans past a quoted delimiter in %s', async (body, title) => {
+      const template = new Template({
+        name: 'Quoted delimiter',
+        variables: [{ name: 'note', type: 'string' }]
+      }, body, metadataService);
+      const result = await template.render({ note: 'src=x onerror=alert(1)' });
+      expect(result).toBe(`&lt;img title=${title} src=x onerror=alert(1)&gt;`);
+    });
+
+    describe('prose substitution (#3402, #2371)', () => {
+      const variables: TemplateVariable[] = [
+        { name: 'note', type: 'string' },
+        { name: 'list', type: 'array' },
+        { name: 'data', type: 'object' }
+      ];
+      const body = '{{note}} / {{list}} / {{data.nested.note}} / {{data.list}}';
+      const values = (note: string) => ({ note, list: [note], data: { nested: { note }, list: [note] } });
+
+      it.each([
+        'A(B)C', 'A;B', "Acme's A'B", 'A"B"', 'A|B`C`', 'A[B]{C}', 'A<B>C&D',
+        'A:B,C.D!E?F/G-H_I*J#K%L$M—N·O', '! ? * $ ~ \\', 'A\nB\\C', '\tA\r\nB\rC\n',
+        "Acme's Q1 summary (draft); is $100 *final*?",
+        '| Item | Cost |\n| --- | ---: |\n| Draft | $100 |\n\n```ts\n\tlog("ok");\n```\n',
+        '{{note}} $& $1'
+      ])('preserves %j in strings, arrays and nested objects', async note => {
+        const template = new Template({ name: 'Prose', variables }, body, metadataService);
+        expect(await template.render(values(note))).toBe([note, note, note, note].join(' / '));
+      });
+
+      it('normalizes Unicode and removes controls and invisible overrides at every level', async () => {
+        const template = new Template({ name: 'Controls', variables }, body, metadataService);
+        const note = 'Ａ\x00\x07\x08\x0b\x0c\x0e\x1b\x1f\x7f\tB\u202e\u2066\u2069\u200b\u200d\u2060\ufeff\r\nC';
+        const clean = 'A\tB\r\nC';
+        expect(await template.render(values(note))).toBe([clean, clean, clean, clean].join(' / '));
+      });
+
+      it('retains per-value length limits without trimming whitespace', async () => {
+        const template = new Template({ name: 'Bounds', variables }, body, metadataService);
+        const note = '\t' + '*'.repeat(10000);
+        const item = note.slice(0, 1000);
+        expect(await template.render(values(note))).toBe([note.slice(0, 10000), item, item, item].join(' / '));
+      });
+
+      it('escapes only the substituted HTML after formatting and validation', async () => {
+        const note = `<script>&"'`;
+        const escaped = '&lt;script&gt;&amp;&quot;&#39;';
+        const template = new Template({
+          name: 'HTML',
+          output_format: 'html',
+          variables: [...variables, { name: 'fallback', type: 'string', default: note, options: [note] }]
+        }, `<p>${body} / {{fallback}}</p>`, metadataService);
+        expect(await template.render(values(note))).toBe(`<p>${Array(5).fill(escaped).join(' / ')}</p>`);
+      });
+
+      it.each([
+        ['<a href="{{note}}">Open</a>', 'javascript:alert(1)'],
+        ['<a href="java{{note}}">Open</a>', 'script:alert(1)'],
+        ['<img alt={{note}} src=x>', 'x onerror=alert(1)'],
+        ['<img {{note}} src=x>', 'onerror=alert(1)'],
+        ['<button onclick="{{note}}">Open</button>', 'alert(1)'],
+        ['<script type="text/javascript">{{note}}</script>', 'alert(1)'],
+        ['<style media="screen">{{note}}</style>', 'body { display: none }'],
+        ['<script src="{{note}}"></script>', 'https://example.com/code.js'],
+        ['<{{note}}>text</div>', 'script']
+      ])('rejects unsafe HTML substitutions in %s', async (content, note) => {
+        const template = new Template({ name: 'Attributes', variables, output_format: 'html' }, content, metadataService);
+        await expect(template.render({ note })).rejects.toThrow('Unsafe HTML substitution context');
+      });
+
+      it.each(['script', 'style'])('rejects placeholders in embedded Markdown %s bodies', async tag => {
+        const template = new Template({ name: 'Embedded code', variables },
+          `<${tag} type="text/javascript">{{note}}</${tag}>`, metadataService);
+        await expect(template.render({ note: 'alert(1)' })).rejects.toThrow('Unsafe HTML substitution context');
+      });
+
+      it('checks section attributes and preserves safe links and quoted prose', async () => {
+        const template = new Template({ name: 'Page', variables },
+          '<template><a href="{{note}}" title="{{data.title}}">Open</a></template>', metadataService);
+        await expect(template.render({ note: 'java\tscript:alert(1)' })).rejects.toThrow('Unsafe HTML substitution context');
+        const result = await template.render({ note: 'https://example.com/?a=1&b=2', data: { title: 'A "quote"' } });
+        expect(result).toBe('<a href="https://example.com/?a=1&amp;b=2" title="A &quot;quote&quot;">Open</a>');
+      });
+
+      it('escapes whole objects including JSON quotes in HTML', async () => {
+        const template = new Template({ name: 'JSON', variables, output_format: 'html' }, '{{data}}', metadataService);
+        expect(await template.render({ data: { note: '<img>' } })).toBe('{\n  &quot;note&quot;: &quot;&lt;img&gt;&quot;\n}');
+      });
+
+      it('keeps identifiers and object keys restrictive and ignores inherited properties', async () => {
+        const template = new Template({
+          name: 'Key(s);',
+          variables: [{ name: 'da(ta)', type: 'object' }]
+        }, '{{data.note}}|{{data.toString}}', metadataService);
+        expect(template.metadata.name).toBe('Keys');
+        expect(await template.render({ data: { 'no;te': "It's (ok)!" } })).toBe("It's (ok)!|");
+      });
+
+      it.each(['__proto__', 'constructor', 'proto;type'])('blocks the sanitized object key %s', async key => {
+        const template = new Template({ name: 'Keys', variables }, '{{data}}', metadataService);
+        await expect(template.render({ data: { nested: [{ [key]: 'unsafe' }] } })).rejects.toThrow('Forbidden property');
+      });
     });
 
     it('should enforce include depth limit', async () => {
