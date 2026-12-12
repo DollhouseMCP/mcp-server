@@ -30,7 +30,7 @@ const resolver = new PostgresConsoleIdentityResolver(db);
 const storage = new PostgresAuthStorageLayer({ db });
 const directory = new PostgresConsoleAccountAdminStore(db);
 const providers = new Map(['github', 'google', 'magic-link', 'future'].map(provider =>
-  [provider, { displayName: provider, kind: provider === 'magic-link' ? 'email' : 'redirect' }]));
+  [provider, { id: provider, displayName: provider, kind: provider === 'magic-link' ? 'email' : 'redirect' }]));
 const store = new PostgresAccountLinkStore(db, { providers, required: true, selfSignup: true });
 let available = false;
 let github = BigInt(Date.now());
@@ -242,6 +242,30 @@ describe('self-service login ownership in PostgreSQL', () => {
     expect(await outcomes(current)).toContainEqual(['auth.account.unlink.refused', {
       userId: actor.userId, result: 'last_method',
     }]);
+  });
+
+  it('counts the bootstrap login only when its subject and method match under a required allowlist', async () => {
+    if (!available) return;
+    const { actor } = await fixture();
+    const restricted = new PostgresAccountLinkStore(db, { providers, required: true, selfSignup: false });
+    const email = randomUUID() + '@example.test';
+    const externalSub = randomUUID();
+    const allowlist = new PostgresConsoleAccountAllowlistStore(db);
+    await allowlist.add({ kind: 'email', value: email, createdByUserId: actor.userId, createdAt: new Date() });
+    expect(await restricted.link(actor, 'google', { email, externalSub })).toBe('linked');
+    const alternative = 'google_' + externalSub;
+    const prior = await storage.genericGet('AuthBootstrap', 'state');
+    try {
+      const bootstrap = { completed: true, adminSub: actor.authSub };
+      await storage.genericSet('AuthBootstrap', 'state', { ...bootstrap, adminMethod: 'magic-link' });
+      expect(await restricted.unlink(actor, alternative)).toBe('last_method');
+      await storage.genericSet('AuthBootstrap', 'state', { ...bootstrap, adminMethod: 'github' });
+      expect(await restricted.list(actor.userId)).toContainEqual(expect.objectContaining({ sub: actor.authSub, active: true }));
+      expect(await restricted.unlink(actor, alternative)).toBe('unlinked');
+    } finally {
+      if (prior) await storage.genericSet('AuthBootstrap', 'state', prior);
+      else await storage.genericDestroy('AuthBootstrap', 'state');
+    }
   });
 
   it('rejects tombstones on both link and remaining-login checks, even with public signup', async () => {

@@ -3119,7 +3119,7 @@ function createAccountLinks(
   const registry = container.resolve<{ accountLinks?: AccountLinkRegistry }>('AuthProvider').accountLinks;
   if (!registry?.methods.length) return;
   const providers = new Map(registry.methods.map(method => [loginProvider(method), {
-    displayName: method.displayName, kind: method.accountLink!.kind,
+    id: method.id, displayName: method.displayName, kind: method.accountLink!.kind,
   }]));
   return new AccountLinkService({
     registry, storage, opaque, sessions, rates: new PostgresRateLimitStore(db),

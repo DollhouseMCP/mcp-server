@@ -36,6 +36,20 @@ import {
   validateAllowlistUpdateInput,
 } from './IConsoleAccountAllowlistStore.js';
 
+/** Use the same bootstrap subject and registry method for sign-in and the last-login guard. */
+export async function bootstrapAdminMatcherWithTx(tx: DrizzleTx, lock: boolean) {
+  const query = tx.select({ payload: authKv.payload }).from(authKv)
+    .where(and(eq(authKv.model, 'AuthBootstrap'), eq(authKv.id, 'state')))
+    .limit(1);
+  const [row] = lock ? await query.for('update') : await query;
+  const payload = row?.payload;
+  const state = payload && typeof payload === 'object' && !Array.isArray(payload)
+    ? payload as Record<string, unknown>
+    : null;
+  return (sub: string, method: string) => state?.completed === true
+    && state.adminSub === sub && state.adminMethod === method;
+}
+
 export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllowlistStore {
   constructor(private readonly db: DatabaseInstance) {}
 
@@ -79,19 +93,8 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
         githubUsername: input.identity.githubUsername,
         githubId: input.identity.githubId,
       }));
-      const bootstrapRows = await tx.select({ payload: authKv.payload }).from(authKv)
-        .where(and(eq(authKv.model, 'AuthBootstrap'), eq(authKv.id, 'state')))
-        .limit(1)
-        .for('update');
-      const bootstrap = bootstrapRows[0]?.payload;
-      const bootstrapRecord = bootstrap && typeof bootstrap === 'object' && !Array.isArray(bootstrap)
-        ? bootstrap as Record<string, unknown>
-        : null;
-      const isBootstrapAdmin = Boolean(
-        bootstrapRecord?.completed === true
-        && bootstrapRecord.adminSub === input.identity.sub
-        && bootstrapRecord.adminMethod === input.identity.method,
-      );
+      const matchesBootstrap = await bootstrapAdminMatcherWithTx(tx, true);
+      const isBootstrapAdmin = matchesBootstrap(input.identity.sub, input.identity.method);
 
       const values: AllowlistMatchValues = {
         email: input.identity.email,
