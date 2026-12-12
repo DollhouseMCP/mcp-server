@@ -34,6 +34,7 @@ export type VerifiedSocialProfile = {
   | { provider: 'github'; email: string; githubUsername: string; rawProfile: Record<string, unknown> }
   | { provider: 'google'; email: string }
   | { provider: 'microsoft'; email?: never }
+  | { provider: 'apple'; email?: string }
 );
 
 const DEFAULT_EMAIL_VERIFIED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -67,13 +68,14 @@ export async function provisionSocialAccount(
   profile: VerifiedSocialProfile,
   verifiedSignupIntentHash?: string,
 ): Promise<SocialAccountResult> {
-  const { provider, externalSub, displayName } = profile;
+  const { provider, externalSub } = profile;
   const email = provider === 'microsoft' ? undefined : profile.email;
   const emailVerified = email !== undefined;
   const githubUsername = provider === 'github' ? profile.githubUsername : undefined;
   const { storage } = options;
   const sub = `${provider}_${externalSub}`;
   const existing = await storage.findAccountByExternalId(provider, externalSub);
+  const displayName = provider === 'apple' ? existing?.displayName ?? profile.displayName : profile.displayName;
   const gateIdentity: AllowlistGateIdentity = {
     sub, method: provider, provider, externalSub, email,
     ...(provider === 'github' ? { githubUsername, githubId: externalSub } : {}),

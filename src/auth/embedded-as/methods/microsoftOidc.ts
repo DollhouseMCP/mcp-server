@@ -25,6 +25,7 @@ export function microsoftOidc(tenant = 'common'): Extract<OidcSocialProvider, { 
   return {
     id: 'microsoft',
     displayName: 'Microsoft',
+    pkce: true,
     tenant,
     authorizationEndpoint: `${base}/oauth2/v2.0/authorize`,
     tokenEndpoint: `${base}/oauth2/v2.0/token`,

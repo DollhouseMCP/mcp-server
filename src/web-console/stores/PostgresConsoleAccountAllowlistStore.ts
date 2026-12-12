@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 
-import { allowlistTombstoneKeyWithTx, microsoftSubjectDeniedWithTx, tombstoneDigest } from '../../database/allowlistTombstone.js';
+import { allowlistTombstoneKeyWithTx, subjectDeniedWithTx, tombstoneDigest } from '../../database/allowlistTombstone.js';
 import { withSystemContext } from '../../database/admin.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import type { DrizzleTx } from '../../database/db-utils.js';
@@ -74,7 +74,7 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
   ): Promise<AllowlistGateResult> {
     return withSystemContext(this.db, async tx => {
       await lockAuthPrincipalsWithTx(tx, [input.identity.sub]);
-      if (input.identity.method === 'microsoft' && await microsoftSubjectDeniedWithTx(tx, input.identity.sub)) {
+      if (input.identity.method === 'microsoft' && await subjectDeniedWithTx(tx, 'microsoft', input.identity.sub)) {
         await recordAllowlistDenialWithTx(tx, input);
         return { allowed: false, reason: 'This identity is not on the sign-in allowlist.' };
       }
@@ -102,7 +102,9 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
       if (isBootstrapAdmin || (!decision.denied && (
         decision.matched || selfSignupAllowed || (!input.required && !hasAnyEntries)
       ))) {
-        await upsertAuthAccountWithTx(tx, input.account);
+        if (!await upsertAuthAccountWithTx(tx, input.account)) {
+          return { allowed: false, reason: 'This identity is not on the sign-in allowlist.' };
+        }
         if (input.successAuditEvent) {
           const event = input.successAuditEvent;
           await tx.insert(authIdentityEvents).values({

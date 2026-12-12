@@ -15,14 +15,22 @@ interface OidcMetadata {
   readonly jwksUri: string;
   readonly algorithms: readonly ('RS256' | 'ES256' | 'PS256')[];
   readonly scopes: readonly string[];
-  readonly displayNameFromClaims: (claims: JWTPayload) => string | undefined;
+  readonly pkce: boolean;
+}
+
+interface FixedIssuerProvider<Id extends 'google' | 'apple'> {
+  readonly id: Id;
+  readonly issuers: readonly string[];
+  profileFromClaims(claims: JWTPayload, sub: string): Extract<VerifiedSocialProfile, { provider: Id }> | null;
 }
 
 export type OidcSocialProvider = OidcMetadata & (
-  | { readonly id: 'google'; readonly issuers: readonly string[] }
+  | FixedIssuerProvider<'google'>
+  | (FixedIssuerProvider<'apple'> & { formPostName(user: string): string | undefined })
   | {
     readonly id: 'microsoft';
     readonly tenant: string;
+    displayNameFromClaims(claims: JWTPayload): string | undefined;
     acceptsCallbackIssuer(issuer: string): boolean;
     validateIssuer(claims: JWTPayload, keyIssuer: unknown): boolean;
   }
@@ -30,11 +38,18 @@ export type OidcSocialProvider = OidcMetadata & (
 
 export interface OidcSocialCredentials {
   clientId: string;
-  clientSecret: string;
+  clientSecret: string | (() => Promise<string>);
+  /** Public provider identifiers whose change invalidates local grants. */
+  modeIdentity?: string;
   baseUrl: string;
 }
 
 type VerifiedOidcIdentity = Exclude<VerifiedSocialProfile, { provider: 'github' }>;
+
+export function isSocialEmail(email: unknown): email is string {
+  return typeof email === 'string' && email.length <= 254
+    && /^[^\s@\p{Cc}\p{Cf}]+@[^\s@\p{Cc}\p{Cf}]+$/u.test(email);
+}
 
 export function sha256(value: string): string {
   return createHash('sha256').update(value).digest('base64url');
@@ -77,22 +92,23 @@ export class OidcSocialClient {
       redirect_uri: this.redirectUri,
       scope: this.provider.scopes.join(' '),
       state, nonce,
-      code_challenge: sha256(verifier),
-      code_challenge_method: 'S256',
+      ...(this.provider.id === 'apple' ? { response_mode: 'form_post' } : {}),
+      ...(this.provider.pkce ? { code_challenge: sha256(verifier), code_challenge_method: 'S256' } : {}),
     }).toString();
     return url.href;
   }
 
   private acceptsCallbackIssuer(issuer: string): boolean {
-    return this.provider.id === 'google'
-      ? this.provider.issuers.includes(issuer)
-      : this.provider.acceptsCallbackIssuer(issuer);
+    return this.provider.id === 'microsoft'
+      ? this.provider.acceptsCallbackIssuer(issuer)
+      : this.provider.issuers.includes(issuer);
   }
 
   /** Neither tokens, arbitrary profile fields nor provider exceptions cross this boundary. */
   async exchange(code: string, verifier: string, nonce: string, issuer?: string): Promise<VerifiedOidcIdentity | null> {
     if (issuer !== undefined && !this.acceptsCallbackIssuer(issuer)) return null;
     try {
+      const { clientSecret } = this.credentials;
       const response = await fetch(this.provider.tokenEndpoint, {
         method: 'POST',
         redirect: 'error',
@@ -100,9 +116,9 @@ export class OidcSocialClient {
         body: new URLSearchParams({
           grant_type: 'authorization_code',
           client_id: this.credentials.clientId,
-          client_secret: this.credentials.clientSecret,
+          client_secret: typeof clientSecret === 'string' ? clientSecret : await clientSecret(),
           redirect_uri: this.redirectUri,
-          code_verifier: verifier,
+          ...(this.provider.pkce ? { code_verifier: verifier } : {}),
           code,
         }),
         signal: AbortSignal.timeout(15_000),
@@ -119,33 +135,30 @@ export class OidcSocialClient {
   private async verifyIdentity(token: string, nonce: string, issuer?: string): Promise<VerifiedOidcIdentity | null> {
     const { clientId } = this.credentials;
     const { provider } = this;
-    const requiredClaims = ['sub', 'exp', 'iat', 'nonce'];
-    const checks = provider.id === 'google'
-      ? { issuer: [...provider.issuers], requiredClaims: [...requiredClaims, 'email', 'email_verified'] }
-      : { requiredClaims: [...requiredClaims, 'iss', 'tid', 'nbf'] };
     const { payload, protectedHeader, key } = await jwtVerify(token, this.keys, {
-      ...checks,
+      ...tokenChecks(provider),
       algorithms: [...provider.algorithms],
       audience: clientId,
       maxTokenAge: OIDC_FLOW_SECONDS,
-      clockTolerance: 30,
+      clockTolerance: provider.id === 'apple' ? 0 : 30,
     });
     if (!validTokenClaims(payload, clientId, nonce)) return null;
-    const { sub, email } = payload;
-    if (typeof sub !== 'string' || !/^[A-Za-z0-9_-]+$/.test(sub)) return null;
-    const displayName = provider.displayNameFromClaims(payload);
-    if (provider.id === 'microsoft') {
-      if (issuer !== undefined && issuer !== payload.iss) return null;
-      const keyIssuer = this.signingKeyIssuer(protectedHeader.kid, await exportJWK(key));
-      if (!provider.validateIssuer(payload, keyIssuer)) return null;
-      // OIDC subjects are issuer-local. Encode the complete pair within the
-      // 64-character user ID limit. No Microsoft claim proves mailbox control.
-      return { provider: provider.id, externalSub: sha256(`${payload.iss}\0${sub}`), displayName };
+    const { sub } = payload;
+    if (typeof sub !== 'string') return null;
+    if (provider.id !== 'microsoft') {
+      if (provider.id === 'apple' && payload.aud !== clientId) return null;
+      return provider.profileFromClaims(payload, sub);
     }
-    if (payload.email_verified !== true || typeof email !== 'string' || email.length > 254
-      || !/^[^\s@\p{Cc}\p{Cf}]+@[^\s@\p{Cc}\p{Cf}]+$/u.test(email)) return null;
-    if (provider.id.length + 1 + sub.length > 64) return null;
-    return { provider: provider.id, externalSub: sub, email, displayName };
+
+    if (!/^[A-Za-z0-9_-]+$/.test(sub)) return null;
+    if (issuer !== undefined && issuer !== payload.iss) return null;
+    const keyIssuer = this.signingKeyIssuer(protectedHeader.kid, await exportJWK(key));
+    if (!provider.validateIssuer(payload, keyIssuer)) return null;
+    // OIDC subjects are issuer-local. No Microsoft claim proves mailbox control.
+    return {
+      provider: provider.id, externalSub: sha256(`${payload.iss}\0${sub}`),
+      displayName: provider.displayNameFromClaims(payload),
+    };
   }
 
   /** Bind issuer metadata to the RSA key actually used, even if the JWKS rotated during verification. */
@@ -157,6 +170,13 @@ export class OidcSocialClient {
     if (jwk.kty !== 'RSA' || jwk.n !== verified.n || jwk.e !== verified.e) return undefined;
     return 'issuer' in jwk ? jwk.issuer : undefined;
   }
+}
+
+function tokenChecks(provider: OidcSocialProvider) {
+  const requiredClaims = ['sub', 'exp', 'iat', 'nonce'];
+  if (provider.id === 'microsoft') return { requiredClaims: [...requiredClaims, 'iss', 'tid', 'nbf'] };
+  if (provider.id === 'google') requiredClaims.push('email', 'email_verified');
+  return { issuer: [...provider.issuers], requiredClaims };
 }
 
 function validTokenClaims(payload: JWTPayload, clientId: string, nonce: string): boolean {

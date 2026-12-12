@@ -23,7 +23,7 @@ import {
   userOauthTokens,
   userSettings,
 } from './schema/index.js';
-import { allowlistTombstoneKeyWithTx, tombstoneDigest, updateMicrosoftDenialsWithTx } from './allowlistTombstone.js';
+import { allowlistTombstoneKeyWithTx, tombstoneDigest, updateSubjectDenialsWithTx } from './allowlistTombstone.js';
 import type { DrizzleTx } from './db-utils.js';
 import { normalizeAuthAllowlistValue } from '../auth/embedded-as/allowlistIdentity.js';
 import type { AuthAllowlistKind } from '../auth/embedded-as/storage/IAuthStorageLayer.js';
@@ -338,9 +338,10 @@ export async function purgeNonCascadeUserIdentity(
     await tx.delete(authAllowlist).where(or(...allowlistMatches));
   }
 
-  // Microsoft has no trusted email. An admin ban must survive a fresh
-  // signup intent even when the account has no other allowlist identities.
-  await updateMicrosoftDenialsWithTx(tx, identity.subs, createAllowlistDenyTombstone);
+  // Microsoft and Apple subjects can lack a trusted email. Record admin
+  // bans even when there are no email or GitHub allowlist identities.
+  await updateSubjectDenialsWithTx(tx, 'microsoft', identity.subs, createAllowlistDenyTombstone);
+  await updateSubjectDenialsWithTx(tx, 'apple', identity.subs, createAllowlistDenyTombstone);
   if (tombstones.length === 0) return;
   const key = await allowlistTombstoneKeyWithTx(tx, createAllowlistDenyTombstone);
   const digests = key ? tombstones.map(({ kind, normalizedValue }) => ({
