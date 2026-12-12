@@ -36,6 +36,7 @@ import {
   resolveSelfSignupConfiguration,
   SelfSignupAccountProvisioner,
   SIGNUP_CSRF_COOKIE,
+  STARTER_ELEMENT_COUNT,
   SignupRateLimiter,
   verifySignupIntentForInteraction,
   type ISelfSignupBillingProvisioner,
@@ -558,7 +559,7 @@ describe('Self-serve public signup end-to-end flows (#3377)', () => {
       const starterPortfolio: IStarterPortfolioProvisioner = {
         provisionForUser: (userId) => {
           provisionedPortfolios.push(userId);
-          return Promise.resolve({ provisionedCount: 4, skippedExisting: false });
+          return Promise.resolve({ provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false });
         },
       };
       const billingProvisioner: ISelfSignupBillingProvisioner = {

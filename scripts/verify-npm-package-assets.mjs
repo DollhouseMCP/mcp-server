@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_STARTER_ELEMENT_SPECS } from '../dist/web-console/signup/StarterElementSpecs.js';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const projectRoot = dirname(scriptDir);
@@ -23,11 +24,8 @@ const REQUIRED_PACKAGE_ENTRIES = [
   'dist/web-console/ui/vendor/purify.min.js',
   'dist/seed-elements/memories',
   'data/HASHES.json',
-  'data/personas/dollhouse-expert.md',
-  'data/personas/debug-detective.md',
-  'data/skills/code-review.md',
+  ...DEFAULT_STARTER_ELEMENT_SPECS.map(spec => spec.relativePath),
   'data/skills/portfolio-import-triage.md',
-  'data/templates/meeting-notes.md',
   'scripts/pretooluse-dollhouse.sh',
   'scripts/pretooluse-antigravity.sh',
   'scripts/permission-port-discovery.sh',

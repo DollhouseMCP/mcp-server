@@ -1,0 +1,13 @@
+metadata:
+  name: workspace-preferences
+  type: memory
+  format_version: v2
+  version: 1.0.0
+  author: DollhouseMCP
+  description: Save preferred formats, writing style and working conventions to recall in future sessions.
+  tags: [workspace, preferences]
+  memoryType: user
+  privacyLevel: private
+  autoLoad: false
+  searchable: true
+entries: []

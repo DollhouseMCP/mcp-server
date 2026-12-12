@@ -8,6 +8,7 @@ import { catalogDigest, deriveSnapshot, type PlanCatalog } from '../../../src/bi
 import { InMemoryAuthStorageLayer } from '../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { claimSignupIntentForSubject, createSignupIntent, SIGNUP_INTENT_COOKIE_NAME } from '../../../src/auth/embedded-as/signupIntentStore.js';
+import { STARTER_ELEMENT_COUNT } from '../../../src/web-console/signup/StarterElementSpecs.js';
 import { resolveSelfSignupConfiguration } from '../../../src/web-console/signup/SelfSignupConfiguration.js';
 import { bootstrapWebConsoleSelfSignup } from '../../../src/web-console/WebConsoleSelfSignupBootstrap.js';
 import type { DiContainerFacade, RegisterOptions } from '../../../src/di/DiContainerFacade.js';
@@ -1156,7 +1157,7 @@ describe('WebConsoleRegistrar', () => {
 
     const signupOptions = {
       selfSignupConfiguration: publicSignupConfiguration(),
-      selfSignupStarterPortfolio: { provisionForUser: () => Promise.resolve({ provisionedCount: 4, skippedExisting: false }) },
+      selfSignupStarterPortfolio: { provisionForUser: () => Promise.resolve({ provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false }) },
     };
     const composition = await new WebConsoleRegistrar({
       ...signupOptions,

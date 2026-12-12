@@ -33,7 +33,7 @@
 
  "Create a skill for            📁 Local portfolio            "Activate the Dollhouse
   writing blog posts"                                              Expert ensemble"
-                                 41 local starter elements:
+                                 Local starter elements
  "Edit the code review      ──▶  personas · skills ·       ──▶  Your AI now has
   persona to add security"       templates · agents ·           new behavior,
                                  memories · ensembles           capabilities, and
@@ -48,7 +48,7 @@
 - **Edit** any existing element to refine it
 - **Browse** the [community collection](https://dollhousemcp.github.io/collection/) and install elements made by other users
 
-Your **portfolio** holds everything you create, edit, or install. A fresh 2.1 install using stdio stores the portfolio under `~/DollhouseMCP/users/local-user/portfolio/` (under your user profile on Windows). Existing flat installs keep `~/.dollhouse/portfolio/`. A fresh local portfolio includes 41 bundled starter elements, including the **dollhouse-expert-suite** ensemble for guided help. New hosted portfolios are seeded with four starter elements. Share your elements with the community or sync them to GitHub when you're ready.
+Your **portfolio** holds everything you create, edit, or install. A fresh 2.1 install using stdio stores the portfolio under `~/DollhouseMCP/users/local-user/portfolio/` (under your user profile on Windows). Existing flat installs keep `~/.dollhouse/portfolio/`. New hosted portfolios include 21 starter elements across all six types. Fresh local installs include 49 bundled elements. Share your elements with the community or sync them to GitHub when you're ready.
 
 ---
 
@@ -100,7 +100,7 @@ Then start a conversation:
 "Activate the Dollhouse debug detective persona"
 ```
 
-DollhouseMCP ships with 38 Dollhouse elements across all 6 types. Just describe what you want in natural language.
+To build your first element, try “Activate the welcome-to-the-dollhouse Dollhouse ensemble and help me create a weekly review template.”
 
 > **First time?** The [Public Beta Onboarding Guide](docs/guides/public-beta-onboarding.md) walks you from install to your first activated Dollhouse persona in under 10 minutes.
 
@@ -238,7 +238,7 @@ Ask your AI to "open the portfolio browser" (or call `open_portfolio_browser` vi
 </div>
 
 - **Local-first** — Everything works offline. No account required.
-- **41 bundled local elements** include 7 personas, 8 skills, 8 templates, 7 agents, 5 memories, and 6 ensembles. Includes the **dollhouse-expert-suite** ensemble (persona + knowledge base memory) for guided help, and a **Session Monitor** agent that keeps your LLM synchronized with server state changes.
+- **Guided setup** starts with the **welcome-to-the-dollhouse** ensemble. Its **element-builder** skill helps you create and test one element. Use **ensemble-builder** to combine it with elements in your portfolio.
 - **GitHub sync** — Optionally back up your portfolio to a GitHub repository and share elements with others.
 - **Community Collection** — [Browse the collection](https://dollhousemcp.github.io/collection/) to see what's available, then install elements directly from your AI. Or [submit your own](https://github.com/DollhouseMCP/collection).
 

@@ -141,12 +141,12 @@ V. Conclusions
 
 ### 3. Annotated Bibliography
 ```
-Smith, J. (2024). "AI Ethics Framework." Journal of Tech Ethics, 15(3), 45-62.
+[Author]. [Year]. [Framework title]. [Journal and pages].
    - Proposes comprehensive framework
    - Strong empirical foundation
    - Limited to US context
 
-Chen, L. (2024). "Global AI Governance." AI Policy Review, 8(2), 12-28.
+[Author]. [Year]. [Policy review title]. [Journal and pages].
    - International perspective
    - Policy-focused
    - Recent data (2023-2024)
