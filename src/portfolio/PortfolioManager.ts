@@ -8,6 +8,7 @@ import { visitSequentially } from '../utils/visitSequentially.js';
 import * as path from 'node:path';
 import { homedir } from 'node:os';
 import { logger } from '../utils/logger.js';
+import { resolvePathWithinBase } from '../utils/pathSecurity.js';
 import { ElementType, PortfolioConfig } from './types.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
@@ -124,13 +125,9 @@ export class PortfolioManager {
   /**
    * Get the base portfolio directory.
    *
-   * Always returns the FLAT root, regardless of layout. This is the
-   * layout root (e.g. `~/DollhouseMCP/` or `$DOLLHOUSE_PORTFOLIO_DIR`)
-   * — under per-user layout the actual element directories live at
-   * `<baseDir>/users/<sub>/portfolio/<type>/` and are reached via
-   * `getElementDir(type)`. Callers that need the root for layout
-   * checks, logging, or `initialize()` semantics keep using this;
-   * callers that write element content use `getElementDir(type)`.
+   * Always returns the flat base. This is the layout root on fresh
+   * installs and `<root>/portfolio` on legacy installs, including after
+   * migration. Use `getElementDir(type)` for session-scoped content.
    */
   public getBaseDir(): string {
     return this.baseDir;
@@ -146,11 +143,12 @@ export class PortfolioManager {
    *   - Flat layout (`FlatPathResolver`)     → returns `<baseDir>/<type>/`
    *     (byte-identical to pre-fix behavior; userId ignored)
    *   - Per-user layout (`PerUserPathResolver`) → returns
-   *     `<baseDir>/users/<sub>/portfolio/<type>/`, which is the
+   *     `<root>/users/<sub>/portfolio/<type>/`, which is the
    *     correct per-user filesystem isolation point.
    *
    * Falls back to the flat `path.join(this.baseDir, type)` when:
    *   - No PathService was wired (legacy callers, standalone tests)
+   *   - An explicit portfolio override points outside the detected layout
    *   - No session context is active (startup, sweepers,
    *     MigrationManager pre-bootstrap, background tasks)
    *
@@ -160,22 +158,36 @@ export class PortfolioManager {
    */
   public getElementDir(type: ElementType): string {
     if (this.pathService && this.contextTracker?.getSessionContext()?.userId) {
-      const resolverPath = this.pathService.getUserElementDir(type);
-      // Sanity check: the resolver's per-user path must descend from
-      // PortfolioManager's `baseDir` (the operator-controlled portfolio
-      // root, honoring DOLLHOUSE_PORTFOLIO_DIR). The two can diverge
-      // when an operator or test overrides `DOLLHOUSE_PORTFOLIO_DIR`
-      // without also overriding `DOLLHOUSE_HOME_DIR` — layout detection
-      // sees the host machine's legacy `~/.dollhouse/` and anchors the
-      // resolver there instead of on baseDir. In that case the explicit
-      // baseDir override wins: returning the resolver's unrelated
-      // anchor would write to the wrong filesystem subtree.
-      if (resolverPath.startsWith(this.baseDir + path.sep)
-          || resolverPath === path.join(this.baseDir, type)) {
-        return resolverPath;
-      }
+      const directory = this.resolveLayoutPath(this.pathService.getUserElementDir(type), type);
+      if (directory) return directory;
     }
     return path.join(this.baseDir, type);
+  }
+
+  /** An unrelated DOLLHOUSE_PORTFOLIO_DIR must win over the detected host layout. */
+  private resolveLayoutPath(resolverPath: string, type?: ElementType): string | undefined {
+    const base = path.resolve(this.baseDir);
+    const target = path.resolve(resolverPath);
+    if (target.startsWith(base + path.sep)) return target;
+
+    // Migration keeps the flat base at <root>/portfolio. Only admit its
+    // sibling <root>/users/<id>/portfolio, with the ID resolved by PathService.
+    if (path.basename(base) !== 'portfolio') return undefined;
+    const root = path.dirname(base);
+    const portfolio = type ? path.dirname(target) : target;
+    const users = path.resolve(portfolio, '..', '..');
+    if (path.basename(portfolio) !== 'portfolio' || users !== path.join(root, 'users')) return undefined;
+
+    const directory = resolvePathWithinBase(root, target);
+    if (!type) {
+      // Startup creates these directories and may populate defaults before
+      // any session calls getElementDir. Reject redirected writes up front.
+      for (const elementType of Object.values(ElementType)) {
+        resolvePathWithinBase(directory, elementType);
+      }
+      resolvePathWithinBase(directory, ElementType.AGENT, '.state');
+    }
+    return directory;
   }
 
   /**
@@ -196,8 +208,9 @@ export class PortfolioManager {
 
   /** Initialize the local user's element directories when they live under the layout root. */
   public async initializeLocalUser(userId: string): Promise<void> {
-    const directory = this.pathService?.getUserPortfolioDir(userId);
-    if (directory?.startsWith(this.baseDir + path.sep)) await this.initializeAt(directory);
+    if (!this.pathService) return;
+    const directory = this.resolveLayoutPath(this.pathService.getUserPortfolioDir(userId));
+    if (directory) await this.initializeAt(directory);
   }
 
   private async initializeAt(directory: string): Promise<void> {

@@ -20,11 +20,12 @@ import { SEED_MEMORY_FILENAME } from '../../../src/elements/memories/constants.j
 import { MemoryManager } from '../../../src/elements/memories/MemoryManager.js';
 import { SkillManager } from '../../../src/elements/skills/SkillManager.js';
 import { LegacyDetectingPathResolver, PORTFOLIO_LAYOUT_MARKER_FILENAME } from '../../../src/paths/LegacyDetectingPathResolver.js';
+import { FlatToPerUserMigration } from '../../../src/storage/migrations/flat-to-per-user/FlatToPerUserMigration.js';
 
 const environmentKeys = ['DOLLHOUSE_HOME_DIR', 'DOLLHOUSE_PORTFOLIO_DIR', 'DOLLHOUSE_USER',
   'DOLLHOUSE_LOAD_TEST_DATA', 'DOLLHOUSE_SESSION_ID', 'DOLLHOUSE_ACTIVATION_PERSISTENCE', 'DOLLHOUSE_WEB_CONSOLE', 'DOLLHOUSE_PERMISSION_SERVER'] as const;
 
-describe('Fresh storage layout across startup and restart', () => {
+describe('Storage layout across startup and restart', () => {
   let home: string;
   let saved: (string | undefined)[];
   const cleanups: (() => Promise<void>)[] = [];
@@ -87,6 +88,33 @@ describe('Fresh storage layout across startup and restart', () => {
       store: scoped.resolve<FileActivationStateStore>('ActivationStore'),
       portfolio: container.resolve<PathService>('PathService').getUserPortfolioDir('restart-user') };
   }
+
+  it('reads and saves a migrated skill under the default local user without a portfolio override', async () => {
+    delete process.env.DOLLHOUSE_USER;
+    const legacy = path.join(home, '.dollhouse');
+    const flatSkills = path.join(legacy, 'portfolio', 'skills');
+    await fs.mkdir(flatSkills, { recursive: true });
+    await fs.writeFile(path.join(flatSkills, 'retained.md'),
+      '---\nname: retained\ndescription: Original instructions\n---\nFollow these retained skill instructions.');
+    await expect(new FlatToPerUserMigration(legacy, 'local-user').execute())
+      .resolves.toMatchObject({ success: true, movedCount: 1 });
+
+    const container = new DollhouseContainer();
+    cleanups.push(() => container.dispose());
+    await container.preparePortfolio({ initializeLocalPortfolio: true });
+    const portfolio = path.join(legacy, 'users', 'local-user', 'portfolio');
+    expect((await fs.stat(path.join(portfolio, 'agents', '.state'))).isDirectory()).toBe(true);
+    const tracker = container.resolve<ContextTracker>('ContextTracker');
+    const manager = container.resolve<SkillManager>('SkillManager');
+    await tracker.runAsync(tracker.createSessionContext('llm-request', createStdioSession()), async () => {
+      expect((await manager.list()).map(skill => skill.metadata.name)).toContain('retained');
+      const skill = await manager.load('retained.md');
+      skill.metadata.description = 'Saved after migration';
+      await manager.save(skill, 'retained.md');
+    });
+    await expect(fs.readFile(path.join(portfolio, 'skills', 'retained.md'), 'utf8')).resolves.toContain('Saved after migration');
+    await expect(fs.lstat(path.join(flatSkills, 'retained.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
 
   it('publishes the layout before startup can create legacy directories', async () => {
     let release!: () => void;

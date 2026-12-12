@@ -6,12 +6,32 @@ import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { tmpdir } from 'os';
+import { createStdioSession } from '../../../src/context/StdioSession.js';
+import { FlatPathResolver } from '../../../src/paths/FlatPathResolver.js';
+import type { IUserPathResolver } from '../../../src/paths/IUserPathResolver.js';
+import { PackageResourceLocator } from '../../../src/paths/PackageResourceLocator.js';
+import { PathService } from '../../../src/paths/PathService.js';
+import { PerUserPathResolver } from '../../../src/paths/PerUserPathResolver.js';
 import { PortfolioManager, ElementType } from '../../../src/portfolio/PortfolioManager.js';
+import { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
 import { logger } from '../../../src/utils/logger.js';
 import { createTestFileOperationsService } from '../../helpers/di-mocks.js';
 
 // Create shared file operations service for tests using di-mocks helper
 const fileOperations = createTestFileOperationsService();
+
+function createLayoutManager(baseDir: string, userResolver: IUserPathResolver) {
+  const contextTracker = new ContextTracker();
+  const session = contextTracker.createSessionContext('test', createStdioSession());
+  const pathService = new PathService({
+    userResolver,
+    packageLocator: new PackageResourceLocator(),
+    userIdResolver: () => contextTracker.requireSessionContext().userId,
+  });
+  const manager = new PortfolioManager(fileOperations, { baseDir }, { pathService, contextTracker });
+  const inSession = (type: ElementType) => contextTracker.run(session, () => manager.getElementDir(type));
+  return { manager, inSession };
+}
 
 describe('PortfolioManager', () => {
   let testDir: string;
@@ -150,6 +170,80 @@ describe('PortfolioManager', () => {
       portfolioManager = new PortfolioManager(fileOperations, { baseDir: configDir });
 
       expect(portfolioManager.getBaseDir()).toBe(envDir);
+    });
+  });
+
+  describe('portfolio layout resolution', () => {
+    let root: string;
+    let flat: string;
+    const userId = 'local-user';
+
+    beforeEach(() => {
+      root = path.join(testDir, '.dollhouse');
+      flat = path.join(root, 'portfolio');
+      jest.replaceProperty(process, 'env', { ...process.env, DOLLHOUSE_USER: userId });
+      delete process.env.DOLLHOUSE_HOME_DIR;
+    });
+
+    afterEach(() => { jest.restoreAllMocks(); });
+
+    it('uses the migrated sibling portfolio only within a session', () => {
+      const { manager, inSession } = createLayoutManager(flat, new PerUserPathResolver(root));
+      expect(manager.getBaseDir()).toBe(flat);
+      for (const type of Object.values(ElementType)) {
+        expect(inSession(type)).toBe(path.join(root, 'users', userId, 'portfolio', type));
+        expect(manager.getElementDir(type)).toBe(path.join(flat, type));
+      }
+    });
+
+    it('initializes the migrated local portfolio before any session starts', async () => {
+      const { manager } = createLayoutManager(flat, new PerUserPathResolver(root));
+      await manager.initializeLocalUser(userId);
+      const portfolio = path.join(root, 'users', userId, 'portfolio');
+      for (const type of Object.values(ElementType)) {
+        expect((await fs.stat(path.join(portfolio, type))).isDirectory()).toBe(true);
+      }
+      expect((await fs.stat(path.join(portfolio, 'agents', '.state'))).isDirectory()).toBe(true);
+      await expect(fs.lstat(flat)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('accepts a matching portfolio override with a trailing separator', async () => {
+      process.env.DOLLHOUSE_PORTFOLIO_DIR = flat + path.sep;
+      const { manager, inSession } = createLayoutManager(flat, new PerUserPathResolver(root));
+      const personas = path.join(root, 'users', userId, 'portfolio', ElementType.PERSONA);
+      expect(inSession(ElementType.PERSONA)).toBe(personas);
+      await manager.initializeLocalUser(userId);
+      expect((await fs.stat(personas)).isDirectory()).toBe(true);
+    });
+
+    it.each(['.doll', 'other/portfolio', '.dollhouse/custom'])('honors the unrelated override %s without touching host users', async override => {
+      const base = path.join(testDir, override);
+      process.env.DOLLHOUSE_PORTFOLIO_DIR = base;
+      const { manager, inSession } = createLayoutManager(flat, new PerUserPathResolver(root));
+      expect(inSession(ElementType.SKILL)).toBe(path.join(base, ElementType.SKILL));
+      await manager.initialize();
+      await manager.initializeLocalUser(userId);
+      expect((await fs.stat(path.join(base, ElementType.SKILL))).isDirectory()).toBe(true);
+      await expect(fs.lstat(path.join(root, 'users'))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('keeps flat session paths and skips separate local initialization', async () => {
+      const { manager, inSession } = createLayoutManager(flat, new FlatPathResolver(root));
+      expect(inSession(ElementType.SKILL)).toBe(path.join(flat, ElementType.SKILL));
+      await manager.initializeLocalUser(userId);
+      await expect(fs.lstat(flat)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it.each(['users', 'users/local-user/portfolio', 'users/local-user/portfolio/agents'])('rejects a symlink at %s', async relative => {
+      const outside = path.join(testDir, 'outside');
+      const link = path.join(root, relative);
+      await fs.mkdir(path.dirname(link), { recursive: true });
+      await fs.mkdir(outside);
+      await fs.symlink(outside, link, 'junction');
+      const { manager, inSession } = createLayoutManager(flat, new PerUserPathResolver(root));
+      expect(() => inSession(ElementType.AGENT)).toThrow(/symbolic link/);
+      await expect(manager.initializeLocalUser(userId)).rejects.toThrow(/symbolic link/);
+      await expect(fs.readdir(outside)).resolves.toEqual([]);
     });
   });
 
