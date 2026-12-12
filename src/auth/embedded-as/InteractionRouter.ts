@@ -1699,6 +1699,8 @@ function providerDisplayName(provider: string): string {
   switch (provider) {
     case 'github':
       return 'GitHub';
+    case 'apple':
+      return 'Apple';
     case 'google':
       return 'Google';
     case 'magic-link':

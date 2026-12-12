@@ -17,19 +17,28 @@ export interface OidcSocialProvider {
   readonly issuers: readonly string[];
   readonly algorithms: readonly ('RS256' | 'ES256' | 'PS256')[];
   readonly scopes: readonly string[];
-  readonly displayNameFromClaims: (claims: JWTPayload) => string | undefined;
+  readonly formPostName?: (user: string) => string | undefined;
+  readonly pkce: boolean;
+  readonly profileFromClaims: (claims: JWTPayload, sub: string) => VerifiedOidcIdentity | null;
 }
 
 export interface OidcSocialCredentials {
   clientId: string;
-  clientSecret: string;
+  clientSecret: string | (() => Promise<string>);
+  /** Public provider identifiers whose change invalidates local grants. */
+  modeIdentity?: string;
   baseUrl: string;
 }
 
 interface VerifiedOidcIdentity {
   externalSub: string;
-  email: string;
+  email?: string;
   displayName?: string;
+}
+
+export function isSocialEmail(email: unknown): email is string {
+  return typeof email === 'string' && email.length <= 254
+    && /^[^\s@\p{Cc}\p{Cf}]+@[^\s@\p{Cc}\p{Cf}]+$/u.test(email);
 }
 
 export function sha256(value: string): string {
@@ -73,8 +82,8 @@ export class OidcSocialClient {
       redirect_uri: this.redirectUri,
       scope: this.provider.scopes.join(' '),
       state, nonce,
-      code_challenge: sha256(verifier),
-      code_challenge_method: 'S256',
+      ...(this.provider.formPostName ? { response_mode: 'form_post' } : {}),
+      ...(this.provider.pkce ? { code_challenge: sha256(verifier), code_challenge_method: 'S256' } : {}),
     }).toString();
     return url.href;
   }
@@ -82,6 +91,7 @@ export class OidcSocialClient {
   /** Neither tokens, arbitrary profile fields nor provider exceptions cross this boundary. */
   async exchange(code: string, verifier: string, nonce: string): Promise<VerifiedOidcIdentity | null> {
     try {
+      const { clientSecret } = this.credentials;
       const response = await fetch(this.provider.tokenEndpoint, {
         method: 'POST',
         redirect: 'error',
@@ -89,9 +99,9 @@ export class OidcSocialClient {
         body: new URLSearchParams({
           grant_type: 'authorization_code',
           client_id: this.credentials.clientId,
-          client_secret: this.credentials.clientSecret,
+          client_secret: typeof clientSecret === 'string' ? clientSecret : await clientSecret(),
           redirect_uri: this.redirectUri,
-          code_verifier: verifier,
+          ...(this.provider.pkce ? { code_verifier: verifier } : {}),
           code,
         }),
         signal: AbortSignal.timeout(15_000),
@@ -111,23 +121,20 @@ export class OidcSocialClient {
       algorithms: [...this.provider.algorithms],
       issuer: [...this.provider.issuers],
       audience: clientId,
-      requiredClaims: ['sub', 'exp', 'iat', 'nonce', 'email', 'email_verified'],
+      requiredClaims: ['sub', 'exp', 'iat', 'nonce'],
       maxTokenAge: OIDC_FLOW_SECONDS,
-      clockTolerance: 30,
+      clockTolerance: this.provider.id === 'apple' ? 0 : 30,
     });
     // jose tolerates clock skew for nbf and iat. Never extend expiry or
     // accept a token also addressed to an untrusted client.
-    const { sub, email, exp, iat, aud, azp } = payload;
+    const { sub, exp, iat, aud, azp } = payload;
     if (!exp || !Number.isFinite(exp) || exp <= Date.now() / 1000 || !iat || iat >= exp) return null;
+    if (this.provider.id === 'apple' && aud !== clientId) return null;
     if (Array.isArray(aud) && aud.length !== 1) return null;
     if (azp !== undefined && azp !== clientId) return null;
     if (typeof payload.nonce !== 'string' || !constantTimeEquals(payload.nonce, nonce)) return null;
-    if (payload.email_verified !== true || typeof email !== 'string' || email.length > 254
-      || !/^[^\s@\p{Cc}\p{Cf}]+@[^\s@\p{Cc}\p{Cf}]+$/u.test(email)) return null;
-    // The embedded subject is also a Dollhouse user ID. Never normalize,
-    // truncate or fall back to email when the subject cannot be represented.
-    if (typeof sub !== 'string' || !/^[A-Za-z0-9_-]+$/.test(sub)
-      || this.provider.id.length + 1 + sub.length > 64) return null;
-    return { externalSub: sub, email, displayName: this.provider.displayNameFromClaims(payload) };
+    // OIDC Core subjects are case-sensitive ASCII strings up to 255 characters.
+    if (typeof sub !== 'string' || !/^[\x21-\x7e]{1,255}$/.test(sub)) return null;
+    return this.provider.profileFromClaims(payload, sub);
   }
 }

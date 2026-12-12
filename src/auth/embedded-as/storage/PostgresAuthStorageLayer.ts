@@ -29,6 +29,8 @@
 import { and, eq, gte, inArray, or, sql, type SQL } from 'drizzle-orm';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import type { DrizzleTx } from '../../../database/db-utils.js';
+import { appleSubjectDeniedWithTx } from '../../../database/allowlistTombstone.js';
+import { lockAuthPrincipalsWithTx } from '../../../database/authPrincipalLock.js';
 import { withSystemContext } from '../../../database/admin.js';
 import {
   authAccounts,
@@ -125,7 +127,7 @@ export class PostgresAuthStorageLayer implements IAuthStorageLayer {
   async upsertAccount(account: StoredAccount): Promise<void> {
     account = structuredClone(account);
     await withSystemContext(this.db, async (tx) => {
-      await upsertAuthAccountWithTx(tx, account);
+      if (!await upsertAuthAccountWithTx(tx, account)) throw new Error('Authentication method is not available for this account');
     });
   }
 
@@ -568,8 +570,13 @@ export class PostgresAuthStorageLayer implements IAuthStorageLayer {
 }
 
 /** Transaction-aware account upsert shared with the authoritative sign-in gate. */
-export async function upsertAuthAccountWithTx(tx: DrizzleTx, account: StoredAccount): Promise<void> {
+export async function upsertAuthAccountWithTx(tx: DrizzleTx, account: StoredAccount): Promise<boolean> {
   account = structuredClone(account);
+  if (account.provider === 'apple') {
+    // Reentrant for the console gate. Cover direct storage writes too.
+    await lockAuthPrincipalsWithTx(tx, [account.sub]);
+    if (await appleSubjectDeniedWithTx(tx, account.sub)) return false;
+  }
   await assertInvitationIdentityWriteAllowed(tx, account);
   const row = storedAccountToRow(account);
   const existingUser = sql`COALESCE("auth_accounts"."user_id",
@@ -581,7 +588,11 @@ export async function upsertAuthAccountWithTx(tx: DrizzleTx, account: StoredAcco
       userId: sql`COALESCE(${authAccounts.userId}, excluded.user_id)`,
       email: row.email,
       emailVerified: row.emailVerified,
-      displayName: row.displayName,
+      // Concurrent Apple logins may both read an absent account. Preserve
+      // the first non-empty name even if a later upsert saw no user field.
+      displayName: account.provider === 'apple'
+        ? sql`COALESCE(${authAccounts.displayName}, excluded.display_name)`
+        : row.displayName,
       rawProfile: row.rawProfile,
       passwordHash: row.passwordHash,
       lastAuthAt: row.lastAuthAt,
@@ -591,6 +602,7 @@ export async function upsertAuthAccountWithTx(tx: DrizzleTx, account: StoredAcco
       invitationIdentityAllowedSql(existingUser, account)),
   }).returning({ sub: authAccounts.sub });
   if (written.length !== 1) throw new Error('Authentication method is not available for this account');
+  return true;
 }
 
 function notExpired(): SQL {

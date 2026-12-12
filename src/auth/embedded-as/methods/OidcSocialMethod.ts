@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { Request, Response, Router } from 'express';
+import type { Request, RequestHandler, Response, Router } from 'express';
 import { logger } from '../../../utils/logger.js';
 import { renderAllowlistDeniedPage } from '../allowlistGate.js';
 import { sendAuthError } from '../browserErrorPage.js';
@@ -15,6 +15,7 @@ import type { IRateLimitStore } from '../storage/IRateLimitStore.js';
 import {
   OIDC_FLOW_SECONDS, OidcSocialClient, sha256, type OidcSocialCredentials, type OidcSocialProvider,
 } from './oidcSocialClient.js';
+import { parseOidcForm, readContinuation, readOidcForm, redirectToContinuation, validAuthorizationCode } from './oidcFormPost.js';
 import { findSocialAccount, provisionSocialAccount, type SocialAccountOptions } from './socialAccount.js';
 
 interface OidcSocialOptions extends SocialAccountOptions, OidcSocialCredentials {
@@ -38,17 +39,24 @@ function isPendingFlow(value: unknown): value is PendingFlow {
     && 'verifier' in value && typeof value.verifier === 'string' && value.verifier.length === 43;
 }
 
-function validAuthorizationCode(code: unknown): code is string {
-  return typeof code === 'string' && code.length > 0 && code.length <= 2048 && !/[\s\p{Cc}\p{Cf}]/u.test(code);
+interface CallbackInput {
+  key: string;
+  code: unknown;
+  error?: unknown;
+  iss?: unknown;
+  displayName?: string;
+  destroy?: () => Promise<void>;
 }
 
 export class OidcSocialMethod implements IAuthMethod {
   readonly id: OidcSocialProvider['id'];
   readonly displayName: string;
+  readonly modeIdentity?: string;
   private readonly client: OidcSocialClient;
 
   constructor(private readonly upstream: OidcSocialProvider, private readonly options: OidcSocialOptions) {
     this.id = upstream.id;
+    this.modeIdentity = options.modeIdentity;
     this.displayName = upstream.displayName;
     this.client = new OidcSocialClient(upstream, options);
   }
@@ -78,31 +86,58 @@ export class OidcSocialMethod implements IAuthMethod {
   }
 
   contributeRoutes(router: Router, deps: ContributeRoutesDeps): void {
-    router.get(this.client.callbackPath, (req, res) => {
-      this.handleCallback(req, res, deps).catch(() => {
+    const path = this.client.callbackPath;
+    const { storage } = this.options;
+    const { formPostName } = this.upstream;
+    if (formPostName) {
+      const nextPath = path + '/continue';
+      router.post(path, parseOidcForm, this.limited(async (req, res) => {
+        const input = readOidcForm(req, this.upstream.issuers[0], formPostName);
+        if (!input) return this.fail(req, res);
+        const key = this.stateKey(input.state);
+        if (!isPendingFlow(await storage.genericGet(STATE_MODEL, key))) return this.fail(req, res);
+        await redirectToContinuation(res, storage, nextPath, { key, code: input.code, displayName: input.displayName });
+      }));
+      router.get(nextPath, this.limited(async (req, res) => {
+        const input = await readContinuation(storage, req.query.ticket);
+        if (!input) return this.fail(req, res);
+        await this.handleCallback(req, res, deps, input);
+      }, 'continue'));
+      return;
+    }
+
+    router.get(path, this.limited(async (req, res) => {
+      const { state, code, error, iss } = req.query;
+      if (typeof state !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(state)) return this.fail(req, res);
+      await this.handleCallback(req, res, deps, { key: this.stateKey(state), code, error, iss });
+    }));
+  }
+
+  private limited(handler: (req: Request, res: Response) => Promise<void>, stage = ''): RequestHandler {
+    return async (req, res) => {
+      try {
+        const retryAfter = await this.callbackRetryAfter(req.ip ?? 'unknown', stage);
+        if (retryAfter > 0) {
+          res.setHeader('Retry-After', String(retryAfter));
+          sendAuthError(res, req, 429, 'rate_limited', 'Too many sign-in attempts. Please try again later.');
+          return;
+        }
+        await handler(req, res);
+      } catch {
         logger.error('[OidcSocialMethod] callback unavailable', { provider: this.id });
         if (res.headersSent) res.destroy();
         else this.fail(req, res, 503);
-      });
-    });
+      }
+    };
   }
 
   private fail(req: Request, res: Response, status = 400): void {
     sendAuthError(res, req, status, `${this.id}_callback_failed`, 'Sign-in could not be completed. Please start again.');
   }
 
-  private async handleCallback(req: Request, res: Response, deps: ContributeRoutesDeps): Promise<void> {
-    const retryAfter = await this.callbackRetryAfter(req.ip ?? 'unknown');
-    if (retryAfter > 0) {
-      res.setHeader('Retry-After', String(retryAfter));
-      sendAuthError(res, req, 429, 'rate_limited', 'Too many sign-in attempts. Please try again later.');
-      return;
-    }
-
-    const { state, code, error, iss } = req.query;
-    if (typeof state !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(state)) return this.fail(req, res);
+  private async handleCallback(req: Request, res: Response, deps: ContributeRoutesDeps, input: CallbackInput): Promise<void> {
     const { storage } = this.options;
-    const key = this.stateKey(state);
+    const { key, code, error, iss } = input;
     const flow = await storage.genericGet(STATE_MODEL, key);
     if (!isPendingFlow(flow)) return this.fail(req, res);
 
@@ -116,6 +151,7 @@ export class OidcSocialMethod implements IAuthMethod {
     // replicas, including cancellation and failed exchanges. Never retry a code.
     if (!await storage.genericConsume(STATE_MODEL, key)) return this.fail(req, res);
     await storage.genericDestroy(STATE_MODEL, key);
+    await input.destroy?.();
     if (error !== undefined || !validAuthorizationCode(code)) return this.fail(req, res);
     if (iss !== undefined && (typeof iss !== 'string' || !this.upstream.issuers.includes(iss))) return this.fail(req, res);
 
@@ -124,6 +160,7 @@ export class OidcSocialMethod implements IAuthMethod {
     if (details?.uid !== flow.interactionId) return this.fail(req, res);
     const profile = await this.client.exchange(code, flow.verifier, flow.nonce);
     if (!profile) return this.fail(req, res);
+    if (input.displayName) profile.displayName = input.displayName;
     const intent = isSelfSignupActive(this.options.selfSignupEnabled)
       ? await verifySignupIntentForInteraction(req.headers.cookie, details.uid, this.id, storage)
       : null;
@@ -135,10 +172,10 @@ export class OidcSocialMethod implements IAuthMethod {
     await continueAuthenticatedInteraction(req, res, details, this, result.identity, { ...deps, provider });
   }
 
-  private async callbackRetryAfter(ip: string): Promise<number> {
+  private async callbackRetryAfter(ip: string, stage: string): Promise<number> {
     const now = Date.now();
     const { result } = await this.options.rateLimitStore.update<{ until: number; count: number }, number>(
-      `social_oidc:${this.id}`, normalizeIp(ip),
+      `social_oidc:${this.id}${stage ? ':' + stage : ''}`, normalizeIp(ip),
       previous => {
         const active = previous && previous.until > now ? previous : { until: now + 60_000, count: 0 };
         if (active.count >= CALLBACKS_PER_MINUTE) {

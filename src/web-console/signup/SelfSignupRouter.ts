@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { ENVELOPE_ICON, escapeAuthHtml as escapeHtml, renderAuthPage } from '../../auth/embedded-as/authPage.js';
+import { APPLE_OIDC } from '../../auth/embedded-as/methods/appleOidc.js';
 import { GOOGLE_OIDC } from '../../auth/embedded-as/methods/googleOidc.js';
 import { SIGNUP_PAGE_SCRIPT } from './signupPageScript.js';
 import express, { type Request, type Response, type Router } from 'express';
@@ -35,6 +36,7 @@ const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
 const SOCIAL_PROVIDERS = [
   { id: 'github', displayName: 'GitHub', authorizationEndpoint: 'https://github.com' },
   GOOGLE_OIDC,
+  APPLE_OIDC,
 ] as const;
 
 function enabledSocialProviders(providers: readonly SelfSignupProvider[]) {
@@ -599,7 +601,8 @@ function renderSignupPage(input: {
 
   const socialButtons = social.map(({ id, displayName }, index) => {
     const buttonClass = index === 0 ? 'btn-primary' : 'btn-secondary';
-    return `<button type="submit" name="provider" value="${escapeHtml(id)}" class="btn ${buttonClass}" formnovalidate>Continue with ${escapeHtml(displayName)}</button>`;
+    const label = id === 'apple' ? displayName : `Continue with ${displayName}`;
+    return `<button type="submit" name="provider" value="${escapeHtml(id)}" class="btn ${buttonClass}" formnovalidate>${escapeHtml(label)}</button>`;
   }).join('\n');
 
   const emailButtonClass = hasSocial ? 'btn btn-secondary' : 'btn btn-primary';
