@@ -36,6 +36,7 @@
  * @module auth/embedded-as/allowlistGate
  */
 
+import type { AuthMethodId } from './AuthMethodFactory.js';
 import { renderAuthPage } from './authPage.js';
 import { logger } from '../../utils/logger.js';
 import type {
@@ -52,7 +53,7 @@ export interface AllowlistGateIdentity {
   /** Verified sub (e.g. `github_42`, `local_alice`, `magic-link_<hash>`). Used for audit + bootstrap-admin check. */
   sub: string;
   /** Method id that triggered the gate. Used for the bootstrap-admin method check + audit. */
-  method: 'github' | 'magic-link' | 'local-password';
+  method: Exclude<AuthMethodId, 'trivial-consent'>;
   /** Verified primary email (lowercased before match). */
   email?: string;
   /** GitHub login (lowercased before match). Only applies to the github method. */

@@ -556,11 +556,24 @@ async function handleAuthMethodPost(
     return;
   }
 
+  await continueAuthenticatedInteraction(req, res, details, method, result.identity, deps);
+}
+
+/** Shared by form logins and verified social callbacks. Neither may bypass step-up or consent. */
+export async function continueAuthenticatedInteraction(
+  req: Request,
+  res: Response,
+  details: OidcInteractionDetails,
+  method: IAuthMethod,
+  identity: AuthenticatedIdentity,
+  deps: Pick<InteractionRouterDeps, 'provider' | 'storage' | 'defaultResource' | 'adminStepUp'>,
+): Promise<void> {
+  const { provider, storage, defaultResource, adminStepUp } = deps;
   // Admin step-up re-auth: route to the TOTP proof instead of finishing, so the
   // issued token carries amr=['otp']. Normal logins go through client consent,
   // which finishes the interaction on approval.
   if (isAdminStepUpRequest(details)) {
-    await beginAdminStepUpProof(req, res, storage, details, result.identity, adminStepUp);
+    await beginAdminStepUpProof(req, res, storage, details, identity, adminStepUp);
     return;
   }
 
@@ -568,10 +581,10 @@ async function handleAuthMethodPost(
     res,
     provider,
     details,
-    result.identity.sub,
+    identity.sub,
     storage,
     defaultResource,
-    buildClientConsentIdentitySummary(method, result.identity),
+    buildClientConsentIdentitySummary(method, identity),
   );
 }
 
@@ -1683,6 +1696,8 @@ function providerDisplayName(provider: string): string {
   switch (provider) {
     case 'github':
       return 'GitHub';
+    case 'google':
+      return 'Google';
     case 'magic-link':
       return 'Email magic link';
     case 'local-password':

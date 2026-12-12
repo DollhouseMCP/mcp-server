@@ -364,8 +364,21 @@ User accounts created in filesystem auth-storage mode do NOT follow over — tho
 | `local-password` | Solo, small team, fully self-hosted | None at the env level — admin uses `dollhouse-create-user` to issue invite URLs |
 | `magic-link` | Hosted, email-based, no GitHub dependency | SMTP env vars (`DOLLHOUSE_SMTP_HOST/USER/PASSWORD/FROM/PORT`) |
 | `github` | Hosted, users have GitHub accounts | Register GitHub OAuth app (web flow); set `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/SECRET` |
+| `google` | Hosted, users have Google accounts | [Configure a Google Web application client](#google-sign-in) |
 
-Multi-method is supported: `DOLLHOUSE_AUTH_METHODS=github,magic-link` exposes both at the same `/interaction` endpoint and presents a chooser.
+You can offer several methods together. For example, `DOLLHOUSE_AUTH_METHODS=github,google,magic-link` presents all three on the sign-in page.
+
+### Google sign-in
+
+1. In [Google Auth Platform](https://console.cloud.google.com/auth/overview), select the production project. Under **Branding**, supply the app name, support address, developer contact, home page, privacy policy and terms. Add the verified registrable domains used for those pages and your callback under [Authorized domains](https://developers.google.com/identity/protocols/oauth2/production-readiness/brand-verification).
+2. Choose **External** under **Audience**. In **Data Access**, select only the OpenID, email and profile scopes. Dollhouse requests `openid email profile` and does not request mailbox access.
+3. Under **Clients**, [create a Web application client](https://developers.google.com/workspace/guides/create-credentials). Add the exact authorized redirect URI `<base>/auth/social/google/callback`. Replace `<base>` with your public HTTPS `DOLLHOUSE_PUBLIC_BASE_URL` without a trailing slash.
+4. Complete any Google verification prompts. Under **Audience**, choose **Publish app** and confirm [In production](https://support.google.com/cloud/answer/15549945?hl=en).
+5. Set `DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID` and `DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET` together in the server's secret configuration. Add `google` to `DOLLHOUSE_AUTH_METHODS` with `DOLLHOUSE_AUTH_PROVIDER=embedded`. Leave both credentials and the method unset to disable Google.
+
+On a fresh installation, bootstrap the first administrator with GitHub, magic link or local password. Keep that administrator's sign-in method enabled. Changing the configured method list invalidates existing OAuth sessions and grants.
+
+Google sign-in identifies each account by the [Google subject](https://developers.google.com/identity/openid-connect/openid-connect). A verified email can satisfy an allowlist rule. It never links two accounts. Public signup also requires the existing self-signup configuration.
 
 ---
 

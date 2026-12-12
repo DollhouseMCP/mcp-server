@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { ENVELOPE_ICON, escapeAuthHtml as escapeHtml, renderAuthPage } from '../../auth/embedded-as/authPage.js';
+import { GOOGLE_OIDC } from '../../auth/embedded-as/methods/googleOidc.js';
 import { SIGNUP_PAGE_SCRIPT } from './signupPageScript.js';
 import express, { type Request, type Response, type Router } from 'express';
 import type { IAuthStorageLayer } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
@@ -31,7 +32,15 @@ import {
 export const SIGNUP_CSRF_COOKIE = 'dh_signup_csrf';
 const SIGNUP_CSRF_MAX_AGE_SECONDS = 3600;
 const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
-const GITHUB_OAUTH_ORIGIN = 'https://github.com';
+const SOCIAL_PROVIDERS = [
+  { id: 'github', displayName: 'GitHub', authorizationEndpoint: 'https://github.com' },
+  GOOGLE_OIDC,
+] as const;
+
+function enabledSocialProviders(providers: readonly SelfSignupProvider[]) {
+  return SOCIAL_PROVIDERS.filter(({ id }) => providers.includes(id));
+}
+
 const MAX_EMAIL_LENGTH = 254;
 const SIGNUP_DEEP_LINK_BODY_KEYS = [
   'plan',
@@ -81,6 +90,10 @@ export function createSelfSignupRouter(options: SelfSignupRouterOptions): Router
 
   const urlencoded = express.urlencoded({ extended: false, limit: '4kb' });
   const jsonParser = express.json({ limit: '4kb', strict: true });
+
+  router.get('/form.js', (_req, res) => {
+    res.type('application/javascript').send(SIGNUP_PAGE_SCRIPT);
+  });
 
   router.get('/', (req, res) => {
     const styleNonce = randomBytes(16).toString('base64url');
@@ -435,14 +448,15 @@ async function verifySignupTurnstile(
 }
 
 function buildSignupCsp(styleNonce: string, scriptNonce: string, providers: readonly SelfSignupProvider[]): string {
-  const formActionSources = providers.includes('github')
-    ? `'self' ${GITHUB_OAUTH_ORIGIN}`
-    : "'self'";
+  const formActionSources = ["'self'"];
+  for (const provider of enabledSocialProviders(providers)) {
+    formActionSources.push(new URL(provider.authorizationEndpoint).origin);
+  }
   return [
     "default-src 'none'",
     "base-uri 'none'",
     "frame-ancestors 'none'",
-    `form-action ${formActionSources}`,
+    `form-action ${formActionSources.join(' ')}`,
     "img-src 'self' data:",
     "font-src 'self'",
     "connect-src 'self'",
@@ -569,7 +583,8 @@ function renderSignupPage(input: {
   readonly inlineError?: string;
 }): string {
   const { styleNonce, scriptNonce, csrfToken, params, configuration, inlineError } = input;
-  const hasGithub = configuration.providers.includes('github');
+  const social = enabledSocialProviders(configuration.providers);
+  const hasSocial = social.length > 0;
   const hasMagicLink = configuration.providers.includes('magic-link');
 
   const hiddenInputs = renderHiddenInputs(csrfToken, params);
@@ -582,11 +597,12 @@ function renderSignupPage(input: {
     ? `<script src="${TURNSTILE_ORIGIN}/turnstile/v0/api.js" async defer></script>`
     : '';
 
-  const githubButton = hasGithub
-    ? `<button type="submit" name="provider" value="github" class="btn btn-primary" formnovalidate>Continue with GitHub</button>`
-    : '';
+  const socialButtons = social.map(({ id, displayName }, index) => {
+    const buttonClass = index === 0 ? 'btn-primary' : 'btn-secondary';
+    return `<button type="submit" name="provider" value="${escapeHtml(id)}" class="btn ${buttonClass}" formnovalidate>Continue with ${escapeHtml(displayName)}</button>`;
+  }).join('\n');
 
-  const emailButtonClass = hasGithub ? 'btn btn-secondary' : 'btn btn-primary';
+  const emailButtonClass = hasSocial ? 'btn btn-secondary' : 'btn btn-primary';
   const magicLinkSection = hasMagicLink
     ? `<div class="email-group">
 <label for="signup-email">Email address</label>
@@ -596,7 +612,7 @@ function renderSignupPage(input: {
     : '';
 
   const divider = '<div class="divider">or</div>';
-  const providerDivider = hasGithub && hasMagicLink ? divider : '';
+  const providerDivider = hasSocial && hasMagicLink ? divider : '';
 
   const hasTosError = inlineError === 'tos_consent_required';
   const alertHidden = hasTosError ? '' : ' hidden';
@@ -618,7 +634,7 @@ ${hiddenInputs}
 <span>I agree to the <a href="${escapeHtml(configuration.tosUrl)}" target="_blank" rel="noopener noreferrer">Terms of Service</a> and <a href="${escapeHtml(configuration.privacyUrl)}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</span>
 </label>
 ${turnstileHtml}
-${githubButton}
+${socialButtons}
 ${providerDivider}
 ${magicLinkSection}
 </form>
@@ -635,7 +651,7 @@ ${ENVELOPE_ICON}
 <div class="auth-note">The link expires in <strong>15 minutes</strong>. Open it promptly in this browser. If it doesn’t arrive within a minute, check Spam or Promotions.</div>
 <div class="auth-actions"><button type="button" class="btn btn-secondary" id="signup-change-email">Use a different email</button></div>
 </section>`;
-  const script = `<script nonce="${scriptNonce}">${SIGNUP_PAGE_SCRIPT}</script>`;
+  const script = `<script nonce="${scriptNonce}" src="/signup/form.js" defer></script>`;
   return renderAuthPage('Create your DollhouseMCP account', body, {
     styleNonce,
     styles: SIGNUP_STYLES,
@@ -669,6 +685,7 @@ const SIGNUP_STYLES = `
   .auth-panel .tos-error { border-color: #b91c1c; background: #fff2f2; }
   .tos-error input { outline: 2px solid #b91c1c; outline-offset: 2px; }
   .tos-error input:focus-visible { outline: 3px solid var(--signal-2); outline-offset: 3px; }
+  .auth-panel button + button { margin-top: .75rem; }
   .turnstile-wrap { margin-bottom: 1rem; }
   .divider { display: flex; align-items: center; gap: .75rem; margin: .8rem 0; color: var(--ink-500); font-size: .8rem; }
   .divider::before, .divider::after { content: ''; flex: 1; height: 1px; background: var(--line); }

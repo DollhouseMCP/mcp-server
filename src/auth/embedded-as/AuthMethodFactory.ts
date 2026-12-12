@@ -8,9 +8,10 @@
  * `AuthProviderFactory.buildAuthMethod` — this factory does not own
  * constructors today.
  *
- * Method IDs (all four ship in §8.1):
+ * Method IDs:
  *   - 'trivial-consent' — solo localhost auto-consent
  *   - 'github'          — Stage B social, configured via DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/SECRET
+ *   - 'google'          — OIDC, configured via DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID/SECRET
  *   - 'local-password'  — argon2id + invite token (CLI-issued)
  *   - 'magic-link'      — SMTP-required, requires durable storage
  *
@@ -32,15 +33,21 @@ import type { AuthConfig } from '../AuthProviderFactory.js';
 export type AuthMethodId =
   | 'trivial-consent'
   | 'github'
+  | 'google'
   | 'local-password'
   | 'magic-link';
 
 export const ALL_AUTH_METHOD_IDS: readonly AuthMethodId[] = [
   'trivial-consent',
   'github',
+  'google',
   'local-password',
   'magic-link',
 ];
+
+export const MULTI_USER_METHODS: ReadonlySet<string> = new Set(
+  ALL_AUTH_METHOD_IDS.filter(id => id !== 'trivial-consent'),
+);
 
 /**
  * Tracks which method IDs the running AS accepts. Construction of the
@@ -88,10 +95,7 @@ export class AuthMethodFactory {
  */
 export function createDefaultAuthMethodFactory(): AuthMethodFactory {
   const factory = new AuthMethodFactory();
-  factory.register('trivial-consent');
-  factory.register('github');
-  factory.register('local-password');
-  factory.register('magic-link');
+  for (const id of ALL_AUTH_METHOD_IDS) factory.register(id);
   return factory;
 }
 

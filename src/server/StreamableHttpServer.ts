@@ -22,6 +22,7 @@ export type { RuntimeTransportName } from '../config/transport.js';
 import { admitHttpRuntime } from '../web/legacyConsoleAvailability.js';
 import { PACKAGE_VERSION } from '../generated/version.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
+import { MULTI_USER_METHODS } from '../auth/embedded-as/AuthMethodFactory.js';
 import { normalizeIp } from '../auth/embedded-as/rateLimit.js';
 import { pickHeaderValue } from '../auth/embedded-as/EmbeddedAuthorizationServer.js';
 import { logger } from '../utils/logger.js';
@@ -489,9 +490,8 @@ interface HostedDeploymentSafetyConfig {
 }
 
 function runHostedDeploymentSafetyChecks(config: HostedDeploymentSafetyConfig): void {
-  const multiUserMethods = new Set(['github', 'local-password', 'magic-link']);
   const configuredMethods = Array.isArray(config.methods) ? config.methods : [];
-  const hasMultiUserMethod = configuredMethods.some((m) => multiUserMethods.has(m));
+  const hasMultiUserMethod = configuredMethods.some((m) => MULTI_USER_METHODS.has(m));
   if (!hasMultiUserMethod) return;
   if (isLoopbackHost(config.host)) return;
 

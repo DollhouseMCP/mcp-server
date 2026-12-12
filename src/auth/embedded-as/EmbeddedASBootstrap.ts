@@ -3,13 +3,8 @@ import type { RequestHandler } from 'express';
 import { logger } from '../../utils/logger.js';
 import { renderAuthErrorPage, requestPrefersHtml } from './browserErrorPage.js';
 import type { IAuthMethod } from './IAuthMethod.js';
+import { MULTI_USER_METHODS } from './AuthMethodFactory.js';
 import type { IAuthStorageLayer } from './storage/IAuthStorageLayer.js';
-
-const MULTI_USER_METHODS: ReadonlySet<string> = new Set([
-  'local-password',
-  'magic-link',
-  'github',
-]);
 
 const GATE_BYPASS_RULES: ReadonlyArray<{ path: string; mode: 'exact' | 'prefix' }> = [
   { path: '/.well-known/', mode: 'prefix' },
@@ -74,6 +69,9 @@ export class EmbeddedASBootstrap {
         "Run 'dollhouse-admin-bootstrap --method github --github-username <gh-username>' " +
         "to claim the admin identity.",
       );
+    }
+    if (lines.length === 0 && ids.has('google')) {
+      return 'Enable a bootstrap method (GitHub, magic link or local password) to set up the first administrator.';
     }
     return lines.join(' OR ');
   }
