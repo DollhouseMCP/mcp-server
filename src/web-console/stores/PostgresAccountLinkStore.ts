@@ -57,15 +57,32 @@ async function audit(tx: DrizzleTx, actor: LinkActor, operation: LinkOperation, 
   return result;
 }
 
+/** The locked user serializes membership changes. Match provisioning's order:
+ * all subjects, then current allowlist identities, then login rows. A sign-in
+ * may refresh a profile while we wait, so read aliases after locking subjects. */
+async function lockUnlinkIdentities(tx: DrizzleTx, actor: LinkActor) {
+  const owned = eq(authAccounts.userId, actor.userId);
+  const logins = await tx.select({ sub: authAccounts.sub }).from(authAccounts).where(owned);
+  const subjects = new Set(logins.map(login => login.sub));
+  if (!subjects.has(actor.authSub)) return false;
+  await lockAuthPrincipalsWithTx(tx, [...subjects]);
+  const current = await tx.select().from(authAccounts).where(owned);
+  if (current.some(login => !subjects.has(login.sub))) return false;
+  await lockAuthAllowlistIdentitiesWithTx(tx, current.flatMap(login => allowlistLockIdentities(aliases(login))));
+  return true;
+}
+
 /** Recheck the live mapping, principal, factor policy and session under lock after upstream I/O. */
-async function fresh(tx: DrizzleTx, actor: LinkActor, target?: string): Promise<boolean> {
+async function fresh(tx: DrizzleTx, actor: LinkActor, change?: { link: string } | { unlink: true }): Promise<boolean> {
   const [user] = await tx.select({ id: users.id }).from(users).where(and(
     eq(users.id, actor.userId), eq(users.activationState, 'active'), isNull(users.disabledAt), isNull(users.deletedAt),
   )).for('update');
   if (!user) return false;
-  // Lock both subjects in canonical order before taking any login row lock.
-  // Opposing requests (A linking B while B links A) must not deadlock.
-  await lockAuthPrincipalsWithTx(tx, target ? [actor.authSub, target] : [actor.authSub]);
+  if (change && 'unlink' in change) {
+    if (!await lockUnlinkIdentities(tx, actor)) return false;
+  } else {
+    await lockAuthPrincipalsWithTx(tx, change ? [actor.authSub, change.link] : [actor.authSub]);
+  }
   const [source] = await tx.select().from(authAccounts).where(and(
     eq(authAccounts.userId, actor.userId), eq(authAccounts.sub, actor.authSub),
     invitationIdentityAllowedSql(sql`${actor.userId}::uuid`, authAccounts),
@@ -84,7 +101,7 @@ async function fresh(tx: DrizzleTx, actor: LinkActor, target?: string): Promise<
   return hasRecentAuthentication(consoleSessionFromRow(session), factors.length > 0, new Date());
 }
 
-async function linkedRows(tx: DrizzleTx, userId: string, lock: boolean) {
+function linkedRows(tx: DrizzleTx, userId: string, lock: boolean) {
   const query = tx.select({ login: authAccounts, permitted: invitationIdentityAllowedSql(sql`${userId}::uuid`, authAccounts) })
     .from(authAccounts).where(eq(authAccounts.userId, userId)).orderBy(authAccounts.sub);
   return lock ? query.for('update') : query;
@@ -92,7 +109,6 @@ async function linkedRows(tx: DrizzleTx, userId: string, lock: boolean) {
 
 async function workingLogins(tx: DrizzleTx, userId: string, policy: LoginPolicy, lock: boolean) {
   const rows = await linkedRows(tx, userId, lock);
-  if (lock) await lockAuthAllowlistIdentitiesWithTx(tx, rows.flatMap(({ login }) => allowlistLockIdentities(aliases(login))));
   return Promise.all(rows.map(async ({ login, permitted }) => {
     const method = policy.providers.get(login.provider);
     const usable = method?.kind === 'password' ? Boolean(login.passwordHash) : login.emailVerified;
@@ -101,7 +117,7 @@ async function workingLogins(tx: DrizzleTx, userId: string, policy: LoginPolicy,
   }));
 }
 
-async function findTarget(tx: DrizzleTx, login: DeletionIdentityAccount) {
+function findTarget(tx: DrizzleTx, login: DeletionIdentityAccount) {
   return tx.select().from(authAccounts).where(or(
     eq(authAccounts.sub, login.sub),
     and(eq(authAccounts.provider, login.provider), eq(authAccounts.externalSub, login.externalSub)),
@@ -130,7 +146,8 @@ async function attach(tx: DrizzleTx, actor: LinkActor, policy: LoginPolicy, prov
   const values = aliases(target);
   await lockAuthAllowlistIdentitiesWithTx(tx, allowlistLockIdentities(values));
   if (!await allowed(tx, policy, target, true)) return 'policy_denied';
-  const [check] = await tx.execute(sql`SELECT ${invitationIdentityAllowedSql(sql`${actor.userId}::uuid`, target)} AS allowed`);
+  const permitted = invitationIdentityAllowedSql(sql`${actor.userId}::uuid`, target);
+  const [check] = await tx.execute(sql`SELECT ${permitted} AS allowed`);
   if (check.allowed !== true) return 'policy_denied';
   if (existing?.userId === actor.userId) return 'already_linked';
 
@@ -169,7 +186,7 @@ export class PostgresAccountLinkStore {
 
   link(actor: LinkActor, provider: string, proof: VerifiedLogin) {
     return withSystemContext(this.db, async tx => {
-      if (!await fresh(tx, actor, `${provider}_${proof.externalSub}`)) return audit(tx, actor, 'link', 'reauth_required');
+      if (!await fresh(tx, actor, { link: `${provider}_${proof.externalSub}` })) return audit(tx, actor, 'link', 'reauth_required');
       const result = await attach(tx, actor, this.policy, provider, proof);
       return audit(tx, actor, 'link', result, provider);
     });
@@ -177,7 +194,7 @@ export class PostgresAccountLinkStore {
 
   unlink(actor: LinkActor, sub: string) {
     return withSystemContext(this.db, async tx => {
-      if (!await fresh(tx, actor, sub)) return audit(tx, actor, 'unlink', 'reauth_required');
+      if (!await fresh(tx, actor, { unlink: true })) return audit(tx, actor, 'unlink', 'reauth_required');
       const logins = await workingLogins(tx, actor.userId, this.policy, true);
       if (!logins.some(row => row.sub === sub)) return audit(tx, actor, 'unlink', 'not_linked');
       if (!logins.some(row => row.sub !== sub && row.active)) return audit(tx, actor, 'unlink', 'last_method');
