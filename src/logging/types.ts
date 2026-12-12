@@ -80,7 +80,15 @@ export interface ILogFormatter {
 // Query types (used by MemoryLogSink and Phase 5 MCP query_logs tool)
 // ---------------------------------------------------------------------------
 
+/** Exclusive boundary in the sink's timestamp / entry ID order. */
+export interface LogQueryCursor {
+  readonly timestamp: string;
+  readonly id: string;
+  readonly direction: 'older' | 'newer';
+}
+
 export interface LogQueryOptions {
+  cursor?: LogQueryCursor;
   category?: LogCategory | 'all';
   level?: LogLevel;
   source?: string;

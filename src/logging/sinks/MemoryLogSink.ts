@@ -2,6 +2,7 @@ import { EvictingQueue } from '../../utils/EvictingQueue.js';
 import type {
   ILogSink,
   LogCategory,
+  LogQueryCursor,
   LogQueryOptions,
   LogQueryResult,
   UnifiedLogEntry,
@@ -21,6 +22,25 @@ const CATEGORY_KEY: Record<LogCategory, keyof MemoryLogSinkOptions> = {
   performance: 'perfCapacity',
   telemetry: 'telemetryCapacity',
 };
+
+type LogKey = Pick<UnifiedLogEntry, 'timestamp' | 'id'>;
+
+// UTC ISO timestamps sort chronologically. For equal timestamps compare ID
+// length first so LOG-{millis}-10 follows LOG-{millis}-9 in the live tail.
+function newestFirst(a: LogKey, b: LogKey): number {
+  if (a.timestamp !== b.timestamp) return a.timestamp > b.timestamp ? -1 : 1;
+  if (a.id.length !== b.id.length) return b.id.length - a.id.length;
+  if (a.id === b.id) return 0;
+  return a.id > b.id ? -1 : 1;
+}
+
+// The boundary may have been evicted between requests. Compare its value
+// using exactly the same ordering as the sort, never its array position.
+function seek(entries: UnifiedLogEntry[], cursor: LogQueryCursor): UnifiedLogEntry[] {
+  return cursor.direction === 'newer'
+    ? entries.filter(entry => newestFirst(entry, cursor) < 0)
+    : entries.filter(entry => newestFirst(entry, cursor) > 0);
+}
 
 export class MemoryLogSink implements ILogSink {
   private readonly queues: Map<LogCategory, EvictingQueue<UnifiedLogEntry>>;
@@ -65,24 +85,16 @@ export class MemoryLogSink implements ILogSink {
     const limit = Math.max(1, Math.min(options?.limit ?? 50, 10000));
     const offset = Math.max(0, options?.offset ?? 0);
 
-    // 1. Select queues
-    const selectedQueues: EvictingQueue<UnifiedLogEntry>[] = [];
-    if (category === 'all') {
-      for (const q of this.queues.values()) {
-        selectedQueues.push(q);
-      }
-    } else {
-      const q = this.queues.get(category);
-      if (q) selectedQueues.push(q);
+    let entries = this.collectEntries(category);
+    // Scope by owner and seek before doing substring searches on messages.
+    if (options?.userId) {
+      const uid = options.userId;
+      entries = entries.filter(e => e.userId === uid);
+    }
+    if (options?.cursor) {
+      entries = seek(entries, options.cursor);
     }
 
-    // 2. Collect entries from selected queues
-    let entries: UnifiedLogEntry[] = [];
-    for (const q of selectedQueues) {
-      entries.push(...q.toArray());
-    }
-
-    // 3. Apply filters conjunctively
     if (options?.level) {
       const minPriority = LOG_LEVEL_PRIORITY[options.level];
       entries = entries.filter(e => LOG_LEVEL_PRIORITY[e.level] >= minPriority);
@@ -107,23 +119,21 @@ export class MemoryLogSink implements ILogSink {
       const corrId = options.correlationId;
       entries = entries.filter(e => e.correlationId === corrId);
     }
-    if (options?.userId) {
-      const uid = options.userId;
-      entries = entries.filter(e => e.userId === uid);
-    }
     if (options?.sessionId) {
       const sid = options.sessionId;
       entries = entries.filter(e => e.sessionId === sid);
     }
 
-    // 4. Count total before pagination
+    // For live polls take the nearest newer entries first so a burst
+    // larger than one page cannot skip rows. Always return newest first.
     const total = entries.length;
-
-    // 5. Sort newest-first (descending timestamp)
-    entries.sort((a, b) => (a.timestamp > b.timestamp ? -1 : a.timestamp < b.timestamp ? 1 : 0));
-
-    // 6. Paginate
-    entries = entries.slice(offset, offset + limit);
+    entries.sort(newestFirst);
+    if (options?.cursor?.direction === 'newer') {
+      const end = Math.max(0, total - offset);
+      entries = entries.slice(Math.max(0, end - limit), end);
+    } else {
+      entries = entries.slice(offset, offset + limit);
+    }
 
     return {
       entries,
@@ -132,6 +142,12 @@ export class MemoryLogSink implements ILogSink {
       limit,
       offset,
     };
+  }
+
+  private collectEntries(category: LogCategory | 'all'): UnifiedLogEntry[] {
+    // Sorting must never reorder the queue's read-only FIFO backing array.
+    if (category !== 'all') return this.queues.get(category)?.toArray().slice() ?? [];
+    return Array.from(this.queues.values()).flatMap(queue => queue.toArray());
   }
 
   getStats(): Record<LogCategory, { size: number; capacity: number; evictions: number }> {
