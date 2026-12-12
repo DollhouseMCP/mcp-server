@@ -57,7 +57,7 @@ The remainder of this runbook documents Path A (container) as the primary; [Path
 
 - A domain you control with DNS access (Cloudflare, Route 53, Namecheap, etc. — any provider that lets you add A/AAAA records)
 - A host with a public IP (VPS, dedicated server, friend's home server with port forwarding, etc.) and SSH access
-- The host has Docker + Docker Compose (Path A) or Node 22+ and PostgreSQL access (Path B)
+- The host has Docker + Docker Compose (Path A) or Node.js `^20.20.0 || >=22.22.0` and PostgreSQL access (Path B)
 - A GitHub account that can own the OAuth app
 - Roughly 30 minutes for the first deploy
 
@@ -576,7 +576,7 @@ Use this when you already operate Node services and prefer host-level supervisio
 ### B.1 Host prep
 
 ```bash
-# Node 22+
+# Use Node 22.22.0 or later on the 22.x line
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo bash -
 sudo apt install -y nodejs
 

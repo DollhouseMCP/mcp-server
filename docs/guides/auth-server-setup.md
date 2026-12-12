@@ -188,7 +188,7 @@ Same flows as A/B/C but state lives in Postgres. Multiple AS replicas can share 
 ### Prereqs
 
 - Docker (the setup script uses `docker compose` to bring up Postgres locally; if you have Postgres elsewhere, point `DOLLHOUSE_DATABASE_URL` at it instead)
-- Node 22+ for the dev environment
+- Node.js `^20.20.0 || >=22.22.0` for the dev environment
 
 ### One-time database setup
 

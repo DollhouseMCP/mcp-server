@@ -23,7 +23,7 @@ When you activate a persona, you're not just changing a prompt — you're changi
 
 ## Step 1: Install
 
-> **Note:** DollhouseMCP v2 is now the default release. Install via `@dollhousemcp/mcp-server` — no special tag required.
+> **Local installs require Node.js `^20.20.0 || >=22.22.0`.** Use Node 20.20.0 or later in the 20.x line, or Node 22.22.0 or later. Check with `node --version` before running npm or npx.
 
 ### Claude Code (Recommended)
 
@@ -110,7 +110,7 @@ To switch back:
 
 ## Step 4: Explore What's Available
 
-DollhouseMCP ships with 41 starter elements across all 6 types:
+New hosted beta portfolios start with 4 elements. The lists below cover the 41 bundled starters in a fresh local stdio portfolio.
 
 ### Personas (7)
 | Name | What It Does |
@@ -231,7 +231,7 @@ Ready to make something your own? Ask the AI:
 
 > "Create a new persona called 'project-lead' that focuses on project management, task prioritization, and team coordination. It should be direct and action-oriented."
 
-The AI will use `create_element` to create a persona file in your portfolio (`~/.dollhouse/portfolio/personas/`). You can then activate it, edit it, or share it.
+The AI will use `create_element` to create a persona file in the `personas/` folder of your portfolio. You can then activate it, edit it, or share it.
 
 To edit an element you've created:
 
@@ -274,7 +274,7 @@ If you want to back up your custom elements and optionally share them:
 
 See the [Portfolio Setup Guide](portfolio-setup-guide.md) for detailed instructions.
 
-**This is entirely optional.** Your elements are stored locally at `~/.dollhouse/portfolio/` and work fine without GitHub.
+**This is entirely optional.** Your local elements work without GitHub.
 
 ---
 
@@ -313,7 +313,7 @@ For a full migration reference, see the [v2.0 Migration Guide](v2-migration-guid
 
 1. **Claude Code**: Run `claude mcp list` and verify `dollhousemcp` appears. If not, re-run the install command.
 2. **Claude Desktop**: Check your config file path and JSON syntax. Restart Claude Desktop completely (quit and reopen, not just close the window).
-3. **Common issue**: If using `npx`, ensure Node.js >= 20 is installed: `node --version`
+3. If using `npx`, run `node --version` and check the Node.js requirement in Step 1.
 
 ### "The AI says it can't find an element"
 
@@ -326,9 +326,7 @@ This is the Gatekeeper working as intended. The AI will explain what needs confi
 
 ### "I want to start fresh"
 
-Your portfolio lives at `~/.dollhouse/portfolio/`. You can:
-- Delete individual element files to remove them
-- Delete the entire portfolio directory to reset to bundled defaults (they'll be re-populated on next server start)
+A fresh local stdio install uses `~/DollhouseMCP/users/local-user/portfolio/`. Existing flat installs keep `~/.dollhouse/portfolio/`. Back up your portfolio before removing elements. Restarting the server preserves individual deletions.
 
 For more troubleshooting, see the [Troubleshooting Guide](troubleshooting.md).
 
@@ -352,7 +350,7 @@ For more troubleshooting, see the [Troubleshooting Guide](troubleshooting.md).
 │  └─────────┘  └──────────┘  └───────────┘  │
 │                                             │
 │  ┌─────────────────────────────────────┐    │
-│  │ Portfolio (~/.dollhouse/portfolio/) │    │
+│  │ Local portfolio                     │    │
 │  │ personas/ skills/ templates/        │    │
 │  │ agents/   memories/ ensembles/      │    │
 │  └─────────────────────────────────────┘    │
@@ -376,7 +374,7 @@ For a detailed operation reference written for the AI itself, see the [LLM Quick
 | **Agent** | An element that executes multi-step goals autonomously, with state tracking, resilience policies, and an execution lifecycle. |
 | **Memory** | An element that persists structured context across sessions — facts, preferences, project information. Can auto-load on startup. |
 | **Ensemble** | An element that bundles multiple other elements into a coordinated configuration with activation strategies and conflict resolution. |
-| **Portfolio** | Your local collection of elements at `~/.dollhouse/portfolio/`. Optionally synced to GitHub for backup. |
+| **Portfolio** | Your collection of elements. Optionally synced to GitHub for backup. |
 | **Collection** | The community-contributed library of shared elements, browsable and installable via MCP-AQL or at [dollhousemcp.github.io/collection](https://dollhousemcp.github.io/collection/). |
 | **MCP** | Model Context Protocol — the standard that lets AI clients communicate with tool servers. DollhouseMCP is an MCP server. |
 | **MCP-AQL** | A protocol layer on top of MCP, created by Dollhouse Research, that routes Dollhouse operations through 5 CRUDE endpoints (Create, Read, Update, Delete, Execute). |

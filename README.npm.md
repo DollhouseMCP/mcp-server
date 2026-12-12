@@ -48,13 +48,15 @@
 - **Edit** any existing element to refine it
 - **Browse** the [community collection](https://dollhousemcp.github.io/collection/) and install elements made by other users
 
-Your **portfolio** holds everything you create, edit, or install. A fresh 2.1 install using stdio stores the portfolio under `~/DollhouseMCP/users/local-user/portfolio/` (under your user profile on Windows). Existing flat installs keep `~/.dollhouse/portfolio/`. A fresh local portfolio includes 41 bundled starter elements, including the **dollhouse-expert-suite** ensemble for guided help. New hosted portfolios are seeded with four starter elements. Share your elements with the community or sync them to GitHub when you're ready.
+Your **portfolio** holds everything you create, edit, or install. A fresh 2.1 install using stdio stores the portfolio under `~/DollhouseMCP/users/local-user/portfolio/` (under your user profile on Windows). Existing flat installs keep `~/.dollhouse/portfolio/`. For guided help, activate the **dollhouse-expert-suite** ensemble in your local portfolio. Share your elements with the community or sync them to GitHub when you're ready.
 
 ---
 
 ## Quick Start
 
-> **v2.0.0 is now available.** DollhouseMCP v2 is the default release. [Release notes](https://github.com/DollhouseMCP/mcp-server/releases/tag/v2.0.0) | [Migration guide](docs/guides/v2-migration-guide.md) | [Report issues](https://github.com/DollhouseMCP/mcp-server/issues)
+> **Local installs require Node.js `^20.20.0 || >=22.22.0`.** Use Node 20.20.0 or later in the 20.x line, or Node 22.22.0 or later. Check with `node --version` before running npm or npx. Node 18 is no longer supported.
+
+[Release notes](https://github.com/DollhouseMCP/mcp-server/blob/main/CHANGELOG.md#210---2026-12-12) | [Migration guide](docs/guides/v2-migration-guide.md) | [Report issues](https://github.com/DollhouseMCP/mcp-server/issues)
 
 DollhouseMCP installs on any MCP-compatible AI client — Claude Code, Claude Desktop, Cursor, Gemini, Codex, and local LLMs. Core element management (create, activate, search, browse) works across all platforms. Advanced features (Gatekeeper confirmation flows, agentic loop execution) have been tested extensively on Claude Code and should work on any client that supports standard MCP tool call/response patterns.
 
@@ -86,7 +88,7 @@ Then start a conversation:
 "Activate the Dollhouse debug detective persona"
 ```
 
-DollhouseMCP ships with 38 Dollhouse elements across all 6 types. Just describe what you want in natural language.
+A fresh local stdio portfolio includes 41 bundled starter elements across all 6 types. A new hosted beta portfolio starts with 4 starter elements. To use one, describe what you want in natural language.
 
 > **First time?** The [Public Beta Onboarding Guide](docs/guides/public-beta-onboarding.md) walks you from install to your first activated Dollhouse persona in under 10 minutes.
 
@@ -281,7 +283,7 @@ This means a Dollhouse Agent can't silently escalate. Every action is visible, e
 - **NLP Discovery** — Jaccard similarity and Shannon entropy scoring for intelligent element search and discovery
 - **Cross-Element Relationships** — GraphRAG-style mapping between elements for finding related content
 - **Security Hardened** — Input sanitization, path traversal prevention, YAML injection protection, file locking, DOMPurify sanitization, content validation against hundreds of attack vectors. [Security docs](docs/security/README.md)
-- **Cross-Platform** — Tested on Windows, macOS, and Linux across Node.js 20+
+- **Cross-Platform** — Tested on Windows, macOS, and Linux
 
 ---
 

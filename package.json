@@ -1,6 +1,6 @@
 {
   "name": "@dollhousemcp/mcp-server",
-  "version": "2.1.0-beta.3",
+  "version": "2.1.0",
   "description": "DollhouseMCP - A Model Context Protocol (MCP) server that enables dynamic AI persona management from markdown files, allowing Claude and other compatible AI assistants to activate and switch between different behavioral personas.",
   "type": "module",
   "main": "dist/index.js",
@@ -203,12 +203,14 @@
     "data/ensembles/**/*.md",
     "!dist/__tests__/**",
     "!dist/**/*.test.*",
+    "!dist/config/test-env.*",
     "server.json",
     "oauth-helper.mjs",
     "oauth-state-coordinator.mjs",
     "oauth-state-coordinator.d.mts",
     "README.md",
     "LICENSE",
+    "LICENSE-ADDITIONAL-TERMS.md",
     "src/vendor/*-LICENSE",
     "CHANGELOG.md"
   ],
@@ -290,7 +292,7 @@
     "packages/hooks"
   ],
   "engines": {
-    "node": ">=20.0.0",
+    "node": "^20.20.0 || >=22.22.0",
     "npm": ">=10.0.0"
   },
   "overrides": {

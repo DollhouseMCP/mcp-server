@@ -2,14 +2,37 @@
 
 ## [Unreleased]
 
-## [2.1.0-beta.3] - Unreleased
+## [2.1.0] - 2026-12-12
+
+### Upgrading from 2.0
+
+- **Node 18 is no longer supported.** The server requires Node.js `^20.20.0 || >=22.22.0` to meet the runtime requirements of `posthog-node` and `@noble/hashes`. Use Node 20.20.0 or later on the 20.x line, or Node 22.22.0 or later.
+- Existing flat portfolios stay in `~/.dollhouse/portfolio/`. Startup preserves user edits and deletions and reads legacy skill parameters stored as YAML maps. The first local stdio startup migrates settings from `config.yml` into separate operator and user stores and leaves the original file intact.
+- Fresh local stdio installs start with 41 bundled elements under `~/DollhouseMCP/users/local-user/portfolio/`. New hosted beta portfolios start with 4 elements. The server verifies bundled files against `data/HASHES.json` before trusting their contents.
+
+### Hosted console
+
+- Sign in with GitHub or an email magic link, connect MCP clients, and manage your portfolio in the browser. The account portal supports portfolio export and account deletion.
+- Preview a bulk portfolio import before committing it. Review file-level diagnostics, repair flagged content, or explicitly consent to quarantine. The preview checks available storage against your plan.
+- Manage billing through Stripe Checkout and the customer portal where enabled. The server enforces plan entitlements and storage quotas. Hosted operators should apply the release database migrations before serving traffic.
+- New authenticator entries identify the server host. Administrator recovery codes work with PostgreSQL and remain single-use.
+
+### Local tools and security
+
+- `@dollhousemcp/hooks@0.1.0` provides a standalone CLI to set up and inspect permission hooks for local coding tools. The server uses `@dollhousemcp/safety@1.0.10` for permission checks.
+- Restrict changes to operator settings, check config versions before saving, and keep user settings separate. Bind OAuth credentials to their issuer and enforce the search query limit independently of the length of the content being searched.
+- Update DOMPurify to 3.5.0 and the Caddy OpenTelemetry log SDK to v1.47.0. The runtime dependency sweep brought the production npm audit to zero known vulnerabilities.
+
+## [2.1.0-beta.3] - 2026-11-08
+
+[Published prerelease](https://github.com/DollhouseMCP/mcp-server/releases/tag/v2.1.0-beta.3). The following notes describe the beta.3 build at that date.
 
 Includes the main 2.0.43 hotfix merge (#3137), including the #3128 legacy-memory reconciliation, and beta activation fixes (#3135).
 
 ### security
 
 - Upgrade the MCP SDK to 1.32.0 (GHSA-22jm-h49p-29qw, GHSA-46jr-4wx8-v453, GHSA-rvq5-wwqv-78pq, GHSA-6prh-2h8m-c8cw) and Hono to 4.13.11 (GHSA-5r4p-p66f-jhc7), with regression coverage that stored OAuth credentials and refresh tokens stay bound to their issuer. (#3066, #3129)
-- Remove `gray-matter` and `install-mcp`, replacing them with bounded MIT-licensed source adaptations (front-matter parser, client config installer). The `gray-matter → js-yaml 3 → argparse 1 → sprintf-js` and `install-mcp → giget → tar 6` chains are gone for repository and downstream installs. Historical #3129 root, standalone Safety and exact-artifact consumer audits reported 0 critical / 0 high / 0 moderate; the historical 2026-10-22 root audit reported 1 critical / 0 high / 3 moderate package entries against an earlier lockfile; The current local candidate root audit reported six accepted low-severity development entries; a clean packed-server consumer resolved published Safety 1.0.6 and reported zero production vulnerabilities. Fresh registry resolution is not guaranteed. (#3129)
+- Remove `gray-matter` and `install-mcp`, replacing them with bounded MIT-licensed source adaptations (front-matter parser, client config installer). The `gray-matter → js-yaml 3 → argparse 1 → sprintf-js` and `install-mcp → giget → tar 6` chains are gone for repository and downstream installs. The beta.3 candidate root audit reported six low-severity development entries. A clean packed-server consumer resolved Safety 1.0.6 and reported zero production vulnerabilities at the time. (#3129)
 - Update application, browser-sanitizer and build/test dependencies (DOMPurify 3.4.17, smol-toml 1.9.0, Jest 30.3.0, TypeScript-ESLint 8.48.1); require `@dollhousemcp/safety` ^1.0.6. (#3070, #3077, #3129)
 - Pin the Node 24.22.1 Trixie container base by digest with selected Debian security updates; patch global npm leaves and cache validation, and remove `infocmp`, `nsenter`, `mount` and `umount` in the final-image recipe (#3167). Saved-image graph verification supports the reviewed direct-manifest platform binding (#3187), and frozen scanner-input source is integrated (#3186). Exact final native image scanning and hosted acquisition and migration qualification remain required.
 - Incorporate the main 2.0.43 hotfix merge (#3137): retain restricted exported frontmatter handling, private ZIP extraction with symlink refusal, serialized DangerZone persistence and `proxy-addr`/`shell-quote` pins; include #3128’s legacy-memory reconciliation and regression coverage.
@@ -41,8 +64,6 @@ Includes the main 2.0.43 hotfix merge (#3137), including the #3128 legacy-memory
 ### CI/test
 
 - Isolate PostgreSQL and Core shards, run storage and helper proofs in required serial lanes, and recycle integration workers. Track async fixtures and owned processes through teardown; add credential-comparison, Argon2, PID-publication, cache-counter and sanitized failure diagnostics. (#3039, #3045, #3048, #3076, #3083, #3084, #3086, #3089, #3093, #3096, #3098, #3099, #3101, #3102, #3112, #3115, #3119, #3125)
-
-Candidate preparation incorporates beta through `dfd88aa8`, including #3129 dependency and installer follow-ups, #3135 activation fixes and the main 2.0.43 hotfixes. Safety 1.0.6 publication is recorded with provenance; the local packed-server consumer resolved it from the registry and passed its production audit and signature check. The server pack is unpublished. Known Windows trace flake #3132 is tracked separately. No server publication, deployment or database-memory activation is announced.
 
 ## [2.1.0-beta.2] - 2026-10-09
 
