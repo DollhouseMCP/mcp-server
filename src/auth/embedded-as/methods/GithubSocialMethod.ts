@@ -30,6 +30,8 @@
  * @module auth/embedded-as/methods/GithubSocialMethod
  */
 
+import { createHash } from 'node:crypto';
+import { DEFAULT_INTERACTION_TTL_SECONDS } from '../EmbeddedASTokens.js';
 import type { Request, Response, Router } from 'express';
 import { sendAuthError } from '../browserErrorPage.js';
 import { logger } from '../../../utils/logger.js';
@@ -70,6 +72,11 @@ import {
 import { GitHubOAuthTokenClient } from '../../github/GitHubOAuthTokenClient.js';
 
 const GITHUB_PROVIDER = 'github';
+const CALLBACK_MODEL = 'GithubCallback';
+
+function callbackKey(uid: string): string {
+  return createHash('sha256').update(`github:${uid}`).digest('hex');
+}
 
 /**
  * Cached `emailVerified` claim is treated as stale after this window. We
@@ -148,16 +155,22 @@ export class GithubSocialMethod implements IAuthMethod {
     this.tokenClient = new GitHubOAuthTokenClient({ ...options, fetchImpl: this.fetchImpl });
   }
 
-  beginInteraction(ctx: InteractionContext): Promise<InteractionStep> {
-    // Use the interactionId itself as the OAuth state. It is unguessable
-    // and unique per authorization request; we verify it round-trips on the
-    // callback. No extra storage write needed.
+  async beginInteraction(ctx: InteractionContext): Promise<InteractionStep> {
+    // Keep the opaque interaction UID as wire state. Reopening the same
+    // interaction must never overwrite a spent claim, even on another replica.
+    try {
+      await this.options.storage.genericInsertIfAbsent(
+        CALLBACK_MODEL, callbackKey(ctx.interactionId), {}, DEFAULT_INTERACTION_TTL_SECONDS,
+      );
+    } catch {
+      throw new Error('Unable to start GitHub sign-in');
+    }
     const url = new URL(GITHUB_AUTHORIZE_URL);
     url.searchParams.set('client_id', this.options.clientId);
     url.searchParams.set('redirect_uri', this.options.callbackUrl);
     url.searchParams.set('scope', MIN_AUTHCODE_SCOPES.join(' '));
     url.searchParams.set('state', ctx.interactionId);
-    return Promise.resolve({ kind: 'redirect', url: url.toString() });
+    return { kind: 'redirect', url: url.toString() };
   }
 
   /**
@@ -272,30 +285,32 @@ export class GithubSocialMethod implements IAuthMethod {
     res: Response,
     deps: ContributeRoutesDeps,
   ): Promise<void> {
+    const cancelled = req.query.error !== undefined;
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
-    if (!code || !state) {
-      sendAuthError(res, req, 400, 'github_callback_failed', 'missing code or state');
+    if (!state) {
+      sendAuthError(res, req, 400, 'github_callback_failed', 'missing state');
       return;
     }
 
-    // Verify cookie binding FIRST, BEFORE exchanging the GitHub
-    // one-time code (Phase 9 L1 / Q8). Earlier shape called
-    // processCallback first — which contacted GitHub's /token
-    // endpoint, burning the one-time code, and called
-    // upsertAccount/recordIdentityEvent — and only then verified
-    // the interaction-cookie binding. An attacker who captured
-    // `code` + `state` without the legitimate user's cookie could
-    // therefore mutate audit state and burn the user's GitHub
-    // code before the binding check rejected the flow.
-    //
-    // `state` IS the interactionId by construction (see
-    // beginInteraction); we use it to look up the cookie binding
-    // without paying any upstream-side-effect cost.
     const { provider, cookieKeys } = await deps.ensureInitialized();
-    const binding = verifyInteractionCookieMatches(req, state, cookieKeys);
-    if (!binding.ok) {
+    if (!verifyInteractionCookieMatches(req, state, cookieKeys).ok) {
       res.status(400).type('html').send(renderInteractionBindingError('GitHub sign-in'));
+      return;
+    }
+
+    req.url = `/interaction/${state}`;
+    const details = await provider.interactionDetails(req, res).catch((error: unknown) => {
+      if (res.headersSent) {
+        throw error;
+      }
+      return null;
+    });
+    // Only a bound, live interaction may spend state. Consume even on
+    // cancellation or exchange failure. Retain the spent claim until expiry.
+    if (details?.uid !== state || !await this.options.storage.genericConsume(CALLBACK_MODEL, callbackKey(state))
+      || !code || cancelled) {
+      sendAuthError(res, req, 400, 'github_callback_failed', 'Sign-in could not be completed. Please start again.');
       return;
     }
 
@@ -326,10 +341,6 @@ export class GithubSocialMethod implements IAuthMethod {
       res.status(403).type('html').send(renderAllowlistDeniedPage());
       return;
     }
-    // Restore the request URL to the interaction so oidc-provider's
-    // interactionDetails reads the correct interaction record.
-    req.url = `/interaction/${result.interactionId}`;
-    const details = await provider.interactionDetails(req, res);
     // Admin step-up: a GitHub-backed step-up re-authenticates here, but
     // elevation requires an OTP factor proof. Route to the TOTP challenge
     // instead of finishing as a normal login — otherwise the issued token

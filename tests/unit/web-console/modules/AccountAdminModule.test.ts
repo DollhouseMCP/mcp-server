@@ -1,4 +1,6 @@
-import { describe, expect, it } from '@jest/globals';
+import { assertUserIntegrationProvider } from '../../../../src/web-console/stores/IUserIntegrationStore.js';
+import { env } from '../../../../src/config/env.js';
+import { afterEach, describe, expect, it } from '@jest/globals';
 
 import type { IAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/IAuthStorageLayer.js';
 import { ConsoleStoreConflictError } from '../../../../src/web-console/stores/ConsoleStoreValidation.js';
@@ -640,9 +642,11 @@ describe('AccountAdminModule', () => {
       }),
     ]);
     const integrationStore = new InMemoryUserIntegrationStore();
+    const provider: string = 'github';
+    assertUserIntegrationProvider(provider);
     await integrationStore.connect({
       userId: SECOND_USER_ID,
-      provider: 'github',
+      provider,
       integrationDescriptorId: null,
       externalAccountLabel: 'bob',
       externalInstallationId: 'installation-789',
@@ -663,7 +667,7 @@ describe('AccountAdminModule', () => {
         body: { code: 'integration_credential_cleanup_pending' },
       });
     await expect(principals.findPrincipal(SECOND_USER_ID)).resolves.not.toBeNull();
-    await expect(integrationStore.findByProvider(SECOND_USER_ID, 'github')).resolves.toMatchObject({
+    await expect(integrationStore.findByProvider(SECOND_USER_ID, provider)).resolves.toMatchObject({
       status: 'connected',
       accessTokenCiphertext: Buffer.from('encrypted-access-token'),
     });
@@ -683,9 +687,11 @@ describe('AccountAdminModule', () => {
       }),
     ]);
     const integrationStore = new InMemoryUserIntegrationStore();
+    const provider: string = 'github';
+    assertUserIntegrationProvider(provider);
     const connected = await integrationStore.connect({
       userId: SECOND_USER_ID,
-      provider: 'github',
+      provider,
       integrationDescriptorId: null,
       externalAccountLabel: 'bob',
       externalInstallationId: 'installation-789',
@@ -699,7 +705,7 @@ describe('AccountAdminModule', () => {
     });
     await integrationStore.beginCredentialCleanup({
       userId: SECOND_USER_ID,
-      provider: 'github',
+      provider,
       expectedActiveRecordId: connected.id,
       revokedAt: NOW,
     });
@@ -713,7 +719,7 @@ describe('AccountAdminModule', () => {
       },
     }))).resolves.toMatchObject({ status: 200, body: { user_id: SECOND_USER_ID } });
     await expect(principals.findPrincipal(SECOND_USER_ID)).resolves.toBeNull();
-    await expect(integrationStore.findCredentialCleanupPending(SECOND_USER_ID, 'github'))
+    await expect(integrationStore.findCredentialCleanupPending(SECOND_USER_ID, provider))
       .resolves.toBeNull();
     expect(adminAuditWriter.getEvents()).toEqual([
       expect.objectContaining({
@@ -2364,7 +2370,7 @@ describe('AccountAdminModule principal directory filters and pagination', () => 
   const DIR_CORR_C = '3c3c3c3c-3c3c-4c3c-8c3c-3c3c3c3c3c3c';
   const DIR_CORR_D = '4d4d4d4d-4d4d-4d4d-8d4d-4d4d4d4d4d4d';
 
-  type DirectoryPrincipalFixture = ConstructorParameters<typeof InMemoryConsoleAccountAdminStore>[0][number];
+  type DirectoryPrincipalFixture = NonNullable<ConstructorParameters<typeof InMemoryConsoleAccountAdminStore>[0]>[number];
 
   function directoryPrincipal(overrides: Partial<DirectoryPrincipalFixture> = {}): DirectoryPrincipalFixture {
     return {
@@ -2489,7 +2495,7 @@ describe('AccountAdminModule unlinked identities', () => {
   const SUB_UNLINKED_C = 'github_unlinked-c';
   const SUB_UNLINKED_D = 'github_unlinked-d';
 
-  type IdentityFixture = ConstructorParameters<typeof InMemoryConsoleAccountAdminStore>[1][number];
+  type IdentityFixture = NonNullable<ConstructorParameters<typeof InMemoryConsoleAccountAdminStore>[1]>[number];
 
   function identityFixture(overrides: Partial<IdentityFixture> = {}): IdentityFixture {
     return {
@@ -2505,6 +2511,61 @@ describe('AccountAdminModule unlinked identities', () => {
       ...overrides,
     };
   }
+
+  const authConfig = {
+    DOLLHOUSE_AUTH_ENABLED: env.DOLLHOUSE_AUTH_ENABLED,
+    DOLLHOUSE_AUTH_PROVIDER: env.DOLLHOUSE_AUTH_PROVIDER,
+    DOLLHOUSE_AUTH_METHODS: env.DOLLHOUSE_AUTH_METHODS,
+  };
+  afterEach(() => { Object.assign(env, authConfig); });
+
+  async function unlinkFixture(second: Partial<IdentityFixture> = {}) {
+    Object.assign(env, { DOLLHOUSE_AUTH_ENABLED: true, DOLLHOUSE_AUTH_PROVIDER: 'embedded', DOLLHOUSE_AUTH_METHODS: ['github'] });
+    const store = new InMemoryConsoleAccountAdminStore([await principalFixture()], [
+      identityFixture({ sub: SUB_LINKED, linkedUserId: USER_ID }),
+      identityFixture({ sub: SUB_UNLINKED_A, linkedUserId: USER_ID, ...second }),
+    ]);
+    const { module, adminAuditWriter } = mutationFixture(store);
+    const route = findRoute(module.routes, '/api/v1/admin/accounts/users/:user_id/identities/unlink');
+    const unlink = (sub: string) => route.handler(consoleRequest({ params: { user_id: USER_ID }, body: { sub } }));
+    return { store, adminAuditWriter, unlink };
+  }
+
+  it('serializes distinct unlinks and audits the actual winner and rejection', async () => {
+    const { store, unlink, adminAuditWriter } = await unlinkFixture();
+    const results = await Promise.all([unlink(SUB_LINKED), unlink(SUB_UNLINKED_A)]);
+    expect(results.map(result => result.status).sort()).toEqual([200, 422]);
+    const [remaining] = await store.listLinkedIdentities(USER_ID);
+    expect(await store.listLinkedIdentities(USER_ID)).toHaveLength(1);
+    expect(adminAuditWriter.getEvents()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ result: 'approved', errorCode: null, resourceId: expect.not.stringMatching(remaining.sub) }),
+      expect.objectContaining({ result: 'rejected', errorCode: 'cannot_unlink_last_identity', resourceId: remaining.sub }),
+    ]));
+    expect(adminAuditWriter.getEvents()).toHaveLength(2);
+  });
+
+  it('audits a missing principal without referencing a missing foreign key', async () => {
+    const { module, adminAuditWriter } = mutationFixture();
+    const route = findRoute(module.routes, '/api/v1/admin/accounts/users/:user_id/identities/unlink');
+    const result = await route.handler(consoleRequest({ params: { user_id: UNKNOWN_USER_ID }, body: { sub: SUB_LINKED } }));
+    expect(result.status).toBe(404);
+    expect(adminAuditWriter.getEvents()).toMatchObject([{
+      result: 'failed', errorCode: 'not_found', targetUserId: null, argsRedacted: { userId: UNKNOWN_USER_ID },
+    }]);
+  });
+
+  it('does not count a disabled provider as a remaining login', async () => {
+    const { store, unlink, adminAuditWriter } = await unlinkFixture({ provider: 'magic-link' });
+    expect(await unlink(SUB_LINKED)).toMatchObject({ status: 422, body: { code: 'cannot_unlink_last_identity' } });
+    expect(await store.listLinkedIdentities(USER_ID)).toHaveLength(2);
+    expect(adminAuditWriter.getEvents()).toMatchObject([{ result: 'rejected', errorCode: 'cannot_unlink_last_identity' }]);
+  });
+
+  it.each([true, false])('requires a credential for local-password (present %s)', async hasPassword => {
+    const { unlink } = await unlinkFixture({ provider: 'local', hasPassword });
+    env.DOLLHOUSE_AUTH_METHODS = ['github', 'local-password'];
+    expect((await unlink(SUB_LINKED)).status).toBe(hasPassword ? 200 : 422);
+  });
 
   it('excludes linked identities from the unlinked directory', async () => {
     const accountAdminStore = new InMemoryConsoleAccountAdminStore([], [

@@ -26,17 +26,26 @@
 
 import * as path from 'node:path';
 import os from 'node:os';
+import { parseArgs as parseOptions } from 'node:util';
 import { FlatToPerUserMigration } from '../src/storage/migrations/flat-to-per-user/FlatToPerUserMigration.js';
-import { validateUserId } from '../src/paths/validateUserId.js';
 
 // ── CLI argument parsing ───────────────────────────────────────────
 
-const args = process.argv.slice(2);
-const mode = args.find(a => !a.startsWith('--'));
+const { values, positionals } = parseOptions({
+  allowPositionals: true,
+  options: {
+    'user-id': { type: 'string', multiple: true },
+    'home-dir': { type: 'string', multiple: true },
+  },
+});
+const [mode] = positionals;
 
-function getArgValue(flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
+function getArgValue(flag: keyof typeof values): string | undefined {
+  const supplied = values[flag];
+  if (supplied && (supplied.length !== 1 || !supplied[0])) {
+    throw new Error(`Expected a single value for --${flag}`);
+  }
+  return supplied?.[0];
 }
 
 // ── Extracted steps ────────────────────────────────────────────────
@@ -47,7 +56,7 @@ interface ParsedArgs {
 }
 
 function parseArgs(): ParsedArgs {
-  if (!mode || !['status', 'preview', 'execute'].includes(mode)) {
+  if (positionals.length !== 1 || !['status', 'preview', 'execute'].includes(mode)) {
     console.log('Usage: npx tsx scripts/migrate-to-per-user-layout.ts <status|preview|execute> [options]');
     console.log();
     console.log('Modes:');
@@ -61,19 +70,10 @@ function parseArgs(): ParsedArgs {
     process.exit(1);
   }
 
-  const homeDir = getArgValue('--home-dir') || process.env.DOLLHOUSE_HOME_DIR || os.homedir();
+  const homeDir = getArgValue('home-dir') || process.env.DOLLHOUSE_HOME_DIR || os.homedir();
   const legacyRoot = path.join(homeDir, '.dollhouse');
-  const rawUserId = getArgValue('--user-id') || 'local-user';
-
-  let userId: string;
-  try {
-    userId = validateUserId(rawUserId);
-  } catch (err) {
-    console.error(`Invalid user ID "${rawUserId}": ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
-  }
-
-  return { userId: userId!, legacyRoot };
+  // The class validates every caller, including programmatic retries.
+  return { userId: getArgValue('user-id') ?? 'local-user', legacyRoot };
 }
 
 async function runStatus(migration: FlatToPerUserMigration): Promise<void> {
@@ -113,12 +113,6 @@ async function runPreview(migration: FlatToPerUserMigration): Promise<void> {
 }
 
 async function runExecute(migration: FlatToPerUserMigration): Promise<void> {
-  const status = await migration.status();
-  if (status.layout !== 'flat') {
-    console.log(`Layout is "${status.layout}" — nothing to migrate.`);
-    return;
-  }
-
   console.log('Executing migration...\n');
   const result = await migration.execute();
 

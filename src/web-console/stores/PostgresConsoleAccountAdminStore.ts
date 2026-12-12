@@ -1,3 +1,4 @@
+import { checkIdentityUnlink } from '../modules/account-admin/AccountAdminIdentityService.js';
 import { purgeBillingUserDataWithTx } from '../../billing/purge.js';
 import type { DatabaseMemoryAccountDeletionBoundary } from '../../storage/DatabaseMemoryAccountDeletionBoundary.js';
 import { invitationIdentityAllowedSql } from '../../auth/InvitationAuthenticationPolicy.js';
@@ -604,13 +605,34 @@ export async function linkConsoleIdentityWithTx(
 export async function unlinkConsoleIdentityWithTx(
   tx: DrizzleTx,
   input: IdentityUnlinkInput,
-): Promise<IdentityMutationResult | null> {
+): Promise<(IdentityMutationResult & { provider: string }) | null> {
+  input = structuredClone(input);
   validateIdentityUnlinkInput(input);
+  if (isInternalUserId(input.userId)) {
+    return null;
+  }
+  // Separate statements are intentional. After waiting on the principal lock,
+  // READ COMMITTED sees the previous unlink in the next statement's snapshot.
+  const [principal] = await tx.select({ id: users.id }).from(users)
+    .where(and(eq(users.id, input.userId), isNull(users.deletedAt))).for('update');
+  if (!principal) {
+    return null;
+  }
+  const identities = await tx.select({
+    sub: authAccounts.sub,
+    provider: authAccounts.provider,
+    hasPassword: sql<boolean>`COALESCE(${authAccounts.passwordHash}, '') <> ''`,
+    allowed: invitationIdentityAllowedSql(sql`${input.userId}::uuid`, authAccounts).mapWith(Boolean),
+  }).from(authAccounts).where(eq(authAccounts.userId, input.userId)).for('update');
+  const target = checkIdentityUnlink(identities, input.sub);
+  if (!target) {
+    return null;
+  }
   const rows = await tx.update(authAccounts)
     .set({ userId: null, updatedAt: input.unlinkedAt })
     .where(and(eq(authAccounts.sub, input.sub), eq(authAccounts.userId, input.userId)))
     .returning({ sub: authAccounts.sub, userId: authAccounts.userId });
-  return rows[0] ? { sub: rows[0].sub, linkedUserId: rows[0].userId } : null;
+  return rows[0] ? { sub: rows[0].sub, linkedUserId: rows[0].userId, provider: target.provider } : null;
 }
 
 const IDENTITY_COLUMNS = {
