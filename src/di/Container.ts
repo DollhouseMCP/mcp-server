@@ -753,7 +753,12 @@ export class DollhouseContainer {
         // preparePortfolio runs outside the session. Warm the stdio user's
         // cache here before either deferred step reads it synchronously.
         await this.resolve<ConfigManager>('ConfigManager').initialize();
-        await this.deferredMemoryAutoload(timer);
+        // Shared HTTP handlers have no stdio client. Auto-loading here would
+        // install a seed in the bootstrap user's portfolio and queue a
+        // background validation save before any HTTP session exists.
+        if (!this.httpRootHandlerBundle) {
+          await this.deferredMemoryAutoload(timer);
+        }
         await this.deferredActivationRestore(timer);
       }
       await this.deferredPolicyExport();

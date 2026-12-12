@@ -15,6 +15,8 @@
 
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import type { ConfigManager } from '../../src/config/ConfigManager.js';
+import type { MemoryManager } from '../../src/elements/memories/MemoryManager.js';
+import type { BackgroundValidator } from '../../src/security/validation/BackgroundValidator.js';
 import { createStdioSession } from '../../src/context/StdioSession.js';
 import { DEFAULT_USER_CONFIG, type IUserConfigStore } from '../../src/storage/userConfig/IUserConfigStore.js';
 import { DollhouseContainer } from '../../src/di/Container.js';
@@ -55,6 +57,20 @@ describe('Container Startup - Behavior (Non-Flaky)', () => {
     jest.spyOn(warmups, 'deferredActivationRestore').mockImplementation(readBudget);
     await container.completeSinkSetup();
     expect(budgets).toEqual([1234, 1234]);
+  });
+
+  it('keeps stdio memory auto-load out of shared HTTP startup', async () => {
+    await container.preparePortfolio();
+    await container.bootstrapHttpHandlers();
+    const autoload = jest.spyOn(container.resolve<MemoryManager>('MemoryManager'), 'loadAndActivateAutoLoadMemories');
+    const restore = jest.spyOn(container.resolve<IActivationStateStore>('ActivationStore'), 'initialize');
+    const validate = jest.spyOn(container.resolve<BackgroundValidator>('BackgroundValidator'), 'start');
+
+    await container.completeSinkSetup();
+
+    expect(autoload).not.toHaveBeenCalled();
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(validate).toHaveBeenCalledTimes(1);
   });
 
   describe('Parallel Check Behavior', () => {

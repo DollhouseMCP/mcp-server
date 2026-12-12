@@ -4,6 +4,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { SEED_MEMORY_FILENAME } from '../../../src/elements/memories/constants.js';
+import { matchFrontmatterFrame, SecureYamlParser } from '../../../src/security/secureYamlParser.js';
 import { ElementType } from '../../../src/portfolio/types.js';
 import { isBundledElementFilename } from '../../../src/storage/elementFileExtensions.js';
 import { isolatedServerEnv } from '../../helpers/isolated-server-env.cjs';
@@ -42,6 +44,27 @@ async function listElements(client: Client, type: ElementType) {
   return JSON.parse(json);
 }
 
+async function expectStartupMemories(client: Client, portfolio: string, filenames: string[]) {
+  // The portfolio seeder copies data/memories. Stdio auto-load independently
+  // installs one system memory, which must not displace any starter.
+  const names = await Promise.all(filenames.map(async filename => {
+    const raw = await readFile(new URL(`../../../data/memories/${filename}`, import.meta.url), 'utf8');
+    const data = SecureYamlParser.parseRawYaml(matchFrontmatterFrame(raw)?.frontmatter ?? raw, {
+      schema: 'failsafe', contentPolicy: 'structure-only',
+    });
+    return (data.metadata as { name?: string } | undefined)?.name ?? data.name;
+  }));
+  names.push(path.parse(SEED_MEMORY_FILENAME).name);
+
+  const listing = await listElements(client, ElementType.MEMORY);
+  expect(listing).toMatchObject({
+    success: true,
+    data: { complete: true, failures: [], pagination: { totalItems: names.length } },
+  });
+  expect(listing.data.items.map((item: { element_name: string }) => item.element_name).sort()).toEqual(names.sort());
+  expect(await readdir(path.join(portfolio, 'memories', 'system'))).toContain(SEED_MEMORY_FILENAME);
+}
+
 async function expectEnsembleActivation(client: Client, name: string, members: string[]) {
   const response = await client.callTool({
     name: 'mcp_aql_read',
@@ -66,10 +89,14 @@ it('seeds the default local portfolio before the first stdio request and preserv
         const filenames = (await readdir(new URL(`../../../data/${type}/`, import.meta.url)))
           .filter(name => isBundledElementFilename(name, type));
         expect(filenames.length).toBeGreaterThan(0);
-        expect(await listElements(client, type)).toMatchObject({
-          success: true,
-          data: { pagination: { totalItems: filenames.length } },
-        });
+        if (type === ElementType.MEMORY) {
+          await expectStartupMemories(client, portfolio, filenames);
+        } else {
+          expect(await listElements(client, type)).toMatchObject({
+            success: true,
+            data: { pagination: { totalItems: filenames.length } },
+          });
+        }
         expect(await readdir(path.join(portfolio, type))).toEqual(expect.arrayContaining(filenames));
       }
       await expect(readdir(path.join(home, '.dollhouse', 'portfolio'))).rejects.toMatchObject({ code: 'ENOENT' });
