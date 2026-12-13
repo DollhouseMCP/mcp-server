@@ -27,7 +27,7 @@ async function importElements(plan: ImportItem[], { db, userId }: PortfolioDatab
     await previous;
     try {
       const layer = layers.get(item.type)!;
-      await layer.writeContent(item.type, item.name, item.content, item.metadata);
+      await layer.writeContent(item.type, item.name, item.content, item.metadata, { importSourcePath: item.file });
       if (values.verbose) console.log(`  [imported] ${item.type}/${item.name}`);
     } catch (error) {
       failed++;
@@ -44,6 +44,7 @@ async function main(): Promise<void> {
 ${USER_HELP}
 The source defaults to the local portfolio (DOLLHOUSE_USER or local-user).
 --portfolio-dir reads that directory directly. Duplicate names within a type abort import.
+Nameless definitions use the filename stem or a matching .*.dollhouse-name.json export record.
 Set DOLLHOUSE_DATABASE_URL and DOLLHOUSE_DATABASE_ADMIN_URL for live imports.`);
     return;
   }

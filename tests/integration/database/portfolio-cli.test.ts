@@ -14,6 +14,7 @@ import {
 const externalSub = randomUUID();
 const subject = `github_${externalSub}`;
 const owner = `cli-${randomUUID()}`;
+const sourceOwner = `source-${randomUUID()}`;
 const local = `local-${randomUUID()}`;
 const environment = {
   DOLLHOUSE_DATABASE_URL: TEST_DB_URL,
@@ -36,7 +37,7 @@ describe('portfolio database CLI', () => {
       if (available) {
         const db = getTestAdminDb();
         await db.delete(authAccounts).where(eq(authAccounts.sub, subject));
-        await db.delete(users).where(inArray(users.username, [owner, subject, local]));
+        await db.delete(users).where(inArray(users.username, [owner, subject, local, sourceOwner]));
       }
     } finally {
       await closeTestDb();
@@ -74,6 +75,38 @@ describe('portfolio database CLI', () => {
     expect(await readFile(join(directory, 'ci-cd.md'), 'utf8')).toBe(other);
     await runDatabaseCli(home, 'export-portfolio-from-database', [...args, '--name', 'CI/CD', '--overwrite'], environment);
     expect(await readFile(join(directory, 'ci-cd.md'), 'utf8')).toBe(other);
+  }, 90_000);
+
+  it('preserves nameless definitions and folder-derived memory types through a second import', async () => {
+    if (!available) return;
+    const source = join(home, 'input');
+    const output = join(home, 'output');
+    const system = join(source, 'memories', 'system');
+    const adapters = join(source, 'memories', 'adapters');
+    const skills = join(source, 'skills');
+    await Promise.all([system, adapters, skills].map(directory => mkdir(directory, { recursive: true })));
+    await writeFile(join(skills, 'DailyNote.md'), 'A nameless definition');
+    await writeFile(join(system, 'BootNote.yaml'), 'entries: []\n');
+    await writeFile(join(adapters, 'external.yaml'), 'name: External\nentries: []\n');
+    const importFolder = (dir: string) => runDatabaseCli(home, 'import-portfolio-to-database',
+      ['--user', sourceOwner, '--portfolio-dir', dir], environment);
+    const readRows = () => getTestAdminDb().select({
+      name: elements.name, memoryType: elements.memoryType, content: elements.rawContent,
+    }).from(elements).innerJoin(users, eq(users.id, elements.userId)).where(eq(users.username, sourceOwner));
+    await importFolder(source);
+    const original = await readRows();
+    expect(original).toHaveLength(3);
+    expect(original).toEqual(expect.arrayContaining([
+      { name: 'DailyNote', memoryType: null, content: 'A nameless definition' },
+      { name: 'BootNote', memoryType: 'system', content: 'entries: []\n' },
+      { name: 'External', memoryType: 'adapter', content: 'name: External\nentries: []\n' },
+    ]));
+    await runDatabaseCli(home, 'export-portfolio-from-database', ['--user', sourceOwner, '--output-dir', output], environment);
+    expect(await readFile(join(output, 'memories', 'system', 'boot-note.yaml'), 'utf8')).toBe('entries: []\n');
+    await importFolder(output);
+    const restored = await readRows();
+    expect(restored).toHaveLength(3);
+    expect(restored).toEqual(expect.arrayContaining(original));
   }, 90_000);
 
   it('resolves a local username and refuses stale memory bytes even on dry run or overwrite', async () => {

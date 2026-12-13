@@ -101,18 +101,50 @@ describe('shared portfolio identity', () => {
 });
 
 describe('database export', () => {
-  const skill = (name: string) => ({ name, rawContent: name, elementType: 'skills', memoryEntriesOutOfSync: true });
+  const skill = (name: string) => ({
+    name, rawContent: `---\nname: ${JSON.stringify(name)}\n---\n`, elementType: 'skills', memoryEntriesOutOfSync: true,
+  });
 
   it('allocates distinct names consistently across order, existing suffixes and filters', () => {
     const rows = [skill('CI/CD'), skill('CI-CD'), skill('CI-CD-2')];
     const plan = planExport(rows, home);
     expect(planExport([...rows].reverse(), home)).toEqual(plan);
     expect(plan).toEqual([
-      { filePath: join(home, 'skills', 'ci-cd.md'), content: 'CI-CD' },
-      { filePath: join(home, 'skills', 'ci-cd-2.md'), content: 'CI-CD-2' },
-      { filePath: join(home, 'skills', 'ci-cd--2.md'), content: 'CI/CD' },
+      { filePath: join(home, 'skills', 'ci-cd.md'), content: skill('CI-CD').rawContent },
+      { filePath: join(home, 'skills', 'ci-cd-2.md'), content: skill('CI-CD-2').rawContent },
+      { filePath: join(home, 'skills', 'ci-cd--2.md'), content: skill('CI/CD').rawContent },
     ]);
     expect(planExport([skill('CI/CD'), { ...skill('CI-CD'), rawContent: null }], home)).toEqual([plan.at(-1)]);
+  });
+
+  it('round-trips filename-only names despite normalization and collisions, rejecting stale companions', async () => {
+    const rows = ['DailyNote', 'daily-note'].map(name => ({ ...skill(name), rawContent: 'Body without a name' }));
+    const plan = planExport(rows, home);
+    await Promise.all(plan.map(item => writeExport(item, false)));
+    const items = await planImport(home);
+    expect(new Set(items.map(item => item.name))).toEqual(new Set(['DailyNote', 'daily-note']));
+    expect(items.map(item => item.content)).toEqual(rows.map(row => row.rawContent));
+    await writeFile(plan[0].filePath, 'Different bytes');
+    await expect(planImport(home)).rejects.toThrow('stale export identity');
+  });
+
+  it('clears an obsolete companion when a named document replaces a nameless export', async () => {
+    const [first] = planExport([{ ...skill('DailyNote'), rawContent: 'Untitled' }], home);
+    await writeExport(first, false);
+    const [replacement] = planExport([skill('Daily Note')], home);
+    await writeExport(replacement, true);
+    expect(await planImport(home)).toMatchObject([{ name: 'Daily Note' }]);
+  });
+
+  it('keeps unnamed memory bytes and source-folder classification', async () => {
+    const [item] = planExport([{
+      name: 'AdapterNote', rawContent: 'entries: []', elementType: 'memories',
+      memoryType: 'adapter', memoryEntriesOutOfSync: false,
+    }], home);
+    await writeExport(item, false);
+    expect(await planImport(home)).toMatchObject([{
+      name: 'AdapterNote', content: 'entries: []', file: join('adapters', 'adapter-note.yaml'),
+    }]);
   });
 
   it('keeps traversal strings and punctuation inside the type directory', () => {
@@ -149,7 +181,7 @@ describe('database export', () => {
     await symlink(original, item.filePath);
     expect(await writeExport(item, false)).toBe('skipped');
     expect(await writeExport(item, true)).toBe('exported');
-    expect(await readFile(item.filePath, 'utf8')).toBe('A');
+    expect(await readFile(item.filePath, 'utf8')).toBe(item.content);
     expect(await readFile(original, 'utf8')).toBe('unchanged');
   });
 });

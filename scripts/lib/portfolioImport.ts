@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -9,6 +10,7 @@ import { MemoryMetadataExtractor } from '../../src/storage/MemoryMetadataExtract
 interface SourceFile {
   type: ElementType;
   file: string;
+  nameFile?: string;
 }
 
 export interface ImportItem extends SourceFile {
@@ -25,8 +27,13 @@ function isMemoryDirectory(name: string): boolean {
 
 async function listFiles(root: string, type: ElementType, subdir = ''): Promise<SourceFile[]> {
   const entries = await readdir(path.join(root, type, subdir), { withFileTypes: true });
+  const names = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
   const files = entries.filter(entry => entry.isFile() && /\.(?:md|ya?ml)$/i.test(entry.name))
-    .map(entry => ({ type, file: path.join(subdir, entry.name) }));
+    .map(entry => {
+      const companion = nameFileFor(entry.name);
+      const nameFile = names.has(companion) ? path.join(subdir, companion) : undefined;
+      return { type, file: path.join(subdir, entry.name), nameFile };
+    });
   if (type !== ElementType.MEMORY || subdir) return files;
 
   const folders = entries.filter(entry => entry.isDirectory() && isMemoryDirectory(entry.name));
@@ -34,26 +41,52 @@ async function listFiles(root: string, type: ElementType, subdir = ''): Promise<
   return files.concat(nested.flat());
 }
 
-export function parseImportItem(type: ElementType, file: string, content: string): ImportItem {
+export function nameFileFor(filename: string): string {
+  return `.${filename}.dollhouse-name.json`;
+}
+
+function digest(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+/** Preserve the original filename identity without rewriting the stored document. */
+export function exportNameRecord(type: ElementType, filename: string, content: string, name: string): string | undefined {
+  const stem = path.parse(filename).name;
+  if (name === stem || parseImportItem(type, filename, content).name === name) return undefined;
+  return JSON.stringify({ name, sha256: digest(content) });
+}
+
+export function parseImportItem(type: ElementType, file: string, content: string, fallback = path.parse(file).name): ImportItem {
   const data = type === ElementType.MEMORY
-    ? MemoryMetadataExtractor.extractMetadata(content, file, path.parse(file).name)
-    : FrontmatterParser.extractMetadata(content, type, file);
+    ? MemoryMetadataExtractor.extractMetadata(content, file, fallback)
+    : FrontmatterParser.extractMetadata(content, type, file, fallback);
   const { name, author = '', version = '', description = '', tags = [] } = data;
   if (!name) throw new Error(`Cannot determine the name of ${file}`);
   return { type, file, name, content, metadata: { author, version, description, tags } };
 }
 
-async function readItem(root: string, { type, file }: SourceFile): Promise<ImportItem> {
+async function readSource(root: string, type: ElementType, file: string, limit?: number): Promise<string> {
   const source = path.resolve(root, type, file);
   if (!source.startsWith(path.join(root, type) + path.sep) || await realpath(source) !== source) {
     throw new Error(`Unsafe import path: ${source}`);
   }
   const handle = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    return parseImportItem(type, file, await handle.readFile('utf8'));
+    if (limit && (await handle.stat()).size > limit) throw new Error(`Oversized export identity: ${file}`);
+    return await handle.readFile('utf8');
   } finally {
     await handle.close();
   }
+}
+
+async function readItem(root: string, { type, file, nameFile }: SourceFile): Promise<ImportItem> {
+  const content = await readSource(root, type, file);
+  if (!nameFile) return parseImportItem(type, file, content);
+  const record = JSON.parse(await readSource(root, type, nameFile, 4096));
+  if (record?.sha256 !== digest(content) || typeof record.name !== 'string' || !record.name.trim()) {
+    throw new Error(`Invalid or stale export identity for ${file}. Check ${nameFile} before importing.`);
+  }
+  return parseImportItem(type, file, content, record.name);
 }
 
 /** Preflight the same bytes we will upsert, including on dry runs. */

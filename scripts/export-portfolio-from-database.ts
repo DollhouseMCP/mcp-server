@@ -33,6 +33,7 @@ async function queryElements({ db, userId }: PortfolioDatabase, types: string[],
       name: elements.name,
       elementType: elements.elementType,
       memoryEntriesOutOfSync: elements.memoryEntriesOutOfSync,
+      memoryType: elements.memoryType,
       // Keep all names for stable collision numbering without fetching unrelated documents.
       rawContent: names?.length
         ? sql<string | null>`case when ${inArray(elements.name, names)} then ${elements.rawContent} end`
@@ -67,6 +68,7 @@ async function main(): Promise<void> {
   [--overwrite] [--dry-run] [--verbose]
 ${USER_HELP}
 Repeat --type or --name to select multiple elements. Existing files are skipped unless --overwrite is set.
+Keep hidden .*.dollhouse-name.json files beside nameless documents to preserve their original identity.
 Set DOLLHOUSE_DATABASE_URL and DOLLHOUSE_DATABASE_ADMIN_URL.`);
     return;
   }
