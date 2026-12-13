@@ -332,7 +332,9 @@ function isExpiredTerminal(record: {
 }
 
 async function syncPath(filePath: string): Promise<void> {
-  const handle = await fs.open(filePath, 'r');
+  // Windows FlushFileBuffers requires write access. Reopen without creating
+  // or truncating the decision file that was just atomically replaced.
+  const handle = await fs.open(filePath, process.platform === 'win32' ? 'r+' : 'r');
   try {
     await handle.sync();
   } finally {
