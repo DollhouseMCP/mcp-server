@@ -16,7 +16,7 @@
  * @since Phase 4.5 storage completion — Phase B
  */
 
-import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from '@jest/globals';
+import { describe, it, expect, jest, beforeAll, beforeEach, afterAll, afterEach } from '@jest/globals';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import os from 'node:os';
@@ -119,6 +119,29 @@ function runContractSuite(
       });
       const winner = results.findIndex(result => result.status === 'fulfilled');
       expect((await store.load(userId)).syncConfig).toEqual(writes[winner].syncConfig);
+    });
+
+    it('rejects a stale snapshot even when both writers save in the same millisecond', async () => {
+      const { store, userId } = handle;
+      // Freeze Date while leaving the database driver's timers and I/O running.
+      jest.useFakeTimers({
+        now: Date.UTC(2026, 0, 1),
+        doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate',
+          'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'hrtime', 'performance'],
+      });
+      try {
+        await store.save(userId, makeConfig());
+        const { updatedAt: expectedUpdatedAt } = await store.load(userId);
+        expect(expectedUpdatedAt).toBe(Date.now());
+        const winner = makeConfig({ syncConfig: { tag: 'winner' } });
+        await store.save(userId, winner, { expectedUpdatedAt });
+        expect((await store.load(userId)).updatedAt).toBeGreaterThan(expectedUpdatedAt);
+        await expect(store.save(userId, makeConfig(), { expectedUpdatedAt }))
+          .rejects.toBeInstanceOf(UserConfigConflictError);
+        expect((await store.load(userId)).syncConfig).toEqual(winner.syncConfig);
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it('round-trips every section verbatim', async () => {

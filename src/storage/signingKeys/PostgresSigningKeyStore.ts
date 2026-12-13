@@ -47,6 +47,7 @@ interface AuthSigningKeyRow {
 }
 
 export class PostgresSigningKeyStore implements ISigningKeyStore {
+  readonly backend = 'postgres';
   private readonly db: DatabaseInstance;
   private readonly secrets: DatabaseSecrets;
 

@@ -32,6 +32,7 @@ export interface FilesystemUserConfigStoreOptions {
 }
 
 export class FilesystemUserConfigStore implements IUserConfigStore {
+  readonly backend = 'filesystem';
   private readonly rootDir: string;
   private readonly fileOperations: IFileOperationsService;
 
