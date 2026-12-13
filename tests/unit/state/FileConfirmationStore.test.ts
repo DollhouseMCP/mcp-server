@@ -32,8 +32,9 @@ jest.unstable_mockModule('../../../src/security/securityMonitor.js', () => ({
 
 const mockMkdir = jest.fn<() => Promise<void>>().mockResolvedValue();
 const mockReaddir = jest.fn<() => Promise<string[]>>().mockResolvedValue([]);
+const mockOpen = jest.fn<(file: string, flags: string) => Promise<{ sync(): Promise<void>; close(): Promise<void> }>>();
 jest.unstable_mockModule('fs/promises', () => ({
-  default: { mkdir: mockMkdir, readdir: mockReaddir },
+  default: { mkdir: mockMkdir, readdir: mockReaddir, open: mockOpen },
   mkdir: mockMkdir,
   readdir: mockReaddir,
 }));
@@ -60,7 +61,7 @@ function createMockFileOps(options?: {
   return {
     withWriteLock: async (_path: string, work: () => Promise<void>) => work(),
     readFile: readFileMock,
-    writeFile: jest.fn<() => Promise<void>>().mockResolvedValue(),
+    writeFile: jest.fn<(file: string, content: string) => Promise<void>>().mockResolvedValue(),
   } as ReturnType<typeof createMockFileOps>;
 }
 
@@ -216,6 +217,64 @@ describe('FileConfirmationStore', () => {
   });
 
   describe('CLI approval CRUD', () => {
+    async function persistApproval(approvedAt?: string) {
+      const previous = {
+        requestId: 'cli-flush', toolName: 'Edit', toolInputDigest: {}, toolInputHash: 'test:hash',
+        requestedAt: new Date().toISOString(), approvedAt, consumed: false, scope: 'single' as const,
+        riskLevel: 'moderate', riskScore: 40, irreversible: false, denyReason: 'review',
+      };
+      // A retry after a failed flush reads the decision already published by rename.
+      mockFileOps.writeFile.mockImplementation(async (_file: string, content: string) => {
+        mockFileOps.readFile.mockResolvedValue(content);
+      });
+      store.saveCliApproval(previous.requestId, previous);
+      await store.persist();
+      return previous;
+    }
+
+    it('flushes a Windows decision with write access before publishing it in memory', async () => {
+      const previous = await persistApproval();
+      const next = { ...previous, approvedAt: new Date().toISOString() };
+      const close = jest.fn<() => Promise<void>>().mockResolvedValue();
+      let cachedAtSync: ReturnType<typeof store.getCliApproval>;
+      mockOpen.mockImplementationOnce(async (_file, flags) => ({
+        close,
+        async sync() {
+          if (flags === 'r') {
+            throw Object.assign(new Error('FlushFileBuffers access denied'), { code: 'EPERM' });
+          }
+          cachedAtSync = store.getCliApproval(previous.requestId);
+        },
+      }));
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      try {
+        Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+        await store.persist({ previous, next });
+      } finally {
+        Object.defineProperty(process, 'platform', platform);
+      }
+
+      expect(mockOpen).toHaveBeenCalledTimes(1);
+      expect(mockOpen).toHaveBeenCalledWith(path.join(TEST_STATE_DIR, `confirmations-${TEST_SESSION_ID}.json`), 'r+');
+      expect(cachedAtSync).toEqual(previous);
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(store.getCliApproval(previous.requestId)).toEqual(next);
+    });
+
+    it('does not acknowledge a single-use claim when the file flush fails after rename', async () => {
+      const previous = await persistApproval(new Date().toISOString());
+      const next = { ...previous, consumed: true };
+      const close = jest.fn<() => Promise<void>>().mockResolvedValue();
+      mockOpen.mockResolvedValueOnce({
+        sync: jest.fn<() => Promise<void>>().mockRejectedValue(new Error('flush failed')),
+        close,
+      });
+
+      await expect(store.persist({ previous, next })).rejects.toThrow('Concurrent confirmation record changed');
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(store.getCliApproval(previous.requestId)).toEqual(previous);
+    });
+
     it.each(['single', 'tool_session'] as const)('does not flush a failed %s decision in a later write', async scope => {
       const previous = {
         requestId: 'cli-failed', toolName: 'Edit', toolInputDigest: {}, toolInputHash: 'test:hash',
