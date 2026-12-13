@@ -350,7 +350,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     // Always resolved before opening the transaction (`null`: unmetered).
     admission: PreparedElementWriteAdmission | null,
   ) {
-    const extracted = MemoryMetadataExtractor.extractMetadata(content, name);
+    const extracted = MemoryMetadataExtractor.extractMetadata(content, options?.importSourcePath ?? name);
     const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
     const byteSize = Buffer.byteLength(content, 'utf8');
 

@@ -308,6 +308,8 @@ export interface ImportDates {
 /** Options for {@link IWritableStorageLayer.writeContent}. */
 export interface WriteContentOptions {
   readonly importDates?: ImportDates;
+  /** Relative source file used to infer memory type when imported YAML omits it. Never opened by the database. */
+  readonly importSourcePath?: string;
   /**
    * When true, fail with "already exists" if an element with the same
    * (userType, elementType, name) tuple already exists. Used to mirror the
