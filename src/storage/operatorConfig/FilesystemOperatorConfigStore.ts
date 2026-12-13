@@ -27,6 +27,7 @@ export interface FilesystemOperatorConfigStoreOptions {
 }
 
 export class FilesystemOperatorConfigStore implements IOperatorConfigStore {
+  readonly backend = 'filesystem';
   private readonly rootDir: string;
   private readonly configPath: string;
   private readonly locks = new FileLockManager();
