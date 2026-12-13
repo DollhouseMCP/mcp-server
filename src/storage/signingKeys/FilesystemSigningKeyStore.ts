@@ -33,6 +33,7 @@ export interface FilesystemSigningKeyStoreOptions {
 }
 
 export class FilesystemSigningKeyStore implements ISigningKeyStore {
+  readonly backend = 'filesystem';
   private readonly rootDir: string;
   private readonly filePath: string;
   private readonly locks = new FileLockManager();

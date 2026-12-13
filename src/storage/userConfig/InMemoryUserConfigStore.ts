@@ -43,7 +43,7 @@ export class InMemoryUserConfigStore implements IUserConfigStore {
       sourcePriorityConfig: { ...config.sourcePriorityConfig },
       userIdentityConfig: { ...config.userIdentityConfig },
       configVersion: config.configVersion,
-      updatedAt: Date.now(),
+      updatedAt: Math.max(Date.now(), current + 1),
     });
   }
 }
