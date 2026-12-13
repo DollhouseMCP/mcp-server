@@ -78,6 +78,7 @@ if (isWebSilent) process.stderr.write = originalStderrWrite;
  * Environment variable schema with validation
  */
 export const tlsMinVersionSchema = z.enum(['TLSv1.2', 'TLSv1.3']);
+const optionalKeySetting = z.string().optional().transform(v => v || undefined);
 
 export const envSchema = z.object({
   // ============================================================================
@@ -314,13 +315,13 @@ export const envSchema = z.object({
   DOLLHOUSE_WEB_CONSOLE_PRODUCTION_DATABASE_USER: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
   /** Base64-encoded 32-byte key used to wrap DB-stored OAuth token DEKs. Required in database mode. */
-  DOLLHOUSE_MASTER_ENCRYPTION_KEY: z.string().optional().transform(v => v || undefined),
+  DOLLHOUSE_MASTER_ENCRYPTION_KEY: optionalKeySetting,
   DOLLHOUSE_MASTER_ENCRYPTION_KEY_VERSION: z.string().regex(/^[1-9]\d{0,9}$/).default('1')
     .transform(Number).refine(v => v <= 2147483647),
-  DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED: z.string().optional(),
-  DOLLHOUSE_DB_SECRET_KEK: z.string().optional(),
-  DOLLHOUSE_DB_SECRET_KEK_ID: z.string().optional(),
-  DOLLHOUSE_DB_SECRET_KEKS_RETIRED: z.string().optional(),
+  DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED: optionalKeySetting,
+  DOLLHOUSE_DB_SECRET_KEK: optionalKeySetting,
+  DOLLHOUSE_DB_SECRET_KEK_ID: optionalKeySetting,
+  DOLLHOUSE_DB_SECRET_KEKS_RETIRED: optionalKeySetting,
   /** v1 is restricted to the dual-reader deployment window. */
   DOLLHOUSE_DB_SECRET_WRITE_FORMAT: z.enum(['v1', 'v2']).default('v2'),
 

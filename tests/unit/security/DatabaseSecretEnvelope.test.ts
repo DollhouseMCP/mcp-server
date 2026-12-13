@@ -54,6 +54,19 @@ describe('DatabaseSecretEnvelope', () => {
     expect(() => alias.open(identity, bytes.toString('base64'))).toThrow();
   });
 
+  it('treats empty optional key settings as unset', () => {
+    const config = envSchema.parse({
+      DOLLHOUSE_DB_SECRET_KEK: '',
+      DOLLHOUSE_DB_SECRET_KEK_ID: '',
+      DOLLHOUSE_DB_SECRET_KEKS_RETIRED: '',
+      DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED: '',
+    });
+    expect(config.DOLLHOUSE_DB_SECRET_KEK).toBeUndefined();
+    expect(config.DOLLHOUSE_DB_SECRET_KEK_ID).toBeUndefined();
+    expect(config.DOLLHOUSE_DB_SECRET_KEKS_RETIRED).toBeUndefined();
+    expect(config.DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED).toBeUndefined();
+  });
+
   it('requires independent, canonical active and retired key material and unique IDs', () => {
     const first = active.key.toString('base64');
     const second = current.key.toString('base64');

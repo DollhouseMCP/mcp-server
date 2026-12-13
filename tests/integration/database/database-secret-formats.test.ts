@@ -43,7 +43,7 @@ async function coldCli(args: string[]) {
         DOLLHOUSE_DATABASE_SSL: 'disable', DOLLHOUSE_MASTER_ENCRYPTION_KEY: masterBytes,
       },
     });
-  expect(stderr.length).toBe(0);
+  expect(stderr).toHaveLength(0);
   expect(stdout.includes(masterBytes)).toBe(false);
   expect(stdout.includes(env.DOLLHOUSE_DB_SECRET_KEK!)).toBe(false);
   return JSON.parse(stdout);
@@ -89,6 +89,26 @@ describePg('PostgreSQL secret migration', () => {
     expect(raw.secret).toMatch(/^v2:/);
     expect(raw.secret.includes(audit.key.toString('base64'))).toBe(false);
   }, 90000);
+
+  it('migrates each signing key once across the 100-row page boundary', async () => {
+    const rows = Array.from({ length: 101 }, (_, i) => signing(String(i)));
+    await withSystemContext(getTestAdminDb(), tx => tx.insert(authSigningKeys).values(rows));
+    const applied = await migrateDatabaseSecrets(connections(), keys());
+    expect(applied.signing).toEqual({ v1: 101, v2: 0, updated: 101, verified: 0, conflicts: 0 });
+    const inventory = await migrateDatabaseSecrets(connections());
+    expect(inventory.signing).toMatchObject({ v1: 0, v2: 101 });
+  });
+
+  it('wipes the current master key copy after verifying a v2 token', async () => {
+    await new DatabaseTokenStore(getTestDb(), master).storeToken(await ensureTestUser(), 'current');
+    const copy = await master.getCurrentKey();
+    const result = await migrateDatabaseSecrets(connections(), {
+      envelope: keys().envelope,
+      master: { getCurrentKey: async () => copy, getKey: version => master.getKey(version) },
+    });
+    expect(result.tokens.verified).toBe(1);
+    expect(copy.key.every(byte => byte === 0)).toBe(true);
+  });
 
   it('resumes a partially committed page without rewriting completed rows', async () => {
     const db = getTestAdminDb();

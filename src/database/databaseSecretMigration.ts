@@ -94,6 +94,15 @@ async function migrateAudit(db: DatabaseInstance, item: Snapshot, keys: Keys): P
   });
 }
 
+async function currentMasterVersion(provider: MasterKeyProvider): Promise<number> {
+  const current = await provider.getCurrentKey();
+  try {
+    return current.version;
+  } finally {
+    current.key.fill(0);
+  }
+}
+
 async function migrateToken(db: DatabaseInstance, item: Snapshot, keys: Keys): Promise<Outcome> {
   const match = and(eq(userOauthTokens.userId, item.id), unchanged(item));
   return withUserContext(db, item.id, async tx => {
@@ -101,7 +110,7 @@ async function migrateToken(db: DatabaseInstance, item: Snapshot, keys: Keys): P
     if (!row) return 'conflicts';
     const bytes = await openToken(item.id, row, keys.master);
     try {
-      if (row.formatVersion === 2 && row.keyVersion === (await keys.master.getCurrentKey()).version) return 'verified';
+      if (row.formatVersion === 2 && row.keyVersion === await currentMasterVersion(keys.master)) return 'verified';
       const next = await sealToken(item.id, bytes, keys.master, 2);
       compare(bytes, await openToken(item.id, next, keys.master));
       const changed = await tx.update(userOauthTokens).set(next).where(match).returning({ id: userOauthTokens.userId });
@@ -113,29 +122,32 @@ async function migrateToken(db: DatabaseInstance, item: Snapshot, keys: Keys): P
 }
 
 async function pages<T extends { id: string }>(
-  read: (after?: string) => Promise<T[]>, consume: (item: T) => Promise<void>,
-) {
-  let after: string | undefined;
-  for (;;) {
-    const rows = await read(after);
-    for (const row of rows) await consume(row);
-    if (rows.length < PAGE_SIZE) return;
-    after = rows[rows.length - 1].id;
-  }
+  read: (after?: string) => Promise<T[]>, consume: (item: T) => Promise<void>, after?: string,
+): Promise<void> {
+  const rows = await read(after);
+  // Chain just one page. A failed row stops the scan before any later transaction starts.
+  let pending = Promise.resolve();
+  for (const row of rows) pending = pending.then(() => consume(row));
+  await pending;
+
+  const last = rows.at(-1);
+  if (last && rows.length === PAGE_SIZE) return pages(read, consume, last.id);
 }
 
 /** Absence of keys selects inventory only. Every committed row is independently resumable. */
 export async function migrateDatabaseSecrets({ system, app }: Connections, keys?: Keys) {
   const result = { signing: counts(), audit: counts(), tokens: counts() };
-  for (const table of [authSigningKeys, auditHmacKeys] as const) {
+  const migrateSystemTable = (table: typeof authSigningKeys | typeof auditHmacKeys) => {
     const signing = table === authSigningKeys;
     const migrate = signing ? migrateSigning : migrateAudit;
     const counters = signing ? result.signing : result.audit;
-    await pages<Snapshot>(after => withSystemContext(system, tx =>
+    return pages<Snapshot>(after => withSystemContext(system, tx =>
       tx.select({ id: table.kid, format: table.formatVersion, revision }).from(table)
         .where(after === undefined ? undefined : gt(table.kid, after)).orderBy(table.kid).limit(PAGE_SIZE)),
     item => visit(counters, item, keys, active => migrate(system, item, active)));
-  }
+  };
+  await migrateSystemTable(authSigningKeys);
+  await migrateSystemTable(auditHmacKeys);
 
   // Enumerate principals only. Even inventory of token rows runs under owner RLS.
   await pages(after => withSystemContext(system, tx =>
