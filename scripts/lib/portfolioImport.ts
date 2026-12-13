@@ -28,7 +28,7 @@ function isMemoryDirectory(name: string): boolean {
 async function listFiles(root: string, type: ElementType, subdir = ''): Promise<SourceFile[]> {
   const entries = await readdir(path.join(root, type, subdir), { withFileTypes: true });
   const names = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
-  const files = entries.filter(entry => entry.isFile() && /\.(?:md|ya?ml)$/i.test(entry.name))
+  const files: SourceFile[] = entries.filter(entry => entry.isFile() && /\.(?:md|ya?ml)$/i.test(entry.name))
     .map(entry => {
       const companion = nameFileFor(entry.name);
       const nameFile = names.has(companion) ? path.join(subdir, companion) : undefined;
