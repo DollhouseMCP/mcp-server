@@ -53,6 +53,7 @@ interface UserSettingsRow {
 }
 
 export class PostgresUserConfigStore implements IUserConfigStore {
+  readonly backend = 'postgres';
   private readonly db: DatabaseInstance;
 
   constructor(options: PostgresUserConfigStoreOptions) {

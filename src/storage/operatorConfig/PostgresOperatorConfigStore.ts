@@ -41,6 +41,7 @@ interface OperatorSettingsRow {
 }
 
 export class PostgresOperatorConfigStore implements IOperatorConfigStore {
+  readonly backend = 'postgres';
   private readonly db: DatabaseInstance;
 
   constructor(options: PostgresOperatorConfigStoreOptions) {

@@ -7,7 +7,7 @@
  * operator CLI `scripts/migrate-config-to-database.ts`.
  *
  * **Idempotence:** marker file `<configRoot>/.migrated-to-db` records
- * completion. The migration short-circuits when present.
+ * completion per component and backend, including earlier destinations.
  *
  * **Failure mode:** any error inside the migration throws — the caller
  * (Container.preparePortfolio in DB mode) halts startup with the error
@@ -35,10 +35,21 @@ const MARKER_FILENAME = '.migrated-to-db';
 const MARKER_VERSION = 1;
 const MAX_LEGACY_CONFIG_YAML_SIZE = 64 * 1024;
 
+// Durable stores identify their own backend, including when injected independently.
+type MigrationStore<T> = T & { readonly backend?: 'filesystem' | 'postgres' | 'memory' };
+
+interface MigrationMarker {
+  migratedAt: number;
+  version: number;
+  fromConfig?: boolean;
+  /** Absent on the original version 1 markers. */
+  destinations?: string[];
+}
+
 export interface MigrationOptions {
-  operatorStore: IOperatorConfigStore;
-  userStore: IUserConfigStore;
-  signingKeyStore: ISigningKeyStore;
+  operatorStore: MigrationStore<IOperatorConfigStore>;
+  userStore: MigrationStore<IUserConfigStore>;
+  signingKeyStore: MigrationStore<ISigningKeyStore>;
   /**
    * UUID of the user who owns the per-user config slice. In DB mode
    * this should be the bootstrapped OS-user (`BootstrappedUserId` from
@@ -87,8 +98,11 @@ interface MigrationPaths {
 
 interface PlannedMigration {
   plan: MigrationPlan;
-  operatorPayload: Omit<OperatorConfig, 'updatedAt'>;
-  userPayload: Omit<UserConfig, 'updatedAt'>;
+  destinations: Set<string>;
+  operatorPayload?: Omit<OperatorConfig, 'updatedAt'>;
+  userPayload?: Omit<UserConfig, 'updatedAt'>;
+  importJwks: boolean;
+  importCookie: boolean;
 }
 
 /**
@@ -96,7 +110,7 @@ interface PlannedMigration {
  * null when the marker is absent. Used by `runMigration()` to decide
  * idempotently whether to proceed, and by the `status` CLI subcommand.
  */
-export async function readMarker(configRoot?: string): Promise<{ migratedAt: number; version: number } | null> {
+export async function readMarker(configRoot?: string): Promise<MigrationMarker | null> {
   const root = configRoot ?? path.join(os.homedir(), '.dollhouse');
   try {
     const raw = await fs.readFile(path.join(root, MARKER_FILENAME), 'utf-8');
@@ -104,6 +118,10 @@ export async function readMarker(configRoot?: string): Promise<{ migratedAt: num
     if (typeof parsed === 'object' && parsed !== null
       && typeof parsed.migratedAt === 'number'
       && typeof parsed.version === 'number') {
+      if (parsed.destinations !== undefined && (!Array.isArray(parsed.destinations)
+        || !parsed.destinations.every((entry: unknown) => typeof entry === 'string'))) {
+        throw new TypeError('Invalid migration marker destinations');
+      }
       return parsed;
     }
     logger.warn('[configToDatabase] marker file has unexpected shape; treating as not-migrated', { raw });
@@ -115,59 +133,36 @@ export async function readMarker(configRoot?: string): Promise<{ migratedAt: num
 }
 
 /**
- * Run the migration. Idempotent — short-circuits if the marker file
- * already exists. Throws on any per-section failure so the caller can
- * halt cleanly; partial state never reaches consumers.
+ * Only record completion once every planned write succeeds. A failure
+ * propagates to the caller so startup can halt before consuming partial state.
  */
 export async function runConfigToDatabaseMigration(
   options: MigrationOptions,
 ): Promise<MigrationResult> {
   const paths = resolveMigrationPaths(options);
-
-  // 1. Idempotence check
-  const existingMarker = await readMarker(paths.configRoot);
-  if (existingMarker && !options.dryRun) {
-    return buildSkippedResult('skipped-already-migrated', paths, options.userId);
+  const marker = await readMarker(paths.configRoot);
+  const planned = await planMigration(paths, options, marker);
+  const { plan, importJwks, importCookie } = planned;
+  const configMigrated = Boolean(planned.operatorPayload || planned.userPayload);
+  const result = {
+    configMigrated,
+    jwksMigrated: importJwks,
+    cookieSecretMigrated: importCookie,
+    markerPath: paths.markerPath,
+  };
+  if (!configMigrated && !importJwks && !importCookie) {
+    const status = marker ? 'skipped-already-migrated' : 'skipped-no-legacy-state';
+    return { status, ...result, plan };
   }
+  if (options.dryRun) return { status: 'preview', ...result, plan };
 
-  const planned = await planMigration(paths, options.userId);
-  const { plan } = planned;
-  if (!hasLegacyState(plan)) return buildSkippedResult('skipped-no-legacy-state', paths, options.userId, plan);
-
-  if (options.dryRun) {
-    return buildResult({
-      status: 'preview',
-      configMigrated: plan.configYamlExists,
-      jwksMigrated: plan.jwksKeyExists,
-      cookieSecretMigrated: plan.cookieSecretExists,
-      markerPath: paths.markerPath,
-      plan,
-    });
-  }
-
-  // 4. Execute writes — config first (idempotent upsert), keys second.
   await migrateConfigYaml(options, planned);
-  await migrateJwksKeyfile(options.signingKeyStore, paths.jwksKeyPath, plan.jwksKeyExists);
-  await migrateCookieSecret(options.signingKeyStore, paths.cookieSecretPath, plan.cookieSecretExists);
+  await migrateJwksKeyfile(options.signingKeyStore, paths.jwksKeyPath, importJwks);
+  await migrateCookieSecret(options.signingKeyStore, paths.cookieSecretPath, importCookie);
+  await writeMigrationMarker(paths.markerPath, plan, planned.destinations);
 
-  // 7. Write marker
-  await writeMigrationMarker(paths.markerPath, plan);
-
-  logger.info('[configToDatabase] migration complete', {
-    markerPath: paths.markerPath,
-    configMigrated: plan.configYamlExists,
-    jwksMigrated: plan.jwksKeyExists,
-    cookieSecretMigrated: plan.cookieSecretExists,
-  });
-
-  return buildResult({
-    status: 'migrated',
-    configMigrated: plan.configYamlExists,
-    jwksMigrated: plan.jwksKeyExists,
-    cookieSecretMigrated: plan.cookieSecretExists,
-    markerPath: paths.markerPath,
-    plan,
-  });
+  logger.info('[configToDatabase] migration complete', result);
+  return { status: 'migrated', ...result, plan };
 }
 
 function resolveMigrationPaths(options: MigrationOptions): MigrationPaths {
@@ -182,48 +177,47 @@ function resolveMigrationPaths(options: MigrationOptions): MigrationPaths {
   };
 }
 
-function buildSkippedResult(
-  status: 'skipped-already-migrated' | 'skipped-no-legacy-state',
+async function planMigration(
   paths: MigrationPaths,
-  userId: string,
-  plan?: MigrationPlan,
-): MigrationResult {
-  return buildResult({
-    status,
-    configMigrated: false,
-    jwksMigrated: false,
-    cookieSecretMigrated: false,
-    markerPath: paths.markerPath,
-    plan: plan ?? emptyPlan(paths, userId),
-  });
-}
-
-function emptyPlan(paths: MigrationPaths, userId: string): MigrationPlan {
-  return {
-    configYamlPath: paths.configYamlPath,
-    configYamlExists: false,
-    jwksKeyPath: paths.jwksKeyPath,
-    jwksKeyExists: false,
-    cookieSecretPath: paths.cookieSecretPath,
-    cookieSecretExists: false,
-    operatorSectionsToWrite: [],
-    userSectionsToWrite: [],
-    userId,
-  };
-}
-
-async function planMigration(paths: MigrationPaths, userId: string): Promise<PlannedMigration> {
+  options: MigrationOptions,
+  marker: MigrationMarker | null,
+): Promise<PlannedMigration> {
+  const { operatorStore, userStore, signingKeyStore, userId } = options;
   const [configYamlExists, jwksKeyExists, cookieSecretExists] = await Promise.all([
     fileExists(paths.configYamlPath),
     fileExists(paths.jwksKeyPath),
     fileExists(paths.cookieSecretPath),
   ]);
-  const parsedConfig = configYamlExists ? await loadLegacyConfig(paths.configYamlPath) : {};
+  const destinations = new Set(marker?.destinations);
+
+  // An unscoped v1 marker could have been written by either backend. Protect
+  // populated destinations even after another backend extends that marker.
+  async function needsImport(target: string, exists: boolean, populated: () => Promise<boolean>) {
+    if (!exists || destinations.has(target)) return false;
+    destinations.add(target);
+    return !marker || !(await populated());
+  }
+
+  const keys = signingKeyStore.backend ?? 'memory';
+  const importOperator = await needsImport(`operatorConfig:${operatorStore.backend ?? 'memory'}`, configYamlExists,
+    async () => (await operatorStore.load()).updatedAt !== 0);
+  // The unscoped CLI and startup path always wrote both config stores together.
+  // A changed OS user must not inherit the original owner's legacy credentials.
+  const legacyPair = marker?.fromConfig && !marker.destinations && operatorStore.backend === userStore.backend;
+  const importUser = await needsImport(`userConfig:${userStore.backend ?? 'memory'}`, configYamlExists,
+    async () => (legacyPair && !importOperator) || (await userStore.load(userId)).updatedAt !== 0);
+  const importJwks = await needsImport(`jwks:${keys}`, jwksKeyExists,
+    async () => (await signingKeyStore.listByKind('jwks')).length > 0);
+  const importCookie = await needsImport(`cookieSecret:${keys}`, cookieSecretExists,
+    async () => (await signingKeyStore.listByKind('cookie')).length > 0);
+
+  const parsedConfig = importOperator || importUser ? await loadLegacyConfig(paths.configYamlPath) : {};
   const { operatorPayload, userPayload, operatorSections, userSections } = splitLegacyConfig(parsedConfig);
 
   return {
-    operatorPayload,
-    userPayload,
+    destinations, importJwks, importCookie,
+    operatorPayload: importOperator ? operatorPayload : undefined,
+    userPayload: importUser ? userPayload : undefined,
     plan: {
       configYamlPath: paths.configYamlPath,
       configYamlExists,
@@ -231,15 +225,11 @@ async function planMigration(paths: MigrationPaths, userId: string): Promise<Pla
       jwksKeyExists,
       cookieSecretPath: paths.cookieSecretPath,
       cookieSecretExists,
-      operatorSectionsToWrite: operatorSections,
-      userSectionsToWrite: userSections,
+      operatorSectionsToWrite: importOperator ? operatorSections : [],
+      userSectionsToWrite: importUser ? userSections : [],
       userId,
     },
   };
-}
-
-function hasLegacyState(plan: MigrationPlan): boolean {
-  return plan.configYamlExists || plan.jwksKeyExists || plan.cookieSecretExists;
 }
 
 export async function loadLegacyConfig(configYamlPath: string): Promise<Record<string, unknown>> {
@@ -256,10 +246,10 @@ export async function loadLegacyConfig(configYamlPath: string): Promise<Record<s
 }
 
 async function migrateConfigYaml(options: MigrationOptions, planned: PlannedMigration): Promise<void> {
-  if (!planned.plan.configYamlExists) return;
+  if (!planned.operatorPayload && !planned.userPayload) return;
 
-  await options.operatorStore.save(planned.operatorPayload);
-  await options.userStore.save(options.userId, planned.userPayload);
+  if (planned.operatorPayload) await options.operatorStore.save(planned.operatorPayload);
+  if (planned.userPayload) await options.userStore.save(options.userId, planned.userPayload);
   logger.info('[configToDatabase] migrated config.yml', {
     operatorSections: planned.plan.operatorSectionsToWrite.length,
     userSections: planned.plan.userSectionsToWrite.length,
@@ -321,10 +311,11 @@ async function migrateCookieSecret(
   logger.info('[configToDatabase] migrated cookie secret', { bytes: buf.length });
 }
 
-async function writeMigrationMarker(markerPath: string, plan: MigrationPlan): Promise<void> {
+async function writeMigrationMarker(markerPath: string, plan: MigrationPlan, destinations: Set<string>): Promise<void> {
   const marker = {
     migratedAt: Date.now(),
     version: MARKER_VERSION,
+    destinations: [...destinations],
     fromConfig: plan.configYamlExists,
     fromJwks: plan.jwksKeyExists,
     fromCookieSecret: plan.cookieSecretExists,
@@ -403,8 +394,4 @@ async function fileExists(p: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function buildResult(r: MigrationResult): MigrationResult {
-  return r;
 }
