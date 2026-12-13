@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  type AuthorityPolicySnapshot,
   getPermissionAuthorityStatePath,
   readPermissionAuthorityState,
   setPermissionAuthorityMode,
@@ -13,10 +14,21 @@ import {
 describe('permissionAuthority', () => {
   const settings = env as unknown as Record<string, unknown>;
   const previousServerName = settings.DOLLHOUSE_MCP_SERVER_NAME;
+  const forced = ['mcp__dollhousemcp__mcp_aql_execute*', 'mcp__DollhouseMCP__mcp_aql_execute*'];
+  const now = new Date('2026-04-17T14:00:00.000Z');
   let tempHome: string;
+  let settingsPath: string;
+
+  async function sync(policies: AuthorityPolicySnapshot = {}) {
+    await setPermissionAuthorityMode({ homeDir: tempHome, host: 'claude-code', mode: 'authoritative', now, policies });
+    return JSON.parse(await readFile(settingsPath, 'utf8'));
+  }
 
   beforeEach(async () => {
+    settings.DOLLHOUSE_MCP_SERVER_NAME = undefined;
     tempHome = await mkdtemp(join(tmpdir(), 'permission-authority-'));
+    settingsPath = join(tempHome, '.claude', 'settings.json');
+    await mkdir(join(tempHome, '.claude'));
   });
 
   afterEach(async () => {
@@ -31,64 +43,97 @@ describe('permissionAuthority', () => {
     expect(state.hosts).toEqual({});
   });
 
-  it('writes authoritative Claude Code permissions with managed metadata and strips conflicting ask entries', async () => {
-    const settingsPath = join(tempHome, '.claude', 'settings.json');
-    await mkdir(join(tempHome, '.claude'), { recursive: true });
-    await writeFile(settingsPath, JSON.stringify({
-      permissions: {
-        allow: ['Read'],
-        ask: ['Bash', 'Write'],
-        deny: ['Delete'],
-      },
-    }, null, 2) + '\n', 'utf-8');
-
-    const state = await setPermissionAuthorityMode({
-      homeDir: tempHome,
-      host: 'claude-code',
-      mode: 'authoritative',
-      reason: 'test sync',
-      now: new Date('2026-04-17T14:00:00.000Z'),
-      policies: {
-        combinedAllowPatterns: ['Bash:git status*'],
-        combinedConfirmPatterns: ['Write:README.md'],
-        combinedDenyPatterns: ['Bash:rm -rf*'],
-      },
+  it('keeps user asks and denies ahead of managed additions and records only new rules', async () => {
+    const baseline = { allow: ['Read'], ask: ['Bash', 'Write'], deny: ['Delete'] };
+    await writeFile(settingsPath, JSON.stringify({ permissions: baseline }));
+    const first = await sync({
+      combinedAllowPatterns: ['Read', 'Bash:git status*', 'Edit', 'Edit'],
+      combinedConfirmPatterns: ['Write', 'Write:README.md'],
+      combinedDenyPatterns: ['Delete', 'Bash:rm -rf*'],
     });
-
-    expect(state.hosts['claude-code']?.mode).toBe('authoritative');
-
-    const raw = await readFile(settingsPath, 'utf-8');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    expect(parsed.permissions).toEqual({
-      allow: ['Read', 'Bash:git status*'],
-      ask: ['Write', 'Write:README.md', 'mcp__dollhousemcp__mcp_aql_execute*', 'mcp__DollhouseMCP__mcp_aql_execute*'],
+    expect(first.permissions).toEqual({
+      allow: ['Read', 'Edit'],
+      ask: ['Bash', 'Write', 'Write:README.md', ...forced],
       deny: ['Delete', 'Bash:rm -rf*'],
     });
-    expect(parsed['_dollhousePermissionAuthority']).toMatchObject({
-      version: 1,
-      host: 'claude-code',
-      managedPermissions: {
-        allow: ['Bash:git status*'],
-        ask: ['Write:README.md', 'mcp__dollhousemcp__mcp_aql_execute*', 'mcp__DollhouseMCP__mcp_aql_execute*'],
-        deny: ['Bash:rm -rf*'],
-      },
+    expect(first._dollhousePermissionAuthority).toEqual({
+      version: 2, host: 'claude-code', syncedAt: now.toISOString(), baseline,
+      added: { allow: ['Edit'], ask: ['Write:README.md', ...forced], deny: ['Bash:rm -rf*'] },
+      hiddenAllows: [],
     });
+    const second = await sync();
+    expect(second.permissions).toEqual({ ...baseline, ask: [...baseline.ask, ...forced] });
+    expect(second._dollhousePermissionAuthority.baseline).toEqual(baseline);
   });
 
+  it('suppresses only managed allows covered by exact, tool or trailing wildcard restrictions', async () => {
+    const permissions = { allow: ['Bash:user'], ask: ['Bash', 'Read:private*'], deny: ['Delete', 'Edit*'] };
+    await writeFile(settingsPath, JSON.stringify({ permissions }));
+    const written = await sync({
+      combinedAllowPatterns: [
+        'Bash', 'Bash:git*', 'Bashful', 'Read:private.md', 'Read:public*', 'Delete', 'Edit:foo', 'Other*',
+      ],
+    });
+    expect(written.permissions).toEqual({
+      allow: ['Bash:user', 'Bashful', 'Read:public*', 'Other*'],
+      ask: [...permissions.ask, ...forced], deny: permissions.deny,
+    });
+    expect(written._dollhousePermissionAuthority.hiddenAllows).toEqual([]);
+  });
 
-  it('emits forced ask patterns for default, legacy and configured server names as written', async () => {
+  it('ranks deny above ask above allow, including default, legacy and configured execute aliases', async () => {
     settings.DOLLHOUSE_MCP_SERVER_NAME = 'PersonalTools';
-    const names = ['dollhousemcp', 'DollhouseMCP', 'PersonalTools'];
-    const patterns = names.map(name => `mcp__${name}__mcp_aql_execute*`);
-    await setPermissionAuthorityMode({ homeDir: tempHome, host: 'claude-code', mode: 'authoritative',
-      policies: { combinedAllowPatterns: patterns } });
-    const written = JSON.parse(await readFile(join(tempHome, '.claude', 'settings.json'), 'utf8'));
-    expect(written.permissions.ask).toEqual(patterns);
-    expect(written.permissions.allow).toEqual([]);
+    const configured = 'mcp__PersonalTools__mcp_aql_execute*';
+    const written = await sync({
+      combinedAllowPatterns: ['Triple', 'Double', ...forced, configured],
+      combinedConfirmPatterns: ['Triple', 'Double', 'Double', forced[0]],
+      combinedDenyPatterns: ['Triple', configured, 'Triple'],
+    });
+    expect(written.permissions).toEqual({
+      allow: [], ask: ['Double', ...forced], deny: ['Triple', configured],
+    });
+    expect(written._dollhousePermissionAuthority.added).toEqual(written.permissions);
   });
+
+  it('asks for all server aliases even when the snapshot allows them', async () => {
+    settings.DOLLHOUSE_MCP_SERVER_NAME = 'PersonalTools';
+    const aliases = [...forced, 'mcp__PersonalTools__mcp_aql_execute*'];
+    const written = await sync({ combinedAllowPatterns: aliases });
+    expect(written.permissions).toEqual({ allow: [], ask: aliases, deny: [] });
+  });
+
+  it('restores only exact hidden allows at their original positions when managed restrictions retire', async () => {
+    const allow = ['First', 'Read', 'Bash:git', 'Last'];
+    await writeFile(settingsPath, JSON.stringify({ permissions: { allow } }));
+    const policies = { combinedConfirmPatterns: ['First', 'Bash'], combinedDenyPatterns: ['Read'] };
+    const first = await sync(policies);
+    expect(first.permissions.allow).toEqual(['Bash:git', 'Last']);
+    expect(first._dollhousePermissionAuthority.hiddenAllows).toEqual(['First', 'Read']);
+    expect(await sync(policies)).toEqual(first);
+    const retired = await sync();
+    expect(retired.permissions.allow).toEqual(allow);
+    expect(retired._dollhousePermissionAuthority.hiddenAllows).toEqual([]);
+  });
+
+  it.each([
+    'null', '[]', '{"permissions":null}', '{"permissions":{"deny":"Delete"}}',
+    '{"permissions":{"ask":["Bash",42]}}', '{"permissions":{"allow":["  "]}}',
+    '{"_dollhousePermissionAuthority":null}',
+  ])('rejects invalid initial settings without creating state or backup for %s', async raw => {
+    await writeFile(settingsPath, raw);
+    await expect(sync()).rejects.toThrow();
+    expect(await readFile(settingsPath, 'utf8')).toBe(raw);
+    await expect(readFile(getPermissionAuthorityStatePath(tempHome))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(join(tempHome, '.dollhouse', 'run', 'permission-authority-backups')))
+      .rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('rejects an invalid policy snapshot before entering authoritative mode', async () => {
+    await expect(sync({ combinedDenyPatterns: [''] })).rejects.toThrow('Invalid permission rule list');
+    await expect(readFile(settingsPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('restores the original Claude Code settings when leaving authoritative mode', async () => {
-    const settingsPath = join(tempHome, '.claude', 'settings.json');
-    await mkdir(join(tempHome, '.claude'), { recursive: true });
     const original = JSON.stringify({
       permissions: {
         ask: ['Bash'],

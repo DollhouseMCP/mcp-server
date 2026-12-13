@@ -1,8 +1,9 @@
 import { getDollhouseMcpServerNames } from '../config/mcpServerNames.js';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { logger } from './logger.js';
@@ -48,16 +49,25 @@ export interface AuthorityPolicySnapshot {
   combinedDenyPatterns?: string[];
 }
 
-interface PermissionAuthorityMetadata {
-  version: 1;
-  host: PermissionAuthorityHost;
-  managedPermissions: {
-    allow: string[];
-    ask: string[];
-    deny: string[];
-  };
-  syncedAt: string;
-}
+const marker = '_dollhousePermissionAuthority';
+const decisions = ['allow', 'ask', 'deny'] as const;
+type Rules = Record<typeof decisions[number], string[]>;
+type Settings = Record<string, unknown>;
+
+// User lists can contain duplicates. Ownership records are always ordered sets.
+const patterns = z.array(z.string().refine(value => value.trim().length > 0));
+const distinctPatterns = patterns.refine(list => new Set(list).size === list.length);
+const recordedRules = z.strictObject({ allow: distinctPatterns, ask: distinctPatterns, deny: distinctPatterns });
+const metadataFields = { host: z.literal('claude-code'), syncedAt: z.iso.datetime() };
+const authorityMetadata = z.discriminatedUnion('version', [
+  z.strictObject({ ...metadataFields, version: z.literal(1), managedPermissions: recordedRules }),
+  z.strictObject({
+    ...metadataFields, version: z.literal(2),
+    baseline: recordedRules, added: recordedRules, hiddenAllows: distinctPatterns,
+  }),
+]);
+type AuthorityMetadata = z.infer<typeof authorityMetadata>;
+type AuthorityV2 = Extract<AuthorityMetadata, { version: 2 }>;
 
 interface PermissionAuthorityBackup {
   version: 1;
@@ -94,7 +104,7 @@ export function getDefaultPermissionAuthorityState(now = new Date()): Permission
 export async function readPermissionAuthorityState(homeDir = homedir()): Promise<PermissionAuthorityState> {
   const statePath = getPermissionAuthorityStatePath(homeDir);
   try {
-    const raw = await readFile(statePath, 'utf-8');
+    const raw = await fs.readFile(statePath, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<PermissionAuthorityState>;
     return {
       version: 1,
@@ -115,7 +125,7 @@ export async function writePermissionAuthorityState(
   homeDir = homedir(),
 ): Promise<void> {
   const statePath = getPermissionAuthorityStatePath(homeDir);
-  await mkdir(dirname(statePath), { recursive: true });
+  await fs.mkdir(dirname(statePath), { recursive: true });
   await writeTextFileAtomically(statePath, JSON.stringify(state, null, 2) + '\n');
 }
 
@@ -136,45 +146,32 @@ export async function setPermissionAuthorityMode(input: SetPermissionAuthorityMo
   const previousHostState = state.hosts[normalizedHost];
   const previousMode = previousHostState?.mode ?? state.defaultMode;
   try {
-    if (normalizedMode === 'authoritative') {
-      if (normalizedHost !== 'claude-code') {
-        throw new Error(`Authoritative mode is not implemented yet for ${normalizedHost}.`);
-      }
-      if (!input.policies) {
-        throw new Error('Authoritative mode requires a policy snapshot.');
-      }
-
-      const syncResult = await syncClaudeCodeAuthoritativeMode({
-        homeDir,
-        host: normalizedHost,
-        previousBackupPath: previousHostState?.backupPath,
-        policies: input.policies,
-        now,
-      });
-
-      state.hosts[normalizedHost] = {
-        mode: 'authoritative',
-        reason: normalizedReason,
-        updatedAt: now.toISOString(),
-        backupPath: syncResult.backupPath,
-        lastSyncedAt: syncResult.syncedAt,
-        scope: 'user',
-      };
-    } else {
-      if (previousMode === 'authoritative' && previousHostState?.backupPath) {
-        await restoreAuthorityBackup(previousHostState.backupPath, getHostSettingsPath(normalizedHost, homeDir));
-      }
-
-      state.hosts[normalizedHost] = {
-        mode: normalizedMode,
-        reason: normalizedReason,
-        updatedAt: now.toISOString(),
-        scope: 'user',
-      };
+    if (normalizedMode === 'authoritative' && !input.policies) {
+      throw new Error('Authoritative mode requires a policy snapshot.');
     }
 
+    if (normalizedHost !== 'claude-code' && normalizedMode === 'authoritative') {
+      throw new Error(`Authoritative mode is not implemented yet for ${normalizedHost}.`);
+    }
+
+    let update: AuthorityUpdate = {};
+    if (normalizedHost === 'claude-code') {
+      update = await prepareClaudeSettings({
+        homeDir, now, previousHostState,
+        active: previousMode === 'authoritative',
+        policies: normalizedMode === 'authoritative' ? input.policies : undefined,
+      });
+    }
+
+    state.hosts[normalizedHost] = {
+      mode: normalizedMode,
+      reason: normalizedReason,
+      updatedAt: now.toISOString(),
+      scope: 'user',
+      ...update.sync,
+    };
     state.updatedAt = now.toISOString();
-    await writePermissionAuthorityState(state, homeDir);
+    await persistAuthorityUpdate(state, homeDir, update.change);
 
     SecurityMonitor.logSecurityEvent({
       type: 'CONFIG_UPDATED',
@@ -280,150 +277,274 @@ function isMissingFileError(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && 'code' in error && (error as { code?: string }).code === 'ENOENT');
 }
 
-function getHostSettingsPath(host: PermissionAuthorityHost, homeDir: string): string {
-  if (host === 'claude-code') {
-    return getClaudeHookSettingsPath(homeDir);
-  }
-
-  throw new Error(`No host settings path registered for ${host}.`);
-}
-
-async function syncClaudeCodeAuthoritativeMode(input: {
-  homeDir: string;
-  host: PermissionAuthorityHost;
-  previousBackupPath?: string;
-  policies: AuthorityPolicySnapshot;
-  now: Date;
-}): Promise<{ backupPath: string; syncedAt: string }> {
-  const settingsPath = getHostSettingsPath(input.host, input.homeDir);
-  await mkdir(dirname(settingsPath), { recursive: true });
-
+async function readSettingsFile(path: string): Promise<string | null> {
   try {
-    const currentRaw = existsSync(settingsPath) ? await readFile(settingsPath, 'utf-8') : null;
-    const backupPath = input.previousBackupPath
-      ?? await createAuthorityBackup(input.homeDir, input.host, currentRaw, input.now);
-
-    const parsed = currentRaw && currentRaw.trim().length > 0
-      ? JSON.parse(currentRaw) as Record<string, unknown>
-      : {};
-
-    const syncedAt = input.now.toISOString();
-    const synced = buildClaudeAuthoritySettings(parsed, input.policies, syncedAt);
-    await writeTextFileAtomically(settingsPath, JSON.stringify(synced, null, 2) + '\n');
-
-    return { backupPath, syncedAt };
+    return await fs.readFile(path, 'utf-8');
   } catch (error) {
-    throw withAuthorityContext(error, `Failed to sync authoritative Claude Code settings at ${settingsPath}`);
+    if (isMissingFileError(error)) {
+      return null;
+    }
+    throw error;
   }
 }
 
-function buildClaudeAuthoritySettings(
-  parsed: Record<string, unknown>,
-  policies: AuthorityPolicySnapshot,
-  syncedAt: string,
-): Record<string, unknown> {
-  const priorMetadata = getAuthorityMetadata(parsed);
-  const priorManaged = priorMetadata?.managedPermissions ?? { allow: [], ask: [], deny: [] };
-  const permissions = getPermissionsRoot(parsed);
-
-  const requiredAskPatterns = getDollhouseMcpServerNames().map(name => `mcp__${name}__mcp_aql_execute*`);
-  const managedAllow = uniquePatterns(
-    (policies.combinedAllowPatterns ?? []).filter((pattern) => !requiredAskPatterns.includes(pattern)),
-  );
-  const managedAsk = uniquePatterns([
-    ...(policies.combinedConfirmPatterns ?? []),
-    ...requiredAskPatterns,
-  ]);
-  const managedDeny = uniquePatterns(policies.combinedDenyPatterns ?? []);
-
-  const userAllow = removeManagedEntries(permissions.allow, priorManaged.allow);
-  const userAsk = removeManagedEntries(permissions.ask, priorManaged.ask)
-    .filter((entry) => !shouldStripClaudeAskEntry(entry, managedAllow));
-  const userDeny = removeManagedEntries(permissions.deny, priorManaged.deny);
-
-  parsed.permissions = {
-    allow: uniquePatterns([...userAllow, ...managedAllow]),
-    ask: uniquePatterns([...userAsk, ...managedAsk]),
-    deny: uniquePatterns([...userDeny, ...managedDeny]),
-  };
-  parsed['_dollhousePermissionAuthority'] = {
-    version: 1,
-    host: 'claude-code',
-    managedPermissions: {
-      allow: managedAllow,
-      ask: managedAsk,
-      deny: managedDeny,
-    },
-    syncedAt,
-  } satisfies PermissionAuthorityMetadata;
-
-  return parsed;
+function requireObject(value: unknown): Settings {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid Claude Code settings object.');
+  }
+  return value as Settings;
 }
 
-function getAuthorityMetadata(parsed: Record<string, unknown>): PermissionAuthorityMetadata | null {
-  const metadata = parsed['_dollhousePermissionAuthority'];
-  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+function readPatterns(value: unknown): string[] {
+  if (value === undefined) {
+    return [];
+  }
+  const result = patterns.safeParse(value);
+  if (!result.success) {
+    throw new Error('Invalid permission rule list.');
+  }
+  return [...new Set(result.data)];
+}
+
+function parseSettings(raw: string | null) {
+  // V1 backed up blank files verbatim and treated them as empty settings.
+  const settings = raw?.trim() ? requireObject(JSON.parse(raw)) : {};
+  const permissions = settings.permissions === undefined ? {} : requireObject(settings.permissions);
+  const rules = {
+    allow: readPatterns(permissions.allow),
+    ask: readPatterns(permissions.ask),
+    deny: readPatterns(permissions.deny),
+  };
+  return { settings, permissions, rules };
+}
+
+type ParsedSettings = ReturnType<typeof parseSettings>;
+
+function getAuthorityMetadata(settings: Settings): AuthorityMetadata | null {
+  if (!(marker in settings)) {
     return null;
   }
-  const raw = metadata as Partial<PermissionAuthorityMetadata>;
-  if (raw.version !== 1 || raw.host !== 'claude-code') {
-    return null;
+  const result = authorityMetadata.safeParse(settings[marker]);
+  if (!result.success) {
+    throw new Error('Invalid permission authority metadata.');
   }
+  return result.data;
+}
+
+function difference(entries: string[], excluded: string[]): string[] {
+  const skip = new Set(excluded);
+  return entries.filter(entry => !skip.has(entry));
+}
+
+function conflictsWithRestriction(allow: string, restriction: string): boolean {
+  if (restriction.endsWith('*')) {
+    return allow.startsWith(restriction.slice(0, -1));
+  }
+  return allow === restriction || (!restriction.includes(':') && allow.startsWith(`${restriction}:`));
+}
+
+function managedRules(policies: AuthorityPolicySnapshot): Rules {
+  const deny = readPatterns(policies.combinedDenyPatterns);
+  const required = getDollhouseMcpServerNames().map(name => `mcp__${name}__mcp_aql_execute*`);
+  const candidates = [...readPatterns(policies.combinedConfirmPatterns), ...required];
+  const ask = difference([...new Set(candidates)], deny);
+  const allow = difference(readPatterns(policies.combinedAllowPatterns), [...deny, ...ask]);
+  return { allow, ask, deny };
+}
+
+function composeRules(user: Rules, managed: Rules) {
+  const stronger = new Set([...managed.deny, ...managed.ask]);
+  const restrictions = [...user.deny, ...user.ask, ...stronger];
+  const added = {
+    allow: difference(managed.allow, user.allow)
+      .filter(allow => !restrictions.some(rule => conflictsWithRestriction(allow, rule))),
+    ask: difference(managed.ask, user.ask),
+    deny: difference(managed.deny, user.deny),
+  };
+  const hiddenAllows = user.allow.filter(entry => stronger.has(entry));
+  const written = {
+    allow: [...user.allow.filter(entry => !stronger.has(entry)), ...added.allow],
+    ask: [...user.ask, ...added.ask],
+    deny: [...user.deny, ...added.deny],
+  };
+  return { written, added, hiddenAllows };
+}
+
+// These invariants describe the previous export. The live lists may have
+// changed independently, so never require them to match that export.
+function validateOwnership({ baseline, added, hiddenAllows }: AuthorityV2, original: Rules): void {
+  const owned = [...added.allow, ...added.ask, ...added.deny];
+  const restrictions = [...baseline.ask, ...baseline.deny, ...added.ask, ...added.deny];
+  const overlap = decisions.some(key => added[key].some(rule => baseline[key].includes(rule)));
+  const missingOriginal = difference(original.ask, baseline.ask).length > 0
+    || difference(original.deny, baseline.deny).length > 0;
+  const invalidHidden = hiddenAllows.some(rule => !baseline.allow.includes(rule) || !restrictions.includes(rule))
+    || [...added.ask, ...added.deny].some(rule => baseline.allow.includes(rule) && !hiddenAllows.includes(rule));
+  const conflictingAllow = added.allow.some(allow => restrictions.some(rule => conflictsWithRestriction(allow, rule)));
+  if (new Set(owned).size !== owned.length || overlap || missingOriginal || invalidHidden || conflictingAllow) {
+    throw new Error('Contradictory permission authority ownership.');
+  }
+}
+
+// Restore missing entries in their former positions without sorting manual
+// edits. Only hidden allows qualify for restoration, never deleted allows.
+function restoreMissing(current: string[], prior: string[], required = prior): string[] {
+  const present = new Set(current);
+  const wanted = new Set(required);
+  const result = [...current];
+  const ordered = prior.filter(rule => present.has(rule) || wanted.has(rule));
+  for (const [index, rule] of ordered.entries()) {
+    if (!present.has(rule)) {
+      result.splice(index, 0, rule);
+    }
+  }
+  return result;
+}
+
+function recoverUserRules(current: Rules, prior: AuthorityMetadata, original: Rules): Rules {
+  const baseline = prior.version === 1 ? original : prior.baseline;
+  const managed = prior.version === 1 ? prior.managedPermissions : prior.added;
+  const hidden = prior.version === 1 ? [] : prior.hiddenAllows;
+  const retained = (key: keyof Rules) => difference(current[key], difference(managed[key], baseline[key]));
   return {
-    version: 1,
-    host: 'claude-code',
-    syncedAt: typeof raw.syncedAt === 'string' ? raw.syncedAt : new Date().toISOString(),
-    managedPermissions: {
-      allow: Array.isArray(raw.managedPermissions?.allow) ? raw.managedPermissions.allow.filter(isString) : [],
-      ask: Array.isArray(raw.managedPermissions?.ask) ? raw.managedPermissions.ask.filter(isString) : [],
-      deny: Array.isArray(raw.managedPermissions?.deny) ? raw.managedPermissions.deny.filter(isString) : [],
-    },
+    allow: restoreMissing(retained('allow'), baseline.allow, hidden),
+    ask: restoreMissing(retained('ask'), original.ask),
+    deny: restoreMissing(retained('deny'), original.deny),
   };
 }
 
-function getPermissionsRoot(parsed: Record<string, unknown>): { allow: string[]; ask: string[]; deny: string[] } {
-  const permissionsValue = parsed.permissions;
-  if (!permissionsValue || typeof permissionsValue !== 'object' || Array.isArray(permissionsValue)) {
-    return { allow: [], ask: [], deny: [] };
+const backupSchema = z.discriminatedUnion('existed', [
+  z.strictObject({ version: z.literal(1), existed: z.literal(false) }),
+  z.strictObject({ version: z.literal(1), existed: z.literal(true), raw: z.string() }),
+]);
+
+async function readAuthorityBackup(backupPath: string) {
+  const raw = await fs.readFile(backupPath, 'utf-8');
+  const result = backupSchema.safeParse(JSON.parse(raw));
+  if (!result.success) {
+    throw new Error('Invalid permission authority backup.');
+  }
+  const backup = result.data;
+  const original = parseSettings(backup.existed ? backup.raw : null);
+  if (marker in original.settings) {
+    throw new Error('Permission authority backup contains managed settings.');
+  }
+  return { backup, original };
+}
+
+function userSettings(parsed: ParsedSettings, original = parsed): Settings {
+  const settings = { ...parsed.settings };
+  delete settings[marker];
+  const permissions: Settings = { ...parsed.permissions, ...parsed.rules };
+  for (const key of decisions) {
+    if (!parsed.rules[key].length && !(key in original.permissions)) {
+      delete permissions[key];
+    }
+  }
+  if (Object.keys(permissions).length || 'permissions' in original.settings) {
+    settings.permissions = permissions;
+  } else {
+    delete settings.permissions;
+  }
+  return settings;
+}
+
+interface AuthorityUpdate {
+  sync?: Pick<PermissionAuthorityHostState, 'backupPath' | 'lastSyncedAt'>;
+  change?: { path: string; before: string | null; after: string | null };
+}
+
+async function replaceSettings(path: string, raw: string | null): Promise<void> {
+  if (raw === null) {
+    await fs.rm(path, { force: true });
+    return;
+  }
+  await fs.mkdir(dirname(path), { recursive: true });
+  await writeTextFileAtomically(path, raw);
+}
+
+async function persistAuthorityUpdate(
+  state: PermissionAuthorityState,
+  homeDir: string,
+  change: AuthorityUpdate['change'],
+): Promise<void> {
+  if (change) {
+    await replaceSettings(change.path, change.after);
+  }
+  try {
+    await writePermissionAuthorityState(state, homeDir);
+  } catch (error) {
+    // Keep the old state retryable without overwriting an intervening edit.
+    if (change) {
+      const current = await readSettingsFile(change.path);
+      if (current === change.after) {
+        await replaceSettings(change.path, change.before);
+      }
+    }
+    throw error;
+  }
+}
+
+async function recoverSession(current: ParsedSettings, prior: AuthorityMetadata, backupPath: string) {
+  const { backup, original } = await readAuthorityBackup(backupPath);
+  if (prior.version === 2) {
+    validateOwnership(prior, original.rules);
+  }
+  // V1 replaced the whole permissions object, dropping unrelated keys.
+  const permissions = prior.version === 1
+    ? { ...original.permissions, ...current.permissions }
+    : current.permissions;
+  const rules = recoverUserRules(current.rules, prior, original.rules);
+  return { backup, original, user: { settings: current.settings, permissions, rules } };
+}
+
+function settingsOnExit(session: Awaited<ReturnType<typeof recoverSession>>): string | null {
+  const user = userSettings(session.user, session.original);
+  if (isDeepStrictEqual(user, userSettings(session.original))) {
+    return session.backup.existed ? session.backup.raw : null;
+  }
+  return JSON.stringify(user, null, 2) + '\n';
+}
+
+async function prepareClaudeSettings(input: {
+  homeDir: string;
+  now: Date;
+  previousHostState?: PermissionAuthorityHostState;
+  active: boolean;
+  policies?: AuthorityPolicySnapshot;
+}): Promise<AuthorityUpdate> {
+  const path = getClaudeHookSettingsPath(input.homeDir);
+  const raw = await readSettingsFile(path);
+  const current = parseSettings(raw);
+  const prior = getAuthorityMetadata(current.settings);
+  const previous = input.previousHostState;
+  if (input.active !== Boolean(prior) || input.active !== (previous?.backupPath !== undefined)) {
+    throw new Error('Inconsistent permission authority state, metadata or backup path.');
+  }
+  if (previous?.lastSyncedAt && previous.lastSyncedAt !== prior?.syncedAt) {
+    throw new Error('Stale permission authority metadata.');
   }
 
-  const permissions = permissionsValue as Record<string, unknown>;
-  return {
-    allow: Array.isArray(permissions.allow) ? permissions.allow.filter(isString) : [],
-    ask: Array.isArray(permissions.ask) ? permissions.ask.filter(isString) : [],
-    deny: Array.isArray(permissions.deny) ? permissions.deny.filter(isString) : [],
+  const session = prior && previous?.backupPath !== undefined
+    ? await recoverSession(current, prior, previous.backupPath)
+    : null;
+  if (!input.policies) {
+    return session ? { change: { path, before: raw, after: settingsOnExit(session) } } : {};
+  }
+
+  const user = session?.user ?? current;
+  const syncedAt = input.now.toISOString();
+  const { written, added, hiddenAllows } = composeRules(user.rules, managedRules(input.policies));
+  const metadata: AuthorityV2 = {
+    version: 2, host: 'claude-code', syncedAt, baseline: user.rules, added, hiddenAllows,
   };
-}
-
-function isString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function uniquePatterns(patterns: string[]): string[] {
-  return Array.from(new Set(patterns));
-}
-
-function removeManagedEntries(entries: string[], managedEntries: string[]): string[] {
-  const managed = new Set(managedEntries);
-  return entries.filter((entry) => !managed.has(entry));
-}
-
-
-function shouldStripClaudeAskEntry(entry: string, allowPatterns: string[]): boolean {
-  if (allowPatterns.includes(entry)) {
-    return true;
-  }
-
-  const normalizedEntry = entry.endsWith('*') ? entry.slice(0, -1) : entry;
-  if (!normalizedEntry.includes(':') && allowPatterns.some((pattern) => pattern.startsWith(`${normalizedEntry}:`))) {
-    return true;
-  }
-
-  if (!entry.endsWith('*')) {
-    return false;
-  }
-
-  return allowPatterns.some((pattern) => pattern.startsWith(normalizedEntry));
+  const backupPath = previous?.backupPath ?? await createAuthorityBackup(input.homeDir, 'claude-code', raw, input.now);
+  const after = JSON.stringify({
+    ...user.settings,
+    permissions: { ...user.permissions, ...written },
+    [marker]: metadata,
+  }, null, 2) + '\n';
+  return { sync: { backupPath, lastSyncedAt: syncedAt }, change: { path, before: raw, after } };
 }
 
 async function createAuthorityBackup(
@@ -433,7 +554,7 @@ async function createAuthorityBackup(
   now: Date,
 ): Promise<string> {
   const backupDir = getPermissionAuthorityBackupDir(homeDir);
-  await mkdir(backupDir, { recursive: true });
+  await fs.mkdir(backupDir, { recursive: true });
 
   const filename = `${host}-${now.toISOString().replaceAll(':', '-')}.json`;
   const backupPath = join(backupDir, filename);
@@ -445,27 +566,15 @@ async function createAuthorityBackup(
   return backupPath;
 }
 
-async function restoreAuthorityBackup(backupPath: string, targetPath: string): Promise<void> {
-  try {
-    const raw = await readFile(backupPath, 'utf-8');
-    const backup = JSON.parse(raw) as PermissionAuthorityBackup;
-
-    if (backup.existed) {
-      await mkdir(dirname(targetPath), { recursive: true });
-      await writeTextFileAtomically(targetPath, backup.raw ?? '');
-      return;
-    }
-
-    await rm(targetPath, { force: true });
-  } catch (error) {
-    throw withAuthorityContext(error, `Failed to restore authority backup ${backupPath} to ${targetPath}`);
-  }
-}
-
 async function writeTextFileAtomically(filePath: string, contents: string): Promise<void> {
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tempPath, contents, 'utf-8');
-  await rename(tempPath, filePath);
+  await fs.writeFile(tempPath, contents, 'utf-8');
+  try {
+    await fs.rename(tempPath, filePath);
+  } catch (error) {
+    await fs.rm(tempPath, { force: true });
+    throw error;
+  }
 }
 
 function withAuthorityContext(error: unknown, context: string): Error {
