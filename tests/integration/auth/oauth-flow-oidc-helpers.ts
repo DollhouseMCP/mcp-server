@@ -5,31 +5,13 @@ import { once } from 'node:events';
 import type { Server } from 'node:http';
 import express from 'express';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { GithubSocialMethod } from '../../../src/auth/embedded-as/methods/GithubSocialMethod.js';
 import { sha256, type OidcSocialProvider } from '../../../src/auth/embedded-as/methods/oidcSocialClient.js';
-import { OidcSocialMethod } from '../../../src/auth/embedded-as/methods/OidcSocialMethod.js';
-import { InMemoryAuthStorageLayer } from '../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
-import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
-import { PostgresRateLimitStore } from '../../../src/auth/embedded-as/storage/PostgresRateLimitStore.js';
-import { PostgresAuthStorageLayer } from '../../../src/auth/embedded-as/storage/PostgresAuthStorageLayer.js';
 import { authAccounts, users } from '../../../src/database/schema/index.js';
-import {
-  AeadSecretEncryptionService, assembleSecuredConsoleRouter, ConsoleModuleRegistry, createConsoleBffAuthModule,
-  EmbeddedAsConsoleOAuthClient, HmacConsoleOpaqueValueService, InMemoryAdminAuditWriter,
-  InMemoryConsoleAccountAdminStore, InMemoryConsoleIdentityResolver, InMemoryConsoleSessionStore,
-  InMemoryIdempotencyStore, InMemoryLoginTransactionStore, InMemoryRuntimeSessionControlStore,
-} from '../../../src/web-console/index.js';
-import { PostgresConsoleIdentityResolver } from '../../../src/web-console/identity/PostgresConsoleIdentityResolver.js';
-import { ConsoleAccountAllowlistSignInAuthority } from '../../../src/web-console/services/account-allowlist/ConsoleAccountAllowlistSignInAuthority.js';
-import { PostgresConsoleAccountAllowlistStore } from '../../../src/web-console/stores/PostgresConsoleAccountAllowlistStore.js';
-import {
-  createSelfSignupRouter, PostgresTosConsentStore, resolveSelfSignupConfiguration, SelfSignupAccountProvisioner,
-  SIGNUP_INTENT_COOKIE_NAME, SignupRateLimiter,
-} from '../../../src/web-console/signup/index.js';
 import { closeTestDb, getTestAdminDb, isDatabaseAvailable } from '../database/test-db-helpers.js';
-import { approveClientConsentPage, CookieJar, getFreePort, pkceS256, startASHarness, type ASHarness } from './oauth-flow-helpers.js';
+import { CookieJar, pkceS256, type ASHarness } from './oauth-flow-helpers.js';
+import { finishSocialConsent, startSocialConsole } from './social-console-helpers.js';
 
-export function useOidcConsole(provider: OidcSocialProvider, tid?: string) {
+export function useOidcConsole(provider: Exclude<OidcSocialProvider, { id: 'apple' }>, tid?: string) {
   const { id } = provider;
   const clientId = `${id}-web-app`;
   const clientSecret = randomBytes(32).toString('base64url');
@@ -106,66 +88,13 @@ export function useOidcConsole(provider: OidcSocialProvider, tid?: string) {
     providerEmail = email;
     exchanges = 0;
     keyRequests = 0;
-    const db = database ? getTestAdminDb() : undefined;
-    const port = await getFreePort();
-    const origin = `http://127.0.0.1:${port}`;
-    const storage = db ? new PostgresAuthStorageLayer({ db }) : new InMemoryAuthStorageLayer();
-    const rateLimitStore = db ? new PostgresRateLimitStore(db) : new InMemoryRateLimitStore();
-    const oidc = new OidcSocialMethod({
+    const result = await startSocialConsole({
       ...(provider.id === 'google' ? { ...provider, issuers: [upstream] } : provider),
       authorizationEndpoint: upstream + '/authorize',
       tokenEndpoint: upstream + '/token', jwksUri: upstream + '/keys',
-    }, {
-      storage, clientId, clientSecret, rateLimitStore, baseUrl: origin, allowlistRequired: true, selfSignupEnabled: true,
-      signInAllowlistAuthority: db ? new ConsoleAccountAllowlistSignInAuthority(new PostgresConsoleAccountAllowlistStore(db)) : undefined,
-    });
-    const github = new GithubSocialMethod({
-      storage, clientId, clientSecret, callbackUrl: origin + '/auth/social/github/callback',
-      fetchImpl: async () => { throw new Error('Unexpected GitHub request'); },
-    });
-
-    const sessionStore = new InMemoryConsoleSessionStore();
-    const identityResolver = db ? new PostgresConsoleIdentityResolver(db) : new InMemoryConsoleIdentityResolver([
-      { userId: randomUUID(), sub, authzVersion: 1, disabledAt: null },
-    ]);
-    const opaqueValues = new HmacConsoleOpaqueValueService(randomBytes(32));
-    const consented: string[] = [];
-    const registry = new ConsoleModuleRegistry();
-    registry.register(createConsoleBffAuthModule({
-      oauthClient: new EmbeddedAsConsoleOAuthClient({ publicBaseUrl: origin }),
-      loginTransactions: new InMemoryLoginTransactionStore(), sessionStore, identityResolver,
-      accountAdminStore: new InMemoryConsoleAccountAdminStore(), opaqueValues, publicBaseUrl: origin,
-      secretEncryption: new AeadSecretEncryptionService({ keyId: `${id}-login-test`, key: randomBytes(32) }),
-      selfSignupCompletion: new SelfSignupAccountProvisioner({
-        authStorage: storage,
-        tosConsentStore: db ? new PostgresTosConsentStore(db) : {
-          recordTosAcceptance: async userId => { consented.push(userId); },
-        },
-      }),
-    }));
-    const configuration = resolveSelfSignupConfiguration({
-      NODE_ENV: 'test', DOLLHOUSE_SELF_SIGNUP_ENABLED: true, DOLLHOUSE_PUBLIC_BASE_URL: origin,
-      DOLLHOUSE_AUTH_METHODS: ['github', id],
-      // Only the isolated rate-limit tests need a single attempt. Database
-      // signups from both providers share the same loopback IP budget.
-      DOLLHOUSE_SELF_SIGNUP_RATE_LIMIT_MAX_PER_IP: database ? undefined : 1,
-    })!;
-    harness = await startASHarness({
-      methods: [github, oidc], storage, port, publicBaseUrl: origin, selfSignupEnabled: true, rateLimitStore,
-      configureApp: app => {
-        app.use('/signup', createSelfSignupRouter({
-          configuration, authStorage: storage, rateLimiter: new SignupRateLimiter({ store: rateLimitStore, ...configuration.rateLimit }),
-          turnstileVerifier: { verify: async ({ token }) => token === 'bot-check'
-            ? { ok: true, hostname: '127.0.0.1', action: 'signup' }
-            : { ok: false, reason: 'missing_or_invalid_token' } },
-        }));
-        app.use(assembleSecuredConsoleRouter(registry, {
-          sessionStore, identityResolver, opaqueValues, consoleOrigin: origin, adminAuditWriter: new InMemoryAdminAuditWriter(),
-          idempotencyStore: new InMemoryIdempotencyStore(), runtimeStore: new InMemoryRuntimeSessionControlStore(), idleTimeoutMs: 3600000,
-        }));
-      },
-    });
-    return { storage, consented };
+    }, { clientId, clientSecret }, sub, database);
+    harness = result.harness;
+    return result;
   }
 
   function browser() {
@@ -224,17 +153,7 @@ export function useOidcConsole(provider: OidcSocialProvider, tid?: string) {
       expect(html).not.toContain('<script>alert(1)</script>');
       expect(html).toContain('&lt;script&gt;');
       expect((await visit(callback)).status).toBe(400);
-      const approved = await approveClientConsentPage({ baseUrl: origin, response: consent, jar });
-      jar.ingest(approved.headers);
-      const resume = await visit(approved.headers.get('location')!);
-      const bff = await visit(resume.headers.get('location')!);
-      expect(bff.headers.get('location')).toContain(signupFlow ? 'welcome=1' : '/console');
-      expect(jar.header()).not.toContain(SIGNUP_INTENT_COOKIE_NAME);
-      const me = await visit('/api/v1/auth/me');
-      expect(me.status).toBe(200);
-      const profile = await me.json() as { user_id: string; auth_sub: string };
-      expect(profile.auth_sub).toBe(sub);
-      return profile.user_id;
+      return finishSocialConsent(origin, consent, jar, visit, signupFlow, sub);
     }
     return { signup, authorize, visit, finish, jar };
   }
