@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { env, envSchema } from '../../../src/config/env.js';
+import { logger } from '../../../src/utils/logger.js';
 import { TlsConfig } from '../../../src/server/TlsConfig.js';
 
 describe('TlsConfig', () => {
@@ -16,13 +18,38 @@ describe('TlsConfig', () => {
   });
 
   afterEach(async () => {
+    jest.restoreAllMocks();
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => {});
   });
 
   it('reports disabled when no paths are configured', () => {
-    const config = new TlsConfig({ certPath: undefined, keyPath: undefined });
+    const config = new TlsConfig({ certPath: '', keyPath: '', minVersion: 'TLSv1.3' });
     expect(config.isEnabled()).toBe(false);
     expect(config.toServerOptions()).toBeNull();
+  });
+
+  it('defaults only when the environment variable is absent', () => {
+    const schema = envSchema.shape.DOLLHOUSE_TLS_MIN_VERSION;
+    expect(schema.parse(undefined)).toBe('TLSv1.2');
+    expect(schema.parse('TLSv1.3')).toBe('TLSv1.3');
+  });
+
+  it.each(['', 'tlsv1.3', 'TLSv1.1', 'TLSv1.2\n', ' TLSv1.3', null])('rejects invalid minimum %p', value => {
+    expect(envSchema.shape.DOLLHOUSE_TLS_MIN_VERSION.safeParse(value).success).toBe(false);
+    expect(() => new TlsConfig({ minVersion: value as 'TLSv1.3' })).toThrow();
+  });
+
+  it.each([undefined, 'TLSv1.2'] as const)('selects and reports the effective minimum with override %p', async minVersion => {
+    jest.replaceProperty(env, 'DOLLHOUSE_TLS_MIN_VERSION', 'TLSv1.3');
+    const info = jest.spyOn(logger, 'info').mockImplementation(() => {});
+    await fs.writeFile(certPath, 'cert-content');
+    await fs.writeFile(keyPath, 'key-content');
+    const config = new TlsConfig({ certPath, keyPath, minVersion });
+    const expected = minVersion ?? 'TLSv1.3';
+    expect(config.toServerOptions()?.minVersion).toBe(expected);
+    expect(info).toHaveBeenCalledWith('[TlsConfig] TLS enabled', { certPath, keyPath, minVersion: expected });
+    expect(config.toServerOptions()).toBe(config.toServerOptions());
+    expect(info).toHaveBeenCalledTimes(1);
   });
 
   it('returns server options when both paths point to readable PEM files', async () => {

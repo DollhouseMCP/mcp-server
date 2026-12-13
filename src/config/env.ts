@@ -76,6 +76,8 @@ if (isWebSilent) process.stderr.write = originalStderrWrite;
 /**
  * Environment variable schema with validation
  */
+export const tlsMinVersionSchema = z.enum(['TLSv1.2', 'TLSv1.3']);
+
 export const envSchema = z.object({
   // ============================================================================
   // Environment
@@ -170,6 +172,8 @@ export const envSchema = z.object({
   /** Path to TLS private key (PEM). Required alongside DOLLHOUSE_TLS_CERT_PATH for HTTPS. */
   DOLLHOUSE_TLS_KEY_PATH: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Protocol floor for native HTTPS. Only a complete certificate/key pair enables TLS. */
+  DOLLHOUSE_TLS_MIN_VERSION: tlsMinVersionSchema.default('TLSv1.2'),
   /** CI-only escape hatch: allow non-loopback bind without TLS. Never set in production. */
   DOLLHOUSE_UNSAFE_NO_TLS: envBool(false),
   /**

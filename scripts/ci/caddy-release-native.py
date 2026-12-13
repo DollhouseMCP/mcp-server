@@ -51,7 +51,7 @@ def main():
     root, state = Path(volume_root), Path(state_root)
     validate_system()
     renderer = {'PROXY_MODE': 'caddy-http', 'HOSTNAME': 'fixture.local', 'HTTP_BIND_PORT': '80',
-                'MCP_PORT': '8081', 'CADDY_TRUSTED_PROXIES': trusted, 'CADDY_ACCESS_LOG': 'true'}
+                'MCP_PORT': '8081', 'TLS_MIN_VERSION': 'TLSv1.2', 'CADDY_TRUSTED_PROXIES': trusted, 'CADDY_ACCESS_LOG': 'true'}
     normal, verification = render_profiles(renderer, token)
     if action == 'begin':
         hashes = snapshot_files(state, token, normal, verification)

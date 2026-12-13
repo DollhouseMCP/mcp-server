@@ -194,6 +194,7 @@ POST_MIGRATION_GRANTS_FILE="${DEPLOY_DIR}/post-migration-grants.sql"
 POST_MIGRATION_GRANTS_SCRIPT_FILE="${DEPLOY_DIR}/apply-post-migration-grants.sh"
 LOGGING_ANCHOR_LINE='    logging: *dollhouse-logging'
 
+unset DOLLHOUSE_TLS_MIN_VERSION
 log "rendering default alpha configuration"
 render_with_dcr "${DEPLOY_DIR}" ""
 
@@ -203,6 +204,49 @@ render_with_dcr "${DEPLOY_DIR}" ""
 [[ -f "${INIT_DB_FILE}" ]] || fail "missing ${INIT_DB_FILE}"
 [[ -f "${POST_MIGRATION_GRANTS_FILE}" ]] || fail "missing ${POST_MIGRATION_GRANTS_FILE}"
 [[ -f "${POST_MIGRATION_GRANTS_SCRIPT_FILE}" ]] || fail "missing ${POST_MIGRATION_GRANTS_SCRIPT_FILE}"
+
+log "checking TLS floor persistence and exact default Caddyfile bytes"
+assert_line "${ENV_FILE}" 'DOLLHOUSE_TLS_MIN_VERSION=TLSv1.2'
+assert_not_contains "${CADDY_FILE}" 'tls {'
+# Pinned from the pre-floor cloud renderer for mcp.example.com and port 3000.
+default_hash="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${CADDY_FILE}")"
+[[ "${default_hash}" == faa29afcaed8fca9bcbd5c4a1c37e4e85bd93753ae1230c462f42a8b3842ed71 ]] || fail "default Caddyfile changed"
+cp "${CADDY_FILE}" "${TMP_ROOT}/default.Caddyfile"
+DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3 render_with_dcr "${DEPLOY_DIR}" ""
+assert_line "${ENV_FILE}" 'DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3'
+assert_line "${CADDY_FILE}" $'\t\tprotocols tls1.3'
+cp "${CADDY_FILE}" "${TMP_ROOT}/strict.Caddyfile"
+render_with_dcr "${DEPLOY_DIR}" ""
+cmp "${CADDY_FILE}" "${TMP_ROOT}/strict.Caddyfile" || fail "strict floor was not persisted"
+assert_occurrences "${CADDY_FILE}" 'tls {' 1
+assert_occurrences "${CADDY_FILE}" 'protocols tls1.3' 1
+assert_occurrences "${ENV_FILE}" 'DOLLHOUSE_TLS_MIN_VERSION=' 1
+DOLLHOUSE_TLS_MIN_VERSION=TLSv1.2 render_with_dcr "${DEPLOY_DIR}" ""
+cmp "${CADDY_FILE}" "${TMP_ROOT}/default.Caddyfile" || fail "explicit downgrade changed default bytes"
+assert_line "${ENV_FILE}" 'DOLLHOUSE_TLS_MIN_VERSION=TLSv1.2'
+
+for invalid in '' tlsv1.3 TLSv1.1 'TLSv1.3 ' $'TLSv1.3\n' $'TLSv1.2\nrespond 200'; do
+  if DOLLHOUSE_TLS_MIN_VERSION="${invalid}" render_with_dcr "${DEPLOY_DIR}" "" > "${TMP_ROOT}/invalid-tls" 2>&1; then
+    fail "invalid TLS minimum accepted"
+  fi
+  assert_contains "${TMP_ROOT}/invalid-tls" 'DOLLHOUSE_TLS_MIN_VERSION must be'
+done
+set_env_value DOLLHOUSE_TLS_MIN_VERSION '' "${ENV_FILE}"
+if render_with_dcr "${DEPLOY_DIR}" "" > "${TMP_ROOT}/invalid-tls" 2>&1; then
+  fail "blank persisted TLS minimum accepted"
+fi
+assert_contains "${TMP_ROOT}/invalid-tls" 'DOLLHOUSE_TLS_MIN_VERSION must be'
+set_env_value DOLLHOUSE_TLS_MIN_VERSION TLSv1.2 "${ENV_FILE}"
+chmod 0600 "${ENV_FILE}"
+for duplicate in TLS_MIN_VERSION=TLSv1.3 DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3; do
+  cp "${ENV_FILE}" "${TMP_ROOT}/before-duplicate"
+  printf '%s\n' "${duplicate}" >> "${ENV_FILE}"
+  if render_with_dcr "${DEPLOY_DIR}" "" > "${TMP_ROOT}/invalid-tls" 2>&1; then
+    fail "duplicate or internal TLS minimum accepted"
+  fi
+  assert_contains "${TMP_ROOT}/invalid-tls" 'forbidden'
+  mv "${TMP_ROOT}/before-duplicate" "${ENV_FILE}"
+done
 
 assert_line "${COMPOSE_FILE}" 'name: deploy'
 assert_line "${COMPOSE_FILE}" '    container_name: deploy-postgres'
@@ -606,12 +650,18 @@ LAN_CADDY_FILE="${LAN_DEPLOY_DIR}/Caddyfile"
 LAN_PUBLIC_BASE_URL_LINE='DOLLHOUSE_PUBLIC_BASE_URL: http://lanbox.local:3000'
 LAN_LOOPBACK_PORT_MAPPING='      - "127.0.0.1:3000:3000"'
 LAN_CADDY_SITE='http://lanbox.local:3000 {'
+if DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3 DOLLHOUSE_HOSTED_MODE=lan DOLLHOUSE_HOSTED_HOSTNAME=lanbox.local \
+    DOLLHOUSE_HOSTED_DEPLOY_DIR="${LAN_DEPLOY_DIR}" bash "${HOSTED_DEPLOY}" --dry-run render > "${TMP_ROOT}/strict-http" 2>&1; then
+  fail "TLSv1.3 accepted on caddy-http"
+fi
+assert_contains "${TMP_ROOT}/strict-http" 'TLSv1.3 requires caddy-tls'
 DOLLHOUSE_HOSTED_DEPLOY_DIR="${LAN_DEPLOY_DIR}" \
 DOLLHOUSE_HOSTED_MODE=lan \
 DOLLHOUSE_HOSTED_HOSTNAME=lanbox.local \
 DOLLHOUSE_AUTH_GITHUB_CLIENT_ID=dummy-client \
 DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET=dummy-secret \
   bash "${HOSTED_DEPLOY}" render
+assert_not_contains "${LAN_CADDY_FILE}" 'tls {'
 assert_contains "${LAN_COMPOSE_FILE}" "${LAN_PUBLIC_BASE_URL_LINE}"
 assert_contains "${LAN_COMPOSE_FILE}" 'DOLLHOUSE_UNSAFE_NO_TLS: "true"'
 assert_contains "${LAN_COMPOSE_FILE}" 'DOLLHOUSE_AUTH_PROVIDER: embedded'

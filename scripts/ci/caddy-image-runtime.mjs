@@ -8,6 +8,7 @@ import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { waitForReady, hardenedRuntimeConfig } from './export-tested-caddy-image.mjs';
+import { qualifyTlsFloor } from './caddy-tls-floor.mjs';
 import { writeNativeCaddyfile } from './caddy-native-render.mjs';
 import { clientExecFailure, collectOwnedDiagnostics, parseClientOutput } from './caddy-stream-guard.mjs';
 import { clientSource } from './caddy-stream-client.mjs';
@@ -49,8 +50,15 @@ const observations = [];
 const configSources = [];
 let primaryError;
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const renderer = path.join(root, 'scripts/hosted-deploy/render.sh');
-const rendererSha = createHash('sha256').update(fs.readFileSync(renderer)).digest('hex');
+const hashSource = source => createHash('sha256').update(fs.readFileSync(path.join(root, source))).digest('hex');
+const rendererSha = hashSource('scripts/hosted-deploy/render.sh');
+const inspectorBytes = fs.readFileSync(inspectorFile);
+const tlsInputs = {
+  inspectorSha256: createHash('sha256').update(inspectorBytes).digest('hex'),
+  inspectorSourceSha256: hashSource('docker/caddy/inspect-runtime.go'),
+  nativeRendererSha256: hashSource('scripts/ci/caddy-native-render.mjs'),
+  floorCheckSha256: hashSource('scripts/ci/caddy-tls-floor.mjs'),
+};
 const harnessSha = createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex');
 const guardSha = createHash('sha256').update(fs.readFileSync(new URL('./caddy-stream-guard.mjs', import.meta.url))).digest('hex');
 const clientSha = createHash('sha256').update(fs.readFileSync(new URL('./caddy-stream-client.mjs', import.meta.url))).digest('hex');
@@ -95,9 +103,9 @@ async function assertRefused(id, expected, allowLaunchFailure = false) {
   return {phase:'service-refused',exitCode:stopped.state.ExitCode,running:false,oomKilled:false,diagnostic};
 }
 
-function render(mode, trusted) {
+function render(mode, trusted, minVersion = 'TLSv1.2') {
   const file = path.join(work, 'Caddyfile');
-  writeNativeCaddyfile(work, file, mode, trusted);
+  writeNativeCaddyfile(work, file, mode, trusted, minVersion);
   let text = fs.readFileSync(file, 'utf8');
   const adjustments = [];
   if (mode === 'caddy-tls') {
@@ -110,7 +118,7 @@ function render(mode, trusted) {
   // Public test config, materialized freshly inside a private 0700 directory;
   // copied into the nonroot candidate as readable configuration, never secrets.
   fs.writeFileSync(file, text, { mode: 0o644 });
-  configSources.push({ rendererSha256: rendererSha, mode, adjustments,
+  configSources.push({ rendererSha256: rendererSha, mode, minVersion, adjustments,
     configSha256: createHash('sha256').update(text).digest('hex') });
   return file;
 }
@@ -150,7 +158,7 @@ try {
     '--security-opt', 'no-new-privileges', '--user', '0:0', '--volume', `${diagnosticVolume}:/qualification`,
     '--entrypoint', 'node', fixtureImage, '-e',
     'const fs=require("node:fs");fs.writeFileSync("/qualification/inspect-runtime",fs.readFileSync(0),{flag:"wx",mode:0o755});']);
-  engine(['start', '--attach', '--interactive', diagnosticWriter], { input:fs.readFileSync(inspectorFile) });
+  engine(['start', '--attach', '--interactive', diagnosticWriter], { input:inspectorBytes });
   assert.equal(inspect(diagnosticWriter).State.ExitCode, 0);
   const upstream = container(['--name', `${prefix}-upstream`, '--network', network,
     '--network-alias', 'dollhousemcp', '--read-only', '--cap-drop', 'ALL',
@@ -187,8 +195,8 @@ try {
   const boundedCapabilities = value => Array.isArray(value) && value.length <= 32 &&
     value.every(cap => typeof cap === 'string' && /^[A-Z0-9_]{1,48}$/.test(cap)) ? value : null;
   servingCapabilities = {capAdd:boundedCapabilities(proxyHost.CapAdd), capDrop:boundedCapabilities(proxyHost.CapDrop)};
-  const installConfig = (mode, trusted) => {
-    const text = fs.readFileSync(render(mode, trusted), 'utf8');
+  const installConfig = (mode, trusted, minVersion) => {
+    const text = fs.readFileSync(render(mode, trusted, minVersion), 'utf8');
     // Model the deployment's read-only Caddyfile mount. Only a separate
     // bounded fixture publisher writes this newly owned public-data volume;
     // the Caddy rootfs and its view of /etc/caddy stay read-only throughout.
@@ -301,7 +309,6 @@ else {
     const restored = runControl('finish');
     assert.equal(request({path:'/ready'}).status, 200);
     observations.push('real private admin load/readback, restart-persistent fence, acceptance behind a header-dropping hop, marker and framing denials, then normal-profile restoration');
-    const hashSource = source => createHash('sha256').update(fs.readFileSync(path.join(root, source))).digest('hex');
     // The adapt control must work on both Caddy generations a deployment
     // meets. The legacy fixture is the stock image with its stock profile and
     // a public proxy-only Caddyfile; it is not a live legacy profile or receipt.
@@ -365,8 +372,11 @@ else {
   assert.ok(logs.some(entry => entry.request.uri.includes('/redaction')), 'redaction request missing from access logs');
   assert.ok(!JSON.stringify(logs).includes(marker), 'sensitive fixture value reached access logs');
   observations.push('current-renderer access-log query/header redaction');
-  installConfig('caddy-tls', `${addresses[0]}/32`);
-  engine(['exec', proxy, 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile']);
+  const reloadTls = minVersion => {
+    installConfig('caddy-tls', `${addresses[0]}/32`, minVersion);
+    engine(['exec', proxy, 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile']);
+  };
+  reloadTls('TLSv1.2');
   const caFile = path.join(work, 'qualification-ca.crt');
   engine(['cp', `${proxy}:/data/caddy/pki/authorities/local/root.crt`, caFile]);
   const caBytes = fs.readFileSync(caFile);
@@ -381,6 +391,14 @@ else {
   assert.equal(h2.status, 200);
   assert.equal(JSON.parse(h2.body).headers['x-forwarded-proto'], 'https');
   observations.push('local-CA renderer TLS and HTTP/2 on privileged ports');
+  const probe = mode => engine(['exec', proxy, '/qualification/inspect-runtime', mode],
+    { timeout: 15_000, maxBuffer: 1024 });
+  observations.push(qualifyTlsFloor('TLSv1.2', probe));
+  reloadTls('TLSv1.3');
+  observations.push(qualifyTlsFloor('TLSv1.3', probe));
+  reloadTls('TLSv1.2');
+  observations.push(qualifyTlsFloor('TLSv1.2', probe));
+  assert.equal((await waitForReady(request, { h2: true, path: '/tls-restored' })).status, 200);
   const oldData=volume('legacy-data');
   const seed=container(['--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges',
     '--user','0:0','--volume',`${oldData}:/legacy`,'--entrypoint','node',fixtureImage,'-e',
@@ -501,7 +519,7 @@ else {
     observations.push('owned rootful fixture copy preserves PKI and UID 1001 access; nonempty reuse refused');
   }
   console.log(JSON.stringify({ imageId:imageInfo.Id, architecture:imageInfo.Architecture,
-    nativeDaemonArchitecture:native, rendererSha256:rendererSha, harnessSha256:harnessSha, guardSha256:guardSha, clientSha256:clientSha, upstreamSha256:upstreamSha, upstreamSourceSha256:upstreamSourceSha, configSources, observations,
+    nativeDaemonArchitecture:native, rendererSha256:rendererSha, harnessSha256:harnessSha, guardSha256:guardSha, clientSha256:clientSha, upstreamSha256:upstreamSha, upstreamSourceSha256:upstreamSourceSha, tlsInputs, configSources, observations,
     quietStreams:quietStreams.map(({body,...metrics})=>metrics), streamOutcomes, processProfile, negativeWithoutCapability, legacyVolumeRefusal, normalStop, nativeCopy, servingCapabilities,
     productionActions:false }, null, 2));
 } catch (error) {
@@ -512,7 +530,7 @@ else {
     containerDiagnostics = collectOwnedDiagnostics(ids, ownedContainers, args => spawnSync(
       engineExecutable, [...engineArgs, ...args], { encoding:'utf8', timeout:3000, maxBuffer:65536 }));
   } catch { containerDiagnostics = { error:'unavailable' }; }
-  console.error(JSON.stringify({ containerDiagnostics, qualificationFailure:true, rendererSha256:rendererSha, harnessSha256:harnessSha, guardSha256:guardSha, clientSha256:clientSha, upstreamSha256:upstreamSha, upstreamSourceSha256:upstreamSourceSha, configSources, observations, streamOutcomes, processProfile, negativeWithoutCapability, legacyVolumeRefusal, normalStop, servingCapabilities }));
+  console.error(JSON.stringify({ containerDiagnostics, qualificationFailure:true, rendererSha256:rendererSha, harnessSha256:harnessSha, guardSha256:guardSha, clientSha256:clientSha, upstreamSha256:upstreamSha, upstreamSourceSha256:upstreamSourceSha, tlsInputs, configSources, observations, streamOutcomes, processProfile, negativeWithoutCapability, legacyVolumeRefusal, normalStop, servingCapabilities }));
 } finally {
   // Every identity here was created by this invocation; no broad pruning.
   const errors = primaryError ? [primaryError] : [];

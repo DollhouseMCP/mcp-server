@@ -63,6 +63,12 @@ adopt_deployment_config_from_env_file() {
   persisted_instance="$(deployment_env_file_value DOLLHOUSE_HOSTED_INSTANCE_NAME)"
   persisted_proxy_mode="$(deployment_env_file_value DOLLHOUSE_HOSTED_PROXY_MODE)"
 
+  # Preserve the floor across mode changes. An explicitly empty value is invalid.
+  if [[ -z "${TLS_MIN_VERSION_SET}" && -f "${ENV_FILE}" ]] && grep -q '^DOLLHOUSE_TLS_MIN_VERSION=' "${ENV_FILE}"; then
+    TLS_MIN_VERSION="$(deployment_env_file_value DOLLHOUSE_TLS_MIN_VERSION)"
+    TLS_MIN_VERSION_SET=x
+  fi
+
   if [[ "${DEPLOY_MODE_SET}" != "true" ]]; then
     [[ -z "${persisted_mode}" ]] || DEPLOY_MODE="${persisted_mode}"
   elif [[ -z "${persisted_mode}" || "${persisted_mode}" != "${DEPLOY_MODE}" ]]; then
@@ -454,6 +460,9 @@ resolve_mode_defaults() {
     PROXY_MODE="$(mode_default_proxy_mode)"
   fi
   validate_proxy_mode
+  if [[ -z "${TLS_MIN_VERSION_SET}" ]]; then
+    TLS_MIN_VERSION=TLSv1.2
+  fi
 
   if [[ -z "${BIND_ADDRESS}" ]]; then
     BIND_ADDRESS="$(mode_default_bind_address)"
