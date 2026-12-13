@@ -145,6 +145,13 @@ export interface IdentityLinkInput {
   readonly linkedAt: Date;
 }
 
+export type LinkFailure = 'principal_missing' | 'identity_missing' | 'already_linked'
+  | 'linked_elsewhere' | 'policy_denied' | 'link_conflict';
+
+export type IdentityLinkOutcome =
+  | { readonly kind: 'linked'; readonly sub: string; readonly linkedUserId: string }
+  | { readonly kind: LinkFailure };
+
 export interface IdentityUnlinkInput {
   readonly userId: string;
   readonly sub: string;
@@ -214,8 +221,8 @@ export interface IConsoleAccountAdminStore {
   listUnlinkedIdentities(query?: UnlinkedIdentityQuery): Promise<UnlinkedIdentityPage>;
   /** A single login by its `sub`, with its current link state. Null if unknown. */
   findIdentityBySub(sub: string): Promise<LinkedIdentity | null>;
-  /** Attach an unlinked login to this user. Returns null when the login is gone. */
-  linkIdentity(input: IdentityLinkInput): Promise<IdentityMutationResult | null>;
+  /** Attach a login without exposing another owner's identifier on failure. */
+  linkIdentity(input: IdentityLinkInput): Promise<IdentityLinkOutcome>;
   /** Detach a login from this user. Returns null when the login is gone. */
   unlinkIdentity(input: IdentityUnlinkInput): Promise<IdentityMutationResult | null>;
 }
@@ -309,6 +316,19 @@ export function validateIdentitySub(sub: string, name = 'sub'): void {
 export function validateIdentityLinkInput(input: IdentityLinkInput): void {
   assertUuid(input.userId, 'userId');
   validateIdentitySub(input.sub);
+}
+
+export function ownedIdentityLinkInput(input: IdentityLinkInput): IdentityLinkInput {
+  const owned = structuredClone(input);
+  validateIdentityLinkInput(owned);
+  return { ...owned, userId: owned.userId.toLowerCase() };
+}
+
+/** Undefined means no login row. Only a null owner permits a new link. */
+export function identityLinkBlocker(owner: string | null | undefined, userId: string): LinkFailure | null {
+  if (owner === undefined) return 'identity_missing';
+  if (owner === null) return null;
+  return owner.toLowerCase() === userId ? 'already_linked' : 'linked_elsewhere';
 }
 
 export function validateIdentityUnlinkInput(input: IdentityUnlinkInput): void {

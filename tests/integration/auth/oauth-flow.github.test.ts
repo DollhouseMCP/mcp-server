@@ -13,7 +13,7 @@
  *     must-fix #21)
  */
 
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { decodeJwt } from 'jose';
 import { GithubSocialMethod } from '../../../src/auth/embedded-as/methods/GithubSocialMethod.js';
 import { InMemoryAuthStorageLayer } from '../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
@@ -240,6 +240,10 @@ describe('GithubSocialMethod — OAuth E2E', () => {
       });
     }
 
+    const sub = 'github_4242';
+    const grants = await storage.findGrantsByAccountId(sub);
+    expect(grants.length).toBeGreaterThan(0);
+    await storage.genericSet('Grant', 'unrelated', { accountId: 'github_123' });
     // Second sign-in: same userId, different primary email. processCallback
     // should detect the change, emit the audit event, and call
     // genericRevokeByGrantId for every active grant on this sub.
@@ -261,15 +265,36 @@ describe('GithubSocialMethod — OAuth E2E', () => {
     const events = await storage.listIdentityEvents({
       type: 'auth.social.identity_changed',
     });
-    expect(events.length).toBeGreaterThan(0);
-    const last = events.at(-1);
-    expect(last).toBeDefined();
-    expect(last?.details).toMatchObject({
-      previousEmail: 'octo@example.com',
-      newEmail: 'newaddress@example.com',
-    });
-    expect(typeof (last?.details as { grantsRevoked?: number }).grantsRevoked).toBe('number');
+    expect(events).toMatchObject([{
+      sub, provider: 'github', externalSub: '4242', details: {
+        previousEmail: 'octo@example.com', newEmail: profile.primaryEmail, grantsRevoked: grants.length,
+      },
+    }]);
+    for (const grant of grants) expect(await storage.genericGet('Grant', grant)).toBeNull();
+    expect(await storage.genericGet('Grant', 'unrelated')).not.toBeNull();
+    expect((await storage.getAccount(sub))?.email).toBe(profile.primaryEmail);
+    expect((await method.processCallback({ code: 'same-email', state: 'i' })).kind).toBe('ok');
+    expect(await storage.listIdentityEvents({ type: 'auth.social.identity_changed' })).toEqual(events);
   }, 30_000);
+
+  it.each(['deny', 'reject'])('does not report a changed identity on provisioning %s', async failure => {
+    const sub = 'github_4242';
+    const email = profile.primaryEmail;
+    expect((await method.processCallback({ code: 'first', state: 'i' })).kind).toBe('ok');
+    await storage.genericSet('Grant', 'prior', { accountId: sub });
+    profile.primaryEmail = 'changed@example.test';
+    if (failure === 'deny') {
+      await storage.allowlistAdd({ kind: 'email', value: email });
+      expect((await method.processCallback({ code: 'second', state: 'i' })).kind).toBe('denied');
+      expect(await storage.genericGet('Grant', 'prior')).not.toBeNull();
+    } else {
+      jest.spyOn(storage, 'upsertAccount').mockRejectedValueOnce(new Error('write rejected'));
+      await expect(method.processCallback({ code: 'second', state: 'i' })).rejects.toThrow('write rejected');
+      expect(await storage.genericGet('Grant', 'prior')).toBeNull();
+    }
+    expect((await storage.getAccount(sub))?.email).toBe(email);
+    expect(await storage.listIdentityEvents({ type: 'auth.social.identity_changed' })).toEqual([]);
+  });
 
   it('callback rejects when state does not match an active interaction', async () => {
     // Hit the callback directly with a bogus state. The processCallback path

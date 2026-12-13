@@ -13,7 +13,10 @@
  * identity values for operator diagnostics.
  */
 
-import { describe, it, expect, beforeEach, jest } from '@jest/globals';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it, expect, beforeEach, jest } from '@jest/globals';
 import {
   checkAllowlistGate,
   provisionAccountThroughAllowlistGate,
@@ -21,7 +24,9 @@ import {
   withSignInAllowlistAuthority,
   type SignInAllowlistAuthority,
 } from '../../../../src/auth/embedded-as/allowlistGate.js';
+import { FilesystemAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/FilesystemAuthStorageLayer.js';
 import { InMemoryAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
+import { logger } from '../../../../src/utils/logger.js';
 
 const ALICE_EMAIL = 'alice@example.com';
 
@@ -283,6 +288,8 @@ describe('checkAllowlistGate — decision matrix', () => {
 });
 
 describe('provisionAccountThroughAllowlistGate', () => {
+  afterEach(() => { jest.restoreAllMocks(); });
+
   it('delegates gate evaluation and persistence to an atomic authority when available', async () => {
     const storage = new InMemoryAuthStorageLayer();
     const provisionAccountIfAllowed = jest.fn<SignInAllowlistAuthority['provisionAccountIfAllowed']>()
@@ -312,6 +319,7 @@ describe('provisionAccountThroughAllowlistGate', () => {
       successAuditEvent,
     )).resolves.toEqual({ allowed: true });
 
+    expect(provisionAccountIfAllowed).toHaveBeenCalledTimes(1);
     expect(provisionAccountIfAllowed).toHaveBeenCalledWith(expect.objectContaining({
       account,
       successAuditEvent,
@@ -319,32 +327,134 @@ describe('provisionAccountThroughAllowlistGate', () => {
     await expect(storage.getAccount('github_42')).resolves.toBeNull();
   });
 
-  it('retains the gate-then-upsert fallback for non-transactional authorities', async () => {
+  const identity = { sub: 'github_42', method: 'github' as const, githubId: '42', email: ALICE_EMAIL };
+  const account = {
+    sub: identity.sub, provider: 'github', externalSub: '42', emailVerified: true, createdAt: 1, updatedAt: 2,
+  };
+  const event = {
+    type: 'auth.social.identity_changed', sub: identity.sub, timestamp: 2, details: { grantsRevoked: 3 },
+  };
+  const pending = 'auth.social.identity_change_pending';
+  const failed = 'auth.social.identity_change_failed';
+  const warning = 'auth.identity_audit_write_failed';
+
+  function fixture() {
     const storage = new InMemoryAuthStorageLayer();
-    const account = {
-      sub: 'github_42',
-      provider: 'github',
-      externalSub: '42',
-      emailVerified: true,
-      createdAt: 1,
-      updatedAt: 1,
-    };
-    const successAuditEvent = {
-      type: 'auth.social.identity_changed',
-      sub: account.sub,
-      timestamp: 1,
-    };
+    const authority = fixedAuthority({ entries: 1, matches: true });
+    const matches = jest.spyOn(authority, 'matchesIdentity');
+    const append = jest.spyOn(storage, 'recordIdentityEvent');
+    const upsert = jest.spyOn(storage, 'upsertAccount');
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const provision = () => provisionAccountThroughAllowlistGate(identity, { storage, authority, required: true }, account, event);
+    return { storage, authority, matches, append, upsert, warn, provision };
+  }
 
-    await expect(provisionAccountThroughAllowlistGate(
-      { sub: 'github_42', method: 'github', githubId: '42' },
-      { storage, authority: fixedAuthority({ entries: 1, matches: true }), required: true },
-      account,
-      successAuditEvent,
-    )).resolves.toEqual({ allowed: true });
+  it('writes pending, upserts once, then appends the change with the same opaque ID', async () => {
+    const { storage, matches, append, upsert, provision } = fixture();
+    await expect(provision()).resolves.toEqual({ allowed: true });
+    expect(matches).toHaveBeenCalledTimes(1);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(append.mock.invocationCallOrder[0]).toBeLessThan(upsert.mock.invocationCallOrder[0]);
+    expect(append.mock.invocationCallOrder[1]).toBeGreaterThan(upsert.mock.invocationCallOrder[0]);
+    const events = await storage.listIdentityEvents();
+    const attemptId = events[0].details?.attemptId;
+    expect(attemptId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(events).toEqual([
+      { type: pending, timestamp: event.timestamp, details: { attemptId } },
+      { ...event, details: { ...event.details, attemptId } },
+    ]);
+    expect(await storage.getAccount(identity.sub)).toEqual(account);
+  });
 
-    await expect(storage.getAccount('github_42')).resolves.toMatchObject(account);
-    await expect(storage.listIdentityEvents({ type: successAuditEvent.type }))
-      .resolves.toEqual([successAuditEvent]);
+  it('retains pending evidence on disk if the final append fails after a durable update', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'identity-audit-'));
+    try {
+      const storage = new FilesystemAuthStorageLayer({ rootDir });
+      const append = storage.recordIdentityEvent.bind(storage);
+      const error = new Error('audit unavailable');
+      jest.spyOn(storage, 'recordIdentityEvent').mockImplementationOnce(append).mockRejectedValueOnce(error);
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      await expect(provisionAccountThroughAllowlistGate(identity, { storage, required: false }, account, event))
+        .rejects.toBe(error);
+      const reopened = new FilesystemAuthStorageLayer({ rootDir });
+      expect(await reopened.getAccount(identity.sub)).toEqual(account);
+      const events = await reopened.listIdentityEvents();
+      expect(events).toEqual([{ type: pending, timestamp: event.timestamp, details: { attemptId: expect.any(String) } }]);
+      expect(warn.mock.calls).toEqual([[warning, {
+        stage: 'committed', method: 'github', attemptId: events[0].details?.attemptId,
+      }]]);
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('upserts without any audit writes when there is no change', async () => {
+    const { storage, authority, matches, append, upsert } = fixture();
+    await provisionAccountThroughAllowlistGate(identity, { storage, authority, required: true }, account);
+    expect(matches).toHaveBeenCalledTimes(1);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  it('still denies when denial evidence fails and warns once without identifiers', async () => {
+    const { matches, append, upsert, warn, provision } = fixture();
+    matches.mockResolvedValue(false);
+    append.mockRejectedValueOnce(new Error(ALICE_EMAIL));
+    await expect(provision()).resolves.toMatchObject({ allowed: false });
+    expect(matches).toHaveBeenCalledTimes(1);
+    expect(upsert).not.toHaveBeenCalled();
+    expect(append).toHaveBeenCalledTimes(1);
+    expect(append).toHaveBeenCalledWith(expect.objectContaining({ type: 'auth.allowlist_denied' }));
+    expect(warn.mock.calls).toEqual([[warning, { stage: 'denied', method: 'github' }]]);
+  });
+
+  it.each(['authority', 'storage'])('never retries an atomic %s rejection via weaker writes', async adapter => {
+    const { storage, authority, upsert, append, matches, provision } = fixture();
+    const error = new Error('atomic write rejected');
+    const write = jest.fn(async () => { throw error; });
+    if (adapter === 'authority') authority.provisionAccountIfAllowed = write;
+    else Object.assign(storage, { upsertAccountWithIdentityEvent: write });
+    await expect(provision()).rejects.toBe(error);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(matches).toHaveBeenCalledTimes(adapter === 'authority' ? 0 : 1);
+    expect(upsert).not.toHaveBeenCalled();
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  it('records only the upsert rejection and propagates the original failure', async () => {
+    const { storage, upsert, warn, provision } = fixture();
+    const error = new Error('upsert failed');
+    upsert.mockRejectedValueOnce(error);
+    await expect(provision()).rejects.toBe(error);
+    const events = await storage.listIdentityEvents();
+    const attemptId = events[0].details?.attemptId;
+    expect(events).toEqual([
+      { type: pending, timestamp: event.timestamp, details: { attemptId } },
+      { type: failed, timestamp: expect.any(Number), details: { attemptId, stage: 'upsert' } },
+    ]);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each(['pending', 'upsert_failed', 'committed'])('propagates failures at %s without a false terminal event', async stage => {
+    const { storage, append, upsert, warn, provision } = fixture();
+    const auditError = new Error(ALICE_EMAIL);
+    const writeError = new Error('rejected');
+    const types = [pending];
+    if (stage !== 'pending') {
+      append.mockImplementationOnce(InMemoryAuthStorageLayer.prototype.recordIdentityEvent.bind(storage));
+      types.push(stage === 'committed' ? event.type : failed);
+    }
+    if (stage === 'upsert_failed') upsert.mockRejectedValueOnce(writeError);
+    append.mockRejectedValueOnce(auditError);
+    await expect(provision()).rejects.toBe(stage === 'upsert_failed' ? writeError : auditError);
+    expect(append.mock.calls.map(([row]) => row.type)).toEqual(types);
+    const attemptId = append.mock.calls[0][0].details?.attemptId;
+    expect(attemptId).toEqual(expect.any(String));
+    expect(warn.mock.calls).toEqual([[warning, { stage, method: 'github', attemptId }]]);
+    expect(upsert).toHaveBeenCalledTimes(stage === 'pending' ? 0 : 1);
+    expect(await storage.getAccount(identity.sub)).toEqual(stage === 'committed' ? account : null);
+    expect((await storage.listIdentityEvents()).map(row => row.type)).toEqual(stage === 'pending' ? [] : [pending]);
   });
 });
 

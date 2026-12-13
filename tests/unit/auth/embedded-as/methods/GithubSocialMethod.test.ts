@@ -253,8 +253,10 @@ describe('GithubSocialMethod', () => {
       expect(result.kind).toBe('ok');
 
       const events = await storage.listIdentityEvents();
-      const change = events.find(e => e.type === IDENTITY_CHANGED_EVENT_TYPE);
-      expect(change).toBeDefined();
+      expect(events.map(row => row.type)).toEqual(['auth.social.identity_change_pending', IDENTITY_CHANGED_EVENT_TYPE]);
+      const [pending, change] = events;
+      expect(pending.details?.attemptId).toEqual(expect.any(String));
+      expect(change.details?.attemptId).toBe(pending.details?.attemptId);
       expect(change?.externalSub).toBe('42');
       expect(change?.details).toMatchObject({
         previousEmail: OLD_EMAIL,
@@ -338,6 +340,7 @@ describe('GithubSocialMethod', () => {
       });
 
       await expect(method.processCallback({ code: 'c', state: 'i' })).rejects.toThrow('revocation failed');
+      expect(await storage.listIdentityEvents()).toEqual([]);
       await expect(storage.findAccountByExternalId('github', '42')).resolves.toMatchObject({
         email: OLD_EMAIL,
       });
@@ -381,6 +384,9 @@ describe('GithubSocialMethod', () => {
         kind: 'denied',
         reason: 'deleted concurrently',
       });
+      expect(provisionAccountIfAllowed).toHaveBeenCalledTimes(1);
+      expect(await storage.listIdentityEvents()).toEqual([]);
+      expect((await storage.getAccount('github_42'))?.email).toBe(OLD_EMAIL);
       expect(provisionAccountIfAllowed).toHaveBeenCalledWith(expect.objectContaining({
         successAuditEvent: expect.objectContaining({
           type: IDENTITY_CHANGED_EVENT_TYPE,

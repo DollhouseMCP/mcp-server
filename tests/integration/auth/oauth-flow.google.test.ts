@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import { eq } from 'drizzle-orm';
 import { GOOGLE_OIDC } from '../../../src/auth/embedded-as/methods/googleOidc.js';
 import { authAccounts, users } from '../../../src/database/schema/index.js';
@@ -16,15 +16,34 @@ describe('Google OIDC through the console and embedded AS', () => {
     expect(await storage.findAccountByExternalId('google', externalSub)).toMatchObject({ sub, email, emailVerified: true });
     const grants = await storage.findGrantsByAccountId(sub);
     expect(grants.length).toBeGreaterThan(0);
+    await storage.genericSet('Grant', 'unrelated', { accountId: 'unrelated' });
     fixture.providerEmail = 'new@example.test';
     expect(await browser().finish(false)).toBe(user);
     expect(consented).toHaveLength(1);
     expect(fixture.exchanges).toBe(2);
     expect(fixture.keyRequests).toBe(1);
     for (const grant of grants) expect(await storage.genericGet('Grant', grant)).toBeNull();
+    expect(await storage.genericGet('Grant', 'unrelated')).not.toBeNull();
+    expect((await storage.findGrantsByAccountId(sub)).length).toBeGreaterThan(0);
+    expect(await browser().finish(false)).toBe(user);
     expect(await storage.listIdentityEvents({ type: 'auth.social.identity_changed' })).toMatchObject([{
       sub, provider: 'google', externalSub, details: { previousEmail: email, newEmail: fixture.providerEmail, grantsRevoked: grants.length },
     }]);
+  });
+
+  it('keeps prior grants revoked without reporting success when the mapping write fails', async () => {
+    const { storage } = await startConsole();
+    await browser().finish(true);
+    const grants = await storage.findGrantsByAccountId(sub);
+    expect(grants.length).toBeGreaterThan(0);
+    fixture.providerEmail = 'rejected@example.test';
+    jest.spyOn(storage, 'upsertAccount').mockRejectedValueOnce(new Error('write rejected'));
+    const client = browser();
+    expect((await client.visit(await client.authorize(false))).status).toBeGreaterThanOrEqual(400);
+    expect((await storage.getAccount(sub))?.email).toBe(email);
+    for (const grant of grants) expect(await storage.genericGet('Grant', grant)).toBeNull();
+    expect(await storage.listIdentityEvents({ type: 'auth.social.identity_changed' })).toEqual([]);
+    expect(await storage.listIdentityEvents({ type: 'auth.social.identity_change_failed' })).toHaveLength(1);
   });
 
   it('denies unlisted logins before writes, then allows an explicit email policy match', async () => {
@@ -33,6 +52,7 @@ describe('Google OIDC through the console and embedded AS', () => {
     expect((await client.visit(await client.authorize(false))).status).toBe(403);
     expect(await storage.findAccountByExternalId('google', externalSub)).toBeNull();
     expect(await storage.listIdentityEvents({ type: 'auth.allowlist_denied' })).toMatchObject([{ sub, provider: 'google', externalSub }]);
+    expect(await storage.listIdentityEvents({ type: 'auth.social.identity_changed' })).toEqual([]);
     await storage.allowlistAdd({ kind: 'email', value: email });
     expect(await browser().finish(false)).toBeTruthy();
   });
