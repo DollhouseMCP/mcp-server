@@ -12,6 +12,8 @@ import { sha256 } from '../../../src/auth/embedded-as/methods/oidcSocialClient.j
 import { withSystemContext } from '../../../src/database/admin.js';
 import { APPLE_DENY_MODEL } from '../../../src/database/allowlistTombstone.js';
 import { authAccounts, authKv, auditHmacKeys, users } from '../../../src/database/schema/index.js';
+import { decodeAuditHmacDbKey, DENY_KEY_ID } from '../../../src/security/auditHmacKey.js';
+import { databaseSecrets } from '../../../src/security/keys/databaseSecrets.js';
 import { deleteConsolePrincipalWithTx } from '../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
 import { PostgresConsoleAccountAllowlistStore } from '../../../src/web-console/stores/PostgresConsoleAccountAllowlistStore.js';
 import { SIGNUP_INTENT_COOKIE_NAME } from '../../../src/web-console/signup/index.js';
@@ -216,8 +218,11 @@ describe('Sign in with Apple through the embedded AS', () => {
     expect((await storage.getAccount(sub))?.email).toBeUndefined();
     await erase(replacement, true);
     expect(await storage.getAccount(sub)).toBeNull();
-    const [key] = await db.select().from(auditHmacKeys).where(eq(auditHmacKeys.kid, 'allowlist-deny-v1'));
-    const digest = createHmac('sha256', Buffer.from(key.secret, 'base64')).update('allowlist-deny-v1\0apple_sub\0' + sub).digest('hex');
+    const [row] = await db.select().from(auditHmacKeys).where(eq(auditHmacKeys.kid, DENY_KEY_ID));
+    expect(row.formatVersion).toBe(2);
+    const { key } = decodeAuditHmacDbKey(row.kid, row.secret, row.formatVersion, databaseSecrets());
+    const digest = createHmac('sha256', key).update('allowlist-deny-v1\0apple_sub\0' + sub).digest('hex');
+    key.fill(0);
     expect(await bans()).toContainEqual(expect.objectContaining({ id: 'hmac-sha256:v1:' + digest, payload: {}, expiresAt: null }));
     claims = {};
     const denied = browser();

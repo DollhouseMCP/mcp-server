@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { BASE_URL, DB_NAME, bootApp, provisionDatabase, superuserUrlFor, waitForHealth } from './provision.js';
+import { BASE_URL, DB_NAME, bootApp, createBootKeys, provisionDatabase, superuserUrlFor, waitForHealth } from './provision.js';
 import { closeDb } from '../harness/pg.js';
 import { seedWorld } from '../harness/seed.js';
 
@@ -15,7 +15,11 @@ import { seedWorld } from '../harness/seed.js';
 export default async function globalSetup(): Promise<void> {
   await provisionDatabase();
   const runDir = path.join(process.cwd(), '.console-e2e-pw');
-  const { child, opaqueHmacKey, logPath } = bootApp(runDir, { fresh: true });
+  const keys = createBootKeys();
+  const { child, opaqueHmacKey, logPath } = bootApp(runDir, { fresh: true, keys });
+  process.env.E2E_PW_BOOT_KEYS = JSON.stringify(keys);
+  process.env.E2E_PW_INITIAL_PID = String(child.pid);
+  process.env.E2E_PW_INITIAL_LOG = logPath;
 
   // db()/seedWorld read these via the harness config.
   process.env.E2E_DATABASE_ADMIN_URL = superuserUrlFor(DB_NAME);

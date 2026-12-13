@@ -33,6 +33,8 @@ export async function consoleRuntime(fixture: AuthenticatedFixture): Promise<Own
     DOLLHOUSE_HTTP_ALLOWED_HOSTS: 'localhost,127.0.0.1', DOLLHOUSE_TRUSTED_PROXIES: 'loopback',
     DOLLHOUSE_AUTH_ENABLED: 'true', DOLLHOUSE_AUTH_PROVIDER: 'embedded', DOLLHOUSE_AUTH_METHODS: 'local-password',
     DOLLHOUSE_AUTH_STORAGE_BACKEND: 'postgres', DOLLHOUSE_AUTH_OPEN_DCR: 'true',
+    // Restarts must reopen the same database-backed signing keys.
+    DOLLHOUSE_DB_SECRET_KEK: Buffer.alloc(32, 0x43).toString('base64'), DOLLHOUSE_DB_SECRET_KEK_ID: 'test-memory-console',
     DOLLHOUSE_RATE_LIMIT_BACKEND: 'postgres', DOLLHOUSE_HTTP_WEB_CONSOLE: 'false', DOLLHOUSE_WEB_AUTH_ENABLED: 'false',
     DOLLHOUSE_WEB_CONSOLE_API_V1_ENABLED: 'true',
     DOLLHOUSE_WEB_CONSOLE_PRODUCTION_DATABASE_NAME: new URL(fixture.f.runtime.appUrl).pathname.slice(1),

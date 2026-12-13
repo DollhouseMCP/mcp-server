@@ -2,8 +2,9 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 
+import { databaseSecrets, requireEnvelope, type DatabaseSecrets } from './keys/databaseSecrets.js';
 import { env } from '../config/env.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import { withSystemContext } from '../database/admin.js';
@@ -27,6 +28,8 @@ export interface AuditHmacKeyMaterial {
   key: Buffer;
 }
 
+export const DENY_KEY_ID = 'allowlist-deny-v1';
+export const AUDIT_ENVELOPE_PREFIX = 'v2:';
 const ENV_KEY_ID = 'env';
 const FILE_KEY_ID = 'file';
 
@@ -48,7 +51,16 @@ export class AuditHmacKeyResolver {
    */
   private pending?: Promise<AuditHmacKeyMaterial>;
 
-  constructor(private readonly options: { database?: DatabaseInstance; rootDir?: string } = {}) {}
+  constructor(private readonly options: {
+    database?: DatabaseInstance;
+    rootDir?: string;
+    secrets?: DatabaseSecrets;
+  } = {}) {}
+
+  // Lazy for env/file precedence. The CLI and DI singleton use this same factory.
+  private secrets(): DatabaseSecrets {
+    return this.options.secrets ?? databaseSecrets();
+  }
 
   async resolve(): Promise<AuditHmacKeyMaterial> {
     if (this.cached) return this.cached;
@@ -60,6 +72,7 @@ export class AuditHmacKeyResolver {
   }
 
   async resolveForKeyId(keyId: string): Promise<AuditHmacKeyMaterial | null> {
+    if (keyId === DENY_KEY_ID) return null;
     if (this.cached?.keyId === keyId) return this.cached;
     const cached = this.cachedByKeyId.get(keyId);
     if (cached) return cached;
@@ -67,7 +80,7 @@ export class AuditHmacKeyResolver {
       const current = await this.resolve();
       return current.keyId === keyId ? current : null;
     }
-    const material = await readKeyById(this.options.database, keyId);
+    const material = await readKeyById(this.options.database, keyId, this.secrets());
     if (material) {
       this.cachedByKeyId.set(keyId, material);
     }
@@ -88,12 +101,13 @@ export class AuditHmacKeyResolver {
     // One-time log so operators can confirm which key the running process
     // is using. After this, the cache short-circuits resolve() and no
     // further logging happens.
-    logger.info(`[Audit] Using audit HMAC key (source=${source}, kid=${material.keyId})`);
+    logger.info(`[Audit] Using audit HMAC key (source=${source})`);
     return material;
   }
 
   private async resolveFromDatabase(database: DatabaseInstance): Promise<AuditHmacKeyMaterial> {
-    const existing = await readActiveKey(database);
+    const secrets = this.secrets();
+    const existing = await readActiveKey(database, secrets);
     if (existing) return existing;
 
     const kid = `audit-hmac-${Date.now()}`;
@@ -102,7 +116,7 @@ export class AuditHmacKeyResolver {
       await withSystemContext(database, (tx) =>
         tx.insert(auditHmacKeys).values({
           kid,
-          secret: key.toString('base64'),
+          ...encodeAuditHmacDbKey(kid, key, secrets),
           active: true,
           createdAt: new Date(),
         }),
@@ -117,10 +131,11 @@ export class AuditHmacKeyResolver {
       });
       return { keyId: kid, key };
     } catch (err) {
-      if (!isUniqueViolation(err)) throw err;
+      key.fill(0);
+      if (!isUniqueViolation(err)) throw new Error('Could not persist audit key');
       // Another process inserted concurrently. The partial unique index
       // on active=TRUE serialised the race; re-read the winner.
-      const winner = await readActiveKey(database);
+      const winner = await readActiveKey(database, secrets);
       if (winner) return winner;
       throw new Error('audit_hmac_keys: failed to acquire active key after unique-violation conflict');
     }
@@ -151,43 +166,66 @@ export class AuditHmacKeyResolver {
   }
 }
 
-async function readActiveKey(database: DatabaseInstance): Promise<AuditHmacKeyMaterial | null> {
+async function readActiveKey(database: DatabaseInstance, secrets: DatabaseSecrets): Promise<AuditHmacKeyMaterial | null> {
   const rows = await withSystemContext(database, (tx) =>
-    tx.select().from(auditHmacKeys).where(eq(auditHmacKeys.active, true)).limit(1),
+    tx.select().from(auditHmacKeys).where(and(eq(auditHmacKeys.active, true), ne(auditHmacKeys.kid, DENY_KEY_ID))).limit(1),
   );
   const row = rows.at(0);
   if (!row) return null;
-  return decodeAuditHmacDbKey(row.kid, row.secret);
+  if (row.kid === DENY_KEY_ID) throw new Error('Reserved audit key');
+  return decodeAuditHmacDbKey(row.kid, row.secret, row.formatVersion, secrets);
 }
 
-async function readKeyById(database: DatabaseInstance, keyId: string): Promise<AuditHmacKeyMaterial | null> {
+async function readKeyById(database: DatabaseInstance, keyId: string, secrets: DatabaseSecrets): Promise<AuditHmacKeyMaterial | null> {
   const rows = await withSystemContext(database, (tx) =>
     tx.select().from(auditHmacKeys).where(eq(auditHmacKeys.kid, keyId)).limit(1),
   );
   const row = rows.at(0);
   if (!row) return null;
-  return decodeAuditHmacDbKey(row.kid, row.secret);
+  if (row.kid === DENY_KEY_ID) throw new Error('Reserved audit key');
+  return decodeAuditHmacDbKey(row.kid, row.secret, row.formatVersion, secrets);
 }
 
-export function decodeAuditHmacDbKey(kid: string, secret: string): AuditHmacKeyMaterial {
+function identity(kid: string) {
+  const kind = kid === DENY_KEY_ID ? 'allowlist-deny' : 'audit';
+  return { table: 'audit_hmac_keys', kind, kid } as const;
+}
+
+export function encodeAuditHmacDbKey(kid: string, key: Buffer, secrets: DatabaseSecrets) {
+  validateLength(key);
+  if (secrets.writeFormat === 1) return { formatVersion: 1, secret: key.toString('base64') };
+  return { formatVersion: 2, secret: AUDIT_ENVELOPE_PREFIX + secrets.envelope.seal(identity(kid), key) };
+}
+
+function openAuditSecret(kid: string, secret: string, format: number, secrets: DatabaseSecrets): Buffer {
+  if (format === 2 && secret.startsWith(AUDIT_ENVELOPE_PREFIX) && secret.length <= 1024) {
+    return requireEnvelope(secrets).open(identity(kid), secret.slice(AUDIT_ENVELOPE_PREFIX.length));
+  }
+  if (format !== 1 || secret.startsWith(AUDIT_ENVELOPE_PREFIX) || secret.length > 172) throw new Error('Invalid audit key format');
   const key = Buffer.from(secret, 'base64');
-  // Same length thresholds parseHexSecret enforces on env/file paths. An
-  // operator who manually inserts a rotation row with a truncated or empty
-  // `secret` would otherwise yield a silently weak buffer that createHmac
-  // accepts — every audit hash would collapse into one value space.
-  if (key.length < MIN_KEY_BYTES) {
-    throw new Error(
-      `audit_hmac_keys row kid=${kid} decodes to ${key.length} bytes; ` +
-      `expected at least ${MIN_KEY_BYTES}. Rotate or re-seed the active row.`,
-    );
+  if (key.toString('base64') !== secret) {
+    key.fill(0);
+    throw new Error('Invalid audit key encoding');
   }
-  if (key.length > MAX_KEY_BYTES) {
-    throw new Error(
-      `audit_hmac_keys row kid=${kid} decodes to ${key.length} bytes; ` +
-      `cap is ${MAX_KEY_BYTES}. Likely misconfigured row.`,
-    );
+  return key;
+}
+
+function validateLength(key: Buffer): void {
+  if (key.length < MIN_KEY_BYTES) throw new Error('Audit key expected at least 32 bytes');
+  if (key.length > MAX_KEY_BYTES) throw new Error('Audit key cap is 128 bytes');
+}
+
+export function decodeAuditHmacDbKey(
+  kid: string, secret: string, format: number, secrets: DatabaseSecrets,
+): AuditHmacKeyMaterial {
+  const key = openAuditSecret(kid, secret, format, secrets);
+  try {
+    validateLength(key);
+    return { keyId: kid, key };
+  } catch (error) {
+    key.fill(0);
+    throw error;
   }
-  return { keyId: kid, key };
 }
 
 export class StaticAuditHmacKeyResolver {
@@ -195,6 +233,7 @@ export class StaticAuditHmacKeyResolver {
   private readonly keyId: string;
 
   constructor(hexSecret: string, keyId = 'static') {
+    if (keyId === DENY_KEY_ID) throw new Error('Reserved audit key');
     this.key = parseHexSecret(hexSecret);
     this.keyId = keyId;
   }

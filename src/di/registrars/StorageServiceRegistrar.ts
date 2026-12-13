@@ -65,13 +65,17 @@ export class StorageServiceRegistrar {
     container.register('UserConfigStore', () => userConfig);
     container.register('SharedCacheStore', () => sharedCache);
     container.register('MasterKeyProvider', () =>
-      new EnvVarMasterKeyProvider(env.DOLLHOUSE_MASTER_ENCRYPTION_KEY)
+      new EnvVarMasterKeyProvider(
+        env.DOLLHOUSE_MASTER_ENCRYPTION_KEY, env.DOLLHOUSE_MASTER_ENCRYPTION_KEY_VERSION,
+        env.DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED,
+      )
     );
     container.register('TokenStore', () => {
       if (database) {
         return new DatabaseTokenStore(
           database,
           container.resolve('MasterKeyProvider'),
+          env.DOLLHOUSE_DB_SECRET_WRITE_FORMAT === 'v1' ? 1 : 2,
         );
       }
       return new FileTokenStore(

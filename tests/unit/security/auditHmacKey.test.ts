@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -18,6 +18,10 @@ jest.unstable_mockModule('../../../src/security/securityMonitor.js', () => ({
 }));
 
 const { AuditHmacKeyResolver, StaticAuditHmacKeyResolver } = await import('../../../src/security/auditHmacKey.js');
+
+const { DatabaseSecretEnvelope } = await import('../../../src/security/keys/DatabaseSecretEnvelope.js');
+const { env } = await import('../../../src/config/env.js');
+const secrets = { writeFormat: 2, envelope: new DatabaseSecretEnvelope({ keyId: 'test', key: randomBytes(32) }) } as const;
 
 const STATIC_KEY_ID = 'audit-hmac-fixture';
 
@@ -163,7 +167,7 @@ describe('AuditHmacKeyResolver — DB mode race', () => {
     const rowsFn = () => {
       calls.push('read');
       if (calls.filter(c => c === 'read').length === 1) return [];
-      return [{ kid: winnerKid, secret: winnerSecret, active: true }];
+      return [{ kid: winnerKid, secret: winnerSecret, formatVersion: 1, active: true }];
     };
     const valuesFn = () => {
       calls.push('insert');
@@ -174,7 +178,7 @@ describe('AuditHmacKeyResolver — DB mode race', () => {
 
     withSystemContextMock.mockImplementation((_db, cb) => Promise.resolve(cb(makeDrizzleTx({ rowsFn, valuesFn }))));
 
-    const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance });
+    const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance, secrets });
     const material = await resolver.resolve();
 
     expect(material.keyId).toBe(winnerKid);
@@ -205,7 +209,7 @@ describe('AuditHmacKeyResolver — DB mode race', () => {
         valuesFn,
       }))));
 
-    const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance });
+    const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance, secrets });
     const material = await resolver.resolve();
 
     expect(material.keyId).toMatch(/^audit-hmac-/);
@@ -225,19 +229,19 @@ describe('AuditHmacKeyResolver — DB mode race', () => {
 
     withSystemContextMock.mockImplementation((_db, cb) => Promise.resolve(cb(makeDrizzleTx({ rowsFn, valuesFn }))));
 
-    const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance });
-    await expect(resolver.resolve()).rejects.toThrow(/connection refused/);
+    const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance, secrets });
+    await expect(resolver.resolve()).rejects.toThrow(/Could not persist audit key/);
   });
 
   it('looks up retained historical DB keys by key ID for audit verification', async () => {
     const historicalKid = 'audit-hmac-previous';
     const historicalSecret = Buffer.alloc(32, 0x66).toString('base64');
-    const rowsFn = () => [{ kid: historicalKid, secret: historicalSecret, active: false }];
+    const rowsFn = () => [{ kid: historicalKid, secret: historicalSecret, formatVersion: 1, active: false }];
     const valuesFn = () => Promise.resolve();
 
     withSystemContextMock.mockImplementation((_db, cb) => Promise.resolve(cb(makeDrizzleTx({ rowsFn, valuesFn }))));
 
-    const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance });
+    const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance, secrets });
 
     await expect(resolver.resolveForKeyId(historicalKid)).resolves.toEqual({
       keyId: historicalKid,
@@ -248,5 +252,31 @@ describe('AuditHmacKeyResolver — DB mode race', () => {
       key: Buffer.alloc(32, 0x66),
     });
     expect(withSystemContextMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Database key source selection', () => {
+  it('preserves environment precedence and excludes the reserved deny key', async () => {
+    const prior = env.DOLLHOUSE_AUDIT_HMAC_SECRET;
+    const key = randomBytes(32);
+    try {
+      env.DOLLHOUSE_AUDIT_HMAC_SECRET = key.toString('hex');
+      const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance });
+      await expect(resolver.resolve()).resolves.toEqual({ keyId: 'env', key });
+      await expect(resolver.resolveForKeyId('allowlist-deny-v1')).resolves.toBeNull();
+    } finally {
+      env.DOLLHOUSE_AUDIT_HMAC_SECRET = prior;
+    }
+  });
+
+  it.each([1, 2, 3])('never retries a bad envelope as legacy base64 for format %d', async formatVersion => {
+    const rowsFn = () => [{ kid: 'one', formatVersion, secret: 'v2:' + randomBytes(40).toString('base64') }];
+    const valuesFn = jest.fn(async () => undefined);
+    withSystemContextMock.mockImplementation((_db, cb) => Promise.resolve(cb(makeDrizzleTx({ rowsFn, valuesFn }))));
+    const resolver = new AuditHmacKeyResolver({ database: {} as DatabaseInstance, secrets });
+    await expect(resolver.resolve()).rejects.toThrow();
+    await expect(resolver.resolveForKeyId('one')).rejects.toThrow();
+    await expect(resolver.resolveForKeyId('allowlist-deny-v1')).resolves.toBeNull();
+    expect(valuesFn).not.toHaveBeenCalled();
   });
 });

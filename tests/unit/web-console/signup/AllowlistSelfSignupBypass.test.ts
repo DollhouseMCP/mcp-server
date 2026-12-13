@@ -11,6 +11,7 @@ import { auditHmacKeys } from '../../../../src/database/schema/auditHmacKeys.js'
 import { tombstoneDigest } from '../../../../src/database/allowlistTombstone.js';
 import { accountAllowlistEntries } from '../../../../src/database/schema/webConsole.js';
 import { PostgresConsoleAccountAllowlistStore } from '../../../../src/web-console/stores/PostgresConsoleAccountAllowlistStore.js';
+import { denyKeyRow, useAllowlistDenyKey } from '../../../helpers/web-console/allowlistDenyKey.js';
 
 const SUB = 'github_42';
 const EMAIL = 'signup@example.test';
@@ -23,6 +24,7 @@ const account = {
 
 function allowanceDb(tombstoned: boolean) {
   const key = randomBytes(32);
+  const keyRow = denyKeyRow(key);
   const digest = tombstoneDigest(key, 'email', EMAIL);
   const dialect = new PgDialect();
   const accountWrites = jest.fn();
@@ -38,7 +40,7 @@ function allowanceDb(tombstoned: boolean) {
     orderBy: () => ({
       limit: () => ({ for: () => Promise.resolve(handleIdentityLookup(table, filter)) }),
     }),
-    limit: () => table === auditHmacKeys ? [{ secret: key.toString('base64') }] : ({
+    limit: () => table === auditHmacKeys ? [keyRow] : ({
       for: () => {
         expect(table).toBe(authKv);
         return Promise.resolve([]);
@@ -68,6 +70,7 @@ function allowanceDb(tombstoned: boolean) {
 }
 
 describe('PostgresConsoleAccountAllowlistStore self-signup authority', () => {
+  useAllowlistDenyKey();
   afterEach(() => { jest.restoreAllMocks(); });
 
   it('reports a failed success insert once and propagates it to the enclosing transaction', async () => {

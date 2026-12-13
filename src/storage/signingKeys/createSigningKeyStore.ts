@@ -65,8 +65,9 @@ export async function createSigningKeyStore(
         );
       }
       const { PostgresSigningKeyStore } = await import('./PostgresSigningKeyStore.js');
+      const { databaseSecrets } = await import('../../security/keys/databaseSecrets.js');
       logger.info('[SigningKeyStore] backend=postgres');
-      return new PostgresSigningKeyStore({ db: options.database });
+      return new PostgresSigningKeyStore({ db: options.database, secrets: databaseSecrets() });
     }
   }
 }

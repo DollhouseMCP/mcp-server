@@ -194,7 +194,48 @@ POST_MIGRATION_GRANTS_FILE="${DEPLOY_DIR}/post-migration-grants.sql"
 POST_MIGRATION_GRANTS_SCRIPT_FILE="${DEPLOY_DIR}/apply-post-migration-grants.sh"
 LOGGING_ANCHOR_LINE='    logging: *dollhouse-logging'
 
+# Exercise configure_database_keys through a real render, isolated from operator settings.
+unset DOLLHOUSE_MASTER_ENCRYPTION_KEY DOLLHOUSE_MASTER_ENCRYPTION_KEY_VERSION DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED
+unset DOLLHOUSE_DB_SECRET_KEK DOLLHOUSE_DB_SECRET_KEK_ID DOLLHOUSE_DB_SECRET_KEKS_RETIRED DOLLHOUSE_DB_SECRET_WRITE_FORMAT
+unset DOLLHOUSE_COOKIE_SIGNING_SECRET DOLLHOUSE_INVITE_TOKEN_SECRET DOLLHOUSE_AUDIT_HMAC_SECRET
 unset DOLLHOUSE_TLS_MIN_VERSION
+
+expect_missing_kek_failure() {
+  local missing="$1"
+  local output="${TMP_ROOT}/missing-${missing}.out"
+  if render_with_dcr "${TMP_ROOT}/missing-${missing}" "" > "${output}" 2>&1; then
+    fail "default v2 accepted incomplete KEK configuration: missing ${missing}"
+  fi
+  assert_contains "${output}" 'Provide DOLLHOUSE_DB_SECRET_KEK and DOLLHOUSE_DB_SECRET_KEK_ID'
+}
+
+log "checking default v2 requires both the operator KEK and its ID"
+expect_missing_kek_failure both
+DOLLHOUSE_DB_SECRET_KEK_ID=active expect_missing_kek_failure key
+DOLLHOUSE_DB_SECRET_KEK="$(openssl rand -base64 32)" expect_missing_kek_failure id
+
+log "checking explicit v1 rollout works without a KEK"
+ROLLOUT_DIR="${TMP_ROOT}/rollout"
+DOLLHOUSE_DB_SECRET_WRITE_FORMAT=v1 render_with_dcr "${ROLLOUT_DIR}" ""
+assert_line "${ROLLOUT_DIR}/.env.production" 'DOLLHOUSE_DB_SECRET_WRITE_FORMAT=v1'
+assert_not_contains "${ROLLOUT_DIR}/.env.production" 'DOLLHOUSE_DB_SECRET_KEK'
+
+DOLLHOUSE_DB_SECRET_KEK="$(openssl rand -base64 32)"
+DOLLHOUSE_DB_SECRET_KEKS_RETIRED="old=$(openssl rand -base64 32)"
+export DOLLHOUSE_DB_SECRET_KEK DOLLHOUSE_DB_SECRET_KEKS_RETIRED DOLLHOUSE_DB_SECRET_KEK_ID=active
+
+log "checking upgrades refuse to regenerate a missing master key"
+for existing in .env.production .env; do
+  existing_dir="${TMP_ROOT}/existing${existing}"
+  mkdir -p "${existing_dir}"
+  printf 'POSTGRES_PASSWORD=existing\n' > "${existing_dir}/${existing}"
+  if render_with_dcr "${existing_dir}" "" > "${TMP_ROOT}/missing-master.out" 2>&1; then
+    fail "upgrade accepted ${existing} without a master key"
+  fi
+  assert_contains "${TMP_ROOT}/missing-master.out" 'Restore DOLLHOUSE_MASTER_ENCRYPTION_KEY'
+  assert_not_contains "${existing_dir}/.env.production" 'DOLLHOUSE_MASTER_ENCRYPTION_KEY='
+done
+
 log "rendering default alpha configuration"
 render_with_dcr "${DEPLOY_DIR}" ""
 
@@ -212,6 +253,16 @@ assert_not_contains "${CADDY_FILE}" 'tls {'
 default_hash="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${CADDY_FILE}")"
 [[ "${default_hash}" == faa29afcaed8fca9bcbd5c4a1c37e4e85bd93753ae1230c462f42a8b3842ed71 ]] || fail "default Caddyfile changed"
 cp "${CADDY_FILE}" "${TMP_ROOT}/default.Caddyfile"
+
+log "checking re-render preserves the operator key ring despite conflicting process settings"
+DOLLHOUSE_DB_SECRET_KEK="$(openssl rand -base64 32)" \
+DOLLHOUSE_DB_SECRET_KEK_ID=replacement \
+DOLLHOUSE_DB_SECRET_KEKS_RETIRED="other=$(openssl rand -base64 32)" \
+  render_with_dcr "${DEPLOY_DIR}" ""
+assert_line "${ENV_FILE}" "DOLLHOUSE_DB_SECRET_KEK=${DOLLHOUSE_DB_SECRET_KEK}"
+assert_line "${ENV_FILE}" "DOLLHOUSE_DB_SECRET_KEK_ID=${DOLLHOUSE_DB_SECRET_KEK_ID}"
+assert_line "${ENV_FILE}" "DOLLHOUSE_DB_SECRET_KEKS_RETIRED=${DOLLHOUSE_DB_SECRET_KEKS_RETIRED}"
+
 DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3 render_with_dcr "${DEPLOY_DIR}" ""
 assert_line "${ENV_FILE}" 'DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3'
 assert_line "${CADDY_FILE}" $'\t\tprotocols tls1.3'
@@ -936,7 +987,9 @@ POSTGRES_PASSWORD=legacy-app-password
 DOLLHOUSE_AUTH_GITHUB_CLIENT_ID=legacy-client
 DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET=legacy-secret
 EOF
-cat > "${LEGACY_DEPLOY_DIR}/.env.production" <<'EOF'
+legacy_master="$(openssl rand -base64 32)"
+cat > "${LEGACY_DEPLOY_DIR}/.env.production" <<EOF
+DOLLHOUSE_MASTER_ENCRYPTION_KEY=${legacy_master}
 POSTGRES_ADMIN_PASSWORD=generated-admin-password
 POSTGRES_PASSWORD=generated-app-password
 DOLLHOUSE_AUTH_GITHUB_CLIENT_ID=generated-client
@@ -947,6 +1000,7 @@ DOLLHOUSE_HOSTED_DEPLOY_DIR="${LEGACY_DEPLOY_DIR}" \
 DOLLHOUSE_HOSTED_HOSTNAME=mcp.example.com \
   bash "${HOSTED_DEPLOY}" render > "${LEGACY_IMPORT_OUTPUT}"
 assert_contains "${LEGACY_IMPORT_OUTPUT}" "POSTGRES_ADMIN_PASSWORD"
+assert_line "${LEGACY_DEPLOY_DIR}/.env.production" "DOLLHOUSE_MASTER_ENCRYPTION_KEY=${legacy_master}"
 if grep -Fq "DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET" "${LEGACY_IMPORT_OUTPUT}"; then
   fail "existing .env.production should not import GitHub secret from legacy .env"
 fi
@@ -977,7 +1031,13 @@ DOLLHOUSE_HOSTED_HOSTNAME=mcp.example.com \
 log "checking legacy import only copies allowlisted keys"
 ALLOWLIST_DEPLOY_DIR="${TMP_ROOT}/legacy-allowlist-deploy"
 mkdir -p "${ALLOWLIST_DEPLOY_DIR}"
-cat > "${ALLOWLIST_DEPLOY_DIR}/.env" <<'EOF'
+legacy_kek="$(openssl rand -base64 32)"
+legacy_retired="prior=$(openssl rand -base64 32)"
+cat > "${ALLOWLIST_DEPLOY_DIR}/.env" <<EOF
+DOLLHOUSE_MASTER_ENCRYPTION_KEY=${legacy_master}
+DOLLHOUSE_DB_SECRET_KEK=${legacy_kek}
+DOLLHOUSE_DB_SECRET_KEK_ID=legacy
+DOLLHOUSE_DB_SECRET_KEKS_RETIRED=${legacy_retired}
 POSTGRES_PASSWORD=allowlisted-app-password
 DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET=allowlisted-github-secret
 UNRELATED_LEGACY_SETTING=should-not-copy
@@ -994,6 +1054,13 @@ DOLLHOUSE_HOSTED_HOSTNAME=mcp.example.com \
   fail "unrelated legacy key should not be imported"
 assert_contains "${ALLOWLIST_IMPORT_OUTPUT}" "POSTGRES_PASSWORD"
 assert_contains "${ALLOWLIST_IMPORT_OUTPUT}" "DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET"
+assert_line "${ALLOWLIST_DEPLOY_DIR}/.env.production" "DOLLHOUSE_MASTER_ENCRYPTION_KEY=${legacy_master}"
+assert_line "${ALLOWLIST_DEPLOY_DIR}/.env.production" "DOLLHOUSE_DB_SECRET_KEK=${legacy_kek}"
+assert_line "${ALLOWLIST_DEPLOY_DIR}/.env.production" 'DOLLHOUSE_DB_SECRET_KEK_ID=legacy'
+assert_line "${ALLOWLIST_DEPLOY_DIR}/.env.production" "DOLLHOUSE_DB_SECRET_KEKS_RETIRED=${legacy_retired}"
+assert_not_contains "${ALLOWLIST_IMPORT_OUTPUT}" "${legacy_master}"
+assert_not_contains "${ALLOWLIST_IMPORT_OUTPUT}" "${legacy_kek}"
+assert_not_contains "${ALLOWLIST_IMPORT_OUTPUT}" "${legacy_retired}"
 
 log "checking dry-run render does not write files"
 DRY_RUN_DEPLOY_DIR="${TMP_ROOT}/dry-run-deploy"

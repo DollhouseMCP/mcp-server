@@ -75,8 +75,8 @@ upsert_env_value() {
   local value="$2"
   local tmp
   tmp="$(mktemp)"
-  awk -v key="${key}" -v value="${value}" '
-    BEGIN { replaced = 0 }
+  DOLLHOUSE_ENV_VALUE="${value}" awk -v key="${key}" '
+    BEGIN { replaced = 0; value = ENVIRON["DOLLHOUSE_ENV_VALUE"] }
     $0 ~ "^" key "=" {
       print key "=" value
       replaced = 1
@@ -130,6 +130,12 @@ DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET
 DOLLHOUSE_GITHUB_CLIENT_ID
 DOLLHOUSE_GITHUB_CLIENT_SECRET
 DOLLHOUSE_MASTER_ENCRYPTION_KEY
+DOLLHOUSE_MASTER_ENCRYPTION_KEY_VERSION
+DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED
+DOLLHOUSE_DB_SECRET_KEK
+DOLLHOUSE_DB_SECRET_KEK_ID
+DOLLHOUSE_DB_SECRET_KEKS_RETIRED
+DOLLHOUSE_DB_SECRET_WRITE_FORMAT
 EOF
   else
     cat <<'EOF'
@@ -260,6 +266,40 @@ auth_methods_include() {
   return 1
 }
 
+configure_database_keys() {
+  local key
+  for key in DOLLHOUSE_MASTER_ENCRYPTION_KEY DOLLHOUSE_MASTER_ENCRYPTION_KEY_VERSION \
+    DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED DOLLHOUSE_DB_SECRET_KEK DOLLHOUSE_DB_SECRET_KEK_ID \
+    DOLLHOUSE_DB_SECRET_KEKS_RETIRED DOLLHOUSE_DB_SECRET_WRITE_FORMAT; do
+    maybe_set_env_from_process "${key}"
+  done
+
+  local fresh=false
+  if [[ "${ENV_FILE_CREATED}" == true && ! -d "${DEPLOY_DIR}/pgdata" && ! -f "${LEGACY_ENV_FILE}" &&
+        -z "$(env_value DOLLHOUSE_DATABASE_URL)" && -z "$(env_value DOLLHOUSE_DATABASE_ADMIN_URL)" ]]; then
+    fresh=true
+  fi
+  if [[ -z "$(env_value DOLLHOUSE_MASTER_ENCRYPTION_KEY)" ]]; then
+    if [[ "${fresh}" != true || -n "$(env_value DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED)" ||
+          -n "$(env_value DOLLHOUSE_MASTER_ENCRYPTION_KEY_VERSION)" ]]; then
+      die "Restore DOLLHOUSE_MASTER_ENCRYPTION_KEY before upgrading an existing deployment"
+    fi
+    ensure_env_secret_base64 DOLLHOUSE_MASTER_ENCRYPTION_KEY 32
+  fi
+  # An upgrade must not shadow DB-backed signers with newly generated overrides.
+  for key in DOLLHOUSE_COOKIE_SIGNING_SECRET DOLLHOUSE_INVITE_TOKEN_SECRET DOLLHOUSE_AUDIT_HMAC_SECRET; do
+    maybe_set_env_from_process "${key}"
+    if [[ "${fresh}" == true ]]; then
+      ensure_env_secret "${key}" 32
+    fi
+  done
+  # The wrapping key is operator-provisioned, including on a fresh install.
+  if [[ "$(env_value DOLLHOUSE_DB_SECRET_WRITE_FORMAT)" != v1 ]] &&
+     [[ -z "$(env_value DOLLHOUSE_DB_SECRET_KEK)" || -z "$(env_value DOLLHOUSE_DB_SECRET_KEK_ID)" ]]; then
+    die "Provide DOLLHOUSE_DB_SECRET_KEK and DOLLHOUSE_DB_SECRET_KEK_ID or explicitly select v1 during rollout"
+  fi
+}
+
 write_env_defaults() {
   ensure_env_file
   sync_legacy_env_values
@@ -293,10 +333,7 @@ write_env_defaults() {
   upsert_env_value DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED "${ALLOWLIST_REQUIRED}"
   ensure_env_secret POSTGRES_ADMIN_PASSWORD 24
   ensure_env_secret POSTGRES_PASSWORD 24
-  ensure_env_secret DOLLHOUSE_COOKIE_SIGNING_SECRET 32
-  ensure_env_secret DOLLHOUSE_INVITE_TOKEN_SECRET 32
-  ensure_env_secret DOLLHOUSE_AUDIT_HMAC_SECRET 32
-  ensure_env_secret_base64 DOLLHOUSE_MASTER_ENCRYPTION_KEY 32
+  configure_database_keys
   maybe_set_env_from_process DOLLHOUSE_AUTH_ISSUER
   maybe_set_env_from_process DOLLHOUSE_AUTH_AUDIENCE
   maybe_set_env_from_process DOLLHOUSE_AUTH_JWKS_URI

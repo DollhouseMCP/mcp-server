@@ -512,6 +512,13 @@
       "when": 1797116400000,
       "tag": "0072_auth_account_unlink",
       "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1797202800000,
+      "tag": "0073_database_secret_formats",
+      "breakpoints": true
     }
   ]
 }
