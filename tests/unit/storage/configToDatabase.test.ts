@@ -92,12 +92,23 @@ describe('config migration destinations', () => {
     expect(await readFile(markerPath, 'utf8')).toBe(original);
   });
 
-  it('preserves an unscoped database migration when the bootstrapped user changes', async () => {
+  it('preserves the original database owner across an intervening filesystem migration', async () => {
     const { markerPath } = await migrate(db);
     await writeFile(markerPath, JSON.stringify({ version: 1, migratedAt: 1, fromConfig: true }));
     const otherUser = '00000000-0000-0000-0000-000000000456';
     expect((await migrate({ ...db, userId: otherUser })).status).toBe('skipped-already-migrated');
+    expect((await migrate(files)).status).toBe('migrated');
+    expect((await migrate({ ...db, userId: otherUser })).status).toBe('skipped-already-migrated');
     expect((await db.userStore.load(otherUser)).updatedAt).toBe(0);
+    expect((await db.userStore.load(userId)).userIdentityConfig.username).toBe('ada');
+  });
+
+  it('allows a separate user import after extending an unscoped marker with only the new operator', async () => {
+    const { markerPath } = await migrate(files);
+    await writeFile(markerPath, JSON.stringify({ version: 1, migratedAt: 1, fromConfig: true }));
+    await migrate({ ...files, operatorStore: db.operatorStore });
+    await migrate(db);
+    expect((await db.userStore.load(userId)).userIdentityConfig.username).toBe('ada');
   });
 
   it('resolves unscoped version 1 markers against the actual destination contents', async () => {

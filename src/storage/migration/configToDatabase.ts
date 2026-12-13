@@ -42,6 +42,8 @@ interface MigrationMarker {
   migratedAt: number;
   version: number;
   fromConfig?: boolean;
+  /** A pre-destination marker recorded a paired operator and user import. */
+  unscopedConfig?: boolean;
   /** Absent on the original version 1 markers. */
   destinations?: string[];
 }
@@ -99,6 +101,7 @@ interface MigrationPaths {
 interface PlannedMigration {
   plan: MigrationPlan;
   destinations: Set<string>;
+  unscopedConfig: boolean;
   operatorPayload?: Omit<OperatorConfig, 'updatedAt'>;
   userPayload?: Omit<UserConfig, 'updatedAt'>;
   importJwks: boolean;
@@ -159,7 +162,7 @@ export async function runConfigToDatabaseMigration(
   await migrateConfigYaml(options, planned);
   await migrateJwksKeyfile(options.signingKeyStore, paths.jwksKeyPath, importJwks);
   await migrateCookieSecret(options.signingKeyStore, paths.cookieSecretPath, importCookie);
-  await writeMigrationMarker(paths.markerPath, plan, planned.destinations);
+  await writeMigrationMarker(paths.markerPath, planned);
 
   logger.info('[configToDatabase] migration complete', result);
   return { status: 'migrated', ...result, plan };
@@ -189,6 +192,7 @@ async function planMigration(
     fileExists(paths.cookieSecretPath),
   ]);
   const destinations = new Set(marker?.destinations);
+  const unscopedConfig = marker?.unscopedConfig ?? (marker?.fromConfig === true && !marker.destinations);
 
   // An unscoped v1 marker could have been written by either backend. Protect
   // populated destinations even after another backend extends that marker.
@@ -199,13 +203,16 @@ async function planMigration(
   }
 
   const keys = signingKeyStore.backend ?? 'memory';
-  const importOperator = await needsImport(`operatorConfig:${operatorStore.backend ?? 'memory'}`, configYamlExists,
-    async () => (await operatorStore.load()).updatedAt !== 0);
-  // The unscoped CLI and startup path always wrote both config stores together.
-  // A changed OS user must not inherit the original owner's legacy credentials.
-  const legacyPair = marker?.fromConfig && !marker.destinations && operatorStore.backend === userStore.backend;
+  const operatorBackend = operatorStore.backend ?? 'memory';
+  const importOperator = await needsImport(`operatorConfig:${operatorBackend}`, configYamlExists, async () => {
+    const populated = (await operatorStore.load()).updatedAt !== 0;
+    // Only a pre-existing, untracked operator row evidences a paired legacy
+    // import. A newly imported operator still allows a later user-only switch.
+    if (unscopedConfig && populated) destinations.add(`userConfig:${operatorBackend}`);
+    return populated;
+  });
   const importUser = await needsImport(`userConfig:${userStore.backend ?? 'memory'}`, configYamlExists,
-    async () => (legacyPair && !importOperator) || (await userStore.load(userId)).updatedAt !== 0);
+    async () => (await userStore.load(userId)).updatedAt !== 0);
   const importJwks = await needsImport(`jwks:${keys}`, jwksKeyExists,
     async () => (await signingKeyStore.listByKind('jwks')).length > 0);
   const importCookie = await needsImport(`cookieSecret:${keys}`, cookieSecretExists,
@@ -215,7 +222,7 @@ async function planMigration(
   const { operatorPayload, userPayload, operatorSections, userSections } = splitLegacyConfig(parsedConfig);
 
   return {
-    destinations, importJwks, importCookie,
+    destinations, unscopedConfig, importJwks, importCookie,
     operatorPayload: importOperator ? operatorPayload : undefined,
     userPayload: importUser ? userPayload : undefined,
     plan: {
@@ -311,11 +318,13 @@ async function migrateCookieSecret(
   logger.info('[configToDatabase] migrated cookie secret', { bytes: buf.length });
 }
 
-async function writeMigrationMarker(markerPath: string, plan: MigrationPlan, destinations: Set<string>): Promise<void> {
+async function writeMigrationMarker(markerPath: string, planned: PlannedMigration): Promise<void> {
+  const { plan, destinations, unscopedConfig } = planned;
   const marker = {
     migratedAt: Date.now(),
     version: MARKER_VERSION,
     destinations: [...destinations],
+    unscopedConfig,
     fromConfig: plan.configYamlExists,
     fromJwks: plan.jwksKeyExists,
     fromCookieSecret: plan.cookieSecretExists,
