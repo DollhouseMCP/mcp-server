@@ -30,6 +30,7 @@
  */
 
 import { env } from '../src/config/env.js';
+import { createStdioSession } from '../src/context/StdioSession.js';
 import { createDatabaseConnection } from '../src/database/connection.js';
 import { FileLockManager } from '../src/security/fileLockManager.js';
 import { FileOperationsService } from '../src/services/FileOperationsService.js';
@@ -69,12 +70,11 @@ async function migrationContext() {
     };
   }
 
-  const { DEFAULT_SYSTEM_USER_ID } = await import('../src/config/ConfigManager.js');
   const postgresKeys = env.DOLLHOUSE_AUTH_STORAGE_BACKEND === 'postgres';
   if (postgresKeys && !systemUrl) throw new Error('PostgreSQL signing keys require a database URL.');
-  process.stdout.write(`Filesystem mode — using sentinel userId for per-user file layout: ${DEFAULT_SYSTEM_USER_ID}\n`);
+  process.stdout.write('Filesystem mode — using the stdio user for per-user settings.\n');
   return {
-    userId: DEFAULT_SYSTEM_USER_ID, connection: undefined,
+    userId: createStdioSession().userId, connection: undefined,
     system: postgresKeys && systemUrl ? createDatabaseConnection({ ...options, connectionUrl: systemUrl }) : undefined,
   };
 }
