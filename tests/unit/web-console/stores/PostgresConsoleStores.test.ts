@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
@@ -57,6 +57,7 @@ const { PostgresConsoleAccountAdminStore } = await import(
 const { PostgresConsoleAccountAllowlistStore } = await import(
   '../../../../src/web-console/stores/PostgresConsoleAccountAllowlistStore.js'
 );
+const { denyKeyRow, useAllowlistDenyKey } = await import('../../../helpers/web-console/allowlistDenyKey.js');
 const { PostgresConsoleSecurityInvalidationStore } = await import(
   '../../../../src/web-console/services/invalidation/PostgresConsoleSecurityInvalidationStore.js'
 );
@@ -3003,6 +3004,8 @@ describe('PostgresAdminAuditWriter', () => {
 });
 
 describe('PostgresConsoleAccountAllowlistStore', () => {
+  useAllowlistDenyKey();
+
   it('blocks sign-in authority cutover while legacy identities need review', async () => {
     const store = new PostgresConsoleAccountAllowlistStore({} as DatabaseInstance);
     transaction.execute = jest.fn()
@@ -3071,7 +3074,7 @@ describe('PostgresConsoleAccountAllowlistStore', () => {
     transaction.select = jest.fn()
       .mockReturnValueOnce(bootstrapSelect)
       .mockReturnValueOnce(allowlistSelect)
-      .mockReturnValueOnce(selectingChain([{ secret: randomBytes(32).toString('base64') }]))
+      .mockReturnValueOnce(selectingChain([denyKeyRow()]))
       .mockReturnValueOnce(tombstoneSelect);
     transaction.insert = jest.fn()
       .mockReturnValueOnce(accountInsert)
@@ -3122,7 +3125,7 @@ describe('PostgresConsoleAccountAllowlistStore', () => {
     transaction.select = jest.fn()
       .mockReturnValueOnce(selectingForUpdateChain([]))
       .mockReturnValueOnce(selectingForUpdateChain([]))
-      .mockReturnValueOnce(selectingChain([{ secret: randomBytes(32).toString('base64') }]))
+      .mockReturnValueOnce(selectingChain([denyKeyRow()]))
       .mockReturnValueOnce(selectingForUpdateChain([{ authorityOrder: 2 }]));
     const inserts: ReturnType<typeof insertChain>[] = [];
     transaction.insert = jest.fn(() => {
@@ -3164,7 +3167,7 @@ describe('PostgresConsoleAccountAllowlistStore', () => {
     transaction.select = jest.fn()
       .mockReturnValueOnce(selectingForUpdateChain([]))
       .mockReturnValueOnce(selectingForUpdateChain([{ authorityOrder: 4 }]))
-      .mockReturnValueOnce(selectingChain([{ secret: randomBytes(32).toString('base64') }]))
+      .mockReturnValueOnce(selectingChain([denyKeyRow()]))
       .mockReturnValueOnce(selectingForUpdateChain([{ authorityOrder: 5 }]));
     const denialAudit = insertChain();
     transaction.insert = jest.fn(() => denialAudit);

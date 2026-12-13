@@ -14,6 +14,8 @@ import {
   users,
 } from '../../../../src/database/schema/index.js';
 import type { DrizzleTx } from '../../../../src/database/db-utils.js';
+import { tombstoneDigest } from '../../../../src/database/allowlistTombstone.js';
+import { denyKeyRow, useAllowlistDenyKey } from '../../../helpers/web-console/allowlistDenyKey.js';
 
 const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
 const ADMIN_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb2';
@@ -37,6 +39,8 @@ function txMock({ hardDelete = false, transactionError, executeRows }: {
   executeRows?: unknown[][];
 } = {}) {
   let executeCall = 0;
+  const denyKey = randomBytes(32);
+  const keyRow = denyKeyRow(denyKey);
   const events: string[] = [];
   const deletes: { readonly table: unknown; readonly predicate: unknown }[] = [];
   const inserts: { readonly table: unknown; readonly values: unknown }[] = [];
@@ -45,7 +49,7 @@ function txMock({ hardDelete = false, transactionError, executeRows }: {
     if (table === users) {
       rows = [{ id: USER_ID, email: 'a@b.com' }];
     } else if (table === auditHmacKeys) {
-      rows = [{ secret: randomBytes(32).toString('base64') }];
+      rows = [keyRow];
     } else if (table === accountAllowlistEntries) {
       rows = [];
     }
@@ -88,10 +92,12 @@ function txMock({ hardDelete = false, transactionError, executeRows }: {
       },
     }),
   };
-  return { tx: tx as unknown as DrizzleTx, deletes, inserts, events };
+  return { tx: tx as unknown as DrizzleTx, deletes, inserts, events, denyKey };
 }
 
 describe('deleteConsolePrincipalWithTx', () => {
+  useAllowlistDenyKey();
+
   it('anonymize-tombstones and erases the account content + non-FK identity, scoped to the user', async () => {
     const { tx, deletes, inserts } = txMock();
     const deletionTransactionStartedAt = Date.now();
@@ -140,10 +146,15 @@ describe('deleteConsolePrincipalWithTx', () => {
   });
 
   it('retains only keyed allowlist deny tombstones by default (admin deletion)', async () => {
-    const { tx, inserts } = txMock();
+    const { tx, inserts, denyKey } = txMock();
     await deleteConsolePrincipalWithTx(tx, { userId: USER_ID, deletedByUserId: ADMIN_ID, deletedAt: DELETED_AT });
     const rows = inserts[0].values as { normalizedValue: string; displayValue: string }[];
     expect(rows).toHaveLength(3);
+    expect(rows.map(row => row.normalizedValue)).toEqual(expect.arrayContaining([
+      tombstoneDigest(denyKey, 'email', 'a@b.com'),
+      tombstoneDigest(denyKey, 'github_id', '42'),
+      tombstoneDigest(denyKey, 'github_username', 'octo'),
+    ]));
     for (const row of rows) {
       expect(row.normalizedValue).toMatch(/^hmac-sha256:v1:[a-f0-9]{64}$/);
       expect(row.displayValue).toBe(row.normalizedValue);
