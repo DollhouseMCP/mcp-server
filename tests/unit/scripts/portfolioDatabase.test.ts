@@ -128,6 +128,32 @@ describe('database export', () => {
     await expect(planImport(home)).rejects.toThrow('stale export identity');
   });
 
+  it('restores legacy row names even when the filename stem or another row matches the metadata', async () => {
+    const original = skill('Code Reviewer');
+    const legacy = { ...original, name: 'reviewer', rawContent: original.rawContent + 'Legacy version' };
+    const memory = {
+      name: 'OldNote', rawContent: 'name: New Note\nentries: []\n', elementType: 'memories',
+      memoryType: 'system', memoryEntriesOutOfSync: false,
+    };
+    const plan = planExport([original, legacy, memory], home);
+    await Promise.all(plan.map(item => writeExport(item, false)));
+    const items = await planImport(home);
+    expect(items).toHaveLength(3);
+    for (const row of [original, legacy, memory]) {
+      expect(items).toContainEqual(expect.objectContaining({ name: row.name, content: row.rawContent }));
+    }
+    await writeFile(join(home, 'skills', 'reviewer.md'), original.rawContent);
+    await expect(planImport(home)).rejects.toThrow('stale export identity');
+  });
+
+  it('rejects a companion name that the database would silently truncate', async () => {
+    const [item] = planExport([{ ...skill('Review'), name: 'reviewer' }], home);
+    const record = JSON.parse(item.nameRecord!);
+    const nameRecord = JSON.stringify({ ...record, name: 'a'.repeat(101) });
+    await writeExport({ ...item, nameRecord }, false);
+    await expect(planImport(home)).rejects.toThrow('Noncanonical export identity');
+  });
+
   it('clears an obsolete companion when a named document replaces a nameless export', async () => {
     const [first] = planExport([{ ...skill('DailyNote'), rawContent: 'Untitled' }], home);
     await writeExport(first, false);

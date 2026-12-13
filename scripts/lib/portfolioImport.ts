@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { ElementType } from '../../src/portfolio/types.js';
+import { canonicalElementName } from '../../src/storage/ElementNameKeys.js';
 import { FrontmatterParser } from '../../src/storage/FrontmatterParser.js';
 import type { ElementWriteMetadata } from '../../src/storage/IStorageLayer.js';
 import { MemoryMetadataExtractor } from '../../src/storage/MemoryMetadataExtractor.js';
@@ -49,14 +50,14 @@ function digest(content: string): string {
   return createHash('sha256').update(content).digest('hex');
 }
 
-/** Preserve the original filename identity without rewriting the stored document. */
+/** Legacy imports may have stored the filename stem even when the document declares a different name. */
 export function exportNameRecord(type: ElementType, filename: string, content: string, name: string): string | undefined {
-  const stem = path.parse(filename).name;
-  if (name === stem || parseImportItem(type, filename, content).name === name) return undefined;
+  if (parseImportItem(type, filename, content).name === name) return undefined;
   return JSON.stringify({ name, sha256: digest(content) });
 }
 
-export function parseImportItem(type: ElementType, file: string, content: string, fallback = path.parse(file).name): ImportItem {
+export function parseImportItem(type: ElementType, file: string, content: string): ImportItem {
+  const fallback = path.parse(file).name;
   const data = type === ElementType.MEMORY
     ? MemoryMetadataExtractor.extractMetadata(content, file, fallback)
     : FrontmatterParser.extractMetadata(content, type, file, fallback);
@@ -86,7 +87,11 @@ async function readItem(root: string, { type, file, nameFile }: SourceFile): Pro
   if (record?.sha256 !== digest(content) || typeof record.name !== 'string' || !record.name.trim()) {
     throw new Error(`Invalid or stale export identity for ${file}. Check ${nameFile} before importing.`);
   }
-  return parseImportItem(type, file, content, record.name);
+  // Match DatabaseStorageLayer before duplicate detection. Memory writes use the exact supplied name.
+  if (type !== ElementType.MEMORY && canonicalElementName(record.name) !== record.name) {
+    throw new Error(`Noncanonical export identity for ${file}. Check ${nameFile} before importing.`);
+  }
+  return { ...parseImportItem(type, file, content), name: record.name };
 }
 
 /** Preflight the same bytes we will upsert, including on dry runs. */
