@@ -13,6 +13,7 @@ import {
   type Tier,
   isLiveSubscriptionStatus,
 } from '../../../../src/billing/model.js';
+import { assertCatalogCurrency } from '../../../../src/billing/BillingStore.js';
 import { PromoRateLimiter } from '../../../../src/billing/PromoRateLimiter.js';
 import { hashPromoCode } from '../../../../src/billing/PostgresBilling.js';
 import {
@@ -327,7 +328,13 @@ class FakeBillingConsoleStore implements IBillingConsoleStore {
   }
 
   async applyStripeWebhookEvent(input: BillingWebhookApplyInput): Promise<'duplicate' | 'processed' | 'ignored'> {
-    if (this.webhookEvents.has(input.eventId)) return 'duplicate';
+    if (this.webhookEvents.has(input.eventId)) {
+      return 'duplicate';
+    }
+    const projection = input.verifiedSnapshot?.subscription ?? input.unmappedSubscription;
+    if (projection) {
+      assertCatalogCurrency(projection.currency, DEFAULT_BILLING_PLAN_CATALOG.currency);
+    }
     if (input.ignoredAudit) {
       this.webhookEvents.set(input.eventId, { type: input.eventType, status: 'ignored' });
       this.auditEvents.push({
@@ -1046,6 +1053,28 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         ...overrides,
       };
     }
+
+    it.each([' USD', 'eur'])('keeps a %s delivery retryable and applies the corrected event once', async currency => {
+      const app = await buildApp();
+      const sub = makeStripeSub({ currency });
+      stripe.retrieveSubscription.mockResolvedValueOnce(sub).mockResolvedValueOnce(makeStripeSub({ currency: 'uSd' }));
+      const raw = JSON.stringify({
+        id: 'evt_currency', type: 'customer.subscription.updated', data: { object: { id: sub.id, customer: sub.customer } },
+      });
+      const post = () => request(app).post('/webhooks/stripe').set('Content-Type', 'application/json')
+        .set('stripe-signature', signStripeWebhookPayload(raw, WEBHOOK_SECRET, Math.floor(clockMs / 1000))).send(raw);
+      const failure = await post();
+      expect(failure.status).toBe(500);
+      expect(failure.body).toEqual({ code: 'webhook_processing_failed' });
+      expect(store.webhookEvents.size).toBe(0);
+      expect(store.customersByStripe.has(sub.customer)).toBe(false);
+      expect(store.subscriptions.size).toBe(0);
+      expect(store.auditEvents).toHaveLength(0);
+      expect(await post()).toMatchObject({ status: 200, body: { received: true, status: 'processed' } });
+      expect(await post()).toMatchObject({ status: 200, body: { received: true, status: 'duplicate' } });
+      expect(store.auditEvents).toHaveLength(1);
+      expect(stripe.retrieveSubscription).toHaveBeenCalledTimes(2);
+    });
 
     it('fails closed 503 when DOLLHOUSE_STRIPE_WEBHOOK_SECRET is unset', async () => {
       const app = await buildApp({ webhookSecret: undefined });

@@ -3,6 +3,8 @@ import type { DatabaseInstance } from '../../../src/database/connection.js';
 import {
   STRIPE_API_VERSION,
   StripeApiError,
+  StripeSubscriptionCurrencyError,
+  type StripeSubscription,
   StripeClient,
   cancelActiveSubscriptionsForUser,
   createCancelActiveSubscriptionsForUser,
@@ -13,6 +15,7 @@ import {
 } from '../../../src/billing/StripeClient.js';
 import {
   DEFAULT_BILLING_PLAN_CATALOG,
+  extractUnmappedSubscriptionState,
   mapStripeSubscriptionToSnapshot,
   parsePlanCatalogFromJson,
   parseStripePriceMapFromJson,
@@ -709,5 +712,53 @@ describe('cancelActiveSubscriptionsForUser', () => {
         stripe: stripeNetworkErr,
       }),
     ).rejects.toThrow('fetch failed');
+  });
+});
+
+describe('subscription currency', () => {
+  const base = { id: 'sub_currency', customer: 'cus_1', status: 'active' };
+  const catalog = parseStripePriceMapFromJson(JSON.stringify({ 'pro:month:gateway': 'price_known' }));
+  const at = new Date('2030-01-01T00:00:00Z');
+  const client = (body: unknown) => new StripeClient({ secretKey: 'unit', fetchFn: async () => jsonResponse(body) });
+
+  function projected(currency: unknown, priceId: string): StripeSubscription {
+    return {
+      ...base, currency: currency as string, currentPeriodStart: null, currentPeriodEnd: null,
+      metadata: {}, cancelAtPeriodEnd: false, items: [{ id: 'si_1', priceId, quantity: 1 }],
+    };
+  }
+
+  it.each([undefined, null, 1, {}, '', '   ', ' usd', 'usd ', 'usd\n', 'US', 'USDA', 'us1', 'u$d', 'uſd', 'ＵＳＤ'])(
+    'rejects %j before price selection or unmapped projection', async currency => {
+      const result = client({ ...base, currency }).retrieveSubscription(base.id);
+      await expect(result).rejects.toBeInstanceOf(StripeSubscriptionCurrencyError);
+      await expect(result).rejects.toMatchObject({
+        status: 502, message: 'Invalid subscription currency', stripeCode: 'invalid_subscription_currency',
+      });
+      for (const price of ['price_known', 'price_other']) {
+        const sub = projected(currency, price);
+        expect(() => mapStripeSubscriptionToSnapshot(sub, catalog, at)).toThrow(StripeSubscriptionCurrencyError);
+        expect(() => extractUnmappedSubscriptionState(sub)).toThrow(StripeSubscriptionCurrencyError);
+      }
+    },
+  );
+
+  it.each([['USD', 'usd'], ['uSd', 'usd'], ['EUR', 'eur']])('retains and normalizes %s', async (currency, expected) => {
+    const sub = await client({ ...base, currency }).retrieveSubscription(base.id);
+    expect(sub.currency).toBe(expected);
+    const mapped = mapStripeSubscriptionToSnapshot(projected(currency, 'price_known'), catalog, at);
+    expect(mapped?.subscription.currency).toBe(expected);
+    expect(mapStripeSubscriptionToSnapshot(sub, catalog, at)).toBeNull();
+    expect(extractUnmappedSubscriptionState(sub).currency).toBe(expected);
+  });
+
+  it('propagates missing currency from a later page and cancellation as an upstream failure', async () => {
+    const fetchFn = jest.fn<StripeFetchFn>()
+      .mockResolvedValueOnce(jsonResponse({ has_more: true, data: [{ ...base, id: 'sub_first', currency: 'usd' }] }))
+      .mockResolvedValueOnce(jsonResponse({ has_more: false, data: [base] }));
+    const stripe = new StripeClient({ secretKey: 'unit', fetchFn });
+    await expect(stripe.listActiveSubscriptions(base.customer)).rejects.toBeInstanceOf(StripeSubscriptionCurrencyError);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    await expect(client(base).cancelSubscription(base.id)).rejects.toBeInstanceOf(StripeSubscriptionCurrencyError);
   });
 });

@@ -136,6 +136,20 @@ export class StripeApiError extends Error {
   }
 }
 
+export class StripeSubscriptionCurrencyError extends StripeApiError {
+  constructor() {
+    super('Invalid subscription currency', 502, 'invalid_subscription_currency');
+    this.name = 'StripeSubscriptionCurrencyError';
+  }
+}
+
+export function requireSubscriptionCurrency(value: unknown): string {
+  if (typeof value !== 'string' || value.length !== 3 || !/^[A-Za-z]{3}$/.test(value)) {
+    throw new StripeSubscriptionCurrencyError();
+  }
+  return value.toLowerCase();
+}
+
 function isStripeResourceMissingError(error: unknown): boolean {
   return error instanceof StripeApiError && (error.status === 404 || error.stripeCode === 'resource_missing');
 }
@@ -336,7 +350,7 @@ function parseStripeSubscription(raw: Record<string, unknown>): StripeSubscripti
   const id = stringOrNull(raw.id);
   const customer = stringOrNull(raw.customer);
   const status = typeof raw.status === 'string' ? raw.status : '';
-  const currency = typeof raw.currency === 'string' ? raw.currency.toLowerCase() : '';
+  const currency = requireSubscriptionCurrency(raw.currency);
   if (!id || !customer || !status) {
     throw new StripeApiError('Unexpected Stripe subscription response shape', 502);
   }
@@ -356,7 +370,7 @@ function parseStripeSubscription(raw: Record<string, unknown>): StripeSubscripti
     id,
     customer,
     status,
-    currency: currency || 'usd',
+    currency,
     currentPeriodStart: rootStart ?? (itemStarts.length > 0 ? Math.min(...itemStarts) : null),
     currentPeriodEnd: rootEnd ?? (itemEnds.length > 0 ? Math.max(...itemEnds) : null),
     cancelAtPeriodEnd: raw.cancel_at_period_end === true,

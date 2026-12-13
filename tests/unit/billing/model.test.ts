@@ -53,6 +53,7 @@ describe('standalone entitlement derivation', () => {
   it.each([
     { activeUntil: null, endedAt: now },
     { activeUntil: now, endedAt: null },
+    { activeUntil: now, endedAt: now },
     { activeUntil: future, endedAt: now },
     { activeUntil: now, endedAt: future },
   ])('anchors grace to the first end for %j, even after the grant disappears', boundaries => {
@@ -136,9 +137,9 @@ describe('entitlement policy version', () => {
     expect(deriveSnapshot(catalog, [], [], now).policyDigest).toBe(catalogDigest(catalog));
   });
 
-  it('discards a v3 grace window extended by a late cancellation before granting export access', async () => {
+  it.each([2, 3])('refreshes v%i grace once and discards a late cancellation extension', async version => {
     const stale = deriveSnapshot(catalog, [grant({ endedAt: now })], [], now);
-    stale.policyDigest = legacyDigest(catalog, 3);
+    stale.policyDigest = legacyDigest(catalog, version);
     const expired = grant({ activeUntil: new Date('2029-12-01T00:00:00Z'), endedAt: now });
     let saved = stale;
     const store: EntitlementStore = {
@@ -146,12 +147,17 @@ describe('entitlement policy version', () => {
       version: async () => ({ version: 1, dirty: false, policyDigest: saved.policyDigest }),
       snapshot: async () => saved,
     };
-    const reader = new EntitlementReader(store, () => now, {
-      ensureSnapshot: async () => { saved = deriveSnapshot(catalog, [expired], saved.modules, now); },
+    const failed = new EntitlementReader(store, () => now, {
+      ensureSnapshot: async () => { throw new Error('Offline'); },
     });
+    expect((await failed.read(p)).status).toBe('unavailable');
+    const ensureSnapshot = jest.fn(async () => { saved = deriveSnapshot(catalog, [expired], saved.modules, now); });
+    const reader = new EntitlementReader(store, () => now, { ensureSnapshot });
     expect(stale.modules[1].status).toBe('grace');
     expect((await reader.read(p)).readExportModules).toEqual(['dollhouse']);
     expect(saved.modules[1].status).toBe('expired');
+    expect((await reader.read(p)).readExportModules).toEqual(['dollhouse']);
+    expect(ensureSnapshot).toHaveBeenCalledTimes(1);
   });
 
   it('treats a snapshot persisted under the original dunning policy as stale and reconciles it on read', async () => {
