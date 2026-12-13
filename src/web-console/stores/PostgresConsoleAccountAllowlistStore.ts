@@ -9,14 +9,14 @@ import {
   lockAuthPrincipalsWithTx,
 } from '../../database/authPrincipalLock.js';
 import { accountAllowlistEntries } from '../../database/schema/index.js';
-import { authIdentityEvents, authKv } from '../../database/schema/auth.js';
+import { authKv } from '../../database/schema/auth.js';
 import type { AllowlistMatchValues } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
-import { upsertAuthAccountWithTx } from '../../auth/embedded-as/storage/PostgresAuthStorageLayer.js';
+import { insertIdentityEventWithTx, upsertAuthAccountWithTx } from '../../auth/embedded-as/storage/PostgresAuthStorageLayer.js';
 import type {
   AtomicAccountProvisioningInput,
   AllowlistGateResult,
 } from '../../auth/embedded-as/allowlistGate.js';
-import { logger } from '../../utils/logger.js';
+import { reportIdentityAuditFailure } from '../../auth/embedded-as/identityAudit.js';
 import {
   ConsoleStoreConflictError,
   isUniqueViolation,
@@ -86,9 +86,11 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
   async provisionAccountIfAllowed(
     input: AtomicAccountProvisioningInput,
   ): Promise<AllowlistGateResult> {
+    input = structuredClone(input);
     return withSystemContext(this.db, async tx => {
-      await lockAuthPrincipalsWithTx(tx, [input.identity.sub]);
-      if (input.identity.method === 'microsoft' && await subjectDeniedWithTx(tx, 'microsoft', input.identity.sub)) {
+      const { method, sub } = input.identity;
+      await lockAuthPrincipalsWithTx(tx, [sub]);
+      if ((method === 'microsoft' || method === 'apple') && await subjectDeniedWithTx(tx, method, sub)) {
         return recordAllowlistDenialWithTx(tx, input);
       }
       await lockAuthAllowlistIdentitiesWithTx(tx, allowlistLockIdentities({
@@ -117,19 +119,8 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
       if (isBootstrapAdmin || (!decision.denied && (
         decision.matched || selfSignupAllowed || (!input.required && !hasAnyEntries)
       ))) {
-        if (!await upsertAuthAccountWithTx(tx, input.account)) {
+        if (!await upsertAuthAccountWithTx(tx, input.account, input.successAuditEvent)) {
           return recordAllowlistDenialWithTx(tx, input);
-        }
-        if (input.successAuditEvent) {
-          const event = input.successAuditEvent;
-          await tx.insert(authIdentityEvents).values({
-            type: event.type,
-            sub: event.sub ?? null,
-            provider: event.provider ?? null,
-            externalSub: event.externalSub ?? null,
-            details: event.details ?? null,
-            timestamp: event.timestamp,
-          });
         }
         return { allowed: true };
       }
@@ -252,22 +243,16 @@ async function recordAllowlistDenialWithTx(
   if (input.identity.email !== undefined) details.email = input.identity.email;
   if (input.identity.githubUsername !== undefined) details.githubUsername = input.identity.githubUsername;
   try {
-    await tx.transaction(async savepoint => {
-      await savepoint.insert(authIdentityEvents).values({
-        type: 'auth.allowlist_denied',
-        sub: input.identity.sub,
-        provider: input.identity.provider ?? null,
-        externalSub: input.identity.externalSub ?? null,
-        details,
-        timestamp: Date.now(),
-      });
-    });
-  } catch (error) {
-    logger.warn('[allowlistGate] audit event emit failed', {
-      error: error instanceof Error ? error.message : String(error),
-      method: input.identity.method,
+    await tx.transaction(savepoint => insertIdentityEventWithTx(savepoint, {
+      type: 'auth.allowlist_denied',
       sub: input.identity.sub,
-    });
+      provider: input.identity.provider,
+      externalSub: input.identity.externalSub,
+      details,
+      timestamp: Date.now(),
+    }));
+  } catch {
+    reportIdentityAuditFailure('denied', input.identity.method);
   }
   return {
     allowed: false,

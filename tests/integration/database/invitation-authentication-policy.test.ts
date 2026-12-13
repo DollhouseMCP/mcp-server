@@ -100,6 +100,11 @@ describe('durable invitation authentication policy', () => {
     const linked = await account(user.id);
     await db.update(accountInvitations).set({ state: 'revoked', revokedAt: new Date() }).where(eq(accountInvitations.id, user.id));
     expect(await storage.isAccountAllowed(linked.sub)).toBe(false);
+    const other = await account(null);
+    expect(await new PostgresConsoleAccountAdminStore(db).linkIdentity({
+      userId: user.id, sub: other.sub, linkedAt: new Date(),
+    })).toEqual({ kind: 'policy_denied' });
+    expect((await db.select().from(authAccounts).where(eq(authAccounts.sub, other.sub)))[0].userId).toBeNull();
   });
 
   it('rejects attaching alternatives but permits a coherent GitHub identity', async () => {
@@ -108,8 +113,8 @@ describe('durable invitation authentication policy', () => {
     const local = await account(null);
     const github = await account(null, 'github', githubId());
     const link = (sub: string) => withSystemContext(db, tx => linkConsoleIdentityWithTx(tx, { userId: user.id, sub, linkedAt: new Date() }));
-    expect(await link(local.sub)).toBeNull();
-    expect(await link(github.sub)).toMatchObject({ linkedUserId: user.id });
+    expect(await link(local.sub)).toEqual({ kind: 'policy_denied' });
+    expect(await link(github.sub)).toEqual({ kind: 'linked', sub: github.sub, linkedUserId: user.id });
     expect((await db.select().from(authAccounts).where(eq(authAccounts.sub, local.sub)))[0].userId).toBeNull();
   });
 
@@ -156,7 +161,8 @@ describe('durable invitation authentication policy', () => {
     const linked = await account(null, provider, externalSub, sub);
     expect(await withSystemContext(db, tx => linkConsoleIdentityWithTx(tx, {
       userId: user.id, sub, linkedAt: new Date(),
-    }))).toBeNull();
+    }))).toEqual({ kind: 'policy_denied' });
+    expect((await db.select().from(authAccounts).where(eq(authAccounts.sub, sub)))[0].userId).toBeNull();
     await db.update(authAccounts).set({ userId: user.id }).where(eq(authAccounts.sub, sub));
     expect(await storage.isAccountAllowed(linked.sub)).toBe(false);
     await db.delete(authAccounts).where(eq(authAccounts.sub, sub));
@@ -219,14 +225,14 @@ describe('durable invitation authentication policy', () => {
     const linkInput = { userId: legacy.id, sub: local.sub, linkedAt: new Date() };
     const linking = new PostgresConsoleAccountAdminStore(db).linkIdentity(linkInput);
     linkInput.userId = cohort.id;
-    expect(await linking).toMatchObject({ linkedUserId: legacy.id });
+    expect(await linking).toMatchObject({ kind: 'linked', linkedUserId: legacy.id });
 
     const other = await account(null);
     await withSystemContext(db, async tx => {
       const owned = { userId: legacy.id, sub: other.sub, linkedAt: new Date() };
       const operation = linkConsoleIdentityWithTx(tx, owned);
       owned.userId = cohort.id;
-      expect(await operation).toMatchObject({ linkedUserId: legacy.id });
+      expect(await operation).toMatchObject({ kind: 'linked', linkedUserId: legacy.id });
     });
   });
 

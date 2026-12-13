@@ -12,9 +12,11 @@ import type {
   ConsoleRoleAssignment,
   IConsoleAccountAdminStore,
   IdentityLinkInput,
+  IdentityLinkOutcome,
   IdentityMutationResult,
   IdentityUnlinkInput,
   LinkedIdentity,
+  LinkFailure,
   PrincipalAuthzVersionBumpInput,
   PrincipalDeletionInput,
   PrincipalDeletionOutcome,
@@ -35,7 +37,8 @@ import {
   WouldOrphanAccountsAdminError,
   clonePrincipalSummary,
   cloneRoleAssignment,
-  validateIdentityLinkInput,
+  identityLinkBlocker,
+  ownedIdentityLinkInput,
   validateIdentitySub,
   validateIdentityUnlinkInput,
   validatePrincipalDirectoryQuery,
@@ -52,6 +55,7 @@ import {
 export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminStore {
   private readonly principals = new Map<string, ConsolePrincipalSummary>();
   private readonly roles = new Map<string, ConsoleRoleAssignment>();
+  private readonly reservedSubjects = new Set<string>();
   private readonly identities = new Map<string, LinkedIdentity>();
 
   constructor(
@@ -288,17 +292,36 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
     return identity ? cloneLinkedIdentity(identity) : null;
   }
 
-  async linkIdentity(input: IdentityLinkInput): Promise<IdentityMutationResult | null> {
-    if (isInternalUserId(input.userId)) return null;
-    await Promise.resolve();
-    validateIdentityLinkInput(input);
-    const identity = this.identities.get(input.sub);
-    // Only an unlinked login can be attached (mirrors the Postgres WHERE).
-    if (!identity) return null;
-    if (identity.linkedUserId !== null) return null;
-    const updated = { ...identity, linkedUserId: input.userId };
-    this.identities.set(input.sub, updated);
-    return { sub: updated.sub, linkedUserId: updated.linkedUserId };
+  async linkIdentity(input: IdentityLinkInput): Promise<IdentityLinkOutcome> {
+    const staged = this.stageIdentityLink(input);
+    staged.finish(true);
+    return staged.outcome;
+  }
+
+  stageIdentityLink(input: IdentityLinkInput): { outcome: IdentityLinkOutcome; finish: (commit: boolean) => void } {
+    const { userId, sub } = ownedIdentityLinkInput(input);
+    const blocked = (kind: LinkFailure) => ({ outcome: { kind }, finish: () => undefined });
+    if (isInternalUserId(userId) || !this.principals.has(userId)) return blocked('principal_missing');
+    if (this.reservedSubjects.has(sub)) return blocked('link_conflict');
+    const identity = this.identities.get(sub);
+    if (!identity) return blocked('identity_missing');
+    const reason = identityLinkBlocker(identity.linkedUserId, userId);
+    if (reason) return blocked(reason);
+
+    this.reservedSubjects.add(sub);
+    let finished = false;
+    return {
+      outcome: { kind: 'linked', sub, linkedUserId: userId },
+      finish: commit => {
+        if (finished) return;
+        finished = true;
+        try {
+          if (commit) this.identities.set(sub, { ...identity, linkedUserId: userId });
+        } finally {
+          this.reservedSubjects.delete(sub);
+        }
+      },
+    };
   }
 
   async unlinkIdentity(input: IdentityUnlinkInput): Promise<IdentityMutationResult | null> {

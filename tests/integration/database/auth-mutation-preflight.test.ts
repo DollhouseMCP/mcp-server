@@ -94,7 +94,7 @@ describe('activation resource preflight', () => {
       expect(waiting).toBe(true);
       await lockAuthMutationResourcesWithTx(contender);
     });
-    expect(await linking).toMatchObject({ linkedUserId: userId });
+    expect(await linking).toEqual({ kind: 'linked', sub, linkedUserId: userId });
     const [linked] = await db.select().from(authAccounts).where(eq(authAccounts.sub, sub));
     expect(linked.userId).toBe(userId);
   });
