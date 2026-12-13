@@ -29,7 +29,7 @@ export class FrontmatterParser {
    * @param rawContent - Full file content including frontmatter delimiters
    * @returns Extracted metadata with defaults for missing fields
    */
-  static extractMetadata(rawContent: string, elementType?: string, filePath?: string): FrontmatterData {
+  static extractMetadata(rawContent: string, elementType?: string, filePath?: string, importName?: string): FrontmatterData {
     const parsed = SecureYamlParser.parse(rawContent, {
       validateContent: true,
       validateFields: false,
@@ -40,7 +40,10 @@ export class FrontmatterParser {
 
     // The index holds the stored name (canonical, or the type's one default), the same one the hydrated element carries.
     // A nameless definition is named by its filename stem, as the loader names it.
-    const normalizedName = storedElementName(data.name, elementType, filePath ? path.basename(filePath, path.extname(filePath)) : undefined);
+    const stem = filePath ? path.basename(filePath, path.extname(filePath)) : undefined;
+    const blank = typeof data.name !== 'string' || !data.name.trim();
+    const sourceName = importName !== undefined && blank ? importName : data.name;
+    const normalizedName = storedElementName(sourceName, elementType, stem);
     const normalizedDescription = typeof data.description === 'string'
       ? FrontmatterParser.normalizeText(data.description)
       : '';

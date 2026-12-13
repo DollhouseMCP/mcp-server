@@ -39,12 +39,13 @@ export class MemoryMetadataExtractor {
    *
    * @param rawContent - Full YAML file content
    * @param relativePath - Path relative to the memories element directory
+   * @param missingName Filename stem for CLI imports. Index readers keep the memory default.
    * @returns Partial ElementIndexEntry with extracted fields
    */
-  static extractMetadata(rawContent: string, relativePath: string): Partial<ElementIndexEntry> {
+  static extractMetadata(rawContent: string, relativePath: string, missingName = DEFAULT_MEMORY_NAME): Partial<ElementIndexEntry> {
     // Empty documents have no metadata yet; parser rejections are never defaults.
     if (!rawContent || typeof rawContent !== 'string' || rawContent.trim().length === 0) {
-      return MemoryMetadataExtractor.defaultEntry(relativePath);
+      return MemoryMetadataExtractor.defaultEntry(relativePath, missingName);
     }
 
     const yamlData = MemoryMetadataExtractor.parseMetadataYaml(rawContent, relativePath);
@@ -54,9 +55,10 @@ export class MemoryMetadataExtractor {
     const memoryType = MemoryMetadataExtractor.normalizedString(metadataSource.memoryType)
       || MemoryMetadataExtractor.inferMemoryType(relativePath);
 
+    const name = MemoryMetadataExtractor.normalizedString(metadataSource.name);
     const entry: Partial<ElementIndexEntry> = {
       filePath: relativePath,
-      name: MemoryMetadataExtractor.normalizedString(metadataSource.name) || DEFAULT_MEMORY_NAME,
+      name: name.trim() ? name : missingName,
       description: MemoryMetadataExtractor.normalizedString(metadataSource.description),
       version: MemoryMetadataExtractor.normalizedString(metadataSource.version) || '1.0.0',
       author: MemoryMetadataExtractor.normalizedString(metadataSource.author),
@@ -153,10 +155,10 @@ export class MemoryMetadataExtractor {
   }
 
   /** Return a minimal default entry for an empty document. */
-  private static defaultEntry(relativePath: string): Partial<ElementIndexEntry> {
+  private static defaultEntry(relativePath: string, name: string): Partial<ElementIndexEntry> {
     return {
       filePath: relativePath,
-      name: DEFAULT_MEMORY_NAME,
+      name,
       description: '',
       version: '1.0.0',
       author: '',

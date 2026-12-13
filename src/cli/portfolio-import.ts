@@ -83,16 +83,21 @@ function localUserId(env: NodeJS.ProcessEnv): string {
   return validateUserId(env.DOLLHOUSE_USER?.trim() || STDIO_DEFAULT_USER_ID);
 }
 
-async function defaultPortfolioDirectory(env: NodeJS.ProcessEnv): Promise<string> {
+/** Both import CLIs read the local stdio portfolio, independently of the destination identity. */
+export async function resolveImportDirectory(env: NodeJS.ProcessEnv, explicit?: string): Promise<string> {
+  if (explicit !== undefined) {
+    if (!explicit.trim()) throw new ImportSourceError('Provide a non-empty --portfolio-dir.');
+    return resolve(explicit);
+  }
   const configured = env.DOLLHOUSE_PORTFOLIO_DIR?.trim();
   if (configured) {
     // An explicit root may be a flat portfolio directory or a per-user layout.
     const root = resolve(configured);
     const users = await lstat(join(root, 'users')).catch(() => null);
-    if (!users?.isDirectory()) return configured;
+    if (!users?.isDirectory()) return root;
     const directory = new PerUserPathResolver(root).getUserPortfolioDir(localUserId(env));
     const portfolio = await lstat(directory).catch(() => null);
-    return portfolio?.isDirectory() ? directory : configured;
+    return portfolio?.isDirectory() ? directory : root;
   }
 
   const homeDir = env.DOLLHOUSE_HOME_DIR?.trim() || homedir();
@@ -219,7 +224,7 @@ export async function runPortfolioCli(args: string[], deps: CliDependencies): Pr
     }
     const source = values.bundle === undefined
       ? await readPortfolioFolder(
-        portfolioFiles(values['portfolio-dir'] ?? await defaultPortfolioDirectory(deps.env)), yaml,
+        portfolioFiles(await resolveImportDirectory(deps.env, values['portfolio-dir'])), yaml,
       )
       : parsePortfolioBundle(await readBundle(values.bundle));
     const plan = chunkPortfolio(source, yaml);
