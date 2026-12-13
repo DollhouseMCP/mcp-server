@@ -185,6 +185,8 @@ export interface IAuthStorageLayer {
 
   findAccountByExternalId(provider: string, externalSub: string): Promise<StoredAccount | null>;
   upsertAccount(account: StoredAccount): Promise<void>;
+  /** Persist both records in one transaction, rolling back the account on audit failure. */
+  upsertAccountWithIdentityEvent?(account: StoredAccount, event: IdentityAuditEvent): Promise<void>;
   getAccount(sub: string): Promise<StoredAccount | null>;
 
   // --- Bootstrap state (must-fix #22, spec L923) ---

@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { microsoftOidc } from '../../../src/auth/embedded-as/methods/microsoftOidc.js';
 import { withSystemContext } from '../../../src/database/admin.js';
 import { deleteConsolePrincipalWithTx } from '../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
-import { authAccounts, authKv, users } from '../../../src/database/schema/index.js';
+import { authAccounts, authIdentityEvents, authKv, users } from '../../../src/database/schema/index.js';
 import { SIGNUP_INTENT_COOKIE_NAME } from '../../../src/web-console/signup/index.js';
 import { useOidcConsole } from './oauth-flow-oidc-helpers.js';
 
@@ -24,6 +24,7 @@ describe.each([work, personal])('Microsoft signup and returning login for tenant
     expect(account).toMatchObject({ sub, emailVerified: false });
     expect(account?.email).toBeUndefined();
     expect(account?.rawProfile).toBeUndefined();
+    expect(await storage.listIdentityEvents({ type: 'auth.social.identity_changed' })).toEqual([]);
     expect(consented).toEqual([user]);
     expect(fixture.exchanges).toBe(2);
     expect(fixture.keyRequests).toBe(1);
@@ -34,6 +35,7 @@ describe.each([work, personal])('Microsoft signup and returning login for tenant
     await storage.allowlistAdd({ kind: 'email', value: email });
     const client = browser();
     expect((await client.visit(await client.authorize(false))).status).toBe(403);
+    expect(await storage.listIdentityEvents({ type: 'auth.allowlist_denied' })).toHaveLength(1);
     const callback = await client.authorize(true);
     const cookies = client.jar.header().split('; ').filter(pair => !pair.startsWith(SIGNUP_INTENT_COOKIE_NAME + '='));
     const denied = await fetch(callback, { redirect: 'manual', headers: { Cookie: cookies.join('; ') } });
@@ -100,5 +102,8 @@ describe('Microsoft callback and account controls', () => {
     const retry = browser();
     expect((await retry.visit(await retry.authorize(true))).status).toBe(403);
     expect(await db.select().from(authAccounts).where(eq(authAccounts.sub, sub))).toHaveLength(0);
+    const events = await db.select().from(authIdentityEvents).where(eq(authIdentityEvents.sub, sub));
+    expect(events.filter(row => row.type === 'auth.allowlist_denied')).toMatchObject([{ provider: 'microsoft', externalSub }]);
+    expect(events.filter(row => row.type === 'auth.social.identity_changed')).toEqual([]);
   });
 });

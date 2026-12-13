@@ -3,6 +3,8 @@ import type { DatabaseMemoryAccountDeletionBoundary } from '../../storage/Databa
 import { invitationIdentityAllowedSql } from '../../auth/InvitationAuthenticationPolicy.js';
 import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 
+import { subjectDeniedWithTx } from '../../database/allowlistTombstone.js';
+import { lockAuthPrincipalsWithTx } from '../../database/authPrincipalLock.js';
 import { INTERNAL_USER_IDS, isInternalUserId } from '../../database/internalUsers.js';
 import { withSystemContext } from '../../database/admin.js';
 import type { DatabaseInstance } from '../../database/connection.js';
@@ -20,6 +22,7 @@ import type {
   ConsoleRoleAssignment,
   IConsoleAccountAdminStore,
   IdentityLinkInput,
+  IdentityLinkOutcome,
   IdentityMutationResult,
   IdentityUnlinkInput,
   LinkedIdentity,
@@ -42,7 +45,8 @@ import {
   assertAdminRole,
   clonePrincipalSummary,
   cloneRoleAssignment,
-  validateIdentityLinkInput,
+  identityLinkBlocker,
+  ownedIdentityLinkInput,
   validateIdentitySub,
   validateIdentityUnlinkInput,
   validatePrincipalDirectoryQuery,
@@ -252,10 +256,10 @@ export class PostgresConsoleAccountAdminStore implements IConsoleAccountAdminSto
     return { items, nextCursor };
   }
 
-  async linkIdentity(input: IdentityLinkInput): Promise<IdentityMutationResult | null> {
-    if (isInternalUserId(input.userId)) return null;
-    input = structuredClone(input);
-    return withSystemContext(this.db, tx => linkConsoleIdentityWithTx(tx, input));
+  async linkIdentity(input: IdentityLinkInput): Promise<IdentityLinkOutcome> {
+    const owned = ownedIdentityLinkInput(input);
+    if (isInternalUserId(owned.userId)) return { kind: 'principal_missing' };
+    return withSystemContext(this.db, tx => linkOwnedIdentity(tx, owned));
   }
 
   async unlinkIdentity(input: IdentityUnlinkInput): Promise<IdentityMutationResult | null> {
@@ -584,21 +588,48 @@ export async function deleteConsolePrincipalWithTx(
 export async function linkConsoleIdentityWithTx(
   tx: DrizzleTx,
   input: IdentityLinkInput,
-): Promise<IdentityMutationResult | null> {
-  input = structuredClone(input);
-  validateIdentityLinkInput(input);
-  // Observe the retained cohort marker only after a concurrent user creation
-  // commits, and keep users -> auth_accounts ordering with principal deletion.
-  const [target] = await tx.select({ id: users.id }).from(users).where(eq(users.id, input.userId)).for('key share');
-  if (!target) return null;
-  // Only an UNLINKED login can be attached; the service rejects already-linked
-  // targets up front, and this WHERE makes the write itself race-safe.
-  const rows = await tx.update(authAccounts)
-    .set({ userId: input.userId, unlinkedAt: null, updatedAt: input.linkedAt })
-    .where(and(eq(authAccounts.sub, input.sub), isNull(authAccounts.userId),
-      invitationIdentityAllowedSql(sql`${input.userId}::uuid`, authAccounts)))
+): Promise<IdentityLinkOutcome> {
+  const owned = ownedIdentityLinkInput(input);
+  if (isInternalUserId(owned.userId)) return { kind: 'principal_missing' };
+  return linkOwnedIdentity(tx, owned);
+}
+
+async function linkOwnedIdentity(tx: DrizzleTx, input: IdentityLinkInput): Promise<IdentityLinkOutcome> {
+  const { userId, sub, linkedAt } = input;
+  // Match deletion and self-service order. Invitation issuance also serializes
+  // on users, so observe its retained cohort marker in a later statement.
+  const [target] = await tx.select({ id: users.id }).from(users)
+    .where(and(eq(users.id, userId), isNull(users.deletedAt))).for('key share');
+  if (!target) return { kind: 'principal_missing' };
+  await lockAuthPrincipalsWithTx(tx, [sub]);
+  const subject = eq(authAccounts.sub, sub);
+  const [login] = await tx.select({
+    userId: authAccounts.userId, provider: authAccounts.provider, externalSub: authAccounts.externalSub,
+  }).from(authAccounts).where(subject).for('update');
+  const blocker = identityLinkBlocker(login?.userId, userId);
+  if (blocker) return { kind: blocker };
+  if (await subjectLinkDenied(tx, login, sub)) return { kind: 'policy_denied' };
+
+  const eligible = invitationIdentityAllowedSql(sql`${userId}::uuid`, authAccounts);
+  const [linked] = await tx.update(authAccounts)
+    .set({ userId, unlinkedAt: null, updatedAt: linkedAt })
+    .where(and(subject, isNull(authAccounts.userId), eligible))
     .returning({ sub: authAccounts.sub, userId: authAccounts.userId });
-  return rows[0] ? { sub: rows[0].sub, linkedUserId: rows[0].userId } : null;
+  if (linked?.userId === userId) return { kind: 'linked', sub: linked.sub, linkedUserId: userId };
+
+  const [current] = await tx.select({ userId: authAccounts.userId, eligible })
+    .from(authAccounts).where(subject).for('update');
+  const reason = identityLinkBlocker(current?.userId, userId);
+  if (reason) return { kind: reason };
+  return { kind: current.eligible === true ? 'link_conflict' : 'policy_denied' };
+}
+
+async function subjectLinkDenied(
+  tx: DrizzleTx, { provider, externalSub }: { provider: string; externalSub: string }, sub: string,
+): Promise<boolean> {
+  if (provider !== 'apple' && provider !== 'microsoft') return false;
+  return sub !== `${provider}_${externalSub}` || !/^[A-Za-z0-9_-]{43}$/.test(externalSub)
+    || subjectDeniedWithTx(tx, provider, sub);
 }
 
 export async function unlinkConsoleIdentityWithTx(

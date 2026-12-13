@@ -3111,6 +3111,9 @@ describe('PostgresConsoleAccountAllowlistStore', () => {
     expect(allowlistSelect.for).toHaveBeenCalledWith('update');
     expect(tombstoneSelect.for).toHaveBeenCalledWith('update');
     expect(accountInsert.onConflictDoUpdate).toHaveBeenCalledTimes(1);
+    expect(transaction.insert).toHaveBeenCalledTimes(2);
+    expect(auditInsert.values).toHaveBeenCalledTimes(1);
+    expect(accountInsert.values.mock.invocationCallOrder[0]).toBeLessThan(auditInsert.values.mock.invocationCallOrder[0]);
     expect(auditInsert.values).toHaveBeenCalledWith(expect.objectContaining({
       type: 'auth.social.identity_changed',
       sub: 'github_42',

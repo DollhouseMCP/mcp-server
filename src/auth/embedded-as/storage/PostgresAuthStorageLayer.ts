@@ -38,6 +38,7 @@ import {
   authKv,
 } from '../../../database/schema/auth.js';
 import { authAllowlist } from '../../../database/schema/authAllowlist.js';
+import { reportIdentityAuditFailure } from '../identityAudit.js';
 import { normalizeAuthAllowlistValue } from '../allowlistIdentity.js';
 import type {
   AllowlistAddInput,
@@ -124,10 +125,20 @@ export class PostgresAuthStorageLayer implements IAuthStorageLayer {
     return rows.length > 0 ? rowToStoredAccount(rows[0]) : null;
   }
 
-  async upsertAccount(account: StoredAccount): Promise<void> {
-    account = structuredClone(account);
-    await withSystemContext(this.db, async (tx) => {
-      if (!await upsertAuthAccountWithTx(tx, account)) throw new Error('Authentication method is not available for this account');
+  upsertAccount(account: StoredAccount): Promise<void> {
+    return this.persistAccount(account);
+  }
+
+  upsertAccountWithIdentityEvent(account: StoredAccount, event: IdentityAuditEvent): Promise<void> {
+    return this.persistAccount(account, event);
+  }
+
+  private async persistAccount(account: StoredAccount, event?: IdentityAuditEvent): Promise<void> {
+    const owned = structuredClone({ account, event });
+    await withSystemContext(this.db, async tx => {
+      if (!await upsertAuthAccountWithTx(tx, owned.account, owned.event)) {
+        throw new Error('Authentication method is not available for this account');
+      }
     });
   }
 
@@ -219,16 +230,8 @@ export class PostgresAuthStorageLayer implements IAuthStorageLayer {
   // ---- Audit (must-fix #21) ----
 
   async recordIdentityEvent(event: IdentityAuditEvent): Promise<void> {
-    await withSystemContext(this.db, async (tx) => {
-      await tx.insert(authIdentityEvents).values({
-        type: event.type,
-        sub: event.sub ?? null,
-        provider: event.provider ?? null,
-        externalSub: event.externalSub ?? null,
-        details: event.details ?? null,
-        timestamp: event.timestamp,
-      });
-    });
+    const owned = structuredClone(event);
+    await withSystemContext(this.db, tx => insertIdentityEventWithTx(tx, owned));
   }
 
   async listIdentityEvents(filter?: IdentityEventFilter): Promise<IdentityAuditEvent[]> {
@@ -569,13 +572,27 @@ export class PostgresAuthStorageLayer implements IAuthStorageLayer {
   }
 }
 
+export async function insertIdentityEventWithTx(tx: DrizzleTx, event: IdentityAuditEvent): Promise<void> {
+  await tx.insert(authIdentityEvents).values({
+    type: event.type,
+    sub: event.sub ?? null,
+    provider: event.provider ?? null,
+    externalSub: event.externalSub ?? null,
+    details: event.details ?? null,
+    timestamp: event.timestamp,
+  });
+}
+
 /** Transaction-aware account upsert shared with the authoritative sign-in gate. */
-export async function upsertAuthAccountWithTx(tx: DrizzleTx, account: StoredAccount): Promise<boolean> {
+export async function upsertAuthAccountWithTx(
+  tx: DrizzleTx, account: StoredAccount, successAuditEvent?: IdentityAuditEvent,
+): Promise<boolean> {
+  const event = structuredClone(successAuditEvent);
   account = structuredClone(account);
-  if (account.provider === 'apple') {
+  if (account.provider === 'apple' || account.provider === 'microsoft') {
     // Reentrant for the console gate. Cover direct storage writes too.
     await lockAuthPrincipalsWithTx(tx, [account.sub]);
-    if (await subjectDeniedWithTx(tx, 'apple', account.sub)) return false;
+    if (await subjectDeniedWithTx(tx, account.provider, account.sub)) return false;
   }
   await assertInvitationIdentityWriteAllowed(tx, account);
   const row = storedAccountToRow(account);
@@ -602,6 +619,14 @@ export async function upsertAuthAccountWithTx(tx: DrizzleTx, account: StoredAcco
       invitationIdentityAllowedSql(existingUser, account)),
   }).returning({ sub: authAccounts.sub });
   if (written.length !== 1) throw new Error('Authentication method is not available for this account');
+  if (event) {
+    try {
+      await insertIdentityEventWithTx(tx, event);
+    } catch (error) {
+      reportIdentityAuditFailure('committed', account.provider);
+      throw error;
+    }
+  }
   return true;
 }
 
