@@ -48,7 +48,7 @@ export class PostgresConsoleSessionStore implements IConsoleSessionStore {
         gt(consoleSessions.absoluteExpiresAt, at),
       )).limit(1),
     );
-    return rows[0] ? fromRow(rows[0]) : null;
+    return rows[0] ? consoleSessionFromRow(rows[0]) : null;
   }
 
   async listActiveForUser(userId: string, at: Date = new Date(), limit = 100): Promise<ConsoleSessionRecord[]> {
@@ -62,7 +62,7 @@ export class PostgresConsoleSessionStore implements IConsoleSessionStore {
         gt(consoleSessions.absoluteExpiresAt, at),
       )).orderBy(desc(consoleSessions.lastUsedAt)).limit(limit),
     );
-    return rows.map(fromRow);
+    return rows.map(consoleSessionFromRow);
   }
 
   async touch(idHash: Buffer, touch: ConsoleSessionTouch, at: Date = new Date()): Promise<boolean> {
@@ -260,7 +260,7 @@ function toRow(record: ConsoleSessionRecord): typeof consoleSessions.$inferInser
   };
 }
 
-function fromRow(row: typeof consoleSessions.$inferSelect): ConsoleSessionRecord {
+export function consoleSessionFromRow(row: typeof consoleSessions.$inferSelect): ConsoleSessionRecord {
   const elevated = row.elevatedCapabilities as ConsoleCapability[];
   const record: ConsoleSessionRecord = {
     idHash: row.idHash,

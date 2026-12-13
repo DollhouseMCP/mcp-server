@@ -415,6 +415,9 @@ async function runAuthGate() {
     }
     connectBootstrap = await loadConnectBootstrap(metadata);
     showConsole(principal, metadata);
+    if (new URLSearchParams(globalThis.location.search).get('security') === '1') {
+      document.getElementById('account-security')?.click();
+    }
     globalThis.dispatchEvent(new CustomEvent('dh:authenticated', { detail: { principal } }));
     const tab = initialTab();
     if (tab) activateTab(tab); // default tab, or the one we returned to after step-up

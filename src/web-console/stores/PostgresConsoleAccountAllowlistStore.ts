@@ -36,6 +36,20 @@ import {
   validateAllowlistUpdateInput,
 } from './IConsoleAccountAllowlistStore.js';
 
+/** Use the same bootstrap subject and registry method for sign-in and the last-login guard. */
+export async function bootstrapAdminMatcherWithTx(tx: DrizzleTx, lock: boolean) {
+  const query = tx.select({ payload: authKv.payload }).from(authKv)
+    .where(and(eq(authKv.model, 'AuthBootstrap'), eq(authKv.id, 'state')))
+    .limit(1);
+  const [row] = lock ? await query.for('update') : await query;
+  const payload = row?.payload;
+  const state = payload && typeof payload === 'object' && !Array.isArray(payload)
+    ? payload as Record<string, unknown>
+    : null;
+  return (sub: string, method: string) => state?.completed === true
+    && state.adminSub === sub && state.adminMethod === method;
+}
+
 export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllowlistStore {
   constructor(private readonly db: DatabaseInstance) {}
 
@@ -82,7 +96,9 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
         githubUsername: input.identity.githubUsername,
         githubId: input.identity.githubId,
       }));
-      const isBootstrapAdmin = await isBootstrapAdminWithTx(tx, input.identity);
+      const matchesBootstrap = await bootstrapAdminMatcherWithTx(tx, true);
+      const isBootstrapAdmin = matchesBootstrap(input.identity.sub, input.identity.method);
+
       const values: AllowlistMatchValues = {
         email: input.identity.email,
         githubUsername: input.identity.githubUsername,
@@ -139,22 +155,6 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
   }
 }
 
-async function isBootstrapAdminWithTx(tx: DrizzleTx, identity: AtomicAccountProvisioningInput['identity']): Promise<boolean> {
-  const bootstrapRows = await tx.select({ payload: authKv.payload }).from(authKv)
-    .where(and(eq(authKv.model, 'AuthBootstrap'), eq(authKv.id, 'state')))
-    .limit(1)
-    .for('update');
-  const bootstrap = bootstrapRows[0]?.payload;
-  const bootstrapRecord = bootstrap && typeof bootstrap === 'object' && !Array.isArray(bootstrap)
-    ? bootstrap as Record<string, unknown>
-    : null;
-  return Boolean(
-    bootstrapRecord?.completed === true
-    && bootstrapRecord.adminSub === identity.sub
-    && bootstrapRecord.adminMethod === identity.method,
-  );
-}
-
 export async function accountAllowlistDeniesIdentityWithTx(
   tx: DrizzleTx,
   values: AllowlistMatchValues,
@@ -186,7 +186,7 @@ export async function accountAllowlistMatchesIdentityWithTx(
   return (await latestActiveIdentityGrantWithTx(tx, values, lockMatch)) !== null;
 }
 
-async function accountAllowlistIdentityDecisionWithTx(
+export async function accountAllowlistIdentityDecisionWithTx(
   tx: DrizzleTx,
   values: AllowlistMatchValues,
   lockRows = false,
@@ -351,7 +351,7 @@ export async function removeAccountAllowlistEntryWithTx(
 
 type AllowlistIdentity = Pick<ConsoleAccountAllowlistEntry, 'kind' | 'normalizedValue'>;
 
-function allowlistLockIdentities(values: AllowlistMatchValues): AllowlistIdentity[] {
+export function allowlistLockIdentities(values: AllowlistMatchValues): AllowlistIdentity[] {
   const identities: AllowlistIdentity[] = [];
   const add = (
     kind: ConsoleAccountAllowlistEntry['kind'],

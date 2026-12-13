@@ -162,7 +162,7 @@ async function bindGithubIdentity(tx: DrizzleTx, input: InvitationActivationInpu
     emailVerified: input.providerEmail !== null && input.providerEmailVerified, displayName: input.githubLogin,
     rawProfile: input.githubLogin ? { githubUsername: input.githubLogin } : null, lastAuthAt: now.getTime(), createdAt: now, updatedAt: now,
   }).onConflictDoUpdate({ target: [authAccounts.provider, authAccounts.externalSub], set: {
-    userId, email: input.providerEmail, emailVerified: input.providerEmail !== null && input.providerEmailVerified,
+    userId, unlinkedAt: null, email: input.providerEmail, emailVerified: input.providerEmail !== null && input.providerEmailVerified,
     displayName: input.githubLogin, rawProfile: input.githubLogin ? { githubUsername: input.githubLogin } : null, lastAuthAt: now.getTime(), updatedAt: now,
   } });
 }

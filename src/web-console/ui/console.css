@@ -357,7 +357,12 @@
 .security-card-title { font-family: var(--font-heading); font-weight: 700; color: var(--ink-900); }
 .security-close { appearance: none; background: none; border: none; cursor: pointer; font-size: 1.1rem; color: var(--ink-500); }
 .security-close:hover { color: var(--ink-900); }
-.security-card-body { padding: 1.1rem; }
+.security-card-body { padding: 1.1rem; max-height: 75vh; overflow-y: auto; }
+.security-section[data-logins] { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.security-logins { padding: 0; list-style: none; }
+.security-logins li { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem; overflow-wrap: anywhere; }
+.security-section[data-logins] .security-actions { align-items: end; }
+.security-section[data-logins] [hidden] { display: none; }
 .security-section-title { font-size: var(--step--1); font-weight: 700; color: var(--ink-700); margin: 0 0 0.5rem; }
 .security-status { display: inline-flex; align-items: center; gap: 0.4rem; font-family: var(--font-mono); font-size: var(--step--1); margin: 0 0 0.5rem; }
 .security-dot { width: 8px; height: 8px; border-radius: 50%; }

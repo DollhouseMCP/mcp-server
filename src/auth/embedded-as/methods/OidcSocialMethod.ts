@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { Request, RequestHandler, Response, Router } from 'express';
 import { logger } from '../../../utils/logger.js';
+import { finishAccountLink, isLinkState } from '../accountLink.js';
 import { renderAllowlistDeniedPage } from '../allowlistGate.js';
 import { sendAuthError } from '../browserErrorPage.js';
 import type {
@@ -49,6 +50,7 @@ interface CallbackInput {
 }
 
 export class OidcSocialMethod implements IAuthMethod {
+  readonly accountLink = { kind: 'redirect' } as const;
   readonly id: OidcSocialProvider['id'];
   readonly displayName: string;
   readonly modeFingerprint?: string;
@@ -141,30 +143,29 @@ export class OidcSocialMethod implements IAuthMethod {
 
   private async handleCallback(req: Request, res: Response, deps: ContributeRoutesDeps, input: CallbackInput): Promise<void> {
     const { storage } = this.options;
-    const { key, code, error, iss } = input;
-    const flow = await storage.genericGet(STATE_MODEL, key);
+    const flow = await storage.genericGet(STATE_MODEL, input.key);
     if (!isPendingFlow(flow)) return this.fail(req, res);
 
+    if (isLinkState(flow.interactionId)) {
+      return finishAccountLink(deps.accountLinks, req, res, flow.interactionId, this.id, async () => {
+        const exchange = await this.spendCode(input, flow);
+        return exchange && exchange();
+      });
+    }
     const { provider, cookieKeys } = await deps.ensureInitialized();
     if (!verifyInteractionCookieMatches(req, flow.interactionId, cookieKeys).ok) {
       res.status(400).type('html').send(renderInteractionBindingError(`${this.displayName} sign-in`));
       return;
     }
 
-    // Only the bound browser can spend state. Consume atomically across
-    // replicas, including cancellation and failed exchanges. Never retry a code.
-    if (!await storage.genericConsume(STATE_MODEL, key)) return this.fail(req, res);
-    await storage.genericDestroy(STATE_MODEL, key);
-    await input.destroy?.();
-    if (error !== undefined || !validAuthorizationCode(code)) return this.fail(req, res);
-    if (iss !== undefined && typeof iss !== 'string') return this.fail(req, res);
+    const exchange = await this.spendCode(input, flow);
+    if (!exchange) return this.fail(req, res);
 
     req.url = `/interaction/${flow.interactionId}`;
     const details = await provider.interactionDetails(req, res).catch(() => null);
     if (details?.uid !== flow.interactionId) return this.fail(req, res);
-    const profile = await this.client.exchange(code, flow.verifier, flow.nonce, iss);
+    const profile = await exchange();
     if (!profile) return this.fail(req, res);
-    if (input.displayName) profile.displayName = input.displayName;
     const intent = isSelfSignupActive(this.options.selfSignupEnabled)
       ? await verifySignupIntentForInteraction(req.headers.cookie, details.uid, this.id, storage)
       : null;
@@ -174,6 +175,23 @@ export class OidcSocialMethod implements IAuthMethod {
       return;
     }
     await continueAuthenticatedInteraction(req, res, details, this, result.identity, { ...deps, provider });
+  }
+
+  // Only the bound browser can spend state. Consume before checking interaction
+  // details or exchanging the code, including on cancellation and failure.
+  private async spendCode(input: CallbackInput, flow: PendingFlow) {
+    const { storage } = this.options;
+    const { key, code, error, iss } = input;
+    if (!await storage.genericConsume(STATE_MODEL, key)) return null;
+    await storage.genericDestroy(STATE_MODEL, key);
+    await input.destroy?.();
+    if (error !== undefined || !validAuthorizationCode(code)) return null;
+    if (iss !== undefined && typeof iss !== 'string') return null;
+    return async () => {
+      const profile = await this.client.exchange(code, flow.verifier, flow.nonce, iss);
+      if (profile && input.displayName) profile.displayName = input.displayName;
+      return profile;
+    };
   }
 
   private async callbackRetryAfter(ip: string, stage: string): Promise<number> {
