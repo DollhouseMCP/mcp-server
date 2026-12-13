@@ -23,7 +23,7 @@ import {
   OPERATIONS_PRIVATE_MARKER,
   SECOND_OPERATIONAL_SESSION_ID,
 } from '../harness/operationsUiMock.js';
-import { BASE_URL } from '../setup/provision.js';
+import { BASE_URL, restartTestApp } from '../setup/provision.js';
 
 const USER = 'e2e_admin';
 
@@ -2114,4 +2114,25 @@ test('console auth lifecycle: login -> enroll TOTP -> step-up -> step-down -> lo
   const logout = await csrfPost(page, '/api/v1/auth/logout');
   expect(logout).toBe(204);
   expect(await status(page, '/api/v1/auth/me'), 'session ended after logout').toBe(401);
+});
+
+test('encrypted signing keys preserve the console session and JWKS across a cold restart', async ({ page }, testInfo) => {
+  test.setTimeout(180000);
+  await loginFromConsole(page);
+  const jwks = async () => (await page.request.get(`${BASE_URL}/jwks`)).json();
+  const original = await jwks();
+  expect(original.keys.length).toBeGreaterThan(0);
+  const [row] = await db()`SELECT format_version, payload FROM auth_signing_keys WHERE kind = 'jwks' AND active`;
+  expect(row.format_version).toBe(2);
+  expect(Object.keys(row.payload)).toEqual(['envelopeV2']);
+  const { logPath, keys } = await restartTestApp();
+  await page.reload();
+  await expect(page.locator(CONSOLE_SHELL)).toBeVisible();
+  expect((await page.request.get(`${BASE_URL}/api/v1/auth/me`)).status()).toBe(200);
+  expect(await jwks()).toEqual(original);
+  const output = [await page.content(), await readFile(logPath, 'utf8'),
+    await readFile(process.env.E2E_PW_INITIAL_LOG!, 'utf8'), JSON.stringify(testInfo.attachments)];
+  expect(output.some(text => Object.values(keys).some(key => text.includes(key)))).toBe(false);
+  expect(testInfo.attachments.some(item => item.name === 'trace')).toBe(false);
+  await closeDb();
 });

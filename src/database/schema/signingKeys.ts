@@ -26,15 +26,16 @@
  * DB-backed keys survive restart AND let multiple replicas share signing
  * material.
  *
- * No RLS — system-internal AS infrastructure, paired with auth_kv.
+ * Forced RLS without tenant policies since 0073. System access only.
  *
  * @since Phase 4.5 storage completion
  */
 
-import { pgTable, varchar, jsonb, boolean, timestamp, index, uniqueIndex } from 'drizzle-orm/pg-core';
+import { check, integer, pgTable, varchar, jsonb, boolean, timestamp, index, uniqueIndex } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
 export const authSigningKeys = pgTable('auth_signing_keys', {
+  formatVersion: integer('format_version').notNull().default(1),
   /** Stable key identifier. For JWKS this is the JWK `kid`; for cookie kind it's an opaque id. */
   kid: varchar('kid', { length: 255 }).primaryKey(),
   /** Discriminator: 'jwks', 'cookie', or 'invite'. */
@@ -49,6 +50,11 @@ export const authSigningKeys = pgTable('auth_signing_keys', {
   /** Null until an operator explicitly retires the key from verification. */
   retiredAt: timestamp('retired_at', { withTimezone: true }),
 }, (table) => [
+  check('auth_signing_keys_format', sql`${table.formatVersion} IN (1, 2)`),
+  check('auth_signing_keys_envelope', sql`(${table.formatVersion} = 1 AND NOT (${table.payload} ? 'envelopeV2')) OR
+    (${table.formatVersion} = 2 AND jsonb_typeof(${table.payload}) = 'object' AND ${table.payload} ? 'envelopeV2'
+      AND jsonb_typeof(${table.payload}->'envelopeV2') = 'string' AND ${table.payload} - 'envelopeV2' = '{}'::jsonb
+      AND length(${table.payload}->>'envelopeV2') BETWEEN 1 AND 88064)`),
   index('idx_auth_signing_keys_kind_active').on(table.kind, table.active),
   uniqueIndex('idx_auth_signing_keys_kind_active_unique')
     .on(table.kind)

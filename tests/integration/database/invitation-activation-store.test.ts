@@ -1,3 +1,7 @@
+import { databaseSecrets, requireEnvelope } from '../../../src/security/keys/databaseSecrets.js';
+import { allowlistTombstoneKeyWithTx } from '../../../src/database/allowlistTombstone.js';
+import { auditHmacKeys } from '../../../src/database/schema/auditHmacKeys.js';
+import { DENY_KEY_ID, encodeAuditHmacDbKey } from '../../../src/security/auditHmacKey.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
 import { withSystemContext } from '../../../src/database/admin.js';
@@ -460,7 +464,19 @@ describe('atomic invitation GitHub activation', () => {
       await removeAccountAllowlistEntryWithTx(tx, { id: grant.id, revokedByUserId: f.inviterId, revokedAt: new Date() });
       await addAccountAllowlistEntryWithTx(tx, { kind: 'email', value: f.invitation.emailOriginal, createdByUserId: f.inviterId, createdAt: new Date() });
     });
-    await expect(activate({ ...f.input, providerEmail: f.invitation.emailOriginal, providerEmailVerified: true })).rejects.toMatchObject({ code: 'invitation_invalid' });
+    // Exercise the historical deny against both representations of the exact same key.
+    const envelope = requireEnvelope(databaseSecrets());
+    for (const writeFormat of [1, 2] as const) {
+      await withSystemContext(getTestAdminDb(), async tx => {
+        const key = await allowlistTombstoneKeyWithTx(tx);
+        if (!key) throw new Error('Missing fixture deny key');
+        const encoded = encodeAuditHmacDbKey(DENY_KEY_ID, key, { writeFormat, envelope });
+        await tx.update(auditHmacKeys).set(encoded).where(eq(auditHmacKeys.kid, DENY_KEY_ID));
+        expect(await allowlistTombstoneKeyWithTx(tx)).toEqual(key);
+      });
+      await expect(activate({ ...f.input, providerEmail: f.invitation.emailOriginal, providerEmailVerified: true }))
+        .rejects.toMatchObject({ code: 'invitation_invalid' });
+    }
     await expectPending(f);
   });
 
@@ -501,7 +517,9 @@ describe('atomic invitation GitHub activation', () => {
     const f = await fixture();
     if (change === 'revoke') await management().runMutation(audit, mutation => mutation.revoke(f.invitation.id, randomUUID()));
     if (change === 'regenerate') await management().runMutation(audit, mutation => mutation.regenerate({ invitationId: f.invitation.id, credentialSecret: randomBytes(32), ttlHours: 1, correlationId: randomUUID() }));
-    await expect(activate(change === 'owner' ? { ...f.input, claimOwnerHash: randomBytes(32) } : f.input)).rejects.toMatchObject({ code: change === 'revoke' ? 'invitation_revoked' : change === 'regenerate' ? 'invitation_superseded' : 'invitation_invalid' });
+    const codes = { revoke: 'invitation_revoked', regenerate: 'invitation_superseded', owner: 'invitation_invalid' };
+    const input = change === 'owner' ? { ...f.input, claimOwnerHash: randomBytes(32) } : f.input;
+    await expect(activate(input)).rejects.toMatchObject({ code: codes[change] });
     expect((await state(f)).activation_state).toBe('pending_activation');
     expect((await state(f)).identities).toBe(0);
   });

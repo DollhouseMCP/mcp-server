@@ -14,6 +14,7 @@
 
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from '@jest/globals';
 import * as fs from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
 import * as path from 'node:path';
 import os from 'node:os';
 import { sql } from 'drizzle-orm';
@@ -55,7 +56,7 @@ function makeCookieWrite(overrides: Partial<SigningKeyWrite> = {}): SigningKeyWr
     kid: freshKid('cookie'),
     kind: 'cookie',
     payload: {
-      secret: 'YmFzZTY0LWVuY29kZWQtc2VjcmV0',
+      secret: randomBytes(32).toString('base64'),
       length: 32,
     },
     ...overrides,
@@ -67,7 +68,7 @@ function makeInviteWrite(overrides: Partial<SigningKeyWrite> = {}): SigningKeyWr
     kid: freshKid('invite'),
     kind: 'invite',
     payload: {
-      secret: 'aW52aXRlLXNlY3JldC1iYXNlNjQ=',
+      secret: randomBytes(32).toString('base64'),
       length: 32,
     },
     ...overrides,
@@ -385,6 +386,23 @@ describePg('ISigningKeyStore contract: PostgresSigningKeyStore', () => {
         '(DOLLHOUSE_REQUIRE_PG_AUTH_TESTS=1) but Postgres was not reachable.',
       );
     }
+  });
+
+  it('persists only a tagged v2 object and opens historical payloads on restart', async () => {
+    await reset();
+    const db = getTestAdminDb();
+    const key = makeJwksWrite();
+    const store = new PostgresSigningKeyStore({ db });
+    await store.rotate(key);
+    await store.rotateAndRetirePrior(makeJwksWrite());
+    const [raw] = await withSystemContext(db, tx => tx.execute(sql`
+      SELECT payload, format_version FROM auth_signing_keys WHERE kid = ${key.kid}
+    `));
+    expect(raw.format_version).toBe(2);
+    expect(raw.payload).toEqual({ envelopeV2: expect.any(String) });
+    expect(JSON.stringify(raw.payload)).not.toContain(key.payload.d);
+    expect((await new PostgresSigningKeyStore({ db }).getByKid(key.kid))?.payload).toEqual(key.payload);
+    await reset();
   });
 
   runContractSuite(

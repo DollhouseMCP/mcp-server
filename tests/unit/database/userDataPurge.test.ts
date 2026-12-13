@@ -1,3 +1,4 @@
+import { env } from '../../../src/config/env.js';
 import { describe, expect, it } from '@jest/globals';
 import { createHmac, randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
@@ -41,6 +42,8 @@ const ADMIN_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb2';
 const DELETED_AT = new Date('2026-08-19T12:00:00.000Z');
 
 const key = randomBytes(32);
+env.DOLLHOUSE_DB_SECRET_KEK_ID = 'purge';
+env.DOLLHOUSE_DB_SECRET_KEK = randomBytes(32).toString('base64');
 
 function expectedDigest(kind: string, value: string) {
   return 'hmac-sha256:v1:' + createHmac('sha256', key)
@@ -49,7 +52,7 @@ function expectedDigest(kind: string, value: string) {
 
 function captureTx(
   grantRows: readonly { id: string }[] = [],
-  keyRows: readonly { secret: string }[] = [{ secret: key.toString('base64') }],
+  keyRows: readonly { secret: string; format: number }[] = [{ secret: key.toString('base64'), format: 1 }],
 ) {
   const deletes: { readonly table: unknown; readonly predicate: unknown }[] = [];
   const updates: { readonly table: unknown; readonly values: unknown; readonly predicate: unknown }[] = [];
@@ -285,7 +288,9 @@ describe('purgeNonCascadeUserIdentity', () => {
 
   it.each([
     [[], 'missing'],
-    [[{ secret: randomBytes(8).toString('base64') }], 'expected at least'],
+    [[{ secret: randomBytes(8).toString('base64'), format: 1 }], 'expected at least'],
+    [[{ secret: 'v2:Ag==', format: 2 }], 'envelope'],
+    [[{ secret: 'v2:Ag==', format: 1 }], 'format'],
   ] as const)('fails closed if existing deny keys are missing or invalid (%s)', async (rows, message) => {
     const { tx, inserts } = captureTx([], rows);
     await expect(purgeNonCascadeUserIdentity(

@@ -4,7 +4,7 @@
  * Database-backed `ISigningKeyStore` using Drizzle against the
  * `auth_signing_keys` table (migration 0015). Operations run inside
  * `withSystemContext` — signing keys are AS-internal, paired with
- * `auth_kv` (also no RLS).
+ * `auth_kv`. Migration 0073 forces RLS on the signing table.
  *
  * Atomicity:
  *   - `rotate()` runs UPDATE-then-INSERT inside a single transaction.
@@ -17,6 +17,9 @@
 
 import { and, eq, lt, desc, sql } from 'drizzle-orm';
 
+import { databaseSecrets, requireEnvelope, type DatabaseSecrets } from '../../security/keys/databaseSecrets.js';
+import type { DrizzleTx } from '../../database/db-utils.js';
+import { isUniqueViolation } from '../../database/db-utils.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import { withSystemContext } from '../../database/admin.js';
 import { authSigningKeys } from '../../database/schema/index.js';
@@ -29,12 +32,14 @@ import type {
 
 export interface PostgresSigningKeyStoreOptions {
   db: DatabaseInstance;
+  secrets?: DatabaseSecrets;
 }
 
 interface AuthSigningKeyRow {
   kid: string;
   kind: string;
   payload: unknown;
+  formatVersion: number;
   active: boolean;
   createdAt: Date;
   rotatedAt: Date | null;
@@ -43,9 +48,11 @@ interface AuthSigningKeyRow {
 
 export class PostgresSigningKeyStore implements ISigningKeyStore {
   private readonly db: DatabaseInstance;
+  private readonly secrets: DatabaseSecrets;
 
   constructor(options: PostgresSigningKeyStoreOptions) {
     this.db = options.db;
+    this.secrets = options.secrets ?? databaseSecrets();
   }
 
   async getActive(kind: SigningKeyKind): Promise<SigningKey | null> {
@@ -57,7 +64,7 @@ export class PostgresSigningKeyStore implements ISigningKeyStore {
         .limit(1),
     );
     const row = rows.at(0);
-    return row ? rowToKey(row) : null;
+    return row ? rowToKey(row, this.secrets) : null;
   }
 
   async getByKid(kid: string): Promise<SigningKey | null> {
@@ -65,7 +72,7 @@ export class PostgresSigningKeyStore implements ISigningKeyStore {
       tx.select().from(authSigningKeys).where(eq(authSigningKeys.kid, kid)).limit(1),
     );
     const row = rows.at(0);
-    return row ? rowToKey(row) : null;
+    return row ? rowToKey(row, this.secrets) : null;
   }
 
   async listByKind(kind: SigningKeyKind): Promise<SigningKey[]> {
@@ -76,7 +83,7 @@ export class PostgresSigningKeyStore implements ISigningKeyStore {
         .where(eq(authSigningKeys.kind, kind))
         .orderBy(desc(authSigningKeys.createdAt)),
     );
-    return rows.map(rowToKey);
+    return rows.map(row => rowToKey(row, this.secrets));
   }
 
   async rotate(write: SigningKeyWrite): Promise<SigningKey> {
@@ -92,18 +99,7 @@ export class PostgresSigningKeyStore implements ISigningKeyStore {
       // (kind) WHERE active=TRUE catches races: if another transaction
       // beat us, the INSERT fails and the caller sees a constraint
       // violation rather than two active rows.
-      const inserted = await tx
-        .insert(authSigningKeys)
-        .values({
-          kid: write.kid,
-          kind: write.kind,
-          payload: write.payload,
-          active: true,
-          createdAt: now,
-        })
-        .returning();
-
-      return rowToKey(inserted[0]);
+      return this.insertActive(tx, write, now);
     });
   }
 
@@ -122,19 +118,20 @@ export class PostgresSigningKeyStore implements ISigningKeyStore {
         })
         .where(eq(authSigningKeys.kind, write.kind));
 
-      const inserted = await tx
-        .insert(authSigningKeys)
-        .values({
-          kid: write.kid,
-          kind: write.kind,
-          payload: write.payload,
-          active: true,
-          createdAt: now,
-        })
-        .returning();
-
-      return rowToKey(inserted[0]);
+      return this.insertActive(tx, write, now);
     });
+  }
+
+  private async insertActive(tx: DrizzleTx, write: SigningKeyWrite, createdAt: Date): Promise<SigningKey> {
+    const encoded = encodeSigningPayload(write, this.secrets);
+    const [inserted] = await tx.insert(authSigningKeys).values({
+      kid: write.kid, kind: write.kind, ...encoded, active: true, createdAt,
+    }).returning().catch((error: unknown) => {
+      // Drizzle includes bound parameters in its exception, including v1 plaintext.
+      if (isUniqueViolation(error)) throw new Error('Signing kid or active kind already exists');
+      throw new Error('Signing key insert failed');
+    });
+    return rowToKey(inserted, this.secrets);
   }
 
   async pruneRotatedBefore(beforeEpochMs: number): Promise<number> {
@@ -154,15 +151,12 @@ export class PostgresSigningKeyStore implements ISigningKeyStore {
 
   async retire(kid: string, retiredAt: number = Date.now()): Promise<SigningKey | null> {
     const retiredDate = new Date(retiredAt);
-    const rows = await withSystemContext(this.db, (tx) =>
-      tx
-        .update(authSigningKeys)
+    return withSystemContext(this.db, async tx => {
+      const [row] = await tx.update(authSigningKeys)
         .set({ active: false, rotatedAt: retiredDate, retiredAt: retiredDate })
-        .where(eq(authSigningKeys.kid, kid))
-        .returning(),
-    );
-    const row = rows.at(0);
-    return row ? rowToKey(row) : null;
+        .where(eq(authSigningKeys.kid, kid)).returning();
+      return row ? rowToKey(row, this.secrets) : null;
+    });
   }
 
   async delete(kid: string, options: { readonly force?: boolean } = {}): Promise<boolean> {
@@ -177,11 +171,12 @@ export class PostgresSigningKeyStore implements ISigningKeyStore {
   }
 }
 
-function rowToKey(row: AuthSigningKeyRow): SigningKey {
+export function rowToKey(row: AuthSigningKeyRow, secrets: DatabaseSecrets): SigningKey {
+  const kind = signingKind(row.kind);
   return {
     kid: row.kid,
-    kind: row.kind as SigningKeyKind,
-    payload: coerceObject(row.payload),
+    kind,
+    payload: decodeSigningPayload(row, kind, secrets),
     active: row.active,
     createdAt: row.createdAt.getTime(),
     rotatedAt: row.rotatedAt ? row.rotatedAt.getTime() : undefined,
@@ -189,9 +184,65 @@ function rowToKey(row: AuthSigningKeyRow): SigningKey {
   };
 }
 
-function coerceObject(value: unknown): Record<string, unknown> {
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
+function signingKind(kind: string): SigningKeyKind {
+  if (kind === 'jwks' || kind === 'cookie' || kind === 'invite') return kind;
+  throw new Error('Invalid signing key kind');
+}
+
+function objectPayload(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid signing payload');
+  return value as Record<string, unknown>;
+}
+
+function validateHmac(kind: 'cookie' | 'invite', secret: unknown) {
+  if (typeof secret !== 'string' || secret.length > 65536) throw new Error('Invalid signing key material');
+  const bytes = Buffer.from(secret, 'base64');
+  try {
+    const minimum = kind === 'cookie' ? 32 : 16;
+    if (bytes.length < minimum || bytes.toString('base64') !== secret) throw new Error('Invalid signing key material');
+  } finally {
+    bytes.fill(0);
   }
-  return {};
+}
+
+function validatePayload(kind: SigningKeyKind, value: unknown) {
+  const payload = objectPayload(value);
+  if ('envelopeV2' in payload) throw new Error('Invalid signing payload');
+  if (kind === 'jwks') {
+    const jwk = objectPayload(payload.privateKey ?? payload);
+    if (typeof jwk.d !== 'string' || !jwk.d || !jwk.x || !jwk.y) throw new Error('Invalid signing key material');
+    if (payload.privateKey && (!payload.kid || !payload.publicKey)) throw new Error('Incomplete signing key pair');
+  } else {
+    validateHmac(kind, payload.secret);
+  }
+  return payload;
+}
+
+export function encodeSigningPayload(write: SigningKeyWrite, secrets: DatabaseSecrets) {
+  const kind = signingKind(write.kind);
+  const payload = validatePayload(kind, write.payload);
+  if (secrets.writeFormat === 1) return { formatVersion: 1, payload };
+  const bytes = Buffer.from(JSON.stringify(payload));
+  try {
+    const envelopeV2 = secrets.envelope.seal({ table: 'auth_signing_keys', kind, kid: write.kid }, bytes);
+    return { formatVersion: 2, payload: { envelopeV2 } };
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+function decodeSigningPayload(row: AuthSigningKeyRow, kind: SigningKeyKind, secrets: DatabaseSecrets) {
+  const payload = objectPayload(row.payload);
+  if (row.formatVersion === 1) return validatePayload(kind, payload);
+  if (row.formatVersion !== 2 || Object.keys(payload).length !== 1 || typeof payload.envelopeV2 !== 'string') {
+    throw new Error('Invalid signing key envelope');
+  }
+  const bytes = requireEnvelope(secrets).open({ table: 'auth_signing_keys', kind, kid: row.kid }, payload.envelopeV2);
+  try {
+    return validatePayload(kind, JSON.parse(bytes.toString('utf8')));
+  } catch {
+    throw new Error('Invalid encrypted signing payload');
+  } finally {
+    bytes.fill(0);
+  }
 }

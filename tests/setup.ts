@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { isolatedServerEnv } from './helpers/isolated-server-env.cjs';
 /**
  * Global setup for integration tests
@@ -44,6 +45,10 @@ export default async function globalSetup() {
   await fs.mkdir(TEST_PERSONAS_DIR, { recursive: true });
   await fs.mkdir(TEST_CACHE_DIR, { recursive: true });
 
+  // One ephemeral ring per migrated test database, shared across isolated Jest suites.
+  process.env.DOLLHOUSE_DB_SECRET_KEK_ID = 'integration';
+  process.env.DOLLHOUSE_DB_SECRET_KEK = randomBytes(32).toString('base64');
+  process.env.DOLLHOUSE_DB_SECRET_WRITE_FORMAT = 'v2';
   process.env.TEST_MODE = 'integration';
   process.env.TEST_BASE_DIR = TEST_BASE_DIR;
   process.env.TEST_PERSONAS_DIR = TEST_PERSONAS_DIR;
