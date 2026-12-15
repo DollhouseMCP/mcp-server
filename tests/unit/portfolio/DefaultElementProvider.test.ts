@@ -95,10 +95,13 @@ describe('DefaultElementProvider', () => {
     (DefaultElementProvider as any).cachedDataDir = null;
   });
   
-  it('verifies the package-root hash manifest against the bundled bytes', async () => {
+  it.each([
+    'personas/dollhouse-expert.md',
+    'skills/dollhouse-upgrade-migration.md',
+    'ensembles/dollhouse-migration-guide.md',
+  ])('verifies the package-root hash manifest against the bundled bytes of %s', async entry => {
     const data = new URL('../../../data/', import.meta.url);
     const manifest = JSON.parse(await fs.readFile(new URL('HASHES.json', data), 'utf8'));
-    const entry = 'personas/dollhouse-expert.md';
     const bundled = await fs.readFile(new URL(entry, data), 'utf8');
     const hash = createHash('sha256').update(bundled).digest('hex');
     const register = jest.spyOn(ContentValidator, 'registerBundledHash');

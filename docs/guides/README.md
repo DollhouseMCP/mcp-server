@@ -45,6 +45,7 @@ Task-oriented guides for DollhouseMCP. Each guide walks through common workflows
 
 | Guide | Description |
 |-------|-------------|
+| [Upgrading to v2.1.0](migrating-to-postgres-and-hosted.md) | Check your local upgrade, move to Postgres or hosted Dollhouse, or roll back with the [`dollhouse-migration-guide` ensemble](../../data/ensembles/dollhouse-migration-guide.md). |
 | [V2 Migration Guide](v2-migration-guide.md) | Upgrading from v1.x — parameter changes, MCP-AQL, Gatekeeper, agent schema |
 | [Migration from Legacy Tools](migration-from-legacy-tools.md) | Mapping old discrete tool names to MCP-AQL operations |
 | [Element Detection](element-detection-guide.md) | How `submit_collection_content` resolves element types |
