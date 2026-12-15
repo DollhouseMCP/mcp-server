@@ -109,7 +109,7 @@ export class PostgresUserConfigStore implements IUserConfigStore {
           .for('update');
         const currentUpdatedAt = lockedRows.at(0)?.updatedAt.getTime();
         if (currentUpdatedAt !== expectedUpdatedAt) throw new UserConfigConflictError();
-        writeRow.updatedAt = new Date(Math.max(Date.now(), expectedUpdatedAt + 1));
+        writeRow.updatedAt = new Date(Math.max(Date.now(), currentUpdatedAt + 1));
       }
       await tx
         .insert(userSettings)

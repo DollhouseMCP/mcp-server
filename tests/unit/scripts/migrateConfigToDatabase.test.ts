@@ -67,6 +67,34 @@ describe('filesystem config migration CLI', () => {
     await expect(readFile(join(state, 'operator', 'operator-config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
   }, 35_000);
 
+  it('preserves edits made after ConfigManager imported config.yml without a marker', async () => {
+    const owner = 'local-user';
+    const environment = { DOLLHOUSE_STATE_DIR: state, DOLLHOUSE_USER: owner };
+    process.env = { ...originalEnv, ...environment, TEST_CONFIG_DIR: join(home, '.dollhouse') };
+    const fileOperations = new FileOperationsService(new FileLockManager());
+    const operator = new FilesystemOperatorConfigStore({ rootDir: join(state, 'operator') });
+    const users = new FilesystemUserConfigStore({ rootDir: join(state, 'user'), fileOperations });
+    const manager = new ConfigManager(fileOperations, os, operator, users, null);
+    await manager.initialize();
+    expect(manager.getConfig().user.username).toBe('ada');
+    await manager.updateSetting('console.port', 42000);
+    await manager.updateSetting('user.username', 'grace');
+    const savedOperator = await operator.load();
+    const savedUser = await users.load(owner);
+    expect(savedOperator.consoleConfig.port).toBe(42000);
+    expect(savedUser.userIdentityConfig.username).toBe('grace');
+
+    for (const sub of ['preview', 'execute'] as const) {
+      await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+      const { stdout } = await runMigration(home, sub, environment);
+      expect(stdout).toContain('Status: skipped-already-migrated');
+      expect(stdout).not.toContain('operator sections:');
+      expect(stdout).not.toContain('user sections:');
+      expect(await operator.load()).toEqual(savedOperator);
+      expect(await users.load(owner)).toEqual(savedUser);
+    }
+  }, 65_000);
+
   it.each([
     { user: undefined, owner: 'local-user' },
     { user: 'cli-owner', owner: 'cli-owner' },
