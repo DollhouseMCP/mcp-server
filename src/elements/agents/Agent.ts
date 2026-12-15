@@ -16,6 +16,7 @@ import { ElementType } from '../../portfolio/types.js';
 import { randomBytes } from 'node:crypto';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
+import { SECURITY_LIMITS } from '../../security/constants.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { logger } from '../../utils/logger.js';
 import { ErrorHandler, ErrorCategory } from '../../utils/ErrorHandler.js';
@@ -39,7 +40,13 @@ import {
   AGENT_THRESHOLDS,
   DECISION_FRAMEWORKS,
   RISK_TOLERANCE_LEVELS,
-  COMMIT_PERSISTED_VERSION
+  COMMIT_PERSISTED_VERSION,
+  MARK_STATE_FOR_PERSISTENCE,
+  EVICT_TERMINAL_GOAL,
+  EVICT_OLDEST_UNREFERENCED_TERMINAL_GOAL,
+  CAPTURE_AGENT_SNAPSHOT,
+  RESTORE_AGENT_SNAPSHOT,
+  DISCARD_AGENT_SNAPSHOT,
 } from './constants.js';
 import {
   RuleEngineConfig,
@@ -52,20 +59,43 @@ import {
   validateGoalAgainstTemplate
 } from './goalTemplates.js';
 
+interface AgentLiveSnapshot {
+  state: AgentState;
+  metadata: AgentMetadata;
+  isDirtyState: boolean;
+  isElementDirty: boolean;
+}
+
 export class Agent extends BaseElement implements IElement {
+  protected override computedExtensionFields(): Record<string, unknown> {
+    return { instructions: this.instructions };
+  }
+
+  public override definitionExportData(data: Record<string, unknown> = {}): ReturnType<BaseElement['definitionExportData']> {
+    const exported = super.definitionExportData(data);
+    const ruleEngineConfig = this.extensions?.ruleEngineConfig;
+    return ruleEngineConfig === undefined ? exported
+      : { ...exported, metadata: { ...exported.metadata, ruleEngineConfig } as AgentMetadata };
+  }
+
+  protected override definitionTextFields(): Record<string, unknown> {
+    return { instructions: this.instructions, content: this.content };
+  }
+
   public declare metadata: AgentMetadata;
   // instructions and content inherited from BaseElement (v2.0 dual-field architecture)
   private state: AgentState;
   private isDirtyState: boolean = false;
   private ruleEngineConfig: RuleEngineConfig;
   private _decisionHistory: EvictingQueue<AgentDecision>;
+  private readonly liveSnapshots = new WeakMap<object, AgentLiveSnapshot>();
 
   constructor(metadata: Partial<AgentMetadata>, metadataService: MetadataService) {
     // Sanitize all inputs
     const sanitizedMetadata: Partial<AgentMetadata> = {
       ...metadata,
       name: metadata.name ? sanitizeInput(UnicodeValidator.normalize(metadata.name).normalizedContent, 100) : undefined,
-      description: metadata.description ? sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, 500) : undefined,
+      description: metadata.description ? sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) : undefined,
       specializations: metadata.specializations?.map(s => sanitizeInput(s, 50)),
       decisionFramework: metadata.decisionFramework || AGENT_DEFAULTS.DECISION_FRAMEWORK,
       riskTolerance: metadata.riskTolerance || AGENT_DEFAULTS.RISK_TOLERANCE,
@@ -136,11 +166,6 @@ export class Agent extends BaseElement implements IElement {
    * @since v2.0.0 - Security validation is advisory by default (Issue #112)
    */
   public addGoal(goal: Partial<AgentGoal>, options?: { strict?: boolean }): AgentGoal {
-    // Validate goal count
-    if (this.state.goals.length >= AGENT_LIMITS.MAX_GOALS) {
-      throw ErrorHandler.createError(`Maximum number of goals (${AGENT_LIMITS.MAX_GOALS}) reached`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.MAX_GOALS_EXCEEDED);
-    }
-
     // Normalize and validate BEFORE sanitization (Issue #112)
     const normalizedDescription = UnicodeValidator.normalize(goal.description || '').normalizedContent;
 
@@ -214,6 +239,7 @@ export class Agent extends BaseElement implements IElement {
       }
     }
 
+    this.compactTerminalGoalHistoryForNewGoal(newGoal.dependencies ?? []);
     this.state.goals.push(newGoal);
     // Note: stateVersion is incremented on successful save, not here (Issue #123 fix)
     this.isDirtyState = true;
@@ -240,8 +266,7 @@ export class Agent extends BaseElement implements IElement {
     riskAssessment?: RiskAssessmentResult;
     outcome?: DecisionOutcome;
   }): AgentDecision {
-    const goal = this.state.goals.find(g => g.id === decision.goalId);
-    if (!goal) {
+    if (!this.state.goals.some(g => g.id === decision.goalId)) {
       throw ErrorHandler.createError(
         `Goal ${decision.goalId} not found`,
         ErrorCategory.VALIDATION_ERROR,
@@ -358,15 +383,19 @@ export class Agent extends BaseElement implements IElement {
 
     if (riskScore >= 50) {
       level = 'high';
-      mitigations.push('Request human approval before proceeding');
-      mitigations.push('Create backup/rollback plan');
-      mitigations.push('Enable detailed monitoring and logging');
-      mitigations.push('Consider breaking into smaller steps');
+      mitigations.push(
+        'Request human approval before proceeding',
+        'Create backup/rollback plan',
+        'Enable detailed monitoring and logging',
+        'Consider breaking into smaller steps',
+      );
     } else if (riskScore >= 25) {
       level = 'medium';
-      mitigations.push('Add progress checkpoints');
-      mitigations.push('Review results after completion');
-      mitigations.push('Monitor for unexpected outcomes');
+      mitigations.push(
+        'Add progress checkpoints',
+        'Review results after completion',
+        'Monitor for unexpected outcomes',
+      );
     } else {
       level = 'low';
       mitigations.push('Standard monitoring sufficient');
@@ -388,9 +417,10 @@ export class Agent extends BaseElement implements IElement {
    *
    * @since v2.0.0 - Extracted from ruleBasedDecision for LLM-first agentic loop
    */
-  public evaluateConstraints(goal: AgentGoal): ConstraintResult {
-    const blockers: string[] = [];
-    const warnings: string[] = [];
+  public evaluateConstraints(goal: AgentGoal, resumedGoalId?: string): ConstraintResult {
+    const admission = this.evaluateExecutionAdmission(resumedGoalId);
+    const blockers = [...admission.blockers];
+    const warnings = [...admission.warnings];
 
     // HARD CONSTRAINT: Incomplete dependencies
     if (goal.dependencies && goal.dependencies.length > 0) {
@@ -403,13 +433,6 @@ export class Agent extends BaseElement implements IElement {
       }
     }
 
-    // HARD CONSTRAINT: Max concurrent goals
-    const activeGoals = this.state.goals.filter(g => g.status === 'in_progress').length;
-    const maxConcurrent = (this.metadata as AgentMetadata).maxConcurrentGoals || AGENT_DEFAULTS.MAX_CONCURRENT_GOALS;
-    if (activeGoals >= maxConcurrent) {
-      blockers.push(`Maximum concurrent goals reached (${maxConcurrent})`);
-    }
-
     // SOFT CONSTRAINT: Risk + tolerance mismatch
     if (goal.riskLevel === 'high' && this.extensions?.riskTolerance === 'conservative') {
       warnings.push('High-risk goal with conservative risk tolerance - approval recommended');
@@ -420,6 +443,20 @@ export class Agent extends BaseElement implements IElement {
       blockers,
       warnings
     };
+  }
+
+  /** Evaluate constraints that must pass before a new goal is persisted. */
+  public evaluateExecutionAdmission(resumedGoalId?: string): ConstraintResult {
+    const activeGoals = this.state.goals.filter(goal =>
+      goal.status === 'in_progress' && goal.id !== resumedGoalId
+    ).length;
+    const maxConcurrent = (this.metadata as AgentMetadata).maxConcurrentGoals
+      || AGENT_DEFAULTS.MAX_CONCURRENT_GOALS;
+    const blockers = activeGoals >= maxConcurrent
+      ? [`Maximum concurrent goals reached (${maxConcurrent})`]
+      : [];
+
+    return { canProceed: blockers.length === 0, blockers, warnings: [] };
   }
 
   /**
@@ -563,6 +600,142 @@ export class Agent extends BaseElement implements IElement {
    */
   public [COMMIT_PERSISTED_VERSION](version: number): void {
     this.state.stateVersion = version;
+  }
+
+  /** @internal Used by AgentManager after merging recovery and live state. */
+  public [MARK_STATE_FOR_PERSISTENCE](): void {
+    this.isDirtyState = true;
+  }
+
+  /** @internal Used only to make an oversized terminal recovery save shrink. */
+  public [EVICT_TERMINAL_GOAL](goalId: string): void {
+    const goal = this.state.goals.find(candidate => candidate.id === goalId);
+    if (!goal) {
+      return;
+    }
+    if (!this.isTerminalGoal(goal)) {
+      throw ErrorHandler.createError(
+        `Cannot archive non-terminal goal '${goalId}'`,
+        ErrorCategory.VALIDATION_ERROR,
+        ValidationErrorCodes.INVALID_GOAL_STATUS,
+      );
+    }
+    this.archiveTerminalGoalHistory(goal);
+    this.isDirtyState = true;
+    this.markDirty();
+  }
+
+  /** @internal Remove one safe terminal history entry during bounded recovery. */
+  public [EVICT_OLDEST_UNREFERENCED_TERMINAL_GOAL](): string | undefined {
+    const referencedGoalIds = new Set(
+      this.state.goals.flatMap(goal => goal.dependencies ?? [])
+    );
+    const candidate = this.state.goals.find(goal =>
+      this.isTerminalGoal(goal) && !referencedGoalIds.has(goal.id)
+    );
+    if (!candidate) {
+      return undefined;
+    }
+    this.removeGoalHistory(candidate.id);
+    this.isDirtyState = true;
+    this.markDirty();
+    return candidate.id;
+  }
+
+  /** @internal Capture an opaque rollback token bound to this Agent instance. */
+  public [CAPTURE_AGENT_SNAPSHOT](): object {
+    const token = {};
+    this.liveSnapshots.set(token, {
+      state: structuredClone(this.state),
+      metadata: structuredClone(this.metadata),
+      isDirtyState: this.isDirtyState,
+      isElementDirty: this._isDirty,
+    });
+    return token;
+  }
+
+  /** @internal Restore and consume a rollback token captured from this Agent instance. */
+  public [RESTORE_AGENT_SNAPSHOT](token: object): void {
+    const snapshot = this.liveSnapshots.get(token);
+    if (snapshot === undefined) {
+      throw new Error('Invalid or expired agent snapshot token');
+    }
+    this.liveSnapshots.delete(token);
+    this.state = snapshot.state;
+    this.metadata = snapshot.metadata;
+    this.isDirtyState = snapshot.isDirtyState;
+    this._isDirty = snapshot.isElementDirty;
+    this._decisionHistory.reset(this.state.decisions);
+  }
+
+  /** @internal Discard a rollback token after the guarded operation succeeds. */
+  public [DISCARD_AGENT_SNAPSHOT](token: object): void {
+    this.liveSnapshots.delete(token);
+  }
+
+  private compactTerminalGoalHistoryForNewGoal(incomingDependencies: string[]): void {
+    if (this.state.goals.length < AGENT_LIMITS.MAX_GOALS) {
+      return;
+    }
+    const referencedGoalIds = new Set([
+      ...this.state.goals.flatMap(goal => goal.dependencies ?? []),
+      ...incomingDependencies,
+    ]);
+    const terminalGoal = this.state.goals.find(goal =>
+      this.isTerminalGoal(goal) && !referencedGoalIds.has(goal.id)
+    );
+    if (!terminalGoal) {
+      throw ErrorHandler.createError(
+        `Maximum number of goals (${AGENT_LIMITS.MAX_GOALS}) reached`,
+        ErrorCategory.VALIDATION_ERROR,
+        ValidationErrorCodes.MAX_GOALS_EXCEEDED,
+      );
+    }
+
+    this.removeGoalHistory(terminalGoal.id);
+    SecurityMonitor.logSecurityEvent({
+      type: 'AGENT_STATE_COMPACTED',
+      severity: 'LOW',
+      source: 'Agent.compactTerminalGoalHistoryForNewGoal',
+      details: `Pruned terminal goal '${terminalGoal.id}' to retain bounded agent history`,
+      additionalData: { agentId: this.id, goalId: terminalGoal.id },
+    });
+  }
+
+  private removeGoalHistory(goalId: string): void {
+    this.state.goals = this.state.goals.filter(goal => goal.id !== goalId);
+    this.state.decisions = this.state.decisions.filter(decision => decision.goalId !== goalId);
+    this._decisionHistory.reset(this.state.decisions);
+  }
+
+  private archiveTerminalGoalHistory(goal: AgentGoal): void {
+    const isReferenced = this.state.goals.some(candidate =>
+      candidate.id !== goal.id && candidate.dependencies?.includes(goal.id)
+    );
+    if (isReferenced) {
+      const tombstone: AgentGoal = {
+        id: goal.id,
+        description: 'Archived terminal goal',
+        priority: goal.priority,
+        status: goal.status,
+        importance: goal.importance,
+        urgency: goal.urgency,
+        createdAt: goal.createdAt,
+        updatedAt: goal.updatedAt,
+        completedAt: goal.completedAt,
+      };
+      this.state.goals = this.state.goals.map(candidate =>
+        candidate.id === goal.id ? tombstone : candidate
+      );
+      this.state.decisions = this.state.decisions.filter(decision => decision.goalId !== goal.id);
+      this._decisionHistory.reset(this.state.decisions);
+      return;
+    }
+    this.removeGoalHistory(goal.id);
+  }
+
+  private isTerminalGoal(goal: AgentGoal): boolean {
+    return goal.status === 'completed' || goal.status === 'failed' || goal.status === 'cancelled';
   }
 
   /**
@@ -969,7 +1142,10 @@ export class Agent extends BaseElement implements IElement {
    */
   public override async activate(): Promise<void> {
     await super.activate();
+  }
 
+  /** Record a session only after the manager has committed activation. */
+  public recordSession(): void {
     // Update session tracking
     this.state.sessionCount++;
     this.state.lastActive = new Date();

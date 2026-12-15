@@ -12,7 +12,7 @@
  * - Date formatting (ISO 8601)
  *
  * Architecture:
- * - Pure service (no state except currentUser)
+ * - Session-aware identity resolution via ContextTracker + SessionActivationRegistry (Issue #1946)
  * - Type-safe with TypeScript strict mode
  * - Security-first (validates all inputs)
  * - Preserves exact current behavior from managers
@@ -31,7 +31,9 @@
 import { userInfo } from 'node:os';
 import { ElementType } from '../portfolio/types.js';
 import { toSingularLabel } from '../utils/elementTypeNormalization.js';
+import { defaultElementName } from '../storage/ElementNameKeys.js';
 import { generateAnonymousId, generateUniqueId } from '../utils/filesystem.js';
+import { SYSTEM_CONTEXT } from '../context/ContextPolicy.js';
 import { normalizeVersion } from '../elements/BaseElement.js';
 import { logger } from '../utils/logger.js';
 
@@ -103,6 +105,20 @@ export interface MetadataNormalizationOptions {
  */
 export class MetadataService {
   private currentUser: string | null = null;
+  private contextTracker?: import('../security/encryption/ContextTracker.js').ContextTracker;
+  private activationRegistry?: import('../state/SessionActivationState.js').SessionActivationRegistry;
+
+  /**
+   * Issue #1946: Configure session-aware identity resolution.
+   * Called by the DI container after construction (avoids circular deps).
+   */
+  configureSessionAwareness(
+    contextTracker: import('../security/encryption/ContextTracker.js').ContextTracker,
+    activationRegistry: import('../state/SessionActivationState.js').SessionActivationRegistry,
+  ): void {
+    this.contextTracker = contextTracker;
+    this.activationRegistry = activationRegistry;
+  }
 
   /**
    * Normalize metadata with type-specific defaults
@@ -157,71 +173,44 @@ export class MetadataService {
 
     // Apply type-specific defaults FIRST (can be overridden by standard defaults)
     // Skip if skipTypeDefaults is true (for BaseElement constructor)
-    if (opts.typeDefaults && Object.keys(opts.typeDefaults).length > 0 && !opts.skipTypeDefaults) {
-      for (const [key, value] of Object.entries(opts.typeDefaults)) {
-        if (normalized[key] === undefined || (opts.preserveExisting === false && !normalized[key])) {
-          normalized[key] = value;
-        }
-      }
-    }
+    if (!opts.skipTypeDefaults) this.applyTypeDefaults(normalized, opts.typeDefaults, opts.preserveExisting);
 
     // Apply standard metadata defaults
-
-    // Name (required field, should already be set, but ensure it exists)
-    if (!normalized.name) {
-      normalized.name = `Untitled ${this.getElementTypeName(elementType)}`;
-    }
-
-    // Description
-    if (normalized.description === undefined || normalized.description === null) {
-      normalized.description = '';
-    }
-
-    // Version normalization
-    if (opts.normalizeVersion) {
-      if (!normalized.version) {
-        normalized.version = '1.0.0';
-      } else {
-        normalized.version = this.normalizeVersion(String(normalized.version));
-      }
-    }
-
+    // Name (required field, should already be set, but ensure it exists): the one default the
+    // indexes give the same definition, so the listing and a lookup agree.
+    if (!normalized.name) normalized.name = defaultElementName(elementType);
+    normalized.description ??= '';
+    if (opts.normalizeVersion) normalized.version = normalized.version ? this.normalizeVersion(String(normalized.version)) : '1.0.0';
     // Author attribution
-    if (opts.setAuthor && !normalized.author) {
-      normalized.author = this.getCurrentUser();
-    }
-
-    // Created date (YYYY-MM-DD format, matching PersonaManager line 178)
-    if (opts.setCreated && !normalized.created) {
-      if (normalized.created_date) {
-        normalized.created = String(normalized.created_date).split('T')[0];
-      } else {
-        normalized.created = this.generateDate('date-only');
-      }
-    }
-
-    // Modified date (ISO 8601 full format, matching AgentManager line 231)
-    if (opts.setModified && !normalized.modified) {
-      normalized.modified = this.generateDate('full');
-    }
-
+    if (opts.setAuthor && !normalized.author) normalized.author = this.getCurrentUser();
+    this.applyDateDefaults(normalized, opts.setCreated, opts.setModified);
     // Tags (initialize empty array if not provided)
-    if (!normalized.tags) {
-      normalized.tags = [];
-    }
-
+    if (!normalized.tags) normalized.tags = [];
     // Unique ID generation (if enabled and missing)
     if (opts.generateId && !normalized.unique_id) {
-      const author = normalized.author || this.getCurrentUser();
-      normalized.unique_id = this.assignUniqueId(normalized.name, author);
+      normalized.unique_id = this.assignUniqueId(normalized.name, normalized.author || this.getCurrentUser());
     }
-
     // Set element type if not present
-    if (!normalized.type) {
-      normalized.type = elementType;
-    }
+    if (!normalized.type) normalized.type = elementType;
 
     return normalized as T;
+  }
+
+  /** Type-specific defaults fill a missing field, or an empty one unless existing values are preserved. */
+  private applyTypeDefaults(normalized: Record<string, unknown>, typeDefaults: Record<string, unknown>, preserveExisting: boolean): void {
+    for (const [key, value] of Object.entries(typeDefaults)) {
+      if (normalized[key] === undefined || (!preserveExisting && !normalized[key])) normalized[key] = value;
+    }
+  }
+
+  /** Created (YYYY-MM-DD, from created_date when present) and modified (ISO 8601) dates. */
+  private applyDateDefaults(normalized: Record<string, any>, setCreated: boolean, setModified: boolean): void {
+    if (setCreated && !normalized.created) {
+      normalized.created = normalized.created_date
+        ? String(normalized.created_date).split('T')[0]
+        : this.generateDate('date-only');
+    }
+    if (setModified && !normalized.modified) normalized.modified = this.generateDate('full');
   }
 
   /**
@@ -244,7 +233,7 @@ export class MetadataService {
     overrides: Partial<BaseMetadata> = {}
   ): BaseMetadata {
     const defaults: BaseMetadata = {
-      name: `Untitled ${this.getElementTypeName(elementType)}`,
+      name: defaultElementName(elementType),
       description: '',
       version: '1.0.0',
       author: this.getCurrentUser(),
@@ -282,36 +271,62 @@ export class MetadataService {
   /**
    * Get current user for attribution
    *
-   * Priority:
-   * 1. Service-level currentUser (set via setCurrentUser)
-   * 2. Environment variable DOLLHOUSE_USER
-   * 3. OS system username (os.userInfo().username)
-   * 4. Anonymous ID generation (last resort)
+   * Priority (Issue #1946):
+   * 1. Session-scoped identity override (from SessionActivationState.userIdentity)
+   * 2. SessionContext identity (HTTP auth, DOLLHOUSE_USER at startup)
+   * 3. Singleton fallback: DOLLHOUSE_USER env var → OS username → anonymous ID
    *
-   * The result is cached on first resolution so subsequent calls
-   * return the same value without re-resolving.
+   * Steps 1-2 resolve per-request via ContextTracker + SessionActivationRegistry.
+   * Step 3 is cached on first resolution for background/startup tasks.
    *
    * @returns Username or anonymous ID
    */
   getCurrentUser(): string {
+    // Issue #1946: Check session-scoped identity first
+    const sessionUser = this.resolveSessionUser();
+    if (sessionUser) return sessionUser;
+
+    // Fallback: cached resolution from env/OS (singleton-safe for background tasks)
     if (!this.currentUser) {
-      const envUser = process.env.DOLLHOUSE_USER;
-      if (envUser) {
-        this.currentUser = envUser;
-        logger.debug('[MetadataService] User resolved from DOLLHOUSE_USER env var', { user: envUser });
-      } else {
-        let osUser: string | null = null;
-        try { osUser = userInfo().username || null; } catch { /* platform unsupported */ }
-        if (osUser) {
-          this.currentUser = osUser;
-          logger.debug('[MetadataService] User resolved from OS username', { user: osUser });
-        } else {
-          this.currentUser = generateAnonymousId();
-          logger.debug('[MetadataService] User resolved as anonymous (no env var or OS username available)', { user: this.currentUser });
-        }
-      }
+      this.currentUser = this.resolveSystemUser();
     }
     return this.currentUser;
+  }
+
+  /** Resolve user identity from the current session context. */
+  private resolveSessionUser(): string | null {
+    if (!this.activationRegistry || !this.contextTracker) return null;
+
+    const sessionId = this.contextTracker.getSessionContext()?.sessionId
+      ?? this.activationRegistry.getDefaultSessionId();
+    const state = this.activationRegistry.get(sessionId);
+    if (state?.userIdentity) return state.userIdentity.username;
+
+    const session = this.contextTracker.getSessionContext();
+    if (session && session.userId !== SYSTEM_CONTEXT.userId) {
+      return session.displayName || session.userId;
+    }
+    return null;
+  }
+
+  /** Resolve user from environment variable or OS username. */
+  private resolveSystemUser(): string {
+    const envUser = process.env.DOLLHOUSE_USER;
+    if (envUser) {
+      logger.debug('[MetadataService] User resolved from DOLLHOUSE_USER env var', { user: envUser });
+      return envUser;
+    }
+
+    let osUser: string | null = null;
+    try { osUser = userInfo().username || null; } catch { /* platform unsupported */ }
+    if (osUser) {
+      logger.debug('[MetadataService] User resolved from OS username', { user: osUser });
+      return osUser;
+    }
+
+    const anonId = generateAnonymousId();
+    logger.debug('[MetadataService] User resolved as anonymous', { user: anonId });
+    return anonId;
   }
 
   /**
@@ -323,9 +338,13 @@ export class MetadataService {
    * metadataService.setCurrentUser('john');
    * metadataService.setCurrentUser(null); // Clear
    */
+  /**
+   * @deprecated Issue #1946: Identity is now session-scoped via SessionActivationState.userIdentity.
+   * This method only affects the singleton fallback chain. Use set_user_identity MCP tool instead.
+   */
   setCurrentUser(username: string | null): void {
     this.currentUser = username;
-    logger.debug('[MetadataService] Current user set', { username });
+    logger.debug('[MetadataService] Current user set (deprecated singleton path)', { username });
   }
 
   /**
@@ -420,25 +439,7 @@ export class MetadataService {
     }
 
     // Type validation
-    if (metadata.author !== undefined && typeof metadata.author !== 'string') {
-      errors.push('author must be a string');
-    }
-
-    if (metadata.created !== undefined && typeof metadata.created !== 'string') {
-      errors.push('created must be a date string');
-    }
-
-    if (metadata.modified !== undefined && typeof metadata.modified !== 'string') {
-      errors.push('modified must be a date string');
-    }
-
-    if (metadata.tags !== undefined && !Array.isArray(metadata.tags)) {
-      errors.push('tags must be an array');
-    }
-
-    if (metadata.triggers !== undefined && !Array.isArray(metadata.triggers)) {
-      errors.push('triggers must be an array');
-    }
+    errors.push(...this.optionalFieldErrors(metadata));
 
     // Issue #755: Accept both plural ElementType ('agents') and singular label ('agent')
     if (metadata.type !== undefined && metadata.type !== elementType && metadata.type !== toSingularLabel(elementType)) {
@@ -453,20 +454,14 @@ export class MetadataService {
 
   // Private helper methods
 
-  /**
-   * Get human-readable element type name
-   * @private
-   */
-  private getElementTypeName(elementType: ElementType): string {
-    const typeNames: Record<ElementType, string> = {
-      [ElementType.SKILL]: 'Skill',
-      [ElementType.PERSONA]: 'Persona',
-      [ElementType.TEMPLATE]: 'Template',
-      [ElementType.AGENT]: 'Agent',
-      [ElementType.MEMORY]: 'Memory',
-      [ElementType.ENSEMBLE]: 'Ensemble'
-    };
-
-    return typeNames[elementType] || 'Element';
+  /** Optional fields that are present must have their type. */
+  private optionalFieldErrors(metadata: BaseMetadata): string[] {
+    const errors: string[] = [];
+    if (metadata.author !== undefined && typeof metadata.author !== 'string') errors.push('author must be a string');
+    if (metadata.created !== undefined && typeof metadata.created !== 'string') errors.push('created must be a date string');
+    if (metadata.modified !== undefined && typeof metadata.modified !== 'string') errors.push('modified must be a date string');
+    if (metadata.tags !== undefined && !Array.isArray(metadata.tags)) errors.push('tags must be an array');
+    if (metadata.triggers !== undefined && !Array.isArray(metadata.triggers)) errors.push('triggers must be an array');
+    return errors;
   }
 }

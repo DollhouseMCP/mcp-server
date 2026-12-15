@@ -22,6 +22,8 @@ import { ValidationRegistry } from '../../../src/services/validation/ValidationR
 import { TriggerValidationService } from '../../../src/services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../../src/services/validation/ValidationService.js';
 import type { MetadataService } from '../../../src/services/MetadataService.js';
+import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../helpers/createTestStorageFactory.js';
 
 describe('Version Persistence', () => {
   let testDir: string;
@@ -48,8 +50,8 @@ describe('Version Persistence', () => {
     // Initialize container and override PortfolioManager to use the test directory
     container = new DollhouseContainer();
     const fileOperationsService = createTestFileOperationsService();
-    container.register('FileOperationsService', () => fileOperationsService);
-    container.register('PortfolioManager', () => new PortfolioManager(container.resolve('FileOperationsService'), { baseDir: testDir }));
+    container.replace('FileOperationsService', () => fileOperationsService);
+    container.replace('PortfolioManager', () => new PortfolioManager(container.resolve('FileOperationsService'), { baseDir: testDir }));
 
     // Resolve managers from the container
     skillManager = container.resolve<SkillManager>('SkillManager');
@@ -65,15 +67,17 @@ describe('Version Persistence', () => {
     );
 
     // AgentManager needs a special registration for its baseDir argument
-    container.register('AgentManager', () => new AgentManager(
-      container.resolve('PortfolioManager'),
-      container.resolve('FileLockManager'),
-      testDir,
-      container.resolve('FileOperationsService'),
+    container.replace('AgentManager', () => new AgentManager({
+      portfolioManager: container.resolve('PortfolioManager'),
+      fileLockManager: container.resolve('FileLockManager'),
+      baseDir: testDir,
+      fileOperationsService: container.resolve('FileOperationsService'),
       validationRegistry,
       serializationService,
-      metadataService
-    ));
+      metadataService,
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(),
+    }));
     agentManager = container.resolve<AgentManager>('AgentManager');
   });
 
@@ -106,6 +110,7 @@ describe('Version Persistence', () => {
       await skillManager.save(skill, 'test-skill.md');
       
       // Load the skill back
+      skillManager.clearCache();
       const loadedSkill = await skillManager.load('test-skill.md');
       
       // Verify version persisted
@@ -132,6 +137,7 @@ describe('Version Persistence', () => {
       await skillManager.save(skill, 'version-sync.md');
       
       // Load and verify
+      skillManager.clearCache();
       const loaded = await skillManager.load('version-sync.md');
       
       // Both should match the element.version value
@@ -158,6 +164,7 @@ describe('Version Persistence', () => {
       await expect(skillManager.save(skill, 'no-version.md')).resolves.not.toThrow();
       
       // Load and check default version applied
+      skillManager.clearCache();
       const loaded = await skillManager.load('no-version.md');
       
       // Should have default version
@@ -183,6 +190,7 @@ describe('Version Persistence', () => {
       await templateManager.save(template, 'test-template.md');
       
       // Load and verify
+      templateManager.clearCache();
       const loaded = await templateManager.load('test-template.md');
       
       expect(loaded.version).toBe('3.2.1');
@@ -203,6 +211,7 @@ describe('Version Persistence', () => {
       await agentManager.save(agent, 'test-agent.md');
       
       // Load and verify
+      agentManager.clearCache();
       const loaded = await agentManager.load('test-agent.md');
       
       expect(loaded.version).toBe('4.0.0');
@@ -306,6 +315,7 @@ describe('Version Persistence', () => {
       // Save should use element.version as source of truth
       await skillManager.save(skill, 'concurrent.md');
       
+      skillManager.clearCache();
       const loaded = await skillManager.load('concurrent.md');
       
       // Both should be synced to element.version value
@@ -333,6 +343,7 @@ describe('Version Persistence', () => {
       
       await skillManager.save(skill, 'metadata-sample.md');
       
+      skillManager.clearCache();
       const loaded = await skillManager.load('metadata-sample.md');
       
       expect(loaded.version).toBe('2.0.0');

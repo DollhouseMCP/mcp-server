@@ -315,12 +315,19 @@ New configuration options in v2.0:
 | `MCP_AQL_ENDPOINT_MODE` | `crude` | MCP-AQL mode (`crude` or `single`) |
 | `DOLLHOUSE_GATEKEEPER_ENABLED` | `true` | Enable/disable gatekeeper |
 | `DOLLHOUSE_GATEKEEPER_ELEMENT_POLICY_OVERRIDES` | `true` | Enable/disable element policy layer |
+| `DOLLHOUSE_GITHUB_OWNERSHIP_POLICY` | `confirm` | Authorship-aware GitHub ownership policy for CLI permission hooks (#3153): agents may comment on or review any PR/issue, but merging, editing, closing, marking ready, updating the branch, pushing to a PR head branch or editing/closing an issue is gated on who authored it. `off` disables, `confirm` asks the human, `deny` blocks. Fails closed (asks) when the lookup fails. |
+| `DOLLHOUSE_GITHUB_OWNER_LOGIN` | *(unset)* | GitHub login of the human who owns this session. When unset, resolved from the authenticated `gh` user. |
+| `DOLLHOUSE_GITHUB_TEAMMATES` | *(unset)* | Comma-separated GitHub logins whose PRs and issues the agent may also modify. |
 | `DOLLHOUSE_MAX_BACKUPS_PER_ELEMENT` | `3` | Max backups per element per day (1-50) |
 | `DOLLHOUSE_SESSION_ID` | auto | Session identifier for activation persistence |
 | `DOLLHOUSE_USER` | OS username | Author attribution for created elements |
-| `DOLLHOUSE_WEB_AUTH_ENABLED` | `false` | Enforce Bearer token auth on web console port 41715 (#1780). Phase 1 default-off — will flip to `true` in a follow-up release. |
+| `DOLLHOUSE_WEB_AUTH_ENABLED` | `false` | Enforce Bearer token auth on the management console (port 41715), when running. In HTTP mode it requires `DOLLHOUSE_HTTP_WEB_CONSOLE=true` and disabled or single-user sign-in; see [management console availability](./deployment-configuration.md#web-console). Phase 1 default-off — will flip to `true` in a follow-up release. |
 | `DOLLHOUSE_CONSOLE_TOKEN_FILE` | `~/.dollhouse/run/console-token.auth.json` | Optional override for the console token file path. |
 | `DOLLHOUSE_CONSOLE_ROTATION_REQUIRE_CONFIRMATION` | `true` | Require out-of-band confirmation (Phase 2: OS dialog or TOTP) for token rotation. Set `false` for headless CI. |
+| `DOLLHOUSE_INTEGRATION_DESCRIPTOR_SEED_DIR` | *(unset)* | Directory of curated integration descriptor seed files (data, not code) loaded into the descriptor store at web-console bootstrap. Per-provider deployment OAuth credentials are read separately from `DOLLHOUSE_INTEGRATION_<ID>_CLIENT_ID` / `_CLIENT_SECRET`. |
+| `DOLLHOUSE_INTEGRATION_WRITE_APPROVAL` | `on` | Require a single-use approval for outbound integration writes (POST, PUT, PATCH, DELETE). Set `off` to disable. |
+| `DOLLHOUSE_MCP_SERVER_NAME` | *(unset)* | Your client's server key, if it isn't `dollhousemcp` or `DollhouseMCP`. Used for integration classification and managed permission rules. |
+| `DOLLHOUSE_WEB_CONSOLE_COLLECTION_ENABLED` | `false` | Enable collection catalog browse routes (`/api/v1/collection/*`) and the Portfolio tab's Collection source. Drives server-funded outbound GitHub traffic under a shared rate budget — opt in deliberately, and set a zero-scope `GITHUB_TOKEN` to raise the budget from 60 to 5,000 req/hr. Install into the portfolio additionally requires `DOLLHOUSE_WEB_CONSOLE_PORTFOLIO_WRITE_ROUTES_ENABLED`. |
 
 ---
 

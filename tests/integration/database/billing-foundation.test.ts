@@ -1,0 +1,699 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
+import { eq, inArray, sql } from 'drizzle-orm';
+import { withSystemContext } from '../../../src/database/admin.js';
+import { withUserContext } from '../../../src/database/rls.js';
+import { getErrorCode } from '../../../src/database/db-utils.js';
+import { users, userAdminRoles } from '../../../src/database/schema/index.js';
+import * as b from '../../../src/database/schema/billing.js';
+import { PostgresBilling, PromoService, UserScopedPostgresBillingReader, generatePromoCode } from '../../../src/billing/PostgresBilling.js';
+import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import { createPostgresSelfSignupBillingProvisioner } from '../../../src/web-console/signup/SelfSignupBillingProvisioner.js';
+import { catalogDigest, type PlanCatalog } from '../../../src/billing/model.js';
+import { EntitlementReader } from '../../../src/billing/EntitlementReader.js';
+import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../src/billing/BillingConfig.js';
+import { EntitlementEnforcer } from '../../../src/billing/EntitlementEnforcer.js';
+import { EntitlementElementWriteAdmission } from '../../../src/billing/EntitlementElementWriteAdmission.js';
+import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.js';
+import { measureElementStorageUsage } from '../../../src/storage/ElementStorageUsageReporter.js';
+import { UsageLedger } from '../../../src/billing/UsageLedger.js';
+import { syncSubscription, type VerifiedSubscriptionSnapshot } from '../../../src/billing/SubscriptionSync.js';
+import { AdminComps, type AdminCompAuditContext } from '../../../src/billing/AdminComps.js';
+import { BillingCleanup } from '../../../src/billing/BillingCleanup.js';
+import { applyBillingEvent } from '../../../src/billing/WebhookLedger.js';
+import { purgeBillingUserDataWithTx } from '../../../src/billing/purge.js';
+import { deleteConsolePrincipalWithTx } from '../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
+import { PostgresAdminAuditWriter } from '../../../src/web-console/audit/PostgresAdminAuditWriter.js';
+import { verifyAdminAuditRow } from '../../../src/web-console/audit/AdminAuditChain.js';
+import type { ConsoleAdminActorRole, ConsoleAdminAuditResult } from '../../../src/web-console/audit/IAdminAuditWriter.js';
+import type { ConsoleCapability } from '../../../src/web-console/platform/ConsolePlatformTypes.js';
+import { buildSkillContent, closeTestDb, fixedUserId, getTestAdminDb, getTestDb, isDatabaseAvailable } from './test-db-helpers.js';
+
+const limits = (n: number) => ({ maxElements: n, maxStorageBytes: n * 1000, maxSessions: n, retentionDays: n, supervisionCreditsMonthly: n });
+const catalog: PlanCatalog = { currency: 'usd', tiers: { free: { ...limits(1), supervisionCreditsMonthly: 0 }, pro: limits(10), team: limits(20), business: limits(30), enterprise: limits(40) } };
+const now = new Date();
+const later = new Date(now.getTime() + 86_400_000 * 10);
+const prior = new Date(now.getTime() - 86_400_000);
+const auditKeyMaterial = { keyId: 'billing-test-hmac-key', key: randomBytes(32) };
+let available = false;
+const ownedUsers: string[] = []; const ownedOrgs: string[] = []; const ownedPromos: string[] = []; const ownedCustomers: string[] = []; const ownedEvents: string[] = [];
+const admin = () => getTestAdminDb();
+const service = () => new PostgresBilling(admin(), catalog);
+const compAuditWriter = () => new PostgresAdminAuditWriter(admin(), { resolve: async () => auditKeyMaterial });
+const compAuditContext = (actorUserId: string): AdminCompAuditContext => ({
+  actorUserId,
+  actorSub: `billing-test:${actorUserId}`,
+  actorRole: 'admin',
+  actorCapabilityRole: 'admin',
+  actorConsoleSessionHash: Buffer.alloc(32, 9),
+  capability: 'console:admin:accounts',
+  elevationAcr: 'urn:dollhouse:acr:admin-mfa',
+  elevationAmr: ['mfa'],
+  elevationAuthTime: now,
+  correlationId: randomUUID(),
+  endpoint: 'POST /api/v1/admin/billing/comps',
+  clientIp: '198.51.100.20',
+  userAgent: 'billing-integration-test',
+});
+async function user(): Promise<string> { const id = randomUUID(); await admin().insert(users).values({ id, username: `billing-test-${id}` }); ownedUsers.push(id); return id; }
+async function customer(userId: string) { const stripeCustomerId = `cus_${randomUUID().replaceAll('-', '')}`; ownedCustomers.push(stripeCustomerId); const [row] = await admin().insert(b.billingCustomers).values({ userId, stripeCustomerId }).returning(); return row; }
+async function promo(overrides: Partial<typeof b.promoCodes.$inferInsert> = {}) { const code = generatePromoCode(); const [row] = await admin().insert(b.promoCodes).values({ codeHash: code.codeHash, codePrefix: code.codePrefix, tier: 'pro', modules: ['gateway'], durationDays: 30, ...overrides }).returning(); ownedPromos.push(row.id); return { row, code }; }
+async function sqlCode(work: Promise<unknown>, code: string) { try { await work; throw new Error('Expected PostgreSQL refusal'); } catch (error) { expect(getErrorCode(error)).toBe(code); } }
+async function subscription(userId: string, modules: ('dollhouse' | 'gateway' | 'adapters')[] = ['dollhouse', 'gateway']) {
+  const c = await customer(userId);
+  const input: VerifiedSubscriptionSnapshot = {
+    subscription: { stripeSubscriptionId: `sub_${randomUUID()}`, tier: 'pro', billingInterval: 'month', status: 'active', seatQuantity: 1, currency: 'usd', currentPeriodStart: prior, currentPeriodEnd: later },
+    items: modules.map(module => ({ module, stripeItemId: 'si_bundle', stripePriceId: 'price_bundle' })), fetchedAt: now,
+  };
+  await syncSubscription(admin(), { userId }, input); return { c, input };
+}
+
+beforeAll(async () => { available = await isDatabaseAvailable(); if (!available && process.env.DOLLHOUSE_REQUIRE_TEST_DATABASE === '1') throw new Error('Billing PostgreSQL proof required'); });
+afterAll(async () => {
+  if (!available) return;
+  await admin().delete(userAdminRoles).where(inArray(userAdminRoles.userId, ownedUsers));
+  await ownedUsers.reduce<Promise<void>>(async (prev, id) => {
+    await prev;
+    await withSystemContext(admin(), async tx => {
+      await purgeBillingUserDataWithTx(tx, id);
+      try {
+        await tx.transaction(async sp => { await sp.delete(users).where(eq(users.id, id)); });
+      } catch (error) {
+        // Users referenced by retained tamper-evident admin_audit_events stay as tombstones.
+        if (getErrorCode(error) !== '23503') throw error;
+      }
+    });
+  }, Promise.resolve());
+  await ownedOrgs.reduce<Promise<void>>(async (prev, id) => { await prev; await admin().delete(b.organizations).where(eq(b.organizations.id, id)); }, Promise.resolve());
+  await ownedPromos.reduce<Promise<void>>(async (prev, id) => { await prev; await admin().delete(b.promoCodes).where(eq(b.promoCodes.id, id)); }, Promise.resolve());
+  await ownedCustomers.reduce<Promise<void>>(async (prev, id) => { await prev; await admin().delete(b.billingCleanupJobs).where(eq(b.billingCleanupJobs.stripeCustomerId, id)); }, Promise.resolve());
+  await ownedEvents.reduce<Promise<void>>(async (prev, id) => { await prev; await admin().delete(b.billingWebhookEvents).where(eq(b.billingWebhookEvents.stripeEventId, id)); }, Promise.resolve());
+  await closeTestDb();
+});
+
+describe('hosted portfolio storage quotas', () => {
+  const planCatalog = DEFAULT_BILLING_PLAN_CATALOG;
+  const metadata = { author: 'test-author', version: '1.0.0', description: 'Storage quota fixture', tags: [] };
+
+  function admittedSkills(userId: string) {
+    const billing = new PostgresBilling(admin(), planCatalog);
+    const reader = new EntitlementReader(new UserScopedPostgresBillingReader(getTestDb(), planCatalog), undefined, {
+      ensureSnapshot: async principal => { await billing.reconcile(principal); },
+    });
+    const enforcer = new EntitlementEnforcer({ reader, billingEnabled: true });
+    return new DatabaseStorageLayer(getTestDb(), fixedUserId(userId), 'skills', () => new EntitlementElementWriteAdmission(enforcer));
+  }
+
+  it('accepts a Free write at 50 MB and rolls back one byte of additional growth', async () => {
+    if (!available) return;
+    const userId = await user();
+    const content = buildSkillContent('last-skill');
+    const limit = 50 * 1024 ** 2;
+    const fillerBytes = 400 * 1024;
+    // Seed 128 existing rows whose combined size leaves room for the final write.
+    await admin().execute(sql`
+      INSERT INTO elements (user_id, element_type, name, raw_content, content_hash, byte_size)
+      SELECT ${userId}, 'skills', 'filler-' || row_no, repeat('a', bytes), repeat('a', 64), bytes
+      FROM generate_series(1, 128) AS row_no
+      CROSS JOIN LATERAL (
+        SELECT ${fillerBytes}::int - CASE WHEN row_no = 128 THEN ${Buffer.byteLength(content)}::int ELSE 0 END AS bytes
+      ) AS sizes
+    `);
+
+    const skills = admittedSkills(userId);
+    const elementId = await skills.writeContent('skills', 'last-skill', content, metadata);
+    await expect(skills.writeContent('skills', 'last-skill', content + 'x', metadata)).rejects.toMatchObject({
+      decision: { status: 402, payload: {
+        error: { code: 'ENTITLEMENT_LIMIT_EXCEEDED', resource: 'storage_bytes', limit, current: limit },
+      } },
+    });
+    await expect(skills.readContent(elementId)).resolves.toBe(content);
+  });
+
+  it('refreshes a legacy Pro snapshot and persists new elements above the previous count cap', async () => {
+    if (!available) return;
+    const userId = await user();
+    await subscription(userId, ['dollhouse']);
+    const legacyCatalog = structuredClone(planCatalog);
+    legacyCatalog.tiers.pro.maxElements = 500;
+    await new PostgresBilling(admin(), legacyCatalog).reconcile({ userId });
+    await admin().execute(sql`
+      INSERT INTO elements (user_id, element_type, name, raw_content, content_hash, byte_size)
+      SELECT ${userId}, 'skills', 'prior-' || row_no, 'a', repeat('a', 64), 1
+      FROM generate_series(1, 500) AS row_no
+    `);
+
+    const content = buildSkillContent('new-skill');
+    await expect(admittedSkills(userId).writeContent('skills', 'new-skill', content, metadata)).resolves.toEqual(expect.any(String));
+    const [snapshot] = await admin().select().from(b.entitlements).where(eq(b.entitlements.userId, userId));
+    expect(snapshot).toMatchObject({ effectiveTier: 'pro', maxElements: null, maxStorageBytes: 1024 ** 3 });
+    await expect(withUserContext(getTestDb(), userId, tx => measureElementStorageUsage(tx, userId)))
+      .resolves.toEqual({ elementCount: 501, storageBytes: 500 + Buffer.byteLength(content) });
+  });
+});
+
+describe('billing migrations and real tenant role', () => {
+  it('has forced RLS on every new table, no tenant mutation policies, and restricted definer RPCs', async () => {
+    if (!available) return;
+    const names = ['organizations', 'billing_customers', 'subscriptions', 'subscription_items', 'entitlements', 'module_entitlements', 'admin_comps', 'promo_codes', 'promo_redemptions', 'billing_webhook_events', 'supervision_usage_events', 'supervision_usage_periods', 'billing_cleanup_jobs'];
+    const tables = await admin().execute(sql`SELECT relname,relrowsecurity,relforcerowsecurity FROM pg_class WHERE relnamespace='public'::regnamespace AND relname=ANY(ARRAY[${sql.join(names.map(n => sql`${n}`), sql`, `)}]::text[])`);
+    expect(tables).toHaveLength(names.length); expect(tables.every(t => t.relrowsecurity && t.relforcerowsecurity)).toBe(true);
+    const policies = await admin().execute(sql`SELECT tablename,cmd FROM pg_policies WHERE schemaname='public' AND tablename=ANY(ARRAY[${sql.join(names.map(n => sql`${n}`), sql`, `)}]::text[])`);
+    expect(policies).toHaveLength(5); expect(policies.every(p => p.cmd === 'SELECT')).toBe(true);
+    const roles = await getTestDb().execute(sql`SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user`);
+    expect(roles[0]).toMatchObject({ rolsuper: false, rolbypassrls: false });
+    const privileges = await admin().execute(sql`SELECT has_function_privilege('dollhouse_app','public.billing_redeem_promo(text,uuid,uuid,boolean)','EXECUTE') AS promo,has_function_privilege('dollhouse_app','public.billing_spend_credits(uuid,uuid,text,timestamptz,timestamptz,integer,text,integer)','EXECUTE') AS spend`);
+    expect(privileges[0]).toMatchObject({ promo: false, spend: false });
+  });
+  it('allows own-row SELECT only; deny-all tables hide all rows and every tenant write fails', async () => {
+    if (!available) return;
+    const a = await user(), other = await user(); await subscription(a); await subscription(other);
+    await service().reconcile({ userId: a }); await service().reconcile({ userId: other });
+    const { code } = await promo(); const promos = new PromoService(admin(), { consume: async () => true }); await promos.redeem({ userId: a }, code.code);
+    await admin().insert(b.supervisionUsagePeriods).values([{ userId: a, periodStart: prior, periodEnd: later }, { userId: other, periodStart: prior, periodEnd: later }]);
+    await admin().insert(b.supervisionUsageEvents).values({ userId: a, idempotencyKey: randomUUID(), periodStart: prior, creditsDelta: 1, eventKind: 'llm' });
+    const readOnly = [b.subscriptions, b.entitlements, b.moduleEntitlements, b.promoRedemptions, b.supervisionUsagePeriods];
+    for (const table of readOnly) {
+      const rows = await withUserContext(getTestDb(), a, tx => tx.select().from(table));
+      expect(rows.length).toBeGreaterThan(0);
+      if (table === b.moduleEntitlements) expect(rows).toHaveLength(3); else expect(rows).toHaveLength(1);
+      // DELETE/UPDATE see no writable rows, rather than allowing tenant mutation.
+      const removed = await withUserContext(getTestDb(), a, tx => tx.delete(table).returning()); expect(removed).toHaveLength(0);
+    }
+    for (const table of [b.organizations, b.billingCustomers, b.promoCodes, b.adminComps, b.billingWebhookEvents, b.supervisionUsageEvents, b.billingCleanupJobs, b.subscriptionItems]) {
+      expect(await withUserContext(getTestDb(), a, tx => tx.select().from(table))).toHaveLength(0);
+      expect(await withUserContext(getTestDb(), a, tx => tx.delete(table).returning())).toHaveLength(0);
+    }
+    // Setting app.billing_user_purge from a non-privileged tenant session still cannot delete usage events.
+    const purgedByTenant = await withUserContext(getTestDb(), a, async tx => {
+      await tx.execute(sql`SELECT set_config('app.billing_user_purge', ${a}, true)`);
+      return tx.delete(b.supervisionUsageEvents).returning();
+    });
+    expect(purgedByTenant).toHaveLength(0);
+    expect(await admin().select().from(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.userId, a))).toHaveLength(1);
+
+    await sqlCode(withUserContext(getTestDb(), a, tx => tx.insert(b.billingCustomers).values({ userId: a, stripeCustomerId: 'cus_forbidden' })), '42501');
+    await sqlCode(withUserContext(getTestDb(), a, tx => tx.insert(b.organizations).values({})), '42501');
+    await sqlCode(withUserContext(getTestDb(), a, tx => tx.execute(sql`SELECT public.billing_redeem_promo(${code.codeHash},${a}::uuid,NULL,false)`)), '42501');
+    await sqlCode(withUserContext(getTestDb(), a, tx => tx.execute(sql`SELECT public.billing_spend_credits(${a}::uuid,NULL,'forbidden',NOW(),NOW()+INTERVAL '1 month',1,'llm',1)`)), '42501');
+  });
+  it('supports an org FK from day one while denying all org tenant access', async () => {
+    if (!available) return; const [org] = await admin().insert(b.organizations).values({}).returning(); ownedOrgs.push(org.id);
+    const code = await promo(); await new PromoService(admin(), { consume: async () => true }).redeem({ orgId: org.id }, code.code.code);
+    expect((await service().reconcile({ orgId: org.id })).effectiveTier).toBe('pro');
+    await sqlCode(new PromoService(admin(), { consume: async () => true }).redeem({ orgId: org.id }, code.code.code), 'PB002');
+    const stripeCustomerId = `cus_${randomUUID()}`; ownedCustomers.push(stripeCustomerId);
+    await admin().insert(b.billingCustomers).values({ orgId: org.id, stripeCustomerId });
+    await sqlCode(admin().insert(b.billingCustomers).values({ orgId: org.id, stripeCustomerId: `cus_${randomUUID()}` }), '23505');
+    const u = await user(); expect(await withUserContext(getTestDb(), u, tx => tx.select().from(b.entitlements))).toHaveLength(0);
+    await sqlCode(admin().insert(b.billingCustomers).values({ orgId: randomUUID(), stripeCustomerId: 'cus_missing_org' }), '23503');
+  });
+  it('enforces forced RLS, own-row SELECT only, and unique (user_id, plan) on billing_plan_waitlist', async () => {
+    if (!available) return;
+    const [tbl] = await admin().execute(sql`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='billing_plan_waitlist'`);
+    expect(tbl).toMatchObject({ relrowsecurity: true, relforcerowsecurity: true });
+    const a = await user(), other = await user();
+    await admin().insert(b.billingPlanWaitlist).values([{ userId: a, plan: 'team' }, { userId: other, plan: 'enterprise' }]);
+    const rowsA = await withUserContext(getTestDb(), a, tx => tx.select().from(b.billingPlanWaitlist));
+    expect(rowsA).toHaveLength(1);
+    expect(rowsA[0].plan).toBe('team');
+    expect(await withUserContext(getTestDb(), a, tx => tx.delete(b.billingPlanWaitlist).returning())).toHaveLength(0);
+    await sqlCode(withUserContext(getTestDb(), a, tx => tx.insert(b.billingPlanWaitlist).values({ userId: a, plan: 'business' })), '42501');
+    await sqlCode(admin().insert(b.billingPlanWaitlist).values({ userId: a, plan: 'team' }), '23505');
+  });
+});
+
+describe('atomic promo redemption', () => {
+  it('serializes a final-slot race, keeps the counter exact, and rejects duplicate principals', async () => {
+    if (!available) return;
+    const ids = await Promise.all([user(), user(), user(), user()]); const { row, code } = await promo({ maxRedemptions: 1 });
+    const ps = new PromoService(admin(), { consume: async () => true });
+    const results = await Promise.allSettled(ids.map(userId => ps.redeem({ userId }, code.code)));
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    for (const r of results) if (r.status === 'rejected') expect(getErrorCode(r.reason)).toBe('PB005');
+    const [saved] = await admin().select().from(b.promoCodes).where(eq(b.promoCodes.id, row.id)); expect(saved.redemptionsCount).toBe(1);
+    const winning = ids[results.findIndex(r => r.status === 'fulfilled')]; await sqlCode(ps.redeem({ userId: winning }, code.code), 'PB002');
+  });
+  it.each([
+    [{ active: false }, 'PB003'], [{ expiresAt: prior }, 'PB004'], [{ requiresCard: true }, 'PB006'],
+  ] as const)('refuses an ineligible promo %j', async (overrides, code) => {
+    if (!available) return; const u = await user(); const p = await promo(overrides); await sqlCode(new PromoService(admin(), { consume: async () => true }).redeem({ userId: u }, p.code.code), code);
+    expect((await admin().select().from(b.promoRedemptions).where(eq(b.promoRedemptions.userId, u)))).toHaveLength(0);
+  });
+  it('treats an unknown card-verification result as unverified', async () => {
+    if (!available) return; const u = await user(), p = await promo({ requiresCard: true });
+    await sqlCode(admin().execute(sql`SELECT public.billing_redeem_promo(${p.code.codeHash},${u}::uuid,NULL,NULL)`), 'PB006');
+    expect(await new PromoService(admin(), { consume: async () => true }).redeem({ userId: u }, p.code.code, true)).toMatch(/^[a-f0-9-]{36}$/);
+  });
+  it('snapshots the grant so editing a code cannot silently rewrite existing grants', async () => {
+    if (!available) return; const u = await user(); const p = await promo({ durationDays: 2 });
+    await new PromoService(admin(), { consume: async () => true }).redeem({ userId: u }, p.code.code);
+    await admin().update(b.promoCodes).set({ tier: 'enterprise', modules: ['adapters'], active: false }).where(eq(b.promoCodes.id, p.row.id));
+    const snapshot = await service().reconcile({ userId: u }); expect(snapshot.effectiveTier).toBe('pro'); expect(snapshot.modules[1].sourceType).toBe('promo');
+  });
+});
+
+describe('self-signup billing', () => {
+  it('allows only one reverse trial per user across trial changes and reconciles the configured catalog', async () => {
+    if (!available) return;
+    const firstUser = await user();
+    const secondUser = await user();
+    const billing = {
+      db: admin(), rateLimitStore: new InMemoryRateLimitStore(), catalog,
+    };
+    const initial = createPostgresSelfSignupBillingProvisioner({
+      ...billing, trial: { durationDays: 30, tier: 'pro', modules: ['dollhouse'] }, now: () => now,
+    });
+    const updated = createPostgresSelfSignupBillingProvisioner({
+      ...billing, trial: { durationDays: 14, tier: 'team', modules: ['gateway'] },
+      now: () => new Date(now.getTime() + 45 * 86_400_000),
+    });
+
+    await expect(initial.provisionInitialEntitlement({ userId: firstUser })).resolves.toMatchObject({
+      effectiveTier: 'pro', grantKind: 'reverse_trial', snapshot: { policyDigest: catalogDigest(catalog) },
+    });
+    await expect(updated.provisionInitialEntitlement({ userId: firstUser })).resolves.toMatchObject({ grantKind: 'free' });
+    await expect(updated.provisionInitialEntitlement({ userId: secondUser })).resolves.toMatchObject({
+      effectiveTier: 'team', grantKind: 'reverse_trial',
+    });
+    const rows = await admin().select().from(b.promoRedemptions)
+      .where(inArray(b.promoRedemptions.userId, [firstUser, secondUser]));
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ userId: firstUser, grantedTier: 'pro', grantedModules: ['dollhouse'] }),
+      expect.objectContaining({ userId: secondUser, grantedTier: 'team', grantedModules: ['gateway'] }),
+    ]));
+  });
+});
+
+describe('self-signup reverse trial presentation (#3406)', () => {
+  const provisioner = () => createPostgresSelfSignupBillingProvisioner({
+    db: admin(), rateLimitStore: new InMemoryRateLimitStore(), catalog,
+    trial: { durationDays: 14, tier: 'pro', modules: ['dollhouse', 'gateway'] }, now: () => now,
+  });
+  const at = (days: number) => new Date(now.getTime() + days * 86_400_000);
+
+  it('reconciles a no-card reverse trial as trialing/trial with the grant expiry as the countdown end', async () => {
+    if (!available) return; const u = await user();
+    await provisioner().provisionInitialEntitlement({ userId: u });
+    const state = await service().reconcile({ userId: u }, at(1));
+    expect(state.effectiveTier).toBe('pro');
+    expect(state.modules.map(m => [m.status, m.sourceType])).toEqual([['trialing', 'trial'], ['trialing', 'trial'], ['inactive', 'free']]);
+    expect(state.modules[0].activeUntil).toEqual(at(14));
+  });
+
+  it('lets a paid subscription take over mid-trial and keeps the user on it after the trial would have ended', async () => {
+    if (!available) return; const u = await user();
+    await provisioner().provisionInitialEntitlement({ userId: u });
+    expect((await service().reconcile({ userId: u }, at(1))).modules[1].sourceType).toBe('trial');
+    await customer(u);
+    await syncSubscription(admin(), { userId: u }, {
+      subscription: { stripeSubscriptionId: `sub_${randomUUID()}`, tier: 'pro', billingInterval: 'month', status: 'active', seatQuantity: 1, currency: 'usd', currentPeriodStart: now, currentPeriodEnd: at(30) },
+      items: (['dollhouse', 'gateway'] as const).map(module => ({ module, stripeItemId: 'si_bundle', stripePriceId: 'price_bundle' })), fetchedAt: at(2),
+    });
+    const mid = await service().reconcile({ userId: u }, at(2));
+    expect(mid.modules[0]).toMatchObject({ status: 'active', sourceType: 'subscription' });
+    expect(mid.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription' });
+    const afterTrial = await service().reconcile({ userId: u }, at(20));
+    expect(afterTrial.effectiveTier).toBe('pro');
+    expect(afterTrial.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription' });
+  });
+  it('returns an expired no-card trial to Free with no grace, no subscription and no billing customer', async () => {
+    if (!available) return; const u = await user();
+    await provisioner().provisionInitialEntitlement({ userId: u });
+    await service().reconcile({ userId: u }, at(1));
+    const expired = await service().reconcile({ userId: u }, at(15));
+    expect(expired.effectiveTier).toBe('free');
+    expect(expired.modules.map(m => [m.status, m.sourceType, m.graceUntil])).toEqual([
+      ['active', 'free', null], ['inactive', 'free', null], ['inactive', 'free', null],
+    ]);
+    const later = await service().reconcile({ userId: u }, at(60));
+    expect(later.modules.map(m => m.status)).toEqual(['active', 'inactive', 'inactive']);
+    expect(await admin().select().from(b.billingCustomers).where(eq(b.billingCustomers.userId, u))).toHaveLength(0);
+  });
+});
+
+describe('usage cap and append-only ledger', () => {
+  async function spend(userId: string, k: string, n = 1, cap = 3) { return admin().execute(sql`SELECT public.billing_spend_credits(${userId}::uuid,NULL,${k},${prior.toISOString()}::timestamptz,${later.toISOString()}::timestamptz,${n},'supervision',${cap}) AS used`); }
+  it('enforces a cap under concurrency, scopes idempotency keys per principal, and keeps events append-only', async () => {
+    if (!available) return; const u = await user(); const original = await service().reconcile({ userId: u });
+    const attempts = await Promise.allSettled(Array.from({ length: 8 }, () => spend(u, randomUUID())));
+    expect(attempts.filter(r => r.status === 'fulfilled')).toHaveLength(3);
+    for (const r of attempts) if (r.status === 'rejected') expect(getErrorCode(r.reason)).toBe('PB008');
+    const events = await admin().select().from(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.userId, u)); expect(events).toHaveLength(3);
+    const replays = await Promise.all(Array.from({ length: 5 }, () => spend(u, events[0].idempotencyKey)));
+    expect(replays.every(r => r[0].used === 3)).toBe(true);
+    expect((await service().version({ userId: u }))?.version).toBe(original.authzVersion);
+    // Same principal reusing a key with different parameters is rejected with PB009.
+    await sqlCode(spend(u, events[0].idempotencyKey, 2), 'PB009');
+    // A different principal using the exact same idempotency key is NOT blocked.
+    const other = await user();
+    const otherSpend = await spend(other, events[0].idempotencyKey, 1, 3);
+    expect(otherSpend[0].used).toBe(1);
+    await sqlCode(spend(other, events[0].idempotencyKey, 2, 3), 'PB009');
+    const [org] = await admin().insert(b.organizations).values({}).returning(); ownedOrgs.push(org.id);
+    const orgSpend = await admin().execute(sql`SELECT public.billing_spend_credits(NULL,${org.id}::uuid,${events[0].idempotencyKey},${prior.toISOString()}::timestamptz,${later.toISOString()}::timestamptz,1,'supervision',3) AS used`);
+    expect(orgSpend[0].used).toBe(1);
+
+    await sqlCode(admin().update(b.supervisionUsageEvents).set({ creditsDelta: 5 }).where(eq(b.supervisionUsageEvents.id, events[0].id)), 'PB011');
+    await sqlCode(admin().delete(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.id, events[0].id)), 'PB011');
+  });
+  it('rejects expired non-Gateway grants before using their higher credit allowance', async () => {
+    if (!available) return; const u = await user();
+    const p = await promo({ durationDays: null }); await new PromoService(admin(), { consume: async () => true }).redeem({ userId: u }, p.code.code);
+    const expiry = new Date(now.getTime() + 60_000);
+    await admin().insert(b.adminComps).values({ userId: u, tier: 'enterprise', modules: ['adapters'], grantedBy: u, reason: 'expiry regression', expiresAt: expiry });
+    expect((await service().reconcile({ userId: u }, now)).supervisionCreditsMonthly).toBe(40);
+    const ledger = new UsageLedger(admin(), catalog, 1);
+    expect((await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 1, kind: 'llm' }, now)).status).toBe('spent');
+    await expect(ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 20, kind: 'llm' }, expiry)).rejects.toThrow('Billing unavailable');
+    expect((await admin().select().from(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.userId, u)))).toHaveLength(1);
+  });
+  it('resets monthly credits within annual subscriptions without sharing an annual cap', async () => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const first = new Date('2030-01-31T12:00:00Z'), second = new Date('2030-02-28T12:00:00Z'), end = new Date('2031-01-31T12:00:00Z');
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, billingInterval: 'year', currentPeriodStart: first, currentPeriodEnd: end }, fetchedAt: new Date(now.getTime() + 1) });
+    await service().reconcile({ userId: u }, first); const ledger = new UsageLedger(admin(), catalog, 1);
+    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 10, kind: 'llm' }, first)).toEqual({ status: 'spent', creditsUsed: 10 });
+    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 1, kind: 'llm' }, first)).toEqual({ status: 'human_confirmation_required' });
+    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 10, kind: 'llm' }, second)).toEqual({ status: 'spent', creditsUsed: 10 });
+    const buckets = await admin().select().from(b.supervisionUsagePeriods).where(eq(b.supervisionUsagePeriods.userId, u)); expect(buckets).toHaveLength(2);
+  });
+  it('prevents overlapping usage buckets on a mid-month grant-to-paid upgrade and rejects direct overlaps', async () => {
+    if (!available) return;
+    const u = await user();
+    const jan5 = new Date('2031-01-05T12:00:00Z');
+    const jan15 = new Date('2031-01-15T12:00:00Z');
+    const jan16 = new Date('2031-01-16T12:00:00Z');
+    const feb1 = new Date('2031-02-01T00:00:00Z');
+    const feb15 = new Date('2031-02-15T12:00:00Z');
+    const p = await promo({ durationDays: null });
+    await new PromoService(admin(), { consume: async () => true }).redeem({ userId: u }, p.code.code);
+    await service().reconcile({ userId: u }, jan5);
+    const ledger = new UsageLedger(admin(), catalog, 1);
+    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 3, kind: 'llm' }, jan5)).toEqual({ status: 'spent', creditsUsed: 3 });
+
+    // Upgrade mid-month to a paid monthly subscription starting Jan 15 -> Feb 15.
+    await customer(u);
+    await syncSubscription(admin(), { userId: u }, {
+      subscription: { stripeSubscriptionId: `sub_${randomUUID()}`, tier: 'pro', billingInterval: 'month', status: 'active', seatQuantity: 1, currency: 'usd', currentPeriodStart: jan15, currentPeriodEnd: feb15 },
+      items: [{ module: 'gateway', stripeItemId: 'si_gw', stripePriceId: 'price_gw' }],
+      fetchedAt: jan15,
+    });
+    await service().reconcile({ userId: u }, jan16);
+    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 4, kind: 'llm' }, jan16)).toEqual({ status: 'spent', creditsUsed: 7 });
+    // After the Jan calendar bucket ends on Feb 1, the remainder of the first Stripe cycle uses [Feb 1, Feb 15).
+    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 2, kind: 'llm' }, feb1)).toEqual({ status: 'spent', creditsUsed: 2 });
+
+    const buckets = (await admin().select().from(b.supervisionUsagePeriods).where(eq(b.supervisionUsagePeriods.userId, u)))
+      .sort((a, z) => a.periodStart.getTime() - z.periodStart.getTime());
+    expect(buckets).toHaveLength(2);
+    expect(buckets[0].periodEnd.getTime()).toBeLessThanOrEqual(buckets[1].periodStart.getTime());
+    expect(buckets[0].creditsUsed).toBe(7);
+    expect(buckets[1].periodStart).toEqual(feb1);
+    expect(buckets[1].periodEnd).toEqual(feb15);
+
+    // Direct RPC attempt with an overlapping window is rejected by the DB trigger (PB013).
+    await sqlCode(
+      admin().execute(sql`SELECT public.billing_spend_credits(${u}::uuid,NULL,${randomUUID()},${jan15.toISOString()}::timestamptz,${feb15.toISOString()}::timestamptz,1,'llm',10)`),
+      'PB013',
+    );
+  });
+  it('refuses null caps and rolls the bucket back if an event fails validation', async () => {
+    if (!available) return; const u = await user();
+    await sqlCode(admin().execute(sql`SELECT public.billing_spend_credits(${u}::uuid,NULL,${randomUUID()},NOW(),NOW()+INTERVAL '1 month',1,'llm',NULL)`), 'PB007');
+    await sqlCode(admin().execute(sql`SELECT public.billing_spend_credits(${u}::uuid,NULL,${randomUUID()},NOW(),NOW()+INTERVAL '1 month',1,'',10)`), '23514');
+    expect(await admin().select().from(b.supervisionUsagePeriods).where(eq(b.supervisionUsagePeriods.userId, u))).toHaveLength(0);
+  });
+  it('deduplicates simultaneous first attempts atomically, including org periods', async () => {
+    if (!available) return; const u = await user(), key = randomUUID(); await Promise.all(Array.from({ length: 6 }, () => spend(u, key, 2, 10)));
+    expect(await admin().select().from(b.supervisionUsageEvents).where(eq(b.supervisionUsageEvents.userId, u))).toHaveLength(1);
+    const [org] = await admin().insert(b.organizations).values({}).returning(); ownedOrgs.push(org.id);
+    const k = randomUUID(); await admin().execute(sql`SELECT public.billing_spend_credits(NULL,${org.id}::uuid,${k},${prior.toISOString()}::timestamptz,${later.toISOString()}::timestamptz,2,'llm',2)`);
+    const periods = await admin().select().from(b.supervisionUsagePeriods).where(eq(b.supervisionUsagePeriods.orgId, org.id)); expect(periods[0].creditsUsed).toBe(2);
+  });
+  it('uses configured cents, current Stripe periods and explicit fallback instead of a silent security downgrade', async () => {
+    if (!available) return; const u = await user(); const { c } = await subscription(u); await admin().update(b.billingCustomers).set({ overLimitPolicy: 'metered_cap', monthlySpendCapCents: 6 }).where(eq(b.billingCustomers.id, c.id));
+    await service().reconcile({ userId: u }); const ledger = new UsageLedger(admin(), catalog, 2);
+    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 13, kind: 'llm' })).toEqual({ status: 'spent', creditsUsed: 13 });
+    expect(await ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 1, kind: 'llm' })).toEqual({ status: 'human_confirmation_required' });
+    const [period] = await admin().select().from(b.supervisionUsagePeriods).where(eq(b.supervisionUsagePeriods.userId, u)); expect(period.periodStart).toEqual(prior);
+    await admin().update(b.billingCustomers).set({ monthlySpendCapCents: 0 }).where(eq(b.billingCustomers.id, c.id));
+    await expect(ledger.spend({ userId: u }, { idempotencyKey: randomUUID(), credits: 1, kind: 'llm' })).rejects.toThrow('Billing unavailable');
+  });
+});
+
+describe('idempotent reconciliation, invalidation and source sync', () => {
+  it('is stable for Free and active subscription, invalidates immediately on change and restores after reconciliation', async () => {
+    if (!available) return; const u = await user(); const s = service(); const free = await s.reconcile({ userId: u }); expect((await s.reconcile({ userId: u })).authzVersion).toBe(free.authzVersion);
+    const { input } = await subscription(u); expect((await s.version({ userId: u }))?.dirty).toBe(true);
+    const reader = new EntitlementReader(s); expect((await reader.read({ userId: u })).status).toBe('unavailable');
+    const active = await s.reconcile({ userId: u }); expect(active.effectiveTier).toBe('pro'); expect((await reader.read({ userId: u })).paidModules).toContain('gateway');
+    expect((await s.reconcile({ userId: u })).authzVersion).toBe(active.authzVersion);
+    expect(await syncSubscription(admin(), { userId: u }, { ...input, fetchedAt: new Date(now.getTime() + 1) })).toBe('unchanged');
+    expect((await s.version({ userId: u }))?.version).toBe(active.authzVersion);
+    expect(await syncSubscription(admin(), { userId: u }, { ...input, fetchedAt: prior })).toBe('stale');
+    await expect(syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, tier: 'enterprise' }, fetchedAt: new Date(now.getTime() + 1) })).rejects.toThrow('Conflicting snapshot');
+    const laterSync = new Date(now.getTime() + 1000);
+    await syncSubscription(admin(), { userId: u }, { ...input, items: input.items.filter(i => i.module !== 'gateway'), fetchedAt: laterSync });
+    expect((await reader.read({ userId: u })).status).toBe('unavailable');
+    const grace = await s.reconcile({ userId: u }, laterSync); expect(grace.modules[1].status).toBe('grace'); expect(grace.modules[0].status).toBe('active');
+    expect((await s.reconcile({ userId: u }, new Date(laterSync.getTime() + 86_400_000))).modules[1].graceUntil).toEqual(grace.modules[1].graceUntil);
+    expect((await s.reconcile({ userId: u }, new Date(laterSync.getTime() + 31 * 86_400_000))).modules[1].status).toBe('expired');
+    const [identity] = await admin().select({ authzVersion: users.authzVersion }).from(users).where(eq(users.id, u)); expect(identity.authzVersion).toBe(1);
+  });
+  it('clears missing period data and compares projections independently of caller key order', async () => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u); const s = service(); await s.reconcile({ userId: u });
+    const reordered = { ...input, subscription: Object.fromEntries(Object.entries(input.subscription).reverse()) as typeof input.subscription, fetchedAt: new Date(now.getTime() + 1) };
+    expect(await syncSubscription(admin(), { userId: u }, reordered)).toBe('unchanged');
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, currentPeriodStart: undefined, currentPeriodEnd: undefined }, fetchedAt: new Date(now.getTime() + 2) });
+    expect((await s.reconcile({ userId: u })).effectiveTier).toBe('free');
+  });
+  it.each(['incomplete', 'unpaid', 'paused'] as const)('does not grant first-time %s accounts paid-module grace', async status => {
+    if (!available) return; const u = await user(); await customer(u);
+    await syncSubscription(admin(), { userId: u }, { subscription: { stripeSubscriptionId: `sub_${randomUUID()}`, tier: 'pro', billingInterval: 'month', status, seatQuantity: 1, currency: 'usd', currentPeriodStart: prior, currentPeriodEnd: later }, items: [{ module: 'gateway', stripeItemId: 'si_test', stripePriceId: 'price_test' }], fetchedAt: now });
+    const state = await service().reconcile({ userId: u }); expect(state.effectiveTier).toBe('free'); expect(state.modules[1].status).toBe('inactive');
+  });
+  it('keeps a past_due subscription fully entitled through Stripe dunning and recovers to active without ever entering grace', async () => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    const status = (value: 'active' | 'past_due', ms: number) => syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: value }, fetchedAt: at(ms) });
+    const inactiveSince = async () => (await admin().select().from(b.subscriptions).where(eq(b.subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId)))[0].inactiveSince;
+
+    expect(await status('past_due', 1)).toBe('applied');
+    const dunning = await service().reconcile({ userId: u }, at(1));
+    expect(dunning.effectiveTier).toBe('pro');
+    expect(dunning.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
+    expect(await inactiveSince()).toBeNull();
+
+    expect(await status('active', 2)).toBe('applied');
+    const recovered = await service().reconcile({ userId: u }, at(2));
+    expect(recovered.effectiveTier).toBe('pro');
+    expect(recovered.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
+    expect(await inactiveSince()).toBeNull();
+  });
+  it('reconciles a past_due subscriber whose snapshot was persisted under the previous policy (old digest, read-only grace)', async () => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'past_due' }, fetchedAt: at(1) });
+    const s = service(); await s.reconcile({ userId: u }, at(1));
+    expect((await s.readFreshSnapshot({ userId: u }, at(1)))?.effectiveTier).toBe('pro');
+
+    // Emulate the row an older build persisted for this subscriber: policy-version-1 digest, free tier, modules in grace.
+    const legacyDigest = createHash('sha256').update(JSON.stringify(['usd', (['free', 'pro', 'team', 'business', 'enterprise'] as const).map(tier => [tier, ...[
+      catalog.tiers[tier].maxElements, catalog.tiers[tier].maxStorageBytes, catalog.tiers[tier].maxSessions, catalog.tiers[tier].retentionDays, catalog.tiers[tier].supervisionCreditsMonthly]])])).digest('hex');
+    const [ent] = await admin().select().from(b.entitlements).where(eq(b.entitlements.userId, u));
+    await admin().update(b.entitlements).set({ policyDigest: legacyDigest, effectiveTier: 'free' }).where(eq(b.entitlements.id, ent.id));
+    await admin().update(b.moduleEntitlements).set({ status: 'grace', sourceType: 'subscription', graceUntil: at(30 * 86_400_000) })
+      .where(eq(b.moduleEntitlements.entitlementId, ent.id));
+
+    // The stale row is not served as fresh and the version probe shows the digest mismatch, so readers reconcile.
+    expect(await s.readFreshSnapshot({ userId: u }, at(2))).toBeNull();
+    expect((await s.version({ userId: u }))?.policyDigest).toBe(legacyDigest);
+    expect(legacyDigest).not.toBe(s.policyDigest);
+
+    const healed = await s.reconcile({ userId: u }, at(2));
+    expect(healed.effectiveTier).toBe('pro');
+    expect(healed.policyDigest).toBe(s.policyDigest);
+    expect(healed.modules[1]).toMatchObject({ status: 'active', sourceType: 'subscription', graceUntil: null });
+    expect((await s.readFreshSnapshot({ userId: u }, at(2)))?.effectiveTier).toBe('pro');
+  });
+  it.each(['canceled', 'unpaid', 'incomplete_expired'] as const)('enters 30-day read-only grace only when past_due moves to %s, anchored at that transition', async terminal => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    const sync = (value: 'past_due' | typeof terminal, ms: number) => syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: value }, fetchedAt: at(ms) });
+
+    await sync('past_due', 1);
+    expect((await service().reconcile({ userId: u }, at(1))).modules[1].status).toBe('active');
+    await sync(terminal, 1000);
+    const grace = await service().reconcile({ userId: u }, at(1000));
+    expect(grace.effectiveTier).toBe('free');
+    expect(grace.modules[1]).toMatchObject({ status: 'grace', graceUntil: new Date(at(1000).getTime() + 30 * 86_400_000) });
+    // Grace is read/export only and expires 30 days after the transition, not after the first failed payment.
+    expect((await service().reconcile({ userId: u }, new Date(at(1000).getTime() + 31 * 86_400_000))).modules[1].status).toBe('expired');
+  });
+  it('re-anchors grace at the real cancellation for a row an older build stamped when it entered past_due', async () => {
+    if (!available) return; const u = await user(); const { input } = await subscription(u);
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'past_due' }, fetchedAt: at(1) });
+    await admin().update(b.subscriptions).set({ inactiveSince: prior }).where(eq(b.subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId));
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'canceled' }, fetchedAt: at(2) });
+    const [row] = await admin().select().from(b.subscriptions).where(eq(b.subscriptions.stripeSubscriptionId, input.subscription.stripeSubscriptionId));
+    expect(row.inactiveSince).toEqual(at(2));
+  });
+  it('handles trial and paused subscriptions, and refuses subscription or spend-cap currency ambiguity', async () => {
+    if (!available) return; const u = await user(); const { c, input } = await subscription(u);
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'trialing' }, fetchedAt: new Date(now.getTime() + 1) });
+    expect((await service().reconcile({ userId: u })).modules[1].status).toBe('trialing');
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, status: 'paused' }, fetchedAt: new Date(now.getTime() + 2) });
+    const grace = await service().reconcile({ userId: u }, new Date(now.getTime() + 2)); expect(grace.modules[1].status).toBe('grace');
+    await admin().update(b.billingCustomers).set({ monthlySpendCapCurrency: 'eur' }).where(eq(b.billingCustomers.id, c.id));
+    await expect(service().reconcile({ userId: u })).rejects.toThrow('Billing currency mismatch');
+    await admin().update(b.billingCustomers).set({ monthlySpendCapCurrency: 'usd' }).where(eq(b.billingCustomers.id, c.id));
+    await syncSubscription(admin(), { userId: u }, { ...input, subscription: { ...input.subscription, currency: 'eur' }, fetchedAt: new Date(now.getTime() + 3) });
+    await expect(service().reconcile({ userId: u })).rejects.toThrow('Billing currency mismatch');
+  });
+  it('audits admin comp grant/revocation in the HMAC-chained admin_audit_events trail, rejects non-admin access and immutable edits', async () => {
+    if (!available) return;
+    const actor = await user(), u = await user();
+    const comps = new AdminComps(admin(), compAuditWriter());
+    await expect(comps.grant(compAuditContext(actor), { userId: u }, { tier: 'enterprise', modules: ['adapters'], reason: 'test' })).rejects.toThrow('administrator');
+    await admin().insert(userAdminRoles).values({ userId: actor, role: 'admin' });
+    const id = await comps.grant(compAuditContext(actor), { userId: u }, { tier: 'enterprise', modules: ['adapters'], reason: 'private grant reason' }, now);
+    expect((await service().reconcile({ userId: u })).effectiveTier).toBe('enterprise');
+    await sqlCode(admin().update(b.adminComps).set({ tier: 'pro' }).where(eq(b.adminComps.id, id)), 'PB012');
+    expect(await comps.revoke(compAuditContext(actor), id, new Date(now.getTime() + 1000))).toBe(true);
+    expect(await comps.revoke(compAuditContext(actor), id, new Date(now.getTime() + 2000))).toBe(false);
+    expect((await service().reconcile({ userId: u })).effectiveTier).toBe('free');
+
+    const audit = await admin().execute(sql`
+      SELECT sequence_id, occurred_at, actor_user_id, actor_sub, actor_role, actor_capability_role,
+             actor_console_session_hash, capability, elevation_acr, elevation_amr, elevation_auth_time,
+             endpoint, operation, resource_kind, resource_id, target_user_id, args_redacted, result,
+             error_code, result_detail_redacted, correlation_id, client_ip, user_agent,
+             chain_key_id, chain_prev, chain_hmac
+      FROM admin_audit_events
+      WHERE resource_id = ${id}
+      ORDER BY sequence_id ASC
+    `);
+    expect(audit).toHaveLength(2);
+    expect(audit.map(row => row.operation)).toEqual(['billing.comp.granted', 'billing.comp.revoked']);
+    expect(JSON.stringify(audit)).not.toContain('private grant reason');
+    for (const row of audit) {
+      const parsedArgs = typeof row.args_redacted === 'string'
+        ? JSON.parse(row.args_redacted) as Record<string, unknown>
+        : row.args_redacted as Record<string, unknown>;
+      const parsedResultDetail = typeof row.result_detail_redacted === 'string'
+        ? JSON.parse(row.result_detail_redacted) as Record<string, unknown>
+        : row.result_detail_redacted as Record<string, unknown> | null;
+      const verification = verifyAdminAuditRow({
+        sequenceId: Number(row.sequence_id),
+        occurredAt: new Date(row.occurred_at as string | Date),
+        actorUserId: String(row.actor_user_id),
+        actorSub: String(row.actor_sub),
+        actorRole: row.actor_role as ConsoleAdminActorRole | null,
+        actorCapabilityRole: String(row.actor_capability_role) as ConsoleAdminActorRole,
+        actorConsoleSessionHash: Buffer.from(row.actor_console_session_hash as Uint8Array),
+        capability: String(row.capability) as ConsoleCapability,
+        elevationAcr: row.elevation_acr ? String(row.elevation_acr) : null,
+        elevationAmr: row.elevation_amr as string[],
+        elevationAuthTime: row.elevation_auth_time ? new Date(row.elevation_auth_time as string | Date) : null,
+        endpoint: String(row.endpoint),
+        operation: String(row.operation),
+        resourceKind: row.resource_kind ? String(row.resource_kind) : null,
+        resourceId: row.resource_id ? String(row.resource_id) : null,
+        targetUserId: row.target_user_id ? String(row.target_user_id) : null,
+        argsRedacted: parsedArgs,
+        result: String(row.result) as ConsoleAdminAuditResult,
+        errorCode: row.error_code ? String(row.error_code) : null,
+        resultDetailRedacted: parsedResultDetail,
+        correlationId: String(row.correlation_id),
+        clientIp: row.client_ip ? String(row.client_ip) : null,
+        userAgent: row.user_agent ? String(row.user_agent) : null,
+        chainKeyId: String(row.chain_key_id),
+        chainPrev: row.chain_prev ? Buffer.from(row.chain_prev as Uint8Array) : null,
+        chainHmac: Buffer.from(row.chain_hmac as Uint8Array),
+      }, auditKeyMaterial);
+      expect(verification).toEqual({ status: 'verified', reason: null });
+    }
+  });
+});
+
+describe('account deletion and post-transaction cleanup', () => {
+  it('purges every personal billing table and children while pinning retained tables on tombstone deletion', async () => {
+    if (!available) return;
+    const u = await user(), other = await user();
+    const [org] = await admin().insert(b.organizations).values({}).returning(); ownedOrgs.push(org.id);
+    const { c } = await subscription(u); await subscription(other);
+    const [uSub] = await admin().select().from(b.subscriptions).where(eq(b.subscriptions.billingCustomerId, c.id));
+    const uSnap = await service().reconcile({ userId: u }); expect(uSnap.effectiveTier).toBe('pro');
+    const [uEnt] = await admin().select().from(b.entitlements).where(eq(b.entitlements.userId, u));
+    await service().reconcile({ userId: other });
+    const { row: promoRow, code } = await promo();
+    await new PromoService(admin(), { consume: async () => true }).redeem({ userId: u }, code.code);
+    await admin().execute(sql`SELECT public.billing_spend_credits(${u}::uuid,NULL,${randomUUID()},NOW(),NOW()+INTERVAL '1 month',1,'llm',1)`);
+    await admin().insert(userAdminRoles).values({ userId: other, role: 'admin' });
+    const compId = await new AdminComps(admin(), compAuditWriter()).grant(
+      compAuditContext(other), { userId: u }, { tier: 'pro', modules: ['adapters'], reason: 'erase me' }, now,
+    );
+    const webhookId = `evt_${randomUUID().replaceAll('-', '')}`; ownedEvents.push(webhookId);
+    await applyBillingEvent(admin(), { id: webhookId, type: 'customer.subscription.updated' }, async () => 'processed');
+
+    const erased = await withSystemContext(admin(), tx => deleteConsolePrincipalWithTx(tx, { userId: u, deletedByUserId: other, deletedAt: now }));
+    expect(erased?.outcome).toBe('anonymized');
+
+    // All 6 directly-purged billing tables are empty for u.
+    for (const table of [b.billingCustomers, b.entitlements, b.promoRedemptions, b.adminComps, b.supervisionUsageEvents, b.supervisionUsagePeriods]) {
+      expect(await admin().select().from(table).where(eq(table.userId, u))).toHaveLength(0);
+    }
+    // All 3 via-parent cascade billing tables are empty for u's former customer/sub/entitlement.
+    expect(await admin().select().from(b.subscriptions).where(eq(b.subscriptions.billingCustomerId, c.id))).toHaveLength(0);
+    expect(await admin().select().from(b.subscriptionItems).where(eq(b.subscriptionItems.subscriptionId, uSub.id))).toHaveLength(0);
+    expect(await admin().select().from(b.moduleEntitlements).where(eq(b.moduleEntitlements.entitlementId, uEnt.id))).toHaveLength(0);
+
+    // Other users remain unaffected.
+    expect(await admin().select().from(b.entitlements).where(eq(b.entitlements.userId, other))).toHaveLength(1);
+
+    // All 4 retained billing tables + tamper-evident admin_audit_events survive intact with no user PII/reason.
+    expect(await admin().select().from(b.organizations).where(eq(b.organizations.id, org.id))).toHaveLength(1);
+    expect(await admin().select().from(b.promoCodes).where(eq(b.promoCodes.id, promoRow.id))).toHaveLength(1);
+    expect(await admin().select().from(b.billingWebhookEvents).where(eq(b.billingWebhookEvents.stripeEventId, webhookId))).toHaveLength(1);
+    const [job] = await admin().select().from(b.billingCleanupJobs).where(eq(b.billingCleanupJobs.stripeCustomerId, c.stripeCustomerId));
+    expect(job.stripeSubscriptionIds).toHaveLength(1);
+    expect(JSON.stringify(job)).not.toContain(u);
+    const audit = await admin().execute(sql`SELECT operation, args_redacted FROM admin_audit_events WHERE resource_id = ${compId}`);
+    expect(audit).toHaveLength(1);
+    expect(JSON.stringify(audit)).not.toContain('erase me');
+  });
+  it('captures external cleanup before the hard-delete savepoint and retries it outside the transaction', async () => {
+    if (!available) return; const u = await user(); const { c } = await subscription(u);
+    const outcome = await withSystemContext(admin(), tx => deleteConsolePrincipalWithTx(tx, { userId: u, deletedByUserId: u, deletedAt: now })); expect(outcome?.outcome).toBe('deleted');
+    const jobs = await admin().select().from(b.billingCleanupJobs).where(eq(b.billingCleanupJobs.stripeCustomerId, c.stripeCustomerId)); expect(jobs).toHaveLength(1);
+    // Other tests can have queued jobs: fence only this owned fixture's jobs into the future.
+    await admin().update(b.billingCleanupJobs).set({ availableAt: new Date(now.getTime() + 86_400_000) }).where(inArray(b.billingCleanupJobs.stripeCustomerId, ownedCustomers.filter(id => id !== c.stripeCustomerId)));
+    await admin().update(b.billingCleanupJobs).set({ availableAt: now }).where(eq(b.billingCleanupJobs.stripeCustomerId, c.stripeCustomerId));
+    let calls = 0; let idempotency = '';
+    const worker = new BillingCleanup(admin(), {
+      cancelAndDelete: async input => {
+        // A second connection can lock the claimed row NOWAIT: no DB transaction remains open.
+        await withSystemContext(admin(), tx => tx.execute(sql`SELECT id FROM billing_cleanup_jobs WHERE stripe_customer_id=${input.customerId} FOR UPDATE NOWAIT`));
+        calls++; if (idempotency) expect(input.idempotencyKey).toBe(idempotency); idempotency = input.idempotencyKey;
+        if (calls === 1) throw new Error('do not persist remote secret');
+      },
+    });
+    expect(await worker.runOne(new Date(now.getTime() + 1000))).toBe('retry');
+    expect(await worker.runOne(new Date(now.getTime() + 2000))).toBe('empty');
+    expect(await worker.runOne(new Date(now.getTime() + 300_000))).toBe('completed'); expect(calls).toBe(2);
+    expect(await admin().select().from(b.billingCleanupJobs).where(eq(b.billingCleanupJobs.stripeCustomerId, c.stripeCustomerId))).toHaveLength(0);
+  });
+});
+
+describe('payload-free webhook ledger', () => {
+  it('claims a Stripe delivery once and rolls back failed application for safe retry', async () => {
+    if (!available) return; const id = `evt_${randomUUID().replaceAll('-', '')}`; ownedEvents.push(id); let applied = 0;
+    await expect(applyBillingEvent(admin(), { id, type: 'customer.subscription.updated' }, async () => { throw new Error('failed'); })).rejects.toThrow('failed');
+    const results = await Promise.all(Array.from({ length: 4 }, () => applyBillingEvent(admin(), { id, type: 'customer.subscription.updated' }, async () => { applied++; return 'processed'; })));
+    expect(applied).toBe(1); expect(results.filter(r => r === 'processed')).toHaveLength(1);
+    const [event] = await admin().select().from(b.billingWebhookEvents).where(eq(b.billingWebhookEvents.stripeEventId, id)); expect(event.status).toBe('processed'); expect(event.errorMessage).toBeNull();
+  });
+});

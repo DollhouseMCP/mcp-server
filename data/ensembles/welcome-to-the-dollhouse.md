@@ -9,7 +9,7 @@ description: >-
   users can understand element types, gather outside expertise, store what they
   learn, and turn that knowledge into reusable Dollhouse elements and small
   ensembles.
-author: mick
+author: DollhouseMCP
 created: 2026-04-03T16:21:11.703Z
 modified: 2026-04-22T19:32:06.757Z
 tags:

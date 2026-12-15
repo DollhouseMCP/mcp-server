@@ -1,3 +1,5 @@
+import { isolatedServerEnv } from '../../helpers/isolated-server-env.cjs';
+import { homedir as testHomeDirectory } from 'node:os';
 import { describe, expect, it } from '@jest/globals';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -31,12 +33,12 @@ function run(source: string, overrides: Record<string, string> = {}) {
     }
     npm() { printf 'NPM_COMMAND=%s\\n' "$*"; }
     ${source}
-  `], { encoding: 'utf8', timeout: 10000, env: {
+  `], { encoding: 'utf8', timeout: 10000, env: isolatedServerEnv(testHomeDirectory(), {
     PATH: process.env.PATH, SAFETY_ONLY: 'true', EVENT_NAME: 'workflow_dispatch',
     SOURCE_REPOSITORY: 'DollhouseMCP/mcp-server', SOURCE_REF: 'refs/heads/main',
     SOURCE_SHA: sha, EXPECTED_SHA: sha, CHECKOUT_SHA: sha, MAIN_SHA: sha, FETCH_STATUS: '0',
     ...overrides,
-  } });
+  }) });
 }
 function enabled(expression: string, event: string, inputs: Record<string, unknown> = {}): boolean {
   return Boolean(runInNewContext(expression.replace(/^\$\{\{\s*|\s*\}\}$/g, ''), {
@@ -47,13 +49,14 @@ function enabled(expression: string, event: string, inputs: Record<string, unkno
 }
 
 describe('safety-only manual publisher', () => {
-  it('defaults manual dispatch to dry-run and leaves safety-only/debug opt-in', () => {
+  it('defaults manual dispatch to dry-run and leaves safety-only, hooks-only, and debug opt-in', () => {
     const inputs = workflow.on.workflow_dispatch.inputs;
     expect(inputs.dry_run.default).toBe(true);
     expect(inputs.safety_only.default).toBe(false);
+    expect(inputs.hooks_only.default).toBe(false);
     expect(inputs.debug_oidc.default).toBe(false);
     expect(workflow.on.release).toEqual({ types: ['published'] });
-    expect(Object.keys(workflow.jobs).sort()).toEqual(['publish-npm', 'publish-safety']);
+    expect(Object.keys(workflow.jobs).sort()).toEqual(['publish-hooks', 'publish-npm', 'publish-safety']);
     expect(safety.permissions).toEqual({ 'id-token': 'write', contents: 'read' });
   });
 

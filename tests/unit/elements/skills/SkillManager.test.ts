@@ -3,6 +3,7 @@
  * Verifies CRUD operations and security features
  */
 
+import { ActivationMetricsTracker } from '../../../../src/metrics/ActivationMetricsTracker.js';
 import { describe, it, expect, beforeEach, afterEach, jest, beforeAll, afterAll } from '@jest/globals';
 import { promises as fs, realpathSync } from 'fs';
 import * as path from 'path';
@@ -19,6 +20,9 @@ import { createTestMetadataService } from '../../../helpers/di-mocks.js';
 import { ValidationRegistry } from '../../../../src/services/validation/ValidationRegistry.js';
 import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
+import { SECURITY_LIMITS } from '../../../../src/security/constants.js';
 
 // Mock dependencies
 jest.mock('../../../../src/security/fileLockManager.js');
@@ -52,19 +56,23 @@ describe('SkillManager', () => {
     );
 
     // Create SkillManager with all required dependencies
-    skillManager = new SkillManager(
+    skillManager = new SkillManager({
+      activationMetricsTracker: new ActivationMetricsTracker(() => 'local-user'),
       portfolioManager,
       fileLockManager,
-      fileOperations,
+      fileOperationsService: fileOperations,
       validationRegistry,
       serializationService,
-      metadataService
-    );
+      metadataService,
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(),
+    });
 
     await portfolioManager.initialize();
   });
 
   beforeEach(async () => {
+    skillManager.clearCache();
     // Set up mocks
     jest.clearAllMocks();
 
@@ -95,6 +103,21 @@ describe('SkillManager', () => {
     // Clean up test directory
     await fs.rm(testDir, { recursive: true, force: true });
     delete process.env.DOLLHOUSE_PORTFOLIO_DIR;
+  });
+
+  describe('Skill element', () => {
+    it('should preserve substantive descriptions up to the 2.1 YAML/frontmatter limit', () => {
+      const longDescription = 'Detailed skill capability guidance '.repeat(25).trim();
+
+      const skill = new Skill({
+        name: 'Long Description Skill',
+        description: longDescription
+      }, '', metadataService);
+
+      expect(longDescription.length).toBeGreaterThan(500);
+      expect(longDescription.length).toBeLessThan(SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH);
+      expect(skill.metadata.description).toBe(longDescription);
+    });
   });
 
   describe('load', () => {
@@ -136,6 +159,18 @@ This is a test skill.`;
   });
 
   describe('save', () => {
+    it('stores the triggers its reader keeps, so the saved skill reads back as saved', async () => {
+      const skill = new Skill({ name: 'Trigger Store', description: 'Trigger symmetry', triggers: ['refactor', 'improve', ''] },
+        'Do the thing', metadataService);
+
+      await skillManager.save(skill, 'trigger-store.md');
+
+      expect(skill.metadata.triggers).toEqual(['refactor', 'improve']);
+      const written = await fs.readFile(path.join(portfolioManager.getElementDir(ElementType.SKILL), 'trigger-store.md'), 'utf-8');
+      expect(written).not.toMatch(/- ''|- ""/);
+      expect((await skillManager.load('trigger-store.md')).metadata.triggers).toEqual(['refactor', 'improve']);
+    });
+
     it('should save a skill to file', async () => {
       const skill = new Skill({
         name: 'Save Test',
@@ -248,10 +283,8 @@ This is a test skill.`;
       const skillsDir = portfolioManager.getElementDir(ElementType.SKILL);
       await fs.writeFile(path.join(skillsDir, 'invalid.md'), '---\ninvalid: [unclosed\n---\ncontent');
       
-      const skills = await skillManager.list();
-      
-      // Should return empty array and log error
-      expect(skills).toEqual([]);
+      await expect(skillManager.list()).rejects.toThrow('could not be read completely');
+      expect(await skillManager.listReport()).toMatchObject({ items: [], complete: false });
     });
   });
 
@@ -388,6 +421,37 @@ tags:
         severity: 'LOW',
         source: 'SkillManager.importElement',
         details: 'YAML content safely parsed'
+      });
+    });
+
+    it('loads v2.0.45 map-form parameter definitions and preserves user defaults', async () => {
+      const legacy = {
+        name: 'Edited Code Review',
+        description: 'A local skill from an older portfolio',
+        parameters: {
+          language: {
+            type: 'string',
+            description: 'Preferred language to review',
+            default: 'TypeScript',
+          },
+          focus_areas: {
+            type: 'array',
+            description: 'Areas to focus on',
+            default: ['correctness', 'readability'],
+          },
+          suite: 'bundled-test-data',
+        },
+      };
+
+      const skill = await skillManager.importElement(JSON.stringify(legacy), 'json');
+
+      expect(skill.metadata.parameters).toEqual([
+        { ...legacy.parameters.language, name: 'language' },
+        { ...legacy.parameters.focus_areas, name: 'focus_areas' },
+      ]);
+      expect(skill.getAllParameters()).toEqual({
+        language: 'TypeScript',
+        focus_areas: ['correctness', 'readability'],
       });
     });
 

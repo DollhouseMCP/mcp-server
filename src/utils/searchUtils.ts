@@ -59,29 +59,27 @@ export function normalizeForPartialMatch(term: string, maxLength: number = 1000)
  * 
  * @param searchTerm - The term being searched for
  * @param targetString - The string to search in
+ * @param maxTargetLength - Stored field limit. The search term always retains its 1000-character limit.
  * @returns true if there's a match
  */
-export function isSearchMatch(searchTerm: string, targetString: string): boolean {
+export function isSearchMatch(searchTerm: string, targetString: string, maxTargetLength?: number): boolean {
   // Strategy 1: Exact normalized matching
   const normalizedSearch = normalizeSearchTerm(searchTerm);
-  const normalizedTarget = normalizeSearchTerm(targetString);
+  const normalizedTarget = normalizeSearchTerm(targetString, maxTargetLength);
   if (normalizedTarget.includes(normalizedSearch)) {
     return true;
   }
   
   // Strategy 2: Partial matching with preserved structure
   const partialSearch = normalizeForPartialMatch(searchTerm);
-  const partialTarget = normalizeForPartialMatch(targetString);
+  const partialTarget = normalizeForPartialMatch(targetString, maxTargetLength);
   if (partialTarget.includes(partialSearch)) {
     return true;
   }
   
-  // Strategy 3: Word-boundary matching
-  const searchWords = normalizedSearch.split(/\s+/);
-  const targetWords = normalizedTarget.split(/\s+/);
-  return searchWords.some(searchWord => 
-    targetWords.some(targetWord => targetWord.includes(searchWord))
-  );
+  // A query word cannot span whitespace. Avoid splitting an entire element
+  // into words and walking that array for each word in the query.
+  return normalizedSearch.split(/\s+/).some(word => normalizedTarget.includes(word));
 }
 
 /**

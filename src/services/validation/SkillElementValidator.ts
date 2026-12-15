@@ -1,3 +1,4 @@
+import { isElementVersion } from '../../utils/elementVersion.js';
 /**
  * SkillElementValidator - Specialized validator for Skill elements
  *
@@ -7,26 +8,26 @@
  * - Languages and domains array validation
  * - Parameters array validation with type-specific rules
  * - Examples array validation
- * - Version semver format validation
+ * - Persisted element version validation
  */
 
 import { ElementType } from '../../portfolio/types.js';
 import { GenericElementValidator } from './GenericElementValidator.js';
-import { ValidationResult, ValidatorHelpers, ElementValidationOptions, MetadataValidationOptions } from './ElementValidator.js';
+import { ValidationResult, ValidatorHelpers, MetadataValidationOptions } from './ElementValidator.js';
 import { ValidationService } from './ValidationService.js';
 import { TriggerValidationService } from './TriggerValidationService.js';
 import { MetadataService } from '../MetadataService.js';
 
 const VALID_COMPLEXITY_LEVELS = ['beginner', 'intermediate', 'advanced', 'expert'] as const;
-const VALID_PARAMETER_TYPES = ['string', 'number', 'boolean', 'enum'] as const;
-const SEMVER_REGEX = /^\d+\.\d+\.\d+(?:-[\w.]+)?(?:\+[\w.]+)?$/;
+const VALID_PARAMETER_TYPES = ['string', 'number', 'boolean', 'enum', 'array'] as const;
 
 /**
  * Specialized validator for Skill elements.
  * Validates skill-specific fields: complexity, proficiency_level, languages,
- * domains, parameters, examples, and version (semver).
+ * domains, parameters, examples, and version syntax.
  */
 export class SkillElementValidator extends GenericElementValidator {
+  protected override readonly typeControlFields = ['complexity', 'parameters.*.type'];
   constructor(
     validationService: ValidationService,
     triggerValidationService: TriggerValidationService,
@@ -35,91 +36,51 @@ export class SkillElementValidator extends GenericElementValidator {
     super(ElementType.SKILL, validationService, triggerValidationService, metadataService);
   }
 
-  /**
-   * Override validateCreate to add skill-specific validation
-   */
-  override async validateCreate(
-    data: unknown,
-    options?: ElementValidationOptions
-  ): Promise<ValidationResult> {
-    // First run generic validation
-    const baseResult = await super.validateCreate(data, options);
-    const errors = [...baseResult.errors];
-    const warnings = [...baseResult.warnings];
-    const suggestions = baseResult.suggestions ? [...baseResult.suggestions] : [];
-
-    if (!data || typeof data !== 'object') {
-      return baseResult;
-    }
-
-    const record = data as Record<string, unknown>;
-
+  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[]): void {
     // Validate complexity enum
     if (record.complexity !== undefined) {
       const complexityResult = this.validateComplexity(record.complexity);
-      if (!complexityResult.isValid) {
-        errors.push(...complexityResult.errors);
-      }
+      this.appendValidationResult(complexityResult, errors, warnings);
     }
 
     // Validate proficiency_level range (0-100)
     if (record.proficiency_level !== undefined) {
       const proficiencyResult = this.validateProficiencyLevel(record.proficiency_level);
-      if (!proficiencyResult.isValid) {
-        errors.push(...proficiencyResult.errors);
-      }
+      this.appendValidationResult(proficiencyResult, errors, warnings);
     }
 
     // Validate languages array
     if (record.languages !== undefined) {
       const languagesResult = this.validateStringArray(record.languages, 'languages');
-      if (!languagesResult.isValid) {
-        errors.push(...languagesResult.errors);
-      }
+      this.appendValidationResult(languagesResult, errors, warnings);
     }
 
     // Validate domains array
     if (record.domains !== undefined) {
       const domainsResult = this.validateStringArray(record.domains, 'domains');
-      if (!domainsResult.isValid) {
-        errors.push(...domainsResult.errors);
-      }
+      this.appendValidationResult(domainsResult, errors, warnings);
     }
 
     // Validate parameters array
     if (record.parameters !== undefined) {
       const paramsResult = this.validateParameters(record.parameters);
-      if (!paramsResult.isValid) {
-        errors.push(...paramsResult.errors);
-      }
-      warnings.push(...paramsResult.warnings);
+      this.appendValidationResult(paramsResult, errors, warnings);
     }
 
     // Validate examples array
     if (record.examples !== undefined) {
       const examplesResult = this.validateExamples(record.examples);
-      if (!examplesResult.isValid) {
-        errors.push(...examplesResult.errors);
-      }
+      this.appendValidationResult(examplesResult, errors, warnings);
     }
 
-    // Validate version semver format
+    // Validate the version forms accepted by persisted metadata
     if (record.version !== undefined) {
       const versionResult = this.validateVersion(record.version);
-      if (!versionResult.isValid) {
-        errors.push(...versionResult.errors);
-      }
+      this.appendValidationResult(versionResult, errors, warnings);
     }
 
     // Note: empty domains/examples warnings are emitted by Skill.validate()
     // to avoid duplication in the combined validateElement output.
-
-    return {
-      isValid: errors.length === 0,
-      errors,
-      warnings,
-      suggestions: suggestions.length > 0 ? suggestions : undefined
-    };
   }
 
   /**
@@ -144,65 +105,7 @@ export class SkillElementValidator extends GenericElementValidator {
 
     const record = metadata as Record<string, unknown>;
 
-    // Validate complexity enum
-    if (record.complexity !== undefined) {
-      const complexityResult = this.validateComplexity(record.complexity);
-      if (!complexityResult.isValid) {
-        errors.push(...complexityResult.errors);
-      }
-    }
-
-    // Validate proficiency_level range (0-100)
-    if (record.proficiency_level !== undefined) {
-      const proficiencyResult = this.validateProficiencyLevel(record.proficiency_level);
-      if (!proficiencyResult.isValid) {
-        errors.push(...proficiencyResult.errors);
-      }
-    }
-
-    // Validate languages array
-    if (record.languages !== undefined) {
-      const languagesResult = this.validateStringArray(record.languages, 'languages');
-      if (!languagesResult.isValid) {
-        errors.push(...languagesResult.errors);
-      }
-    }
-
-    // Validate domains array
-    if (record.domains !== undefined) {
-      const domainsResult = this.validateStringArray(record.domains, 'domains');
-      if (!domainsResult.isValid) {
-        errors.push(...domainsResult.errors);
-      }
-    }
-
-    // Validate parameters array
-    if (record.parameters !== undefined) {
-      const paramsResult = this.validateParameters(record.parameters);
-      if (!paramsResult.isValid) {
-        errors.push(...paramsResult.errors);
-      }
-      warnings.push(...paramsResult.warnings);
-    }
-
-    // Validate examples array
-    if (record.examples !== undefined) {
-      const examplesResult = this.validateExamples(record.examples);
-      if (!examplesResult.isValid) {
-        errors.push(...examplesResult.errors);
-      }
-    }
-
-    // Validate version semver format
-    if (record.version !== undefined) {
-      const versionResult = this.validateVersion(record.version);
-      if (!versionResult.isValid) {
-        errors.push(...versionResult.errors);
-      }
-    }
-
-    // Note: empty domains/examples warnings are emitted by Skill.validate()
-    // to avoid duplication in the combined validateElement output.
+    this.validateTypeFields(record, errors, warnings);
 
     return {
       isValid: errors.length === 0,
@@ -285,31 +188,7 @@ export class SkillElementValidator extends GenericElementValidator {
 
       const p = param as Record<string, unknown>;
 
-      // name is required and must be non-empty string
-      if (!p.name || typeof p.name !== 'string' || p.name.trim().length === 0) {
-        errors.push(`Parameter at index ${i} is missing required non-empty 'name' field`);
-      }
-
-      // type is required and must be one of the valid types
-      if (!p.type || typeof p.type !== 'string') {
-        errors.push(`Parameter at index ${i} is missing required 'type' field`);
-      } else if (!(VALID_PARAMETER_TYPES as readonly string[]).includes(p.type)) {
-        errors.push(
-          `Parameter '${p.name || i}' has invalid type '${p.type}'. Valid types: ${VALID_PARAMETER_TYPES.join(', ')}`
-        );
-      }
-
-      // description is required
-      if (!p.description || typeof p.description !== 'string') {
-        errors.push(`Parameter '${p.name || i}' is missing required 'description' field`);
-      }
-
-      // enum-type parameters need options array
-      if (p.type === 'enum') {
-        if (!p.options || !Array.isArray(p.options) || p.options.length === 0) {
-          errors.push(`Parameter '${p.name || i}' has type 'enum' but is missing or has empty 'options' array`);
-        }
-      }
+      this.validateParameterFields(p, i, errors);
     }
 
     return {
@@ -317,6 +196,37 @@ export class SkillElementValidator extends GenericElementValidator {
       errors,
       warnings
     };
+  }
+
+  private validateParameterFields(p: Record<string, unknown>, i: number, errors: string[]): void {
+    const label = typeof p.name === 'string' && p.name.trim().length > 0
+      ? `'${p.name}'`
+      : `at index ${i}`;
+    // name is required and must be non-empty string
+    if (!p.name || typeof p.name !== 'string' || p.name.trim().length === 0) {
+      errors.push(`Parameter at index ${i} is missing required non-empty 'name' field`);
+    }
+
+    // type is required and must be one of the valid types
+    if (!p.type || typeof p.type !== 'string') {
+      errors.push(`Parameter at index ${i} is missing required 'type' field`);
+    } else if (!(VALID_PARAMETER_TYPES as readonly string[]).includes(p.type)) {
+      errors.push(
+        `Parameter ${label} has invalid type '${p.type}'. Valid types: ${VALID_PARAMETER_TYPES.join(', ')}`
+      );
+    }
+
+    // description is required
+    if (!p.description || typeof p.description !== 'string') {
+      errors.push(`Parameter ${label} is missing required 'description' field`);
+    }
+
+    // enum-type parameters need options array
+    if (p.type === 'enum') {
+      if (!p.options || !Array.isArray(p.options) || p.options.length === 0) {
+        errors.push(`Parameter ${label} has type 'enum' but is missing or has empty 'options' array`);
+      }
+    }
   }
 
   /**
@@ -356,16 +266,16 @@ export class SkillElementValidator extends GenericElementValidator {
   }
 
   /**
-   * Validate version follows semver format
+   * Validate version using the shared persisted-field rule
    */
   private validateVersion(version: unknown): ValidationResult {
     if (typeof version !== 'string') {
       return ValidatorHelpers.fail(['Version must be a string']);
     }
 
-    if (!SEMVER_REGEX.test(version)) {
+    if (!isElementVersion(version)) {
       return ValidatorHelpers.fail([
-        `Version '${version}' is not valid semver format (expected: major.minor.patch, e.g., 1.0.0)`
+        `Version '${version}' is not a supported element version (expected: major.minor or major.minor.patch, optionally followed by a prerelease)`
       ]);
     }
 

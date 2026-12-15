@@ -65,6 +65,7 @@ export async function setupTestServer(): Promise<TestServerContext> {
   // Create isolated integration container
   const container = await createIntegrationContainer({
     initializePortfolio: true,
+    willRunProductionBootstrap: true,
   });
 
   // FIX: Issue #20 - Pass the container to DollhouseMCPServer to share portfolio directory
@@ -148,7 +149,7 @@ export async function callMCPTool(
 
   // Check method exists
   if (typeof (server as any)[methodName] !== 'function') {
-    throw new Error(`Unknown MCP tool: ${toolName} (method: ${methodName})`);
+    throw new TypeError(`Unknown MCP tool: ${toolName} (method: ${methodName})`);
   }
 
   // Call method with params
@@ -203,7 +204,7 @@ export function pathToInput(path: string, value: unknown): Record<string, unknow
     current[parts[i]] = {};
     current = current[parts[i]] as Record<string, unknown>;
   }
-  current[parts[parts.length - 1]] = value;
+  current[parts.at(-1)!] = value;
 
   return result;
 }
@@ -318,76 +319,6 @@ export async function getElementDetailsViaTool(
 ): Promise<any> {
   // FIX: Server method expects (name, type) not ({name, type})
   return await server.getElementDetails(name, type);
-}
-
-/**
- * Wait for an element to be available after creation
- *
- * Retries getElementDetails with exponential backoff to handle
- * race conditions where file write/index update hasn't propagated.
- *
- * @param server - Server instance
- * @param name - Element name
- * @param type - Element type
- * @param maxRetries - Maximum retry attempts (default: 5)
- * @param initialDelayMs - Initial delay in ms (default: 50)
- * @returns Tool result
- * @throws ElementNotFoundError if element not found after all retries
- */
-export async function waitForElement(
-  server: DollhouseMCPServer,
-  name: string,
-  type: ElementType,
-  maxRetries: number = 5,
-  initialDelayMs: number = 50
-): Promise<any> {
-  let lastError: Error | undefined;
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      return await server.getElementDetails(name, type);
-    } catch (error) {
-      lastError = error as Error;
-      // Exponential backoff: 50ms, 100ms, 200ms, 400ms, 800ms
-      const delay = initialDelayMs * Math.pow(2, attempt);
-      await new Promise(resolve => setTimeout(resolve, delay));
-    }
-  }
-  throw lastError;
-}
-
-/**
- * Wait for an element to be deleted
- *
- * Retries getElementDetails with exponential backoff until it throws
- * ElementNotFoundError, confirming the element is truly deleted.
- * This handles race conditions where index updates haven't propagated.
- *
- * @param server - Server instance
- * @param name - Element name
- * @param type - Element type
- * @param maxRetries - Maximum retry attempts (default: 5)
- * @param initialDelayMs - Initial delay in ms (default: 50)
- * @throws Error if element still exists after all retries
- */
-export async function waitForElementDeleted(
-  server: DollhouseMCPServer,
-  name: string,
-  type: ElementType,
-  maxRetries: number = 5,
-  initialDelayMs: number = 50
-): Promise<void> {
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      await server.getElementDetails(name, type);
-      // Element still exists, wait and retry
-      const delay = initialDelayMs * Math.pow(2, attempt);
-      await new Promise(resolve => setTimeout(resolve, delay));
-    } catch {
-      // Element not found - this is what we want
-      return;
-    }
-  }
-  throw new Error(`Element ${name} still exists after ${maxRetries} deletion check attempts`);
 }
 
 /**

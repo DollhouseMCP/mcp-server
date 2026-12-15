@@ -25,7 +25,13 @@ export interface DeepMergeOptions {
  * Check if a value is a plain object (not null, not array)
  */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object') return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype === null) return true;
+  // structuredClone and VM contexts can supply a different realm's Object.prototype.
+  const constructor = Object.hasOwn(prototype, 'constructor') ? prototype.constructor : undefined;
+  return typeof constructor === 'function'
+    && Function.prototype.toString.call(constructor) === Function.prototype.toString.call(Object);
 }
 
 /**

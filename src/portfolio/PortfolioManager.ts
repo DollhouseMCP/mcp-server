@@ -2,16 +2,20 @@
  * Portfolio Manager - Manages the portfolio directory structure for all element types
  */
 
-
-import * as path from 'path';
-import { homedir } from 'os';
+import { sanitizeStorageError } from '../storage/StorageScanError.js';
+import { ElementUnreadableError, elementReadFailure } from '../elements/base/ElementReadError.js';
+import { visitSequentially } from '../utils/visitSequentially.js';
+import * as path from 'node:path';
+import { homedir } from 'node:os';
 import { logger } from '../utils/logger.js';
+import { lstatSync, realpathSync } from 'node:fs';
 import { ElementType, PortfolioConfig } from './types.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { DefaultElementProvider } from './DefaultElementProvider.js';
-import { ErrorHandler, ErrorCategory } from '../utils/ErrorHandler.js';
-import { FileOperationsService } from '../services/FileOperationsService.js';
+import { FileOperationsService, isAbsentPathError } from '../services/FileOperationsService.js';
+import type { PathService } from '../paths/PathService.js';
+import type { ContextTracker } from '../security/encryption/ContextTracker.js';
 
 // Constants
 const ELEMENT_FILE_EXTENSIONS: Record<ElementType, string> = {
@@ -26,11 +30,6 @@ const ELEMENT_FILE_EXTENSIONS: Record<ElementType, string> = {
 // Default extension for backward compatibility
 const DEFAULT_ELEMENT_FILE_EXTENSION = '.md';
 
-interface ListElementsOptions {
-  /** Preserve filesystem failures instead of representing them as an empty portfolio. */
-  throwOnFilesystemError?: boolean;
-}
-
 /**
  * Get the file extension for an element type without requiring a PortfolioManager instance.
  * Issue #815: Shared by PortfolioRepoManager and submitToPortfolioTool to avoid
@@ -43,27 +42,110 @@ export function getElementFileExtension(type: string): string {
 export { ElementType };
 export type { PortfolioConfig };
 
+export interface PortfolioManagerOptions {
+  /**
+   * PathService instance for per-user-aware path resolution. When
+   * present AND a session context is active, `getElementDir(type)`
+   * delegates to `PathService.getUserElementDir(type)`, which routes
+   * through `IUserPathResolver` — flat layout returns the shared
+   * baseDir (byte-identical to legacy behavior), per-user layout
+   * returns `<root>/users/<sub>/portfolio/<type>/`. When this option
+   * is omitted, PortfolioManager keeps its legacy flat behavior
+   * (used by standalone test harnesses and the CLI scripts).
+   *
+   * @since Phase 4.5 follow-up — closes the HTTP multi-user
+   *        filesystem-isolation gap.
+   */
+  pathService?: PathService;
+  /**
+   * ContextTracker used to detect whether a session is active. When
+   * no session is in scope (startup, sweepers, MigrationManager
+   * pre-bootstrap), `getElementDir` falls back to the flat baseDir
+   * rather than triggering the UserIdResolver's "no session" throw.
+   */
+  contextTracker?: ContextTracker | null;
+}
+
+function existingDirectory(directory: string): boolean {
+  const stat = lstatSync(directory, { throwIfNoEntry: false });
+  if (!stat) {
+    return false;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error('Portfolio path contains a symbolic link');
+  }
+  if (!stat.isDirectory()) {
+    throw Object.assign(new Error('Portfolio component is not a directory'), { code: 'ENOTDIR' });
+  }
+  return true;
+}
+
+// Resolve system aliases above a new layout (e.g. /var on macOS) without
+// treating a permission error or a non-directory as a missing component.
+function canonicalDirectory(directory: string): string {
+  try {
+    return realpathSync.native(directory);
+  } catch (error) {
+    const parent = path.dirname(directory);
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === directory) {
+      throw error;
+    }
+    return path.join(canonicalDirectory(parent), path.basename(directory));
+  }
+}
+
+function checkComponents(root: string, canonical: string, target: string): void {
+  const relative = path.relative(root, target);
+  if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) {
+    throw new Error('Portfolio path is outside the layout root');
+  }
+  let current = root;
+  for (const segment of relative.split(path.sep)) {
+    current = path.join(current, segment);
+    if (!existingDirectory(current)) {
+      break;
+    }
+  }
+  if (canonicalDirectory(target) !== path.join(canonical, relative)) {
+    throw new Error('Portfolio path changed outside the canonical layout');
+  }
+}
+
 export class PortfolioManager {
-  private initializationPromise: Promise<void> | null = null;
-  private baseDir: string;
-  private fileOperations: FileOperationsService;
+  private layoutAnchor?: string;
+  private readonly initializing = new Map<string, Promise<void>>();
+  private readonly baseDir: string;
+  private readonly fileOperations: FileOperationsService;
+  private readonly pathService?: PathService;
+  private readonly contextTracker: ContextTracker | null;
 
   /**
    * Create a new PortfolioManager instance
    *
-   * @param config - Optional portfolio configuration
-   * @param fileOperations - Optional FileOperationsService for dependency injection.
+   * @param fileOperations - FileOperationsService for dependency injection.
    *                         BREAKING CHANGE (v1.5.0): Added as second parameter for DI.
    *                         Direct instantiation without DI container should pass undefined
    *                         or provide a FileOperationsService instance.
+   * @param config - Optional portfolio configuration (legacy baseDir override)
+   * @param options - Phase 4.5 follow-up: optional PathService + ContextTracker
+   *                  for per-user-aware element-dir resolution. When provided,
+   *                  getElementDir consults PathService when a session is
+   *                  active. Omit for standalone test harnesses / CLI scripts
+   *                  where flat behavior is desired.
    */
-  constructor(fileOperations: FileOperationsService, config?: PortfolioConfig) {
+  constructor(
+    fileOperations: FileOperationsService,
+    config?: PortfolioConfig,
+    options?: PortfolioManagerOptions,
+  ) {
     this.fileOperations = fileOperations;
+    this.pathService = options?.pathService;
+    this.contextTracker = options?.contextTracker ?? null;
     // Get potential directory from environment or config
     const envDir = process.env.DOLLHOUSE_PORTFOLIO_DIR;
     const configDir = config?.baseDir;
     const defaultDir = path.join(homedir(), '.dollhouse', 'portfolio');
-    
+
     // Validate environment variable if provided
     if (envDir) {
       if (!path.isAbsolute(envDir)) {
@@ -74,30 +156,91 @@ export class PortfolioManager {
         throw new Error('DOLLHOUSE_PORTFOLIO_DIR contains suspicious path segments');
       }
     }
-    
+
     // Validate config directory if provided
     if (configDir && !path.isAbsolute(configDir)) {
       throw new Error('Portfolio config baseDir must be an absolute path');
     }
-    
+
     // Use environment variable if set, otherwise config, otherwise default
     this.baseDir = envDir || configDir || defaultDir;
-    
+
     logger.info(`[PortfolioManager] Portfolio base directory: ${this.baseDir}`);
   }
-  
+
   /**
-   * Get the base portfolio directory
+   * Get the base portfolio directory.
+   *
+   * Always returns the flat base. This is the layout root on fresh
+   * installs and `<root>/portfolio` on legacy installs, including after
+   * migration. Use `getElementDir(type)` for session-scoped content.
    */
   public getBaseDir(): string {
     return this.baseDir;
   }
-  
+
   /**
-   * Get the directory for a specific element type
+   * Get the directory for a specific element type.
+   *
+   * Phase 4.5 follow-up: when a PathService is wired AND a session
+   * context is active, delegates to `PathService.getUserElementDir(type)`.
+   * The resolver behind the facade decides what that means for the
+   * current layout:
+   *   - Flat layout (`FlatPathResolver`)     → returns `<baseDir>/<type>/`
+   *     (byte-identical to pre-fix behavior; userId ignored)
+   *   - Per-user layout (`PerUserPathResolver`) → returns
+   *     `<root>/users/<sub>/portfolio/<type>/`, which is the
+   *     correct per-user filesystem isolation point.
+   *
+   * Falls back to the flat `path.join(this.baseDir, type)` when:
+   *   - No PathService was wired (legacy callers, standalone tests)
+   *   - An explicit portfolio override points outside the detected layout
+   *   - No session context is active (startup, sweepers,
+   *     MigrationManager pre-bootstrap, background tasks)
+   *
+   * The fallback preserves the flat behavior that legacy single-user
+   * deployments rely on and guarantees that init-time / background
+   * code paths don't throw via `UserIdResolver`'s "no session" rule.
    */
   public getElementDir(type: ElementType): string {
+    if (this.pathService && this.contextTracker?.getSessionContext()?.userId) {
+      const directory = this.resolveLayoutPath(this.pathService.getUserElementDir(type), type);
+      if (directory) return directory;
+    }
     return path.join(this.baseDir, type);
+  }
+
+  /** Fresh and migrated layouts differ only in the location of the flat base. */
+  private resolveLayoutPath(resolverPath: string, type?: ElementType): string | undefined {
+    const base = path.resolve(this.baseDir);
+    const target = path.resolve(resolverPath);
+    const portfolio = type ? path.dirname(target) : target;
+    const users = path.resolve(portfolio, '..', '..');
+    const root = path.dirname(users);
+    if (portfolio === base || (root !== base && path.join(root, 'portfolio') !== base)) {
+      // The flat resolver and unrelated explicit portfolio overrides stay flat.
+      return undefined;
+    }
+    if (path.basename(portfolio) !== 'portfolio' || path.basename(users) !== 'users') {
+      throw new Error('Unexpected per-user portfolio path');
+    }
+    existingDirectory(root);
+    this.layoutAnchor ??= canonicalDirectory(root);
+    checkComponents(root, this.layoutAnchor, target);
+    if (!type) {
+      this.checkInitializationPaths(portfolio);
+    } else if (type === ElementType.AGENT) {
+      existingDirectory(path.join(target, '.state'));
+    }
+    return target;
+  }
+
+  private checkInitializationPaths(portfolio: string): void {
+    for (const type of Object.values(ElementType)) {
+      existingDirectory(path.join(portfolio, type));
+    }
+    existingDirectory(path.join(portfolio, ElementType.AGENT, '.state'));
+    existingDirectory(path.join(portfolio, '.initialize.lock'));
   }
 
   /**
@@ -113,37 +256,60 @@ export class PortfolioManager {
    * Uses locking to prevent race conditions during concurrent initialization
    */
   public async initialize(): Promise<void> {
-    // If already initializing, wait for the existing initialization
-    if (this.initializationPromise) {
-      return this.initializationPromise;
+    return this.initializeAt(this.baseDir);
+  }
+
+  /** Initialize the local user's element directories when they live under the layout root. */
+  public async initializeLocalUser(userId: string): Promise<void> {
+    if (!this.pathService) {
+      return;
+    }
+    const directory = this.resolveLayoutPath(this.pathService.getUserPortfolioDir(userId));
+    if (directory) {
+      await this.initializeAt(directory);
+    }
+  }
+
+  private async initializeAt(directory: string): Promise<void> {
+    const pending = this.initializing.get(directory);
+    if (pending) {
+      return pending;
     }
 
-    // Check if portfolio is fully initialized (base dir + all subdirectories exist)
-    if (await this.isFullyInitialized()) {
+    const initialization = this.performInitializationIfNeeded(directory);
+    this.initializing.set(directory, initialization);
+    try {
+      await initialization;
+    } finally {
+      this.initializing.delete(directory);
+    }
+  }
+
+  private async performInitializationIfNeeded(directory: string): Promise<void> {
+    if (await this.isFullyInitialized(directory)) {
       logger.debug('[PortfolioManager] Portfolio already fully initialized');
       return;
     }
 
-    // Create initialization promise to prevent concurrent initialization
-    this.initializationPromise = this.performInitialization();
-
-    try {
-      await this.initializationPromise;
-    } finally {
-      // Clear the promise after completion
-      this.initializationPromise = null;
-    }
-  }
-  
-  /**
-   * Perform the actual initialization - should only be called once
-   */
-  private async performInitialization(): Promise<void> {
     logger.info('[PortfolioManager] Initializing portfolio directory structure');
     
+    if (directory !== this.baseDir) {
+      this.resolveLayoutPath(directory);
+      await this.fileOperations.createDirectory(directory);
+      this.resolveLayoutPath(directory);
+      await this.fileOperations.withWriteLock(path.join(directory, '.initialize'), async () => {
+        this.resolveLayoutPath(directory);
+        if (!await this.isFullyInitialized(directory)) {
+          await this.populatePortfolio(directory);
+        }
+        this.resolveLayoutPath(directory);
+      });
+      return;
+    }
+
     // Create base directory
     try {
-      await this.fileOperations.createDirectory(this.baseDir);
+      await this.fileOperations.createDirectory(directory);
     } catch (error) {
       const err = error as NodeJS.ErrnoException;
       // In read-only environments (like Docker), we can't create directories
@@ -156,28 +322,36 @@ export class PortfolioManager {
       throw error;
     }
     
+    await this.populatePortfolio(directory);
+  }
+
+  private async populatePortfolio(directory: string): Promise<void> {
     // Create subdirectories for each element type
-    for (const elementType of Object.values(ElementType)) {
-      const elementDir = path.join(this.baseDir, elementType);
+    await visitSequentially(Object.values(ElementType).values(), async elementType => {
+      const elementDir = path.join(directory, elementType);
+      if (directory !== this.baseDir) {
+        this.resolveLayoutPath(elementDir, elementType);
+      }
       await this.fileOperations.createDirectory(elementDir);
       logger.debug(`[PortfolioManager] Created directory: ${elementDir}`);
+    });
+    
+    const agentStateDir = path.join(directory, ElementType.AGENT, '.state');
+    if (directory === this.baseDir) {
+      await this.fileOperations.createDirectory(agentStateDir);
+      // Migration for v1.4.2 users: rename singular directories to plural.
+      await this.migrateFromSingularDirectories();
     }
-    
-    // Create special directories for stateful elements
-    const agentStateDir = path.join(this.baseDir, ElementType.AGENT, '.state');
-    await this.fileOperations.createDirectory(agentStateDir);
-    
-    logger.info('[PortfolioManager] Portfolio directory structure initialized');
-    
-    // Migration for v1.4.2 users: rename singular directories to plural
-    await this.migrateFromSingularDirectories();
     
     // Populate with default elements if this is a new installation
     // Skip during tests to avoid interference
+    if (directory !== this.baseDir) {
+      this.resolveLayoutPath(directory);
+    }
     if (process.env.NODE_ENV !== 'test') {
       try {
         const defaultProvider = new DefaultElementProvider();
-        await defaultProvider.populateDefaults(this.baseDir);
+        await defaultProvider.populateDefaults(directory);
       } catch (error) {
         logger.error('[PortfolioManager] Error populating default elements:', error);
         // Log to stderr for MCP client visibility
@@ -185,47 +359,45 @@ export class PortfolioManager {
         // Continue anyway - empty portfolio is valid
       }
     }
+
+    // For the local user, create the final directory after copying defaults so
+    // startup still checks an interrupted population on the next run.
+    if (directory !== this.baseDir) {
+      this.resolveLayoutPath(directory);
+      await this.fileOperations.createDirectory(agentStateDir);
+    }
+    logger.info('[PortfolioManager] Portfolio directory structure initialized');
   }
   
   /**
    * Check if portfolio directory exists
    */
   public async exists(): Promise<boolean> {
+    return this.probeDirectory('portfolio directory', () => this.fileOperations.directoryExists(this.baseDir));
+  }
+
+  /** The strict probe answers absence itself; a failure is reported by directory role, never by server path. */
+  private async probeDirectory(role: string, probe: () => Promise<boolean>): Promise<boolean> {
     try {
-      return await this.fileOperations.exists(this.baseDir);
-    } catch {
-      return false;
+      return await probe();
+    } catch (error) {
+      throw sanitizeStorageError(error, undefined, undefined, role);
     }
   }
 
-  /**
-   * Check if portfolio is fully initialized (base dir + all subdirectories exist)
-   * This prevents the bug where base dir exists but subdirectories were deleted
-   */
-  private async isFullyInitialized(): Promise<boolean> {
-    // First check if base directory exists
-    if (!await this.exists()) {
-      return false;
+  /** Check the base, element directories and agent state directory without assuming failed probes are absent. */
+  private async isFullyInitialized(directory = this.baseDir): Promise<boolean> {
+    if (!await this.probeDirectory('portfolio directory', () => this.fileOperations.directoryExists(directory))) return false;
+    const directories = [
+      ...Object.values(ElementType).map(elementType => path.join(directory, elementType)),
+      path.join(directory, ElementType.AGENT, '.state'),
+    ];
+    for (const directory of directories) {
+      if (!await this.probeDirectory('portfolio element directory', () => this.fileOperations.directoryExists(directory))) return false;
     }
-
-    // Check if all required subdirectories exist
-    try {
-      for (const elementType of Object.values(ElementType)) {
-        const elementDir = path.join(this.baseDir, elementType);
-        if (!await this.fileOperations.exists(elementDir)) return false;
-      }
-
-      // Check special directories
-      const agentStateDir = path.join(this.baseDir, ElementType.AGENT, '.state');
-      if (!await this.fileOperations.exists(agentStateDir)) return false;
-
-      return true;
-    } catch {
-      // If any subdirectory is missing, portfolio is not fully initialized
-      return false;
-    }
+    return true;
   }
-  
+
   /**
    * Check if a filename appears to be a test element
    * SAFETY: Pattern-based filtering only, no content parsing
@@ -268,8 +440,7 @@ export class PortfolioManager {
    * List all elements of a specific type
    */
   public async listElements(
-    type: ElementType,
-    options: ListElementsOptions = {}
+    type: ElementType
   ): Promise<string[]> {
     const elementDir = this.getElementDir(type);
     const fileExtension = ELEMENT_FILE_EXTENSIONS[type] || DEFAULT_ELEMENT_FILE_EXTENSION;
@@ -296,35 +467,8 @@ export class PortfolioManager {
 
       return filteredFiles;
     } catch (error) {
-      const err = error as NodeJS.ErrnoException;
-      
-      if (err.code === 'ENOENT') {
-        if (options.throwOnFilesystemError) {
-          throw error;
-        }
-        // Directory doesn't exist yet - this is expected for new installations
-        logger.debug(`[PortfolioManager] Element directory doesn't exist yet: ${elementDir}`);
-        return [];
-      }
-      
-      if (err.code === 'EACCES' || err.code === 'EPERM') {
-        ErrorHandler.logError('PortfolioManager.listElements', error, { elementDir });
-        if (options.throwOnFilesystemError) {
-          throw error;
-        }
-        // Permission denied - preserve the legacy best-effort listing behavior
-        return [];
-      }
-      
-      if (err.code === 'ENOTDIR') {
-        // Path exists but is not a directory
-        ErrorHandler.logError('PortfolioManager.listElements', error, { elementDir });
-        throw ErrorHandler.createError(`Path is not a directory: ${elementDir}`, ErrorCategory.SYSTEM_ERROR);
-      }
-      
-      // For any other errors, throw with context
-      ErrorHandler.logError('PortfolioManager.listElements', error, { elementDir });
-      throw ErrorHandler.wrapError(error, 'Failed to list elements', ErrorCategory.SYSTEM_ERROR);
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return [];
+      throw elementReadFailure(error, type);
     }
   }
   
@@ -370,7 +514,12 @@ export class PortfolioManager {
     
     // Ensure filename ends with .md
     const safeFilename = filename.endsWith('.md') ? filename : `${filename}.md`;
-    return path.join(this.getElementDir(type), safeFilename);
+    const directory = this.getElementDir(type);
+    const target = path.join(directory, safeFilename);
+    if (directory !== path.join(this.baseDir, type) && lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error('Portfolio element is a symbolic link');
+    }
+    return target;
   }
   
   /**
@@ -379,8 +528,8 @@ export class PortfolioManager {
   public async elementExists(type: ElementType, filename: string): Promise<boolean> {
     try {
       return await this.fileOperations.exists(this.getElementPath(type, filename));
-    } catch {
-      return false;
+    } catch (cause) {
+      throw new ElementUnreadableError('Portfolio element existence lookup failed', { cause });
     }
   }
   
@@ -395,26 +544,30 @@ export class PortfolioManager {
    * Check if legacy personas directory exists
    */
   public async hasLegacyPersonas(): Promise<boolean> {
-    try {
-      const legacyDir = this.getLegacyPersonasDir();
-      if (!await this.fileOperations.exists(legacyDir)) return false;
-      const files = await this.fileOperations.listDirectory(legacyDir);
-      return files.some(file => file.endsWith('.md'));
-    } catch {
-      return false;
-    }
+    const legacyDir = this.getLegacyPersonasDir();
+    return this.probeDirectory('legacy personas directory', async () => {
+      try {
+        if (!await this.fileOperations.exists(legacyDir)) return false;
+        const files = await this.fileOperations.listDirectory(legacyDir);
+        return files.some(file => file.endsWith('.md'));
+      } catch (error) {
+        // A legacy directory that disappears during the probe is simply absent.
+        if (isAbsentPathError(error)) return false;
+        throw error;
+      }
+    });
   }
-  
+
   /**
    * Get portfolio statistics
    */
   public async getStatistics(): Promise<Record<ElementType, number>> {
     const stats: Record<string, number> = {};
     
-    for (const elementType of Object.values(ElementType)) {
+    await visitSequentially(Object.values(ElementType).values(), async elementType => {
       const elements = await this.listElements(elementType);
       stats[elementType] = elements.length;
-    }
+    });
     
     return stats as Record<ElementType, number>;
   }
@@ -433,59 +586,50 @@ export class PortfolioManager {
       'ensemble': 'ensembles'
     };
     
-    for (const [oldName, newName] of Object.entries(oldToNew)) {
-      // Unicode normalize the directory names (even though they're hardcoded, for security audit)
-      const normalizedOld = UnicodeValidator.normalize(oldName);
-      const normalizedNew = UnicodeValidator.normalize(newName);
-      
-      if (!normalizedOld.isValid || !normalizedNew.isValid) {
-        // This should never happen with our hardcoded values, but for completeness
-        logger.error(`[PortfolioManager] Invalid Unicode in directory names during migration`);
-        continue;
+    await visitSequentially(Object.entries(oldToNew).values(), async ([oldName, newName]) => {
+      await this.migrateSingularDirectory(oldName, newName);
+    });
+  }
+
+  private async migrateSingularDirectory(oldName: string, newName: string): Promise<void> {
+    const normalizedOld = UnicodeValidator.normalize(oldName);
+    const normalizedNew = UnicodeValidator.normalize(newName);
+    if (!normalizedOld.isValid || !normalizedNew.isValid) {
+      logger.error('[PortfolioManager] Invalid Unicode in directory names during migration');
+      return;
+    }
+
+    const oldDir = path.join(this.baseDir, normalizedOld.normalizedContent);
+    const newDir = path.join(this.baseDir, normalizedNew.normalizedContent);
+    try {
+      if (!await this.fileOperations.exists(oldDir)) return;
+      const newFileCount = await this.countExistingDirectoryFiles(newDir);
+      if (newFileCount > 0) {
+        logger.warn(
+          `[PortfolioManager] Both ${oldName} and ${newName} directories exist. Keeping ${newName}, skipping migration.`,
+          { oldDir, newDir, fileCount: newFileCount },
+        );
+        return;
       }
-      
-      const oldDir = path.join(this.baseDir, normalizedOld.normalizedContent);
-      const newDir = path.join(this.baseDir, normalizedNew.normalizedContent);
-      
-      try {
-        // Check if old directory exists
-        if (!await this.fileOperations.exists(oldDir)) continue;
-        
-        // Check if new directory already has content
-        try {
-          if (await this.fileOperations.exists(newDir)) {
-            const newDirFiles = await this.fileOperations.listDirectory(newDir);
-            if (newDirFiles.length > 0) {
-              logger.warn(
-                `[PortfolioManager] Both ${oldName} and ${newName} directories exist. Keeping ${newName}, skipping migration.`,
-                { oldDir, newDir, fileCount: newDirFiles.length }
-              );
-              continue;
-            }
-          }
-        } catch {
-          // New directory doesn't exist or is empty, proceed with migration
-        }
-        
-        // Perform the migration
-        logger.info(`[PortfolioManager] Migrating ${oldName} → ${newName}`);
-        await this.fileOperations.renameFile(oldDir, newDir);
-        
-        // Log security event for audit trail
-        SecurityMonitor.logSecurityEvent({
-          type: 'DIRECTORY_MIGRATION',
-          severity: 'LOW',
-          source: 'PortfolioManager.migrateFromSingularDirectories',
-          details: `Migrated directory from ${oldName} to ${newName} for v1.4.3 compatibility`,
-          metadata: { oldDir, newDir }
-        });
-        
-      } catch (error) {
-        // Old directory doesn't exist, which is fine
-        if ((error as any).code !== 'ENOENT') {
-          logger.error(`[PortfolioManager] Error during migration of ${oldName}:`, error);
-        }
+
+      logger.info(`[PortfolioManager] Migrating ${oldName} → ${newName}`);
+      await this.fileOperations.renameFile(oldDir, newDir);
+      SecurityMonitor.logSecurityEvent({
+        type: 'DIRECTORY_MIGRATION',
+        severity: 'LOW',
+        source: 'PortfolioManager.migrateFromSingularDirectories',
+        details: `Migrated directory from ${oldName} to ${newName} for v1.4.3 compatibility`,
+        metadata: { oldDir, newDir },
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        logger.error(`[PortfolioManager] Error during migration of ${oldName}:`, error);
       }
     }
+  }
+
+  private async countExistingDirectoryFiles(directory: string): Promise<number> {
+    if (!await this.fileOperations.exists(directory)) return 0;
+    return (await this.fileOperations.listDirectory(directory)).length;
   }
 }

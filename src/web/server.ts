@@ -12,8 +12,10 @@
  */
 
 import express from 'express';
+import { hostHeaderValidation } from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
+import { admitLegacyConsoleStart } from './legacyConsoleAvailability.js';
 import { join, dirname, extname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { PackageResourceLocator } from '../paths/PackageResourceLocator.js';
 import { execFile } from 'node:child_process';
 import { platform } from 'node:os';
 import { mkdir, readdir, readFile as readFileFs } from 'node:fs/promises';
@@ -32,7 +34,12 @@ import type { MemoryLogSink } from '../logging/sinks/MemoryLogSink.js';
 import type { MemoryMetricsSink } from '../metrics/sinks/MemoryMetricsSink.js';
 import type { ConsoleTokenStore } from './console/consoleToken.js';
 import { createAuthMiddleware } from './middleware/authMiddleware.js';
+import { withJwtFallthrough } from '../auth/authMiddleware.js';
 import { PACKAGE_VERSION } from '../generated/version.js';
+import { randomUUID } from 'node:crypto';
+import type { RequestHandler } from 'express';
+import type { ContextTracker } from '../security/encryption/ContextTracker.js';
+import type { SessionContext } from '../context/SessionContext.js';
 
 /**
  * Public path prefixes that never require authentication (#1780).
@@ -59,7 +66,7 @@ const RUNTIME_SESSION_ID_META_PLACEHOLDER = '{{DOLLHOUSE_RUNTIME_SESSION_ID}}';
 /** Placeholder in index.html that is replaced with the asset cache-busting version. */
 const ASSET_VERSION_META_PLACEHOLDER = '{{DOLLHOUSE_ASSET_VERSION}}';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const _packageLocator = new PackageResourceLocator();
 /**
  * Default port for standalone `startWebServer` calls. Reads from the
  * `DOLLHOUSE_WEB_CONSOLE_PORT` env var so there is a single source of
@@ -68,6 +75,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
  */
 const DEFAULT_PORT = env.DOLLHOUSE_WEB_CONSOLE_PORT;
 const CONSOLE_HOST = 'dollhouse.localhost';
+const ALLOWED_CONSOLE_HOSTS = [CONSOLE_HOST, 'localhost', '127.0.0.1'];
 const ALLOWED_PAGE_EXTENSIONS = new Set(['.html', '.htm']);
 /** Max JSON body for setup routes (install/open-config). Ingest routes use their own 1mb limit. */
 const SETUP_BODY_LIMIT = '1kb';
@@ -148,6 +156,16 @@ export interface WebServerOptions {
    * middleware is a pass-through when the flag is false (the Phase 1 default).
    */
   tokenStore?: ConsoleTokenStore;
+  /** Unified JWT auth middleware (from src/auth). When provided, mounted on /api before console token auth. */
+  unifiedAuthMiddleware?: import('express').RequestHandler;
+  /**
+   * ContextTracker for wrapping each authenticated /api request in a
+   * per-session ContextTracker.runAsync() scope so downstream DB operations
+   * satisfy UserContext.assertHasContext(). Mirrors what ServerSetup does for
+   * MCP request handlers. When absent, /api handlers run outside any session
+   * scope and any DB op they trigger will throw "No session context is active".
+   */
+  contextTracker?: ContextTracker;
   /** Stable Dollhouse session identity shown in the web console UI. */
   sessionId?: string;
   /** Runtime-unique session identity for diagnostics. */
@@ -205,9 +223,8 @@ export interface BrowserOpenResult {
 function openInBrowser(url: string): Promise<{ success: boolean; error?: string }> {
   return new Promise((resolve) => {
     const plat = platform();
-    const cmd = plat === 'darwin' ? 'open'
-      : plat === 'win32' ? 'start'
-      : 'xdg-open';
+    const unixCommand = plat === 'darwin' ? 'open' : 'xdg-open';
+    const cmd = plat === 'win32' ? 'start' : unixCommand;
 
     // Security: use execFile with URL as argument array, not string interpolation
     const urlStr = String(url);
@@ -240,19 +257,24 @@ function openInBrowser(url: string): Promise<{ success: boolean; error?: string 
  * @returns Hooks for DI wiring (log broadcast, metrics onSnapshot)
  */
 export async function startWebServer(options: WebServerOptions): Promise<WebServerResult> {
+  admitLegacyConsoleStart();
   const port = options.port || DEFAULT_PORT;
   const result: WebServerResult = {};
 
   if (serverRunning) {
     if (options.openBrowser) {
-      openInBrowser(`http://${CONSOLE_HOST}:${serverPort}`);
+      void openInBrowser(`http://${CONSOLE_HOST}:${serverPort}`);
     }
     return result;
   }
 
   const app = express();
+  app.use(hostHeaderValidation(ALLOWED_CONSOLE_HOSTS));
   result.app = app;
   app.disable('x-powered-by');
+  // Hook credentials authorize only evaluation. This exact POST route runs
+  // before console/JWT auth without granting access to any other API route.
+  const hookEvaluationRouter = express.Router();
 
   // Security headers
   app.use((_req, res, next) => {
@@ -272,21 +294,83 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     next();
   });
 
-  // Console token authentication middleware (#1780). Mounted before any /api
-  // routes so every protected endpoint goes through it. When the feature flag
-  // DOLLHOUSE_WEB_AUTH_ENABLED is false (Phase 1 default) this is a pass-through.
-  // Public endpoints in PUBLIC_PATH_PREFIXES always bypass auth regardless of flag.
+  if (options.mcpAqlHandler) app.use('/api', hookEvaluationRouter);
+
+  // Authentication middleware (#1780). Supports two auth modes:
+  // 1. Unified JWT auth (DOLLHOUSE_AUTH_ENABLED=true) — validates JWTs from IAuthProvider
+  // 2. Console token auth (DOLLHOUSE_WEB_AUTH_ENABLED=true) — validates shared hex tokens
+  // Both can coexist: JWT tokens start with "eyJ", console tokens are 64 hex chars.
+  // When neither flag is set, the middleware is a pass-through.
+  //
+  // The unified middleware is wrapped with `withJwtFallthrough` so that
+  // requests with no Auth header OR a non-JWT-shaped Bearer (a 64-hex
+  // console token) call next() instead of 401-ing immediately. Without
+  // the wrapper, the unified middleware would reject the legitimate
+  // console token the browser injects per `consoleAuth.js:67` before
+  // the consoleAuthMiddleware ever ran. Forged JWTs (three-segment but
+  // wrong sig) still go through the strict validator and 401 — the
+  // wrapper only short-circuits on tokens that aren't JWT-shaped.
+  if (options.unifiedAuthMiddleware) {
+    app.use('/api', withJwtFallthrough(options.unifiedAuthMiddleware));
+    logger.info('[WebUI] Unified JWT auth middleware mounted on /api (with non-JWT fallthrough)');
+  }
   if (options.tokenStore) {
-    const authMiddleware = createAuthMiddleware({
+    // When unified auth is active, console token auth serves as fallback
+    // for the web UI (which injects the console token via meta tag).
+    const consoleAuthMiddleware = createAuthMiddleware({
       store: options.tokenStore,
-      enabled: env.DOLLHOUSE_WEB_AUTH_ENABLED,
+      enabled: env.DOLLHOUSE_WEB_AUTH_ENABLED || !!options.unifiedAuthMiddleware,
       publicPathPrefixes: PUBLIC_PATH_PREFIXES,
       label: 'api',
+      skipIfAlreadyAuthenticated: !!options.unifiedAuthMiddleware,
     });
-    app.use('/api', authMiddleware);
+    app.use('/api', consoleAuthMiddleware);
     logger.info(
-      `[WebUI] Console auth middleware mounted ${env.DOLLHOUSE_WEB_AUTH_ENABLED ? 'ENFORCING' : 'pass-through (flag off)'}`,
+      `[WebUI] Console auth middleware mounted ${(env.DOLLHOUSE_WEB_AUTH_ENABLED || !!options.unifiedAuthMiddleware) ? 'ENFORCING' : 'pass-through (flag off)'}`,
     );
+
+    // Per-session ContextTracker scope. After auth resolves res.locals.authClaims,
+    // wrap each /api request in a ContextTracker.runAsync() frame so downstream
+    // DB operations satisfy UserContext.assertHasContext(). Mirrors the wrap
+    // ServerSetup applies to MCP request handlers (src/server/ServerSetup.ts:90,135).
+    //
+    // Without this, every web-console /api handler that touches the DB throws
+    // "No session context is active" — visible as "Failed to list elements
+    // from database" log spew at the SPA's polling cadence. Discovered via
+    // tunneled OAuth-gate testing where the SPA's /api/permissions/status poll
+    // surfaced the gap.
+    if (options.contextTracker) {
+      const tracker = options.contextTracker;
+      const sessionScope: RequestHandler = (req, res, next) => {
+        const claims = res.locals.authClaims;
+        if (!claims) {
+          // No claims = unauthenticated path (e.g. PUBLIC_PATH_PREFIXES) OR
+          // a request that the upstream middleware will 401 next. Either way
+          // there's no identity to scope to, so just pass through.
+          return next();
+        }
+        const sessionContext: SessionContext = {
+          userId: claims.sub,
+          sessionId: randomUUID(),
+          tenantId: claims.tenantId ?? null,
+          transport: 'http',
+          createdAt: Date.now(),
+          displayName: claims.displayName,
+          email: claims.email,
+          roles: claims.roles,
+        };
+        const ctx = tracker.createSessionContext('llm-request', sessionContext, {
+          route: req.path,
+          method: req.method,
+        });
+        // Use sync `run()` (not `runAsync()`): next() returns void, and
+        // AsyncLocalStorage propagates the frame to any async work the
+        // downstream handler chains off `next()` regardless.
+        tracker.run(ctx, () => next());
+      };
+      app.use('/api', sessionScope);
+      logger.info('[WebUI] Per-request session scope mounted on /api');
+    }
 
     // TOTP enrollment routes (#1794). Mounted AFTER the /api auth middleware
     // because the router adds its own always-on auth guard — the global auth
@@ -347,7 +431,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     // Permission evaluation routes (POST /evaluate_permission, GET /permissions/status)
     const { registerPermissionRoutes } = await import('./routes/permissionRoutes.js');
     const permRouter = (await import('express')).Router();
-    registerPermissionRoutes(permRouter, options.mcpAqlHandler);
+    registerPermissionRoutes(permRouter, options.mcpAqlHandler, { evaluationRouter: hookEvaluationRouter });
     app.use('/api', permRouter);
 
     logger.info('[WebUI] API routes using MCP-AQL Gateway + permission routes');
@@ -388,12 +472,19 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   options.additionalRouters?.forEach(router => app.use(router));
 
   // Static frontend files
-  const publicDir = join(__dirname, 'public');
+  let publicDir: string;
+  try {
+    publicDir = _packageLocator.resolve('web/public');
+  } catch (err) {
+    logger.error('[WebServer] Failed to resolve web/public directory — static assets unavailable', { error: err });
+    throw new Error('Web console static assets directory not found. Ensure the package is built (npm run build).');
+  }
   // Serve static assets but skip index.html — the SPA fallback below
   // handles it with token injection (replaces {{CONSOLE_TOKEN}} in the
   // meta tag). Without this, express.static serves the raw template
   // and the browser never gets the auth token (#1780).
-  const isDebug = Boolean(process.env.DOLLHOUSE_DEBUG || process.env.ENABLE_DEBUG);
+  // Cycle 19 / H3: route through env.X so typos fail at config parse.
+  const isDebug = env.DOLLHOUSE_DEBUG || env.ENABLE_DEBUG;
   app.use(express.static(publicDir, {
     index: false,
     // In debug mode, disable caching on all static assets (JS, CSS) so
@@ -569,7 +660,7 @@ function attemptBind(
       activeHttpServer = httpServer;
       printStartupBanner(port, options.tokenStore);
       if (options.openBrowser) {
-        openInBrowser(`http://${CONSOLE_HOST}:${port}`);
+        void openInBrowser(`http://${CONSOLE_HOST}:${port}`);
       }
       resolve({ success: true });
     });
@@ -606,7 +697,7 @@ async function bindAndListen(
   logger.warn(`[WebUI] Port ${port} already in use — another process holds this port`);
   console.error(`\n  DollhouseMCP Management Console (existing instance)\n  http://${CONSOLE_HOST}:${port}\n`);
   if (options.openBrowser) {
-    openInBrowser(`http://${CONSOLE_HOST}:${port}`);
+    void openInBrowser(`http://${CONSOLE_HOST}:${port}`);
   }
   return result;
 }
@@ -688,6 +779,7 @@ async function startFallbackServer(options: OpenBrowserOptions, port: number): P
 }
 
 export async function openPortfolioBrowser(options: OpenBrowserOptions): Promise<BrowserOpenResult> {
+  admitLegacyConsoleStart();
   const targetPort = options.port || DEFAULT_PORT;
   const baseUrl = `http://${CONSOLE_HOST}:${targetPort}`;
 

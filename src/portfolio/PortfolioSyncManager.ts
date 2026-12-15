@@ -1,3 +1,4 @@
+import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 /**
  * PortfolioSyncManager - Handles synchronization between local and GitHub portfolios
  * 
@@ -10,8 +11,9 @@
  * - Bulk operations with configuration checks
  */
 
-import * as path from 'path';
-import { createHash } from 'crypto';
+import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { visitSequentially } from '../utils/visitSequentially.js';
 import { logger } from '../utils/logger.js';
 import { ConfigManager, DollhouseConfig } from '../config/ConfigManager.js';
 import { PortfolioManager } from './PortfolioManager.js';
@@ -23,7 +25,13 @@ import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { ElementType } from './types.js';
 import { PortfolioElementAdapter } from '../tools/portfolio/PortfolioElementAdapter.js';
-import { IFileOperationsService } from '../services/FileOperationsService.js';
+import { IFileOperationsService, isAbsentPathError } from '../services/FileOperationsService.js';
+import { elementReadFailure } from '../elements/base/ElementReadError.js';
+import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
+import { withMemoryManager, type ElementManagerLookup } from '../elements/ElementManagerLookup.js';
+import type { BaseElementManager, ElementUpdateTarget } from '../elements/base/BaseElementManager.js';
+import type { IElement } from '../types/elements/IElement.js';
+import type { DatabaseTenantMemoryRegistry } from '../storage/DatabaseTenantMemoryRegistry.js';
 
 export interface SyncOperation {
   operation: 'download' | 'upload' | 'compare' | 'list-remote';
@@ -96,15 +104,51 @@ export interface PortfolioSyncManagerDependencies {
   indexer: GitHubPortfolioIndexer;
   fileOperations: IFileOperationsService;
   tokenManager: TokenManager;
+  memoryRegistry?: DatabaseTenantMemoryRegistry;
+  managerLookup: ElementManagerLookup;
 }
 
 export class PortfolioSyncManager {
-  private configManager: ConfigManager;
-  private portfolioManager: PortfolioManager;
-  private repoManager: PortfolioRepoManager;
-  private indexer: GitHubPortfolioIndexer;
-  private fileOperations: IFileOperationsService;
-  private tokenManager: TokenManager;
+  private readonly memoryRegistry?: DatabaseTenantMemoryRegistry;
+  private memoryOperation?: { readonly provider: TenantMemoryOperationProvider; readonly operation: BoundMemoryOperation };
+  private originalBindingFailure?: { readonly cause: unknown };
+
+  bindMemoryOperation(provider: TenantMemoryOperationProvider, operation: BoundMemoryOperation): PortfolioSyncManager {
+    if (!(provider instanceof TenantMemoryOperationProvider)) throw new TypeError('Actual memory provider required');
+    if (this.memoryRegistry) provider.assertRegistry(this.memoryRegistry);
+    provider.assertOperation(operation);
+    const bound = new PortfolioSyncManager({ configManager: this.configManager, portfolioManager: this.portfolioManager,
+      portfolioRepoManager: this.repoManager, indexer: this.indexer, fileOperations: this.fileOperations,
+      tokenManager: this.tokenManager, managerLookup: withMemoryManager(this.managerLookup, () => operation.manager), memoryRegistry: this.memoryRegistry });
+    bound.memoryOperation = Object.freeze({ provider, operation });
+    return bound;
+  }
+
+  private assertMemoryOperation(): void {
+    if (this.originalBindingFailure) throw this.originalBindingFailure.cause;
+    if (!this.memoryOperation) return;
+    try { this.memoryOperation.provider.assertOperation(this.memoryOperation.operation); }
+    catch (cause) { this.originalBindingFailure = { cause }; throw cause; }
+  }
+
+  private assertMutationType(type: ElementType, operation: 'download' | 'upload'): void {
+    this.assertMemoryOperation();
+    if (!this.memoryOperation) return;
+    if (!Object.values(ElementType).includes(type)) throw new Error('Unknown portfolio mutation type');
+    if (type === ElementType.MEMORY && this.memoryOperation.operation.manager.isGuardedHeadUpdateEnabled()) {
+      throw new Error(operation === 'download'
+        ? 'Guarded database memories support admitted UPDATE only; portfolio download cannot create or replace them'
+        : 'Guarded database memory remote submission requires a local file and is unsupported; get_element_details or read-only console inspection is not equivalent submission or backup');
+    }
+  }
+
+  private readonly configManager: ConfigManager;
+  private readonly portfolioManager: PortfolioManager;
+  private readonly repoManager: PortfolioRepoManager;
+  private readonly indexer: GitHubPortfolioIndexer;
+  private readonly fileOperations: IFileOperationsService;
+  private readonly tokenManager: TokenManager;
+  private readonly managerLookup: ElementManagerLookup;
 
   constructor(dependencies: PortfolioSyncManagerDependencies) {
     this.configManager = dependencies.configManager;
@@ -113,92 +157,28 @@ export class PortfolioSyncManager {
     this.indexer = dependencies.indexer;
     this.fileOperations = dependencies.fileOperations;
     this.tokenManager = dependencies.tokenManager;
+    this.managerLookup = dependencies.managerLookup;
+    this.memoryRegistry = dependencies.memoryRegistry;
   }
   
   /**
    * Main handler for sync operations
    */
   public async handleSyncOperation(params: SyncOperation): Promise<SyncResult> {
+    this.assertMemoryOperation();
+    if (this.memoryOperation) params = Object.freeze({...params});
+    if (this.memoryRegistry && !this.memoryOperation) throw new Error('Authentic selected portfolio sync operation required');
     try {
-      // Check if sync is enabled in config
       const config = this.configManager.getConfig();
-      if (!config.sync.enabled && params.operation !== 'list-remote') {
-        return {
-          success: false,
-          message: 'Sync is disabled. Enable it with: dollhouse_config --action update --setting sync.enabled --value true'
-        };
+      const configFailure = this.validateSyncOperationConfig(params, config);
+      if (configFailure) {
+        return configFailure;
       }
-      
-      // Check bulk permissions
-      if (params.bulk) {
-        const bulkAllowed = this.isBulkOperationAllowed(params.operation, config);
-        if (!bulkAllowed.allowed) {
-          return {
-            success: false,
-            message: bulkAllowed.message
-          };
-        }
-      }
-      
-      // Handle operations
-      switch (params.operation) {
-        case 'list-remote':
-          return await this.listRemoteElements(params.element_type);
-          
-        case 'download':
-          if (params.bulk) {
-            return await this.bulkDownload(params.element_type, params.confirm);
-          } else if (params.element_name) {
-            return await this.downloadElement(
-              params.element_name,
-              params.element_type!,
-              params.version,
-              params.force
-            );
-          } else {
-            return {
-              success: false,
-              message: 'Element name required for individual download'
-            };
-          }
-          
-        case 'upload':
-          if (params.bulk) {
-            return await this.bulkUpload(params.element_type, params.confirm);
-          } else if (params.element_name) {
-            return await this.uploadElement(
-              params.element_name,
-              params.element_type!,
-              params.confirm
-            );
-          } else {
-            return {
-              success: false,
-              message: 'Element name required for individual upload'
-            };
-          }
-          
-        case 'compare':
-          if (params.element_name && params.element_type) {
-            return await this.compareVersions(
-              params.element_name,
-              params.element_type,
-              params.show_diff
-            );
-          } else {
-            return {
-              success: false,
-              message: 'Element name and type required for comparison'
-            };
-          }
-          
-        default:
-          return {
-            success: false,
-            message: `Unknown operation: ${params.operation}`
-          };
-      }
+      const result = await this.dispatchSyncOperation(params);
+      this.assertMemoryOperation();
+      return result;
     } catch (error) {
+      if (this.memoryOperation) throw error;
       logger.error('Sync operation failed', {
         operation: params.operation,
         error: error instanceof Error ? error.message : String(error)
@@ -209,6 +189,74 @@ export class PortfolioSyncManager {
         message: `Sync operation failed: ${error instanceof Error ? error.message : String(error)}`
       };
     }
+  }
+
+  private validateSyncOperationConfig(
+    params: SyncOperation,
+    config: DollhouseConfig
+  ): SyncResult | null {
+    if (!config.sync.enabled && params.operation !== 'list-remote') {
+      return {
+        success: false,
+        message: 'Sync is disabled. Enable it with: dollhouse_config --action update --setting sync.enabled --value true'
+      };
+    }
+
+    if (!params.bulk) {
+      return null;
+    }
+    const bulkAllowed = this.isBulkOperationAllowed(params.operation, config);
+    return bulkAllowed.allowed ? null : { success: false, message: bulkAllowed.message };
+  }
+
+  private async dispatchSyncOperation(params: SyncOperation): Promise<SyncResult> {
+    switch (params.operation) {
+      case 'list-remote':
+        return await this.listRemoteElements(params.element_type);
+      case 'download':
+        return await this.handleDownloadOperation(params);
+      case 'upload':
+        return await this.handleUploadOperation(params);
+      case 'compare':
+        return await this.handleCompareOperation(params);
+      default:
+        return {
+          success: false,
+          message: `Unknown operation: ${params.operation}`
+        };
+    }
+  }
+
+  private async handleDownloadOperation(params: SyncOperation): Promise<SyncResult> {
+    if (params.bulk) {
+      return await this.bulkDownload(params.element_type, params.confirm);
+    }
+    if (!params.element_name) {
+      return { success: false, message: 'Element name required for individual download' };
+    }
+    return await this.downloadElement(
+      params.element_name,
+      params.element_type!,
+      params.version,
+      params.force
+    );
+  }
+
+  private async handleUploadOperation(params: SyncOperation): Promise<SyncResult> {
+    if (params.bulk) {
+      return await this.bulkUpload(params.element_type, params.confirm);
+    }
+    if (!params.element_name) {
+      return { success: false, message: 'Element name required for individual upload' };
+    }
+    return await this.uploadElement(params.element_name, params.element_type!, params.confirm);
+  }
+
+  private async handleCompareOperation(params: SyncOperation): Promise<SyncResult> {
+    if (!params.element_name || !params.element_type) {
+      return { success: false, message: 'Element name and type required for comparison' };
+    }
+    return await this.compareVersions(params.element_name, params.element_type, params.show_diff);
   }
   
   /**
@@ -239,6 +287,7 @@ export class PortfolioSyncManager {
     try {
       // Get GitHub token
       const token = await this.tokenManager.getGitHubTokenAsync();
+      this.assertMemoryOperation();
       if (!token) {
         return {
           success: false,
@@ -250,6 +299,7 @@ export class PortfolioSyncManager {
       
       // Get index of GitHub portfolio
       const index = await this.indexer.getIndex();
+      this.assertMemoryOperation();
       
       if (!index || index.totalElements === 0) {
         return {
@@ -286,6 +336,7 @@ export class PortfolioSyncManager {
       };
       
     } catch (error) {
+      if (this.memoryOperation) throw error;
       return {
         success: false,
         message: `Failed to list remote elements: ${error instanceof Error ? error.message : String(error)}`
@@ -302,145 +353,63 @@ export class PortfolioSyncManager {
     version?: string,
     force?: boolean
   ): Promise<SyncResult> {
+    this.assertMutationType(elementType, 'download');
     try {
       const config = this.configManager.getConfig();
-      
-      // Validate element name
-      const validation = UnicodeValidator.normalize(elementName);
-      if (!validation.isValid) {
-        return {
-          success: false,
-          message: `Invalid element name: ${validation.detectedIssues?.[0] || 'unknown error'}`
-        };
+      const validationFailure = this.validateDownloadElementName(elementName);
+      if (validationFailure) {
+        return validationFailure;
       }
-      
-      // Get token and set it
-      const token = await this.tokenManager.getGitHubTokenAsync();
+
+      const token = await this.requireGitHubToken();
+      this.assertMemoryOperation();
       if (!token) {
-        return {
-          success: false,
-          message: 'GitHub authentication required'
-        };
+        return { success: false, message: 'GitHub authentication required' };
       }
-      
       this.repoManager.setToken(token);
-      
-      // Get GitHub index
+
       const index = await this.indexer.getIndex();
-      
-      // Find the element - first try exact match, then fuzzy match
+      this.assertMemoryOperation();
       const entries = index.elements.get(elementType) || [];
-      let entry = entries.find(e => e.name === elementName);
-      
-      // If exact match not found, try fuzzy matching
+      const entry = this.findRemoteElementEntry(elementName, entries);
       if (!entry) {
-        // Try case-insensitive exact match first
-        entry = entries.find(e => e.name.toLowerCase() === elementName.toLowerCase());
-        
-        // If still not found, try fuzzy matching
-        if (!entry) {
-          const fuzzyMatch = this.findFuzzyMatch(elementName, entries);
-          if (fuzzyMatch) {
-            logger.info(`Fuzzy match found: '${elementName}' matched to '${fuzzyMatch.name}'`);
-            entry = fuzzyMatch;
-          }
-        }
+        return this.buildRemoteElementNotFoundResult(elementName, elementType, entries);
       }
-      
-      if (!entry) {
-        // Generate helpful suggestions
-        const suggestions = this.getSuggestions(elementName, entries);
-        const suggestionText = suggestions.length > 0 
-          ? `\n\nDid you mean one of these?\n${suggestions.map(s => `  • ${s.name}`).join('\n')}`
-          : '';
-        
-        return {
-          success: false,
-          message: `Element '${elementName}' (${elementType}) not found in GitHub portfolio${suggestionText}`
-        };
+
+      const manager = this.managerLookup.managerFor(elementType);
+      const target = await this.readLocalElementContent(manager, entry.name);
+      const localContent = target?.content ?? null;
+      this.assertMemoryOperation();
+      const remoteContent = await this.fetchRemoteElementContent(entry.downloadUrl, token);
+      this.assertMemoryOperation();
+      const securityFailure = this.validateRemoteContent(remoteContent);
+      if (securityFailure) {
+        return securityFailure;
       }
-      
-      // Check for local conflicts
-      const localPath = this.portfolioManager.getElementPath(elementType, `${elementName}.md`);
-      let hasLocalVersion = false;
-      let localContent: string | null = null;
-      
-      try {
-        localContent = await this.fileOperations.readFile(localPath, { source: 'PortfolioSyncManager.downloadElement' });
-        hasLocalVersion = true;
-      } catch {
-        // No local version exists
-      }
-      
-      // Download the element
-      const response = await fetch(entry.downloadUrl, {
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Accept': 'application/vnd.github.v3.raw'
-        }
+
+      const conflictResult = this.resolveDownloadConflict({
+        elementName,
+        elementType,
+        localContent,
+        localModified: target?.modifiedAt ?? new Date(target?.element.metadata.modified ?? 0),
+        remoteContent,
+        entry,
+        config,
+        force,
       });
-      
-      if (!response.ok) {
-        throw new Error(`Failed to download: ${response.statusText}`);
+      this.assertMemoryOperation();
+      if (conflictResult) {
+        return conflictResult;
       }
-      
-      const remoteContent = await response.text();
-      
-      // Validate content security
-      const validationResult = ContentValidator.validateAndSanitize(remoteContent);
-      if (!validationResult.isValid && validationResult.severity === 'critical') {
-        return {
-          success: false,
-          message: `Security issue detected in remote content: ${validationResult.detectedPatterns?.join(', ')}`
-        };
-      }
-      
-      // Check if content is different
-      if (hasLocalVersion && localContent) {
-        const localHash = createHash('sha256').update(localContent).digest('hex');
-        const remoteHash = createHash('sha256').update(remoteContent).digest('hex');
-        
-        if (localHash === remoteHash) {
-          return {
-            success: true,
-            message: `Element '${elementName}' is already up to date`
-          };
-        }
-        
-        // Show confirmation for overwrite unless force flag is set
-        if (config.sync.individual.require_confirmation && !force) {
-          const diff = await this.generateDiff(localContent, remoteContent);
-          const conflictInfo = await this.buildConflictInfo(
-            elementName,
-            elementType,
-            localPath,
-            localContent,
-            entry
-          );
 
-          logger.warn('Sync conflict detected', {
-            element: elementName,
-            type: elementType,
-            conflict: conflictInfo
-          });
+      await this.persistDownloadedElement(manager, elementType, remoteContent, target, entry.path);
+      this.assertMemoryOperation();
 
-          return {
-            success: false,
-            message: `Local version exists. Please confirm download will overwrite:\n\n${diff}\n\nTo proceed, use --force flag`,
-            data: { requiresConfirmation: true },
-            conflicts: [conflictInfo]
-          };
-        }
-      }
-      
-      // Save the element
-      await this.fileOperations.createDirectory(path.dirname(localPath));
-      await this.fileOperations.writeFile(localPath, remoteContent, { source: 'PortfolioSyncManager.downloadElement' });
-      
       logger.info('Element downloaded from GitHub', {
         element: elementName,
         type: elementType,
-        version: entry.version
+        version: entry.version,
+        target: 'element-manager',
       });
       
       return {
@@ -449,13 +418,147 @@ export class PortfolioSyncManager {
       };
       
     } catch (error) {
+      if (error instanceof DefinitionCommittedReadbackError) {
+        this.assertMemoryOperation();
+        return { success: true, message: `Warning: ${error.message}` };
+      }
+      if (this.memoryOperation) throw error;
       return {
         success: false,
         message: `Failed to download element: ${error instanceof Error ? error.message : String(error)}`
       };
     }
   }
-  
+
+  private validateDownloadElementName(elementName: string): SyncResult | null {
+    const validation = UnicodeValidator.normalize(elementName);
+    return validation.isValid
+      ? null
+      : {
+          success: false,
+          message: `Invalid element name: ${validation.detectedIssues?.[0] || 'unknown error'}`
+        };
+  }
+
+  private async requireGitHubToken(): Promise<string | null> {
+    return await this.tokenManager.getGitHubTokenAsync();
+  }
+
+  private findRemoteElementEntry(
+    elementName: string,
+    entries: GitHubIndexEntry[]
+  ): GitHubIndexEntry | undefined {
+    const exactMatch = entries.find(e => e.name === elementName);
+    if (exactMatch) {
+      return exactMatch;
+    }
+
+    const caseInsensitiveMatch = entries.find(e => e.name.toLowerCase() === elementName.toLowerCase());
+    if (caseInsensitiveMatch) {
+      return caseInsensitiveMatch;
+    }
+
+    const fuzzyMatch = this.findFuzzyMatch(elementName, entries);
+    if (fuzzyMatch) {
+      logger.info(`Fuzzy match found: '${elementName}' matched to '${fuzzyMatch.name}'`);
+    }
+    return fuzzyMatch ?? undefined;
+  }
+
+  private buildRemoteElementNotFoundResult(
+    elementName: string,
+    elementType: ElementType,
+    entries: GitHubIndexEntry[]
+  ): SyncResult {
+    const suggestions = this.getSuggestions(elementName, entries);
+    const suggestionLines = suggestions.map(s => `  • ${s.name}`).join('\n');
+    const suggestionText = suggestions.length > 0
+      ? `\n\nDid you mean one of these?\n${suggestionLines}`
+      : '';
+    return {
+      success: false,
+      message: `Element '${elementName}' (${elementType}) not found in GitHub portfolio${suggestionText}`
+    };
+  }
+
+  private readLocalElementContent(manager: BaseElementManager<IElement>, name: string): Promise<ElementUpdateTarget<IElement> | undefined> {
+    return manager.findForUpdate(name).catch(cause => {
+      const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ECONTENTCONFLICT' || code === 'ESTALE') throw cause;
+      throw elementReadFailure(cause, path.basename(name));
+    });
+  }
+
+  private async fetchRemoteElementContent(downloadUrl: string, token: string): Promise<string> {
+    const response = await fetch(downloadUrl, {
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'Accept': 'application/vnd.github.v3.raw'
+      }
+    });
+    this.assertMemoryOperation();
+    if (!response.ok) {
+      throw new Error(`Failed to download: ${response.statusText}`);
+    }
+    return await response.text();
+  }
+
+  private validateRemoteContent(remoteContent: string): SyncResult | null {
+    const validationResult = ContentValidator.validateAndSanitize(remoteContent);
+    if (validationResult.isValid || validationResult.severity !== 'critical') {
+      return null;
+    }
+    return {
+      success: false,
+      message: `Security issue detected in remote content: ${validationResult.detectedPatterns?.join(', ')}`
+    };
+  }
+
+  private resolveDownloadConflict(args: {
+    elementName: string;
+    elementType: ElementType;
+    localContent: string | null;
+    localModified: Date;
+    remoteContent: string;
+    entry: GitHubIndexEntry;
+    config: DollhouseConfig;
+    force?: boolean;
+  }): SyncResult | null {
+    const { elementName, elementType, localContent, localModified, remoteContent, entry, config, force } = args;
+    if (!localContent) {
+      return null;
+    }
+    const localHash = createHash('sha256').update(localContent).digest('hex');
+    const remoteHash = createHash('sha256').update(remoteContent).digest('hex');
+    if (localHash === remoteHash) {
+      return { success: true, message: `Element '${elementName}' is already up to date` };
+    }
+    if (!config.sync.individual.require_confirmation || force) {
+      return null;
+    }
+
+    const diff = this.generateDiff(localContent, remoteContent);
+    this.assertMemoryOperation();
+    const conflictInfo = this.buildConflictInfo(elementName, elementType, localContent, entry, localModified);
+    this.assertMemoryOperation();
+    logger.warn('Sync conflict detected', { element: elementName, type: elementType, conflict: conflictInfo });
+    return {
+      success: false,
+      message: `Local version exists. Please confirm download will overwrite:\n\n${diff}\n\nTo proceed, use --force flag`,
+      data: { requiresConfirmation: true },
+      conflicts: [conflictInfo]
+    };
+  }
+
+  private async persistDownloadedElement(
+    manager: BaseElementManager<IElement>, elementType: ElementType, remoteContent: string,
+    target: ElementUpdateTarget<IElement> | undefined, remotePath: string,
+  ): Promise<void> {
+    this.assertMutationType(elementType, 'download');
+    await manager.writeDefinitionContent(remoteContent, target ? { kind: 'replace', target } : { kind: 'create', path: path.basename(remotePath) });
+    this.assertMemoryOperation();
+  }
+
   /**
    * Upload a specific element to GitHub
    */
@@ -464,68 +567,27 @@ export class PortfolioSyncManager {
     elementType: ElementType,
     confirm?: boolean
   ): Promise<SyncResult> {
+    this.assertMutationType(elementType, 'upload');
     try {
       const config = this.configManager.getConfig();
-      
-      // Check for local element
       const localPath = this.portfolioManager.getElementPath(elementType, `${elementName}.md`);
-      
-      let content: string;
-      try {
-        content = await this.fileOperations.readFile(localPath, { source: 'PortfolioSyncManager.uploadElement' });
-      } catch {
-        return {
-          success: false,
-          message: `Element '${elementName}' (${elementType}) not found locally`
-        };
+      const content = await this.readUploadContent(elementName, elementType, localPath);
+      this.assertMemoryOperation();
+      if (typeof content !== 'string') {
+        return content;
       }
-      
-      // Check privacy metadata
+
       const parsed = SecureYamlParser.parse(content, {
         maxYamlSize: 64 * 1024,
         validateContent: false,
         validateFields: false
       });
-      
-      if (parsed.data?.privacy?.local_only === true) {
-        return {
-          success: false,
-          message: `Element '${elementName}' is marked as local-only and cannot be uploaded`
-        };
+
+      const uploadValidationFailure = this.validateUploadContent(elementName, content, parsed.data, config);
+      if (uploadValidationFailure) {
+        return uploadValidationFailure;
       }
-      
-      // Validate content security
-      const validationResult = ContentValidator.validateAndSanitize(content);
-      if (!validationResult.isValid && validationResult.severity === 'critical') {
-        return {
-          success: false,
-          message: `Security issue detected: ${validationResult.detectedPatterns?.join(', ')}`
-        };
-      }
-      
-      // Scan for sensitive content if configured
-      if (config.sync.privacy.scan_for_secrets) {
-        logger.debug('Scanning for secrets before upload');
-        // Implement actual secret scanning
-        const secretPatterns = [
-          /api[_-]?key\s*[:=]\s*['"][^'"]+['"]/gi,
-          /secret\s*[:=]\s*['"][^'"]+['"]/gi,
-          /password\s*[:=]\s*['"][^'"]+['"]/gi,
-          /token\s*[:=]\s*['"][^'"]+['"]/gi,
-          /private[_-]?key\s*[:=]\s*['"][^'"]+['"]/gi
-        ];
-        
-        for (const pattern of secretPatterns) {
-          if (pattern.test(content)) {
-            return {
-              success: false,
-              message: `Potential secret detected in content. Please review and remove sensitive information before uploading.`
-            };
-          }
-        }
-      }
-      
-      // Get confirmation if required (unless already confirmed)
+
       if (config.sync.individual.require_confirmation && !confirm) {
         return {
           success: false,
@@ -533,9 +595,9 @@ export class PortfolioSyncManager {
           data: { requiresConfirmation: true }
         };
       }
-      
-      // Get token and validate
-      const token = await this.tokenManager.getGitHubTokenAsync();
+
+      const token = await this.requireGitHubToken();
+      this.assertMemoryOperation();
       if (!token) {
         return {
           success: false,
@@ -559,52 +621,114 @@ export class PortfolioSyncManager {
         content: content
       };
       
-      // Use PortfolioElementAdapter to properly implement IElement interface
       const adapter = new PortfolioElementAdapter(portfolioElement);
-      
-      // Use PortfolioRepoManager to upload
       this.repoManager.setToken(token);
-      
-      // DEBUG: Log upload attempt
-      logger.debug('[BULK_SYNC_DEBUG] Upload element attempt', {
-        elementName,
-        elementType,
-        hasToken: !!token,
-        tokenPrefix: token ? token.substring(0, 10) + '...' : 'none',
-        adapterHasMetadata: !!(adapter && adapter.metadata),
-        timestamp: new Date().toISOString()
-      });
-      
-      try {
-        const url = await this.repoManager.saveElement(adapter, true); // consent is true since we've already checked
-        
-        logger.info('Element uploaded to GitHub', {
-          element: elementName,
-          type: elementType,
-          url
-        });
-        
-        return {
-          success: true,
-          message: `Successfully uploaded '${elementName}' (${elementType}) to GitHub portfolio`,
-          data: { url }
-        };
-      } catch (uploadError) {
-        // Handle specific errors
-        if (uploadError instanceof Error && uploadError.message.includes('repository does not exist')) {
-          return {
-            success: false,
-            message: `GitHub portfolio repository not found. Please initialize it first using init_portfolio tool.`
-          };
-        }
-        throw uploadError;
-      }
+      return await this.saveElementToGitHub(adapter, elementName, elementType, token);
       
     } catch (error) {
+      if (this.memoryOperation) throw error;
       return {
         success: false,
         message: `Failed to upload element: ${error instanceof Error ? error.message : String(error)}`
       };
+    }
+  }
+
+  private async readUploadContent(
+    elementName: string,
+    elementType: ElementType,
+    localPath: string
+  ): Promise<string | SyncResult> {
+    try {
+      return await this.fileOperations.readFile(localPath, { source: 'PortfolioSyncManager.uploadElement' });
+    } catch (cause) {
+      this.assertMemoryOperation();
+      if (!isAbsentPathError(cause)) throw elementReadFailure(cause, path.basename(localPath));
+      return {
+        success: false,
+        message: `Element '${elementName}' (${elementType}) not found locally`
+      };
+    }
+  }
+
+  private validateUploadContent(
+    elementName: string,
+    content: string,
+    parsedData: any,
+    config: DollhouseConfig
+  ): SyncResult | null {
+    if (parsedData?.privacy?.local_only === true) {
+      return {
+        success: false,
+        message: `Element '${elementName}' is marked as local-only and cannot be uploaded`
+      };
+    }
+
+    const validationResult = ContentValidator.validateAndSanitize(content);
+    if (!validationResult.isValid && validationResult.severity === 'critical') {
+      return {
+        success: false,
+        message: `Security issue detected: ${validationResult.detectedPatterns?.join(', ')}`
+      };
+    }
+
+    return config.sync.privacy.scan_for_secrets
+      ? this.validateNoUploadSecrets(content)
+      : null;
+  }
+
+  private validateNoUploadSecrets(content: string): SyncResult | null {
+    logger.debug('Scanning for secrets before upload');
+    const secretPatterns = [
+      /api[_-]?key\s*[:=]\s*['"][^'"]+['"]/gi,
+      /secret\s*[:=]\s*['"][^'"]+['"]/gi,
+      /password\s*[:=]\s*['"][^'"]+['"]/gi,
+      /token\s*[:=]\s*['"][^'"]+['"]/gi,
+      /private[_-]?key\s*[:=]\s*['"][^'"]+['"]/gi
+    ];
+
+    return secretPatterns.some(pattern => pattern.test(content))
+      ? {
+          success: false,
+          message: 'Potential secret detected in content. Please review and remove sensitive information before uploading.'
+        }
+      : null;
+  }
+
+  private async saveElementToGitHub(
+    adapter: PortfolioElementAdapter,
+    elementName: string,
+    elementType: ElementType,
+    token: string
+  ): Promise<SyncResult> {
+    logger.debug('[BULK_SYNC_DEBUG] Upload element attempt', {
+      elementName,
+      elementType,
+      hasToken: !!token,
+      tokenPrefix: token.substring(0, 10) + '...',
+      adapterHasMetadata: !!adapter.metadata,
+      timestamp: new Date().toISOString()
+    });
+
+    try {
+      this.assertMutationType(elementType, 'upload');
+      const url = await this.repoManager.saveElement(adapter, true);
+      this.assertMemoryOperation();
+      logger.info('Element uploaded to GitHub', { element: elementName, type: elementType, url });
+      return {
+        success: true,
+        message: `Successfully uploaded '${elementName}' (${elementType}) to GitHub portfolio`,
+        data: { url }
+      };
+    } catch (uploadError) {
+      if (this.memoryOperation) throw uploadError;
+      if (uploadError instanceof Error && uploadError.message.includes('repository does not exist')) {
+        return {
+          success: false,
+          message: 'GitHub portfolio repository not found. Please initialize it first using init_portfolio tool.'
+        };
+      }
+      throw uploadError;
     }
   }
   
@@ -617,90 +741,31 @@ export class PortfolioSyncManager {
     showDiff?: boolean
   ): Promise<SyncResult> {
     try {
-      // Get local version
       const localPath = this.portfolioManager.getElementPath(elementType, `${elementName}.md`);
-      let localContent: string | null = null;
-      let localVersion: VersionInfo | null = null;
-      
-      try {
-        localContent = await this.fileOperations.readFile(localPath, { source: 'PortfolioSyncManager.compareVersions' });
-        const parsed = SecureYamlParser.parse(localContent, {
-          maxYamlSize: 64 * 1024,
-          validateContent: false,
-          validateFields: false
-        });
-
-        localVersion = {
-          version: parsed.data?.version || '1.0.0',
-          timestamp: new Date(parsed.data?.updated || parsed.data?.created || Date.now()),
-          author: parsed.data?.author || 'unknown',
-          hash: createHash('sha256').update(localContent).digest('hex'),
-          size: Buffer.byteLength(localContent),
-          source: 'local'
-        };
-      } catch {
-        // No local version
-      }
-      
-      // Get remote version
-      const token = await this.tokenManager.getGitHubTokenAsync();
+      const local = this.memoryOperation && elementType === ElementType.MEMORY && this.memoryOperation.operation.manager.isGuardedHeadUpdateEnabled()
+        ? await this.loadSelectedMemoryVersion(elementName) : await this.loadLocalVersion(localPath);
+      this.assertMemoryOperation();
+      const token = await this.requireGitHubToken();
+      this.assertMemoryOperation();
       if (!token) {
-        return {
-          success: false,
-          message: 'GitHub authentication required'
-        };
+        return { success: false, message: 'GitHub authentication required' };
       }
-      
+
       const index = await this.indexer.getIndex();
+      this.assertMemoryOperation();
       const entries = index.elements.get(elementType) || [];
       const entry = entries.find(e => e.name === elementName);
-      
-      let remoteVersion: VersionInfo | null = null;
-      let remoteContent: string | null = null;
-      
-      if (entry) {
-        const response = await fetch(entry.downloadUrl, {
-          headers: {
-            'Authorization': `Bearer ${token}`,
-            'Accept': 'application/vnd.github.v3.raw'
-          }
-        });
-        
-        if (response.ok) {
-          remoteContent = await response.text();
-          remoteVersion = {
-            version: entry.version || '1.0.0',
-            timestamp: entry.lastModified,
-            author: entry.author || 'unknown',
-            hash: createHash('sha256').update(remoteContent).digest('hex'),
-            size: entry.size,
-            source: 'remote'
-          };
-        }
-      }
-      
-      // Build comparison result
-      const result: any = {
-        element: elementName,
-        type: elementType,
-        local: localVersion,
-        remote: remoteVersion
-      };
-      
-      if (localVersion && remoteVersion) {
-        result.status = localVersion.hash === remoteVersion.hash ? 'identical' : 'different';
-        
-        if (showDiff && localContent && remoteContent && result.status === 'different') {
-          result.diff = await this.generateDiff(localContent, remoteContent);
-        }
-      } else if (localVersion && !remoteVersion) {
-        result.status = 'local-only';
-      } else if (!localVersion && remoteVersion) {
-        result.status = 'remote-only';
-      } else {
-        result.status = 'not-found';
-      }
-      
+      const remote = entry ? await this.loadRemoteVersion(entry, token) : { version: null, content: null };
+      this.assertMemoryOperation();
+      const result = this.buildVersionComparisonResult(
+        elementName,
+        elementType,
+        local,
+        remote,
+        showDiff
+      );
+      this.assertMemoryOperation();
+
       return {
         success: true,
         message: `Version comparison for '${elementName}' (${elementType})`,
@@ -708,11 +773,119 @@ export class PortfolioSyncManager {
       };
       
     } catch (error) {
+      if (this.memoryOperation) throw error;
       return {
         success: false,
         message: `Failed to compare versions: ${error instanceof Error ? error.message : String(error)}`
       };
     }
+  }
+
+  private async loadSelectedMemoryVersion(name: string): Promise<{ version: VersionInfo | null; content: string | null }> {
+    this.assertMemoryOperation();
+    const scope = this.memoryOperation!;
+    const tenant = scope.provider.getOperationTenant(scope.operation);
+    // This existing captured-read seam retains authoritative raw bytes. It does
+    // not serialize a lossy export or grant upload/replacement authority.
+    const observed = await scope.operation.manager.findGuardedMemoryForUpdate(name, tenant);
+    this.assertMemoryOperation();
+    if (!observed) return { version: null, content: null };
+    const metadata = observed.memory.metadata;
+    return { content: observed.content, version: { version: metadata.version ?? '1.0.0',
+      timestamp: new Date(metadata.modified ?? metadata.created ?? 0), author: metadata.author ?? 'unknown',
+      hash: createHash('sha256').update(observed.content).digest('hex'), size: Buffer.byteLength(observed.content), source: 'local' } };
+  }
+
+  private async loadLocalVersion(
+    localPath: string
+  ): Promise<{ version: VersionInfo | null; content: string | null }> {
+    try {
+      const content = await this.fileOperations.readFile(localPath, { source: 'PortfolioSyncManager.compareVersions' });
+      this.assertMemoryOperation();
+      const parsed = SecureYamlParser.parse(content, {
+        maxYamlSize: 64 * 1024,
+        validateContent: false,
+        validateFields: false
+      });
+      return {
+        content,
+        version: {
+          version: parsed.data?.version || '1.0.0',
+          timestamp: new Date(parsed.data?.updated || parsed.data?.created || Date.now()),
+          author: parsed.data?.author || 'unknown',
+          hash: createHash('sha256').update(content).digest('hex'),
+          size: Buffer.byteLength(content),
+          source: 'local'
+        }
+      };
+    } catch (cause) {
+      this.assertMemoryOperation();
+      if (isAbsentPathError(cause)) return { version: null, content: null };
+      throw elementReadFailure(cause, path.basename(localPath));
+    }
+  }
+
+  private async loadRemoteVersion(
+    entry: GitHubIndexEntry,
+    token: string
+  ): Promise<{ version: VersionInfo | null; content: string | null }> {
+    const response = await fetch(entry.downloadUrl, {
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'Accept': 'application/vnd.github.v3.raw'
+      }
+    });
+    this.assertMemoryOperation();
+    if (!response.ok) {
+      return { version: null, content: null };
+    }
+
+    const content = await response.text();
+    this.assertMemoryOperation();
+    return {
+      content,
+      version: {
+        version: entry.version || '1.0.0',
+        timestamp: entry.lastModified,
+        author: entry.author || 'unknown',
+        hash: createHash('sha256').update(content).digest('hex'),
+        size: entry.size,
+        source: 'remote'
+      }
+    };
+  }
+
+  private buildVersionComparisonResult(
+    elementName: string,
+    elementType: ElementType,
+    local: { version: VersionInfo | null; content: string | null },
+    remote: { version: VersionInfo | null; content: string | null },
+    showDiff?: boolean
+  ): any {
+    const result: any = {
+      element: elementName,
+      type: elementType,
+      local: local.version,
+      remote: remote.version
+    };
+
+    result.status = this.getVersionComparisonStatus(local.version, remote.version);
+    if (showDiff && local.content && remote.content && result.status === 'different') {
+      result.diff = this.generateDiff(local.content, remote.content);
+    }
+    return result;
+  }
+
+  private getVersionComparisonStatus(
+    localVersion: VersionInfo | null,
+    remoteVersion: VersionInfo | null
+  ): 'identical' | 'different' | 'local-only' | 'remote-only' | 'not-found' {
+    if (localVersion && remoteVersion) {
+      return localVersion.hash === remoteVersion.hash ? 'identical' : 'different';
+    }
+    if (localVersion) return 'local-only';
+    if (remoteVersion) return 'remote-only';
+    return 'not-found';
   }
   
   /**
@@ -720,7 +893,7 @@ export class PortfolioSyncManager {
    */
   private async bulkDownload(elementType?: ElementType, confirm?: boolean): Promise<SyncResult> {
     const config = this.configManager.getConfig();
-    
+
     if (!config.sync.bulk.download_enabled) {
       return {
         success: false,
@@ -730,6 +903,7 @@ export class PortfolioSyncManager {
     
     // Get list of remote elements
     const remoteResult = await this.listRemoteElements();
+    this.assertMemoryOperation();
     if (!remoteResult.success || !remoteResult.elements) {
       return remoteResult;
     }
@@ -747,57 +921,78 @@ export class PortfolioSyncManager {
         elements: []
       };
     }
-    
-    // Show preview if required (unless already confirmed)
+
     if (config.sync.bulk.require_preview && !confirm) {
-      return {
-        success: false,
-        message: `Bulk download preview:\n\n${elementsToDownload.length} elements will be downloaded:\n${elementsToDownload.map(e => `- ${e.name} (${e.type})`).join('\n')}\n\nTo proceed, use --confirm flag`,
-        data: { requiresConfirmation: true },
-        elements: elementsToDownload
-      };
+      return this.buildBulkDownloadPreview(elementsToDownload);
     }
-    
-    // Perform actual bulk download
-    const results = {
-      downloaded: [] as string[],
-      skipped: [] as string[],
-      failed: [] as { name: string; error: string }[]
+
+    for (const element of elementsToDownload) this.assertMutationType(element.type, 'download');
+    const results = PortfolioSyncManager.createBulkDownloadResults();
+    await visitSequentially(elementsToDownload.values(), async element => {
+      await this.downloadBulkElement(element, results);
+      this.assertMemoryOperation();
+    });
+
+    return {
+      success: results.failed.length === 0,
+      message: PortfolioSyncManager.buildBulkDownloadSummary(results),
+      data: results
     };
-    
-    for (const element of elementsToDownload) {
-      try {
-        const result = await this.downloadElement(element.name, element.type, undefined, true); // force=true to skip individual confirmations
-        if (result.success) {
-          results.downloaded.push(element.name);
-        } else if (result.message?.includes('already up to date')) {
-          results.skipped.push(element.name);
-        } else {
-          results.failed.push({ name: element.name, error: result.message || 'Unknown error' });
-        }
-      } catch (error) {
-        results.failed.push({ 
-          name: element.name, 
-          error: error instanceof Error ? error.message : String(error) 
-        });
+  }
+
+  private buildBulkDownloadPreview(elementsToDownload: SyncElementInfo[]): SyncResult {
+    const lines = elementsToDownload.map(e => `- ${e.name} (${e.type})`).join('\n');
+    return {
+      success: false,
+      message: `Bulk download preview:\n\n${elementsToDownload.length} elements will be downloaded:\n${lines}\n\nTo proceed, use --confirm flag`,
+      data: { requiresConfirmation: true },
+      elements: elementsToDownload
+    };
+  }
+
+  private static createBulkDownloadResults(): {
+    downloaded: string[];
+    skipped: string[];
+    failed: Array<{ name: string; error: string }>;
+  } {
+    return { downloaded: [], skipped: [], failed: [] };
+  }
+
+  private async downloadBulkElement(
+    element: SyncElementInfo,
+    results: ReturnType<typeof PortfolioSyncManager.createBulkDownloadResults>
+  ): Promise<void> {
+    try {
+      const result = await this.downloadElement(element.name, element.type, undefined, true);
+      this.assertMemoryOperation();
+      if (result.success) {
+        results.downloaded.push(element.name);
+      } else if (result.message?.includes('already up to date')) {
+        results.skipped.push(element.name);
+      } else {
+        results.failed.push({ name: element.name, error: result.message || 'Unknown error' });
       }
+    } catch (error) {
+      if (this.memoryOperation) throw error;
+      results.failed.push({
+        name: element.name,
+        error: error instanceof Error ? error.message : String(error)
+      });
     }
-    
-    // Build summary message
+  }
+
+  private static buildBulkDownloadSummary(
+    results: ReturnType<typeof PortfolioSyncManager.createBulkDownloadResults>
+  ): string {
     let message = `Bulk download complete:\n`;
     message += `- Downloaded: ${results.downloaded.length} elements\n`;
     message += `- Skipped (up to date): ${results.skipped.length} elements\n`;
     message += `- Failed: ${results.failed.length} elements`;
-    
     if (results.failed.length > 0) {
-      message += `\n\nFailed downloads:\n${results.failed.map(f => `- ${f.name}: ${f.error}`).join('\n')}`;
+      const lines = results.failed.map(f => `- ${f.name}: ${f.error}`).join('\n');
+      message += `\n\nFailed downloads:\n${lines}`;
     }
-    
-    return {
-      success: results.failed.length === 0,
-      message,
-      data: results
-    };
+    return message;
   }
   
   /**
@@ -813,36 +1008,8 @@ export class PortfolioSyncManager {
       };
     }
     
-    // Get list of local elements
-    const types = elementType ? [elementType] : [
-      ElementType.PERSONA,
-      ElementType.SKILL,
-      ElementType.TEMPLATE,
-      ElementType.AGENT,
-      ElementType.MEMORY,
-      ElementType.ENSEMBLE
-    ];
-    
-    const localElements: { name: string; type: ElementType; path: string }[] = [];
-    
-    for (const type of types) {
-      const dir = this.portfolioManager.getElementDir(type);
-      try {
-        const files = await this.fileOperations.listDirectory(dir);
-        for (const file of files) {
-          if (file.endsWith('.md')) {
-            localElements.push({
-              name: file.replace('.md', ''),
-              type,
-              path: path.join(dir, file)
-            });
-          }
-        }
-      } catch {
-        // Directory may not exist yet
-        logger.debug(`Directory for ${type} does not exist yet`);
-      }
-    }
+    const localElements = await this.listLocalElementsForUpload(elementType);
+    this.assertMemoryOperation();
     
     if (localElements.length === 0) {
       return {
@@ -852,70 +1019,139 @@ export class PortfolioSyncManager {
       };
     }
     
-    // Show preview if required (unless already confirmed)
     if (config.sync.bulk.require_preview && !confirm) {
-      // Convert to SyncElementInfo format for preview
-      const previewElements: SyncElementInfo[] = localElements.map(e => ({
-        name: e.name,
-        type: e.type,
-        status: 'local-only' as const,
-        action: 'upload' as const
-      }));
-      
-      return {
-        success: false,
-        message: `Bulk upload preview:\n\n${localElements.length} elements will be uploaded:\n${localElements.map(e => `- ${e.name} (${e.type})`).join('\n')}\n\nTo proceed, use --confirm flag`,
-        data: { requiresConfirmation: true },
-        elements: previewElements
-      };
+      return this.buildBulkUploadPreview(localElements);
     }
-    
-    // Perform actual bulk upload
-    const results = {
-      uploaded: [] as string[],
-      skipped: [] as string[],
-      failed: [] as { name: string; error: string }[]
+
+    for (const element of localElements) this.assertMutationType(element.type, 'upload');
+    const results = PortfolioSyncManager.createBulkUploadResults();
+    await visitSequentially(localElements.values(), async element => {
+      await this.uploadBulkElement(element, results);
+      this.assertMemoryOperation();
+    });
+
+    return {
+      success: results.failed.length === 0,
+      message: PortfolioSyncManager.buildBulkUploadSummary(results),
+      data: results
     };
-    
-    for (const element of localElements) {
-      try {
-        const result = await this.uploadElement(element.name, element.type, true); // confirm=true to skip individual confirmations
-        if (result.success) {
-          results.uploaded.push(element.name);
-        } else if (result.message?.includes('local-only')) {
-          results.skipped.push(element.name);
-        } else {
-          results.failed.push({ name: element.name, error: result.message || 'Unknown error' });
-        }
-      } catch (error) {
-        results.failed.push({ 
-          name: element.name, 
-          error: error instanceof Error ? error.message : String(error) 
-        });
-      }
+  }
+
+  private async listLocalElementsForUpload(
+    elementType?: ElementType
+  ): Promise<Array<{ name: string; type: ElementType; path: string }>> {
+    const types = elementType ? [elementType] : [
+      ElementType.PERSONA,
+      ElementType.SKILL,
+      ElementType.TEMPLATE,
+      ElementType.AGENT,
+      ElementType.MEMORY,
+      ElementType.ENSEMBLE
+    ];
+    const localElements: Array<{ name: string; type: ElementType; path: string }> = [];
+    await visitSequentially(types.values(), async type => {
+      await this.collectLocalElementsOfType(type, localElements);
+      this.assertMemoryOperation();
+    });
+    return localElements;
+  }
+
+  private async collectLocalElementsOfType(
+    type: ElementType,
+    localElements: Array<{ name: string; type: ElementType; path: string }>
+  ): Promise<void> {
+    this.assertMemoryOperation();
+    if (this.memoryOperation && type === ElementType.MEMORY && this.memoryOperation.operation.manager.isGuardedHeadUpdateEnabled()) {
+      const memories = await this.memoryOperation.operation.manager.list();
+      this.assertMemoryOperation();
+      for (const memory of memories) localElements.push({ name: memory.metadata.name, type,
+        // Discovery only: guarded uploads are refused before any filepath consumer.
+        path: '' });
+      return;
     }
-    
-    // Build summary message
+    const dir = this.portfolioManager.getElementDir(type);
+    try {
+      const files = await this.fileOperations.listDirectory(dir);
+      this.assertMemoryOperation();
+      for (const file of files) {
+        if (file.endsWith('.md')) {
+          localElements.push({ name: file.replace('.md', ''), type, path: path.join(dir, file) });
+        }
+      }
+    } catch (cause) {
+      this.assertMemoryOperation();
+      if (!isAbsentPathError(cause)) throw elementReadFailure(cause, type);
+      logger.debug(`Directory for ${type} does not exist yet`);
+    }
+  }
+
+  private buildBulkUploadPreview(
+    localElements: Array<{ name: string; type: ElementType; path: string }>
+  ): SyncResult {
+    const previewElements: SyncElementInfo[] = localElements.map(e => ({
+      name: e.name,
+      type: e.type,
+      status: 'local-only' as const,
+      action: 'upload' as const
+    }));
+    const lines = localElements.map(e => `- ${e.name} (${e.type})`).join('\n');
+    return {
+      success: false,
+      message: `Bulk upload preview:\n\n${localElements.length} elements will be uploaded:\n${lines}\n\nTo proceed, use --confirm flag`,
+      data: { requiresConfirmation: true },
+      elements: previewElements
+    };
+  }
+
+  private static createBulkUploadResults(): {
+    uploaded: string[];
+    skipped: string[];
+    failed: Array<{ name: string; error: string }>;
+  } {
+    return { uploaded: [], skipped: [], failed: [] };
+  }
+
+  private async uploadBulkElement(
+    element: { name: string; type: ElementType },
+    results: ReturnType<typeof PortfolioSyncManager.createBulkUploadResults>
+  ): Promise<void> {
+    try {
+      const result = await this.uploadElement(element.name, element.type, true);
+      this.assertMemoryOperation();
+      if (result.success) {
+        results.uploaded.push(element.name);
+      } else if (result.message?.includes('local-only')) {
+        results.skipped.push(element.name);
+      } else {
+        results.failed.push({ name: element.name, error: result.message || 'Unknown error' });
+      }
+    } catch (error) {
+      if (this.memoryOperation) throw error;
+      results.failed.push({
+        name: element.name,
+        error: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  private static buildBulkUploadSummary(
+    results: ReturnType<typeof PortfolioSyncManager.createBulkUploadResults>
+  ): string {
     let message = `Bulk upload complete:\n`;
     message += `- Uploaded: ${results.uploaded.length} elements\n`;
     message += `- Skipped (local-only): ${results.skipped.length} elements\n`;
     message += `- Failed: ${results.failed.length} elements`;
-    
     if (results.failed.length > 0) {
-      message += `\n\nFailed uploads:\n${results.failed.map(f => `- ${f.name}: ${f.error}`).join('\n')}`;
+      const lines = results.failed.map(f => `- ${f.name}: ${f.error}`).join('\n');
+      message += `\n\nFailed uploads:\n${lines}`;
     }
-    
-    return {
-      success: results.failed.length === 0,
-      message,
-      data: results
-    };
+    return message;
   }
   
   /**
    * Generate diff between two content versions
    */
-  private async generateDiff(local: string, remote: string): Promise<string> {
+  private generateDiff(local: string, remote: string): string {
     // Simple line-based diff for now
     const localLines = local.split('\n');
     const remoteLines = remote.split('\n');
@@ -949,21 +1185,14 @@ export class PortfolioSyncManager {
   /**
    * Build conflict metadata for UX/logging
    */
-  private async buildConflictInfo(
+  private buildConflictInfo(
     elementName: string,
     elementType: ElementType,
-    localPath: string,
     localContent: string,
-    remoteEntry: GitHubIndexEntry
-  ): Promise<ConflictInfo> {
+    remoteEntry: GitHubIndexEntry,
+    localModified: Date,
+  ): ConflictInfo {
     const localMeta = this.extractMetadata(localContent);
-    let localModified = new Date();
-    try {
-      const stats = await this.fileOperations.stat(localPath);
-      localModified = stats.mtime;
-    } catch {
-      // Ignore - use current date fallback
-    }
 
     const remoteModified = remoteEntry.lastModified ? new Date(remoteEntry.lastModified) : new Date();
 
@@ -987,8 +1216,9 @@ export class PortfolioSyncManager {
       return {
         version: parsed.data?.version
       };
-    } catch {
-      return {};
+    } catch (cause) {
+      this.assertMemoryOperation();
+      throw elementReadFailure(cause);
     }
   }
   
@@ -1031,8 +1261,8 @@ export class PortfolioSyncManager {
     }
     
     // Sort by score and return top 5
+    scored.sort((a, b) => b.score - a.score);
     return scored
-      .sort((a, b) => b.score - a.score)
       .slice(0, 5)
       .map(s => ({ name: s.entry.name }));
   }
@@ -1042,19 +1272,26 @@ export class PortfolioSyncManager {
    * Returns a score between 0 and 1
    */
   private calculateSimilarity(a: string, b: string): number {
-    // Exact match
     if (a === b) return 1.0;
-    
-    // One contains the other
     if (a.includes(b) || b.includes(a)) return 0.8;
-    
-    // Calculate word overlap
+
     const wordsA = a.split(/[^a-z0-9]+/);
     const wordsB = b.split(/[^a-z0-9]+/);
-    
+    return this.calculateWordSimilarity(wordsA, wordsB);
+  }
+
+  private calculateWordSimilarity(wordsA: string[], wordsB: string[]): number {
+    const overlapScore = PortfolioSyncManager.calculateWordOverlapScore(wordsA, wordsB);
+    if (overlapScore > 0) {
+      return overlapScore;
+    }
+    return PortfolioSyncManager.hasPartialWordMatch(wordsA, wordsB) ? 0.5 : 0;
+  }
+
+  private static calculateWordOverlapScore(wordsA: string[], wordsB: string[]): number {
     let matches = 0;
     for (const wordA of wordsA) {
-      if (wordA && wordsB.some(wordB => wordB === wordA)) {
+      if (wordA && wordsB.includes(wordA)) {
         matches++;
       }
     }
@@ -1063,19 +1300,21 @@ export class PortfolioSyncManager {
       const overlap = (matches * 2) / (wordsA.length + wordsB.length);
       return Math.max(0.6, overlap); // At least 0.6 for any word match
     }
-    
-    // Check for partial matches
+    return 0;
+  }
+
+  private static hasPartialWordMatch(wordsA: string[], wordsB: string[]): boolean {
     for (const wordA of wordsA) {
       for (const wordB of wordsB) {
-        if (wordA.length > 3 && wordB.length > 3) {
-          if (wordA.includes(wordB) || wordB.includes(wordA)) {
-            return 0.5;
-          }
+        if (
+          wordA.length > 3 &&
+          wordB.length > 3 &&
+          (wordA.includes(wordB) || wordB.includes(wordA))
+        ) {
+          return true;
         }
       }
     }
-    
-    // No significant similarity
-    return 0;
+    return false;
   }
 }

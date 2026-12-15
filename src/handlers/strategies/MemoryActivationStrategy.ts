@@ -26,7 +26,7 @@ export class MemoryActivationStrategy extends BaseActivationStrategy implements 
     const result = await this.memoryManager.activateMemory(name);
 
     if (!result.success || !result.memory) {
-      return this.createNotFoundResponse(name, 'Memory');
+      return this.createErrorResponse(`❌ Memory '${name}' not found`);
     }
 
     const memory = result.memory;
@@ -57,17 +57,14 @@ export class MemoryActivationStrategy extends BaseActivationStrategy implements 
       parts.push('Memory becomes active, context loaded into working set');
     }
 
-    parts.push('');
-    parts.push(`**Retention**: ${retentionDays} days`);
-    parts.push(`**Tags**: ${tags}`);
-    parts.push(`**Entries**: ${stats.totalEntries}`);
+    parts.push('', `**Retention**: ${retentionDays} days`,
+      `**Tags**: ${tags}`, `**Entries**: ${stats.totalEntries}`);
 
     if (stats.totalSize > 0) {
       parts.push(`**Size**: ${stats.totalSize} bytes`);
     }
 
-    parts.push('');
-    parts.push('This memory is now available for context and will be used to enhance responses.');
+    parts.push('', 'This memory is now available for context and will be used to enhance responses.');
 
     const gatekeeperWarning = this.formatGatekeeperValidityWarning(memory.metadata as unknown as Record<string, unknown>);
     if (gatekeeperWarning) {
@@ -78,7 +75,9 @@ export class MemoryActivationStrategy extends BaseActivationStrategy implements 
       content: [{
         type: "text",
         text: parts.join('\n')
-      }]
+      }],
+      activationTarget: memory,
+      activationRecord: { name, filename: undefined, identity: undefined },
     };
   }
 
@@ -105,7 +104,7 @@ export class MemoryActivationStrategy extends BaseActivationStrategy implements 
    */
   async getActiveElements(): Promise<MCPResponse> {
     // Use the manager's method to get active memories directly
-    const activeMemories = await this.memoryManager.getActiveMemories();
+    return this.renderCollectionReport(await this.memoryManager.getActiveReferenceReport({ freshness: 'advisory' }), activeMemories => {
 
     if (activeMemories.length === 0) {
       return {
@@ -128,6 +127,7 @@ export class MemoryActivationStrategy extends BaseActivationStrategy implements 
         text: `Active memories:\n${memoryList}`
       }]
     };
+    });
   }
 
   /**
@@ -138,12 +138,11 @@ export class MemoryActivationStrategy extends BaseActivationStrategy implements 
    * @see Issue #275 - Handlers return success=true for missing elements
    */
   async getElementDetails(name: string): Promise<MCPResponse> {
-    // Use flexible finding to support both display name and filename
-    const allMemories = await this.memoryManager.list();
-    const memory = await this.findElementFlexibly(name, allMemories);
+    const memory = await this.memoryManager.findByName(name);
     if (!memory) {
       this.throwNotFoundError(name, 'Memory');
     }
+    await this.memoryManager.projectForDisplay(memory);
 
     const details = [
       `🧠 **${memory.metadata.name}**`,

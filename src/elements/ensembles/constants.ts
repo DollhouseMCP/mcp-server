@@ -261,7 +261,7 @@ export function getEffectiveLimits(perEnsembleOverrides?: Partial<EnsembleLimits
  * Resource limits to prevent DoS attacks and ensure system stability
  *
  * Note: Rate limiting is not implemented at the Ensemble level because:
- * 1. The activationInProgress flag already prevents concurrent activations
+ * 1. Activation invocations use independent manager-owned member state
  * 2. Rate limiting should be handled at the handler/API level, not in the domain model
  * 3. Different deployment scenarios may have different rate limiting requirements
  *
@@ -421,9 +421,9 @@ export const DANGEROUS_CONDITION_PATTERNS = [
   /\.prototype\b/i,
 
   // Dangerous operators
-  /[;,?:]/,                    // Semicolon, comma, ternary
-  /(?<![=!<>])=(?![=])/,       // Assignment (but allow ==, !=, ===, !==, <=, >=)
-  /\+=|-=|\*=|\/=|%=/,         // Compound assignment
+  /[;,?:]/,                   // Semicolon, comma, ternary
+  /(?<![=!<>])=(?!=)/,        // Assignment (but allow ==, !=, ===, !==, <=, >=)
+  /\+=|-=|\*=|\/=|%=/,        // Compound assignment
 
   // Empty or whitespace only
   /^\s*$/

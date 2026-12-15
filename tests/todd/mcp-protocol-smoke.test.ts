@@ -1,3 +1,4 @@
+import { isolatedServerEnv } from '../helpers/isolated-server-env.cjs';
 /**
  * MCP Protocol Smoke Tests
  *
@@ -191,7 +192,7 @@ describe('MCP Protocol Smoke Tests', () => {
     transport = new StdioClientTransport({
       command: 'node',
       args: ['dist/index.js'],
-      env: {
+      env: isolatedServerEnv(testDir, {
         ...filteredEnv,
         TEST_MODE: 'true',
         NODE_ENV: 'test',
@@ -200,8 +201,9 @@ describe('MCP Protocol Smoke Tests', () => {
         MCP_INTERFACE_MODE: 'mcpaql',
         DOLLHOUSE_WEB_CONSOLE: 'false',
         GITHUB_TOKEN: '',
+        TEST_GITHUB_TOKEN: '',
         GITHUB_TEST_TOKEN: '',
-      },
+      }),
     });
 
     client = new Client(
@@ -1100,18 +1102,12 @@ describe('MCP Protocol Smoke Tests', () => {
   // =========================================================================
 
   describe('Gatekeeper Confirmation', () => {
-    it('should accept explicit pre-confirmation for create', async () => {
-      const response = await confirm(client, 'create_element');
-      expect(response).toMatch(/confirmed|approved|success/i);
-    }, TEST_TIMEOUT);
-
-    it('should accept explicit pre-confirmation for delete', async () => {
-      const response = await confirm(client, 'delete_element');
-      expect(response).toMatch(/confirmed|approved|success/i);
-    }, TEST_TIMEOUT);
-
-    it('should accept explicit pre-confirmation for edit', async () => {
-      const response = await confirm(client, 'edit_element');
+    it.each([
+      ['create', 'create_element'],
+      ['delete', 'delete_element'],
+      ['edit', 'edit_element'],
+    ])('should accept explicit pre-confirmation for %s', async (_label, operation) => {
+      const response = await confirm(client, operation);
       expect(response).toMatch(/confirmed|approved|success/i);
     }, TEST_TIMEOUT);
   });

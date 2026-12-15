@@ -5,18 +5,42 @@
  * Claude Code, Cursor, Gemini CLI, Windsurf, and Codex to use
  * DollhouseMCP as their permission evaluation backend via hooks.
  *
- * Three-stage evaluation pipeline:
+ * Four-stage evaluation pipeline:
  * 1. Rate limiting — prevents abuse
- * 2. Static tool classification — built-in allow/deny rules
- * 3. Element policy evaluation — active element gatekeeper policies
+ * 2. Static tool classification — built-in denies are final; allows await ownership and element policies
+ * 3. Ownership policy — who authored the PR/issue a GitHub mutation targets (Issue #3153)
+ * 4. Element policy evaluation — active element gatekeeper policies
  *
  * Returns platform-specific response formats so each platform's hook
  * script receives the JSON shape it expects.
  */
 
+import { resolveCliApprovalPolicy } from './OperationSummary.js';
 import type { RateLimiter } from '../../utils/RateLimiter.js';
 import type { ToolClassificationResult, CliToolPolicyResult } from './policies/ToolClassification.js';
 import type { ActiveElement } from './policies/ElementPolicies.js';
+import type { OwnershipDecision } from './policies/OwnershipPolicy.js';
+
+export const PERMISSION_RATE_LIMIT_OUTAGE = {
+  status: 'outage',
+  code: 'rate_limited',
+  reason: 'Permission evaluation is rate-limited.',
+} as const;
+
+/** Context handed to the ownership policy for cache scoping and `gh` repo inference. */
+export interface OwnershipEvaluationInput {
+  sessionId?: string;
+  cwd?: string;
+}
+
+/** Minimal surface of OwnershipPolicyService the hook pipeline depends on. */
+export interface OwnershipPolicyEvaluator {
+  evaluate(
+    toolName: string,
+    toolInput: Record<string, unknown>,
+    context: OwnershipEvaluationInput,
+  ): Promise<OwnershipDecision | undefined>;
+}
 
 /** Error thrown when permission evaluation fails at a specific stage */
 export class PermissionEvaluationError extends Error {
@@ -42,6 +66,31 @@ export interface EvaluatePermissionDeps {
   classifyTool: (toolName: string, toolInput: Record<string, unknown>) => ToolClassificationResult;
   evaluateCliToolPolicy: (toolName: string, toolInput: Record<string, unknown>, elements: ActiveElement[]) => CliToolPolicyResult;
   getActiveElements: (sessionId?: string) => Promise<ActiveElement[]>;
+  /** Authorship-aware GitHub ownership policy (Issue #3153). Optional: absent = stage skipped. */
+  ownershipPolicy?: OwnershipPolicyEvaluator;
+}
+
+/**
+ * Run the ownership policy, converting a thrown error into a fail-closed
+ * confirm so a broken lookup can never silently allow a mutation.
+ */
+export async function evaluateOwnershipStage(
+  policy: OwnershipPolicyEvaluator | undefined,
+  toolName: string,
+  input: Record<string, unknown>,
+  context: OwnershipEvaluationInput,
+): Promise<OwnershipDecision | undefined> {
+  if (!policy) return undefined;
+  try {
+    return await policy.evaluate(toolName, input, context);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      behavior: 'confirm',
+      reason: `Ownership policy evaluation failed (${message.slice(0, 160)}); confirm before modifying GitHub state`,
+      policySource: 'ownership_policy',
+    };
+  }
 }
 
 /** Optional reason field, only included when reason is provided */
@@ -155,10 +204,10 @@ export function formatPermissionResponse(
  *
  * @param params - Tool name, input, and target platform
  * @param deps - Injected dependencies from MCPAQLHandler
- * @returns Platform-formatted permission decision
+ * @returns Platform-formatted permission decision or a rate-limit outage
  */
 export async function evaluatePermission(
-  params: { tool_name?: unknown; input?: unknown; platform?: unknown; session_id?: unknown },
+  params: { tool_name?: unknown; input?: unknown; platform?: unknown; session_id?: unknown; cwd?: unknown },
   deps: EvaluatePermissionDeps,
 ): Promise<Record<string, unknown>> {
   const toolName = typeof params.tool_name === 'string' ? params.tool_name : '';
@@ -170,43 +219,86 @@ export async function evaluatePermission(
   const sessionId = typeof params.session_id === 'string' && params.session_id.trim() !== ''
     ? params.session_id
     : undefined;
+  const cwd = typeof params.cwd === 'string' && params.cwd.trim() !== '' ? params.cwd : undefined;
 
   // Rate limit
   const rateStatus = deps.permissionPromptLimiter.checkLimit();
   if (!rateStatus.allowed) {
-    return formatPermissionResponse('deny', platform, input, 'Rate limit exceeded');
+    return { ...PERMISSION_RATE_LIMIT_OUTAGE };
   }
   deps.permissionPromptLimiter.consumeToken();
 
-  // Stage 1: Static classification
+  const outcome = await decidePermission(toolName, input, { sessionId, cwd }, deps);
+  return formatPermissionResponse(outcome.decision, platform, input, outcome.reason);
+}
+
+type PolicyDeps = Omit<EvaluatePermissionDeps, 'permissionPromptLimiter'>;
+
+export interface PermissionOutcome {
+  decision: 'allow' | 'deny' | 'ask';
+  classification: ToolClassificationResult;
+  ownership?: OwnershipDecision;
+  elements: ActiveElement[];
+  elementDecision?: CliToolPolicyResult;
+  reason?: string;
+  policySource?: string;
+  denyReason?: string;
+}
+
+/** One policy decision for hooks, reports and prompts. Only the prompt can spend a grant. */
+export async function decidePermission(
+  toolName: string,
+  input: Record<string, unknown>,
+  context: OwnershipEvaluationInput,
+  deps: PolicyDeps,
+): Promise<PermissionOutcome> {
   const classification = deps.classifyTool(toolName, input);
-  if (classification.behavior === 'allow') {
-    return formatPermissionResponse('allow', platform, input);
-  }
   if (classification.behavior === 'deny') {
-    return formatPermissionResponse('deny', platform, input, classification.reason);
+    return { classification, elements: [], decision: 'deny', reason: classification.reason };
   }
 
-  // Stage 2: Element policy evaluation
-  let elements: ActiveElement[];
+  const ownership = await evaluateOwnershipStage(deps.ownershipPolicy, toolName, input, context);
+  if (ownership?.behavior === 'deny') {
+    return { classification, ownership, elements: [], decision: 'deny', reason: ownership.reason };
+  }
+  if (classification.gatekeeperEssential && ownership?.behavior !== 'confirm') {
+    return { classification, elements: [], decision: 'allow' };
+  }
+
+  const elements = await fetchActiveElements(deps, toolName, context.sessionId);
+  const elementDecision = deps.evaluateCliToolPolicy(toolName, input, elements);
+  const result = { classification, ownership, elements, elementDecision };
+  if (elementDecision.behavior === 'deny') {
+    return { ...result, decision: 'deny', reason: elementDecision.message };
+  }
+  if (ownership?.behavior === 'confirm') {
+    return { ...result, decision: 'ask', reason: ownership.reason, policySource: ownership.policySource };
+  }
+  if (elementDecision.behavior === 'confirm') {
+    return { ...result, decision: 'ask', reason: elementDecision.message || 'Requires confirmation per element policy',
+      policySource: elementDecision.confirmSource || 'unknown' };
+  }
+
+  const { riskLevel, reason } = classification;
+  if ((riskLevel === 'moderate' || riskLevel === 'dangerous') &&
+      resolveCliApprovalPolicy(elements).requireApproval?.includes(riskLevel)) {
+    const policySource = elements
+      .filter(el => el.metadata.gatekeeper?.externalRestrictions?.approvalPolicy?.requireApproval?.length)
+      .map(el => `${el.type}:${el.name}`)
+      .join(', ') || 'env:DOLLHOUSE_CLI_APPROVAL_POLICY';
+    return { ...result, decision: 'ask', reason, policySource,
+      denyReason: `Tool '${toolName}' classified as ${riskLevel}: ${reason}` };
+  }
+  return { ...result, decision: 'allow' };
+}
+
+async function fetchActiveElements(deps: PolicyDeps, toolName: string, sessionId?: string): Promise<ActiveElement[]> {
   try {
-    elements = await deps.getActiveElements(sessionId);
+    return await deps.getActiveElements(sessionId);
   } catch (err) {
     throw new PermissionEvaluationError(
       `Failed to fetch active elements for policy evaluation: ${err instanceof Error ? err.message : String(err)}`,
       'element_fetch', toolName, err,
     );
   }
-  const decision = deps.evaluateCliToolPolicy(toolName, input, elements);
-
-  if (decision.behavior === 'deny') {
-    return formatPermissionResponse('deny', platform, input, decision.message);
-  }
-  if (decision.behavior === 'confirm') {
-    return formatPermissionResponse('ask', platform, input,
-      decision.message || 'Requires confirmation per element policy');
-  }
-
-  // Default: allow
-  return formatPermissionResponse('allow', platform, input);
 }

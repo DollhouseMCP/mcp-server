@@ -4,6 +4,8 @@
 
 DollhouseMCP's management API on port `41715` is not just for the built-in web console. Any external tool — including a **second LLM with its own MCP server** — can build an adapter that consumes this API under the same Bearer token security model as local DollhouseMCP sessions. This document describes the three access patterns and how to build each.
 
+In HTTP mode, the management console on port `41715` starts only when `DOLLHOUSE_HTTP_WEB_CONSOLE` is on and sign-in is disabled or single-user (the `local` provider, or the embedded provider with only `trivial-consent`). With enabled multi-user sign-in or the setting off, it does not start and `open_portfolio_browser` returns an error. The `/ui` web console is a separate console, served only where it is enabled for the deployment. The examples below require the management console to be running.
+
 ---
 
 ## Why this matters

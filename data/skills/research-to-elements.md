@@ -6,7 +6,7 @@ version: 1.0.1
 description: >-
   Guided workflow for researching a topic, storing the useful findings, and
   converting them into reusable Dollhouse elements
-author: mick
+author: DollhouseMCP
 created: '2026-04-22'
 modified: '2026-04-22T18:48:19.610Z'
 category: knowledge

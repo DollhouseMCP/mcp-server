@@ -1,0 +1,51 @@
+/** Legacy boolean context-sharing values accepted by the ensemble loader. */
+export function normalizeEnsembleContextSharing(value: unknown): unknown {
+  if (typeof value !== 'boolean') return value;
+  return value ? 'full' : 'none';
+}
+
+/** Reject runtime member shapes before resolution or string normalization. */
+export function ensembleMemberTypeIssues(elements: unknown): {path: string; message: string}[] {
+  if (!Array.isArray(elements)) return [];
+  // Array.from also visits sparse slots; each issue retains the submitted index.
+  return Array.from(elements, (member: unknown, index) => {
+    const path = `elements[${index}]`;
+    if (!member || typeof member !== 'object' || Array.isArray(member)) {
+      return [{path, message: `${path} must be an object`}];
+    }
+    const record = member as Record<string, unknown>;
+    return [
+      ...['element_type', 'type', 'element_name', 'name'].flatMap(field => memberFieldIssues(record, field, path)),
+      ...['condition', 'purpose'].flatMap(field => memberTextFieldIssues(record[field], `${path}.${field}`)),
+      ...memberDependencyIssues(record.dependencies, path),
+    ];
+  }).flat();
+}
+
+function memberFieldIssues(record: Record<string, unknown>, field: string, parent: string): {path: string; message: string}[] {
+  if (!Object.hasOwn(record, field) || record[field] === undefined || record[field] === null || typeof record[field] === 'string') return [];
+  const isName = field === 'element_name' || field === 'name';
+  if (isName && typeof record[field] === 'number') return [];
+  const path = `${parent}.${field}`;
+  return [{path, message: `${path} must be ${isName ? 'a string or number' : 'a string'}`}];
+}
+
+/** Match the loader's legacy-name fallback, then project an admitted numeric name. */
+export function effectiveEnsembleMemberName(member: {element_name?: unknown; name?: unknown}): unknown {
+  const name = member.element_name || member.name;
+  return typeof name === 'number' && name !== 0 ? String(name) : name;
+}
+
+function memberDependencyIssues(value: unknown, parent: string): {path: string; message: string}[] {
+  if (value === undefined || value === null) return [];
+  const path = `${parent}.dependencies`;
+  if (!Array.isArray(value)) return [{path, message: `${path} must be an array of strings`}];
+  return Array.from(value, (item: unknown, index) => typeof item === 'string' ? [] : [{
+    path: `${path}[${index}]`, message: `${path}[${index}] must be a string`,
+  }]).flat();
+}
+
+/** Optional prose may be omitted or null, but other supplied values must be strings. */
+function memberTextFieldIssues(value: unknown, path: string): {path: string; message: string}[] {
+  return value === undefined || value === null || typeof value === 'string' ? [] : [{path, message: `${path} must be a string`}];
+}

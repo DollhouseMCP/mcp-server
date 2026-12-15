@@ -41,6 +41,23 @@ describe('SecureErrorHandler', () => {
     process.env.NODE_ENV = originalEnv;
   });
 
+  it.each([
+    ['/Users/alice/project', '/Users/alice', '[PATH]'],
+    ['/home/bob/config', '/home/bob', '[PATH]'],
+    ['/HOME/Zoë/file', '/HOME/Zoë', '[PATH]'],
+    ['/home/alice one', '/home/alice', '[PATH] one'],
+    ['/Users/', undefined, '/Users/'],
+    ['~/config', undefined, '[HOME]/...'],
+    [String.raw`C:\Users\alice\config`, undefined, '[PATH]'],
+    [String.raw`D:\home\bob\config`, undefined, '[PATH]'],
+    ['/private/config', undefined, '/private/config'],
+    ['/homepage/alice', undefined, '/homepage/alice'],
+  ] as const)('preserves user-path matches and sanitization for %s', (input, matched, sanitized) => {
+    const patterns = Reflect.get(SecureErrorHandler, 'SANITIZATION_PATTERNS') as { USER_PATHS: RegExp };
+    expect(input.match(patterns.USER_PATHS)?.[0]).toBe(matched);
+    expect(SecureErrorHandler.sanitizeErrorMessage(input)).toBe(sanitized);
+  });
+
   describe('sanitizeError', () => {
     it('should return safe messages in production mode', () => {
       // Temporarily set production mode for this test only  
@@ -83,37 +100,17 @@ describe('SecureErrorHandler', () => {
       expect(result.message).not.toContain('Admin');
     });
 
-    it('should sanitize IP addresses', () => {
-      // Mock NODE_ENV temporarily for this specific test
+    it.each([
+      ['IP addresses', 'Connection failed to 192.168.1.100:8080', 'Connection failed to [IP]:[PORT]'],
+      ['file URLs', 'Cannot load file://localhost/Users/test/data.db', 'Cannot load [FILE]'],
+      ['environment variables', 'Missing $HOME or $USER environment variable', 'Missing [ENV] or [ENV] environment variable'],
+      ['UNC paths', 'Cannot access \\\\server\\share\\secret.txt', 'Cannot access [PATH]'],
+      ['zero-padded IP addresses', 'Connection failed to 192.168.001.100', 'Connection failed to [IP]'],
+      ['Windows file URLs', 'Cannot load file:///c:/Users/admin/secret.txt', 'Cannot load [FILE]'],
+    ])('should sanitize %s', (_label, input, expected) => {
       process.env.NODE_ENV = 'development';
-      
-      const error = new Error('Connection failed to 192.168.1.100:8080');
-      
-      const result = SecureErrorHandler.sanitizeError(error);
-      
-      expect(result.message).toBe('Connection failed to [IP]:[PORT]');
-    });
-
-    it('should sanitize file URLs', () => {
-      // Mock NODE_ENV temporarily for this specific test
-      process.env.NODE_ENV = 'development';
-      
-      const error = new Error('Cannot load file://localhost/Users/test/data.db');
-      
-      const result = SecureErrorHandler.sanitizeError(error);
-      
-      expect(result.message).toBe('Cannot load [FILE]');
-    });
-
-    it('should sanitize environment variables', () => {
-      // Mock NODE_ENV temporarily for this specific test
-      process.env.NODE_ENV = 'development';
-      
-      const error = new Error('Missing $HOME or $USER environment variable');
-      
-      const result = SecureErrorHandler.sanitizeError(error);
-      
-      expect(result.message).toBe('Missing [ENV] or [ENV] environment variable');
+      const result = SecureErrorHandler.sanitizeError(new Error(input));
+      expect(result.message).toBe(expected);
     });
 
     it('should handle errors without messages', () => {
@@ -136,7 +133,7 @@ describe('SecureErrorHandler', () => {
       
       const result = SecureErrorHandler.sanitizeError(error);
       
-      expect(result.message.length).toBe(500);
+      expect(result.message).toHaveLength(500);
       expect(result.message.endsWith('...')).toBe(true);
     });
 
@@ -164,33 +161,6 @@ describe('SecureErrorHandler', () => {
       const error2 = new Error('Cannot access /var/folders/y6/nj790rtn62l/T/test');
       const result2 = SecureErrorHandler.sanitizeError(error2);
       expect(result2.message).toBe('Cannot access [TEMP]');
-    });
-
-    it('should sanitize UNC paths', () => {
-      // Mock NODE_ENV temporarily for this specific test
-      process.env.NODE_ENV = 'development';
-      
-      const error = new Error('Cannot access \\\\server\\share\\secret.txt');
-      const result = SecureErrorHandler.sanitizeError(error);
-      expect(result.message).toBe('Cannot access [PATH]');
-    });
-
-    it('should sanitize zero-padded IP addresses', () => {
-      // Mock NODE_ENV temporarily for this specific test
-      process.env.NODE_ENV = 'development';
-      
-      const error = new Error('Connection failed to 192.168.001.100');
-      const result = SecureErrorHandler.sanitizeError(error);
-      expect(result.message).toBe('Connection failed to [IP]');
-    });
-
-    it('should sanitize Windows file URLs', () => {
-      // Mock NODE_ENV temporarily for this specific test
-      process.env.NODE_ENV = 'development';
-      
-      const error = new Error('Cannot load file:///c:/Users/admin/secret.txt');
-      const result = SecureErrorHandler.sanitizeError(error);
-      expect(result.message).toBe('Cannot load [FILE]');
     });
 
     it('should handle validation errors specially', () => {

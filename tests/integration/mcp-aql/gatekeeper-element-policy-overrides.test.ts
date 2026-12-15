@@ -1,3 +1,4 @@
+import { BASE_OPERATION_REGISTRY } from '../../../src/handlers/mcp-aql/OperationRegistry.js';
 /**
  * Integration tests for allowElementPolicyOverrides kill switch (Issue #679/#683)
  *
@@ -25,6 +26,9 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { SkillManager } from '../../../src/elements/skills/SkillManager.js';
 import { DollhouseMCPServer } from '../../../src/index.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
@@ -35,7 +39,6 @@ import {
   createPortfolioTestEnvironment,
   preConfirmAllOperations,
   resetGatekeeperConfirmations,
-  waitForCacheSettle,
   type PortfolioTestEnvironment,
 } from '../../helpers/portfolioTestHelper.js';
 
@@ -73,6 +76,32 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
   afterEach(async () => {
     await server.dispose();
     await env.cleanup();
+  });
+
+  it('serves a healthy active skill through MCP-AQL despite an unrelated malformed definition', async () => {
+    preConfirmAllOperations(container);
+    const created = await mcpAqlHandler.handleCreate({ operation: 'create_element', params: {
+      element_type: 'skills', element_name: 'healthy-policy', description: 'Healthy policy fixture',
+      content: 'Detailed healthy skill content.', instructions: 'Detailed healthy skill instructions.',
+    } });
+    expect(created.success).toBe(true);
+    expect((created as any).data?.isError).not.toBe(true);
+    await writeFile(path.join(env.testDir, 'skills', 'unrelated-broken.md'), '---\nname: [unfinished\n---');
+    const manager = container.resolve<SkillManager>('SkillManager');
+    await manager.scanAndEvict();
+    const activated = await mcpAqlHandler.handleRead({ operation: 'activate_element', params: {
+      element_type: 'skills', element_name: 'healthy-policy',
+    } });
+    expect(activated.success).toBe(true);
+    expect((activated as any).data?.isError).not.toBe(true);
+    for (const operation of ['get_element', 'get_element_details']) {
+      const result = await mcpAqlHandler.handleRead({ operation, params: {
+        element_type: 'skills', element_name: 'healthy-policy',
+      } });
+      expect(result.success).toBe(true);
+      expect((result as any).data?.isError).not.toBe(true);
+      expect(JSON.stringify(result)).toContain('healthy-policy');
+    }
   });
 
   /**
@@ -114,8 +143,6 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
     });
     expect(createResult.success).toBe(true);
 
-    await waitForCacheSettle();
-
     const activateResult = await mcpAqlHandler.handleRead({
       operation: 'activate_element',
       params: {
@@ -136,7 +163,7 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
         operation: 'create_element',
         endpoint: 'CREATE',
         activeElements: [],
-      });
+      }, BASE_OPERATION_REGISTRY);
       expect(baselineDecision.allowed).toBe(false);
       expect(baselineDecision.confirmationPending).toBe(true);
       expect(baselineDecision.permissionLevel).toBe(PermissionLevel.CONFIRM_SESSION);
@@ -151,7 +178,7 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
         operation: 'create_element',
         endpoint: 'CREATE',
         activeElements: buildPermissiveActiveElements(),
-      });
+      }, BASE_OPERATION_REGISTRY);
       expect(elevatedDecision.allowed).toBe(true);
       expect(elevatedDecision.permissionLevel).toBe(PermissionLevel.AUTO_APPROVE);
 
@@ -162,10 +189,13 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
           element_name: 'probe-skill-2',
           element_type: 'skills',
           description: 'Probe skill after elevation',
-          content: '# Probe 2',
+          content: '# Probe skill after elevation',
         },
       });
       expect(elevatedResult.success).toBe(true);
+      const stored = await mcpAqlHandler.handleRead({operation: 'get_element', params: {element_name: 'probe-skill-2', element_type: 'skills'}});
+      expect(stored).toMatchObject({success: true});
+      expect(JSON.stringify(stored)).toContain('Probe skill after elevation');
       if (elevatedResult.success) {
         expect(elevatedResult.data).toBeDefined();
       }
@@ -186,7 +216,7 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
         operation: 'create_element',
         endpoint: 'CREATE',
         activeElements: buildPermissiveActiveElements(),
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       expect(decision.allowed).toBe(false);
       expect(decision.confirmationPending).toBe(true);
@@ -241,8 +271,6 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
       });
       expect(createResult.success).toBe(true);
 
-      await waitForCacheSettle();
-
       await mcpAqlHandler.handleRead({
         operation: 'activate_element',
         params: { element_name: 'restrictive-persona', element_type: 'personas' },
@@ -287,7 +315,6 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
         },
       });
       expect(allowPersonaResult.success).toBe(true);
-      await waitForCacheSettle();
 
       await mcpAqlHandler.handleRead({
         operation: 'activate_element',
@@ -306,7 +333,6 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
         },
       });
       expect(confirmPersonaResult.success).toBe(true);
-      await waitForCacheSettle();
 
       await mcpAqlHandler.handleRead({
         operation: 'activate_element',
@@ -344,7 +370,7 @@ describe('Gatekeeper allowElementPolicyOverrides kill switch (Issue #679/#683)',
         operation: 'create_element',
         endpoint: 'CREATE',
         activeElements,
-      });
+      }, BASE_OPERATION_REGISTRY);
 
       // CONFIRM_SESSION (not AUTO_APPROVE) — confirm-persona's policy won over
       // allow-persona's policy, proving the priority hierarchy.

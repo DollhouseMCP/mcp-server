@@ -26,7 +26,7 @@ export class SecureErrorHandler {
     IP_ADDRESSES: /\b(?:(?:\d{1,3}\.){3}\d{1,3}|(?:0\d{1,2}\.){3}0\d{1,2})\b/g,
     PORTS: /:\d{4,5}\b/g,
     HOME_DIRS: /~\/[^\s]+/g,
-    USER_PATHS: /\/(?:Users|home)\/[^\/\s]+/gi,
+    USER_PATHS: /\/(?:Users|home)\/[^/\s]+/gi,
     TEMP_PATHS: /\/(?:tmp|var\/folders)\/[^\s]+/gi,
     ENV_VARS: /\$[A-Z_][A-Z0-9_]*/g,
   };
@@ -72,11 +72,18 @@ export class SecureErrorHandler {
         requestId
       };
     }
-    // Log the full error securely for debugging
+    // Log the full error securely for debugging.
+    // Phase 4.5 PoC verification fix: the previous shape passed the raw
+    // error object as `error: error`, which the structured logger
+    // rendered as `"Error occurred:"` with no visible detail — operators
+    // had no signal what actually failed unless they had server console
+    // access. Now: surface `message`, `name`, and `code` as scalar fields
+    // so the line includes the actual reason at warn/error level.
     logger.error('Error occurred:', {
-      error: error,
-      stack: error?.stack,
+      message: error?.message ?? String(error),
+      name: error?.name,
       code: error?.code,
+      stack: error?.stack,
       requestId
     });
 
@@ -126,7 +133,7 @@ export class SecureErrorHandler {
   /**
    * Sanitize error messages to remove sensitive information
    */
-  private static sanitizeErrorMessage(message: string): string {
+  static sanitizeErrorMessage(message: string): string {
     if (!message) return 'Unknown error';
 
     // Use pre-compiled patterns for better performance

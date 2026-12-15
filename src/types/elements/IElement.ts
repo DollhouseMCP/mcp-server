@@ -15,6 +15,8 @@ import type { ElementGatekeeperPolicy } from '../../handlers/mcp-aql/GatekeeperT
 export interface IElement {
   // Identity
   id: string;
+  /** Required for authoring creation; read-only adapters need not generate identities. */
+  generateNewId?(): string;
   type: ElementType;
   version: string;
   
@@ -24,6 +26,7 @@ export interface IElement {
   // Features
   references?: Reference[];
   extensions?: Record<string, any>;
+  importDefinitionExtensions?(value: unknown): void;
   ratings?: ElementRatings;
   
   // Core operations
@@ -44,6 +47,8 @@ export interface IElement {
 export interface IElementMetadata {
   name: string;
   description: string;
+  /** Persisted and stable, but copies may share it; never a lookup key. Use storage identity. */
+  unique_id?: string;
   type?: ElementType;       // Element type for backward compatibility and type safety
   author?: string;
   version?: string;

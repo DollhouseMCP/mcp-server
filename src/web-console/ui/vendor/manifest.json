@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "assets": [
+    {
+      "file": "purify.min.js",
+      "package": "dompurify",
+      "packageVersion": "3.5.0",
+      "license": "Apache-2.0 OR MPL-2.0",
+      "source": "https://registry.npmjs.org/dompurify/-/dompurify-3.5.0.tgz",
+      "sha256": "f69a46022ab1f53e969c8ebbca98172c8995785a9b3be72ea4a12d25b1a1bf67"
+    },
+    {
+      "file": "marked.min.js",
+      "package": "marked",
+      "packageVersion": "11.1.1",
+      "license": "MIT",
+      "source": "https://registry.npmjs.org/marked/-/marked-11.1.1.tgz",
+      "sha256": "f33a2d78362bde001670e3a29b01fd0dc16a7f9194d042a775af89270ab38b74"
+    },
+    {
+      "file": "js-yaml.min.js",
+      "package": "js-yaml",
+      "packageVersion": "4.3.2",
+      "license": "MIT",
+      "source": "https://registry.npmjs.org/js-yaml/-/js-yaml-4.3.2.tgz",
+      "sha256": "32391560601990bb6e0daabd8106a35a6a539de088532413931a70a4cb4f4769"
+    }
+  ]
+}

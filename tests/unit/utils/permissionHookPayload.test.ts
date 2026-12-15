@@ -1,0 +1,67 @@
+import { describe, it, expect } from '@jest/globals';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+
+// These exercise the real jq programs used by the POSIX Bash wrappers.
+const describeShell = process.platform === 'win32' ? describe.skip : describe;
+function framed(program: 'input' | 'response', platform: string, input: string): string[] {
+  const output = execFileSync('jq', [program === 'input' ? '-jes' : '-Rjs', '--arg', 'platform', platform,
+    '--arg', 'installation_id', 'fixture-installation', '-f', join(process.cwd(), 'scripts', `permission-hook-${program}.jq`)], { input, encoding: 'utf8', timeout: 5000 });
+  const fields = output.split('\0');
+  expect(fields.pop()).toBe('');
+  expect(fields).toHaveLength(program === 'input' ? 4 : 5);
+  return fields;
+}
+
+describeShell('permission hook wire payload', () => {
+  it.each([
+    ['Write', { file_path: 'fixture.txt', content: 'PRIVATE_BODY', encoding: 'utf8' }, { file_path: 'fixture.txt', encoding: 'utf8' }],
+    ['Edit', { file_path: 'fixture.txt', old_string: 'PRIVATE_OLD', new_string: 'PRIVATE_NEW' }, { file_path: 'fixture.txt' }],
+    ['NotebookEdit', { file_path: 'fixture.ipynb', new_source: 'PRIVATE_SOURCE' }, { file_path: 'fixture.ipynb' }],
+    ['MultiEdit', { file_path: 'fixture.txt', edits: [{ old_string: 'PRIVATE_OLD', new_string: 'PRIVATE_NEW', line: 2 }] },
+      { file_path: 'fixture.txt', edits: [{ line: 2 }] }],
+  ])('strips bodies from %s before producing any HTTP payload', (tool, input, expected) => {
+    const fields = framed('input', 'claude_code', JSON.stringify({ tool_name: tool, tool_input: input,
+      session_id: 'caller-claim', sessionId: 'other-claim', cwd: '/fixture' }));
+    const payload = JSON.parse(fields[3]);
+    expect(payload).toEqual({ tool_name: tool, input: expected, platform: 'claude_code', cwd: '/fixture' });
+    expect(fields.join(' ')).not.toContain('PRIVATE_');
+    expect(fields[3]).not.toContain('claim');
+  });
+
+  it.each([
+    ['claude_code', { tool_name: 'Bash', tool_input: { command: 'git status' } }],
+    ['codex', { tool_name: 'Bash', input: { command: 'git status' } }],
+    ['gemini', { tool_name: 'Bash', tool_input: { command: 'git status' } }],
+    ['cursor', { hook_event_name: 'beforeShellExecution', command: 'git status' }],
+    ['vscode', { toolName: 'runTerminalCommand', toolInput: { commandLine: 'git status' } }],
+    ['windsurf', { agent_action_name: 'pre_run_command', tool_info: { command_line: 'git status' } }],
+  ] as Array<[string, Record<string, unknown>]>)('preserves %s native command normalization', (platform, input) => {
+    expect(JSON.parse(framed('input', platform, JSON.stringify(input))[3])).toEqual({
+      tool_name: 'Bash', input: { command: 'git status' }, platform,
+    });
+  });
+
+  it('retains unknown tool arguments and frames escaped controls safely', () => {
+    const input = { opaque: [1, false, 'fixture\0value'] };
+    const fields = framed('input', 'claude_code', JSON.stringify({ tool_name: 'future_tool', tool_input: input }));
+    expect(JSON.parse(fields[3]).input).toEqual(input);
+  });
+
+  it('rejects a control character in a framing field', () => {
+    expect(() => framed('input', 'claude_code', JSON.stringify({ tool_name: 'Bash\0spoof', input: {} }))).toThrow();
+  });
+
+  it.each([
+    ['not JSON', 'not_json'],
+    ['{"unrecognized":true}', 'outage'],
+    ['{} {}', 'not_json'],
+  ])('distinguishes response failure: %s', (input, status) => {
+    expect(framed('response', 'claude_code', input)[0]).toBe(status);
+  });
+
+  it('never emits a raw server outage reason', () => {
+    expect(framed('response', 'claude_code', JSON.stringify({ status: 'outage', code: 'session_unavailable',
+      reason: 'PRIVATE_RESPONSE\0injection' }))).toEqual(['outage', 'session_unavailable', 'false', '', '']);
+  });
+});

@@ -68,6 +68,18 @@ describe('ConfigHandler', () => {
     jest.resetAllMocks();
   });
 
+  it.each([
+    { action: 'reset' as const, section: 'console' },
+    { action: 'reset' as const },
+    { action: 'import' as const, data: 'config.yml' },
+  ])('surfaces denied $action requests without reporting success', async options => {
+    const denied = { success: false, message: 'Requires admin role' };
+    mockConfigManager.resetConfig.mockResolvedValue(denied);
+    mockConfigManager.importConfig.mockResolvedValue(denied);
+    const response = await configHandler.handleConfigOperation(options);
+    expect(response.content[0].text).toContain('❌ Requires admin role');
+  });
+
   describe('handleWizard', () => {
     it('should display current config before wizard steps', async () => {
       // Arrange
@@ -324,7 +336,10 @@ describe('ConfigHandler', () => {
 
   describe('handleIndicatorSet (immediate + persistent config)', () => {
     beforeEach(() => {
-      mockConfigManager.updateSetting = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
+      // Real ConfigManager.updateSetting returns Promise<ConfigUpdateResult>;
+      // the handler now checks .success to surface validation rejections.
+      mockConfigManager.updateSetting = jest.fn<() => Promise<{ success: boolean; message: string }>>()
+        .mockResolvedValue({ success: true, message: 'Setting updated' });
     });
 
     it('should update indicator style with both persistence and runtime effect', async () => {

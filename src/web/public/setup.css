@@ -28,7 +28,7 @@
   border-radius: 999px;
   background: color-mix(in srgb, #22c55e 12%, var(--surface-1));
   border: 1px solid color-mix(in srgb, #22c55e 30%, var(--line));
-  color: #16a34a;
+  color: var(--success-ink);
   font-family: var(--font-mono);
   font-size: 0.82rem;
   font-weight: 600;
@@ -43,7 +43,7 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #22c55e;
+  background: var(--success-ink);
   animation: setup-pulse 2s ease-in-out infinite;
 }
 
@@ -83,7 +83,7 @@
   flex-direction: column;
   gap: 0.15rem;
   padding: 0.7rem 1rem;
-  border: 2px solid var(--line);
+  border: 2px solid var(--control-line);
   border-radius: var(--radius-md);
   background: var(--surface-2);
   cursor: pointer;
@@ -140,7 +140,7 @@
 .setup-channel-select {
   appearance: auto;
   padding: 0.35rem 0.6rem;
-  border: 2px solid var(--line);
+  border: 2px solid var(--control-line);
   border-radius: var(--radius-md);
   background: var(--surface-2);
   font-size: var(--step--1);
@@ -244,7 +244,7 @@
 .setup-platform-tab.is-active {
   background: var(--signal);
   border-color: var(--signal);
-  color: #fff;
+  color: var(--on-signal);
 }
 
 /* ── Panels ────────────────────────────────────────────────────────────── */
@@ -494,7 +494,7 @@
   appearance: none;
   border: 1px solid color-mix(in srgb, #ffffff 18%, transparent);
   border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--ink-950) 80%, #1e293b);
+  background: #152034;
   color: #cbd5e1;
   font-family: var(--font-mono);
   font-size: 0.72rem;
@@ -507,12 +507,12 @@
 }
 
 .setup-copy-btn:hover {
-  background: color-mix(in srgb, var(--signal) 70%, var(--ink-950));
+  background: #1e40af;
   color: #fff;
 }
 
 .setup-copy-btn[data-copied] {
-  background: color-mix(in srgb, #22c55e 50%, var(--ink-950));
+  background: #166534;
   color: #fff;
 }
 
@@ -539,7 +539,7 @@
 
 .setup-btn-primary {
   background: var(--signal);
-  color: #fff;
+  color: var(--on-signal);
   border: none;
 }
 
@@ -579,7 +579,7 @@
 }
 
 .setup-install-status.is-success {
-  color: #16a34a;
+  color: var(--success-ink);
 }
 
 [data-theme="dark"] .setup-install-status.is-success {
@@ -646,7 +646,7 @@
   vertical-align: middle;
   background: color-mix(in srgb, #22c55e 15%, var(--surface-1));
   border: 1px solid color-mix(in srgb, #22c55e 30%, var(--line));
-  color: #16a34a;
+  color: var(--success-ink);
 }
 
 [data-theme="dark"] .setup-badge {
@@ -747,7 +747,7 @@
   letter-spacing: 0.03em;
   text-transform: uppercase;
   background: color-mix(in srgb, #22c55e 18%, var(--surface-1));
-  color: #16a34a;
+  color: var(--success-ink);
   vertical-align: middle;
 }
 
@@ -777,7 +777,7 @@
 }
 
 .setup-installed-notice.is-match strong {
-  color: #16a34a;
+  color: var(--success-ink);
 }
 
 [data-theme="dark"] .setup-installed-notice.is-match strong {
@@ -786,7 +786,7 @@
 
 .setup-tab-badge.is-match {
   background: color-mix(in srgb, #22c55e 25%, var(--surface-1));
-  color: #16a34a;
+  color: var(--success-ink);
 }
 
 [data-theme="dark"] .setup-tab-badge.is-match {
@@ -1021,7 +1021,7 @@
 }
 
 .license-tier-price-label--free {
-  color: #16a34a;
+  color: var(--success-ink);
 }
 
 .license-tier-price-label--paid {
@@ -1074,7 +1074,7 @@
 
 .license-tier-badge--default {
   background: color-mix(in srgb, var(--signal) 15%, transparent);
-  color: var(--signal);
+  color: color-mix(in srgb, var(--signal) 75%, var(--ink-900));
 }
 
 .license-tier-price {
@@ -1212,7 +1212,7 @@
 }
 
 .license-form-status.is-success {
-  color: #16a34a;
+  color: var(--success-ink);
 }
 
 /* ── Saved confirmation ──────────────────────────────────────────────── */
@@ -1225,7 +1225,7 @@
   background: color-mix(in srgb, #16a34a 10%, var(--paper));
   border: 1px solid color-mix(in srgb, #16a34a 30%, var(--line));
   border-radius: var(--radius-sm);
-  color: #16a34a;
+  color: var(--success-ink);
   font-weight: 600;
   font-size: 0.9rem;
   margin-top: 0.75rem;

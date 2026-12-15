@@ -12,10 +12,13 @@
 
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 import { SkillElementValidator } from '../../../../src/services/validation/SkillElementValidator.js';
-import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
-import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
-import { MetadataService } from '../../../../src/services/MetadataService.js';
+import type { ValidationService } from '../../../../src/services/validation/ValidationService.js';
+import type { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
+import type { MetadataService } from '../../../../src/services/MetadataService.js';
 import { ElementType } from '../../../../src/portfolio/types.js';
+
+const MUST_BE_STRING_FRAGMENT = 'must be a string';
+const MISSING_REQUIRED_FRAGMENT = "missing required";
 
 jest.mock('../../../../src/services/validation/ValidationService.js');
 jest.mock('../../../../src/services/validation/TriggerValidationService.js');
@@ -80,7 +83,40 @@ describe('SkillElementValidator', () => {
     });
   });
 
+  it.each(['create', 'edit'])('refuses invisible characters in type fields before normalization on %s', async operation => {
+    const data = {
+      name: 'Normalized skill', description: 'A useful skill', content: 'Safe reference material',
+      complexity: 'beg\u200Binner'
+    };
+    const result = operation === 'create'
+      ? await validator.validateCreate(data)
+      : await validator.validateEdit({}, data);
+    expect(result.isValid).toBe(false);
+    expect(result.issues).toEqual([expect.objectContaining({path: 'complexity'})]);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('returns only raw text issues when create fails fast on Unicode', async () => {
+    const result = await validator.validateCreate({
+      name: 'Unsafe skill', description: 'A useful skill',
+      complexity: 'beg\u202Einner', proficiency_level: -1
+    });
+    expect(result.isValid).toBe(false);
+    expect(result.errors).toEqual(['Unicode: Direction override characters detected']);
+    expect(result.issues).toEqual([{path: 'complexity', message: 'Unicode: Direction override characters detected', reason: 'security_content_rejected'}]);
+    expect(result.warnings).toEqual([]);
+  });
+
   describe('validateCreate', () => {
+    it('passes the skill context to content validation', async () => {
+      await validator.validateCreate(validSkillData);
+
+      expect(mockValidationService.validateContent).toHaveBeenCalledWith(
+        validSkillData.content,
+        expect.objectContaining({ contentContext: 'skill' }),
+      );
+    });
+
     describe('Complexity Validation', () => {
       const validComplexities = ['beginner', 'intermediate', 'advanced', 'expert'];
 
@@ -118,37 +154,15 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('must be a string'))).toBe(true);
+        expect(result.errors.some(e => e.includes(MUST_BE_STRING_FRAGMENT))).toBe(true);
       });
     });
 
     describe('Proficiency Level Validation', () => {
-      it('should accept proficiency level 0', async () => {
+      it.each([0, 50, 100])('should accept proficiency level %i', async (proficiencyLevel) => {
         const data = {
           ...validSkillData,
-          proficiency_level: 0,
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.isValid).toBe(true);
-      });
-
-      it('should accept proficiency level 50', async () => {
-        const data = {
-          ...validSkillData,
-          proficiency_level: 50,
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.isValid).toBe(true);
-      });
-
-      it('should accept proficiency level 100', async () => {
-        const data = {
-          ...validSkillData,
-          proficiency_level: 100,
+          proficiency_level: proficiencyLevel,
         };
 
         const result = await validator.validateCreate(data);
@@ -292,7 +306,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required") && e.includes("'name'"))).toBe(true);
+        expect(result.errors.some(e => e.includes(MISSING_REQUIRED_FRAGMENT) && e.includes("'name'"))).toBe(true);
       });
 
       it('should reject parameter missing type', async () => {
@@ -309,7 +323,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required") && e.includes("'type'"))).toBe(true);
+        expect(result.errors.some(e => e.includes(MISSING_REQUIRED_FRAGMENT) && e.includes("'type'"))).toBe(true);
       });
 
       it('should reject parameter with invalid type', async () => {
@@ -403,7 +417,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required") && e.includes("'title'"))).toBe(true);
+        expect(result.errors.some(e => e.includes(MISSING_REQUIRED_FRAGMENT) && e.includes("'title'"))).toBe(true);
       });
 
       it('should reject example missing description', async () => {
@@ -419,7 +433,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required") && e.includes("'description'"))).toBe(true);
+        expect(result.errors.some(e => e.includes(MISSING_REQUIRED_FRAGMENT) && e.includes("'description'"))).toBe(true);
       });
 
       it('should not warn when examples array is empty (handled by Skill.validate())', async () => {
@@ -467,7 +481,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('not valid semver'))).toBe(true);
+        expect(result.errors.some(e => e.includes('not a supported element version'))).toBe(true);
       });
 
       it('should reject non-string version', async () => {
@@ -479,7 +493,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('must be a string'))).toBe(true);
+        expect(result.errors.some(e => e.includes(MUST_BE_STRING_FRAGMENT))).toBe(true);
       });
     });
 
@@ -591,7 +605,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateMetadata(metadata);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('must be a string'))).toBe(true);
+        expect(result.errors.some(e => e.includes(MUST_BE_STRING_FRAGMENT))).toBe(true);
       });
     });
 
@@ -677,7 +691,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateMetadata(metadata);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('languages[1]') && e.includes('must be a string'))).toBe(true);
+        expect(result.errors.some(e => e.includes('languages[1]') && e.includes(MUST_BE_STRING_FRAGMENT))).toBe(true);
       });
     });
 
@@ -756,7 +770,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateMetadata(metadata);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required") && e.includes("'name'"))).toBe(true);
+        expect(result.errors.some(e => e.includes(MISSING_REQUIRED_FRAGMENT) && e.includes("'name'"))).toBe(true);
       });
 
       it('should reject parameter missing type in metadata', async () => {
@@ -773,7 +787,14 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateMetadata(metadata);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required") && e.includes("'type'"))).toBe(true);
+        expect(result.errors.some(e => e.includes(MISSING_REQUIRED_FRAGMENT) && e.includes("'type'"))).toBe(true);
+      });
+
+      it('accepts collection array declarations on create, edit and metadata validation', async () => {
+        const parameters = [{name: 'focus_areas', type: 'array', description: 'Specific areas to focus on', default: ['security', 'performance']}];
+        expect((await validator.validateCreate({...validMetadata, content: 'Safe skill instructions.', parameters})).isValid).toBe(true);
+        expect((await validator.validateEdit({metadata: validMetadata}, {parameters})).isValid).toBe(true);
+        expect((await validator.validateMetadata({...validMetadata, parameters})).isValid).toBe(true);
       });
 
       it('should reject parameter with invalid type in metadata', async () => {
@@ -782,7 +803,7 @@ describe('SkillElementValidator', () => {
           parameters: [
             {
               name: 'param1',
-              type: 'array',
+              type: 'unsupported',
               description: 'Invalid type',
             },
           ],
@@ -843,7 +864,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateMetadata(metadata);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required") && e.includes("'title'"))).toBe(true);
+        expect(result.errors.some(e => e.includes(MISSING_REQUIRED_FRAGMENT) && e.includes("'title'"))).toBe(true);
       });
 
       it('should reject example missing description in metadata', async () => {
@@ -859,7 +880,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateMetadata(metadata);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes("missing required") && e.includes("'description'"))).toBe(true);
+        expect(result.errors.some(e => e.includes(MISSING_REQUIRED_FRAGMENT) && e.includes("'description'"))).toBe(true);
       });
 
       it('should not warn about empty examples array in metadata (handled by Skill.validate())', async () => {
@@ -907,7 +928,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateMetadata(metadata);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('not valid semver'))).toBe(true);
+        expect(result.errors.some(e => e.includes('not a supported element version'))).toBe(true);
       });
 
       it('should reject non-string version in metadata', async () => {
@@ -919,7 +940,7 @@ describe('SkillElementValidator', () => {
         const result = await validator.validateMetadata(metadata);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('must be a string'))).toBe(true);
+        expect(result.errors.some(e => e.includes(MUST_BE_STRING_FRAGMENT))).toBe(true);
       });
     });
 

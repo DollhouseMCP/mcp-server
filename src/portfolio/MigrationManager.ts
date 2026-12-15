@@ -1,8 +1,11 @@
+import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 /**
  * Migration Manager - Handles migration from legacy structure to portfolio structure
  */
 
-import * as path from 'path';
+import * as path from 'node:path';
+import type { ElementManagerLookup } from '../elements/ElementManagerLookup.js';
+import { visitSequentially } from '../utils/visitSequentially.js';
 import { PortfolioManager } from './PortfolioManager.js';
 import { ElementType } from './types.js';
 import { logger } from '../utils/logger.js';
@@ -12,39 +15,42 @@ import { FileLockManager } from '../security/fileLockManager.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { FileOperationsService } from '../services/FileOperationsService.js';
 import { SECURITY_LIMITS } from '../security/constants.js';
+import { SecureYamlParser } from '../security/secureYamlParser.js';
+import yaml from 'js-yaml';
 
 export interface MigrationResult {
   success: boolean;
   migratedCount: number;
   errors: string[];
+  warnings?: string[];
   backedUp: boolean;
   backupPath?: string;
 }
 
 export class MigrationManager {
-  private portfolioManager: PortfolioManager;
-  private fileLockManager: FileLockManager;
-  private fileOperations: FileOperationsService;
+  private readonly portfolioManager: PortfolioManager;
+  private readonly fileLockManager: FileLockManager;
+  private readonly fileOperations: FileOperationsService;
+  private readonly managerLookup: ElementManagerLookup;
 
   constructor(
     portfolioManager: PortfolioManager,
     fileLockManager: FileLockManager,
-    fileOperationsService: FileOperationsService
+    fileOperationsService: FileOperationsService,
+    managerLookup: ElementManagerLookup,
   ) {
     this.portfolioManager = portfolioManager;
     this.fileLockManager = fileLockManager;
     this.fileOperations = fileOperationsService;
+    this.managerLookup = managerLookup;
   }
   
   /**
    * Check if migration is needed
    */
   public async needsMigration(): Promise<boolean> {
-    const hasLegacy = await this.portfolioManager.hasLegacyPersonas();
-    const portfolioExists = await this.portfolioManager.exists();
-    
-    // Need migration if we have legacy personas but no portfolio yet
-    return hasLegacy && !portfolioExists;
+    if (await this.portfolioManager.exists()) return false;
+    return this.portfolioManager.hasLegacyPersonas();
   }
   
   /**
@@ -104,9 +110,14 @@ export class MigrationManager {
       logger.info(`[MigrationManager] Found ${personaFiles.length} personas to migrate`);
       
       // Migrate each persona
-      for (const file of personaFiles) {
+      await visitSequentially(personaFiles.values(), async file => {
         try {
-          await this.migratePersona(file);
+          try { await this.migratePersona(file); }
+          catch (error) {
+            if (!(error instanceof DefinitionCommittedReadbackError)) throw error;
+            result.warnings ??= [];
+            result.warnings.push(`Warning: ${file}: ${error.message}`);
+          }
           result.migratedCount++;
           
           // SECURITY FIX: DMCP-SEC-006 - Log each successful migration for audit trail
@@ -136,7 +147,7 @@ export class MigrationManager {
             }
           });
         }
-      }
+      });
       
       // If all migrations successful, optionally clean up legacy directory
       if (result.success && result.migratedCount > 0) {
@@ -272,16 +283,16 @@ export class MigrationManager {
     }
     
     const validatedContent = validationResult.sanitizedContent || normalizedContent;
-    
-    // SECURITY FIX: Replace direct write with atomic operation
-    // FIXED: Race condition vulnerability in file writes during migration
-    // Original issue: Line 147 used non-atomic fs.writeFile operation
-    // Security impact: Race conditions could cause data corruption or partial writes
-    // Fix: Replaced with FileOperationsService.writeFile for guaranteed atomicity
-    await this.fileOperations.writeFile(newPath, validatedContent, {
-      source: 'MigrationManager.migratePersona'
-    });
-    
+
+    let readbackFailure: DefinitionCommittedReadbackError | undefined;
+    try {
+      await this.managerLookup.managerFor(ElementType.PERSONA).writeDefinitionContent(this.preparePersonaDefinition(validatedContent, normalizedFilename),
+        { kind: 'create', path: normalizedFilename });
+    } catch (error) {
+      if (!(error instanceof DefinitionCommittedReadbackError)) throw error;
+      readbackFailure = error;
+    }
+
     // SECURITY FIX: DMCP-SEC-006 - Log file operations for security audit trail
     SecurityMonitor.logSecurityEvent({
       type: 'FILE_COPIED',
@@ -300,8 +311,18 @@ export class MigrationManager {
     });
     
     logger.debug(`[MigrationManager] Migrated: ${filename}`);
+    if (readbackFailure) throw readbackFailure;
   }
   
+  private preparePersonaDefinition(content: string, filename: string): string {
+    const parsed = SecureYamlParser.safeMatter(content);
+    if (typeof parsed.data.name === 'string' && parsed.data.name.trim()) return content;
+    // Legacy body-only personas took their identity from their filename.
+    const metadata = { ...parsed.data, name: path.basename(filename, path.extname(filename)),
+      description: parsed.data.description ?? 'Migrated legacy persona' };
+    return `---\n${yaml.dump(metadata, { schema: yaml.JSON_SCHEMA })}---\n${parsed.content}`;
+  }
+
   /**
    * Create backup of legacy personas
    */
@@ -317,7 +338,7 @@ export class MigrationManager {
     const files = await this.fileOperations.listDirectory(legacyDir);
     let copiedCount = 0;
 
-    for (const file of files) {
+    await visitSequentially(files.values(), async file => {
       const srcPath = path.join(legacyDir, file);
       const destPath = path.join(backupDir, file);
 
@@ -328,7 +349,7 @@ export class MigrationManager {
         });
         copiedCount++;
       }
-    }
+    });
     
     // SECURITY FIX: DMCP-SEC-006 - Log backup operation details for audit trail
     SecurityMonitor.logSecurityEvent({

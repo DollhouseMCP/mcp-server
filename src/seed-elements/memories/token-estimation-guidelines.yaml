@@ -106,9 +106,9 @@ tokens: 350
 content: |
   # Team Contacts
 
-  - PM: Jane (@jane)
-  - Tech Lead: Bob (@bob)
-  - DevOps: Alice (@alice)
+  - PM: project-manager@example.com
+  - Tech Lead: tech-lead@example.com
+  - DevOps: devops@example.com
 
   ## Escalation
   1. Team Lead → Director → VP
@@ -293,7 +293,7 @@ Use TypeScript strict mode (type all parameters and returns).
 
 **After**:
 ```
-API Docs: https://docs.company.com/api
+API Docs: https://docs.example.com/api
 
 Quick Reference:
 - GET /users - List users

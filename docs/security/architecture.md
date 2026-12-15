@@ -147,6 +147,14 @@ Approval records are stored in `GatekeeperSession` with:
 - Throttled expiry sweeps every 10 seconds
 - Two approval scopes: `single` (consumed after one use) and `tool_session` (all uses of that tool for the session)
 
+#### Local one-time policy overrides
+
+An authenticated stdio session with an enrolled authenticator can request one retry of an eligible local portfolio read. When a single active persona, skill, or ensemble explicitly denies the read, the refusal includes a request ID. Call `request_policy_override` on the CREATE endpoint with that ID. The desktop dialog shows the full action and collects the code. An approved request permits one exact retry within 60 seconds.
+
+The initial routes are `list_elements` with optional pagination or name filtering, `search_elements` with a query and optional pagination, and `query_elements` with the default query. Each requires an explicit element type for override eligibility. Scope restrictions, other applicable denies and confirmations, and blocked or unavailable agent state remain enforced. Permission-hook overrides are tracked separately in [#3344](https://github.com/DollhouseMCP/mcp-server/issues/3344).
+
+The grant binds to the session, actor, portfolio target, exact parameters, and effective policy. The server writes an audit event before spending the grant and rechecks the binding before dispatch. A failed operation still spends the grant.
+
 ### 1.8 Gatekeeper Configuration
 
 `GatekeeperConfig` (in `GatekeeperConfig.ts`) provides tunable settings:
@@ -177,17 +185,30 @@ The `DangerZoneEnforcer` provides programmatic blocking for the highest-risk saf
 
 ### 2.1 How It Works
 
-1. The Autonomy Evaluator detects a `DANGER_ZONE` safety tier.
-2. A verification challenge is created with a display code and UUID challenge ID.
-3. `DangerZoneEnforcer.block()` adds the agent to the blocked list with the challenge ID.
-4. The display code is shown via OS-native dialog (AppleScript on macOS, zenity on Linux, PowerShell on Windows) and is **never** included in the LLM-facing response.
-5. The human reads the code from the dialog and tells the LLM.
-6. The LLM calls `verify_challenge` with the challenge ID and code.
-7. On successful verification, `DangerZoneEnforcer.unblock()` removes the block.
+1. The Autonomy Evaluator detects a `DANGER_ZONE` safety tier and assigns a challenge ID.
+2. `DangerZoneEnforcer.block()` adds the agent to the blocked list with the challenge ID.
+3. In a local stdio session, the agent calls `verify_challenge` with the ID. The desktop dialog asks the user to approve the release and collects their current authenticator or backup code if they enrolled.
+4. The server rechecks the session and the reviewed block before removing it.
+
+The legacy HTTP flow uses a display code delivered to a native dialog through the child's stdin. The bridge submits that code with the challenge ID to `verify_challenge`.
 
 ### 2.2 Persistence
 
-Blocks are persisted to `~/.dollhouse/security/blocked-agents.json` using fire-and-forget writes. Blocks survive server restarts. The in-memory Map is the hot path; disk is the durable backing store. Disk failure does not prevent enforcement.
+**Blocked-agent persistence**
+
+Block state uses the selected storage backend: file snapshots in file mode, and user-scoped `danger_zone_blocks` rows in database mode. The enforcer reconciles current state before decisions and denies execution while storage is unavailable. Administrative releases report completion only after persistence confirms them.
+
+In file mode, a rejected snapshot keeps enforcement unavailable until a validated revision loads. The server retains the rejected bytes it could read in an owner-only `blocked-agents.json.<uuid>.backup` file and logs the rejection reason. An atomic replacement lets running servers pick up the repair without a restart. Successful external recovery records the SHA-256 digests of the rejected and replacement bytes when available.
+
+Cooperating file-mode writers serialize updates with `blocked-agents.json.lock`. During recovery, they merge queued blocks into the current snapshot. For the same agent, the newer timestamp wins, with event ID breaking ties. Replaying a block that is already present leaves the file untouched. A writer on the same host and in the same PID namespace can reclaim a lock once the operating system confirms its owner has exited. Reclamation records a HIGH security event. The ten-minute acquisition deadline bounds waits when ownership cannot be resolved. An uncertain or live owner stays in place.
+
+Before database-mode startup accepts sessions, legacy block snapshots are imported through the database store's newer-wins writes. Per-user files belong to their existing user UUID. The historical `~/.dollhouse/security/blocked-agents.json` and any distinct flat-layout security file are attributed to the bootstrapped user only when that account is the sole non-internal user. A shared file that cannot be attributed to a single user is kept as `blocked-agents.json.unattributed-<uuid>` (mode 0600) for operator review and a HIGH security event is raised. For a per-user layout, move the retained file to `<portfolio>/users/<uuid>/security/blocked-agents.json` for the intended user and restart; startup imports it under that user with the normal receipt. For a flat layout, keep the file for operator review and use the administrator reset.
+
+Successful imports retain the source as `blocked-agents.json.imported-<uuid>` with mode 0600. A PostgreSQL advisory lock serializes each source import across processes. Each import commits a source-path and SHA-256 receipt in the per-user evidence table alongside the block rows. A restart before retention uses that receipt to finish the rename without repeating the writes. Invalid or unreadable attributable snapshots stop startup and remain in place for operator review. Each source that writes a new import receipt logs its count and agent names with one MEDIUM security event; retention-only retries do not repeat that event. File-mode startup continues to read its configured snapshots in place.
+
+**If database-mode start-up stops on a blocked-agent file:** the error names the source path or setup step, a reason, and a recovery action. Invalid block state means malformed JSON, an unsupported version or shape, an invalid or duplicate agent name, or a file exceeding the size limit. Fix or replace the file, or move it out of the security directory for review, then restart. A non-regular or multiply linked file must be replaced with a regular, singly linked file; a changed file requires checking for concurrent writers. For read, inspection, chmod, or rename failures, use the reported errno to correct file permissions or the reported file condition. When an unattributed file cannot be set aside for review, preserve it, check permissions on the security directory, and restart; no import was attempted. When the message says the import itself was recorded, preserve the file and restart after correction to retry only retention; database writes are not repeated. Database or user-list failures require checking database availability and migration permissions; users-directory failures require checking directory access; setup or discovery failures require checking database-mode configuration and required services. Each failure records one error log and one HIGH security event, “Legacy block state import failed”, with safe reason and code fields.
+
+For operator steps before the console starts, see [Legacy blocked-agent state import prevents startup](../guides/production-hosting-runbook.md#legacy-blocked-agent-state-import-prevents-startup).
 
 ### 2.3 Security Properties
 
@@ -555,7 +576,7 @@ Persistence can be disabled via `DOLLHOUSE_ACTIVATION_PERSISTENCE=false` for eph
 | Brute force token validation | 7 | Rate-limited validation operations | `src/security/tokenManager.ts` |
 | ReDoS (regex denial of service) | 4 | `SafeRegex` with timeouts, input length limits, pattern caching | `src/security/dosProtection.ts` |
 | Unauthorized agent execution | 1 | `execute_agent` is `CONFIRM_SINGLE_USE` + `canBeElevated: false` | `src/handlers/mcp-aql/policies/OperationPolicies.ts` |
-| Compromised LLM ignoring safety warnings | 2 | `DangerZoneEnforcer` programmatic blocking, file-backed persistence | `src/security/DangerZoneEnforcer.ts` |
+| Compromised LLM ignoring safety warnings | 2 | `DangerZoneEnforcer` programmatic blocking, backend-selected persistence | `src/security/DangerZoneEnforcer.ts` |
 | Verification code theft by LLM | 3 | Display code shown via OS dialog only, never in LLM-facing response | `src/elements/agents/autonomyEvaluator.ts` |
 | Element policy escalation | 1 | `canBeElevated: false` on destructive ops, deny > confirm > allow hierarchy | `src/handlers/mcp-aql/policies/ElementPolicies.ts` |
 | Cascading confirmation loops | 1 | Infrastructure operations skip element policy layer (Issue #758) | `src/handlers/mcp-aql/policies/ElementPolicies.ts` |

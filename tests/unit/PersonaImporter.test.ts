@@ -1,3 +1,4 @@
+import { jest } from '@jest/globals';
 import { PersonaImporter } from '../../src/persona/export-import/PersonaImporter.js';
 import { ExportedPersona } from '../../src/persona/export-import/PersonaExporter.js';
 import * as fs from 'fs/promises';
@@ -45,6 +46,17 @@ describe('PersonaImporter Basic Tests', () => {
     exportedBy: "test-user"
   };
   
+  it.each(['markdown', 'json', 'base64'])('validates each %s import once', async format => {
+    const json = JSON.stringify(mockExportedPersona);
+    const markdown = '---\nname: Test Import Persona\ndescription: Test description for import\n---\nYou are a helpful test assistant.';
+    const source = format === 'markdown' ? markdown : format === 'json' ? json : Buffer.from(json).toString('base64');
+    const validate = jest.fn(async () => {});
+    const result = await importer.importPersona(source, new Map(), false, validate);
+    expect(result.success).toBe(true);
+    expect(validate).toHaveBeenCalledTimes(1);
+    if (format === 'markdown') expect(validate).toHaveBeenCalledWith(markdown);
+  });
+
   describe('JSON Import', () => {
     it('should successfully import from JSON string', async () => {
       const jsonString = JSON.stringify(mockExportedPersona);

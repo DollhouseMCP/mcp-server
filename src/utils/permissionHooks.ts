@@ -19,6 +19,7 @@ export {
   getClaudeHookSettingsPath,
   getCodexConfigPath,
   getPermissionHookDiagnosticsPath,
+  getPermissionHookRunDir,
   getCodexHookSettingsPath,
   getCursorHookSettingsPath,
   getGeminiHookSettingsPath,

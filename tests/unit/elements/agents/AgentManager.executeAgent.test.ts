@@ -28,8 +28,35 @@ import { ValidationRegistry } from '../../../../src/services/validation/Validati
 import { TriggerValidationService } from '../../../../src/services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../../../src/services/validation/ValidationService.js';
 import { SerializationService } from '../../../../src/services/SerializationService.js';
+import { ElementEventDispatcher } from '../../../../src/events/ElementEventDispatcher.js';
 import type { ExecuteAgentResult } from '../../../../src/elements/agents/types.js';
 import { AGENT_LIMITS } from '../../../../src/elements/agents/constants.js';
+import { createTestStorageFactory } from '../../../helpers/createTestStorageFactory.js';
+import { acceptsDirectDefinition, selectNamedCandidate } from '../../../../src/elements/base/ElementNameEvidence.js';
+import { normalizeElementStorageIdentity } from '../../../../src/utils/filesystem.js';
+
+type ListingManager = { list: () => Promise<Array<{ metadata: { name: string } }>> } & Record<string, unknown>;
+/**
+ * The mock managers below only list; a real manager answers findByName through the shared
+ * resolver: the shared name rule over its definitions, then the filename fallback, which reads
+ * the file the name derives and accepts it only by the shared acceptance rule. Each mock gets
+ * exactly that, with every listed definition saved under the filename its name derives.
+ */
+function namedLookup(resolver: (managerName: string) => ListingManager | null | undefined) {
+  const filenameOf = (name: string) => `${normalizeElementStorageIdentity(name)}.md`;
+  return (managerName: string) => {
+    const manager = resolver(managerName);
+    if (!manager) return null;
+    return { ...manager, findByName: async (name: string) => {
+      const listed = await manager.list();
+      const selected = selectNamedCandidate(name, listed.map((item, index) => ({ reference: String(index), name: item.metadata.name, item })));
+      if (selected) return selected.item;
+      const reference = filenameOf(name);
+      return listed.find(item => filenameOf(item.metadata.name) === reference &&
+        acceptsDirectDefinition(name, reference, item.metadata.name, filenameOf));
+    } };
+  };
+}
 
 const metadataService: MetadataService = createTestMetadataService();
 
@@ -64,24 +91,25 @@ describe('AgentManager.executeAgent', () => {
     };
 
     container = new DollhouseContainer();
-    container.register<PortfolioManager>('PortfolioManager', () => mockPortfolioManager as any);
+    container.replace<PortfolioManager>('PortfolioManager', () => mockPortfolioManager as any);
 
     // Fix FileLockManager.withLock — use jest.spyOn so the callback actually executes
     const fileLockManager = new FileLockManager();
     jest.spyOn(fileLockManager, 'withLock').mockImplementation(
       async <T>(_key: string, fn: () => Promise<T>) => fn()
     );
-    container.register<FileLockManager>('FileLockManager', () => fileLockManager);
+    container.replace<FileLockManager>('FileLockManager', () => fileLockManager);
 
     // Mock FileOperationsService with fileStore-backed read/write/exists
-    const mockFileOperations = {
+    const readFileImpl = jest.fn().mockImplementation(async (filePath: string) => {
+      const stored = fileStore.get(filePath);
+      if (stored !== undefined) return stored;
+      return '';
+    });
+    const mockFileOperations: any = {
       createDirectory: jest.fn().mockResolvedValue(undefined),
       exists: jest.fn().mockImplementation(async (filePath: string) => fileStore.has(filePath)),
-      readFile: jest.fn().mockImplementation(async (filePath: string) => {
-        const stored = fileStore.get(filePath);
-        if (stored !== undefined) return stored;
-        return '';
-      }),
+      readFile: readFileImpl,
       writeFile: jest.fn().mockImplementation(async (filePath: string, content: string) => {
         fileStore.set(filePath, content);
       }),
@@ -91,30 +119,27 @@ describe('AgentManager.executeAgent', () => {
       validatePath: jest.fn().mockReturnValue(true),
       createFileExclusive: jest.fn().mockResolvedValue(true)
     };
-    container.register<FileOperationsService>('FileOperationsService', () => mockFileOperations as any);
+    // BaseElementManager.load uses readElementFile. Wire dynamically so tests
+    // that reassign readFile later propagate to the element-read path.
+    mockFileOperations.readElementFile = jest.fn((...args: unknown[]) => mockFileOperations.readFile(...args));
+    // The storage layer shares this service: definition reads go through it under the scan policy.
+    mockFileOperations.auditElementRead = jest.fn();
+    mockFileOperations.stat = mockFileOperations.stat ?? jest.fn().mockResolvedValue({ isDirectory: () => true, isFile: () => false, mtimeMs: 0, size: 0 });
+    mockFileOperations.listDirectoryWithTypes = mockFileOperations.listDirectoryWithTypes ?? jest.fn().mockResolvedValue([]);
+    container.replace<FileOperationsService>('FileOperationsService', () => mockFileOperations as any);
 
     // Register DI services
-    container.register('SerializationService', () => new SerializationService());
-    container.register('MetadataService', () => metadataService);
-    container.register('ValidationRegistry', () => new ValidationRegistry(
+    container.replace('SerializationService', () => new SerializationService());
+    container.replace('MetadataService', () => metadataService);
+    container.replace('ValidationRegistry', () => new ValidationRegistry(
       new ValidationService(),
       new TriggerValidationService(),
       metadataService
     ));
 
     // Create AgentManager instance
-    const agentManagerInstance = new AgentManager(
-      container.resolve('PortfolioManager'),
-      container.resolve('FileLockManager'),
-      portfolioPath,
-      container.resolve('FileOperationsService'),
-      container.resolve('ValidationRegistry'),
-      container.resolve('SerializationService'),
-      container.resolve('MetadataService')
-    );
-
-    // Set up element manager resolver for activating elements (using static method)
-    AgentManager.setElementManagerResolver((managerName: string) => {
+    // Issue #1948: Element manager resolver passed via constructor deps instead of static setter
+    const elementManagerResolver = (managerName: string) => {
       if (managerName === 'PersonaManager') {
         return {
           list: async () => {
@@ -188,9 +213,22 @@ describe('AgentManager.executeAgent', () => {
         } as any;
       }
       return null;
+    };
+
+    const agentManagerInstance = new AgentManager({
+      portfolioManager: container.resolve('PortfolioManager'),
+      fileLockManager: container.resolve('FileLockManager'),
+      baseDir: portfolioPath,
+      fileOperationsService: container.resolve('FileOperationsService'),
+      validationRegistry: container.resolve('ValidationRegistry'),
+      serializationService: container.resolve('SerializationService'),
+      metadataService: container.resolve('MetadataService'),
+      eventDispatcher: new ElementEventDispatcher(),
+    storageLayerFactory: createTestStorageFactory(container.resolve('FileOperationsService')),
+      elementManagerResolver: namedLookup(elementManagerResolver) as never,
     });
 
-    container.register('AgentManager', () => agentManagerInstance);
+    container.replace('AgentManager', () => agentManagerInstance);
 
     agentManager = container.resolve<AgentManager>('AgentManager');
     fileOperationsService = container.resolve<FileOperationsService>('FileOperationsService') as jest.Mocked<FileOperationsService>;
@@ -556,8 +594,7 @@ Project context memory.`;
       // The shipped defaults reference elements by slug (e.g. 'security-analyst')
       // while the element files carry display names (name: "Security Analyst").
       // Before #2432, this lookup failed for every such element.
-      AgentManager.resetResolvers();
-      AgentManager.setElementManagerResolver((managerName: string) => {
+      agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {
             list: async () => [
@@ -579,7 +616,7 @@ Project context memory.`;
           } as any;
         }
         return null;
-      });
+      }));
 
       fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
         if (filePath.includes('slug-ref-agent.md')) {
@@ -626,8 +663,7 @@ activates:
     });
 
     it('should still resolve exact display-name references unchanged', async () => {
-      AgentManager.resetResolvers();
-      AgentManager.setElementManagerResolver((managerName: string) => {
+      agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {
             list: async () => [
@@ -639,7 +675,7 @@ activates:
           } as any;
         }
         return null;
-      });
+      }));
 
       fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
         if (filePath.includes('display-ref-agent.md')) {
@@ -679,8 +715,7 @@ activates:
       // 'Code Review' slugifies to 'code-review' and is listed FIRST; an element
       // literally named 'code-review' follows. The exact match must win regardless
       // of list order (Codex review on PR #2433).
-      AgentManager.resetResolvers();
-      AgentManager.setElementManagerResolver((managerName: string) => {
+      agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {
             list: async () => [
@@ -696,7 +731,7 @@ activates:
           } as any;
         }
         return null;
-      });
+      }));
 
       fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
         if (filePath.includes('precedence-agent.md')) {
@@ -737,8 +772,7 @@ activates:
       // camelCase), so activates: references use 'bug-report'. Plain slugify
       // would produce 'bugreport' and miss — the lookup must use the managers'
       // canonical normalization (Codex review on PR #2433, round 2).
-      AgentManager.resetResolvers();
-      AgentManager.setElementManagerResolver((managerName: string) => {
+      agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {
             list: async () => [
@@ -750,12 +784,12 @@ activates:
           } as any;
         }
         return null;
-      });
+      }));
 
       fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
         if (filePath.includes('camelcase-agent.md')) {
           return `---
-name: "CamelCase Agent"
+name: "Camelcase Agent"
 type: "agent"
 version: "2.0.0"
 
@@ -791,8 +825,7 @@ activates:
       // yields '' and the || 'unnamed' fallback applies). The lookup must use the
       // identical slug derivation on both sides so the canonical reference
       // 'unnamed' resolves the element (Codex review on PR #2433, round 3).
-      AgentManager.resetResolvers();
-      AgentManager.setElementManagerResolver((managerName: string) => {
+      agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {
             list: async () => [
@@ -804,7 +837,7 @@ activates:
           } as any;
         }
         return null;
-      });
+      }));
 
       fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
         if (filePath.includes('unnamed-ref-agent.md')) {
@@ -843,8 +876,7 @@ activates:
     it('should not resolve unrelated references against separator-only-named elements', async () => {
       // The unnamed fallback must only answer to the canonical 'unnamed' slug —
       // a real reference like 'security-analyst' still warns when absent.
-      AgentManager.resetResolvers();
-      AgentManager.setElementManagerResolver((managerName: string) => {
+      agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {
             list: async () => [
@@ -856,7 +888,7 @@ activates:
           } as any;
         }
         return null;
-      });
+      }));
 
       fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
         if (filePath.includes('missing-ref-agent.md')) {
@@ -897,8 +929,7 @@ activates:
       // the lookup. An empty reference must stay unresolved — not ride the
       // 'unnamed' fallback onto a separator-only-named element (Codex review on
       // PR #2433, round 4).
-      AgentManager.resetResolvers();
-      AgentManager.setElementManagerResolver((managerName: string) => {
+      agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {
             list: async () => [
@@ -910,7 +941,7 @@ activates:
           } as any;
         }
         return null;
-      });
+      }));
 
       fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
         if (filePath.includes('empty-ref-agent.md')) {
@@ -1009,14 +1040,10 @@ Minimal agent with no activates.`;
    *
    * Set up agent with maxConcurrentGoals limit and verify:
    * - Agent loads with state containing multiple goals
-   * - Execution succeeds (constraints not yet implemented in walking skeleton)
-   *
-   * NOTE: Constraint evaluation is not yet implemented in the walking skeleton.
-   * The evaluateConstraints method exists but is not called by executeAgent yet.
-   * This test verifies that agents with state can be executed.
+   * - Execution is rejected before another goal or activation is persisted
    */
   describe('Test 6: Constraint Blocking (Hard Limit)', () => {
-    it('should execute agent with existing goals (constraints not yet blocking)', async () => {
+    it('rejects execution at the concurrency limit without persisting another goal', async () => {
       // First, create an agent instance with existing goals
       const agent = new Agent({
         name: 'task-manager',
@@ -1078,21 +1105,170 @@ sessionCount: 1
         throw new Error(`Unexpected file read: ${filePath}`);
       });
 
-      // Execute with another task
-      const result: ExecuteAgentResult = await agentManager.executeAgent(
-        'task-manager',
-        { task: 'New task' }
-      );
+      fileOperationsService.writeFile.mockClear();
 
-      // Verify execution succeeded
-      expect(result).toBeDefined();
-      expect(result.agentName).toBe('task-manager');
-      expect(result.goal).toBe('Add task: New task');
+      await expect(agentManager.executeAgent('task-manager', { task: 'New task' }))
+        .rejects.toMatchObject({ code: 'VALIDATION_MAX_GOALS_EXCEEDED' });
 
-      // Constraints are not yet implemented in the walking skeleton
-      // When implemented, this test should verify:
-      // - result.constraints.canProceed is false
-      // - result.constraints.blockers mentions maxConcurrentGoals
+      expect(fileOperationsService.writeFile).not.toHaveBeenCalled();
+      const persisted = await agentManager.getAgentState({ agentName: 'task-manager' });
+      expect(persisted.state.goals).toHaveLength(5);
+    });
+
+    it('resumes the existing goal at the concurrency limit without creating another', async () => {
+      const agent = new Agent({
+        name: 'resume-agent',
+        description: 'Resume an existing execution',
+        maxConcurrentGoals: 1,
+      }, metadataService);
+      const activeGoal = agent.addGoal({ description: 'Existing execution' });
+      activeGoal.status = 'in_progress';
+      const decision = agent.recordDecision({
+        goalId: activeGoal.id,
+        decision: 'pause',
+        reasoning: 'Waiting for input',
+        confidence: 1,
+      });
+
+      fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
+        if (filePath.includes('resume-agent.md')) {
+          return `---
+name: "Resume Agent"
+type: "agent"
+version: "2.0.0"
+maxConcurrentGoals: 1
+goal:
+  template: "Resume task: {task}"
+  parameters:
+    - name: task
+      type: string
+      required: true
+---
+# Resume Agent`;
+        }
+        if (filePath.includes('resume-agent.state.yaml')) {
+          return `---
+goals:
+  - id: "${activeGoal.id}"
+    description: "${activeGoal.description}"
+    priority: "${activeGoal.priority}"
+    status: "in_progress"
+    importance: 5
+    urgency: 5
+    createdAt: "${activeGoal.createdAt.toISOString()}"
+    updatedAt: "${activeGoal.updatedAt.toISOString()}"
+decisions:
+  - id: "${decision.id}"
+    goalId: "${activeGoal.id}"
+    decision: "pause"
+    reasoning: "Waiting for input"
+    confidence: 1
+    timestamp: "${decision.timestamp.toISOString()}"
+context: {}
+lastActive: "${agent.getState().lastActive.toISOString()}"
+sessionCount: 1
+stateVersion: 1
+---`;
+        }
+        throw new Error(`Unexpected file read: ${filePath}`);
+      });
+      fileOperationsService.writeFile.mockClear();
+
+      const result = await agentManager.continueAgentExecution({
+        agentName: 'resume-agent',
+        goalId: activeGoal.id,
+        parameters: { task: 'the existing work' },
+      });
+
+      expect(result.goalId).toBe(activeGoal.id);
+      expect(result.previousState.goals).toHaveLength(1);
+      expect(fileOperationsService.writeFile).not.toHaveBeenCalled();
+    });
+
+    it('rejects a resumed goal whose prerequisite failed', async () => {
+      const agent = new Agent({
+        name: 'blocked-resume-agent',
+        description: 'Resume only after prerequisites complete',
+        maxConcurrentGoals: 1,
+      }, metadataService);
+      const prerequisite = agent.addGoal({ description: 'Required preparation' });
+      prerequisite.status = 'failed';
+      const activeGoal = agent.addGoal({
+        description: 'Dependent execution',
+        dependencies: [prerequisite.id],
+      });
+      activeGoal.status = 'in_progress';
+      const decision = agent.recordDecision({
+        goalId: activeGoal.id,
+        decision: 'pause',
+        reasoning: 'Waiting for prerequisite recovery',
+        confidence: 1,
+      });
+
+      fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
+        if (filePath.includes('blocked-resume-agent.md')) {
+          return `---
+name: "Blocked Resume Agent"
+type: "agent"
+version: "2.0.0"
+maxConcurrentGoals: 1
+goal:
+  template: "Resume task: {task}"
+  parameters:
+    - name: task
+      type: string
+      required: true
+---
+# Blocked Resume Agent`;
+        }
+        if (filePath.includes('blocked-resume-agent.state.yaml')) {
+          return `---
+goals:
+  - id: "${prerequisite.id}"
+    description: "${prerequisite.description}"
+    priority: "${prerequisite.priority}"
+    status: "failed"
+    importance: 5
+    urgency: 5
+    createdAt: "${prerequisite.createdAt.toISOString()}"
+    updatedAt: "${prerequisite.updatedAt.toISOString()}"
+  - id: "${activeGoal.id}"
+    description: "${activeGoal.description}"
+    priority: "${activeGoal.priority}"
+    status: "in_progress"
+    importance: 5
+    urgency: 5
+    dependencies:
+      - "${prerequisite.id}"
+    createdAt: "${activeGoal.createdAt.toISOString()}"
+    updatedAt: "${activeGoal.updatedAt.toISOString()}"
+decisions:
+  - id: "${decision.id}"
+    goalId: "${activeGoal.id}"
+    decision: "pause"
+    reasoning: "Waiting for prerequisite recovery"
+    confidence: 1
+    timestamp: "${decision.timestamp.toISOString()}"
+context: {}
+lastActive: "${agent.getState().lastActive.toISOString()}"
+sessionCount: 1
+stateVersion: 1
+---`;
+        }
+        throw new Error(`Unexpected file read: ${filePath}`);
+      });
+      fileOperationsService.writeFile.mockClear();
+
+      await expect(agentManager.continueAgentExecution({
+        agentName: 'blocked-resume-agent',
+        goalId: activeGoal.id,
+        parameters: { task: 'the blocked work' },
+      })).rejects.toMatchObject({
+        code: 'VALIDATION_INVALID_GOAL_STATUS',
+        message: expect.stringContaining('1 incomplete dependencies'),
+      });
+
+      expect(fileOperationsService.writeFile).not.toHaveBeenCalled();
     });
 
     it('should execute agent with state under limit', async () => {
@@ -1166,11 +1342,7 @@ sessionCount: 1
       expect(result).toBeDefined();
       expect(result.agentName).toBe('task-manager-under-limit');
       expect(result.goal).toBe('Add task: New task');
-
-      // Constraints are not yet implemented in the walking skeleton
-      // When implemented, this test should verify:
-      // - result.constraints.canProceed is true
-      // - result.constraints.blockers is empty
+      expect(result.constraints).toEqual({ canProceed: true, blockers: [], warnings: [] });
     });
   });
 
@@ -1180,6 +1352,24 @@ sessionCount: 1
    * Verify proper error handling for missing agents
    */
   describe('Error Handling', () => {
+    it('restores in-memory state when goal persistence fails', async () => {
+      const agent = new Agent({ name: 'rollback-agent' }, metadataService);
+      agent.addGoal({ description: 'Existing unsaved goal' });
+      agent.getState().context.payload = 'x'.repeat(101 * 1024);
+      const before = agent.serializeToJSON();
+      jest.spyOn(agentManager, 'save').mockRejectedValueOnce(new Error('state too large'));
+
+      await expect((agentManager as any).persistExecutionGoal(
+        agent,
+        'rollback-agent',
+        'Rejected execution goal',
+        {},
+      )).rejects.toThrow('state too large');
+
+      expect(agent.serializeToJSON()).toBe(before);
+      expect(agent.needsStatePersistence()).toBe(true);
+    });
+
     it('should throw error for non-existent agent', async () => {
       fileOperationsService.readFile.mockRejectedValue({ code: 'ENOENT' });
 
@@ -1527,9 +1717,8 @@ activates:
     });
 
     it('should still activate other elements when one fails (partial failure)', async () => {
-      // Set up element manager resolver that succeeds for code-reviewer but fails for nonexistent
-      AgentManager.resetResolvers();
-      AgentManager.setElementManagerResolver((managerName: string) => {
+      // Issue #1948: Use instance method to reconfigure resolver for this test
+      agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {
             list: async () => [
@@ -1541,7 +1730,7 @@ activates:
           } as any;
         }
         return null;
-      });
+      }));
 
       fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
         const stored = fileStore.get(filePath);

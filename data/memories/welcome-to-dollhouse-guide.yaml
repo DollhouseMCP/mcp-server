@@ -382,7 +382,7 @@ extensions:
   searchable: true
   storageBackend: memory
 metadata:
-  author: mick
+  author: DollhouseMCP
   autoLoad: true
   created: 2026-04-22
   description: >-

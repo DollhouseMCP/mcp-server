@@ -1,70 +1,85 @@
+import type { ElementSaveOptions } from '../../storage/IStorageLayer.js';
+import type { CollectionReport } from '../base/CollectionReport.js';
 /**
  * TemplateManager - Refactored to extend BaseElementManager, keeping
  * template-specific validation, import/export logic, and analytics helpers.
  */
 
-import * as path from 'path';
+import * as path from 'node:path';
 
 import { ElementType } from '../../portfolio/types.js';
 import { toSingularLabel } from '../../utils/elementTypeNormalization.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
+import { ELEMENT_FILE_EXTENSIONS, canonicalElementName, defaultElementName } from '../../storage/ElementNameKeys.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
-import { FileLockManager } from '../../security/fileLockManager.js';
 import { logger } from '../../utils/logger.js';
-import { BaseElementManager } from '../base/BaseElementManager.js';
+import { BaseElementManager, ElementManagerDeps, type MemberActivationFence } from '../base/BaseElementManager.js';
 import { Template, TemplateMetadata } from './Template.js';
-import { PortfolioManager } from '../../portfolio/PortfolioManager.js';
-import { ValidationRegistry } from '../../services/validation/ValidationRegistry.js';
 import { TriggerValidationService } from '../../services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../services/validation/ValidationService.js';
 import { SerializationService } from '../../services/SerializationService.js';
 import { MetadataService } from '../../services/MetadataService.js';
-import { FileOperationsService } from '../../services/FileOperationsService.js';
-import { FileWatchService } from '../../services/FileWatchService.js';
 import { sanitizeGatekeeperPolicy } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 
-export class TemplateManager extends BaseElementManager<Template> {
-  private triggerValidationService: TriggerValidationService;
-  private validationService: ValidationService;
-  private serializationService: SerializationService;
+type TemplateFormat = 'json' | 'yaml' | 'markdown';
 
-  constructor(
-    portfolioManager: PortfolioManager,
-    fileLockManager: FileLockManager,
-    fileOperationsService: FileOperationsService,
-    validationRegistry: ValidationRegistry,
-    serializationService: SerializationService,
-    private metadataService: MetadataService,
-    fileWatchService?: FileWatchService,
-    memoryBudget?: import('../../cache/CacheMemoryBudget.js').CacheMemoryBudget,
-    backupService?: import('../../services/BackupService.js').BackupService
-  ) {
-    super(ElementType.TEMPLATE, portfolioManager, fileLockManager, { fileWatchService, memoryBudget, backupService }, fileOperationsService, validationRegistry);
-    this.triggerValidationService = validationRegistry.getTriggerValidationService();
-    this.validationService = validationRegistry.getValidationService();
-    this.serializationService = serializationService;
+export class TemplateManager extends BaseElementManager<Template> {
+  private readonly triggerValidationService: TriggerValidationService;
+  private readonly validationService: ValidationService;
+  private readonly serializationService: SerializationService;
+  private readonly metadataService: MetadataService;
+
+  // Preparation has no session activation state to publish.
+  override async activateForEnsemble(template: Template, fence: MemberActivationFence) {
+    await this.activateResolved(template, fence);
+    return {success: true, message: 'Template prepared'};
+  }
+
+  constructor(deps: ElementManagerDeps) {
+    super(
+      ElementType.TEMPLATE,
+      deps.portfolioManager,
+      deps.fileLockManager,
+      {
+        eventDispatcher: deps.eventDispatcher,
+        fileWatchService: deps.fileWatchService,
+        memoryBudget: deps.memoryBudget,
+        backupService: deps.backupService,
+        backupServiceProvider: deps.backupServiceProvider,
+        storageLayerFactory: deps.storageLayerFactory,
+        getCurrentUserId: deps.getCurrentUserId,
+        publicElementDiscovery: deps.publicElementDiscovery,
+      },
+      deps.fileOperationsService,
+      deps.validationRegistry,
+    );
+    this.metadataService = deps.metadataService;
+    this.triggerValidationService = deps.validationRegistry.getTriggerValidationService();
+    this.validationService = deps.validationRegistry.getValidationService();
+    this.serializationService = deps.serializationService;
   }
 
   protected override getElementLabel(): string {
     return 'template';
   }
 
-  override async load(filePath: string): Promise<Template> {
-    const template = await super.load(filePath);
+  /** Every template definition read, by reference or through a name lookup, is audited. */
+  protected override async loadStoredReference(reference: string): Promise<Template> {
+    const template = await super.loadStoredReference(reference);
 
     SecurityMonitor.logSecurityEvent({
       type: 'TEMPLATE_LOADED',
       severity: 'LOW',
       source: 'TemplateManager.load',
-      details: `Template loaded: ${template.metadata.name} from ${path.basename(filePath)}`
+      details: `Template loaded: ${template.metadata.name} from ${path.basename(reference)}`
     });
 
     return template;
   }
 
-  override async save(template: Template, filePath: string): Promise<void> {
+  override async save(template: Template, filePath: string, options?: ElementSaveOptions): Promise<void> {
     // Auto-derive variables from content (#1896): ensures every {{placeholder}}
     // has a matching schema entry so render() never silently returns unfilled text.
     // Existing entries are never overwritten — user-set descriptions, types, and
@@ -76,8 +91,19 @@ export class TemplateManager extends BaseElementManager<Template> {
       );
     }
 
-    await super.save(template, filePath);
+    await super.save(template, filePath, options);
 
+    this.reportSavedTemplate(template, filePath);
+  }
+
+  protected override async saveDefinitionSource(template: Template, filePath: string, content: string,
+    options?: ElementSaveOptions): Promise<string> {
+    const locator = await super.saveDefinitionSource(template, filePath, content, options);
+    this.reportSavedTemplate(template, filePath);
+    return locator;
+  }
+
+  private reportSavedTemplate(template: Template, filePath: string): void {
     SecurityMonitor.logSecurityEvent({
       type: 'TEMPLATE_SAVED',
       severity: 'LOW',
@@ -88,17 +114,17 @@ export class TemplateManager extends BaseElementManager<Template> {
     logger.info(`Template saved: ${template.metadata.name}`);
   }
 
-  override async delete(filePath: string): Promise<void> {
-    await super.delete(filePath);
-
+  protected override afterDelete(filePath: string, displayName?: string): Promise<void> {
+    const label = displayName ? `${displayName} (${filePath})` : path.basename(filePath);
     SecurityMonitor.logSecurityEvent({
       type: 'TEMPLATE_DELETED',
       severity: 'MEDIUM',
-      source: 'TemplateManager.delete',
-      details: `Template deleted: ${path.basename(filePath)}`
+      source: 'TemplateManager.afterDelete',
+      details: `Template deleted: ${label}`
     });
 
-    logger.info(`Template deleted: ${path.basename(filePath)}`);
+    logger.info(`Template deleted: ${label}`);
+    return Promise.resolve();
   }
 
   async create(data: {
@@ -109,7 +135,7 @@ export class TemplateManager extends BaseElementManager<Template> {
     metadata?: Partial<TemplateMetadata>;
   }): Promise<Template> {
     // Use specialized validator for input validation
-    const validationResult = await this.validator.validateCreate({
+    const validationResult = await this.validateAuthoredCreate(data, {
       name: data.name,
       description: data.description,
       content: data.content
@@ -136,29 +162,25 @@ export class TemplateManager extends BaseElementManager<Template> {
     const filename = this.getElementFilename(sanitizedName);
 
     // FIX: Issue #20 - Check for duplicate before creating
-    const existingTemplates = await this.list();
-    const duplicate = existingTemplates.find(t =>
-      t.metadata.name.toLowerCase() === sanitizedName.toLowerCase()
-    );
+    await this.assertNameAvailable(sanitizedName);
 
-    if (duplicate) {
-      throw new Error(`A template named "${sanitizedName}" already exists`);
-    }
-
+    const metadata = { ...data.metadata };
+    delete metadata.unique_id;
     const template = new Template(
       {
-        ...data.metadata,
+        ...metadata,
         name: sanitizedName,
         description: data.description || ''
       },
       data.content || '',
       this.metadataService
     );
-    // Set instructions (rendering directives) if provided
-    if (data.instructions) {
-      template.instructions = data.instructions;
-    }
+    template.instructions = typeof data.instructions === 'string' && data.instructions
+      ? data.instructions
+      : this.definitionMetadataFields(data.metadata ?? {}).instructions ?? '';
+    delete template.metadata.instructions;
 
+    await this.validatePreparedRequest(template, filename, 'metadata.');
     await this.save(template, filename);
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.
@@ -173,9 +195,14 @@ export class TemplateManager extends BaseElementManager<Template> {
     return template;
   }
 
-  async importElement(data: string, format: 'json' | 'yaml' | 'markdown' = 'markdown'): Promise<Template> {
+  importElement(data: string, format: TemplateFormat = 'markdown'): Promise<Template> {
+    return Promise.resolve().then(() => this.importElementSync(data, format));
+  }
+
+  private importElementSync(data: string, format: TemplateFormat): Template {
     try {
       let metadata: Partial<TemplateMetadata>;
+      let definition: Record<string, any> = {};
       let content = '';
 
       switch (format) {
@@ -183,7 +210,8 @@ export class TemplateManager extends BaseElementManager<Template> {
           const jsonData = this.serializationService.parseJson(data, {
             source: 'TemplateManager.importElement'
           });
-          metadata = await this.sanitizeMetadata(jsonData.metadata || {});
+          definition = jsonData;
+          metadata = this.sanitizeMetadata(jsonData.metadata || {});
           content = jsonData.content || '';
           break;
         }
@@ -195,7 +223,8 @@ export class TemplateManager extends BaseElementManager<Template> {
             source: 'TemplateManager.importElement'
           });
 
-          metadata = await this.sanitizeMetadata(parsed.data.metadata || parsed.data);
+          definition = parsed.data;
+          metadata = this.sanitizeMetadata(parsed.data.metadata || parsed.data);
           content = parsed.content || '';
           break;
         }
@@ -206,7 +235,8 @@ export class TemplateManager extends BaseElementManager<Template> {
             validateContent: true,
             source: 'TemplateManager.importElement'
           });
-          metadata = await this.sanitizeMetadata(mdParsed.data);
+          definition = mdParsed.data;
+          metadata = this.sanitizeMetadata(mdParsed.data);
           content = mdParsed.content;
           break;
         }
@@ -215,7 +245,13 @@ export class TemplateManager extends BaseElementManager<Template> {
           throw new Error(`Unsupported import format: ${format}`);
       }
 
-      const template = new Template(metadata, content, this.metadataService);
+      const sourceMetadata = definition.metadata ?? definition;
+      const authored = this.definitionMetadataFields({ ...sourceMetadata,
+        instructions: definition.instructions ?? sourceMetadata.instructions });
+      const template = new Template({ ...metadata, ...authored }, content, this.metadataService);
+      template.instructions = authored.instructions ?? '';
+      delete template.metadata.instructions;
+      template.importDefinitionExtensions(definition.extensions ?? sourceMetadata.extensions);
       const validation = template.validate();
       if (!validation.valid) {
         throw new Error(`Invalid template: ${validation.errors?.map(e => e.message).join(', ')}`);
@@ -228,15 +264,20 @@ export class TemplateManager extends BaseElementManager<Template> {
     }
   }
 
-  async exportElement(template: Template, format: 'json' | 'yaml' | 'markdown' = 'markdown'): Promise<string> {
+  exportElement(template: Template, format: TemplateFormat = 'markdown'): Promise<string> {
+    return Promise.resolve().then(() => this.exportElementSync(template, format));
+  }
+
+  private exportElementSync(template: Template, format: TemplateFormat): string {
     try {
       switch (format) {
         case 'json':
-          return (template as any).serializeToJSON ? (template as any).serializeToJSON() : template.serialize();
+          return JSON.stringify(template.definitionExportData(JSON.parse(template.serializeToJSON())), null, 2);
 
         case 'yaml': {
           const yamlData = {
-            metadata: template.metadata,
+            metadata: template.definitionExportData().metadata,
+            ...(template.instructions ? { instructions: template.instructions } : {}),
             content: template.content,
             id: template.id,
             version: template.version
@@ -251,13 +292,16 @@ export class TemplateManager extends BaseElementManager<Template> {
         }
 
         case 'markdown': {
+          const { extensions: _extensions, ...metadata } = template.definitionExportData().metadata as TemplateMetadata & {extensions?: unknown};
           return this.serializationService.createFrontmatter(
-            template.metadata,
+            { ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+              ...(template.instructions ? { instructions: template.instructions } : {}),
+              ...template.persistedExtensionFields() },
             template.content,
             {
               method: 'manual',
               schema: 'json',  // Fix #914: standardize on JSON schema across all managers
-              cleanMetadata: true,
+              cleanMetadata: false,
               cleaningStrategy: 'remove-both'  // Fix #913: standardize across all managers
             }
           );
@@ -272,19 +316,19 @@ export class TemplateManager extends BaseElementManager<Template> {
     }
   }
 
-  async findByCategory(category: string): Promise<Template[]> {
+  async findByCategory(category: string): Promise<CollectionReport<Template>> {
     const sanitizedCategory = sanitizeInput(category, 50);
-    const templates = await this.list();
-    return templates.filter(t => t.metadata.category === sanitizedCategory);
+    const report = await this.listReport();
+    return { ...report, items: report.items.filter(t => t.metadata.category === sanitizedCategory) };
   }
 
-  async findByTag(tag: string): Promise<Template[]> {
+  async findByTag(tag: string): Promise<CollectionReport<Template>> {
     const sanitizedTag = sanitizeInput(tag, 50);
-    const templates = await this.list();
-    return templates.filter(t => t.metadata.tags?.includes(sanitizedTag));
+    const report = await this.listReport();
+    return { ...report, items: report.items.filter(t => t.metadata.tags?.includes(sanitizedTag)) };
   }
 
-  async getMostUsed(limit: number = 10): Promise<Template[]> {
+  async getMostUsed(limit: number = 10): Promise<CollectionReport<Template>> {
     const MIN_LIMIT = 1;
     const MAX_LIMIT = 100;
     const validatedLimit = Math.max(MIN_LIMIT, Math.min(MAX_LIMIT, Math.floor(limit)));
@@ -293,18 +337,29 @@ export class TemplateManager extends BaseElementManager<Template> {
       logger.warn(`getMostUsed: limit ${limit} adjusted to ${validatedLimit} (valid range: ${MIN_LIMIT}-${MAX_LIMIT})`);
     }
 
-    const templates = await this.list();
-    return templates
-      .sort((a, b) => (b.metadata.usage_count || 0) - (a.metadata.usage_count || 0))
-      .slice(0, validatedLimit);
+    const report = await this.listReport();
+    const templates = report.items;
+    templates.sort((a, b) => (b.metadata.usage_count || 0) - (a.metadata.usage_count || 0));
+    return { ...report, items: templates.slice(0, validatedLimit) };
   }
 
   override getFileExtension(): string {
-    return '.md';
+    return ELEMENT_FILE_EXTENSIONS.templates;
   }
 
-  protected override async parseMetadata(data: any): Promise<TemplateMetadata> {
-    const sanitized = await this.sanitizeMetadata(data);
+  protected override parseMetadata(data: any): Promise<TemplateMetadata> {
+    return Promise.resolve().then(() => this.parseMetadataSync(data));
+  }
+
+  private definitionMetadataFields(data: {created?: unknown; instructions?: unknown}): Pick<Partial<TemplateMetadata>, 'instructions' | 'created'> {
+    return {
+      ...(typeof data.created === 'string' ? {created: data.created} : {}),
+      ...(typeof data.instructions === 'string' && data.instructions ? {instructions: data.instructions} : {}),
+    };
+  }
+
+  private parseMetadataSync(data: any): TemplateMetadata {
+    const sanitized = { ...this.sanitizeMetadata(data), ...this.definitionMetadataFields(data) };
     // Use Template constructor to ensure required fields are populated
     const tempTemplate = new Template(sanitized, '', this.metadataService);
     return tempTemplate.metadata;
@@ -312,12 +367,12 @@ export class TemplateManager extends BaseElementManager<Template> {
 
   protected override createElement(metadata: TemplateMetadata, bodyContent: string): Template {
     // Fix #912: Prefer explicit format_version marker, fall back to instructions-presence check
-    const metadataInstructions = metadata.instructions;
+    const metadataInstructions = this.definitionMetadataFields(metadata).instructions;
     delete (metadata as any).format_version;  // Strip marker from runtime metadata
     const template = new Template(metadata, bodyContent, this.metadataService);
     if (metadataInstructions) {
       template.instructions = metadataInstructions;
-      delete metadata.instructions;
+      delete template.metadata.instructions;
     }
     return template;
   }
@@ -327,30 +382,22 @@ export class TemplateManager extends BaseElementManager<Template> {
     const description = (template.metadata.description ?? '').trim();
     const lines: string[] = [];
     if (name) {
-      lines.push(`# ${name}`);
-      lines.push('');
+      lines.push(`# ${name}`, '');
     }
     if (description) {
-      lines.push(description);
-      lines.push('');
+      lines.push(description, '');
     }
     // Section format: <template> for Handlebars content, <style>/<script> for raw passthrough.
     // Auto-detection (issue #705): section mode activates when body has a <template> root element.
-    lines.push('<template>');
-    lines.push('<!-- HTML content with {{variable}} substitution -->');
-    lines.push('</template>');
-    lines.push('');
-    lines.push('<style>');
-    lines.push('/* CSS styles (}} is safe here — not Handlebars processed) */');
-    lines.push('</style>');
-    lines.push('');
-    lines.push('<script>');
-    lines.push('// JavaScript (}} is safe here — not Handlebars processed)');
-    lines.push('</script>');
+    lines.push('<template>', '<!-- HTML content with {{variable}} substitution -->', '</template>', '', '<style>', '/* CSS styles (}} is safe here — not Handlebars processed) */', '</style>', '', '<script>', '// JavaScript (}} is safe here — not Handlebars processed)', '</script>');
     return lines.join('\n');
   }
 
-  protected override async serializeElement(template: Template): Promise<string> {
+  protected override serializeElement(template: Template): Promise<string> {
+    return Promise.resolve().then(() => this.serializeElementSync(template));
+  }
+
+  private serializeElementSync(template: Template): string {
     // v2.0 format: add instructions to YAML frontmatter if present
     const metadata: Record<string, any> = { ...template.metadata };
     // Issue #755: Serialize type as singular and persist unique_id
@@ -361,13 +408,13 @@ export class TemplateManager extends BaseElementManager<Template> {
     if (template.instructions) {
       metadata.instructions = template.instructions;
     }
-    return this.serializationService.createFrontmatter(
-      metadata,
+    return this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+        ...template.persistedExtensionFields() },
       template.content || this.buildDefaultBody(template),
       {
         method: 'manual',
         schema: 'json',  // Fix #914: standardize on JSON schema across all managers
-        cleanMetadata: true,
+        cleanMetadata: false,
         cleaningStrategy: 'remove-both',  // Fix #913: standardize across all managers
         sortKeys: true,
         lineWidth: 80,
@@ -376,24 +423,30 @@ export class TemplateManager extends BaseElementManager<Template> {
     );
   }
 
-  private async sanitizeMetadata(data: any): Promise<Partial<TemplateMetadata>> {
-    const metadata: Partial<TemplateMetadata> = {};
+  private sanitizeCategory(category: string | undefined): string | undefined {
+    if (!category) return undefined;
+    const result = this.validationService.validateCategory(category);
+    return result.isValid && result.sanitizedValue ? result.sanitizedValue : undefined;
+  }
+
+  private sanitizeMetadataText(value: unknown, maxLength: number): string {
+    const normalized = UnicodeValidator.normalize(value).normalizedContent;
+    return sanitizeInput(typeof normalized === 'string' ? normalized : '', maxLength);
+  }
+
+  private sanitizeMetadata(data: any): Partial<TemplateMetadata> {
+    const metadata: Partial<TemplateMetadata> = { unique_id: data.unique_id };
 
     if (data.name) {
-      metadata.name = sanitizeInput(UnicodeValidator.normalize(data.name).normalizedContent, 100);
+      // The one canonical name (idempotent, so the constructor's own canonicalisation is a no-op).
+      metadata.name = canonicalElementName(String(data.name));
     }
 
     if (data.description) {
-      metadata.description = sanitizeInput(UnicodeValidator.normalize(data.description).normalizedContent, 500);
+      metadata.description = this.sanitizeMetadataText(data.description, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH);
     }
 
-    if (data.category) {
-      // SECURITY FIX: Use ValidationService for category validation
-      const categoryResult = this.validationService.validateCategory(data.category);
-      if (categoryResult.isValid && categoryResult.sanitizedValue) {
-        metadata.category = categoryResult.sanitizedValue;
-      }
-    }
+    metadata.category = this.sanitizeCategory(data.category);
 
     if (data.output_format) {
       metadata.output_format = sanitizeInput(data.output_format, 20);
@@ -452,7 +505,7 @@ export class TemplateManager extends BaseElementManager<Template> {
     // Issue #524 — Gatekeeper policy (all element types)
     metadata.gatekeeper = sanitizeGatekeeperPolicy(data.gatekeeper, metadata.name || 'unknown', 'template', metadata as Record<string, unknown>);
 
-    metadata.name = metadata.name ?? 'Untitled Template';
+    metadata.name = metadata.name ?? defaultElementName(ElementType.TEMPLATE);
     metadata.description = metadata.description ?? '';
 
     return metadata;

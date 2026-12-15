@@ -1,0 +1,419 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRealManagerSuite } from '../../../helpers/di-mocks.js';
+import { ManagerBackedPortfolioElementStore } from '../../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
+import { CONSOLE_PORTFOLIO_ELEMENT_TYPES } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
+import { ElementUnreadableError } from '../../../../src/elements/base/ElementReadError.js';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
+
+import {
+  AeadSecretEncryptionService,
+  ConsolePortfolioSyncExecutor,
+  InMemoryPortfolioElementStore,
+  InMemoryUserIntegrationStore,
+  integrationSecretContext,
+  type UserIntegrationRecord,
+} from '../../../../src/web-console/index.js';
+
+const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
+const INTEGRATION_ID = '35e22a52-dc56-4cd0-9d13-b2802524fbd3';
+const NOW = new Date('2026-05-31T12:00:00.000Z');
+
+const secretEncryption = new AeadSecretEncryptionService({
+  keyId: 'integration-test-key',
+  key: Buffer.alloc(32, 7),
+});
+
+const realSuites: { directory: string; managers: { dispose(): Promise<void> }[] }[] = [];
+afterEach(async () => {
+  for (const suite of realSuites.splice(0)) {
+    for (const manager of suite.managers) await manager.dispose();
+    fs.rmSync(suite.directory, { recursive: true, force: true });
+  }
+});
+
+describe('ConsolePortfolioSyncExecutor', () => {
+  it('refuses to push an incomplete local collection before any remote write', async () => {
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    jest.spyOn(portfolioStore, 'listByUser').mockResolvedValue({ items: [], complete: false,
+      failures: [{ reference: 'broken.md', error: new ElementUnreadableError('Definition storage unavailable') }] });
+    const fetchMock = jest.fn<typeof fetch>();
+    const executor = new ConsolePortfolioSyncExecutor({ portfolioStore, secretEncryption,
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]), fetch: fetchMock, now: () => NOW });
+    await expect(executor.execute(syncJob({ direction: 'push', conflictPolicy: 'prefer_local' })))
+      .rejects.toThrow('Definition storage unavailable');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('pushes and pulls %s using ordinary manager details', async type => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-sync-'));
+    const suite = createRealManagerSuite(directory);
+    const managers = { personas: suite.personaManager, skills: suite.skillManager, templates: suite.templateManager,
+      agents: suite.agentManager, memories: suite.memoryManager, ensembles: suite.ensembleManager };
+    realSuites.push({ directory, managers: Object.values(managers) });
+    const portfolioStore = new ManagerBackedPortfolioElementStore({ managers, getCurrentUserId: () => USER_ID });
+    const created = await portfolioStore.create({ userId: USER_ID, type, name: 'sync-example', displayName: null,
+      metadata: { description: 'Sync example', instructions: 'Review carefully', goal: 'Assist carefully', elements: [] },
+      content: 'Reference body', tags: ['sync'], now: NOW });
+    const remote = new Map<string, string>();
+    const fetchMock = jest.fn<typeof fetch>(async (input, init) => {
+      const pathname = new URL(inputUrl(input)).pathname;
+      const key = pathname.split('/contents/')[1];
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(bodyString(init.body)) as { content: string };
+        remote.set(key, body.content);
+        return jsonResponse(200, { content: { path: key } });
+      }
+      if (!key.includes('/')) {
+        return jsonResponse(200, [...remote.keys()].filter(file => file.startsWith(`${key}/`)).map(file => ({
+          type: 'file', name: file.split('/')[1], path: file,
+        })));
+      }
+      const content = remote.get(key);
+      return content ? jsonResponse(200, { content, sha: 'remote-sha' }) : jsonResponse(404, {});
+    });
+    const executor = new ConsolePortfolioSyncExecutor({ portfolioStore, secretEncryption,
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]), fetch: fetchMock, now: () => NOW });
+    await expect(executor.execute(syncJob({ direction: 'push', conflictPolicy: 'prefer_local' })))
+      .resolves.toMatchObject({ status: 'succeeded', resultSummary: { pushed: 1 } });
+    await portfolioStore.delete({ userId: USER_ID, type, canonicalName: created.canonicalName,
+      expectedVersion: 1, expectedContentHash: created.contentHash, now: NOW });
+    for (const [key, value] of remote) remote.set(key, Buffer.from(Buffer.from(value, 'base64').toString('utf8').replace('description: Sync example', "description: ''")).toString('base64'));
+    const requestCheck = jest.spyOn(managers[type], 'validateCreateRequest');
+    await expect(executor.execute(syncJob({ direction: 'pull', conflictPolicy: 'prefer_remote' })))
+      .resolves.toMatchObject({ status: 'succeeded', resultSummary: { pulled: 1 } });
+    expect(requestCheck).not.toHaveBeenCalled();
+    const editCheck = jest.spyOn(managers[type], 'validateEditRequest');
+    for (const [key, value] of remote) remote.set(key, Buffer.from(Buffer.from(value, 'base64').toString('utf8').replace('Reference body', 'Restored reference body')).toString('base64'));
+    await expect(executor.execute(syncJob({ direction: 'pull', conflictPolicy: 'prefer_remote' })))
+      .resolves.toMatchObject({ status: 'succeeded', resultSummary: { updated: 1 } });
+    expect(editCheck).not.toHaveBeenCalled();
+    const restored = await portfolioStore.findByName(USER_ID, type, created.canonicalName);
+    expect(restored?.tags).toEqual(['sync']);
+    expect(restored?.validationStatus).toBe('valid');
+    expect(restored?.content).toContain('Restored reference body');
+  });
+
+  it('does not claim to have reached the repository when a push had nothing to push', async () => {
+    const fetchMock = createFetchMock([]);
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]),
+      portfolioStore: new InMemoryPortfolioElementStore([]),
+      secretEncryption,
+      repositoryName: 'custom-portfolio',
+      fetch: fetchMock,
+      now: () => NOW,
+    });
+
+    // The job succeeds, having asked the repository nothing. That is no evidence the repository exists.
+    await expect(executor.execute(syncJob({ direction: 'push', conflictPolicy: 'prefer_local' })))
+      .resolves.toMatchObject({ status: 'succeeded', resultSummary: { pushed: 0, repository: 'custom-portfolio', repository_reached: false } });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not claim to have reached a repository that answers "not found" to everything', async () => {
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]),
+      portfolioStore: new InMemoryPortfolioElementStore([]),
+      secretEncryption,
+      repositoryName: 'no-such-repository',
+      // What GitHub answers for every path in a repository that does not exist.
+      fetch: jest.fn<typeof fetch>(async () => jsonResponse(404, { message: 'Not Found' })),
+      now: () => NOW,
+    });
+
+    await expect(executor.execute(syncJob({ direction: 'pull', conflictPolicy: 'prefer_remote' })))
+      .resolves.toMatchObject({ status: 'succeeded', resultSummary: { pulled: 0, repository_reached: false } });
+  });
+
+  it('pushes local portfolio elements with decrypted GitHub credentials', async () => {
+    const portfolioStore = new InMemoryPortfolioElementStore([{
+      userId: USER_ID,
+      type: 'personas',
+      name: 'helper',
+      canonicalName: 'helper',
+      displayName: 'Helper',
+      version: 1,
+      updatedAt: NOW,
+      validationStatus: 'valid',
+      tags: ['utility'],
+      metadata: { description: 'Helpful persona' },
+      content: 'You are helpful.',
+    }]);
+    const fetchMock = createFetchMock([
+      route('GET', '/repos/alice/custom-portfolio/contents/personas/helper.md', 404, {}),
+      route('PUT', '/repos/alice/custom-portfolio/contents/personas/helper.md', 200, { content: { path: 'personas/helper.md' } }),
+    ]);
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]),
+      portfolioStore,
+      secretEncryption,
+      repositoryName: 'custom-portfolio',
+      fetch: fetchMock,
+      now: () => NOW,
+    });
+
+    await expect(executor.execute(syncJob({ direction: 'push', conflictPolicy: 'prefer_local' })))
+      .resolves.toEqual({
+        status: 'succeeded',
+        resultSummary: {
+          provider: 'github',
+          direction: 'push',
+          conflict_policy: 'prefer_local',
+          pulled: 0,
+          pushed: 1,
+          updated: 0,
+          skipped: 0,
+          conflicts: 0,
+          // The deployment's repository name, and that the repository answered,
+          // so the setup status can say which repository a sync proved.
+          repository: 'custom-portfolio',
+          repository_reached: true,
+        },
+      });
+
+    const put = fetchMock.mock.calls.find(([input, init]) =>
+      inputUrl(input).endsWith('/repos/alice/custom-portfolio/contents/personas/helper.md') &&
+      init?.method === 'PUT');
+    expect(put?.[1]?.headers).toMatchObject({
+      Authorization: 'Bearer ghu_test_token',
+    });
+    const body = JSON.parse(bodyString(put?.[1]?.body)) as { content: string };
+    expect(Buffer.from(body.content, 'base64').toString('utf8')).toContain('You are helpful.');
+  });
+
+  it('pulls remote portfolio files into the owner portfolio store', async () => {
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    const remoteContent = [
+      '---',
+      'name: Remote Helper',
+      'tags:',
+      '  - remote',
+      '---',
+      '',
+      'Remote body.',
+    ].join('\n');
+    const fetchMock = createFetchMock([
+      route('GET', '/repos/alice/dollhouse-portfolio/contents/personas', 200, [
+        { type: 'file', name: 'remote-helper.md', path: 'personas/remote-helper.md' },
+      ]),
+      route('GET', '/repos/alice/dollhouse-portfolio/contents/personas/remote-helper.md', 200, {
+        content: Buffer.from(remoteContent, 'utf8').toString('base64'),
+        sha: 'remote-sha',
+      }),
+      ...emptyDirectoryRoutes('alice', 'dollhouse-portfolio', ['skills', 'templates', 'agents', 'memories', 'ensembles']),
+    ]);
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]),
+      portfolioStore,
+      secretEncryption,
+      fetch: fetchMock,
+      now: () => NOW,
+    });
+
+    await expect(executor.execute(syncJob({ direction: 'pull', conflictPolicy: 'prefer_remote' })))
+      .resolves.toMatchObject({
+        status: 'succeeded',
+        resultSummary: { pulled: 1, pushed: 0, updated: 0 },
+      });
+    await expect(portfolioStore.findByName(USER_ID, 'personas', 'remote-helper')).resolves.toMatchObject({
+      displayName: 'Remote Helper',
+      content: 'Remote body.',
+      tags: ['remote'],
+    });
+  });
+
+  it('rejects invalid remote GitHub content before writing to the portfolio store', async () => {
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    const maliciousContent = [
+      '---',
+      'name: Bad Remote',
+      'payload: !!python/object/apply:os.system ["touch /tmp/nope"]',
+      '---',
+      '',
+      'Bad body.',
+    ].join('\n');
+    const fetchMock = createFetchMock([
+      route('GET', '/repos/alice/dollhouse-portfolio/contents/personas', 200, [
+        { type: 'file', name: 'bad-remote.md', path: 'personas/bad-remote.md' },
+      ]),
+      route('GET', '/repos/alice/dollhouse-portfolio/contents/personas/bad-remote.md', 200, {
+        content: Buffer.from(maliciousContent, 'utf8').toString('base64'),
+        sha: 'remote-sha',
+      }),
+    ]);
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]),
+      portfolioStore,
+      secretEncryption,
+      fetch: fetchMock,
+      now: () => NOW,
+    });
+
+    await expect(executor.execute(syncJob({ direction: 'pull', conflictPolicy: 'prefer_remote' })))
+      .rejects.toThrow('Malicious YAML content detected');
+    expect((await portfolioStore.listByUser(USER_ID)).items).toHaveLength(0);
+  });
+
+  it('fails closed without a usable connected integration credential', async () => {
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord({
+        accessTokenCiphertext: Buffer.from('not-a-valid-ciphertext'),
+      })]),
+      portfolioStore: new InMemoryPortfolioElementStore(),
+      secretEncryption,
+      fetch: createFetchMock([]),
+      now: () => NOW,
+    });
+
+    await expect(executor.execute(syncJob({ direction: 'pull', conflictPolicy: 'fail' })))
+      .resolves.toMatchObject({
+        status: 'failed',
+        operationalErrorCode: 'portfolio_sync_credential_unavailable',
+      });
+  });
+
+  it('honors fail conflict policy without returning repository content', async () => {
+    const portfolioStore = new InMemoryPortfolioElementStore([{
+      userId: USER_ID,
+      type: 'personas',
+      name: 'helper',
+      canonicalName: 'helper',
+      displayName: 'Helper',
+      version: 1,
+      updatedAt: NOW,
+      validationStatus: 'valid',
+      tags: [],
+      metadata: { name: 'Helper' },
+      content: 'local body',
+    }]);
+    const fetchMock = createFetchMock([
+      route('GET', '/repos/alice/dollhouse-portfolio/contents/personas/helper.md', 200, {
+        content: Buffer.from('remote body', 'utf8').toString('base64'),
+        sha: 'remote-sha',
+      }),
+    ]);
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]),
+      portfolioStore,
+      secretEncryption,
+      fetch: fetchMock,
+      now: () => NOW,
+    });
+
+    await expect(executor.execute(syncJob({ direction: 'push', conflictPolicy: 'fail' })))
+      .resolves.toEqual({
+        status: 'failed',
+        operationalErrorCode: 'portfolio_sync_conflict',
+        resultSummary: {
+          provider: 'github',
+          direction: 'push',
+          conflict_policy: 'fail',
+          pulled: 0,
+          pushed: 0,
+          updated: 0,
+          skipped: 0,
+          conflicts: 1,
+        },
+      });
+  });
+});
+
+function integrationRecord(overrides: Partial<UserIntegrationRecord> = {}): UserIntegrationRecord {
+  return {
+    id: INTEGRATION_ID,
+    userId: USER_ID,
+    provider: 'github',
+    externalAccountLabel: 'alice',
+    externalInstallationId: 'installation-123',
+    authorizedPermissions: {
+      repository_selection: 'selected',
+      permissions: { contents: 'write' },
+    },
+    accessTokenCiphertext: secretEncryption.encrypt(
+      Buffer.from('ghu_test_token', 'utf8'),
+      integrationSecretContext('access_token', USER_ID, 'github'),
+    ),
+    refreshTokenCiphertext: null,
+    credentialKeyVersion: 'integration-test-key',
+    status: 'connected',
+    errorReason: null,
+    cleanupAttemptCount: 0,
+    cleanupNextAttemptAt: null,
+    cleanupLeaseId: null,
+    cleanupLeaseExpiresAt: null,
+    connectedAt: NOW,
+    lastSyncAt: null,
+    revokedAt: null,
+    ...overrides,
+  };
+}
+
+function syncJob(overrides: {
+  readonly direction: 'pull' | 'push' | 'bidirectional';
+  readonly conflictPolicy: 'fail' | 'prefer_local' | 'prefer_remote';
+}) {
+  return {
+    id: '6c490ce1-86b5-4d5a-bec8-4b681a528d38',
+    userId: USER_ID,
+    integrationId: INTEGRATION_ID,
+    direction: overrides.direction,
+    conflictPolicy: overrides.conflictPolicy,
+    status: 'running' as const,
+    claimVersion: 1,
+    claimedByWorkerId: 'worker-a',
+    leaseUntil: new Date('2026-05-31T12:01:00.000Z'),
+    attemptCount: 1,
+    resultSummary: null,
+    operationalErrorCode: null,
+    createdAt: new Date('2026-05-31T11:59:00.000Z'),
+    startedAt: NOW,
+    completedAt: null,
+  };
+}
+
+function createFetchMock(routes: readonly MockRoute[]): jest.MockedFunction<typeof fetch> {
+  return jest.fn<typeof fetch>((input, init) => {
+    const url = new URL(inputUrl(input));
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const match = routes.find(candidate => candidate.method === method && candidate.path === url.pathname);
+    if (!match) {
+      return Promise.resolve(jsonResponse(500, { message: `unexpected ${method} ${url.pathname}` }));
+    }
+    return Promise.resolve(jsonResponse(match.status, match.body));
+  });
+}
+
+interface MockRoute {
+  readonly method: string;
+  readonly path: string;
+  readonly status: number;
+  readonly body: unknown;
+}
+
+function route(method: string, path: string, status: number, body: unknown): MockRoute {
+  return { method, path, status, body };
+}
+
+function emptyDirectoryRoutes(owner: string, repo: string, directories: readonly string[]): readonly MockRoute[] {
+  return directories.map(directory =>
+    route('GET', `/repos/${owner}/${repo}/contents/${directory}`, 404, {}));
+}
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function inputUrl(input: Parameters<typeof fetch>[0]): string {
+  if (typeof input === 'string') return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
+
+function bodyString(body: BodyInit | null | undefined): string {
+  return typeof body === 'string' ? body : '';
+}

@@ -13,15 +13,20 @@
 import { writeFile, access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { AsyncResource } from 'node:async_hooks';
 import { getStaticPolicyData } from '../handlers/mcp-aql/policies/ToolClassification.js';
 import { logger } from '../utils/logger.js';
 import { env } from '../config/env.js';
+import type { PolicyReport } from './policy/PolicyReport.js';
+import type { PolicyElement } from './policy/ActivePolicyCollector.js';
+import { visitSequentially } from '../utils/visitSequentially.js';
+import { clientReadFailureReason } from '../elements/base/ElementReadError.js';
 
 const POLICY_DIR = join(homedir(), '.dollhouse', 'bridge', 'imports', 'policies');
 const POLICY_FILENAME = 'dollhousemcp-crude-policies.json';
 
 export interface PolicyExportDeps {
-  getActiveElementsForPolicy: () => Promise<Array<{ type: string; name: string; metadata: Record<string, unknown> }>>;
+  getActiveElementsForPolicy: () => Promise<PolicyReport<PolicyElement>>;
   getServerVersion: () => string;
 }
 
@@ -33,9 +38,17 @@ interface ElementPolicyEntry {
   deny_patterns: string[];
 }
 
+type PolicyDocument = Record<string, unknown>;
+
+interface PendingPolicyExport {
+  sequence: number;
+  capture: () => Promise<PolicyDocument | undefined>;
+}
+
 export class PolicyExportService {
   private exportInFlight?: Promise<void>;
-  private exportQueued = false;
+  private pendingExport?: PendingPolicyExport;
+  private nextExportSequence = 0;
 
   constructor(
     private readonly deps: PolicyExportDeps,
@@ -55,22 +68,36 @@ export class PolicyExportService {
       return Promise.resolve();
     }
 
-    this.exportQueued = true;
+    // Bind a lazy capture to the caller's AsyncLocalStorage context. Bursts
+    // replace pending captures before they do work, while a newer session can
+    // never run through an older request's context.
+    this.pendingExport = {
+      sequence: ++this.nextExportSequence,
+      capture: AsyncResource.bind(() => this.capturePolicySnapshot()),
+    };
     this.exportInFlight ??= this.runExportLoop();
-
     return this.exportInFlight;
   }
 
   private async runExportLoop(): Promise<void> {
     try {
-      await this.drainExports();
+      await visitSequentially(this.pendingExports(), async exportJob => {
+        const policy = await exportJob.capture();
+
+        // If a newer request arrived while this snapshot was being gathered,
+        // skip the older write. The loop will publish the newest snapshot.
+        const newerRequest = this.pendingExport as PendingPolicyExport | undefined;
+        if (newerRequest && newerRequest.sequence > exportJob.sequence) {
+          return;
+        }
+        if (policy) await this.writePolicy(policy);
+      });
     } finally {
       this.exportInFlight = undefined;
 
-      // A request can arrive after drainExports() settles but before this
-      // continuation runs. Chain that trailing drain into the current promise
-      // so the request that queued it cannot resolve before its write finishes.
-      if (this.exportQueued) {
+      // Close the settlement race: a request queued after the loop observed
+      // empty state is included before the promise returned to callers settles.
+      if (this.pendingExport) {
         const trailing = this.runExportLoop();
         this.exportInFlight = trailing;
         await trailing;
@@ -78,36 +105,32 @@ export class PolicyExportService {
     }
   }
 
-  private async drainExports(): Promise<void> {
-    while (this.exportQueued) {
-      this.exportQueued = false;
-      await this.performExport();
+  private *pendingExports(): Generator<PendingPolicyExport> {
+    while (this.pendingExport) {
+      const job = this.pendingExport;
+      this.pendingExport = undefined;
+      yield job;
     }
   }
 
-  private async performExport(): Promise<void> {
+  private async capturePolicySnapshot(): Promise<PolicyDocument | undefined> {
     try {
-      // Check if bridge imports directory exists — skip if not
-      await access(this.policyDir);
-    } catch {
-      // Bridge not installed or imports dir not created — skip silently
-      return;
-    }
+      try {
+        await access(this.policyDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
+        throw error;
+      }
 
-    try {
       const staticRules = getStaticPolicyData();
       const activeElements = await this.deps.getActiveElementsForPolicy();
-      const version = this.deps.getServerVersion();
+      if (!activeElements.complete) return this.unavailablePolicy(activeElements.failures);
 
-      const elementPolicies = this.buildElementPolicies(activeElements);
+      const elementPolicies = this.buildElementPolicies(activeElements.items);
 
-      const policy = {
-        schema_version: '1.0',
-        server: {
-          name: 'DollhouseMCP-V2-Refactor CRUDE',
-          version,
-        },
-        exported_at: new Date().toISOString(),
+      return {
+        ...this.policyHeader(),
+        status: 'complete',
         static_rules: {
           safe_tools: staticRules.safe_tools,
           safe_bash_patterns: staticRules.safe_bash_patterns,
@@ -119,15 +142,43 @@ export class PolicyExportService {
           safe_mcp_operations: staticRules.safe_mcp_operations,
         },
         element_policies: elementPolicies,
+        complete: activeElements.complete,
+        failures: activeElements.failures,
         risk_scores: staticRules.risk_scores,
       };
+    } catch (err) {
+      logger.warn('[PolicyExportService] Failed to capture policies', { error: clientReadFailureReason(err) });
+      return this.unavailablePolicy([{ type: 'collection', reason: clientReadFailureReason(err) }]);
+    }
+  }
 
+  private policyHeader(): PolicyDocument {
+    return { schema_version: '1.0', server: {
+      name: 'DollhouseMCP-V2-Refactor CRUDE', version: this.deps.getServerVersion(),
+    }, exported_at: new Date().toISOString() };
+  }
+
+  private unavailablePolicy(failures: PolicyReport<PolicyElement>['failures']): PolicyDocument {
+    return { ...this.policyHeader(), schema_version: '2.0', status: 'unavailable', complete: false,
+      failures: failures.map(({ type, reference, reason }) => ({ type, reference, reason })) };
+  }
+
+  private async writePolicy(policy: PolicyDocument): Promise<void> {
+    try {
       const filePath = join(this.policyDir, POLICY_FILENAME);
       await writeFile(filePath, JSON.stringify(policy, null, 2), 'utf-8');
-      logger.info('[PolicyExportService] Policies exported', { filePath, elementCount: elementPolicies.active_element_count });
+      const elementPolicies = policy['element_policies'] as { active_element_count?: number } | undefined;
+      logger.info('[PolicyExportService] Policies exported', {
+        filePath,
+        elementCount: elementPolicies?.active_element_count ?? 0,
+      });
     } catch (err) {
-      // Non-fatal: log and continue
-      logger.warn('[PolicyExportService] Failed to export policies', { error: (err as Error).message });
+      // Non-fatal: policy export must never break element activation.
+      if (policy['status'] === 'unavailable') {
+        logger.error('[PolicyExportService] Failed to publish unavailable policies', { error: clientReadFailureReason(err) });
+      } else {
+        logger.warn('[PolicyExportService] Failed to export policies', { error: clientReadFailureReason(err) });
+      }
     }
   }
 

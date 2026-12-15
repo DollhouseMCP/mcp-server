@@ -1,9 +1,35 @@
-import { mkdtemp, mkdir, rm } from 'fs/promises';
-import os from 'os';
-import path from 'path';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 import { DollhouseContainer } from '../../src/di/Container.js';
 import { PortfolioManager } from '../../src/portfolio/PortfolioManager.js';
+import { InMemoryOperatorConfigStore } from '../../src/storage/operatorConfig/InMemoryOperatorConfigStore.js';
+import { InMemoryUserConfigStore } from '../../src/storage/userConfig/InMemoryUserConfigStore.js';
+import { InMemorySharedCacheStore } from '../../src/storage/sharedCache/InMemorySharedCacheStore.js';
+
+// Phase 4.5 / Phase G: ConfigManager now resolves OperatorConfigStore +
+// UserConfigStore from the container. createIntegrationContainer defaults to
+// service-only setup without preparePortfolio(), so it needs these in-memory
+// stores up front. Production-bootstrap callers and createIsolatedContainer
+// must instead let StorageServiceRegistrar own those registrations.
+function registerStorageStubs(container: DollhouseContainer): void {
+  if (!container.hasRegistration('OperatorConfigStore')) {
+    container.register('OperatorConfigStore', () => new InMemoryOperatorConfigStore());
+  }
+  if (!container.hasRegistration('UserConfigStore')) {
+    container.register('UserConfigStore', () => new InMemoryUserConfigStore());
+  }
+  if (!container.hasRegistration('SharedCacheStore')) {
+    container.register('SharedCacheStore', () => new InMemorySharedCacheStore());
+  }
+}
+
+const PRODUCTION_BOOTSTRAP_REGISTRATIONS = [
+  'OperatorConfigStore',
+  'UserConfigStore',
+  'SharedCacheStore',
+] as const;
 
 export interface IntegrationContainerOptions {
   /**
@@ -21,6 +47,12 @@ export interface IntegrationContainerOptions {
    * Defaults to true.
    */
   initializePortfolio?: boolean;
+  /**
+   * True when the caller will invoke `container.preparePortfolio()`, which
+   * owns the production storage registrations. Prevents test stubs from
+   * pre-registering the same services ahead of that bootstrap.
+   */
+  willRunProductionBootstrap?: boolean;
 }
 
 export interface IntegrationContainer {
@@ -84,7 +116,6 @@ export async function createIsolatedContainer(
       await mkdir(typeDir, { recursive: true });
       for (const file of files) {
         // Create empty placeholder files — tests can write real content
-        const { writeFile } = await import('fs/promises');
         await writeFile(path.join(typeDir, file), '');
       }
     }
@@ -92,9 +123,11 @@ export async function createIsolatedContainer(
 
   const previousPortfolioDir = process.env.DOLLHOUSE_PORTFOLIO_DIR;
   const previousHome = process.env.HOME;
+  const previousHomeDirEnv = process.env.DOLLHOUSE_HOME_DIR;
 
   process.env.DOLLHOUSE_PORTFOLIO_DIR = portfolioDir;
   process.env.HOME = tempRoot;
+  process.env.DOLLHOUSE_HOME_DIR = tempRoot;
 
   const container = new DollhouseContainer();
 
@@ -104,16 +137,22 @@ export async function createIsolatedContainer(
     dispose: async () => {
       await container.dispose();
 
-      if (previousPortfolioDir !== undefined) {
-        process.env.DOLLHOUSE_PORTFOLIO_DIR = previousPortfolioDir;
-      } else {
+      if (previousPortfolioDir === undefined) {
         delete process.env.DOLLHOUSE_PORTFOLIO_DIR;
+      } else {
+        process.env.DOLLHOUSE_PORTFOLIO_DIR = previousPortfolioDir;
       }
 
-      if (previousHome !== undefined) {
-        process.env.HOME = previousHome;
-      } else {
+      if (previousHome === undefined) {
         delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+
+      if (previousHomeDirEnv === undefined) {
+        delete process.env.DOLLHOUSE_HOME_DIR;
+      } else {
+        process.env.DOLLHOUSE_HOME_DIR = previousHomeDirEnv;
       }
 
       await rm(tempRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
@@ -138,13 +177,15 @@ export async function createIntegrationContainer(
   process.env.DOLLHOUSE_PORTFOLIO_DIR = portfolioDir;
 
   const previousHome = process.env.HOME;
-  const derivedHome = options.homeDir
-    ?? (tempRoot ? tempRoot : path.resolve(portfolioDir, '..', '..'));
-  if (derivedHome) {
-    process.env.HOME = derivedHome;
-  }
+  const previousDollhouseHomeDir = process.env.DOLLHOUSE_HOME_DIR;
+  const derivedHome = options.homeDir ?? tempRoot ?? path.resolve(portfolioDir, '..', '..');
+  process.env.HOME = derivedHome;
+  process.env.DOLLHOUSE_HOME_DIR = derivedHome;
 
   const container = new DollhouseContainer();
+  if (!options.willRunProductionBootstrap) {
+    registerStorageStubs(container);
+  }
   const portfolioManager = container.resolve<PortfolioManager>('PortfolioManager');
 
   if (shouldInit) {
@@ -156,21 +197,37 @@ export async function createIntegrationContainer(
     portfolioManager,
     portfolioDir,
     dispose: async () => {
+      const missingBootstrapRegistrations = options.willRunProductionBootstrap
+        ? PRODUCTION_BOOTSTRAP_REGISTRATIONS.filter(name => !container.hasRegistration(name))
+        : [];
       await container.dispose();
-      if (previousPortfolioDir) {
-        process.env.DOLLHOUSE_PORTFOLIO_DIR = previousPortfolioDir;
-      } else {
+      if (previousPortfolioDir === undefined) {
         delete process.env.DOLLHOUSE_PORTFOLIO_DIR;
+      } else {
+        process.env.DOLLHOUSE_PORTFOLIO_DIR = previousPortfolioDir;
       }
 
-      if (previousHome) {
-        process.env.HOME = previousHome;
-      } else {
+      if (previousHome === undefined) {
         delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+
+      if (previousDollhouseHomeDir === undefined) {
+        delete process.env.DOLLHOUSE_HOME_DIR;
+      } else {
+        process.env.DOLLHOUSE_HOME_DIR = previousDollhouseHomeDir;
       }
 
       if (tempRoot) {
         await rm(tempRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      }
+
+      if (missingBootstrapRegistrations.length > 0) {
+        throw new Error(
+          'willRunProductionBootstrap was set, but production bootstrap did not complete; ' +
+          `missing registrations: ${missingBootstrapRegistrations.join(', ')}`,
+        );
       }
     },
   };

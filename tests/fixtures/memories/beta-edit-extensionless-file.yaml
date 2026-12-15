@@ -1,0 +1,31 @@
+entries: []
+extensions:
+  custom: 1
+  encryptionEnabled: false
+  maxEntries: 1000
+  privacyLevel: private
+  retentionDays: 36500
+  searchable: true
+  storageBackend: memory
+metadata:
+  author: fixture
+  created: 2020-01-01T00:00:00.000Z
+  description: Beta compatibility
+  encryptionEnabled: false
+  format_version: v2
+  maxEntries: 1000
+  modified: 2020-01-01T00:00:00.000Z
+  name: Beta Fixture
+  privacyLevel: private
+  retentionDays: 36500
+  searchable: true
+  storageBackend: memory
+  tags: []
+  triggers: []
+  type: memory
+  unique_id: memories_beta-fixture_1577836800000
+  version: 1.0.1
+stats:
+  topTags: []
+  totalEntries: 0
+  totalSize: 0

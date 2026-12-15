@@ -1,3 +1,4 @@
+import { ELEMENT_FILE_EXTENSIONS } from '../../storage/ElementNameKeys.js';
 /**
  * Shared constants for Agent elements
  */
@@ -12,6 +13,21 @@
  * @internal
  */
 export const COMMIT_PERSISTED_VERSION = Symbol('commitPersistedVersion');
+
+/**
+ * Symbol for retaining pending in-memory state after a recovery merge.
+ * @internal
+ */
+export const MARK_STATE_FOR_PERSISTENCE = Symbol('markStateForPersistence');
+
+/** Symbol for removing a terminal goal during bounded oversized-state recovery. @internal */
+export const EVICT_TERMINAL_GOAL = Symbol('evictTerminalGoal');
+export const EVICT_OLDEST_UNREFERENCED_TERMINAL_GOAL = Symbol('evictOldestUnreferencedTerminalGoal');
+
+/** Symbols for managing instance-bound rollback snapshots. @internal */
+export const CAPTURE_AGENT_SNAPSHOT = Symbol('captureAgentSnapshot');
+export const RESTORE_AGENT_SNAPSHOT = Symbol('restoreAgentSnapshot');
+export const DISCARD_AGENT_SNAPSHOT = Symbol('discardAgentSnapshot');
 
 // Security limits
 export const AGENT_LIMITS = {
@@ -29,7 +45,7 @@ export const AGENT_LIMITS = {
 } as const;
 
 // File extensions
-export const AGENT_FILE_EXTENSION = '.md';
+export const AGENT_FILE_EXTENSION = ELEMENT_FILE_EXTENSIONS.agents;
 export const STATE_FILE_EXTENSION = '.state.yaml';
 export const STATE_DIRECTORY = '.state';
 
@@ -94,54 +110,6 @@ export type RiskLevel = typeof RISK_LEVELS[number];
  */
 export function isOneOf(value: unknown, options: readonly string[]): boolean {
   return typeof value === 'string' && options.includes(value);
-}
-
-/**
- * Promote a snake_case key to its camelCase equivalent on an object.
- * If the camelCase key already exists, the snake_case key is just deleted
- * (camelCase takes precedence, no clobber).
- */
-function promoteSnakeCase(obj: Record<string, unknown>, snake: string, camel: string): void {
-  if (obj[snake] !== undefined && obj[camel] === undefined) {
-    obj[camel] = obj[snake];
-  }
-  delete obj[snake];
-}
-
-/**
- * Normalize snake_case keys in an autonomy config object to camelCase.
- * Mutates the object in place. Safe to call on already-normalized objects.
- */
-export function normalizeAutonomyKeys(obj: Record<string, unknown>): void {
-  promoteSnakeCase(obj, 'risk_tolerance', 'riskTolerance');
-  // Order matters: max_autonomous_steps (canonical snake_case) takes precedence
-  // over maxSteps (short form) when both are present — promoteSnakeCase is no-clobber.
-  promoteSnakeCase(obj, 'max_autonomous_steps', 'maxAutonomousSteps');
-  // Issue #697: LLMs and older agents may use the shorter `maxSteps` form
-  promoteSnakeCase(obj, 'maxSteps', 'maxAutonomousSteps');
-  promoteSnakeCase(obj, 'requires_approval', 'requiresApproval');
-  promoteSnakeCase(obj, 'auto_approve', 'autoApprove');
-}
-
-/**
- * Normalize snake_case keys in a resilience config object to camelCase.
- * Mutates the object in place. Safe to call on already-normalized objects.
- */
-export function normalizeResilienceKeys(obj: Record<string, unknown>): void {
-  promoteSnakeCase(obj, 'on_step_limit_reached', 'onStepLimitReached');
-  promoteSnakeCase(obj, 'on_execution_failure', 'onExecutionFailure');
-  promoteSnakeCase(obj, 'max_retries', 'maxRetries');
-  promoteSnakeCase(obj, 'max_continuations', 'maxContinuations');
-  promoteSnakeCase(obj, 'retry_backoff', 'retryBackoff');
-  promoteSnakeCase(obj, 'preserve_state', 'preserveState');
-}
-
-/**
- * Normalize snake_case keys in a goal config object to camelCase.
- * Mutates the object in place. Safe to call on already-normalized objects.
- */
-export function normalizeGoalKeys(obj: Record<string, unknown>): void {
-  promoteSnakeCase(obj, 'success_criteria', 'successCriteria');
 }
 
 // Default values

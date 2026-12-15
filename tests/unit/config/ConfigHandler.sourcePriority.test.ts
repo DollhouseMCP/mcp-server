@@ -77,9 +77,9 @@ describe('ConfigHandler - Source Priority', () => {
     mockConfigManager = {
       initialize: jest.fn().mockResolvedValue(undefined),
       getConfig: jest.fn(),
-      updateSetting: jest.fn().mockResolvedValue(undefined),
+      updateSetting: jest.fn().mockResolvedValue({ success: true }),
       getSetting: jest.fn(),
-      resetConfig: jest.fn().mockResolvedValue(undefined),
+      resetConfig: jest.fn().mockResolvedValue({ success: true, message: 'Configuration reset to defaults' }),
     };
 
     // Setup mock InitializationService
@@ -194,6 +194,7 @@ describe('ConfigHandler - Source Priority', () => {
       // Assert
       expect(result.content[0].text).toContain('Source Priority Order Updated');
       expect(result.content[0].text).toContain('GitHub Portfolio → Local Portfolio → Community Collection');
+      expect(mockConfigManager.updateSetting).toHaveBeenCalledWith('source_priority', expect.objectContaining({ order: newOrder }));
     });
 
     it('should handle JSON string input', async () => {

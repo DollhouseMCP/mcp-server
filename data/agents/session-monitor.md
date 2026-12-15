@@ -1,5 +1,5 @@
 ---
-author: mick
+author: DollhouseMCP
 created: 2026-03-18
 description: >-
   Lightweight always-running session agent that watches for external state

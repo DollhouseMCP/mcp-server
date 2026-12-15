@@ -16,6 +16,7 @@
  */
 
 import { ElementType } from '../../portfolio/types.js';
+import type { ElementRequestIssue } from './ElementRequestValidationError.js';
 
 /**
  * Result of a validation operation
@@ -25,6 +26,8 @@ export interface ValidationResult {
   isValid: boolean;
   /** List of validation errors (if any) */
   errors: string[];
+  /** Field locations supplied by request-rule owners, without parsing diagnostic prose. */
+  issues?: ElementRequestIssue[];
   /** List of validation warnings (non-fatal issues) */
   warnings: string[];
   /** Suggestions for improvement (optional) */
@@ -58,6 +61,14 @@ export interface ValidationReport {
  * Options for element validation
  */
 export interface ElementValidationOptions {
+  /** Console diff baseline: policy structure uses the effective value; raw checks still use changes. */
+  gatekeeperBaseline?: Record<string, unknown>;
+  /** Internal edit projection, invoked after shared raw admission and authored-field normalization. */
+  prepareEditFields?: (normalized: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  /** Internal prepared-candidate check after raw authoring validation; trust state is manager-owned. */
+  preparedMemoryEntries?: boolean;
+  /** Console names are certified by manager hydration; still security-scanned here. */
+  namePolicy?: 'mcp' | 'round-trip';
   /** Whether to perform strict validation (default: false) */
   strict?: boolean;
   /** Skip content validation (for performance) */
@@ -143,6 +154,14 @@ export interface ElementValidator {
  * Base implementation helpers for validators
  */
 export const ValidatorHelpers = {
+  /** Format diagnostic scalars without invoking object coercion. */
+  displayScalar(value: unknown, fallback: string): string {
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+      return `${value}`;
+    }
+    return fallback;
+  },
+
   /**
    * Create a passing validation result
    */
@@ -185,9 +204,11 @@ export const ValidatorHelpers = {
     const errors: string[] = [];
     const warnings: string[] = [];
     const suggestions: string[] = [];
+    const issues: {path: string; message: string}[] = [];
 
     for (const result of results) {
       errors.push(...result.errors);
+      issues.push(...(result.issues ?? result.errors.map(message => ({path: 'metadata', message}))));
       warnings.push(...result.warnings);
       if (result.suggestions) {
         suggestions.push(...result.suggestions);
@@ -198,6 +219,7 @@ export const ValidatorHelpers = {
       isValid: errors.length === 0,
       errors,
       warnings,
+      ...(issues.length ? {issues} : {}),
       suggestions: suggestions.length > 0 ? suggestions : undefined
     };
   }

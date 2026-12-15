@@ -223,40 +223,18 @@ describe('PersonaElementValidator', () => {
         expect(result.suggestions?.filter(s => s.includes('trigger'))).toBeDefined();
       });
 
-      it('should suggest adding author', async () => {
+      it.each([
+        {suggestion: 'author', length: 100},
+        {suggestion: 'Expand', length: 50},
+        {suggestion: 'version', length: 100},
+      ])('should suggest $suggestion for content length $length', async ({suggestion, length}) => {
         const data = {
           name: 'Test Persona',
           description: 'A test persona',
-          content: 'a'.repeat(100)
+          content: 'a'.repeat(length)
         };
-
         const result = await validator.validateCreate(data);
-
-        expect(result.suggestions?.some(s => s.includes('author'))).toBe(true);
-      });
-
-      it('should suggest expanding content for short instructions', async () => {
-        const data = {
-          name: 'Test Persona',
-          description: 'A test persona',
-          content: 'a'.repeat(50)
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.suggestions?.some(s => s.includes('Expand'))).toBe(true);
-      });
-
-      it('should suggest adding version', async () => {
-        const data = {
-          name: 'Test Persona',
-          description: 'A test persona',
-          content: 'a'.repeat(100)
-        };
-
-        const result = await validator.validateCreate(data);
-
-        expect(result.suggestions?.some(s => s.includes('version'))).toBe(true);
+        expect(result.suggestions?.some(s => s.includes(suggestion))).toBe(true);
       });
     });
   });
@@ -457,6 +435,9 @@ describe('PersonaElementValidator', () => {
   });
 
   describe('isValidPersonaName', () => {
+    it.each([42, {}, [], true, null, undefined])('refuses non-string runtime names: %s', value => {
+      expect(validator.isValidPersonaName(value)).toBe(false);
+    });
     describe('Valid Names', () => {
       it('should accept simple alphanumeric names', () => {
         expect(validator.isValidPersonaName('TestPersona')).toBe(true);

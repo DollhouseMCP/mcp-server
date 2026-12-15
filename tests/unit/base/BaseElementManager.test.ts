@@ -1,3 +1,4 @@
+import { ElementMissingError } from '../../../src/elements/base/ElementReadError.js';
 /**
  * Unit tests for BaseElementManager
  * Tests the REQUIREMENTS and CONTRACT, not just the implementation
@@ -33,6 +34,9 @@ jest.mock('../../../src/security/securityMonitor.js');
 jest.mock('../../../src/utils/logger.js');
 
 import { logger as _logger } from '../../../src/utils/logger.js';
+import { createTestStorageFactory } from '../../helpers/createTestStorageFactory.js';
+import { ValidationError } from '../../../src/security/errors.js';
+import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.js';
 
 // Test element for concrete implementation
 interface TestElementMetadata {
@@ -87,9 +91,9 @@ class TestElementManager extends BaseElementManager<TestElement> {
     fileLockManager: FileLockManager,
     fileOperationsService: FileOperationsService,
     validationRegistry: ValidationRegistry,
-    options: BaseElementManagerOptions = {}
+    options: Partial<BaseElementManagerOptions> = {}
   ) {
-    super(elementType, portfolioManager, fileLockManager, options, fileOperationsService, validationRegistry);
+    super(elementType, portfolioManager, fileLockManager, { eventDispatcher: new ElementEventDispatcher(), ...options }, fileOperationsService, validationRegistry);
   }
 
   protected async parseMetadata(data: any): Promise<TestElementMetadata & { description: string }> {
@@ -164,7 +168,10 @@ describe('BaseElementManager - Requirements & Contract', () => {
     );
 
     createManager = (opts?: BaseElementManagerOptions) =>
-      new TestElementManager(ElementType.SKILL, portfolioManager, fileLockManager, fileOperationsService, validationRegistry, opts);
+      new TestElementManager(ElementType.SKILL, portfolioManager, fileLockManager, fileOperationsService, validationRegistry, {
+        storageLayerFactory: createTestStorageFactory(fileOperationsService),
+        ...opts,
+      });
 
     manager = createManager();
 
@@ -175,6 +182,9 @@ describe('BaseElementManager - Requirements & Contract', () => {
     fileLockManager.atomicReadFile = jest.fn(async (filePath: string) => {
       return fs.readFile(filePath, 'utf-8');
     }) as any;
+    (fileLockManager as any).withLock = jest.fn(
+      async (_resource: string, fn: () => Promise<unknown>) => fn()
+    );
     (SecurityMonitor as any).logSecurityEvent = jest.fn();
 
     jest.clearAllMocks();
@@ -193,7 +203,77 @@ describe('BaseElementManager - Requirements & Contract', () => {
   // SECURITY REQUIREMENTS
   // ============================================
 
+  it('fences manager-owned cleanup in the local fallback without changing other keys', () => {
+    const active = manager['resolveActivationSet']('skills').add('P').add('Q');
+    const clear = manager.prepareDeletedActivation('p.md', 'P')!;
+    active.add('P');
+    expect(clear()).toBe(false);
+    expect([...active]).toEqual(['P', 'Q']);
+    expect(manager['resolveActivationSet']('skills')).toBe(active);
+    expect(manager.prepareDeletedActivation('p.md', 'P')!()).toBe(true);
+    expect([...active]).toEqual(['Q']);
+  });
+
+  it('rejects a foreign publication lease before creating or writing a file', async () => {
+    const foreign = createManager();
+    const create = jest.spyOn(fileOperationsService, 'createDirectory');
+    const write = jest.spyOn(fileOperationsService, 'writeFile');
+    const pin = jest.spyOn(manager['_cache'], 'withDirectoryPin')
+      .mockImplementation(operation => foreign['_cache'].withDirectoryPin(operation));
+    try {
+      await expect(manager.save(new TestElement({ name: 'Foreign' }, 'content'), 'foreign.md'))
+        .rejects.toThrow('active lease');
+      expect(create).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      await expect(fs.stat(path.join(elementsDir, 'foreign.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      pin.mockRestore();
+      create.mockRestore();
+      write.mockRestore();
+    }
+  });
+
+  it('notifies storage of a committed save even when cache publication fails', async () => {
+    const notify = jest.spyOn(manager['storageLayer'], 'notifySaved');
+    const publication = jest.spyOn(manager['_cache'], 'cacheElement').mockImplementation(() => {
+      throw new Error('Publication unavailable');
+    });
+    try {
+      await manager.save(new TestElement({ name: 'Committed' }, 'persisted content'), 'committed.md');
+      expect(await fs.readFile(path.join(elementsDir, 'committed.md'), 'utf8')).toContain('persisted content');
+      expect(notify).toHaveBeenCalledWith('committed.md', path.join(elementsDir, 'committed.md'));
+    } finally {
+      publication.mockRestore();
+      notify.mockRestore();
+    }
+  });
+
   describe('Security Requirements', () => {
+    it('refuses a caller deletion reference on its own syntax, bare, before any read', async () => {
+      await expect(manager.delete(path.join('..', 'outside.md'))).rejects.toThrow(ValidationError);
+      await expect(manager.delete(path.join('..', 'outside.md'))).rejects.toThrow(/Invalid.*path/i);
+    });
+
+    it('accepts an update target read outside the index only when its metadata selects for the name', async () => {
+      await manager.save(new TestElement({ name: 'Bar' }, 'bar content'), 'foo.md');
+      await expect(manager.findForUpdate('Foo')).resolves.toBeUndefined();
+      expect((await manager.findForUpdate('Bar'))?.element.metadata.name).toBe('Bar');
+    });
+
+    it('never rewrites a stored reference: a sanitiser-stripped character refuses the caller and fails the stored record', async () => {
+      await manager.save(new TestElement({ name: 'Healthy' }, 'healthy content'), 'healthy.md');
+      await fs.copyFile(path.join(elementsDir, 'healthy.md'), path.join(elementsDir, 'Q&A.md'));
+      await expect(manager.load('Q&A.md')).rejects.toThrow(ValidationError);
+      const report = await manager.listReport();
+      expect(report.items.map(item => item.metadata.name)).toEqual(['Healthy']);
+      expect(report.failures).toEqual([expect.objectContaining({ reference: 'Q&A.md',
+        error: expect.objectContaining({ kind: 'unreadable' }) })]);
+      // The read contract refuses the stored reference under its real name; it never reads QA.md instead.
+      await expect(manager['_loader'].load('Q&A.md')).rejects.toMatchObject({ kind: 'unreadable',
+        failures: [expect.objectContaining({ reference: 'Q&A.md', reason: expect.stringContaining('not allowed') })] });
+      await expect(fs.stat(path.join(elementsDir, 'QA.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
     it('prevents path traversal with ../ sequences', async () => {
       const maliciousPath = '../../../etc/passwd';
 
@@ -230,42 +310,27 @@ describe('BaseElementManager - Requirements & Contract', () => {
       expect(fileLockManager.atomicWriteFile).toHaveBeenCalled();
     });
 
-    it('sanitizes file paths before use on save', async () => {
+    it('refuses a save reference the sanitiser would rewrite instead of writing elsewhere', async () => {
       const unsafePath = 'test\x00.md'; // Null byte injection attempt
       const element = new TestElement({ name: 'test' }, 'content');
 
-      await manager.save(element, unsafePath);
-
-      const sanitizedFilename = 'test.md';
-      const savedPath = path.join(elementsDir, sanitizedFilename);
-
-      // File should be written using sanitized filename
-      await expect(fs.readFile(savedPath, 'utf-8')).resolves.toContain('content');
-
-      // Atomic write should be invoked with sanitized path
-      const writeCalls = (fileLockManager.atomicWriteFile as jest.Mock).mock.calls;
-      const lastWriteCall = writeCalls[writeCalls.length - 1];
-      expect(lastWriteCall?.[0]).toContain(sanitizedFilename);
+      await expect(manager.save(element, unsafePath)).rejects.toThrow(/Invalid skill path.*not allowed/);
+      await expect(fs.stat(path.join(elementsDir, 'test.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(fileLockManager.atomicWriteFile).not.toHaveBeenCalled();
     });
 
-    it('sanitizes file paths before use on load', async () => {
-      const sanitizedFilename = 'load.md';
-      await fs.writeFile(
-        path.join(elementsDir, sanitizedFilename),
-        `---\nname: LoadTest\n---\n\nContent`
-      );
+    it('refuses a load reference the sanitiser would rewrite instead of reading another file', async () => {
+      await fs.writeFile(path.join(elementsDir, 'load.md'), `---\nname: LoadTest\n---\n\nContent`);
 
-      const element = await manager.load(`load\x00.md`);
-
-      expect(element.metadata.name).toBe('LoadTest');
-      expect(element.content.trim()).toBe('Content');
+      await expect(manager.load(`load\x00.md`)).rejects.toThrow(/Invalid skill path.*not allowed/);
+      expect((await manager.load('load.md')).metadata.name).toBe('LoadTest');
     });
 
     it('rejects file paths that sanitize to an empty string', async () => {
       const element = new TestElement({ name: 'test' }, 'content');
       const emptyingPath = '\x00\x00';
 
-      await expect(manager.save(element, emptyingPath)).rejects.toThrow(/empty path/i);
+      await expect(manager.save(element, emptyingPath)).rejects.toThrow(/Invalid skill path/);
     });
 
     it('logs security events for the audit trail', async () => {
@@ -296,6 +361,21 @@ describe('BaseElementManager - Requirements & Contract', () => {
       (manager as any).serializeElement = originalSerialize;
     });
 
+    it('refuses metadata its own reader rejects and leaves the stored definition untouched', async () => {
+      await manager.save(new TestElement({ name: 'kept' }, 'Kept content'), 'kept.md');
+      const tooLong = 'a'.repeat(101);
+
+      await expect(manager.save(new TestElement({ name: tooLong }, 'Replaced'), 'kept.md'))
+        .rejects.toThrow("Invalid value for field 'name'");
+      await expect(manager.save(new TestElement({ name: tooLong }, 'New'), 'fresh.md'))
+        .rejects.toThrow("Invalid value for field 'name'");
+
+      expect(await fs.readFile(path.join(elementsDir, 'kept.md'), 'utf8')).toContain('name: kept');
+      await expect(fs.stat(path.join(elementsDir, 'fresh.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(() => (manager as any).parseContent(`---\nname: ${tooLong}\n---\n\nNew`))
+        .toThrow("Invalid value for field 'name'");
+    });
+
     it('should allow content without frontmatter (no validation crash)', async () => {
       // Override to produce content without frontmatter
       const originalSerialize = (manager as any).serializeElement.bind(manager);
@@ -316,7 +396,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
       });
 
       await expect(manager.save(element, 'txn-fail.md')).rejects.toThrow(/pre-save failure/);
-      expect((manager as any).elements.get(element.id)).toBeUndefined();
+      expect(manager['getCachedElementByStorageIdentity']('txn-fail.md')).toBeUndefined();
     });
 
     it('respects canDelete veto without removing files', async () => {
@@ -438,6 +518,115 @@ describe('BaseElementManager - Requirements & Contract', () => {
       expect(fileExists).toBe(false);
     });
 
+    it('reports a vanished database deletion target as typed absence without deleting', async () => {
+      const storage = manager['storageLayer'];
+      const remove = jest.fn();
+      Object.assign(storage, {
+        writeContent: jest.fn(),
+        resolveReference: async (requested: string) => ({ kind: 'identity', storageIdentity: requested, requested }),
+        resolveContentIdentity: async () => undefined,
+        deleteContentByIdentity: remove,
+      });
+      await expect(manager.deleteResolved({ kind: 'repair', repair: 'rejected-definition',
+        storageIdentity: 'db-id', reason: 'Previously observed rejected definition' })).rejects.toBeInstanceOf(ElementMissingError);
+      expect(remove).not.toHaveBeenCalled();
+    });
+
+    it.each(['file', 'backup', 'database'])('contains a throwing delete observer for %s and completes commit actions', async backend => {
+      const filename = 'observer.md';
+      const file = path.join(elementsDir, filename);
+      await fs.writeFile(file, '---\nname: Observer\n---\nContent');
+      const element = await manager.load(filename);
+      const storage = manager['storageLayer'];
+      const notify = jest.spyOn(storage, 'notifyDeleted');
+      const uncache = jest.spyOn(manager['_cache'], 'uncacheByPath');
+      const events = jest.spyOn(manager['_events'].eventDispatcher, 'emitAsync');
+      const afterDelete = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
+      manager['afterDelete'] = afterDelete;
+      if (backend === 'database') {
+        Object.assign(storage, {
+          writeContent: jest.fn(),
+          readContent: jest.fn(async () => '---\nname: Observer\n---\nContent'),
+          resolveReference: jest.fn(async () => ({ kind: 'identity', storageIdentity: 'db-id', requested: filename })),
+          resolveContentIdentity: jest.fn<() => Promise<{ id: string }>>().mockResolvedValue({ id: 'db-id' }),
+          deleteContentByIdentity: jest.fn<() => Promise<{ id: string }>>().mockResolvedValue({ id: 'db-id' }),
+        });
+        jest.spyOn(manager['_loader'], 'loadElementSnapshot').mockResolvedValue(element);
+      } else if (backend === 'backup') {
+        manager['createBackupBeforeDelete'] = async (source, notifyCommit) => {
+          await fs.rename(source, `${source}.backup`);
+          notifyCommit?.();
+          return true;
+        };
+      }
+      const observer = jest.fn(() => { throw new Error('observer failed'); });
+      await expect(manager.delete(filename, observer)).resolves.toBeUndefined();
+      expect(observer).toHaveBeenCalledTimes(1);
+      expect(afterDelete).toHaveBeenCalledTimes(1);
+      expect(uncache).toHaveBeenCalledWith(backend === 'database' ? 'db-id' : filename);
+      expect(events).toHaveBeenCalledWith('element:delete:success', expect.anything());
+      expect(events).not.toHaveBeenCalledWith('element:delete:error', expect.anything());
+      if (backend !== 'database') {
+        expect(notify).toHaveBeenCalledWith(filename);
+        await expect(fs.access(file)).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+    });
+
+    it('addresses a resolved element only by the full reference the cache attached, never a bare basename', () => {
+      const memoryInDateFolder = { metadata: { name: 'notes' }, filePath: path.join('2026-10-27', 'notes.yaml'), filename: 'notes.yaml' };
+      expect(manager.storageReferenceOf(memoryInDateFolder as never)).toBe(path.join('2026-10-27', 'notes.yaml'));
+      expect(() => manager.storageReferenceOf({ metadata: { name: 'notes' }, filename: 'notes.yaml' } as never))
+        .toThrow('Resolved element has no storage identity');
+    });
+
+    it('refuses a database deletion by path syntax, never strips a separated name, and deletes nothing at the target or the persister entry', async () => {
+      const storage = manager['storageLayer'];
+      const deleteContentByIdentity = jest.fn();
+      const resolveContentIdentity = jest.fn(async (_type: string, identifier: string) => identifier === 'notes' ? { id: 'db-id', name: 'notes' } : undefined);
+      const dbLayer = new DatabaseStorageLayer({ transaction: jest.fn() } as never, () => '11111111-1111-4111-8111-111111111111', 'skills');
+      jest.spyOn(dbLayer, 'resolveContentIdentity').mockResolvedValue({ id: 'db-id', name: 'notes' });
+      Object.assign(storage, {
+        writeContent: jest.fn(),
+        // The database layer's own reference shape: a row id.
+        cachedInstanceCurrency: 'unverifiable',
+        isExactStorageReference: (reference: string) => dbLayer.isExactStorageReference(reference, '.md'),
+        resolveReference: (reference: string) => dbLayer.resolveReference(reference),
+        // The row named 'notes' answers only to that name, as the selector does.
+        resolveContentIdentity,
+        deleteContentByIdentity,
+      });
+      // Path syntax is refused at the deletion entry and at the persister entry.
+      for (const reference of ['../notes', String.raw`..\notes`]) {
+        await expect(manager.delete(reference)).rejects.toBeInstanceOf(ValidationError);
+        await expect(manager.deleteResolved({ kind: 'element', storageIdentity: 'db-id', requestedReference: reference,
+          element: { metadata: { name: 'notes' } } as never })).rejects.toBeInstanceOf(ValidationError);
+      }
+      // A separated name is a name-only lookup (ruling #581 item 1): absent, and never stripped to 'notes'.
+      for (const reference of ['team/notes.md', 'team/notes']) {
+        await expect(manager.delete(reference)).rejects.toMatchObject({ kind: 'absent' });
+        await expect(manager.deleteResolved({ kind: 'element', storageIdentity: 'db-id', requestedReference: reference,
+          element: { metadata: { name: 'notes' } } as never })).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+      expect(resolveContentIdentity.mock.calls.map(([, identifier]) => identifier)).not.toContain('notes');
+      expect(deleteContentByIdentity).not.toHaveBeenCalled();
+    });
+
+    it('signals commit before asynchronous post-delete hooks and never on refusal', async () => {
+      const filename = 'commit-boundary.md';
+      const file = path.join(elementsDir, filename);
+      await fs.writeFile(file, '---\nname: Boundary\n---\nContent');
+      const onCommitted = jest.fn();
+      manager['afterDelete'] = async () => {
+        expect(onCommitted).toHaveBeenCalledTimes(1);
+        await expect(fs.access(file)).rejects.toMatchObject({ code: 'ENOENT' });
+      };
+      await manager.delete(filename, onCommitted);
+      await fs.writeFile(file, '---\nname: Boundary\n---\nContent');
+      manager['canDelete'] = async () => ({ allowed: false, reason: 'refused' });
+      await expect(manager.delete(filename, onCommitted)).rejects.toThrow('refused');
+      expect(onCommitted).toHaveBeenCalledTimes(1);
+    });
+
     it('exists() returns true for existing files', async () => {
       const testPath = 'exists-test.md';
       await fs.writeFile(path.join(elementsDir, testPath), `---\nname: Exists\n---\n\nContent`);
@@ -451,6 +640,11 @@ describe('BaseElementManager - Requirements & Contract', () => {
       const exists = await manager.exists('nonexistent.md');
 
       expect(exists).toBe(false);
+    });
+
+    it('exists() refuses a caller reference on its own syntax, unwrapped, like every other entry point', async () => {
+      await expect(manager.exists('Q&A.md')).rejects.toThrow(ValidationError);
+      await expect(manager.exists(path.join('..', 'outside.md'))).rejects.toThrow(ValidationError);
     });
 
     it('validate() calls the element.validate() method', async () => {
@@ -524,7 +718,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
 
   describe('Error Handling', () => {
     it('throws a meaningful error when loading a non-existent file', async () => {
-      await expect(manager.load('nonexistent.md')).rejects.toThrow(/ENOENT|no such file/i);
+      await expect(manager.load('nonexistent.md')).rejects.toMatchObject({ name: 'ElementMissingError', code: 'ENOENT' });
     });
 
     it('handles corrupted files gracefully during load', async () => {
@@ -619,7 +813,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
       await manager.load(testPath);
 
       // Check internal cache was populated
-      expect((manager as any).elements.getStats().size).toBeGreaterThan(0);
+      expect(manager['getCacheStats']().elementCount).toBeGreaterThan(0);
     });
 
     it('updates the cache when saving', async () => {
@@ -629,7 +823,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
       await manager.save(element, testPath);
 
       // Cache should contain the saved element
-      expect((manager as any).elements.has(element.id)).toBe(true);
+      expect((manager as any).getCachedElementByStorageIdentity(testPath)).toBe(element);
     });
 
     it('removes an element from the cache when deleting', async () => {
@@ -639,13 +833,12 @@ describe('BaseElementManager - Requirements & Contract', () => {
         `---\nname: CacheDelete\n---\n\nContent`
       );
 
-      const element = await manager.load(testPath);
-      const elementId = element.id;
+      await manager.load(testPath);
 
       await manager.delete(testPath);
 
       // Cache should no longer contain the element
-      expect((manager as any).elements.has(elementId)).toBe(false);
+      expect(Boolean(manager['getCachedElementByStorageIdentity'](testPath))).toBe(false);
     });
 
     it('clearCache() empties the cache', async () => {
@@ -658,7 +851,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
 
       manager.clearCache();
 
-      expect((manager as any).elements.getStats().size).toBe(0);
+      expect(manager['getCacheStats']().elementCount).toBe(0);
     });
   });
 
@@ -732,9 +925,9 @@ describe('BaseElementManager - Requirements & Contract', () => {
       await manager.save(element, 'path2.md');
 
       const stats = (manager as any).getCacheStats();
-      // Should have 1 element but 2 filepath mappings (latest wins)
+      // Rebinding one object prunes the obsolete path metadata.
       expect(stats.elementCount).toBe(1);
-      expect(stats.pathMappings).toBe(2);
+      expect(stats.pathMappings).toBe(1);
     });
 
     it('clearCache removes both element and filepath mappings', async () => {
@@ -797,17 +990,49 @@ describe('BaseElementManager - Requirements & Contract', () => {
   // ============================================
 
   describe('findByName() Cache Key Consistency', () => {
-    it('findByFilename() loads a stable path when the display name has changed', async () => {
+    it('refuses display text as a file storage identity without loading it', async () => {
+      const load = jest.spyOn(manager, 'load');
+      await expect(manager.findByStorageIdentity('Finance v2.0')).resolves.toBeUndefined();
+      expect(load).not.toHaveBeenCalled();
+      load.mockRestore();
+    });
+
+    it('preserves path validation for a traversal storage identity', async () => {
+      await expect(manager.findByStorageIdentity('../outside.md')).rejects.toThrow(/Invalid.*path/i);
+    });
+
+    it('refuses a non-UUID database storage identity without loading it', async () => {
+      const fallback = createTestStorageFactory(fileOperationsService);
+      const dbManager = createManager({
+        storageLayerFactory: {
+          createForElement: (type, options) => Object.assign(fallback.createForElement(type, options), {
+            writeContent: jest.fn(),
+            // The database layer's own reference shape: a row id.
+            cachedInstanceCurrency: 'unverifiable',
+            isExactStorageReference: (reference: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(reference),
+          }),
+        },
+      });
+      const load = jest.spyOn(dbManager, 'load');
+      await expect(dbManager.findByStorageIdentity('stable-element.md')).resolves.toBeUndefined();
+      expect(load).not.toHaveBeenCalled();
+      load.mockRestore();
+      await dbManager.dispose();
+    });
+
+    it('findByStorageIdentity() reuses a stable path when the display name has changed', async () => {
       await fs.writeFile(
         path.join(elementsDir, 'stable-element.md'),
         `---\nname: Renamed Element\n---\n\nContent`
       );
 
-      const found = await manager.findByFilename('stable-element.md');
+      const found = await manager.findByStorageIdentity('stable-element.md');
+      const cached = await manager.findByStorageIdentity('stable-element.md');
 
       expect(found).toBeDefined();
       expect(found?.metadata.name).toBe('Renamed Element');
       expect((found as TestElement & { filename?: string })?.filename).toBe('stable-element.md');
+      expect(cached).toBe(found);
     });
 
     it('findByName() hits cache after list() populates it', async () => {
@@ -853,32 +1078,36 @@ describe('BaseElementManager - Requirements & Contract', () => {
       expect(result).toBeUndefined();
     });
 
-    it('findByName() does not call list() repeatedly for missing elements', async () => {
+    it('findByName() certifies missing names once without hydrating unrelated elements', async () => {
       // Setup: create one file
       await fs.writeFile(
         path.join(elementsDir, 'only-one.md'),
         `---\nname: only-one\n---\n\nContent`
       );
 
-      // Spy on list() to count calls
-      const listSpy = jest.spyOn(manager, 'list');
+      const listSpy = jest.spyOn(manager['storageLayer'], 'readCollection');
+      // A certified name is read through the loader route, never back through load().
+      const loadSpy = jest.spyOn(manager as any, 'loadStoredReference');
 
-      // First findByName() for non-existent: triggers one list() (full scan)
+      // A cold missing-name lookup certifies summaries once, preserving flexible matching.
       const result1 = await manager.findByName('ghost-element');
       expect(result1).toBeUndefined();
       expect(listSpy).toHaveBeenCalledTimes(1);
 
-      // Second findByName() for another non-existent: should NOT trigger list() again
+      // A second missing name reuses the complete index.
       const result2 = await manager.findByName('another-ghost');
       expect(result2).toBeUndefined();
-      expect(listSpy).toHaveBeenCalledTimes(1); // Still 1, not 2
+      expect(listSpy).toHaveBeenCalledTimes(1);
 
-      // Third findByName() for existing element: should hit cache
+      // Only the matching existing definition is hydrated.
+      loadSpy.mockClear();
       const result3 = await manager.findByName('only-one');
       expect(result3).toBeDefined();
-      expect(listSpy).toHaveBeenCalledTimes(1); // Still 1
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(loadSpy).toHaveBeenCalledTimes(1);
 
       listSpy.mockRestore();
+      loadSpy.mockRestore();
     });
 
     it('findByName() works with identifiers in various formats', async () => {
@@ -915,7 +1144,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
       manager.clearCache();
 
       // findByName() should still work after cache clear
-      // (falls through to tryDirectLoad or triggers a new list scan)
+      // (certifies through the index again, then the constructed filenames)
       const found = await manager.findByName('test');
       expect(found).toBeDefined();
       expect(found?.metadata.name).toBe('test');
@@ -991,7 +1220,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
       await manager.save(element, 'long.md');
       const loaded = await manager.load('long.md');
 
-      expect(loaded.content.trim().length).toBe(10000);
+      expect(loaded.content.trim()).toHaveLength(10000);
     });
 
     it('handles concurrent load operations correctly', async () => {
@@ -1035,7 +1264,8 @@ describe('BaseElementManager - Requirements & Contract', () => {
 
       failingManager = new FailingTestManager(
         ElementType.SKILL, portfolioManager, fileLockManager,
-        fileOperationsService, validationRegistry
+        fileOperationsService, validationRegistry,
+        { storageLayerFactory: createTestStorageFactory(fileOperationsService) }
       );
       fileLockManager.atomicReadFile = jest.fn(async (filePath: string) => {
         return fs.readFile(filePath, 'utf-8');
@@ -1050,7 +1280,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
         '---\nname: FAIL_PARSE\n---\n\nContent'
       );
 
-      await expect(failingManager.load('bad-element.md')).rejects.toThrow('Simulated parse failure');
+      await expect(failingManager.load('bad-element.md')).rejects.toMatchObject({ cause: expect.objectContaining({ message: 'Simulated parse failure' }) });
       expect(errorSpy).toHaveBeenCalled();
     });
 
@@ -1092,7 +1322,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
       const dispatchManager = new FailingDispatchManager(
         ElementType.SKILL, portfolioManager, fileLockManager,
         fileOperationsService, validationRegistry,
-        { eventDispatcher: dispatcher },
+        { eventDispatcher: dispatcher, storageLayerFactory: createTestStorageFactory(fileOperationsService) },
       );
 
       await fs.writeFile(
@@ -1130,7 +1360,7 @@ describe('BaseElementManager - Requirements & Contract', () => {
       );
 
       // Second load — different error — should log at error level again
-      await expect(failingManager.load('bad-element.md')).rejects.toThrow('Different failure reason');
+      await expect(failingManager.load('bad-element.md')).rejects.toMatchObject({ cause: expect.objectContaining({ message: 'Different failure reason' }) });
       expect(errorSpy).toHaveBeenCalled();
     });
 

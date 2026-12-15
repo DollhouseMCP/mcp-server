@@ -4,6 +4,7 @@
  * Handles activation, deactivation, and status tracking for skill elements.
  */
 
+import { ActivationLookupError } from './ActivationLookupError.js';
 import { SkillManager } from '../../elements/skills/index.js';
 import { BaseActivationStrategy } from './BaseActivationStrategy.js';
 import { ElementActivationStrategy, MCPResponse } from './ElementActivationStrategy.js';
@@ -22,7 +23,7 @@ export class SkillActivationStrategy extends BaseActivationStrategy implements E
     const result = await this.skillManager.activateSkill(name);
 
     if (!result.success || !result.skill) {
-      return this.createNotFoundResponse(name, 'Skill');
+      return this.createErrorResponse(`❌ Skill '${name}' not found`);
     }
 
     const skill = result.skill;
@@ -42,14 +43,10 @@ export class SkillActivationStrategy extends BaseActivationStrategy implements E
       parts.push('Skill becomes active and ready for execution');
     }
 
-    parts.push('');
-    parts.push('**Instructions:**');
-    parts.push(skill.instructions);
+    parts.push('', '**Instructions:**', skill.instructions);
 
     if (skill.content?.trim()) {
-      parts.push('');
-      parts.push('**Reference:**');
-      parts.push(skill.content);
+      parts.push('', '**Reference:**', skill.content);
     }
 
     // Issue #642: Fail-safe warning for CLI restrictions
@@ -63,11 +60,15 @@ export class SkillActivationStrategy extends BaseActivationStrategy implements E
       parts.push(gatekeeperWarning);
     }
 
+    if (result.notices?.length) parts.push('', ...result.notices);
+
     return {
       content: [{
         type: "text",
         text: parts.join('\n')
-      }]
+      }],
+      activationTarget: skill,
+      activationRecord: { name, filename: undefined, identity: undefined },
     };
   }
 
@@ -82,6 +83,7 @@ export class SkillActivationStrategy extends BaseActivationStrategy implements E
     const result = await this.skillManager.deactivateSkill(name);
 
     if (!result.success) {
+      if (result.lookupFailed) throw new ActivationLookupError(result.message);
       this.throwNotFoundError(name, 'Skill');
     }
 
@@ -94,7 +96,7 @@ export class SkillActivationStrategy extends BaseActivationStrategy implements E
    */
   async getActiveElements(): Promise<MCPResponse> {
     // Use the manager's method to get active skills directly
-    const activeSkills = await this.skillManager.getActiveSkills();
+    return this.renderCollectionReport(await this.skillManager.getActiveReferenceReport({ freshness: 'advisory' }), activeSkills => {
 
     if (activeSkills.length === 0) {
       return {
@@ -112,6 +114,7 @@ export class SkillActivationStrategy extends BaseActivationStrategy implements E
         text: `Active skills: ${skillList}`
       }]
     };
+    });
   }
 
   /**
@@ -122,9 +125,7 @@ export class SkillActivationStrategy extends BaseActivationStrategy implements E
    * @see Issue #275 - Handlers return success=true for missing elements
    */
   async getElementDetails(name: string): Promise<MCPResponse> {
-    // Use flexible finding to support both display name and filename
-    const allSkills = await this.skillManager.list();
-    const skill = await this.findElementFlexibly(name, allSkills);
+    const skill = await this.skillManager.findByName(name);
     if (!skill) {
       this.throwNotFoundError(name, 'Skill');
     }

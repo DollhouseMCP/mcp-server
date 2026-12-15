@@ -66,6 +66,25 @@ describe('TemplateElementValidator', () => {
     );
   });
 
+  it.each([
+    ['{{}}', true],
+    ['{{broken} {{valid}}', false],
+    ['{{{{nested}}', false],
+    ['{{first}}{{second}}', true],
+    ['{{unfinished', true],
+    ['{{x}} {{x}}', true],
+    ['<style>{{broken}</style>', true]
+  ])('preserves placeholder matching for %s', async (content, valid) => {
+    const result = await validator.validateEdit({}, { content });
+    expect(result.isValid).toBe(valid);
+    expect(result.errors).toEqual(valid ? [] : ['Template has unbalanced variable placeholders (mismatched {{ and }})']);
+  });
+
+  it('handles many unmatched opening braces without backtracking', async () => {
+    const result = await validator.validateEdit({}, { content: '{{'.repeat(20000) });
+    expect(result.isValid).toBe(true);
+  });
+
   describe('Constructor', () => {
     it('should initialize with TEMPLATE element type', () => {
       expect(validator.elementType).toBe(ElementType.TEMPLATE);

@@ -23,9 +23,7 @@ export class TemplateActivationStrategy extends BaseActivationStrategy implement
    * @see Issue #275 - Handlers return success=true for missing elements
    */
   async activate(name: string): Promise<MCPResponse> {
-    // Use flexible finding to support both display name and filename
-    const allTemplates = await this.templateManager.list();
-    const template = await this.findElementFlexibly(name, allTemplates);
+    const template = await this.templateManager.findByName(name);
     if (!template) {
       this.throwNotFoundError(name, 'Template');
     }
@@ -36,33 +34,34 @@ export class TemplateActivationStrategy extends BaseActivationStrategy implement
     if (gatekeeperWarning) {
       text += gatekeeperWarning;
     }
-    return this.createSuccessResponse(text);
+    return { ...this.createSuccessResponse(text),
+      activationRecord: { name, filename: undefined, identity: undefined } };
   }
 
   /**
    * Deactivate a template (templates are stateless)
    * Extracted from ElementCRUDHandler.ts lines 543-550
    */
-  async deactivate(_name: string): Promise<MCPResponse> {
-    return {
+  deactivate(_name: string): Promise<MCPResponse> {
+    return Promise.resolve({
       content: [{
         type: "text",
         text: "📝 Templates are stateless - nothing to deactivate"
       }]
-    };
+    });
   }
 
   /**
    * Get active templates (templates are stateless)
    * Extracted from ElementCRUDHandler.ts lines 414-421
    */
-  async getActiveElements(): Promise<MCPResponse> {
-    return {
+  getActiveElements(): Promise<MCPResponse> {
+    return Promise.resolve({
       content: [{
         type: "text",
         text: "📝 Templates are stateless and activated on-demand when rendering"
       }]
-    };
+    });
   }
 
   /**
@@ -73,9 +72,7 @@ export class TemplateActivationStrategy extends BaseActivationStrategy implement
    * @see Issue #275 - Handlers return success=true for missing elements
    */
   async getElementDetails(name: string): Promise<MCPResponse> {
-    // Use flexible finding to support both display name and filename
-    const allTemplates = await this.templateManager.list();
-    const template = await this.findElementFlexibly(name, allTemplates);
+    const template = await this.templateManager.findByName(name);
     if (!template) {
       this.throwNotFoundError(name, 'Template');
     }

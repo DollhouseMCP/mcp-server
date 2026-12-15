@@ -246,7 +246,7 @@
 
 .sec-btn--primary {
   background: var(--signal, #1e40af);
-  color: #ffffff;
+  color: var(--on-signal);
   border-color: var(--signal, #1e40af);
 }
 
@@ -276,6 +276,11 @@
 .sec-hint--warn {
   color: #b45309;
   font-weight: 600;
+}
+
+.sec-recovery-banner {
+  border-inline-start: 3px solid currentColor;
+  padding: 0.5rem 0.75rem;
 }
 
 .sec-error {

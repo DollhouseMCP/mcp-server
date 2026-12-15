@@ -1,3 +1,9 @@
+import { collectGatekeeperAuthoringIssues } from '../../services/validation/GenericElementValidator.js';
+import {ensembleMemberTypeIssues} from '../../elements/ensembles/ensembleConfiguration.js';
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { ValidationError } from '../../security/errors.js';
+import { resolveElementTypes } from '../../utils/elementTypeResolver.js';
+import { AGENT_KNOWN_METADATA_FIELDS } from '../../elements/agents/agentFields.js';
 /**
  * FIX: DMCP-SEC-006 - Security audit suppression
  * This file contains only helper utilities for element operations.
@@ -9,74 +15,48 @@ import { slugify } from '../../utils/filesystem.js';
 import { ElementType } from '../../portfolio/PortfolioManager.js';
 import { logger } from '../../utils/logger.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
+import { SECURITY_LIMITS } from '../../security/constants.js';
 import {
   ELEMENT_TYPE_MAP,
   ALL_ELEMENT_TYPES,
   formatElementTypesList as sharedFormatElementTypesList,
 } from '../../utils/elementTypeNormalization.js';
-import { parseElementPolicy, analyzePatternSyntax, getGatekeeperAuthoringErrors } from '../mcp-aql/policies/ElementPolicies.js';
+import { parseElementPolicy, analyzePatternSyntax } from '../mcp-aql/policies/ElementPolicies.js';
 import { findPatternConflicts } from '../../utils/patternMatcher.js';
-
-export function findElementFlexibly<T extends { metadata?: { name?: string } }>(
-  name: string,
-  elementList: T[]
-): T | undefined {
-  if (!name || !Array.isArray(elementList) || elementList.length === 0) {
-    return undefined;
-  }
-
-  const searchNameLower = name.toLowerCase();
-  const searchNameSlug = slugify(name);
-
-  let element = elementList.find(
-    (e) => e.metadata?.name?.toLowerCase() === searchNameLower
-  );
-
-  if (!element) {
-    element = elementList.find((e) => {
-      const elementSlug = slugify(e.metadata?.name || '');
-      return elementSlug === searchNameSlug || elementSlug === searchNameLower;
-    });
-  }
-
-  if (!element) {
-    element = elementList.find((e) => {
-      const elementName = e.metadata?.name || '';
-      const elementSlug = slugify(elementName);
-      return (
-        elementSlug.includes(searchNameSlug) ||
-        elementName.toLowerCase().includes(searchNameLower)
-      );
-    });
-  }
-
-  return element;
-}
 
 export function sanitizeMetadata(metadata: Record<string, any> | undefined): Record<string, any> {
   if (!metadata || typeof metadata !== 'object') {
     return {};
   }
 
-  // FIX: DMCP-SEC-006 - Add security audit logging for sanitization
-  SecurityMonitor.logSecurityEvent({
-    type: 'ELEMENT_VALIDATED',
-    severity: 'LOW',
-    source: 'helpers.sanitizeMetadata',
-    details: 'Metadata sanitized for element creation/update',
-    additionalData: { fieldCount: Object.keys(metadata).length }
-  });
+  const removedKeys: string[] = [];
+  const sanitized = sanitizeMetadataObject(metadata, removedKeys);
 
-  const dangerousProperties = ['__proto__', 'constructor', 'prototype'];
+  if (removedKeys.length > 0) {
+    SecurityMonitor.logSecurityEvent({
+      type: 'ELEMENT_VALIDATED',
+      severity: 'LOW',
+      source: 'helpers.sanitizeMetadata',
+      details: 'Dangerous metadata properties removed during sanitization',
+      additionalData: { removedKeys: [...new Set(removedKeys)] }
+    });
+  }
+
+  return sanitized;
+}
+
+function sanitizeMetadataObject(metadata: Record<string, any>, removedKeys: string[]): Record<string, any> {
+  const dangerousProperties = new Set(['__proto__', 'constructor', 'prototype']);
   const sanitized: Record<string, any> = {};
 
   for (const [key, value] of Object.entries(metadata)) {
-    if (dangerousProperties.includes(key)) {
+    if (dangerousProperties.has(key)) {
+      removedKeys.push(key);
       continue;
     }
 
     if (value && typeof value === 'object' && !Array.isArray(value)) {
-      sanitized[key] = sanitizeMetadata(value as Record<string, any>);
+      sanitized[key] = sanitizeMetadataObject(value as Record<string, any>, removedKeys);
     } else {
       sanitized[key] = value;
     }
@@ -85,23 +65,73 @@ export function sanitizeMetadata(metadata: Record<string, any> | undefined): Rec
   return sanitized;
 }
 
-function asMetadataRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
+/**
+ * Find description fields that would leave insufficient YAML/frontmatter space.
+ *
+ * Element descriptions are metadata and are serialized into YAML frontmatter, so
+ * the field limit deliberately reserves space for required structural metadata.
+ * The same budget applies across all nested description fields, preventing several
+ * individually valid fields from collectively exceeding the frontmatter limit.
+ */
+export function findOversizedDescriptionFields(value: unknown, path = 'input', maxLength = SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH): string[] {
+  return findOversizedDescriptionIssues(value, path, maxLength).map(issue => issue.message);
 }
 
-export function collectGatekeeperAuthoringErrors(
-  input: Record<string, unknown> | undefined,
-  metadata?: unknown
-): string[] {
-  const normalizeGatekeeperError = (error: string): string =>
-    error.replace(/^Invalid gatekeeper policy:\s*/, '').trim();
+export function findOversizedDescriptionIssues(
+  value: unknown,
+  path = 'input',
+  maxLength = SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH
+): {path: string; message: string}[] {
+  const descriptions: Array<{ readonly path: string; readonly length: number }> = [];
+  const seen = new WeakSet<object>();
 
-  return [...new Set([
-    ...getGatekeeperAuthoringErrors(input),
-    ...getGatekeeperAuthoringErrors(asMetadataRecord(metadata)),
-  ].map(normalizeGatekeeperError))];
+  const collect = (candidate: unknown, candidatePath: string): void => {
+    if (!candidate || typeof candidate !== 'object' || seen.has(candidate)) return;
+    seen.add(candidate);
+
+    const entries = Array.isArray(candidate)
+      ? candidate.map((item, index) => [String(index), item] as const)
+      : Object.entries(candidate);
+
+    for (const [key, child] of entries) {
+      let childPath: string;
+      if (Array.isArray(candidate)) {
+        childPath = `${candidatePath}[${key}]`;
+      } else if (key.length > 0) {
+        childPath = `${candidatePath}.${key}`;
+      } else {
+        childPath = `${candidatePath}[""]`;
+      }
+
+      if (key === 'description' && typeof child === 'string') {
+        descriptions.push({ path: childPath, length: child.length });
+      }
+      collect(child, childPath);
+    }
+  };
+
+  collect(value, path);
+
+  const errors = descriptions
+    .filter(description => description.length > maxLength)
+    .map(description => ({path:description.path,
+      message:`${description.path} exceeds maximum description length of ${maxLength} characters (frontmatter overhead reserved)`
+    }));
+  const aggregateLength = descriptions.reduce((total, description) => total + description.length, 0);
+  if (descriptions.length > 1 && aggregateLength > maxLength) {
+    errors.push({path, message:
+      `${path} description fields total ${aggregateLength} characters, exceeding the aggregate ` +
+      `frontmatter description budget of ${maxLength} characters`
+    });
+  }
+
+  return errors;
+}
+
+export { collectGatekeeperAuthoringIssues } from '../../services/validation/GenericElementValidator.js';
+
+export function collectGatekeeperAuthoringErrors(input: Record<string, unknown> | undefined, metadata?: unknown): string[] {
+  return [...new Set(collectGatekeeperAuthoringIssues(input, metadata).map(issue => issue.message))];
 }
 
 export function formatGatekeeperValidationMessage(errors: string[]): string {
@@ -112,7 +142,7 @@ export function formatGatekeeperValidationMessage(errors: string[]): string {
   ].join('\n');
 }
 // Delegate to shared normalization utility (Issue #433)
-const ELEMENT_TYPE_ALIASES = ELEMENT_TYPE_MAP;
+const ELEMENT_TYPE_ALIASES: Partial<Record<string, ElementType>> = ELEMENT_TYPE_MAP;
 
 const ELEMENT_TYPE_LABELS: Record<ElementType, { singular: string; plural: string }> = {
   [ElementType.PERSONA]: { singular: 'persona', plural: 'personas' },
@@ -149,9 +179,6 @@ export function formatValidElementTypesList(): string {
 
 export function getElementTypeLabel(type: ElementType, options: { plural?: boolean } = {}): string {
   const label = ELEMENT_TYPE_LABELS[type];
-  if (!label) {
-    return options.plural ? type : type.replace(/s$/, '');
-  }
   return options.plural ? label.plural : label.singular;
 }
 
@@ -161,11 +188,12 @@ export function getElementFilename(type: ElementType, name: string): string {
   return `${safeSlug}${extension}`;
 }
 
+/** Every element manager resolves a name through its shared selector; there is no handler-side fallback. */
 export interface ElementManagerOperations<T> {
-  list?: () => Promise<T[]>;
-  find?: (predicate: (candidate: T) => boolean) => Promise<T | undefined>;
-  load?: (filePath: string) => Promise<T>;
+  findByName: (name: string) => Promise<T | undefined>;
 }
+
+type ElementWithOptionalName = { metadata?: { name?: string } };
 
 /**
  * Known metadata properties for each element type.
@@ -214,30 +242,14 @@ export const KNOWN_METADATA_PROPERTIES: Record<ElementType, Set<string>> = {
     'variables', 'template', 'category', 'outputFormat', 'output_format',
     'content', 'instructions', 'format', 'schema'
   ]),
-  [ElementType.AGENT]: new Set([
-    // Common metadata
-    'name', 'description', 'author', 'version', 'tags', 'created', 'modified',
-    // Gatekeeper policy (all element types)
-    'gatekeeper',
-    // Agent V1 fields (legacy, still supported)
-    'goals', 'constraints', 'capabilities', 'triggers', 'state', 'actions',
-    'decisionFramework', 'decision_framework', 'skills',
-    // Agent V2 fields (v2.0.0 Agentic Loop Redesign)
-    'goal', 'activates', 'tools', 'systemPrompt', 'system_prompt',
-    'autonomy', 'resilience', 'successCriteria', 'success_criteria',
-    // Issue #585: Body content fields (stored in extensions.instructions)
-    'content', 'instructions',
-    // V1 backward compatibility
-    'specializations', 'riskTolerance', 'risk_tolerance',
-    'learningEnabled', 'learning_enabled', 'maxConcurrentGoals', 'max_concurrent_goals'
-  ]),
+  [ElementType.AGENT]: new Set(AGENT_KNOWN_METADATA_FIELDS),
   [ElementType.MEMORY]: new Set([
     // Common metadata
     'name', 'description', 'author', 'version', 'tags', 'created', 'modified',
     // Gatekeeper policy (all element types)
     'gatekeeper',
     // Memory-specific
-    'id', 'entries', 'instructions', 'retentionPolicy', 'retention_policy', 'maxEntries',
+    'id', 'entries', 'instructions', 'retentionPolicy', 'retention_policy', 'maxEntries', 'onFull', 'on_full',
     'max_entries', 'category', 'scope'
   ]),
   [ElementType.ENSEMBLE]: new Set([
@@ -269,7 +281,7 @@ export const KNOWN_METADATA_PROPERTIES: Record<ElementType, Set<string>> = {
  * // Type-specific correction (only applies to specified types):
  * 'members': { correct: 'elements', elementTypes: [ElementType.ENSEMBLE] }
  */
-const PROPERTY_CORRECTIONS: Record<string, { correct: string; elementTypes?: ElementType[] }> = {
+const PROPERTY_CORRECTIONS: Partial<Record<string, { correct: string; elementTypes?: ElementType[] }>> = {
   // Ensemble: 'members' is a common mistake - should be 'elements'
   'members': { correct: 'elements', elementTypes: [ElementType.ENSEMBLE] },
   'member': { correct: 'elements', elementTypes: [ElementType.ENSEMBLE] },
@@ -297,6 +309,50 @@ export interface UnknownPropertyWarning {
   message: string;
 }
 
+function collectOperationOverlapWarnings(
+  allow: string[] | undefined,
+  confirm: string[] | undefined
+): UnknownPropertyWarning[] {
+  if (!allow?.length || !confirm?.length) {
+    return [];
+  }
+  const allowSet = new Set(allow);
+  return confirm
+    .filter(operation => allowSet.has(operation))
+    .map(operation => ({
+      property: 'gatekeeper',
+      message: `Operation '${operation}' appears in both allow and confirm — most restrictive policy (confirm) will apply.`,
+    }));
+}
+
+function collectPatternConflictWarnings(
+  denyPatterns: string[] | undefined,
+  comparedPatterns: string[] | undefined,
+  messagePrefix: string
+): UnknownPropertyWarning[] {
+  if (!denyPatterns?.length || !comparedPatterns?.length) {
+    return [];
+  }
+  return findPatternConflicts(denyPatterns, comparedPatterns).map(conflict => ({
+    property: 'gatekeeper.externalRestrictions',
+    message: `${messagePrefix}: ${conflict}`,
+  }));
+}
+
+function collectPatternSyntaxWarnings(
+  patternFields: Array<[string[] | undefined, string]>
+): UnknownPropertyWarning[] {
+  return patternFields.flatMap(([patterns, fieldName]) => {
+    if (!patterns?.length) {
+      return [];
+    }
+    return analyzePatternSyntax(patterns, fieldName).map(message => ({
+      property: 'gatekeeper.externalRestrictions',
+      message,
+    }));
+  });
+}
+
 /**
  * Validate a gatekeeper policy in element metadata.
  * Returns warnings (not throws) for invalid policy structures,
@@ -314,63 +370,39 @@ export function validateGatekeeperPolicy(
 
   try {
     const policy = parseElementPolicy(metadata);
+    if (!policy) {
+      return [];
+    }
     const warnings: UnknownPropertyWarning[] = [];
 
     // Issue #674: Warn when an operation appears in both allow and confirm lists
     // The most restrictive policy (confirm) will apply, but the overlap is likely a mistake
-    if (policy?.allow?.length && policy?.confirm?.length) {
-      const allowSet = new Set(policy.allow);
-      for (const op of policy.confirm) {
-        if (allowSet.has(op)) {
-          warnings.push({
-            property: 'gatekeeper',
-            message: `Operation '${op}' appears in both allow and confirm — most restrictive policy (confirm) will apply.`,
-          });
-        }
-      }
-    }
+    warnings.push(...collectOperationOverlapWarnings(policy.allow, policy.confirm));
 
     // Issue #625 Phase 2: Detect allow/deny pattern conflicts
-    if (policy?.externalRestrictions) {
+    if (policy.externalRestrictions) {
       const { allowPatterns, denyPatterns, confirmPatterns } = policy.externalRestrictions;
-      if (allowPatterns?.length && denyPatterns?.length) {
-        const conflicts = findPatternConflicts(denyPatterns, allowPatterns);
-        for (const conflict of conflicts) {
-          warnings.push({
-            property: 'gatekeeper.externalRestrictions',
-            message: `Pattern conflict (deny takes precedence): ${conflict}`,
-          });
-        }
-      }
-
-      // Issue #1660: Detect confirm/deny pattern conflicts
-      if (confirmPatterns?.length && denyPatterns?.length) {
-        const conflicts = findPatternConflicts(denyPatterns, confirmPatterns);
-        for (const conflict of conflicts) {
-          warnings.push({
-            property: 'gatekeeper.externalRestrictions',
-            message: `Pattern conflict (deny takes precedence over confirm): ${conflict}`,
-          });
-        }
-      }
+      warnings.push(
+        ...collectPatternConflictWarnings(
+          denyPatterns,
+          allowPatterns,
+          'Pattern conflict (deny takes precedence)'
+        ),
+        // Issue #1660: Detect confirm/deny pattern conflicts
+        ...collectPatternConflictWarnings(
+          denyPatterns,
+          confirmPatterns,
+          'Pattern conflict (deny takes precedence over confirm)'
+        ),
+      );
 
       // Issue #1664: Enhanced pattern syntax validation
-      const allPatternArrays: [string[] | undefined, string][] = [
+      const allPatternArrays: Array<[string[] | undefined, string]> = [
         [denyPatterns, 'denyPatterns'],
         [confirmPatterns, 'confirmPatterns'],
         [allowPatterns, 'allowPatterns'],
       ];
-      for (const [patterns, fieldName] of allPatternArrays) {
-        if (patterns?.length) {
-          const syntaxWarnings = analyzePatternSyntax(patterns, fieldName);
-          for (const warning of syntaxWarnings) {
-            warnings.push({
-              property: 'gatekeeper.externalRestrictions',
-              message: warning,
-            });
-          }
-        }
-      }
+      warnings.push(...collectPatternSyntaxWarnings(allPatternArrays));
     }
 
     return warnings;
@@ -406,9 +438,6 @@ export function detectUnknownMetadataProperties(
   }
 
   const knownProperties = KNOWN_METADATA_PROPERTIES[elementType];
-  if (!knownProperties) {
-    return [];
-  }
 
   const warnings: UnknownPropertyWarning[] = [];
 
@@ -508,52 +537,45 @@ export function formatElementResolutionWarnings(result: { ambiguous: Array<{ ele
   return lines.join('\n');
 }
 
-export async function resolveElementByName<T>(
+export async function resolveElementByName<T extends ElementWithOptionalName>(
   manager: ElementManagerOperations<T> | null | undefined,
-  type: ElementType,
   name: string
 ): Promise<T | undefined> {
   if (!manager) {
     return undefined;
   }
+  return manager.findByName(name);
+}
 
-  if (typeof manager.list === 'function') {
-    const elements = await manager.list();
-    if (Array.isArray(elements) && elements.length > 0) {
-      const found = findElementFlexibly(name, elements as any[]);
-      if (found) {
-        return found as T;
-      }
+/** Preserve description diagnostics while exposing request-relative paths. */
+export function findRequestDescriptionIssues(value: unknown): {path: string; message: string}[] {
+  return findOversizedDescriptionIssues(value).map(issue => ({...issue, path:issue.path.replace(/^input(?:\.|(?=\[))/, '')}));
+}
+
+/** Only the resolver's explicit caller-name refusal is a request error. */
+export async function resolveRequestElementTypes(
+  elements: Parameters<typeof resolveElementTypes>[0], context: Parameters<typeof resolveElementTypes>[1], paths: readonly string[],
+): ReturnType<typeof resolveElementTypes> {
+  assertRequestMemberTypes(elements, paths);
+  try {
+    const resolution = await resolveElementTypes(elements, context);
+    if (resolution.notFound.length || resolution.ambiguous.length) {
+      const message = `Cannot infer ensemble member types. Provide element_type for: ${[
+        ...resolution.notFound, ...resolution.ambiguous.map(member => member.element_name),
+      ].join(', ')}`;
+      throw new ElementRequestValidationError([message], paths.map(path => ({path, message})));
     }
+    return resolution;
+  } catch (cause) {
+    if (!(cause instanceof ValidationError)) throw cause;
+    throw new ElementRequestValidationError([cause.message], paths.map(path => ({path, message:cause.message})));
   }
+}
 
-  if (typeof manager.find === 'function') {
-    const lowered = name.toLowerCase();
-    const slug = slugify(name);
-    const found = await manager.find((candidate: any) => {
-      const candidateName = candidate?.metadata?.name;
-      if (typeof candidateName !== 'string') {
-        return false;
-      }
-      const candidateSlug = slugify(candidateName);
-      return candidateName.toLowerCase() === lowered || candidateSlug === slug;
-    });
-    if (found) {
-      return found;
-    }
-  }
-
-  if (typeof manager.load === 'function') {
-    const candidateFilename = getElementFilename(type, name);
-    try {
-      return await manager.load(candidateFilename);
-    } catch (error) {
-      logger.debug(`[ElementCRUD] Direct load failed for ${type}:${name}`, {
-        error: error instanceof Error ? error.message : String(error)
-      });
-    }
-  }
-
-  logger.debug(`[ElementCRUD] Unable to locate ${type}:${name} via available manager operations.`);
-  return undefined;
+/** Attribute shared member-shape diagnostics to each supplied elements location. */
+export function assertRequestMemberTypes(elements: unknown, paths: readonly string[]): void {
+  const issues = ensembleMemberTypeIssues(elements).flatMap(issue => paths.map(path => ({
+    ...issue, path: `${path}${issue.path.slice('elements'.length)}`,
+  })));
+  if (issues.length) throw new ElementRequestValidationError(issues.map(issue => issue.message), issues);
 }

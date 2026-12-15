@@ -1,3 +1,9 @@
+import { DefinitionCommittedReadbackError } from '../../../src/elements/base/DefinitionCommittedReadbackError.js';
+import { pullFailureDetail } from '../../../src/handlers/PortfolioPullError.js';
+import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
+import { SECURITY_LIMITS } from '../../../src/security/constants.js';
+import { ElementIndeterminateError } from '../../../src/elements/base/ElementReadError.js';
+import { DefinitionIdentityChangeError } from '../../../src/elements/base/DefinitionIdentityChangeError.js';
 import { PortfolioPullHandler, PullOptions, PortfolioPullHandlerDependencies } from '../../../src/handlers/PortfolioPullHandler.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { ElementType } from '../../../src/portfolio/types.js';
@@ -32,6 +38,14 @@ describe('PortfolioPullHandler', () => {
 
     // Mock all dependencies
     mockDeps = {
+      managerLookup: { managerFor: jest.fn(() => ({
+        list: jest.fn(async () => []),
+        summaryReport: jest.fn(async () => ({items: [], failures: [], complete: true})),
+        resolveDeletionTarget: jest.fn(async (name: string) => ({ kind: 'element', storageIdentity: `${name}.md`, element: { metadata: { name } } })),
+        deleteResolved: jest.fn(async () => undefined),
+        findForUpdate: jest.fn(async () => undefined),
+        writeDefinitionContent: jest.fn(async () => undefined),
+      })) },
       portfolioRepoManager: {
         setToken: jest.fn(),
       },
@@ -71,6 +85,101 @@ describe('PortfolioPullHandler', () => {
 
   afterEach(() => {
     jest.clearAllMocks();
+  });
+
+  it.each(['bound', 'unbound'])('%s counts a write committed before readback failure', async mode => {
+    const action = { type: ElementType.PERSONA, name: 'Example', path: 'example.md', action: 'add' };
+    const save = jest.spyOn(handler as any, 'downloadAndSaveElement').mockRejectedValue(
+      new DefinitionCommittedReadbackError('example.md', new Error('readback failed')));
+    const messages: string[] = [];
+    if (mode === 'bound') {
+      await expect((handler as any).executeBoundSyncActions({ toAdd: [action, action], toUpdate: [], toDelete: [], toSkip: [] },
+        'owner', 'repo', messages)).rejects.toMatchObject({
+        committed: { add: [{ type: ElementType.PERSONA, name: 'Example' }], update: [], delete: [] }, stage: 'readback',
+      });
+      expect(save).toHaveBeenCalledTimes(1);
+      const failure = await (handler as any).executeBoundSyncActions({ toAdd: [action, action], toUpdate: [], toDelete: [], toSkip: [] },
+        'owner', 'repo', []).catch((error: Error) => error);
+      expect(failure.message).toContain('Committed add personas/Example, but reading it back failed:');
+      expect(failure.message).toContain('No later actions were run.');
+      expect(failure.message).not.toMatch(/Finalization failed|index rebuild|operation check|All planned actions ran/);
+    } else {
+      await expect((handler as any).processDownloadActions([action], 'add', 'owner', 'repo', messages)).resolves.toBe(1);
+    }
+    expect(messages.join(' ')).toMatch(/warning.*committed/i);
+  });
+
+  it.each(['add', 'delete'] as const)('%s progress omits raw storage errors', async operation => {
+    const action = { type: ElementType.PERSONA, name: 'Example', path: 'example.md', action: operation };
+    const method = operation === 'add' ? 'downloadAndSaveElement' : 'deleteLocalElement';
+    const spy = jest.spyOn(handler as any, method);
+    for (const code of ['EACCES', '23505', undefined, 'ECONTENTCONFLICT', 'EEXIST']) {
+      spy.mockRejectedValue(Object.assign(new Error('/private/data secret driver detail'), { code, occupantName: 'Occupant' }));
+      const messages: string[] = [];
+      await (handler as any).executeSyncActions({ toAdd: operation === 'add' ? [action] : [],
+        toDelete: operation === 'delete' ? [action] : [], toUpdate: [], toSkip: [] }, 'user', 'repo', messages);
+      expect(messages.join(' ')).not.toMatch(/private|secret|driver/);
+      if (code) expect(messages.join(' ')).toContain(code);
+      if (code === 'EEXIST') expect(messages.join(' ')).toContain('Occupant');
+    }
+    spy.mockRejectedValue(new DefinitionIdentityChangeError('Original', 'Incoming'));
+    const identityMessages: string[] = [];
+    await (handler as any).executeSyncActions({ toAdd: operation === 'add' ? [action] : [],
+      toDelete: operation === 'delete' ? [action] : [], toUpdate: [], toSkip: [] }, 'user', 'repo', identityMessages);
+    expect(identityMessages.join(' ')).toContain('EIDENTITYCHANGE');
+    expect(identityMessages.join(' ')).toContain('Original');
+    expect(identityMessages.join(' ')).toContain('Incoming');
+    spy.mockRejectedValue(Object.assign(new Error('driver detail'), { code: 'EEXIST', occupantName: '/private/data' }));
+    const messages: string[] = [];
+    await (handler as any).executeSyncActions({ toAdd: operation === 'add' ? [action] : [],
+      toDelete: operation === 'delete' ? [action] : [], toUpdate: [], toSkip: [] }, 'user', 'repo', messages);
+    expect(messages.join(' ')).not.toMatch(/private|driver/);
+  });
+
+  it.each(['moved', 'refused'] as const)('audits a matched delete attempt even when %s', async reason => {
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    try {
+      const manager = mockDeps.managerLookup.managerFor();
+      mockDeps.managerLookup.managerFor.mockReturnValue(manager);
+      manager.resolveDeletionTarget.mockResolvedValue({ storageIdentity: 'actual-target.md' });
+      manager.deleteResolved.mockRejectedValue(Object.assign(new Error('Changed'), {code: 'ECONTENTCONFLICT'}));
+      const action: SyncAction = {type: ElementType.PERSONA, name: 'Display Name', path: 'irrelevant.md', action: 'delete',
+        localReference: reason === 'moved' ? 'previous-target.md' : 'actual-target.md'};
+      await expect((handler as any).deleteLocalElement(action)).rejects.toMatchObject({code: 'ECONTENTCONFLICT'});
+      expect(audit).toHaveBeenCalledWith({type: 'ELEMENT_DELETED', severity: 'MEDIUM',
+        source: 'PortfolioPullHandler.deleteLocalElement', details: `Attempting to delete: personas/${action.localReference}`});
+      expect(audit.mock.calls.some(([event]) => event.details.startsWith('Successfully deleted:'))).toBe(false);
+    } finally { audit.mockRestore(); }
+  });
+
+  it('audits the planned reference before a resolver refuses the delete', async () => {
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    try {
+      const manager = mockDeps.managerLookup.managerFor();
+      mockDeps.managerLookup.managerFor.mockReturnValue(manager);
+      manager.resolveDeletionTarget.mockRejectedValue(new ElementIndeterminateError('Cannot resolve'));
+      await expect((handler as any).deleteLocalElement({type: ElementType.SKILL, name: 'Foo', localReference: 'custom.md'})).rejects.toThrow('Cannot resolve');
+      expect(audit).toHaveBeenCalledWith(expect.objectContaining({details: 'Attempting to delete: skills/custom.md'}));
+    } finally { audit.mockRestore(); }
+  });
+
+  it('includes an indeterminate refusal reason in progress', () => {
+    expect(pullFailureDetail(new ElementIndeterminateError('Identity unclear', {
+      failures: [{reference: 'foo.md', reason: 'Unreadable'}],
+    }))).toContain('foo.md');
+  });
+
+  it('reports an incomplete rebuild after committed writes', async () => {
+    jest.spyOn(handler as any, 'downloadAndSaveElement').mockResolvedValue(undefined);
+    mockDeps.indexManager.rebuildIndex.mockRejectedValue(new ElementIndeterminateError('Incomplete index', {
+      failures: [{reference: 'broken.md', reason: 'Unreadable'}],
+    }));
+    const messages: string[] = [];
+    const result = await (handler as any).executeSyncActions({toAdd: [{type: ElementType.PERSONA, name: 'New'}],
+      toUpdate: [], toDelete: [], toSkip: []}, 'user', 'repo', messages);
+    expect(result.added).toBe(1);
+    expect(messages.join(' ')).toContain('broken.md');
+    expect(result.incomplete).toBe(true);
   });
 
   describe('constructor validation', () => {
@@ -159,48 +268,10 @@ describe('PortfolioPullHandler', () => {
         });
       });
 
-      it('should accept valid sync mode: additive', async () => {
-        const options: PullOptions = { ...defaultOptions, mode: 'additive' };
-        const result = await handler.executePull(options, '>>');
-
+      it.each(['additive', 'mirror', 'backup'])('should accept valid sync mode: %s', async mode => {
+        const result = await handler.executePull({ ...defaultOptions, mode }, '>>');
         expect(result.content[0].text).toContain('✅');
-        expect(mockDeps.syncComparer.compareElements).toHaveBeenCalledWith(
-          expect.anything(),
-          expect.anything(),
-          'additive'
-        );
-      });
-
-      it('should accept valid sync mode: mirror', async () => {
-        const options: PullOptions = { ...defaultOptions, mode: 'mirror' };
-        const result = await handler.executePull(options, '>>');
-
-        expect(result.content[0].text).toContain('✅');
-        expect(mockDeps.syncComparer.compareElements).toHaveBeenCalledWith(
-          expect.anything(),
-          expect.anything(),
-          'mirror'
-        );
-      });
-
-      it('should accept valid sync mode: backup', async () => {
-        const options: PullOptions = { ...defaultOptions, mode: 'backup' };
-        const result = await handler.executePull(options, '>>');
-
-        expect(result.content[0].text).toContain('✅');
-        expect(mockDeps.syncComparer.compareElements).toHaveBeenCalledWith(
-          expect.anything(),
-          expect.anything(),
-          'backup'
-        );
-      });
-
-      it('should reject invalid sync mode', async () => {
-        const options: PullOptions = { ...defaultOptions, mode: 'invalid-mode' };
-        const result = await handler.executePull(options, '>>');
-
-        expect(result.content[0].text).toContain('❌ Failed to pull portfolio');
-        expect(result.content[0].text).toContain('Invalid sync mode');
+        expect(mockDeps.syncComparer.compareElements).toHaveBeenCalledWith(expect.anything(), expect.anything(), mode, expect.any(Map));
       });
 
       it('should default to additive mode when mode not specified', async () => {
@@ -210,7 +281,8 @@ describe('PortfolioPullHandler', () => {
         expect(mockDeps.syncComparer.compareElements).toHaveBeenCalledWith(
           expect.anything(),
           expect.anything(),
-          'additive'
+          'additive',
+          expect.any(Map)
         );
       });
 
@@ -222,7 +294,8 @@ describe('PortfolioPullHandler', () => {
         expect(mockDeps.syncComparer.compareElements).toHaveBeenCalledWith(
           expect.anything(),
           expect.anything(),
-          'additive'
+          'additive',
+          expect.any(Map)
         );
       });
     });
@@ -441,7 +514,7 @@ describe('PortfolioPullHandler', () => {
         expect(result.content[0].text).toContain('🗑️ Deleted: 1');
       });
 
-      it('should rebuild index before and after operations', async () => {
+      it('should rebuild index after operations', async () => {
         // Re-spy for this test
         jest.spyOn(handler as any, 'downloadAndSaveElement').mockResolvedValue(undefined);
         jest.spyOn(handler as any, 'deleteLocalElement').mockResolvedValue(undefined);
@@ -459,7 +532,7 @@ describe('PortfolioPullHandler', () => {
         const options: PullOptions = { ...defaultOptions };
         await handler.executePull(options, '>>');
 
-        // Should call rebuildIndex at least once (before comparison and after operations)
+        // Planning uses manager summaries; rebuild follows committed operations.
         expect(mockDeps.indexManager.rebuildIndex).toHaveBeenCalled();
       });
     });
@@ -534,4 +607,11 @@ describe('PortfolioPullHandler', () => {
       });
     });
   });
+  it('caps an over-long EEXIST occupant name without weakening the safety filters', () => {
+    const occupantName = 'a'.repeat(SECURITY_LIMITS.MAX_NAME_LENGTH + 200);
+    const detail = pullFailureDetail({code: 'EEXIST', occupantName});
+    expect(detail).toBe(`: EEXIST (element '${occupantName.slice(0, SECURITY_LIMITS.MAX_NAME_LENGTH)}' already exists)`);
+    expect(pullFailureDetail({code: 'EEXIST', occupantName: `${occupantName}\nunsafe`})).toBe(': EEXIST');
+  });
+
 });

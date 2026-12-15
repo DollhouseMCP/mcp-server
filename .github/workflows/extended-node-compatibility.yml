@@ -3,9 +3,9 @@ name: Extended Node Compatibility
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, beta]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, beta, feat/3359-verified-hook-sessions]
   schedule:
     - cron: '0 6 * * 1'  # Weekly on Monday 6 AM UTC
   workflow_dispatch:
@@ -22,17 +22,31 @@ env:
 
 jobs:
   extended-compatibility:
-    name: Test (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    name: Extended (${{ matrix.os }}, Node ${{ matrix.node-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 15 }}
+    needs: [owner-erasure-capacity, serial-storage-tests, serial-storage-tests-tail]
+    if: ${{ always() }}
 
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &extended-platforms
         os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: ['20.x', '22.x']
 
     steps:
+      - name: Enforce complete required storage matrices
+        shell: bash
+        env:
+          ERASURE_MATRIX_RESULT: ${{ needs.owner-erasure-capacity.result }}
+          STORAGE_MATRIX_RESULT: ${{ needs.serial-storage-tests.result }}
+          STORAGE_TAIL_MATRIX_RESULT: ${{ needs.serial-storage-tests-tail.result }}
+        run: |
+          if [ "$ERASURE_MATRIX_RESULT" != "success" ] || [ "$STORAGE_MATRIX_RESULT" != "success" ] || [ "$STORAGE_TAIL_MATRIX_RESULT" != "success" ]; then
+            echo "Every owner erasure and serial storage matrix job must succeed; failed, cancelled, skipped or missing results refuse this gate."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -99,8 +113,26 @@ jobs:
           # REMOVED restore-keys for consistency with TypeScript cache fix
           # Jest cache can also become stale and cause test failures
 
-      - name: Run test suite
-        run: npm test
+      - name: Run ordinary unit matrix
+        id: original_tests
+        # Preserve npm test's VM flags and full-suite timing-selection signal.
+        env:
+          NODE_OPTIONS: '${{ env.NODE_OPTIONS }} --experimental-vm-modules --no-warnings'
+          DOLLHOUSE_MODEL_PYTHON_CONTRACT: github-cache-cpython-3.12.10-x64
+          npm_lifecycle_script: 'cross-env "NODE_OPTIONS=$NODE_OPTIONS --experimental-vm-modules --no-warnings" jest --config tests/jest.config.cjs'
+        run: node node_modules/jest/bin/jest.js --config tests/jest.config.cjs --testPathPatterns='^(?!.*(?:^|/)(?:FileMemoryOwnedCreate|FileMemoryArchiveCleanupCapacity|FileMemoryOwnedRename|FileMemoryOwnedDeleteCapacity|FileMemoryOwnedErasureCapacity|FileMemoryOwnedErasure|FileMemoryOwnedErasureAcceptance|FileMemoryOwnedErasureCrash|FileMemoryErasureInspection|FileMemoryErasureInspectionOwnership|FileMemoryAdoptionRecoveryCapacity|FileMemoryReservedAdoptionRecovery|FileMemoryAbsentRegistryRecovery|FileMemoryMissingOwnersRecovery|FileMemoryVolumeListCapacity|FileMemoryVolumeList|FileMemoryListProofBudget|FileMemoryOwnedDelete|FileMemoryVolumeStore|FileMemoryAdoptionRecoveryScanBudget|AdoptionScanSetupOwnership|hostedGracefulStop|ownedFixtureProcess|hostedGracefulStopPolling)[.]test[.]ts$).*'
+        continue-on-error: true
+
+      - name: Enforce all required test groups
+        if: always()
+        shell: bash
+        env:
+          TEST_OUTCOME: ${{ steps.original_tests.outcome }}
+        run: |
+          if [ "$TEST_OUTCOME" != "success" ]; then
+            echo "Ordinary unit tests must pass compatibility validation."
+            exit 1
+          fi
 
       - name: Compatibility validation
         run: |
@@ -114,3 +146,191 @@ jobs:
           echo "🚨 Extended Node Compatibility failed on scheduled run"
           echo "This indicates a potential compatibility issue with Node.js ${{ matrix.node-version }} on ${{ matrix.os }}"
           echo "Please investigate: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+  # The original check names enforce this entire shared matrix before ordinary tests.
+  # Windows retains the suite's existing intentional POSIX skip.
+  owner-erasure-capacity:
+    name: Extended owner erasure (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: *extended-platforms
+    env:
+      TEST_PERSONAS_DIR: ${{ github.workspace }}/test-personas
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          fetch-tags: true
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install dependencies without scripts
+        run: npm ci --ignore-scripts
+      - name: Build project
+        run: npm run build
+      - name: Run required owner erasure capacity suite
+        id: erasure_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryOwnedErasureCapacity.test.ts
+      - name: Enforce owner erasure execution
+        if: always()
+        shell: bash
+        env:
+          ERASURE_OUTCOME: ${{ steps.erasure_tests.outcome }}
+        run: |
+          if [ "$ERASURE_OUTCOME" != "success" ]; then
+            echo "The complete owner erasure suite must execute successfully."
+            exit 1
+          fi
+
+  serial-storage-tests:
+    name: Extended serial storage (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: *extended-platforms
+    env:
+      TEST_PERSONAS_DIR: ${{ github.workspace }}/test-personas
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          fetch-tags: true
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install dependencies without scripts
+        run: npm ci --ignore-scripts
+      - name: Build project
+        run: npm run build
+      - name: Run required managed owner erasure lifecycle suite
+        id: lifecycle_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryOwnedErasure.test.ts
+        continue-on-error: true
+      - name: Run required owner erasure acceptance suite
+        id: acceptance_tests
+        shell: bash
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryOwnedErasureAcceptance.test.ts
+        continue-on-error: true
+      - name: Run required owner erasure crash recovery suite
+        id: crash_tests
+        shell: bash
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryOwnedErasureCrash.test.ts
+        continue-on-error: true
+      - name: Run required erasure inspection capacity suite
+        id: inspection_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryErasureInspection.test.ts tests/unit/storage/FileMemoryErasureInspectionOwnership.test.ts
+        continue-on-error: true
+      - name: Run required adoption recovery scan budget suite
+        id: adoption_scan_tests
+        shell: bash
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryAdoptionRecoveryScanBudget.test.ts tests/unit/storage/AdoptionScanSetupOwnership.test.ts
+        continue-on-error: true
+      - name: Enforce every serial storage suite
+        if: always()
+        shell: bash
+        env:
+          LIFECYCLE_OUTCOME: ${{ steps.lifecycle_tests.outcome }}
+          ACCEPTANCE_OUTCOME: ${{ steps.acceptance_tests.outcome }}
+          CRASH_OUTCOME: ${{ steps.crash_tests.outcome }}
+          INSPECTION_OUTCOME: ${{ steps.inspection_tests.outcome }}
+          ADOPTION_SCAN_OUTCOME: ${{ steps.adoption_scan_tests.outcome }}
+        run: |
+          readonly expected_outcome=success
+          if [ "$LIFECYCLE_OUTCOME" != "$expected_outcome" ] || [ "$ACCEPTANCE_OUTCOME" != "$expected_outcome" ] || [ "$CRASH_OUTCOME" != "$expected_outcome" ] || [ "$INSPECTION_OUTCOME" != "$expected_outcome" ] || [ "$ADOPTION_SCAN_OUTCOME" != "$expected_outcome" ]; then
+            echo "Every serial storage, hosted graceful stop and polling model suite must execute successfully."
+            exit 1
+          fi
+
+  serial-storage-tests-tail:
+    name: Extended serial storage tail (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: *extended-platforms
+    env:
+      TEST_PERSONAS_DIR: ${{ github.workspace }}/test-personas
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          fetch-tags: true
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install dependencies without scripts
+        run: npm ci --ignore-scripts
+      - name: Build project
+        run: npm run build
+      - name: Run required adoption recovery capacity suites
+        id: adoption_recovery_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryAdoptionRecoveryCapacity.test.ts tests/unit/storage/FileMemoryReservedAdoptionRecovery.test.ts tests/unit/storage/FileMemoryAbsentRegistryRecovery.test.ts tests/unit/storage/FileMemoryMissingOwnersRecovery.test.ts
+        continue-on-error: true
+      - name: Run required CREATE capacity suite
+        id: create_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryOwnedCreate.test.ts
+        continue-on-error: true
+      - name: Run required archive cleanup capacity suite
+        id: cleanup_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryArchiveCleanupCapacity.test.ts
+        continue-on-error: true
+      - name: Run required managed RENAME suite
+        id: rename_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryOwnedRename.test.ts
+        continue-on-error: true
+      - name: Run required head DELETE capacity suite
+        id: delete_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryOwnedDeleteCapacity.test.ts
+        continue-on-error: true
+      - name: Run required volume list capacity suites
+        id: volume_list_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryVolumeListCapacity.test.ts tests/unit/storage/FileMemoryVolumeList.test.ts tests/unit/storage/FileMemoryListProofBudget.test.ts
+        continue-on-error: true
+      - name: Run required delete and archive collision capacity suites
+        id: delete_collision_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/storage/FileMemoryOwnedDelete.test.ts tests/unit/storage/FileMemoryVolumeStore.test.ts
+        continue-on-error: true
+      - name: Run required hosted graceful stop suite
+        id: helper_tests
+        run: npm test -- --runInBand --runTestsByPath tests/unit/scripts/hostedGracefulStop.test.ts tests/unit/scripts/ownedFixtureProcess.test.ts
+        continue-on-error: true
+      - name: Run required graceful-stop polling model
+        id: polling_tests
+        env:
+          DOLLHOUSE_MODEL_PYTHON_CONTRACT: github-cache-cpython-3.12.10-x64
+        run: npm test -- --runInBand --runTestsByPath tests/unit/scripts/hostedGracefulStopPolling.test.ts
+        continue-on-error: true
+      - name: Enforce every serial storage suite
+        if: always()
+        shell: bash
+        env:
+          CREATE_OUTCOME: ${{ steps.create_tests.outcome }}
+          CLEANUP_OUTCOME: ${{ steps.cleanup_tests.outcome }}
+          RENAME_OUTCOME: ${{ steps.rename_tests.outcome }}
+          DELETE_OUTCOME: ${{ steps.delete_tests.outcome }}
+          ADOPTION_RECOVERY_OUTCOME: ${{ steps.adoption_recovery_tests.outcome }}
+          VOLUME_LIST_OUTCOME: ${{ steps.volume_list_tests.outcome }}
+          DELETE_COLLISION_OUTCOME: ${{ steps.delete_collision_tests.outcome }}
+          HELPER_OUTCOME: ${{ steps.helper_tests.outcome }}
+          POLLING_OUTCOME: ${{ steps.polling_tests.outcome }}
+        run: |
+          readonly expected_outcome=success
+          if [ "$CREATE_OUTCOME" != "$expected_outcome" ] || [ "$CLEANUP_OUTCOME" != "$expected_outcome" ] || [ "$RENAME_OUTCOME" != "$expected_outcome" ] || [ "$DELETE_OUTCOME" != "$expected_outcome" ] || [ "$ADOPTION_RECOVERY_OUTCOME" != "$expected_outcome" ] || [ "$VOLUME_LIST_OUTCOME" != "$expected_outcome" ] || [ "$DELETE_COLLISION_OUTCOME" != "$expected_outcome" ] || [ "$HELPER_OUTCOME" != "$expected_outcome" ] || [ "$POLLING_OUTCOME" != "$expected_outcome" ]; then
+            echo "Every serial storage, hosted graceful stop and polling model suite must execute successfully."
+            exit 1
+          fi

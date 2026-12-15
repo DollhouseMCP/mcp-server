@@ -1,3 +1,4 @@
+import { initialMemoryEntryTrust } from './memoryEntryAuthoring.js';
 /**
  * Memory Element - Persistent context storage for continuity and learning
  * 
@@ -22,6 +23,7 @@ import crypto from 'crypto';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { MetadataService } from '../../services/MetadataService.js';
+import { SECURITY_LIMITS } from '../../security/constants.js';
 // FIX #1315: ContentValidator no longer used in addEntry (moved to background validation)
 // Import removed to clean up unused dependencies
 import { MEMORY_CONSTANTS, MEMORY_SECURITY_EVENTS, MemoryOnFullPolicy, PrivacyLevel, StorageBackend, TRUST_LEVELS, TrustLevel } from './constants.js';
@@ -33,6 +35,7 @@ import DOMPurify from 'dompurify';
 import { JSDOM } from 'jsdom';
 import { LRUCache } from '../../cache/LRUCache.js';
 import { ContentValidator } from '../../security/contentValidator.js';
+import { markContentRejection } from '../../security/contentRejection.js';
 
 /**
  * Maximum length for individual trigger words used in Enhanced Index
@@ -88,7 +91,11 @@ export interface MemoryMetadata extends IElementMetadata {
   privacyLevel?: PrivacyLevel;
   searchable?: boolean;
   maxEntries?: number;
-  /** Permanent memories reject additions at capacity; expiring memories evict by default. */
+  /**
+   * What addEntry() does when the memory holds maxEntries entries (Issue #2859).
+   * Omitted: 'error' for permanent memories, 'evict_oldest' when retentionDays
+   * sets an expiring retention policy. See MEMORY_CONSTANTS.ON_FULL_POLICIES.
+   */
   onFull?: MemoryOnFullPolicy;
   encryptionEnabled?: boolean;
   // Search index configuration (Issue #984)
@@ -119,6 +126,11 @@ export interface MemoryEntry {
   sanitizedContent?: string;
   // Source information for trust decisions
   source?: string;  // e.g., 'user', 'web-scrape', 'agent', 'api'
+}
+
+/** One in-process append attempt; this is not a cross-process persistence revision. */
+export interface MemoryAppendSnapshot {
+  fingerprint: string;
 }
 
 export interface MemorySearchOptions {
@@ -172,69 +184,99 @@ export interface MemorySearchOptions {
  * - Preserve "pinned" memories regardless of age
  */
 export class Memory extends BaseElement implements IElement {
+  public override definitionExtensionsForWrite(): Record<string, unknown> | undefined {
+    return super.definitionExtensionsForWrite() ?? structuredClone(this.extensions);
+  }
+
+  protected override effectiveExtensionsOnImport(
+    incoming: Record<string, unknown> | undefined,
+    defaults: Record<string, unknown>
+  ): Record<string, unknown> {
+    return incoming ?? { ...defaults };
+  }
+
   // instructions inherited from BaseElement (v2.0 dual-field architecture)
   // content: overridden below with a custom getter that returns formatted entries
 
+  /** Bounded set for log deduplication — caps at 10k to prevent unbounded growth in long-running HTTP servers. */
   private static readonly createdMemoryNames = new Set<string>();
-  private static memoryManagerResolver?: () => { list(): Promise<Memory[]>; save(memory: Memory, filePath?: string): Promise<void>; } | undefined;
+  private static readonly MAX_CREATED_MEMORY_NAMES = 10_000;
+  // Issue #1948: Instance-injected service refs (replaces static resolvers).
+  // Set via constructor params when MemoryManager creates Memory instances.
+  private readonly _memoryManagerRef?: { list(): Promise<Memory[]>; save(memory: Memory, filePath?: string): Promise<void> };
+  private readonly _retentionPolicyRef?: { shouldEnforceOnLoad(): boolean; isEnabled(): boolean };
+  private readonly metadataServiceRef: MetadataService;
+  private readonly appendCandidate: boolean;
 
   /**
-   * Static resolver for RetentionPolicyService (Issue #51)
-   * Used to check if retention enforcement should happen on load
+   * @deprecated Issue #1948: Use constructor injection instead.
+   * Kept for backward compat with tests.
    */
-  private static retentionPolicyResolver?: () => { shouldEnforceOnLoad(): boolean; isEnabled(): boolean; } | undefined;
+  public static configureMemoryManagerResolver(_resolver: () => any): void { /* no-op */ }
+  public static configureRetentionPolicyResolver(_resolver: () => any): void { /* no-op */ }
+  public static resetResolvers(): void { /* no-op */ }
 
-  public static configureMemoryManagerResolver(resolver: () => { list(): Promise<Memory[]>; save(memory: Memory, filePath?: string): Promise<void>; } | undefined): void {
-    this.memoryManagerResolver = resolver;
+  // Issue #1948: Root memory manager ref for static methods (findByTrustLevel, etc.)
+  private static _rootMemoryManagerRef?: { list(): Promise<Memory[]>; save(memory: Memory, filePath?: string): Promise<void> };
+  private static unattributedAccessRefused = false;
+
+  /** Cold configured-process fence; this does not revoke already captured instance owners. */
+  static refuseUnattributedAccess(): void {
+    Memory.unattributedAccessRefused = true;
   }
 
-  /**
-   * Configure the RetentionPolicyService resolver (Issue #51)
-   * Called during DI container setup
-   */
-  public static configureRetentionPolicyResolver(resolver: () => { shouldEnforceOnLoad(): boolean; isEnabled(): boolean; } | undefined): void {
-    this.retentionPolicyResolver = resolver;
-  }
-
-  /**
-   * Reset all static resolvers (for test cleanup)
-   * Call this in afterEach hooks to prevent test isolation issues
-   * where a stale resolver references disposed services
-   */
-  public static resetResolvers(): void {
-    this.memoryManagerResolver = undefined;
-    this.retentionPolicyResolver = undefined;
-  }
-
-  /**
-   * Get the RetentionPolicyService instance
-   * Returns undefined if not configured (allows graceful fallback)
-   */
-  private static getRetentionPolicyService() {
-    if (!this.retentionPolicyResolver) {
-      return undefined;
+  private static requireUnattributedAccess(): void {
+    if (Memory.unattributedAccessRefused) {
+      throw new Error('Tenant-bound memory operation required; unattributed static memory access is unavailable');
     }
-    return this.retentionPolicyResolver();
   }
 
-  private static getMemoryManager() {
-    if (!this.memoryManagerResolver) {
-      throw new Error('Memory manager resolver not configured');
+  /** Set the root memory manager ref (called by Container). Warns on re-set (prevents silent replacement). */
+  static setRootMemoryManager(manager: { list(): Promise<Memory[]>; save(memory: Memory, filePath?: string): Promise<void> }): void {
+    if (Memory._rootMemoryManagerRef && Memory._rootMemoryManagerRef !== manager) {
+      // Warn but don't throw — tests create multiple containers
+      if (process.env.NODE_ENV !== 'test') {
+        throw new Error('Memory root manager already set — cannot replace at runtime');
+      }
     }
-    const manager = this.memoryManagerResolver();
-    if (!manager) {
-      throw new Error('Memory manager resolver returned undefined');
+    Memory._rootMemoryManagerRef = manager;
+  }
+
+  /** Get memory manager for static methods (findByTrustLevel, etc.) */
+  private static getStaticMemoryManager() {
+    Memory.requireUnattributedAccess();
+    if (!Memory._rootMemoryManagerRef) {
+      throw new Error('Memory root manager not configured — call Memory.setRootMemoryManager()');
     }
-    return manager;
+    return Memory._rootMemoryManagerRef;
+  }
+
+  private getRetentionPolicyService() {
+    return this._retentionPolicyRef;
+  }
+
+  private getMemoryManager() {
+    if (!this._memoryManagerRef) Memory.requireUnattributedAccess();
+    // Instance ref first (normal path), then static fallback (for static methods)
+    const ref = this._memoryManagerRef ?? Memory._rootMemoryManagerRef;
+    if (!ref) {
+      throw new Error('Memory manager ref not configured — Memory must be created via MemoryManager');
+    }
+    return ref;
   }
   // Memory-specific properties (with size limits to prevent memory leaks)
-  // Authoritative data must not be subject to cache eviction, including on load.
+  // Issue #2859: the authoritative entry store is a plain Map, not a cache.
+  // Its size is bounded by policy: maxEntries and MAX_ENTRY_SIZE on add,
+  // MAX_YAML_SIZE on save, LEGACY_MAX_YAML_SIZE on load.
   private entries: Map<string, MemoryEntry>;
   private storageBackend: StorageBackend;
   private retentionDays: number;
   private privacyLevel: PrivacyLevel;
   private searchable: boolean;
   private maxEntries: number;
+  // Issue #2859: running count of entries removed by policy (expiry or
+  // eviction), so callers can report removals instead of inferring them.
+  private policyRemovedCount = 0;
   private oversizedLegacyReadOnly = false;
 
   // Search index for performance (Issue #984)
@@ -250,7 +292,15 @@ export class Memory extends BaseElement implements IElement {
   private static readonly MAX_SANITIZATION_CACHE_SIZE = 500;
   private static readonly MAX_SANITIZATION_CACHE_MEMORY_MB = 5;
   
-  constructor(metadata: Partial<MemoryMetadata> = {}, metadataService: MetadataService) {
+  constructor(
+    metadata: Partial<MemoryMetadata>,
+    metadataService: MetadataService,
+    /** Issue #1948: MemoryManager ref for self-save operations. */
+    memoryManagerRef?: { list(): Promise<Memory[]>; save(memory: Memory, filePath?: string): Promise<void> },
+    /** Issue #1948: RetentionPolicyService ref for retention enforcement. */
+    retentionPolicyRef?: { shouldEnforceOnLoad(): boolean; isEnabled(): boolean },
+    appendCandidate = false,
+  ) {
     // SECURITY FIX: Sanitize all inputs during construction
     const sanitizedMetadata = {
       ...metadata,
@@ -258,7 +308,7 @@ export class Memory extends BaseElement implements IElement {
         sanitizeInput(UnicodeValidator.normalize(metadata.name).normalizedContent, 100) :
         'Unnamed Memory',
       description: metadata.description ?
-        sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, 500) :
+        sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) :
         undefined,
       // FIX #1124: Preserve triggers for Enhanced Index
       // SECURITY: Validate BEFORE sanitization to reject invalid characters
@@ -274,6 +324,12 @@ export class Memory extends BaseElement implements IElement {
 
     super(ElementType.MEMORY, sanitizedMetadata, metadataService);
 
+    // Issue #1948: Store injected service refs
+    this._memoryManagerRef = memoryManagerRef;
+    this._retentionPolicyRef = retentionPolicyRef;
+    this.metadataServiceRef = metadataService;
+    this.appendCandidate = appendCandidate;
+
     // Initialize memory-specific properties with defaults
     this.storageBackend = metadata.storageBackend || MEMORY_CONSTANTS.DEFAULT_STORAGE_BACKEND;
     this.retentionDays = metadata.retentionDays || MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS;
@@ -287,9 +343,14 @@ export class Memory extends BaseElement implements IElement {
       MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT
     );
 
+    // Issue #2859: entries were held in an LRUCache sized to maxEntries (and
+    // 25MB), which silently dropped the least recently used entry on overflow,
+    // including while loading a file holding more entries than the limit. A
+    // cache may forget; the entry store must not. Limits are enforced loudly
+    // by policy instead (see the field comment).
     this.entries = new Map<string, MemoryEntry>();
 
-    // Only derived sanitization results are cacheable.
+    // Initialize LRU caches with size limits to prevent memory leaks
     this.sanitizationCache = new LRUCache<string>({
       name: 'memory-sanitization',
       maxSize: Memory.MAX_SANITIZATION_CACHE_SIZE,
@@ -299,6 +360,7 @@ export class Memory extends BaseElement implements IElement {
     // FIX #1430: Update metadata to include all MemoryMetadata fields
     // This ensures they are preserved when serializeElement() is called
     // Per Todd's suggestion: store all runtime properties in metadata, not extensions
+    const requestedOnFull = Memory.rawOnFullPolicy(metadata);
     this.metadata = {
       ...this.metadata,
       storageBackend: this.storageBackend,
@@ -306,11 +368,20 @@ export class Memory extends BaseElement implements IElement {
       privacyLevel: this.privacyLevel,
       searchable: this.searchable,
       maxEntries: this.maxEntries,
-      onFull: Memory.rawOnFullPolicy(metadata) === undefined ? undefined : this.getRequestedOnFullPolicy(metadata),
+      // Issue #2859: persist only a valid explicit choice, so the default keeps
+      // following retentionDays if that changes later.
+      // A present but invalid policy must fail safe. Silently dropping a typo
+      // here would make an expiring memory default to evict_oldest instead.
+      onFull: requestedOnFull === undefined
+        ? undefined
+        : Memory.isOnFullPolicy(requestedOnFull) ? requestedOnFull : 'error',
       autoLoad: metadata.autoLoad,
       priority: metadata.priority,
       encryptionEnabled: metadata.encryptionEnabled || false
     } as MemoryMetadata;
+    if (requestedOnFull !== undefined && !Memory.isOnFullPolicy(requestedOnFull)) {
+      logger.warn(`Invalid onFull policy for memory '${this.metadata.name}'; using 'error' to preserve entries`);
+    }
 
     // Set up extensions for backward compatibility
     this.extensions = {
@@ -332,15 +403,17 @@ export class Memory extends BaseElement implements IElement {
     };
     this.searchIndex = new MemorySearchIndex(indexConfig);
 
-    // Log memory creation (once per unique name per server lifetime)
-    if (!Memory.createdMemoryNames.has(this.metadata.name)) {
+    // Log memory creation (once per unique name, bounded to prevent unbounded growth)
+    if (!this.appendCandidate && !Memory.createdMemoryNames.has(this.metadata.name)) {
       SecurityMonitor.logSecurityEvent({
         type: MEMORY_SECURITY_EVENTS.MEMORY_CREATED,
         severity: 'LOW',
         source: 'Memory.constructor',
         details: `Memory created: ${this.metadata.name} with ${this.storageBackend} backend`
       });
-      Memory.createdMemoryNames.add(this.metadata.name);
+      if (Memory.createdMemoryNames.size < Memory.MAX_CREATED_MEMORY_NAMES) {
+        Memory.createdMemoryNames.add(this.metadata.name);
+      }
     }
   }
 
@@ -373,7 +446,7 @@ export class Memory extends BaseElement implements IElement {
     const sanitizedSource = sanitizeInput(source, 50);
 
     if (this.entriesSize >= this.maxEntries) {
-      await this.enforceRetentionPolicy();
+      this.enforceRetentionPolicySync({ makeRoomForOne: true });
     }
 
     // FIX #1315: Sanitize content but don't validate for threats (non-blocking)
@@ -397,28 +470,29 @@ export class Memory extends BaseElement implements IElement {
       metadata: this.sanitizeMetadata(metadata),
       privacyLevel: this.privacyLevel,
       expiresAt: this.calculateExpiryDate(),
-      trustLevel: TRUST_LEVELS.UNTRUSTED, // Always UNTRUSTED until background validation
+      ...initialMemoryEntryTrust(), // Always UNTRUSTED until background validation
       source: sanitizedSource
     };
 
-    // No await between admission and insertion: concurrent calls cannot overfill
-    // a permanent memory and silently erase an already accepted entry.
+    // Issue #2859: synchronous capacity check immediately before the insert.
+    // No await sits between this check and set(), so concurrent addEntry calls
+    // cannot all pass it. A memory that has not opted into eviction rejects the
+    // new entry instead of deleting existing ones.
     this.assertCapacityAvailable();
 
     // Store entry
     this.entries.set(entry.id, entry);
     this._isDirty = true;
 
-    // FIX (PR #1313): Enforce capacity AFTER adding to prevent race conditions
-    // Multiple concurrent addEntry calls can all pass the "before" check, but
-    // by enforcing after, we guarantee the limit is never exceeded
+    // FIX (PR #1313): Enforce capacity AFTER adding to prevent race conditions.
+    // Issue #2859: only memories with onFull 'evict_oldest' are trimmed here.
     this.enforceCapacitySync();
 
     // Update search index (Issue #984)
-    this.searchIndex.addEntry(entry);
+    if (!this.appendCandidate) this.searchIndex.addEntry(entry);
 
     // Check if we should build/rebuild the index
-    if (!this.searchIndex.isIndexed && this.entriesSize >= 100) {
+    if (!this.appendCandidate && !this.searchIndex.isIndexed && this.entriesSize >= 100) {
       // Build index asynchronously to avoid blocking, with retry logic
       this.buildSearchIndexWithRetry().catch(error => {
         // Final failure after retries - search will fall back to linear scan
@@ -427,7 +501,7 @@ export class Memory extends BaseElement implements IElement {
     }
 
     // Log memory addition
-    SecurityMonitor.logSecurityEvent({
+    if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
       type: MEMORY_SECURITY_EVENTS.MEMORY_ADDED,
       severity: 'LOW',
       source: 'Memory.addEntry',
@@ -438,29 +512,23 @@ export class Memory extends BaseElement implements IElement {
   }
 
   /**
-   * Enforce capacity limit synchronously
-   * FIX (PR #1313): Made synchronous to prevent race conditions
-   * This is called AFTER adding an entry to ensure we never exceed maxEntries
+   * Issue #2859: resolve the onFull policy. An explicit valid value wins;
+   * otherwise memories with an expiring retention policy evict their oldest
+   * entries and permanent memories (the default) reject new entries.
    */
-  private enforceCapacitySync(): void {
-    if (this.entriesSize <= this.maxEntries || this.getOnFullPolicy() !== 'evict_oldest') {
-      return; // Within capacity
+  private static resolveOnFullPolicy(explicit: unknown, retentionDays: number): MemoryOnFullPolicy {
+    if (Memory.isOnFullPolicy(explicit)) {
+      return explicit;
     }
+    // Deserialization can replace metadata after construction. A malformed
+    // explicit value there must also preserve entries rather than evict them.
+    if (explicit !== undefined) return 'error';
+    return retentionDays < MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS ? 'evict_oldest' : 'error';
+  }
 
-    // Over capacity - remove oldest entries until we're at the limit
-    const entriesToRemove = this.entriesSize - this.maxEntries;
-    const sortedEntries = Array.from(this.entries.values())
-      .sort((a, b) => {
-        const aTime = this.ensureDateObject(a.timestamp).getTime();
-        const bTime = this.ensureDateObject(b.timestamp).getTime();
-        return aTime - bTime; // Oldest first
-      });
-
-    // Remove the oldest entries
-    for (let i = 0; i < entriesToRemove && i < sortedEntries.length; i++) {
-      this.entries.delete(sortedEntries[i].id);
-      this.searchIndex.removeEntry(sortedEntries[i].id);
-    }
+  private static isOnFullPolicy(value: unknown): value is MemoryOnFullPolicy {
+    return typeof value === 'string'
+      && (MEMORY_CONSTANTS.ON_FULL_POLICIES as readonly string[]).includes(value);
   }
 
   private static rawOnFullPolicy(metadata: Partial<MemoryMetadata>): unknown {
@@ -468,37 +536,286 @@ export class Memory extends BaseElement implements IElement {
     return Object.hasOwn(source, 'onFull') ? source.onFull : source.on_full;
   }
 
-  private getRequestedOnFullPolicy(metadata: Partial<MemoryMetadata>): MemoryOnFullPolicy {
-    // Malformed explicit policies fail safe rather than enabling eviction.
-    return Memory.rawOnFullPolicy(metadata) === 'evict_oldest' ? 'evict_oldest' : 'error';
+  private getRetentionDays(): number {
+    const current = (this.metadata as MemoryMetadata).retentionDays;
+    return typeof current === 'number' && Number.isFinite(current) ? current : this.retentionDays;
   }
 
+  /**
+   * The effective onFull policy for this memory (Issue #2859).
+   */
   public getOnFullPolicy(): MemoryOnFullPolicy {
-    const metadata = this.metadata as MemoryMetadata;
-    if (Memory.rawOnFullPolicy(metadata) !== undefined) return this.getRequestedOnFullPolicy(metadata);
-    return (metadata.retentionDays ?? this.retentionDays) < MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS
-      ? 'evict_oldest' : 'error';
+    return Memory.resolveOnFullPolicy(Memory.rawOnFullPolicy(this.metadata as MemoryMetadata), this.getRetentionDays());
   }
 
-  private assertCapacityAvailable(): void {
-    if (this.entriesSize < this.maxEntries || this.getOnFullPolicy() === 'evict_oldest') return;
-    throw new Error(`Memory is full (${this.entriesSize}/${this.maxEntries} entries). ` +
-      `Start a new memory, or explicitly set onFull: 'evict_oldest' to allow removal of old entries.`);
+  /**
+   * Total entries removed by retention expiry or onFull eviction since this
+   * instance was created (Issue #2859). Explicit deletions are not counted.
+   */
+  public getPolicyRemovedCount(): number {
+    return this.policyRemovedCount;
   }
 
-  /** Recovery loading never invokes append-time retention or capacity eviction. */
+  /** Capture all state that can affect append or YAML preflight validation. */
+  public captureAppendState(): MemoryAppendSnapshot {
+    return {
+      fingerprint: JSON.stringify({
+        id: this.id,
+        version: this.version,
+        entries: [...this.entries],
+        metadata: this.metadata,
+        extensions: this.extensions,
+        instructions: this.instructions,
+        policyRemovedCount: this.policyRemovedCount,
+        oversizedLegacyReadOnly: this.oversizedLegacyReadOnly,
+        maxEntries: this.maxEntries,
+        retentionDays: this.retentionDays,
+        privacyLevel: this.privacyLevel,
+        storageBackend: this.storageBackend,
+        searchable: this.searchable,
+      }),
+    };
+  }
+
+  /**
+   * Preview an append against an independent entry store. A rejected preflight
+   * never evicts or otherwise changes authoritative live entries.
+   */
+  public createAppendCandidate(): Memory {
+    const candidate = new Memory(
+      this.metadata as MemoryMetadata,
+      this.metadataServiceRef,
+      this._memoryManagerRef,
+      this._retentionPolicyRef,
+      true,
+    );
+    candidate.id = this.id;
+    candidate.version = this.version;
+    candidate.metadata = { ...this.metadata };
+    candidate.extensions = { ...this.extensions };
+    this.copyDefinitionExtensionsTo(candidate);
+    candidate.instructions = this.instructions;
+    candidate.entries = new Map(this.entries);
+    candidate.maxEntries = this.maxEntries;
+    candidate.retentionDays = this.retentionDays;
+    candidate.privacyLevel = this.privacyLevel;
+    candidate.storageBackend = this.storageBackend;
+    candidate.searchable = this.searchable;
+    candidate.policyRemovedCount = this.policyRemovedCount;
+    candidate.oversizedLegacyReadOnly = this.oversizedLegacyReadOnly;
+    return candidate;
+  }
+
+  /** Deep working-state snapshot for persistence; no load-time validation or retention replay. */
+  public createPersistenceCandidate(): Memory {
+    return this.copyPersistenceState(true);
+  }
+
+  /** Publish captured committed state with normal runtime indexing and audit behavior. */
+  public createRuntimePublication(): Memory {
+    return this.copyPersistenceState(false);
+  }
+
+  /** Complete validated replacement on a quiet preview; constructor-derived config stays coherent. */
+  public applyPersistenceReplacement(metadata: MemoryMetadata, entries: unknown[], extensions: unknown, instructions: unknown): void {
+    if (!this.appendCandidate) throw new Error('Replacement requires a persistence preview');
+    if (Object.hasOwn(metadata, 'version') && (typeof metadata.version !== 'string' || metadata.version.length === 0)) {
+      throw new Error('Version must be a non-empty string');
+    }
+    const configured = new Memory(structuredClone(metadata), this.metadataServiceRef,
+      this._memoryManagerRef, this._retentionPolicyRef, true);
+    if (!Number.isFinite(configured.maxEntries)) throw new Error('Invalid memory: Max entries must be finite');
+    // Finiteness only: retain legacy numeric-string representation and expiry behavior.
+    if (!Number.isFinite(Number(configured.retentionDays))) throw new Error('Invalid memory: Retention days must be finite');
+    // Persist the same canonical configuration the constructor uses at runtime,
+    // while retaining raw aliases, unrelated metadata and absent fields.
+    const canonical = configured.metadata as MemoryMetadata;
+    const replacementMetadata = {...metadata, type: canonical.type, version: configured.version,
+      maxEntries: canonical.maxEntries, retentionDays: canonical.retentionDays,
+      privacyLevel: canonical.privacyLevel, storageBackend: canonical.storageBackend, searchable: canonical.searchable};
+    // Runtime uses the constructor discriminator; the loader strips this disk-only marker.
+    delete (replacementMetadata as MemoryMetadata & {format_version?: unknown}).format_version;
+    configured.deserialize(JSON.stringify({id: this.id, type: this.type, version: configured.version,
+      metadata: replacementMetadata, entries, extensions: extensions ?? {}}), {suppressLoadPolicy: true});
+    if (configured.entriesSize !== entries.length) throw new Error('Replacement contains invalid or duplicate entries');
+    if (instructions !== undefined && typeof instructions !== 'string') throw new Error('Invalid memory instructions');
+    const validation = configured.validate();
+    if (!validation.valid) throw new Error(`Invalid memory: ${validation.errors?.map(error => error.message).join(', ')}`);
+    this.version = configured.version;
+    this.metadata = structuredClone(configured.metadata);
+    this.extensions = structuredClone(configured.extensions);
+    configured.copyDefinitionExtensionsTo(this);
+    this.entries = structuredClone(configured.entries);
+    this.instructions = typeof instructions === 'string' ? instructions : '';
+    this.maxEntries = configured.maxEntries;
+    this.retentionDays = configured.retentionDays;
+    this.privacyLevel = configured.privacyLevel;
+    this.storageBackend = configured.storageBackend;
+    this.searchable = configured.searchable;
+  }
+
+  private copyPersistenceState(preview: boolean): Memory {
+    const copy = new Memory(this.metadata as MemoryMetadata, this.metadataServiceRef,
+      this._memoryManagerRef, this._retentionPolicyRef, preview);
+    copy.id = this.id;
+    copy.version = this.version;
+    copy.metadata = structuredClone(this.metadata);
+    copy.extensions = structuredClone(this.extensions);
+    this.copyDefinitionExtensionsTo(copy);
+    copy.instructions = this.instructions;
+    const entries = structuredClone(this.entries);
+    if (preview) copy.entries = entries;
+    else copy.replaceEntries(entries);
+    copy.maxEntries = this.maxEntries;
+    copy.retentionDays = this.retentionDays;
+    copy.privacyLevel = this.privacyLevel;
+    copy.storageBackend = this.storageBackend;
+    copy.searchable = this.searchable;
+    copy.policyRemovedCount = this.policyRemovedCount;
+    copy.oversizedLegacyReadOnly = this.oversizedLegacyReadOnly;
+    return copy;
+  }
+
+  /** Commit a validated candidate only if no other live mutation intervened. */
+  public commitAppendCandidate(before: MemoryAppendSnapshot, candidate: Memory, entry: MemoryEntry, publishSavedName = false): boolean {
+    if (this.captureAppendState().fingerprint !== before.fingerprint) return false;
+    if (publishSavedName) this.metadata.name = candidate.metadata.name;
+    const removedCount = candidate.policyRemovedCount - this.policyRemovedCount;
+    this.replaceEntries(candidate.entries);
+    this.policyRemovedCount = candidate.policyRemovedCount;
+    this._isDirty = true;
+    if (removedCount > 0) {
+      SecurityMonitor.logSecurityEvent({
+        type: MEMORY_SECURITY_EVENTS.RETENTION_POLICY_ENFORCED,
+        severity: 'MEDIUM',
+        source: 'Memory.commitAppendCandidate',
+        details: `Removed ${removedCount} entries from memory '${this.metadata.name}' by retention or onFull policy`,
+      });
+    }
+    if (!this.searchIndex.isIndexed && this.entriesSize >= 100) {
+      this.buildSearchIndexWithRetry().catch(error => {
+        logger.error('Failed to build search index after retries, search will use fallback', error);
+      });
+    }
+    SecurityMonitor.logSecurityEvent({
+      type: MEMORY_SECURITY_EVENTS.MEMORY_ADDED,
+      severity: 'LOW',
+      source: 'Memory.commitAppendCandidate',
+      details: `Added memory entry ${entry.id} with ${entry.tags?.length ?? 0} tags (UNTRUSTED, pending validation)`,
+    });
+    return true;
+  }
+
+  private replaceEntries(next: Map<string, MemoryEntry>): void {
+    for (const id of this.entries.keys()) {
+      if (!next.has(id)) this.searchIndex.removeEntry(id);
+    }
+    for (const [id, entry] of next) {
+      if (!this.entries.has(id)) this.searchIndex.addEntry(entry);
+    }
+    this.entries = new Map(next);
+  }
+
+  /** Preserve legacy frontmatter body as untrusted input without an add-time eviction. */
   public appendLoadedMarkdownBody(content: string): void {
     if (content.length > MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE) {
-      throw new Error('Memory markdown body exceeds the legacy recovery limit');
+      throw new Error('Memory markdown body exceeds the 2MB legacy read limit');
     }
+    const sanitizedContent = sanitizeMemoryContent(content, MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE);
+    if (!sanitizedContent) throw markContentRejection(new Error('Memory markdown body cannot be empty after sanitization'));
     const entry: MemoryEntry = {
-      id: generateMemoryId(), timestamp: new Date(),
-      content: sanitizeMemoryContent(content, MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE),
-      tags: [], privacyLevel: this.privacyLevel, trustLevel: TRUST_LEVELS.UNTRUSTED,
+      id: generateMemoryId(),
+      timestamp: new Date(),
+      content: sanitizedContent,
+      tags: [],
+      metadata: this.sanitizeMetadata({ loadedAt: new Date().toISOString() }),
+      privacyLevel: this.privacyLevel,
+      expiresAt: this.calculateExpiryDate(),
+      trustLevel: TRUST_LEVELS.UNTRUSTED,
       source: 'file',
     };
     this.entries.set(entry.id, entry);
     this.searchIndex.addEntry(entry);
+    this._isDirty = true;
+  }
+
+  /**
+   * Issue #2859: reject a new entry when the memory is full and has not opted
+   * into eviction. Throws with a message the caller can act on.
+   */
+  private assertCapacityAvailable(): void {
+    if (this.getOnFullPolicy() === 'evict_oldest' || this.entriesSize < this.maxEntries) {
+      return;
+    }
+    throw new Error(
+      `Memory '${this.metadata.name}' is full: it holds ${this.entriesSize} entries and its limit is ${this.maxEntries}. ` +
+      `Entries are never deleted automatically while onFull is 'error'. ` +
+      `Start a new memory for additional entries, or set onFull: 'evict_oldest' on this memory if it is a cache.`
+    );
+  }
+
+  /**
+   * Enforce capacity limit synchronously
+   * FIX (PR #1313): Made synchronous to prevent race conditions
+   * This is called AFTER adding an entry to ensure we never exceed maxEntries.
+   * Issue #2859: only memories with onFull 'evict_oldest' lose entries here.
+   */
+  private enforceCapacitySync(): void {
+    if (this.entriesSize <= this.maxEntries) {
+      return; // Within capacity
+    }
+
+    if (this.getOnFullPolicy() !== 'evict_oldest') {
+      // Never delete entries from a memory that has not opted into eviction.
+      // assertCapacityAvailable() stops new entries, so this only happens for a
+      // memory loaded with more entries than its limit; it stays read-only.
+      return;
+    }
+
+    // Over capacity - remove oldest entries until we're at the limit
+    const entriesToRemove = this.entriesSize - this.maxEntries;
+    const removed = this.removeOldestEntries(entriesToRemove);
+    this.logEviction(removed, 'Memory.enforceCapacitySync');
+  }
+
+  /**
+   * Remove up to `count` entries, oldest timestamp first. Returns how many
+   * were removed.
+   */
+  private removeOldestEntries(count: number): number {
+    const sortedEntries = Array.from(this.entries.values())
+      .sort((a, b) => {
+        // FIX #1069: Ensure timestamps are Date objects for sorting
+        const aTime = this.ensureDateObject(a.timestamp).getTime();
+        const bTime = this.ensureDateObject(b.timestamp).getTime();
+        return aTime - bTime; // Oldest first
+      });
+
+    let removed = 0;
+    for (let i = 0; i < count && i < sortedEntries.length; i++) {
+      this.entries.delete(sortedEntries[i].id);
+      this.searchIndex.removeEntry(sortedEntries[i].id);
+      removed++;
+    }
+    this.policyRemovedCount += removed;
+    return removed;
+  }
+
+  /**
+   * Issue #2859: evictions are recorded at MEDIUM severity so they are not
+   * lost among routine events.
+   */
+  private logEviction(count: number, source: string): void {
+    if (count <= 0) {
+      return;
+    }
+    this._isDirty = true;
+    if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
+      type: MEMORY_SECURITY_EVENTS.RETENTION_POLICY_ENFORCED,
+      severity: 'MEDIUM',
+      source,
+      details: `Evicted ${count} oldest entries from memory '${this.metadata.name}' to stay within ${this.maxEntries} entries (onFull: evict_oldest)`
+    });
   }
 
   public markOversizedLegacyReadOnly(): void {
@@ -554,8 +871,8 @@ export class Memory extends BaseElement implements IElement {
     const queryLower = sanitizedQuery?.toLowerCase();
     const searchTags = options.tags && options.tags.length > 0 ? this.sanitizeTags(options.tags) : null;
 
-    // Single iteration through entries with all filters applied
-    for (const entry of this.entries.values()) {
+    // Use the same timestamp/insertion ordering as serialization and display.
+    for (const entry of this.getEntriesNewestFirst()) {
       // Privacy level check
       if (options.privacyLevel && 
           !this.canAccessPrivacyLevel(entry.privacyLevel || MEMORY_CONSTANTS.DEFAULT_PRIVACY_LEVEL, options.privacyLevel)) {
@@ -587,17 +904,6 @@ export class Memory extends BaseElement implements IElement {
       // Entry passes all filters
       results.push(entry);
     }
-    
-    // Sort by timestamp (newest first) - using string comparison for IDs as secondary sort
-    results.sort((a, b) => {
-      // FIX #1069: Ensure timestamps are Date objects for sorting
-      const bTime = this.ensureDateObject(b.timestamp).getTime();
-      const aTime = this.ensureDateObject(a.timestamp).getTime();
-      const timeDiff = bTime - aTime;
-      if (timeDiff !== 0) return timeDiff;
-      // If timestamps are exactly the same, sort by ID (which contains timestamp)
-      return b.id.localeCompare(a.id);
-    });
     
     // Apply limit
     if (options.limit && options.limit > 0) {
@@ -659,13 +965,7 @@ export class Memory extends BaseElement implements IElement {
     }
 
     // Format entries as readable content (newest first)
-    const sortedEntries = Array.from(this.entries.values())
-      .sort((a, b) => {
-        // FIX #1069: Ensure timestamps are Date objects for sorting
-        const aTime = this.ensureDateObject(a.timestamp).getTime();
-        const bTime = this.ensureDateObject(b.timestamp).getTime();
-        return bTime - aTime;
-      });
+    const sortedEntries = this.getEntriesNewestFirst();
 
     return sortedEntries.map(entry => this.formatEntryForDisplay(entry)).join('\n\n');
   }
@@ -782,15 +1082,30 @@ export class Memory extends BaseElement implements IElement {
     ].join('\n');
   }
 
+  /** Apply opted-in load retention to a quiet persistence candidate before mutation. */
+  public async enforceCandidateLoadRetention(): Promise<number> {
+    if (!this.appendCandidate) throw new Error('Load retention preparation requires a persistence candidate');
+    let enforceOnLoad = false;
+    try {
+      enforceOnLoad = this.getRetentionPolicyService()?.shouldEnforceOnLoad() ?? false;
+    } catch {
+      // Optional policy resolution has the same safe fallback as ordinary loading.
+      return 0;
+    }
+    return enforceOnLoad ? this.enforceRetentionPolicy() : 0;
+  }
+
   /**
-   * Enforce retention policy by removing expired entries
+   * Enforce retention policy by removing expired entries and excess entries.
+   * Load, manual, and scheduled enforcement keep a memory at exactly capacity.
+   * Only the add path reserves space for one incoming entry.
    * SECURITY: Ensures memory doesn't grow unbounded
    */
   public async enforceRetentionPolicy(): Promise<number> {
     return this.enforceRetentionPolicySync();
   }
 
-  private enforceRetentionPolicySync(): number {
+  private enforceRetentionPolicySync(options: { makeRoomForOne?: boolean } = {}): number {
     const now = new Date();
     let deletedCount = 0;
 
@@ -802,33 +1117,26 @@ export class Memory extends BaseElement implements IElement {
         deletedCount++;
       }
     }
-    
-    // If still at or over capacity, remove oldest entries to make room for one more
-    if (this.getOnFullPolicy() === 'evict_oldest' && this.entriesSize >= this.maxEntries) {
-      const sortedEntries = Array.from(this.entries.entries())
-        .sort((a, b) => {
-          // FIX #1069: Ensure timestamps are Date objects for sorting
-          const aTime = this.ensureDateObject(a[1].timestamp).getTime();
-          const bTime = this.ensureDateObject(b[1].timestamp).getTime();
-          return aTime - bTime;
-        });
-      
-      // Remove one extra to make room for new entry
-      const toDelete = Math.max(1, this.entriesSize - this.maxEntries + 1);
-      for (let i = 0; i < toDelete && i < sortedEntries.length; i++) {
-        this.entries.delete(sortedEntries[i][0]);
-        this.searchIndex.removeEntry(sortedEntries[i][0]);
-        deletedCount++;
-      }
+    this.policyRemovedCount += deletedCount;
+
+    // Issue #3136: only reserve space when an entry is about to be added.
+    // Issue #2859: only for memories with onFull 'evict_oldest'; a
+    // permanent memory keeps every entry and addEntry() rejects instead.
+    const targetSize = this.maxEntries - (options.makeRoomForOne ? 1 : 0);
+    if (this.getOnFullPolicy() === 'evict_oldest' && this.entriesSize > targetSize) {
+      const toDelete = this.entriesSize - targetSize;
+      const evicted = this.removeOldestEntries(toDelete);
+      this.logEviction(evicted, 'Memory.enforceRetentionPolicy');
+      deletedCount += evicted;
     }
-    
+
     if (deletedCount > 0) {
       this._isDirty = true;
-      SecurityMonitor.logSecurityEvent({
+      if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
         type: MEMORY_SECURITY_EVENTS.RETENTION_POLICY_ENFORCED,
         severity: 'LOW',
         source: 'Memory.enforceRetentionPolicy',
-        details: `Removed ${deletedCount} expired memories`
+        details: `Removed ${deletedCount} expired or evicted memory entries`
       });
     }
     
@@ -845,10 +1153,11 @@ export class Memory extends BaseElement implements IElement {
     }
     
     const count = this.entriesSize;
+    for (const id of this.entries.keys()) this.searchIndex.removeEntry(id);
     this.entries.clear();
     this._isDirty = true;
     
-    SecurityMonitor.logSecurityEvent({
+    if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
       type: MEMORY_SECURITY_EVENTS.MEMORY_CLEARED,
       severity: 'HIGH',
       source: 'Memory.clearAll',
@@ -952,7 +1261,8 @@ export class Memory extends BaseElement implements IElement {
     }
     
     // Additional memory-specific validation
-    if (this.retentionDays < MEMORY_CONSTANTS.MIN_RETENTION_DAYS || this.retentionDays > MEMORY_CONSTANTS.MAX_RETENTION_DAYS) {
+    const retentionDays = this.getRetentionDays();
+    if (retentionDays < MEMORY_CONSTANTS.MIN_RETENTION_DAYS || retentionDays > MEMORY_CONSTANTS.MAX_RETENTION_DAYS) {
       result.errors.push({
         field: 'retentionDays',
         message: `Retention days must be between ${MEMORY_CONSTANTS.MIN_RETENTION_DAYS} and ${MEMORY_CONSTANTS.MAX_RETENTION_DAYS}`,
@@ -995,10 +1305,29 @@ export class Memory extends BaseElement implements IElement {
       version: this.version,
       metadata: this.metadata,
       extensions: this.extensions,
-      entries: Array.from(this.entries.values())
+      entries: this.getEntriesNewestFirst()
     };
-    
+
     return JSON.stringify(data, null, 2);
+  }
+
+  /**
+   * Issue #2859: entries in a stable newest-first order for persistence. The
+   * former LRU store happened to write newest-first; a Map iterates in
+   * insertion order, so the order is now explicit. Entries with the same
+   * timestamp (added in the same millisecond) order by insertion, later
+   * first. Malformed timestamps sort last instead of throwing, so a bad
+   * timestamp can never block a save.
+   */
+  private getEntriesNewestFirst(): MemoryEntry[] {
+    const timeOf = (entry: MemoryEntry): number => {
+      const time = new Date(entry.timestamp as unknown as string | number | Date).getTime();
+      return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time;
+    };
+    return Array.from(this.entries.values())
+      .map((entry, index) => ({ entry, index, time: timeOf(entry) }))
+      .sort((a, b) => (b.time - a.time) || (b.index - a.index))
+      .map(item => item.entry);
   }
   
   /**
@@ -1033,7 +1362,16 @@ export class Memory extends BaseElement implements IElement {
     }
 
     // Sanitize content (basic Unicode normalization + DOMPurify only)
-    entry.content = this.sanitizeWithCache(entry.content, MEMORY_CONSTANTS.MAX_ENTRY_SIZE);
+    // Legacy markdown bodies can exceed the ordinary 100KB add limit. They
+    // were already bounded by the 2MB file reader; retain them on subsequent
+    // YAML reloads instead of silently truncating at the ordinary entry limit.
+    if (entry.source === 'file' && entry.content.length > MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE) {
+      throw markContentRejection(new Error('Loaded memory file entry exceeds the 2MB legacy read limit'));
+    }
+    const loadedLimit = entry.source === 'file'
+      ? MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE
+      : MEMORY_CONSTANTS.MAX_ENTRY_SIZE;
+    entry.content = this.sanitizeWithCache(entry.content, loadedLimit);
     entry.tags = this.sanitizeTags(entry.tags || []);
     entry.timestamp = new Date(entry.timestamp);
     entry.trustLevel = trustLevel;  // Use trust level from file
@@ -1052,20 +1390,29 @@ export class Memory extends BaseElement implements IElement {
    * SECURITY: Validates all loaded data
    * FIX #1269: Added ContentValidator to prevent loading infected memories
    */
-  public override deserialize(data: string): void {
+  public override deserialize(data: string, options?: { suppressLoadPolicy?: boolean }): void {
     try {
       const parsed = JSON.parse(data);
 
       // Validate basic structure
       if (!parsed.id || !parsed.type || parsed.type !== ElementType.MEMORY) {
-        throw new Error('Invalid memory data format');
+        throw markContentRejection(new Error('Invalid memory data format'));
       }
 
       // Update properties
       this.id = parsed.id;
       this.version = normalizeVersion(String(parsed.version ?? '1.0.0'));
       this.metadata = parsed.metadata || {};
-      this.extensions = parsed.extensions || {};
+      const requestedOnFull = Memory.rawOnFullPolicy(this.metadata as MemoryMetadata);
+      if (requestedOnFull !== undefined) {
+        (this.metadata as MemoryMetadata).onFull = Memory.isOnFullPolicy(requestedOnFull)
+          ? requestedOnFull
+          : 'error';
+        if (!Memory.isOnFullPolicy(requestedOnFull)) {
+          logger.warn(`Invalid onFull policy for memory '${this.metadata.name}'; using 'error' to preserve entries`);
+        }
+      }
+      this.importDefinitionExtensions(parsed.extensions);
       this.maxEntries = Math.min((this.metadata as MemoryMetadata).maxEntries || MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT,
         MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT);
 
@@ -1075,7 +1422,10 @@ export class Memory extends BaseElement implements IElement {
       let quarantinedCount = 0;
 
       if (Array.isArray(parsed.entries)) {
-        for (const entry of parsed.entries) {
+        // Serialized entries are newest-first, including insertion ties. Load
+        // them oldest-first so Map order remains the eviction tie-breaker and
+        // a subsequent save keeps the same persisted order.
+        for (const entry of [...parsed.entries].reverse()) {
           const loaded = this.processDeserializedEntry(entry);
           if (!loaded) {
             quarantinedCount++;
@@ -1093,7 +1443,7 @@ export class Memory extends BaseElement implements IElement {
         });
       }
 
-      this.enforceRetentionOnLoad();
+      this.applyLoadRetentionPolicy(options);
 
     } catch (error) {
       SecurityMonitor.logSecurityEvent({
@@ -1102,21 +1452,22 @@ export class Memory extends BaseElement implements IElement {
         source: 'Memory.deserialize',
         details: `Failed to deserialize memory: ${error}`
       });
-      throw new Error(`Failed to deserialize memory: ${error}`);
+      // The cause keeps a content rejection's provenance; this catch marks nothing itself.
+      throw new Error(`Failed to deserialize memory: ${error}`, { cause: error });
     }
   }
   
-  // Private helper methods
-
-  private enforceRetentionOnLoad(): void {
+  /** Keep guarded hydration policy-free; propagate actual synchronous enforcement failures. */
+  private applyLoadRetentionPolicy(options?: { suppressLoadPolicy?: boolean }): void {
+    if (options?.suppressLoadPolicy) return;
     let onLoad = false;
     let enabled = false;
     try {
-      const policy = Memory.getRetentionPolicyService();
+      const policy = this.getRetentionPolicyService();
       onLoad = policy?.shouldEnforceOnLoad() ?? false;
       enabled = !onLoad && (policy?.isEnabled() ?? false);
     } catch {
-      // An unavailable optional resolver cannot authorize deletion.
+      // An unavailable optional policy service cannot authorize deletion.
       return;
     }
     if (onLoad) {
@@ -1136,7 +1487,7 @@ export class Memory extends BaseElement implements IElement {
   
   private calculateExpiryDate(): Date {
     const expiry = new Date();
-    expiry.setDate(expiry.getDate() + this.retentionDays);
+    expiry.setDate(expiry.getDate() + this.getRetentionDays());
     return expiry;
   }
   
@@ -1292,7 +1643,7 @@ export class Memory extends BaseElement implements IElement {
    */
   public getEntries(): Map<string, MemoryEntry> {
     // Return a new Map to prevent external modification of internal state
-    return new Map(this.entries.entries());
+    return new Map(this.entries);
   }
 
   /**
@@ -1360,7 +1711,7 @@ export class Memory extends BaseElement implements IElement {
    * @throws {Error} If memory has not been loaded from file and no path is set
    */
   public async save(): Promise<void> {
-    const manager = Memory.getMemoryManager();
+    const manager = this.getMemoryManager();
     await manager.save(this, this.filePath);
   }
 
@@ -1378,7 +1729,7 @@ export class Memory extends BaseElement implements IElement {
     trustLevel: TrustLevel,
     options?: { limit?: number }
   ): Promise<Memory[]> {
-    const manager = Memory.getMemoryManager();
+    const manager = Memory.getStaticMemoryManager();
 
     // Load all memories and filter by trust level
     const allMemories = await manager.list();
@@ -1423,7 +1774,7 @@ export class Memory extends BaseElement implements IElement {
     tags?: string[];
     maxAge?: number;
   }): Promise<Memory[]> {
-    const manager = Memory.getMemoryManager();
+    const manager = Memory.getStaticMemoryManager();
 
     // Load all memories
     const allMemories = await manager.list();

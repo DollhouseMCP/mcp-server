@@ -1,4 +1,4 @@
-const path = require('path');
+const path = require('node:path');
 const {
   hasVMModules,
   ROOT_DIR,
@@ -15,7 +15,7 @@ if (!hasVMModules) {
 /** @type {import('jest').Config} */
 const config = {
   displayName: 'Unit Tests',
-  testEnvironment: 'node',
+  testEnvironment: '<rootDir>/tests/helpers/isolated-node-environment.cjs',
   rootDir: ROOT_DIR,
   moduleNameMapper: { ...MODULE_NAME_MAPPER },
   testMatch: [
@@ -26,6 +26,7 @@ const config = {
   testPathIgnorePatterns: [
     '/node_modules/',
     '/tests/integration/',   // Integration tests run via jest.integration.config.cjs
+    '/tests/e2e/',           // E2E tests run via jest.e2e.config.cjs (require live credentials)
     '/tests/performance/',   // Performance tests run separately to avoid resource contention
     '/tests/playwright/'     // Playwright browser tests run via npx playwright test
   ],
@@ -59,8 +60,8 @@ if (hasVMModules) {
   // Exclude ESM-only tests that crash in CJS mode
   config.testPathIgnorePatterns = [
     ...(config.testPathIgnorePatterns || []),
-    'autonomyEvaluator\\.test\\.ts$',  // Uses jest.unstable_mockModule + top-level await
-    'AgentManager\\.test\\.ts$',        // Auto-mock of FileLockManager causes stack overflow in CJS
+    String.raw`autonomyEvaluator\.test\.ts$`,  // Uses jest.unstable_mockModule + top-level await
+    String.raw`AgentManager\.test\.ts$`,        // Auto-mock of FileLockManager causes stack overflow in CJS
   ];
 }
 

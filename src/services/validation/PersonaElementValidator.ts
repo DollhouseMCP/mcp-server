@@ -35,6 +35,7 @@ type AgeRating = typeof VALID_AGE_RATINGS[number];
  * Specialized validator for persona elements
  */
 export class PersonaElementValidator extends GenericElementValidator {
+  protected override readonly typeControlFields = ['age_rating'];
   constructor(
     validationService: ValidationService,
     triggerValidationService: TriggerValidationService,
@@ -58,8 +59,6 @@ export class PersonaElementValidator extends GenericElementValidator {
   ): Promise<ValidationResult> {
     // Start with base validation
     const baseResult = await super.validateCreate(data, options);
-    const errors = [...baseResult.errors];
-    const warnings = [...baseResult.warnings];
     const suggestions = baseResult.suggestions ? [...baseResult.suggestions] : [];
 
     if (!data || typeof data !== 'object') {
@@ -67,7 +66,16 @@ export class PersonaElementValidator extends GenericElementValidator {
     }
 
     const record = data as Record<string, unknown>;
-    const content = String(record.content || record.instructions || '');
+    // Generate persona-specific suggestions
+    const personaSuggestions = this.suggestImprovements(record);
+    suggestions.push(...personaSuggestions);
+
+    baseResult.suggestions = suggestions.length ? suggestions : undefined;
+    return baseResult;
+  }
+
+  protected override validateTypeFields(record: Record<string, unknown>, _errors: string[], warnings: string[]): void {
+    const content = this.getContentText(record);
 
     // Persona-specific: Minimum content length check (warning, not error)
     // The base validator already checks for minimum 10 characters
@@ -87,17 +95,6 @@ export class PersonaElementValidator extends GenericElementValidator {
         warnings.push(...ageRatingResult.errors);
       }
     }
-
-    // Generate persona-specific suggestions
-    const personaSuggestions = this.suggestImprovements(record);
-    suggestions.push(...personaSuggestions);
-
-    return {
-      isValid: errors.length === 0,
-      errors,
-      warnings,
-      suggestions: suggestions.length > 0 ? suggestions : undefined
-    };
   }
 
   /**
@@ -167,13 +164,15 @@ export class PersonaElementValidator extends GenericElementValidator {
 
     const record = element as Record<string, unknown>;
     const metadata = (record.metadata || record) as Record<string, unknown>;
-    const content = String(record.content || record.instructions || '');
+    const content = this.getContentText(record);
+
+    const rawContent = record.content || record.instructions || '';
 
     // Validate the persona
     const createResult = await this.validateCreate({
       name: metadata.name,
       description: metadata.description,
-      content,
+      content: rawContent,
       triggers: metadata.triggers,
       author: metadata.author,
       version: metadata.version,
@@ -190,15 +189,7 @@ export class PersonaElementValidator extends GenericElementValidator {
 
     // Generate formatted report (matching original PersonaValidator format)
     if (allErrors.length === 0 && allWarnings.length === 0) {
-      details.push('All Checks Passed!');
-      details.push('');
-      details.push(`Persona: ${metadata.name}`);
-      details.push(`Category: ${metadata.category || 'general'}`);
-      details.push(`Version: ${metadata.version || '1.0'}`);
-      details.push(`Content Length: ${content.length} characters`);
-      details.push(`Triggers: ${Array.isArray(metadata.triggers) ? metadata.triggers.length : 0} keywords`);
-      details.push('');
-      details.push('This persona meets all validation requirements and is ready for use!');
+      this.appendSuccessDetails(metadata, content, details);
     } else {
       if (allErrors.length > 0) {
         status = 'fail';
@@ -227,27 +218,12 @@ export class PersonaElementValidator extends GenericElementValidator {
       }
     }
 
-    // Add suggestions if any
-    if (suggestions.length > 0) {
-      details.push('');
-      details.push(`Suggestions (${suggestions.length}):`);
-      suggestions.forEach((suggestion, i) => {
-        details.push(`   ${i + 1}. ${suggestion}`);
-      });
-    }
+    this.appendSuggestionDetails(suggestions, details);
 
     // Calculate metrics
     const triggerCount = Array.isArray(metadata.triggers) ? metadata.triggers.length : 0;
 
-    // Generate summary
-    let summary: string;
-    if (status === 'pass') {
-      summary = `Persona "${metadata.name}" validation passed`;
-    } else if (status === 'warning') {
-      summary = `Persona "${metadata.name}" is valid with ${allWarnings.length} warning(s)`;
-    } else {
-      summary = `Persona "${metadata.name}" validation failed with ${allErrors.length} error(s)`;
-    }
+    const summary = this.reportSummary(metadata, status, allWarnings.length, allErrors.length);
 
     return {
       status,
@@ -286,7 +262,7 @@ export class PersonaElementValidator extends GenericElementValidator {
   private suggestImprovements(record: Record<string, unknown>): string[] {
     const suggestions: string[] = [];
     const triggers = record.triggers;
-    const content = String(record.content || record.instructions || '');
+    const content = this.getContentText(record);
 
     // Trigger suggestions
     if (!triggers || !Array.isArray(triggers) || triggers.length < 3) {
@@ -315,8 +291,8 @@ export class PersonaElementValidator extends GenericElementValidator {
    * Check if a persona name is valid
    * Restores original PersonaValidator.isValidPersonaName functionality
    */
-  isValidPersonaName(name: string): boolean {
-    if (!name || name.trim().length === 0) return false;
+  isValidPersonaName(name: unknown): boolean {
+    if (typeof name !== 'string' || name.trim().length === 0) return false;
     if (name.length > 50) return false;
     // Check for invalid characters
     return !/[<>:"/\\|?*]/.test(name);
@@ -331,6 +307,81 @@ export class PersonaElementValidator extends GenericElementValidator {
   ): number {
     let score = 0;
 
+    score += this.personaTextScore(metadata);
+
+    score += this.personaContentScore(content);
+
+    // Metadata completeness (0-20 points)
+    if (metadata.author) score += 5;
+    if (metadata.version) score += 5;
+    if (metadata.category) score += 5;
+    if (typeof metadata.age_rating === 'string' && VALID_AGE_RATINGS.includes(metadata.age_rating as AgeRating)) score += 5;
+
+    score += this.personaTriggerScore(metadata);
+
+    return Math.min(100, score);
+  }
+
+  private appendSuccessDetails(metadata: Record<string, unknown>, content: string, details: string[]): void {
+    details.push(
+      'All Checks Passed!',
+      '',
+      `Persona: ${ValidatorHelpers.displayScalar(metadata.name, 'unknown')}`,
+      `Category: ${ValidatorHelpers.displayScalar(metadata.category || 'general', 'general')}`,
+      `Version: ${ValidatorHelpers.displayScalar(metadata.version || '1.0', '1.0')}`,
+      `Content Length: ${content.length} characters`,
+      `Triggers: ${Array.isArray(metadata.triggers) ? metadata.triggers.length : 0} keywords`,
+      '',
+      'This persona meets all validation requirements and is ready for use!'
+    );
+  }
+
+  private reportSummary(metadata: Record<string, unknown>, status: 'pass' | 'warning' | 'fail', warningCount: number, errorCount: number): string {
+    let summary: string;
+    if (status === 'pass') {
+      summary = `Persona "${ValidatorHelpers.displayScalar(metadata.name, 'unknown')}" validation passed`;
+    } else if (status === 'warning') {
+      summary = `Persona "${ValidatorHelpers.displayScalar(metadata.name, 'unknown')}" is valid with ${warningCount} warning(s)`;
+    } else {
+      summary = `Persona "${ValidatorHelpers.displayScalar(metadata.name, 'unknown')}" validation failed with ${errorCount} error(s)`;
+    }
+
+    return summary;
+  }
+
+  private personaContentScore(content: string): number {
+    let score = 0;
+    // Content quality (0-30 points) - stricter for personas
+    if (content) {
+      if (content.length >= 50) {
+        score += 15;
+      }
+      if (content.length >= 200) {
+        score += 10;
+      }
+      if (content.length >= 50 && content.length <= 5000) {
+        score += 5;
+      }
+    }
+
+    return score;
+  }
+
+  private personaTriggerScore(metadata: Record<string, unknown>): number {
+    let score = 0;
+    // Triggers (0-20 points) - important for personas
+    if (Array.isArray(metadata.triggers)) {
+      const triggers = metadata.triggers as unknown[];
+      if (triggers.length > 0) score += 10;
+      if (triggers.length >= 3) score += 5;
+      if (triggers.length <= 10) score += 5;
+    }
+
+    return score;
+  }
+
+  private personaTextScore(metadata: Record<string, unknown>): number {
+    let score = 0;
     // Name quality (0-15 points)
     if (metadata.name && typeof metadata.name === 'string') {
       score += 10;
@@ -348,33 +399,16 @@ export class PersonaElementValidator extends GenericElementValidator {
       }
     }
 
-    // Content quality (0-30 points) - stricter for personas
-    if (content) {
-      if (content.length >= 50) {
-        score += 15;
-      }
-      if (content.length >= 200) {
-        score += 10;
-      }
-      if (content.length >= 50 && content.length <= 5000) {
-        score += 5;
-      }
+    return score;
+  }
+
+  private appendSuggestionDetails(suggestions: string[], details: string[]): void {
+    // Add suggestions if any
+    if (suggestions.length > 0) {
+      details.push('', `Suggestions (${suggestions.length}):`);
+      suggestions.forEach((suggestion, i) => {
+        details.push(`   ${i + 1}. ${suggestion}`);
+      });
     }
-
-    // Metadata completeness (0-20 points)
-    if (metadata.author) score += 5;
-    if (metadata.version) score += 5;
-    if (metadata.category) score += 5;
-    if (metadata.age_rating && VALID_AGE_RATINGS.includes(String(metadata.age_rating) as AgeRating)) score += 5;
-
-    // Triggers (0-20 points) - important for personas
-    if (Array.isArray(metadata.triggers)) {
-      const triggers = metadata.triggers as unknown[];
-      if (triggers.length > 0) score += 10;
-      if (triggers.length >= 3) score += 5;
-      if (triggers.length <= 10) score += 5;
-    }
-
-    return Math.min(100, score);
   }
 }

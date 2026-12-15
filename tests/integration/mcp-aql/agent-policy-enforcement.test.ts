@@ -1,3 +1,5 @@
+import { FileDangerZoneBlockStore } from '../../../src/state/FileDangerZoneBlockStore.js';
+import { join as joinPath } from 'node:path';
 /**
  * Integration tests for Agent Gatekeeper Policy Enforcement (Issue #449)
  *
@@ -17,7 +19,7 @@ import { DollhouseMCPServer } from '../../../src/index.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import { AgentManager } from '../../../src/elements/agents/AgentManager.js';
-import { createPortfolioTestEnvironment, preConfirmAllOperations, waitForCacheSettle, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
+import { createPortfolioTestEnvironment, preConfirmAllOperations, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 
 describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
   let env: PortfolioTestEnvironment;
@@ -29,8 +31,10 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
   beforeEach(async () => {
     env = await createPortfolioTestEnvironment('agent-policy');
     container = new DollhouseContainer();
+    container.register('DangerZoneBlockStore', () => new FileDangerZoneBlockStore(container.resolve('FileOperationsService'), joinPath(env.testDir, 'security')), { override: true });
     server = new DollhouseMCPServer(container);
-    await server.listPersonas(); // Initialize server
+    await server.listPersonas();
+    await container.resolve<import('../../../src/security/DangerZoneEnforcer.js').DangerZoneEnforcer>('DangerZoneEnforcer').initialize(); // Initialize server
     preConfirmAllOperations(container);
 
     mcpAqlHandler = container.resolve<MCPAQLHandler>('mcpAqlHandler');
@@ -62,8 +66,6 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
       console.log(`createAgent('${name}') failed:`, result.message);
     }
     expect(result.success).toBe(true);
-    // Allow cache to settle (Issue #276)
-    await waitForCacheSettle();
   }
 
   /**
@@ -366,7 +368,7 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
       expect((await attemptList()).success).toBe(true);
     });
 
-    it('should preserve a newer policy when execution restarts during stale lookup', async () => {
+    it('should serialize a restart behind stale policy recovery', async () => {
       await createAgent('restarted-during-recovery-agent', {
         gatekeeper: { deny: ['delete_element'] },
       });
@@ -404,16 +406,16 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
         },
       });
       await lookupStarted;
-      expect((await executeAgent('restarted-during-recovery-agent')).success).toBe(true);
+      const executeSpy = jest.spyOn(agentManager, 'executeAgent');
+      const restartPromise = executeAgent('restarted-during-recovery-agent');
+      expect(executeSpy).not.toHaveBeenCalled();
       releaseLookup();
 
       const recovery = await recoveryPromise;
       stateSpy.mockRestore();
-      expect(recovery.success).toBe(false);
-      if (!recovery.success) {
-        expect(recovery.error).toContain('Execution state changed');
-        expect(recovery.error).toContain('newer execution policy was preserved');
-      }
+      expect(recovery.success).toBe(true);
+      expect((await restartPromise).success).toBe(true);
+      executeSpy.mockRestore();
 
       const deleteWhileNewPolicyRemains = await mcpAqlHandler.handleDelete({
         operation: 'delete_element',
@@ -421,75 +423,6 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
         params: { element_name: 'restarted-during-recovery-agent' },
       });
       expect(deleteWhileNewPolicyRemains.success).toBe(false);
-    });
-
-    it('should preserve the sandbox when a restart persists but policy tracking fails', async () => {
-      await createAgent('restart-with-tracking-failure-agent', {
-        gatekeeper: { deny: ['delete_element'] },
-      });
-
-      expect((await executeAgent('restart-with-tracking-failure-agent')).success).toBe(true);
-      await agentManager.completeAgentGoal({
-        agentName: 'restart-with-tracking-failure-agent',
-        outcome: 'failure',
-        summary: 'First execution context disappeared',
-      });
-
-      const staleState = await agentManager.getAgentState({
-        agentName: 'restart-with-tracking-failure-agent',
-      });
-      const emptyStateSnapshot = {
-        ...staleState,
-        state: { ...staleState.state, goals: [] },
-      };
-      let markLookupStarted!: () => void;
-      let releaseLookup!: () => void;
-      const lookupStarted = new Promise<void>(resolve => { markLookupStarted = resolve; });
-      const lookupBlocked = new Promise<void>(resolve => { releaseLookup = resolve; });
-      const stateSpy = jest.spyOn(agentManager, 'getAgentStateForRecovery')
-        .mockImplementationOnce(async () => {
-          markLookupStarted();
-          await lookupBlocked;
-          return emptyStateSnapshot;
-        });
-
-      const recoveryPromise = mcpAqlHandler.handleExecute({
-        operation: 'abort_execution',
-        params: {
-          element_name: 'restart-with-tracking-failure-agent',
-          reason: 'Recover stale policy',
-        },
-      });
-      await lookupStarted;
-
-      const originalRead = agentManager.read.bind(agentManager);
-      let readCount = 0;
-      const readSpy = jest.spyOn(agentManager, 'read')
-        .mockImplementation(async (name: string) => {
-          readCount += 1;
-          if (readCount === 2) {
-            throw new Error('Policy tracking storage failure');
-          }
-          return originalRead(name);
-        });
-      expect((await executeAgent('restart-with-tracking-failure-agent')).success).toBe(true);
-      readSpy.mockRestore();
-      releaseLookup();
-
-      const recovery = await recoveryPromise;
-      stateSpy.mockRestore();
-      expect(recovery.success).toBe(false);
-      if (!recovery.success) {
-        expect(recovery.error).toContain('Execution state changed');
-        expect(recovery.error).toContain('newer execution policy was preserved');
-      }
-
-      const deleteWhileSandboxRemains = await mcpAqlHandler.handleDelete({
-        operation: 'delete_element',
-        element_type: 'agent',
-        params: { element_name: 'restart-with-tracking-failure-agent' },
-      });
-      expect(deleteWhileSandboxRemains.success).toBe(false);
     });
 
     it('should preserve the sandbox when a restart begins before its goal is persisted', async () => {
@@ -652,7 +585,7 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
         });
 
         expect(recovery.success).toBe(true);
-        expect(dangerZoneEnforcer.check('danger-zone-stale-agent').blocked).toBe(true);
+        expect((await dangerZoneEnforcer.check('danger-zone-stale-agent')).blocked).toBe(true);
 
         const deleteAfterRecovery = await mcpAqlHandler.handleDelete({
           operation: 'delete_element',
@@ -661,7 +594,7 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
         });
         expect(deleteAfterRecovery.success).toBe(true);
       } finally {
-        dangerZoneEnforcer.unblock('danger-zone-stale-agent');
+        (await dangerZoneEnforcer.unblock('danger-zone-stale-agent'));
       }
     });
 
@@ -686,9 +619,9 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
         });
 
         expect(abort.success).toBe(true);
-        expect(dangerZoneEnforcer.check('danger-zone-active-agent').blocked).toBe(true);
+        expect((await dangerZoneEnforcer.check('danger-zone-active-agent')).blocked).toBe(true);
       } finally {
-        dangerZoneEnforcer.unblock('danger-zone-active-agent');
+        (await dangerZoneEnforcer.unblock('danger-zone-active-agent'));
       }
     });
 
@@ -757,7 +690,7 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
       expect(deleteWhilePolicyRemains.success).toBe(false);
     });
 
-    it('should preserve a new policy when execution restarts during active abort', async () => {
+    it('should serialize a restart behind active abort', async () => {
       await createAgent('restart-during-active-abort-agent', {
         gatekeeper: { deny: ['delete_element'] },
       });
@@ -785,16 +718,16 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
       });
       await oldGoalCompleted;
 
-      expect((await executeAgent('restart-during-active-abort-agent')).success).toBe(true);
+      const executeSpy = jest.spyOn(agentManager, 'executeAgent');
+      const restartPromise = executeAgent('restart-during-active-abort-agent');
+      expect(executeSpy).not.toHaveBeenCalled();
       releaseCompletion();
 
       const abort = await abortPromise;
       completionSpy.mockRestore();
-      expect(abort.success).toBe(false);
-      if (!abort.success) {
-        expect(abort.error).toContain('Execution state changed');
-        expect(abort.error).toContain('newer execution policy was preserved');
-      }
+      expect(abort.success).toBe(true);
+      expect((await restartPromise).success).toBe(true);
+      executeSpy.mockRestore();
 
       const deleteWhileNewPolicyRemains = await mcpAqlHandler.handleDelete({
         operation: 'delete_element',
@@ -939,7 +872,8 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
 
   describe('Malformed gatekeeper policy validation', () => {
     it('should reject agent creation with invalid gatekeeper policy type', async () => {
-      const result = await agentManager.create(
+      const save = jest.spyOn(agentManager, 'save');
+      await expect(agentManager.create(
         'bad-policy-agent',
         'Agent with invalid gatekeeper',
         '# Test Agent\n\ngoal: Execute test tasks\nsteps:\n  - Complete the task',
@@ -950,12 +884,16 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
           },
           gatekeeper: 'not-an-object',  // Invalid: should be an object
         } as any
-      );
-      expect(result.success).toBe(false);
+      )).rejects.toMatchObject({code: 'element_request_invalid', message: expect.stringContaining('must be an object'),
+        issues: expect.arrayContaining([expect.objectContaining({path: expect.any(String), message: expect.stringContaining('must be an object')})])});
+      expect(save).not.toHaveBeenCalled();
+      expect(await agentManager.findForUpdate('bad-policy-agent')).toBeUndefined();
+      save.mockRestore();
     });
 
     it('should reject agent creation with non-array deny list', async () => {
-      const result = await agentManager.create(
+      const save = jest.spyOn(agentManager, 'save');
+      await expect(agentManager.create(
         'bad-deny-agent',
         'Agent with invalid deny list',
         '# Test Agent\n\ngoal: Execute test tasks\nsteps:\n  - Complete the task',
@@ -966,8 +904,11 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
           },
           gatekeeper: { deny: 'delete_element' },  // Invalid: should be an array
         } as any
-      );
-      expect(result.success).toBe(false);
+      )).rejects.toMatchObject({code: 'element_request_invalid', message: expect.stringContaining('deny must be an array'),
+        issues: expect.arrayContaining([expect.objectContaining({path: expect.any(String), message: expect.stringContaining('deny must be an array')})])});
+      expect(save).not.toHaveBeenCalled();
+      expect(await agentManager.findForUpdate('bad-deny-agent')).toBeUndefined();
+      save.mockRestore();
     });
   });
 });

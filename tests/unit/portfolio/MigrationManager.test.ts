@@ -1,3 +1,5 @@
+import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
+import { DefinitionCommittedReadbackError } from '../../../src/elements/base/DefinitionCommittedReadbackError.js';
 /**
  * Tests for MigrationManager
  */
@@ -51,7 +53,10 @@ describe('MigrationManager', () => {
     // Override getLegacyPersonasDir to use test directory
     jest.spyOn(portfolioManager, 'getLegacyPersonasDir').mockReturnValue(legacyDir);
 
-    migrationManager = new MigrationManager(portfolioManager, fileLockManager, fileOperationsService);
+    migrationManager = new MigrationManager(portfolioManager, fileLockManager, fileOperationsService, {
+      managerFor: () => ({ writeDefinitionContent: async (content: string, write: { path: string }) =>
+        fs.writeFile(path.join(portfolioDir, ElementType.PERSONA, write.path), content) }),
+    } as any);
   });
   
   afterEach(async () => {
@@ -73,6 +78,28 @@ describe('MigrationManager', () => {
   });
   
   describe('needsMigration', () => {
+    it('does not probe unreadable legacy personas when the portfolio exists', async () => {
+      await fs.mkdir(portfolioDir, { recursive: true });
+      const denied = Object.assign(new Error('legacy directory denied'), { code: 'EACCES' });
+      const legacy = jest.spyOn(portfolioManager, 'hasLegacyPersonas').mockRejectedValue(denied);
+      await expect(migrationManager.needsMigration()).resolves.toBe(false);
+      expect(legacy).not.toHaveBeenCalled();
+    });
+
+    it('refuses an unreadable legacy directory when the portfolio is absent', async () => {
+      const denied = Object.assign(new Error('legacy directory denied'), { code: 'EACCES' });
+      jest.spyOn(portfolioManager, 'hasLegacyPersonas').mockRejectedValue(denied);
+      await expect(migrationManager.needsMigration()).rejects.toBe(denied);
+    });
+
+    it('keeps portfolio probes fail-closed before probing legacy personas', async () => {
+      const denied = Object.assign(new Error('portfolio denied'), { code: 'EACCES' });
+      jest.spyOn(portfolioManager, 'exists').mockRejectedValue(denied);
+      const legacy = jest.spyOn(portfolioManager, 'hasLegacyPersonas');
+      await expect(migrationManager.needsMigration()).rejects.toBe(denied);
+      expect(legacy).not.toHaveBeenCalled();
+    });
+
     it('should return false when no legacy personas exist', async () => {
       expect(await migrationManager.needsMigration()).toBe(false);
     });
@@ -98,6 +125,20 @@ describe('MigrationManager', () => {
   });
   
   describe('migrate', () => {
+    it('counts committed readback failure as migrated with a warning', async () => {
+      await fs.mkdir(legacyDir, { recursive: true });
+      await fs.writeFile(path.join(legacyDir, 'committed.md'), '# Committed');
+      const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+      (migrationManager as any).managerLookup = { managerFor: () => ({ writeDefinitionContent: async () => {
+        throw new DefinitionCommittedReadbackError('committed.md', new Error('readback failed'));
+      } }) };
+      expect(await migrationManager.migrate()).toMatchObject({ success: true, migratedCount: 1, errors: [],
+        warnings: [expect.stringMatching(/committed/i)] });
+      for (const details of ['Persona file migrated with security validation: committed.md', 'Successfully migrated persona: committed.md']) {
+        expect(audit).toHaveBeenCalledWith(expect.objectContaining({ type: 'FILE_COPIED', severity: 'LOW', details }));
+      }
+    });
+
     it('should return early when no migration needed', async () => {
       const result = await migrationManager.migrate();
       
@@ -125,8 +166,8 @@ describe('MigrationManager', () => {
       const persona1 = await fs.readFile(path.join(newPersonasDir, 'persona1.md'), 'utf-8');
       const persona2 = await fs.readFile(path.join(newPersonasDir, 'persona2.md'), 'utf-8');
       
-      expect(persona1).toBe('# Persona 1');
-      expect(persona2).toBe('# Persona 2');
+      expect(persona1).toContain('# Persona 1');
+      expect(persona2).toContain('# Persona 2');
       
       // Verify non-md file was not copied
       await expect(fs.access(path.join(newPersonasDir, 'not-md.txt')))

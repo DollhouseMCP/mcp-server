@@ -127,8 +127,10 @@ describe('evaluatePermission', () => {
   });
 
   describe('evaluatePermission pipeline', () => {
-    it('should deny when rate limited', async () => {
+    it('should report an outage without evaluating policy when rate limited', async () => {
+      const classifyTool = jest.fn<EvaluatePermissionDeps['classifyTool']>();
       const deps = createMockDeps({
+        classifyTool,
         permissionPromptLimiter: {
           checkLimit: () => ({ allowed: false, remainingTokens: 0, resetTime: new Date(), retryAfterMs: 1000 }),
           consumeToken: jest.fn(),
@@ -141,12 +143,11 @@ describe('evaluatePermission', () => {
       );
 
       expect(result).toEqual({
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'deny',
-          permissionDecisionReason: 'Rate limit exceeded',
-        },
+        status: 'outage',
+        code: 'rate_limited',
+        reason: 'Permission evaluation is rate-limited.',
       });
+      expect(classifyTool).not.toHaveBeenCalled();
     });
 
     it('should allow when static classification allows', async () => {
@@ -166,6 +167,17 @@ describe('evaluatePermission', () => {
         },
       });
     });
+
+    it.each([['deny', 'deny'], ['confirm', 'ask'], ['evaluate', 'allow']] as const)(
+      'checks element %s even for static allows', async (behavior, decision) => {
+        const deps = createMockDeps({
+          classifyTool: () => ({ behavior: 'allow', riskLevel: 'safe', reason: 'read' }),
+          evaluateCliToolPolicy: () => ({ behavior }),
+        });
+        await expect(evaluatePermission({ tool_name: 'Read', input: {}, platform: 'antigravity' }, deps))
+          .resolves.toMatchObject({ decision });
+      },
+    );
 
     it('should deny when static classification denies', async () => {
       const deps = createMockDeps({

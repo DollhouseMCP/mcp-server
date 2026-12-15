@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from '@jest/globals';
 import { load, JSON_SCHEMA, FAILSAFE_SCHEMA } from 'js-yaml';
 import { SerializationService } from '../../../src/services/SerializationService.js';
+import { ElementEventDispatcher } from '../../../src/events/ElementEventDispatcher.js';
+import { createTestStorageFactory } from '../../helpers/createTestStorageFactory.js';
 import { SkillManager } from '../../../src/elements/skills/SkillManager.js';
 import { Skill } from '../../../src/elements/skills/Skill.js';
 import { FileLockManager } from '../../../src/security/fileLockManager.js';
@@ -32,7 +34,12 @@ describe('frontmatter serialization safety', () => {
     const files = new FileOperationsService(lock);
     const metadata = createTestMetadataService();
     const registry = new ValidationRegistry(new ValidationService(), new TriggerValidationService(), metadata);
-    const manager = new SerializationProbe(new PortfolioManager(files, { baseDir: join(tmpdir(), 'unused-skill-serialization-probe') }), lock, files, registry, service, metadata);
+    const manager = new SerializationProbe({
+      portfolioManager: new PortfolioManager(files, { baseDir: join(tmpdir(), 'unused-skill-serialization-probe') }),
+      fileLockManager: lock, fileOperationsService: files, validationRegistry: registry,
+      serializationService: service, metadataService: metadata,
+      eventDispatcher: new ElementEventDispatcher(), storageLayerFactory: createTestStorageFactory()
+    });
     const prefix = language === 'bom-javascript' ? '\ufeff---javascript' : `---${language}`;
     const body = `${prefix}\n(globalThis.${marker} = true, { name: 'body' })\n---\nReference text`;
     const skill = new Skill({ name: 'Safe skill' }, 'Instructions', metadata, body);
@@ -42,7 +49,7 @@ describe('frontmatter serialization safety', () => {
       expect(state[marker]).toBeUndefined();
       expect(failure).toBeInstanceOf(Error);
       expect((failure as Error).message).toMatch(/Unsupported frontmatter language/);
-    } finally { manager.dispose(); }
+    } finally { await manager.dispose(); }
   });
 
   it('preserves ordinary Markdown and default scalar metadata', () => {

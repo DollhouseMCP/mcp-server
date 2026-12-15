@@ -1,22 +1,26 @@
-import * as path from 'path';
+import type { DeletionCleanup } from './deletionActivation.js';
+import { visitSequentially } from '../../utils/visitSequentially.js';
+import * as path from 'node:path';
 import { ElementType } from '../../portfolio/PortfolioManager.js';
 import type { PortfolioManager } from '../../portfolio/PortfolioManager.js';
 import { ElementCrudContext } from './types.js';
 import {
-  findElementFlexibly,
   normalizeElementTypeInput,
   formatValidElementTypesList,
-  getElementFilename,
   getElementTypeLabel,
-  resolveElementByName,
   ElementManagerOperations
 } from './helpers.js';
 import { logger } from '../../utils/logger.js';
 import type { IFileOperationsService } from '../../services/FileOperationsService.js';
 import { ElementNotFoundError } from '../../utils/ErrorHandler.js';
+import { ElementMissingError } from '../../elements/base/ElementReadError.js';
+import { ValidationError } from '../../security/errors.js';
+import type { DeletionReport, ElementDeletionTarget } from '../../elements/base/ElementDeletion.js';
+import type { IElement } from '../../types/elements/IElement.js';
 
-type ElementManagerWithDelete<T> = ElementManagerOperations<T> & {
-  delete(filePath: string): Promise<void>;
+type ElementManagerWithDelete<T extends IElement> = ElementManagerOperations<T> & {
+  resolveDeletionTarget(identifier: string): Promise<ElementDeletionTarget<T>>;
+  deleteResolved(target: ElementDeletionTarget<T>, onCommitted?: () => void): Promise<DeletionReport>;
 };
 
 interface DeleteElementArgs {
@@ -27,25 +31,28 @@ interface DeleteElementArgs {
 
 export async function deleteElement(context: ElementCrudContext, args: DeleteElementArgs) {
   await context.ensureInitialized();
+  const { type: normalizedType } = normalizeElementTypeInput(args.type);
 
   try {
     const { name, type, deleteData } = args;
-
-    const { type: normalizedType } = normalizeElementTypeInput(type);
 
     if (!normalizedType) {
       return invalidType(type);
     }
 
-    // FIX: Issue #281 - PERSONA now uses standard flow (PersonaManager.delete() handles auto-deactivation)
+    // PersonaManager.deleteResolved owns persona deactivation in the standard flow.
     if (normalizedType === ElementType.MEMORY) {
       return await deleteMemory(context, name, deleteData);
     }
 
     return await deleteStandardElement(context, normalizedType, name, deleteData);
   } catch (error) {
-    // FIX: Issue #275 - Re-throw ElementNotFoundError so callers can handle it
-    if (error instanceof ElementNotFoundError) {
+    if (error instanceof ElementMissingError) {
+      throw new ElementNotFoundError(normalizedType ? getElementTypeLabel(normalizedType) : args.type, args.name);
+    }
+    // FIX: Issue #275 - Re-throw ElementNotFoundError so callers can handle it; a refused caller
+    // reference fails the operation the same way.
+    if (error instanceof ElementNotFoundError || error instanceof ValidationError) {
       throw error;
     }
     logger.error('ElementCRUDHandler.deleteElement', error);
@@ -70,13 +77,12 @@ async function deleteStandardElement(
     return unsupportedType(type);
   }
 
-  const element = await resolveElementByName(manager, type, name);
-
-  if (!element) {
-    // FIX: Issue #275 - Throw error instead of returning content for missing elements
-    const label = getElementTypeLabel(type);
-    throw new ElementNotFoundError(label, name);
+  const target = await manager.resolveDeletionTarget(name);
+  if (target.kind === 'repair') {
+    const cleanup = await context.prepareElementDeletion?.(type, target.storageIdentity, target.storageIdentity, target);
+    return withWarning(success(type, target.storageIdentity), await deleteAndFinish(manager, target, cleanup, type, target.storageIdentity));
   }
+  const element = target.element;
 
   const fileOps = context.fileOperations;
   const elementName = element.metadata?.name || name;
@@ -91,30 +97,24 @@ async function deleteStandardElement(
   // re-validate that the element still exists. State may have changed between
   // the initial prompt and the user's confirmation response.
   if (deleteData !== undefined) {
-    const recheck = await resolveElementByName(manager, type, name);
-    if (!recheck) {
-      const label = getElementTypeLabel(type);
-      throw new ElementNotFoundError(label, name);
-    }
+    await manager.resolveDeletionTarget(name);
   }
 
-  const filePathCandidate = (element as any).filePath || (element as any).filename;
-  const filename = typeof filePathCandidate === 'string' && filePathCandidate.length > 0
-    ? filePathCandidate
-    : getElementFilename(type, elementName);
+  const filename = target.storageIdentity;
 
-  await manager.delete(filename);
+  const cleanup = await context.prepareElementDeletion?.(type, elementName, filename, element);
+  const warning = await deleteAndFinish(manager, target, cleanup, type, elementName);
 
   if (deleteData && dataFiles.length > 0) {
     const results = await removeDataFiles(context.portfolioManager, dataFiles, fileOps);
-    return successWithDataFiles(type, name, results);
+    return withWarning(successWithDataFiles(type, name, results), warning);
   }
 
   if (deleteData === false && dataFiles.length > 0) {
-    return successPreserveData(type, name, dataFiles);
+    return withWarning(successPreserveData(type, name, dataFiles), warning);
   }
 
-  return success(type, elementName);
+  return withWarning(success(type, elementName), warning);
 }
 
 // FIX: Issue #281 - deletePersona removed, PERSONA now uses standard deleteStandardElement flow
@@ -124,126 +124,105 @@ async function deleteMemory(
   name: string,
   deleteData?: boolean
 ) {
-  const memories = await context.memoryManager.list();
-  const memory = findElementFlexibly(name, memories);
-
-  if (!memory) {
-    // FIX: Issue #275 - Throw error instead of returning content for missing elements
-    throw new ElementNotFoundError('Memory', name);
+  const target = await context.memoryManager.resolveDeletionTarget(name);
+  if (target.kind === 'repair') {
+    const cleanup = await context.prepareElementDeletion?.(ElementType.MEMORY, target.storageIdentity, target.storageIdentity, target);
+    return withWarning(success(ElementType.MEMORY, target.storageIdentity),
+      await deleteAndFinish(context.memoryManager, target, cleanup, ElementType.MEMORY, target.storageIdentity));
   }
+  const memory = target.element;
 
   // Deactivate if currently active
-  if (memory.getStatus && memory.getStatus() === 'active' && memory.deactivate) {
+  if (memory.getStatus?.() === 'active' && memory.deactivate) {
     await memory.deactivate();
   }
 
-  const fileOps = context.fileOperations;
-  const memoryDir = context.portfolioManager.getElementDir(ElementType.MEMORY);
   const memoryName = memory.metadata.name;
 
-  // Build list of candidate file paths and find the actual file
-  const fileCandidates = await buildMemoryPathCandidates(memory, memoryDir, fileOps);
-  const memoryPath = await firstExisting(fileOps, fileCandidates);
-
-  if (!memoryPath) {
-    return {
-      content: [{
-        type: "text",
-        text: `❌ Memory file '${memoryName}.yaml' not found in portfolio`
-      }]
-    };
-  }
-
-  // Back up the memory file before deleting (non-fatal)
-  let movedByBackup = false;
-  if (context.backupService) {
-    try {
-      const result = await context.backupService.backupBeforeDelete(memoryPath, ElementType.MEMORY);
-      movedByBackup = !!result.movedOriginal;
-    } catch (err) {
-      logger.warn(`[deleteMemory] Backup failed: ${err}`);
-    }
-  }
-
-  // Only delete if backup didn't already move the file
-  if (!movedByBackup) {
-    await fileOps.deleteFile(memoryPath, ElementType.MEMORY, { source: 'deleteElement.deleteMemory' });
-  }
-
-  // Invalidate memory manager caches so the storage layer index
-  // reflects the deletion (the handler bypasses memoryManager.delete()).
+  // Delegate to manager — handles file mode, DB mode, path resolution, file lock, events
+  const filePath = target.storageIdentity;
+  const cleanup = await context.prepareElementDeletion?.(ElementType.MEMORY, memoryName, filePath, memory);
+  const warning = await deleteAndFinish(context.memoryManager, target, cleanup, ElementType.MEMORY, memoryName);
   context.memoryManager.clearCache();
 
-  // Clean up storage data if requested
-  if (deleteData) {
-    await cleanupMemoryStorage(memoryDir, memoryName, fileOps);
-  }
+  // Clean up storage data if requested (handler-level concern, not manager's)
+  const storageFailure = deleteData
+    ? await cleanupMemoryStorage(context.portfolioManager.getElementDir(ElementType.MEMORY), memoryName, context.fileOperations)
+    : undefined;
+  const storageDeleted = deleteData && !storageFailure;
 
-  logger.info(`Memory deleted: ${memoryName}${deleteData ? ' (with storage)' : ''}`);
+  logger.info(`Memory deleted: ${memoryName}${storageDeleted ? ' (with storage)' : ''}`);
   return {
     content: [{
       type: "text",
-      text: `✅ Successfully deleted memory '${memoryName}'${deleteData ? ' and its storage data' : ''}`
+      text: `✅ Successfully deleted memory '${memoryName}'${storageDeleted ? ' and its storage data' : ''}${warning}`
+        + (storageFailure ? `\n\n⚠️ Its storage data could not be deleted: ${storageFailure}` : '')
     }]
   };
 }
 
-/**
- * Build list of candidate file paths where a memory file might exist.
- * Checks persisted path, date-organized folders, and root memory directory.
- */
-async function buildMemoryPathCandidates(
-  memory: any,
-  memoryDir: string,
-  fileOps: IFileOperationsService
-): Promise<string[]> {
-  const candidates: string[] = [];
-  const memoryName = memory.metadata.name;
-
-  // Check for persisted file path on the memory object
-  const persistedPath = typeof memory.getFilePath === 'function'
-    ? memory.getFilePath()
-    : (memory as any).filePath;
-
-  if (persistedPath && typeof persistedPath === 'string') {
-    candidates.push(path.isAbsolute(persistedPath) ? persistedPath : path.join(memoryDir, persistedPath));
-  }
-
-  // Add today's date folder and root folder as fallbacks
-  const today = new Date().toISOString().split('T')[0];
-  candidates.push(path.join(memoryDir, today, `${memoryName}.yaml`));
-  candidates.push(path.join(memoryDir, `${memoryName}.yaml`));
-
-  // Scan for date-organized directories and add them (most recent first)
+async function deleteAndFinish(
+  manager: Pick<ElementManagerWithDelete<any>, 'deleteResolved'>,
+  target: ElementDeletionTarget<any>, cleanup: DeletionCleanup | undefined, type: string, name: string,
+): Promise<string> {
   try {
-    const dirs = await fileOps.listDirectory(memoryDir);
-    const dateDirs = dirs.filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d));
-    for (const dir of dateDirs.reverse()) {
-      candidates.unshift(path.join(memoryDir, dir, `${memoryName}.yaml`));
+    let report: DeletionReport;
+    if (cleanup?.onCommitted) {
+      let committed = false;
+      const notifyCommitted = () => {
+        committed = true;
+        cleanup.onCommitted?.();
+      };
+      try {
+        report = await manager.deleteResolved(target, notifyCommitted);
+      } catch (error) {
+        if (committed) await finishDeletion(cleanup, type, name);
+        throw error;
+      }
+      if (!committed) notifyCommitted();
+    } else {
+      report = await manager.deleteResolved(target);
     }
-  } catch {
-    // Directory listing failed - continue with existing candidates
+    const warning = await finishDeletion(cleanup, type, name);
+    return report.notices.map(notice => `\n⚠️ ${notice}`).join('') + warning;
+  } finally {
+    cleanup?.settle?.();
   }
-
-  return candidates;
 }
 
-/**
- * Clean up memory storage data file (.storage directory).
- * Silently ignores missing files (ENOENT).
- */
+async function finishDeletion(cleanup: (() => Promise<void>) | undefined, type: string, name: string): Promise<string> {
+  try {
+    await cleanup?.();
+    return '';
+  } catch (error) {
+    logger.warn('Post-delete activation cleanup failed', { type, name, error });
+    return '\n⚠️ Cleanup warning: activation state could not be fully cleared.';
+  }
+}
+
+function withWarning<T extends { content: Array<{ text: string }> }>(result: T, warning: string): T {
+  result.content[0].text += warning;
+  return result;
+}
+
+// MemoryManager.resolveDeletionTarget owns memory path resolution.
+// via validateAndResolvePath() (file mode) or storage layer (DB mode).
+
+/** Deletes the memory's storage data (.storage directory); absent data is already deleted. Returns the failure reason otherwise. */
 async function cleanupMemoryStorage(
   memoryDir: string,
   memoryName: string,
   fileOps: IFileOperationsService
-): Promise<void> {
+): Promise<string | undefined> {
   const storagePath = path.join(memoryDir, '.storage', `${memoryName}.json`);
   try {
     await fileOps.deleteFile(storagePath);
-  } catch (error: any) {
-    if (error.code !== 'ENOENT') {
-      logger.debug(`Memory storage deletion warning: ${error.message}`);
-    }
+    return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return undefined;
+    logger.warn('Memory storage deletion failed', { memoryName, code });
+    return code ? `storage error ${code}` : 'storage error';
   }
 }
 
@@ -307,21 +286,7 @@ function successPreserveData(type: ElementType, name: string, dataFiles: string[
 }
 
 function getManagerForType(context: ElementCrudContext, type: ElementType): ElementManagerWithDelete<any> | null {
-  switch (type) {
-    // FIX: Issue #281 - PERSONA now uses standard flow
-    case ElementType.PERSONA:
-      return context.personaManager as ElementManagerWithDelete<any>;
-    case ElementType.SKILL:
-      return context.skillManager as ElementManagerWithDelete<any>;
-    case ElementType.TEMPLATE:
-      return context.templateManager as ElementManagerWithDelete<any>;
-    case ElementType.AGENT:
-      return context.agentManager as ElementManagerWithDelete<any>;
-    case ElementType.ENSEMBLE:
-      return context.ensembleManager as ElementManagerWithDelete<any>;
-    default:
-      return null;
-  }
+  return (context.getManagerForType(type) as ElementManagerWithDelete<any> | undefined) ?? null;
 }
 
 async function collectDataFiles(
@@ -353,7 +318,7 @@ async function removeDataFiles(
   const results: string[] = [];
   const agentDir = portfolio.getElementDir(ElementType.AGENT);
 
-  for (const entry of files) {
+  await visitSequentially(files[Symbol.iterator](), async (entry) => {
     const relativePath = entry.replace(/^-\s*/, '').split(' ')[0];
     const fullPath = path.join(agentDir, relativePath);
 
@@ -364,16 +329,9 @@ async function removeDataFiles(
       logger.warn(`Failed to delete associated data file ${relativePath}: ${error}`);
       results.push(`${entry} ⚠️ deletion failed`);
     }
-  }
+  });
 
   return results;
 }
 
-async function firstExisting(fileOps: IFileOperationsService, paths: string[]) {
-  for (const candidate of paths) {
-    if (await fileOps.exists(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
-}
+// firstExisting removed — no longer needed (path resolution moved to MemoryManager).

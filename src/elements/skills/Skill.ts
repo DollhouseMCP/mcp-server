@@ -37,7 +37,7 @@ export interface SkillMetadata extends IElementMetadata {
 
 export interface SkillParameter {
   name: string;
-  type: 'string' | 'number' | 'boolean' | 'enum';
+  type: 'string' | 'number' | 'boolean' | 'enum' | 'array';
   description: string;
   required?: boolean;
   default?: any;
@@ -54,6 +54,41 @@ export interface SkillExample {
   code?: string;
 }
 
+type SkillMetadataInput = Partial<Omit<SkillMetadata, 'parameters'>> & {
+  parameters?: SkillParameter[] | Record<string, unknown>;
+};
+
+function normalizeParameterDefinitions(parameters: SkillMetadataInput['parameters']): SkillParameter[] {
+  if (Array.isArray(parameters)) return parameters;
+  if (!parameters || typeof parameters !== 'object') return [];
+
+  // v2.0.x stored parameters by name and some starters had fixture metadata in the same map.
+  return Object.entries(parameters).flatMap(([name, definition]) => {
+    if (!definition || typeof definition !== 'object' || !('type' in definition)
+      || typeof definition.type !== 'string') {
+      return [];
+    }
+
+    const parameter = definition as Omit<SkillParameter, 'name'>;
+    return [{ ...parameter, name, description: parameter.description ?? '' }];
+  });
+}
+
+function sanitizeParameterDefinition(parameter: SkillParameter): SkillParameter {
+  const sanitized: SkillParameter = {
+    ...parameter,
+    name: sanitizeInput(UnicodeValidator.normalize(parameter.name).normalizedContent, 50),
+    description: sanitizeInput(
+      UnicodeValidator.normalize(parameter.description).normalizedContent,
+      SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH
+    )
+  };
+  if (parameter.options) {
+    sanitized.options = parameter.options.map(option => sanitizeInput(option, 100));
+  }
+  return sanitized;
+}
+
 export class Skill extends BaseElement implements IElement {
   public declare metadata: SkillMetadata;
   // instructions and content inherited from BaseElement (v2.0 dual-field architecture)
@@ -68,7 +103,7 @@ export class Skill extends BaseElement implements IElement {
   // Store MetadataService for clone operation
   private readonly metadataService: MetadataService;
 
-  constructor(metadata: Partial<SkillMetadata>, instructions: string = '', metadataService: MetadataService, content: string = '') {
+  constructor(metadata: SkillMetadataInput, instructions: string | undefined, metadataService: MetadataService, content: string = '') {
     // SECURITY FIX #2: Validate and sanitize ALL metadata fields
     // Previously: metadata was used directly without validation
     // Now: All string inputs are Unicode normalized and sanitized to prevent:
@@ -78,7 +113,7 @@ export class Skill extends BaseElement implements IElement {
     const sanitizedMetadata = {
       ...metadata,
       name: metadata.name ? sanitizeInput(UnicodeValidator.normalize(metadata.name).normalizedContent, 100) : undefined,
-      description: metadata.description ? sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, 500) : undefined
+      description: metadata.description ? sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) : undefined
     };
 
     super(ElementType.SKILL, sanitizedMetadata, metadataService);
@@ -86,7 +121,7 @@ export class Skill extends BaseElement implements IElement {
     // Ensure instructions is always a string, even if empty
     // Use ContentValidator for multi-line content to preserve formatting (newlines, tabs)
     // while still detecting prompt injection attacks
-    if (instructions && instructions.trim()) {
+    if (instructions?.trim()) {
       const contentValidation = ContentValidator.validateAndSanitize(instructions, { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'skill' });
       this.instructions = contentValidation.sanitizedContent || '';
     } else {
@@ -101,29 +136,10 @@ export class Skill extends BaseElement implements IElement {
       complexity: metadata.complexity || 'beginner',
       domains: metadata.domains || [],
       prerequisites: metadata.prerequisites || [],
-      parameters: metadata.parameters || [],
+      parameters: normalizeParameterDefinitions(metadata.parameters).map(sanitizeParameterDefinition),
       examples: metadata.examples || [],
       proficiency_level: metadata.proficiency_level || 0
     };
-
-    // Validate parameter definitions
-    if (this.metadata.parameters) {
-      this.metadata.parameters = this.metadata.parameters.map(param => {
-        const sanitized: SkillParameter = {
-          ...param,
-          name: sanitizeInput(UnicodeValidator.normalize(param.name).normalizedContent, 50),
-          description: sanitizeInput(
-            UnicodeValidator.normalize(param.description).normalizedContent,
-            SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH
-          )
-        };
-        // Only include options if they exist (avoid undefined)
-        if (param.options) {
-          sanitized.options = param.options.map(opt => sanitizeInput(opt, 100));
-        }
-        return sanitized;
-      });
-    }
 
     // Initialize parameter values with defaults
     this.initializeParameters();
@@ -254,6 +270,8 @@ export class Skill extends BaseElement implements IElement {
         return typeof value === 'boolean';
       case 'enum':
         return param.options?.includes(String(value)) || false;
+      case 'array':
+        return Array.isArray(value);
       default:
         return true;
     }
@@ -262,7 +280,7 @@ export class Skill extends BaseElement implements IElement {
   /**
    * Execute the skill with current parameters
    */
-  async execute(input?: any): Promise<any> {
+  execute(input?: any): Promise<any> {
     logger.info(`Executing skill: ${this.metadata.name}`);
     
     // Validate required parameters
@@ -271,19 +289,19 @@ export class Skill extends BaseElement implements IElement {
       .map(p => p.name) || [];
     
     if (missingRequired.length > 0) {
-      throw new Error(`Missing required parameters: ${missingRequired.join(', ')}`);
+      return Promise.reject(new Error(`Missing required parameters: ${missingRequired.join(', ')}`));
     }
 
     // Skills don't have built-in execution logic - this would be implemented
     // by specific skill types or through a plugin system
     logger.debug(`Skill ${this.metadata.name} executed with parameters:`, this.getAllParameters());
     
-    return {
+    return Promise.resolve({
       skill: this.metadata.name,
       parameters: this.getAllParameters(),
       input,
       executed_at: new Date().toISOString()
-    };
+    });
   }
 
   /**
@@ -293,8 +311,8 @@ export class Skill extends BaseElement implements IElement {
     const result = super.validate();
     
     // Initialize arrays if not present
-    if (!result.errors) result.errors = [];
-    if (!result.warnings) result.warnings = [];
+    result.errors ??= [];
+    result.warnings ??= [];
     
     // Instructions should not be empty
     if (!this.instructions || this.instructions.trim().length === 0) {
@@ -443,12 +461,13 @@ export class Skill extends BaseElement implements IElement {
       
       // Update metadata
       this.metadata = { ...this.metadata, ...parsed.metadata };
+      this.assignName(this.metadata.name);
       
       // Update other properties
       this.instructions = parsed.instructions || '';
       this.content = parsed.content || '';
       this.references = parsed.references || [];
-      this.extensions = parsed.extensions || {};
+      this.importDefinitionExtensions(parsed.extensions);
       this.ratings = parsed.ratings || this.ratings;
       
       // Update ID and version if provided
@@ -492,6 +511,9 @@ export class Skill extends BaseElement implements IElement {
    */
   clone(newParameters?: Record<string, any>): Skill {
     const cloned = new Skill(this.metadata, this.instructions, this.metadataService, this.content);
+
+    cloned.extensions = structuredClone(this.extensions);
+    this.copyDefinitionExtensionsTo(cloned);
 
     // Copy current parameters
     this.parameters.forEach((value, key) => {
