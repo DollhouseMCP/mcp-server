@@ -6,6 +6,7 @@ import { runConfigToDatabaseMigration as migrate } from '../../../src/storage/mi
 import { InMemoryOperatorConfigStore } from '../../../src/storage/operatorConfig/InMemoryOperatorConfigStore.js';
 import { InMemorySigningKeyStore } from '../../../src/storage/signingKeys/InMemorySigningKeyStore.js';
 import { InMemoryUserConfigStore } from '../../../src/storage/userConfig/InMemoryUserConfigStore.js';
+import { UserConfigConflictError } from '../../../src/storage/userConfig/IUserConfigStore.js';
 
 const userId = '00000000-0000-0000-0000-000000000123';
 const yaml = 'version: "1"\nuser:\n  username: ada\n';
@@ -37,6 +38,49 @@ describe('config migration destinations', () => {
   });
 
   afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+
+  it('imports only empty destinations without a marker, including each signing key kind', async () => {
+    await files.operatorStore.save({ ...await files.operatorStore.load(), defaultsConfig: { version: '2' } });
+    await files.signingKeyStore.rotate({ kind: 'jwks', kid: 'retired', payload: {} });
+    await files.signingKeyStore.retire('retired');
+    const expected = {
+      configMigrated: true, jwksMigrated: false, cookieSecretMigrated: true,
+      plan: { operatorSectionsToWrite: [], userSectionsToWrite: ['user'] },
+    };
+    expect(await migrate({ ...files, dryRun: true })).toMatchObject({ status: 'preview', ...expected });
+    expect(await migrate(files)).toMatchObject({ status: 'migrated', ...expected });
+    expect((await files.operatorStore.load()).defaultsConfig.version).toBe('2');
+    expect((await files.userStore.load(userId)).userIdentityConfig.username).toBe('ada');
+    expect(await files.signingKeyStore.getActive('jwks')).toBeNull();
+    expect(await files.signingKeyStore.getActive('cookie')).not.toBeNull();
+  });
+
+  it('preserves existing user settings and cookie keys when only operator config and JWKS are missing', async () => {
+    await db.userStore.save(userId, { ...await db.userStore.load(userId), userIdentityConfig: { username: 'grace' } });
+    await db.signingKeyStore.rotate({ kind: 'cookie', kid: 'current', payload: {} });
+    const expected = {
+      configMigrated: true, jwksMigrated: true, cookieSecretMigrated: false,
+      plan: { operatorSectionsToWrite: ['version+defaults'], userSectionsToWrite: [] },
+    };
+    expect(await migrate({ ...db, dryRun: true })).toMatchObject({ status: 'preview', ...expected });
+    expect(await migrate(db)).toMatchObject({ status: 'migrated', ...expected });
+    expect((await db.operatorStore.load()).defaultsConfig.version).toBe('1');
+    expect((await db.userStore.load(userId)).userIdentityConfig.username).toBe('grace');
+    expect((await db.signingKeyStore.getActive('jwks'))?.kid).toBe('legacy');
+    expect((await db.signingKeyStore.getActive('cookie'))?.kid).toBe('current');
+  });
+
+  it('refuses to overwrite a user saved between planning and execution', async () => {
+    const empty = await files.userStore.load(userId);
+    jest.spyOn(files.userStore, 'load').mockImplementationOnce(async () => {
+      await files.userStore.save(userId, { ...empty, userIdentityConfig: { username: 'grace' } });
+      return empty;
+    });
+    await expect(migrate(files)).rejects.toBeInstanceOf(UserConfigConflictError);
+    await expect(readFile(join(root, '.migrated-to-db'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await migrate(files)).configMigrated).toBe(false);
+    expect((await files.userStore.load(userId)).userIdentityConfig.username).toBe('grace');
+  });
 
   it('imports into empty PostgreSQL stores after a filesystem run and remembers both destinations', async () => {
     await migrate(files);

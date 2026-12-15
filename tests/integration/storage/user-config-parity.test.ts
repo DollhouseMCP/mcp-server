@@ -135,10 +135,12 @@ function runContractSuite(
         expect(expectedUpdatedAt).toBe(Date.now());
         const winner = makeConfig({ syncConfig: { tag: 'winner' } });
         await store.save(userId, winner, { expectedUpdatedAt });
-        expect((await store.load(userId)).updatedAt).toBeGreaterThan(expectedUpdatedAt);
+        const saved = await store.load(userId);
+        expect(saved.updatedAt).toBe(expectedUpdatedAt + 1);
+        expect(saved.syncConfig).toEqual(winner.syncConfig);
         await expect(store.save(userId, makeConfig(), { expectedUpdatedAt }))
           .rejects.toBeInstanceOf(UserConfigConflictError);
-        expect((await store.load(userId)).syncConfig).toEqual(winner.syncConfig);
+        expect(await store.load(userId)).toEqual(saved);
       } finally {
         jest.useRealTimers();
       }

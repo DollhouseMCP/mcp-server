@@ -154,7 +154,7 @@ export async function runConfigToDatabaseMigration(
     markerPath: paths.markerPath,
   };
   if (!configMigrated && !importJwks && !importCookie) {
-    const status = marker ? 'skipped-already-migrated' : 'skipped-no-legacy-state';
+    const status = marker || planned.destinations.size > 0 ? 'skipped-already-migrated' : 'skipped-no-legacy-state';
     return { status, ...result, plan };
   }
   if (options.dryRun) return { status: 'preview', ...result, plan };
@@ -194,12 +194,12 @@ async function planMigration(
   const destinations = new Set(marker?.destinations);
   const unscopedConfig = marker?.unscopedConfig ?? (marker?.fromConfig === true && !marker.destinations);
 
-  // An unscoped v1 marker could have been written by either backend. Protect
-  // populated destinations even after another backend extends that marker.
+  // ConfigManager can import config.yml on startup without writing a marker.
+  // Check each untracked destination before replaying any legacy state.
   async function needsImport(target: string, exists: boolean, populated: () => Promise<boolean>) {
     if (!exists || destinations.has(target)) return false;
     destinations.add(target);
-    return !marker || !(await populated());
+    return !(await populated());
   }
 
   const keys = signingKeyStore.backend ?? 'memory';
@@ -255,8 +255,9 @@ export async function loadLegacyConfig(configYamlPath: string): Promise<Record<s
 async function migrateConfigYaml(options: MigrationOptions, planned: PlannedMigration): Promise<void> {
   if (!planned.operatorPayload && !planned.userPayload) return;
 
-  if (planned.operatorPayload) await options.operatorStore.save(planned.operatorPayload);
-  if (planned.userPayload) await options.userStore.save(options.userId, planned.userPayload);
+  // A store populated since planning must not be overwritten by the import.
+  if (planned.operatorPayload) await options.operatorStore.save(planned.operatorPayload, { expectedUpdatedAt: 0 });
+  if (planned.userPayload) await options.userStore.save(options.userId, planned.userPayload, { expectedUpdatedAt: 0 });
   logger.info('[configToDatabase] migrated config.yml', {
     operatorSections: planned.plan.operatorSectionsToWrite.length,
     userSections: planned.plan.userSectionsToWrite.length,
