@@ -33,7 +33,7 @@
 
  "Create a skill for            📁 Local portfolio            "Activate the Dollhouse
   writing blog posts"                                              Expert ensemble"
-                                 41 local starter elements:
+                                 43 local starter elements:
  "Edit the code review      ──▶  personas · skills ·       ──▶  Your AI now has
   persona to add security"       templates · agents ·           new behavior,
                                  memories · ensembles           capabilities, and
@@ -102,7 +102,7 @@ Then start a conversation:
 "Activate the Dollhouse debug detective persona"
 ```
 
-A fresh local stdio portfolio includes 41 bundled starter elements across all 6 types. A new hosted beta portfolio starts with 4 starter elements. To use one, describe what you want in natural language.
+A fresh local stdio portfolio includes 43 bundled starter elements across all 6 types. A new hosted beta portfolio starts with 4 starter elements. To use one, describe what you want in natural language.
 
 > **First time?** The [Public Beta Onboarding Guide](docs/guides/public-beta-onboarding.md) walks you from install to your first activated Dollhouse persona in under 10 minutes.
 
@@ -240,7 +240,7 @@ Ask your AI to "open the portfolio browser" (or call `open_portfolio_browser` vi
 </div>
 
 - **Local-first** — Everything works offline. No account required.
-- **41 bundled local elements** include 7 personas, 8 skills, 8 templates, 7 agents, 5 memories, and 6 ensembles. Includes the **dollhouse-expert-suite** ensemble (persona + knowledge base memory) for guided help, and a **Session Monitor** agent that keeps your LLM synchronized with server state changes.
+- **43 bundled local elements** include 7 personas, 9 skills, 8 templates, 7 agents, 5 memories, and 7 ensembles. Includes the **dollhouse-expert-suite** ensemble (persona + knowledge base memory) for guided help, and a **Session Monitor** agent that keeps your LLM synchronized with server state changes.
 - **GitHub sync** — Optionally back up your portfolio to a GitHub repository and share elements with others.
 - **Community Collection** — [Browse the collection](https://dollhousemcp.github.io/collection/) to see what's available, then install elements directly from your AI. Or [submit your own](https://github.com/DollhouseMCP/collection).
 
@@ -357,6 +357,7 @@ Then point your MCP client at `node <path>/node_modules/@dollhousemcp/mcp-server
 | [Architecture Overview](docs/architecture/overview.md) | System design, DI container, data flow |
 | [Security](docs/security/README.md) | Threat model, testing, and vulnerability reporting |
 | [API Reference](docs/reference/api-reference.md) | Complete MCP tool catalog and payload schemas |
+| [Upgrading to v2.1.0](docs/guides/migrating-to-postgres-and-hosted.md) | Move to Postgres or hosted Dollhouse, or keep local stdio. For interactive help, activate the [`dollhouse-migration-guide` ensemble](data/ensembles/dollhouse-migration-guide.md). |
 | [V2 Migration Guide](docs/guides/v2-migration-guide.md) | Upgrading from v1.x |
 | [Troubleshooting](docs/guides/troubleshooting.md) | Common issues and solutions |
 

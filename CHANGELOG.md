@@ -7,8 +7,11 @@
 ### Upgrading from 2.0
 
 - **Node 18 is no longer supported.** The server requires Node.js `^20.20.0 || >=22.22.0` to meet the runtime requirements of `posthog-node` and `@noble/hashes`. Use Node 20.20.0 or later on the 20.x line, or Node 22.22.0 or later.
-- Existing flat portfolios stay in `~/.dollhouse/portfolio/`. Startup preserves user edits and deletions and reads legacy skill parameters stored as YAML maps. The first local stdio startup migrates settings from `config.yml` into separate operator and user stores and leaves the original file intact.
-- Fresh local stdio installs start with 41 bundled elements under `~/DollhouseMCP/users/local-user/portfolio/`. New hosted beta portfolios start with 4 elements. The server verifies bundled files against `data/HASHES.json` before trusting their contents.
+- Existing flat portfolios stay in `~/.dollhouse/portfolio/`. Startup preserves user edits and deletions and reads legacy skill parameters stored as YAML maps. Follow the [v2.1.0 migration walkthrough](docs/guides/migrating-to-postgres-and-hosted.md) or activate the [`dollhouse-migration-guide` ensemble](data/ensembles/dollhouse-migration-guide.md) and its `dollhouse-upgrade-migration` skill.
+- On local stdio, `verify_challenge` and `release_deadlock` now open a native desktop approval dialog and reject inline `code`. For headless Linux or SSH, see [deadlock relief](docs/security/deadlock-relief-flow.md#headless-stdio) and [offline recovery for blocked agents](docs/guides/dangerzone-offline-single-block-recovery.md).
+- `dollhouse_config set` rejects unknown paths by default (`DOLLHOUSE_CONFIG_STRICT_PATHS=true`). Check the spelling first. Set `DOLLHOUSE_CONFIG_STRICT_PATHS=false` to opt out.
+- Boolean settings parsed by `envBool` now honor `DOLLHOUSE_*=false`. Local stdio copies legacy settings once into operator and user JSON stores. Later edits stay in the [state directory](docs/guides/migrating-to-postgres-and-hosted.md#where-settings-live) (`~/.dollhouse/state/` when configured there), leaving `~/.dollhouse/config.yml` untouched.
+- Fresh local stdio installs start with 43 bundled elements under `~/DollhouseMCP/users/local-user/portfolio/`. New hosted beta portfolios start with 4 elements. The server verifies bundled files against `data/HASHES.json` before trusting their contents.
 
 ### Hosted console
 

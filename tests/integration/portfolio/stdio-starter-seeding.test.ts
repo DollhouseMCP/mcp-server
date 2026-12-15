@@ -44,6 +44,11 @@ async function listElements(client: Client, type: ElementType) {
   return JSON.parse(json);
 }
 
+async function bundledFilenames(type: ElementType) {
+  return (await readdir(new URL(`../../../data/${type}/`, import.meta.url)))
+    .filter(name => isBundledElementFilename(name, type));
+}
+
 async function expectStartupMemories(client: Client, portfolio: string, filenames: string[]) {
   // The portfolio seeder copies data/memories. Stdio auto-load independently
   // installs one system memory, which must not displace any starter.
@@ -86,8 +91,7 @@ it('seeds the default local portfolio before the first stdio request and preserv
     await withStdioServer(home, async client => {
       expect(await readdir(root)).toContain('.dollhouse-per-user-layout');
       for (const type of Object.values(ElementType)) {
-        const filenames = (await readdir(new URL(`../../../data/${type}/`, import.meta.url)))
-          .filter(name => isBundledElementFilename(name, type));
+        const filenames = await bundledFilenames(type);
         expect(filenames.length).toBeGreaterThan(0);
         if (type === ElementType.MEMORY) {
           await expectStartupMemories(client, portfolio, filenames);
@@ -100,6 +104,19 @@ it('seeds the default local portfolio before the first stdio request and preserv
         expect(await readdir(path.join(portfolio, type))).toEqual(expect.arrayContaining(filenames));
       }
       await expect(readdir(path.join(home, '.dollhouse', 'portfolio'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expectEnsembleActivation(client, 'dollhouse-migration-guide', [
+        'dollhouse-expert', 'dollhouse-upgrade-migration',
+      ]);
+      const skill = await client.callTool({
+        name: 'mcp_aql_read',
+        arguments: {
+          operation: 'activate_element', element_type: 'skill', params: { element_name: 'dollhouse-upgrade-migration' },
+        },
+      });
+      const walkthrough = JSON.stringify(skill.content);
+      for (const step of ['Step 0', 'db:import', 'db:export', 'Preview import', 'Path C', '@2.0.45']) {
+        expect(walkthrough).toContain(step);
+      }
       await expectEnsembleActivation(client, 'dollhouse-expert-suite', [
         'dollhouse-expert', 'welcome-to-dollhouse-guide',
       ]);
@@ -127,9 +144,10 @@ it('seeds the default local portfolio before the first stdio request and preserv
     await writeFile(updated, edited);
     await rm(removed);
     await withStdioServer(home, async client => {
+      const skills = await bundledFilenames(ElementType.SKILL);
       expect(await listElements(client, ElementType.SKILL)).toMatchObject({
         success: true,
-        data: { pagination: { totalItems: 7 } },
+        data: { pagination: { totalItems: skills.length - 1 } },
       });
       expect(await readFile(updated, 'utf8')).toBe(edited);
       await expect(readFile(removed)).rejects.toMatchObject({ code: 'ENOENT' });

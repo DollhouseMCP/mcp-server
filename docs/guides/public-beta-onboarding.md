@@ -110,7 +110,7 @@ To switch back:
 
 ## Step 4: Explore What's Available
 
-New hosted beta portfolios start with 4 elements. The lists below cover the 41 bundled starters in a fresh local stdio portfolio.
+New hosted beta portfolios start with 4 elements. The lists below cover the 43 bundled starters in a fresh local stdio portfolio.
 
 ### Personas (7)
 | Name | What It Does |
@@ -123,12 +123,13 @@ New hosted beta portfolios start with 4 elements. The lists below cover the 41 b
 | ELI5 Explainer | Simplifies complex topics for anyone |
 | Security Analyst | Security-focused expert perspective |
 
-### Skills (8)
+### Skills (9)
 | Name | What It Does |
 |------|-------------|
 | Code Review | Systematic code analysis for quality and security |
 | Creative Writing | Creative content production |
 | Data Analysis | Statistical and data insights |
+| dollhouse-upgrade-migration | Check an upgrade, preview portfolio transfers and verify rollback options |
 | Penetration Testing | Security testing methodologies |
 | Research | Research and investigation methodology |
 | research-to-elements | Guided workflow for turning research into reusable Dollhouse elements |
@@ -169,13 +170,14 @@ New hosted beta portfolios start with 4 elements. The lists below cover the 41 b
 
 Memories use YAML format and are created as you work. The bundled memories provide starter examples of the format.
 
-### Ensembles (6)
+### Ensembles (7)
 | Name | What It Does |
 |------|-------------|
 | Business Advisor | Combined business analysis ensemble |
 | Creative Studio | Creative content production ensemble |
 | Development Team | Coordinates developer persona + code review skill |
 | dollhouse-expert-suite | DollhouseMCP expert persona + knowledge base memory |
+| dollhouse-migration-guide | Expert persona and skill for [upgrading or moving to Postgres or hosted Dollhouse](migrating-to-postgres-and-hosted.md) |
 | Security Analysis Team | Combined security expert workflow |
 | welcome-to-the-dollhouse | Guided onboarding ensemble for learning DollhouseMCP by building with it |
 
