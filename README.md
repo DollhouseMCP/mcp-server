@@ -71,6 +71,12 @@ npx -y @dollhousemcp/mcp-server@2.1.0 --web
 
 Use **Setup** to review detected clients and configure a local installation. See [permission hook support](#permission-hooks-and-companion-packages) for client-specific limits. The standalone web process runs without an MCP transport. Keep `--web` out of your client's launch arguments.
 
+<div align="center">
+  <img src="docs/assets/web-console-setup.png" alt="DollhouseMCP Web Console Setup" width="700" />
+
+  *Setup for Claude Code with automatic updates on the Stable channel.*
+</div>
+
 ### Local MCP over stdio
 
 Your MCP client starts the server for you. In Claude Code, register it once with this command.
@@ -265,10 +271,13 @@ A fresh local stdio install starts with **43 bundled elements** in `~/DollhouseM
 
 Upgrades keep existing flat portfolios in `~/.dollhouse/portfolio/` and preserve your edits and deletions. You can work with local elements offline without an account. For guided help, activate the [`dollhouse-expert-suite` ensemble](data/ensembles/dollhouse-expert-suite.md).
 
-Ask your local client to “open the portfolio browser” (`open_portfolio_browser`). This example shows a populated portfolio and Collection results.
+Ask your local client to “open the portfolio browser” (`open_portfolio_browser`).
 
 <div align="center">
-  <img src="docs/assets/portfolio-browser.png" alt="Example of a populated local portfolio with Collection results" width="700" />
+  <img src="docs/assets/portfolio-browser.png" alt="Portfolio Browser with the local portfolio selected and filters for all six element types" width="700" />
+
+  *This example shows 44 local elements across all six types
+  and 77 elements in the Collection.*
 </div>
 
 - **GitHub sync** — Optionally back up your portfolio to a GitHub repository and share elements with others.
