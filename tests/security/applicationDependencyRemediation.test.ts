@@ -117,7 +117,7 @@ describe('server and active browser sanitizer copies', () => {
   const vendor = source('src/web-console/ui/vendor/purify.min.js');
   const html = source('src/web/public/index.html');
 
-  it('binds browser manifest, installed package and CDN SRI to the same bytes', () => {
+  it('binds the manifest and local script integrity to the installed sanitizer', () => {
     const bytes = readFileSync(vendor);
     const installed = readFileSync(require.resolve('dompurify').replace(/purify\.cjs\.js$/, 'purify.min.js'));
     expect(bytes.equals(installed)).toBe(true);
@@ -127,9 +127,11 @@ describe('server and active browser sanitizer copies', () => {
     expect(asset.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
     const document = new JSDOM(readFileSync(html, 'utf8'));
     try {
-      const tag = document.window.document.querySelector('script[src*="/dompurify@"]');
-      expect(tag?.getAttribute('src')).toBe('https://cdn.jsdelivr.net/npm/dompurify@3.5.0/dist/purify.min.js');
-      expect(tag?.getAttribute('integrity')).toBe(`sha384-${createHash('sha384').update(bytes).digest('base64')}`);
+      const tag = document.window.document.querySelector('script[src="/vendor/purify.min.js"]');
+      expect(tag?.getAttribute('src')).toBe('/vendor/purify.min.js');
+      const served = bytes.toString('utf8').replace('//# sourceMappingURL=purify.min.js.map', '');
+      expect(served).not.toContain('sourceMappingURL');
+      expect(tag?.getAttribute('integrity')).toBe(`sha384-${createHash('sha384').update(served).digest('base64')}`);
     } finally { document.window.close(); }
   });
 
@@ -203,7 +205,7 @@ describe('server and active browser sanitizer copies', () => {
 describe('active browser YAML artifact', () => {
   const vendor = source('src/web-console/ui/vendor/js-yaml.min.js');
 
-  it('matches the installed patched server package and exact versioned CDN integrity', () => {
+  it('matches the installed patched server package and exact local script integrity', () => {
     const bytes = readFileSync(vendor);
     const installed = readFileSync(require.resolve('js-yaml').replace(/index\.js$/, 'dist/js-yaml.min.js'));
     expect(bytes.equals(installed)).toBe(true);
@@ -213,9 +215,11 @@ describe('active browser YAML artifact', () => {
     expect(asset.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
     const dom = new JSDOM(readFileSync(source('src/web/public/index.html'), 'utf8'));
     try {
-      const tag = dom.window.document.querySelector('script[src*="/js-yaml@"]');
-      expect(tag?.getAttribute('src')).toBe('https://cdn.jsdelivr.net/npm/js-yaml@4.3.2/dist/js-yaml.min.js');
-      expect(tag?.getAttribute('integrity')).toBe(`sha384-${createHash('sha384').update(bytes).digest('base64')}`);
+      const tag = dom.window.document.querySelector('script[src="/vendor/js-yaml.min.js"]');
+      expect(tag?.getAttribute('src')).toBe('/vendor/js-yaml.min.js');
+      const served = bytes.toString('utf8').replace('//# sourceMappingURL=js-yaml.min.js.map', '');
+      expect(served).not.toContain('sourceMappingURL');
+      expect(tag?.getAttribute('integrity')).toBe(`sha384-${createHash('sha384').update(served).digest('base64')}`);
     } finally { dom.window.close(); }
   });
 

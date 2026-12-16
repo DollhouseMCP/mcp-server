@@ -10,7 +10,7 @@
  * See: https://github.com/DollhouseMCP/mcp-server/issues/1902
  */
 
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { mkdtemp, rm, mkdir, writeFile, readFile, stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -43,6 +43,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  jest.restoreAllMocks();
   await rm(tempDir, { recursive: true, force: true });
   // Restore NVM_DIR env var if a test modified it
   delete process.env.NVM_DIR;
@@ -563,6 +564,26 @@ describe('repairNvmLauncherOnStartup', () => {
     await expect(
       fsAccess(join(tempDir, '.dollhouse', 'bin', 'dollhousemcp-nvm.sh'))
     ).rejects.toThrow();
+  });
+
+  it('finds NVM and the client config in HOME with a separate standalone state directory', async () => {
+    if (isWindows) return;
+    const home = join(tempDir, 'home');
+    const state = join(tempDir, 'state');
+    jest.replaceProperty(process, 'argv', [process.execPath, 'index.js', '--web']);
+    jest.replaceProperty(process, 'env', { DOLLHOUSE_STATE_DIR: state });
+    await mkdir(join(home, '.nvm'), { recursive: true });
+    await writeFile(join(home, '.nvm', 'nvm.sh'), '# nvm');
+    const config = join(home, 'claude_desktop_config.json');
+    await writeFile(config, JSON.stringify({
+      mcpServers: { dollhousemcp: { command: 'npx', args: ['@dollhousemcp/mcp-server@latest'] } },
+    }));
+
+    await repairNvmLauncherOnStartup(home, client => client === 'claude' ? config : null);
+    const wrapper = join(state, 'bin', 'dollhousemcp-nvm.sh');
+    expect(JSON.parse(await readFile(config, 'utf8')).mcpServers.dollhousemcp.command).toBe(wrapper);
+    expect(await readFile(wrapper, 'utf8')).toContain(join(home, '.nvm'));
+    await expect(stat(join(home, '.dollhouse'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('creates the wrapper when NVM is present', async () => {

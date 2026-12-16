@@ -71,6 +71,16 @@ describe('ElementLoader cached-instance rule (cachedInstanceCurrency)', () => {
     await expect(validation.loader.load('present.md')).rejects.toMatchObject({ kind: 'unreadable', cause });
   });
 
+  it('treats only a proven absence as an expected outcome of an optional probe', async () => {
+    const f = fixture();
+    f.readContent.mockRejectedValueOnce(Object.assign(new Error('Missing'), { code: 'ENOENT' }));
+    await expect(f.loader.load('optional.md', { optional: true })).rejects.toMatchObject({ kind: 'absent' });
+    expect(f.emitAsync).not.toHaveBeenCalled();
+    f.readContent.mockRejectedValueOnce(Object.assign(new Error('Denied'), { code: 'EACCES' }));
+    await expect(f.loader.load('optional.md', { optional: true })).rejects.toMatchObject({ kind: 'unreadable' });
+    expect(f.emitAsync).toHaveBeenCalledWith('element:load:error', expect.objectContaining({ filePath: 'optional.md' }));
+  });
+
   it('serves a lookup by reference only through the currency check on a currency-checked layer', async () => {
     const { context, loader, readContent, vouch, makeReadable } = fixture(undefined, false, 'currency-check');
     makeReadable();

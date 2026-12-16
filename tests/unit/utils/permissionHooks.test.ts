@@ -1,7 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { configureStandaloneWebPaths } from '../../../src/config/standaloneWebPaths.js';
+import { getPermissionAuthorityStatePath } from '../../../src/utils/permissionAuthority.js';
+import { canPublishPermissionPort } from '../../../src/utils/permissionHookReadiness.js';
+import { antigravityHookCommand } from '../../../src/utils/antigravityHooks.js';
+import { getGrokHookCommand, getHookWrapperPath } from '../../../src/utils/permissionHookShared.js';
 
 // Keep installed wrapper-script expectations in sync with
 // docs/architecture/permission-hook-platform-contracts.md.
@@ -24,6 +31,7 @@ import {
   getVsCodeUserSettingsPath,
   getWindsurfHookSettingsPath,
   installPermissionHook,
+  repairPermissionHooksOnStartup,
 } from '../../../src/utils/permissionHooks.js';
 
 describe('permissionHooks', () => {
@@ -34,7 +42,65 @@ describe('permissionHooks', () => {
   });
 
   afterEach(async () => {
+    jest.restoreAllMocks();
     await rm(tempHome, { recursive: true, force: true });
+  });
+
+  it('keeps client settings in HOME and standalone hook assets in the explicit state root', async () => {
+    const home = join(tempHome, 'home');
+    const state = join(tempHome, 'state');
+    jest.replaceProperty(process, 'argv', [process.execPath, 'index.js', '--web']);
+    jest.replaceProperty(process, 'env', { DOLLHOUSE_STATE_DIR: state });
+    configureStandaloneWebPaths();
+
+    const result = await installPermissionHook('claude-code', { homeDir: home });
+    const settingsPath = join(home, '.claude', 'settings.json');
+    const scriptPath = join(state, 'hooks', 'pretooluse-dollhouse.sh');
+    expect(result).toMatchObject({ configured: true, scriptPath, settingsPath });
+    const settings = JSON.parse(await readFile(settingsPath, 'utf8'));
+    const runDir = join(state, 'run');
+    expect(settings.hooks.PreToolUse[0].hooks[0].command).toBe(`DOLLHOUSE_RUN_DIR='${runDir}' bash '${scriptPath}'`);
+    expect(antigravityHookCommand(scriptPath)).toBe(`DOLLHOUSE_RUN_DIR='${runDir}' '${scriptPath}'`);
+    expect(getGrokHookCommand(home)).toContain(`DOLLHOUSE_RUN_DIR='${runDir}' bash '${scriptPath}'`);
+    expect((await stat(scriptPath)).isFile()).toBe(true);
+    expect(getHookWrapperPath('codex', home)).toBe(join(state, 'hooks', 'pretooluse-codex.sh'));
+    expect(getPermissionAuthorityStatePath(home)).toBe(join(state, 'run', 'permission-authority.json'));
+    expect(getPermissionHookStatus(home)).toMatchObject({ installed: true, settingsPath });
+    await expect(stat(join(home, '.dollhouse'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('defers repair for a live older leader in the selected standalone runtime', async () => {
+    const home = join(tempHome, 'home');
+    const state = join(tempHome, 'state');
+    jest.replaceProperty(process, 'argv', [process.execPath, 'index.js', '--web']);
+    jest.replaceProperty(process, 'env', { DOLLHOUSE_STATE_DIR: state });
+    configureStandaloneWebPaths();
+    const run = join(state, 'run');
+    await mkdir(run, { recursive: true });
+    await writeFile(join(run, 'console-leader.auth.lock'), JSON.stringify({
+      pid: process.pid, port: 51001, serverVersion: '2.0.45',
+    }));
+    await writeFile(join(run, 'permission-server.port'), '51001');
+    expect(await canPublishPermissionPort()).toBe(false);
+    expect((await repairPermissionHooksOnStartup(home)).deferredReason).toContain('2.0.45');
+  });
+
+  it.each([false, true])('a separate client inherits the installed runtime path (custom run dir = %s)', async custom => {
+    if (process.platform === 'win32') return;
+    const home = join(tempHome, 'client');
+    const state = join(tempHome, "user's state");
+    const run = custom ? join(tempHome, "user's custom runtime") : join(state, 'run');
+    const sourceScriptPath = join(tempHome, 'show-directory.sh');
+    await writeFile(sourceScriptPath, `#!/bin/bash\nprintf '%s' "$DOLLHOUSE_RUN_DIR"\n`);
+    const env = { HOME: home, PATH: process.env.PATH };
+    jest.replaceProperty(process, 'argv', [process.execPath, 'index.js', '--web']);
+    jest.replaceProperty(process, 'env', { DOLLHOUSE_STATE_DIR: state, ...(custom && { DOLLHOUSE_RUN_DIR: run }) });
+    configureStandaloneWebPaths();
+    await installPermissionHook('claude-code', { homeDir: home, sourceScriptPath });
+    const settings = JSON.parse(await readFile(join(home, '.claude', 'settings.json'), 'utf8'));
+    const command = settings.hooks.PreToolUse[0].hooks[0].command;
+    const { stdout } = await promisify(execFile)('/bin/sh', ['-c', command], { env });
+    expect(stdout).toBe(run);
   });
 
   describe('ensureClaudePreToolUseHook', () => {

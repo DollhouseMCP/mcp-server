@@ -319,10 +319,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * A stored reference the index or certification selected: read through the guarded snapshot in
    * guarded mode (as load() reads it), otherwise through the shared loader. Never re-classified.
    */
-  protected override loadStoredReference(reference: string): Promise<Memory> {
+  protected override loadStoredReference(reference: string, options?: { optional?: boolean }): Promise<Memory> {
     // A stored reference is read exactly as given, in both modes; it is never re-resolved to
     // another folder (a root 'dup.yaml' is never read as 'system/dup.yaml').
-    return this.guardedUpdateAdapter ? this.loadGuardedMemory(reference, 'stored') : super.loadStoredReference(reference);
+    return this.guardedUpdateAdapter ? this.loadGuardedMemory(reference, 'stored') : super.loadStoredReference(reference, options);
   }
 
   /**
@@ -2110,6 +2110,13 @@ export class MemoryManager extends BaseElementManager<Memory> {
     return report;
   }
 
+  /** The standalone browser reads the disk index directly, even on its first request. */
+  async prepareBrowserIndex(): Promise<void> {
+    if (!this.storageLayer.flushIndex) return;
+    await this.storageLayer.listSummaries();
+    await this.storageLayer.flushIndex();
+  }
+
   /**
    * Install seed memories from the seed-elements directory
    * Issue #1430: Copy baseline memory to user portfolio on first run
@@ -2195,7 +2202,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
   private async findExistingSeedMemory(seedFileName: string): Promise<Memory | undefined | 'skip'> {
     const systemReference = `system/${seedFileName}`;
     try {
-      return this.foundSeed(seedFileName, await this.loadStoredReference(systemReference));
+      return this.foundSeed(seedFileName, await this.loadStoredReference(systemReference, { optional: true }));
     } catch (error) {
       if (isRejectedDefinition(error)) {
         await this.backUpUnreadableSeed(systemReference, error);
@@ -2209,7 +2216,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
     const legacy = storageReferenceFromPath(path.relative(this.memoriesDir, await this.resolveMemoryPath(seedFileName)));
     try {
-      return legacy === systemReference ? this.absentSeed(seedFileName) : this.foundSeed(seedFileName, await this.loadStoredReference(legacy));
+      if (legacy === systemReference) return this.absentSeed(seedFileName);
+      return this.foundSeed(seedFileName, await this.loadStoredReference(legacy, { optional: true }));
     } catch (error) {
       if (!isProvenAbsence(error)) {
         logger.warn(`[MemoryManager] Legacy seed copy '${legacy}' could not be read; left in place, installing '${systemReference}'`,

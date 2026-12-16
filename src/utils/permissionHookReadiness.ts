@@ -1,9 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { consoleRunDirectory } from '../config/standaloneWebPaths.js';
 import { compareVersions } from './version.js';
 import { getPermissionHookRunDir } from './permissionHookShared.js';
-import { isProcessAlive } from '../web/console/LeaderElection.js';
+import { isProcessAlive, readLeaderLock } from '../web/console/LeaderElection.js';
 
 // Connection-scoped, advisory only. Diagnostics must never authorize a request.
 const warnings = new Map<symbol, string>();
@@ -18,10 +19,19 @@ export async function hookReadinessWarnings(homeDir: string): Promise<string[]> 
   return [...new Set([...warnings.values(), ...(legacy ? [legacy] : [])])];
 }
 
+// A second standalone console may serve a different port in the same runtime.
+// Neither startup nor a dashboard status refresh may redirect the owner's hooks.
+export async function canPublishPermissionPort(): Promise<boolean> {
+  if (!process.argv.includes('--web')) return true;
+  const existing = await readLeaderLock();
+  if (existing && existing.pid !== process.pid && isProcessAlive(existing.pid)) return false;
+  return !await legacyHookLeaderWarning();
+}
+
 /** A live owner remains protected even if a busy event loop missed a heartbeat. */
 export async function legacyHookLeaderWarning(homeDir = homedir()): Promise<string | undefined> {
   const lock = process.env.DOLLHOUSE_CONSOLE_LEADER_LOCK_FILE ||
-    join(homeDir, '.dollhouse', 'run', 'console-leader.auth.lock');
+    join(consoleRunDirectory(homeDir), 'console-leader.auth.lock');
   const portFile = join(getPermissionHookRunDir(homeDir), 'permission-server.port');
   try {
     const [raw, port] = await Promise.all([readFile(lock, 'utf8'), readFile(portFile, 'utf8')]);

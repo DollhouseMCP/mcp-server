@@ -43,7 +43,8 @@
  * @since v2.1.0 — Issue #1780
  */
 
-import { homedir, hostname, platform } from 'node:os';
+import { consoleRunDirectory } from '../../config/standaloneWebPaths.js';
+import { hostname, platform } from 'node:os';
 import { dirname, join } from 'node:path';
 import { mkdir, readFile, rename, writeFile, chmod, unlink, lstat } from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -55,7 +56,7 @@ import { withRecoverableFileWriteLock } from '../../utils/RecoverableFileWriteLo
 import { acquireSlidingWindow } from '../../utils/SlidingWindowRateLimiter.js';
 
 /** Directory for runtime state files — same as LeaderElection. */
-const RUN_DIR = join(homedir(), '.dollhouse', 'run');
+const RUN_DIR = consoleRunDirectory();
 
 /**
  * Default path to the authenticated console's token file.

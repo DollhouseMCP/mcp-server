@@ -20,22 +20,26 @@ export class FlatPathResolver implements IUserPathResolver {
   /**
    * @param legacyRoot the base directory (typically `~/.dollhouse`); must be absolute
    */
-  constructor(private readonly legacyRoot: string) {
+  constructor(
+    private readonly legacyRoot: string,
+    private readonly portfolioDir = path.join(legacyRoot, 'portfolio'),
+    private readonly stateDir = path.join(legacyRoot, 'state'),
+  ) {
     if (!path.isAbsolute(legacyRoot)) {
       throw new Error(`FlatPathResolver: legacyRoot must be absolute, got ${legacyRoot}`);
     }
   }
 
   getUserPortfolioDir(_userId: string): string {
-    return path.join(this.legacyRoot, 'portfolio');
+    return this.portfolioDir;
   }
 
   getUserElementDir(_userId: string, type: ElementType): string {
-    return path.join(this.legacyRoot, 'portfolio', type);
+    return path.join(this.portfolioDir, type);
   }
 
   getUserStateDir(_userId: string): string {
-    return path.join(this.legacyRoot, 'state');
+    return this.stateDir;
   }
 
   getUserAuthDir(_userId: string): string {
@@ -43,7 +47,7 @@ export class FlatPathResolver implements IUserPathResolver {
   }
 
   getUserBackupsDir(_userId: string): string {
-    return path.join(this.legacyRoot, 'portfolio', '.backups');
+    return path.join(this.portfolioDir, '.backups');
   }
 
   getUserSecurityDir(_userId: string): string {

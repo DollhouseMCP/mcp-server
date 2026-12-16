@@ -12,6 +12,7 @@
  * ```
  */
 
+import { configureStandaloneWebPaths } from './standaloneWebPaths.js';
 import { z } from 'zod';
 import { MAX_TIMER_DELAY_MS } from '../utils/timers.js';
 
@@ -947,6 +948,8 @@ const envSchema = z.object({
    */
   DOLLHOUSE_BILLING_PORTAL_URL: z.string().trim().min(1).default('/ui?tab=billing'),
 });
+
+configureStandaloneWebPaths();
 
 /**
  * Validated environment variables
