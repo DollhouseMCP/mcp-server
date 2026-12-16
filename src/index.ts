@@ -993,6 +993,21 @@ async function bootstrapHttpContainer(): Promise<DollhouseContainer> {
   return container;
 }
 
+async function wireConsoleLogStream(
+  webResult: import('./web/server.js').WebServerResult, logManager?: LogManager,
+): Promise<void> {
+  if (webResult.logBroadcast && logManager) {
+    const { WebSSELogSink } = await import('./web/sinks/WebSSELogSink.js');
+    logManager.registerSink(new WebSSELogSink(webResult.logBroadcast));
+    logger.info('[WebUI] WebSSELogSink registered — log entries will flow to /api/logs/stream');
+  } else {
+    logger.warn(
+      `[WebUI] WebSSELogSink NOT registered — live log stream will not receive entries. ` +
+      `logBroadcast=${webResult.logBroadcast ? 'set' : 'MISSING'}, logManager=${logManager ? 'set' : 'MISSING'}`,
+    );
+  }
+}
+
 /**
  * Start the web console alongside the HTTP transport.
  * Runs on a separate port (DOLLHOUSE_WEB_CONSOLE_PORT, default 41715) and
@@ -1104,17 +1119,7 @@ async function startHttpConsole(
     contextTracker,
   });
 
-  // Wire WebSSELogSink so live log entries reach the browser
-  if (webResult.logBroadcast && logManager) {
-    const { WebSSELogSink } = await import('./web/sinks/WebSSELogSink.js');
-    logManager.registerSink(new WebSSELogSink(webResult.logBroadcast));
-    logger.info('[WebUI] WebSSELogSink registered — log entries will flow to /api/logs/stream');
-  } else {
-    logger.warn(
-      `[WebUI] WebSSELogSink NOT registered — live log stream will not receive entries. ` +
-      `logBroadcast=${webResult.logBroadcast ? 'set' : 'MISSING'}, logManager=${logManager ? 'set' : 'MISSING'}`,
-    );
-  }
+  await wireConsoleLogStream(webResult, logManager);
 
   return ingestResult;
 }
@@ -1617,16 +1622,7 @@ async function startWebStandaloneMode(): Promise<void> {
     ? await container?.publishStandaloneListener(webResult, sessionIdentity.runtimeSessionId, targetPort)
     : undefined;
 
-  if (webResult.logBroadcast && logManager) {
-    const { WebSSELogSink } = await import('./web/sinks/WebSSELogSink.js');
-    logManager.registerSink(new WebSSELogSink(webResult.logBroadcast));
-    logger.info('[WebUI] WebSSELogSink registered — log entries will flow to /api/logs/stream');
-  } else {
-    logger.warn(
-      `[WebUI] WebSSELogSink NOT registered — live log stream will not receive entries. ` +
-      `logBroadcast=${webResult.logBroadcast ? 'set' : 'MISSING'}, logManager=${logManager ? 'set' : 'MISSING'}`,
-    );
-  }
+  await wireConsoleLogStream(webResult, logManager);
 
   listenForQuitCommands(container, release);
 }
