@@ -86,6 +86,11 @@ describe('verified hook selection and strictest union', () => {
     expect(limiter.tryAcquire('installation-b')).toBe(true);
   });
   it('accepts only exact trusted platform names or explicit owner configuration', () => {
+    expect(verifiedHookHost('antigravity-client')).toBe('antigravity');
+    expect(verifiedHookHost('Antigravity-CLI')).toBe('antigravity');
+    for (const client of ['not-antigravity-cli', 'antigravity-mcp-client', 'google-antigravity', 'codex-cli', 'copilot']) {
+      expect(verifiedHookHost(client)).toBeNull();
+    }
     expect(verifiedHookHost('codex-mcp-client')).toBe('codex');
     expect(verifiedHookHost('gemini-cli-mcp-client')).toBe('gemini');
     expect(verifiedHookHost('Visual Studio Code')).toBe('vscode');

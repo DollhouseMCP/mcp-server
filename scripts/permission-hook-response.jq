@@ -56,7 +56,13 @@ end;
 | (if .parseError then {status: "not_json"}
    else .response
      | (if type == "object" and .status == "outage" then .
-        elif type == "object" and ._dollhouseHook.version == 1 and ._dollhouseHook.installationId == $installation_id then del(._dollhouseHook)
+        # A valid legacy decision (including Codex's empty allow) is diagnostic
+        # evidence only. Never emit it or accept a malformed/mismatched marker.
+        elif type == "object" and (has("_dollhouseHook") | not)
+             and ($ARGS.named.http_status // "200") == "200"
+             and (try any(normalized; .status == "success") catch false)
+        then {status: "outage", code: "server_version_mismatch"}
+        elif type == "object" and (._dollhouseHook | type) == "object" and ._dollhouseHook.version == 1 and ._dollhouseHook.installationId == $installation_id then del(._dollhouseHook)
         else {status: "outage", code: "session_unavailable"} end)
      | ([normalized] | if length == 1 then .[0] else {status: "malformed"} end) end)
 | [.status,

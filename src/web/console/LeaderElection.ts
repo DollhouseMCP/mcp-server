@@ -5,15 +5,14 @@
  * the web console (the "leader"). Others become "followers" that forward
  * events to the leader. This module handles:
  *
- * 1. Reading/writing a leader lock file at ~/.dollhouse/run/console-leader.lock
+ * 1. Reading/writing a leader lock file at ~/.dollhouse/run/console-leader.auth.lock
  * 2. Atomic claim via temp+rename to prevent TOCTOU races
  * 3. PID-based stale detection (signal-0 liveness check)
  * 4. Heartbeat updates (10s interval) so followers can detect hung leaders
  * 5. Cleanup on process exit
  *
- * The configured port binding is the ultimate tiebreaker: even if two
- * processes both write the lock file, only one can bind the port (see
- * `DOLLHOUSE_WEB_CONSOLE_PORT` in `src/config/env.ts`).
+ * The configured port binding decides competing claims. Only the process
+ * serving that port publishes and renews the lock.
  *
  * @since v2.1.0 — Issue #1700
  */
@@ -342,127 +341,36 @@ export async function deleteLeaderLock(): Promise<void> {
 }
 
 /**
- * Run the leader election protocol.
- *
- * 1. If no lock exists or lock is stale → claim leadership
- * 2. If lock exists with a live, responsive leader → become follower
- *
- * @param sessionId - This process's unique session identifier
- * @param port - The port this process would use as leader (see `DOLLHOUSE_WEB_CONSOLE_PORT`)
- * @returns Election result with role and leader info
+ * Choose a candidate without publishing anything. The OS arbitrates competing
+ * binds. The serving process alone may publish its lock in startAsLeader.
  */
 export async function electLeader(sessionId: string, port: number): Promise<ElectionResult> {
-  const myInfo = createLeaderInfo(sessionId, port);
-  sessionId = myInfo.sessionId;
-  const existingLock = await readLeaderLock();
-
-  if (existingLock && !isLockStale(existingLock)) {
-    const preference = evaluateLeaderPreference(myInfo, existingLock);
-    if (preference.shouldReplace) {
-      logger.info('[LeaderElection] Replacing leader with newer compatible version', {
-        staleSession: existingLock.sessionId,
-        stalePid: existingLock.pid,
-        stalePort: existingLock.port,
-        staleVersion: preference.existingVersion,
-        staleProtocolVersion: preference.existingProtocolVersion,
-        mySession: sessionId,
-        myPid: process.pid,
-        myVersion: preference.candidateVersion,
-        myProtocolVersion: preference.candidateProtocolVersion,
-      });
-      await deleteLeaderLock();
-    } else {
-      logger.info('[LeaderElection] Existing leader found — becoming follower', {
-        leaderSession: existingLock.sessionId,
-        leaderPid: existingLock.pid,
-        leaderPort: existingLock.port,
-        leaderVersion: preference.existingVersion,
-        leaderProtocolVersion: preference.existingProtocolVersion,
-        mySession: sessionId,
-        myPid: process.pid,
-        myVersion: preference.candidateVersion,
-        myProtocolVersion: preference.candidateProtocolVersion,
-        reason: preference.reason,
-      });
-      return { role: 'follower', leaderInfo: existingLock };
-    }
+  const candidate = createLeaderInfo(sessionId, port);
+  const existing = await readLeaderLock();
+  if (existing && !isLockStale(existing) && !evaluateLeaderPreference(candidate, existing).shouldReplace) {
+    return { role: 'follower', leaderInfo: existing };
   }
-
-  if (existingLock && !isLockStale(existingLock)) {
-    // Leader was intentionally replaced above. Continue to the claim path.
-  } else if (existingLock) {
-    // No valid leader — try to claim
-    const alive = isProcessAlive(existingLock.pid);
-    const heartbeatAge = Date.now() - new Date(existingLock.heartbeat).getTime();
-    logger.info('[LeaderElection] Stale leader lock — taking over', {
-      stalePid: existingLock.pid, alive, heartbeatAgeMs: heartbeatAge,
-      staleSession: existingLock.sessionId, mySession: sessionId,
-    });
-    await deleteLeaderLock();
-  }
-
-  const claimed = await claimLeadership(myInfo);
-  if (claimed) {
-    logger.info('[LeaderElection] Claimed leadership', { sessionId, port, pid: process.pid });
-    return { role: 'leader', leaderInfo: myInfo };
-  }
-
-  // Another process won the race — re-read and become follower
-  const winner = await readLeaderLock();
-  if (winner) {
-    logger.info('[LeaderElection] Lost election — becoming follower', {
-      winnerPid: winner.pid, winnerSession: winner.sessionId, mySession: sessionId, myPid: process.pid,
-    });
-    return { role: 'follower', leaderInfo: winner };
-  }
-
-  // Extremely unlikely: lock disappeared between our claim and re-read. Retry once.
-  logger.warn('[LeaderElection] Lock vanished after failed claim. Retrying.');
-  const retryInfo: ConsoleLeaderInfo = { ...createLeaderInfo(sessionId, port) };
-  const retryClaimed = await claimLeadership(retryInfo);
-  if (retryClaimed) {
-    return { role: 'leader', leaderInfo: retryInfo };
-  }
-  const actualLeader = await readLeaderLock();
-  return { role: 'follower', leaderInfo: actualLeader ?? retryInfo };
+  return { role: 'leader', leaderInfo: candidate };
 }
 
 /**
  * Probe whether the leader's web console is reachable.
- * Returns true if the leader's ingest endpoint responds, false otherwise.
+ * Use the public health endpoint. Authenticated consoles reject anonymous log probes.
  */
 export async function isLeaderWebConsoleReachable(leaderInfo: ConsoleLeaderInfo): Promise<boolean> {
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 2_000);
-    const res = await fetch(`http://127.0.0.1:${leaderInfo.port}/api/logs/stats`, {
-      signal: controller.signal,
+    const res = await fetch(`http://127.0.0.1:${leaderInfo.port}/api/health`, {
+      method: 'HEAD', redirect: 'error', signal: AbortSignal.timeout(2_000),
     });
-    clearTimeout(timeout);
     return res.ok;
   } catch {
     return false;
   }
 }
 
-/**
- * Force claim leadership by deleting the existing lock and claiming.
- * Used when the existing leader is alive but not running a web console.
- */
-export async function forceClaimLeadership(sessionId: string, port: number): Promise<ElectionResult> {
-  logger.info('[LeaderElection] Forcing leadership takeover — existing leader has no web console');
-  await deleteLeaderLock();
-  const myInfo = createLeaderInfo(sessionId, port);
-
-  const claimed = await claimLeadership(myInfo);
-  if (claimed) {
-    logger.info('[LeaderElection] Forced leadership claimed', { sessionId, port, pid: process.pid });
-    return { role: 'leader', leaderInfo: myInfo };
-  }
-
-  // Failed — fall back to follower
-  const winner = await readLeaderLock();
-  return { role: 'follower', leaderInfo: winner ?? myInfo };
+// A failed probe permits a bind attempt, never a lock write or deletion.
+export function forceClaimLeadership(sessionId: string, port: number): Promise<ElectionResult> {
+  return Promise.resolve({ role: 'leader', leaderInfo: createLeaderInfo(sessionId, port) });
 }
 
 /**
@@ -471,12 +379,20 @@ export async function forceClaimLeadership(sessionId: string, port: number): Pro
  *
  * @returns A stop function to clear the interval
  */
-export function startHeartbeat(info: ConsoleLeaderInfo): () => void {
+export function startHeartbeat(info: ConsoleLeaderInfo, isListening: () => boolean = () => false): () => void {
+  let stopped = false;
   const interval = setInterval(async () => {
     try {
+      if (stopped || !isListening()) return;
+      const current = await readLeaderLock();
+      if (current && (current.pid !== info.pid || current.sessionId !== info.sessionId)) return;
       const updated: ConsoleLeaderInfo = { ...info, heartbeat: new Date().toISOString() };
       const tmpFile = join(RUN_DIR, `console-leader.lock.${process.pid}.tmp`);
       await writeFile(tmpFile, JSON.stringify(updated, null, 2), 'utf-8');
+      if (stopped || !isListening()) {
+        await unlink(tmpFile);
+        return;
+      }
       await rename(tmpFile, LOCK_FILE);
     } catch (err) {
       logger.debug('[LeaderElection] Heartbeat write failed:', err);
@@ -486,7 +402,7 @@ export function startHeartbeat(info: ConsoleLeaderInfo): () => void {
   // Don't let the heartbeat interval keep the process alive
   interval.unref();
 
-  return () => clearInterval(interval);
+  return () => { stopped = true; clearInterval(interval); };
 }
 
 /**
@@ -494,7 +410,9 @@ export function startHeartbeat(info: ConsoleLeaderInfo): () => void {
  * Should only be called by the leader.
  */
 export function registerLeaderCleanup(): void {
-  const cleanup = () => { deleteLeaderLock().catch(() => {}); };
+  const cleanup = () => {
+    void readLeaderLock().then(current => current?.pid === process.pid ? deleteLeaderLock() : undefined);
+  };
   process.once('exit', cleanup);
   process.once('SIGTERM', cleanup);
   process.once('SIGINT', cleanup);

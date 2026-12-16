@@ -88,6 +88,11 @@ let activeHttpServer: import('node:http').Server | null = null;
 /** Cached token store for openPortfolioBrowser — prevents duplicate instances on the same file. */
 let cachedTokenStore: ConsoleTokenStore | null = null;
 
+export function isWebServerListeningOn(port: number): boolean {
+  const address = activeHttpServer?.address();
+  return Boolean(activeHttpServer?.listening && address && typeof address !== 'string' && address.port === port);
+}
+
 /** Check whether the web server has been started in this process. */
 export function isWebServerRunning(): boolean {
   return serverRunning;
@@ -409,20 +414,6 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   repairNvmLauncherOnStartup().catch(err =>
     logger.warn(`[Setup] NVM startup repair threw unexpectedly: ${err instanceof Error ? err.message : String(err)}`)
   );
-  if (process.env.NODE_ENV !== 'test') {
-    repairPermissionHooksOnStartup()
-      .then((summary) => {
-        if (summary.needsRepairCount > 0) {
-          logger.warn(
-            `[Setup] Permission hook startup repair completed with ${summary.needsRepairCount} issue(s) ` +
-            `across ${summary.hostResults.length} host(s)`,
-          );
-        }
-      })
-      .catch(err =>
-        logger.warn(`[Setup] Permission hook startup repair threw unexpectedly: ${err instanceof Error ? err.message : String(err)}`)
-      );
-  }
 
   // API routes — use MCP-AQL gateway when handler is available (Issue #796)
   if (options.mcpAqlHandler) {
@@ -580,8 +571,23 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   // Bind to localhost only — handle port conflicts gracefully.
   // Extracted to a helper to keep startWebServer's cognitive complexity manageable.
   result.bindResult = await bindAndListen(app, port, options);
-
+  if (result.bindResult.success) void repairHooksAfterBind();
   return result;
+}
+
+async function repairHooksAfterBind(): Promise<void> {
+  if (process.env.NODE_ENV === 'test') return;
+  try {
+    const summary = await repairPermissionHooksOnStartup();
+    if (summary.needsRepairCount > 0) {
+      logger.warn(
+        `[Setup] Permission hook startup repair completed with ${summary.needsRepairCount} issue(s) ` +
+        `across ${summary.hostResults.length} host(s)`,
+      );
+    }
+  } catch (error) {
+    logger.warn(`[Setup] Permission hook startup repair threw unexpectedly: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /**

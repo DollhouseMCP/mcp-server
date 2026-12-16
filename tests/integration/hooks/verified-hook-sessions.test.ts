@@ -115,7 +115,7 @@ describeShell('installed hooks through production route, MCP initialization and 
     const closeBinding = attachPermissionHookConnection({ server: sdk, handler, tracker, session: verifiedContext,
       runDir, whenReady: callback => callback() });
     const clientNames: Record<string, string> = { codex: 'codex-mcp-client', gemini: 'gemini-cli-mcp-client',
-      vscode: 'Visual Studio Code', windsurf: 'Devin' };
+      antigravity: 'antigravity-client', vscode: 'Visual Studio Code', windsurf: 'Devin' };
     const client = new Client({ name: clientNames[platform] ?? HOOK_PLATFORMS[platform], version: '1' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await sdk.connect(serverTransport);
@@ -152,6 +152,40 @@ describeShell('installed hooks through production route, MCP initialization and 
     const profile = await readHookProfile(runDir, platform);
     return request(server).post(url).set('Authorization', `Bearer ${token ?? profile!.token}`).send({ tool_name: 'Bash', input: { command: 'make deploy' }, platform, ...extra });
   }
+
+  it('reports cold policy separately from a configured host and never authorizes a partial union', async () => {
+    process.env.DOLLHOUSE_HOOK_HOST = 'codex';
+    const sdk = { oninitialized: () => {}, getClientVersion: () => ({ name: 'codex-mcp-client' }) };
+    let ready: (() => void) | undefined;
+    const directory = new LocalHookSessionDirectory(runDir);
+    const close = attachPermissionHookConnection({
+      server: sdk, runDir, tracker: new ContextTracker(), session: createStdioSession(),
+      handler: {} as MCPAQLHandler, whenReady: callback => { ready = callback; },
+    });
+    cleanups.push(close);
+    expect((await post('codex')).body.code).toBe('session_unavailable');
+    sdk.oninitialized();
+    for (let attempt = 0; attempt < 100 && !await directory.isInitializing('codex'); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(await directory.list('codex')).toEqual([]);
+    const cold = await post('codex');
+    expect(cold.status).toBe(503);
+    expect(cold.body.code).toBe('session_initializing');
+    expect((await post('claude_code')).body.code).toBe('session_unavailable');
+    expect((await run('codex')).stdout).toContain('session_initializing');
+    expect(received).toHaveLength(0);
+    await connect('codex', 'allow');
+    expect((await post('codex')).body.code).toBe('session_initializing');
+    await connect('codex', 'deny');
+    expect((await post('codex')).body.hookSpecificOutput.permissionDecision).toBe('deny');
+    ready?.();
+    for (let attempt = 0; attempt < 100 && await directory.isInitializing('codex'); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(await directory.isInitializing('codex')).toBe(false);
+    expect(await directory.list('codex')).toHaveLength(3);
+  });
 
   it.each(platforms)('%s evaluates only its verified session and returns native decisions', async platform => {
     await connect(platform, 'deny');

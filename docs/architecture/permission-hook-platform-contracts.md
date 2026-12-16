@@ -52,6 +52,30 @@ Client-specific normalization includes:
 - Windsurf: converts `pre_run_command` and `pre_mcp_tool_use` events into standard `tool_name` + `input`
 - Codex/Cursor/Gemini wrappers: primarily set the platform id and delegate to the shared shell bridge
 
+## Upgrade and startup readiness
+
+A follower leaves the shared hook scripts in place while a live pre-2.1 leader
+owns the advertised permission port. Restart older MCP client sessions to let
+a compatible leader bind and resume startup repair. A legacy HTTP 200 decision
+without the installation marker produces `server_version_mismatch`. The bridge
+still applies the host's outage policy.
+
+The console publishes leadership and the permission port only after binding.
+An initialized stdio client loading policy reports `session_initializing` through
+the existing listener. Its private startup record cannot evaluate requests.
+An unpinned union waits for complete membership before allowing a request.
+A verified denial still takes precedence.
+
+The [Antigravity MCP handshake](https://github.com/google-antigravity/antigravity-cli/issues/701)
+uses `antigravity-client`. The exact labels `antigravity` and `antigravity-cli`
+also resolve to Antigravity. Unconfirmed labels such as `antigravity-mcp-client`
+and `google-antigravity` are excluded. [Codex MCP](https://github.com/openai/codex/issues/16485)
+uses `codex-mcp-client`. The generic labels `codex-cli` and `copilot` remain
+excluded from session verification. For an unrecognized client, set
+`DOLLHOUSE_HOOK_HOST=<platform>` in the MCP server configuration for that host,
+then restart the client. This selects a host. A live, initialized connection
+with loaded policy must still publish a verified lease.
+
 ## Verified installation and session binding (#3359)
 
 Each host gets a separate owner-only (0600 on POSIX) profile under

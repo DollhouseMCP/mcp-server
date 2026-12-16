@@ -66,6 +66,7 @@ export interface ReconcilePermissionHookOptions {
 
 /** Aggregate health and repair state for all managed local hook hosts. */
 export interface PermissionHookAuditSummary {
+  readinessWarnings?: string[];
   installedHosts: string[];
   currentHosts: string[];
   repairedHosts: string[];
@@ -91,6 +92,7 @@ export interface PermissionHookStartupRepairHostResult extends PermissionHookSta
 
 /** Result summary for the most recent startup-time hook asset repair pass. */
 export interface PermissionHookStartupRepairSummary {
+  deferredReason?: string;
   startedAt: string;
   completedAt: string;
   durationMs: number;

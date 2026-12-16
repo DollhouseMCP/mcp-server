@@ -13,6 +13,7 @@ import {
   readLastPermissionHookDiagnostic,
   reconcilePermissionHookStatus,
   repairPermissionHooksOnStartup,
+  summarizePermissionHookHealth,
 } from '../../../src/utils/permissionHooks.js';
 
 describe('permissionHooks repair flows', () => {
@@ -68,6 +69,37 @@ describe('permissionHooks repair flows', () => {
     expect(status.autoRepaired).toBe(false);
     expect(status.needsRepair).toBe(true);
     expect(status.repairError).toContain('ENOENT');
+  });
+
+  it('defers shared upgrades while a live pre-2.1 leader owns the permission port, then repairs', async () => {
+    await installPermissionHook('codex', { homeDir: tempHome });
+    const run = join(tempHome, '.dollhouse', 'run');
+    const script = getPermissionHookScriptPath(tempHome);
+    const lock = join(run, 'console-leader.auth.lock');
+    const leader = { pid: process.pid, port: 41715, serverVersion: '2.0.45' };
+    await writeFile(lock, JSON.stringify(leader));
+    await writeFile(join(run, 'permission-server.port'), '41715\n');
+    await writeFile(script, 'legacy');
+    const summary = await repairPermissionHooksOnStartup(tempHome);
+    expect(summary.deferredReason).toContain('2.0.45');
+    expect(summary.repairedCount).toBe(0);
+    await reconcilePermissionHookStatus('codex', { homeDir: tempHome, autoRepair: true });
+    expect(await readFile(script, 'utf8')).toBe('legacy');
+    expect(summarizePermissionHookHealth(await getPermissionHookAuditSummary(tempHome))).toMatchObject({
+      status: 'warning', message: expect.stringContaining('Restart older MCP client sessions'),
+    });
+
+    await writeFile(lock, JSON.stringify({ ...leader, serverVersion: '2.1.0' }));
+    expect((await repairPermissionHooksOnStartup(tempHome)).repairedCount).toBeGreaterThan(0);
+    expect(await readFile(script, 'utf8')).not.toBe('legacy');
+  });
+
+  it.each([[99999999, 41715], [process.pid, 41716]])('ignores stale or unrelated leader %i on %i', async (pid, port) => {
+    const run = join(tempHome, '.dollhouse', 'run');
+    await mkdir(run, { recursive: true });
+    await writeFile(join(run, 'console-leader.auth.lock'), JSON.stringify({ pid, port, serverVersion: '2.0.45' }));
+    await writeFile(join(run, 'permission-server.port'), '41715');
+    expect((await repairPermissionHooksOnStartup(tempHome)).deferredReason).toBeUndefined();
   });
 
   it('repairs previously installed hook assets during startup reconciliation', async () => {
