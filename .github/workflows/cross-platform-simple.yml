@@ -95,9 +95,12 @@ jobs:
         continue-on-error: true
       - name: Test
         id: original_tests
+        # Keep the regex out of npm's Windows shell while preserving full-suite timing.
         env:
+          NODE_OPTIONS: '${{ env.NODE_OPTIONS }} --experimental-vm-modules --no-warnings'
           DOLLHOUSE_MODEL_PYTHON_CONTRACT: github-cache-cpython-3.12.10-x64
-        run: npm test -- --testPathPatterns='^(?!.*(?:^|/)hostedGracefulStopPolling[.]test[.]ts$).*'
+          npm_lifecycle_script: 'cross-env "NODE_OPTIONS=$NODE_OPTIONS --experimental-vm-modules --no-warnings" jest --config tests/jest.config.cjs'
+        run: node node_modules/jest/bin/jest.js --config tests/jest.config.cjs --testPathPatterns='^(?!.*(?:^|/)hostedGracefulStopPolling[.]test[.]ts$).*'
         continue-on-error: true
       - name: Enforce every test group
         if: always()
