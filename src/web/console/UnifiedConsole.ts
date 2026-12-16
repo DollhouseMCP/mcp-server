@@ -6,7 +6,7 @@
  * called by the DI container during deferred setup.
  *
  * Flow:
- * 1. Run leader election (read lock file, claim or follow)
+ * 1. Run leader election (read lock file, attempt bind or follow)
  * 2. If leader: start web server on fixed port, mount ingest routes, start heartbeat
  * 3. If follower: register forwarding sinks with LogManager, start session heartbeat
  *
@@ -19,6 +19,7 @@ import type { MemoryLogSink } from '../../logging/sinks/MemoryLogSink.js';
 import type { MemoryMetricsSink } from '../../metrics/sinks/MemoryMetricsSink.js';
 import type { WebServerOptions, WebServerResult } from '../server.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
+import { legacyHookLeaderWarning } from '../../utils/permissionHookReadiness.js';
 import { logger } from '../../utils/logger.js';
 import {
   electLeader,
@@ -90,6 +91,8 @@ export interface UnifiedConsoleOptions {
   registerLogSink: (sink: { write(entry: UnifiedLogEntry): void; flush(): Promise<void>; close(): Promise<void> }) => void;
   /** Callback to wire SSE broadcasts after web server starts */
   wireSSEBroadcasts: (webResult: { logBroadcast?: (entry: UnifiedLogEntry) => void; metricsOnSnapshot?: (snapshot: MetricSnapshot) => void }, metricsSink?: MemoryMetricsSink) => void;
+  /** Re-run permission discovery after a former follower actually binds. */
+  onPromoted?: (result: UnifiedConsoleResult) => Promise<void>;
   /** Console port override from config file. Falls back to env var if not provided. */
   port?: number;
   /** Unified JWT auth middleware. When provided, mounted on the web console API routes. */
@@ -104,6 +107,8 @@ export interface UnifiedConsoleResult {
   election: ElectionResult;
   /** Port the console is running on (leader only) */
   port?: number;
+  /** True only when the bound server mounted the permission routes. */
+  permissionRoutesReady?: boolean;
   /** Cleanup function to call on shutdown */
   cleanup: () => Promise<void>;
 }
@@ -193,7 +198,6 @@ interface ForceTakeoverAttemptResult {
   replacement: PortOwnerReplacementDecision;
   forcedKill: KillStaleProcessOutcome | null;
   takeoverAttempted: boolean;
-  reboundLockClaimed: boolean;
 }
 
 interface FollowerAuthorityResolution {
@@ -542,7 +546,6 @@ export async function resolveFollowerAuthority(
 }
 
 async function attemptForceTakeover(
-  options: UnifiedConsoleOptions,
   currentElection: ElectionResult,
   consolePort: number,
   primaryToken: string,
@@ -560,13 +563,12 @@ async function attemptForceTakeover(
       replacement: initialReplacement,
       forcedKill: null,
       takeoverAttempted: false,
-      reboundLockClaimed: false,
     };
   }
 
   const latestFallback = await discoverLeaderServingPort(consolePort, primaryToken);
   const latestReplacement = evaluatePortOwnerReplacement(currentElection.leaderInfo, latestFallback);
-  if (!latestReplacement.shouldEvict || latestReplacement.ownerPid === null) {
+  if (!latestReplacement.shouldEvict || latestReplacement.ownerPid === null || await legacyHookLeaderWarning()) {
     logger.warn('[UnifiedConsole] Forced takeover target changed before eviction; skipping forced kill', {
       ...buildBindFailureLogContext(
         consolePort,
@@ -584,7 +586,6 @@ async function attemptForceTakeover(
       replacement: latestReplacement,
       forcedKill: null,
       takeoverAttempted: false,
-      reboundLockClaimed: false,
     };
   }
 
@@ -619,51 +620,17 @@ async function attemptForceTakeover(
       replacement: latestReplacement,
       forcedKill,
       takeoverAttempted: true,
-      reboundLockClaimed: false,
     };
   }
 
   const reboundWebResult = await startWebServerImpl(serverOpts);
-  let reboundElection = currentElection;
-  let reboundLockClaimed = false;
-
-  if (!reboundWebResult.bindResult || reboundWebResult.bindResult.success) {
-    const reboundLeaderInfo = createLeaderInfo(options.sessionId, consolePort);
-    reboundLockClaimed = await claimLeadership(reboundLeaderInfo);
-    if (!reboundLockClaimed) {
-      logger.warn('[UnifiedConsole] Rebound leader bound port but could not immediately re-claim lock', {
-        ...buildBindFailureLogContext(
-          consolePort,
-          reboundLeaderInfo,
-          reboundWebResult.bindResult,
-          latestFallback,
-          latestReplacement,
-          forcedKill,
-        ),
-      });
-    }
-    reboundElection = { role: 'leader', leaderInfo: reboundLeaderInfo };
-  } else {
-    logger.warn('[UnifiedConsole] Forced takeover killed old leader but bind retry still failed', {
-      ...buildBindFailureLogContext(
-        consolePort,
-        currentElection.leaderInfo,
-        reboundWebResult.bindResult,
-        latestFallback,
-        latestReplacement,
-        forcedKill,
-      ),
-    });
-  }
-
   return {
     webResult: reboundWebResult,
-    election: reboundElection,
+    election: currentElection,
     fallback: latestFallback,
     replacement: latestReplacement,
     forcedKill,
     takeoverAttempted: true,
-    reboundLockClaimed,
   };
 }
 
@@ -686,8 +653,16 @@ export async function startUnifiedConsole(options: UnifiedConsoleOptions): Promi
   // between them doesn't look like a bug.
   await warnIfLegacyConsolePresent(consolePort);
 
-  let election = await electLeader(options.sessionId, consolePort);
+  const deferred = await legacyHookLeaderWarning();
+  if (deferred) {
+    logger.warn(`[UnifiedConsole] ${deferred}`);
+    const existing = await readLeaderLock();
+    if (existing && await isLeaderWebConsoleReachable(existing)) {
+      return startAsFollower(options, { role: 'follower', leaderInfo: existing }, consolePort);
+    }
+  }
 
+  let election = await electLeader(options.sessionId, consolePort);
   if (election.role === 'follower') {
     const resolved = await resolveFollowerAuthority(options.sessionId, consolePort, election);
     election = resolved.election;
@@ -711,7 +686,7 @@ async function startAsLeader(
   consolePort: number = DEFAULT_CONSOLE_PORT,
 ): Promise<UnifiedConsoleResult> {
   const clientPlatform = detectSessionClientPlatformId();
-  const { startWebServer } = await import('../server.js');
+  const { startWebServer, isWebServerListeningOn } = await import('../server.js');
   const { pickRandomTokenName } = await import('./SessionNames.js');
 
   // Initialize the console token store (#1780). Creates the token file on
@@ -759,7 +734,6 @@ async function startAsLeader(
 
   if (webResult.bindResult && !webResult.bindResult.success) {
     const forceTakeover = await attemptForceTakeover(
-      options,
       election,
       consolePort,
       primaryToken.token,
@@ -781,7 +755,6 @@ async function startAsLeader(
           forceTakeover.forcedKill,
         ),
         takeoverAttempted: forceTakeover.takeoverAttempted,
-        reboundLockClaimed: forceTakeover.reboundLockClaimed,
         lockCleanupAttempted: forceTakeover.fallback.source !== 'none',
       });
       const followerElection: ElectionResult = { role: 'follower', leaderInfo: forceTakeover.fallback.leaderInfo };
@@ -798,10 +771,20 @@ async function startAsLeader(
           forceTakeover.forcedKill,
         ),
         takeoverAttempted: forceTakeover.takeoverAttempted,
-        reboundLockClaimed: forceTakeover.reboundLockClaimed,
       });
       throw new Error(`Leader failed to bind port ${consolePort} and no active leader was discoverable`);
     }
+  }
+
+  const isListening = () => isWebServerListeningOn(consolePort);
+  if (!webResult.bindResult?.success || !isListening()) {
+    throw new Error('Console leadership requires a newly bound listener on the elected port');
+  }
+  // Refresh the timestamp after potentially slow startup, not at nomination.
+  const leaderInfo = createLeaderInfo(options.sessionId, consolePort);
+  election = { role: 'leader', leaderInfo };
+  if (!await claimLeadership(leaderInfo)) {
+    logger.warn('[UnifiedConsole] Bound listener could not publish the leader lock');
   }
 
   // Register the leader only after the HTTP listener is actually serving the port.
@@ -830,7 +813,7 @@ async function startAsLeader(
   logger.info('[UnifiedConsole] Ingestion routes mounted');
 
   // Start heartbeat and register cleanup
-  const stopHeartbeat = startHeartbeat(election.leaderInfo);
+  const stopHeartbeat = startHeartbeat(leaderInfo, isListening);
   registerLeaderCleanup();
 
   logger.info('[UnifiedConsole] Leader started', {
@@ -842,6 +825,7 @@ async function startAsLeader(
     role: 'leader',
     election,
     port: consolePort,
+    permissionRoutesReady: Boolean(options.mcpAqlHandler),
     cleanup: async () => {
       stopHeartbeat();
     },
@@ -877,7 +861,10 @@ async function startAsFollower(
 
   // Per-instance promotion manager — tracks its own attempt counter so
   // multiple followers don't interfere with each other's promotion budgets.
-  const promotionMgr = new PromotionManager(options, consolePort, startAsLeader, startAsFollower);
+  const promotionMgr = new PromotionManager(options, consolePort, async (opts, candidate, port) => {
+    const result = await startAsLeader(opts, candidate, port);
+    if (result.role === 'leader') await opts.onPromoted?.(result);
+  }, startAsFollower);
 
   // Declare sessionHeartbeat before the sink so the closure can capture it.
   // Both are initialized before the callback could possibly fire (needs 5+ failed flushes).

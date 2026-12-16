@@ -18,6 +18,7 @@ const aliases = new Map<string, HookPlatform>([
   ['claude-code', 'claude_code'], ['codex-cli', 'codex'], ['codex-mcp-client', 'codex'],
   ['visual-studio-code', 'vscode'], ['visual studio code', 'vscode'],
   ['visual studio code - insiders', 'vscode'], ['code - oss', 'vscode'], ['copilot', 'vscode'],
+  ['antigravity-client', 'antigravity'], ['antigravity-cli', 'antigravity'],
   ['gemini-cli', 'gemini'], ['gemini-cli-mcp-client', 'gemini'],
   ['devin', 'windsurf'], ['devin-desktop', 'windsurf'],
 ]);

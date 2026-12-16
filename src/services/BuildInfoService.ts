@@ -60,6 +60,7 @@ export interface BuildInfo {
   };
   permissionHooks?: {
     health: PermissionHookHealthSummary;
+    readinessWarnings?: string[];
     installedHosts: string[];
     currentHosts: string[];
     repairedHosts: string[];

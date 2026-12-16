@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { repairWindsurfHookRegistration } from './permissionHookInstallers.js';
+import { hookReadinessWarnings, legacyHookLeaderWarning } from './permissionHookReadiness.js';
 import { logger } from './logger.js';
 import {
   type PermissionHookAuditSummary,
@@ -147,7 +148,7 @@ export async function reconcilePermissionHookStatus(
   const normalizedHost = normalizeHookHost(host);
   const homeDir = options.homeDir ?? homedir();
   const sourceScriptPath = options.sourceScriptPath;
-  const autoRepair = options.autoRepair ?? false;
+  const autoRepair = Boolean(options.autoRepair && !await legacyHookLeaderWarning(homeDir));
   const baseStatus = readHostSpecificHookStatus(homeDir, normalizedHost);
 
   if (!supportsManagedHookAssets(normalizedHost)) {
@@ -204,6 +205,7 @@ export async function getPermissionHookAuditSummary(homeDir = homedir()): Promis
   const lastDiagnostic = await readLastPermissionHookDiagnostic(homeDir);
 
   return {
+    readinessWarnings: await hookReadinessWarnings(homeDir),
     installedHosts,
     currentHosts,
     repairedHosts,
@@ -272,6 +274,16 @@ export function summarizePermissionHookHealth(
     needsRepairCount,
   );
 
+  if (summary.readinessWarnings?.length) {
+    return {
+      status: hadErrors ? 'error' : 'warning',
+      message: [...summary.readinessWarnings, ...(hadErrors ? [message] : [])].join(' '),
+      repairedCount,
+      needsRepairCount,
+      lastCheckedAt: lastStartupRepair?.completedAt,
+    };
+  }
+
   if (hadErrors) {
     return {
       status: 'error',
@@ -319,13 +331,16 @@ export async function repairPermissionHooksOnStartup(
   const startedAtIso = new Date(startedAt).toISOString();
   const hostResults: PermissionHookStartupRepairHostResult[] = [];
 
+  const deferredReason = await legacyHookLeaderWarning(homeDir);
+  if (deferredReason) logger.warn(`[PermissionHooks] ${deferredReason}`);
+
   // Process sequentially because several hosts share the same bridge/helper
   // targets under ~/.dollhouse/hooks, and concurrent writes are flaky on Windows.
   for (const host of AUTO_REPAIRABLE_HOOK_HOSTS) {
     try {
       const status = await reconcilePermissionHookStatus(host, {
         homeDir,
-        autoRepair: true,
+        autoRepair: !deferredReason,
         sourceScriptPath,
       });
 
@@ -359,6 +374,7 @@ export async function repairPermissionHooksOnStartup(
     result.outcome === 'needs_repair' || result.outcome === 'error').length;
   const completedAt = Date.now();
   const summary: PermissionHookStartupRepairSummary = {
+    ...(deferredReason ? { deferredReason } : {}),
     startedAt: startedAtIso,
     completedAt: new Date(completedAt).toISOString(),
     durationMs: completedAt - startedAt,

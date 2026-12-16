@@ -111,6 +111,7 @@ const PERMISSION_ROUTE_RATE_LIMIT_REQUESTS = 120;
 const PERMISSION_ROUTE_RATE_LIMIT_WINDOW_MS = 60_000;
 const DECISION_BUFFER_SIZE = 200;
 const PERMISSION_OUTAGES = {
+  session_initializing: { status: 503, reason: 'The MCP connection is still loading hook policy.' },
   session_unavailable: { status: 503, reason: 'The hook connection has no verified policy session.' },
   rate_limited: { status: 429, reason: PERMISSION_RATE_LIMIT_OUTAGE.reason },
   invalid_request: { status: 400, reason: 'A valid tool name is required.' },
@@ -499,14 +500,20 @@ export function registerPermissionRoutes(
     try {
       const candidates = await hookSessions.list(credential.hostPlatform, credential.pinnedSessionId);
       const selected = selectHookSessions(credential, candidates);
+      const initializing = async () => !credential.pinnedSessionId && await hookSessions.isInitializing?.(platform);
       if (!selected) {
-        respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
+        const code = await initializing() ? 'session_initializing' : 'session_unavailable';
+        respondWithPermissionOutage(res, decisionTracker, platform, code, context, tool_name);
         return;
       }
       context.session_id = selected.length === 1 ? selected[0].id : undefined;
       const outcome = await evaluateHookSessions(selected, { tool_name, input: input || {},
         ...(context.cwd ? { cwd: context.cwd } : {}) });
       // Membership uncertainty cannot weaken a known still-active denial.
+      if ('decision' in outcome && outcome.decision !== 'deny' && await initializing()) {
+        respondWithPermissionOutage(res, decisionTracker, platform, 'session_initializing', context, tool_name);
+        return;
+      }
       if ((!('decision' in outcome) || outcome.decision !== 'deny') && !credential.pinnedSessionId && hookSessions.isCurrent &&
           !await hookSessions.isCurrent(credential.hostPlatform, candidates)) {
         respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
