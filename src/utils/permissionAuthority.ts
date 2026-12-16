@@ -1,3 +1,4 @@
+import { consoleRunDirectory } from '../config/standaloneWebPaths.js';
 import { getDollhouseMcpServerNames } from '../config/mcpServerNames.js';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -75,11 +76,11 @@ export interface SetPermissionAuthorityModeInput {
 }
 
 export function getPermissionAuthorityStatePath(homeDir = homedir()): string {
-  return join(homeDir, '.dollhouse', 'run', 'permission-authority.json');
+  return join(consoleRunDirectory(homeDir), 'permission-authority.json');
 }
 
 function getPermissionAuthorityBackupDir(homeDir = homedir()): string {
-  return join(homeDir, '.dollhouse', 'run', 'permission-authority-backups');
+  return join(consoleRunDirectory(homeDir), 'permission-authority-backups');
 }
 
 export function getDefaultPermissionAuthorityState(now = new Date()): PermissionAuthorityState {

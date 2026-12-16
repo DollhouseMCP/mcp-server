@@ -3,6 +3,7 @@ import { access, chmod, copyFile, mkdir, readFile, readdir, writeFile } from 'no
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
+import { standaloneWebStateDir } from '../config/standaloneWebPaths.js';
 import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
 import { HOOK_PLATFORMS, ensureHookProfile, readHookProfile, resolveHookPlatformAlias } from '../../scripts/permission-hook-profile.mjs';
 import {
@@ -152,8 +153,13 @@ export function detectIndent(raw: string): number | string {
   return 2;
 }
 
+// The host's settings stay in the user's home. Only Dollhouse owns these assets.
+function hookAssetsDirectory(homeDir: string): string {
+  return join(standaloneWebStateDir() ?? join(homeDir, '.dollhouse'), 'hooks');
+}
+
 export function getPermissionHookScriptPath(homeDir = homedir()): string {
-  return join(homeDir, '.dollhouse', 'hooks', 'pretooluse-dollhouse.sh');
+  return join(hookAssetsDirectory(homeDir), 'pretooluse-dollhouse.sh');
 }
 
 export function getPermissionHookRunDir(homeDir = homedir()): string {
@@ -231,7 +237,7 @@ export function getHookWrapperBasename(host: string): string | null {
 
 export function getHookWrapperPath(host: string, homeDir = homedir()): string | null {
   const basename = getHookWrapperBasename(host);
-  return basename ? join(homeDir, '.dollhouse', 'hooks', basename) : null;
+  return basename ? join(hookAssetsDirectory(homeDir), basename) : null;
 }
 
 export function getHookSourcePath(host: string): string {

@@ -57,8 +57,8 @@ const CLAUDE_CODE_CLIENT_ID = 'claude-code';
 const GEMINI_CLI_CLIENT_ID = 'gemini-cli';
 const DOLLHOUSE_HOME_DIRECTORY = '.dollhouse';
 
-function setupStateDirectory(): string {
-  return standaloneWebStateDir() ?? join(homedir(), DOLLHOUSE_HOME_DIRECTORY);
+function setupStateDirectory(home = homedir()): string {
+  return standaloneWebStateDir() ?? join(home, DOLLHOUSE_HOME_DIRECTORY);
 }
 
 /** Supported client identifiers for one-click setup. */
@@ -664,15 +664,12 @@ export function createSetupRoutes(opts?: {
   verifyLicenseHandler: (req: Request, res: Response) => Promise<void>;
   resendVerificationHandler: (req: Request, res: Response) => Promise<void>;
 } {
-  // Setup detection runs on the initial page load and may repair hook assets.
-  // Use the same isolated home as the startup repair and permission routes.
-  const homeDir = standaloneWebStateDir();
   const installer = opts?._runInstallMcp ?? runInstallMcp;
-  const permissionHookInstaller = opts?._installPermissionHook ?? ((client: string) => installPermissionHook(client, { homeDir }));
-  const nvmLauncherApplier = opts?._applyNvmLauncher ?? ((client: string) => applyNvmLauncherIfNeeded(client, homeDir));
+  const permissionHookInstaller = opts?._installPermissionHook ?? installPermissionHook;
+  const nvmLauncherApplier = opts?._applyNvmLauncher ?? applyNvmLauncherIfNeeded;
   const autoRepairPermissionHooksOnDetect = opts?._autoRepairPermissionHooksOnDetect ?? process.env.NODE_ENV !== 'test';
   const hookStatusReconciler = opts?._reconcilePermissionHookStatus ?? (async (client: string) =>
-    reconcilePermissionHookStatus(client, { homeDir, autoRepair: autoRepairPermissionHooksOnDetect }));
+    reconcilePermissionHookStatus(client, { autoRepair: autoRepairPermissionHooksOnDetect }));
   const skipRateLimit = opts?._skipRateLimit ?? false;
   // ── Detect existing installations ───────────────────────────────────
   const detectHandler = async (_req: Request, res: Response): Promise<void> => {
@@ -1383,7 +1380,7 @@ function resolveNvmDir(home = homedir()): string {
 }
 
 /**
- * Creates ~/.dollhouse/bin/dollhousemcp-nvm.sh and returns its path.
+ * Creates the launcher in the selected Dollhouse bin directory and returns its path.
  *
  * The NVM directory is resolved at generation time and hardcoded into the
  * script. This is intentional: Claude Desktop does not source the user's
@@ -1400,7 +1397,7 @@ function resolveNvmDir(home = homedir()): string {
  * @param nvmDirOverride - Override the resolved NVM path (injectable for tests)
  */
 export async function ensureNvmLauncher(home = homedir(), nvmDirOverride?: string): Promise<string> {
-  const binDir = join(home, DOLLHOUSE_HOME_DIRECTORY, 'bin');
+  const binDir = join(setupStateDirectory(home), 'bin');
   const wrapperPath = join(binDir, 'dollhousemcp-nvm.sh');
   const nvmDir = nvmDirOverride ?? resolveNvmDir(home);
 

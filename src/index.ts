@@ -950,9 +950,10 @@ async function startServerWithRetry(retriesLeft = STARTUP_DELAYS.length): Promis
 async function resolvePortFromConfig(): Promise<number | undefined> {
   try {
     const { readFile } = await import('node:fs/promises');
-    const configPath = path.join(resolveDataDirectory('config', {
-      legacyRoot: path.join(process.env.DOLLHOUSE_HOME_DIR || os.homedir(), '.dollhouse'),
-    }), 'config.yml');
+    const configDir = getProcessRunMode() === 'web'
+      ? resolveDataDirectory('config', { legacyRoot: path.join(process.env.DOLLHOUSE_HOME_DIR || os.homedir(), '.dollhouse') })
+      : path.join(os.homedir(), '.dollhouse');
+    const configPath = path.join(configDir, 'config.yml');
     const raw = await readFile(configPath, 'utf8');
     if (raw.length > 64 * 1024) {
       logger.debug('[PortConfig] Config file exceeds 64KB — skipping');
@@ -1436,6 +1437,15 @@ function isEmbeddedOAuthProvider(value: unknown): value is {
     && typeof (value as { createRouter?: unknown }).createRouter === 'function';
 }
 
+async function assertWebFallbackAllowed(err: unknown, portfolioPrepared: boolean): Promise<void> {
+  if (env.DOLLHOUSE_STORAGE_BACKEND === 'database') {
+    const { DangerZoneBlockMigrationError } = await import('./storage/migration/DangerZoneBlockMigrationError.js');
+    if (err instanceof DangerZoneBlockMigrationError) throw err;
+  }
+  // A rejected explicit root must not fall through to direct filesystem routes.
+  if (!portfolioPrepared && (hasExplicitWebPortfolio() || standaloneWebStateDir())) throw err;
+}
+
 /**
  * Bootstrap the DI container for --web standalone mode with graceful
  * degradation. Returns the container and resolved services, or fallback
@@ -1472,12 +1482,7 @@ export async function bootstrapWebContainer(): Promise<{
     try { metricsSink = container.resolve<MemoryMetricsSink>('MemoryMetricsSink'); } catch { /* not registered */ }
     try { logManager = container.resolve<LogManager>('LogManager'); } catch { /* not registered */ }
   } catch (err) {
-    if (env.DOLLHOUSE_STORAGE_BACKEND === 'database') {
-      const { DangerZoneBlockMigrationError } = await import('./storage/migration/DangerZoneBlockMigrationError.js');
-      if (err instanceof DangerZoneBlockMigrationError) throw err;
-    }
-    // A rejected explicit root must not fall through to direct filesystem routes.
-    if (!portfolioPrepared && (hasExplicitWebPortfolio() || standaloneWebStateDir())) throw err;
+    await assertWebFallbackAllowed(err, portfolioPrepared);
     console.error("[DollhouseMCP] Container bootstrap failed — web routes will use direct filesystem access.");
     console.error("[DollhouseMCP] Reason:", (err as Error).message || err);
   }
@@ -1518,6 +1523,15 @@ function listenForQuitCommands(): void {
   });
 }
 
+function standalonePortfolioDir(container?: DollhouseContainer): string {
+  if (container?.hasRegistration('PathService') && env.DOLLHOUSE_STORAGE_BACKEND === 'file') {
+    return container.getLocalPortfolioDir();
+  }
+  return resolveDataDirectory('portfolio-root', {
+    legacyRoot: path.join(process.env.DOLLHOUSE_HOME_DIR || os.homedir(), '.dollhouse'),
+  });
+}
+
 /**
  * Start DollhouseMCP in standalone --web mode.
  * Runs the portfolio web UI without an MCP transport connection.
@@ -1539,11 +1553,7 @@ async function startWebStandaloneMode(): Promise<void> {
   }
 
   const { container, mcpAqlHandler, memorySink, metricsSink, logManager } = await bootstrapWebContainer();
-  const portfolioDir = container?.hasRegistration('PathService') && env.DOLLHOUSE_STORAGE_BACKEND === 'file'
-    ? container.getLocalPortfolioDir()
-    : resolveDataDirectory('portfolio-root', {
-      legacyRoot: path.join(process.env.DOLLHOUSE_HOME_DIR || os.homedir(), '.dollhouse'),
-    });
+  const portfolioDir = standalonePortfolioDir(container);
 
   const { createIngestRoutes } = await import('./web/console/IngestRoutes.js');
   const ingestResult = createIngestRoutes({

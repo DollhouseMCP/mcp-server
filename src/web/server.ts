@@ -412,8 +412,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   // Fire-and-forget NVM launcher repair: recreates the wrapper if deleted and
   // patches any pre-existing configs that still use bare `npx`. No-ops when
   // NVM is absent or on Windows. Never delays server startup.
-  const stateDir = standaloneWebStateDir();
-  repairNvmLauncherOnStartup(stateDir).catch(err =>
+  repairNvmLauncherOnStartup().catch(err =>
     logger.warn(`[Setup] NVM startup repair threw unexpectedly: ${err instanceof Error ? err.message : String(err)}`)
   );
 
@@ -424,7 +423,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     // Permission evaluation routes (POST /evaluate_permission, GET /permissions/status)
     const { registerPermissionRoutes } = await import('./routes/permissionRoutes.js');
     const permRouter = (await import('express')).Router();
-    registerPermissionRoutes(permRouter, options.mcpAqlHandler, { evaluationRouter: hookEvaluationRouter, homeDir: stateDir });
+    registerPermissionRoutes(permRouter, options.mcpAqlHandler, { evaluationRouter: hookEvaluationRouter });
     app.use('/api', permRouter);
 
     logger.info('[WebUI] API routes using MCP-AQL Gateway + permission routes');
@@ -438,6 +437,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   mountConsoleRoutes(app, options, result);
 
   // Keep generated pages inside the selected state root when one is configured.
+  const stateDir = standaloneWebStateDir();
   const pagesDir = join(stateDir ?? dirname(options.portfolioDir), 'pages');
   mkdir(pagesDir, { recursive: true }).catch(err => {
     logger.warn(`[WebUI] Could not create pages directory: ${(err as Error).message}`);
@@ -464,13 +464,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   // Additional routers (e.g., unified console ingest routes) — must mount before SPA fallback
   options.additionalRouters?.forEach(router => app.use(router));
 
-  // Reuse the pinned browser bundles. Standalone ships no source maps.
-  for (const filename of ['js-yaml.min.js', 'purify.min.js']) {
-    app.get(`/vendor/${filename}`, async (_req, res) => {
-      const script = await readFileFs(_packageLocator.resolve(`web-console/ui/vendor/${filename}`), 'utf8');
-      res.type('js').send(script.replace(`//# sourceMappingURL=${filename}.map`, ''));
-    });
-  }
+  mountBrowserLibraries(app);
 
   // Static frontend files
   let publicDir: string;
@@ -535,7 +529,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       .replaceAll('>', '&gt;');
     cachedIndexHtml = template
       .replaceAll(TOKEN_META_PLACEHOLDER, escapedToken)
-      .replaceAll('{{DOLLHOUSE_LICENSE_DIR}}', stateDir ? '$DOLLHOUSE_STATE_DIR' : '~/.dollhouse')
+      .replaceAll('{{DOLLHOUSE_STATE_DIR}}', stateDir ? '$DOLLHOUSE_STATE_DIR' : '~/.dollhouse')
       .replaceAll(VERSION_META_PLACEHOLDER, PACKAGE_VERSION)
       .replaceAll(SESSION_ID_META_PLACEHOLDER, escapedSessionId)
       .replaceAll(RUNTIME_SESSION_ID_META_PLACEHOLDER, escapedRuntimeSessionId)
@@ -601,6 +595,16 @@ async function repairHooksAfterBind(): Promise<void> {
   }
 }
 
+function mountBrowserLibraries(app: express.Express): void {
+  // Reuse the pinned browser bundles. Standalone ships no source maps.
+  for (const filename of ['js-yaml.min.js', 'purify.min.js']) {
+    app.get(`/vendor/${filename}`, async (_req, res) => {
+      const script = await readFileFs(_packageLocator.resolve(`web-console/ui/vendor/${filename}`), 'utf8');
+      res.type('js').send(script.replace(`//# sourceMappingURL=${filename}.map`, ''));
+    });
+  }
+}
+
 /**
  * Mount the logs, metrics, and health routes. These are only mounted when the
  * corresponding sinks are provided (memory log sink for logs+health, metrics
@@ -631,7 +635,6 @@ function mountConsoleRoutes(
 
   if (options.memorySink) {
     const healthRouter = createHealthRoutes({
-      permissionHooksHomeDir: standaloneWebStateDir(),
       memorySink: options.memorySink,
       metricsSink: options.metricsSink,
       logClientCount: logRoutes ? logRoutes.clientCount : () => 0,

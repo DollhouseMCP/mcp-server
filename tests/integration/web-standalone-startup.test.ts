@@ -48,7 +48,9 @@ async function checkShell(base: string, explicit: boolean) {
   expect(response.headers.get('x-frame-options')).toBe('DENY');
   expect(response.headers.get('content-security-policy')?.split(';').map(rule => rule.trim()))
     .toContain("connect-src 'self' raw.githubusercontent.com");
-  expect(html).toContain(explicit ? '$DOLLHOUSE_STATE_DIR/license.json' : '~/.dollhouse/license.json');
+  const stateDir = explicit ? '$DOLLHOUSE_STATE_DIR' : '~/.dollhouse';
+  expect(html).toContain(`data-state-dir="${stateDir}"`);
+  expect(html).toContain(`${stateDir}/license.json`);
   expect(html).not.toMatch(/<meta[^>]*x-frame-options/i);
   for (const file of ['js-yaml.min.js', 'purify.min.js']) {
     expect(html).toContain(`src="/vendor/${file}"`);
@@ -93,7 +95,14 @@ async function exerciseConsole(root: string, home: string, scenario: string) {
   delete env.DOLLHOUSE_HOME_DIR;
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
-  const child = spawn(process.execPath, [resolve('dist/index.js'), '--web', '--no-open', `--port=${port}`],
+  const args = [resolve('dist/index.js'), '--web', '--no-open'];
+  if (scenario === 'empty') {
+    // With no CLI port the console must read the selected state tree's config.
+    await writeFile(join(state, 'config.yml'), `console:\n  port: ${port}\n`);
+  } else {
+    args.push(`--port=${port}`);
+  }
+  const child = spawn(process.execPath, args,
     { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = once(child, 'close');
   let output = '';

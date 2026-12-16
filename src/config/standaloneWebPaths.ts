@@ -13,8 +13,8 @@ export function hasExplicitWebPortfolio(): boolean {
   return process.argv.includes('--web') && !!process.env.DOLLHOUSE_PORTFOLIO_DIR?.trim();
 }
 
-export function consoleRunDirectory(): string {
-  const legacyRoot = join(homedir(), '.dollhouse');
+export function consoleRunDirectory(home = homedir()): string {
+  const legacyRoot = join(home, '.dollhouse');
   if (!process.argv.includes('--web')) return join(legacyRoot, 'run');
   return resolveDataDirectory('run', { legacyRoot: standaloneWebStateDir() ?? legacyRoot });
 }
