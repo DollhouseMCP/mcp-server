@@ -585,10 +585,18 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
     if (isListView) {
       // Don't collapse when clicking inside expanded content
       if (e.target.closest('.card-inline-detail')) return;
-      toggleInlineExpand(card, el);
+      toggleInlineExpand(card, el).catch(reportActionError);
     } else if (!card.dataset.unavailable) {
-      openModal(el, idx);
+      openElementAt(idx);
     }
+  }
+
+  function reportActionError(error) {
+    console.error('[App] Unexpected portfolio action failure:', error);
+  }
+
+  function openElementAt(index) {
+    openModal(filteredElements[index], index).catch(reportActionError);
   }
 
   async function toggleInlineExpand(card, el) {
@@ -627,7 +635,10 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       const copyBtn = document.createElement('button');
       copyBtn.className = 'modal-action-btn';
       copyBtn.textContent = '⎘ Copy';
-      copyBtn.onclick = e => { e.stopPropagation(); copyToClipboard(content, copyBtn); };
+      copyBtn.onclick = e => {
+        e.stopPropagation();
+        copyToClipboard(content, copyBtn).catch(reportActionError);
+      };
 
       const dlBtn = document.createElement('button');
       dlBtn.className = 'modal-action-btn';
@@ -674,13 +685,13 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
     if (prevElBtn) {
       prevElBtn.disabled = index <= 0;
       prevElBtn.onclick = () => {
-        if (openElementIndex > 0) openModal(filteredElements[openElementIndex - 1], openElementIndex - 1);
+        if (openElementIndex > 0) openElementAt(openElementIndex - 1);
       };
     }
     if (nextElBtn) {
       nextElBtn.disabled = index < 0 || index >= filteredElements.length - 1;
       nextElBtn.onclick = () => {
-        if (openElementIndex < filteredElements.length - 1) openModal(filteredElements[openElementIndex + 1], openElementIndex + 1);
+        if (openElementIndex < filteredElements.length - 1) openElementAt(openElementIndex + 1);
       };
     }
     if (navCount) {
@@ -699,8 +710,21 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
     if (modalSource) modalSource.textContent = element._local ? 'LOCAL' : '';
   }
 
+  function startInstall(element, btn) {
+    const label = btn.textContent;
+    const restore = () => {
+      btn.disabled = false;
+      btn.textContent = label;
+    };
+    installElement(element, btn)
+      .then(() => setTimeout(restore, 3000))
+      .catch((error) => {
+        restore();
+        reportActionError(error);
+      });
+  }
+
   async function installElement(element, btn) {
-    const prev = btn.textContent;
     btn.textContent = '⏳ Installing…';
     btn.disabled = true;
     try {
@@ -712,14 +736,11 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       const data = await res.json();
       if (res.ok && data.success) {
         btn.textContent = '✅ Installed!';
-        setTimeout(() => { btn.textContent = prev; btn.disabled = false; }, 3000);
       } else {
         btn.textContent = `✗ ${data.error || 'Failed'}`;
-        setTimeout(() => { btn.textContent = prev; btn.disabled = false; }, 3000);
       }
-    } catch (err) {
+    } catch {
       btn.textContent = '✗ Error';
-      setTimeout(() => { btn.textContent = prev; btn.disabled = false; }, 3000);
     }
   }
 
@@ -750,7 +771,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       if (!element._local) {
         installBtn.style.display = '';
         installBtn.textContent = '⤓ Install';
-        installBtn.onclick = (e) => { e.preventDefault(); installElement(element, installBtn); };
+        installBtn.onclick = (e) => { e.preventDefault(); startInstall(element, installBtn); };
       } else {
         installBtn.style.display = 'none';
       }
@@ -1567,9 +1588,9 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
     if (!el) return;
     const isListView = grid.dataset.view === 'list';
     if (isListView) {
-      toggleInlineExpand(card, el);
+      toggleInlineExpand(card, el).catch(reportActionError);
     } else if (!card.dataset.unavailable) {
-      openModal(el, idx);
+      openElementAt(idx);
     }
   }
 
@@ -1589,7 +1610,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
     const target = getModalNavTarget(e.key);
     if (target >= 0) {
       e.preventDefault();
-      openModal(filteredElements[target], target);
+      openElementAt(target);
     }
   }
 
@@ -2473,7 +2494,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       document.body.appendChild(toast);
     });
 
-    init();
+    init().catch(reportActionError);
   });
 
 })();

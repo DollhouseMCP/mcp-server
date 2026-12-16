@@ -590,7 +590,7 @@ codex_hooks = true`;
   };
 
   const updatePermissionInstallButton = (btn, detected) => {
-    if (!btn || btn.classList.contains('is-success')) return;
+    if (!btn || btn.classList.contains('is-success') || btn.classList.contains('is-loading')) return;
 
     if (detected?.hookNeedsRepair) {
       btn.textContent = 'Repair hooks';
@@ -878,6 +878,7 @@ codex_hooks = true`;
 
   // Stored detection results — keyed by platform panel ID
   let detectedConfigs = {};
+  let detectionRequest = 0;
 
   /**
    * Compare the detected config against what the current method would install.
@@ -1247,7 +1248,7 @@ codex_hooks = true`;
   };
 
   const updateDetectionButton = (installBtn, matches) => {
-    if (!installBtn || installBtn.classList.contains('is-success')) return;
+    if (!installBtn || installBtn.classList.contains('is-success') || installBtn.classList.contains('is-loading')) return;
     if (matches) {
       installBtn.textContent = 'Already configured';
       installBtn.disabled = true;
@@ -1301,10 +1302,13 @@ codex_hooks = true`;
 
   /** Fetch detection results from API and update all platform states */
   const fetchDetection = async () => {
+    const request = ++detectionRequest;
     try {
       const res = await DollhouseAuth.apiFetch('/api/setup/detect');
       if (!res.ok) return;
       const data = await res.json();
+      // An install can trigger a newer detection while startup is still pending.
+      if (request !== detectionRequest) return;
       for (const [clientId, info] of Object.entries(data)) {
         applyDetectionResult(clientId, info);
       }
@@ -1617,9 +1621,16 @@ codex_hooks = true`;
       if (savedBanner) savedBanner.hidden = true;
     }
 
-    // Click handlers for tier buttons
+    // Startup responses must not replace a newer selection or form edit.
+    let licenseEdited = false;
+    function markLicenseEdited() {
+      licenseEdited = true;
+    }
     tierButtons.forEach(btn => {
-      btn.addEventListener('click', () => selectTier(btn.dataset.tier));
+      btn.addEventListener('click', () => {
+        markLicenseEdited();
+        selectTier(btn.dataset.tier);
+      });
     });
 
     // Form submission: Free Commercial
@@ -1659,6 +1670,10 @@ codex_hooks = true`;
 
     const verificationPanel = document.getElementById('license-verification');
     const verifyForm = document.getElementById('license-verify-form');
+    for (const form of [freeForm, paidForm, verifyForm]) {
+      form?.addEventListener('input', markLicenseEdited);
+      form?.addEventListener('submit', markLicenseEdited);
+    }
     const verifyEmailSpan = document.getElementById('license-verify-email');
     const verifyStatus = document.getElementById('license-verify-status');
     const verifyTimer = document.getElementById('license-verify-timer');
@@ -1951,7 +1966,7 @@ codex_hooks = true`;
         const res = await fetch('/api/setup/license');
         if (!res.ok) return;
         const license = await res.json();
-        if (!license.tier || !details[license.tier]) return;
+        if (licenseEdited || !license.tier || !details[license.tier]) return;
         selectTier(license.tier);
         if (license.tier === 'free-commercial') prefillFreeCommercialForm(license);
         if (license.tier === 'paid-commercial') prefillEnterpriseForm(license);
@@ -1986,23 +2001,13 @@ codex_hooks = true`;
       showLicenseDetails(license);
     }
 
-    async function handleAutoVerifyFailure(json) {
-      const license = await (await fetch('/api/setup/license')).json();
-      if (license.status === 'pending' && license.email) {
-        showVerificationUI(license.email);
-      }
-      if (verifyStatus) {
-        verifyStatus.textContent = json.error || 'Verification failed';
-        verifyStatus.className = 'license-form-status is-error';
-      }
-    }
-
     // Auto-verify from email click-through link (#verify=CODE)
-    async function checkHashVerification() {
+    async function initializeLicense() {
       const hash = globalThis.location.hash;
       const match = /^#verify=(\d{6})$/.exec(hash);
-      if (!match) return;
+      if (!match) return loadSavedLicense();
 
+      // Verify first so a stale pending license cannot restart polling after success.
       const code = match[1];
       history.replaceState(null, '', globalThis.location.pathname + '#setup');
 
@@ -2013,18 +2018,24 @@ codex_hooks = true`;
           body: JSON.stringify({ code }),
         });
         const json = await res.json();
+        if (licenseEdited) return;
         if (res.ok) {
+          selectTier(json.license.tier);
           handleVerifySuccess(json.license);
-        } else {
-          await handleAutoVerifyFailure(json);
+          return;
+        }
+        await loadSavedLicense();
+        if (!licenseEdited && verifyStatus) {
+          verifyStatus.textContent = json.error || 'Verification failed';
+          verifyStatus.className = 'license-form-status is-error';
         }
       } catch (err) {
         console.debug('Auto-verification failed:', err);
+        await loadSavedLicense();
       }
     }
 
-    loadSavedLicense();
-    checkHashVerification();
+    initializeLicense().catch(err => console.warn('[Setup] License initialization failed:', err));
   }
 
   // ── Init ──────────────────────────────────────────────────────────────
@@ -2041,8 +2052,10 @@ codex_hooks = true`;
   initInstallButtons();
   initPermissionInstallButtons();
   initOpenButtons();
-  fetchVersion();
-  fetchDetection();
+  // Compare installed settings against the resolved pinned version in either response order.
+  Promise.all([fetchVersion(), fetchDetection()])
+    .then(updateDetectionState)
+    .catch(err => console.warn('[Setup] Installation detection failed:', err));
   initLicense();
   updateSetupModeSections();
 })();

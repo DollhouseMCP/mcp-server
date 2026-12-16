@@ -39,22 +39,19 @@ async function getLogger() {
   }
   return _logger;
 }
-const logger = {
-  warn: async (...args: unknown[]) => {
-    const l = await getLogger();
-    if (l) l.warn(args[0] as string, args[1]);
-    else console.error('[WARN]', ...args);
-  },
-  info: async (...args: unknown[]) => {
-    const l = await getLogger();
-    if (l) l.info(args[0] as string, args[1]);
-    else console.error('[INFO]', ...args);
-  },
-  debug: async (...args: unknown[]) => {
-    const l = await getLogger();
-    if (l) l.debug(args[0] as string, args[1]);
-  },
-};
+// A failed diagnostic must never change a recovery decision or interrupt polling.
+async function logRecovery(level: 'warn' | 'info' | 'debug', message: string, data?: unknown): Promise<void> {
+  try {
+    const logger = await getLogger();
+    if (logger) {
+      logger[level](message, data);
+    } else if (level !== 'debug') {
+      console.error(`[${level.toUpperCase()}]`, message, data ?? '');
+    }
+  } catch {
+    // Logging is best effort. Do not retry through the same failing sink.
+  }
+}
 
 const MCP_HOST_PARENT_PATTERNS = [
   /Claude\.app\/Contents\/Helpers\/disclaimer/i,
@@ -151,12 +148,12 @@ async function getKillGuardFailure(
 ): Promise<KillStaleProcessOutcome | null> {
   const currentUser = (await import('node:os')).userInfo().username;
   if (processInfo.user !== currentUser) {
-    await logger.warn(`[WebUI] Port ${port} held by different user (pid ${processInfo.pid}) — not killing`);
+    await logRecovery('warn', `[WebUI] Port ${port} held by different user (pid ${processInfo.pid}) — not killing`);
     return buildKillOutcome(false, 'different_user', processInfo);
   }
 
   if (!isDollhouseProcessCommand(processInfo.command)) {
-    await logger.warn(`[WebUI] Port ${port} held by non-DollhouseMCP process (pid ${processInfo.pid}) — not killing`, {
+    await logRecovery('warn', `[WebUI] Port ${port} held by non-DollhouseMCP process (pid ${processInfo.pid}) — not killing`, {
       cmdLine: processInfo.command,
     });
     return buildKillOutcome(false, 'not_dollhouse_process', processInfo);
@@ -168,7 +165,7 @@ async function getKillGuardFailure(
 
   const parentCommand = (await getProcessCommand(processInfo.parentPid)) ?? undefined;
   if (!options.allowActiveHostParent && parentCommand && isRecognizedMcpHostParent(parentCommand)) {
-    await logger.warn(`[WebUI] Port ${port} held by active client-backed DollhouseMCP process (pid ${processInfo.pid}) — not killing`, {
+    await logRecovery('warn', `[WebUI] Port ${port} held by active client-backed DollhouseMCP process (pid ${processInfo.pid}) — not killing`, {
       cmdLine: processInfo.command,
       parentPid: processInfo.parentPid,
       parentCommand,
@@ -185,7 +182,7 @@ async function terminateProcess(
   parentCommand?: string,
 ): Promise<KillStaleProcessOutcome> {
   process.kill(processInfo.pid, 'SIGTERM');
-  logger.warn(`[WebUI] Sent SIGTERM to stale process ${processInfo.pid} on port ${port}`, {
+  await logRecovery('warn', `[WebUI] Sent SIGTERM to stale process ${processInfo.pid} on port ${port}`, {
     cmdLine: processInfo.command,
     parentPid: processInfo.parentPid,
     parentCommand,
@@ -199,7 +196,7 @@ async function terminateProcess(
   }
 
   process.kill(processInfo.pid, 'SIGKILL');
-  logger.warn(`[WebUI] Sent SIGKILL to stale process ${processInfo.pid} on port ${port}`);
+  await logRecovery('warn', `[WebUI] Sent SIGKILL to stale process ${processInfo.pid} on port ${port}`);
   await new Promise(r => setTimeout(r, SIGKILL_WAIT_MS));
   return isPidAlive(processInfo.pid)
     ? buildKillOutcome(false, 'still_alive', processInfo, parentCommand)
@@ -356,7 +353,7 @@ export async function killStaleProcessDetailed(
 ): Promise<KillStaleProcessOutcome> {
   const processInfo = await inspectProcess(pid);
   if (!processInfo) {
-    await logger.debug(`[WebUI] Cannot verify process ${pid} — skipping kill`);
+    await logRecovery('debug', `[WebUI] Cannot verify process ${pid} — skipping kill`);
     return { killed: false, reason: 'inspect_failed', pid };
   }
 
@@ -368,7 +365,7 @@ export async function killStaleProcessDetailed(
     ? (await getProcessCommand(processInfo.parentPid)) ?? undefined
     : undefined;
 
-  await logger.debug(`[WebUI] Verified stale process ${pid} is DollhouseMCP`, { cmdLine: processInfo.command, parentPid: processInfo.parentPid, parentCommand });
+  await logRecovery('debug', `[WebUI] Verified stale process ${pid} is DollhouseMCP`, { cmdLine: processInfo.command, parentPid: processInfo.parentPid, parentCommand });
 
   try {
     return await terminateProcess(processInfo, port, parentCommand);
@@ -402,7 +399,7 @@ export async function recoverStalePort(port: number): Promise<boolean> {
     try {
       const lock = await readLeaderLock();
       if (lock?.pid === stalePid && lock?.port === port && lock.pid !== process.pid) {
-        await logger.warn(`[WebUI] Port ${port} held by legitimate leader (pid ${stalePid}) — not killing`);
+        await logRecovery('warn', `[WebUI] Port ${port} held by legitimate leader (pid ${stalePid}) — not killing`);
         return false;
       }
     } catch {
@@ -415,10 +412,10 @@ export async function recoverStalePort(port: number): Promise<boolean> {
 
   const outcome = await killStaleProcessDetailed(stalePid, port);
   if (outcome.killed) {
-    logger.info(`[WebUI] Stale process ${stalePid} removed from port ${port}`);
+    await logRecovery('info', `[WebUI] Stale process ${stalePid} removed from port ${port}`);
     await new Promise(r => setTimeout(r, SIGKILL_WAIT_MS)); // brief pause for port release
   } else {
-    await logger.debug(`[WebUI] Stale-port recovery skipped for pid ${stalePid}`, {
+    await logRecovery('debug', `[WebUI] Stale-port recovery skipped for pid ${stalePid}`, {
       reason: outcome.reason,
       parentPid: outcome.parentPid,
       parentCommand: outcome.parentCommand,

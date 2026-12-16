@@ -157,6 +157,30 @@ describe('Console Failure Modes', () => {
   // ── Scenario 4: ForwardingSink leader death detection (Bug C) ────────────
 
   describe('ForwardingSink leader death detection (Bug C)', () => {
+    it('keeps batch writes synchronous and handles unexpected flush rejections', async () => {
+      const { LeaderForwardingLogSink } = await import('../../../../src/web/console/LeaderForwardingSink.js');
+      const sink = new LeaderForwardingLogSink('http://localhost', 'test-session');
+      const failure = new Error('Unexpected flush failure');
+      const report = jest.spyOn(console, 'error').mockImplementation(() => {});
+      const flush = jest.spyOn(sink as unknown as { flushBuffer(): Promise<void> }, 'flushBuffer')
+        .mockRejectedValueOnce(failure).mockResolvedValue(undefined);
+      try {
+        const entry = {
+          id: 'batch', source: 'test', level: 'info', category: 'application',
+          message: 'batch', timestamp: new Date().toISOString(),
+        } as const;
+        for (let i = 0; i < 49; i++) sink.write(entry);
+        expect(sink.write(entry)).toBeUndefined();
+        await Promise.resolve();
+        expect(flush).toHaveBeenCalledTimes(1);
+        expect(report).toHaveBeenCalledWith(expect.stringContaining('flush'), failure);
+      } finally {
+        await sink.close();
+        flush.mockRestore();
+        report.mockRestore();
+      }
+    });
+
     it('fires onLeaderDeath callback after MAX_CONSECUTIVE_FAILURES', async () => {
       const { LeaderForwardingLogSink } = await import(
         '../../../../src/web/console/LeaderForwardingSink.js'

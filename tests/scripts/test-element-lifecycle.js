@@ -333,15 +333,17 @@ docker.stdout.on('data', (data) => {
   
   for (const line of lines) {
     if (line.trim()) {
+      let response;
       try {
-        const response = JSON.parse(line);
-        handleResponse(response);
-      } catch (e) {
+        response = JSON.parse(line);
+      } catch {
         // Not JSON, might be debug output
         if (CONFIG.verbose) {
           console.log(`${getTimestamp()} 📝 Debug:`, line);
         }
+        continue;
       }
+      handleResponse(response);
     }
   }
 });
@@ -380,7 +382,7 @@ async function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function handleResponse(response) {
+function handleResponse(response) {
   const phase = testPhases[currentPhase - 1];
   if (!phase) return;
   

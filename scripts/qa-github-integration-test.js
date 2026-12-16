@@ -759,6 +759,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   runner.runGitHubIntegrationTests().then(report => {
     console.log('\n🎯 Test completed! Check the report for detailed results.');
     process.exit(report && Number.parseFloat(report.summary.success_rate) > 0 ? 0 : 1);
+  }).catch((error) => {
+    console.error('GitHub integration test failed:', error);
+    process.exitCode = 1;
   });
 }
 

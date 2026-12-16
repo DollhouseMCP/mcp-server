@@ -349,7 +349,7 @@ function runBenchmark(mode: SizeEstimationMode, testData: any[], iterations: num
   return { mode, durationMs, opsPerSecond, operations: iterations };
 }
 
-async function main() {
+function main() {
   console.log('\n=== LRU Cache Size Estimation Performance Benchmark ===\n');
 
   const testData = [
