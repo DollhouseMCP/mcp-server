@@ -333,15 +333,17 @@ docker.stdout.on('data', (data) => {
   
   for (const line of lines) {
     if (line.trim()) {
+      let response;
       try {
-        const response = JSON.parse(line);
-        handleResponse(response);
-      } catch (e) {
+        response = JSON.parse(line);
+      } catch {
         // Not JSON, might be debug output
         if (CONFIG.verbose) {
           console.log(`${getTimestamp()} 📝 Debug:`, line);
         }
+        continue;
       }
+      handleResponse(response);
     }
   }
 });
@@ -380,7 +382,7 @@ async function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function handleResponse(response) {
+function handleResponse(response) {
   const phase = testPhases[currentPhase - 1];
   if (!phase) return;
   
@@ -408,58 +410,57 @@ async function handleResponse(response) {
     logResult(`${getTimestamp()} ✅ ${phase.name} completed\n`);
     retryCount[phase.name] = 0; // Reset retry count on success
     
-    // Special checks
-    if (phase.name === "Edit Debug Detective" && response.result) {
-      logResult(`${getTimestamp()} ℹ️  Modification confirmed`);
-    }
-    if (phase.name === "Push to GitHub Portfolio" && response.result) {
-      const content = response.result.content?.[0]?.text || '';
-      if (content.includes("pushed") || content.includes("synced")) {
-        logResult(`${getTimestamp()} ℹ️  Elements pushed to GitHub portfolio`);
-      } else if (content.includes("failed") || content.includes("error")) {
-        logResult(`${getTimestamp()} ⚠️  Some elements may have failed to sync`);
-      }
-    }
-    if (phase.name === "Verify Restoration" && response.result) {
-      const content = response.result.content?.[0]?.text || '';
-      if (content.includes("MODIFIED:")) {
-        logResult(`${getTimestamp()} ✅✅ MODIFICATION PERSISTED THROUGH GITHUB!`);
-      }
-    }
-    
+    logPhaseResult(phase.name, response.result);
     sendNextPhase();
   } else if (response.error) {
-    const phaseName = phase.name;
-    retryCount[phaseName] = (retryCount[phaseName] || 0) + 1;
-    
-    // Check if we should retry
-    if (shouldRetry(response, phaseName) && retryCount[phaseName] <= CONFIG.maxRetries) {
-      const delay = CONFIG.baseDelay * Math.pow(2, retryCount[phaseName] - 1); // Exponential backoff
-      console.log(`${getTimestamp()} ⚠️  ${phaseName} failed (attempt ${retryCount[phaseName]}/${CONFIG.maxRetries})`);
-      console.log(`${getTimestamp()} 🔄 Retrying in ${delay / 1000}s...`);
-      console.log(`${getTimestamp()} 📝 Error was: ${response.error.message}`);
-      
-      setTimeout(() => {
-        console.log(`${getTimestamp()} 🔄 Retrying ${phaseName}...`);
-        currentPhase--; // Step back to retry the same phase
-        sendNextPhase();
-      }, delay);
-    } else {
-      console.error(`${getTimestamp()} ❌ ${phaseName} failed after ${retryCount[phaseName]} attempts:`, response.error);
-      
-      if (CONFIG.continueOnError) {
-        console.log(`${getTimestamp()} ⏭️  Continuing despite error (CONTINUE_ON_ERROR=true)`);
-        sendNextPhase();
-      } else {
-        console.log(`${getTimestamp()} 🛑 Stopping test due to error`);
-        console.log(`${getTimestamp()} 💡 Tip: Set CONTINUE_ON_ERROR=true to continue past errors`);
-        setTimeout(() => {
-          docker.kill();
-          process.exit(1);
-        }, 1000);
-      }
-    }
+    handlePhaseError(phase.name, response);
   }
+}
+
+function logPhaseResult(phaseName, result) {
+  if (!result) return;
+  const content = result.content?.[0]?.text || '';
+  if (phaseName === 'Edit Debug Detective') {
+    logResult(`${getTimestamp()} ℹ️  Modification confirmed`);
+  } else if (phaseName === 'Push to GitHub Portfolio') {
+    if (content.includes('pushed') || content.includes('synced')) {
+      logResult(`${getTimestamp()} ℹ️  Elements pushed to GitHub portfolio`);
+    } else if (content.includes('failed') || content.includes('error')) {
+      logResult(`${getTimestamp()} ⚠️  Some elements may have failed to sync`);
+    }
+  } else if (phaseName === 'Verify Restoration' && content.includes('MODIFIED:')) {
+    logResult(`${getTimestamp()} ✅✅ MODIFICATION PERSISTED THROUGH GITHUB!`);
+  }
+}
+
+function handlePhaseError(phaseName, response) {
+  retryCount[phaseName] = (retryCount[phaseName] || 0) + 1;
+  if (shouldRetry(response, phaseName) && retryCount[phaseName] <= CONFIG.maxRetries) {
+    const delay = CONFIG.baseDelay * 2 ** (retryCount[phaseName] - 1);
+    console.log(`${getTimestamp()} ⚠️  ${phaseName} failed (attempt ${retryCount[phaseName]}/${CONFIG.maxRetries})`);
+    console.log(`${getTimestamp()} 🔄 Retrying in ${delay / 1000}s...`);
+    console.log(`${getTimestamp()} 📝 Error was: ${response.error.message}`);
+    setTimeout(() => {
+      console.log(`${getTimestamp()} 🔄 Retrying ${phaseName}...`);
+      currentPhase--; // Step back to retry the same phase
+      sendNextPhase();
+    }, delay);
+    return;
+  }
+
+  console.error(`${getTimestamp()} ❌ ${phaseName} failed after ${retryCount[phaseName]} attempts:`, response.error);
+  if (CONFIG.continueOnError) {
+    console.log(`${getTimestamp()} ⏭️  Continuing despite error (CONTINUE_ON_ERROR=true)`);
+    sendNextPhase();
+    return;
+  }
+
+  console.log(`${getTimestamp()} 🛑 Stopping test due to error`);
+  console.log(`${getTimestamp()} 💡 Tip: Set CONTINUE_ON_ERROR=true to continue past errors`);
+  setTimeout(() => {
+    docker.kill();
+    process.exit(1);
+  }, 1000);
 }
 
 function sendNextPhase() {

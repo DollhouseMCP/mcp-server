@@ -16,27 +16,28 @@ async function runAudit() {
   
   const auditor = new SecurityAuditor(config, fileOperations);
   
-  try {
-    const result = await auditor.audit();
-    console.log('Total findings:', result.summary.total);
-    console.log('Critical:', result.summary.critical);
-    console.log('Medium:', result.summary.medium);
-    
-    // Show findings for test-element-lifecycle.js
-    const testFindings = result.findings.filter(f => 
-      f.file && f.file.includes('test-element-lifecycle')
-    );
-    
-    if (testFindings.length > 0) {
-      console.log('\nFindings for test-element-lifecycle.js:');
-      testFindings.forEach(f => {
-        console.log(`  - ${f.ruleId}: ${f.message}`);
-        console.log(`    File: ${f.file}`);
-      });
-    }
-  } catch (error) {
-    console.error('Audit failed:', error);
+  const result = await auditor.audit();
+  console.log('Total findings:', result.summary.total);
+  console.log('Critical:', result.summary.critical);
+  console.log('Medium:', result.summary.medium);
+
+  // Show findings for test-element-lifecycle.js
+  const testFindings = result.findings.filter(f =>
+    f.file && f.file.includes('test-element-lifecycle')
+  );
+
+  if (testFindings.length > 0) {
+    console.log('\nFindings for test-element-lifecycle.js:');
+    testFindings.forEach(f => {
+      console.log(`  - ${f.ruleId}: ${f.message}`);
+      console.log(`    File: ${f.file}`);
+    });
   }
 }
 
-runAudit();
+try {
+  await runAudit();
+} catch (error) {
+  console.error('Audit failed:', error);
+  process.exitCode = 1;
+}

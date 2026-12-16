@@ -12,6 +12,8 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PACKAGE_VERSION } from '../../../src/generated/version.js';
 
+let consoleHtml = '';
+let setupSource = '';
 let appSource = '';
 let sessionsSource = '';
 let logsSource = '';
@@ -26,7 +28,9 @@ const SESSION_FILTER_INJECTION_WAIT_MS = 40;
 
 beforeAll(async () => {
   const base = join(process.cwd(), 'src/web/public');
-  [appSource, sessionsSource, logsSource, metricsSource, permissionsSource] = await Promise.all([
+  [consoleHtml, setupSource, appSource, sessionsSource, logsSource, metricsSource, permissionsSource] = await Promise.all([
+    readFile(join(base, 'index.html'), 'utf8'),
+    readFile(join(base, 'setup.js'), 'utf8'),
     readFile(join(base, 'app.js'), 'utf8'),
     readFile(join(base, 'sessions.js'), 'utf8'),
     readFile(join(base, 'logs.js'), 'utf8'),
@@ -117,6 +121,171 @@ function installBannerHelper(win: Record<string, any>) {
     },
   };
 }
+
+function loadScript(win: JSDOM['window'], source: string) {
+  const script = win.document.createElement('script');
+  script.textContent = source;
+  win.document.body.appendChild(script);
+}
+
+describe('Console background requests', () => {
+  it.each([
+    ['7', 7000],
+    ['0', 0],
+    ['bad', 15000],
+  ] as const)('loads once and owns at most one timer for refresh=%s', (refresh, interval) => {
+    const { window: win, cleanup } = createDom('<div id="metrics-dashboard-root"></div>');
+    try {
+      const start = jest.spyOn(win, 'setInterval');
+      const stop = jest.spyOn(win, 'clearInterval');
+      win.DollhouseAuth.apiFetch.mockResolvedValue({ ok: false });
+      loadScript(win, metricsSource);
+      win.DollhouseConsole.metrics.init(new URLSearchParams({ refresh }));
+      expect(win.DollhouseAuth.apiFetch).toHaveBeenCalledTimes(1);
+      expect(start.mock.calls.map(call => call[1])).toEqual(interval ? [interval] : []);
+      win.document.querySelector<HTMLButtonElement>('[data-range="1h"]')!.click();
+      expect(win.DollhouseAuth.apiFetch).toHaveBeenLastCalledWith(expect.stringContaining('latest=false'));
+      win.DollhouseConsole.metrics.destroy();
+      if (interval) expect(stop).toHaveBeenCalledWith(start.mock.results[0].value);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('verifies an email link without a competing saved-license request', async () => {
+    const { window: win, cleanup } = createDom(consoleHtml);
+    try {
+      win.history.replaceState(null, '', '#verify=123456');
+      win.DollhouseAuth.apiFetch.mockResolvedValue({ ok: false });
+      const license = { tier: 'free-commercial', status: 'active' };
+      win.fetch = jest.fn<typeof fetch>().mockResolvedValue(Response.json({ license }));
+      loadScript(win, setupSource);
+      await wait(0);
+      expect(win.fetch).toHaveBeenCalledTimes(1);
+      expect(win.fetch).toHaveBeenCalledWith('/api/setup/license/verify', expect.objectContaining({ method: 'POST' }));
+      expect(win.document.getElementById('license-active-details')?.hidden).toBe(false);
+      expect(win.document.getElementById('license-verification')?.hidden).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('keeps a newer tier selection when the saved license arrives late', async () => {
+    const { window: win, cleanup } = createDom(consoleHtml);
+    try {
+      win.DollhouseAuth.apiFetch.mockResolvedValue({ ok: false });
+      win.fetch = jest.fn<typeof fetch>().mockResolvedValue(Response.json({ tier: 'agpl' }));
+      loadScript(win, setupSource);
+      const tier = win.document.querySelector<HTMLButtonElement>('[data-tier="paid-commercial"]')!;
+      tier.click();
+      await wait(0);
+      expect(tier.getAttribute('aria-pressed')).toBe('true');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it.each(['saved license', 'verification link'])('confirms downgrades after an early tier change during %s loading', async source => {
+    const { window: win, cleanup } = createDom(consoleHtml);
+    try {
+      const verifying = source === 'verification link';
+      if (verifying) win.history.replaceState(null, '', '#verify=123456');
+      const license = { tier: 'free-commercial', status: 'active' };
+      win.DollhouseAuth.apiFetch.mockResolvedValue({ ok: false });
+      win.fetch = jest.fn<typeof fetch>().mockResolvedValue(Response.json(verifying ? { license } : license));
+      win.confirm = jest.fn(() => false);
+      loadScript(win, setupSource);
+      const tier = win.document.querySelector<HTMLButtonElement>('[data-tier="paid-commercial"]')!;
+      tier.click();
+      if (!verifying) {
+        await wait(0);
+        expect(tier.getAttribute('aria-pressed')).toBe('true');
+      }
+      win.document.querySelector<HTMLButtonElement>('[data-tier="agpl"]')!.click();
+      await wait(0);
+      expect(win.confirm).toHaveBeenCalledTimes(1);
+      expect(win.fetch).toHaveBeenCalledTimes(1);
+      expect(win.document.querySelector('.license-tier.is-selected')?.getAttribute('data-tier')).toBe(license.tier);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('rechecks detected settings when the pinned version arrives last', async () => {
+    const { window: win, cleanup } = createDom(consoleHtml);
+    try {
+      let finishVersion!: (response: Response) => void;
+      const version = new Promise<Response>(resolve => { finishVersion = resolve; });
+      const currentConfig = { command: 'npx', args: ['@dollhousemcp/mcp-server@2.1.0'] };
+      win.fetch = jest.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }));
+      win.DollhouseAuth.apiFetch.mockReturnValueOnce(version)
+        .mockResolvedValueOnce(Response.json({ claude: { installed: true, currentConfig } }));
+      loadScript(win, setupSource);
+      win.document.querySelector<HTMLButtonElement>('[data-method="global"]')!.click();
+      const install = win.document.querySelector<HTMLButtonElement>('[data-install-client="claude"]')!;
+      await wait(0);
+      expect(install.disabled).toBe(false);
+      finishVersion(Response.json({ running: { version: '2.1.0' } }));
+      await wait(0);
+      expect(install.textContent).toBe('Already configured');
+      expect(install.disabled).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('ignores startup detection that arrives after post-install verification', async () => {
+    const { window: win, cleanup } = createDom(consoleHtml);
+    try {
+      let finishDetection!: (response: Response) => void;
+      const startup = new Promise<Response>(resolve => { finishDetection = resolve; });
+      const detected = (command: string) => Response.json({ claude: { installed: true, currentConfig: { command } } });
+      win.fetch = jest.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }));
+      win.DollhouseAuth.apiFetch.mockResolvedValueOnce({ ok: false })
+        .mockReturnValueOnce(startup)
+        .mockResolvedValueOnce(Response.json({ success: true }))
+        .mockResolvedValueOnce(detected('updated'));
+      loadScript(win, setupSource);
+      win.document.querySelector<HTMLButtonElement>('[data-install-client="claude"]')!.click();
+      await wait(0);
+      const config = win.document.querySelector('#setup-panel-claude-desktop .setup-installed-notice code');
+      expect(config?.textContent).toContain('updated');
+      finishDetection(detected('stale'));
+      await wait(0);
+      expect(config?.textContent).toContain('updated');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('restores the install button if scheduling the result reset fails', async () => {
+    const { window: win, cleanup } = createDom(consoleHtml);
+    try {
+      const element = { name: 'Example', path: 'personas/example.md', _content: 'Example' };
+      win.DollhouseAuth.apiFetch
+        .mockResolvedValueOnce(Response.json({ elements: {}, totalCount: 0 }))
+        .mockResolvedValueOnce(Response.json({ index: { personas: [element] } }))
+        .mockResolvedValueOnce(Response.json({ success: true }));
+      win.document.querySelector<HTMLDialogElement>('#element-modal')!.showModal = jest.fn();
+      loadScript(win, appSource);
+      await wait(0);
+      win.document.querySelector<HTMLElement>('.element-card')!.click();
+      const install = win.document.querySelector<HTMLButtonElement>('#btn-install')!;
+      const label = install.textContent;
+      const failure = new Error('Timer unavailable');
+      const report = jest.spyOn(win.console, 'error').mockImplementation(() => {});
+      jest.spyOn(win, 'setTimeout').mockImplementationOnce(() => { throw failure; });
+      install.click();
+      expect(install.disabled).toBe(true);
+      await wait(0);
+      expect(report).toHaveBeenCalledWith(expect.stringContaining('portfolio'), failure);
+      expect(install.disabled).toBe(false);
+      expect(install.textContent).toBe(label);
+    } finally {
+      cleanup();
+    }
+  });
+});
 
 describe('Web console cleanup regressions', () => {
   it('shows the running server version in the footer', async () => {

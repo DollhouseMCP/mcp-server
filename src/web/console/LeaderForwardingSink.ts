@@ -82,7 +82,7 @@ export class LeaderForwardingLogSink implements ILogSink {
     private readonly onLeaderDeath?: () => void,
   ) {
     this.sessionId = UnicodeValidator.normalize(sessionId).normalizedContent;
-    this.flushTimer = setInterval(() => this.flushBuffer(), FLUSH_INTERVAL_MS);
+    this.flushTimer = setInterval(() => this.flushInBackground(), FLUSH_INTERVAL_MS);
     this.flushTimer.unref();
   }
 
@@ -100,8 +100,15 @@ export class LeaderForwardingLogSink implements ILogSink {
     this.buffer.push(stamped);
 
     if (this.buffer.length >= BATCH_SIZE) {
-      this.flushBuffer();
+      this.flushInBackground();
     }
+  }
+
+  private flushInBackground(): void {
+    this.flushBuffer().catch((error: unknown) => {
+      // Reporting through the forwarding logger could trigger another flush.
+      console.error('[ForwardingSink] Unexpected background flush failure', error);
+    });
   }
 
   async flush(): Promise<void> {
