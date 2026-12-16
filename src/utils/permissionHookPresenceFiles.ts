@@ -3,12 +3,14 @@ import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-export interface HookPresence {
-  version: 1;
-  id: string;
+export interface HookStartup {
   hostPlatform: string;
   connectionId: string;
   pid: number;
+}
+export interface HookPresence extends HookStartup {
+  version: 1;
+  id: string;
   expiresAt: number;
   port: number;
   key: string;
@@ -48,7 +50,7 @@ export async function listPresenceNames(root: string): Promise<string[]> {
     throw error;
   }
 }
-export async function writePresence(root: string, name: string, record: HookPresence): Promise<void> {
+export async function writePresence(root: string, name: string, record: HookPresence | HookStartup): Promise<void> {
   if (!NAME.test(name)) throw new Error('Invalid hook presence identity');
   await ensurePresenceRoot(root);
   const pending = join(root, `.pending-${randomUUID()}`);

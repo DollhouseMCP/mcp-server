@@ -12,8 +12,8 @@
 
 import { logger } from '../../utils/logger.js';
 import {
-  deleteLeaderLock,
-  claimLeadership,
+  isLeaderWebConsoleReachable,
+  isLockStale,
   readLeaderLock,
   createLeaderInfo,
   type ElectionResult,
@@ -71,31 +71,16 @@ export class PromotionManager {
 
       await sessionHeartbeat.stop();
       await forwardingSink.close();
-      await deleteLeaderLock();
 
-      const myInfo = createLeaderInfo(this.options.sessionId, this.consolePort);
-
-      const claimed = await claimLeadership(myInfo);
-      const durationMs = Date.now() - startMs;
-
-      if (claimed) {
-        logger.info('[PromotionManager] Promotion succeeded — starting as leader', {
-          sessionId: this.options.sessionId, port: this.consolePort, durationMs, attempt: this.attempts,
-        });
-        const election: ElectionResult = { role: 'leader', leaderInfo: myInfo };
-        await this.startAsLeader(this.options, election, this.consolePort);
-      } else {
-        logger.info('[PromotionManager] Lost promotion race — following new leader', {
-          sessionId: this.options.sessionId, durationMs, attempt: this.attempts,
-        });
-        const newLeader = await readLeaderLock();
-        if (newLeader) {
-          const election: ElectionResult = { role: 'follower', leaderInfo: newLeader };
-          await this.startAsFollower(this.options, election, this.consolePort);
-        } else {
-          logger.error('[PromotionManager] No leader available after lost race');
-        }
+      // Another follower may already be serving. Never unlink its lock, or
+      // publish this candidate while the listener is still starting.
+      const winner = await readLeaderLock();
+      if (winner && !isLockStale(winner) && await isLeaderWebConsoleReachable(winner)) {
+        await this.startAsFollower(this.options, { role: 'follower', leaderInfo: winner }, this.consolePort);
+        return;
       }
+      const leaderInfo = createLeaderInfo(this.options.sessionId, this.consolePort);
+      await this.startAsLeader(this.options, { role: 'leader', leaderInfo }, this.consolePort);
     } catch (err) {
       logger.error('[PromotionManager] Promotion failed', {
         error: err instanceof Error ? err.message : String(err),

@@ -16,6 +16,7 @@ export interface VerifiedHookPolicySession {
   isActive(): Promise<boolean>;
 }
 export interface HookSessionDirectory {
+  isInitializing?(hostPlatform: string): Promise<boolean>;
   list(hostPlatform: string, pinnedSessionId?: string): Promise<VerifiedHookPolicySession[]>;
   isCurrent?(hostPlatform: string, selection: VerifiedHookPolicySession[]): Promise<boolean>;
 }

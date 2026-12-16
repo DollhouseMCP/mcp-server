@@ -13,6 +13,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { access, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, dirname, sep } from 'node:path';
+import { standaloneWebStateDir } from '../../config/standaloneWebPaths.js';
 import { homedir, platform, tmpdir } from 'node:os';
 import { installClientConfig } from './clientConfigInstaller.js';
 import { parse as parseJsonc, modify, applyEdits, type ParseError } from 'jsonc-parser';
@@ -55,6 +56,10 @@ const LICENSE_WORKER_DIRECT_PATH = '/direct-verification';
 const CLAUDE_CODE_CLIENT_ID = 'claude-code';
 const GEMINI_CLI_CLIENT_ID = 'gemini-cli';
 const DOLLHOUSE_HOME_DIRECTORY = '.dollhouse';
+
+function setupStateDirectory(home = homedir()): string {
+  return standaloneWebStateDir() ?? join(home, DOLLHOUSE_HOME_DIRECTORY);
+}
 
 /** Supported client identifiers for one-click setup. */
 const ALLOWED_CLIENTS = new Set([
@@ -508,7 +513,7 @@ async function capturePostHogLicenseEvent(licenseData: Record<string, unknown>):
   });
   let installId: string;
   try {
-    const idPath = join(homedir(), DOLLHOUSE_HOME_DIRECTORY, '.telemetry-id');
+    const idPath = join(setupStateDirectory(), '.telemetry-id');
     installId = (await readFile(idPath, 'utf-8')).trim();
   } catch {
     installId = uuidv4();
@@ -853,7 +858,7 @@ export function createSetupRoutes(opts?: {
   };
 
   // ── License selection ────────────────────────────────────────────────
-  const licenseConfigPath = join(homedir(), DOLLHOUSE_HOME_DIRECTORY, 'license.json');
+  const licenseConfigPath = join(setupStateDirectory(), 'license.json');
 
   async function readLicense(): Promise<Record<string, unknown>> {
     try {
@@ -865,7 +870,7 @@ export function createSetupRoutes(opts?: {
   }
 
   async function writeLicense(data: Record<string, unknown>): Promise<void> {
-    const dir = join(homedir(), DOLLHOUSE_HOME_DIRECTORY);
+    const dir = setupStateDirectory();
     await mkdir(dir, { recursive: true });
     await writeFile(licenseConfigPath, JSON.stringify(data, null, 2), { mode: 0o600 });
   }
@@ -1132,7 +1137,7 @@ function captureInstallAnalytics(event: string, properties: Record<string, unkno
     flushAt: 1,
     flushInterval: 5000,
   });
-  readFile(join(homedir(), DOLLHOUSE_HOME_DIRECTORY, '.telemetry-id'), 'utf-8')
+  readFile(join(setupStateDirectory(), '.telemetry-id'), 'utf-8')
     .then(id => id.trim())
     .catch(() => 'anonymous')
     .then(installId => {
@@ -1375,7 +1380,7 @@ function resolveNvmDir(home = homedir()): string {
 }
 
 /**
- * Creates ~/.dollhouse/bin/dollhousemcp-nvm.sh and returns its path.
+ * Creates the launcher in the selected Dollhouse bin directory and returns its path.
  *
  * The NVM directory is resolved at generation time and hardcoded into the
  * script. This is intentional: Claude Desktop does not source the user's
@@ -1392,7 +1397,7 @@ function resolveNvmDir(home = homedir()): string {
  * @param nvmDirOverride - Override the resolved NVM path (injectable for tests)
  */
 export async function ensureNvmLauncher(home = homedir(), nvmDirOverride?: string): Promise<string> {
-  const binDir = join(home, DOLLHOUSE_HOME_DIRECTORY, 'bin');
+  const binDir = join(setupStateDirectory(home), 'bin');
   const wrapperPath = join(binDir, 'dollhousemcp-nvm.sh');
   const nvmDir = nvmDirOverride ?? resolveNvmDir(home);
 

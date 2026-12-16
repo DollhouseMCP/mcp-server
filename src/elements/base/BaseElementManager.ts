@@ -597,9 +597,9 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
    * reference that classification or certification already selected is never classified again.
    * Subclasses that observe every definition read (an audit event) override this.
    */
-  protected loadStoredReference(reference: string): Promise<T> {
+  protected loadStoredReference(reference: string, options?: { optional?: boolean }): Promise<T> {
     this.normalizeReference(reference);
-    return this._loader.load(reference);
+    return this._loader.load(reference, options);
   }
 
   /**

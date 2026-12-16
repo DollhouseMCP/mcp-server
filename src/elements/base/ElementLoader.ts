@@ -116,14 +116,18 @@ export class ElementLoader<T extends IElement> {
    * A cached instance is served only while the storage layer vouches it is current; otherwise the
    * stored bytes are read and published (the database never vouches, so every read reads the row).
    */
-  async load(filePath: string): Promise<T> {
+  async load(filePath: string, options?: { optional?: boolean }): Promise<T> {
     return this.cache.withDirectoryPin(async lease => {
-      try { return await this.loadAndCache(await this.host.normalizeAndValidatePath(filePath), lease); }
+      try { return await this.loadAndCache(await this.host.normalizeAndValidatePath(filePath), lease, options); }
       catch (cause) { throw elementReadFailure(cause, filePath); }
     });
   }
 
-  private async loadAndCache(paths: { relativePath: string; absolutePath: string }, lease: CachePublicationLease): Promise<T> {
+  private async loadAndCache(
+    paths: { relativePath: string; absolutePath: string },
+    lease: CachePublicationLease,
+    options?: { optional?: boolean },
+  ): Promise<T> {
     const { relativePath, absolutePath } = paths;
     const correlationId = randomUUID();
     try {
@@ -161,7 +165,13 @@ export class ElementLoader<T extends IElement> {
 
       return element;
     } catch (error) {
-      this.handleLoadError(error, relativePath, absolutePath, correlationId);
+      // A first-install probe expects an absent seed. Preserve the typed
+      // result and cache invalidation, but do not report it as a failed load.
+      if (options?.optional && error instanceof ElementMissingError) {
+        this.clearInvalidRecord(relativePath);
+      } else {
+        this.handleLoadError(error, relativePath, absolutePath, correlationId);
+      }
       throw error;
     }
   }

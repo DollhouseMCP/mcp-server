@@ -20,6 +20,7 @@
  * @module di/registrars/SecurityServiceRegistrar
  */
 
+import { standaloneWebStateDir } from '../../config/standaloneWebPaths.js';
 import { createStdioSession } from '../../context/StdioSession.js';
 import { ContextTracker } from '../../security/encryption/ContextTracker.js';
 import { PatternEncryptor } from '../../security/encryption/PatternEncryptor.js';
@@ -122,7 +123,9 @@ export class SecurityServiceRegistrar {
         const Store = container.resolve<typeof DatabaseDangerZoneBlockStore>('DatabaseDangerZoneBlockStoreClass');
         return new Store(container.resolve<DatabaseInstance>('DatabaseInstance'), userId ?? container.resolve<string>('CurrentUserId'));
       }
-      return new FileDangerZoneBlockStore(container.resolve('FileOperationsService'), directory);
+      const state = standaloneWebStateDir();
+      const securityDir = directory ?? (state && path.join(state, 'security'));
+      return new FileDangerZoneBlockStore(container.resolve('FileOperationsService'), securityDir);
     });
     container.register('DangerZoneBlockStore', () => container.resolve<DangerZoneBlockStoreFactory>('DangerZoneBlockStoreFactory')(
       container.hasRegistration('CurrentUserId') ? container.resolve<string>('CurrentUserId') : undefined
@@ -145,7 +148,7 @@ export class SecurityServiceRegistrar {
       }
       return new FileActivationStateStore(
         container.resolve('FileOperationsService'),
-        undefined,
+        standaloneWebStateDir(),
         session.sessionId
       );
     }, { scope: 'session' });

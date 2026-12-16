@@ -11,7 +11,8 @@
   // ── Config builders ────────────────────────────────────────────────────
 
   const PKG = '@dollhousemcp/mcp-server';
-  const HOOKS_DIR = '~/.dollhouse/hooks';
+  const HOOKS_DIR = document.documentElement.dataset.stateDir === '$DOLLHOUSE_STATE_DIR'
+    ? '$DOLLHOUSE_STATE_DIR/hooks' : '~/.dollhouse/hooks';
   const HOOK_BASE_SCRIPT_PATH = `${HOOKS_DIR}/pretooluse-dollhouse.sh`;
   const HOOK_CONTRACT_DOC_URL = 'https://github.com/DollhouseMCP/mcp-server/blob/main/docs/architecture/permission-hook-platform-contracts.md';
   // Keep hook entrypoints and output expectations in sync with

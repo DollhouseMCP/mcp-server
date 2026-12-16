@@ -46,6 +46,7 @@ import {
 } from '../utils/securityUtils.js';
 import { env } from './env.js';
 import { createStdioSession } from '../context/StdioSession.js';
+import { hasExplicitWebPortfolio } from './standaloneWebPaths.js';
 import { resolveDataDirectory } from '../paths/resolveDataDirectory.js';
 import { FilesystemUserConfigStore } from '../storage/userConfig/FilesystemUserConfigStore.js';
 import { loadLegacyConfig, splitLegacyConfig } from '../storage/migration/configToDatabase.js';
@@ -611,7 +612,9 @@ export class ConfigManager {
       },
       elements: {
         auto_activate: {},
-        default_element_dir: path.join(this.os.homedir(), '.dollhouse', 'portfolio'),
+        default_element_dir: hasExplicitWebPortfolio()
+          ? resolveDataDirectory('portfolio-root')
+          : path.join(this.os.homedir(), '.dollhouse', 'portfolio'),
         enhanced_index: {
           enabled: true,
           limits: {
