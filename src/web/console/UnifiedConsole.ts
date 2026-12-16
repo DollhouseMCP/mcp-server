@@ -27,6 +27,7 @@ import {
   forceClaimLeadership,
   startHeartbeat,
   registerLeaderCleanup,
+  releaseLeadership,
   detectLegacyLeader,
   readLeaderLock,
   deleteLeaderLock,
@@ -686,7 +687,7 @@ async function startAsLeader(
   consolePort: number = DEFAULT_CONSOLE_PORT,
 ): Promise<UnifiedConsoleResult> {
   const clientPlatform = detectSessionClientPlatformId();
-  const { startWebServer, isWebServerListeningOn } = await import('../server.js');
+  const { startWebServer } = await import('../server.js');
   const { pickRandomTokenName } = await import('./SessionNames.js');
 
   // Initialize the console token store (#1780). Creates the token file on
@@ -776,16 +777,7 @@ async function startAsLeader(
     }
   }
 
-  const isListening = () => isWebServerListeningOn(consolePort);
-  if (!webResult.bindResult?.success || !isListening()) {
-    throw new Error('Console leadership requires a newly bound listener on the elected port');
-  }
-  // Refresh the timestamp after potentially slow startup, not at nomination.
-  const leaderInfo = createLeaderInfo(options.sessionId, consolePort);
-  election = { role: 'leader', leaderInfo };
-  if (!await claimLeadership(leaderInfo)) {
-    logger.warn('[UnifiedConsole] Bound listener could not publish the leader lock');
-  }
+  const result = await publishBoundConsole(webResult, options.sessionId, consolePort, Boolean(options.mcpAqlHandler));
 
   // Register the leader only after the HTTP listener is actually serving the port.
   ingestResult.registerLeaderSession(options.sessionId, process.pid, clientPlatform);
@@ -812,8 +804,6 @@ async function startAsLeader(
 
   logger.info('[UnifiedConsole] Ingestion routes mounted');
 
-  // Start heartbeat and register cleanup
-  const stopHeartbeat = startHeartbeat(leaderInfo, isListening);
   registerLeaderCleanup();
 
   logger.info('[UnifiedConsole] Leader started', {
@@ -821,13 +811,33 @@ async function startAsLeader(
     role: 'leader', ingestRoutes: ['/api/ingest/logs', '/api/ingest/metrics', '/api/ingest/session', '/api/sessions'],
   });
 
+  return result;
+}
+
+/** Both standalone and stdio consoles advertise only their own newly bound listener. */
+export async function publishBoundConsole(
+  webResult: WebServerResult, sessionId: string, consolePort: number, permissionRoutesReady: boolean,
+): Promise<UnifiedConsoleResult> {
+  const { isWebServerListeningOn } = await import('../server.js');
+  const isListening = () => isWebServerListeningOn(consolePort);
+  if (!webResult.bindResult?.success || !isListening()) {
+    throw new Error('Console leadership requires a newly bound listener on the elected port');
+  }
+  // Refresh the timestamp after potentially slow startup, not at nomination.
+  const leaderInfo = createLeaderInfo(sessionId, consolePort);
+  if (!await claimLeadership(leaderInfo)) {
+    logger.warn('[UnifiedConsole] Bound listener could not publish the leader lock');
+  }
+
+  const stopHeartbeat = startHeartbeat(leaderInfo, isListening);
   return {
     role: 'leader',
-    election,
+    election: { role: 'leader', leaderInfo },
     port: consolePort,
-    permissionRoutesReady: Boolean(options.mcpAqlHandler),
+    permissionRoutesReady,
     cleanup: async () => {
       stopHeartbeat();
+      await releaseLeadership();
     },
   };
 }

@@ -990,6 +990,24 @@ export class DollhouseContainer {
     }
   }
 
+  /** Reuse the bound-console checks without starting a second listener or a policy session. */
+  public async publishStandaloneListener(
+    result: import('../web/server.js').WebServerResult, sessionId: string, port: number,
+  ): Promise<(() => Promise<void>) | undefined> {
+    if (!result.bindResult?.success || !env.DOLLHOUSE_PERMISSION_SERVER || !env.DOLLHOUSE_WEB_CONSOLE) return;
+    const { canPublishPermissionPort } = await import('../utils/permissionHookReadiness.js');
+    if (!await canPublishPermissionPort()) return;
+
+    const { publishBoundConsole } = await import('../web/console/UnifiedConsole.js');
+    const leader = await publishBoundConsole(result, sessionId, port, true);
+    await this.deferredPermissionServer(leader);
+    return async () => {
+      const { cleanupPortFile } = await import('../auto-dollhouse/portDiscovery.js');
+      await leader.cleanup();
+      await cleanupPortFile();
+    };
+  }
+
   private async deferredPermissionServer(consoleResult: UnifiedConsoleResult | null, timer?: StartupTimer): Promise<void> {
     timer?.startPhase('permission_server', false);
     try {

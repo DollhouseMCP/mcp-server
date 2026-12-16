@@ -405,14 +405,16 @@ export function startHeartbeat(info: ConsoleLeaderInfo, isListening: () => boole
   return () => { stopped = true; clearInterval(interval); };
 }
 
+export async function releaseLeadership(): Promise<void> {
+  if ((await readLeaderLock())?.pid === process.pid) await deleteLeaderLock();
+}
+
 /**
  * Register cleanup handlers to remove the leader lock on process exit.
  * Should only be called by the leader.
  */
 export function registerLeaderCleanup(): void {
-  const cleanup = () => {
-    void readLeaderLock().then(current => current?.pid === process.pid ? deleteLeaderLock() : undefined);
-  };
+  const cleanup = () => { void releaseLeadership(); };
   process.once('exit', cleanup);
   process.once('SIGTERM', cleanup);
   process.once('SIGINT', cleanup);

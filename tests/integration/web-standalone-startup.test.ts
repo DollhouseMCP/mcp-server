@@ -81,6 +81,16 @@ async function checkStarters(list: Listing, portfolio: string, sentinel: boolean
   await Promise.all(expected.map(async file => expect((await stat(join(portfolio, file))).isFile()).toBe(true)));
 }
 
+async function checkListener(state: string, port: number, pid: number | undefined) {
+  const run = join(state, 'run');
+  const deadline = Date.now() + 10000;
+  // The startup banner signals bind. Discovery is published asynchronously afterwards.
+  const portFile = join(run, 'permission-server.port');
+  while (Date.now() < deadline && !await readFile(portFile, 'utf8').catch(() => '')) await delay(25);
+  expect(await readFile(portFile, 'utf8')).toBe(String(port));
+  expect(JSON.parse(await readFile(join(run, 'console-leader.auth.lock'), 'utf8'))).toMatchObject({ pid, port });
+}
+
 async function exerciseConsole(root: string, home: string, scenario: string) {
   const explicit = scenario !== 'fresh';
   const portfolio = explicit ? join(root, 'explicit-portfolio') : join(home, 'DollhouseMCP', 'users', 'local-user', 'portfolio');
@@ -119,6 +129,7 @@ async function exerciseConsole(root: string, home: string, scenario: string) {
       return res.json();
     };
     await checkStarters(await get('elements') as Listing, portfolio, scenario === 'sentinel');
+    await checkListener(state, port, child.pid);
     // The initial Setup tab also reconciles permission hook files on disk.
     await get('setup/detect');
     await get('setup/license');

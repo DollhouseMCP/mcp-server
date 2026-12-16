@@ -1503,22 +1503,32 @@ export async function bootstrapWebContainer(): Promise<{
   return { container, mcpAqlHandler, memorySink, metricsSink, logManager };
 }
 
-/**
- * Listen for quit commands on stdin (standalone --web and HTTP modes).
- * Only active when stdin is a TTY (not piped).
- */
-function listenForQuitCommands(): void {
+/** Release standalone discovery on signals and interactive quit commands. */
+function listenForQuitCommands(container?: DollhouseContainer, release?: () => Promise<void>): void {
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    try {
+      await release?.();
+      await container?.dispose();
+      process.exit(0);
+    } catch (error) {
+      logger.error('[WebUI] Standalone shutdown failed', error);
+      process.exit(1);
+    }
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+  process.once('SIGHUP', shutdown);
   if (!process.stdin.isTTY) return;
   process.stdin.setEncoding('utf-8');
   process.stdin.resume();
-  let quitDebounce: ReturnType<typeof setTimeout> | null = null;
   process.stdin.on('data', (data: string) => {
     const cmd = data.trim().toLowerCase();
     if (cmd === 'q' || cmd === 'quit' || cmd === 'exit') {
-      if (quitDebounce) return;
-      quitDebounce = setTimeout(() => { quitDebounce = null; }, 200);
       console.error('\n  Shutting down DollhouseMCP...\n');
-      process.exit(0);
+      void shutdown();
     }
   });
 }
@@ -1542,7 +1552,8 @@ async function startWebStandaloneMode(): Promise<void> {
   const noBrowser = process.argv.includes('--no-open');
 
   // Pre-flight: kill any stale process squatting on our port (#1850)
-  const targetPort = cliPort || env.DOLLHOUSE_WEB_CONSOLE_PORT;
+  const resolvedPort = cliPort || await resolvePortFromConfig();
+  const targetPort = resolvedPort || env.DOLLHOUSE_WEB_CONSOLE_PORT;
   try {
     const { recoverStalePort } = await import('./web/console/StaleProcessRecovery.js');
     if (await recoverStalePort(targetPort)) {
@@ -1571,7 +1582,6 @@ async function startWebStandaloneMode(): Promise<void> {
     console.error('[DollhouseMCP] Failed to initialize console token store — Auth tab will be non-functional', err);
   }
 
-  const resolvedPort = cliPort || await resolvePortFromConfig();
   const sessionIdentity = resolveSessionIdentity();
   // Phase 9 M4/Q7: same wiring as startHttpConsole — pull AuthMiddleware
   // from the container so /api routes share the unified-auth surface
@@ -1603,6 +1613,10 @@ async function startWebStandaloneMode(): Promise<void> {
     contextTracker,
   });
 
+  const release = mcpAqlHandler
+    ? await container?.publishStandaloneListener(webResult, sessionIdentity.runtimeSessionId, targetPort)
+    : undefined;
+
   if (webResult.logBroadcast && logManager) {
     const { WebSSELogSink } = await import('./web/sinks/WebSSELogSink.js');
     logManager.registerSink(new WebSSELogSink(webResult.logBroadcast));
@@ -1614,7 +1628,7 @@ async function startWebStandaloneMode(): Promise<void> {
     );
   }
 
-  listenForQuitCommands();
+  listenForQuitCommands(container, release);
 }
 
 export async function startHttpConsoleIfAllowed(container: DollhouseContainer): Promise<IngestRoutesResult | undefined> {

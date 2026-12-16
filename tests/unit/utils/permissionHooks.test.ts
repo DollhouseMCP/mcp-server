@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { configureStandaloneWebPaths } from '../../../src/config/standaloneWebPaths.js';
 import { getPermissionAuthorityStatePath } from '../../../src/utils/permissionAuthority.js';
+import { canPublishPermissionPort } from '../../../src/utils/permissionHookReadiness.js';
 import { antigravityHookCommand } from '../../../src/utils/antigravityHooks.js';
 import { getGrokHookCommand, getHookWrapperPath } from '../../../src/utils/permissionHookShared.js';
 
@@ -30,6 +31,7 @@ import {
   getVsCodeUserSettingsPath,
   getWindsurfHookSettingsPath,
   installPermissionHook,
+  repairPermissionHooksOnStartup,
 } from '../../../src/utils/permissionHooks.js';
 
 describe('permissionHooks', () => {
@@ -65,6 +67,22 @@ describe('permissionHooks', () => {
     expect(getPermissionAuthorityStatePath(home)).toBe(join(state, 'run', 'permission-authority.json'));
     expect(getPermissionHookStatus(home)).toMatchObject({ installed: true, settingsPath });
     await expect(stat(join(home, '.dollhouse'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('defers repair for a live older leader in the selected standalone runtime', async () => {
+    const home = join(tempHome, 'home');
+    const state = join(tempHome, 'state');
+    jest.replaceProperty(process, 'argv', [process.execPath, 'index.js', '--web']);
+    jest.replaceProperty(process, 'env', { DOLLHOUSE_STATE_DIR: state });
+    configureStandaloneWebPaths();
+    const run = join(state, 'run');
+    await mkdir(run, { recursive: true });
+    await writeFile(join(run, 'console-leader.auth.lock'), JSON.stringify({
+      pid: process.pid, port: 51001, serverVersion: '2.0.45',
+    }));
+    await writeFile(join(run, 'permission-server.port'), '51001');
+    expect(await canPublishPermissionPort()).toBe(false);
+    expect((await repairPermissionHooksOnStartup(home)).deferredReason).toContain('2.0.45');
   });
 
   it.each([false, true])('a separate client inherits the installed runtime path (custom run dir = %s)', async custom => {

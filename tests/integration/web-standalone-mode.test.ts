@@ -103,7 +103,10 @@ describe('Standalone --web mode (#1850)', () => {
     });
 
     it('uses the CLI port flag when provided', () => {
-      expect(indexSource).toContain('cliPort || env.DOLLHOUSE_WEB_CONSOLE_PORT');
+      const fn = getWebStandaloneFunction(indexSource);
+      expect(fn).toContain('const resolvedPort = cliPort || await resolvePortFromConfig()');
+      expect(fn).toContain('const targetPort = resolvedPort || env.DOLLHOUSE_WEB_CONSOLE_PORT');
+      expect(fn).toContain('port: resolvedPort');
     });
   });
 

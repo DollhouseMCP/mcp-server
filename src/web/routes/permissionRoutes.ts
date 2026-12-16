@@ -21,6 +21,7 @@ import {
   formatPermissionResponse,
   PERMISSION_RATE_LIMIT_OUTAGE,
 } from '../../handlers/mcp-aql/evaluatePermission.js';
+import { canPublishPermissionPort } from '../../utils/permissionHookReadiness.js';
 import { ensureLatestPortFile } from '../portDiscovery.js';
 import {
   getLastPermissionHookStartupRepairSummary,
@@ -363,7 +364,7 @@ async function selfHealLatestPermissionPortFile(port: number | undefined): Promi
   }
 
   try {
-    await ensureLatestPortFile(port);
+    if (await canPublishPermissionPort()) await ensureLatestPortFile(port);
   } catch (err) {
     logger.debug('[WebUI/Gateway] Could not refresh permission-server.port', {
       error: err instanceof Error ? err.message : String(err),

@@ -9,6 +9,7 @@
  * the full Express server and its dependency chain.
  */
 
+import { standaloneWebRunOverride } from '../../config/standaloneWebPaths.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 
 // Use lazy import for logger to avoid pulling in the full env.ts/config chain
@@ -387,6 +388,9 @@ export async function killStaleProcessDetailed(
  * Timeouts: lsof 1s, ps 1s, SIGTERM wait 3s — max ~5s total.
  */
 export async function recoverStalePort(port: number): Promise<boolean> {
+  // An isolated runtime cannot see locks owned by other state trees. Absence
+  // of a local lock is not evidence that the process on this port is stale.
+  if (standaloneWebRunOverride()) return false;
   const stalePid = await findPidOnPort(port);
   if (!stalePid) return false;
 
