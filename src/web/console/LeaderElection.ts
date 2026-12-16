@@ -17,7 +17,7 @@
  * @since v2.1.0 — Issue #1700
  */
 
-import { homedir } from 'node:os';
+import { consoleRunDirectory } from '../../config/standaloneWebPaths.js';
 import { join } from 'node:path';
 import { mkdir, readFile, writeFile, rename, unlink } from 'node:fs/promises';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
@@ -27,7 +27,7 @@ import { logger } from '../../utils/logger.js';
 import { compareVersions } from '../../utils/version.js';
 
 /** Directory for runtime state files */
-const RUN_DIR = join(homedir(), '.dollhouse', 'run');
+const RUN_DIR = consoleRunDirectory();
 
 /**
  * Built-in default filename for the authenticated console's leader lock.

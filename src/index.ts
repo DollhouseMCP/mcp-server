@@ -3,6 +3,8 @@
 // Load environment variables from .env files BEFORE anything else
 // This ensures .env.local and .env are loaded for all modules
 import { env } from './config/env.js';
+import { resolveDataDirectory } from './paths/resolveDataDirectory.js';
+import { hasExplicitWebPortfolio, standaloneWebStateDir } from './config/standaloneWebPaths.js';
 import { getProcessRunMode } from './config/transport.js';
 import { admitHttpRuntime, legacyConsoleRefusal, LegacyConsoleUnavailableError } from './web/legacyConsoleAvailability.js';
 
@@ -948,7 +950,9 @@ async function startServerWithRetry(retriesLeft = STARTUP_DELAYS.length): Promis
 async function resolvePortFromConfig(): Promise<number | undefined> {
   try {
     const { readFile } = await import('node:fs/promises');
-    const configPath = path.join(os.homedir(), '.dollhouse', 'config.yml');
+    const configPath = path.join(resolveDataDirectory('config', {
+      legacyRoot: path.join(process.env.DOLLHOUSE_HOME_DIR || os.homedir(), '.dollhouse'),
+    }), 'config.yml');
     const raw = await readFile(configPath, 'utf8');
     if (raw.length > 64 * 1024) {
       logger.debug('[PortConfig] Config file exceeds 64KB — skipping');
@@ -1445,6 +1449,7 @@ export async function bootstrapWebContainer(): Promise<{
   logManager?: LogManager;
 }> {
   let container: DollhouseContainer | undefined;
+  let portfolioPrepared = false;
   let mcpAqlHandler;
   let memorySink: MemoryLogSink | undefined;
   let metricsSink: MemoryMetricsSink | undefined;
@@ -1452,7 +1457,8 @@ export async function bootstrapWebContainer(): Promise<{
 
   try {
     container = createProcessContainer();
-    await container.preparePortfolio();
+    await container.preparePortfolio({ initializeLocalPortfolio: true });
+    portfolioPrepared = true;
     const bundle = await container.bootstrapHandlers();
     await container.completeSinkSetup();
 
@@ -1470,6 +1476,8 @@ export async function bootstrapWebContainer(): Promise<{
       const { DangerZoneBlockMigrationError } = await import('./storage/migration/DangerZoneBlockMigrationError.js');
       if (err instanceof DangerZoneBlockMigrationError) throw err;
     }
+    // A rejected explicit root must not fall through to direct filesystem routes.
+    if (!portfolioPrepared && (hasExplicitWebPortfolio() || standaloneWebStateDir())) throw err;
     console.error("[DollhouseMCP] Container bootstrap failed — web routes will use direct filesystem access.");
     console.error("[DollhouseMCP] Reason:", (err as Error).message || err);
   }
@@ -1515,7 +1523,6 @@ function listenForQuitCommands(): void {
  * Runs the portfolio web UI without an MCP transport connection.
  */
 async function startWebStandaloneMode(): Promise<void> {
-  const portfolioDir = path.join(os.homedir(), '.dollhouse', 'portfolio');
   const portArg = process.argv.find(a => a.startsWith('--port='));
   const cliPort = portArg ? Number.parseInt(portArg.split('=')[1], 10) : undefined;
   const noBrowser = process.argv.includes('--no-open');
@@ -1532,6 +1539,11 @@ async function startWebStandaloneMode(): Promise<void> {
   }
 
   const { container, mcpAqlHandler, memorySink, metricsSink, logManager } = await bootstrapWebContainer();
+  const portfolioDir = container?.hasRegistration('PathService') && env.DOLLHOUSE_STORAGE_BACKEND === 'file'
+    ? container.getLocalPortfolioDir()
+    : resolveDataDirectory('portfolio-root', {
+      legacyRoot: path.join(process.env.DOLLHOUSE_HOME_DIR || os.homedir(), '.dollhouse'),
+    });
 
   const { createIngestRoutes } = await import('./web/console/IngestRoutes.js');
   const ingestResult = createIngestRoutes({

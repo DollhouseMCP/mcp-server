@@ -111,6 +111,10 @@ export class MemoryStorageLayer extends FileStorageLayerBase<MemoryDirScanState>
 
   // ---- IStorageLayer implementation ----
 
+  async flushIndex(): Promise<void> {
+    await this.getState().persistence.flush();
+  }
+
   async listSummaries(options?: { includePublic?: boolean; preserveDuplicates?: boolean; freshMetadata?: boolean }): Promise<ElementIndexEntry[]> {
     if (options?.freshMetadata) return this.readFreshSummariesAtDirectory(this.memoriesDir, options.preserveDuplicates === true);
     // File-mode memories are single-user per installation; includePublic is a
