@@ -11,7 +11,10 @@ import express, { Router, type Response, type Request } from 'express';
 import { homedir } from 'node:os';
 import { PermissionHookCredentials, type HookCredentialVerifier, type VerifiedHookCredential } from '../../utils/permissionHookCredentials.js';
 import { LocalHookSessionDirectory } from '../../utils/localPermissionHookSessions.js';
-import { evaluateHookSessions, selectHookSessions, HookInstallationLimiter, type HookSessionDirectory } from '../../utils/permissionHookSessions.js';
+import {
+  evaluateHookSessions, selectHookSessions, HookInstallationLimiter,
+  type HookEvaluationInput, type HookPolicyResult, type HookSessionDirectory,
+} from '../../utils/permissionHookSessions.js';
 import { logger } from '../../utils/logger.js';
 import type { MCPAQLHandler } from '../../handlers/mcp-aql/MCPAQLHandler.js';
 import {
@@ -434,6 +437,34 @@ async function authenticateHookRequest(req: Request, verify: HookCredentialVerif
   } catch { return null; }
 }
 
+/** A cold connection contributes no authority. Recheck the union before returning a decision. */
+async function evaluateInstalledHook(
+  directory: HookSessionDirectory,
+  credential: VerifiedHookCredential,
+  context: PermissionDecisionContext,
+  input: HookEvaluationInput,
+): Promise<HookPolicyResult> {
+  const { hostPlatform, pinnedSessionId } = credential;
+  const candidates = await directory.list(hostPlatform, pinnedSessionId);
+  const selected = selectHookSessions(credential, candidates);
+  if (!selected) {
+    const cold = !pinnedSessionId && await directory.isInitializing?.(hostPlatform);
+    return { status: 'outage', code: cold ? 'session_initializing' : 'session_unavailable' };
+  }
+  context.session_id = selected.length === 1 ? selected[0].id : undefined;
+  const outcome = await evaluateHookSessions(selected, input);
+  // Membership uncertainty cannot weaken a verified denial. An explicit pin
+  // depends only on the verified connection checked by evaluateHookSessions.
+  if (pinnedSessionId || ('decision' in outcome && outcome.decision === 'deny')) return outcome;
+  if ('decision' in outcome && await directory.isInitializing?.(hostPlatform)) {
+    return { status: 'outage', code: 'session_initializing' };
+  }
+  if (directory.isCurrent && !await directory.isCurrent(hostPlatform, candidates)) {
+    return { status: 'outage', code: 'session_unavailable' };
+  }
+  return outcome;
+}
+
 export function registerPermissionRoutes(
   router: Router,
   handler: MCPAQLHandler,
@@ -498,27 +529,9 @@ export function registerPermissionRoutes(
 
     const startMs = Date.now();
     try {
-      const candidates = await hookSessions.list(credential.hostPlatform, credential.pinnedSessionId);
-      const selected = selectHookSessions(credential, candidates);
-      const initializing = async () => !credential.pinnedSessionId && await hookSessions.isInitializing?.(platform);
-      if (!selected) {
-        const code = await initializing() ? 'session_initializing' : 'session_unavailable';
-        respondWithPermissionOutage(res, decisionTracker, platform, code, context, tool_name);
-        return;
-      }
-      context.session_id = selected.length === 1 ? selected[0].id : undefined;
-      const outcome = await evaluateHookSessions(selected, { tool_name, input: input || {},
-        ...(context.cwd ? { cwd: context.cwd } : {}) });
-      // Membership uncertainty cannot weaken a known still-active denial.
-      if ('decision' in outcome && outcome.decision !== 'deny' && await initializing()) {
-        respondWithPermissionOutage(res, decisionTracker, platform, 'session_initializing', context, tool_name);
-        return;
-      }
-      if ((!('decision' in outcome) || outcome.decision !== 'deny') && !credential.pinnedSessionId && hookSessions.isCurrent &&
-          !await hookSessions.isCurrent(credential.hostPlatform, candidates)) {
-        respondWithPermissionOutage(res, decisionTracker, platform, 'session_unavailable', context, tool_name);
-        return;
-      }
+      const outcome = await evaluateInstalledHook(hookSessions, credential, context, {
+        tool_name, input: input || {}, ...(context.cwd ? { cwd: context.cwd } : {}),
+      });
       const elapsedMs = Date.now() - startMs;
       if ('status' in outcome) {
         const code = Object.hasOwn(PERMISSION_OUTAGES, outcome.code) ? outcome.code as PermissionOutageCode : 'evaluation_failed';

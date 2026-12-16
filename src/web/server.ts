@@ -571,22 +571,23 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   // Bind to localhost only — handle port conflicts gracefully.
   // Extracted to a helper to keep startWebServer's cognitive complexity manageable.
   result.bindResult = await bindAndListen(app, port, options);
-  if (result.bindResult.success && process.env.NODE_ENV !== 'test') {
-    repairPermissionHooksOnStartup()
-      .then((summary) => {
-        if (summary.needsRepairCount > 0) {
-          logger.warn(
-            `[Setup] Permission hook startup repair completed with ${summary.needsRepairCount} issue(s) ` +
-            `across ${summary.hostResults.length} host(s)`,
-          );
-        }
-      })
-      .catch(err =>
-        logger.warn(`[Setup] Permission hook startup repair threw unexpectedly: ${err instanceof Error ? err.message : String(err)}`)
-      );
-  }
-
+  if (result.bindResult.success) void repairHooksAfterBind();
   return result;
+}
+
+async function repairHooksAfterBind(): Promise<void> {
+  if (process.env.NODE_ENV === 'test') return;
+  try {
+    const summary = await repairPermissionHooksOnStartup();
+    if (summary.needsRepairCount > 0) {
+      logger.warn(
+        `[Setup] Permission hook startup repair completed with ${summary.needsRepairCount} issue(s) ` +
+        `across ${summary.hostResults.length} host(s)`,
+      );
+    }
+  } catch (error) {
+    logger.warn(`[Setup] Permission hook startup repair threw unexpectedly: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /**

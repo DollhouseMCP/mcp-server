@@ -18,7 +18,8 @@ jest.unstable_mockModule('../../src/web/routes/setupRoutes.js', () => ({ ...setu
   repairNvmLauncherOnStartup: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
 }));
 jest.unstable_mockModule('../../src/web/console/StaleProcessRecovery.js', () => ({
-  recoverStalePort: recoverPort, findPidOnPort: jest.fn(async () => null), killStaleProcess: jest.fn(), killStaleProcessDetailed: jest.fn(),
+  recoverStalePort: recoverPort, findPidOnPort: jest.fn<() => Promise<number | null>>().mockResolvedValue(null),
+  killStaleProcess: jest.fn(), killStaleProcessDetailed: jest.fn(),
 }));
 export const permissionEvaluation = jest.fn<() => Promise<{ decision: 'allow' }>>().mockResolvedValue({ decision: 'allow' });
 jest.unstable_mockModule('../../src/web/routes/permissionRoutes.js', () => ({ ...permissionRoutes,

@@ -369,8 +369,8 @@ export async function isLeaderWebConsoleReachable(leaderInfo: ConsoleLeaderInfo)
 }
 
 // A failed probe permits a bind attempt, never a lock write or deletion.
-export async function forceClaimLeadership(sessionId: string, port: number): Promise<ElectionResult> {
-  return { role: 'leader', leaderInfo: createLeaderInfo(sessionId, port) };
+export function forceClaimLeadership(sessionId: string, port: number): Promise<ElectionResult> {
+  return Promise.resolve({ role: 'leader', leaderInfo: createLeaderInfo(sessionId, port) });
 }
 
 /**
