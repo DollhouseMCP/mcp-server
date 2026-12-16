@@ -19,6 +19,11 @@ export function consoleRunDirectory(home = homedir()): string {
   return resolveDataDirectory('run', { legacyRoot: standaloneWebStateDir() ?? legacyRoot });
 }
 
+export function standaloneWebRunOverride(): string | undefined {
+  if (!process.argv.includes('--web')) return undefined;
+  return process.env.DOLLHOUSE_RUN_DIR?.trim() || standaloneWebStateDir() ? consoleRunDirectory() : undefined;
+}
+
 /** Set defaults before env validation and before any service captures a path. */
 export function configureStandaloneWebPaths(): void {
   const state = standaloneWebStateDir();

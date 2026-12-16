@@ -3,7 +3,8 @@ import { access, chmod, copyFile, mkdir, readFile, readdir, writeFile } from 'no
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
-import { standaloneWebStateDir } from '../config/standaloneWebPaths.js';
+import { hookScriptCommand } from './hookScriptCommand.js';
+import { standaloneWebRunOverride, standaloneWebStateDir } from '../config/standaloneWebPaths.js';
 import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
 import { HOOK_PLATFORMS, ensureHookProfile, readHookProfile, resolveHookPlatformAlias } from '../../scripts/permission-hook-profile.mjs';
 import {
@@ -163,7 +164,7 @@ export function getPermissionHookScriptPath(homeDir = homedir()): string {
 }
 
 export function getPermissionHookRunDir(homeDir = homedir()): string {
-  return process.env.DOLLHOUSE_RUN_DIR || join(homeDir, '.dollhouse', 'run');
+  return standaloneWebRunOverride() || process.env.DOLLHOUSE_RUN_DIR || join(homeDir, '.dollhouse', 'run');
 }
 
 export function getPermissionHookDiagnosticsPath(homeDir = homedir()): string {
@@ -259,16 +260,12 @@ export function getPrimaryHookScriptPath(host: string, homeDir = homedir()): str
 export async function getInstalledHookCommand(host: string, homeDir: string, scriptPath: string): Promise<string> {
   const id = Object.keys(HOOK_PLATFORMS).find(key => HOOK_PLATFORMS[key] === normalizeHookHost(host));
   const profile = id ? await readHookProfile(getPermissionHookRunDir(homeDir), id) : null;
-  return profile?.mode === 'remote' ? quotedHookCommand(scriptPath) : `bash ${scriptPath}`;
-}
-
-function quotedHookCommand(scriptPath: string): string {
-  return "bash '" + scriptPath.replaceAll("'", String.raw`'\''`) + "'";
+  return hookScriptCommand(scriptPath, profile?.mode === 'remote' ? 'quoted-bash' : 'bash');
 }
 
 export function getGrokHookCommand(homeDir: string): string {
   return 'DOLLHOUSE_HOOK_PLATFORM=cursor DOLLHOUSE_HOOK_RESPONSE_FORMAT=claude ' +
-    quotedHookCommand(getPermissionHookScriptPath(homeDir));
+    hookScriptCommand(getPermissionHookScriptPath(homeDir), 'quoted-bash');
 }
 
 export async function readLastPermissionHookDiagnostic(

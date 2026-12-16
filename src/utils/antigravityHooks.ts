@@ -1,3 +1,5 @@
+import { hookScriptCommand } from './hookScriptCommand.js';
+
 /** Antigravity uses a named top-level entry, not Claude's `hooks` root. */
 const ENTRY = 'dollhouse-gatekeeper';
 
@@ -7,8 +9,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** The command is shell-quoted because an installed home may contain spaces. */
 export function antigravityHookCommand(scriptPath: string): string {
-  const escapedPath = scriptPath.replaceAll("'", String.raw`'\''`);
-  return `'${escapedPath}'`;
+  return hookScriptCommand(scriptPath, 'direct');
 }
 
 export function hasAntigravityHook(parsed: unknown, command: string): boolean {
