@@ -39,4 +39,7 @@ async function validate() {
   }
 }
 
-validate();
+await validate().catch(() => {
+  console.error('Test environment validation failed');
+  process.exitCode = 1;
+});

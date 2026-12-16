@@ -180,9 +180,11 @@ export async function showAuthStatus() {
 
 // If run directly, show auth status
 if (import.meta.url === `file://${process.argv[1]}`) {
-  showAuthStatus().then(success => {
-    process.exit(success ? 0 : 1);
+  const success = await showAuthStatus().catch(() => {
+    console.error(GITHUB_AUTH_UNAVAILABLE_ERROR);
+    return false;
   });
+  process.exit(success ? 0 : 1);
 }
 
 export default {
