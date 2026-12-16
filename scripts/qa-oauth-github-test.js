@@ -334,8 +334,7 @@ class OAuthGitHubTest {
     // Step 1: Complete OAuth flow if needed
     const authSuccess = await this.completeOAuthFlow();
     if (!authSuccess) {
-      console.log(chalk.red('\n❌ OAuth authentication failed. Cannot proceed with tests.'));
-      return;
+      throw new Error('OAuth authentication failed. Cannot proceed with tests.');
     }
     
     // Step 2: Test direct GitHub API access
@@ -366,21 +365,22 @@ class OAuthGitHubTest {
   }
 }
 
+async function main() {
+  const test = new OAuthGitHubTest();
+  try {
+    await test.connectToMCP();
+    await test.runTests();
+  } finally {
+    await test.cleanup();
+  }
+}
+
 // Run the test
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const test = new OAuthGitHubTest();
-  (async () => {
-    try {
-      await test.connectToMCP();
-      await test.runTests();
-      process.exit(0);
-    } catch (error) {
-      console.error(chalk.red('Fatal error:'), error);
-      process.exit(1);
-    } finally {
-      await test.cleanup();
-    }
-  })();
+  await main().catch(() => {
+    console.error(chalk.red('OAuth GitHub test failed'));
+    process.exitCode = 1;
+  });
 }
 
 export default OAuthGitHubTest;

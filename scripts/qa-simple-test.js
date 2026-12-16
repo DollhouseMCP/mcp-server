@@ -257,7 +257,11 @@ class SimpleMCPTest {
 // Run if called directly
 if (import.meta.url === `file://${process.argv[1]}`) {
   const tester = new SimpleMCPTest();
-  tester.runTests().then(() => process.exit(0));
+  const results = await tester.runTests().catch(() => {
+    console.error('Simple tests failed');
+    return null;
+  });
+  process.exit(results?.length && results.every(result => result.success) ? 0 : 1);
 }
 
 export { SimpleMCPTest };

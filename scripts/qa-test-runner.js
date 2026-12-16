@@ -651,9 +651,11 @@ class MCPTestRunner {
 // Run if called directly
 if (import.meta.url === `file://${process.argv[1]}`) {
   const runner = new MCPTestRunner();
-  runner.runFullTestSuite().then(report => {
-    process.exit(report ? 0 : 1);
+  const report = await runner.runFullTestSuite().catch(() => {
+    console.error('QA test suite failed');
+    return null;
   });
+  process.exit(report ? 0 : 1);
 }
 
 export { MCPTestRunner };

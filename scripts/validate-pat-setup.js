@@ -386,7 +386,10 @@ async function main() {
 
 // If run directly, execute main function
 if (import.meta.url === `file://${process.argv[1]}`) {
-  main();
+  await main().catch(() => {
+    console.error('PAT validation failed');
+    process.exitCode = 2;
+  });
 }
 
 export default {

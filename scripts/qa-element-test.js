@@ -538,9 +538,11 @@ Based on testing, the DollhouseMCP element system shows:
 // Run if called directly
 if (import.meta.url === `file://${process.argv[1]}`) {
   const runner = new ElementTestRunner();
-  runner.runFullTestSuite().then(result => {
-    process.exit(result ? 0 : 1);
+  const result = await runner.runFullTestSuite().catch(() => {
+    console.error('Element test suite failed');
+    return null;
   });
+  process.exit(result ? 0 : 1);
 }
 
 export { ElementTestRunner };

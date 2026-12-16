@@ -62,7 +62,7 @@ class CollectionSubmissionTestRunner {
 
   async disconnect() {
     if (this.client) {
-      await this.client.disconnect();
+      await this.client.close();
       console.log('🔌 Disconnected from MCP server');
     }
   }
@@ -597,7 +597,7 @@ This is test content for ${element.type} submission.`;
 
   async performCleanup() {
     console.log('\n🧹 Performing cleanup...');
-    await this.testCleanup.cleanup();
+    await this.testCleanup.cleanupAll();
     console.log('  ✅ Cleanup completed');
   }
 
@@ -685,17 +685,9 @@ This is test content for ${element.type} submission.`;
       }
       console.log('='.repeat(60));
       
-      // Exit with appropriate code
-      process.exit(allPassed ? 0 : 1);
-      
-    } catch (error) {
-      console.error('❌ Test suite failed:', error.message);
-      console.error(error.stack);
-      process.exit(1);
+      return allPassed;
     } finally {
-      // Always cleanup
-      await this.performCleanup();
-      await this.disconnect();
+      await this.performCleanup().finally(() => this.disconnect());
     }
   }
 }
@@ -703,5 +695,9 @@ This is test content for ${element.type} submission.`;
 // Run if called directly
 if (import.meta.url === `file://${process.argv[1]}`) {
   const runner = new CollectionSubmissionTestRunner();
-  runner.run();
+  const passed = await runner.run().catch((error) => {
+    console.error('Collection submission test failed:', error);
+    return false;
+  });
+  process.exit(passed ? 0 : 1);
 }

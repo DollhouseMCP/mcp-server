@@ -585,7 +585,10 @@ async function main() {
 
 // Only run if called directly (ES module check)
 if (import.meta.url === `file://${process.argv[1]}`) {
-    main();
+    await main().catch((error) => {
+        console.error('Dashboard generation failed:', error);
+        process.exitCode = 1;
+    });
 }
 
 export default DashboardGenerator;

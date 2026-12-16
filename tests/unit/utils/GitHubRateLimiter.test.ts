@@ -49,6 +49,7 @@ jest.unstable_mockModule('../../../src/utils/logger.js', () => ({
 
 // Import after mocks are set up
 const { GitHubRateLimiter } = await import('../../../src/utils/GitHubRateLimiter.js');
+const { RateLimiter } = await import('../../../src/utils/RateLimiter.js');
 
 // Helper function to create unique random bytes for request IDs
 const createRandomBytesForId = (callCount: number) => {
@@ -168,6 +169,42 @@ describe('GitHubRateLimiter', () => {
   });
 
   describe('Error recovery', () => {
+    it('rejects all waiting requests on dispatch failure and processes the next batch', async () => {
+      const failure = new Error('Auth refresh failed');
+      mockGetGitHubTokenAsync.mockResolvedValueOnce('test-token').mockRejectedValueOnce(failure);
+      const apiCall = jest.fn<() => Promise<string>>().mockResolvedValue('ok');
+
+      const results = await Promise.allSettled([
+        rateLimiter.queueRequest('first', apiCall),
+        rateLimiter.queueRequest('second', apiCall, 'high')
+      ]);
+
+      expect(results).toEqual([
+        { status: 'rejected', reason: failure },
+        { status: 'rejected', reason: failure }
+      ]);
+      expect(apiCall).not.toHaveBeenCalled();
+      expect(rateLimiter.getStatus().queueLength).toBe(0);
+      await expect(rateLimiter.queueRequest('retry', apiCall)).resolves.toBe('ok');
+      expect(apiCall).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the next request rejectable if consuming a token throws', async () => {
+      const failure = new Error('Token consumption failed');
+      const consume = jest.spyOn(RateLimiter.prototype, 'consumeToken').mockImplementationOnce(() => {
+        throw failure;
+      });
+      const apiCall = jest.fn<() => Promise<string>>().mockResolvedValue('ok');
+
+      try {
+        await expect(rateLimiter.queueRequest('waiting', apiCall)).rejects.toBe(failure);
+        expect(apiCall).not.toHaveBeenCalled();
+        expect(rateLimiter.getStatus().queueLength).toBe(0);
+      } finally {
+        consume.mockRestore();
+      }
+    });
+
     it('should continue with defaults if initialization fails', async () => {
       // Mock randomBytes to prevent periodic auth updates
       mockRandomBytes.mockImplementation((size: number) => {
