@@ -89,7 +89,7 @@ jobs:
           echo "======================================"
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
 
@@ -113,7 +113,7 @@ jobs:
           node --test tests/scripts/prepare-global-npm.test.mjs tests/scripts/stage-global-npm-vendor-patches.test.mjs tests/scripts/runtime-dockerfile-contract.test.mjs tests/scripts/runtime-inventory.test.cjs tests/scripts/stage-zlib-runtime.test.mjs
 
       - name: 🔧 Set up QEMU (AMD64 only - ARM64 uses native runner)
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           platforms: linux/amd64
         if: matrix.platform == 'linux/amd64'
@@ -132,7 +132,7 @@ jobs:
           docker buildx ls || echo "No buildx instances"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           platforms: ${{ matrix.platform }}
 
@@ -156,7 +156,7 @@ jobs:
           echo "======================================"
 
       - name: Cache Docker layers
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: /tmp/.buildx-cache
           key: docker-buildx-${{ runner.os }}-${{ matrix.platform }}-${{ github.sha }}
@@ -315,14 +315,14 @@ jobs:
 
       - name: Preserve owned Docker drain proof
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: memory-upgrade-engine-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/memory-upgrade-engine-proof.json
           if-no-files-found: ignore
 
       - name: Scan Docker image for vulnerabilities
-        uses: anchore/scan-action@v3
+        uses: anchore/scan-action@3343887d815d7b07465f6fdcd395bd66508d486a # v3.6.4
         with:
           image: dollhousemcp:latest-linux-amd64
           fail-build: false  # Don't fail build on vulnerabilities, just report
@@ -961,7 +961,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
 
