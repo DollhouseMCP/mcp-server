@@ -35,7 +35,9 @@ async function runAudit() {
   }
 }
 
-runAudit().catch((error) => {
+try {
+  await runAudit();
+} catch (error) {
   console.error('Audit failed:', error);
   process.exitCode = 1;
-});
+}
