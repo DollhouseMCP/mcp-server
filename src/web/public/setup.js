@@ -1873,6 +1873,8 @@ codex_hooks = true`;
     tierButtons.forEach(btn => {
       if (btn.dataset.tier === 'agpl') {
         btn.addEventListener('click', async () => {
+          await licenseReady;
+          if (!btn.classList.contains('is-selected')) return;
           if (activeLicense?.status === 'active' && activeLicense?.tier !== 'agpl') {
             const tierLabel = activeLicense.tier === 'free-commercial' ? 'Commercial' : 'Enterprise';
             const confirmed = confirm(
@@ -1960,12 +1962,19 @@ codex_hooks = true`;
       showLicenseDetails(license);
     }
 
+    // A new selection owns the form, but downgrade confirmation still needs
+    // the active license. Never replace a newer successful verification.
+    function rememberActiveLicense(license) {
+      if (license.status === 'active') activeLicense ??= license;
+    }
+
     // Load saved license on page load
     async function loadSavedLicense() {
       try {
         const res = await fetch('/api/setup/license');
         if (!res.ok) return;
         const license = await res.json();
+        rememberActiveLicense(license);
         if (licenseEdited || !license.tier || !details[license.tier]) return;
         selectTier(license.tier);
         if (license.tier === 'free-commercial') prefillFreeCommercialForm(license);
@@ -1977,10 +1986,7 @@ codex_hooks = true`;
           return;
         }
 
-        if (license.status === 'active') {
-          activeLicense = license;
-          showSavedBanner(license);
-        }
+        if (license.status === 'active') showSavedBanner(license);
       } catch (err) {
         // Default AGPL is fine — log for debugging only
         if (typeof console !== 'undefined') console.debug('License load skipped:', err);
@@ -2018,8 +2024,9 @@ codex_hooks = true`;
           body: JSON.stringify({ code }),
         });
         const json = await res.json();
-        if (licenseEdited) return;
         if (res.ok) {
+          rememberActiveLicense(json.license);
+          if (licenseEdited) return;
           selectTier(json.license.tier);
           handleVerifySuccess(json.license);
           return;
@@ -2035,7 +2042,7 @@ codex_hooks = true`;
       }
     }
 
-    initializeLicense().catch(err => console.warn('[Setup] License initialization failed:', err));
+    const licenseReady = initializeLicense().catch(err => console.warn('[Setup] License initialization failed:', err));
   }
 
   // ── Init ──────────────────────────────────────────────────────────────

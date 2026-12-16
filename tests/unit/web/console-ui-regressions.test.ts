@@ -185,6 +185,32 @@ describe('Console background requests', () => {
     }
   });
 
+  it.each(['saved license', 'verification link'])('confirms downgrades after an early tier change during %s loading', async source => {
+    const { window: win, cleanup } = createDom(consoleHtml);
+    try {
+      const verifying = source === 'verification link';
+      if (verifying) win.history.replaceState(null, '', '#verify=123456');
+      const license = { tier: 'free-commercial', status: 'active' };
+      win.DollhouseAuth.apiFetch.mockResolvedValue({ ok: false });
+      win.fetch = jest.fn<typeof fetch>().mockResolvedValue(Response.json(verifying ? { license } : license));
+      win.confirm = jest.fn(() => false);
+      loadScript(win, setupSource);
+      const tier = win.document.querySelector<HTMLButtonElement>('[data-tier="paid-commercial"]')!;
+      tier.click();
+      if (!verifying) {
+        await wait(0);
+        expect(tier.getAttribute('aria-pressed')).toBe('true');
+      }
+      win.document.querySelector<HTMLButtonElement>('[data-tier="agpl"]')!.click();
+      await wait(0);
+      expect(win.confirm).toHaveBeenCalledTimes(1);
+      expect(win.fetch).toHaveBeenCalledTimes(1);
+      expect(win.document.querySelector('.license-tier.is-selected')?.getAttribute('data-tier')).toBe(license.tier);
+    } finally {
+      cleanup();
+    }
+  });
+
   it('rechecks detected settings when the pinned version arrives last', async () => {
     const { window: win, cleanup } = createDom(consoleHtml);
     try {
