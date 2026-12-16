@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-16
+
+### Hooks and failover
+
+- Defer hook upgrades while mixed versions are running, fail closed on malformed `jq`/`sh` framing, and recognize Antigravity host aliases. Publish the lock and port only after the listener binds. A session still loading policy returns `session_initializing` without authorizing the request. (#3502, #3501)
+
+### Standalone web console
+
+- Seed fresh `--web` portfolios without overwriting user content. Honor `DOLLHOUSE_STATE_DIR` and `DOLLHOUSE_PORTFOLIO_DIR` so explicit paths keep Dollhouse data out of the default home directories. Quote hook commands for POSIX shells and serve vendored scripts locally with subresource integrity checks, Content Security Policy and `X-Frame-Options` headers. (#3503, #3500)
+
+### Documentation
+
+- Separate the local and hosted v2.1 quick starts and refresh the README with screenshots of the v2.1 web console. (#3504, #3505, #3499)
+
+### Security and reliability
+
+- Pin all Docker workflow actions to full 40-character commit SHAs and run Jest directly on Windows to avoid shell quoting errors. (#3506)
+- Handle all 38 unhandled promises flagged by SonarCloud rule `S9383` in `MemorySearchIndex`, `GitHubRateLimiter`, `LeaderForwardingSink`, `StaleProcessRecovery`, the web console UI, and CLI and QA scripts. (#3507, #3508)
+- The SonarCloud Quality Gate passed on `main` after #3508. Security, Reliability, Security Review and Maintainability each earned an A, with zero bugs, vulnerabilities or security hotspots.
+
 ## [2.1.0] - 2026-12-12
 
 ### Upgrading from 2.0
