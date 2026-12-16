@@ -110,6 +110,9 @@ async function exerciseConsole(root: string, home: string, scenario: string) {
       return res.json();
     };
     await checkStarters(await get('elements') as Listing, portfolio, scenario === 'sentinel');
+    // The initial Setup tab also reconciles permission hook files on disk.
+    await get('setup/detect');
+    await get('setup/license');
     expect(await get('pages')).toMatchObject({ directory: join(explicit ? state : resolve(portfolio, '..'), 'pages') });
     const health = await get('health') as { permissionHooks: { diagnosticsPath: string } };
     expect(health.permissionHooks.diagnosticsPath.startsWith(join(state, 'run') + sep)).toBe(true);

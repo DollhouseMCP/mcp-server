@@ -664,12 +664,15 @@ export function createSetupRoutes(opts?: {
   verifyLicenseHandler: (req: Request, res: Response) => Promise<void>;
   resendVerificationHandler: (req: Request, res: Response) => Promise<void>;
 } {
+  // Setup detection runs on the initial page load and may repair hook assets.
+  // Use the same isolated home as the startup repair and permission routes.
+  const homeDir = standaloneWebStateDir();
   const installer = opts?._runInstallMcp ?? runInstallMcp;
-  const permissionHookInstaller = opts?._installPermissionHook ?? installPermissionHook;
-  const nvmLauncherApplier = opts?._applyNvmLauncher ?? applyNvmLauncherIfNeeded;
+  const permissionHookInstaller = opts?._installPermissionHook ?? ((client: string) => installPermissionHook(client, { homeDir }));
+  const nvmLauncherApplier = opts?._applyNvmLauncher ?? ((client: string) => applyNvmLauncherIfNeeded(client, homeDir));
   const autoRepairPermissionHooksOnDetect = opts?._autoRepairPermissionHooksOnDetect ?? process.env.NODE_ENV !== 'test';
   const hookStatusReconciler = opts?._reconcilePermissionHookStatus ?? (async (client: string) =>
-    reconcilePermissionHookStatus(client, { autoRepair: autoRepairPermissionHooksOnDetect }));
+    reconcilePermissionHookStatus(client, { homeDir, autoRepair: autoRepairPermissionHooksOnDetect }));
   const skipRateLimit = opts?._skipRateLimit ?? false;
   // ── Detect existing installations ───────────────────────────────────
   const detectHandler = async (_req: Request, res: Response): Promise<void> => {
