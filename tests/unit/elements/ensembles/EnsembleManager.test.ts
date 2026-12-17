@@ -402,6 +402,41 @@ This is ensemble documentation.
       expect(ensemble.metadata.elements[0].condition).toBe('test == true');
     });
 
+    it('preserves comparisons, quotes and false literals through metadata import', async () => {
+      const conditions = ["priority < 80 && role === 'support'", false];
+      const data = JSON.stringify({
+        name: 'Condition Import',
+        activationStrategy: 'conditional',
+        elements: conditions.map((condition, i) => ({
+          element_name: `member-${i}`, element_type: 'skill', activation: 'conditional', condition
+        }))
+      });
+      const imported = await ensembleManager.importElement(data, 'json');
+      expect(imported.getElements().map(member => member.condition)).toEqual([conditions[0], 'false']);
+      const result = await imported.runActivation(async () => {});
+      expect(result.activatedElements).toEqual(['member-0']);
+    });
+
+    it.each(['fn()', 'array[0]', 'true ||', ''])('rejects invalid imported condition %j', async condition => {
+      const data = JSON.stringify({
+        name: 'Invalid Condition',
+        elements: [{ element_name: 'member', element_type: 'skill', activation: 'conditional', condition }]
+      });
+      await expect(ensembleManager.importElement(data, 'json')).rejects.toThrow(/invalid condition/i);
+    });
+
+    it('honors the same length limit during import and activation', async () => {
+      const data = (maxConditionLength: number) => JSON.stringify({
+        name: 'Condition length', resourceLimits: { maxConditionLength }, activationStrategy: 'conditional',
+        elements: [{ element_name: 'member', element_type: 'skill', activation: 'conditional',
+          condition: 'true'.padEnd(210) }]
+      });
+      await expect(ensembleManager.importElement(data(200), 'json')).rejects.toThrow(/invalid condition/i);
+      const ensemble = await ensembleManager.importElement(data(210), 'json');
+      const result = await ensemble.runActivation(async () => {});
+      expect(result.activatedElements).toEqual(['member']);
+    });
+
     it('should export ensemble to YAML', async () => {
       const ensemble = await ensembleManager.create({
         name: 'Export Test',

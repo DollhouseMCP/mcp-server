@@ -29,7 +29,7 @@ import {
   ValidationWarning,
   ElementStatus
 } from '../../types/elements/index.js';
-import * as vm from 'node:vm';
+import { evaluateCondition, isValidCondition } from './conditionEvaluator.js';
 import { ElementType } from '../../portfolio/types.js';
 import { normalizeElementType } from '../../utils/elementTypeNormalization.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
@@ -55,7 +55,6 @@ import {
   ENSEMBLE_SECURITY_EVENTS,
   ENSEMBLE_ERRORS,
   ENSEMBLE_PATTERNS,
-  DANGEROUS_CONDITION_PATTERNS,
   getEffectiveLimits,
   EnsembleLimitsConfig,
   ResolvedEnsembleLimits
@@ -379,10 +378,8 @@ export class Ensemble extends BaseElement implements IElement {
         role: element.role || ENSEMBLE_DEFAULTS.ELEMENT_ROLE,
         priority: element.priority ?? ENSEMBLE_DEFAULTS.PRIORITY,
         activation: element.activation || 'always',
-        // Don't use sanitizeInput for conditions (it removes < > operators)
-        condition: element.condition ?
-          element.condition.trim().substring(0, limits.MAX_CONDITION_LENGTH) :
-          undefined,
+        // Keep the complete expression for evaluation. A truncated prefix could be true.
+        condition: element.condition,
         dependencies: element.dependencies?.map(dep => sanitizeInput(dep, 100)),
         purpose: element.purpose ?
           sanitizeInput(element.purpose, 500) :
@@ -498,9 +495,9 @@ export class Ensemble extends BaseElement implements IElement {
     }
 
     // Validate and sanitize activation condition if provided
-    if (element.condition) {
+    if (element.condition !== undefined) {
       sanitizedElement.condition = this.sanitizeActivationCondition(
-        element.condition, limits.MAX_CONDITION_LENGTH, 'Ensemble.addElement'
+        element.condition, 'Ensemble.addElement'
       );
     }
 
@@ -586,7 +583,7 @@ export class Ensemble extends BaseElement implements IElement {
 
     if (updates.condition !== undefined) {
       sanitizedUpdates.condition = this.sanitizeActivationCondition(
-        updates.condition, limits.MAX_CONDITION_LENGTH, 'Ensemble.updateElement'
+        updates.condition, 'Ensemble.updateElement'
       );
     }
 
@@ -1064,11 +1061,6 @@ export class Ensemble extends BaseElement implements IElement {
     activateMember: (element: EnsembleElement) => Promise<void>,
     nestingDepth: number
   ): Promise<void> {
-    logger.warn(
-      `Conditional activation strategy selected, but condition evaluation ` +
-      `is not yet implemented. All conditional elements will be activated.`
-    );
-
     // Track activation start time for context building
     const activationStartTime = Date.now();
 
@@ -1082,7 +1074,7 @@ export class Ensemble extends BaseElement implements IElement {
       if (element.activation === 'always') {
         // Always activate elements with 'always' mode
         shouldActivate = true;
-      } else if (element.activation === 'conditional' && element.condition) {
+      } else if (element.activation === 'conditional' && element.condition !== undefined) {
         // Evaluate condition for conditional elements
         shouldActivate = this.evaluateCondition(
           element.condition,
@@ -1093,7 +1085,7 @@ export class Ensemble extends BaseElement implements IElement {
         if (!shouldActivate) {
           logger.debug(`Skipping ${elementName}: condition not met`);
         }
-      } else if (element.activation === 'conditional' && !element.condition) {
+      } else if (element.activation === 'conditional') {
         // Conditional elements without a condition default to activated
         logger.debug(`${elementName}: conditional activation without condition, defaulting to true`);
         shouldActivate = true;
@@ -1181,21 +1173,6 @@ export class Ensemble extends BaseElement implements IElement {
    * @param activationStartTime - Timestamp when ensemble activation began
    * @param result - Current activation result (for tracking progress)
    * @returns Context builder result with context object and metadata
-   *
-   * @example
-   * ```typescript
-   * const contextResult = this.buildConditionContext(
-   *   elementConfig,
-   *   startTime,
-   *   activationResult
-   * );
-   *
-   * // Use context in evaluation
-   * const shouldActivate = evaluateExpression(
-   *   element.condition,
-   *   contextResult.context
-   * );
-   * ```
    */
   private buildConditionContext(
     element: EnsembleElement,
@@ -1205,9 +1182,9 @@ export class Ensemble extends BaseElement implements IElement {
     const warnings: string[] = [];
     const limits = this.getEffectiveLimits();
 
-    // Build shared context object (convert Map to plain object)
-    const contextValues: Record<string, unknown> = {};
-    const contextOwners: Record<string, string> = {};
+    // Shared keys are data, including keys with special meaning on Object.prototype.
+    const contextValues: Record<string, unknown> = Object.create(null);
+    const contextOwners: Record<string, string> = Object.create(null);
 
     for (const [key, value] of this.sharedContext.values.entries()) {
       contextValues[key] = value;
@@ -1273,221 +1250,64 @@ export class Ensemble extends BaseElement implements IElement {
     };
   }
 
-  /**
-   * Evaluate an activation condition in a secure VM sandbox
-   *
-   * SECURITY IMPLEMENTATION:
-   * This method evaluates user-provided conditions using Node.js VM module with multiple
-   * layers of defense:
-   *
-   * 1. **Sandboxed Execution**: Uses vm.createContext() with frozen objects
-   *    - No access to require, process, global, or other Node.js APIs
-   *    - All context objects are deeply frozen (immutable)
-   *    - No prototype chain access to prevent pollution
-   *
-   * 2. **Timeout Protection**: 100ms maximum evaluation time
-   *    - Prevents infinite loops and ReDoS attacks
-   *    - Terminates long-running expressions
-   *
-   * 3. **Input Validation**: Pre-validated by isValidCondition()
-   *    - Dangerous patterns blocked (eval, Function, require, etc.)
-   *    - Only safe operators allowed
-   *    - Maximum length enforced
-   *
-   * 4. **Type Safety**: Enforces boolean return values
-   *    - Non-boolean results treated as false
-   *    - Prevents side effects from non-expression statements
-   *
-   * 5. **Error Handling**: Fail-secure principle
-   *    - Evaluation errors result in non-activation (return false)
-   *    - All failures logged to SecurityMonitor
-   *    - No error details leaked to user
-   *
-   * SUPPORTED FEATURES:
-   * - Context variable access: context.*, element.*, state.*, resources.*, environment.*
-   * - Comparison operators: ==, !=, ===, !==, >, <, >=, <=
-   * - Logical operators: &&, ||, !
-   * - Parentheses for grouping
-   * - Array/object property access
-   *
-   * Example valid conditions:
-   * - "element.priority >= 80"
-   * - "context.security_review === true"
-   * - "state.activatedCount > 3 && element.role === 'primary'"
-   * - "context.environment === 'production' || context.override"
-   *
-   * @param condition - The condition string to evaluate (pre-validated)
-   * @param element - The element whose condition is being evaluated
-   * @param activationStartTime - When activation began (for resource tracking)
-   * @param result - Current activation result (for state tracking)
-   * @returns true if condition evaluates to true, false otherwise
-   * @private
-   * @security Multiple defense layers: sandbox, timeout, validation, immutability
-   */
+  /** Re-parse at activation so metadata and changes to limits cannot bypass validation. */
   private evaluateCondition(
     condition: string,
     element: EnsembleElement,
     activationStartTime: number,
     result: EnsembleActivationResult
   ): boolean {
-    // Build type-safe context
-    const contextResult = this.buildConditionContext(
-      element,
-      activationStartTime,
-      result
-    );
-
-    // Log warnings if any
-    if (contextResult.warnings) {
-      for (const warning of contextResult.warnings) {
+    try {
+      const { context, warnings } = this.buildConditionContext(element, activationStartTime, result);
+      for (const warning of warnings ?? []) {
         logger.warn(`Context warning for ${element.element_name}: ${warning}`);
       }
-    }
 
-    try {
-      // Create frozen sandbox context to prevent modification
-      // Expose element properties at top level for convenience (matches real ensemble usage)
-      const sandbox = Object.freeze({
-        // Element properties at top level for simple conditions like "priority > 40"
-        // Note: element_name/element_type are the canonical names, but we also expose
-        // name/type for backwards compatibility with existing conditions
-        element_name: contextResult.context.element.element_name,
-        element_type: contextResult.context.element.element_type,
-        name: contextResult.context.element.element_name,  // Backwards compat alias
-        type: contextResult.context.element.element_type,  // Backwards compat alias
-        role: contextResult.context.element.role,
-        priority: contextResult.context.element.priority,
-        activation: contextResult.context.element.activation,
-        dependencies: Object.freeze([...(contextResult.context.element.dependencies || [])]),
-        purpose: contextResult.context.element.purpose,
-
-        // Also include nested element object for backwards compatibility
-        element: Object.freeze({ ...contextResult.context.element }),
-
-        // Flatten shared context values to top level (allows "data_available" instead of "context.data_available")
-        ...contextResult.context.context,
-
-        // Also include nested context object for complex access patterns
-        context: Object.freeze({ ...contextResult.context.context }),
-
-        // Activation state (readonly)
-        state: Object.freeze({
-          ...contextResult.context.state,
-          activatedElements: Object.freeze([...contextResult.context.state.activatedElements]),
-          failedElements: Object.freeze([...contextResult.context.state.failedElements])
-        }),
-
-        // Resource usage (readonly)
-        resources: Object.freeze({ ...contextResult.context.resources }),
-
-        // Environment (readonly)
-        environment: contextResult.context.environment
-          ? Object.freeze({ ...contextResult.context.environment })
-          : Object.freeze({})
-      });
-
-      // Create VM context with only the sandbox (no access to require, process, etc.)
-      const vmContext = vm.createContext(sandbox);
-
-      // Wrap condition in an IIFE to ensure it returns a boolean
-      // This prevents the condition from being a statement
-      const wrappedCondition = `(function() { return (${condition}); })()`;
-
-      // Execute with timeout protection
-      const startEvalTime = Date.now();
-      const evaluationResult = vm.runInContext(wrappedCondition, vmContext, {
-        timeout: 100, // 100ms max evaluation time
-        displayErrors: false,
-        breakOnSigint: true
-      });
-      const evalDuration = Date.now() - startEvalTime;
-
-      // Log successful evaluation
-      logger.debug(
-        `Condition evaluated for ${element.element_name}: "${condition}" => ${evaluationResult} (${evalDuration}ms)`
-      );
-
-      // Ensure result is boolean
-      if (typeof evaluationResult !== 'boolean') {
-        logger.warn(
-          `Condition "${condition}" for ${element.element_name} returned non-boolean value: ${typeof evaluationResult}. ` +
-          `Treating as false.`
-        );
-        return false;
-      }
-
-      return evaluationResult;
-
+      // Preserve flat aliases without allowing shared keys to replace trusted namespaces.
+      const scope = {
+        ...context.context,
+        ...context.element,
+        name: context.element.element_name,
+        type: context.element.element_type,
+        activatedCount: context.state.activatedCount,
+        failedCount: context.state.failedCount,
+        ...context,
+        // Legacy flat environment comparisons use the shared label, never the host environment.
+        environment: Object.hasOwn(context.context, 'environment') && typeof context.context.environment === 'string'
+          ? context.context.environment
+          : context.environment
+      };
+      return evaluateCondition(condition, scope, this.getEffectiveLimits().MAX_CONDITION_LENGTH);
     } catch (error) {
-      // Log security event for evaluation failure
+      // Never interpolate a condition or its result into logs.
+      const reason = error instanceof Error ? error.message : 'Invalid condition';
       SecurityMonitor.logSecurityEvent({
         type: ENSEMBLE_SECURITY_EVENTS.CONDITION_EVALUATION_FAILED,
         severity: 'MEDIUM',
         source: 'Ensemble.evaluateCondition',
-        details: `Failed to evaluate condition "${condition}" for element ${element.element_name}: ${error instanceof Error ? error.message : String(error)}`,
-        metadata: {
-          ensembleName: this.metadata.name,
-          elementName: element.element_name,
-          condition
-        }
+        details: `Failed to evaluate condition for ${element.element_name}: ${reason}`,
+        metadata: { ensembleName: this.metadata.name, elementName: element.element_name }
       });
-
-      logger.error(
-        `Failed to evaluate condition for ${element.element_name}: ${condition}`,
-        error instanceof Error ? error : new Error(String(error))
-      );
-
-      // Fail securely: evaluation errors result in non-activation
+      logger.warn(`Failed to evaluate condition for ${element.element_name}: ${reason}`);
       return false;
     }
   }
 
-  /**
-   * Check if a condition syntax is valid
-   *
-   * Validates that a condition:
-   * 1. Matches the safe character pattern (alphanumeric, operators, etc.)
-   * 2. Does not contain dangerous keywords or operators
-   * 3. Is not empty or whitespace-only
-   *
-   * SECURITY: Multi-layer validation approach
-   * - Layer 1: Positive pattern match (CONDITION_PATTERN) allows only safe characters
-   * - Layer 2: Negative pattern match (DANGEROUS_CONDITION_PATTERNS) blocks code injection
-   * - Layer 3: VM sandbox with timeout during evaluation (see evaluateCondition)
-   * This defense-in-depth strategy ensures conditions cannot execute arbitrary code
-   *
-   * @param condition - The condition string to validate
-   * @returns true if condition is safe, false otherwise
-   */
   private isValidCondition(condition: string): boolean {
-    // Check if condition matches safe character pattern
-    if (!ENSEMBLE_PATTERNS.CONDITION_PATTERN.test(condition)) {
-      return false;
-    }
-
-    // Check for dangerous patterns
-    for (const pattern of DANGEROUS_CONDITION_PATTERNS) {
-      if (pattern.test(condition)) {
-        return false;
-      }
-    }
-
-    return true;
+    return isValidCondition(condition, this.getEffectiveLimits().MAX_CONDITION_LENGTH);
   }
 
-  private sanitizeActivationCondition(condition: string, maxLength: number, source: string): string {
-    // Preserve comparison operators that sanitizeInput would remove.
-    const sanitizedCondition = condition.trim().substring(0, maxLength);
-    if (!this.isValidCondition(sanitizedCondition)) {
+  private sanitizeActivationCondition(condition: string, source: string): string {
+    if (!this.isValidCondition(condition)) {
       SecurityMonitor.logSecurityEvent({
         type: ENSEMBLE_SECURITY_EVENTS.SUSPICIOUS_CONDITION,
         severity: 'HIGH',
         source,
-        details: `Suspicious activation condition: ${sanitizedCondition}`
+        details: 'Suspicious activation condition'
       });
       throw new Error('Invalid activation condition syntax');
     }
-    return sanitizedCondition;
+    return condition.trim();
   }
 
   /**

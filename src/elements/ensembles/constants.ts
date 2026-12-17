@@ -379,52 +379,9 @@ export const ENSEMBLE_ERRORS = {
  * Regex patterns for validation
  */
 export const ENSEMBLE_PATTERNS = {
-  // Condition pattern - allows safe comparison expressions
-  // Allows almost any character EXCEPT obviously dangerous ones (backticks, $, braces)
-  // The real security enforcement happens in:
-  // 1. DANGEROUS_CONDITION_PATTERNS check (blocks eval, require, etc.)
-  // 2. VM sandbox execution (prevents code injection)
-  //
-  // This pattern just prevents template literals (`), variable interpolation (${}),
-  // and code blocks ({}). Everything else is allowed and will be safely evaluated in the VM.
+  /** @deprecated Character filter only. Use the condition parser for validation. */
   CONDITION_PATTERN: /^[^`${}]+$/,
 
   // Element name pattern (alphanumeric, hyphens, underscores)
   ELEMENT_NAME_PATTERN: /^[a-zA-Z0-9_-]+$/
 } as const;
-
-/**
- * Dangerous keywords that should be rejected in conditions
- *
- * These patterns are checked separately from CONDITION_PATTERN for security.
- * Note: We focus on dangerous code execution patterns rather than unsupported
- * operators, since condition evaluation isn't implemented yet. When it is
- * implemented, the evaluator will handle operator support properly.
- */
-export const DANGEROUS_CONDITION_PATTERNS = [
-  // Function calls and code execution
-  /\beval\b/i,
-  /\bFunction\b/i,
-  /\brequire\b/i,
-  /\bimport\b/i,
-  /\bexport\b/i,
-
-  // Process and global access
-  /\bprocess\b/i,
-  /\bglobal\b/i,
-  /\bwindow\b/i,
-  /\bdocument\b/i,
-
-  // Prototype pollution
-  /__proto__/i,
-  /\bconstructor\b/i,
-  /\.prototype\b/i,
-
-  // Dangerous operators
-  /[;,?:]/,                   // Semicolon, comma, ternary
-  /(?<![=!<>])=(?!=)/,        // Assignment (but allow ==, !=, ===, !==, <=, >=)
-  /\+=|-=|\*=|\/=|%=/,        // Compound assignment
-
-  // Empty or whitespace only
-  /^\s*$/
-] as const;
