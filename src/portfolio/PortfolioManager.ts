@@ -14,7 +14,7 @@ import { SecurityMonitor } from '../security/securityMonitor.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { DefaultElementProvider } from './DefaultElementProvider.js';
 import { FileOperationsService, isAbsentPathError } from '../services/FileOperationsService.js';
-import type { PathService } from '../paths/PathService.js';
+import { type PathService, validatePortfolioOverride } from '../paths/PathService.js';
 import type { ContextTracker } from '../security/encryption/ContextTracker.js';
 
 // Constants
@@ -141,29 +141,18 @@ export class PortfolioManager {
     this.fileOperations = fileOperations;
     this.pathService = options?.pathService;
     this.contextTracker = options?.contextTracker ?? null;
-    // Get potential directory from environment or config
-    const envDir = process.env.DOLLHOUSE_PORTFOLIO_DIR;
+    const approvedBase = this.pathService?.portfolioBase;
+    const envDir = approvedBase === undefined ? process.env.DOLLHOUSE_PORTFOLIO_DIR?.trim() : undefined;
+    if (envDir) validatePortfolioOverride(envDir);
     const configDir = config?.baseDir;
     const defaultDir = path.join(homedir(), '.dollhouse', 'portfolio');
-
-    // Validate environment variable if provided
-    if (envDir) {
-      if (!path.isAbsolute(envDir)) {
-        throw new Error('DOLLHOUSE_PORTFOLIO_DIR must be an absolute path');
-      }
-      // Additional validation for suspicious paths
-      if (envDir.includes('..') || envDir.startsWith('/etc') || envDir.startsWith('/sys')) {
-        throw new Error('DOLLHOUSE_PORTFOLIO_DIR contains suspicious path segments');
-      }
-    }
 
     // Validate config directory if provided
     if (configDir && !path.isAbsolute(configDir)) {
       throw new Error('Portfolio config baseDir must be an absolute path');
     }
 
-    // Use environment variable if set, otherwise config, otherwise default
-    this.baseDir = envDir || configDir || defaultDir;
+    this.baseDir = approvedBase ?? (envDir || configDir || defaultDir);
 
     logger.info(`[PortfolioManager] Portfolio base directory: ${this.baseDir}`);
   }
@@ -210,23 +199,28 @@ export class PortfolioManager {
     return path.join(this.baseDir, type);
   }
 
-  /** Fresh and migrated layouts differ only in the location of the flat base. */
-  private resolveLayoutPath(resolverPath: string, type?: ElementType): string | undefined {
-    const base = path.resolve(this.baseDir);
-    const target = path.resolve(resolverPath);
-    const portfolio = type ? path.dirname(target) : target;
-    const users = path.resolve(portfolio, '..', '..');
-    const root = path.dirname(users);
-    if (portfolio === base || (root !== base && path.join(root, 'portfolio') !== base)) {
-      // The flat resolver and unrelated explicit portfolio overrides stay flat.
-      return undefined;
-    }
-    if (path.basename(portfolio) !== 'portfolio' || path.basename(users) !== 'users') {
-      throw new Error('Unexpected per-user portfolio path');
-    }
+  /** Submission uses the session portfolio only for tenant-scoped containment. */
+  public getEffectivePortfolioDir(): string {
+    if (!this.pathService || !this.contextTracker?.getSessionContext()?.userId) return this.baseDir;
+    const directory = this.pathService.getUserPortfolioDir();
+    const scope = this.pathService.getUserElementTrustRoot(this.baseDir, directory);
+    if (scope?.submission !== 'tenant') return this.baseDir;
+    this.validateLayoutTarget(scope.root, directory);
+    return directory;
+  }
+
+  private validateLayoutTarget(root: string, target: string): void {
     existingDirectory(root);
     this.layoutAnchor ??= canonicalDirectory(root);
     checkComponents(root, this.layoutAnchor, target);
+  }
+
+  private resolveLayoutPath(resolverPath: string, type?: ElementType): string | undefined {
+    const target = path.resolve(resolverPath);
+    const portfolio = type ? path.dirname(target) : target;
+    const scope = this.pathService?.getUserElementTrustRoot(this.baseDir, portfolio);
+    if (!scope) return undefined;
+    this.validateLayoutTarget(scope.root, target);
     if (!type) {
       this.checkInitializationPaths(portfolio);
     } else if (type === ElementType.AGENT) {

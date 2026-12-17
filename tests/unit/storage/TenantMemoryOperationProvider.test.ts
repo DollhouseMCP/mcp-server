@@ -1178,7 +1178,7 @@ describe('bound sync and submission route contracts (controlled remote ports)', 
     const auth={getAuthStatus:jest.fn(async()=>({isAuthenticated:false}))};
     const files={stat:jest.fn(async()=>({size:20})),readFile:jest.fn(async()=> '---\nname: Owner\n---\nSupported content')};
     const root=new SubmitToPortfolioTool(f.container.resolve('APICache'),{memoryRegistry:f.registry,authManager:auth,
-      portfolioRepoManager:{},portfolioManager:{getBaseDir:()=>f.directory,getElementDir:(type:ElementType)=>path.join(f.directory,type)},
+      portfolioRepoManager:{},portfolioManager:{getBaseDir:()=>f.directory,getEffectivePortfolioDir:()=>f.directory,getElementDir:(type:ElementType)=>path.join(f.directory,type)},
       rateLimiter:{},fileOperations:files,tokenManager:{}} as unknown as SubmitToPortfolioToolDependencies);
     const index={findByName:jest.fn(async(_name:string,options:{elementType:ElementType})=>
       options.elementType===(matchMemory?ElementType.MEMORY:ElementType.SKILL)

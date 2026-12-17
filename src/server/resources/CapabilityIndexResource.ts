@@ -157,7 +157,7 @@ export class CapabilityIndexResource {
     this.fileOperations = fileOperations;
 
     // Respect environment variable if set (for testing), otherwise use default
-    const portfolioDir = process.env.DOLLHOUSE_PORTFOLIO_DIR
+    const portfolioDir = process.env.DOLLHOUSE_PORTFOLIO_DIR?.trim()
       || path.join(os.homedir(), '.dollhouse', 'portfolio');
 
     this.capabilityIndexPath = path.join(
@@ -303,8 +303,8 @@ export class CapabilityIndexResource {
    *
    * @returns Resource list with URIs, names, descriptions, and MIME types
    */
-  async listResources(): Promise<MCPResourceListResponse> {
-    return {
+  listResources(): Promise<MCPResourceListResponse> {
+    return Promise.resolve({
       resources: [
         {
           uri: 'dollhouse://capability-index/summary',
@@ -325,7 +325,7 @@ export class CapabilityIndexResource {
           mimeType: 'application/json'
         }
       ]
-    };
+    });
   }
 
   /**

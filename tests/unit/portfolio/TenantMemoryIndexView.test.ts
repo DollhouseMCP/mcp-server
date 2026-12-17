@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { ActivationMetricsTracker } from '../../../src/metrics/ActivationMetricsTracker.js';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -17,6 +17,7 @@ import { DATABASE_MEMORY_LEGACY_PROFILE } from '../../../src/storage/DatabaseMem
 import { TenantMemoryOperationProvider } from '../../../src/storage/TenantMemoryOperationProvider.js';
 import { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
 import { PathService } from '../../../src/paths/PathService.js';
+import { LegacyDetectingPathResolver } from '../../../src/paths/LegacyDetectingPathResolver.js';
 import { PerUserPathResolver } from '../../../src/paths/PerUserPathResolver.js';
 import { PackageResourceLocator } from '../../../src/paths/PackageResourceLocator.js';
 import { PortfolioManager } from '../../../src/portfolio/PortfolioManager.js';
@@ -39,7 +40,7 @@ import { EnhancedIndexManager } from '../../../src/portfolio/EnhancedIndexManage
 const owned: Array<() => Promise<void>> = [];
 afterEach(async () => { try { for (const cleanup of owned.splice(0)) await cleanup(); } finally { jest.restoreAllMocks(); } });
 
-async function fixture() {
+async function fixture(databaseLegacy = false, explicitDefault = false) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'tenant-index-view-'));
   const tenant = randomUUID();
   const execute = jest.fn(async (statement: SQL) => {
@@ -48,7 +49,8 @@ async function fixture() {
     if (query.sql.includes('memory_backend_modes')) return [{ protocol_version: 1, profile: DATABASE_MEMORY_ADMISSION_PROFILE, mode: 'guarded', generation: '1' }];
     return [];
   });
-  const db = { transaction: async (body: (tx: { execute: typeof execute }) => Promise<unknown>) => body({ execute }) } as unknown as DatabaseInstance;
+  const tx = { execute, select: () => ({ from: () => ({ where: async () => [] }) }) };
+  const db = { transaction: async (body: (transaction: typeof tx) => Promise<unknown>) => body(tx) } as unknown as DatabaseInstance;
   let template!: ElementManagerDeps;
   const root = admittedMemoryContainer(db, () => tenant, directory, factory => incoming => {
     template = incoming; return factory.createAdmittedMemoryManager(incoming);
@@ -56,8 +58,23 @@ async function fixture() {
   root.manager();
   const container = root.container;
   const tracker = container.resolve<ContextTracker>('ContextTracker');
-  const paths = new PathService({ userResolver: new PerUserPathResolver(directory), packageLocator: new PackageResourceLocator(), userIdResolver: () => tenant });
-  const portfolio = new PortfolioManager(container.resolve('FileOperationsService'), { baseDir: directory }, { pathService: paths, contextTracker: tracker });
+  const anchor = path.join(directory, '.dollhouse');
+  if (databaseLegacy) await mkdir(anchor);
+  const resolver = databaseLegacy ? await LegacyDetectingPathResolver.detect({ legacyRoot: anchor,
+    portfolioRoot: path.join(directory, 'DollhouseMCP'), databaseStorage: true }) : undefined;
+  const paths = new PathService({ userResolver: resolver ?? new PerUserPathResolver(directory), packageLocator: new PackageResourceLocator(), userIdResolver: () => tenant,
+    layoutDecision: resolver?.getDecisionReason() });
+  const baseDir = databaseLegacy ? path.join(anchor, 'portfolio') : directory;
+  const savedPortfolio = process.env.DOLLHOUSE_PORTFOLIO_DIR;
+  if (explicitDefault) process.env.DOLLHOUSE_PORTFOLIO_DIR = baseDir;
+  else delete process.env.DOLLHOUSE_PORTFOLIO_DIR;
+  let portfolio: PortfolioManager;
+  try {
+    portfolio = new PortfolioManager(container.resolve('FileOperationsService'), { baseDir }, { pathService: paths, contextTracker: tracker });
+  } finally {
+    if (savedPortfolio === undefined) delete process.env.DOLLHOUSE_PORTFOLIO_DIR;
+    else process.env.DOLLHOUSE_PORTFOLIO_DIR = savedPortfolio;
+  }
   const registry = new DatabaseTenantMemoryRegistry({ db, getEffectiveTenant: () => tenant,
     createManagerDeps: (factory, resolver) => ({ ...template, fileWatchService: undefined, portfolioManager: portfolio,
       storageLayerFactory: factory, getCurrentUserId: resolver }),
@@ -348,4 +365,38 @@ describe('authentic per-operation DB memory index view', () => {
       } finally { await view.dispose(); }
     });
   });
+});
+
+it.each([false, true])('binds a guarded-memory read before the tenant folder exists (explicit default: %s)', async explicit => {
+  const f = await fixture(true, explicit);
+  await expect(access(f.deps.pathService.getUserPortfolioDir(f.tenant))).rejects.toThrow();
+  await f.tracker.runAsync(f.context, async () => {
+    expect(f.deps.portfolioManager.getElementDir(ElementType.MEMORY)).toBe(f.deps.pathService.getUserElementDir(ElementType.MEMORY));
+    const operation = await f.provider.resolve(f.provider.capture());
+    const view = bindTenantMemoryIndexView(f.provider, operation, f.deps);
+    try {
+      expect(operation.manager.isGuardedHeadUpdateEnabled()).toBe(true);
+      const report = await operation.manager.listReport();
+      expect(report.complete).toBe(true);
+      expect(report.items).toEqual([]);
+      view.assertCurrent();
+    } finally { await view.dispose(); }
+  });
+});
+
+it('clears a runner portfolio override for the no-override fixture and restores it', async () => {
+  const saved = process.env.DOLLHOUSE_PORTFOLIO_DIR;
+  const override = await mkdtemp(path.join(os.tmpdir(), 'runner-portfolio-'));
+  process.env.DOLLHOUSE_PORTFOLIO_DIR = override;
+  try {
+    const f = await fixture(true, false);
+    expect(process.env.DOLLHOUSE_PORTFOLIO_DIR).toBe(override);
+    await f.tracker.runAsync(f.context, async () => {
+      expect(f.deps.portfolioManager.getElementDir(ElementType.MEMORY)).toBe(f.deps.pathService.getUserElementDir(ElementType.MEMORY));
+    });
+  } finally {
+    if (saved === undefined) delete process.env.DOLLHOUSE_PORTFOLIO_DIR;
+    else process.env.DOLLHOUSE_PORTFOLIO_DIR = saved;
+    await rm(override, { recursive: true, force: true });
+  }
 });

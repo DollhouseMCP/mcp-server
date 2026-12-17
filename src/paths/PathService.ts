@@ -22,6 +22,10 @@
  * @since Step 4.5
  */
 
+import path from 'node:path';
+import { logger } from '../utils/logger.js';
+import { canonicalizePath } from '../utils/pathSecurity.js';
+import type { LayoutDecisionReason } from './LegacyDetectingPathResolver.js';
 import { ElementType } from '../portfolio/types.js';
 import type { PackageResourceLocator } from './PackageResourceLocator.js';
 import type { IUserPathResolver } from './IUserPathResolver.js';
@@ -41,6 +45,10 @@ import { validateUserId } from './validateUserId.js';
 export type UserIdResolver = () => string;
 
 export interface PathServiceOptions {
+  layoutDecision?: LayoutDecisionReason;
+  /** Portfolio selected during layout admission, before lazy manager construction. */
+  portfolioBase?: string;
+
   /** Layout backend for per-user paths. */
   userResolver: IUserPathResolver;
 
@@ -58,8 +66,41 @@ export interface PathServiceOptions {
   dataDirectoryOptions?: Partial<ResolveOptions>;
 }
 
+interface PortfolioScope {
+  readonly root: string;
+  readonly submission: 'base' | 'tenant';
+}
+
+export function validatePortfolioOverride(directory: string): void {
+  if (!path.isAbsolute(directory)) {
+    throw new Error(`DOLLHOUSE_PORTFOLIO_DIR must be an absolute path, got ${directory}`);
+  }
+  if (directory.includes('..') || directory.startsWith('/etc') || directory.startsWith('/sys')) {
+    throw new Error('DOLLHOUSE_PORTFOLIO_DIR contains suspicious path segments');
+  }
+}
+
+export function belongsToLayout(base: string, root: string): boolean {
+  const resolved = path.resolve(base);
+  return resolved === root || resolved === path.join(root, 'portfolio');
+}
+
 export class PathService {
+  private readonly portfolioScopes = new Map<string, PortfolioScope | null>();
+
   constructor(private readonly opts: PathServiceOptions) {}
+
+  get portfolioBase(): string | undefined {
+    return this.opts.portfolioBase;
+  }
+
+  private canonicalTrustPath(directory: string): string | undefined {
+    try { return canonicalizePath(directory); }
+    catch (error) {
+      logger.debug('Portfolio trust comparison unavailable', { directory, error });
+      return undefined;
+    }
+  }
 
   // ── App-internal / system paths ─────────────────────────────────
 
@@ -69,10 +110,43 @@ export class PathService {
    * Not user-scoped.
    */
   resolveDataDir(key: DataDirKey, callOptions?: Partial<ResolveOptions>): string {
+    if (key === 'portfolio-root' && this.portfolioBase !== undefined) return this.portfolioBase;
     return resolveDataDirectory(key, {
       ...this.opts.dataDirectoryOptions,
       ...callOptions,
     });
+  }
+
+  /** Compare the operator base once per layout. Each user supplies a new candidate. */
+  getUserElementTrustRoot(baseDir: string, candidate: string): PortfolioScope | null {
+    const base = path.resolve(baseDir);
+    const portfolio = path.resolve(candidate);
+    if (this.opts.layoutDecision === 'legacy' || portfolio === base) return null;
+
+    const users = path.resolve(portfolio, '..', '..');
+    const root = path.dirname(users);
+    const key = JSON.stringify([baseDir, root]);
+    let scope = this.portfolioScopes.get(key);
+    if (scope === undefined) {
+      scope = this.resolvePortfolioScope(base, root);
+      this.portfolioScopes.set(key, scope);
+    }
+    if (scope && (path.basename(portfolio) !== 'portfolio' || path.basename(users) !== 'users')) {
+      throw new Error('Unexpected per-user portfolio path');
+    }
+    return scope;
+  }
+
+  private resolvePortfolioScope(base: string, root: string): PortfolioScope | null {
+    const database = this.opts.layoutDecision === 'database';
+    if (belongsToLayout(base, root)) {
+      return { root, submission: database && base !== root ? 'tenant' : 'base' };
+    }
+    if (!database) return null;
+    const canonicalBase = this.canonicalTrustPath(base);
+    const canonicalChild = this.canonicalTrustPath(path.join(root, 'portfolio'));
+    if (canonicalBase === undefined || canonicalBase !== canonicalChild) return null;
+    return { root, submission: 'tenant' };
   }
 
   // ── Per-user paths ──────────────────────────────────────────────

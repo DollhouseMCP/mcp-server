@@ -19,6 +19,20 @@ export const STREAMABLE_HTTP: RuntimeTransportName = 'streamable-http';
  */
 let httpRuntimeAdmitted = false;
 let legacyConsoleAdmitted = false;
+export type SharedPortfolio =
+  | { readonly kind: 'flat'; readonly anchor: string }
+  | { readonly kind: 'override'; readonly anchor: string; readonly portfolio: string };
+
+let sharedPortfolio: SharedPortfolio | undefined;
+
+/** The first shared portfolio remains a process-wide admission fact. */
+export function recordSharedPortfolio(layout: SharedPortfolio): void {
+  sharedPortfolio ??= layout;
+}
+
+export function getSharedPortfolio(): SharedPortfolio | undefined {
+  return sharedPortfolio;
+}
 
 export function hasHttpRuntimeAdmitted(): boolean {
   return httpRuntimeAdmitted;
@@ -50,8 +64,9 @@ export function getProcessRunMode(): ProcessRunMode {
   return getRequestedTransportName();
 }
 
-/** Reset both admission facts for tests only. @internal */
+/** Reset admission facts for tests only. @internal */
 export function _resetTransportAdmissions(): void {
   httpRuntimeAdmitted = false;
   legacyConsoleAdmitted = false;
+  sharedPortfolio = undefined;
 }

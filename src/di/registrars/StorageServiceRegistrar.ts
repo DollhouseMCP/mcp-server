@@ -122,7 +122,23 @@ export class StorageServiceRegistrar {
       const userId = container.resolve<string>('BootstrappedUserId');
       const pathService = container.resolve<import('../../paths/PathService.js').PathService>('PathService');
       const tokenPath = path.join(pathService.getUserAuthDir(userId), TOKEN_FILE_NAME);
-      await fs.access(tokenPath);
+      const paths = new Set([tokenPath]);
+      if (container.hasRegistration('UserPathResolver')) {
+        const resolver = container.resolve<Partial<import('../../paths/LegacyDetectingPathResolver.js').LegacyDetectingPathResolver>>('UserPathResolver');
+        if (typeof resolver.getAnchorRoot === 'function') {
+          paths.add(path.join(resolver.getAnchorRoot(), '.auth', TOKEN_FILE_NAME));
+        }
+      }
+      const present = await Promise.all([...paths].map(async filename => {
+        try { await fs.access(filename); return true; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            logger.debug('[StorageServiceRegistrar] Legacy filesystem token probe skipped', { filename, error });
+          }
+          return false;
+        }
+      }));
+      if (!present.some(Boolean)) return;
 
       SecurityMonitor.logSecurityEvent({
         type: 'TOKEN_VALIDATION_FAILURE',

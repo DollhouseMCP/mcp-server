@@ -6,6 +6,7 @@ import { env } from './config/env.js';
 import { resolveDataDirectory } from './paths/resolveDataDirectory.js';
 import { hasExplicitWebPortfolio, standaloneWebStateDir } from './config/standaloneWebPaths.js';
 import { getProcessRunMode } from './config/transport.js';
+import { FlatLayoutUnavailableError } from './server/RuntimeAdmission.js';
 import { admitHttpRuntime, legacyConsoleRefusal, LegacyConsoleUnavailableError } from './web/legacyConsoleAvailability.js';
 
 import * as path from 'node:path';
@@ -1443,6 +1444,7 @@ function isEmbeddedOAuthProvider(value: unknown): value is {
 }
 
 async function assertWebFallbackAllowed(err: unknown, portfolioPrepared: boolean): Promise<void> {
+  if (err instanceof FlatLayoutUnavailableError) throw err;
   if (env.DOLLHOUSE_STORAGE_BACKEND === 'database') {
     const { DangerZoneBlockMigrationError } = await import('./storage/migration/DangerZoneBlockMigrationError.js');
     if (err instanceof DangerZoneBlockMigrationError) throw err;

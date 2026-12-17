@@ -96,9 +96,10 @@ describe('dollhouse-portfolio import', () => {
     { layout: 'legacy flat', portfolio: ['.dollhouse', 'portfolio'] },
     { layout: 'custom per-user', portfolio: ['custom', 'users', 'custom-user', 'portfolio'], override: 'custom', user: 'custom-user' },
     { layout: 'custom flat', portfolio: ['custom'], override: 'custom' },
-  ])('reads the $layout portfolio when no source flag is passed', async ({ portfolio, migrated, override, user }) => {
+    { layout: 'flat with database environment', portfolio: ['.dollhouse', 'portfolio'], backend: 'database' },
+  ])('reads the $layout portfolio when no source flag is passed', async ({ portfolio, migrated, override, user, backend }) => {
     const deps = dependencies();
-    const env: NodeJS.ProcessEnv = { ...deps.env, DOLLHOUSE_HOME_DIR: directory, DOLLHOUSE_USER: user };
+    const env: NodeJS.ProcessEnv = { ...deps.env, DOLLHOUSE_HOME_DIR: directory, DOLLHOUSE_USER: user, DOLLHOUSE_STORAGE_BACKEND: backend };
     if (override) env.DOLLHOUSE_PORTFOLIO_DIR = join(directory, override);
     const typeDir = join(directory, ...portfolio, 'skills');
     await mkdir(typeDir, { recursive: true });

@@ -24,9 +24,9 @@ Procedures for rotating each secret a DollhouseMCP production deployment depends
 
 | Secret | Env var | Default behavior | Compromise impact |
 |---|---|---|---|
-| Cookie signing | `DOLLHOUSE_COOKIE_SIGNING_SECRET` | Per-replica random if unset | Anyone with it can forge an authenticated `/interaction` session cookie |
-| Invite token | `DOLLHOUSE_INVITE_TOKEN_SECRET` | Per-replica random if unset | Anyone with it can forge an invite or magic-link redemption |
-| JWKS signing key | Stored in `auth_signing_keys` table (DB) or `~/.dollhouse/run/oauth-signing-key.json` (filesystem) | Auto-generated on first run | Anyone with it can mint valid access tokens for any subject |
+| Cookie signing | `DOLLHOUSE_COOKIE_SIGNING_SECRET` | Generated in the signing-key store by default | Anyone with it can forge an authenticated `/interaction` session cookie |
+| Invite token | `DOLLHOUSE_INVITE_TOKEN_SECRET` | Signing-key store by default (CLI uses a separate file) | Anyone with it can forge an invite or magic-link redemption |
+| JWKS signing key | Stored in `auth_signing_keys` table (DB) or `$DH_STATE/auth/signing-keys.json` (filesystem) | Auto-generated on first run | Anyone with it can mint valid access tokens for any subject |
 | GitHub OAuth secret | `DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET` | None (mandatory for `github` method) | Allows impersonation of your OAuth app on GitHub |
 | Postgres app password | embedded in `DOLLHOUSE_DATABASE_URL` | None | Full read/write on user data (constrained by RLS) |
 | Postgres admin password | embedded in `DOLLHOUSE_DATABASE_ADMIN_URL` | None | Full superuser DB access |
@@ -48,6 +48,10 @@ Procedures for rotating each secret a DollhouseMCP production deployment depends
 - Before allowing any new admin operator access if the secret has been on a shared host that's about to lose trust
 
 ### Rotation procedure (single replica)
+
+For a generated cookie secret, follow the [generation change steps](#embedded-signing-key-exposure) with the same storage. If the key store leaked, complete every containment step there.
+
+For an environment-supplied secret, stop the filesystem server first. The configured value takes precedence and must be replaced explicitly.
 
 1. Generate the new value:
    ```bash
@@ -102,19 +106,19 @@ If you set a bad value (e.g., the wrong length) and the server refuses before a 
    ```bash
    openssl rand -hex 32
    ```
-2. Update `.env.production`.
-3. Restart the server (same as cookie secret).
+2. Stop all issuers and set the same new `DOLLHOUSE_INVITE_TOKEN_SECRET` on every server and in `dollhouse-create-user`. Keep it set. Without it, the server can reuse its stored secret and the CLI can fall back to a separate `$DH_RUN/invite-secret.bin`.
+3. Restart with the new environment. Rotating only this secret requires no generation change.
 
 ### Invalidation impact
 
-- **Unredeemed invite tokens:** invalidated immediately. Anyone holding an un-clicked invite URL gets "invite expired" on click.
+- **Unredeemed invite tokens:** rejected once every server uses the new secret.
 - **Unredeemed magic-link emails:** invalidated. Anyone with a magic link in their inbox needs a fresh one.
 - **Existing accounts:** unaffected. Already-redeemed invites have done their job.
 - **Active sessions:** unaffected.
 
 ### Multi-replica coordination
 
-Same as cookie secret — all replicas use the same value, roll one at a time. Outstanding invites/magic-links that were issued by replica A and clicked while replica B has the new key will fail; reissue them.
+Pause invite issuance until every replica uses the replacement. For a leaked key store, follow [embedded signing key exposure](#embedded-signing-key-exposure).
 
 ### Recovery
 
@@ -124,70 +128,43 @@ If you rotate before users have redeemed outstanding invites, you must reissue e
 
 ## JWKS signing key
 
-**Storage:** `auth_signing_keys` table (DB mode) or `~/.dollhouse/run/oauth-signing-key.json` (filesystem mode).
-**Where used:** Signing all access tokens and ID tokens the AS issues. The `kid` (key ID) is published at `/jwks` for client validation.
+The embedded authorization server signs tokens with a private key and publishes public keys at `/jwks`. With `DOLLHOUSE_AUTH_STORAGE_BACKEND=postgres`, the keys live in `auth_signing_keys`. Filesystem storage uses `$DH_STATE/auth/signing-keys.json`. See [state and run directories](./auth-server-setup.md#storage-backend-filesystem-vs-postgres).
 
-### Built-in rotation
+Filesystem deployments use the generation procedure below for any signing-key rotation. Leave the key file intact.
 
-The AS supports key rotation through the `auth_signing_keys` table — the rotation invariant is "at most one active per kind." Adding a new active key effectively retires the old one, but both remain in the JWKS so already-issued tokens with the old `kid` continue to validate until they expire (1h for access tokens by default, longer for refresh tokens).
+### Embedded signing key exposure
 
-### When to rotate
+A generation increase replaces the signing key and clears embedded OAuth sessions, grants and refresh tokens. It leaves invite secrets, configured cookie secrets and v1 console browser sessions in place. The console's **Rotate** action alone keeps the old key valid.
 
-- Annually as baseline (more frequently if you have a compliance requirement)
-- Immediately on suspected compromise of the keyfile or DB row
-- After a `DOLLHOUSE_AUTH_METHODS` change or `DOLLHOUSE_AUTH_GENERATION` increase — the AS auto-rotates the key as part of coordinated authorization invalidation (this is deliberate; see `auth-server-setup.md` troubleshooting)
+1. Restrict access to trusted responders. Record the public key IDs (`kid`) at `/jwks`, stop all issuers and secure the deployment. Preserve the same auth storage, including `$DH_STATE/auth/kv/` on disk. Without the saved mode record the first start only establishes a baseline.
+2. **Before restarting**, if the key file, table or backup may have leaked, set a new `DOLLHOUSE_INVITE_TOKEN_SECRET` on every issuer and in `dollhouse-create-user`. Replace any configured `DOLLHOUSE_COOKIE_SIGNING_SECRET` independently. Use a separate `openssl rand -hex 32` value for each and keep the overrides set. A server-generated cookie secret rotates automatically.
+3. Increase `DOLLHOUSE_AUTH_GENERATION` by one (default `0`) everywhere. Keep issuer and sign-in methods unchanged. Start one instance privately. Request `/jwks` and verify a new ID with no old IDs. Confirm a new `auth.mode_switch_invalidation` event for `generation-increase` in `auth_identity_events` or `$DH_STATE/auth/audit.jsonl`. Start remaining Postgres replicas privately and verify the same new ID on each.
+4. Privately verify that an administrator can sign in and, where available, step up. If the key store, accounts or a backup leaked, replace that administrator's local password first, then treat every other local password as exposed. The key store can hold the invite secret, which lets someone replace passwords or add accounts. To replace a password, run `dollhouse-create-user` with the existing username and an email you have confirmed with the owner, and give the owner the invite privately. Check any email allowlist first because a denial uses up the invite.
+5. Keep access restricted until every local password is replaced or sign-in is blocked. Check `$DH_STATE/auth/accounts.json` or Postgres `auth_accounts` (v1 console **Users**, including **Identity triage** for unlinked accounts). For unknown or unreachable owners, redeem the invite yourself with a random password and discard it. Also disable the account where available. Use the account's stored email for that invite. If an allowlist refuses it, sign-in is refused too, so keep that email off the list.
+6. If you use the v1 console, select **Users → Account lifecycle → Revoke all credentials** for each account, yours last. Confirm old sessions fail and you can sign in and step up again before reopening. Reissue pending invites and magic links.
 
-### Rotation procedure (DB mode, recommended)
+### Routine rotation with Postgres
 
-Currently rotation is operator-triggered through a SQL-level operation; a dedicated CLI is planned. The procedure:
+Use this only when the old key is still trusted. Plan a short interruption for token issuance. Use the v1 web console connected to the same Postgres signing-key store, with `console:admin:security` and a fresh admin step-up.
 
-1. Connect to Postgres as the admin role:
-   ```bash
-   docker compose exec postgres psql -U dollhouse -d dollhousemcp
-   ```
-2. Insert a new active signing key. The server picks up the new key automatically on next startup (or restart to force pickup):
-   ```sql
-   -- Example: deactivate current, insert new
-   UPDATE auth_signing_keys SET active = false WHERE kind = 'oauth-signing' AND active = true;
-   INSERT INTO auth_signing_keys (kid, kind, private_pem, public_jwks, active, created_at)
-     VALUES ('dh-' || encode(gen_random_bytes(16), 'hex'), 'oauth-signing',
-             <generate ECDSA P-256 key pair>, <jwks JSON>, true, NOW());
-   ```
-3. Restart the server.
-4. The JWKS endpoint will publish both keys until the old one's referenced tokens expire (~24h for refresh tokens).
-5. After the grace period, optionally delete the old key row:
-   ```sql
-   DELETE FROM auth_signing_keys WHERE kind = 'oauth-signing' AND active = false AND created_at < NOW() - INTERVAL '7 days';
-   ```
+1. Drain public traffic. In **Security → Signing keys**, find `jwks`, record the active ID and select **Rotate** once. Keep the authorization generation unchanged. The old key becomes inactive and can still verify tokens.
+2. Restart every issuer. An instance still holding the previous key returns HTTP 503 from `/token` even though `/jwks` already lists the new key. Confirm the new active ID in the console, both IDs at `/jwks` and successful token issuance before restoring traffic.
+3. Wait at least **one hour after the last old issuer restarts** for existing access tokens to expire. Select **Retire** for the old ID. Verify a retirement timestamp and confirm the ID disappears from `/jwks`.
+4. **Delete** is optional and permanent. Normally wait 24 hours after retirement. Cleanup can remove any inactive key whose stored rotation time is over 30 days old, even without retirement. Postgres resets that time on retirement.
 
-**Note:** A proper `dollhouse-rotate-jwks` CLI is on the roadmap. Until then, the SQL approach above is the supported path. The key-generation step is the part that needs care — see the AS source for the exact JWK format (ECDSA P-256 / ES256). The simplest approach is to extract the keypair from a fresh AS-generated key and rewrite the row.
-
-### Rotation procedure (filesystem mode)
-
-```bash
-# Remove the existing keyfile
-rm ~/.dollhouse/run/oauth-signing-key.json
-# Restart — a new key is auto-generated with a new kid
-docker compose restart dollhousemcp
-# or
-sudo systemctl restart dollhousemcp
-```
-
-This is the nuclear option for filesystem mode — there's no two-key transition. All previously-issued tokens become invalid on restart.
+**If Retire is hidden:** After 24 hours the console may label a key retired without a retirement timestamp. “Verifies until” does not control verification. If the timestamp is missing, use the authenticated same-origin console client to send `POST /api/v1/admin/security/signing-keys/jwks/{kid}/retire` with JSON `{}`. Use a fresh security-admin step-up (within 60 seconds), the `dh_session` and `dh_csrf` cookies, matching console `Origin`, `X-Console-Request: 1`, `X-CSRF-Token` matching the CSRF cookie and a new UUID as `Idempotency-Key`.
 
 ### Invalidation impact
 
-- **DB mode with proper rotation (insert new, deactivate old):** zero immediate invalidation. Old-`kid` tokens validate until expiration; new tokens use the new `kid`.
-- **DB mode with row replacement (delete then insert, or filesystem mode):** all existing tokens fail validation. Every user must re-authenticate.
-- **OAuth grants / refresh tokens:** survive a graceful rotation but not a hard-replace. After hard replace, every client needs a fresh `/authorize` flow.
+Routine rotation, retirement and deletion preserve OAuth sessions, grants and refresh tokens. Retirement immediately stops the server accepting tokens signed by that key. Independent verifiers may still cache public keys.
 
 ### Multi-replica coordination
 
-In DB mode the key is shared via the table — all replicas see the same key. In filesystem mode there is no multi-replica support without env-var-overridden file paths pointing at shared storage.
+Use one filesystem server. Postgres replicas share the key store. A database lock serializes the generation change so later replicas see the completed transition. Keep older instances offline and use the same generation and configured secrets everywhere.
 
 ### Recovery
 
-If you accidentally delete a still-needed key row, tokens issued under that `kid` become uninvalidatable. There's no recovery beyond having every user re-auth. **Always insert the new key before deactivating the old one in DB mode.**
+Keep the higher generation on rollback. Correct the configuration and restart against the same storage. If routine rotation succeeded but token issuance fails, check the active ID and restart stale issuers before trying another rotation. Never reactivate a compromised key. Cleared OAuth sessions cannot be restored by rolling back.
 
 ---
 
@@ -366,11 +343,7 @@ The biggest risk to secrets isn't a sophisticated attacker — it's letting them
 
 ### Multi-replica means same secret across replicas
 
-For every secret that the AS reads from env (cookie, invite token, GitHub OAuth secret), all replicas must agree. The deploy pattern is:
-
-1. Update the secret store with the new value.
-2. Restart replicas one at a time.
-3. Mid-rotation window (seconds to minutes depending on rolling-restart speed), some requests may hit a replica with one value and a follow-up request hits a replica with the other. For cookie-signing this means a fraction of `/interaction` sessions need to retry; for GitHub OAuth secret it's nearly invisible (the GitHub-side overlap covers the gap).
+Follow the procedure for the [cookie](#cookie-signing-secret), [invite](#invite-token-secret), [GitHub OAuth](#github-oauth-client-secret) or [signing](#jwks-signing-key) secret. Never use a rolling restart for a generation change or suspected leak.
 
 ### Backups must be encrypted separately
 
@@ -382,13 +355,9 @@ Use `.gitignore`. Use `git secrets` or `pre-commit` hooks if you've ever had a n
 
 ### After a confirmed compromise
 
-If you have reason to believe any of these secrets was actually exposed (config leaked, log file with secrets, infected host):
+Restrict access and secure the affected systems. Replace every exposed secret using its own procedure. For an embedded signing key, key store or backup, follow [embedded signing key exposure](#embedded-signing-key-exposure) before reopening. This covers embedded OAuth and the console sessions you explicitly revoke. Review other credentials separately.
 
-1. Rotate the leaked secret first (fastest stop-the-bleeding).
-2. Rotate every other secret on the same host within the hour (the attacker may have moved laterally).
-3. Audit the `auth_audit_events` / `auth_identity_events` tables for unusual sign-in activity since the suspected leak time.
-4. Force re-auth on all users (rotate the JWKS key hard — every existing token becomes invalid). Users see a "please sign in again" prompt on next MCP request.
-5. Notify your users that a re-auth was required, with whatever level of detail is appropriate for the audience.
+Review `auth_identity_events` (Postgres) or `$DH_STATE/auth/audit.jsonl` (filesystem) for unusual activity during the exposure. Notify affected users about required sign-in or credential changes.
 
 ---
 

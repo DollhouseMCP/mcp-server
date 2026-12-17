@@ -25,13 +25,15 @@ import * as os from 'node:os';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { recordSharedPortfolio } from '../../config/transport.js';
+import { assertHttpLayoutAllowed } from '../../server/RuntimeAdmission.js';
 import { env } from '../../config/env.js';
-import { hasExplicitWebPortfolio, standaloneWebStateDir } from '../../config/standaloneWebPaths.js';
+import { standaloneWebStateDir } from '../../config/standaloneWebPaths.js';
 import { FlatPathResolver } from '../../paths/FlatPathResolver.js';
 import type { IUserPathResolver } from '../../paths/IUserPathResolver.js';
 import { LegacyDetectingPathResolver } from '../../paths/LegacyDetectingPathResolver.js';
 import { PackageResourceLocator } from '../../paths/PackageResourceLocator.js';
-import { PathService, type UserIdResolver } from '../../paths/PathService.js';
+import { belongsToLayout, PathService, validatePortfolioOverride, type UserIdResolver } from '../../paths/PathService.js';
 import {
   resolveDataDirectory,
   type ResolveOptions,
@@ -78,13 +80,17 @@ export class PathsServiceRegistrar {
     }
     const homeDir = (homeDirEnv && homeDirEnv.length > 0) ? homeDirEnv : os.homedir();
     const legacyRoot = path.join(homeDir, '.dollhouse');
+    const override = process.env.DOLLHOUSE_PORTFOLIO_DIR;
+    // Validate before resolution normalizes away parent segments.
+    const directory = override?.trim();
+    if (directory) validatePortfolioOverride(directory);
     const portfolioRoot = resolveDataDirectory('portfolio-root', {
       platform: process.platform,
       homeDir,
-      env: process.env,
+      env: { DOLLHOUSE_PORTFOLIO_DIR: override },
     });
 
-    const { userPathResolver, useLegacy } = await this.resolveLayout(legacyRoot, portfolioRoot);
+    const { userPathResolver, useLegacy, reason, portfolio } = await this.resolveLayout(legacyRoot, portfolioRoot, !!directory);
 
     // Build the shared ResolveOptions applied to every resolveDataDir
     // call. When the detected anchor matches the legacy root, all
@@ -129,16 +135,24 @@ export class PathsServiceRegistrar {
       packageLocator: container.resolve<PackageResourceLocator>('PackageResourceLocator'),
       userIdResolver: container.resolve<UserIdResolver>('UserIdResolver'),
       dataDirectoryOptions,
+      layoutDecision: reason,
+      portfolioBase: portfolio,
     }));
   }
 
-  private async resolveLayout(legacyRoot: string, portfolioRoot: string) {
+  private async resolveLayout(legacyRoot: string, portfolioRoot: string, hasOverride: boolean) {
     // An explicit standalone portfolio names the element directory itself.
     // Never inspect a different installation to decide how to interpret it.
-    if (hasExplicitWebPortfolio() && env.DOLLHOUSE_STORAGE_BACKEND === 'file') {
+    if (hasOverride && process.argv.includes('--web') && env.DOLLHOUSE_STORAGE_BACKEND === 'file') {
       const state = standaloneWebStateDir();
+      const anchor = state ?? legacyRoot;
+      const userPathResolver = new FlatPathResolver(anchor, portfolioRoot, state);
+      recordSharedPortfolio({ kind: 'flat', anchor });
+      assertHttpLayoutAllowed();
       return {
-        userPathResolver: new FlatPathResolver(state ?? legacyRoot, portfolioRoot, state),
+        userPathResolver,
+        portfolio: portfolioRoot,
+        reason: 'legacy' as const,
         useLegacy: !state,
       };
     }
@@ -150,20 +164,30 @@ export class PathsServiceRegistrar {
     const userPathResolver = await LegacyDetectingPathResolver.detect({
       legacyRoot,
       portfolioRoot,
+      databaseStorage: env.DOLLHOUSE_STORAGE_BACKEND === 'database',
     });
+
+    const anchorRoot = userPathResolver.getAnchorRoot();
+    const useLegacy = anchorRoot === path.resolve(legacyRoot);
+    const portfolio = useLegacy && !hasOverride
+      ? resolveDataDirectory('portfolio-root', { legacyRoot, env: {} })
+      : portfolioRoot;
+    if (userPathResolver.getLayout() === 'flat') {
+      recordSharedPortfolio({ kind: 'flat', anchor: anchorRoot });
+    } else if (env.DOLLHOUSE_STORAGE_BACKEND === 'file' && !belongsToLayout(portfolio, anchorRoot)) {
+      recordSharedPortfolio({ kind: 'override', anchor: anchorRoot, portfolio });
+    }
+    assertHttpLayoutAllowed();
 
     // Database deployments retain path resolution without requiring writable file storage.
     if (env.DOLLHOUSE_STORAGE_BACKEND !== 'database') await userPathResolver.persistLayoutDecision();
-
-    const anchorRoot = userPathResolver.getAnchorRoot();
-    const resolvedLegacy = path.resolve(legacyRoot);
 
     // On fresh installs (no legacy root detected), create the base
     // directory structure so the per-user layout is ready from the start.
     // `~/DollhouseMCP/users/` and `~/DollhouseMCP/shared/` are created
     // so PortfolioManager.initialize() has a proper root to work with,
     // and Step 4.6's shared pool has a slot reserved.
-    if (userPathResolver.getLayout() === 'per-user' && anchorRoot !== resolvedLegacy) {
+    if (userPathResolver.getLayout() === 'per-user' && !useLegacy) {
       try {
         await fs.mkdir(path.join(portfolioRoot, 'users'), { recursive: true });
         await fs.mkdir(path.join(portfolioRoot, 'shared'), { recursive: true });
@@ -172,6 +196,6 @@ export class PathsServiceRegistrar {
       }
     }
 
-    return { userPathResolver, useLegacy: anchorRoot === resolvedLegacy };
+    return { userPathResolver, useLegacy, portfolio, reason: userPathResolver.getDecisionReason() };
   }
 }

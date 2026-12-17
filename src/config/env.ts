@@ -702,6 +702,9 @@ const envSchema = z.object({
   /** Default subject for auto-generated startup token (local dev). */
   DOLLHOUSE_AUTH_LOCAL_DEFAULT_SUB: z.string().optional(),
 
+  /** Warn at HTTP startup when local sign-in uses a flat file layout. */
+  DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING: envBool(true),
+
   /**
    * GitHub OAuth client ID. Originally introduced for the legacy
    * portfolio-sync feature (server → GitHub, device flow). Cycle-17

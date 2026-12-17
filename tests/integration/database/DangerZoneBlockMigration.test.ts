@@ -35,7 +35,7 @@ function container() {
   value.register('DatabaseInstance', () => application.db, { override: true });
   value.register('SystemDatabaseInstance', () => system.db, { override: true });
   value.register('BootstrappedUserId', () => user, { override: true });
-  value.register('UserPathResolver', () => ({ getLayout: () => 'per-user', getAnchorRoot: () => path.join(root, 'portfolio'), getUserSecurityDir: (id: string) => path.join(root, 'portfolio', 'users', id, 'security') }), { override: true });
+  value.register('UserPathResolver', () => ({ getLayout: () => 'per-user', getDecisionReason: () => 'recorded', getAnchorRoot: () => path.join(root, 'portfolio'), getUserSecurityDir: (id: string) => path.join(root, 'portfolio', 'users', id, 'security') }), { override: true });
   value.register('DangerZoneBlockStoreFactory', () => (id: string) => new DatabaseDangerZoneBlockStore(application.db, id), { override: true });
   value.register('DangerZoneEnforcer', () => new DangerZoneEnforcer(new DatabaseDangerZoneBlockStore(application.db, user)), { override: true });
   return { value, boundary: value as unknown as StartupBoundary };
@@ -167,7 +167,7 @@ it.each(['attributed', 'unattributed'])('serializes concurrent %s startup import
   }));
   const events = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
   await runConcurrentImports({ database: application.db, systemDatabase: system.db, userId: user, legacyRoot,
-    pathResolver: { getLayout: () => 'per-user', getAnchorRoot: () => anchor, getUserSecurityDir: () => path.dirname(userFile) } });
+    pathResolver: { getLayout: () => 'per-user', getDecisionReason: () => 'recorded', getAnchorRoot: () => anchor, getUserSecurityDir: () => path.dirname(userFile) } });
   if (attribution === 'unattributed') expect(events.mock.calls.filter(([event]) => event.details === 'Legacy block file retained without user attribution')).toHaveLength(1);
   expect(await fs.readdir(path.dirname(rootFile))).toEqual([expect.stringMatching(attribution === 'attributed' ? /\.imported-/ : /\.unattributed-/)]);
   expect(await fs.readdir(path.dirname(userFile))).toEqual([expect.stringMatching(/\.imported-/)]);
@@ -214,7 +214,7 @@ it('completes with one shared connection for system and import transactions', as
   await fs.writeFile(filename, JSON.stringify({ version: 1, blocks: { single: null } }));
   try {
     await runDangerZoneBlocksToDatabaseMigration({ database: single.db, systemDatabase: single.db, userId: user, legacyRoot,
-      pathResolver: { getLayout: () => 'flat', getAnchorRoot: () => legacyRoot, getUserSecurityDir: () => directory } });
+      pathResolver: { getLayout: () => 'flat', getDecisionReason: () => 'legacy', getAnchorRoot: () => legacyRoot, getUserSecurityDir: () => directory } });
     expect(await single.db.select().from(dangerZoneBlockEvidence)).toHaveLength(1);
     expect(await fs.readdir(directory)).toEqual([expect.stringMatching(/\.imported-/)]);
   } finally { await single.close(); }
@@ -247,7 +247,7 @@ it('keeps an attributed invalid source in place with an actionable failure', asy
   await fs.writeFile(filename, '{');
   const failure = await runDangerZoneBlocksToDatabaseMigration({
     database: application.db, systemDatabase: system.db, userId: user, legacyRoot,
-    pathResolver: { getLayout: () => 'flat', getAnchorRoot: () => legacyRoot, getUserSecurityDir: () => directory },
+    pathResolver: { getLayout: () => 'flat', getDecisionReason: () => 'legacy', getAnchorRoot: () => legacyRoot, getUserSecurityDir: () => directory },
   }).catch(error => error as Error);
   expect(failure).toMatchObject({ message: expect.stringContaining(
     filename + ': file is not valid block state (invalid: invalid JSON).',
