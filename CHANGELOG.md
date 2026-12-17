@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-17
+
+### Ensemble conditions
+
+- Harden condition evaluation with a bounded expression parser. Conditions no longer support method calls.
+- Validate conditions when creating, editing, or importing ensembles. Stored ensembles with unsupported expressions still load for repair. Elements with invalid conditions stay inactive.
+
 ## [2.1.1] - 2026-12-16
 
 ### Hooks and failover

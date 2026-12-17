@@ -17,7 +17,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
-import { copyFile } from 'node:fs/promises';
+import { copyFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DollhouseMCPServer } from '../../../src/index.js';
 import { ElementType } from '../../../src/portfolio/types.js';
@@ -186,6 +186,111 @@ describe('Ensemble CRUD Operations (Integration)', () => {
       // Ignore cleanup errors
     }
   }
+
+  describe('Condition authoring and legacy files', () => {
+    const type = ElementType.ENSEMBLE;
+    const name = 'test-legacy-conditions';
+    const member = { element_name: 'test-skill-review', element_type: 'skill', activation: 'conditional' };
+    const valid = 'priority > 40';
+
+    it('refuses prose during create and edit without publishing either change', async () => {
+      await createTestSkill(member.element_name);
+      const path = join(containerContext.portfolioDir, 'ensembles', `${name}.md`);
+      const created = await server.createElement({
+        name, type, description: 'Test ensemble conditions',
+        metadata: { elements: [{ ...member, condition: 'security review requested' }] }
+      });
+      expect(created.content[0].text).toMatch(/invalid condition/i);
+      await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+
+      await createTestEnsemble(name, [{ ...member, condition: valid }]);
+      const original = await readFile(path, 'utf8');
+      const edited = await server.editElement({
+        name, type, input: { elements: [{ ...member, condition: 'when the user asks for a security review' }] }
+      });
+      expect(edited.content[0].text).toMatch(/invalid condition/i);
+      expect(await readFile(path, 'utf8')).toBe(original);
+      ensembleManager.clearCache();
+      expect((await ensembleManager.load(`${name}.md`)).getElements()[0].condition).toBe(valid);
+    });
+
+    it('uses the edited length override when validating and reloading the same condition', async () => {
+      await createTestSkill(member.element_name);
+      await createTestEnsemble(name, [{ ...member, condition: valid }]);
+      const condition = `"${'x'.repeat(200)}" != ""`;
+      const edited = await server.editElement({
+        name, type, input: {
+          resource_limits: { max_condition_length: condition.length },
+          elements: [{ element_name: member.element_name, condition }]
+        }
+      });
+      expect(edited.content[0].text).toContain('✅');
+      ensembleManager.clearCache();
+      const stored = await ensembleManager.load(`${name}.md`);
+      expect(stored.getEffectiveLimits().MAX_CONDITION_LENGTH).toBe(condition.length);
+      expect(stored.getElements()[0].condition).toBe(condition);
+      stored.metadata.activationStrategy = 'conditional';
+      expect((await stored.runActivation(async () => {})).activatedElements).toEqual([member.element_name]);
+    });
+
+    it('loads, lists, activates, repairs and deletes an ensemble with legacy conditions', async () => {
+      const names = [member.element_name, 'test-skill-empty', 'test-skill-null', 'test-skill-blank'];
+      for (const skill of names) await createTestSkill(skill);
+      const file = `${name}.md`;
+      const path = join(containerContext.portfolioDir, 'ensembles', file);
+      const conditions = ['code review', '', null, '   '];
+      const members = names.map((element_name, index) => ({
+        ...member, element_name, priority: 50, condition: conditions[index]
+      }));
+      await writeFile(path, `---
+name: ${name}
+description: Stored legacy conditions
+activationStrategy: sequential
+elements: ${JSON.stringify(members)}
+---
+`);
+      ensembleManager.clearCache();
+      const loaded = await ensembleManager.load(file);
+      expect(loaded.getElements().map(item => item.condition)).toEqual(['code review', undefined, undefined, undefined]);
+      expect((await ensembleManager.list()).map(item => item.metadata.name)).toContain(name);
+      expect(await ensembleManager.find(item => item.metadata.name === name)).toBeDefined();
+      const sequential = await loaded.runActivation(async () => {});
+      expect(sequential.activatedElements).toEqual(names);
+      loaded.metadata.activationStrategy = 'conditional';
+      const conditional = await loaded.runActivation(async () => {});
+      expect(conditional.activatedElements).toEqual(names.slice(1));
+
+      ensembleManager.clearCache();
+      const repaired = await server.editElement({
+        name, type, input: { elements: [{ element_name: member.element_name, condition: valid }] }
+      });
+      expect(repaired.content[0].text).toContain('✅');
+      ensembleManager.clearCache();
+      const reloaded = await ensembleManager.load(file);
+      expect(reloaded.getElements().map(item => item.condition)).toEqual([valid, undefined, undefined, undefined]);
+      const deleted = await server.deleteElement({ name, type });
+      expect(deleted.content[0].text).toContain('✅');
+      await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('deletes a legacy file without requiring a repair first', async () => {
+      const path = join(containerContext.portfolioDir, 'ensembles', `${name}.md`);
+      await writeFile(path, `---
+name: ${name}
+description: Unrepaired legacy ensemble
+elements:
+  - element_name: test-skill-review
+    element_type: skill
+    activation: conditional
+    condition: code review
+---
+`);
+      ensembleManager.clearCache();
+      const deleted = await server.deleteElement({ name, type });
+      expect(deleted.content[0].text).toContain('✅');
+      await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+  });
 
   // ====================================================================
   // createElement Tests

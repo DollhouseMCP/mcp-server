@@ -1,5 +1,5 @@
 import { normalizeAuthoredAgentGoals } from '../../elements/agents/agentGoalInput.js';
-import {effectiveEnsembleMemberName} from '../../elements/ensembles/ensembleConfiguration.js';
+import { authoredResourceLimits, effectiveEnsembleMemberName } from '../../elements/ensembles/ensembleConfiguration.js';
 import { isDeepStrictEqual } from 'node:util';
 import { DefinitionIdentityChangeError, assertDefinitionIdentity } from '../../elements/base/DefinitionIdentityChangeError.js';
 import { validateRawRequestTextFields } from '../../services/validation/GenericElementValidator.js';
@@ -767,6 +767,14 @@ async function buildElementUpdate(
     normalizeAgentAliases(plan.updateObject.metadata as Record<string, unknown>);
     plan.updateObject.metadata = normalizeAuthoredAgentGoals(plan.updateObject.metadata as Record<string, unknown>);
   }
+  if (normalizedType === ElementType.ENSEMBLE && plan.updateObject.metadata) {
+    const metadata = plan.updateObject.metadata as Record<string, unknown>;
+    const limits = authoredResourceLimits(metadata);
+    if (limits?.maxConditionLength !== undefined) {
+      metadata.resourceLimits = limits;
+      delete metadata.resource_limits;
+    }
+  }
   return plan;
 }
 
@@ -1033,6 +1041,9 @@ function applyMergedElementUpdate(
       element.metadata,
       mergedData.metadata as Record<string, unknown>
     );
+    if (element instanceof Ensemble && (updateObject.metadata as Record<string, unknown>)?.resourceLimits) {
+      element.invalidateLimitsCache();
+    }
   }
   // Agent instructions have a runtime extension mirror, not authored extension data.
   if (type === ElementType.AGENT && typeof updateObject.instructions === 'string') {

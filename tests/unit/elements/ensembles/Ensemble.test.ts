@@ -379,7 +379,7 @@ describe('Ensemble Element', () => {
       expect(() => {
         ensemble.updateElement('primary-skill', {
           activation: 'conditional',
-          condition: 'invalid${template}condition'  // Template interpolation blocked by CONDITION_PATTERN
+          condition: 'invalid${template}condition'
         });
       }).toThrow(/invalid.*condition/i);
     });
@@ -777,9 +777,8 @@ describe('Ensemble Element', () => {
         condition: longCondition
       };
 
-      ensemble.addElement(element);
-      const retrieved = ensemble.getElement('test');
-      expect(retrieved?.condition?.length || 0).toBeLessThanOrEqual(ENSEMBLE_LIMITS.MAX_CONDITION_LENGTH);
+      expect(() => ensemble.addElement(element)).toThrow('Invalid activation condition syntax');
+      expect(ensemble.getElement('test')).toBeUndefined();
     });
 
     it('should limit number of dependencies', () => {
