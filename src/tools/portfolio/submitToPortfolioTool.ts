@@ -838,7 +838,7 @@ export class SubmitToPortfolioTool {
   private normalizeWithinPortfolio(filePath: string): string {
     if (filePath.includes('\0')) throw new Error('Null bytes are not allowed in a path');
     const normalizedPath = path.normalize(filePath);
-    const portfolioBase = path.resolve(this.portfolioManager.getBaseDir());
+    const portfolioBase = path.resolve(this.portfolioManager.getEffectivePortfolioDir());
     if (path.isAbsolute(normalizedPath)) {
       // Native path.relative applies Windows case folding and checks directory boundaries.
       const relative = path.relative(portfolioBase, path.resolve(normalizedPath));

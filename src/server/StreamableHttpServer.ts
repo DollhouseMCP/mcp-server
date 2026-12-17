@@ -581,6 +581,11 @@ function runHostedDeploymentSafetyChecks(config: HostedDeploymentSafetyConfig): 
   }
 }
 
+/**
+ * Admits HTTP before binding the listener. If a direct caller prepares a container
+ * later, path registration can refuse its layout; no session can be built without
+ * a prepared container, and the caller must close this runtime on that failure.
+ */
 export async function createStreamableHttpRuntime(
   createSessionAttachment: (transport: StreamableHTTPServerTransport, authClaims?: AuthClaims, clientInfo?: McpClientInfo) => Promise<StreamableHttpSessionAttachment>,
   options: StreamableHttpRuntimeOptions = {},

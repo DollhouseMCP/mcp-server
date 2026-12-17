@@ -2,7 +2,7 @@ import { constants } from 'node:os';
 import { logger } from '../../utils/logger.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 
-export type BlockImportStage = 'users' | 'discovery' | 'directory' | 'inspect' | 'read' | 'database' | 'retention' | 'chmod' | 'rename' | 'setup';
+export type BlockImportStage = 'users' | 'discovery' | 'directory' | 'directory-inspect' | 'directory-link' | 'inspect' | 'read' | 'database' | 'retention' | 'chmod' | 'rename' | 'setup';
 export interface BlockImportFailureContext {
   stage: BlockImportStage;
   sourcePath?: string;
@@ -18,6 +18,8 @@ const reasons: Record<BlockImportStage, string> = {
   users: 'could not list users (database error)',
   discovery: 'could not discover legacy block files',
   directory: 'could not list the users directory',
+  'directory-inspect': 'could not inspect the directory',
+  'directory-link': 'directory is a link',
   inspect: 'could not inspect the block-state file',
   read: 'could not read the block-state file',
   database: 'database error during import',
@@ -26,7 +28,8 @@ const reasons: Record<BlockImportStage, string> = {
   rename: 'could not rename the retained file',
   setup: 'could not initialize the blocked-agent import',
 };
-const steps: Partial<Record<BlockImportStage, string>> = { users: 'listing users', directory: 'listing the users directory' };
+const steps: Partial<Record<BlockImportStage, string>> = { users: 'listing users', directory: 'listing the users directory',
+  'directory-inspect': 'inspecting directory', 'directory-link': 'inspecting directory' };
 const reference = 'See docs/security/architecture.md (Blocked-agent persistence).';
 
 function migrationFailureCode(cause: unknown): string | undefined {
@@ -40,6 +43,8 @@ function migrationFailureCode(cause: unknown): string | undefined {
 }
 
 function migrationRemedy(context: BlockImportFailureContext): string {
+  if (context.stage === 'directory-link') return `Replace the linked directory with a real directory, then restart. ${reference}`;
+  if (context.stage === 'directory-inspect') return `Check the directory and its read permissions, then restart. ${reference}`;
   if (context.importRecorded) return `The import itself was recorded. Preserve the file, fix permissions or the reported file condition, then restart to retry only the retention rename. ${reference}`;
   if (context.stage === 'retention' || context.stage === 'chmod' || context.stage === 'rename') return `Database-mode start-up could not set this file aside for review because it cannot be attributed to a single user. Preserve the file, check permissions on the security directory, then restart. ${reference}`;
   if (context.stage === 'users' || context.stage === 'database') return `Check database availability and migration permissions, then restart. Preserve any source file for review. ${reference}`;

@@ -94,7 +94,9 @@ Point your MCP client at `http://127.0.0.1:3000/mcp`. The client triggers OAuth,
 
 ## Path B — Local-password on filesystem (single-user real flow)
 
-Username + argon2 password. Persisted to `~/.dollhouse/auth/`. Survives restarts. First user issued via the CLI is auto-claimed as admin.
+Embedded `local-password` requires a per-user file layout even for one account. The separate `local` provider allows a flat layout. If `~/.dollhouse/` uses a flat layout, HTTP startup will refuse this configuration. Follow [HTTP storage layout](./deployment-configuration.md#http-storage-layout) before issuing an invite.
+
+Username + argon2 password. Accounts persist in the `auth/` subdirectory of the platform state directory or `DOLLHOUSE_STATE_DIR` when set. First user issued via the CLI is auto-claimed as admin.
 
 ```bash
 # One-time setup
@@ -132,6 +134,8 @@ To add more users later: run `npx dollhouse-create-user --username <name> --emai
 ## Path C — GitHub OAuth on filesystem (small team)
 
 Users sign in with their GitHub identity. Filesystem storage. Operator pre-claims one GitHub user as admin.
+
+GitHub sign-in requires a per-user file layout even for one account. HTTP startup will refuse an existing flat `~/.dollhouse/` layout. Follow [HTTP storage layout](./deployment-configuration.md#http-storage-layout) before provisioning the admin.
 
 ```bash
 # 1. Register a GitHub OAuth app at https://github.com/settings/developers
@@ -201,13 +205,13 @@ npm run db:setup
 `db:setup`:
 - starts `dollhousemcp-postgres` via `docker/docker-compose.db.yml`
 - creates two roles: `dollhouse` (admin/superuser, used for migrations) and `dollhouse_app` (NOBYPASSRLS, used at runtime)
-- runs all migrations including the auth tables (`auth_kv`, `auth_accounts`, `auth_audit_events`)
+- runs all migrations including the auth tables listed below
 - applies post-migration permissions (RLS, grants on auth tables)
 
 Verify:
 ```bash
 docker exec -it dollhousemcp-postgres psql -U dollhouse -d dollhousemcp -c '\dt auth_*'
-# Should list: auth_accounts, auth_audit_events, auth_kv
+# Should include auth_accounts, auth_allowlist, auth_identity_events, auth_kv and auth_signing_keys
 ```
 
 ### Env
@@ -331,18 +335,31 @@ User accounts created in filesystem auth-storage mode do NOT follow over — tho
 
 ## Storage backend: filesystem vs Postgres
 
+For the Bash examples below, set `DH_STATE` and `DH_RUN` to the absolute state and run directories used by the server. Use the server account’s home (or `DOLLHOUSE_HOME_DIR` when set) for `<home>`. The two overrides are independent. Setting `DOLLHOUSE_STATE_DIR` alone leaves the run directory at its platform default.
+
+| Platform | State directory (`DH_STATE`) | Run directory (`DH_RUN`) |
+|---|---|---|
+| Linux | `$XDG_STATE_HOME/dollhousemcp` (default `<home>/.local/state/dollhousemcp`) | `run/` under the Linux default state directory, including any `XDG_STATE_HOME` selection |
+| macOS | `<home>/Library/Application Support/DollhouseMCP` | `<home>/Library/Application Support/DollhouseMCP/run` |
+| Windows | `%LOCALAPPDATA%/DollhouseMCP/Data` | `%LOCALAPPDATA%/DollhouseMCP/Run` |
+| Explicit override | `DOLLHOUSE_STATE_DIR` | `DOLLHOUSE_RUN_DIR` |
+
+If Windows has no `LOCALAPPDATA`, use `<home>/AppData/Local`. In Bash on Windows, use the shell’s absolute paths for these directories.
+
+The embedded server keeps filesystem accounts in `$DH_STATE/auth/accounts.json` and the bootstrap record in `$DH_STATE/auth/bootstrap.json`. Its `signing-keys.json` in that same directory holds the JWKS signing key and any server-generated cookie and invite secrets. The account CLI can also create a separate `$DH_RUN/invite-secret.bin` when the invite secret is unset.
+
 | | Filesystem | Postgres |
 |---|---|---|
 | When to use | Solo dev, single replica, ≤500 accounts | Multi-replica HA, hosted, GDPR / audit / compliance, scale |
 | Setup | `npm run build` + start | `npm run db:setup` once, then start |
-| State location | `~/.dollhouse/auth/` (or `DOLLHOUSE_RUN_DIR` / platform-equivalent) | `auth_*` tables in Postgres |
+| State location | `$DH_STATE/auth/` | `auth_*` tables in Postgres |
 | Durability | OS file durability + manual backups | Postgres replication, point-in-time recovery, `pg_dump` |
 | Concurrent CLI safety | OS-level `O_EXCL` create on bootstrap.json | Atomic `INSERT ... ON CONFLICT` |
 | Audit log | `audit.jsonl`, rotates to `.1` at 50MB | `auth_identity_events` table (append-only) |
 | TTL cleanup | Lazy on `genericGet` + `sweepExpiredKv` (call manually for now) | Lazy + `sweepExpiredKv` + future cron sweep |
 | Account lookup performance | O(n) full-file read on `findAccount` | O(log n) via index on `sub` |
 | Multi-replica | NOT supported (each replica's filesystem is separate) | Supported, but cookie + invite secrets MUST be set via env identically across replicas |
-| Tooling | `cat ~/.dollhouse/auth/bootstrap.json` | `psql` / Drizzle Studio (`npm run db:studio`) |
+| Tooling | `cat "${DH_STATE:?}/auth/bootstrap.json"` | `psql` / Drizzle Studio (`npm run db:studio`) |
 
 **The hard constraint:** `DOLLHOUSE_AUTH_STORAGE_BACKEND=postgres` requires `DOLLHOUSE_STORAGE_BACKEND=database` and a valid `DATABASE_URL`. Auth tables and app tables live in the same Postgres instance.
 
@@ -550,7 +567,7 @@ docker exec -it dollhousemcp-postgres psql -U dollhouse -d dollhousemcp
 \dt auth_*
 SELECT sub, provider, email, roles, last_auth_at FROM auth_accounts;
 SELECT model, count(*) FROM auth_kv GROUP BY model;
-SELECT type, sub, created_at FROM auth_audit_events ORDER BY created_at DESC LIMIT 20;
+SELECT type, sub, created_at FROM auth_identity_events ORDER BY created_at DESC LIMIT 20;
 ```
 
 ---
@@ -723,23 +740,41 @@ If you're toggling between methods during testing and want to preserve auth stat
 
 ### Filesystem backend
 
-```bash
-# Nuke ALL auth state (sessions, accounts, bootstrap, audit log, signing keys)
-rm -rf ~/.dollhouse/auth/
-rm ~/.dollhouse/run/oauth-signing-key.json     # forces fresh JWKS
-rm ~/.dollhouse/run/cookie-signing-secret.bin  # only if you didn't pin via env
+Stop the server, verify the [state and run directories](#storage-backend-filesystem-vs-postgres) and back up the files first. Choose one reset.
 
-# Or surgically — reset just bootstrap state
-rm ~/.dollhouse/auth/bootstrap.json
-# Restart server, re-run bootstrap CLI.
+#### Full reset
+
+This full reset removes accounts, sessions, audit history, stored keys and the sign-in allowlist. With `DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED=false`, an empty list lets anyone with a valid sign-in through. Restore the list or set `DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED=true` before making the server reachable again.
+
+For a full reset only, record the target of any symbolic link at `auth` or `invite-secret.bin` before running the command. It removes only the link. Delete the target separately only after verifying that it contains nothing except this server’s sign-in data.
+
+```bash
+(
+  : "${DH_STATE:?}" "${DH_RUN:?}"
+  rm -rf -- "${DH_STATE:?}/auth" && rm -f -- "${DH_RUN:?}/invite-secret.bin" &&
+    [[ ! -e "$DH_STATE/auth" && ! -L "$DH_STATE/auth" &&
+       ! -e "$DH_RUN/invite-secret.bin" && ! -L "$DH_RUN/invite-secret.bin" ]]
+)
 ```
+
+Check that the full reset exits successfully and both targets are gone before restarting. If either removal fails, correct the problem and repeat the full reset.
+
+#### Bootstrap-only reset
+
+Remove only the bootstrap record. Do not remove `auth`, `invite-secret.bin` or their link targets.
+
+```bash
+rm -- "${DH_STATE:?}/auth/bootstrap.json"
+```
+
+Restart the server and run the bootstrap CLI again. Secrets supplied through the environment remain in effect.
 
 ### Postgres backend
 
 ```bash
 docker exec -it dollhousemcp-postgres psql -U dollhouse -d dollhousemcp -c \
-  "TRUNCATE auth_accounts, auth_kv, auth_audit_events;"
-rm ~/.dollhouse/run/oauth-signing-key.json     # JWKS still on disk
+  "TRUNCATE auth_accounts, auth_kv, auth_identity_events;"
+# Postgres stores signing keys in auth_signing_keys. The command above leaves them in place.
 # Restart, re-run bootstrap.
 
 # Full nuke — drops the database, re-migrates
@@ -749,23 +784,34 @@ npm run db:setup
 
 ### Backup (production)
 
-For Postgres:
+For Postgres, back up the whole database so the sign-in tables (`auth_accounts`, `auth_kv`, `auth_identity_events`, `auth_signing_keys` and `auth_allowlist`) stay together with linked `users` rows, console access policies and second factors. This dump includes application data and signing keys. Run it in a private backup directory and use the printed filename only after the command succeeds.
+
 ```bash
-pg_dump -h $PGHOST -U dollhouse -d dollhousemcp \
-  --table=auth_accounts --table=auth_kv --table=auth_audit_events \
-  -f auth-backup-$(date -u +%Y%m%dT%H%M%SZ).sql
+(
+  umask 077
+  dump=$(mktemp ./database-backup-XXXXXXXX) &&
+    pg_dump -h "${PGHOST:?}" -U dollhouse -d dollhousemcp -f "$dump" &&
+    printf 'Backup saved to %s\n' "$dump"
+)
 ```
 
-For filesystem:
+Stop the server before backing up filesystem storage. Set `DH_STATE` and `DH_RUN` as [described above](#storage-backend-filesystem-vs-postgres). Run this from a private backup directory outside both paths. If `auth`, anything inside it or `invite-secret.bin` is a symbolic link, back up its target separately. The archive stores the link itself.
+
 ```bash
-tar czf auth-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz \
-  ~/.dollhouse/auth/ \
-  ~/.dollhouse/run/oauth-signing-key.json \
-  ~/.dollhouse/run/cookie-signing-secret.bin \
-  ~/.dollhouse/run/invite-token-secret.bin
+(
+  umask 077
+  files=(-C "${DH_STATE:?}" auth)
+  if [[ -f "${DH_RUN:?}/invite-secret.bin" ]]; then
+    files+=(-C "$DH_RUN" invite-secret.bin)
+  else
+    echo "No invite-secret.bin found in $DH_RUN. Check the run directory." >&2
+  fi
+  archive="auth-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+  tar -czf "$archive" "${files[@]}" && tar -tvzf "$archive"
+)
 ```
 
-The four critical pieces of state to back up: auth tables (or `~/.dollhouse/auth/`), JWKS signing key, cookie signing secret, invite token secret. See [`SECTION-8.1-DR-RUNBOOK.md`](../../../docs/SECTION-8.1-DR-RUNBOOK.md) (filesystem-only) for the full DR procedure.
+Before relying on the archive, check the listing for a regular `auth/accounts.json` file and verify any separate backups of linked targets. To restore with the server stopped, put `auth/` under `DH_STATE`, return `invite-secret.bin` to `DH_RUN` if present and restore linked targets to their original locations. Restore any configured `DOLLHOUSE_COOKIE_SIGNING_SECRET` and `DOLLHOUSE_INVITE_TOKEN_SECRET` from your secret manager. See [`SECTION-8.1-DR-RUNBOOK.md`](../../../docs/SECTION-8.1-DR-RUNBOOK.md) (filesystem-only) for the full DR procedure.
 
 ---
 

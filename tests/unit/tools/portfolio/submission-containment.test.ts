@@ -5,7 +5,7 @@ import { SubmitToPortfolioTool } from '../../../../src/tools/portfolio/submitToP
 describe('portfolio submission containment', () => {
   const base = path.resolve('virtual', 'portfolio');
   const tool: SubmitToPortfolioTool = Object.assign(Object.create(SubmitToPortfolioTool.prototype), {
-    portfolioManager: { getBaseDir: () => base },
+    portfolioManager: { getEffectivePortfolioDir: () => base },
   });
   it('refuses NUL rather than silently addressing a different file', () => {
     expect(() => tool['normalizeWithinPortfolio'](path.join(base, 'a\0.md'))).toThrow('Null bytes');

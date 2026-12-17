@@ -200,7 +200,8 @@ describe('SubmitToPortfolioTool', () => {
     
     mockPortfolioManager = {
       getElementDir: jest.fn().mockReturnValue('/test/portfolio/personas'),
-      getBaseDir: jest.fn().mockReturnValue('/test/portfolio')
+      getBaseDir: jest.fn().mockReturnValue('/test/portfolio'),
+      getEffectivePortfolioDir: jest.fn(() => mockPortfolioManager.getBaseDir())
     };
     MockPortfolioManager.mockImplementation(() => mockPortfolioManager);
     MockPortfolioManager.getInstance = jest.fn().mockReturnValue(mockPortfolioManager);

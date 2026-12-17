@@ -51,7 +51,7 @@ These combine into four deployment configurations:
 |--------------|-----------|---------|-------------|
 | **stdio + file** | stdio | filesystem | Local use with a single MCP client (Claude Code, Claude Desktop, etc.) — the default, zero configuration required |
 | **stdio + database** | stdio | PostgreSQL | Local use, but you want durable database-backed storage for elements and session state |
-| **http + file** | Streamable HTTP | filesystem | Remote or multi-client access without database infrastructure; simpler to operate but all sessions share one user identity |
+| **http + file** | Streamable HTTP | filesystem | Remote or multi-client access without database infrastructure; sessions share one portfolio on a flat layout |
 | **http + database** | Streamable HTTP | PostgreSQL | Full hosted multi-user deployment with per-user data isolation enforced at the database layer |
 
 ---
@@ -67,7 +67,7 @@ Use `stdio + file` — this is the default. No configuration required. Install a
 Use `stdio + database`. You get the simplicity of stdio (one client, no network exposure) with PostgreSQL-backed storage that persists independently of the filesystem and supports structured queries.
 
 **Individual who wants remote access** — connecting from a phone, second laptop, or multiple machines
-Use `http + file`. Run a persistent HTTP server at home or on a VPS. All sessions share a single user identity (no per-user isolation), so this is appropriate for personal use only.
+Use `http + file`. Run a persistent HTTP server at home or on a VPS. On a flat layout, all sessions share one portfolio. Use that layout for personal use only.
 
 **Team or organization deploying for multiple users**
 Use `http + database` — this is the recommended production configuration. The HTTP transport handles concurrent clients; PostgreSQL with Row-Level Security ensures each user sees only their own data. Pair with a reverse proxy (nginx, Caddy) for TLS.
@@ -230,6 +230,22 @@ DOLLHOUSE_HTTP_ALLOWED_HOSTS=myservice.example.com,api.example.com
 
 > **Warning:** Do not bind to `0.0.0.0` on bare-metal without a reverse proxy or firewall rule. This exposes the MCP endpoint to your network.
 
+#### HTTP storage layout
+
+HTTP startup refuses a flat file layout when multi-user sign-in is configured. It also refuses a per-user file layout if `DOLLHOUSE_PORTFOLIO_DIR` would send everyone to one shared portfolio. Unset the override or use the exact portfolio path in the startup message, without substituting a symbolic link. Disabling multi-user sign-in switches the server to single-user operation.
+
+The server allows the `local` provider and embedded sign-in with only `trivial-consent` in both cases. The local provider warns once at HTTP startup. On a flat layout, even different `--sub` values share the portfolio, stored GitHub token, state and backups. Before sharing the server, switch to database storage or a per-user file layout. If the layout is already per-user but the override shares a portfolio, unset `DOLLHOUSE_PORTFOLIO_DIR`. For one person, `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING=false` silences the warning without changing what is shared.
+
+For a fresh start, set `DOLLHOUSE_HOME_DIR` to an absolute path with no `.dollhouse` directory. Even an empty `.dollhouse` directory counts as a flat install. Directory overrides take precedence over the home. Unset or repoint every `DOLLHOUSE_*_DIR` override that points into the old directory, including `DOLLHOUSE_PORTFOLIO_DIR`, `DOLLHOUSE_CONFIG_DIR` and `DOLLHOUSE_STATE_DIR`.
+
+With all paths redirected to fresh locations, the old portfolio, stored GitHub token, configuration, audit key and blocked agents stay untouched. Even after a home change, `XDG_STATE_HOME` on Linux or `LOCALAPPDATA` on Windows can select the same sign-in state. For separate file-backed sign-in accounts and signing keys, set `DOLLHOUSE_STATE_DIR` to a new, empty absolute directory. If you keep an explicit state directory, the server continues to use the accounts and keys there.
+
+To keep existing elements, use database storage. From a source checkout, run `npm run db:import -- --user USER --portfolio-dir PATH` with the old portfolio directory and the owner’s exact sign-in subject. For password user `alice`, use `local_alice`. For GitHub, use `github_` followed by the numeric ID. An unmatched value can create a separate user and the import can still report success.
+
+[Check the owner and destination before importing](./migrating-to-postgres-and-hosted.md#preview-the-database-import). `--dry-run` reads only the source. A live import leaves the flat files in place but can overwrite newer edits to elements with the same type and name. Avoid `migrate:per-user` for multi-user HTTP setup because it moves existing elements and server state to one user ID.
+
+Database deployments need no layout preparation: they use per-user paths, leaving the local flat portfolio untouched. On a database-only volume, remove leftover token-bearing files from the old `.auth` folder, including `pending_token.txt` and sign-in helper handoff files. Do not remove those files where a stdio install still uses that folder; restart any sign-in that was in flight across the change.
+
 #### Web console
 
 In HTTP mode, the management console on port 41715 (`DOLLHOUSE_WEB_CONSOLE_PORT`, separate from the `/ui` web console) starts only when `DOLLHOUSE_HTTP_WEB_CONSOLE` is on and sign-in is disabled or single-user (the `local` provider, or the embedded provider with only `trivial-consent`). With enabled multi-user sign-in or the setting off, HTTP runs without it and `open_portfolio_browser` returns an error. It provides real-time session monitoring, log viewing with per-session filtering, a metrics dashboard, and a portfolio browser.
@@ -307,7 +323,7 @@ DollhouseMCP uses one of two filesystem layouts depending on your install histor
   security/
 ```
 
-This layout applies when `~/.dollhouse/` exists on disk and the per-user migration has not been run. All element files live directly under `portfolio/`; there is no per-user subdirectory. User identity is effectively single — all sessions read from and write to the same portfolio.
+With file storage, this layout applies when `~/.dollhouse/` exists on disk and the per-user migration has not been run. All element files live directly under `portfolio/`; there is no per-user subdirectory. User identity is effectively single — all sessions read from and write to the same portfolio.
 
 **Per-user layout (HTTP multi-user, or migrated legacy install):**
 
@@ -322,7 +338,6 @@ This layout applies when `~/.dollhouse/` exists on disk and the per-user migrati
         agents/
         memories/
         ensembles/
-        .backups/
       state/
       auth/
       backups/
@@ -330,7 +345,7 @@ This layout applies when `~/.dollhouse/` exists on disk and the per-user migrati
   shared/
 ```
 
-The directory tree above applies after running `npm run migrate:per-user` on a legacy install. Each user's data is sandboxed under their own `users/<userId>/` subtree. Cross-user filesystem access is blocked at the `PathValidator` level.
+On a legacy install, `npm run migrate:per-user` moves one person’s data into this layout under a single user ID. Each user's data is sandboxed under their own `users/<userId>/` subtree. Cross-user filesystem access is blocked at the `PathValidator` level.
 
 **New installs (no existing `~/.dollhouse/` directory):**
 
@@ -502,7 +517,7 @@ These CLI scripts are operator tools — they are not accessible to LLMs via MCP
 | `npm run db:migrate` | Apply pending migrations only (no container management) |
 | `npm run db:import` | Import filesystem portfolio files into the database |
 | `npm run db:export` | Export database elements to filesystem files |
-| `npm run migrate:per-user` | Migrate a flat portfolio layout to the per-user directory layout |
+| `npm run migrate:per-user` | Convert one person’s flat installation to a single user subtree from a source checkout |
 
 All require `DOLLHOUSE_DATABASE_URL` and `DOLLHOUSE_DATABASE_ADMIN_URL` to be set (except `migrate:per-user`, which works on the filesystem only and does not touch the database). See [Migrating Existing Setups](#migrating-existing-setups) for full usage details.
 
@@ -620,7 +635,7 @@ DollhouseMCP supports two mechanisms for user data isolation: filesystem layout 
 
 ### Filesystem: legacy flat layout (stdio, single user)
 
-By default, existing `~/.dollhouse/` installs use the flat layout. There is no per-user subdirectory — all data belongs to a single local user. This is correct for personal use and stdio mode.
+With file storage, existing `~/.dollhouse/` installs use the flat layout by default. There is no per-user subdirectory — all data belongs to a single local user. This is correct for personal use and stdio mode.
 
 **Legacy layout (stdio, single user):**
 
@@ -646,8 +661,9 @@ By default, existing `~/.dollhouse/` installs use the flat layout. There is no p
 
 In HTTP deployments with multiple users, the filesystem uses a per-user subdirectory layout. This layout is selected automatically when:
 
+- The server uses database storage, even if a legacy directory exists.
 - The server is a fresh install with no pre-existing `~/.dollhouse/` directory, **or**
-- You have run `npm run migrate:per-user` on a legacy install (which writes a marker file that triggers per-user layout on the next startup).
+- A completed `npm run migrate:per-user` conversion left a marker for the next startup. This converts one person’s installation. For multi-user HTTP, follow [HTTP storage layout](#http-storage-layout) instead.
 
 **Per-user layout (HTTP multi-user, or migrated legacy install):**
 
@@ -662,7 +678,6 @@ In HTTP deployments with multiple users, the filesystem uses a per-user subdirec
         agents/
         memories/
         ensembles/
-        .backups/
       state/
       auth/
       backups/
@@ -672,7 +687,7 @@ In HTTP deployments with multiple users, the filesystem uses a per-user subdirec
 
 Each user's data is sandboxed under their own `users/<userId>/` subtree. Path traversal outside a user's directory is blocked at the `PathValidator` level.
 
-> **Note:** The filesystem layout is detected from disk at startup, not controlled by a configuration variable. To migrate a flat install to per-user layout, see [Migrating Existing Setups](#migrating-existing-setups).
+> **Note:** The filesystem layout is detected from disk at startup, not controlled by a configuration variable. For multi-user setup, see [HTTP storage layout](#http-storage-layout).
 
 ### Database: Row-Level Security (automatic)
 
@@ -807,7 +822,7 @@ npm run auth:token -- --sub ci-runner --ttl 604800
 TOKEN=$(npm run auth:token -- --sub alice 2>/dev/null)
 ```
 
-> **Important:** The `--sub` value is the permanent identity for that user. If you generate a new token for the same `--sub`, the user's existing data remains intact — the token is just a credential, not the identity itself. If you use a different `--sub`, you create a new user with an empty portfolio.
+> **Important:** The `--sub` value is the permanent identity for that user. If you generate a new token for the same `--sub`, the user's existing data remains intact — the token is just a credential, not the identity itself. A different `--sub` identifies a different user. Users have separate portfolios with database storage or a per-user file layout. On a flat file layout, different `--sub` values still share one portfolio, one stored GitHub token and one set of state and backups.
 
 The script uses the same key pair as the running server (`~/.dollhouse/run/auth-keypair.json`). Tokens generated here are valid for that server instance.
 
@@ -1076,6 +1091,7 @@ See `/dollhouse/docs/SECTION-8.1-DR-RUNBOOK.md` (filesystem-only) for backup/res
 | `DOLLHOUSE_AUTH_OIDC_REQUIRE_TYP` | `false` | When `true`, require RFC 9068 `typ: at+jwt` on incoming JWTs. Default off because many managed IdPs (Auth0, Okta, Keycloak, AWS Cognito) don't stamp typ on access tokens — hard-requiring it would break those deployments. Enable for hardening when your IdP stamps the typ; see [OIDC provider setup → Optional: enforce RFC 9068](#optional-enforce-rfc-9068-typ-atjwt-dollhouse_auth_oidc_require_typ) for the verification procedure. |
 | `DOLLHOUSE_AUTH_LOCAL_KEY_FILE` | `~/.dollhouse/run/auth-keypair.json` | Key pair file for the local provider. Auto-generated on first use. |
 | `DOLLHOUSE_AUTH_LOCAL_DEFAULT_SUB` | *(OS username)* | Subject for the startup convenience token printed to stderr. Defaults to your OS username. |
+| `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING` | `true` | Warn once at HTTP startup if local sign-in uses a flat layout or a shared portfolio override. On a per-user layout, unset `DOLLHOUSE_PORTFOLIO_DIR` to fix sharing. Set to `false` to hide only the warning. |
 
 #### Embedded authorization server (`DOLLHOUSE_AUTH_PROVIDER=embedded`)
 
@@ -1175,7 +1191,11 @@ DOLLHOUSE_COLLECTION_ALLOWLIST=your-collection.example.com
 
 ### Flat filesystem to per-user filesystem layout
 
-If you have an existing single-user `~/.dollhouse/` installation and want to move to the per-user layout (required for HTTP multi-user deployments on the filesystem backend), use the `migrate:per-user` CLI tool.
+Run `npm run migrate:per-user` from a source checkout to convert one person’s installation. For multi-user HTTP, use a fresh home or database storage as described in [HTTP storage layout](#http-storage-layout).
+
+Stop every DollhouseMCP process using the directory and back it up before running the command. It operates only on `.dollhouse/` under the selected home and ignores `DOLLHOUSE_PORTFOLIO_DIR`. All migrated data goes to one user ID (`local-user` by default). Only sessions with that exact ID see the migrated portfolio.
+
+The entire `~/.dollhouse/state/` directory moves too, including any file-backed audit key and audit log there. With default file storage, the server creates a new audit key and starts a new log. **Do not run this command if `DOLLHOUSE_STATE_DIR` points to `~/.dollhouse/state`.** It would move file-backed sign-in accounts, signing keys and the allowlist out of the server’s reach.
 
 **Before migration — legacy flat layout:**
 
@@ -1210,16 +1230,17 @@ If you have an existing single-user `~/.dollhouse/` installation and want to mov
         agents/
         memories/
         ensembles/
-        .backups/
       state/
       auth/
       backups/
       security/
+  logs/
+  run/
   shared/
   .dollhouse-per-user-migrated   ← marker file; triggers per-user layout on next startup
 ```
 
-The migration moves your portfolio, state, auth, and security directories from the flat layout into a per-user subtree under `~/.dollhouse/users/<userId>/`. It does not delete your original files until each move succeeds, and it writes the marker file (`.dollhouse-per-user-migrated`) when complete. Partial runs are safe to retry — moves that already succeeded are skipped.
+The migration moves the element directories, `portfolio/.backups/`, `state/`, `.auth/` and `security/` into `~/.dollhouse/users/<userId>/`. Backups land in `backups/`. Logs under `logs/` and files under `run/` stay in place. It does not delete your original files until each move succeeds, and it writes the marker file (`.dollhouse-per-user-migrated`) when complete. Partial runs are safe to retry — moves that already succeeded are skipped.
 
 **The migration is not automatic.** It is triggered explicitly from the command line:
 
@@ -1239,7 +1260,7 @@ Options:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--user-id <id>` | `local-user` | Target user ID to migrate data into |
-| `--home-dir <dir>` | OS home directory | Override home directory detection |
+| `--home-dir <dir>` | `DOLLHOUSE_HOME_DIR` or OS home directory | Override home directory detection |
 
 To migrate data into a specific user ID:
 
@@ -1255,7 +1276,7 @@ Once the marker file exists, the migration will not run again. The tool is idemp
 
 Use `npm run db:import` to copy existing filesystem portfolio content into PostgreSQL. When you switch `DOLLHOUSE_STORAGE_BACKEND` from `file` to `database`, the database starts empty — `db:import` is the supported path for bringing your existing elements across.
 
-The import uses upserts, so it is safe to re-run. Your filesystem files are not modified or deleted.
+The import leaves source files intact. Each run updates matching elements for the destination user by type and name, which can overwrite newer edits. A dry run reads only the source. [Check the destination before importing](./migrating-to-postgres-and-hosted.md#preview-the-database-import).
 
 #### Importing your portfolio
 
@@ -1264,13 +1285,13 @@ The import uses upserts, so it is safe to re-run. Your filesystem files are not 
 npm run db:import -- --dry-run
 
 # Import from the default portfolio directory
-npm run db:import
+npm run db:import -- --user USER
 
 # Import from a specific directory
-npm run db:import -- --portfolio-dir /path/to/portfolio
+npm run db:import -- --user USER --portfolio-dir /path/to/portfolio
 
 # Import with per-element output
-npm run db:import -- --verbose
+npm run db:import -- --user USER --verbose
 ```
 
 Required environment variables:
@@ -1280,7 +1301,7 @@ DOLLHOUSE_DATABASE_URL=postgres://dollhouse_app:<DB_APP_PASSWORD>@localhost:5432
 DOLLHOUSE_DATABASE_ADMIN_URL=postgres://dollhouse:<DB_ADMIN_PASSWORD>@localhost:5432/dollhousemcp
 ```
 
-The import resolves user identity from the OS username via `bootstrapDatabase()`, the same mechanism the server uses on first run. All element types are supported, including memories (with full entry sync).
+For live HTTP imports, replace `USER` with the owner’s exact sign-in subject, such as `local_alice`, `github_<numeric ID>` or `magic-link_<hash>`. An unmatched value can create a separate user even when the import succeeds. Use a local username only for a portfolio used without sign-in. All element types are supported, including memories (with full entry sync).
 
 #### Exporting your portfolio from the database
 
@@ -1324,7 +1345,7 @@ Switching transport does not affect your portfolio content. Transport and storag
 
 What changes when you switch from stdio to HTTP:
 
-- **User identity.** In stdio mode, the user is identified by OS username. In HTTP mode, identity comes from the authentication layer. If you are using filesystem storage, all HTTP sessions share a single user identity (the same portfolio). If you are using the database backend, each authenticated user gets their own row.
+- **User identity.** In stdio mode, the user is identified by OS username. In HTTP mode, identity comes from the authentication layer. On a flat file layout, all HTTP sessions share one portfolio. If you are using the database backend, each authenticated user gets their own row.
 - **Session lifecycle.** Stdio sessions end when the client process exits. HTTP sessions persist until idle timeout (`DOLLHOUSE_HTTP_SESSION_IDLE_TIMEOUT_MS`, default 15 minutes) and can be resumed by reconnecting before the timeout.
 - **Activation state.** Active personas, skills, and other elements are tracked per-session in HTTP mode. If a session expires and a client reconnects, activation state starts fresh.
 - **Configuration.** You must set `DOLLHOUSE_TRANSPORT=streamable-http` and decide on a bind address and port. For anything beyond localhost, set `DOLLHOUSE_HTTP_ALLOWED_HOSTS`.
@@ -1404,6 +1425,7 @@ All variables are optional unless marked **required**. Variables with no default
 | `DOLLHOUSE_AUTH_JWKS_URI` | *(auto-derived from issuer)* | JWKS endpoint URL. Override only if your provider uses a non-standard path. |
 | `DOLLHOUSE_AUTH_LOCAL_KEY_FILE` | `~/.dollhouse/run/auth-keypair.json` | Key pair file for the local provider. Auto-generated on first use. |
 | `DOLLHOUSE_AUTH_LOCAL_DEFAULT_SUB` | *(OS username)* | Subject used for the startup convenience token printed to stderr. |
+| `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING` | `true` | Warn once at HTTP startup if local sign-in uses a flat layout or a shared portfolio override. On a per-user layout, unset `DOLLHOUSE_PORTFOLIO_DIR` to fix sharing. Set to `false` to hide only the warning. |
 | `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Embedded AS only. Comma-separated: `github`, `magic-link`, `local-password`, `trivial-consent`. |
 | `DOLLHOUSE_AUTH_GENERATION` | `0` | Embedded AS only. Monotonic global invalidation generation. All replicas must agree; never decrement during rollback. |
 | `DOLLHOUSE_AUTH_STORAGE_BACKEND` | `filesystem` | Embedded AS only. One of `memory`, `filesystem`, `postgres`. |
@@ -1615,7 +1637,7 @@ npm run start:http
         ...
 ```
 
-> **Note:** All HTTP sessions share a single user identity in filesystem mode. This configuration is appropriate for personal use only.
+> **Note:** On a flat file layout, all HTTP sessions share one portfolio, even with different sign-in identities. For multiple users, see [HTTP storage layout](#http-storage-layout).
 
 ---
 
@@ -1684,7 +1706,7 @@ DOLLHOUSE_DATABASE_ADMIN_URL=postgres://dollhouse:<DB_ADMIN_PASSWORD>@db.interna
 ```bash
 DOLLHOUSE_DATABASE_URL=postgres://dollhouse_app:<DB_APP_PASSWORD>@db.internal:5432/dollhousemcp \
 DOLLHOUSE_DATABASE_ADMIN_URL=postgres://dollhouse:<DB_ADMIN_PASSWORD>@db.internal:5432/dollhousemcp \
-  npm run db:import
+  npm run db:import -- --user USER
 ```
 
 Start:
