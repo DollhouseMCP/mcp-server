@@ -22,7 +22,7 @@ import {EnsembleMemberLifecycle} from './EnsembleMemberLifecycle.js';
 
 import type { ElementManagerLookup } from '../ElementManagerLookup.js';
 import { markContentRejection } from '../../security/contentRejection.js';
-import { effectiveEnsembleMemberName, normalizeEnsembleContextSharing } from './ensembleConfiguration.js';
+import { authoredResourceLimits, effectiveEnsembleMemberName, isConditionLength, normalizeEnsembleContextSharing } from './ensembleConfiguration.js';
 import { ELEMENT_FILE_EXTENSIONS, resolveNamedCandidate } from '../../storage/ElementNameKeys.js';
 import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
 import type { ActivationMetricsTracker } from '../../metrics/ActivationMetricsTracker.js';
@@ -68,6 +68,11 @@ const LEGACY_ELEMENT_FIELD_REPLACEMENTS = {
 } as const;
 
 type LegacyElementField = keyof typeof LEGACY_ELEMENT_FIELD_REPLACEMENTS;
+
+interface ConditionPolicy {
+  source: 'stored' | 'import';
+  limit: number;
+}
 
 const LEGACY_ELEMENT_ROLES: ReadonlyMap<string, ElementRole> = new Map([
   ['foundation', 'primary'],
@@ -262,16 +267,17 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
    * - This method maps snake_case → camelCase for user convenience
    *
    * @param data - Raw YAML data from frontmatter
+   * @param source - Only existing definitions may retain legacy condition syntax for repair.
    * @returns Validated EnsembleMetadata
    */
-  protected override parseMetadata(data: any): Promise<EnsembleMetadata> {
+  protected override parseMetadata(data: any, source: ConditionPolicy['source'] = 'stored'): Promise<EnsembleMetadata> {
     const name = this.parseName(data);
     const activationStrategy = this.parseActivationStrategy(data);
     const conflictResolution = this.parseConflictResolution(data);
     const contextSharing = this.parseContextSharing(data);
-    const resourceLimits = this.parseResourceLimits(data);
+    const resourceLimits = this.parseResourceLimits(data, source);
     const { MAX_CONDITION_LENGTH } = getEffectiveLimits({ maxConditionLength: resourceLimits?.maxConditionLength });
-    const elements = this.parseElements(data, name, MAX_CONDITION_LENGTH);
+    const elements = this.parseElements(data, name, { source, limit: MAX_CONDITION_LENGTH });
     if (elements.length > ENSEMBLE_LIMITS.MAX_ELEMENTS) {
       throw markContentRejection(new Error(ENSEMBLE_ERRORS.TOO_MANY_ELEMENTS), 'elements');
     }
@@ -357,29 +363,38 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     return this.requireSanitizedValue(result, `Invalid ${label}`);
   }
 
-  private parseResourceLimits(data: any): EnsembleMetadata['resourceLimits'] {
+  private parseResourceLimits(data: any, source: ConditionPolicy['source']): EnsembleMetadata['resourceLimits'] {
     const resourceLimitsRaw = data.resource_limits || data.resourceLimits;
     if (!resourceLimitsRaw) {
       return undefined;
     }
+    let maxConditionLength = resourceLimitsRaw.max_condition_length === undefined
+      ? resourceLimitsRaw.maxConditionLength : resourceLimitsRaw.max_condition_length;
+    if (maxConditionLength !== undefined && !isConditionLength(maxConditionLength)) {
+      if (source === 'import') {
+        throw markContentRejection(new Error('Invalid condition length limit'), 'resourceLimits.maxConditionLength');
+      }
+      this.warnStoredCondition('Ignoring invalid stored condition length limit');
+      maxConditionLength = undefined;
+    }
     return {
       maxActiveElements: resourceLimitsRaw.max_active_elements || resourceLimitsRaw.maxActiveElements || ENSEMBLE_LIMITS.MAX_ELEMENTS,
       maxMemoryMb: resourceLimitsRaw.max_memory_mb || resourceLimitsRaw.maxMemoryMb,
-      maxConditionLength: resourceLimitsRaw.max_condition_length ?? resourceLimitsRaw.maxConditionLength,
+      maxConditionLength,
       maxExecutionTimeMs: resourceLimitsRaw.max_execution_time_ms || resourceLimitsRaw.maxExecutionTimeMs || ENSEMBLE_LIMITS.MAX_ACTIVATION_TIME
     };
   }
 
-  private parseElements(data: any, ensembleName: string, conditionLimit: number): EnsembleElement[] {
+  private parseElements(data: any, ensembleName: string, policy: ConditionPolicy): EnsembleElement[] {
     const elementsRaw = data.elements || [];
     if (!Array.isArray(elementsRaw)) {
       throw markContentRejection(new TypeError('Ensemble elements must be an array'), 'elements');
     }
     return elementsRaw.map((element: any, index: number) =>
-      this.parseElement(element, index, ensembleName, conditionLimit));
+      this.parseElement(element, index, ensembleName, policy));
   }
 
-  private parseElement(element: any, index: number, ensembleName: string, conditionLimit: number): EnsembleElement {
+  private parseElement(element: any, index: number, ensembleName: string, policy: ConditionPolicy): EnsembleElement {
     const elementName = this.parseElementName(element, index, ensembleName);
     const role = this.parseElementRole(element.role, index, ensembleName, elementName);
     const activation = this.parseElementActivation(element, index);
@@ -389,9 +404,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       role,
       priority: this.parseElementPriority(element),
       activation,
-      condition: activation === 'conditional'
-        ? this.parseElementCondition(element.condition, index, conditionLimit)
-        : undefined,
+      condition: this.parseElementCondition(element.condition, index, policy),
       dependencies: this.parseElementDependencies(element, index),
       purpose: this.parseElementPurpose(element, index)
     };
@@ -456,14 +469,34 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     return Math.max(0, Math.min(100, priority));
   }
 
-  private parseElementCondition(raw: unknown, index: number, limit: number): string | undefined {
+  private warnStoredCondition(details: string): void {
+    SecurityMonitor.logSecurityEvent({
+      type: ENSEMBLE_SECURITY_EVENTS.SUSPICIOUS_CONDITION,
+      severity: 'MEDIUM',
+      source: 'EnsembleManager.parseMetadata',
+      details
+    });
+  }
+
+  private parseElementCondition(raw: unknown, index: number, policy: ConditionPolicy): string | undefined {
     if (raw === undefined) {
       return undefined;
     }
-    // YAML may contain unquoted boolean literals. Never coerce objects or strip operators.
-    const condition = typeof raw === 'boolean' ? String(raw) : raw;
-    if (typeof condition !== 'string' || !isValidCondition(condition, limit)) {
+    const stored = policy.source === 'stored';
+    if (stored && (raw === null || (typeof raw === 'string' && !raw.trim()))) {
+      return undefined;
+    }
+    // YAML can contain unquoted literals. Never coerce objects or strip operators.
+    const condition = typeof raw === 'boolean' || (stored && typeof raw === 'number') ? String(raw) : raw;
+    if (typeof condition !== 'string') {
       throw markContentRejection(new Error(`Invalid condition at index ${index}`), 'elements');
+    }
+    if (!isValidCondition(condition, policy.limit)) {
+      if (!stored) {
+        throw markContentRejection(new Error(`Invalid condition at index ${index}`), 'elements');
+      }
+      // Keep the full text for repair. Activation re-parses it and skips invalid conditions.
+      this.warnStoredCondition(`Invalid stored condition at index ${index}`);
     }
     return condition;
   }
@@ -693,7 +726,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       }
 
       // Parse metadata
-      const metadata = await this.parseMetadata(parsed);
+      const metadata = await this.parseMetadata(parsed, 'import');
 
       // Create ensemble
       const ensemble = this.createElement(metadata, content);
@@ -749,10 +782,12 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     // Use specialized validator for input validation
     // Note: element_type resolution is handled by the handler layer before calling create().
     // Elements should already have element_type set when they arrive here.
+    const resourceLimits = authoredResourceLimits(metadata);
     const validationResult = await this.validateAuthoredCreate(metadata, {
       name: metadata.name,
       description: metadata.description,
       elements: metadata.elements || [],
+      resourceLimits,
       allowNested: metadata.allowNested,
       maxNestingDepth: metadata.maxNestingDepth
     });
@@ -826,7 +861,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       activationStrategy: metadata.activationStrategy || (metadata as any).activation_strategy || ENSEMBLE_DEFAULTS.ACTIVATION_STRATEGY,
       conflictResolution: metadata.conflictResolution || (metadata as any).conflict_resolution || ENSEMBLE_DEFAULTS.CONFLICT_RESOLUTION,
       contextSharing: metadata.contextSharing || ENSEMBLE_DEFAULTS.CONTEXT_SHARING,
-      resourceLimits: metadata.resourceLimits,
+      resourceLimits,
       allowNested: metadata.allowNested ?? ENSEMBLE_DEFAULTS.ALLOW_NESTED,
       maxNestingDepth: metadata.maxNestingDepth || ENSEMBLE_DEFAULTS.MAX_NESTING_DEPTH,
       elements: migratedElements,

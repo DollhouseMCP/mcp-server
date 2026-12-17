@@ -114,6 +114,37 @@ describe('EnsembleManager', () => {
   });
 
   describe('Create', () => {
+    it.each([
+      ['always', 'security review requested'],
+      ['on-demand', 'role = primary'],
+      ['conditional', '   ']
+    ])('refuses invalid authored conditions for %s members', async (activation, condition) => {
+      const result = await ensembleManager.validateCreateRequest({
+        name: 'Condition test', description: 'Authored condition check',
+        elements: [{ element_name: 'member', element_type: 'skill', activation, condition }]
+      });
+      expect(result.isValid).toBe(false);
+      expect(result.errors.join(' ')).toMatch(/invalid condition|no condition specified/i);
+    });
+
+    it('honors an extended condition length during create and rejects a shorter limit', async () => {
+      const condition = `"${'x'.repeat(200)}" != ""`;
+      const metadata: Partial<EnsembleMetadata> = {
+        name: 'Long condition', description: 'Custom condition length',
+        elements: [{ element_name: 'member', element_type: 'skill', activation: 'conditional',
+          condition, priority: 50, role: 'support' }]
+      };
+      await expect(ensembleManager.create(metadata)).rejects.toThrow(/invalid condition/i);
+      const created = await ensembleManager.create({
+        ...metadata, resourceLimits: { maxConditionLength: condition.length }
+      });
+      expect(created.getElements()[0].condition).toBe(condition);
+      const edit = await ensembleManager.validateEditRequest(created, { elements: metadata.elements });
+      expect(edit.isValid).toBe(true);
+      const shorter = await ensembleManager.validateEditRequest(created, { resource_limits: { max_condition_length: 100 } });
+      expect(shorter.errors.join(' ')).toMatch(/invalid condition/i);
+    });
+
     it('should create a new ensemble', async () => {
       const metadata: Partial<EnsembleMetadata> = {
         name: 'Test Ensemble',
@@ -417,10 +448,18 @@ This is ensemble documentation.
       expect(result.activatedElements).toEqual(['member-0']);
     });
 
-    it.each(['fn()', 'array[0]', 'true ||', ''])('rejects invalid imported condition %j', async condition => {
+    it.each(['fn()', 'array[0]', 'true ||', '', '   ', null, 1, 'code review', 'context.class == 1'])('rejects invalid imported condition %j', async condition => {
       const data = JSON.stringify({
         name: 'Invalid Condition',
         elements: [{ element_name: 'member', element_type: 'skill', activation: 'conditional', condition }]
+      });
+      await expect(ensembleManager.importElement(data, 'json')).rejects.toThrow(/invalid condition/i);
+    });
+
+    it('checks supplied conditions even on members without conditional activation', async () => {
+      const data = JSON.stringify({
+        name: 'Invalid Condition',
+        elements: [{ element_name: 'member', element_type: 'skill', activation: 'always', condition: 'code review' }]
       });
       await expect(ensembleManager.importElement(data, 'json')).rejects.toThrow(/invalid condition/i);
     });
@@ -510,6 +549,61 @@ This is ensemble documentation.
       // Verify content and options
       expect(content).toContain('name: Save Test');
       expect(options).toEqual({ encoding: 'utf-8' });
+    });
+
+    it('retains legacy text for repair and audits invalid conditions without logging them', async () => {
+      const conditions = ['  code review  ', 'a_flag AND b_flag', 'role = primary', '3d_requested',
+        'context.class == 1', 'true'.padEnd(201)];
+      const elements = [...conditions, 1].map((condition, index) => ({
+        element_name: `member-${index}`, element_type: 'skill', activation: 'conditional', condition
+      }));
+      const content = `---
+name: Legacy conditions
+description: Test condition handling
+activationStrategy: conditional
+elements: ${JSON.stringify(elements)}
+---
+`;
+      const file = 'legacy-conditions.md';
+      await fs.writeFile(path.join(portfolioPath, 'ensembles', file), content);
+      atomicReadFileMock(fileLockManager).mockResolvedValue(content);
+      const loaded = await ensembleManager.load(file);
+      expect(loaded.getElements().map(member => member.condition)).toEqual([...conditions, '1']);
+      const events = jest.mocked(SecurityMonitor.logSecurityEvent).mock.calls
+        .filter(([event]) => event.type === 'ENSEMBLE_SUSPICIOUS_CONDITION');
+      expect(events).toHaveLength(conditions.length);
+      for (const condition of conditions) expect(JSON.stringify(events)).not.toContain(condition.trim());
+      const result = await loaded.runActivation(async () => {});
+      expect(result.activatedElements).toEqual([]);
+    });
+
+    it('falls back to the default for an invalid stored limit but refuses it during import', async () => {
+      const content = `---
+name: Invalid length
+description: Stored override
+resource_limits:
+  max_condition_length: bad-limit
+activationStrategy: conditional
+elements:
+  - element_name: member
+    element_type: skill
+    activation: conditional
+    priority: 50
+    condition: priority > 40
+---
+`;
+      const file = 'invalid-length.md';
+      await fs.writeFile(path.join(portfolioPath, 'ensembles', file), content);
+      atomicReadFileMock(fileLockManager).mockResolvedValue(content);
+      const loaded = await ensembleManager.load(file);
+      expect(loaded.metadata.resourceLimits?.maxConditionLength).toBeUndefined();
+      expect(loaded.getEffectiveLimits().MAX_CONDITION_LENGTH).toBe(200);
+      expect(SecurityMonitor.logSecurityEvent).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'ENSEMBLE_SUSPICIOUS_CONDITION'
+      }));
+      expect(JSON.stringify(jest.mocked(SecurityMonitor.logSecurityEvent).mock.calls)).not.toContain('bad-limit');
+      expect((await loaded.runActivation(async () => {})).activatedElements).toEqual(['member']);
+      await expect(ensembleManager.importElement(content)).rejects.toThrow(/invalid condition length/i);
     });
 
     it('should load ensemble from file', async () => {

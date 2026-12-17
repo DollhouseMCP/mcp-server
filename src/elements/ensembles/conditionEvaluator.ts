@@ -279,6 +279,21 @@ function readPath(scope: object, keys: string[]): Value {
   return finite(value);
 }
 
+/** Abstract equality for the evaluator's scalar values only. */
+export function loosePrimitiveEquals(left: Scalar, right: Scalar): boolean {
+  if (typeof left === typeof right) {
+    return left === right;
+  }
+  if (left === null || left === undefined) {
+    return right === null || right === undefined;
+  }
+  if (right === null || right === undefined) {
+    return false;
+  }
+  // Mixed boolean, string and number pairs compare numerically.
+  return Number(left) === Number(right);
+}
+
 function compare(op: Binary, left: Value, right: Value): boolean | number {
   if (left === missing && right === missing) {
     throw new TypeError('Both operands are absent');
@@ -288,8 +303,8 @@ function compare(op: Binary, left: Value, right: Value): boolean | number {
   switch (op) {
     case '===': return a === b;
     case '!==': return a !== b;
-    case '==': return a == b;
-    case '!=': return a != b;
+    case '==': return loosePrimitiveEquals(a, b);
+    case '!=': return !loosePrimitiveEquals(a, b);
     case '-': return finite(finite(a) - finite(b));
     case '*': return finite(finite(a) * finite(b));
     case '/': return finite(finite(a) / finite(b));

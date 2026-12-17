@@ -4,7 +4,7 @@ import { Ensemble } from '../../../../src/elements/ensembles/Ensemble.js';
 import { EnsembleElement } from '../../../../src/elements/ensembles/types.js';
 import { ENSEMBLE_LIMITS, ENSEMBLE_PATTERNS } from '../../../../src/elements/ensembles/constants.js';
 import { CONDITIONS, exampleContext } from '../../../../src/elements/ensembles/context-examples.js';
-import { evaluateCondition, isValidCondition } from '../../../../src/elements/ensembles/conditionEvaluator.js';
+import { evaluateCondition, isValidCondition, loosePrimitiveEquals } from '../../../../src/elements/ensembles/conditionEvaluator.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { createTestMetadataService } from '../../../helpers/di-mocks.js';
 import type { MetadataService } from '../../../../src/services/MetadataService.js';
@@ -801,6 +801,30 @@ describe('Condition language', () => {
     'primary-skill': { active: true }
   };
   const run = (condition: string) => evaluateCondition(condition, scope, ENSEMBLE_LIMITS.MAX_CONDITION_LENGTH);
+
+  it('matches primitive equality and inequality across ordered pairs', () => {
+    // Loose equality is not transitive. Both '' and '0' equal 0, but they differ as strings.
+    type Scalar = Parameters<typeof loosePrimitiveEquals>[0];
+    const cases: [Scalar, Scalar[]][] = [
+      [null, [null, undefined]], [undefined, [null, undefined]],
+      [false, [false, 0, '', '0']], [true, [true, 1, '1']],
+      [0, [false, 0, '', '0']], [-0, [false, 0, '', '0']],
+      [1, [true, 1, '1']], [5, [5, '5']],
+      ['', [false, 0, '']], ['0', [false, 0, '0']],
+      ['1', [true, 1, '1']], ['5', [5, '5']], ['text', ['text']], [NaN, []]
+    ];
+    for (const [left, matches] of cases) {
+      for (const [right] of cases) {
+        const expected = matches.includes(right);
+        expect(loosePrimitiveEquals(left, right)).toBe(expected);
+        // The evaluator independently rejects non-finite context values.
+        if (!Number.isNaN(left) && !Number.isNaN(right)) {
+          expect(evaluateCondition('left == right', { left, right }, 200)).toBe(expected);
+          expect(evaluateCondition('left != right', { left, right }, 200)).toBe(!expected);
+        }
+      }
+    }
+  });
 
   it.each([
     'priority > 40', 'element.priority >= 80', 'context.security_review === true',

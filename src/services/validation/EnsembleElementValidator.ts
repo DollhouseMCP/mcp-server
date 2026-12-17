@@ -9,7 +9,8 @@
  * - Conflict resolution validation
  */
 
-import { effectiveEnsembleMemberName, ensembleMemberTypeIssues, normalizeEnsembleContextSharing } from '../../elements/ensembles/ensembleConfiguration.js';
+import { effectiveEnsembleMemberName, ensembleMemberTypeIssues, isConditionLength, normalizeEnsembleContextSharing } from '../../elements/ensembles/ensembleConfiguration.js';
+import { isValidCondition } from '../../elements/ensembles/conditionEvaluator.js';
 import { snakeCaseAliases } from './requestTypeFields.js';
 import { ElementType } from '../../portfolio/types.js';
 import { GenericElementValidator } from './GenericElementValidator.js';
@@ -23,6 +24,7 @@ import {
   ELEMENT_ROLES,
   ACTIVATION_MODES,
   ENSEMBLE_LIMITS,
+  getEffectiveLimits,
   ENSEMBLE_DEFAULTS
 } from '../../elements/ensembles/constants.js';
 
@@ -82,6 +84,8 @@ interface EnsembleValidationContext {
   elements: unknown[];
   allowNested: unknown;
   maxNestingDepth: unknown;
+  conditionLimit: number;
+  storedOmissions: ReadonlySet<string>;
   elementNames: Set<string>;
   dependencies: Map<string, Set<string>>;
   errors: string[];
@@ -89,18 +93,21 @@ interface EnsembleValidationContext {
 }
 
 export class EnsembleElementValidator extends GenericElementValidator {
-  protected override readonly typeControlFields = ['activationStrategy', 'conflictResolution', 'contextSharing', 'elements.*.element_type', 'elements.*.type', 'elements.*.role', 'elements.*.activation'];
+  protected override readonly typeControlFields = [
+    'activationStrategy', 'conflictResolution', 'contextSharing', 'elements.*.element_type',
+    'elements.*.type', 'elements.*.role', 'elements.*.activation', 'elements.*.condition'
+  ];
   protected override readonly typeFieldAliases = {
     ...snakeCaseAliases(
       'activationStrategy', 'conflictResolution', 'contextSharing',
-      'resourceLimits', 'allowNested', 'maxNestingDepth',
+      'resourceLimits', 'resourceLimits.maxConditionLength', 'allowNested', 'maxNestingDepth',
     ),
     'resourceLimits.max_memory_mb': 'resourceLimits.memoryMB',
     'resourceLimits.maxMemoryMb': 'resourceLimits.memoryMB',
     'resourceLimits.max_execution_time_ms': 'resourceLimits.executionTimeMs',
     'resourceLimits.maxExecutionTimeMs': 'resourceLimits.executionTimeMs',
   };
-  protected override readonly typeDependencyGroups = [["elements", "allowNested", "maxNestingDepth"]];
+  protected override readonly typeDependencyGroups = [['elements', 'allowNested', 'maxNestingDepth', 'resourceLimits']];
 
   constructor(
     validationService: ValidationService,
@@ -140,7 +147,10 @@ export class EnsembleElementValidator extends GenericElementValidator {
     return baseResult;
   }
 
-  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[], issues: {path: string; message: string}[] = []): void {
+  protected override validateTypeFields(
+    record: Record<string, unknown>, errors: string[], warnings: string[],
+    issues: {path: string; message: string}[] = [], element?: Record<string, unknown>
+  ): void {
     const memberIssues = ensembleMemberTypeIssues(record.elements);
     if (memberIssues.length) {
       issues.push(...memberIssues);
@@ -168,25 +178,45 @@ export class EnsembleElementValidator extends GenericElementValidator {
       this.appendValidationResult(sharingResult, errors, warnings);
     }
 
+    // Include the stored override on partial member edits and recheck members on limit changes.
+    const limits = record.resourceLimits as Record<string, unknown> | undefined;
+    const override = limits?.maxConditionLength;
+    const maxConditionLength = isConditionLength(override) ? override : undefined;
+    if (override !== undefined && maxConditionLength === undefined) {
+      errors.push('Maximum condition length must be a positive integer');
+    }
+
     // Validate ensemble elements
     if (record.elements) {
       // Use ternary to properly handle falsy values (|| treats false/0 as falsy)
       const allowNested = record.allowNested !== undefined ? record.allowNested : record.allow_nested;
       const maxNestingDepth = record.maxNestingDepth !== undefined ? record.maxNestingDepth : record.max_nesting_depth;
       const elementsResult = this.validateEnsembleElements(
-        record.elements,
-        allowNested,
-        maxNestingDepth
+        record.elements, allowNested, maxNestingDepth, maxConditionLength, element
       );
       this.appendValidationResult(elementsResult, errors, warnings);
     }
 
     // Validate resource limits if present
-    if (record.resourceLimits || record.resource_limits) {
-      const limits = record.resourceLimits || record.resource_limits;
+    if (limits) {
       const limitsResult = this.validateResourceLimits(limits);
       this.appendValidationResult(limitsResult, errors, warnings);
     }
+  }
+
+  // Partial edits project the entire member array. An omitted legacy condition on
+  // another member must not block a repair or allow a new omission.
+  private storedConditionOmissions(element?: Record<string, unknown>): Set<string> {
+    const members = (element?.metadata as { elements?: EnsembleElement[] } | undefined)?.elements;
+    const omitted = new Set<string>();
+    if (Array.isArray(members)) {
+      for (const member of members) {
+        if (member?.activation === 'conditional' && member.condition === undefined && member.element_name) {
+          omitted.add(member.element_name);
+        }
+      }
+    }
+    return omitted;
   }
 
   /**
@@ -247,7 +277,9 @@ export class EnsembleElementValidator extends GenericElementValidator {
   private validateEnsembleElements(
     elements: unknown,
     allowNested: unknown,
-    maxNestingDepth: unknown
+    maxNestingDepth: unknown,
+    maxConditionLength?: number,
+    element?: Record<string, unknown>
   ): ValidationResult {
     if (!Array.isArray(elements)) {
       return ValidatorHelpers.fail(['Elements must be an array']);
@@ -268,11 +300,14 @@ export class EnsembleElementValidator extends GenericElementValidator {
     // Track element names for circular dependency detection
     const elementNames = new Set<string>();
     const dependencies = new Map<string, Set<string>>();
+    const context: EnsembleValidationContext = {
+      elements, allowNested, maxNestingDepth, elementNames, dependencies, errors, warnings,
+      conditionLimit: getEffectiveLimits({ maxConditionLength }).MAX_CONDITION_LENGTH,
+      storedOmissions: this.storedConditionOmissions(element)
+    };
 
     for (let i = 0; i < elements.length; i++) {
-      this.validateEnsembleMember(elements[i], i, {
-        elements, allowNested, maxNestingDepth, elementNames, dependencies, errors, warnings
-      });
+      this.validateEnsembleMember(elements[i], i, context);
     }
 
     // Detect circular dependencies
@@ -405,7 +440,8 @@ export class EnsembleElementValidator extends GenericElementValidator {
     }
   }
 
-  private validateMemberActivation(elem: EnsembleElement, elemName: string, errors: string[], warnings: string[]): void {
+  private validateMemberActivation(elem: EnsembleElement, elemName: string, context: EnsembleValidationContext): void {
+    const { errors, warnings, conditionLimit } = context;
     // Validate element role
     if (elem.role && !ELEMENT_ROLES.includes(elem.role as any)) {
       errors.push(
@@ -425,9 +461,11 @@ export class EnsembleElementValidator extends GenericElementValidator {
       );
     }
 
-    // Validate condition if activation is conditional
-    if (elem.activation === 'conditional' && !elem.condition) {
+    const legacyOmission = elem.condition === undefined && context.storedOmissions.has(elemName);
+    if (elem.activation === 'conditional' && !legacyOmission && !elem.condition?.trim()) {
       errors.push(`Element '${elemName}' has conditional activation but no condition specified`);
+    } else if (elem.condition && !isValidCondition(elem.condition, conditionLimit)) {
+      errors.push(`Element '${elemName}' has an invalid condition. Use an expression such as "priority > 40" within ${conditionLimit} characters.`);
     }
   }
 
@@ -458,7 +496,7 @@ export class EnsembleElementValidator extends GenericElementValidator {
   }
 
   private validateEnsembleMember(element: unknown, i: number, context: EnsembleValidationContext): void {
-    const { allowNested, maxNestingDepth, elementNames, errors, warnings } = context;
+    const { allowNested, maxNestingDepth, elementNames, errors } = context;
     if (!element || typeof element !== 'object') {
       errors.push(`Element at index ${i} must be an object`);
       return;
@@ -487,7 +525,7 @@ export class EnsembleElementValidator extends GenericElementValidator {
 
     this.validateMemberType(elem, elemName, allowNested, maxNestingDepth, errors);
 
-    this.validateMemberActivation(elem, elemName, errors, warnings);
+    this.validateMemberActivation(elem, elemName, context);
 
     this.validateMemberDependencies(elem, elemName, context);
   }
