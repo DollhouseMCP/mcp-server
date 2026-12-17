@@ -464,7 +464,7 @@ export class EnsembleElementValidator extends GenericElementValidator {
     const legacyOmission = elem.condition === undefined && context.storedOmissions.has(elemName);
     if (elem.activation === 'conditional' && !legacyOmission && !elem.condition?.trim()) {
       errors.push(`Element '${elemName}' has conditional activation but no condition specified`);
-    } else if (elem.condition && !isValidCondition(elem.condition, conditionLimit)) {
+    } else if (elem.condition != null && !isValidCondition(elem.condition, conditionLimit)) {
       errors.push(`Element '${elemName}' has an invalid condition. Use an expression such as "priority > 40" within ${conditionLimit} characters.`);
     }
   }

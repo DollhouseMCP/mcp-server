@@ -114,6 +114,33 @@ describe('EnsembleManager', () => {
   });
 
   describe('Create', () => {
+    it('omits an optional null condition when creating an ensemble', async () => {
+      const created = await ensembleManager.create({
+        name: 'Optional condition', description: 'Optional member condition',
+        elements: [{ element_name: 'member', element_type: 'skill', condition: null }]
+      } as unknown as Partial<EnsembleMetadata>);
+      expect(created.getElements()[0].condition).toBeUndefined();
+    });
+
+    it.each([
+      { activation: 'always', condition: '' },
+      { activation: 'on-demand', condition: '   ' },
+      { activation: 'always', condition: 0 },
+      { activation: 'always', condition: 'code review' },
+      { activation: 'always', condition: 'true ||' },
+      { activation: 'conditional', condition: null }
+    ])('rejects $activation condition $condition on create and edit', async fields => {
+      const metadata = { name: 'Condition test', description: 'Authored condition check' };
+      const elements = [{ element_name: 'member', element_type: 'skill', ...fields }];
+      const existing = await ensembleManager.create(metadata);
+      const create = await ensembleManager.validateCreateRequest({ ...metadata, elements });
+      const edit = await ensembleManager.validateEditRequest(existing, { elements });
+      for (const result of [create, edit]) {
+        expect(result.isValid).toBe(false);
+        expect(result.errors.join(' ')).toMatch(/condition/i);
+      }
+    });
+
     it.each([
       ['always', 'security review requested'],
       ['on-demand', 'role = primary'],
@@ -446,6 +473,24 @@ This is ensemble documentation.
       expect(imported.getElements().map(member => member.condition)).toEqual([conditions[0], 'false']);
       const result = await imported.runActivation(async () => {});
       expect(result.activatedElements).toEqual(['member-0']);
+    });
+
+    it.each([undefined, 'always', 'on-demand'])('omits an imported null condition with activation %s', async activation => {
+      const data = JSON.stringify({
+        name: 'Optional condition',
+        elements: [{ element_name: 'member', element_type: 'skill', activation, condition: null }]
+      });
+      const imported = await ensembleManager.importElement(data, 'json');
+      expect(imported.getElements()[0].condition).toBeUndefined();
+      expect(await ensembleManager.exportElement(imported)).not.toContain('condition:');
+    });
+
+    it.each(['', '   ', 0, 'true ||'])('rejects invalid optional imported condition %j', async condition => {
+      const data = JSON.stringify({
+        name: 'Invalid optional condition',
+        elements: [{ element_name: 'member', element_type: 'skill', condition }]
+      });
+      await expect(ensembleManager.importElement(data, 'json')).rejects.toThrow(/invalid condition/i);
     });
 
     it.each(['fn()', 'array[0]', 'true ||', '', '   ', null, 1, 'code review', 'context.class == 1'])('rejects invalid imported condition %j', async condition => {

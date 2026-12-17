@@ -404,7 +404,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       role,
       priority: this.parseElementPriority(element),
       activation,
-      condition: this.parseElementCondition(element.condition, index, policy),
+      condition: this.parseElementCondition(element.condition, activation, index, policy),
       dependencies: this.parseElementDependencies(element, index),
       purpose: this.parseElementPurpose(element, index)
     };
@@ -478,8 +478,8 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     });
   }
 
-  private parseElementCondition(raw: unknown, index: number, policy: ConditionPolicy): string | undefined {
-    if (raw === undefined) {
+  private parseElementCondition(raw: unknown, activation: ActivationMode, index: number, policy: ConditionPolicy): string | undefined {
+    if (raw === undefined || (raw === null && activation !== 'conditional')) {
       return undefined;
     }
     const stored = policy.source === 'stored';

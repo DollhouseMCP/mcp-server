@@ -379,7 +379,7 @@ export class Ensemble extends BaseElement implements IElement {
         priority: element.priority ?? ENSEMBLE_DEFAULTS.PRIORITY,
         activation: element.activation || 'always',
         // Keep the complete expression for evaluation. A truncated prefix could be true.
-        condition: element.condition,
+        condition: element.activation === 'conditional' ? element.condition : element.condition ?? undefined,
         dependencies: element.dependencies?.map(dep => sanitizeInput(dep, 100)),
         purpose: element.purpose ?
           sanitizeInput(element.purpose, 500) :
