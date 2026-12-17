@@ -101,6 +101,9 @@ export interface CollectionChangeObservation {
 export type CachedInstanceCurrency = 'currency-check' | 'unverifiable';
 
 export interface IStorageLayer {
+  /** Publish pending index changes before a separate filesystem reader starts. */
+  flushIndex?(): Promise<void>;
+
   /** Capture collection contents and completeness from one storage scan. */
   readCollection(options?: { includePublic?: boolean }): Promise<StorageCollectionSnapshot>;
   /**

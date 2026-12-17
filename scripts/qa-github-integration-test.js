@@ -753,12 +753,18 @@ class GitHubIntegrationTestRunner {
   }
 }
 
+async function main() {
+  const runner = new GitHubIntegrationTestRunner();
+  const report = await runner.runGitHubIntegrationTests();
+  console.log('\n🎯 Test completed! Check the report for detailed results.');
+  process.exit(report && Number.parseFloat(report.summary.success_rate) > 0 ? 0 : 1);
+}
+
 // Run if called directly
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const runner = new GitHubIntegrationTestRunner();
-  runner.runGitHubIntegrationTests().then(report => {
-    console.log('\n🎯 Test completed! Check the report for detailed results.');
-    process.exit(report && Number.parseFloat(report.summary.success_rate) > 0 ? 0 : 1);
+  await main().catch((error) => {
+    console.error('GitHub integration test failed:', error);
+    process.exitCode = 1;
   });
 }
 

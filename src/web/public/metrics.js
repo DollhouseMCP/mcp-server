@@ -40,13 +40,21 @@
     container.dataset.initialized = 'true';
 
     // Apply URL params before building DOM
-    if (urlParams) applyMetricsUrlParams(urlParams);
+    const pollInterval = applyMetricsUrlParams(urlParams);
 
     uPlotAvailable = typeof globalThis.uPlot !== 'undefined'; // NOSONAR — typeof is the safe check for optional globals that may not be loaded
     buildDOM(container);
     bindEvents();
-    fetchLatest();
-    pollTimer = setInterval(fetchLatest, POLL_INTERVAL_MS);
+    refreshLatest();
+    if (pollInterval > 0) pollTimer = setInterval(refreshLatest, pollInterval);
+  }
+
+  function refreshLatest() {
+    fetchLatest().catch(reportMetricsError);
+  }
+
+  function reportMetricsError(error) {
+    console.warn('[Metrics] Unexpected refresh failure:', error);
   }
 
   /**
@@ -55,26 +63,16 @@
    * @param {URLSearchParams} params
    */
   function applyMetricsUrlParams(params) {
-    if (!params || params.toString() === '') return;
+    if (!params) return POLL_INTERVAL_MS;
 
     const since = params.get('since');
     if (since && TIME_RANGES[since]) {
       activeRange = since;
     }
 
-    const refresh = params.get('refresh');
-    if (refresh) {
-      const interval = Number.parseInt(refresh, 10);
-      // Cap between 1-300 seconds to prevent excessive or unreasonable polling
-      if (interval > 0) {
-        const capped = Math.min(Math.max(interval, 1), 300);
-        if (pollTimer) clearInterval(pollTimer);
-        pollTimer = setInterval(fetchLatest, capped * 1000);
-      } else if (interval === 0 && pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
-      }
-    }
+    const seconds = Number.parseInt(params.get('refresh'), 10);
+    // Zero disables polling, but still load the initial snapshot.
+    return seconds >= 0 ? Math.min(seconds, 300) * 1000 : POLL_INTERVAL_MS;
   }
 
   function destroyMetrics() {
@@ -140,7 +138,7 @@
       document.querySelectorAll('.metrics-time-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       activeRange = btn.dataset.range;
-      fetchHistory();
+      fetchHistory().catch(reportMetricsError);
     });
   }
 

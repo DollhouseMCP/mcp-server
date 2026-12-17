@@ -1,3 +1,5 @@
+import { hasExplicitWebPortfolio } from '../config/standaloneWebPaths.js';
+import { getProcessRunMode } from '../config/transport.js';
 import { withMemoryManager, type ElementManagerLookup } from '../elements/ElementManagerLookup.js';
 import { DangerZoneBlockMigrationError, reportBlockMigrationFailure } from '../storage/migration/DangerZoneBlockMigrationError.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
@@ -403,6 +405,12 @@ export class DollhouseContainer {
     return this.personasDir;
   }
 
+  /** The filesystem directory the local user's managers see inside a session. */
+  public getLocalPortfolioDir(): string {
+    const session = this.resolve<ReturnType<typeof createStdioSession>>('StdioSession');
+    return this.resolve<PathService>('PathService').getUserPortfolioDir(session.userId);
+  }
+
   /**
    * Prepare portfolio — critical path only.
    *
@@ -431,14 +439,18 @@ export class DollhouseContainer {
 
     const timer = this.resolve<StartupTimer>('StartupTimer');
     const startTime = Date.now();
-    const migrationManager = this.resolve<MigrationManager>('MigrationManager');
     const portfolioManager = this.resolve<PortfolioManager>('PortfolioManager');
 
-    const { needsMigration, portfolioExists } = await this.runPortfolioChecks(
-      timer, migrationManager, portfolioManager,
-    );
-    await this.runMigrationPhaseIfNeeded(timer, migrationManager, needsMigration);
-    await this.initializePortfolioIfMissing(timer, portfolioManager, portfolioExists);
+    if (hasExplicitWebPortfolio() && env.DOLLHOUSE_STORAGE_BACKEND === 'file') {
+      // An existing empty directory still needs initialization. Never import
+      // legacy personas from HOME into an explicitly selected portfolio.
+      await portfolioManager.initialize();
+    } else {
+      const migrationManager = this.resolve<MigrationManager>('MigrationManager');
+      const { needsMigration, portfolioExists } = await this.runPortfolioChecks(timer, migrationManager, portfolioManager);
+      await this.runMigrationPhaseIfNeeded(timer, migrationManager, needsMigration);
+      await this.initializePortfolioIfMissing(timer, portfolioManager, portfolioExists);
+    }
     if (options.initializeLocalPortfolio && env.DOLLHOUSE_STORAGE_BACKEND === 'file') {
       const session = this.resolve<ReturnType<typeof createStdioSession>>('StdioSession');
       await portfolioManager.initializeLocalUser(session.userId);
@@ -679,7 +691,10 @@ export class DollhouseContainer {
     portfolioManager: PortfolioManager,
     portfolioExists: boolean,
   ): Promise<void> {
-    if (portfolioExists) return;
+    // An existing legacy base may still be empty. Per-user installs must
+    // initialize only the user directory, never populate their layout root.
+    if (portfolioExists && (getProcessRunMode() !== 'web' || env.DOLLHOUSE_STORAGE_BACKEND !== 'file'
+      || this.getLocalPortfolioDir() !== portfolioManager.getBaseDir())) return;
     timer.startPhase('portfolio_init', true);
     logger.info("Creating portfolio directory structure...");
     await portfolioManager.initialize();
@@ -758,18 +773,23 @@ export class DollhouseContainer {
         // background validation save before any HTTP session exists.
         if (!this.httpRootHandlerBundle) {
           await this.deferredMemoryAutoload(timer);
+          if (getProcessRunMode() === 'web' && env.DOLLHOUSE_STORAGE_BACKEND === 'file') {
+            await this.resolve<MemoryManager>('MemoryManager').prepareBrowserIndex();
+          }
         }
         await this.deferredActivationRestore(timer);
       }
+      await this.deferredDangerZoneInit(timer);
+      await this.deferredPatternEncryption(timer);
+      // Activation restore and security initialization precede every hook peer.
+      // The report export and telemetry below are not policy inputs.
+      this.hookPolicyReady = true;
+      this.hookReadyCallbacks.splice(0).forEach(start => start());
       await this.deferredPolicyExport();
       this.deferredLogHooks(timer);
       this.deferredMetricsCollectors(timer);
-      await this.deferredDangerZoneInit(timer);
-      await this.deferredPatternEncryption(timer);
       this.deferredBackgroundValidator(timer);
     });
-    this.hookPolicyReady = true;
-    this.hookReadyCallbacks.splice(0).forEach(start => start());
   }
 
   /**
@@ -954,6 +974,7 @@ export class DollhouseContainer {
         metricsSink,
         mcpAqlHandler,
         registerLogSink: (sink) => logManager.registerSink(sink),
+        onPromoted: result => this.deferredPermissionServer(result),
         wireSSEBroadcasts: (webResult, mSink) => this.wireSSEBroadcasts(webResult, mSink),
         port: configPort,
         unifiedAuthMiddleware,
@@ -969,6 +990,24 @@ export class DollhouseContainer {
     }
   }
 
+  /** Reuse the bound-console checks without starting a second listener or a policy session. */
+  public async publishStandaloneListener(
+    result: import('../web/server.js').WebServerResult, sessionId: string, port: number,
+  ): Promise<(() => Promise<void>) | undefined> {
+    if (!result.bindResult?.success || !env.DOLLHOUSE_PERMISSION_SERVER || !env.DOLLHOUSE_WEB_CONSOLE) return;
+    const { canPublishPermissionPort } = await import('../utils/permissionHookReadiness.js');
+    if (!await canPublishPermissionPort()) return;
+
+    const { publishBoundConsole } = await import('../web/console/UnifiedConsole.js');
+    const leader = await publishBoundConsole(result, sessionId, port, true);
+    await this.deferredPermissionServer(leader);
+    return async () => {
+      const { cleanupPortFile } = await import('../auto-dollhouse/portDiscovery.js');
+      await leader.cleanup();
+      await cleanupPortFile();
+    };
+  }
+
   private async deferredPermissionServer(consoleResult: UnifiedConsoleResult | null, timer?: StartupTimer): Promise<void> {
     timer?.startPhase('permission_server', false);
     try {
@@ -982,21 +1021,18 @@ export class DollhouseContainer {
         return;
       }
 
-      // Permission routes are already mounted on the unified web console.
-      // We just need to write the active leader port so the PreToolUse hook
-      // script reaches the same console instance that owns the live audit feed.
-      const port = consoleResult?.role === 'leader'
-        ? consoleResult.port
-        : consoleResult?.election.leaderInfo.port;
-
-      if (!port) {
-        logger.debug('[Container] Permission server skipped — no active web console port available');
+      // Followers must never advertise a lock or a guessed port. This path
+      // runs again on promotion, after the new listener has mounted the routes.
+      const port = consoleResult?.role === 'leader' ? consoleResult.port : undefined;
+      if (!port || port !== consoleResult?.election.leaderInfo.port || !consoleResult.permissionRoutesReady) {
+        logger.debug('[Container] Permission server skipped — no local permission listener');
         return;
       }
 
       const startMs = Date.now();
-
       const { writePortFile, registerPortCleanup } = await import('../auto-dollhouse/portDiscovery.js');
+      const { isWebServerListeningOn } = await import('../web/server.js');
+      if (!isWebServerListeningOn(port)) return;
       logger.debug(`[Container] Writing permission server port file for port ${port}`);
       await writePortFile(port);
       registerPortCleanup();
@@ -1006,8 +1042,9 @@ export class DollhouseContainer {
       logger.info(`[Container] Permission server port file written (port ${port}, ${elapsedMs}ms)`);
     } catch (error) {
       logger.warn('[Container] Permission server startup failed:', error);
+    } finally {
+      timer?.endPhase('permission_server');
     }
-    timer?.endPhase('permission_server');
   }
 
   private async deferredDangerZoneInit(timer?: StartupTimer): Promise<void> {

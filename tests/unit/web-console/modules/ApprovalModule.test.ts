@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import {
   ConsoleModuleRegistry,
@@ -16,7 +16,7 @@ import {
 import type { CliApprovalRecord , ConfirmationRecord } from '../../../../src/handlers/mcp-aql/GatekeeperTypes.js';
 import { Gatekeeper } from '../../../../src/handlers/mcp-aql/Gatekeeper.js';
 import { GatekeeperSession } from '../../../../src/handlers/mcp-aql/GatekeeperSession.js';
-import type { ApprovalRef, ApprovalSearchFilter, IConfirmationStore } from '../../../../src/state/IConfirmationStore.js';
+import type { ApprovalRef, ApprovalSearchFilter, CliDecision, IConfirmationStore } from '../../../../src/state/IConfirmationStore.js';
 import { StaticAuditHmacKeyResolver } from '../../../../src/security/auditHmacKey.js';
 
 const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
@@ -374,6 +374,19 @@ describe('ApprovalModule', () => {
       .toMatchObject({ scope: 'input_session', allowed_scopes: ['once', 'input_session'] });
   });
 
+  it('leaves no console grant in either cache when persistence rejects', async () => {
+    const store = new FakeConfirmationStore(SESSION_ID);
+    const approval = approvalRecord(APPROVAL_ID);
+    store.saveCliApproval(APPROVAL_ID, approval);
+    jest.spyOn(store, 'persist').mockRejectedValueOnce(new Error('write failed'));
+    const decisions = new ConfirmationSessionApprovalStore(() => store);
+    await expect(decisions.save(USER_ID, SESSION_ID, APPROVAL_ID, {
+      ...approval, approvedAt: NOW.toISOString(), scope: 'tool_session',
+    })).rejects.toThrow('write failed');
+    expect(store.getCliApproval(APPROVAL_ID)).toEqual(approval);
+    expect(store.getCliSessionApproval('Bash')).toBeUndefined();
+  });
+
   it('bridges decisions to the existing confirmation store and promotes session-scoped approvals', async () => {
     const confirmationStore = new FakeConfirmationStore(SESSION_ID);
     const approval = approvalRecord(APPROVAL_ID);
@@ -491,8 +504,15 @@ class FakeConfirmationStore implements IConfirmationStore {
     return Promise.resolve();
   }
 
-  persist(): Promise<void> {
+  persist(decision?: CliDecision): Promise<void> {
     this.persistCount++;
+    if (decision) {
+      const { next } = decision;
+      this.saveCliApproval(next.requestId, next);
+      if (next.approvedAt && next.scope === 'tool_session') {
+        this.saveCliSessionApproval(next.toolName, next);
+      }
+    }
     return Promise.resolve();
   }
 

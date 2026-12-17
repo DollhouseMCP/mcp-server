@@ -254,14 +254,16 @@ describe('HTTP Smoke — Element CRUD (All Types)', () => {
     const ENSEMBLE_NAME = 'http-smoke-ensemble';
 
     it('should create member elements', async () => {
-      await create(handle.client, {
+      const persona = await create(handle.client, {
         operation: 'create_element',
-        params: { element_name: PERSONA_NAME, element_type: 'persona', description: 'Ensemble member', instructions: 'Test.' },
+        params: { element_name: PERSONA_NAME, element_type: 'persona', description: 'Ensemble member', instructions: 'Help review the supplied text for clarity.' },
       });
-      await create(handle.client, {
+      const skill = await create(handle.client, {
         operation: 'create_element',
-        params: { element_name: SKILL_NAME, element_type: 'skill', description: 'Ensemble member', content: '# Skill' },
+        params: { element_name: SKILL_NAME, element_type: 'skill', description: 'Ensemble member', content: '# Skill\nReview the supplied text for clarity.' },
       });
+      expect(JSON.parse(persona).success).toBe(true);
+      expect(JSON.parse(skill).success).toBe(true);
     });
 
     it('should create ensemble with members', async () => {
@@ -293,12 +295,17 @@ describe('HTTP Smoke — Element CRUD (All Types)', () => {
     });
 
     it('should deactivate ensemble and clean up members', async () => {
-      await read(handle.client, { operation: 'deactivate_element', params: { element_name: ENSEMBLE_NAME, element_type: 'ensemble' } });
+      const deactivated = await read(handle.client, { operation: 'deactivate_element', params: { element_name: ENSEMBLE_NAME, element_type: 'ensemble' } });
 
       // Clean up
-      await del(handle.client, { operation: 'delete_element', params: { element_name: ENSEMBLE_NAME, element_type: 'ensemble' } });
-      await del(handle.client, { operation: 'delete_element', params: { element_name: PERSONA_NAME, element_type: 'persona' } });
-      await del(handle.client, { operation: 'delete_element', params: { element_name: SKILL_NAME, element_type: 'skill' } });
+      const ensemble = await del(handle.client, { operation: 'delete_element', params: { element_name: ENSEMBLE_NAME, element_type: 'ensemble' } });
+      const persona = await del(handle.client, { operation: 'delete_element', params: { element_name: PERSONA_NAME, element_type: 'persona' } });
+      const skill = await del(handle.client, { operation: 'delete_element', params: { element_name: SKILL_NAME, element_type: 'skill' } });
+
+      expect(JSON.parse(deactivated).success).toBe(true);
+      expect(JSON.parse(ensemble).success).toBe(true);
+      expect(JSON.parse(persona).success).toBe(true);
+      expect(JSON.parse(skill).success).toBe(true);
     });
   });
 });

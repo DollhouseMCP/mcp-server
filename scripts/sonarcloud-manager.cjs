@@ -415,7 +415,10 @@ async function main() {
 
 // Run if executed directly
 if (require.main === module) {
-  main();
+  main().catch(() => {
+    console.error('SonarCloud command failed');
+    process.exitCode = 1;
+  });
 }
 
 module.exports = {

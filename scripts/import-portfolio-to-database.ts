@@ -44,7 +44,7 @@ async function main(): Promise<void> {
 ${USER_HELP}
 The source defaults to the local portfolio (DOLLHOUSE_USER or local-user).
 --portfolio-dir reads that directory directly. Duplicate names within a type abort import.
-Nameless definitions use the filename stem or a matching .*.dollhouse-name.json export record.
+A matching .*.dollhouse-name.json record restores the database name. Otherwise use metadata or the filename stem.
 Set DOLLHOUSE_DATABASE_URL and DOLLHOUSE_DATABASE_ADMIN_URL for live imports.`);
     return;
   }

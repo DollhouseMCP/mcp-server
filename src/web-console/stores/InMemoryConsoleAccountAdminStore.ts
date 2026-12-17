@@ -1,3 +1,4 @@
+import { checkIdentityUnlink } from '../modules/account-admin/AccountAdminIdentityService.js';
 import { isInternalUserId } from '../../database/internalUsers.js';
 import { randomUUID } from 'node:crypto';
 
@@ -60,7 +61,7 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
 
   constructor(
     initialPrincipals: readonly ConsolePrincipalSummary[] = [],
-    initialIdentities: readonly LinkedIdentity[] = [],
+    initialIdentities: readonly (LinkedIdentity & { hasPassword?: boolean })[] = [],
   ) {
     for (const principal of initialPrincipals) {
       this.addInitialPrincipal(principal);
@@ -324,14 +325,18 @@ export class InMemoryConsoleAccountAdminStore implements IConsoleAccountAdminSto
     };
   }
 
-  async unlinkIdentity(input: IdentityUnlinkInput): Promise<IdentityMutationResult | null> {
+  async unlinkIdentity(input: IdentityUnlinkInput): Promise<(IdentityMutationResult & { provider: string }) | null> {
     await Promise.resolve();
     validateIdentityUnlinkInput(input);
+    // No await between the scoped snapshot and the update.
     const identity = this.identities.get(input.sub);
-    if (identity?.linkedUserId !== input.userId) return null;
-    const updated = { ...identity, linkedUserId: null };
-    this.identities.set(input.sub, updated);
-    return { sub: updated.sub, linkedUserId: null };
+    if (isInternalUserId(input.userId) || !this.principals.has(input.userId) || identity?.linkedUserId !== input.userId) {
+      return null;
+    }
+    const linked = [...this.identities.values()].filter(row => row.linkedUserId === input.userId);
+    checkIdentityUnlink(linked, input.sub);
+    this.identities.set(input.sub, { ...identity, linkedUserId: null });
+    return { sub: identity.sub, linkedUserId: null, provider: identity.provider };
   }
 
   private withCurrentRoles(principal: ConsolePrincipalSummary): ConsolePrincipalSummary {

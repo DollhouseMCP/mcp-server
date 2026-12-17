@@ -1,10 +1,14 @@
+import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { HOOK_PLATFORMS } from '../../scripts/permission-hook-profile.mjs';
 import { normalizeHookPlatform } from './hookPlatforms.js';
 import { visitSequentially } from './visitSequentially.js';
 import { SESSION_ID_PATTERN } from '../services/sessionIdentity.js';
 import { evaluateHookPeer, startHookPeer } from './permissionHookPeer.js';
-import { hookPresenceRoot, listPresenceNames, pruneDeadPresence, readPresence, removePresence, writePresence, type HookPresence } from './permissionHookPresenceFiles.js';
+import {
+  ensurePresenceRoot, hookPresenceRoot, listPresenceNames, pruneDeadPresence, readPresence,
+  removePresence, writePresence, type HookPresence, type HookStartup,
+} from './permissionHookPresenceFiles.js';
 import type { HookEvaluationInput, HookPolicyResult, HookSessionDirectory, VerifiedHookPolicySession } from './permissionHookSessions.js';
 
 const LEASE_MS = 15000;
@@ -25,6 +29,33 @@ function processExists(pid: number): boolean {
     throw new Error('Hook connection liveness is unknown');
   }
   return true;
+}
+
+// Separate owner-private inventory. Startup records have no peer, key, or
+// policy authority and can never be selected by list() as a verified lease.
+function startupRoot(runDir: string): string { return join(hookPresenceRoot(runDir), 'initializing'); }
+
+export async function markHookInitializing(runDir: string, hostPlatform: string): Promise<() => Promise<void>> {
+  await ensurePresenceRoot(hookPresenceRoot(runDir));
+  const root = startupRoot(runDir);
+  const connectionId = randomUUID();
+  const name = `session-${connectionId}.json`;
+  await writePresence(root, name, { connectionId, hostPlatform, pid: process.pid });
+  return () => removePresence(root, name, connectionId);
+}
+
+async function liveStartup(root: string, name: string, hostPlatform: string): Promise<boolean> {
+  try {
+    const record = await readPresence(root, name) as HookStartup;
+    if (!Number.isSafeInteger(record.pid) || record.pid <= 0 || name !== `session-${record.connectionId}.json` ||
+        !Object.hasOwn(HOOK_PLATFORMS, record.hostPlatform)) throw new Error('Invalid hook startup record');
+    if (processExists(record.pid)) return record.hostPlatform === hostPlatform;
+    await removePresence(root, name, record.connectionId);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
 }
 
 /** Only initialized MCP connections call this. No HTTP registration route exists. */
@@ -70,6 +101,16 @@ export async function publishLocalHookSession(options: {
 /** Same interface as the future hosted presence/activation adapter. Keys stay server-side. */
 export class LocalHookSessionDirectory implements HookSessionDirectory {
   constructor(private readonly runDir: string) {}
+
+  async isInitializing(hostPlatform: string): Promise<boolean> {
+    const root = startupRoot(this.runDir);
+    const names = await listPresenceNames(root);
+    let initializing = false;
+    await visitSequentially(names.values(), async name => {
+      if (await liveStartup(root, name, hostPlatform)) initializing = true;
+    });
+    return initializing;
+  }
 
   private async current(name: string, hostPlatform: string): Promise<HookPresence | null> {
     try {
@@ -124,5 +165,7 @@ export class LocalHookSessionDirectory implements HookSessionDirectory {
 export function verifiedHookHost(clientName: string | undefined, configuredHost?: string): string | null {
   const source = configuredHost ?? clientName;
   const name = typeof source === 'string' ? source.trim().toLowerCase() : undefined;
+  // Setup/display aliases are not necessarily MCP client identities. Codex
+  // initializes as codex-mcp-client. Keep ambiguous CLI and extension labels out.
   return name === 'copilot' || name === 'codex-cli' ? null : normalizeHookPlatform(name);
 }

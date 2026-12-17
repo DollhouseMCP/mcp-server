@@ -18,7 +18,27 @@ describe('Basic Functionality Tests', () => {
       expect(packageJson.version).toBeDefined();
       expect(packageJson.main).toBe('dist/index.js');
       expect(packageJson.bin['dollhousemcp']).toBe('dist/index.js');
-      expect(packageJson.engines.node).toBe('>=20.0.0');
+      expect(packageJson.engines.node).toBe('^20.20.0 || >=22.22.0');
+    });
+
+    it('keeps the lockfile, MCPB manifest, registry and generated version in sync', async () => {
+      const [pkg, lock, manifest, registry] = await Promise.all(
+        ['package.json', 'package-lock.json', 'manifest.json', 'server.json'].map(async filename =>
+          JSON.parse(await fs.readFile(path.join(PROJECT_ROOT, filename), 'utf8'))
+        )
+      );
+      const { PACKAGE_VERSION } = await import('../../../src/generated/version.js');
+
+      expect(lock.version).toBe(pkg.version);
+      expect(lock.packages[''].version).toBe(pkg.version);
+      expect(lock.packages[''].engines.node).toBe(pkg.engines.node);
+      expect(manifest.version).toBe(pkg.version);
+      expect(manifest.compatibility.runtimes.node).toBe(pkg.engines.node);
+      expect(registry.version).toBe(pkg.version);
+      expect(registry.packages).toContainEqual(expect.objectContaining({
+        registryType: 'npm', identifier: pkg.name, version: pkg.version,
+      }));
+      expect(PACKAGE_VERSION).toBe(pkg.version);
     });
 
     it('should have required dependencies', async () => {

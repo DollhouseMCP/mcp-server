@@ -8,6 +8,7 @@ import { visitSequentially } from '../utils/visitSequentially.js';
 import * as path from 'node:path';
 import { homedir } from 'node:os';
 import { logger } from '../utils/logger.js';
+import { lstatSync, realpathSync } from 'node:fs';
 import { ElementType, PortfolioConfig } from './types.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
@@ -65,7 +66,53 @@ export interface PortfolioManagerOptions {
   contextTracker?: ContextTracker | null;
 }
 
+function existingDirectory(directory: string): boolean {
+  const stat = lstatSync(directory, { throwIfNoEntry: false });
+  if (!stat) {
+    return false;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error('Portfolio path contains a symbolic link');
+  }
+  if (!stat.isDirectory()) {
+    throw Object.assign(new Error('Portfolio component is not a directory'), { code: 'ENOTDIR' });
+  }
+  return true;
+}
+
+// Resolve system aliases above a new layout (e.g. /var on macOS) without
+// treating a permission error or a non-directory as a missing component.
+function canonicalDirectory(directory: string): string {
+  try {
+    return realpathSync.native(directory);
+  } catch (error) {
+    const parent = path.dirname(directory);
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === directory) {
+      throw error;
+    }
+    return path.join(canonicalDirectory(parent), path.basename(directory));
+  }
+}
+
+function checkComponents(root: string, canonical: string, target: string): void {
+  const relative = path.relative(root, target);
+  if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) {
+    throw new Error('Portfolio path is outside the layout root');
+  }
+  let current = root;
+  for (const segment of relative.split(path.sep)) {
+    current = path.join(current, segment);
+    if (!existingDirectory(current)) {
+      break;
+    }
+  }
+  if (canonicalDirectory(target) !== path.join(canonical, relative)) {
+    throw new Error('Portfolio path changed outside the canonical layout');
+  }
+}
+
 export class PortfolioManager {
+  private layoutAnchor?: string;
   private readonly initializing = new Map<string, Promise<void>>();
   private readonly baseDir: string;
   private readonly fileOperations: FileOperationsService;
@@ -124,13 +171,9 @@ export class PortfolioManager {
   /**
    * Get the base portfolio directory.
    *
-   * Always returns the FLAT root, regardless of layout. This is the
-   * layout root (e.g. `~/DollhouseMCP/` or `$DOLLHOUSE_PORTFOLIO_DIR`)
-   * — under per-user layout the actual element directories live at
-   * `<baseDir>/users/<sub>/portfolio/<type>/` and are reached via
-   * `getElementDir(type)`. Callers that need the root for layout
-   * checks, logging, or `initialize()` semantics keep using this;
-   * callers that write element content use `getElementDir(type)`.
+   * Always returns the flat base. This is the layout root on fresh
+   * installs and `<root>/portfolio` on legacy installs, including after
+   * migration. Use `getElementDir(type)` for session-scoped content.
    */
   public getBaseDir(): string {
     return this.baseDir;
@@ -146,11 +189,12 @@ export class PortfolioManager {
    *   - Flat layout (`FlatPathResolver`)     → returns `<baseDir>/<type>/`
    *     (byte-identical to pre-fix behavior; userId ignored)
    *   - Per-user layout (`PerUserPathResolver`) → returns
-   *     `<baseDir>/users/<sub>/portfolio/<type>/`, which is the
+   *     `<root>/users/<sub>/portfolio/<type>/`, which is the
    *     correct per-user filesystem isolation point.
    *
    * Falls back to the flat `path.join(this.baseDir, type)` when:
    *   - No PathService was wired (legacy callers, standalone tests)
+   *   - An explicit portfolio override points outside the detected layout
    *   - No session context is active (startup, sweepers,
    *     MigrationManager pre-bootstrap, background tasks)
    *
@@ -160,22 +204,43 @@ export class PortfolioManager {
    */
   public getElementDir(type: ElementType): string {
     if (this.pathService && this.contextTracker?.getSessionContext()?.userId) {
-      const resolverPath = this.pathService.getUserElementDir(type);
-      // Sanity check: the resolver's per-user path must descend from
-      // PortfolioManager's `baseDir` (the operator-controlled portfolio
-      // root, honoring DOLLHOUSE_PORTFOLIO_DIR). The two can diverge
-      // when an operator or test overrides `DOLLHOUSE_PORTFOLIO_DIR`
-      // without also overriding `DOLLHOUSE_HOME_DIR` — layout detection
-      // sees the host machine's legacy `~/.dollhouse/` and anchors the
-      // resolver there instead of on baseDir. In that case the explicit
-      // baseDir override wins: returning the resolver's unrelated
-      // anchor would write to the wrong filesystem subtree.
-      if (resolverPath.startsWith(this.baseDir + path.sep)
-          || resolverPath === path.join(this.baseDir, type)) {
-        return resolverPath;
-      }
+      const directory = this.resolveLayoutPath(this.pathService.getUserElementDir(type), type);
+      if (directory) return directory;
     }
     return path.join(this.baseDir, type);
+  }
+
+  /** Fresh and migrated layouts differ only in the location of the flat base. */
+  private resolveLayoutPath(resolverPath: string, type?: ElementType): string | undefined {
+    const base = path.resolve(this.baseDir);
+    const target = path.resolve(resolverPath);
+    const portfolio = type ? path.dirname(target) : target;
+    const users = path.resolve(portfolio, '..', '..');
+    const root = path.dirname(users);
+    if (portfolio === base || (root !== base && path.join(root, 'portfolio') !== base)) {
+      // The flat resolver and unrelated explicit portfolio overrides stay flat.
+      return undefined;
+    }
+    if (path.basename(portfolio) !== 'portfolio' || path.basename(users) !== 'users') {
+      throw new Error('Unexpected per-user portfolio path');
+    }
+    existingDirectory(root);
+    this.layoutAnchor ??= canonicalDirectory(root);
+    checkComponents(root, this.layoutAnchor, target);
+    if (!type) {
+      this.checkInitializationPaths(portfolio);
+    } else if (type === ElementType.AGENT) {
+      existingDirectory(path.join(target, '.state'));
+    }
+    return target;
+  }
+
+  private checkInitializationPaths(portfolio: string): void {
+    for (const type of Object.values(ElementType)) {
+      existingDirectory(path.join(portfolio, type));
+    }
+    existingDirectory(path.join(portfolio, ElementType.AGENT, '.state'));
+    existingDirectory(path.join(portfolio, '.initialize.lock'));
   }
 
   /**
@@ -196,13 +261,20 @@ export class PortfolioManager {
 
   /** Initialize the local user's element directories when they live under the layout root. */
   public async initializeLocalUser(userId: string): Promise<void> {
-    const directory = this.pathService?.getUserPortfolioDir(userId);
-    if (directory?.startsWith(this.baseDir + path.sep)) await this.initializeAt(directory);
+    if (!this.pathService) {
+      return;
+    }
+    const directory = this.resolveLayoutPath(this.pathService.getUserPortfolioDir(userId));
+    if (directory) {
+      await this.initializeAt(directory);
+    }
   }
 
   private async initializeAt(directory: string): Promise<void> {
     const pending = this.initializing.get(directory);
-    if (pending) return pending;
+    if (pending) {
+      return pending;
+    }
 
     const initialization = this.performInitializationIfNeeded(directory);
     this.initializing.set(directory, initialization);
@@ -221,6 +293,20 @@ export class PortfolioManager {
 
     logger.info('[PortfolioManager] Initializing portfolio directory structure');
     
+    if (directory !== this.baseDir) {
+      this.resolveLayoutPath(directory);
+      await this.fileOperations.createDirectory(directory);
+      this.resolveLayoutPath(directory);
+      await this.fileOperations.withWriteLock(path.join(directory, '.initialize'), async () => {
+        this.resolveLayoutPath(directory);
+        if (!await this.isFullyInitialized(directory)) {
+          await this.populatePortfolio(directory);
+        }
+        this.resolveLayoutPath(directory);
+      });
+      return;
+    }
+
     // Create base directory
     try {
       await this.fileOperations.createDirectory(directory);
@@ -236,9 +322,16 @@ export class PortfolioManager {
       throw error;
     }
     
+    await this.populatePortfolio(directory);
+  }
+
+  private async populatePortfolio(directory: string): Promise<void> {
     // Create subdirectories for each element type
     await visitSequentially(Object.values(ElementType).values(), async elementType => {
       const elementDir = path.join(directory, elementType);
+      if (directory !== this.baseDir) {
+        this.resolveLayoutPath(elementDir, elementType);
+      }
       await this.fileOperations.createDirectory(elementDir);
       logger.debug(`[PortfolioManager] Created directory: ${elementDir}`);
     });
@@ -252,6 +345,9 @@ export class PortfolioManager {
     
     // Populate with default elements if this is a new installation
     // Skip during tests to avoid interference
+    if (directory !== this.baseDir) {
+      this.resolveLayoutPath(directory);
+    }
     if (process.env.NODE_ENV !== 'test') {
       try {
         const defaultProvider = new DefaultElementProvider();
@@ -266,7 +362,10 @@ export class PortfolioManager {
 
     // For the local user, create the final directory after copying defaults so
     // startup still checks an interrupted population on the next run.
-    if (directory !== this.baseDir) await this.fileOperations.createDirectory(agentStateDir);
+    if (directory !== this.baseDir) {
+      this.resolveLayoutPath(directory);
+      await this.fileOperations.createDirectory(agentStateDir);
+    }
     logger.info('[PortfolioManager] Portfolio directory structure initialized');
   }
   
@@ -415,7 +514,12 @@ export class PortfolioManager {
     
     // Ensure filename ends with .md
     const safeFilename = filename.endsWith('.md') ? filename : `${filename}.md`;
-    return path.join(this.getElementDir(type), safeFilename);
+    const directory = this.getElementDir(type);
+    const target = path.join(directory, safeFilename);
+    if (directory !== path.join(this.baseDir, type) && lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error('Portfolio element is a symbolic link');
+    }
+    return target;
   }
   
   /**

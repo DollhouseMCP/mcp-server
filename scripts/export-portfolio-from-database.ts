@@ -68,7 +68,7 @@ async function main(): Promise<void> {
   [--overwrite] [--dry-run] [--verbose]
 ${USER_HELP}
 Repeat --type or --name to select multiple elements. Existing files are skipped unless --overwrite is set.
-Keep hidden .*.dollhouse-name.json files beside nameless documents to preserve their original identity.
+Keep hidden .*.dollhouse-name.json files beside exported documents to preserve their database names.
 Set DOLLHOUSE_DATABASE_URL and DOLLHOUSE_DATABASE_ADMIN_URL.`);
     return;
   }

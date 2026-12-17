@@ -38,6 +38,7 @@ import {
 } from '../../helpers/httpTransportHelper.js';
 import { preConfirmAllOperations } from '../../helpers/portfolioTestHelper.js';
 
+import { ElementType, PortfolioManager } from '../../../src/portfolio/PortfolioManager.js';
 import { BaseElementManager } from '../../../src/elements/base/BaseElementManager.js';
 import type { IElement } from '../../../src/types/elements/IElement.js';
 import { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
@@ -247,5 +248,47 @@ describe('Per-user filesystem isolation (HTTP multi-user)', () => {
       params: { element_type: 'memory' },
     });
     expect(listB).not.toContain('alice-only-memory');
+  }, TEST_TIMEOUT);
+
+  async function snapshot(directory: string) {
+    const names = (await fs.readdir(directory, { recursive: true })).sort();
+    return Promise.all(names.map(async name => {
+      const file = path.join(directory, name);
+      const stat = await fs.lstat(file);
+      return { name, mode: stat.mode, mtime: stat.mtimeMs, bytes: stat.isFile() ? await fs.readFile(file) : null };
+    }));
+  }
+
+  it.each(['', 'portfolio', 'portfolio/skills'])('refuses a linked tenant ancestor (%s) before seed, list or write', async suffix => {
+    // Keep the target offline. A connected session maintains its own memory
+    // indexes in the background, independently changing directory timestamps.
+    const otherTenant = path.join(portfolioRoot, 'users', 'offline-tenant');
+    const link = path.join(portfolioRoot, 'users', USER_A, suffix);
+    const target = path.join(otherTenant, suffix);
+    await fs.mkdir(link, { recursive: true });
+    await fs.mkdir(path.join(otherTenant, 'portfolio', 'skills'), { recursive: true });
+    await fs.writeFile(path.join(otherTenant, 'portfolio', 'skills', 'private.md'), 'Private fixture');
+    const before = await snapshot(otherTenant);
+    const manager = env.container.resolve<PortfolioManager>('PortfolioManager');
+    const tracker = env.container.resolve<ContextTracker>('ContextTracker');
+    await fs.rename(link, `${link}.original`);
+    try {
+      await fs.symlink(target, link, 'junction');
+      await expect(manager.initializeLocalUser(USER_A)).rejects.toThrow(/symbolic link/);
+      await tracker.runAsync(tracker.createSessionContext('llm-request', env.sessionContexts[0]), async () => {
+        await expect(manager.listElements(ElementType.SKILL)).rejects.toThrow(/symbolic link/);
+        expect(() => manager.getElementPath(ElementType.SKILL, 'write-attempt')).toThrow(/symbolic link/);
+      });
+      const listing = await read(handleA.client, { operation: 'list_elements', params: { element_type: 'skill' } });
+      expect(listing).not.toContain('private.md');
+      const write = await create(handleA.client, { operation: 'create_element', params: {
+        element_type: 'skill', element_name: 'write-attempt', description: 'Attempted write', content: 'Keep this in Alice’s portfolio.',
+      } });
+      expect(write).toMatch(/error|failed|❌|symbolic link/i);
+      expect(await snapshot(otherTenant)).toEqual(before);
+    } finally {
+      await fs.rm(link, { force: true });
+      await fs.rename(`${link}.original`, link);
+    }
   }, TEST_TIMEOUT);
 });

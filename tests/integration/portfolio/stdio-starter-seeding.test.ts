@@ -34,11 +34,6 @@ async function withStdioServer(home: string, work: (client: Client) => Promise<v
   }
 }
 
-async function bundledFilenames(type: ElementType) {
-  return (await readdir(new URL(`../../../data/${type}/`, import.meta.url)))
-    .filter(name => isBundledElementFilename(name, type));
-}
-
 async function listElements(client: Client, type: ElementType) {
   const response = await client.callTool({
     name: 'mcp_aql_read',
@@ -48,6 +43,11 @@ async function listElements(client: Client, type: ElementType) {
   // Active elements can append a human-readable digest after the JSON payload.
   const [json] = content.text.split('\n\n[Active elements:', 1);
   return JSON.parse(json);
+}
+
+async function bundledFilenames(type: ElementType) {
+  return (await readdir(new URL(`../../../data/${type}/`, import.meta.url)))
+    .filter(name => isBundledElementFilename(name, type));
 }
 
 async function expectStartupMemories(client: Client, portfolio: string, filenames: string[]) {
@@ -105,6 +105,19 @@ it('seeds the default local portfolio before the first stdio request and preserv
         expect(await readdir(path.join(portfolio, type))).toEqual(expect.arrayContaining(filenames));
       }
       await expect(readdir(path.join(home, '.dollhouse', 'portfolio'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expectEnsembleActivation(client, 'dollhouse-migration-guide', [
+        'dollhouse-expert', 'dollhouse-upgrade-migration',
+      ]);
+      const skill = await client.callTool({
+        name: 'mcp_aql_read',
+        arguments: {
+          operation: 'activate_element', element_type: 'skill', params: { element_name: 'dollhouse-upgrade-migration' },
+        },
+      });
+      const walkthrough = JSON.stringify(skill.content);
+      for (const step of ['Step 0', 'db:import', 'db:export', 'Preview import', 'Path C', '@2.0.45']) {
+        expect(walkthrough).toContain(step);
+      }
       await expectEnsembleActivation(client, 'dollhouse-expert-suite', [
         'dollhouse-expert', 'welcome-to-dollhouse-guide',
       ]);

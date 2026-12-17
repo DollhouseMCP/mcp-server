@@ -23,7 +23,7 @@ export class OwnedWindowsJob {
   private readonly cancelFile: string;
   private resolveProof!: () => void;
   private rejectProof!: (error: Error) => void;
-  private readonly proof = new Promise<void>((resolve, reject) => { this.resolveProof = resolve; this.rejectProof = reject; });
+  private readonly proof = this.createProof();
   private failure?: Error;
   private detail?: WindowsJobFailureDetail;
   private proved = false;
@@ -34,7 +34,16 @@ export class OwnedWindowsJob {
 
   constructor(directory: string) {
     this.cancelFile = join(directory, `.owned-job-cancel-${this.token}`);
-    void this.proof.catch(() => {}); // Keep the original rejected proof for wait().
+  }
+
+  private createProof(): Promise<void> {
+    const proof = new Promise<void>((resolve, reject) => {
+      this.resolveProof = resolve;
+      this.rejectProof = reject;
+    });
+    // A failure can precede wait(). Observe it now and keep the original rejection for wait().
+    void proof.catch(() => undefined);
+    return proof;
   }
 
   failureDetail(): WindowsJobFailureDetail | undefined {

@@ -7,7 +7,7 @@
  *
  * Four-stage evaluation pipeline:
  * 1. Rate limiting — prevents abuse
- * 2. Static tool classification — built-in denies are final; allows await ownership
+ * 2. Static tool classification — built-in denies are final; allows await ownership and element policies
  * 3. Ownership policy — who authored the PR/issue a GitHub mutation targets (Issue #3153)
  * 4. Element policy evaluation — active element gatekeeper policies
  *
@@ -15,6 +15,7 @@
  * script receives the JSON shape it expects.
  */
 
+import { resolveCliApprovalPolicy } from './OperationSummary.js';
 import type { RateLimiter } from '../../utils/RateLimiter.js';
 import type { ToolClassificationResult, CliToolPolicyResult } from './policies/ToolClassification.js';
 import type { ActiveElement } from './policies/ElementPolicies.js';
@@ -231,43 +232,67 @@ export async function evaluatePermission(
   return formatPermissionResponse(outcome.decision, platform, input, outcome.reason);
 }
 
-interface PermissionOutcome {
+type PolicyDeps = Omit<EvaluatePermissionDeps, 'permissionPromptLimiter'>;
+
+export interface PermissionOutcome {
   decision: 'allow' | 'deny' | 'ask';
+  classification: ToolClassificationResult;
+  ownership?: OwnershipDecision;
+  elements: ActiveElement[];
+  elementDecision?: CliToolPolicyResult;
   reason?: string;
+  policySource?: string;
+  denyReason?: string;
 }
 
-/**
- * Stages 2–4 of the pipeline, platform-agnostic:
- * static classification → ownership policy → element policies.
- * An ownership deny is final; an ownership confirm is held until element
- * policies have had the chance to deny outright.
- */
-async function decidePermission(
+/** One policy decision for hooks, reports and prompts. Only the prompt can spend a grant. */
+export async function decidePermission(
   toolName: string,
   input: Record<string, unknown>,
   context: OwnershipEvaluationInput,
-  deps: EvaluatePermissionDeps,
+  deps: PolicyDeps,
 ): Promise<PermissionOutcome> {
   const classification = deps.classifyTool(toolName, input);
-  if (classification.behavior === 'deny') return { decision: 'deny', reason: classification.reason };
+  if (classification.behavior === 'deny') {
+    return { classification, elements: [], decision: 'deny', reason: classification.reason };
+  }
 
   const ownership = await evaluateOwnershipStage(deps.ownershipPolicy, toolName, input, context);
-  if (ownership?.behavior === 'deny') return { decision: 'deny', reason: ownership.reason };
-  // Safe-command globs can also match chained mutations; ownership must run
-  // before their allow short-circuit. Keep static denies final above.
-  if (classification.behavior === 'allow' && ownership?.behavior !== 'confirm') return { decision: 'allow' };
+  if (ownership?.behavior === 'deny') {
+    return { classification, ownership, elements: [], decision: 'deny', reason: ownership.reason };
+  }
+  if (classification.gatekeeperEssential && ownership?.behavior !== 'confirm') {
+    return { classification, elements: [], decision: 'allow' };
+  }
 
   const elements = await fetchActiveElements(deps, toolName, context.sessionId);
-  const decision = deps.evaluateCliToolPolicy(toolName, input, elements);
-  if (decision.behavior === 'deny') return { decision: 'deny', reason: decision.message };
-  if (ownership?.behavior === 'confirm') return { decision: 'ask', reason: ownership.reason };
-  if (decision.behavior === 'confirm') {
-    return { decision: 'ask', reason: decision.message || 'Requires confirmation per element policy' };
+  const elementDecision = deps.evaluateCliToolPolicy(toolName, input, elements);
+  const result = { classification, ownership, elements, elementDecision };
+  if (elementDecision.behavior === 'deny') {
+    return { ...result, decision: 'deny', reason: elementDecision.message };
   }
-  return { decision: 'allow' };
+  if (ownership?.behavior === 'confirm') {
+    return { ...result, decision: 'ask', reason: ownership.reason, policySource: ownership.policySource };
+  }
+  if (elementDecision.behavior === 'confirm') {
+    return { ...result, decision: 'ask', reason: elementDecision.message || 'Requires confirmation per element policy',
+      policySource: elementDecision.confirmSource || 'unknown' };
+  }
+
+  const { riskLevel, reason } = classification;
+  if ((riskLevel === 'moderate' || riskLevel === 'dangerous') &&
+      resolveCliApprovalPolicy(elements).requireApproval?.includes(riskLevel)) {
+    const policySource = elements
+      .filter(el => el.metadata.gatekeeper?.externalRestrictions?.approvalPolicy?.requireApproval?.length)
+      .map(el => `${el.type}:${el.name}`)
+      .join(', ') || 'env:DOLLHOUSE_CLI_APPROVAL_POLICY';
+    return { ...result, decision: 'ask', reason, policySource,
+      denyReason: `Tool '${toolName}' classified as ${riskLevel}: ${reason}` };
+  }
+  return { ...result, decision: 'allow' };
 }
 
-async function fetchActiveElements(deps: EvaluatePermissionDeps, toolName: string, sessionId?: string): Promise<ActiveElement[]> {
+async function fetchActiveElements(deps: PolicyDeps, toolName: string, sessionId?: string): Promise<ActiveElement[]> {
   try {
     return await deps.getActiveElements(sessionId);
   } catch (err) {

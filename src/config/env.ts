@@ -14,6 +14,7 @@ import { defaultConnectionName } from './connection-name.js';
  * ```
  */
 
+import { configureStandaloneWebPaths } from './standaloneWebPaths.js';
 import { z } from 'zod';
 import { isMicrosoftTenant } from '../auth/embedded-as/methods/microsoftOidc.js';
 import { MAX_TIMER_DELAY_MS } from '../utils/timers.js';
@@ -996,6 +997,8 @@ export const envSchema = z.object({
 ).refine(validDatabaseKeys, {
   message: 'Invalid database encryption configuration. Check IDs, versions, canonical 32-byte keys and key separation.',
 });
+
+configureStandaloneWebPaths();
 
 /**
  * Validated environment variables

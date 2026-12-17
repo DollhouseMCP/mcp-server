@@ -16,7 +16,7 @@ const FIELD = /^[a-z][a-z_]{0,63}$/u;
 const TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$/u;
 const REASONS = new Set(['session_unavailable', 'rate_limited', 'invalid_request', 'evaluation_failed',
   'invalid_decision', 'port_discovery_failed', 'parse_tool_name_failed', 'response_not_json',
-  'response_malformed', 'response_http_error', 'server_outage', 'curl_attempts_exhausted',
+  'response_malformed', 'response_http_error', 'server_outage', 'server_version_mismatch', 'session_initializing', 'curl_attempts_exhausted',
   'curl_retry', 'authority_off', 'response_normalized', 'response_allowed_without_output',
   'owner_handoff', 'recovered']);
 

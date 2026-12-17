@@ -28,6 +28,7 @@ import { repairPermissionHooksOnStartup } from '../utils/permissionHooks.js';
 import { createTotpRoutes } from './routes/totpRoutes.js';
 import { createTokenRoutes } from './routes/tokenRoutes.js';
 import { logger } from '../utils/logger.js';
+import { standaloneWebStateDir } from '../config/standaloneWebPaths.js';
 import { env } from '../config/env.js';
 import type { MCPAQLHandler } from '../handlers/mcp-aql/MCPAQLHandler.js';
 import type { MemoryLogSink } from '../logging/sinks/MemoryLogSink.js';
@@ -87,6 +88,11 @@ let serverPort = DEFAULT_PORT;
 let activeHttpServer: import('node:http').Server | null = null;
 /** Cached token store for openPortfolioBrowser — prevents duplicate instances on the same file. */
 let cachedTokenStore: ConsoleTokenStore | null = null;
+
+export function isWebServerListeningOn(port: number): boolean {
+  const address = activeHttpServer?.address();
+  return Boolean(activeHttpServer?.listening && address && typeof address !== 'string' && address.port === port);
+}
 
 /** Check whether the web server has been started in this process. */
 export function isWebServerRunning(): boolean {
@@ -409,20 +415,6 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   repairNvmLauncherOnStartup().catch(err =>
     logger.warn(`[Setup] NVM startup repair threw unexpectedly: ${err instanceof Error ? err.message : String(err)}`)
   );
-  if (process.env.NODE_ENV !== 'test') {
-    repairPermissionHooksOnStartup()
-      .then((summary) => {
-        if (summary.needsRepairCount > 0) {
-          logger.warn(
-            `[Setup] Permission hook startup repair completed with ${summary.needsRepairCount} issue(s) ` +
-            `across ${summary.hostResults.length} host(s)`,
-          );
-        }
-      })
-      .catch(err =>
-        logger.warn(`[Setup] Permission hook startup repair threw unexpectedly: ${err instanceof Error ? err.message : String(err)}`)
-      );
-  }
 
   // API routes — use MCP-AQL gateway when handler is available (Issue #796)
   if (options.mcpAqlHandler) {
@@ -444,8 +436,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   // complexity of startWebServer manageable.
   mountConsoleRoutes(app, options, result);
 
-  // Serve ~/.dollhouse/pages/ at /pages/ — dashboards, generated content, stack views
-  const pagesDir = join(dirname(options.portfolioDir), 'pages');
+  // Keep generated pages inside the selected state root when one is configured.
+  const stateDir = standaloneWebStateDir();
+  const pagesDir = join(stateDir ?? dirname(options.portfolioDir), 'pages');
   mkdir(pagesDir, { recursive: true }).catch(err => {
     logger.warn(`[WebUI] Could not create pages directory: ${(err as Error).message}`);
   });
@@ -453,7 +446,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
   /**
    * GET /api/pages
-   * Lists available HTML pages in ~/.dollhouse/pages/.
+   * Lists available HTML pages in the console pages directory.
    * Returns page names and their URLs for the management console.
    */
   app.get('/api/pages', async (_req, res) => {
@@ -470,6 +463,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
   // Additional routers (e.g., unified console ingest routes) — must mount before SPA fallback
   options.additionalRouters?.forEach(router => app.use(router));
+
+  mountBrowserLibraries(app);
 
   // Static frontend files
   let publicDir: string;
@@ -534,6 +529,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       .replaceAll('>', '&gt;');
     cachedIndexHtml = template
       .replaceAll(TOKEN_META_PLACEHOLDER, escapedToken)
+      .replaceAll('{{DOLLHOUSE_STATE_DIR}}', stateDir ? '$DOLLHOUSE_STATE_DIR' : '~/.dollhouse')
       .replaceAll(VERSION_META_PLACEHOLDER, PACKAGE_VERSION)
       .replaceAll(SESSION_ID_META_PLACEHOLDER, escapedSessionId)
       .replaceAll(RUNTIME_SESSION_ID_META_PLACEHOLDER, escapedRuntimeSessionId)
@@ -580,8 +576,33 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   // Bind to localhost only — handle port conflicts gracefully.
   // Extracted to a helper to keep startWebServer's cognitive complexity manageable.
   result.bindResult = await bindAndListen(app, port, options);
-
+  if (result.bindResult.success) void repairHooksAfterBind();
   return result;
+}
+
+async function repairHooksAfterBind(): Promise<void> {
+  if (process.env.NODE_ENV === 'test') return;
+  try {
+    const summary = await repairPermissionHooksOnStartup();
+    if (summary.needsRepairCount > 0) {
+      logger.warn(
+        `[Setup] Permission hook startup repair completed with ${summary.needsRepairCount} issue(s) ` +
+        `across ${summary.hostResults.length} host(s)`,
+      );
+    }
+  } catch (error) {
+    logger.warn(`[Setup] Permission hook startup repair threw unexpectedly: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function mountBrowserLibraries(app: express.Express): void {
+  // Reuse the pinned browser bundles. Standalone ships no source maps.
+  for (const filename of ['js-yaml.min.js', 'purify.min.js']) {
+    app.get(`/vendor/${filename}`, async (_req, res) => {
+      const script = await readFileFs(_packageLocator.resolve(`web-console/ui/vendor/${filename}`), 'utf8');
+      res.type('js').send(script.replace(`//# sourceMappingURL=${filename}.map`, ''));
+    });
+  }
 }
 
 /**

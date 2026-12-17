@@ -1116,6 +1116,7 @@ export class MCPAQLHandler {
       operation,
       endpoint,
       elementType,
+      params,
       activeElements: policies.elements,
       skipElementPolicies,
     }, this.operations);
@@ -1280,7 +1281,7 @@ export class MCPAQLHandler {
       PermissionLevel.CONFIRM_SESSION | PermissionLevel.CONFIRM_SINGLE_USE;
     const riskScore = this.scoreOperationRisk(operation, endpoint, params);
 
-    this.gatekeeper.recordConfirmation(operation, confirmLevel, elementType);
+    // Auto-confirm authorizes this dispatch only, even when the dispatch fails.
 
     const summary = buildOperationSummary(operation, elementType, params, this.operations);
     const scope = elementType ? ' ['.concat(elementType, ']') : '';

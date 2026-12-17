@@ -66,4 +66,7 @@ async function runComprehensiveAudit() {
   }
 }
 
-runComprehensiveAudit();
+await runComprehensiveAudit().catch((error) => {
+  console.error('Comprehensive audit failed:', error);
+  process.exitCode = 1;
+});

@@ -112,6 +112,7 @@ describe('GithubSocialMethod — OAuth E2E', () => {
   let method: GithubSocialMethod;
   let harness: ASHarness;
   let profile: GithubFetchProfile;
+  let upstream: jest.MockedFunction<typeof fetch>;
 
   beforeEach(async () => {
     storage = new InMemoryAuthStorageLayer();
@@ -123,12 +124,13 @@ describe('GithubSocialMethod — OAuth E2E', () => {
     };
     const port = await getFreePort();
     const publicBaseUrl = `http://127.0.0.1:${port}`;
+    upstream = jest.fn(buildFakeFetch(() => profile));
     method = new GithubSocialMethod({
       clientId: 'gh-test-client-id',
       clientSecret: 'gh-test-client-secret',
       callbackUrl: `${publicBaseUrl}/auth/social/github/callback`,
       storage,
-      fetchImpl: buildFakeFetch(() => profile),
+      fetchImpl: upstream,
       // Disable the cached emailVerified TTL downgrade so the
       // identity-change test below doesn't get an emailVerified:false
       // downgrade on its lookup (Round 5 / H6 changed the stale-cache
@@ -294,6 +296,59 @@ describe('GithubSocialMethod — OAuth E2E', () => {
     }
     expect((await storage.getAccount(sub))?.email).toBe(email);
     expect(await storage.listIdentityEvents({ type: 'auth.social.identity_changed' })).toEqual([]);
+  });
+
+  async function pendingCallback() {
+    const { interactionUrl, jar } = await startAuthorizeFlow({
+      baseUrl: harness.baseUrl, authServerMetadata: await fetchAuthServerMetadata(harness.baseUrl),
+      clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: `${harness.publicBaseUrl}/mcp`, scope: 'mcp',
+    });
+    const start = await fetch(interactionUrl, { redirect: 'manual', headers: { Cookie: jar.header() } });
+    jar.ingest(start.headers);
+    const state = new URL(start.headers.get('location')!).searchParams.get('state')!;
+    const url = `${harness.publicBaseUrl}/auth/social/github/callback?code=valid&state=${state}`;
+    const send = () => fetch(url, { redirect: 'manual', headers: { Cookie: jar.header() } });
+    await storage.upsertAccount({
+      sub: 'github_4242', provider: 'github', externalSub: '4242', email: 'previous@example.com',
+      emailVerified: true, createdAt: Date.now(), updatedAt: Date.now(),
+    });
+    await storage.genericSet('Grant', 'previous-grant', { accountId: 'github_4242' }, 300);
+    return {
+      send, state,
+      upsert: jest.spyOn(storage, 'upsertAccount'),
+      revoke: jest.spyOn(storage, 'genericRevokeByGrantId'),
+      audit: jest.spyOn(storage, 'recordIdentityEvent'),
+    };
+  }
+
+  it('refuses a signed cookie after the live interaction disappears, without any GitHub or identity effects', async () => {
+    const { send, state, upsert, revoke, audit } = await pendingCallback();
+    expect(await storage.genericGet('Interaction', state)).toBeTruthy();
+    await storage.genericDestroy('Interaction', state);
+    expect((await send()).status).toBe(400);
+    expect(upstream).not.toHaveBeenCalled();
+    expect(upsert).not.toHaveBeenCalled();
+    expect(revoke).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
+    expect(await storage.genericGet('Grant', 'previous-grant')).toBeTruthy();
+    expect((await storage.findAccountByExternalId('github', '4242'))?.email).toBe('previous@example.com');
+  });
+
+  it('spends a live callback once across concurrent requests and a repeated start', async () => {
+    const { send, state, upsert, revoke, audit } = await pendingCallback();
+    const responses = await Promise.all([send(), send()]);
+    expect(responses.map(response => response.status).sort()).toEqual([200, 400]);
+    await method.beginInteraction({
+      interactionId: state, clientId: CLIENT_ID, requestedScopes: ['mcp'], requestUrl: `/interaction/${state}`,
+    });
+    expect((await send()).status).toBe(400);
+    expect(upstream.mock.calls.filter(([url]) => String(url).endsWith('/access_token'))).toHaveLength(1);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(revoke).toHaveBeenCalledTimes(1);
+    expect(audit.mock.calls.map(([event]) => event.type)).toEqual([
+      'auth.social.identity_change_pending', 'auth.social.identity_changed',
+    ]);
+    expect(await storage.genericGet('Grant', 'previous-grant')).toBeNull();
   });
 
   it('callback rejects when state does not match an active interaction', async () => {

@@ -33,7 +33,7 @@
 
  "Create a skill for            📁 Local portfolio            "Activate the Dollhouse
   writing blog posts"                                              Expert ensemble"
-                                 Local starter elements
+                                 51 local starter elements:
  "Edit the code review      ──▶  personas · skills ·       ──▶  Your AI now has
   persona to add security"       templates · agents ·           new behavior,
                                  memories · ensembles           capabilities, and
@@ -48,13 +48,15 @@
 - **Edit** any existing element to refine it
 - **Browse** the [community collection](https://dollhousemcp.github.io/collection/) and install elements made by other users
 
-Your **portfolio** holds everything you create, edit, or install. A fresh 2.1 install using stdio stores the portfolio under `~/DollhouseMCP/users/local-user/portfolio/` (under your user profile on Windows). Existing flat installs keep `~/.dollhouse/portfolio/`. New hosted portfolios include 21 starter elements across all six types. Fresh local installs include 49 bundled elements. Share your elements with the community or sync them to GitHub when you're ready.
+Your **portfolio** holds everything you create, edit, or install. A fresh 2.1 install using stdio stores the portfolio under `~/DollhouseMCP/users/local-user/portfolio/` (under your user profile on Windows). Existing flat installs keep `~/.dollhouse/portfolio/`. For guided help, activate the **dollhouse-expert-suite** ensemble in your local portfolio. Share your elements with the community or sync them to GitHub when you're ready.
 
 ---
 
 ## Quick Start
 
-> **v2.0.0 is now available.** DollhouseMCP v2 is the default release. [Release notes](https://github.com/DollhouseMCP/mcp-server/releases/tag/v2.0.0) | [Migration guide](docs/guides/v2-migration-guide.md) | [Report issues](https://github.com/DollhouseMCP/mcp-server/issues)
+> **Local installs require Node.js `^20.20.0 || >=22.22.0`.** Use Node 20.20.0 or later in the 20.x line, or Node 22.22.0 or later. Check with `node --version` before running npm or npx. Node 18 is no longer supported.
+
+[Release notes](https://github.com/DollhouseMCP/mcp-server/blob/main/CHANGELOG.md#210---2026-12-12) | [Migration guide](docs/guides/v2-migration-guide.md) | [Report issues](https://github.com/DollhouseMCP/mcp-server/issues)
 
 DollhouseMCP installs on any MCP-compatible AI client — Claude Code, Claude Desktop, Cursor, Gemini, Codex, and local LLMs. Core element management (create, activate, search, browse) works across all platforms. Advanced features (Gatekeeper confirmation flows, agentic loop execution) have been tested extensively on Claude Code and should work on any client that supports standard MCP tool call/response patterns.
 
@@ -85,6 +87,8 @@ Then start a conversation:
 "List all available Dollhouse personas"
 "Activate the Dollhouse debug detective persona"
 ```
+
+A fresh local stdio portfolio includes 51 bundled starter elements across all 6 types. A new hosted beta portfolio starts with 21 starter elements. To use one, describe what you want in natural language.
 
 To build your first element, try “Activate the welcome-to-the-dollhouse Dollhouse ensemble and help me create a weekly review template.”
 
@@ -281,7 +285,7 @@ This means a Dollhouse Agent can't silently escalate. Every action is visible, e
 - **NLP Discovery** — Jaccard similarity and Shannon entropy scoring for intelligent element search and discovery
 - **Cross-Element Relationships** — GraphRAG-style mapping between elements for finding related content
 - **Security Hardened** — Input sanitization, path traversal prevention, YAML injection protection, file locking, DOMPurify sanitization, content validation against hundreds of attack vectors. [Security docs](docs/security/README.md)
-- **Cross-Platform** — Tested on Windows, macOS, and Linux across Node.js 20+
+- **Cross-Platform** — Tested on Windows, macOS, and Linux
 
 ---
 
@@ -337,6 +341,7 @@ Then point your MCP client at `node <path>/node_modules/@dollhousemcp/mcp-server
 | [Architecture Overview](docs/architecture/overview.md) | System design, DI container, data flow |
 | [Security](docs/security/README.md) | Threat model, testing, and vulnerability reporting |
 | [API Reference](docs/reference/api-reference.md) | Complete MCP tool catalog and payload schemas |
+| [Upgrading to v2.1.0](https://github.com/DollhouseMCP/mcp-server/blob/main/docs/guides/migrating-to-postgres-and-hosted.md) | Move to Postgres or hosted Dollhouse, or keep local stdio. For interactive help, activate the [`dollhouse-migration-guide` ensemble](https://github.com/DollhouseMCP/mcp-server/blob/main/data/ensembles/dollhouse-migration-guide.md). |
 | [V2 Migration Guide](docs/guides/v2-migration-guide.md) | Upgrading from v1.x |
 | [Troubleshooting](docs/guides/troubleshooting.md) | Common issues and solutions |
 

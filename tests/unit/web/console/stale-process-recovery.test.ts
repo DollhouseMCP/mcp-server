@@ -9,7 +9,7 @@
  * - Port recovery with real net.Server instances
  */
 
-import { describe, it, expect } from '@jest/globals';
+import { describe, it, expect, jest } from '@jest/globals';
 import * as net from 'node:net';
 import { mkdtemp, writeFile, rm, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -84,6 +84,20 @@ describe('Stale Process Recovery (#1850)', () => {
   // ── killStaleProcess safety guards ────────────────────────────────────
 
   describe('killStaleProcess', () => {
+    it('preserves the recovery outcome when diagnostic logging throws', async () => {
+      const { logger } = await import('../../../../src/utils/logger.js');
+      const debug = jest.spyOn(logger, 'debug').mockImplementation(() => {
+        throw new Error('Logging unavailable');
+      });
+      try {
+        await expect(Recovery.killStaleProcessDetailed(99999999, 41715))
+          .resolves.toMatchObject({ killed: false, reason: 'inspect_failed' });
+        expect(debug).toHaveBeenCalled();
+      } finally {
+        debug.mockRestore();
+      }
+    });
+
     it('returns false for a non-existent PID', async () => {
       expect(await Recovery.killStaleProcess(99999999, 41715)).toBe(false);
     }, 10000);

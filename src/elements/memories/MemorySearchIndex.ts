@@ -894,8 +894,11 @@ export class MemorySearchIndex {
       logger.info('Memory search index deserialized', this.stats);
     } catch (error) {
       logger.error('Failed to deserialize index, rebuilding', error);
-      // Fall back to building from scratch
-      this.buildIndex(entries);
+      // Invalidate stale data immediately, even if the rebuild rejects.
+      this.clear();
+      this.buildIndex(entries).catch((rebuildError: unknown) => {
+        logger.warn('Memory index rebuild failed, using linear search', { error: rebuildError });
+      });
     }
   }
 }

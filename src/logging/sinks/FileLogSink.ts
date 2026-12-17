@@ -130,6 +130,8 @@ export class FileLogSink implements ILogSink {
         }
       }
     } catch (err) {
+      // The first flush creates this directory. There's nothing to prune before then.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
       process.stderr.write(`[FileLogSink] cleanup error: ${err}\n`);
     }
 

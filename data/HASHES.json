@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-12T14:11:45.591Z",
+  "generated": "2026-12-17T16:36:07.098Z",
   "files": {
     "README.md": "4dcd86585b66e850e7d1dac042af55a62ec7ddbe2ec85b26b25aa94e2b769aa3",
     "agents/code-reviewer.md": "211cf981038183fc792ab1fb7dddf341c1733d96390699d3ccd066a8c201cb6c",
@@ -13,6 +13,7 @@
     "ensembles/creative-studio.md": "f22b0d9ca18a05ab2154316b34b77d7c3b3ab817ed415b043076f2fcc3c4f023",
     "ensembles/development-team.md": "544df06d06bde27820fcfb81f3f3d737115f1cf786379d4e61aaaf148ea09577",
     "ensembles/dollhouse-expert-suite.md": "938760c64184adda7c69482bad7caaa7a05d187777afaa9356cb5921acd3fffa",
+    "ensembles/dollhouse-migration-guide.md": "ed2210248f07c06fb472d4dcc16e9e7a462aee409d13552cf205a157712dbcf3",
     "ensembles/engineering-workbench.md": "9017fbd54cbee5b67ac120c74901d899b28abff6f0b3932219b9322949cbc83b",
     "ensembles/everyday-workspace.md": "9f6a33eba4f6c114b9db0297d1f927cd5886f4b615298dee85e0b72b38108453",
     "ensembles/security-analysis-team.md": "f8efc16a1f8f9d59051d409ecfcf48251d14f87c54c4c15f099d8f7b97375b33",
@@ -34,6 +35,7 @@
     "skills/code-review.md": "988e699bafccc097bc8d5e024d0f44c92dbdd9e9a866c2a4e6621d9e64993a4c",
     "skills/creative-writing.md": "6f2b83fd5c9b457569ffe2353e00752ff76543630513c16b2477419c5cf94dd7",
     "skills/data-analysis.md": "f79705f6b656426e8fb2fdd6b65a5801c25391ece8d7258bfa15412082e0e7b8",
+    "skills/dollhouse-upgrade-migration.md": "54ecce168d058ec0fb4b8411a364125e48eec026908f91f75d64088def55c56b",
     "skills/element-builder.md": "3251302b3fd5dd84d613a7cc117329afe4a2b69dc2f4235d3879859194a07b91",
     "skills/ensemble-builder.md": "45c976ad29f8ae54617dbf640ac699ab3fcb5b1437430aad456c7230633283a6",
     "skills/penetration-testing.md": "205f8b1d91223fa47ddc988412a4f289107fa35a72e4dfe39a01a2afd3adbd50",

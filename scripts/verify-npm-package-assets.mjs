@@ -36,6 +36,10 @@ const REQUIRED_PACKAGE_ENTRIES = [
   'scripts/permission-hook-diagnostics.mjs',
   'scripts/recoverable-file-write-lock.mjs',
   'server.json',
+  'LICENSE',
+  'LICENSE-ADDITIONAL-TERMS.md',
+  'src/vendor/gray-matter-LICENSE',
+  'src/vendor/install-mcp-LICENSE',
   'oauth-helper.mjs',
   'oauth-state-coordinator.mjs',
   'oauth-state-coordinator.d.mts',
@@ -107,6 +111,10 @@ try {
 
   if (!packedFile) {
     throw new Error('npm pack did not return a package filename');
+  }
+
+  if (packResult.files.some(file => file.path.startsWith('dist/config/test-env.'))) {
+    throw new Error('npm package includes the test-only environment helper');
   }
 
   extractDir = mkdtempSync(join(tmpdir(), 'dollhouse-package-check-'));

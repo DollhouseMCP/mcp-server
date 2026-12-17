@@ -1,5 +1,7 @@
 # Configuration Basics for DollhouseMCP
 
+> **Upgrading to 2.1?** The YAML file paths, editing instructions and backup commands below apply to 2.0. On the first local stdio startup, 2.1 imports `config.yml` into separate operator and user stores. The original file remains on disk for reference. Use the server’s configuration tools for subsequent changes. See [Getting Started](getting-started.md#3-configuration).
+
 **Goal:** Understand how server settings are stored, how to inspect or change them with MCP tools, and where those settings live on disk.
 
 ---

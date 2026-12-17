@@ -1,3 +1,19 @@
+import type { ResourceLimits } from './types.js';
+
+/** Positive integer overrides are clamped to the configured bounds by getEffectiveLimits. */
+export function isConditionLength(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+/** Persist the same condition limit that request validation resolved from either spelling. */
+export function authoredResourceLimits(metadata: Record<string, unknown>): ResourceLimits | undefined {
+  const raw = (metadata.resourceLimits ?? metadata.resource_limits) as
+    (ResourceLimits & { max_condition_length?: number }) | undefined;
+  if (raw?.max_condition_length === undefined) return raw;
+  const { max_condition_length, ...limits } = raw;
+  return { ...limits, maxConditionLength: limits.maxConditionLength ?? max_condition_length };
+}
+
 /** Legacy boolean context-sharing values accepted by the ensemble loader. */
 export function normalizeEnsembleContextSharing(value: unknown): unknown {
   if (typeof value !== 'boolean') return value;

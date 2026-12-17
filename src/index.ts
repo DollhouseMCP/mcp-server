@@ -3,6 +3,8 @@
 // Load environment variables from .env files BEFORE anything else
 // This ensures .env.local and .env are loaded for all modules
 import { env } from './config/env.js';
+import { resolveDataDirectory } from './paths/resolveDataDirectory.js';
+import { hasExplicitWebPortfolio, standaloneWebStateDir } from './config/standaloneWebPaths.js';
 import { getProcessRunMode } from './config/transport.js';
 import { admitHttpRuntime, legacyConsoleRefusal, LegacyConsoleUnavailableError } from './web/legacyConsoleAvailability.js';
 
@@ -948,7 +950,10 @@ async function startServerWithRetry(retriesLeft = STARTUP_DELAYS.length): Promis
 async function resolvePortFromConfig(): Promise<number | undefined> {
   try {
     const { readFile } = await import('node:fs/promises');
-    const configPath = path.join(os.homedir(), '.dollhouse', 'config.yml');
+    const configDir = getProcessRunMode() === 'web'
+      ? resolveDataDirectory('config', { legacyRoot: path.join(process.env.DOLLHOUSE_HOME_DIR || os.homedir(), '.dollhouse') })
+      : path.join(os.homedir(), '.dollhouse');
+    const configPath = path.join(configDir, 'config.yml');
     const raw = await readFile(configPath, 'utf8');
     if (raw.length > 64 * 1024) {
       logger.debug('[PortConfig] Config file exceeds 64KB — skipping');
@@ -986,6 +991,21 @@ async function bootstrapHttpContainer(): Promise<DollhouseContainer> {
   // Without this, BuildInfoService reports "Initializing" indefinitely.
   container.deferredSetupComplete = true;
   return container;
+}
+
+async function wireConsoleLogStream(
+  webResult: import('./web/server.js').WebServerResult, logManager?: LogManager,
+): Promise<void> {
+  if (webResult.logBroadcast && logManager) {
+    const { WebSSELogSink } = await import('./web/sinks/WebSSELogSink.js');
+    logManager.registerSink(new WebSSELogSink(webResult.logBroadcast));
+    logger.info('[WebUI] WebSSELogSink registered — log entries will flow to /api/logs/stream');
+  } else {
+    logger.warn(
+      `[WebUI] WebSSELogSink NOT registered — live log stream will not receive entries. ` +
+      `logBroadcast=${webResult.logBroadcast ? 'set' : 'MISSING'}, logManager=${logManager ? 'set' : 'MISSING'}`,
+    );
+  }
 }
 
 /**
@@ -1099,17 +1119,7 @@ async function startHttpConsole(
     contextTracker,
   });
 
-  // Wire WebSSELogSink so live log entries reach the browser
-  if (webResult.logBroadcast && logManager) {
-    const { WebSSELogSink } = await import('./web/sinks/WebSSELogSink.js');
-    logManager.registerSink(new WebSSELogSink(webResult.logBroadcast));
-    logger.info('[WebUI] WebSSELogSink registered — log entries will flow to /api/logs/stream');
-  } else {
-    logger.warn(
-      `[WebUI] WebSSELogSink NOT registered — live log stream will not receive entries. ` +
-      `logBroadcast=${webResult.logBroadcast ? 'set' : 'MISSING'}, logManager=${logManager ? 'set' : 'MISSING'}`,
-    );
-  }
+  await wireConsoleLogStream(webResult, logManager);
 
   return ingestResult;
 }
@@ -1432,6 +1442,15 @@ function isEmbeddedOAuthProvider(value: unknown): value is {
     && typeof (value as { createRouter?: unknown }).createRouter === 'function';
 }
 
+async function assertWebFallbackAllowed(err: unknown, portfolioPrepared: boolean): Promise<void> {
+  if (env.DOLLHOUSE_STORAGE_BACKEND === 'database') {
+    const { DangerZoneBlockMigrationError } = await import('./storage/migration/DangerZoneBlockMigrationError.js');
+    if (err instanceof DangerZoneBlockMigrationError) throw err;
+  }
+  // A rejected explicit root must not fall through to direct filesystem routes.
+  if (!portfolioPrepared && (hasExplicitWebPortfolio() || standaloneWebStateDir())) throw err;
+}
+
 /**
  * Bootstrap the DI container for --web standalone mode with graceful
  * degradation. Returns the container and resolved services, or fallback
@@ -1445,6 +1464,7 @@ export async function bootstrapWebContainer(): Promise<{
   logManager?: LogManager;
 }> {
   let container: DollhouseContainer | undefined;
+  let portfolioPrepared = false;
   let mcpAqlHandler;
   let memorySink: MemoryLogSink | undefined;
   let metricsSink: MemoryMetricsSink | undefined;
@@ -1452,7 +1472,8 @@ export async function bootstrapWebContainer(): Promise<{
 
   try {
     container = createProcessContainer();
-    await container.preparePortfolio();
+    await container.preparePortfolio({ initializeLocalPortfolio: true });
+    portfolioPrepared = true;
     const bundle = await container.bootstrapHandlers();
     await container.completeSinkSetup();
 
@@ -1466,10 +1487,7 @@ export async function bootstrapWebContainer(): Promise<{
     try { metricsSink = container.resolve<MemoryMetricsSink>('MemoryMetricsSink'); } catch { /* not registered */ }
     try { logManager = container.resolve<LogManager>('LogManager'); } catch { /* not registered */ }
   } catch (err) {
-    if (env.DOLLHOUSE_STORAGE_BACKEND === 'database') {
-      const { DangerZoneBlockMigrationError } = await import('./storage/migration/DangerZoneBlockMigrationError.js');
-      if (err instanceof DangerZoneBlockMigrationError) throw err;
-    }
+    await assertWebFallbackAllowed(err, portfolioPrepared);
     console.error("[DollhouseMCP] Container bootstrap failed — web routes will use direct filesystem access.");
     console.error("[DollhouseMCP] Reason:", (err as Error).message || err);
   }
@@ -1490,23 +1508,42 @@ export async function bootstrapWebContainer(): Promise<{
   return { container, mcpAqlHandler, memorySink, metricsSink, logManager };
 }
 
-/**
- * Listen for quit commands on stdin (standalone --web and HTTP modes).
- * Only active when stdin is a TTY (not piped).
- */
-function listenForQuitCommands(): void {
+/** Release standalone discovery on signals and interactive quit commands. */
+function listenForQuitCommands(container?: DollhouseContainer, release?: () => Promise<void>): void {
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    try {
+      await release?.();
+      await container?.dispose();
+      process.exit(0);
+    } catch (error) {
+      logger.error('[WebUI] Standalone shutdown failed', error);
+      process.exit(1);
+    }
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+  process.once('SIGHUP', shutdown);
   if (!process.stdin.isTTY) return;
   process.stdin.setEncoding('utf-8');
   process.stdin.resume();
-  let quitDebounce: ReturnType<typeof setTimeout> | null = null;
   process.stdin.on('data', (data: string) => {
     const cmd = data.trim().toLowerCase();
     if (cmd === 'q' || cmd === 'quit' || cmd === 'exit') {
-      if (quitDebounce) return;
-      quitDebounce = setTimeout(() => { quitDebounce = null; }, 200);
       console.error('\n  Shutting down DollhouseMCP...\n');
-      process.exit(0);
+      void shutdown();
     }
+  });
+}
+
+function standalonePortfolioDir(container?: DollhouseContainer): string {
+  if (container?.hasRegistration('PathService') && env.DOLLHOUSE_STORAGE_BACKEND === 'file') {
+    return container.getLocalPortfolioDir();
+  }
+  return resolveDataDirectory('portfolio-root', {
+    legacyRoot: path.join(process.env.DOLLHOUSE_HOME_DIR || os.homedir(), '.dollhouse'),
   });
 }
 
@@ -1515,13 +1552,13 @@ function listenForQuitCommands(): void {
  * Runs the portfolio web UI without an MCP transport connection.
  */
 async function startWebStandaloneMode(): Promise<void> {
-  const portfolioDir = path.join(os.homedir(), '.dollhouse', 'portfolio');
   const portArg = process.argv.find(a => a.startsWith('--port='));
   const cliPort = portArg ? Number.parseInt(portArg.split('=')[1], 10) : undefined;
   const noBrowser = process.argv.includes('--no-open');
 
   // Pre-flight: kill any stale process squatting on our port (#1850)
-  const targetPort = cliPort || env.DOLLHOUSE_WEB_CONSOLE_PORT;
+  const resolvedPort = cliPort || await resolvePortFromConfig();
+  const targetPort = resolvedPort || env.DOLLHOUSE_WEB_CONSOLE_PORT;
   try {
     const { recoverStalePort } = await import('./web/console/StaleProcessRecovery.js');
     if (await recoverStalePort(targetPort)) {
@@ -1532,6 +1569,7 @@ async function startWebStandaloneMode(): Promise<void> {
   }
 
   const { container, mcpAqlHandler, memorySink, metricsSink, logManager } = await bootstrapWebContainer();
+  const portfolioDir = standalonePortfolioDir(container);
 
   const { createIngestRoutes } = await import('./web/console/IngestRoutes.js');
   const ingestResult = createIngestRoutes({
@@ -1549,7 +1587,6 @@ async function startWebStandaloneMode(): Promise<void> {
     console.error('[DollhouseMCP] Failed to initialize console token store — Auth tab will be non-functional', err);
   }
 
-  const resolvedPort = cliPort || await resolvePortFromConfig();
   const sessionIdentity = resolveSessionIdentity();
   // Phase 9 M4/Q7: same wiring as startHttpConsole — pull AuthMiddleware
   // from the container so /api routes share the unified-auth surface
@@ -1581,18 +1618,13 @@ async function startWebStandaloneMode(): Promise<void> {
     contextTracker,
   });
 
-  if (webResult.logBroadcast && logManager) {
-    const { WebSSELogSink } = await import('./web/sinks/WebSSELogSink.js');
-    logManager.registerSink(new WebSSELogSink(webResult.logBroadcast));
-    logger.info('[WebUI] WebSSELogSink registered — log entries will flow to /api/logs/stream');
-  } else {
-    logger.warn(
-      `[WebUI] WebSSELogSink NOT registered — live log stream will not receive entries. ` +
-      `logBroadcast=${webResult.logBroadcast ? 'set' : 'MISSING'}, logManager=${logManager ? 'set' : 'MISSING'}`,
-    );
-  }
+  const release = mcpAqlHandler
+    ? await container?.publishStandaloneListener(webResult, sessionIdentity.runtimeSessionId, targetPort)
+    : undefined;
 
-  listenForQuitCommands();
+  await wireConsoleLogStream(webResult, logManager);
+
+  listenForQuitCommands(container, release);
 }
 
 export async function startHttpConsoleIfAllowed(container: DollhouseContainer): Promise<IngestRoutesResult | undefined> {

@@ -51,6 +51,16 @@ describe('FileLogSink', () => {
     });
   }
 
+  test('cleanup before the first flush skips all retention passes on a missing directory', async () => {
+    const logDir = path.join(tmpDir, 'new');
+    const sink = createSink({ logDir, maxFilesPerCategory: 1, maxDirSizeBytes: 1000 });
+    const stderr = jest.spyOn(process.stderr, 'write');
+    await sink.cleanupExpiredFiles();
+    expect(stderr).not.toHaveBeenCalled();
+    await expect(fs.stat(logDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    await sink.close();
+  });
+
   test('first flush creates log directory with correct permissions', async () => {
     const logDir = path.join(tmpDir, 'nested', 'logs');
     const sink = createSink({ logDir });

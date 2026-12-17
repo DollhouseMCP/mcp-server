@@ -60,6 +60,17 @@ describeShell('permission hook wire payload', () => {
     expect(framed('response', 'claude_code', input)[0]).toBe(status);
   });
 
+  it.each([
+    ['codex', '{}', 'server_version_mismatch'],
+    ['claude_code', '{"hookSpecificOutput":{"permissionDecision":"ask"}}', 'server_version_mismatch'],
+    ['antigravity', '{"decision":"deny","reason":"private"}', 'server_version_mismatch'],
+    ['claude_code', '{"decision":"maybe"}', 'session_unavailable'],
+    ['claude_code', '{"decision":"allow","_dollhouseHook":null}', 'session_unavailable'],
+    ['codex', '{"decision":"allow","_dollhouseHook":{"version":1,"installationId":"other"}}', 'session_unavailable'],
+  ])('rejects unverified %s response %s with %s', (platform, payload, code) => {
+    expect(framed('response', platform, payload)).toEqual(['outage', code, 'false', '', '']);
+  });
+
   it('never emits a raw server outage reason', () => {
     expect(framed('response', 'claude_code', JSON.stringify({ status: 'outage', code: 'session_unavailable',
       reason: 'PRIVATE_RESPONSE\0injection' }))).toEqual(['outage', 'session_unavailable', 'false', '', '']);

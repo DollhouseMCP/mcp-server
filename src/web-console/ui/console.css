@@ -26,7 +26,6 @@
   color: var(--ink-900);
   cursor: pointer;
   text-decoration: none;
-  transition: transform 0.08s ease, box-shadow 0.18s ease, background 0.18s ease;
 }
 .btn:hover { box-shadow: var(--shadow-soft); transform: translateY(-1px); }
 .btn:active { transform: translateY(0); }
@@ -229,13 +228,28 @@
   background: var(--accent-soft);
   color: var(--ink-900);
   cursor: pointer;
-  transition: transform 0.08s ease, box-shadow 0.18s ease, background 0.18s ease;
 }
 .btn-elevate:hover {
   background: color-mix(in srgb, var(--accent) 22%, var(--paper-strong));
   box-shadow: var(--shadow-soft);
   transform: translateY(-1px);
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  .btn,
+  .btn-elevate {
+    transition: transform 0.08s ease, box-shadow 0.18s ease, background 0.18s ease;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn:hover,
+  .btn:active,
+  .btn-elevate:hover {
+    transform: none;
+  }
+}
+
 .elevate-icon { font-size: 0.95em; }
 
 /* Elevated pill */

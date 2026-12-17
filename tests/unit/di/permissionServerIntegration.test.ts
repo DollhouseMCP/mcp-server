@@ -420,6 +420,30 @@ describe('Permission Server Integration', () => {
     });
 
     itBash.each([
+      [HOOK_SCRIPT, '{"decision":"allow"}', 200, 'ask', 'server_version_mismatch'],
+      [CODEX_HOOK_SCRIPT, '{}', 200, 'deny', 'server_version_mismatch'],
+      [CODEX_HOOK_SCRIPT, '{"decision":"allow"}', 503, 'deny', 'session_unavailable'],
+    ] as const)('rejects unsigned %s decision %s on HTTP %i', async (script, body, status, decision, code) => {
+      const server = http.createServer((_req, res) => res.writeHead(status).end(body));
+      const port = await bindFixture(server);
+      try {
+        await fs.writeFile(PORT_FILE, String(port));
+        const { stdout } = await runHookScript({ tool_name: 'Bash' }, {}, script);
+        const output = JSON.parse(stdout).hookSpecificOutput;
+        expect(output.permissionDecision).toBe(decision);
+        expect(output.permissionDecisionReason).toContain(code);
+        if (status === 200) {
+          expect(output.permissionDecisionReason).toContain('Restart older MCP client sessions');
+          const log = path.join(RUN_DIR, 'permission-hook-diagnostics', 'permission-hook-diagnostics.jsonl');
+          expect(JSON.parse(await fs.readFile(log, 'utf8'))).toMatchObject({ stage: code, outcome: 'outage_' + decision });
+        }
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+
+    itBash.each([
+      ['session_initializing', 'still initializing', 'Wait for MCP startup'],
       ['session_unavailable', 'no verified policy session', 'session authentication setup'],
       ['rate_limited', 'rate-limited', 'Wait before retrying'],
       ['invalid_decision', 'invalid decision', 'compatible versions'],
@@ -1373,6 +1397,10 @@ function listenOnLoopback(server: http.Server): Promise<number> {
       return end(chunk);
     }) as typeof res.end;
   });
+  return bindFixture(server);
+}
+
+function bindFixture(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {

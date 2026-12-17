@@ -165,22 +165,23 @@ describe('SessionContainer', () => {
 
     it('handles disposal failures gracefully', async () => {
       const child = new SessionContainer(parent, 'session-1');
-      child.register('FailingService', () => ({
-        dispose: () => { throw new Error('disposal failed'); },
-      }));
+      const dispose = jest.fn(() => { throw new Error('disposal failed'); });
+      child.register('FailingService', () => ({ dispose }));
       child.resolve('FailingService');
 
-      // Should not throw
-      await child.dispose();
+      await expect(child.dispose()).resolves.toBeUndefined();
+      expect(dispose).toHaveBeenCalledTimes(1);
     });
 
     it('skips unresolved services during disposal', async () => {
       const child = new SessionContainer(parent, 'session-1');
-      child.register('NeverResolved', () => ({ dispose: jest.fn() }));
+      const dispose = jest.fn();
+      const factory = jest.fn(() => ({ dispose }));
+      child.register('NeverResolved', factory);
 
-      // Don't resolve — should not try to dispose
       await child.dispose();
-      // No error = success
+      expect(factory).not.toHaveBeenCalled();
+      expect(dispose).not.toHaveBeenCalled();
     });
   });
 

@@ -168,6 +168,17 @@ describe('evaluatePermission', () => {
       });
     });
 
+    it.each([['deny', 'deny'], ['confirm', 'ask'], ['evaluate', 'allow']] as const)(
+      'checks element %s even for static allows', async (behavior, decision) => {
+        const deps = createMockDeps({
+          classifyTool: () => ({ behavior: 'allow', riskLevel: 'safe', reason: 'read' }),
+          evaluateCliToolPolicy: () => ({ behavior }),
+        });
+        await expect(evaluatePermission({ tool_name: 'Read', input: {}, platform: 'antigravity' }, deps))
+          .resolves.toMatchObject({ decision });
+      },
+    );
+
     it('should deny when static classification denies', async () => {
       const deps = createMockDeps({
         classifyTool: () => ({ behavior: 'deny' as any, riskLevel: 'blocked', reason: 'Blocked tool' }),

@@ -40,10 +40,7 @@ export class DurableInvitationAdminService {
     let result: ConsoleHandlerResult;
     try { result = await this.perform(action, req, route); }
     catch (error) {
-      const failure = error instanceof RequestFailure ? error : error instanceof InvitationError
-        ? new RequestFailure(error.code === 'invitation_invalid' ? 400 : error.code === 'invitation_not_found' ? 404 :
-          error.code === 'configuration_invalid' || error.code === 'concurrent_update' ? 503 : 409, error.code)
-        : new RequestFailure(503, 'service_unavailable');
+      const failure = requestFailure(error);
       result = { status: failure.status, body: { code: failure.code, title: 'Invitation request unavailable',
         detail: 'The invitation request could not be completed.' } };
     }
@@ -51,7 +48,7 @@ export class DurableInvitationAdminService {
     if (action === 'inspect' || action === 'inspect_account' || result.status >= 400) {
       try {
         await this.options.auditWriter.write(buildConsoleAdminAuditEvent(route, route.auditOperation!, req,
-          result.status < 400 ? 'approved' : result.status >= 500 ? 'failed' : 'rejected',
+          auditOutcome(result.status),
           result.status < 400 ? null : (result.body as { code: string }).code, new Date()));
       } catch { throw new Error('Invitation administrative audit unavailable'); }
     }
@@ -63,25 +60,13 @@ export class DurableInvitationAdminService {
     const correlationId = requireConsoleRequestContext(req).correlationId;
     if (Object.keys(req.query).length) throw new RequestFailure(400, 'invalid_request');
     if (action !== 'inspect' && action !== 'inspect_account') await this.admit(actor.userId);
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const allowed = action === 'issue' ? ['username', 'display_name', 'email', 'intended_roles', 'ttl_hours'] :
-      action === 'regenerate' ? ['ttl_hours'] : [];
-    if (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => !allowed.includes(key))) invalid();
-    if (body.ttl_hours !== undefined && (!Number.isInteger(body.ttl_hours) || Number(body.ttl_hours) < MIN_INVITATION_TTL_HOURS || Number(body.ttl_hours) > MAX_INVITATION_TTL_HOURS)) invalid();
+    const body = requestBody(action, req);
     const ttlHours = body.ttl_hours as number | undefined;
-    const id = action === 'issue' ? null : req.params[action === 'inspect_account' ? 'user_id' : 'invitation_id'];
-    if (id !== null) { if (typeof id !== 'string') invalid(); try { assertUuid(id, 'invitation_id'); } catch { invalid(); } }
-    const existing = id === null ? null : action === 'inspect_account'
-      ? await this.options.store.inspectForUser(id as string) : await this.options.store.inspect(id as string);
+    const id = requestId(action, req);
+    const existing = id === null ? null : await this.inspectInvitation(action, id);
     if (id !== null && !existing) throw new RequestFailure(404, 'invitation_not_found');
-    let roles: ConsoleAdminRole[] = existing ? [...existing.intendedRoles] : [];
-    if (action === 'issue') {
-      for (const key of ['username', 'email']) if (typeof body[key] !== 'string' || (body[key] as string).length > 254) invalid();
-      if (body.display_name !== null && (typeof body.display_name !== 'string' || body.display_name.length > 256)) invalid();
-      if (!Array.isArray(body.intended_roles) || body.intended_roles.length > 5) invalid();
-      try { roles = body.intended_roles.map(role => { assertAdminRole(role, 'intended_roles'); return role; }); } catch { return invalid(); }
-      if (new Set(roles).size !== roles.length) invalid();
-    }
+    let roles = existing ? [...existing.intendedRoles] : [];
+    if (action === 'issue') roles = requestedRoles(body);
     if (rolesActorMayNotManage(req, roles).length) throw new RequestFailure(403, 'insufficient_role_authority');
     if (action === 'inspect' || action === 'inspect_account') return { status: 200, body: invitationAdminDto(existing!) };
     const audit = await this.options.auditFactory(req, route);
@@ -95,6 +80,11 @@ export class DurableInvitationAdminService {
     const bodyResult = invitationAdminDto(issued.invitation, buildInvitationClaimLink(this.origin, issued.credential));
     const delivery = await deliverAdminInvitation(this.options.delivery, issued, correlationId, audit);
     return { status: action === 'issue' ? 201 : 200, body: { ...bodyResult, delivery } };
+  }
+
+  private inspectInvitation(action: InvitationAdminAction, id: string) {
+    if (action === 'inspect_account') return this.options.store.inspectForUser(id);
+    return this.options.store.inspect(id);
   }
 
   private async admit(userId: string): Promise<void> {
@@ -111,3 +101,53 @@ export class DurableInvitationAdminService {
 }
 
 function invalid(): never { throw new RequestFailure(400, 'invalid_request'); }
+
+function requestFailure(error: unknown): RequestFailure {
+  if (error instanceof RequestFailure) return error;
+  if (!(error instanceof InvitationError)) return new RequestFailure(503, 'service_unavailable');
+  switch (error.code) {
+    case 'invitation_invalid': return new RequestFailure(400, error.code);
+    case 'invitation_not_found': return new RequestFailure(404, error.code);
+    case 'configuration_invalid':
+    case 'concurrent_update': return new RequestFailure(503, error.code);
+    default: return new RequestFailure(409, error.code);
+  }
+}
+
+function auditOutcome(status: number) {
+  if (status < 400) return 'approved';
+  return status >= 500 ? 'failed' : 'rejected';
+}
+
+function allowedFields(action: InvitationAdminAction): string[] {
+  if (action === 'issue') return ['username', 'display_name', 'email', 'intended_roles', 'ttl_hours'];
+  if (action === 'regenerate') return ['ttl_hours'];
+  return [];
+}
+
+function requestBody(action: InvitationAdminAction, req: ConsoleRequest): Record<string, unknown> {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const allowed = allowedFields(action);
+  if (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => !allowed.includes(key))) invalid();
+  if (body.ttl_hours !== undefined && (!Number.isInteger(body.ttl_hours) || Number(body.ttl_hours) < MIN_INVITATION_TTL_HOURS || Number(body.ttl_hours) > MAX_INVITATION_TTL_HOURS)) invalid();
+  return body;
+}
+
+function requestId(action: InvitationAdminAction, req: ConsoleRequest): string | null {
+  if (action === 'issue') return null;
+  const id = req.params[action === 'inspect_account' ? 'user_id' : 'invitation_id'];
+  if (id === null) return null;
+  if (typeof id !== 'string') invalid();
+  try { assertUuid(id, 'invitation_id'); } catch { invalid(); }
+  return id;
+}
+
+function requestedRoles(body: Record<string, unknown>): ConsoleAdminRole[] {
+  for (const key of ['username', 'email']) if (typeof body[key] !== 'string' || (body[key] as string).length > 254) invalid();
+  if (body.display_name !== null && (typeof body.display_name !== 'string' || body.display_name.length > 256)) invalid();
+  if (!Array.isArray(body.intended_roles) || body.intended_roles.length > 5) invalid();
+  let roles: ConsoleAdminRole[];
+  try { roles = body.intended_roles.map(role => { assertAdminRole(role, 'intended_roles'); return role; }); } catch { return invalid(); }
+  if (new Set(roles).size !== roles.length) invalid();
+  return roles;
+}

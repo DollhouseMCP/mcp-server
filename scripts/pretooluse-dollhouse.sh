@@ -243,6 +243,16 @@ handle_server_outage() {
       failure="permission evaluation returned an invalid decision"
       advice="Check that the hook and the DollhouseMCP server are on compatible versions."
       ;;
+    server_version_mismatch)
+      handle_outage "$code" "the permission server returned a legacy decision ($code)" \
+        "Restart older MCP client sessions so the permission server and hooks use compatible versions."
+      return $?
+      ;;
+    session_initializing)
+      handle_outage "$code" "the hook policy session is still initializing ($code)" \
+        "Wait for MCP startup to finish and retry the action."
+      return $?
+      ;;
     session_unavailable)
       failure="the hook connection has no verified policy session"
       advice="Check the hook's session authentication setup. The outage policy applies until the hook can supply verified session credentials."
@@ -343,7 +353,7 @@ read_hook_response() {
     IFS= read -r -d '' RESPONSE_BLOCKED &&
     IFS= read -r -d '' RESPONSE_REASON &&
     IFS= read -r -d '' NORMALIZED_RESPONSE
-  } < <(jq -Rjs --arg platform "$HOOK_PLATFORM" --arg response_platform "$HOOK_RESPONSE_PLATFORM" --arg installation_id "$HOOK_INSTALLATION_ID" \
+  } < <(jq -Rjs --arg platform "$HOOK_PLATFORM" --arg response_platform "$HOOK_RESPONSE_PLATFORM" --arg http_status "$HTTP_STATUS" --arg installation_id "$HOOK_INSTALLATION_ID" \
     -f "$SCRIPT_DIR/permission-hook-response.jq" <<< "$RESPONSE" 2>/dev/null)
 }
 

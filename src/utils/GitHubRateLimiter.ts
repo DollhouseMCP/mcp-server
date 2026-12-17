@@ -281,7 +281,14 @@ export class GitHubRateLimiter implements IRateLimiter {
 
       // Add to queue with priority ordering
       this.addToQueue(request);
-      this.processQueue();
+      this.processQueue().catch((error: unknown) => {
+        // Keep the dispatcher locked until all undelivered requests are accounted for.
+        const failure = error instanceof Error ? error : new Error(String(error));
+        for (const pending of this.requestQueue.splice(0)) {
+          pending.reject(failure);
+        }
+        this.processing = false;
+      });
     });
   }
 
@@ -321,50 +328,47 @@ export class GitHubRateLimiter implements IRateLimiter {
 
     this.processing = true;
 
+    // Ensure initialization before processing
+    // If initialization fails, we continue with default rate limiter
     try {
-      // Ensure initialization before processing
-      // If initialization fails, we continue with default rate limiter
-      try {
-        await this.ensureInitialized();
-      } catch (initError) {
-        // Initialization failed but we have fallback defaults, continue processing
-        logger.debug('Continuing with default rate limits after init failure', { error: initError });
-      }
-
-      while (this.requestQueue.length > 0) {
-        // Update auth status periodically
-        // Use crypto for consistency, though this is not security-sensitive
-        const shouldUpdate = randomBytes(1)[0] < 26; // ~10% chance (26/256)
-        if (shouldUpdate) {
-          await this.updateLimitsForAuthStatus();
-        }
-
-        const rateLimitStatus = this.rateLimiter.checkLimit();
-        
-        if (!rateLimitStatus.allowed) {
-          // Log rate limit wait
-          logger.info('GitHub API rate limit reached, waiting', {
-            retryAfterMs: rateLimitStatus.retryAfterMs,
-            remainingTokens: rateLimitStatus.remainingTokens,
-            queueLength: this.requestQueue.length,
-            resetTime: rateLimitStatus.resetTime
-          });
-
-          // Wait for the specified time
-          await new Promise(resolve => setTimeout(resolve, rateLimitStatus.retryAfterMs || 1000));
-          continue;
-        }
-
-        // Process the next request
-        const request = this.requestQueue.shift()!;
-        this.rateLimiter.consumeToken();
-
-        // Execute the request
-        request.resolve(null); // This will trigger the actual API call
-      }
-    } finally {
-      this.processing = false;
+      await this.ensureInitialized();
+    } catch (initError) {
+      // Initialization failed but we have fallback defaults, continue processing
+      logger.debug('Continuing with default rate limits after init failure', { error: initError });
     }
+
+    while (this.requestQueue.length > 0) {
+      // Update auth status periodically
+      // Use crypto for consistency, though this is not security-sensitive
+      const shouldUpdate = randomBytes(1)[0] < 26; // ~10% chance (26/256)
+      if (shouldUpdate) {
+        await this.updateLimitsForAuthStatus();
+      }
+
+      const rateLimitStatus = this.rateLimiter.checkLimit();
+
+      if (!rateLimitStatus.allowed) {
+        // Log rate limit wait
+        logger.info('GitHub API rate limit reached, waiting', {
+          retryAfterMs: rateLimitStatus.retryAfterMs,
+          remainingTokens: rateLimitStatus.remainingTokens,
+          queueLength: this.requestQueue.length,
+          resetTime: rateLimitStatus.resetTime
+        });
+
+        // Wait for the specified time
+        await new Promise(resolve => setTimeout(resolve, rateLimitStatus.retryAfterMs || 1000));
+        continue;
+      }
+
+      // The queue can be cleared while awaiting the auth refresh.
+      if (this.requestQueue.length === 0) break;
+
+      // Keep the request queued until token consumption succeeds.
+      this.rateLimiter.consumeToken();
+      this.requestQueue.shift()!.resolve(null);
+    }
+    this.processing = false;
   }
 
   /**

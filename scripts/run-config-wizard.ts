@@ -63,7 +63,10 @@ async function main() {
 
 // Run if called directly
 if (import.meta.url === `file://${process.argv[1]}`) {
-  main();
+  await main().catch((error) => {
+    console.error('Configuration wizard failed:', error);
+    process.exitCode = 1;
+  });
 }
 
 export { main as runConfigWizard };

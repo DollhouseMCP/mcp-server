@@ -1,38 +1,10 @@
-/**
- * Unit tests for Ensemble Condition Evaluation
- *
- * Tests the condition validation and evaluation logic for conditional activation
- * in ensembles. These tests cover:
- *
- * 1. Valid expression syntax
- * 2. Invalid expressions (pattern violations)
- * 3. Edge cases and boundary conditions
- * 4. Unicode handling
- * 5. Expression length limits
- *
- * IMPORTANT SECURITY NOTE:
- * =======================
- * The current implementation uses a permissive pattern that allows many constructs
- * (like function calls, property access, etc.) to pass validation. This is INTENTIONAL.
- *
- * Security is intended to be enforced at EVALUATION time (when implemented) through:
- * - Sandboxed execution environment
- * - Operator whitelisting
- * - Timeout protection
- * - Context variable access control
- *
- * These tests validate the PATTERN (syntax), not the security (evaluation).
- * Security tests for evaluation are in tests/security/ConditionInjection.security.test.ts
- *
- * @see src/elements/ensembles/Ensemble.ts - evaluateCondition() method
- * @see src/elements/ensembles/constants.ts - CONDITION_PATTERN and limits
- * @see tests/security/ConditionInjection.security.test.ts - Security tests
- */
-
+/** Ensemble validation, expression semantics, and condition audit events. */
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import { Ensemble } from '../../../../src/elements/ensembles/Ensemble.js';
 import { EnsembleElement } from '../../../../src/elements/ensembles/types.js';
 import { ENSEMBLE_LIMITS, ENSEMBLE_PATTERNS } from '../../../../src/elements/ensembles/constants.js';
+import { CONDITIONS, exampleContext } from '../../../../src/elements/ensembles/context-examples.js';
+import { evaluateCondition, isValidCondition, loosePrimitiveEquals } from '../../../../src/elements/ensembles/conditionEvaluator.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { createTestMetadataService } from '../../../helpers/di-mocks.js';
 import type { MetadataService } from '../../../../src/services/MetadataService.js';
@@ -316,8 +288,8 @@ describe('Ensemble Condition Evaluator', () => {
     });
   });
 
-  describe('Invalid Expressions (Pattern Violations)', () => {
-    describe('Characters Not in Pattern', () => {
+  describe('Invalid Expressions', () => {
+    describe('Unsupported syntax', () => {
       it('should reject semicolons', () => {
         const element: EnsembleElement = {
           element_name: 'test-element',
@@ -376,65 +348,24 @@ describe('Ensemble Condition Evaluator', () => {
         expect(() => ensemble.addElement(element)).toThrow();
       });
 
-      it('should allow square brackets (blocked at evaluation)', () => {
-        // CONDITION_PATTERN allows square brackets - security enforced at evaluation time
-        const element: EnsembleElement = {
-          element_name: 'test-element',
-          element_type: 'skill',
-          role: 'support',
-          priority: 50,
-          activation: 'conditional',
-          condition: 'array[0] == value'
-        };
-
-        expect(() => ensemble.addElement(element)).not.toThrow();
-      });
-
-      it('should allow at signs (blocked at evaluation if needed)', () => {
-        // CONDITION_PATTERN allows @ - security enforced at evaluation time
-        const element: EnsembleElement = {
-          element_name: 'test-element',
-          element_type: 'skill',
-          role: 'support',
-          priority: 50,
-          activation: 'conditional',
-          condition: 'user@domain == admin'
-        };
-
-        expect(() => ensemble.addElement(element)).not.toThrow();
-      });
-
-      it('should allow hash symbols (blocked at evaluation if needed)', () => {
-        // CONDITION_PATTERN allows # - security enforced at evaluation time
-        const element: EnsembleElement = {
-          element_name: 'test-element',
-          element_type: 'skill',
-          role: 'support',
-          priority: 50,
-          activation: 'conditional',
-          condition: '#id == value'
-        };
-
-        expect(() => ensemble.addElement(element)).not.toThrow();
-      });
+      it.each(['array[0] == value', 'user@domain == admin', '#id == value'])(
+        'rejects unsupported syntax before storage: %s',
+        condition => {
+          expect(() => ensemble.addElement({
+            element_name: 'test-element', element_type: 'skill', role: 'support',
+            priority: 50, activation: 'conditional', condition
+          })).toThrow('Invalid activation condition syntax');
+        }
+      );
     });
 
     describe('Empty and Invalid Conditions', () => {
-      it('should allow empty condition (falsy check skips validation)', () => {
-        // Empty string is falsy, so `if (element.condition)` check skips validation
-        // The element is added without a condition property
-        const element: EnsembleElement = {
-          element_name: 'test-element',
-          element_type: 'skill',
-          role: 'support',
-          priority: 50,
-          activation: 'conditional',
-          condition: ''
-        };
-
-        expect(() => ensemble.addElement(element)).not.toThrow();
-        const added = ensemble.getElement('test-element');
-        expect(added?.condition).toBeUndefined(); // Empty string not stored
+      it('rejects an explicitly empty condition instead of activating by default', () => {
+        expect(() => ensemble.addElement({
+          element_name: 'test-element', element_type: 'skill', role: 'support',
+          priority: 50, activation: 'conditional', condition: ''
+        })).toThrow('Invalid activation condition syntax');
+        expect(ensemble.getElement('test-element')).toBeUndefined();
       });
 
       it('should reject whitespace-only condition', () => {
@@ -455,7 +386,7 @@ describe('Ensemble Condition Evaluator', () => {
   describe('Edge Cases', () => {
     describe('Length Limits', () => {
       it('should accept condition at maximum length', () => {
-        const maxCondition = 'a'.repeat(ENSEMBLE_LIMITS.MAX_CONDITION_LENGTH - 10) + ' > value';
+        const maxCondition = 'a'.repeat(ENSEMBLE_LIMITS.MAX_CONDITION_LENGTH - 8) + ' > value';
         const element: EnsembleElement = {
           element_name: 'test-element',
           element_type: 'skill',
@@ -468,7 +399,7 @@ describe('Ensemble Condition Evaluator', () => {
         expect(() => ensemble.addElement(element)).not.toThrow();
       });
 
-      it('should truncate condition exceeding maximum length', () => {
+      it('rejects oversized conditions in full', () => {
         const oversizedCondition = 'a'.repeat(ENSEMBLE_LIMITS.MAX_CONDITION_LENGTH + 100);
         const element: EnsembleElement = {
           element_name: 'test-element',
@@ -479,11 +410,8 @@ describe('Ensemble Condition Evaluator', () => {
           condition: oversizedCondition
         };
 
-        expect(() => ensemble.addElement(element)).not.toThrow();
-        const addedElement = ensemble.getElement('test-element');
-        expect(addedElement?.condition?.length).toBeLessThanOrEqual(
-          ENSEMBLE_LIMITS.MAX_CONDITION_LENGTH
-        );
+        expect(() => ensemble.addElement(element)).toThrow('Invalid activation condition syntax');
+        expect(ensemble.getElement('test-element')).toBeUndefined();
       });
 
       it('should handle very long property names', () => {
@@ -699,7 +627,6 @@ describe('Ensemble Condition Evaluator', () => {
 
     it('should reject patterns with template literal characters', () => {
       // CONDITION_PATTERN blocks: backticks (`), dollar signs ($), and curly braces ({})
-      // Other characters like @, #, [], etc. are allowed and will be handled at evaluation
       const invalidPatterns = [
         'priority $ 50',           // Dollar sign - BLOCKED
         '{key: value}',            // Curly braces - BLOCKED
@@ -712,33 +639,12 @@ describe('Ensemble Condition Evaluator', () => {
       });
     });
 
-    it('should allow patterns that are safe for VM evaluation', () => {
-      // These patterns pass CONDITION_PATTERN but may be blocked by DANGEROUS_CONDITION_PATTERNS
-      // or safely evaluated/rejected in the VM sandbox
-      const allowedByPattern = [
-        'priority @ 50',           // At sign - allowed by pattern
-        'priority # 50',           // Hash - allowed by pattern
-        'array[0] == value',       // Square brackets - allowed by pattern
-        'value; eval()',           // Semicolon - allowed by pattern, blocked by dangerous check
-      ];
-
-      allowedByPattern.forEach(pattern => {
-        expect(ENSEMBLE_PATTERNS.CONDITION_PATTERN.test(pattern)).toBe(true);
-      });
-    });
-
-    it('should allow function-like syntax (security at evaluation)', () => {
-      // Pattern allows these - they will be blocked during evaluation
-      const allowedPatterns = [
-        'eval("code")',
-        'require("fs")',
-        'process.exit()',
-        '__proto__.attack'
-      ];
-
-      allowedPatterns.forEach(pattern => {
-        expect(ENSEMBLE_PATTERNS.CONDITION_PATTERN.test(pattern)).toBe(true);
-      });
+    it.each([
+      'priority @ 50', 'priority # 50', 'array[0] == value', 'value; eval()',
+      'eval("code")', 'require("fs")', 'process.exit()', '__proto__.attack'
+    ])('rejects %s even when the legacy character filter accepts it', condition => {
+      expect(ENSEMBLE_PATTERNS.CONDITION_PATTERN.test(condition)).toBe(true);
+      expect(ensemble['isValidCondition'](condition)).toBe(false);
     });
   });
 
@@ -885,5 +791,112 @@ describe('Ensemble Condition Evaluator', () => {
       // Regex should be fast (under 100ms for 1000 tests)
       expect(duration).toBeLessThan(100);
     });
+  });
+});
+
+describe('Condition language', () => {
+  const scope = {
+    ...exampleContext.context, ...exampleContext.element, ...exampleContext,
+    user: { profile: { role: 'admin' } }, 'feature-flag': true,
+    'primary-skill': { active: true }
+  };
+  const run = (condition: string) => evaluateCondition(condition, scope, ENSEMBLE_LIMITS.MAX_CONDITION_LENGTH);
+
+  it('matches primitive equality and inequality across ordered pairs', () => {
+    // Loose equality is not transitive. Both '' and '0' equal 0, but they differ as strings.
+    type Scalar = Parameters<typeof loosePrimitiveEquals>[0];
+    const cases: [Scalar, Scalar[]][] = [
+      [null, [null, undefined]], [undefined, [null, undefined]],
+      [false, [false, 0, '', '0']], [true, [true, 1, '1']],
+      [0, [false, 0, '', '0']], [-0, [false, 0, '', '0']],
+      [1, [true, 1, '1']], [5, [5, '5']],
+      ['', [false, 0, '']], ['0', [false, 0, '0']],
+      ['1', [true, 1, '1']], ['5', [5, '5']], ['text', ['text']], [NaN, []]
+    ];
+    for (const [left, matches] of cases) {
+      for (const [right] of cases) {
+        const expected = matches.includes(right);
+        expect(loosePrimitiveEquals(left, right)).toBe(expected);
+        // The evaluator independently rejects non-finite context values.
+        if (!Number.isNaN(left) && !Number.isNaN(right)) {
+          expect(evaluateCondition('left == right', { left, right }, 200)).toBe(expected);
+          expect(evaluateCondition('left != right', { left, right }, 200)).toBe(!expected);
+        }
+      }
+    }
+  });
+
+  it.each([
+    'priority > 40', 'element.priority >= 80', 'context.security_review === true',
+    "context.environment === 'production' || context.override",
+    "state.activatedCount > 2 && element.role === 'support'",
+    'dependencies.length === 2 && state.failedElements.length === 0',
+    'element.element_name.length > 0', 'environment.NODE_ENV === undefined',
+    'user.profile.role === "admin"', 'primary-skill.active && feature-flag',
+    'context.missing === undefined', 'context.missing.child == null', 'missing !== null',
+    'null == undefined && null !== undefined', 'true || false && false',
+    '!(false || false) && !!true', '3 > 1 === true', '2 < 3 && 4 <= 4',
+    '3.14 > -5 && +2 >= 2', '1e2 === 100', 'false == 0', '"5" == 5 && "5" !== 5',
+    '5 != "6"', '0 === 8 - 4 * 2', '2 === 8 / 2 / 2',
+    ' \n ( true\t&&\n !false ) ', '"José ✓" === \'José ✓\'',
+    String.raw`"a\n\t\r\\b" == 'a\n\t\r\\b'`, String.raw`"a\"b" == 'a"b'`,
+    String.raw`'it\'s' == "it's"`, '"constructor" === "constructor"',
+    'true || 1 / 0 > 0', '!(false && 1 / 0 > 0)'
+  ])('returns true for %s', condition => {
+    expect(run(condition)).toBe(true);
+  });
+
+  it.each([
+    '(true || false) && false', 'true && false || false', '1 >= 2', '1 <= 0',
+    '1 === "1"', '0 != false', 'undefined === null', 'missing > 1',
+    'state.activatedCount > 3 && element.role === "primary"'
+  ])('returns false for %s', condition => {
+    expect(run(condition)).toBe(false);
+  });
+
+  it('accepts and evaluates every exported condition example', () => {
+    for (const group of Object.values(CONDITIONS)) {
+      for (const condition of Object.values(group)) {
+        expect(typeof run(condition)).toBe('boolean');
+      }
+    }
+  });
+
+  it('retains legacy aliases and protects reserved scope names from shared values', async () => {
+    const condition = "name == element_name && type == element_type && priority == 80 && context.priority == 0 && " +
+      "data_available && contextOwners.data_available == 'check' && activatedCount == failedCount";
+    const ensemble = new Ensemble({ name: 'Aliases', activationStrategy: 'conditional' }, [{
+      element_name: 'check', element_type: 'skill', activation: 'conditional', priority: 80, role: 'primary', condition
+    }], metadataService);
+    ensemble.setContextValue('priority', 0, 'check');
+    ensemble.setContextValue('data_available', true, 'check');
+    const result = await ensemble.runActivation(async () => {});
+    expect(result.activatedElements).toEqual(['check']);
+  });
+
+  it('supports the legacy environment label without exposing host settings', async () => {
+    const ensemble = new Ensemble({ name: 'Environment', activationStrategy: 'conditional' }, [{
+      element_name: 'check', element_type: 'skill', activation: 'conditional', priority: 80, role: 'primary',
+      condition: "priority >= 80 && environment == 'production' && context.environment === environment"
+    }], metadataService);
+    ensemble.setContextValue('environment', 'production', 'check');
+    const result = await ensemble.runActivation(async () => {});
+    expect(result.activatedElements).toEqual(['check']);
+  });
+
+  it('enforces the raw input limit before trimming and honors the hard cap', () => {
+    expect(isValidCondition('true'.padEnd(200), 200)).toBe(true);
+    expect(isValidCondition('true'.padEnd(201), 200)).toBe(false);
+    expect(isValidCondition('true'.padStart(1000), 2000)).toBe(true);
+    expect(isValidCondition('true'.padStart(1001), 2000)).toBe(false);
+    expect(isValidCondition('true', Number.NaN)).toBe(false);
+  });
+
+  it('accepts the maximum nesting depth and rejects one more level', () => {
+    const grouped = (n: number) => '('.repeat(n) + 'true' + ')'.repeat(n);
+    expect(run(grouped(32))).toBe(true);
+    expect(isValidCondition(grouped(33), 200)).toBe(false);
+    expect(run('!'.repeat(32) + 'true')).toBe(true);
+    expect(isValidCondition('!'.repeat(33) + 'true', 200)).toBe(false);
   });
 });

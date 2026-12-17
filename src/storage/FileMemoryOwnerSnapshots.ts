@@ -16,7 +16,7 @@ import type { FileMemoryDirectoryScanner } from './FileMemoryDirectoryScanBudget
 import { ErasureAccounting, ErasureInspection } from './FileMemoryErasureInspection.js';
 import { FileMemoryOwnedErasure, type EraseOwnedRequest, type EraseOwnedResult, type ErasurePublication,
   type ErasureReplacementSnapshot, type RecoverOwnedErasureRequest } from './FileMemoryOwnedErasure.js';
-import { erasureBinding, erasureJournalName } from './FileMemoryErasureEvidence.js';
+import { erasureBinding, erasureJournalName, type ErasureBinding } from './FileMemoryErasureEvidence.js';
 import { evidenceKeys } from './FileMemoryOwnedHeadEvidence.js';
 export type { EraseOwnedRequest, EraseOwnedResult, ErasurePublication, RecoverOwnedErasureRequest } from './FileMemoryOwnedErasure.js';
 export type OwnedErasureWorkReport = FileMemoryOwnedErasure['workReport'] & {
@@ -510,6 +510,42 @@ export class FileMemoryOwnerSnapshots {
     catch { marker = true; }
     return marker ? Object.assign(headError('EERASURERESIDUAL', 'This erasure has no captured completion'), { cause }) : cause;
   }
+  private erasureToken(operation: FileMemoryOperationScope, request: EraseOwnedRequest | RecoverOwnedErasureRequest): OwnedFileMemoryToken | undefined {
+    const expectedOwnership = 'expectedToken' in request ? request.expectedToken : undefined;
+    if (expectedOwnership && (expectedOwnership.userId !== operation.userId || expectedOwnership.tenantRoot !== operation.tenantRoot)) throw headError('EHEADCONFLICT', 'Erasure token belongs to another tenant');
+    return expectedOwnership;
+  }
+  private async hasErasureJournal(inspection: ErasureInspection, ownerId: string): Promise<boolean> {
+    try {
+      await inspection.lstat(`${OWNER_DIRECTORY}/owners/${erasureJournalName(ownerId)}`);
+      return true;
+    } catch (cause) {
+      if (!hasCode(cause, 'ENOENT')) throw cause;
+      return false;
+    }
+  }
+  private throwErasureFailure(failure: unknown, context: {
+    captured?: EraseOwnedResult;
+    headResult?: DeleteOwnedResult;
+    executor: FileMemoryOwnedErasure;
+    accounting: ErasureAccounting;
+    operation: FileMemoryOperationScope;
+    binding: ErasureBinding;
+  }): never {
+    const { captured, headResult, executor, accounting, operation, binding } = context;
+    if (captured) {
+      const error = Object.assign(headError('EOWNERERASED', 'Owner erasure completed before its tracked operation failed'), { cause: failure, result: captured });
+      this.eraseErrors.set(error, captured); throw error;
+    }
+    if (headResult || executor.hasQualifiedHeadDeletion) {
+      const error = Object.assign(headError(hasCode(failure, 'EERASURECOMMITUNKNOWN') ? 'EERASURECOMMITUNKNOWN' : 'EERASURERESIDUAL',
+        'Head deletion completed; owner erasure remains pending'), { cause: failure, headDeleted: true,
+        archiveMutationAttempted: accounting.actual.archiveMutationAttempts > 0,
+        headEvidence: headResult?.evidence ?? { tenantRoot: operation.tenantRoot, userId: binding.userId, ownerId: binding.ownerId, operationId: binding.deleteOperationId } });
+      this.eraseHeadErrors.add(error); throw error;
+    }
+    throw this.erasePrecommitError(failure);
+  }
   private performOwnedErasure(context: FileMemoryLeaseContext, request: EraseOwnedRequest | RecoverOwnedErasureRequest,
     recovery: boolean, capture?: (result: EraseOwnedResult) => void): Promise<EraseOwnedResult> {
     const coordinator = this.requiredCoordinator(); let captured: EraseOwnedResult | undefined;
@@ -518,8 +554,7 @@ export class FileMemoryOwnerSnapshots {
       const accounting = new ErasureAccounting(); active(); accounting.charge('lstats');
       const root = await fs.lstat(operation.tenantRoot, { bigint: true });
       const inspection = new ErasureInspection(operation.tenantRoot, String(root.dev), accounting, active);
-      const expectedOwnership = 'expectedToken' in request ? request.expectedToken : undefined;
-      if (expectedOwnership && (expectedOwnership.userId !== operation.userId || expectedOwnership.tenantRoot !== operation.tenantRoot)) throw headError('EHEADCONFLICT', 'Erasure token belongs to another tenant');
+      const expectedOwnership = this.erasureToken(operation, request);
       const binding = { userId: operation.userId, ownerId: expectedOwnership?.ownerId ?? (request as RecoverOwnedErasureRequest).ownerId,
         operationId: request.operationId, deleteOperationId: request.deleteOperationId };
       const executor = new FileMemoryOwnedErasure(inspection, binding, this.options.afterErasurePublication,
@@ -528,9 +563,7 @@ export class FileMemoryOwnerSnapshots {
       let head: FileMemoryOwnedDelete | undefined, headResult: DeleteOwnedResult | undefined;
       let value!: EraseOwnedResult, failed = false, failure: unknown;
       try {
-        let existing = true;
-        try { await inspection.lstat(`${OWNER_DIRECTORY}/owners/${erasureJournalName(binding.ownerId)}`); }
-        catch (cause) { if (!hasCode(cause, 'ENOENT')) throw cause; existing = false; }
+        const existing = await this.hasErasureJournal(inspection, binding.ownerId);
         if (!recovery && !existing) {
           if (!expectedOwnership) throw new TypeError('Initial erasure requires an owned token');
           head = new FileMemoryOwnedDelete(operation, { operationId: request.deleteOperationId, expectedToken: expectedOwnership }, active,
@@ -545,18 +578,7 @@ export class FileMemoryOwnerSnapshots {
       try { await this.options.afterErasureWork?.(Object.freeze({ ...executor.workReport, ...(head ? { head: head.erasureHandoffReadWork } : {}) })); }
       catch (cause) { failure = failed ? new AggregateError([failure, cause], 'Erasure operation and diagnostics failed', { cause: failure }) : cause; failed = true; }
       if (failed) {
-        if (captured) {
-          const error = Object.assign(headError('EOWNERERASED', 'Owner erasure completed before its tracked operation failed'), { cause: failure, result: captured });
-          this.eraseErrors.set(error, captured); throw error;
-        }
-        if (headResult || executor.hasQualifiedHeadDeletion) {
-          const error = Object.assign(headError(hasCode(failure, 'EERASURECOMMITUNKNOWN') ? 'EERASURECOMMITUNKNOWN' : 'EERASURERESIDUAL',
-            'Head deletion completed; owner erasure remains pending'), { cause: failure, headDeleted: true,
-            archiveMutationAttempted: accounting.actual.archiveMutationAttempts > 0,
-            headEvidence: headResult?.evidence ?? { tenantRoot: operation.tenantRoot, userId: binding.userId, ownerId: binding.ownerId, operationId: binding.deleteOperationId } });
-          this.eraseHeadErrors.add(error); throw error;
-        }
-        throw this.erasePrecommitError(failure);
+        this.throwErasureFailure(failure, { captured, headResult, executor, accounting, operation, binding });
       }
       return value;
     }).catch(cause => {
