@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { eq, sql } from 'drizzle-orm';
+import { env } from '../../../src/config/env.js';
 import { GithubSocialMethod } from '../../../src/auth/embedded-as/methods/GithubSocialMethod.js';
 import { AccountLinkService } from '../../../src/web-console/modules/self-security/AccountLinkService.js';
 import { HmacConsoleOpaqueValueService } from '../../../src/web-console/security/ConsoleOpaqueValues.js';
@@ -318,14 +319,33 @@ describe('self-service login ownership in PostgreSQL', () => {
     const externalSub = randomUUID();
     expect(await store.link(actor, 'google', { externalSub, email })).toBe('linked');
     const other = await session(actor.userId, 'google_' + externalSub);
-    const [self, admin] = await Promise.all([
-      store.unlink(other, actor.authSub),
-      directory.unlinkIdentity({ userId: actor.userId, sub: other.authSub, unlinkedAt: new Date() }),
-    ]);
-    expect([self === 'unlinked', admin !== null].filter(Boolean)).toHaveLength(1);
-    const remaining = await store.list(actor.userId);
-    expect(remaining).toHaveLength(1);
-    expect(remaining[0].active).toBe(true);
+    const original = {
+      DOLLHOUSE_AUTH_ENABLED: env.DOLLHOUSE_AUTH_ENABLED,
+      DOLLHOUSE_AUTH_PROVIDER: env.DOLLHOUSE_AUTH_PROVIDER,
+      DOLLHOUSE_AUTH_METHODS: env.DOLLHOUSE_AUTH_METHODS,
+    };
+    Object.assign(env, {
+      DOLLHOUSE_AUTH_ENABLED: true, DOLLHOUSE_AUTH_PROVIDER: 'embedded', DOLLHOUSE_AUTH_METHODS: ['github', 'google'],
+    });
+    try {
+      const [self, admin] = await Promise.allSettled([
+        store.unlink(other, actor.authSub),
+        directory.unlinkIdentity({ userId: actor.userId, sub: other.authSub, unlinkedAt: new Date() }),
+      ]);
+      if (self.status === 'rejected') throw self.reason;
+      // If self-service wins, the admin operation must refuse the last usable login.
+      if (self.value === 'unlinked') {
+        expect(admin).toEqual({ status: 'rejected', reason: new Error('Cannot unlink the last usable login') });
+      } else {
+        expect(admin).toMatchObject({ status: 'fulfilled', value: { sub: other.authSub, linkedUserId: null } });
+      }
+      const remaining = await store.list(actor.userId);
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0].active).toBe(true);
+      expect(remaining[0].sub).toBe(self.value === 'unlinked' ? other.authSub : actor.authSub);
+    } finally {
+      Object.assign(env, original);
+    }
   });
 
   it('counts the bootstrap login only when its subject and method match under a required allowlist', async () => {
