@@ -8,15 +8,19 @@ import type { PortfolioHandler as PortfolioHandlerType } from '../../../src/hand
 const MockPortfolioRepoManager = jest.fn();
 
 jest.unstable_mockModule('../../../src/portfolio/PortfolioRepoManager.js', () => ({
+  PortfolioCredentialError: class extends Error {},
   PortfolioRepoManager: MockPortfolioRepoManager
 }));
 
 const mockTokenManagerInstance = {
-  getGitHubTokenAsync: jest.fn(),
+  getUserGitHubToken: jest.fn(),
   validateTokenScopes: jest.fn().mockResolvedValue({ isValid: true, scopes: ['public_repo'] })
 };
 
 jest.unstable_mockModule('../../../src/security/tokenManager.js', () => ({
+  processTokenServesUserOperations: () => true,
+  getActiveProcessGitHubTokenVar: () => null,
+  userOperationsProcessTokenVar: () => null,
   TokenManager: jest.fn().mockImplementation(() => mockTokenManagerInstance)
 }));
 
@@ -76,7 +80,8 @@ describe('PortfolioHandler', () => {
       getRepositoryName: jest.fn().mockReturnValue('dollhouse-portfolio'),
       createPortfolio: jest.fn(),
       ensurePortfolio: jest.fn(),
-      setToken: jest.fn(),
+      acquireReadCredential: jest.fn(async () => 'test-token'),
+      validateWriteCredential: jest.fn(async () => {}),
       saveElement: jest.fn()
     };
     MockPortfolioRepoManager.mockImplementation(() => mockRepoManagerInstance);

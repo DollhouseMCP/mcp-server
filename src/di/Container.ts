@@ -1723,7 +1723,6 @@ export class DollhouseContainer {
       syncComparer: this.resolve('PortfolioSyncComparer'),
       downloader: this.resolve('PortfolioDownloader'),
       fileOperations: this.resolve('FileOperationsService'),
-      tokenManager: child.resolve('TokenManager'),
       managerLookup: this.resolve('ElementManagerLookup'),
     }));
     child.register('SubmitToPortfolioTool', () => new SubmitToPortfolioTool(this.resolve('APICache'), {

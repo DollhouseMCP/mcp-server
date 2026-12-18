@@ -33,7 +33,7 @@ const createDependencies = () => {
   };
 
   const repoManager = {
-    setToken: jest.fn()
+
   };
 
   const indexer = {
@@ -88,6 +88,7 @@ describe('PortfolioSyncManager bulk operations', () => {
       configManager: deps.configManager as any,
       portfolioManager: deps.portfolioManager as any,
       portfolioRepoManager: deps.repoManager as any,
+      tokenManager: { getUserGitHubToken: async () => 'test-token' },
       indexer: deps.indexer as any,
       fileOperations: deps.fileOperations as any
     });
@@ -132,6 +133,7 @@ describe('PortfolioSyncManager bulk operations', () => {
       configManager: deps.configManager as any,
       portfolioManager: deps.portfolioManager as any,
       portfolioRepoManager: deps.repoManager as any,
+      tokenManager: { getUserGitHubToken: async () => 'test-token' },
       indexer: deps.indexer as any,
       fileOperations: deps.fileOperations as any
     });

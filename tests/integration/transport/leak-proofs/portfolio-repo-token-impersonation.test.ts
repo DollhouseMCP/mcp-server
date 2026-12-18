@@ -1,12 +1,8 @@
 /**
- * Leak proof #5: portfolio-repo-token-impersonation
- *
- * Step 3 regression: HTTP session handlers must resolve PortfolioRepoManager
- * and GitHubPortfolioIndexer through their SessionContainer so mutable token
- * state cannot cross user sessions.
+ * HTTP handlers and indexers resolve their session's repository manager.
  */
 
-import { describe, it, expect, beforeAll, afterAll } from '@jest/globals';
+import { jest, describe, it, expect, beforeAll, afterAll } from '@jest/globals';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -16,13 +12,13 @@ import {
   type HttpTestEnvironment,
   type HttpClientHandle,
 } from '../../../helpers/httpTransportHelper.js';
+import type { TokenManager } from '../../../../src/security/tokenManager.js';
 import { PortfolioRepoManager } from '../../../../src/portfolio/PortfolioRepoManager.js';
 import type { GitHubPortfolioIndexer } from '../../../../src/portfolio/GitHubPortfolioIndexer.js';
 import type { PortfolioHandler } from '../../../../src/handlers/PortfolioHandler.js';
 import type { SessionContainerRegistry } from '../../../../src/di/SessionContainerRegistry.js';
 
 const ENV_STARTUP_TIMEOUT = 20_000;
-const TEST_TIMEOUT = 30_000;
 
 const USER_A = 'alice';
 const USER_B = 'bob';
@@ -63,29 +59,6 @@ describe('portfolio-repo-token-impersonation: HTTP sessions isolate PortfolioRep
     console.log('[portfolio-token] PortfolioRepoManager is singleton:', mgr1 === mgr2);
   });
 
-  it('token written for Alice stays on Alice session manager only', () => {
-    const registry = env.container.resolve<SessionContainerRegistry>('SessionContainerRegistry');
-    const childA = registry.get(env.sessionContexts[0].sessionId);
-    const childB = registry.get(env.sessionContexts[1].sessionId);
-    expect(childA).toBeDefined();
-    expect(childB).toBeDefined();
-
-    const mgrForAlice = childA!.resolve<PortfolioRepoManager>('PortfolioRepoManager');
-    const mgrForBob = childB!.resolve<PortfolioRepoManager>('PortfolioRepoManager');
-
-    mgrForAlice.setToken(ALICE_FAKE_TOKEN);
-    const tokenOnBobsView = (mgrForBob as unknown as { token: string | null }).token;
-
-    console.log(
-      '[portfolio-token] Token visible to Bob after Alice set it:',
-      tokenOnBobsView ? tokenOnBobsView.substring(0, 20) + '...' : 'null'
-    );
-
-    expect(mgrForAlice).not.toBe(mgrForBob);
-    expect(tokenOnBobsView).not.toBe(ALICE_FAKE_TOKEN);
-    expect(tokenOnBobsView).toBeNull();
-  }, TEST_TIMEOUT);
-
   it('session GitHubPortfolioIndexer and PortfolioHandler use the session PortfolioRepoManager', () => {
     const registry = env.container.resolve<SessionContainerRegistry>('SessionContainerRegistry');
     const childA = registry.get(env.sessionContexts[0].sessionId);
@@ -113,24 +86,25 @@ describe('portfolio-repo-token-impersonation: HTTP sessions isolate PortfolioRep
     expect(mgrA).not.toBe(mgrB);
   });
 
-  it('token mutations remain independent across session managers', () => {
+  it('session managers use the current credential for each operation', async () => {
     const registry = env.container.resolve<SessionContainerRegistry>('SessionContainerRegistry');
     const childA = registry.get(env.sessionContexts[0].sessionId);
     const childB = registry.get(env.sessionContexts[1].sessionId);
     const mgrA = childA!.resolve<PortfolioRepoManager>('PortfolioRepoManager');
     const mgrB = childB!.resolve<PortfolioRepoManager>('PortfolioRepoManager');
 
-    mgrA.setToken(ALICE_FAKE_TOKEN);
-    mgrB.setToken(BOB_FAKE_TOKEN);
-    const tokenAfterAliceSet = (mgrA as unknown as { token: string | null }).token;
-    const tokenAfterBobSet = (mgrB as unknown as { token: string | null }).token;
-
-    console.log(
-      '[portfolio-token] Token after Bob sets it:',
-      tokenAfterBobSet ? tokenAfterBobSet.substring(0, 20) + '...' : 'null'
-    );
-
-    expect(tokenAfterAliceSet).toBe(ALICE_FAKE_TOKEN);
-    expect(tokenAfterBobSet).toBe(BOB_FAKE_TOKEN);
+    const sourceA = jest.spyOn(childA!.resolve<TokenManager>('TokenManager'), 'getUserGitHubToken');
+    const sourceB = jest.spyOn(childB!.resolve<TokenManager>('TokenManager'), 'getUserGitHubToken');
+    try {
+      sourceA.mockResolvedValueOnce(ALICE_FAKE_TOKEN).mockResolvedValueOnce(null);
+      sourceB.mockResolvedValue(BOB_FAKE_TOKEN);
+      await expect(mgrA.acquireReadCredential()).resolves.toBe(ALICE_FAKE_TOKEN);
+      await expect(mgrB.acquireReadCredential()).resolves.toBe(BOB_FAKE_TOKEN);
+      await expect(mgrA.acquireReadCredential()).rejects.toMatchObject({ reason: 'missing' });
+      await expect(mgrB.acquireReadCredential()).resolves.toBe(BOB_FAKE_TOKEN);
+    } finally {
+      sourceA.mockRestore();
+      sourceB.mockRestore();
+    }
   });
 });

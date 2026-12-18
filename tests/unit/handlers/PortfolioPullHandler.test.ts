@@ -47,7 +47,7 @@ describe('PortfolioPullHandler', () => {
         writeDefinitionContent: jest.fn(async () => undefined),
       })) },
       portfolioRepoManager: {
-        setToken: jest.fn(),
+
       },
       githubIndexer: {
         getIndex: jest.fn(),
@@ -71,16 +71,11 @@ describe('PortfolioPullHandler', () => {
         deleteFile: jest.fn().mockResolvedValue(undefined),
         createDirectory: jest.fn().mockResolvedValue(undefined),
       },
-      tokenManager: {
-        getGitHubTokenAsync: jest.fn().mockResolvedValue('mock-token'),
-      },
     };
 
     // Create handler with mocked dependencies
     handler = new PortfolioPullHandler(mockDeps as PortfolioPullHandlerDependencies);
 
-    // Mock internal methods
-    jest.spyOn(handler as any, 'getGitHubToken').mockResolvedValue('mock-token');
   });
 
   afterEach(() => {
@@ -104,7 +99,7 @@ describe('PortfolioPullHandler', () => {
       expect(failure.message).toContain('No later actions were run.');
       expect(failure.message).not.toMatch(/Finalization failed|index rebuild|operation check|All planned actions ran/);
     } else {
-      await expect((handler as any).processDownloadActions([action], 'add', 'owner', 'repo', messages)).resolves.toBe(1);
+      await expect((handler as any).processDownloadActions([action], 'add', 'owner', 'repo', messages, 'test-token')).resolves.toBe(1);
     }
     expect(messages.join(' ')).toMatch(/warning.*committed/i);
   });
@@ -117,7 +112,7 @@ describe('PortfolioPullHandler', () => {
       spy.mockRejectedValue(Object.assign(new Error('/private/data secret driver detail'), { code, occupantName: 'Occupant' }));
       const messages: string[] = [];
       await (handler as any).executeSyncActions({ toAdd: operation === 'add' ? [action] : [],
-        toDelete: operation === 'delete' ? [action] : [], toUpdate: [], toSkip: [] }, 'user', 'repo', messages);
+        toDelete: operation === 'delete' ? [action] : [], toUpdate: [], toSkip: [] }, 'user', 'repo', messages, 'test-token');
       expect(messages.join(' ')).not.toMatch(/private|secret|driver/);
       if (code) expect(messages.join(' ')).toContain(code);
       if (code === 'EEXIST') expect(messages.join(' ')).toContain('Occupant');
@@ -125,14 +120,14 @@ describe('PortfolioPullHandler', () => {
     spy.mockRejectedValue(new DefinitionIdentityChangeError('Original', 'Incoming'));
     const identityMessages: string[] = [];
     await (handler as any).executeSyncActions({ toAdd: operation === 'add' ? [action] : [],
-      toDelete: operation === 'delete' ? [action] : [], toUpdate: [], toSkip: [] }, 'user', 'repo', identityMessages);
+      toDelete: operation === 'delete' ? [action] : [], toUpdate: [], toSkip: [] }, 'user', 'repo', identityMessages, 'test-token');
     expect(identityMessages.join(' ')).toContain('EIDENTITYCHANGE');
     expect(identityMessages.join(' ')).toContain('Original');
     expect(identityMessages.join(' ')).toContain('Incoming');
     spy.mockRejectedValue(Object.assign(new Error('driver detail'), { code: 'EEXIST', occupantName: '/private/data' }));
     const messages: string[] = [];
     await (handler as any).executeSyncActions({ toAdd: operation === 'add' ? [action] : [],
-      toDelete: operation === 'delete' ? [action] : [], toUpdate: [], toSkip: [] }, 'user', 'repo', messages);
+      toDelete: operation === 'delete' ? [action] : [], toUpdate: [], toSkip: [] }, 'user', 'repo', messages, 'test-token');
     expect(messages.join(' ')).not.toMatch(/private|driver/);
   });
 
@@ -176,7 +171,7 @@ describe('PortfolioPullHandler', () => {
     }));
     const messages: string[] = [];
     const result = await (handler as any).executeSyncActions({toAdd: [{type: ElementType.PERSONA, name: 'New'}],
-      toUpdate: [], toDelete: [], toSkip: []}, 'user', 'repo', messages);
+      toUpdate: [], toDelete: [], toSkip: []}, 'user', 'repo', messages, 'test-token');
     expect(result.added).toBe(1);
     expect(messages.join(' ')).toContain('broken.md');
     expect(result.incomplete).toBe(true);
@@ -237,7 +232,7 @@ describe('PortfolioPullHandler', () => {
           elements: [],
         });
 
-        const result = await handler.executePull(defaultOptions, '>>');
+        const result = await handler.executePull(defaultOptions, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('⚠️ No elements found in GitHub portfolio');
         expect(result.content[0].text).toContain('Nothing to pull');
@@ -246,7 +241,7 @@ describe('PortfolioPullHandler', () => {
       it('should return warning when GitHub index is null', async () => {
         mockDeps.githubIndexer.getIndex.mockResolvedValue(null);
 
-        const result = await handler.executePull(defaultOptions, '>>');
+        const result = await handler.executePull(defaultOptions, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('⚠️ No elements found in GitHub portfolio');
       });
@@ -269,14 +264,14 @@ describe('PortfolioPullHandler', () => {
       });
 
       it.each(['additive', 'mirror', 'backup'])('should accept valid sync mode: %s', async mode => {
-        const result = await handler.executePull({ ...defaultOptions, mode }, '>>');
+        const result = await handler.executePull({ ...defaultOptions, mode }, '>>', 'test-token');
         expect(result.content[0].text).toContain('✅');
         expect(mockDeps.syncComparer.compareElements).toHaveBeenCalledWith(expect.anything(), expect.anything(), mode, expect.any(Map));
       });
 
       it('should default to additive mode when mode not specified', async () => {
         const options: PullOptions = { direction: 'pull' };
-        await handler.executePull(options, '>>');
+        await handler.executePull(options, '>>', 'test-token');
 
         expect(mockDeps.syncComparer.compareElements).toHaveBeenCalledWith(
           expect.anything(),
@@ -289,7 +284,7 @@ describe('PortfolioPullHandler', () => {
       it('should normalize Unicode in sync mode to prevent homograph attacks', async () => {
         // This tests the security fix for Unicode normalization
         const options: PullOptions = { ...defaultOptions, mode: 'Additive' }; // Mixed case
-        await handler.executePull(options, '>>');
+        await handler.executePull(options, '>>', 'test-token');
 
         expect(mockDeps.syncComparer.compareElements).toHaveBeenCalledWith(
           expect.anything(),
@@ -329,7 +324,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.syncComparer.compareElements.mockReturnValue(syncActions);
 
         const options: PullOptions = { ...defaultOptions, dryRun: true };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('🔍 **Dry Run Results**');
         expect(result.content[0].text).toContain('📥 **To Add (1):**');
@@ -356,7 +351,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.syncComparer.compareElements.mockReturnValue(syncActions);
 
         const options: PullOptions = { ...defaultOptions, mode: 'mirror', dryRun: true };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('🗑️ **To Delete (1):**');
         expect(result.content[0].text).toContain('agents/to-delete');
@@ -386,7 +381,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.syncComparer.compareElements.mockReturnValue(syncActions);
 
         const options: PullOptions = { ...defaultOptions, mode: 'mirror' };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('⚠️ Pull operation would delete 2 local elements');
         expect(result.content[0].text).toContain('delete1');
@@ -406,7 +401,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.syncComparer.compareElements.mockReturnValue(syncActions);
 
         const options: PullOptions = { ...defaultOptions, mode: 'mirror', force: true };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('✅ **Portfolio Pull Complete**');
         // Note: Actual deletion logic would be tested in integration tests
@@ -424,7 +419,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.syncComparer.compareElements.mockReturnValue(syncActions);
 
         const options: PullOptions = { ...defaultOptions, mode: 'mirror', confirmDeletions: false };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('✅ **Portfolio Pull Complete**');
       });
@@ -442,7 +437,7 @@ describe('PortfolioPullHandler', () => {
 
         // Additive mode shouldn't have deletions, but if it does, no confirmation needed
         const options: PullOptions = { ...defaultOptions, mode: 'additive' };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('✅ **Portfolio Pull Complete**');
         expect(result.content[0].text).not.toContain('⚠️ Pull operation would delete');
@@ -482,7 +477,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.syncComparer.compareElements.mockReturnValue(syncActions);
 
         const options: PullOptions = { ...defaultOptions };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('✅ **Portfolio Pull Complete**');
         expect(result.content[0].text).toContain('🔍 Fetching portfolio from GitHub');
@@ -509,7 +504,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.syncComparer.compareElements.mockReturnValue(syncActions);
 
         const options: PullOptions = { ...defaultOptions, mode: 'mirror', force: true };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('🗑️ Deleted: 1');
       });
@@ -530,7 +525,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.syncComparer.compareElements.mockReturnValue(syncActions);
 
         const options: PullOptions = { ...defaultOptions };
-        await handler.executePull(options, '>>');
+        await handler.executePull(options, '>>', 'test-token');
 
         // Planning uses manager summaries; rebuild follows committed operations.
         expect(mockDeps.indexManager.rebuildIndex).toHaveBeenCalled();
@@ -542,7 +537,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.githubIndexer.getIndex.mockRejectedValue(new Error('GitHub API error'));
 
         const options: PullOptions = { ...defaultOptions };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('❌ Failed to pull portfolio');
         expect(result.content[0].text).toContain('GitHub API error');
@@ -560,7 +555,7 @@ describe('PortfolioPullHandler', () => {
         });
 
         const options: PullOptions = { ...defaultOptions };
-        const result = await handler.executePull(options, '>>');
+        const result = await handler.executePull(options, '>>', 'test-token');
 
         expect(result.content[0].text).toContain('❌ Failed to pull portfolio');
         expect(result.content[0].text).toContain('Comparison failed');
@@ -570,7 +565,7 @@ describe('PortfolioPullHandler', () => {
         mockDeps.githubIndexer.getIndex.mockRejectedValue(new Error('Test error'));
 
         const options: PullOptions = { ...defaultOptions };
-        const result = await handler.executePull(options, '[PERSONA] ');
+        const result = await handler.executePull(options, '[PERSONA] ', 'test-token');
 
         expect(result.content[0].text).toMatch(/^\[PERSONA\]/);
         expect(result.content[0].text).toContain('❌ Failed to pull portfolio');
@@ -595,13 +590,13 @@ describe('PortfolioPullHandler', () => {
 
       it('should prefix all messages with persona indicator', async () => {
         const indicator = '[TEST-PERSONA] ';
-        const result = await handler.executePull(defaultOptions, indicator);
+        const result = await handler.executePull(defaultOptions, indicator, 'test-token');
 
         expect(result.content[0].text).toMatch(/^\[TEST-PERSONA\]/);
       });
 
       it('should handle empty persona indicator', async () => {
-        const result = await handler.executePull(defaultOptions, '');
+        const result = await handler.executePull(defaultOptions, '', 'test-token');
 
         expect(result.content[0].text).toContain('✅');
       });

@@ -7,9 +7,10 @@
 
 import { TokenManager } from '../../dist/security/tokenManager.js';
 import { GitHubAuthManager } from '../../dist/auth/GitHubAuthManager.js';
-import fs from 'fs/promises';
-import path from 'path';
-import { homedir } from 'os';
+import { visitSequentially } from '../../dist/utils/visitSequentially.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { homedir } from 'node:os';
 
 function createFileOperations() {
   return {
@@ -155,11 +156,11 @@ async function testTokenStorage() {
     }
   ];
   
-  for (const location of locations) {
+  await visitSequentially(locations.values(), async location => {
     const exists = await location.check();
     console.log(`${exists ? '✅' : '⚠️ '} ${location.name}: ${exists ? 'Found' : 'Not found'}`);
     console.log(`    Path: ${location.path}`);
-  }
+  });
   
   console.log('');
   return true;
@@ -220,17 +221,7 @@ async function testTokenRetrieval() {
   console.log('🔄 Testing Token Retrieval Flow...\n');
   
   try {
-    // Test synchronous retrieval (env var)
-    const syncToken = tokenManager.getGitHubToken();
-    if (syncToken) {
-      const tokenType = tokenManager.getTokenType(syncToken);
-      console.log(`✅ Sync retrieval: Found ${tokenType} from environment`);
-    } else {
-      console.log('⚠️  Sync retrieval: No token in environment');
-    }
-    
-    // Test async retrieval (all sources)
-    const asyncToken = await tokenManager.getGitHubTokenAsync();
+    const asyncToken = await tokenManager.getUserGitHubToken();
     if (asyncToken) {
       const tokenType = tokenManager.getTokenType(asyncToken);
       console.log(`✅ Async retrieval: Found ${tokenType}`);
@@ -253,21 +244,20 @@ async function runAllTests() {
   console.log('='.repeat(60));
   console.log('');
   
-  const results = [];
-  
-  // Run all tests
-  results.push(await testTokenValidation());
-  results.push(await testClientIdConfiguration());
-  results.push(await testTokenStorage());
-  results.push(await testTokenRetrieval());
-  results.push(await testAuthStatus());
+  const results = [
+    await testTokenValidation(),
+    await testClientIdConfiguration(),
+    await testTokenStorage(),
+    await testTokenRetrieval(),
+    await testAuthStatus()
+  ];
   
   // Summary
   console.log('='.repeat(60));
   console.log('                    Test Summary');
   console.log('='.repeat(60));
   
-  const allPassed = results.every(r => r);
+  const allPassed = results.every(Boolean);
   
   if (allPassed) {
     console.log('\n✅ All QA tests completed successfully!\n');
@@ -285,7 +275,9 @@ async function runAllTests() {
 }
 
 // Run the tests
-runAllTests().catch(error => {
+try {
+  await runAllTests();
+} catch (error) {
   console.error('Fatal error running tests:', error);
   process.exit(1);
-});
+}

@@ -270,8 +270,10 @@ export function createMockValidationRegistry(overrides: Partial<any> = {}) {
  */
 export function createMockTokenManager(overrides: Partial<any> = {}) {
   return {
-    getGitHubToken: jest.fn().mockReturnValue(null),
-    getGitHubTokenAsync: jest.fn().mockResolvedValue(null),
+    getPublicReadGitHubToken: jest.fn().mockResolvedValue(null),
+    validateTokenForPortfolioWrite: jest.fn().mockResolvedValue({ isValid: true }),
+    invalidateTokenValidation: jest.fn(),
+    getUserGitHubToken: jest.fn().mockResolvedValue(null),
     validateTokenFormat: jest.fn().mockReturnValue(true),
     validateTokenScopes: jest.fn().mockResolvedValue({ isValid: true, scopes: ['public_repo'] }),
     getTokenType: jest.fn().mockReturnValue('Personal Access Token'),
@@ -279,7 +281,7 @@ export function createMockTokenManager(overrides: Partial<any> = {}) {
     redactToken: jest.fn().mockReturnValue('[REDACTED]'),
     createSafeErrorMessage: jest.fn((msg: string) => msg),
     getRequiredScopes: jest.fn().mockReturnValue({ required: ['public_repo'] }),
-    ensureTokenPermissions: jest.fn().mockResolvedValue({ isValid: true }),
+
     storeGitHubToken: jest.fn().mockResolvedValue(undefined),
     retrieveGitHubToken: jest.fn().mockResolvedValue(null),
     removeStoredToken: jest.fn().mockResolvedValue(undefined),

@@ -27,7 +27,6 @@ describe('PortfolioDownloader', () => {
     // Create a mock PortfolioRepoManager with jest functions
     mockRepoManager = {
       githubRequest: jest.fn(),
-      // Add other methods if needed
     };
     
     downloader = new PortfolioDownloader();
@@ -58,7 +57,8 @@ This is test content.`;
         mockRepoManager,
         'personas/test-element.md',
         'testuser',
-        'testrepo'
+        'testrepo',
+        'test-token'
       );
 
       expect(result).toEqual({
@@ -72,7 +72,7 @@ This is test content.`;
       });
 
       expect(mockRepoManager.githubRequest).toHaveBeenCalledWith(
-        '/repos/testuser/testrepo/contents/personas/test-element.md'
+        '/repos/testuser/testrepo/contents/personas/test-element.md', 'GET', undefined, 'test-token'
       );
     });
 
@@ -91,7 +91,8 @@ This is test content.`;
         mockRepoManager,
         'personas/plain.md',
         'testuser',
-        'testrepo'
+        'testrepo',
+        'test-token'
       );
 
       expect(result).toEqual({
@@ -119,7 +120,8 @@ Content with émojis 🎉`;
         mockRepoManager,
         'personas/unicode.md',
         'testuser',
-        'testrepo'
+        'testrepo',
+        'test-token'
       );
 
       expect(result.content).toBe(unicodeContent);
@@ -136,7 +138,8 @@ Content with émojis 🎉`;
           mockRepoManager,
           'personas/error.md',
           'testuser',
-          'testrepo'
+          'testrepo',
+          'test-token'
         )
       ).rejects.toThrow('Network error: Unable to connect');
     });
@@ -151,7 +154,8 @@ Content with émojis 🎉`;
           mockRepoManager,
           'personas/ratelimit.md',
           'testuser',
-          'testrepo'
+          'testrepo',
+          'test-token'
         )
       ).rejects.toThrow('API rate limit exceeded');
     });
@@ -166,7 +170,8 @@ Content with émojis 🎉`;
           mockRepoManager,
           'personas/missing.md',
           'testuser',
-          'testrepo'
+          'testrepo',
+          'test-token'
         )
       ).rejects.toThrow('Not Found');
     });
@@ -196,7 +201,8 @@ Content with émojis 🎉`;
         mockRepoManager,
         files,
         'testuser',
-        'testrepo'
+        'testrepo',
+        'test-token'
       );
 
       expect(results.size).toBe(3);
@@ -233,7 +239,8 @@ Content with émojis 🎉`;
         mockRepoManager,
         files,
         'testuser',
-        'testrepo'
+        'testrepo',
+        'test-token'
       );
 
       expect(results.size).toBe(2); // Only successful downloads are in the Map
@@ -264,6 +271,7 @@ Content with émojis 🎉`;
         files,
         'testuser',
         'testrepo',
+        'test-token',
         onProgress
       );
 
@@ -282,7 +290,8 @@ Content with émojis 🎉`;
         mockRepoManager,
         [],
         'testuser',
-        'testrepo'
+        'testrepo',
+        'test-token'
       );
 
       expect(results.size).toBe(0);
@@ -310,7 +319,8 @@ Content`;
         mockRepoManager,
         'personas/malicious.md',
         'testuser',
-        'testrepo'
+        'testrepo',
+        'test-token'
       );
 
       // Should safely parse without executing the function
@@ -337,7 +347,8 @@ Content`;
         mockRepoManager,
         'personas/invalid.md',
         'testuser',
-        'testrepo'
+        'testrepo',
+        'test-token'
       );
 
       // Should return content and parse what it can from YAML

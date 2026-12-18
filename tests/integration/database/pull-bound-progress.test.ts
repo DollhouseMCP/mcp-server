@@ -43,10 +43,10 @@ describe.each(['file', 'database'])('%s portfolio targets with DB-admitted memor
     entries = new Map([[ElementType.PERSONA, [{name: 'New Persona', path: 'personas/new-persona.md'}]]]);
     download = jest.fn(async (_repo: unknown, remotePath: string) => ({content: definition(remotePath.includes('personas') ? 'New Persona' : 'Foo')}));
     pull = new PortfolioPullHandler({portfolioManager: env.portfolioManager,
-      portfolioRepoManager: {setToken: jest.fn()}, githubIndexer: {getIndex: async () => ({elements: entries, totalElements: 1, username: 'u', repository: 'r'})},
+      portfolioRepoManager: {}, githubIndexer: {getIndex: async () => ({elements: entries, totalElements: 1, username: 'u', repository: 'r'})},
       indexManager: env.container.resolve('PortfolioIndexManager'), managerLookup: lookup,
       syncComparer: new PortfolioSyncComparer(), downloader: {downloadFromGitHub: download},
-      fileOperations: env.container.resolve('FileOperationsService'), tokenManager: {getGitHubTokenAsync: async () => 'token'},
+      fileOperations: env.container.resolve('FileOperationsService'),
     } as any);
   });
   afterEach(async () => { jest.restoreAllMocks(); await env.dispose(); await cleanupAllTestData(); });
@@ -134,7 +134,7 @@ describe.each(['file', 'database'])('%s portfolio targets with DB-admitted memor
         });
       }
       await withBoundPull(async bound => {
-        const failure = await bound.executePull({direction: 'pull', mode: operation === 'update' ? 'backup' : 'mirror', force: true}, '').catch(error => error);
+        const failure = await bound.executePull({direction: 'pull', mode: operation === 'update' ? 'backup' : 'mirror', force: true}, '', 'test-token').catch(error => error);
         expect(racedName).toBe(firstName);
         checkProgress(failure, operation as 'update' | 'delete', firstName);
         const untouchedName = firstName === 'Foo' ? 'Later' : 'Foo';
@@ -151,7 +151,7 @@ describe.each(['file', 'database'])('%s portfolio targets with DB-admitted memor
     const cause = new ElementUnreadableError('Store unavailable');
     const find = jest.spyOn(skills, 'findForUpdate').mockRejectedValue(cause);
     await withBoundPull(async (bound, {operation, root}) => {
-      const failure = await bound.executePull({direction: 'pull', mode: 'backup', force: true}, '').catch(error => error);
+      const failure = await bound.executePull({direction: 'pull', mode: 'backup', force: true}, '', 'test-token').catch(error => error);
       checkProgress(failure, 'update');
       expect(failure.cause).toBe(cause);
       expect(find).toHaveBeenCalledTimes(1);
@@ -175,7 +175,7 @@ describe.each(['file', 'database'])('%s portfolio targets with DB-admitted memor
           performanceMonitor: c.resolve('PerformanceMonitor'), fileOperations: files}};
       const args = [{getAuthStatus: async () => ({isAuthenticated: true, username: 'u'})}, env.portfolioManager, pull,
         undefined, undefined, {ensureInitialized: async () => {}}, {getPersonaIndicator: () => ''}, c.resolve('ConfigManager'), files, {},
-        {checkPortfolioExists: async () => true, getRepositoryName: () => 'r'}, undefined, {provider, dependencies}];
+        {acquireReadCredential: async () => 'test-token', checkPortfolioExists: async () => true, getRepositoryName: () => 'r'}, undefined, {provider, dependencies}];
       const handler = new PortfolioHandler(...args as ConstructorParameters<typeof PortfolioHandler>);
       return handler;
   }
@@ -249,7 +249,7 @@ describe.each(['file', 'database'])('%s portfolio targets with DB-admitted memor
         jest.spyOn(bound as any, 'assertMemoryOperation').mockImplementation(() => { throw cause; });
         return result;
       });
-      await expect(bound.executePull({direction: 'pull', force: true}, '')).rejects.toBe(cause);
+      await expect(bound.executePull({direction: 'pull', force: true}, '', 'test-token')).rejects.toBe(cause);
     });
   });
 
@@ -257,7 +257,7 @@ describe.each(['file', 'database'])('%s portfolio targets with DB-admitted memor
     const cause = new Error('Index rebuild unavailable');
     await withBoundPull(async bound => {
       jest.spyOn(env.container.resolve<any>('PortfolioIndexManager'), 'rebuildIndex').mockRejectedValue(cause);
-      const error = await bound.executePull({direction: 'pull', force: true}, '').catch(failure => failure);
+      const error = await bound.executePull({direction: 'pull', force: true}, '', 'test-token').catch(failure => failure);
       expect(error).toMatchObject({name: 'PortfolioPullAbortedError', stage: 'finalize', cause, counts: {add: 1, update: 0, delete: 0}});
       expect(error).not.toHaveProperty('failedAction');
     });

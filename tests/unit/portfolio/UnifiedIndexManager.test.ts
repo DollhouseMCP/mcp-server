@@ -126,7 +126,7 @@ describe('UnifiedIndexManager', () => {
   describe('Unified Search', () => {
     it.each(['network', 'http'] as const)('carries consulted GitHub file failures through unified search (%s)', async failure => {
       const repo = {
-        getRepositoryName: () => 'portfolio', checkPortfolioExists: async () => true,
+        acquireReadCredential: async () => 'test-token', getRepositoryName: () => 'portfolio', checkPortfolioExists: async () => true,
         githubRequest: async (url: string) => {
           if (url === '/user') return { login: 'reader' };
           if (url.endsWith('/commits/HEAD')) return { sha: 'head', commit: { committer: { date: '2026-10-01' } } };

@@ -94,12 +94,12 @@ required('required PostgreSQL private tenant composition', () => {
       for (const content of [named, 'metadata:\n  description: Reference\nentries: []\n']) {
         const handler = new PortfolioPullHandler({ managerLookup: { managerFor: () => manager },
           portfolioRepoManager: {}, githubIndexer: {}, portfolioManager: {}, indexManager: {}, syncComparer: {},
-          downloader: { downloadFromGitHub: async () => ({ content }) }, fileOperations: {}, tokenManager: {},
+          downloader: { downloadFromGitHub: async () => ({ content }) }, fileOperations: {},
         } as any);
         await expect((handler as any).downloadAndSaveElement({ action: 'add', type: ElementType.MEMORY,
-          name: 'new-memory', path: 'memories/new-memory.yaml' }, 'owner', 'repo')).rejects.toThrow(refusal);
+          name: 'new-memory', path: 'memories/new-memory.yaml' }, 'owner', 'repo', 'test-token')).rejects.toThrow(refusal);
         await expect((handler as any).downloadAndSaveElement({ action: 'update', type: ElementType.MEMORY,
-          name: f.name, path: 'memories/existing.yaml' }, 'owner', 'repo')).rejects.toThrow('Memory updates require the memory head contract');
+          name: f.name, path: 'memories/existing.yaml' }, 'owner', 'repo', 'test-token')).rejects.toThrow('Memory updates require the memory head contract');
       }
       expect(await f.snapshot()).toEqual(before);
     } finally {

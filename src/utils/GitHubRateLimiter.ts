@@ -11,7 +11,7 @@
 
 import { RateLimiter, RateLimiterConfig, RateLimitStatus } from './RateLimiter.js';
 import { GITHUB_API_RATE_LIMITS } from '../config/portfolio-constants.js';
-import { TokenManager } from '../security/tokenManager.js';
+import { processTokenServesUserOperations, type UserGitHubCredentialSource } from '../security/tokenManager.js';
 import { logger } from './logger.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
@@ -24,10 +24,12 @@ export interface GitHubRateLimitInfo {
   used: number;
 }
 
+type RequestPriority = 'high' | 'normal' | 'low';
+
 export interface GitHubApiRequest {
   id: string;
   operation: string;
-  priority: 'high' | 'normal' | 'low';
+  priority: RequestPriority;
   timestamp: number;
   resolve: (value: any) => void;
   reject: (error: any) => void;
@@ -47,7 +49,7 @@ export interface IRateLimiter {
   queueRequest<T>(
     operation: string,
     apiCall: () => Promise<T>,
-    priority?: 'high' | 'normal' | 'low'
+    priority?: RequestPriority
   ): Promise<T>;
   getStatus(): GitHubRateStatus;
   clearQueue(): void;
@@ -65,9 +67,9 @@ export class GitHubRateLimiter implements IRateLimiter {
   private isAuthenticated = false;
   private initialized = false;
   private initializationPromise?: Promise<void>;
-  private tokenManager: TokenManager;
+  private readonly tokenManager: Pick<UserGitHubCredentialSource, 'getUserGitHubToken'>;
 
-  constructor(tokenManager: TokenManager) {
+  constructor(tokenManager: Pick<UserGitHubCredentialSource, 'getUserGitHubToken'>) {
     // FIX (SonarCloud S7059): Removed async operations from constructor
     // Previously: Called async updateLimitsForAuthStatus() directly
     // Now: Using lazy initialization pattern - async work deferred to first use
@@ -121,7 +123,7 @@ export class GitHubRateLimiter implements IRateLimiter {
    */
   private async updateLimitsForAuthStatus(): Promise<void> {
     try {
-      const token = await this.tokenManager.getGitHubTokenAsync();
+      const token = await this.tokenManager.getUserGitHubToken();
       const newIsAuthenticated = !!token;
       const tokenKey = token
         ? createHash('sha256').update(token).digest('hex').slice(0, 16)
@@ -186,6 +188,8 @@ export class GitHubRateLimiter implements IRateLimiter {
 
     // Check auth status every 5 minutes
     this.statusCheckInterval = setInterval(() => {
+      // The shared limiter has no user context, and idle sessions need no store polling.
+      if (!processTokenServesUserOperations()) return;
       this.updateLimitsForAuthStatus().catch(error => {
         logger.warn('Periodic auth status check failed', { error });
       });
@@ -217,7 +221,7 @@ export class GitHubRateLimiter implements IRateLimiter {
   async queueRequest<T>(
     operation: string,
     apiCall: () => Promise<T>,
-    priority: 'high' | 'normal' | 'low' = 'normal'
+    priority: RequestPriority = 'normal'
   ): Promise<T> {
     // SECURITY FIX (DMCP-SEC-004): Normalize Unicode in operation name to prevent injection attacks
     const normalizedOperation = UnicodeValidator.normalize(operation);

@@ -18,10 +18,12 @@ const mockFetch = jest.fn() as jest.MockedFunction<typeof fetch>;
 global.fetch = mockFetch;
 
 describe('TokenManager Rate Limiting', () => {
+  const originalEnv = process.env;
   let tokenManager: TokenManager;
   let mockFileOps: ReturnType<typeof createMockFileOperationsService>;
 
   beforeEach(() => {
+    process.env = { ...process.env };
     jest.clearAllMocks();
 
     // Create fresh instance for each test
@@ -43,6 +45,7 @@ describe('TokenManager Rate Limiting', () => {
   });
 
   afterEach(() => {
+    process.env = originalEnv;
     tokenManager.resetTokenValidationLimiter();
     // Ensure real timers are restored if fake timers were used
     jest.useRealTimers();
@@ -155,18 +158,14 @@ describe('TokenManager Rate Limiting', () => {
     });
   });
 
-  describe('Rate Limit Integration in ensureTokenPermissions', () => {
+  describe('Rate Limit Integration in scope validation', () => {
     beforeEach(() => {
       // Mock environment variable
       process.env.GITHUB_TOKEN = 'ghp_' + 'x'.repeat(36);
     });
 
-    afterEach(() => {
-      delete process.env.GITHUB_TOKEN;
-    });
-
     it('should allow permission check when under rate limit', async () => {
-      const result = await tokenManager.ensureTokenPermissions('read');
+      const result = await tokenManager.validateTokenScopes(process.env.GITHUB_TOKEN!, tokenManager.getRequiredScopes('read'));
 
       expect(result.isValid).toBe(true);
       expect(result.rateLimitExceeded).toBeUndefined();
@@ -174,25 +173,19 @@ describe('TokenManager Rate Limiting', () => {
 
     it('should propagate rate limit errors from validateTokenScopes', async () => {
       // Make first call to trigger rate limiting
-      await tokenManager.ensureTokenPermissions('read');
+      await tokenManager.validateTokenScopes(process.env.GITHUB_TOKEN!, tokenManager.getRequiredScopes('read'));
 
       // Immediate second call should fail due to rate limit
       await expect(
-        tokenManager.ensureTokenPermissions('read')
+        tokenManager.validateTokenScopes(process.env.GITHUB_TOKEN!, tokenManager.getRequiredScopes('read'))
       ).rejects.toThrow(SecurityError);
     });
 
-    it('should return appropriate error when no token available', async () => {
-      // Clear all possible token environment variables
+    it('returns null with no credential', async () => {
       delete process.env.GITHUB_TOKEN;
       delete process.env.TEST_GITHUB_TOKEN;
       delete process.env.GITHUB_TEST_TOKEN;
-
-      const result = await tokenManager.ensureTokenPermissions('read');
-
-      expect(result.isValid).toBe(false);
-      expect(result.error).toBe('No GitHub token available');
-      expect(result.rateLimitExceeded).toBeUndefined();
+      expect(await tokenManager.getUserGitHubToken()).toBeNull();
     });
   });
 

@@ -21,7 +21,6 @@ import { PortfolioDownloader } from '../sync/PortfolioDownloader.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { IFileOperationsService } from '../services/FileOperationsService.js';
-import { TokenManager } from '../security/tokenManager.js';
 import * as path from 'node:path';
 import { visitSequentially } from '../utils/visitSequentially.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
@@ -52,7 +51,6 @@ export interface PortfolioPullHandlerDependencies {
   syncComparer: PortfolioSyncComparer;
   downloader: PortfolioDownloader;
   fileOperations: IFileOperationsService;
-  tokenManager: TokenManager;
   managerLookup: ElementManagerLookup;
 }
 
@@ -68,7 +66,7 @@ export class PortfolioPullHandler {
     const bound = new PortfolioPullHandler({ portfolioRepoManager: this.portfolioRepoManager,
       githubIndexer: this.githubIndexer, portfolioManager: this.portfolioManager, indexManager,
       syncComparer: this.syncComparer, downloader: this.downloader, fileOperations: this.fileOperations,
-      tokenManager: this.tokenManager, managerLookup: withMemoryManager(this.managerLookup, () => operation.manager), memoryRegistry: this.memoryRegistry });
+      managerLookup: withMemoryManager(this.managerLookup, () => operation.manager), memoryRegistry: this.memoryRegistry });
     bound.memoryOperation = Object.freeze({ provider, operation });
     return bound;
   }
@@ -77,12 +75,12 @@ export class PortfolioPullHandler {
     totalElements: number; localCount: number; actions: SyncActions }>;
 
   /** Guard BOTH before either direction mutates; retain only copied primitive decisions. */
-  async preflightCombinedPull(options: PullOptions): Promise<void> {
+  async preflightCombinedPull(options: PullOptions, token: string): Promise<void> {
     this.assertMemoryOperation();
     if (!this.memoryOperation) throw new Error('Authentic selected portfolio pull operation required');
     if (!this.memoryOperation.operation.manager.isGuardedHeadUpdateEnabled()) return;
     const mode = this.validateSyncMode(options.mode);
-    const remote = await this.githubIndexer.getIndex(true);
+    const remote = await this.githubIndexer.getIndex(true, token);
     this.assertMemoryOperation();
     const local = await this.getAllLocalElements();
     this.assertMemoryOperation();
@@ -132,7 +130,6 @@ export class PortfolioPullHandler {
   private readonly syncComparer: PortfolioSyncComparer;
   private readonly downloader: PortfolioDownloader;
   private readonly fileOperations: IFileOperationsService;
-  private readonly tokenManager: TokenManager;
   private readonly managerLookup: ElementManagerLookup;
 
   constructor(dependencies: PortfolioPullHandlerDependencies) {
@@ -154,7 +151,6 @@ export class PortfolioPullHandler {
     this.syncComparer = dependencies.syncComparer;
     this.downloader = dependencies.downloader;
     this.fileOperations = dependencies.fileOperations;
-    this.tokenManager = dependencies.tokenManager;
     this.managerLookup = dependencies.managerLookup;
   }
 
@@ -193,7 +189,7 @@ export class PortfolioPullHandler {
   /**
    * Execute the pull operation from GitHub to local portfolio
    */
-  async executePull(options: PullOptions, personaIndicator: string): Promise<PullResult> {
+  async executePull(options: PullOptions, personaIndicator: string, token: string): Promise<PullResult> {
     this.assertMemoryOperation();
     if (this.memoryRegistry && !this.memoryOperation) throw new Error('Authentic selected portfolio pull operation required');
     let completed: PullProgress | undefined;
@@ -211,7 +207,7 @@ export class PortfolioPullHandler {
       const progressMessages: string[] = [];
       progressMessages.push('🔍 Fetching portfolio from GitHub...');
       
-      const githubIndex = this.preparedPull ?? await this.githubIndexer.getIndex(true);
+      const githubIndex = this.preparedPull ?? await this.githubIndexer.getIndex(true, token);
       this.assertMemoryOperation();
       
       if (!githubIndex || githubIndex.totalElements === 0) {
@@ -268,7 +264,7 @@ export class PortfolioPullHandler {
         syncActions, 
         githubIndex.username, 
         githubIndex.repository,
-        progressMessages
+        progressMessages, token
       );
       
       if (results.committed) completed = {committed: results.committed, notices: progressMessages};
@@ -418,9 +414,9 @@ export class PortfolioPullHandler {
     syncActions: SyncActions,
     username: string,
     repository: string,
-    progressMessages: string[]
+    progressMessages: string[], token: string
   ): Promise<{ added: number, updated: number, deleted: number, skipped: number, refused: number, incomplete: boolean, committed?: PullCommittedActions }> {
-    if (this.memoryOperation) return this.executeBoundSyncActions(syncActions, username, repository, progressMessages);
+    if (this.memoryOperation) return this.executeBoundSyncActions(syncActions, username, repository, progressMessages, token);
     const results = {
       added: 0,
       updated: 0,
@@ -430,8 +426,8 @@ export class PortfolioPullHandler {
       incomplete: Boolean(syncActions.localFailures?.length)
     };
     
-    results.added = await this.processDownloadActions(syncActions.toAdd, 'add', username, repository, progressMessages);
-    results.updated = await this.processDownloadActions(syncActions.toUpdate, 'update', username, repository, progressMessages);
+    results.added = await this.processDownloadActions(syncActions.toAdd, 'add', username, repository, progressMessages, token);
+    results.updated = await this.processDownloadActions(syncActions.toUpdate, 'update', username, repository, progressMessages, token);
 
     // Process deletions
     await visitSequentially(syncActions.toDelete.values(), async action => {
@@ -459,7 +455,7 @@ export class PortfolioPullHandler {
   }
 
   /** Bound mutations are sequential: a failure must not launch or leave later actions running. */
-  private async executeBoundSyncActions(actions: SyncActions, username: string, repository: string, messages: string[]) {
+  private async executeBoundSyncActions(actions: SyncActions, username: string, repository: string, messages: string[], token: string) {
     const committed: Record<PullMutation, PullCommittedElement[]> = {add: [], update: [], delete: []};
     const groups = [ ['add', actions.toAdd], ['update', actions.toUpdate], ['delete', actions.toDelete] ] as const;
     await visitSequentially(groups.values(), async ([operation, group]) => {
@@ -468,7 +464,7 @@ export class PortfolioPullHandler {
           this.assertMutationType(action.type);
           messages.push(`${operation}: ${action.type}/${action.name}`);
           if (operation === 'delete') await this.deleteLocalElement(action);
-          else await this.downloadAndSaveElement(action, username, repository);
+          else await this.downloadAndSaveElement(action, username, repository, token);
           committed[operation].push({type: action.type, name: action.name});
         } catch (cause) {
           if (cause instanceof DefinitionCommittedReadbackError) {
@@ -508,7 +504,7 @@ export class PortfolioPullHandler {
   }
 
   private async processDownloadActions(actions: SyncAction[], operation: 'add' | 'update', username: string,
-    repository: string, messages: string[]): Promise<number> {
+    repository: string, messages: string[], token: string): Promise<number> {
     const batchSize = 5;
     let completed = 0;
     const offsets = Array.from({ length: Math.ceil(actions.length / batchSize) }, (_, index) => index * batchSize);
@@ -518,7 +514,7 @@ export class PortfolioPullHandler {
         this.assertMutationType(action.type);
         const verb = operation === 'add' ? '📥 Downloading' : '🔄 Updating';
         messages.push(`${verb}: ${action.type}/${action.name}`);
-        await this.downloadAndSaveElement(action, username, repository);
+        await this.downloadAndSaveElement(action, username, repository, token);
         this.assertMemoryOperation();
       }));
       this.assertMemoryOperation();
@@ -545,12 +541,10 @@ export class PortfolioPullHandler {
   private async downloadAndSaveElement(
     action: SyncAction,
     username: string,
-    repository: string
+    repository: string,
+    token: string
   ): Promise<void> {
     this.assertMutationType(action.type);
-    // NOTE: Token should already be set on portfolioRepoManager (passed as dependency)
-    // Don't re-fetch token here - it breaks dependency injection and test environments
-
     // SECURITY: Log the download operation for audit trail
     SecurityMonitor.logSecurityEvent({
       type: 'PORTFOLIO_FETCH_SUCCESS',
@@ -571,7 +565,7 @@ export class PortfolioPullHandler {
       this.portfolioRepoManager,
       action.path,
       username,
-      repository
+      repository, token
     );
     
     this.assertMutationType(action.type);
@@ -620,17 +614,5 @@ export class PortfolioPullHandler {
       source: 'PortfolioPullHandler.deleteLocalElement',
       details: `Successfully deleted: ${action.type}/${target.storageIdentity}`
     });
-  }
-
-  /**
-   * Get GitHub token from auth manager
-   */
-  private async getGitHubToken(): Promise<string> {
-    const token = await this.tokenManager.getGitHubTokenAsync();
-    this.assertMemoryOperation();
-    if (!token) {
-      throw new Error('GitHub authentication required. Please run setup_github_auth first.');
-    }
-    return token;
   }
 }

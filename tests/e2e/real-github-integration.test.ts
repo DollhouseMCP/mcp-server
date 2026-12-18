@@ -47,8 +47,7 @@ describeOrSkip('Real GitHub Portfolio Integration Tests', () => {
     // Initialize portfolio manager with real TokenManager and JUST the repo name (not "owner/repo")
     const repoName = testEnv.testRepo.split('/')[1];
     portfolioManager = createRealPortfolioRepoManager(undefined, repoName);
-    portfolioManager.setToken(testEnv.githubToken);
-    
+
     console.log(`\n📋 Test Configuration:`);
     console.log(`   Repository: ${testEnv.testRepo}`);
     console.log(`   User: ${testEnv.githubUser}`);
@@ -91,7 +90,7 @@ describeOrSkip('Real GitHub Portfolio Integration Tests', () => {
       // Step 2: Upload to GitHub via PortfolioRepoManager
       console.log('  2️⃣ Uploading to GitHub...');
       const uploadResult = await retryIfRetryable(
-        async () => await portfolioManager.saveElement(ziggyPersona, true),
+        async () => await portfolioManager.saveElement(ziggyPersona, true, testEnv.githubToken),
         {
           maxAttempts: 5,  // Increased from 3 to handle aggressive CI concurrency
           onRetry: (attempt, error) => console.log(`     ↻ Retry ${attempt} due to: ${error.message}`)
@@ -167,7 +166,7 @@ describeOrSkip('Real GitHub Portfolio Integration Tests', () => {
 
       console.log('  1️⃣ Uploading test persona...');
       const result = await retryIfRetryable(
-        async () => await portfolioManager.saveElement(testPersona, true),
+        async () => await portfolioManager.saveElement(testPersona, true, testEnv.githubToken),
         {
           maxAttempts: 5,  // Increased from 3 to handle aggressive CI concurrency
           onRetry: (attempt, error) => console.log(`     ↻ Retry ${attempt} due to: ${error.message}`)
@@ -225,11 +224,10 @@ describeOrSkip('Real GitHub Portfolio Integration Tests', () => {
       console.log('\n▶️ Test: Invalid token error (SYNC_001)');
 
       const badManager = createRealPortfolioRepoManager();
-      badManager.setToken('ghp_invalid_token_xxx');
-      
+
       const testPersona = createTestPersona();
       
-      await expect(badManager.saveElement(testPersona, true))
+      await expect(badManager.saveElement(testPersona, true, 'ghp_invalid_token_xxx'))
         .rejects
         .toThrow(/PORTFOLIO_SYNC_001|401|authentication|unauthorized/i);
       
@@ -261,7 +259,7 @@ describeOrSkip('Real GitHub Portfolio Integration Tests', () => {
         name: `${testEnv.personaPrefix}rate-limit-test-${Date.now()}`
       });
       const result = await retryIfRetryable(
-        async () => await portfolioManager.saveElement(testPersona, true),
+        async () => await portfolioManager.saveElement(testPersona, true, testEnv.githubToken),
         {
           maxAttempts: 5,  // Increased from 3 to handle aggressive CI concurrency
           onRetry: (attempt, error) => console.log(`     ↻ Retry ${attempt} due to: ${error.message}`)
@@ -301,7 +299,7 @@ describeOrSkip('Real GitHub Portfolio Integration Tests', () => {
       console.log('  2️⃣ Uploading ONLY the public persona...');
 
       const result = await retryIfRetryable(
-        async () => await portfolioManager.saveElement(publicPersona, true),
+        async () => await portfolioManager.saveElement(publicPersona, true, testEnv.githubToken),
         {
           maxAttempts: 5,  // Increased from 3 to handle aggressive CI concurrency
           onRetry: (attempt, error) => console.log(`     ↻ Retry ${attempt} due to: ${error.message}`)
@@ -355,7 +353,7 @@ describeOrSkip('Real GitHub Portfolio Integration Tests', () => {
       
       console.log('  1️⃣ Uploading test persona...');
       const result = await retryIfRetryable(
-        async () => await portfolioManager.saveElement(testPersona, true),
+        async () => await portfolioManager.saveElement(testPersona, true, testEnv.githubToken),
         {
           maxAttempts: 5,  // Increased from 3 to handle aggressive CI concurrency
           onRetry: (attempt, error) => console.log(`     ↻ Retry ${attempt} due to: ${error.message}`)
@@ -415,7 +413,7 @@ describeOrSkip('Real GitHub Portfolio Integration Tests', () => {
       console.log('\n  3️⃣ System uploading to GitHub...');
       const startTime = Date.now();
       const uploadUrl = await retryIfRetryable(
-        async () => await portfolioManager.saveElement(ziggyPersona, true),
+        async () => await portfolioManager.saveElement(ziggyPersona, true, testEnv.githubToken),
         {
           maxAttempts: 5,  // Increased from 3 to handle aggressive CI concurrency
           onRetry: (attempt, error) => console.log(`     ↻ Retry ${attempt} due to: ${error.message}`)

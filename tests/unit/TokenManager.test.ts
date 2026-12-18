@@ -4,7 +4,7 @@ import { TEST_CREDENTIALS } from '../fixtures/testCredentials.js';
 import { createMockFileOperationsService } from '../helpers/di-mocks.js';
 
 describe('TokenManager - GitHub Token Security', () => {
-  const originalEnv = process.env;
+  const originalEnv = { ...process.env };
   let tokenManager: TokenManager;
   let mockFileOps: ReturnType<typeof createMockFileOperationsService>;
 
@@ -21,7 +21,7 @@ describe('TokenManager - GitHub Token Security', () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    process.env = { ...originalEnv };
   });
 
   describe('validateTokenFormat', () => {
@@ -84,22 +84,22 @@ describe('TokenManager - GitHub Token Security', () => {
 
   describe('getGitHubToken', () => {
     test('should return null when no token is set', () => {
-      expect(tokenManager.getGitHubToken()).toBe(null);
+      expect(tokenManager['getGitHubToken']()).toBeNull();
     });
 
     test('should return valid token when format is correct', () => {
       process.env.GITHUB_TOKEN = TEST_CREDENTIALS.MOCK_GITHUB_PAT;
-      expect(tokenManager.getGitHubToken()).toBe(TEST_CREDENTIALS.MOCK_GITHUB_PAT);
+      expect(tokenManager['getGitHubToken']()).toBe(TEST_CREDENTIALS.MOCK_GITHUB_PAT);
     });
 
     test('should return null for invalid token format', () => {
       process.env.GITHUB_TOKEN = 'invalid_token';
-      expect(tokenManager.getGitHubToken()).toBe(null);
+      expect(tokenManager['getGitHubToken']()).toBeNull();
     });
 
     test('should handle empty token', () => {
       process.env.GITHUB_TOKEN = '';
-      expect(tokenManager.getGitHubToken()).toBe(null);
+      expect(tokenManager['getGitHubToken']()).toBeNull();
     });
   });
 
@@ -199,11 +199,12 @@ describe('TokenManager - GitHub Token Security', () => {
     });
   });
 
-  describe('ensureTokenPermissions', () => {
-    test('should return error when no token available', async () => {
-      const result = await tokenManager.ensureTokenPermissions('read');
-      expect(result.isValid).toBe(false);
-      expect(result.error).toBe('No GitHub token available');
+  describe('scope validation', () => {
+    test('returns null with no credential', async () => {
+      delete process.env.GITHUB_TOKEN;
+      delete process.env.TEST_GITHUB_TOKEN;
+      delete process.env.GITHUB_TEST_TOKEN;
+      expect(await tokenManager.getUserGitHubToken()).toBeNull();
     });
 
     test('should validate token with GitHub API when token is available', async () => {
@@ -229,7 +230,7 @@ describe('TokenManager - GitHub Token Security', () => {
 
       global.fetch = mockFetch as any;
 
-      const result = await tokenManager.ensureTokenPermissions('read');
+      const result = await tokenManager.validateTokenScopes(process.env.GITHUB_TOKEN!, tokenManager.getRequiredScopes('read'));
       expect(result.isValid).toBe(true);
       expect(result.scopes).toContain('public_repo');
       expect(mockFetch).toHaveBeenCalledWith('https://api.github.com/user', expect.any(Object));
@@ -250,7 +251,7 @@ describe('TokenManager - GitHub Token Security', () => {
 
       global.fetch = mockFetch as any;
 
-      const result = await tokenManager.ensureTokenPermissions('read');
+      const result = await tokenManager.validateTokenScopes(process.env.GITHUB_TOKEN!, tokenManager.getRequiredScopes('read'));
       expect(result.isValid).toBe(false);
       expect(result.error).toContain('GitHub API error: 401 Unauthorized');
     });
@@ -277,7 +278,7 @@ describe('TokenManager - GitHub Token Security', () => {
 
       global.fetch = mockFetch as any;
 
-      const result = await tokenManager.ensureTokenPermissions('gist');
+      const result = await tokenManager.validateTokenScopes(process.env.GITHUB_TOKEN!, tokenManager.getRequiredScopes('gist'));
       expect(result.isValid).toBe(false);
       expect(result.error).toContain('Missing required scopes: gist');
       expect(result.scopes).toEqual(['user:email']);
@@ -290,7 +291,7 @@ describe('TokenManager - GitHub Token Security', () => {
       const mockFetch = jest.fn(() => Promise.reject(new Error('Network error')));
       global.fetch = mockFetch as any;
 
-      const result = await tokenManager.ensureTokenPermissions('read');
+      const result = await tokenManager.validateTokenScopes(process.env.GITHUB_TOKEN!, tokenManager.getRequiredScopes('read'));
       expect(result.isValid).toBe(false);
       expect(result.error).toContain('Validation error: Network error');
     });

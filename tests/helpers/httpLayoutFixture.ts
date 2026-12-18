@@ -30,7 +30,7 @@ export class LayoutContainer implements DiContainerFacade {
 export async function httpLayoutFixture() {
   const home = await mkdtemp(path.join(os.tmpdir(), 'http-layout-'));
   const savedEnv = { ...env }, savedArgs = process.argv;
-  const keys = ['DOLLHOUSE_HOME_DIR', 'DOLLHOUSE_PORTFOLIO_DIR', 'DOLLHOUSE_STATE_DIR', 'DOLLHOUSE_CONFIG_DIR'] as const;
+  const keys = ['GITHUB_TOKEN', 'TEST_GITHUB_TOKEN', 'GITHUB_TEST_TOKEN', 'DOLLHOUSE_HOME_DIR', 'DOLLHOUSE_PORTFOLIO_DIR', 'DOLLHOUSE_STATE_DIR', 'DOLLHOUSE_CONFIG_DIR'] as const;
   const saved = keys.map(key => process.env[key]);
   for (const key of keys) delete process.env[key];
   process.env.DOLLHOUSE_HOME_DIR = home;
@@ -50,7 +50,7 @@ export async function httpLayoutFixture() {
     return { instance, paths, portfolio };
   }
   function run<T>(userId: string, work: () => Promise<T>, transport: 'stdio' | 'http' = 'http'): Promise<T> {
-    return tracker.runAsync(tracker.createSessionContext('test', { userId, sessionId: 'layout-session', transport, createdAt: 1 }), work);
+    return tracker.runAsync(tracker.createSessionContext('test', { userId, tenantId: null, sessionId: 'layout-session', transport, createdAt: 1 }), work);
   }
   return { home, legacy: path.join(home, '.dollhouse'), tracker, fileOperations, container, start, run, async dispose() {
     _resetTransportAdmissions(); Object.assign(env, savedEnv); process.argv = savedArgs;

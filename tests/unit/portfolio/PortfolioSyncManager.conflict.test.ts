@@ -48,7 +48,7 @@ describe('PortfolioSyncManager conflict handling', () => {
     };
 
     const repoManager = {
-      setToken: jest.fn(),
+
       saveElement: jest.fn()
     };
 
@@ -115,7 +115,7 @@ describe('PortfolioSyncManager conflict handling', () => {
     await fs.writeFile(localPath, localContent, 'utf-8');
 
     mockTokenManager = createMockTokenManager();
-    mockTokenManager.getGitHubTokenAsync.mockResolvedValue('token-123');
+    mockTokenManager.getUserGitHubToken.mockResolvedValue('token-123');
     jest.spyOn(ContentValidator, 'validateAndSanitize').mockReturnValue({
       isValid: true,
       sanitizedContent: remoteContent
