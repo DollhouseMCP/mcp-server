@@ -237,9 +237,7 @@ export class PolicyDefinitionReader {
     private readonly getManagerForType: ActivePolicyCollectorDeps['getManagerForType'],
     private readonly indexOptions: PolicyIndexOptions,
     private readonly preflight?: { refreshedEnsembles?: BaseElementManager<Ensemble> },
-  ) {
-    if (preflight?.refreshedEnsembles) this.indexedManagers.set(ElementType.ENSEMBLE, Promise.resolve(preflight.refreshedEnsembles));
-  }
+  ) {}
 
   async readEnsemble(ensemble: Ensemble, reference: string, seen: ReadonlySet<string> = new Set()): Promise<PolicyReport<ActiveElement>> {
     const owner: ActiveElement = {
@@ -276,6 +274,9 @@ export class PolicyDefinitionReader {
 
   indexedManager(type: string): Promise<BaseElementManager<any>> {
     const normalizedType = normalizeElementTypeLenient(type);
+    if (normalizedType === ElementType.ENSEMBLE && this.preflight?.refreshedEnsembles) {
+      return Promise.resolve(this.preflight.refreshedEnsembles);
+    }
     const existing = this.indexedManagers.get(normalizedType);
     if (existing) return existing;
 
