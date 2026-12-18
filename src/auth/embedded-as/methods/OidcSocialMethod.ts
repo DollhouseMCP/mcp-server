@@ -189,7 +189,11 @@ export class OidcSocialMethod implements IAuthMethod {
     if (iss !== undefined && typeof iss !== 'string') return null;
     return async () => {
       const profile = await this.client.exchange(code, flow.verifier, flow.nonce, iss);
-      if (profile && input.displayName) profile.displayName = input.displayName;
+      if (!profile) return null;
+      // Only the projected UI label is text. Keep code, issuer, subject and
+      // verified email exact, and preserve the spelling of multilingual names.
+      const name = input.displayName ?? profile.displayName;
+      if (name) profile.displayName = name.normalize('NFC').replaceAll(/[\p{Cc}\p{Cf}]/gu, '').trim() || undefined;
       return profile;
     };
   }
