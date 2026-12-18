@@ -13,6 +13,7 @@ import { SecurityMonitor } from '../security/securityMonitor.js';
 import { logger } from '../utils/logger.js';
 import { BestEffortDelivery } from '../logging/BestEffortDelivery.js';
 import { LRUCache } from '../cache/LRUCache.js';
+import { env } from '../config/env.js';
 import { getValidatedToolCacheTTL } from '../config/performance-constants.js';
 import { generatePrescriptiveDigest } from './PrescriptiveDigest.js';
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
@@ -150,7 +151,8 @@ export class ServerSetup {
       // Advisory: the digest may share an overlapping report; enforcement reads its own, fresh.
       const report = await this.elementCrudHandler.getActiveElementsForPolicyReport({ allowCoalescing: true });
       if (report.items.length === 0 && report.complete) return;
-      const digest = generatePrescriptiveDigest(report.items, toolName.startsWith('mcp_aql') ? 'mcpaql' : 'discrete');
+      // Promoted integration and remote tools can appear in either interface.
+      const digest = generatePrescriptiveDigest(report.items, env.MCP_INTERFACE_MODE);
       const failures = report.failures.map(failure => `${failure.type}: ${failure.reference ?? 'collection'}: ${failure.reason}`);
       if (response?.content?.[0]?.type === 'text') {
         response.content[0].text += '\n\n' + digest;
