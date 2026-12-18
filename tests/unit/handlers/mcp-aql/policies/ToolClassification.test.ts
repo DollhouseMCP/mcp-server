@@ -184,6 +184,15 @@ describe('ToolClassification', () => {
         expect(classifyTool('mcp__DollhouseMCP__mcp_aql_read', { operation: 'get_execution_state' }).behavior).toBe('allow');
       });
 
+      it('reserves the Gatekeeper exemption for active summaries', () => {
+        const tool = 'mcp__DollhouseMCP__mcp_aql_read';
+        const operation = 'get_active_elements';
+        expect(classifyTool(tool, { operation }).gatekeeperEssential).toBe(true);
+        const recovery = classifyTool(tool, { operation, params: { include_instructions: true } });
+        expect(recovery.gatekeeperEssential).toBeUndefined();
+        expect(recovery.riskLevel).toBe('safe');
+      });
+
       it('should evaluate non-essential MCP operations', () => {
         expect(classifyTool('mcp__DollhouseMCP__mcp_aql_execute', { operation: 'execute_agent' }).behavior).toBe('evaluate');
         expect(classifyTool('mcp__DollhouseMCP__mcp_aql_create', { operation: 'create_element' }).behavior).toBe('evaluate');

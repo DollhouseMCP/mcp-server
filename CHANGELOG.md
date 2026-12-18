@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Instruction recovery
+
+- Recover active instructions after context compaction with `get_active_elements` and `include_instructions: true`. Use `expand_members: true` on ensemble lookup or activation to read member instructions in one bounded response. (#3495)
+
 ## [2.1.2] - 2026-12-17
 
 ### Ensemble conditions

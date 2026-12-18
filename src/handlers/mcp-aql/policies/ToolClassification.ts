@@ -65,7 +65,6 @@ const GATEKEEPER_ESSENTIAL_OPERATIONS = new Set([
   'request_blocked_agent_reset',
   'permission_prompt',
   'introspect',
-  'get_active_elements',
   'get_execution_state',
   'get_gathered_data',
   'approve_cli_permission',       // Issue #625 Phase 3
@@ -328,10 +327,18 @@ export function classifyTool(
   return { riskLevel: 'moderate', behavior: 'evaluate', reason: `Unknown tool '${toolName}', requires policy evaluation` };
 }
 
+// Only the summary is essential. Instruction reads stay subject to CLI restrictions.
+// Do not export get_active_elements as an unconditionally exempt operation.
+function isEssentialOperation(operation: string, input: Record<string, unknown>): boolean {
+  if (operation !== 'get_active_elements') return GATEKEEPER_ESSENTIAL_OPERATIONS.has(operation);
+  const params = input.params as Record<string, unknown> | undefined;
+  return params?.include_instructions !== true;
+}
+
 /** Classify an `mcp__*` tool call by its operation. */
 function classifyMcpToolCall(normalizedName: string, toolInput: Record<string, unknown>): ToolClassificationResult {
   const operation = typeof toolInput.operation === 'string' ? toolInput.operation : '';
-  if (/^mcp_aql(?:_(?:read|create|update|delete|execute))?$/u.test(normalizedName) && GATEKEEPER_ESSENTIAL_OPERATIONS.has(operation)) {
+  if (/^mcp_aql(?:_(?:read|create|update|delete|execute))?$/u.test(normalizedName) && isEssentialOperation(operation, toolInput)) {
     return {
       gatekeeperEssential: true,
       riskLevel: 'safe',

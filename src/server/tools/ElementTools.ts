@@ -5,6 +5,7 @@
 
 import { ToolDefinition } from '../../handlers/types/ToolTypes.js';
 import { ElementType } from '../../portfolio/types.js';
+import type { MCPAQLHandler } from '../../handlers/mcp-aql/MCPAQLHandler.js';
 import type { ElementCRUDHandler } from '../../handlers/ElementCRUDHandler.js';
 
 // Type-safe interfaces for all element tool arguments
@@ -27,6 +28,7 @@ interface ListElementsArgs {
 }
 
 interface ActivateElementArgs {
+  expand_members?: boolean;
   name: string;
   type: string;
 }
@@ -37,12 +39,14 @@ interface DeactivateElementArgs {
 }
 
 interface GetElementDetailsArgs {
+  expand_members?: boolean;
   name: string;
   type: string;
 }
 
 interface GetActiveElementsArgs {
-  type: string;
+  type?: string;
+  include_instructions?: boolean;
 }
 
 interface CreateElementArgs {
@@ -114,7 +118,18 @@ interface ContinueAgentExecutionArgs {
   previousStepResult?: string;
 }
 
-export function getElementTools(server: ElementCRUDHandler): Array<{ tool: ToolDefinition; handler: any }> {
+export function getElementTools(
+  server: ElementCRUDHandler, reader?: Pick<MCPAQLHandler, 'handleRead'>,
+): Array<{ tool: ToolDefinition; handler: any }> {
+  // Opt-in reads can cross element types. Use the same scoped dispatch as MCP-AQL.
+  async function recover(operation: string, params: Record<string, unknown>) {
+    if (!reader) throw new Error('Instruction recovery requires a scoped read handler');
+    const result = await reader.handleRead({ operation, params });
+    if ('results' in result) throw new Error('Unexpected batch response');
+    if (!result.success) return { isError: true, content: [{ type: 'text', text: result.error }] };
+    return result.data;
+  }
+
   return [
     {
       tool: {
@@ -221,6 +236,7 @@ export function getElementTools(server: ElementCRUDHandler): Array<{ tool: ToolD
         inputSchema: {
           type: "object",
           properties: {
+            expand_members: { type: "boolean", description: "Include bounded ensemble member instructions" },
             name: {
               type: "string",
               description: "The element name to activate",
@@ -234,25 +250,30 @@ export function getElementTools(server: ElementCRUDHandler): Array<{ tool: ToolD
           required: ["name", "type"],
         },
       },
-      handler: (args: ActivateElementArgs) => server.activateElement(args.name, args.type)
+      handler: (args: ActivateElementArgs) => args.expand_members === true
+        ? recover('activate_element', { element_name: args.name, element_type: args.type, expand_members: true })
+        : server.activateElement(args.name, args.type)
     },
     {
       tool: {
         name: "get_active_elements",
-        description: "Get information about currently active elements of a specific type",
+        description: "Get information about currently active elements, optionally filtered by type",
         inputSchema: {
           type: "object",
           properties: {
+            include_instructions: { type: "boolean", description: "Recover bounded active instructions, including ensemble members" },
             type: {
               type: "string",
               description: "The element type to check",
               enum: Object.values(ElementType),
             },
           },
-          required: ["type"],
+          required: [],
         },
       },
-      handler: (args: GetActiveElementsArgs) => server.getActiveElements(args.type)
+      handler: (args: GetActiveElementsArgs) => args.include_instructions === true
+        ? recover('get_active_elements', { element_type: args.type, include_instructions: true })
+        : server.getActiveElements(args.type)
     },
     {
       tool: {
@@ -283,6 +304,7 @@ export function getElementTools(server: ElementCRUDHandler): Array<{ tool: ToolD
         inputSchema: {
           type: "object",
           properties: {
+            expand_members: { type: "boolean", description: "Include bounded ensemble member instructions" },
             name: {
               type: "string",
               description: "The element name to get details for",
@@ -296,7 +318,9 @@ export function getElementTools(server: ElementCRUDHandler): Array<{ tool: ToolD
           required: ["name", "type"],
         },
       },
-      handler: (args: GetElementDetailsArgs) => server.getElementDetails(args.name, args.type)
+      handler: (args: GetElementDetailsArgs) => args.expand_members === true
+        ? recover('get_element_details', { element_name: args.name, element_type: args.type, expand_members: true })
+        : server.getElementDetails(args.name, args.type)
     },
     {
       tool: {

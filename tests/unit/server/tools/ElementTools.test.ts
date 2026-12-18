@@ -217,9 +217,15 @@ describe('ElementTools', () => {
       expect(mockHandler.getActiveElements).toHaveBeenCalledWith(undefined as any);
     });
 
-    it('should require type parameter', () => {
-      const activeTool = tools.find(t => t.tool.name === 'get_active_elements');
-      expect(activeTool!.tool.inputSchema.required).toEqual(['type']);
+    it('allows one instruction recovery call for all types', async () => {
+      const data = { content: [{ type: 'text', text: 'Instructions' }] };
+      const handleRead = jest.fn(async () => ({ success: true as const, data,
+        _meta: { requestId: 'request', durationMs: 1, timestamp: 'now' } }));
+      const activeTool = getElementTools(mockHandler, { handleRead }).find(t => t.tool.name === 'get_active_elements')!;
+      expect(activeTool.tool.inputSchema.required).toEqual([]);
+      expect(await activeTool.handler({ include_instructions: true })).toEqual(data);
+      expect(handleRead).toHaveBeenCalledWith({ operation: 'get_active_elements', params: { include_instructions: true } });
+      expect(mockHandler.getActiveElements).not.toHaveBeenCalled();
     });
   });
 

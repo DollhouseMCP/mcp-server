@@ -515,7 +515,7 @@ function getMethod(
  *
  * @see Issue #202 - fields is used for response filtering, not by handlers
  */
-const DISPATCH_ONLY_PARAMS = new Set(['fields']);
+const DISPATCH_ONLY_PARAMS = new Set(['fields', 'expand_members']);
 
 /**
  * Filter out dispatch-only params from a params object.
@@ -1066,7 +1066,7 @@ export class SchemaDispatcher {
     params = applyOperationNormalizer(params, schema, operation, input);
 
     // Determine if we need full input context for source resolution
-    const needsInput = schema.needsFullInput && input;
+    const inputContext = schema.needsFullInput ? input : undefined;
 
     // Handle special operations
     if (schema.method === '__introspect__') {
@@ -1088,7 +1088,6 @@ export class SchemaDispatcher {
     // Map params according to schema (with input context and param style)
     // For operations with normalizers, the normalized params ARE the mapped params
     // (the normalizer already transforms input to handler-ready format)
-    const inputContext = needsInput ? input : undefined;
     let mappedParams: Record<string, unknown> = {};
     if (schema.normalizer) {
       mappedParams = params;
@@ -1124,7 +1123,11 @@ export class SchemaDispatcher {
     const method = getMethod(handler, schema.method, schema.handler, operation);
 
     // Build arguments based on argBuilder type (with input context if needed)
-    const args = buildArgs(params, schema, mappedParams, needsInput ? input : undefined);
+    const args = buildArgs(params, schema, mappedParams, inputContext);
+
+    if (schema.method === 'getElementDetails' && mappedParams.expand_members === true) {
+      args.push({ blockedTypes: registry.blockedInstructionTypes });
+    }
 
     // Call the handler method
     // Note: Field selection is applied at MCPAQLHandler level (Issue #202)

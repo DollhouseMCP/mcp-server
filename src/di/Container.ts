@@ -2284,7 +2284,7 @@ export class DollhouseContainer {
   ): void {
     if (interfaceMode === 'discrete') {
       toolRegistry.registerPersonaTools(bundle.personaHandler);
-      toolRegistry.registerElementTools(bundle.elementCrudHandler);
+      toolRegistry.registerElementTools(bundle.elementCrudHandler, bundle.mcpAqlHandler);
       toolRegistry.registerCollectionTools(bundle.collectionHandler);
       toolRegistry.registerPortfolioTools(bundle.portfolioHandler);
       toolRegistry.registerAuthTools(bundle.githubAuthHandler);
@@ -2354,7 +2354,7 @@ export class DollhouseContainer {
       // Current is mcpaql, calculate what discrete would be
       const tempRegistry = new ToolRegistry();
       tempRegistry.registerPersonaTools(discreteHandlers.personaHandler);
-      tempRegistry.registerElementTools(discreteHandlers.elementCrudHandler);
+      tempRegistry.registerElementTools(discreteHandlers.elementCrudHandler, mcpAqlHandler);
       tempRegistry.registerCollectionTools(discreteHandlers.collectionHandler);
       tempRegistry.registerPortfolioTools(discreteHandlers.portfolioHandler);
       tempRegistry.registerAuthTools(discreteHandlers.githubAuthHandler);

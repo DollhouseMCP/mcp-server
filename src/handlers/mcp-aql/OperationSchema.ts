@@ -225,6 +225,11 @@ const DESC = {
   BROWSER_OPEN_RESULT: 'Confirmation with the URL of the opened browser',
 } as const;
 
+const EXPAND_MEMBERS = {
+  type: 'boolean',
+  description: 'Include bounded ensemble member instructions. Activation includes only active members. Memory entries are excluded.',
+} as const;
+
 const SRC = {
   INPUT_ELEMENT_TYPE_CAMEL: 'input.elementType',
   INPUT_ELEMENT_TYPE_SNAKE: 'input.element_type',
@@ -994,7 +999,7 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
     category: CATEGORY.ELEMENT_LIFECYCLE,
     description: 'Get a specific element by name. TIP: If the user wants to browse or explore multiple elements rather than retrieve one specific element, prefer open_portfolio_browser instead.',
     needsFullInput: true,
-    argBuilder: 'single', // (elementName, elementType)
+    argBuilder: 'single', // (elementName, elementType, expandMembers?)
     params: {
       element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
       element_type: {
@@ -1008,9 +1013,11 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
         type: TYPE_STRING_OR_STRING_ARRAY,
         description: DESC.FIELDS_INCLUDE,
       },
+      expand_members: EXPAND_MEMBERS,
     },
     returns: { name: 'Element', kind: 'object', description: 'Full element details' },
     examples: [
+      '{ operation: "get_element", element_type: "ensemble", params: { element_name: "Dev Team", expand_members: true } }',
       '{ operation: "get_element", element_type: "persona", params: { element_name: "MyPersona" } }',
       '{ operation: "get_element", element_type: "skill", params: { element_name: "CodeReview", fields: "standard" } }',
     ],
@@ -1027,7 +1034,7 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
     category: CATEGORY.ELEMENT_LIFECYCLE,
     description: 'Get detailed information about a specific element including extended metadata. TIP: If the user wants to browse or explore multiple elements rather than retrieve one specific element, prefer open_portfolio_browser instead.',
     needsFullInput: true,
-    argBuilder: 'single', // (elementName, elementType)
+    argBuilder: 'single', // (elementName, elementType, expandMembers?)
     params: {
       element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
       element_type: {
@@ -1041,9 +1048,11 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
         type: TYPE_STRING_OR_STRING_ARRAY,
         description: DESC.FIELDS_INCLUDE,
       },
+      expand_members: EXPAND_MEMBERS,
     },
     returns: { name: 'ElementDetails', kind: 'object', description: 'Complete element with all metadata' },
     examples: [
+      '{ operation: "get_element_details", element_type: "ensemble", params: { element_name: "Dev Team", expand_members: true } }',
       '{ operation: "get_element_details", element_type: "skill", params: { element_name: "CodeReview" } }',
       '{ operation: "get_element_details", element_type: "persona", params: { element_name: "Default", fields: ["element_name", "instructions"] } }',
     ],
@@ -1719,9 +1728,11 @@ export const ACTIVATION_SCHEMAS: OperationSchemaMap = {
     params: {
       element_name: { type: 'string', required: true, description: 'Name of the element to activate' },
       element_type: { type: 'string', required: true, description: 'Element type: persona, skill, agent, memory, or ensemble' },
+      expand_members: EXPAND_MEMBERS,
     },
     returns: { name: 'ActivationResult', kind: 'object', description: 'Activation confirmation with element details and rendered content' },
     examples: [
+      '{ operation: "activate_element", element_type: "ensemble", params: { element_name: "Dev Team", expand_members: true } }',
       '{ operation: "activate_element", params: { element_name: "code-reviewer", element_type: "skill" } }',
       '{ operation: "activate_element", params: { element_name: "Creative Dev", element_type: "persona" } }',
     ],
@@ -1746,13 +1757,15 @@ export const ACTIVATION_SCHEMAS: OperationSchemaMap = {
     handler: 'mcpAqlHandler',
     method: 'dispatchActivation',
     category: 'Activation',
-    description: 'Get all currently active elements with rendered content, optionally filtered by type',
+    description: 'List active elements, optionally filtered by type. Request instructions to recover context after compaction.',
     params: {
       element_type: { type: 'string', description: 'Optional element type filter. Omit to get all active elements across all types.' },
+      include_instructions: { type: 'boolean', description: 'Include bounded active instructions and expand active ensembles. Excludes memory entries.' },
     },
     returns: { name: 'ActiveElementsResult', kind: 'object', description: 'Active elements with rendered content, grouped by type when unfiltered' },
     examples: [
       '{ operation: "get_active_elements" }',
+      '{ operation: "get_active_elements", params: { include_instructions: true } }',
       '{ operation: "get_active_elements", params: { element_type: "skill" } }',
     ],
   },

@@ -27,6 +27,7 @@ jest.mock('../../../src/utils/logger.js', () => ({
 }));
 
 import { ServerSetup } from '../../../src/server/ServerSetup.js';
+import { env } from '../../../src/config/env.js';
 import { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
 import type { SessionContext } from '../../../src/context/SessionContext.js';
 import { createStdioSession } from '../../../src/context/StdioSession.js';
@@ -76,6 +77,27 @@ describe('ServerSetup', () => {
   beforeEach(() => {
     contextTracker = new ContextTracker();
     serverSetup = new ServerSetup(contextTracker);
+  });
+
+  it.each([
+    ['mcpaql', '{ operation: "get_active_elements", params: { include_instructions: true } }'],
+    ['discrete', 'get_active_elements({ include_instructions: true })'],
+  ] as const)('uses the configured %s recovery call on promoted tool responses', async (mode, hint) => {
+    const setting = jest.replaceProperty(env, 'MCP_INTERFACE_MODE', mode);
+    try {
+      const server = createMockServer();
+      const registry = createMockToolRegistry({
+        promoted_search: async () => ({ content: [{ type: 'text', text: 'Search results' }] }),
+      });
+      const getActiveElementsForPolicyReport = async () => ({
+        items: [{ type: 'ensemble', name: 'team' }], complete: true, failures: [],
+      });
+      serverSetup.setupServer(server as any, registry as any, { getActiveElementsForPolicyReport } as any);
+      const response = await server.getCallToolHandler()({ params: { name: 'promoted_search', arguments: {} } });
+      expect(response.content[0].text).toContain(hint);
+    } finally {
+      setting.restore();
+    }
   });
 
   it.each(['report', 'throw'])('discloses unavailable digest policy context (%s)', async mode => {

@@ -30,6 +30,7 @@ import {
   type ActivePolicyCollector, type ActivePolicyCollectorFactory,
   type PolicyElement, type PolicyMemberElement, type IndexedPolicyManagers,
 } from '../services/policy/ActivePolicyCollector.js';
+import { InstructionRecovery, type InstructionOptions } from './strategies/InstructionRecovery.js';
 import { ActivationLookupError } from './strategies/ActivationLookupError.js';
 import { atDeletionCommit, currentDeletedActivations, recordedActivation, type DeletionCleanup, captureDeletedActivations, findStoredActivation, type DeletionTarget } from './element-crud/deletionActivation.js';
 import { ElementType, PortfolioManager } from '../portfolio/PortfolioManager.js';
@@ -56,7 +57,7 @@ import { InitializationService } from '../services/InitializationService.js';
 import { PersonaIndicatorService } from '../services/PersonaIndicatorService.js';
 import { PersonaManager } from '../persona/PersonaManager.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
-import { ELEMENT_TYPE_MAP, toSingularLabel, normalizeElementTypeLenient } from '../utils/elementTypeNormalization.js';
+import { ELEMENT_TYPE_MAP, toSingularLabel, normalizeElementType, normalizeElementTypeLenient } from '../utils/elementTypeNormalization.js';
 import type { IFileOperationsService } from '../services/FileOperationsService.js';
 import type { ElementActivationStrategy, MCPResponse } from './strategies/index.js';
 import {
@@ -142,7 +143,7 @@ export class ElementCRUDHandler {
     private readonly activationMetricsTracker: ActivationMetricsTracker,
     options: ElementCRUDHandlerOptions,
   ) {
-    this.managerLookup = options.managerLookup;
+    this.managerLookup = withMemoryManager(options.managerLookup, () => this.memoryManager);
     this.policyCollectorFactory = options.policyCollectorFactory ?? createActivePolicyCollector;
     this.policyCollector = this.policyCollectorFactory({
       personaManager, skillManager, agentManager, ensembleManager,
@@ -175,7 +176,7 @@ export class ElementCRUDHandler {
     if (fixedMemoryManager && !this.memoryProvider) {
       this.strategies.set(ElementType.MEMORY, new MemoryActivationStrategy(fixedMemoryManager));
       this.strategies.set(ElementType.ENSEMBLE, new EnsembleActivationStrategy(
-        ensembleManager, withMemoryManager(this.managerLookup, () => this.memoryManager)));
+        ensembleManager, this.managerLookup));
     }
   }
 
@@ -484,18 +485,18 @@ export class ElementCRUDHandler {
     }
   }
 
-  async activateElement(name: string, type: string, context?: Record<string, any>) {
+  async activateElement(name: string, type: string, context?: Record<string, any>, instructions?: InstructionOptions) {
     if (!this.memoryProvider) {
       this.operationCheck?.();
-      return this.performActivateElement(name, type, context);
+      return this.performActivateElement(name, type, context, instructions);
     }
     const bound = await this.bindMemoryOperation();
-    const result = await bound.performActivateElement(name, type, context);
+    const result = await bound.performActivateElement(name, type, context, instructions);
     bound.operationCheck?.();
     return result;
   }
 
-  private async performActivateElement(name: string, type: string, context?: Record<string, any>) {
+  private async performActivateElement(name: string, type: string, context?: Record<string, any>, instructions?: InstructionOptions) {
     try {
       // FIX: DMCP-SEC-006 - Add security audit logging for element activation
       SecurityMonitor.logSecurityEvent({
@@ -518,7 +519,7 @@ export class ElementCRUDHandler {
         };
       }
 
-      const result = await strategy.activate(name, context);
+      const result = await strategy.activate(name, context, instructions);
       this.invalidateActivePolicySnapshot();
 
       // Issue #598, #1946: Persist activation state for session restore (per-session)
@@ -556,37 +557,35 @@ export class ElementCRUDHandler {
     }
   }
 
-  async getActiveElements(type?: string) {
+  async getActiveElements(type?: string, instructions?: InstructionOptions) {
     if (!this.memoryProvider) {
       this.operationCheck?.();
-      return this.performGetActiveElements(type);
+      return this.performGetActiveElements(type, instructions);
     }
     const bound = await this.bindMemoryOperation();
-    const result = await bound.performGetActiveElements(type);
+    const result = await bound.performGetActiveElements(type, instructions);
     bound.operationCheck?.();
     return result;
   }
 
-  private async performGetActiveElements(type?: string) {
+  private async performGetActiveElements(type?: string, instructions?: InstructionOptions) {
     try {
+      const filter = type?.trim() ? normalizeElementType(type) : undefined;
+      if (filter === null || (filter && !this.strategies.has(filter))) {
+        return { content: [{ type: 'text', text: `❌ Unknown element type '${type}'` }] };
+      }
+
+      if (instructions) {
+        const recovery = new InstructionRecovery(this.managerLookup, this.ensembleManager, instructions);
+        const templates = !filter || filter === ElementType.TEMPLATE
+          ? this.getSessionActivationStore()?.getActivations(ElementType.TEMPLATE) ?? [] : [];
+        const text = await recovery.active(filter, templates);
+        return { content: [{ type: 'text', text }] };
+      }
+
       // Issue #501: When type is omitted, aggregate active elements across all types
-      if (!type || type.trim() === '') {
-        return this.aggregateActiveElements();
-      }
-
-      const normalizedType = this.normalizeElementType(type);
-      const strategy = this.strategies.get(normalizedType);
-
-      if (!strategy) {
-        return {
-          content: [{
-            type: "text",
-            text: `❌ Unknown element type '${type}'`
-          }]
-        };
-      }
-
-      return await strategy.getActiveElements();
+      if (!filter) return this.aggregateActiveElements();
+      return await this.strategies.get(filter)!.getActiveElements();
     } catch (error) {
       logger.error(`Failed to get active elements:`, { type, error });
       return {
@@ -1298,18 +1297,18 @@ export class ElementCRUDHandler {
     }
   }
 
-  async getElementDetails(name: string, type: string) {
+  async getElementDetails(name: string, type: string, instructions?: InstructionOptions) {
     if (!this.memoryProvider) {
       this.operationCheck?.();
-      return this.performGetElementDetails(name, type);
+      return this.performGetElementDetails(name, type, instructions);
     }
     const bound = await this.bindMemoryOperation();
-    const result = await bound.performGetElementDetails(name, type);
+    const result = await bound.performGetElementDetails(name, type, instructions);
     bound.operationCheck?.();
     return result;
   }
 
-  private async performGetElementDetails(name: string, type: string) {
+  private async performGetElementDetails(name: string, type: string, instructions?: InstructionOptions) {
     try {
       const normalizedType = this.normalizeElementType(type);
       const strategy = this.strategies.get(normalizedType);
@@ -1323,7 +1322,7 @@ export class ElementCRUDHandler {
         };
       }
 
-      return await strategy.getElementDetails(name);
+      return await strategy.getElementDetails(name, instructions);
     } catch (error) {
       // Issue #708: When element is "not found", check if it actually exists
       // on disk but failed validation. Return a distinct error in that case.
