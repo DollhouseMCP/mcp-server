@@ -33,7 +33,7 @@
 
  "Create a skill for            📁 Local portfolio            "Activate the Dollhouse
   writing blog posts"                                              Expert ensemble"
-                                 51 local starter elements:
+                                 Local starter elements
  "Edit the code review      ──▶  personas · skills ·       ──▶  Your AI now has
   persona to add security"       templates · agents ·           new behavior,
                                  memories · ensembles           capabilities, and
@@ -88,7 +88,7 @@ Then start a conversation:
 "Activate the Dollhouse debug detective persona"
 ```
 
-A fresh local stdio portfolio includes 51 bundled starter elements across all 6 types. A new hosted beta portfolio starts with 21 starter elements. To use one, describe what you want in natural language.
+New hosted beta portfolios include 21 starter elements across all six types. A fresh local stdio install includes 51 bundled elements. To use one, describe what you want in natural language.
 
 To build your first element, try “Activate the welcome-to-the-dollhouse Dollhouse ensemble and help me create a weekly review template.”
 
