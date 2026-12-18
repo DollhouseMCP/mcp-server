@@ -223,6 +223,7 @@ export class DollhouseContainer {
   private hookPolicyReady = false;
   private readonly hookReadyCallbacks: Array<() => void> = [];
   private readonly hookConnectionCleanups: Array<() => Promise<void>> = [];
+  private stdioConsole?: UnifiedConsoleResult;
   private readonly services = new Map<string, ServiceRecord>();
   private readonly memoryUpgradeLifecycle = new MemoryUpgradeLifecycle();
   private personasDir: string | null = null;
@@ -974,12 +975,16 @@ export class DollhouseContainer {
         metricsSink,
         mcpAqlHandler,
         registerLogSink: (sink) => logManager.registerSink(sink),
-        onPromoted: result => this.deferredPermissionServer(result),
+        onPromoted: result => {
+          this.stdioConsole = result;
+          return this.deferredPermissionServer(result);
+        },
         wireSSEBroadcasts: (webResult, mSink) => this.wireSSEBroadcasts(webResult, mSink),
         port: configPort,
         unifiedAuthMiddleware,
       });
 
+      this.stdioConsole = result;
       logger.info(`[Container] Web console started as ${result.role}`);
       return result;
     } catch (error) {
@@ -1001,11 +1006,16 @@ export class DollhouseContainer {
     const { publishBoundConsole } = await import('../web/console/UnifiedConsole.js');
     const leader = await publishBoundConsole(result, sessionId, port, true);
     await this.deferredPermissionServer(leader);
-    return async () => {
+    return () => this.releaseConsole(leader);
+  }
+
+  private async releaseConsole(result: UnifiedConsoleResult | undefined): Promise<void> {
+    if (!result) return;
+    await result.cleanup();
+    if (result.role === 'leader') {
       const { cleanupPortFile } = await import('../auto-dollhouse/portDiscovery.js');
-      await leader.cleanup();
       await cleanupPortFile();
-    };
+    }
   }
 
   private async deferredPermissionServer(consoleResult: UnifiedConsoleResult | null, timer?: StartupTimer): Promise<void> {
@@ -2483,6 +2493,8 @@ export class DollhouseContainer {
     // Memory obligations must settle before closing any transport or storage.
     await this.memoryUpgradeLifecycle.quiesceAndDrain();
     try {
+    await this.releaseConsole(this.stdioConsole).catch(() => logger.warn('[Container] Console cleanup failed'));
+    this.stdioConsole = undefined;
     const hookClosures = await Promise.allSettled(this.hookConnectionCleanups.splice(0).map(close => close()));
     if (hookClosures.some(result => result.status === 'rejected')) {
       logger.warn('[PermissionHooks] Connection cleanup unavailable; its lease remains fail-closed');
