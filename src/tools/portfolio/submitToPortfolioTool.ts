@@ -63,6 +63,11 @@ interface ExtendedMeta extends PortfolioElementMetadata {
   tags?: string[];
 }
 
+interface SubmissionCredential {
+  token: string;
+  scopesVerified: boolean;
+}
+
 interface CollectionIssueParams {
   elementName: string;
   elementType: ElementType;
@@ -608,17 +613,9 @@ export class SubmitToPortfolioTool {
     return null;
   }
 
-  /**
-   * Validates GitHub token and checks for expiration before usage
-   * SECURITY ENHANCEMENT (Task #5): Token expiration validation to prevent stale token usage
-   * @param token The GitHub token to validate
-   * @returns Validation result with status and expiration info
-   */
-  private async validateTokenBeforeUsage(token: string): Promise<{
-    isValid: boolean;
-    isNearExpiry?: boolean;
-    error?: SubmitToPortfolioResult;
-  }> {
+  private async validateTokenBeforeUsage(token: string): Promise<
+    { isValid: true; scopesVerified: boolean } | { isValid: false; error: SubmitToPortfolioResult }
+  > {
     try {
       // Check token format first (basic validation)
       if (!this.tokenManager.validateTokenFormat(token)) {
@@ -639,9 +636,6 @@ export class SubmitToPortfolioTool {
         };
       }
 
-      // Validate token with GitHub API to check expiration and permissions
-      // NOTE: OAuth tokens use 'public_repo' scope, not 'repo'
-      // Using centralized scope management for consistency
       const requiredScopes = this.tokenManager.getRequiredScopes('collection');
       const validationResult = await this.tokenManager.validateTokenScopes(token, requiredScopes);
       this.assertMemoryOperation();
@@ -679,25 +673,6 @@ export class SubmitToPortfolioTool {
         };
       }
 
-      // Check if token is near expiration (rate limit reset time can indicate token freshness)
-      let isNearExpiry = false;
-      if (validationResult.rateLimit?.resetTime) {
-        const now = new Date();
-        const timeUntilReset = validationResult.rateLimit.resetTime.getTime() - now.getTime();
-        const oneHour = 60 * 60 * 1000;
-        
-        // Consider token "near expiry" if rate limit reset is more than 23 hours away
-        // (GitHub rate limits reset every hour, so this suggests token age)
-        if (timeUntilReset > 23 * oneHour) {
-          isNearExpiry = true;
-          logger.warn('GitHub token may be near expiration', {
-            tokenPrefix: this.tokenManager.getTokenPrefix(token),
-            rateLimitResetTime: validationResult.rateLimit.resetTime,
-            recommendation: 'Consider re-authenticating for long operations'
-          });
-        }
-      }
-
       // Log successful validation
       SecurityMonitor.logSecurityEvent({
         type: 'TOKEN_VALIDATION_SUCCESS',
@@ -707,15 +682,11 @@ export class SubmitToPortfolioTool {
         metadata: {
           tokenType: this.tokenManager.getTokenType(token),
           scopes: validationResult.scopes,
-          rateLimitRemaining: validationResult.rateLimit?.remaining,
-          isNearExpiry
+          rateLimitRemaining: validationResult.rateLimit?.remaining
         }
       });
 
-      return {
-        isValid: true,
-        isNearExpiry
-      };
+      return { isValid: true, scopesVerified: true };
 
     } catch (error: any) {
       this.assertMemoryOperation();
@@ -729,7 +700,8 @@ export class SubmitToPortfolioTool {
           source: 'SubmitToPortfolioTool.validateTokenBeforeUsage',
           details: 'Token validation rate limited but proceeding with cached status'
         });
-        return { isValid: true }; // Allow to proceed if rate limited, as basic format check passed
+        // A local limit permits this step without verifying scopes for the next one.
+        return { isValid: true, scopesVerified: false };
       }
 
       SecurityMonitor.logSecurityEvent({
@@ -849,22 +821,12 @@ export class SubmitToPortfolioTool {
     return normalizedPath;
   }
 
-  /**
-   * Smart token management for long operations with refresh-like capabilities
-   * SECURITY ENHANCEMENT (Task #14): Token refresh logic for long operations
-   * 
-   * Note: GitHub OAuth device flow tokens don't have traditional refresh tokens,
-   * but we can implement smart validation and guidance for long operations
-   * 
-   * @param operationType Type of operation being performed
-   * @returns Token management result with recommendations
-   */
-  private async manageTokenForLongOperation(operationType: 'portfolio_creation' | 'collection_submission' | 'file_upload'): Promise<{
-    canProceed: boolean;
-    token?: string;
-    refreshRecommended?: boolean;
-    error?: SubmitToPortfolioResult;
-  }> {
+  private async manageTokenForLongOperation(
+    operationType: 'portfolio_creation' | 'collection_submission' | 'file_upload',
+    validatedToken?: string
+  ): Promise<
+    ({ canProceed: true } & SubmissionCredential) | { canProceed: false; error: SubmitToPortfolioResult }
+  > {
     try {
       // Get current token
       const token = await this.tokenManager.getUserGitHubToken();
@@ -880,7 +842,9 @@ export class SubmitToPortfolioTool {
         };
       }
 
-      // Validate token for the specific operation
+      // Re-read the credential at each step in case the user reconnected.
+      if (token === validatedToken) return { canProceed: true, token, scopesVerified: true };
+
       const validation = await this.validateTokenBeforeUsage(token);
       this.assertMemoryOperation();
       if (!validation.isValid) {
@@ -897,30 +861,6 @@ export class SubmitToPortfolioTool {
       // Get token type to determine refresh capabilities
       // codeql[js/clear-text-logging] — Only tokenType (a descriptive string like "OAuth Access Token") is logged, never the actual token value
       const tokenType = this.tokenManager.getTokenType(token);
-      let refreshRecommended = false;
-
-      // For long operations, check token age and recommend refresh if needed
-      if (isLongOperation && validation.isNearExpiry) {
-        refreshRecommended = true;
-        
-        SecurityMonitor.logSecurityEvent({
-          type: 'TOKEN_VALIDATION_SUCCESS',
-          severity: 'LOW',
-          source: 'SubmitToPortfolioTool.manageTokenForLongOperation',
-          details: 'Long operation detected with aging token - refresh recommended',
-          metadata: {
-            operationType,
-            tokenType,
-            refreshRecommended: true
-          }
-        });
-
-        logger.warn('Long operation with potentially aging token detected', {
-          operationType,
-          tokenType,
-          recommendation: 'Consider re-authenticating if operation fails'
-        });
-      }
 
       // For OAuth tokens in long operations, we can provide guidance
       if (tokenType === 'OAuth Access Token' && isLongOperation) {
@@ -940,15 +880,14 @@ export class SubmitToPortfolioTool {
         metadata: {
           operationType,
           tokenType,
-          isLongOperation,
-          refreshRecommended
+          isLongOperation
         }
       });
 
       return {
         canProceed: true,
         token,
-        refreshRecommended
+        scopesVerified: validation.scopesVerified
       };
 
     } catch (error: any) {
@@ -995,8 +934,8 @@ export class SubmitToPortfolioTool {
     }
 
     guidance += `\n**Operation**: ${operationType}\n`;
-    guidance += '**Required scopes**: repo, user:email\n\n';
-    guidance += '💡 **Tip**: Fresh tokens work better for complex operations like portfolio creation.';
+    const scopes = this.tokenManager.getRequiredScopes('collection');
+    guidance += `**Required scopes**: ${scopes.required.join(', ')}\n`;
 
     return guidance;
   }
@@ -1007,7 +946,7 @@ export class SubmitToPortfolioTool {
    * @returns Setup result or error response
    */
   private async setupGitHubRepository(authStatus: any): Promise<
-    { success: true; token: string } | { success: false; error?: SubmitToPortfolioResult }
+    ({ success: true } & SubmissionCredential) | { success: false; error: SubmitToPortfolioResult }
   > {
     // SECURITY ENHANCEMENT (Task #14): Smart token management for long operations
     const tokenManagement = await this.manageTokenForLongOperation('portfolio_creation');
@@ -1019,14 +958,7 @@ export class SubmitToPortfolioTool {
       };
     }
 
-    const token = tokenManagement.token!;
-
-    // Provide user guidance if refresh is recommended for this long operation
-    if (tokenManagement.refreshRecommended) {
-      const tokenType = this.tokenManager.getTokenType(token);
-      const guidance = this.formatTokenRefreshGuidance('portfolio creation', tokenType);
-      logger.warn(`Token refresh recommended for portfolio creation:${guidance}`);
-    }
+    const { token, scopesVerified } = tokenManagement;
 
     // Check if portfolio exists and create if needed
     const username = authStatus.username || 'unknown';
@@ -1051,7 +983,7 @@ export class SubmitToPortfolioTool {
       }
     }
 
-    return { success: true, token };
+    return { success: true, token, scopesVerified };
   }
 
   /**
@@ -1129,10 +1061,10 @@ export class SubmitToPortfolioTool {
     metadata: PortfolioElementMetadata,
     content: string,
     authStatus: any,
-    portfolioToken: string,
+    credential: SubmissionCredential,
     localPath?: string  // Local file path for collection submission
   ): Promise<SubmitToPortfolioResult> {
-    const published = await this.publishToPortfolio(safeName, elementType, metadata, content, portfolioToken);
+    const published = await this.publishToPortfolio(safeName, elementType, metadata, content, credential.token);
     if (!published) {
       return {
         success: false,
@@ -1157,7 +1089,9 @@ export class SubmitToPortfolioTool {
       `✅ Successfully uploaded ${safeName} to your GitHub portfolio!`;
 
     // SECURITY ENHANCEMENT (Task #14): Smart token management for collection submission
-    const collectionTokenManagement = await this.manageTokenForLongOperation('collection_submission');
+    const collectionTokenManagement = await this.manageTokenForLongOperation(
+      'collection_submission', credential.scopesVerified ? credential.token : undefined
+    );
     this.assertMemoryOperation();
     if (!collectionTokenManagement.canProceed) {
       // Token management failed for collection submission, but main submission succeeded
@@ -1169,14 +1103,7 @@ export class SubmitToPortfolioTool {
       };
     }
 
-    const token = collectionTokenManagement.token!;
-    // Provide refresh guidance if recommended for collection submission
-    if (collectionTokenManagement.refreshRecommended) {
-      logger.info('Collection submission proceeding with aging token', {
-        tokenType: this.tokenManager.getTokenType(token),
-        recommendation: 'If collection submission fails, try re-authenticating with setup_github_auth'
-      });
-    }
+    const token = collectionTokenManagement.token;
 
     // ENHANCEMENT (Issue #549): Ask user if they want to submit to collection
     // This completes the community contribution workflow
@@ -1283,11 +1210,11 @@ export class SubmitToPortfolioTool {
       // Step 6: Set up GitHub repository access
       const repo = await step(6, 'repoSetup', '🔧 Setting up GitHub repository', () => this.setupGitHubRepository(authStatus),
         result => ({ success: result.success }));
-      if (!repo.success) return repo.error!;
+      if (!repo.success) return repo.error;
 
       // Step 7: Submit element to portfolio and handle collection submission
       const result = await step(7, 'submission', '📤 Submitting to portfolio',
-        () => this.submitElementAndHandleResponse(safeName, elementType, metadata, content, authStatus, repo.token, localPath));
+        () => this.submitElementAndHandleResponse(safeName, elementType, metadata, content, authStatus, repo, localPath));
 
       // Step 8: Final reporting
       timings['total'] = Date.now() - startTime;

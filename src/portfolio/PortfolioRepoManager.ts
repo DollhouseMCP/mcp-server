@@ -363,11 +363,6 @@ export class PortfolioRepoManager {
     // Prepare content (could be markdown with frontmatter)
     const content = this.formatElementContent(element);
     
-    // DIAGNOSTIC: Log content size before sending to GitHub
-    logger.debug(`[CONTENT-TRACE] Saving element ${element.id} to GitHub - content size: ${content.length} chars`);
-    logger.debug(`[CONTENT-TRACE] First 200 chars: ${content.substring(0, 200)}`);
-    logger.debug(`[CONTENT-TRACE] Last 200 chars: ${content.substring(Math.max(0, content.length - 200))}`);
-
     // Save to GitHub
     try {
       // Construct repository path (repositoryName is always just the repo name)
@@ -397,9 +392,6 @@ export class PortfolioRepoManager {
       }
 
       // Create or update the file (only if content is different)
-      // DEBUG: Log what we're about to send
-      logger.debug(`[DEBUG] Creating/updating file. existingFile: ${!!existingFile}, sha: ${existingFile?.sha}`);
-      
       const requestBody: any = {
         message: existingFile ? 
           `Update ${element.metadata.name} in portfolio` : 

@@ -176,7 +176,8 @@ describe.each(['stdio', 'single', 'multi'])('%s credentials', runtime => {
   });
 
   it('tailors GitHub authentication guidance to the credential source', async () => {
-    const { auth, client, store, api } = fixture();
+    const context = fixture();
+    const { auth, client, store, api } = context;
     await store.deleteToken();
     const handler = new GitHubAuthHandler(auth, {} as any, { ensureInitialized: async () => {} } as any,
       indicator as any, f.fileOperations);
@@ -185,7 +186,13 @@ describe.each(['stdio', 'single', 'multi'])('%s credentials', runtime => {
     expect(messages[0].content[0].text.endsWith('\n')).toBe(false);
     expect(messages[1].content[0].text).toContain('\n\nNote: Browse');
     for (const result of messages) expect(result.content[0].text.includes('GITHUB_TOKEN')).toBe(runtime !== 'multi');
-    const guidance = SubmitToPortfolioTool.prototype['formatTokenRefreshGuidance']('submit', 'Personal Access Token');
+    const scopes = jest.spyOn(context.tokens, 'getRequiredScopes').mockReturnValue({
+      required: ['first_scope', 'second_scope'], optional: ['optional_scope'],
+    });
+    const guidance = submitTool(context)['formatTokenRefreshGuidance']('submit', 'Personal Access Token');
+    expect(scopes).toHaveBeenCalledWith('collection');
+    expect(guidance).toContain('**Required scopes**: first_scope, second_scope');
+    expect(guidance).not.toContain('optional_scope');
     expect(guidance.includes('GITHUB_TOKEN')).toBe(runtime !== 'multi');
     if (runtime === 'multi') expect(guidance).toContain('setup_github_auth');
     for (const status of [200, 403, 401]) {
@@ -304,9 +311,8 @@ it('uses one credential through submit and reuses its write validation for push'
   const submit = () => tool.execute({ name: 'sample', type: ElementType.SKILL });
   expect(await submit()).toMatchObject({ success: true });
   expect(save).toHaveBeenCalledWith(expect.anything(), true, personal);
-  expect(validate).toHaveBeenCalledTimes(2);
+  expect(validate).toHaveBeenCalledTimes(1);
   expect(validate.mock.invocationCallOrder[0]).toBeLessThan(save.mock.invocationCallOrder[0]);
-  expect(validate.mock.invocationCallOrder[1]).toBeGreaterThan(save.mock.invocationCallOrder[0]);
   expect(store.retrieveToken).toHaveBeenCalledTimes(3);
   expect(fetch.mock.calls.every(([, options]) => new Headers(options?.headers).get('authorization') === 'Bearer ' + personal)).toBe(true);
   expect(fetch.mock.calls.filter(([input]) => String(input).includes('/contents/'))).toHaveLength(2);
@@ -314,10 +320,61 @@ it('uses one credential through submit and reuses its write validation for push'
   jest.advanceTimersByTime(900);
   await handler.syncPortfolio(push);
   expect(save).toHaveBeenCalledTimes(3);
-  expect(validate).toHaveBeenCalledTimes(2);
+  expect(validate).toHaveBeenCalledTimes(1);
   jest.advanceTimersByTime(6000);
   expect(await submit()).toMatchObject({ success: true });
-  expect(validate).toHaveBeenCalledTimes(4);
+  expect(validate).toHaveBeenCalledTimes(2);
+});
+
+it('rechecks collection scopes after the local limit allowed a portfolio upload', async () => {
+  jest.useFakeTimers();
+  const context = fixture();
+  const { tokens, api, fetch, validate } = context;
+  await tokens.validateTokenForPortfolioWrite(server);
+  api.scopes = 'gist';
+  const tool = submitTool(context);
+  tool.setAutoSubmitCheck(() => true);
+  const issue = jest.spyOn(tool as any, 'createCollectionIssue').mockResolvedValue(null);
+  jest.spyOn(tool as any, 'discoverContentWithTypeDetection').mockResolvedValue({
+    success: true, elementType: ElementType.SKILL, localPath: path.join('skills', 'sample.md'),
+  });
+  const respond = fetch.getMockImplementation()!;
+  fetch.mockImplementation(async (input, options) => {
+    if (options?.method === 'PUT') jest.advanceTimersByTime(6000);
+    return respond(input, options);
+  });
+
+  const result = await tool.execute({ name: 'sample', type: ElementType.SKILL });
+  expect(result.success).toBe(true);
+  expect(fetch.mock.calls.filter(([, options]) => options?.method === 'PUT')).toHaveLength(1);
+  await expect(validate.mock.results[1].value).rejects.toMatchObject({ code: 'RATE_LIMIT_EXCEEDED' });
+  expect(issue).not.toHaveBeenCalled();
+  expect(validate.mock.calls.map(([token]) => token)).toEqual([server, personal, personal]);
+  expect(result.message).toContain('Collection submission skipped');
+  expect(result.message).toContain('public_repo');
+});
+
+it('validates a replacement token before the collection step', async () => {
+  const context = fixture();
+  const { repo, store, validate } = context;
+  const tool = submitTool(context);
+  jest.spyOn(tool as any, 'discoverContentWithTypeDetection').mockResolvedValue({
+    success: true, elementType: ElementType.SKILL, localPath: path.join('skills', 'sample.md'),
+  });
+  jest.spyOn(repo, 'saveElement').mockImplementationOnce(async () => {
+    await store.storeToken('alice', server);
+    return repoUrl;
+  });
+  await tool.execute({ name: 'sample', type: ElementType.SKILL });
+  expect(validate.mock.calls.map(([token]) => token)).toEqual([personal, server]);
+});
+
+it('treats a distant quota reset as a successful scope check without expiry advice', async () => {
+  const context = fixture();
+  context.validate.mockResolvedValueOnce({
+    isValid: true, rateLimit: { remaining: 5000, resetTime: new Date(Date.now() + 86_400_000) },
+  });
+  await expect(submitTool(context)['validateTokenBeforeUsage'](personal)).resolves.toEqual({ isValid: true, scopesVerified: true });
 });
 
 it.each(['remove', 'clear', 'replace'])('uses current credentials after %s', async action => {
@@ -835,4 +892,95 @@ it.each(['', 'Forbidden'])('keeps a completed non-JSON 403 as a refusal (%s)', a
   const { tokens, fetch } = fixture();
   fetch.mockResolvedValueOnce(new Response(body, { status: 403 }));
   await expect(tokens.validateTokenForPortfolioWrite(personal)).resolves.toMatchObject({ failure: 'refused' });
+});
+
+it('stops a bound push on a refused upload after an earlier save', async () => {
+  process.env.NODE_ENV = 'production';
+  const { handler, uploads } = uploadFixture(401, 2, true);
+  await expect(handler.syncPortfolio(push)).rejects.toMatchObject({
+    message: '[PORTFOLIO_SYNC_001] GitHub authentication failed. Please re-authenticate.: GitHub authentication failed. Please check your token.',
+  });
+  expect(uploads).toEqual(['/repos/alice/portfolio/contents/skills/first.md', '/repos/alice/portfolio/contents/skills/second.md']);
+});
+
+function uploadFixture(status: number, position: number, bound = false) {
+  const { handler, fetch, pull } = fixture(bound);
+  const list = jest.spyOn(handler as any, 'getElementsList').mockImplementation(type =>
+    Promise.resolve(type === 'skills' ? ['first', 'second', 'third'] : []));
+  jest.spyOn(handler as any, 'loadElementByType').mockImplementation(name =>
+    Promise.resolve({ ...element, metadata: { name } }));
+  const visit = jest.spyOn(handler as any, 'syncPortfolioType');
+  const respond = fetch.getMockImplementation()!;
+  const uploads: string[] = [];
+  fetch.mockImplementation(async (input, options) => {
+    if (options?.method === 'PUT') {
+      uploads.push(new URL(String(input)).pathname);
+      if (uploads.length === position) return Response.json(null, { status });
+    }
+    return respond(input, options);
+  });
+  return { handler, uploads, list, visit, pull };
+}
+
+it.each([
+  { direction: 'push', runtime: 'stdio', configured: false, hint: '' },
+  { direction: 'both', runtime: 'stdio', configured: false, hint: '' },
+  { direction: 'push', runtime: 'stdio', configured: true,
+    hint: '\nGITHUB_TOKEN is set in the environment and is used first. If GitHub has rejected it, replace or unset it.' },
+  { direction: 'push', runtime: 'multi', configured: true, hint: '' },
+])('stops $direction when upload two returns 401 in $runtime with process token=$configured', async ({ direction, runtime, configured, hint }) => {
+  if (configured) process.env.GITHUB_TOKEN = server;
+  mode(runtime);
+  const { handler, uploads, list, visit, pull } = uploadFixture(401, 2);
+  const executePull = jest.spyOn(pull, 'executePull');
+  const result = await handler.syncPortfolio({ ...push, direction });
+  expect(uploads.map(url => path.posix.basename(url))).toEqual(['first.md', 'second.md']);
+  expect(visit).toHaveBeenCalledTimes(2);
+  expect(list).toHaveBeenCalledTimes(5);
+  expect(executePull).not.toHaveBeenCalled();
+  expect(result.content[0].text).toBe(`🔄 **Syncing Portfolio...**
+
+📊 **Calculating sync scope...**
+
+🎯 **Ready to sync 3 elements:**
+  ⚪ personas: 0 elements
+  ✅ skills: 3 elements
+  ⚪ templates: 0 elements
+  ⚪ agents: 0 elements
+
+🚀 **Starting sync process...**
+
+⏩ **Skipping personas** (no elements found)
+📁 **Processing skills** (3 elements):
+  [1/3] 🔄 Syncing "first"... ✅
+  [2/3] 🔄 Syncing "second"... ❌
+
+🛑 **Sync stopped** — 1/3 elements synced.
+GitHub refused the token. Run \`setup_github_auth\` to sign in again.${hint}`);
+});
+
+it('reports zero saves when the first upload returns 401', async () => {
+  const { handler, uploads } = uploadFixture(401, 1);
+  const result = await handler.syncPortfolio(push);
+  expect(uploads.map(url => path.posix.basename(url))).toEqual(['first.md']);
+  expect(result.content[0].text).toContain('0/3 elements synced');
+  expect(result.content[0].text).toContain('setup_github_auth');
+});
+
+it.each([403, 429, 500])('records a %i for the second element and continues uploading', async status => {
+  const { handler, uploads } = uploadFixture(status, 2);
+  const result = await handler.syncPortfolio(push);
+  expect(uploads.map(url => path.posix.basename(url))).toEqual(['first.md', 'second.md', 'third.md']);
+  expect(result.content[0].text).toContain('Syncing "second"... ❌');
+  expect(result.content[0].text).toContain('2/3 elements synced');
+  if (status === 403) expect(result.content[0].text).toContain('PORTFOLIO_SYNC_001');
+});
+
+it('shows only the saved count if new files exceed the initial total before a 401', async () => {
+  const { handler, uploads, list } = uploadFixture(401, 3);
+  list.mockResolvedValueOnce([]).mockResolvedValueOnce(['first']);
+  const result = await handler.syncPortfolio(push);
+  expect(uploads.map(url => path.posix.basename(url))).toEqual(['first.md', 'second.md', 'third.md']);
+  expect(result.content[0].text).toContain('**Sync stopped** — 2 elements synced.');
+  expect(result.content[0].text).not.toContain('2/1 elements synced');
 });

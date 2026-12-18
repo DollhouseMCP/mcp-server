@@ -651,18 +651,6 @@ export class TokenManager {
   private resolveTokenStore(): ITokenStore {
     return this.tokenStoreResolver();
   }
-
-  /**
-   * Kept on the facade for legacy tests and compatibility with older
-   * TokenManager internals. FileTokenStore owns actual passphrase use.
-   */
-  private getMachinePassphrase(): string {
-    const hostname = crypto.createHash('sha256').update(homedir()).digest('hex').substring(0, 16);
-    const username = crypto.createHash('sha256').update(process.env.USER || 'default').digest('hex').substring(0, 16);
-    const appId = 'DollhouseMCP-TokenStore-v1';
-
-    return `${appId}-${hostname}-${username}`;
-  }
 }
 
 function isTokenStore(value: ITokenStore | IFileOperationsService): value is ITokenStore {

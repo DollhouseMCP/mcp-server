@@ -325,8 +325,14 @@ export class PortfolioHandler {
           return undefined;
     }
 
-    private authRequiredResponse() {
+    private processTokenHint(): string {
         const tokenVar = userOperationsProcessTokenVar();
+        return tokenVar
+            ? `\n${tokenVar} is set in the environment and is used first. If GitHub has rejected it, replace or unset it.`
+            : '';
+    }
+
+    private authRequiredResponse() {
         const guidance = `${this.indicatorService.getPersonaIndicator()}❌ **GitHub Authentication Required**
 
 🔐 **Quick Setup**:
@@ -339,10 +345,7 @@ export class PortfolioHandler {
 • Share elements with the community
 
 🌐 **Need help?** Visit: https://docs.anthropic.com/en/docs/claude-code/oauth-setup`;
-        const hint = tokenVar
-            ? `\n${tokenVar} is set in the environment and is used first. If GitHub has rejected it, replace or unset it.`
-            : '';
-        return { content: [{ type: 'text', text: guidance + hint }] };
+        return { content: [{ type: 'text', text: guidance + this.processTokenHint() }] };
     }
 
     private async portfolioStatusBody(username?: string) {
@@ -607,17 +610,24 @@ export class PortfolioHandler {
             // UX IMPROVEMENT: Calculate total elements for progress tracking
             const elementTypes = ['personas', 'skills', 'templates', 'agents'] as const;
 
-
             await this.calculateSyncScope(progress, elementTypes);
             this.assertMemoryOperation();
 
-            // Finish each repository write/refusal before starting another type.
-            await visitSequentially(elementTypes.values(), async elementType => {
-              await this.syncPortfolioType(progress, elementType);
-              this.assertMemoryOperation();
-            });
-
-            this.appendSyncSummary(progress, username);
+            try {
+              await visitSequentially(elementTypes.values(), async elementType => {
+                await this.syncPortfolioType(progress, elementType);
+                this.assertMemoryOperation();
+              });
+              this.appendSyncSummary(progress, username);
+            } catch (error: any) {
+              if (this.boundOperation || error?.status !== 401) throw error;
+              const count = progress.syncCount > progress.totalElements
+                ? String(progress.syncCount)
+                : `${progress.syncCount}/${progress.totalElements}`;
+              progress.syncText += `\n🛑 **Sync stopped** — ${count} elements synced.\n`;
+              progress.syncText += 'GitHub refused the token. Run `setup_github_auth` to sign in again.';
+              progress.syncText += this.processTokenHint();
+            }
 
             return {
               content: [{
@@ -682,7 +692,7 @@ export class PortfolioHandler {
                 progress.syncText += `  ${statusIcon} **${elementType} complete**: ${typeProgress.successCount}/${elements.length} synced (${successRate}%)\n\n`;
               } catch (listError: any) {
                 this.assertMemoryOperation();
-                if (this.boundOperation || listError instanceof PortfolioCredentialError) throw listError;
+                if (this.boundOperation || listError instanceof PortfolioCredentialError || listError?.status === 401) throw listError;
                 // UX IMPROVEMENT: Better error reporting for list failures
                 const errorMessage = listError.message || 'Failed to get elements list';
                 progress.syncText += `  ❌ **Failed to list ${elementType}**: ${errorMessage}\n\n`;
@@ -729,6 +739,10 @@ export class PortfolioHandler {
                   } catch (elementError: any) {
                     this.assertMemoryOperation();
                     if (this.boundOperation || elementError instanceof PortfolioCredentialError) throw elementError;
+                    if (elementError?.status === 401) {
+                      progress.syncText += ' ❌\n';
+                      throw elementError;
+                    }
                     this.appendSyncElementError(progress, elementType, elementName, elementError);
                   }
     }

@@ -288,29 +288,17 @@ describe('TokenManager - Secure Storage', () => {
     });
   });
 
-  describe('Machine-specific encryption', () => {
-    it('should use consistent passphrase for same machine', () => {
-      // Access private method for testing
-      const getPassphrase = (tokenManager as any).getMachinePassphrase.bind(tokenManager);
-
-      const passphrase1 = getPassphrase();
-      const passphrase2 = getPassphrase();
-
-      expect(passphrase1).toBe(passphrase2);
-      expect(passphrase1).toContain('DollhouseMCP-TokenStore-v1');
-    });
-
-    it('should handle missing USER environment variable', () => {
-      const originalUser = process.env.USER;
-      delete process.env.USER;
-
-      const getPassphrase = (tokenManager as any).getMachinePassphrase.bind(tokenManager);
-      const passphrase = getPassphrase();
-
-      // Should contain DollhouseMCP prefix but 'default' is hashed so we won't see it directly
-      expect(passphrase).toContain('DollhouseMCP-TokenStore-v1');
-
-      process.env.USER = originalUser;
-    });
+  it('delegates machine-specific encryption to the file store without USER', async () => {
+    delete process.env.USER;
+    delete process.env.DOLLHOUSE_TOKEN_SECRET;
+    expect(tokenManager).not.toHaveProperty('getMachinePassphrase');
+    const token = 'ghp_storageRoundTrip';
+    await tokenManager.storeGitHubToken(token);
+    mockFileOperations.exists.mockResolvedValue(true);
+    mockFileOperations.readFile.mockResolvedValue(mockFileOperations.writeFile.mock.calls[0][1]);
+    process.env.USER = 'different-user';
+    await expect(tokenManager.retrieveGitHubToken()).resolves.toBeNull();
+    delete process.env.USER;
+    await expect(tokenManager.retrieveGitHubToken()).resolves.toBe(token);
   });
 });
