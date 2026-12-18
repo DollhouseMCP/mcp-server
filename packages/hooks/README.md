@@ -1,14 +1,131 @@
-# DollhouseMCP Hooks
+# @dollhousemcp/hooks
 
-Run `npx -y @dollhousemcp/hooks setup` and approve the setup request in your signed-in browser. The CLI detects your coding tools and writes their hook registrations and private profiles. Setup requires Node.js 18+, Bash, jq and curl.
+`dollhouse-hooks` installs and inspects DollhouseMCP Gatekeeper permission hooks for local AI coding tools. Approve your device in the [DollhouseMCP Console](https://mcp.dollhousemcp.com) so your tools can check actions such as shell commands and file edits against your hosted rules.
 
-Use `--platform claude-code,codex` to select tools, `--endpoint https://beta.dollhousemcp.com` for Beta, or `--no-open` to display the browser URL in a remote terminal. The `--high-risk-only` preset supports Claude Code and VS Code.
+## Quick start
 
-Grok Build (Cursor) is detected from `~/.grok` or `~/.cursor` and accepts
-`--platform grok-build`, `grok`, or `cursor`. Setup writes `~/.cursor/hooks.json`
-for the Agents Window. If `~/.grok` exists, setup also registers a command hook at
-`~/.grok/hooks/dollhouse-gatekeeper.json`. Both use the same `cursor` installation.
+Run this on the computer where you use your coding tools. No global install is required.
 
-Run `npx -y @dollhousemcp/hooks status` to inspect wrapper registrations and profiles. For manual installation, open **Connect → Local Hooks → Advanced / Manual Setup** in the Console and run the generated command. Enter the one-time token at the hidden prompt.
+```sh
+npx -y @dollhousemcp/hooks setup
+```
 
-Run `npx -y @dollhousemcp/hooks --help` for command options or `npx -y @dollhousemcp/hooks --version` to print the CLI version.
+1. **Choose your tools.** Press Enter to accept all detected tools, or enter numbers such as `1,3` to toggle selections.
+2. **Approve the device.** Setup prints a code and opens your browser. Sign in to the Console, check the code, device name and tools, then select **Approve Hooks on This Device**.
+3. **Verify the installation.** Setup registers a local wrapper and saves a private profile for each selected tool. Run the command below and look for **✓** under **Installed** for those tools.
+
+```sh
+npx -y @dollhousemcp/hooks status
+```
+
+If you prefer a global install, run `npm install -g @dollhousemcp/hooks` and then `dollhouse-hooks setup`.
+
+## Requirements
+
+Use **Node.js 18+** with `bash`, `jq` and `curl` on your `PATH`. Install any missing commands before running setup.
+
+- **macOS** — `brew install bash jq curl`
+- **Debian / Ubuntu** — `sudo apt install bash jq curl`
+- **Windows** — Install the missing tools and add them to `PATH` in the terminal where you run setup.
+
+## Supported AI coding tools
+
+Setup checks for the paths below. Any one match is enough. Names are case-insensitive. Quote names that contain spaces.
+
+| AI coding tool | `--platform` names and aliases | Auto-detection paths | `--high-risk-only` |
+| --- | --- | --- | --- |
+| Claude Code | `claude-code`, `claude_code` | `~/.claude` | Yes |
+| Codex CLI | `codex`, `codex-cli`, `codex-mcp-client` | `~/.codex` | No |
+| Grok Build (Cursor) | `cursor`, `grok-build`, `grok` | `~/.cursor`, `~/.grok` | No |
+| VS Code | `vscode`, `copilot`, `visual-studio-code`, `visual studio code`, `visual studio code - insiders`, `code - oss` | `~/.copilot` or the Code user directory below | Yes |
+| Windsurf | `windsurf`, `devin`, `devin-desktop` | `~/.codeium/windsurf`, `~/.windsurf`, `~/.devin` | No |
+| Gemini CLI | `gemini`, `gemini-cli`, `gemini-cli-mcp-client` | `~/.gemini` | No |
+| Antigravity | `antigravity`, `antigravity-client`, `antigravity-cli` | `~/.gemini/antigravity`, `~/.antigravity`, `~/.gemini/config/hooks.json` | No |
+
+**VS Code** uses `~/Library/Application Support/Code/User` on macOS, `~/.config/Code/User` on Linux and `%APPDATA%\Code\User` on Windows (falling back to `~/AppData/Roaming/Code/User` if `APPDATA` is unset).
+
+For **Grok Build (Cursor)**, setup writes `~/.cursor/hooks.json` for the Agents Window. If `~/.grok` exists, it also writes a command hook to `~/.grok/hooks/dollhouse-gatekeeper.json`. Both registrations share one `cursor` installation.
+
+## Commands and options
+
+### `setup` (default)
+
+Running `dollhouse-hooks` with no command starts setup. In a non-interactive terminal, setup selects all eligible detected tools unless you specify `--platform`.
+
+| Option | What it does |
+| --- | --- |
+| `--endpoint <HTTPS_ORIGIN>` | Sets the Console origin. Defaults to `https://mcp.dollhousemcp.com`. Omit the API path. |
+| `--platform <HOSTS>` | Skips detection and the selection prompt. Pass one name or a comma-separated list. Aliases for the same tool count once. |
+| `--high-risk-only` | Applies the preset below. Only Claude Code and VS Code appear during detection. Selecting other tools explicitly gives an error. |
+| `--no-open` | Prints the verification URL and code without launching a browser. Approval is still required. |
+| `--device-label <LABEL>` | Sets the device name shown for approval. Use 1–120 visible characters. Defaults to your hostname. |
+
+The high-risk preset matches `Bash`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `WebFetch` and `mcp__.*`. It skips calls such as `Read`.
+
+**Choose specific tools**
+
+```sh
+npx -y @dollhousemcp/hooks setup --platform claude-code,codex
+```
+
+**Connect to the Beta Console**
+
+```sh
+npx -y @dollhousemcp/hooks setup --endpoint https://beta.dollhousemcp.com
+```
+
+**Set up VS Code over SSH and approve from another device**
+
+```sh
+npx -y @dollhousemcp/hooks setup --platform vscode --no-open --device-label "Remote workstation"
+```
+
+### `status`
+
+`dollhouse-hooks status` checks local settings and profiles for all seven tools. It takes no options and makes no request to the Console.
+
+| Column | Meaning |
+| --- | --- |
+| AI coding tool | The tool whose settings the CLI checked. |
+| Mode | `remote` for hosted evaluation or `local` for a local profile. |
+| Endpoint | The remote evaluation URL. Local profiles show `—`. |
+| Installation ID | The profile’s UUID. For hosted hooks, you can match it to an installation in the Console. |
+| Installed | ✓ if the wrapper is executable, registration checks pass and the local profile is valid and has not been marked revoked. Otherwise ✗. |
+
+A dash (`—`) means the field is unavailable. A checkmark confirms local setup only. By default, hosted evaluation also needs an active DollhouseMCP session for that tool.
+
+### `install` (advanced / manual setup)
+
+In the Console, open **Connect → Local Hooks → Step 3 — Advanced: Manual token setup**. Choose one tool and select **Generate Setup Token & Command**. Run the generated command in an interactive terminal.
+
+```text
+dollhouse-hooks install --platform HOST --endpoint HTTPS_URL --installation-id UUID [--high-risk-only]
+```
+
+Use the full evaluation URL ending in `/hooks/v1/evaluate` and the installation UUID supplied by the Console. Paste the one-time token at the hidden prompt within 60 seconds.
+
+### Help and version
+
+- `dollhouse-hooks --help` or `dollhouse-hooks -h` prints usage.
+- `dollhouse-hooks --version` prints the installed CLI version.
+
+## Security and privacy
+
+- **Device approval** uses HTTPS with certificate verification. Setup rejects plaintext HTTP and any verification or installation URL from a different origin.
+- **Hook tokens** stay out of command arguments and shell history. Device setup receives them directly. Manual installation reads the token at the hidden prompt. `status` never prints tokens.
+- **Private profiles** contain tokens. Keep files such as `~/.dollhouse/run/hook-config-claude-code.json` private. To change the directory for `hook-config-<host>.json`, set `DOLLHOUSE_RUN_DIR` for both the CLI and your coding tools. On Unix, setup creates the run directory with mode `0700` and profiles with `0600`. Existing run directories must belong to you and disallow writes by group and others.
+- **Hosted checks** can send shell commands, file paths and tool arguments to Gatekeeper. The wrapper removes fields such as `Write.content`, `Edit.old_string` and `Edit.new_string` before sending the request.
+
+## Troubleshooting
+
+- **Missing `bash`, `jq` or `curl`?** Follow the [installation hints](#requirements) and check that each command runs with `--version` in the same terminal.
+- **No supported tools detected?** Specify a tool directly, for example `npx -y @dollhousemcp/hooks setup --platform codex`.
+- **No browser on the machine?** Run setup with `--no-open`, leave the terminal running and open the printed URL in a browser where you can sign in.
+- **Request denied, expired or already claimed?** Run `setup` again and approve the new code after checking the device and tools.
+- **Installation incomplete?** Run `npx -y @dollhousemcp/hooks status`. Check the hook settings for any selected tool marked ✗ before retrying.
+
+## License and links
+
+[AGPL-3.0-or-later](https://github.com/DollhouseMCP/mcp-server/blob/main/LICENSE) with [LICENSE-ADDITIONAL-TERMS.md](https://github.com/DollhouseMCP/mcp-server/blob/main/LICENSE-ADDITIONAL-TERMS.md).
+
+[Console](https://mcp.dollhousemcp.com) · [Source code](https://github.com/DollhouseMCP/mcp-server) · [Report an issue](https://github.com/DollhouseMCP/mcp-server/issues)

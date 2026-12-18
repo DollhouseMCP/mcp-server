@@ -1,6 +1,6 @@
 {
   "name": "@dollhousemcp/hooks",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Install and inspect DollhouseMCP permission hooks for local AI coding tools",
   "type": "module",
   "license": "AGPL-3.0-or-later",
