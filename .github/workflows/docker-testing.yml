@@ -404,7 +404,7 @@ jobs:
           set +e  # Don't exit on error, we want to analyze it
 
           echo "\n🔄 Executing MCP Server Test..."
-          docker_output=$(timeout $TIMEOUT_DURATION sh -c "echo '$MCP_JSON_REQUEST' | $DOCKER_CMD 2>&1" || true)
+          docker_output=$(timeout $TIMEOUT_DURATION sh -c "echo '$MCP_JSON_REQUEST' | $DOCKER_CMD 2>&1")
           test_exit_code=$?
 
           TEST_END=$(date +%s)
@@ -572,7 +572,7 @@ jobs:
             --env DOLLHOUSE_PORTFOLIO_DIR=/app/tmp/portfolio \
             --env DOLLHOUSE_CACHE_DIR=/app/tmp/cache \
             --env NODE_ENV=test \
-            dollhousemcp:latest-${PLATFORM_TAG} 2>&1" || true)
+            dollhousemcp:latest-${PLATFORM_TAG} 2>&1")
 
           tools_exit_code=$?
           TOOLS_END=$(date +%s)

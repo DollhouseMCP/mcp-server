@@ -1,4 +1,5 @@
 import type { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { RequestId } from '@modelcontextprotocol/sdk/types.js';
 import type { Readable, Writable } from 'node:stream';
 import { logger } from '../utils/logger.js';
 import type { MemoryUpgradeLifecycle } from './MemoryUpgradeLifecycle.js';
@@ -19,46 +20,104 @@ interface StdioShutdownOptions {
   memory: Pick<MemoryUpgradeLifecycle, 'getSummary'>;
 }
 
-/** Install only for a new stdio transport, before the SDK wraps onclose in connect(). */
+type StdioTransport = Pick<StdioServerTransport, 'close' | 'onclose' | 'onmessage' | 'send'>;
+
+function trackResponses(transport: StdioTransport, stdout: Writable) {
+  const pending = new Set<RequestId>();
+  let interrupted = false;
+  let release: (() => void) | undefined;
+
+  const complete = (id: RequestId) => {
+    if (pending.delete(id) && pending.size === 0) release?.();
+  };
+
+  // The SDK parses all complete frames synchronously in its data listener.
+  // connect() chains this hook before dispatching the async request handler.
+  transport.onmessage = message => {
+    if (!('method' in message)) return;
+    if ('id' in message) {
+      pending.add(message.id);
+    } else if (message.method === 'notifications/cancelled') {
+      // The SDK suppresses the response to a cancelled request.
+      const id = message.params?.requestId;
+      if (typeof id === 'string' || typeof id === 'number') complete(id);
+    }
+  };
+  const send = transport.send.bind(transport);
+  transport.send = async message => {
+    await send(message);
+    if (!('method' in message) && message.id !== undefined) complete(message.id);
+  };
+
+  return {
+    async drain() {
+      if (!interrupted && pending.size) {
+        await new Promise<void>(resolve => { release = resolve; });
+      }
+      // send() resolves immediately below the high water mark. Queue a
+      // callback behind those bytes without ending the process-wide stream.
+      if (!interrupted && stdout.writableLength) {
+        await new Promise<void>(resolve => {
+          release = resolve;
+          stdout.write('', () => resolve());
+        });
+      }
+    },
+    interrupt() {
+      interrupted = true;
+      release?.();
+    },
+  };
+}
+
+/** Install only for a new stdio transport, before the SDK wraps its callbacks in connect(). */
 export function installStdioShutdown(
-  transport: Pick<StdioServerTransport, 'close' | 'onclose'>,
+  transport: StdioTransport,
   { waitForStartup, dispose, memory }: StdioShutdownOptions,
   host: StdioHost = process,
 ): () => void {
   let state: 'running' | 'stopping' | 'refused' | 'detached' = 'running';
   let transportClosed = false;
   let deadline: NodeJS.Timeout | undefined;
+  let exitCode = 0;
+  const responses = trackResponses(transport, host.stdout);
 
   const forceExit = () => {
     // Admitted requests may still start their first save. The memory drain
     // owns their deadline and retains the process on refusal for a later retry.
     const { admitted, writes, failedWrites, retainedOwners } = memory.getSummary();
     if (admitted || writes || failedWrites || retainedOwners) {
+      // A wedged RPC must not prevent the memory drain from starting.
+      responses.interrupt();
       deadline = setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS).unref();
       return;
     }
     host.exit(1);
   };
 
-  const finish = async (code: number) => {
+  const finish = async () => {
     // EOF can arrive during connect. Give teardown its full budget once
     // deferred setup has finished registering resources.
     await waitForStartup();
     if (state === 'detached') return;
-    deadline = setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS).unref();
+    // Keep Node alive while the final handler or output write is pending.
+    deadline ??= setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS);
+    await responses.drain();
+    if (state !== 'stopping') return;
+    deadline.unref();
     // Drain admitted requests and their saves before closing the SDK.
     await dispose();
     if (!transportClosed) await transport.close();
     clearTimeout(deadline);
-    host.exit(code);
+    host.exit(exitCode);
   };
 
-  const shutdown = (code: number) => {
+  const shutdown = () => {
     if (state !== 'running') return;
     state = 'stopping';
-    host.stdin.pause();
-    void finish(code).catch((error: unknown) => {
+    void finish().catch((error: unknown) => {
       clearTimeout(deadline);
+      deadline = undefined;
       if (state === 'detached') return;
       if (memory.getSummary().state === 'refused') {
         state = 'refused';
@@ -70,14 +129,22 @@ export function installStdioShutdown(
     });
   };
 
-  const disconnect = () => shutdown(0);
+  const disconnect = (code = 0) => {
+    if (state === 'refused' || state === 'detached') return;
+    // Signals and broken pipes can also arrive while EOF is draining.
+    if (code) exitCode = code;
+    deadline ??= setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS);
+    responses.interrupt();
+    host.stdin.pause();
+    shutdown();
+  };
   const onSignal = () => {
     // Only a later explicit signal can retry a refusal, never a trailing EOF.
     if (state === 'refused') state = 'running';
     disconnect();
   };
   const streamError = (error: NodeJS.ErrnoException) => {
-    shutdown(error.code === 'EPIPE' || error.code === 'ECONNRESET' ? 0 : 1);
+    disconnect(error.code === 'EPIPE' || error.code === 'ECONNRESET' ? 0 : 1);
   };
   const outputError = (error: NodeJS.ErrnoException) => {
     // Windows can report a broken output pipe as EOF.
@@ -89,19 +156,20 @@ export function installStdioShutdown(
     disconnect();
   };
   for (const signal of SIGNALS) host.on(signal, onSignal);
-  host.stdin.on('end', disconnect);
-  host.stdin.on('close', disconnect);
+  host.stdin.on('end', shutdown);
+  host.stdin.on('close', shutdown);
   host.stdin.on('error', streamError);
   for (const stream of [host.stdout, host.stderr]) stream.on('error', outputError);
-  if (host.stdin.readableEnded || host.stdin.destroyed) disconnect();
+  if (host.stdin.readableEnded || host.stdin.destroyed) shutdown();
 
   // A failed npx startup may retry with another container in the same process.
   return () => {
     state = 'detached';
+    responses.interrupt();
     clearTimeout(deadline);
     for (const signal of SIGNALS) host.off(signal, onSignal);
-    host.stdin.off('end', disconnect);
-    host.stdin.off('close', disconnect);
+    host.stdin.off('end', shutdown);
+    host.stdin.off('close', shutdown);
     host.stdin.off('error', streamError);
     for (const stream of [host.stdout, host.stderr]) stream.off('error', outputError);
   };
