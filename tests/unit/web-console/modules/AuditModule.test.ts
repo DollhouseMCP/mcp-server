@@ -1,4 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
+import { parseListQuery } from '../../../../src/web-console/modules/audit/AuditBrowse.js';
 
 import {
   InMemoryAdminAuditQuery,
@@ -626,6 +627,17 @@ describe('Audit list controls', () => {
     await expect(read('admin', { ...next, sortDir: 'desc' })).rejects.toThrow('cursor');
     await expect(read('admin', { ...next, limit: '2' })).rejects.toThrow('cursor');
     await expect(read('approvals', next)).rejects.toThrow('cursor');
+  });
+
+  it('normalizes search and filter text before binding cursors without folding lookalike actors', () => {
+    const browse = (value: string, cursor?: string) => parseListQuery({
+      query: { q: value, operation: value, actor: value, cursor },
+    } as never, 'admin').browse!;
+    const first = browse('Cafe\u0301');
+    expect(first).toMatchObject({ q: 'Café', filters: { actor: 'Café', operation: 'Café' } });
+    const cursor = `v1.${first.fingerprint}.10.2`;
+    expect(browse('Café', cursor).page).toBe(2);
+    expect(() => browse('Ｃafé', cursor)).toThrow('cursor');
   });
 
   it('combines exact actor, operation, date and result with full-history metadata search', async () => {

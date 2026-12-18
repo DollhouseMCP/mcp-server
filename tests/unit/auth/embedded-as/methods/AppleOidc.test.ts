@@ -206,8 +206,9 @@ describe('Cross-site Apple form_post', () => {
       client_id: clientId, response_mode: 'form_post', response_type: 'code', scope: 'name email', redirect_uri: origin + callback,
     });
     const upstream = await mockApple({ nonce: url.searchParams.get('nonce') });
-    const user = JSON.stringify({ name: { firstName: ' Alice\u202e  ', middleName: 'M', lastName: null } });
-    const response = await post({ ...fields, user });
+    const user = JSON.stringify({ name: { firstName: ' Alice\u0301\u202e  ', middleName: 'M', lastName: null } });
+    const code = 'opaque-e\u0301-Ａ';
+    const response = await post({ ...fields, code, user });
     expect(response.status).toBe(303);
     expect(response.headers['set-cookie']).toBeUndefined();
     const path = response.headers.location;
@@ -219,7 +220,9 @@ describe('Cross-site Apple form_post', () => {
     expect((await post()).status).toBe(400);
     expect((await resume(path)).status).toBe(400);
     expect(upstream).toHaveBeenCalledTimes(2);
-    expect(await storage.getAccount('apple_' + sha256(subject))).toMatchObject({ displayName: 'Alice' });
+    const body = upstream.mock.calls[0][1]!.body as URLSearchParams;
+    expect(body.get('code')).toBe(code);
+    expect(await storage.getAccount('apple_' + sha256(subject))).toMatchObject({ displayName: 'Alicé' });
   });
 
   it('rejects malformed, duplicate, oversized, wrong-origin and wrong-type data before exchange', async () => {

@@ -6,14 +6,17 @@ import { ConsoleStoreValidationError } from '../../stores/ConsoleStoreValidation
 import type { AuditListQuery } from './AuditQueries.js';
 import type { AdminAuditEventDto, ApprovalAuditEventDto, AuthenticationAuditEventDto, AuditPageDto } from './AuditDtos.js';
 
-const token = z.string().trim().max(200).regex(/^[\p{L}\p{N}_.:@/+ -]+$/u);
-const actor = z.string().trim().max(320).regex(/^[\p{L}\p{N}_.:@/+|=-]+$/u);
+// Match AuditModule's NFC policy before validation and cursor fingerprinting.
+// Folding lookalikes would change exact actor and operation filters.
+const text = z.string().trim().normalize('NFC');
+const token = text.max(200).regex(/^[\p{L}\p{N}_.:@/+ -]+$/u);
+const actor = text.max(320).regex(/^[\p{L}\p{N}_.:@/+|=-]+$/u);
 const common = {
   limit: z.string().regex(/^\d{1,9}$/).transform(value => Math.min(100, Math.max(1, Number(value)))).optional(),
   cursor: z.string().max(256).optional(),
   page: z.string().regex(/^[1-9]\d{0,6}$/).transform(Number).optional(),
   sortDir: z.enum(['asc', 'desc']).optional(),
-  q: z.string().trim().min(1).max(200).regex(/^[^\p{Cc}]+$/u).optional(),
+  q: text.min(1).max(200).regex(/^[^\p{Cc}]+$/u).optional(),
   from: z.iso.datetime().optional(),
   to: z.iso.datetime().optional(),
 };

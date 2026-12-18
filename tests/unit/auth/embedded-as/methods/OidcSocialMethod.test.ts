@@ -128,6 +128,16 @@ async function fixture() {
 }
 
 describe('OIDC social callback binding', () => {
+  it('normalizes only the display name and exchanges the original authorization code', async () => {
+    const { url, state, callback, storage } = await fixture();
+    const code = 'opaque-e\u0301-Ａ';
+    const upstream = mockProvider(await sign({ nonce: url.searchParams.get('nonce'), name: 'Jose\u0301\u202e' }));
+    expect((await callback(new URLSearchParams({ state, code }).toString())).status).toBe(200);
+    const body = upstream.mock.calls[0][1]!.body as URLSearchParams;
+    expect(body.get('code')).toBe(code);
+    expect(await storage.getAccount('google_12345')).toMatchObject({ displayName: 'José', email });
+  });
+
   it('sends S256 and independent state and nonce, and spends the verifier only at the token endpoint', async () => {
     const { url, state, start, callback, method } = await fixture();
     const params = url.searchParams;

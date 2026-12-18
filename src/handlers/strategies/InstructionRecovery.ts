@@ -5,6 +5,7 @@ import type { EnsembleManager } from '../../elements/ensembles/EnsembleManager.j
 import type { EnsembleElement } from '../../elements/ensembles/types.js';
 import { ElementType } from '../../portfolio/types.js';
 import { ContentValidator, type ContentValidatorOptions } from '../../security/contentValidator.js';
+import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { normalizeElementType, toSingularLabel } from '../../utils/elementTypeNormalization.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
 
@@ -35,6 +36,22 @@ function instructionsFor(element: BaseElement): string {
   return '';
 }
 
+function reportWithheld(type: ElementType, reason: 'policy' | 'element validation' | 'content validation') {
+  // Names, instructions and validator diagnostics can contain private material.
+  SecurityMonitor.logSecurityEvent({
+    type: 'OPERATION_FAILED',
+    severity: 'LOW',
+    source: 'InstructionRecovery',
+    details: `Withheld ${toSingularLabel(type)} instructions: ${reason}`,
+  });
+}
+
+function validElement(element: BaseElement): boolean {
+  const { valid } = element.validate();
+  if (!valid) reportWithheld(element.type, 'element validation');
+  return valid;
+}
+
 function formatInstructions(element: BaseElement): string {
   const instructions = instructionsFor(element);
   if (!instructions?.trim()) return element.type === ElementType.ENSEMBLE ? '' : ' [No instructions]';
@@ -42,7 +59,10 @@ function formatInstructions(element: BaseElement): string {
   const checked = ContentValidator.validateAndSanitize(instructions, {
     contentContext: context === 'ensemble' ? undefined : context as ContentValidatorOptions['contentContext'],
   });
-  if (!checked.isValid || !checked.sanitizedContent) return ' [Instructions withheld: validation failed]';
+  if (!checked.isValid || !checked.sanitizedContent) {
+    reportWithheld(element.type, 'content validation');
+    return ' [Instructions withheld: validation failed]';
+  }
   const text = checked.sanitizedContent;
   const excerpt = text.slice(0, MAX_INSTRUCTIONS);
   // Quote every line, including embedded delimiters. Truncate only the payload.
@@ -90,6 +110,7 @@ export class InstructionRecovery {
 
   private blocked(type: ElementType): boolean {
     if (!this.options.blockedTypes?.has(toSingularLabel(type))) return false;
+    reportWithheld(type, 'policy');
     this.append(`[${type}] Instructions withheld by element policy.`);
     return true;
   }
@@ -100,7 +121,7 @@ export class InstructionRecovery {
     await this.visit<BaseElement>(report.items, async element => {
       if (element.type !== type) return this.append(`[${type}] Type mismatch`);
       if (templatesOnly) {
-        if (element.validate().valid) await this.members(element as Ensemble, true, [], true);
+        if (validElement(element)) await this.members(element as Ensemble, true, [], true);
       } else {
         await this.render(element, true, []);
       }
@@ -160,7 +181,7 @@ export class InstructionRecovery {
       const key = JSON.stringify([element.type, this.lookup.managerFor(element.type).storageReferenceOf(element)]);
       if (path.includes(key)) return this.append(`${label} [Cycle skipped]`);
       if (this.seen.has(key)) return;
-      if (!element.validate().valid) return this.append(`${label} [Validation failed]`);
+      if (!validElement(element)) return this.append(`${label} [Validation failed]`);
       this.append(label + formatInstructions(element));
       this.seen.add(key);
       if (element.type === ElementType.ENSEMBLE && !this.truncated) {
