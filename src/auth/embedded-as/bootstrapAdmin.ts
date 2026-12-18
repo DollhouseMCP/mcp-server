@@ -47,6 +47,7 @@
  * `'magic-link'`, `'github'`), NOT the class name.
  */
 
+import type { AuthMethodId } from './AuthMethodFactory.js';
 import type { IAuthStorageLayer } from './storage/IAuthStorageLayer.js';
 
 export type BootstrapAdminMethod = 'local-password' | 'magic-link' | 'github';
@@ -60,7 +61,7 @@ export type BootstrapAdminMethod = 'local-password' | 'magic-link' | 'github';
 export async function isBootstrapAdminFor(
   storage: IAuthStorageLayer,
   sub: string,
-  methodId: BootstrapAdminMethod,
+  methodId: AuthMethodId,
 ): Promise<boolean> {
   const bootstrap = await storage.getBootstrapState();
   return (

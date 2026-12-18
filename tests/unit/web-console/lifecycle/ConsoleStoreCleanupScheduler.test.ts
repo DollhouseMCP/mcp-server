@@ -69,6 +69,9 @@ describe('ConsoleStoreCleanupScheduler', () => {
         idempotencyRecords: 3,
         runtimeSessionPresence: 0,
         sessionActivityEvents: 0,
+        approvalAuditEvents: 0,
+        sessionActivationEvents: 0,
+        dangerZoneBlocks: 0,
       },
       errors: [],
     });
@@ -121,6 +124,9 @@ describe('ConsoleStoreCleanupScheduler', () => {
         idempotencyRecords: 3,
         runtimeSessionPresence: 0,
         sessionActivityEvents: 0,
+        approvalAuditEvents: 0,
+        sessionActivationEvents: 0,
+        dangerZoneBlocks: 0,
       },
       errors: [{ store: 'consoleSessions', error: failure }],
     });
@@ -151,6 +157,9 @@ describe('ConsoleStoreCleanupScheduler', () => {
         idempotencyRecords: 0,
         runtimeSessionPresence: 0,
         sessionActivityEvents: 0,
+        approvalAuditEvents: 0,
+        sessionActivationEvents: 0,
+        dangerZoneBlocks: 0,
       },
       errors: [
         { store: 'consoleSessions', error: sessionFailure },
@@ -160,18 +169,34 @@ describe('ConsoleStoreCleanupScheduler', () => {
     expect(cleanupStores.loginTransactionStore.sweepExpired).toHaveBeenCalledTimes(1);
   });
 
-  it('sweeps session activity retention when an activity store is configured', async () => {
-    const activity = jest.fn(() => Promise.resolve(5));
-    const cleanupStores = stores({ activity });
+  it('runs all four retention stores at the same cutoff even if one fails', async () => {
+    const failure = new Error('approval cleanup failed');
+    const activity = jest.fn(async () => 5);
+    const approval = jest.fn(async () => { throw failure; });
+    const activation = jest.fn(async () => 7);
+    const blocks = jest.fn(async () => 8);
     const scheduler = new ConsoleStoreCleanupScheduler({
-      stores: cleanupStores,
+      stores: {
+        ...stores({ activity }),
+        approvalAuditStore: { sweepExpired: approval },
+        sessionActivationStore: { sweepExpired: activation },
+        dangerZoneBlockStore: { sweepExpired: blocks },
+      },
       now: () => NOW,
     });
 
     const result = await scheduler.runOnce();
 
-    expect(result?.removed.sessionActivityEvents).toBe(5);
-    expect(activity).toHaveBeenCalledWith(NOW);
+    expect(result?.removed).toMatchObject({
+      sessionActivityEvents: 5,
+      approvalAuditEvents: 0,
+      sessionActivationEvents: 7,
+      dangerZoneBlocks: 8,
+    });
+    expect(result?.errors).toEqual([{ store: 'approvalAuditEvents', error: failure }]);
+    for (const sweep of [activity, approval, activation, blocks]) {
+      expect(sweep).toHaveBeenCalledWith(NOW);
+    }
   });
 
   it('sweeps stale runtime session presence when a runtime store is configured', async () => {

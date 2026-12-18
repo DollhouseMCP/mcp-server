@@ -752,8 +752,9 @@ describe('Billing & Plan UI', () => {
     await billingUi.init(panel, { toast: jest.fn(), navigateTo });
 
     const banner = panel.querySelector('#billing-past-due-banner')!;
-    expect(banner).not.toBeNull();
+    expect(banner.getAttribute('role')).toBe('alert');
     expect(banner.textContent).toContain('Payment failed');
+    expect(banner.textContent).toContain('retrying');
     expect(banner.textContent).toContain('Update payment method');
     const dollhouseCard = panel.querySelector('[data-billing-module="dollhouse"]')!;
     expect(dollhouseCard.getAttribute('data-module-status')).toBe('past_due');
@@ -768,6 +769,65 @@ describe('Billing & Plan UI', () => {
     await flushMicrotasks();
     expect(post).toHaveBeenCalledWith('/me/billing/portal', { body: { returnUrl: '/ui/?tab=billing' } });
     expect(navigateTo).toHaveBeenCalledWith('https://billing.stripe.com/p/session/bps_past_due');
+  });
+
+  it('handles a failed portal request across a rerender and clears the alert and badge on recovery', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    const paid = billingSnapshot({
+      trial: { active: false, endsAt: null },
+      modules: [{ module: 'dollhouse', status: 'active', sourceType: 'subscription', grantedTier: 'pro' }],
+    });
+    get.mockResolvedValueOnce({ status: 200, body: { ...paid, subscriptionStatus: 'past_due' } });
+    const toast = jest.fn();
+    const navigateTo = jest.fn();
+    await billingUi.init(panel, { toast, navigateTo });
+    const update = () => panel.querySelector<HTMLButtonElement>('#billing-past-due-portal-btn')!;
+    const portal = () => panel.querySelector<HTMLButtonElement>('#billing-portal-btn')!;
+
+    post.mockRejectedValueOnce(new Error('offline'));
+    update().click();
+    panel.querySelector<HTMLButtonElement>('[data-billing-interval="year"]')!.click();
+    expect(update().disabled).toBe(true);
+    expect(portal().disabled).toBe(true);
+    portal().click();
+    await flushMicrotasks();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(navigateTo).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith('Could not reach the billing portal.', 'error');
+    expect(update().disabled).toBe(false);
+    expect(portal().disabled).toBe(false);
+
+    const url = 'https://billing.stripe.com/p/session/bps_retry';
+    post.mockResolvedValueOnce({ status: 200, body: { url } });
+    update().click();
+    await flushMicrotasks();
+    expect(navigateTo).toHaveBeenCalledWith(url);
+    get.mockResolvedValueOnce({ status: 200, body: { ...paid, subscriptionStatus: 'active' } });
+    panel.querySelector<HTMLButtonElement>('#billing-refresh-btn')!.click();
+    await flushMicrotasks();
+    expect(panel.querySelector('#billing-past-due-banner')).toBeNull();
+    expect(panel.querySelector('.billing-status-badge--past_due')).toBeNull();
+    expect(panel.querySelector('[data-billing-module="dollhouse"] .billing-status-badge')?.textContent).toBe('Active');
+  });
+
+  it('renders API text literally and disables both portal buttons when the portal is unavailable', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    const label = '<b>Unknown</b>';
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({
+      effectiveTier: label, portalAvailable: false, subscriptionStatus: 'past_due',
+      modules: [{ module: label, status: 'active', sourceType: 'promo', grantedTier: 'team' }],
+    }) });
+    await billingUi.init(panel);
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe(label);
+    expect(panel.querySelector('#billing-promo-banner')?.textContent).toContain(label);
+    expect(panel.querySelector('b')).toBeNull();
+    expect(panel.querySelector<HTMLButtonElement>('#billing-past-due-portal-btn')?.disabled).toBe(true);
+    expect(panel.querySelector<HTMLButtonElement>('#billing-portal-btn')?.disabled).toBe(true);
+    get.mockResolvedValueOnce({ status: 503, body: { detail: label } });
+    panel.querySelector<HTMLButtonElement>('#billing-refresh-btn')!.click();
+    await flushMicrotasks();
+    expect(panel.querySelector('#billing-load-error')?.textContent).toBe(label);
+    expect(panel.querySelector('b')).toBeNull();
   });
 
   it('shows no Past Due banner or badge for active, trialing, or no subscription', async () => {

@@ -1,6 +1,8 @@
 /** Portfolio create/edit/delete and GitHub sync controls. */
 
 import { del, get, patch, post } from './api.js';
+import { modalOpen, plainKey, trapTab } from './keyboard-nav.js';
+import { confirmDialog } from './ui-utils.js';
 import { parseBrowserYaml } from './yaml-safety.js';
 
 const TYPES = ['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'];
@@ -104,7 +106,7 @@ const SYNC_POLL_LIMIT = 60;
 // previous workspace and removes its document-level listeners first.
 let activeWorkspaceCleanup = null;
 
-export function createPortfolioAuthoring({ host, hasRoute, notify, refresh }) {
+export function createPortfolioAuthoring({ host, hasRoute, notify, refresh, returnFocus = restoreFocus }) {
   const capabilities = Object.freeze({
     create: hasRoute('POST', '/me/portfolio/elements/:type'),
     edit: hasRoute('PATCH', '/me/portfolio/elements/:type/:name'),
@@ -118,7 +120,7 @@ export function createPortfolioAuthoring({ host, hasRoute, notify, refresh }) {
     capabilities,
     openCreate: () => openEditor({ host, mode: 'create', capabilities, notify, refresh }),
     openImport: () => openEditor({ host, mode: 'import', capabilities, notify, refresh }),
-    openEdit: element => openEditor({ host, mode: 'edit', element, capabilities, notify, refresh }),
+    openEdit: (element, opener) => openEditor({ host, mode: 'edit', element, capabilities, notify, refresh, opener, returnFocus }),
     deleteElement: element => deleteElement(element, { notify, refresh }),
     openSync: () => openSync({ notify, refresh }),
   });
@@ -126,7 +128,7 @@ export function createPortfolioAuthoring({ host, hasRoute, notify, refresh }) {
 
 function openEditor(context) {
   activeWorkspaceCleanup?.();
-  const previousFocus = document.activeElement;
+  const previousFocus = context.opener ?? document.activeElement;
   const browser = context.host.querySelector('[data-portfolio-browser]');
   const workspace = context.host.querySelector('[data-portfolio-authoring]');
   workspace.innerHTML = editorWorkspace(context);
@@ -143,11 +145,11 @@ function openEditor(context) {
     workspace.hidden = true;
     browser.hidden = false;
     activeWorkspaceCleanup = null;
-    restoreFocus(previousFocus);
+    (context.returnFocus ?? restoreFocus)(previousFocus);
   };
   const requestClose = async () => {
     if (unsavedImport || formDraft(form) !== initialDraft) {
-      const discard = await confirmDialog('Discard this unsaved draft?', 'Discard draft');
+      const discard = await confirmDialog('Discard this unsaved draft?', 'Discard draft', 'portfolio-confirm');
       if (!discard) return;
     }
     close();
@@ -156,7 +158,7 @@ function openEditor(context) {
     requestClose().catch(() => context.notify('Could not close the editor. Please try again.', 'error'));
   };
   const onKeydown = event => {
-    if (event.key === 'Escape' && !workspace.hidden) {
+    if (event.key === 'Escape' && plainKey(event) && !context.host.hidden && !workspace.hidden && !modalOpen()) {
       event.preventDefault();
       closeFromUi();
     }
@@ -1347,7 +1349,7 @@ async function deleteElement(element, { notify, refresh }) {
 
 function confirmDelete(element) {
   const name = element.display_name || element.name;
-  return confirmDialog(`Permanently delete “${name}”? This cannot be undone.`, 'Delete permanently');
+  return confirmDialog(`Permanently delete “${name}”? This cannot be undone.`, 'Delete permanently', 'portfolio-confirm');
 }
 
 async function openSync({ notify, refresh }) {
@@ -1356,6 +1358,7 @@ async function openSync({ notify, refresh }) {
   const controller = new AbortController();
   document.body.appendChild(dialog);
   document.body.classList.add('modal-open');
+  dialog.addEventListener('keydown', trapTab);
   dialog.showModal();
   focusElement(dialog.querySelector('[name="direction"]'));
   const close = () => {
@@ -1495,39 +1498,6 @@ function responseDetail(response, fallback) {
 
 function elementPath(element) {
   return `/me/portfolio/elements/${encodeURIComponent(element.type)}/${encodeURIComponent(element.name)}`;
-}
-
-function confirmDialog(message, confirmLabel) {
-  return new Promise(resolve => {
-    document.getElementById('portfolio-confirm')?.remove();
-    const previousFocus = document.activeElement;
-    const modal = document.createElement('div');
-    modal.className = 'confirm-modal';
-    modal.id = 'portfolio-confirm';
-    modal.innerHTML = `<div class="confirm-backdrop"></div><div class="confirm-card" role="dialog" aria-modal="true" aria-label="Confirm deletion"><p class="confirm-msg">${escapeHtml(message)}</p><div class="confirm-actions"><button class="btn btn-ghost" data-confirm="0" type="button">Cancel</button><button class="btn btn-primary portfolio-danger" data-confirm="1" type="button">${escapeHtml(confirmLabel)}</button></div></div>`;
-    document.body.appendChild(modal);
-    const buttons = [...modal.querySelectorAll('button')];
-    const done = value => {
-      modal.remove();
-      document.removeEventListener('keydown', onKey);
-      restoreFocus(previousFocus);
-      resolve(value);
-    };
-    const onKey = event => {
-      if (event.key === 'Escape') done(false);
-      if (event.key !== 'Tab') return;
-      event.preventDefault();
-      const active = document.activeElement;
-      const current = active instanceof HTMLButtonElement ? buttons.indexOf(active) : -1;
-      const offset = event.shiftKey ? -1 : 1;
-      buttons[(current + offset + buttons.length) % buttons.length].focus();
-    };
-    modal.querySelector('.confirm-backdrop').addEventListener('click', () => done(false));
-    modal.querySelector('[data-confirm="0"]').addEventListener('click', () => done(false));
-    modal.querySelector('[data-confirm="1"]').addEventListener('click', () => done(true));
-    document.addEventListener('keydown', onKey);
-    buttons[1].focus();
-  });
 }
 
 function delay(ms, signal) {

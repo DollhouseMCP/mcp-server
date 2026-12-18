@@ -10,7 +10,7 @@ import { isolatedServerEnv } from '../../../helpers/isolated-server-env.cjs';
  * imports this module directly.
  */
 import { spawn, type ChildProcess, execFile } from 'node:child_process';
-import { createWriteStream, mkdirSync } from 'node:fs';
+import { createWriteStream, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -101,13 +101,21 @@ export interface BootedApp {
   logPath: string;
 }
 
-export function bootApp(runDir: string, options: { fresh?: boolean } = {}): BootedApp {
+export function createBootKeys() {
+  const b64 = () => randomBytes(32).toString('base64');
+  const hex = () => randomBytes(32).toString('hex');
+  return {
+    opaque: b64(), consoleKey: b64(), correlation: b64(), wrapping: b64(),
+    cookie: hex(), invite: hex(), master: b64(),
+  };
+}
+
+export function bootApp(runDir: string, options: { fresh?: boolean; keys?: ReturnType<typeof createBootKeys> } = {}): BootedApp {
   const homeDir = appHome(runDir, options);
   mkdirSync(path.join(runDir, 'logs'), { recursive: true });
   for (const d of ['cwd', 'run', 'portfolio', 'cache', 'logs']) mkdirSync(path.join(homeDir, d), { recursive: true });
-  const b64 = () => randomBytes(32).toString('base64');
-  const hex = () => randomBytes(32).toString('hex');
-  const opaqueHmacKey = b64();
+  const keys = options.keys ?? createBootKeys();
+  const opaqueHmacKey = keys.opaque;
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -135,12 +143,15 @@ export function bootApp(runDir: string, options: { fresh?: boolean } = {}): Boot
     DOLLHOUSE_WEB_CONSOLE_PRODUCTION_DATABASE_USER: APP_ROLE,
     DOLLHOUSE_WEB_CONSOLE_PORTFOLIO_WRITE_ROUTES_ENABLED: 'true',
     DOLLHOUSE_WEB_CONSOLE_OPAQUE_HMAC_KEY: opaqueHmacKey,
-    DOLLHOUSE_WEB_CONSOLE_SECRET_ENCRYPTION_KEY: b64(),
+    DOLLHOUSE_WEB_CONSOLE_SECRET_ENCRYPTION_KEY: keys.consoleKey,
     DOLLHOUSE_WEB_CONSOLE_SECRET_ENCRYPTION_KEY_ID: 'web-console-e2e-pw-v1',
-    DOLLHOUSE_WEB_CONSOLE_PROTECTED_CORRELATION_HMAC_KEY: b64(),
-    DOLLHOUSE_COOKIE_SIGNING_SECRET: hex(),
-    DOLLHOUSE_INVITE_TOKEN_SECRET: hex(),
-    DOLLHOUSE_MASTER_ENCRYPTION_KEY: b64(),
+    DOLLHOUSE_WEB_CONSOLE_PROTECTED_CORRELATION_HMAC_KEY: keys.correlation,
+    DOLLHOUSE_COOKIE_SIGNING_SECRET: keys.cookie,
+    DOLLHOUSE_INVITE_TOKEN_SECRET: keys.invite,
+    DOLLHOUSE_MASTER_ENCRYPTION_KEY: keys.master,
+    DOLLHOUSE_DB_SECRET_WRITE_FORMAT: 'v2',
+    DOLLHOUSE_DB_SECRET_KEK: keys.wrapping,
+    DOLLHOUSE_DB_SECRET_KEK_ID: 'pw-db',
     DOLLHOUSE_SECURITY_MODE: 'strict',
     DOLLHOUSE_RUN_DIR: path.join(homeDir, 'run'),
     DOLLHOUSE_PORTFOLIO_DIR: path.join(homeDir, 'portfolio'),
@@ -165,4 +176,24 @@ export function bootApp(runDir: string, options: { fresh?: boolean } = {}): Boot
   child.stdout.pipe(logStream);
   child.stderr.pipe(logStream);
   return { child, opaqueHmacKey, logPath };
+}
+
+// Only the spawned test app can be restarted. Keep the ephemeral keys out of
+// the pid file, command line, browser context and Playwright attachments.
+export async function restartTestApp() {
+  const runDir = path.join(process.cwd(), '.console-e2e-pw');
+  const pid = Number(process.env.E2E_PW_INITIAL_PID);
+  const encoded = process.env.E2E_PW_BOOT_KEYS;
+  if (!Number.isSafeInteger(pid) || pid < 2 || !encoded) throw new Error('Missing Playwright boot state');
+  const keys: ReturnType<typeof createBootKeys> = JSON.parse(encoded);
+  process.kill(-pid, 'SIGTERM');
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    try { process.kill(pid, 0); } catch { break; }
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  const { child, logPath } = bootApp(runDir, { fresh: true, keys });
+  writeFileSync(path.join(runDir, 'app.pid'), String(child.pid));
+  await waitForHealth(BASE_URL, 90000);
+  return { logPath, keys };
 }

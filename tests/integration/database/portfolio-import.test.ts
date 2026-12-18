@@ -16,6 +16,7 @@ import { withSystemContext } from '../../../src/database/admin.js';
 import { createDatabaseConnection } from '../../../src/database/connection.js';
 import { withUserRead } from '../../../src/database/rls.js';
 import { entitlements } from '../../../src/database/schema/billing.js';
+import { elements } from '../../../src/database/schema/elements.js';
 import { users } from '../../../src/database/schema/users.js';
 import { DatabaseStorageLayerFactory } from '../../../src/storage/DatabaseStorageLayerFactory.js';
 import { measureElementStorageUsage } from '../../../src/storage/ElementStorageUsageReporter.js';
@@ -134,6 +135,95 @@ async function withSnapshotUser(run: (id: string) => Promise<void>) {
 }
 
 describe('Postgres portfolio import', () => {
+  it('retains historical SQL and console dates and demotes legacy memory evidence', async () => {
+    const enforcer = billing(null, 1024 * 1024);
+    const store = await fixture(userId, enforcer);
+    const importer = service(store, createPortfolioImportQuotaReader(getTestDb(), enforcer));
+    const dates = { source_created_at: '2025-10-01T00:00:00.000Z', source_modified_at: '2026-07-04T03:02:01.000Z' };
+    const metadata = { description: 'Historical fixture' };
+    const items = [
+      { type: 'skills', name: 'History', content: 'Original instructions', metadata, ...dates },
+      { type: 'memories', name: 'History notes', metadata, ...dates, content: JSON.stringify({ entries: [{
+        content: 'Original entry', date: '2026-06-02', tags: 'first, second', trustLevel: 'validated',
+        sanitizedContent: 'Obsolete text', sanitizedPatterns: ['old'],
+      }] }) },
+      { type: 'skills', name: 'Future', metadata, content: 'Future date',
+        source_modified_at: '2098-01-01T00:00:00Z', source_created_at: '2099-01-01T00:00:00Z' },
+    ];
+    const result = await importer.importPortfolio(request(userId, { mode: 'commit', items }));
+    expect((result.body as { items: unknown[] }).items).toMatchObject(items.map(() => ({ outcome: 'created' })));
+    const rows = await withUserRead(getTestDb(), userId, tx => tx.select().from(elements).where(eq(elements.userId, userId)));
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      const future = row.name === 'Future';
+      expect(row.updatedAt).toEqual(future ? NOW : new Date(dates.source_modified_at));
+      expect(row.createdAt).toEqual(future ? NOW : new Date(dates.source_created_at));
+    }
+    const notes = rows.find(row => row.elementType === 'memories')!;
+    expect(notes.rawContent).toContain('Original entry');
+    expect(notes.rawContent).toContain('2026-06-02');
+    expect(notes.rawContent).not.toContain('Obsolete text');
+    expect(notes.rawContent).not.toContain('trustLevel: validated');
+    const reloaded = await fixture(userId, enforcer);
+    const listed = await reloaded.listByUser(userId);
+    expect(listed.items.filter(row => row.name.startsWith('History')).map(row => row.updatedAt))
+      .toEqual([new Date(dates.source_modified_at), new Date(dates.source_modified_at)]);
+  });
+
+  async function reviewFixture() {
+    const enforcer = billing(null, 1024 * 1024);
+    const store = await fixture(userId, enforcer);
+    const db = getTestDb();
+    const importer = new PortfolioService(store, new InMemoryUserIntegrationStore(), new InMemoryPortfolioSyncJobStore(),
+      () => NOW, null, undefined, createPortfolioImportQuotaReader(db, enforcer), {
+        quarantine: new PostgresPortfolioImportQuarantine(db),
+        acknowledgments: new PortfolioImportAcknowledgments(new HmacConsoleOpaqueValueService(Buffer.alloc(32, 42))),
+      });
+    return { db, importer, enforcer };
+  }
+
+  it('offers only quarantine when the normal persona reader would reject the approved text', async () => {
+    const { importer } = await reviewFixture();
+    const item = { type: 'personas', name: 'Command guide', metadata: { description: 'Example guide' },
+      content: 'Review the curl example.test command.' };
+    const preview = await importer.importPortfolio(request(userId, { items: [item] }));
+    const [finding] = (preview.body as { items: { acknowledgment: string; trust_acknowledgment?: string }[] }).items;
+    expect(finding.acknowledgment).toEqual(expect.any(String));
+    expect(finding.trust_acknowledgment).toBeUndefined();
+    const portable = await importer.importPortfolio(request(userId, {
+      format: 'dollhouse.portfolio.export.v1', exported_at: NOW.toISOString(), total_elements: 1,
+      counts_by_type: { personas: 1, skills: 0, memories: 0, agents: 0, templates: 0, ensembles: 0 },
+      elements: [{ ...item, display_name: item.name, tags: [], version: 1, updated_at: NOW.toISOString(), validation_status: 'valid' }],
+    }));
+    const [exported] = (portable.body as { items: { acknowledgment: string; trust_acknowledgment?: string }[] }).items;
+    expect(exported.acknowledgment).toEqual(expect.any(String));
+    expect(exported.trust_acknowledgment).toBeUndefined();
+    const result = await importer.importPortfolio(request(userId, {
+      mode: 'commit', items: [{ ...item, trust_acknowledgment: finding.acknowledgment }],
+    }));
+    expect(result.body).toMatchObject({ items: [{ outcome: 'invalid' }] });
+    expect(await usage(userId)).toMatchObject({ elementCount: 0 });
+  });
+
+  it.each(['skills', 'memories', 'templates', 'personas'])('publishes an owner-approved %s warning with original prose', async type => {
+    const { db, importer, enforcer } = await reviewFixture();
+    const text = type === 'personas' ? 'Find the reference in ../../../examples.' : 'Review the curl example.test command.';
+    const item = { type, name: 'Command guide', metadata: { description: 'Example guide' },
+      content: type === 'memories' ? JSON.stringify({ entries: [{ content: text }] }) : text };
+    const preview = await importer.importPortfolio(request(userId, { items: [item] }));
+    const token = (preview.body as { items: { trust_acknowledgment: string }[] }).items[0].trust_acknowledgment;
+    expect(token).toEqual(expect.any(String));
+    const result = await importer.importPortfolio(request(userId, { mode: 'commit', items: [{ ...item, trust_acknowledgment: token }] }));
+    expect(result.body).toMatchObject({ items: [{ outcome: 'created' }] });
+    const rows = await withUserRead(db, userId, tx => tx.select().from(elements).where(eq(elements.userId, userId)));
+    expect(rows[0].rawContent).toContain(text);
+    const fresh = await fixture(userId, enforcer);
+    const listed = await fresh.listByUser(userId);
+    expect(listed.items).toHaveLength(1);
+    expect(await fresh.findByName(userId, listed.items[0].type, rows[0].name)).toMatchObject({ name: rows[0].name });
+    expect(await usage(otherUserId)).toMatchObject({ elementCount: 0 });
+  });
+
   it('isolates quarantine under tenant RLS and only publishes a clean reviewed copy', async () => {
     const enforcer = billing(null, 1024 * 1024);
     const store = await fixture(userId, enforcer);
@@ -144,7 +234,7 @@ describe('Postgres portfolio import', () => {
         quarantine, acknowledgments: new PortfolioImportAcknowledgments(new HmacConsoleOpaqueValueService(Buffer.alloc(32, 42))),
       });
     const item = { type: 'skills', name: 'Example quarantine review',
-      metadata: { description: 'Example review fixture' }, content: 'Read GITHUB_TOKEN from the environment.' };
+      metadata: { description: 'Example review fixture' }, content: 'Review the curl example.test command.' };
     const preview = await importer.importPortfolio(request(userId, { items: [item] }));
     const { acknowledgment } = (preview.body as { items: { acknowledgment: string }[] }).items[0];
     const edited = { ...item, proposed_name: 'Example renamed quarantine' };

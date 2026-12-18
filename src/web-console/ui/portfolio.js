@@ -20,6 +20,7 @@ import { createPortfolioAuthoring } from './portfolio-authoring.js';
 import { renderElementDetail } from './portfolio-detail.js';
 import { openPortfolioImport } from './portfolio-import.js';
 import { PORTFOLIO_IMPORT_PATH } from './portfolio-import-source.js';
+import { bindGroupKeys, bindListKeys, focusItem, nextIndex, trapTab } from './keyboard-nav.js';
 import { escapeHtml } from './ui-utils.js';
 
 // Plural API type → singular CSS/display type (drives the --family colour lanes
@@ -34,6 +35,8 @@ const TYPE_META = {
 };
 const TYPES = Object.keys(TYPE_META);
 const PAGE_SIZE = 24;
+const CARD_SELECTOR = '.element-card';
+const SEARCH_SELECTOR = '#pf-search';
 
 const state = {
   elements: [],
@@ -63,7 +66,7 @@ export async function init(panelEl, ctx = {}) {
   host = panelEl;
   notify = ctx.toast || notify;
   hasRoute = ctx.hasRoute || hasRoute;
-  authoring = createPortfolioAuthoring({ host, hasRoute, notify, refresh: refreshPortfolio });
+  authoring = createPortfolioAuthoring({ host, hasRoute, notify, refresh: refreshPortfolio, returnFocus: restorePortfolioFocus });
   state.collection.installEnabled = hasRoute('POST', '/me/portfolio/from-collection');
   host.innerHTML = template();
   const collectionAvailable = hasRoute('GET', '/collection/elements');
@@ -136,7 +139,7 @@ function template() {
   </div>
 
   <div id="pf-read-failures" role="status" hidden></div>
-  <ul class="elements-grid" id="pf-grid"></ul>
+  <ul class="elements-grid" id="pf-grid" aria-label="Portfolio elements" tabindex="-1"></ul>
 
   <nav class="pagination" id="pf-pagination" hidden aria-label="Page navigation">
     <button class="pagination-btn" id="pf-prev" type="button">&#8249; Prev</button>
@@ -157,7 +160,7 @@ async function load() {
     hasRoute('GET', '/me/portfolio') ? get('/me/portfolio') : Promise.resolve(null),
   ]);
   if (list.status !== 200) {
-    grid.innerHTML = `<li class="panel-placeholder">Couldn't load your portfolio (status ${list.status}).</li>`;
+    grid.innerHTML = `<li class="panel-placeholder">Couldn't load your portfolio (status ${escapeHtml(list.status)}).</li>`;
     return;
   }
   // Local portfolio elements are flagged so the LOCAL badge + Portfolio source filter work.
@@ -339,8 +342,10 @@ function renderTypeFilters() {
   for (const el of items) counts[el.type] = (counts[el.type] ?? 0) + 1;
   const chips = [typeFilterChip('all', 'All', '', items.length)];
   for (const t of TYPES) chips.push(typeFilterChip(t, TYPE_META[t].label, TYPE_META[t].singular, counts[t] ?? 0));
-  host.querySelector('#pf-type-filters').innerHTML =
-    '<legend class="sr-only">Filter by element type</legend>' + chips.join('');
+  const group = host.querySelector('#pf-type-filters');
+  const index = [...group.querySelectorAll('button')].indexOf(document.activeElement);
+  group.innerHTML = '<legend class="sr-only">Filter by element type</legend>' + chips.join('');
+  group.querySelectorAll('button')[index]?.focus();
 }
 
 function sourceElements() {
@@ -384,6 +389,8 @@ function renderReadFailures() {
 function render() {
   renderReadFailures();
   const grid = host.querySelector('#pf-grid');
+  const previous = grid.querySelector('.element-card[tabindex="0"]');
+  const focused = grid.contains(document.activeElement) ? document.activeElement : null;
   grid.dataset.view = state.view; // the ported CSS styles .elements-grid[data-view="list"|"grid"]
   const items = visibleElements();
   const pages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
@@ -400,7 +407,11 @@ function render() {
       : '<li class="panel-placeholder">No elements yet. Create one to get started.</li>';
   } else {
     grid.innerHTML = pageItems.map(card).join('');
+    const cards = [...grid.querySelectorAll(CARD_SELECTOR)];
+    setCurrentCard(cards.find(item => sameCard(item, previous)) ?? cards[0]);
   }
+
+  if (focused) restorePortfolioFocus(focused);
 
   const typeSuffix = state.type === 'all' ? '' : ` · ${TYPE_META[state.type]?.label ?? ''}`;
   const countText = `${items.length} element${items.length === 1 ? '' : 's'}${typeSuffix}`;
@@ -423,9 +434,9 @@ function card(el) {
   const isCollection = el.source === 'collection';
   const actions = isCollection ? installAction(el) : portfolioCardActions(el);
   return `
-  <article class="element-card" data-type="${escapeAttr(singular)}" data-key="${escapeAttr(el.type)}" data-name="${escapeAttr(el.name)}"
+  <li class="element-card" data-type="${escapeAttr(singular)}" data-key="${escapeAttr(el.type)}" data-name="${escapeAttr(el.name)}"
     ${isCollection && el.path ? `data-path="${escapeAttr(el.path)}"` : ''}
-    role="listitem" tabindex="0" aria-label="View ${escapeHtml(title(el))}">
+    aria-haspopup="dialog" aria-keyshortcuts="Enter Space" tabindex="-1" aria-label="View ${escapeHtml(title(el))}">
     <div class="card-header">
       <h3 class="card-title">${escapeHtml(title(el))}</h3>
       <div class="card-badges">
@@ -451,7 +462,7 @@ function card(el) {
         : ''}
     </footer>
     <div class="card-inline-detail"></div>
-  </article>`;
+  </li>`;
 }
 
 function portfolioCardActions(el) {
@@ -509,14 +520,64 @@ function renderComponentSummary(el) {
 
 /* ── Controls ───────────────────────────────────────────────────────────── */
 
+function sameCard(card, previous) {
+  if (!previous) return false;
+  const { path, key, name } = card.dataset;
+  return path === previous.dataset.path && key === previous.dataset.key && name === previous.dataset.name;
+}
+
+function setCurrentCard(current) {
+  for (const item of host.querySelectorAll('#pf-grid .element-card')) {
+    item.tabIndex = item === current ? 0 : -1;
+    for (const action of item.querySelectorAll('[data-action]')) action.tabIndex = item.tabIndex;
+  }
+}
+
+// Hydration may have replaced the opener while a dialog or editor was open.
+function restorePortfolioFocus(previous) {
+  if (previous?.isConnected && previous !== document.body && !previous.disabled) {
+    focusItem(previous);
+    return;
+  }
+  const current = host.querySelector('.element-card[tabindex="0"]');
+  const action = [...(current?.querySelectorAll('[data-action]:enabled') ?? [])]
+    .find(button => button.dataset.action === previous?.dataset.action);
+  focusItem(action ?? current ?? host.querySelector('#pf-grid'));
+}
+
+function moveCardCursor(event) {
+  const cards = [...host.querySelectorAll('#pf-grid .element-card')];
+  const index = cards.indexOf(event.target);
+  if (index < 0 && event.key !== 'j' && event.key !== 'k') return;
+  const next = nextIndex(event.key, index, cards.length);
+  if (next >= 0) {
+    event.preventDefault();
+    focusItem(cards[next]);
+  } else if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    if (!event.repeat) event.target.click();
+  }
+}
+
+function bindPortfolioKeys() {
+  const grid = host.querySelector('#pf-grid');
+  bindListKeys(grid, host.querySelector(SEARCH_SELECTOR), moveCardCursor, restorePortfolioFocus);
+  grid.addEventListener('focusin', event => {
+    const item = event.target.closest(CARD_SELECTOR);
+    if (item && item.tabIndex !== 0) setCurrentCard(item);
+  });
+  for (const group of host.querySelectorAll('#pf-type-filters, #pf-view, #pf-source')) bindGroupKeys(group, 'button');
+}
+
 function wireControls() {
+  bindPortfolioKeys();
   host.querySelector('#pf-create')?.addEventListener('click', () => authoring.openCreate());
   host.querySelector('#pf-import')?.addEventListener('click', () => authoring.openImport());
   host.querySelector('#pf-import-portfolio')?.addEventListener('click', event => {
     openPortfolioImport(event.currentTarget, refreshPortfolio, hasRoute('GET', `${PORTFOLIO_IMPORT_PATH}/quarantine`));
   });
   host.querySelector('#pf-sync')?.addEventListener('click', () => authoring.openSync());
-  host.querySelector('#pf-search').addEventListener('input', (e) => { state.search = e.target.value; state.page = 1; render(); });
+  host.querySelector(SEARCH_SELECTOR).addEventListener('input', (e) => { state.search = e.target.value; state.page = 1; render(); });
   host.querySelector('#pf-sort').addEventListener('change', (e) => { state.sort = e.target.value; render(); });
   host.querySelector('#pf-view').addEventListener('click', (e) => toggleGroup(e, '.view-btn', '#pf-view', v => { state.view = v; }));
   host.querySelector('#pf-source').addEventListener('click', (e) => toggleGroup(e, '.source-btn', '#pf-source', v => {
@@ -538,13 +599,14 @@ function wireControls() {
   host.querySelector('#pf-prev').addEventListener('click', () => { state.page--; render(); });
   host.querySelector('#pf-next').addEventListener('click', () => { state.page++; render(); });
   host.querySelector('#pf-grid').addEventListener('click', (e) => {
-    const cardEl = e.target.closest('.element-card'); if (!cardEl) return;
+    const cardEl = e.target.closest(CARD_SELECTOR); if (!cardEl) return;
+    setCurrentCard(cardEl);
     const list = visibleElements();
     // Collection cards resolve by catalog path — the only key unique across
     // categorized catalogs (names are file stems, unique per directory only).
     const idx = cardEl.dataset.path
       ? list.findIndex(el => el.path === cardEl.dataset.path)
-      : list.findIndex(el => el.type === cardEl.dataset.key && el.name === cardEl.dataset.name);
+      : list.findIndex(el => el.source !== 'collection' && el.type === cardEl.dataset.key && el.name === cardEl.dataset.name);
     if (idx < 0) return;
     const installBtn = e.target.closest('[data-action="install"]');
     if (installBtn) { e.stopPropagation(); void installCard(list[idx], installBtn); return; }   // install without opening
@@ -552,7 +614,7 @@ function wireControls() {
     if (dlBtn) { e.stopPropagation(); void downloadCard(list[idx], dlBtn); return; }   // download without opening
     const editBtn = e.target.closest('[data-action="edit"]');
     if (editBtn) { e.stopPropagation(); void editCard(list[idx], editBtn); return; }
-    void openModal(list, idx);
+    void openModal(list, idx, cardEl);
   });
 }
 
@@ -565,6 +627,12 @@ function ensureModal() {
   const dlg = document.createElement('dialog');
   dlg.id = 'pf-modal';
   dlg.className = 'modal';
+  dlg.setAttribute('aria-labelledby', 'pf-modal-title');
+  dlg.addEventListener('keydown', trapTab);
+  dlg.addEventListener('cancel', event => {
+    event.preventDefault();
+    closeDetailModal();
+  });
   dlg.innerHTML = `
     <div class="modal-dialog">
       <header class="modal-header">
@@ -592,7 +660,7 @@ function ensureModal() {
           <button class="modal-nav-btn" data-act="next" aria-label="Next">&#8250;</button>
         </div>
       </div>
-      <div class="modal-body" id="pf-modal-body" tabindex="-1"></div>
+      <div class="modal-body" id="pf-modal-body" tabindex="0"></div>
     </div>`;
   document.body.appendChild(dlg);
   dlg.addEventListener('click', (e) => { if (e.target === dlg) closeDetailModal(); });        // backdrop click
@@ -606,10 +674,10 @@ let modalEl = null;
 let modalContent = '';
 let modalPreviousFocus = null;
 
-async function openModal(list, idx) {
+async function openModal(list, idx, opener) {
   ensureModal();
   modalList = list; modalIdx = idx; modalEl = list[idx];
-  modalPreviousFocus = document.activeElement;
+  if (opener) modalPreviousFocus = opener;
   const dlg = document.getElementById('pf-modal');
   const body = dlg.querySelector('#pf-modal-body');
   setHeader(modalEl);
@@ -620,9 +688,15 @@ async function openModal(list, idx) {
 
   // Fetch the full element (metadata + content) — the legacy did the same on open.
   // Collection elements come from the catalog endpoint; portfolio from /me.
-  const res = await get(detailPath(modalEl));
+  const requested = modalEl;
+  const res = await get(detailPath(requested)).catch(() => null);
+  if (!dlg.open || requested !== modalEl) return;
+  if (!res) {
+    body.textContent = 'Could not reach the server.';
+    return;
+  }
   if (res.status !== 200 || !res.body) {
-    body.innerHTML = `<p class="panel-placeholder">Couldn't load this element (status ${res.status}).</p>`;
+    body.textContent = `Couldn't load this element (status ${res.status}).`;
     return;
   }
   modalEl = { ...modalEl, ...res.body, metadata: res.body.metadata ?? {}, _etag: res.etag };
@@ -817,31 +891,42 @@ async function refreshPortfolio() {
   } catch { /* leave the current portfolio view; the next full load will catch up */ }
 }
 
-function onToolbar(e) {
-  const btn = e.target.closest('[data-act]'); if (!btn) return;
-  const act = btn.dataset.act;
-  if (act === 'render') {
-    modalShowRaw = !modalShowRaw;
-    btn.innerHTML = modalShowRaw ? '&#8644; Rendered' : '&#8644; Raw';
-    renderModalBody();
-  } else if (act === 'copy') {
-    navigator.clipboard?.writeText(rawSource(modalEl)).then(() => notify('Copied to clipboard.', 'success'), () => notify('Could not copy to clipboard.', 'error'));
-  } else if (act === 'download') {
-    downloadElement(modalEl);
-  } else if (act === 'install') {
-    void installFromModal(btn);
-  } else if (act === 'edit') {
-    const element = modalEl;
-    closeDetailModal();
-    authoring.openEdit(element);
-  } else if (act === 'delete') {
-    const element = modalEl;
-    closeDetailModal();
-    authoring.deleteElement(element);
-  } else if (act === 'prev' && modalIdx > 0) {
-    void openModal(modalList, modalIdx - 1);
-  } else if (act === 'next' && modalIdx < modalList.length - 1) {
-    void openModal(modalList, modalIdx + 1);
+function onToolbar(event) {
+  const button = event.target.closest('[data-act]');
+  if (!button) return;
+  const action = button.dataset.act;
+  switch (action) {
+    case 'render':
+      modalShowRaw = !modalShowRaw;
+      button.textContent = modalShowRaw ? '⇄ Rendered' : '⇄ Raw';
+      renderModalBody();
+      break;
+    case 'copy':
+      void navigator.clipboard?.writeText(rawSource(modalEl)).then(
+        () => notify('Copied to clipboard.', 'success'),
+        () => notify('Could not copy to clipboard.', 'error'),
+      );
+      break;
+    case 'download':
+      downloadElement(modalEl);
+      break;
+    case 'install':
+      void installFromModal(button);
+      break;
+    case 'edit':
+    case 'delete': {
+      const element = modalEl;
+      closeDetailModal();
+      if (action === 'edit') authoring.openEdit(element);
+      else void authoring.deleteElement(element);
+      break;
+    }
+    case 'prev':
+    case 'next': {
+      const next = modalIdx + (action === 'prev' ? -1 : 1);
+      if (modalList[next]) void openModal(modalList, next);
+      break;
+    }
   }
 }
 
@@ -855,7 +940,7 @@ async function editCard(element, button) {
       notify('This element could not be opened for safe editing.', 'error');
       return;
     }
-    authoring.openEdit(element);
+    authoring.openEdit(element, button);
   } finally {
     button.disabled = false;
     button.textContent = prior;
@@ -866,7 +951,7 @@ function closeDetailModal() {
   const dialog = document.getElementById('pf-modal');
   if (dialog?.open) dialog.close();
   document.body.classList.remove('modal-open');
-  if (modalPreviousFocus instanceof HTMLElement && modalPreviousFocus.isConnected) modalPreviousFocus.focus();
+  restorePortfolioFocus(modalPreviousFocus);
   modalPreviousFocus = null;
 }
 

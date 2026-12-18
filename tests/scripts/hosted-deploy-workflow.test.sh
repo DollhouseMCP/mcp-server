@@ -5,6 +5,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 HOSTED_DEPLOY="${REPO_ROOT}/scripts/hosted-deploy.sh"
+unset DOLLHOUSE_MASTER_ENCRYPTION_KEY DOLLHOUSE_MASTER_ENCRYPTION_KEY_VERSION DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED
+unset DOLLHOUSE_DB_SECRET_WRITE_FORMAT
+DOLLHOUSE_DB_SECRET_KEK="$(openssl rand -base64 32)"
+DOLLHOUSE_DB_SECRET_KEKS_RETIRED="old=$(openssl rand -base64 32)"
+export DOLLHOUSE_DB_SECRET_KEK DOLLHOUSE_DB_SECRET_KEKS_RETIRED DOLLHOUSE_DB_SECRET_KEK_ID=active
 export DOLLHOUSE_HOSTED_CADDY_IMAGE="${DOLLHOUSE_HOSTED_CADDY_IMAGE:-registry.example.test/team/caddy@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
 export DOLLHOUSE_HOSTED_CADDY_DATA_VOLUME="${DOLLHOUSE_HOSTED_CADDY_DATA_VOLUME:-fixture_data}"
 export DOLLHOUSE_HOSTED_CADDY_CONFIG_VOLUME="${DOLLHOUSE_HOSTED_CADDY_CONFIG_VOLUME:-fixture_config}"
@@ -496,7 +501,13 @@ expected_phases=$'release:prepare\nrelease:confirm\nrelease:probe-fence\nrelease
 log "running update workflow"
 DOCKER_LOG="${TMP_ROOT}/docker-update.log"
 commit_source_version "v2"
-run_hosted update
+(
+  unset DOLLHOUSE_DB_SECRET_KEK DOLLHOUSE_DB_SECRET_KEK_ID DOLLHOUSE_DB_SECRET_KEKS_RETIRED
+  run_hosted update
+)
+assert_contains "${DEPLOY_DIR}/.env.production" "DOLLHOUSE_DB_SECRET_KEK=${DOLLHOUSE_DB_SECRET_KEK}"
+assert_contains "${DEPLOY_DIR}/.env.production" "DOLLHOUSE_DB_SECRET_KEK_ID=${DOLLHOUSE_DB_SECRET_KEK_ID}"
+assert_contains "${DEPLOY_DIR}/.env.production" "DOLLHOUSE_DB_SECRET_KEKS_RETIRED=${DOLLHOUSE_DB_SECRET_KEKS_RETIRED}"
 assert_file_equals "${DEPLOY_DIR}/server/version.txt" "v2"
 previous_bundle="$(latest_dir 'server.prev-*')"
 [[ -n "${previous_bundle}" ]] || fail "expected update to retain a previous server bundle"

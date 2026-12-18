@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
+import { PostgresAuthStorageLayer } from '../../../src/auth/embedded-as/storage/PostgresAuthStorageLayer.js';
 import { createDatabaseConnection } from '../../../src/database/connection.js';
 import { getErrorCode } from '../../../src/database/db-utils.js';
 import { lockAuthAllowlistIdentitiesWithTx, lockAuthPrincipalsWithTx, tryLockAuthMutationIdentitiesWithTx } from '../../../src/database/authPrincipalLock.js';
@@ -42,6 +43,41 @@ async function waitForPrincipalLock(subject: string): Promise<void> {
   }
   throw new Error('principal lock was not acquired');
 }
+
+describe('provisioning audit transactions', () => {
+  const storage = new PostgresAuthStorageLayer({ db });
+  const authority = new PostgresConsoleAccountAllowlistStore(db);
+
+  it.each(['authority', 'storage'])('rolls back the %s mapping if the success insert fails', async adapter => {
+    if (!databaseAvailable) return;
+    const id = randomUUID();
+    const original = { ...account(id), email: 'old@example.test' };
+    const changed = { ...original, email: 'new@example.test' };
+    await storage.upsertAccount(original);
+    const event = { type: 'x'.repeat(129), sub: original.sub, timestamp: 1 };
+    const write = adapter === 'authority'
+      ? authority.provisionAccountIfAllowed({
+        identity: { sub: original.sub, method: 'github', githubId: id }, account: changed, required: true,
+        selfSignupEnabled: true, existingAccount: true, successAuditEvent: event,
+      })
+      : storage.upsertAccountWithIdentityEvent(changed, event);
+    await expect(write).rejects.toMatchObject({ cause: { code: '22001' } });
+    expect((await storage.getAccount(original.sub))?.email).toBe(original.email);
+    expect(await storage.listIdentityEvents({ sub: original.sub })).toEqual([]);
+  });
+
+  it('commits denial despite an invalid audit-only external subject at the savepoint', async () => {
+    if (!databaseAvailable) return;
+    const id = randomUUID();
+    const login = account(id);
+    await expect(authority.provisionAccountIfAllowed({
+      identity: { sub: login.sub, method: 'github', externalSub: 'x'.repeat(256), githubId: id },
+      account: login, required: true,
+    })).resolves.toMatchObject({ allowed: false });
+    expect(await storage.getAccount(login.sub)).toBeNull();
+    expect(await storage.listIdentityEvents({ sub: login.sub })).toEqual([]);
+  });
+});
 
 describe('nonblocking auth identity transaction locks', () => {
   it('reuses existing namespaces, de-duplicates keys and permits same-transaction reentry', async () => {

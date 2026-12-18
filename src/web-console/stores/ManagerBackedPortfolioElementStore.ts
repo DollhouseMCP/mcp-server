@@ -4,6 +4,7 @@ import { indexMemoryEntries, memoryEntrySavedForm, memorySavedForm, prepareAutho
 import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
 import { isDeepStrictEqual } from 'node:util';
 import { DefinitionIdentityChangeError } from '../../elements/base/DefinitionIdentityChangeError.js';
+import type { ImportDates } from '../../storage/IStorageLayer.js';
 import { TenantMemoryOperationProvider } from '../../storage/TenantMemoryOperationProvider.js';
 import type { CollectionReport, CollectionFailure } from '../../elements/base/CollectionReport.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
@@ -268,8 +269,12 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     const guarded = this.guardedManager(input.type);
     if (guarded) return this.prepareGuardedImport(guarded, input, existing);
     if (existing) return this.prepareImportReplacement(manager, input, existing, portable);
-    const raw = rawContentFromInput(input, input.type);
-    const write = { kind: 'create' as const, path: elementPath(manager, canonicalizePortfolioElementName(input.displayName ?? input.name)) };
+    const { importDates } = input;
+    if (importDates && !portable) input = { ...input, metadata: { ...input.metadata,
+      created: importDates.created.toISOString(), modified: importDates.modified.toISOString() } };
+    const raw = rawContentFromInput(portable ? { ...input, importDates: undefined } : input, input.type);
+    const write = { kind: 'create' as const, importDates,
+      path: elementPath(manager, canonicalizePortfolioElementName(input.displayName ?? input.name)) };
     const validated = await this.prepareImportCreation(manager, input, write, raw);
     return this.preparedImportWrite(manager, write, input, portable, validated, null);
   }
@@ -917,6 +922,7 @@ const MEMORY_NON_CONFIG_KEYS = new Set(['entries', 'metadata', 'stats', 'extensi
  * (name/tags) and any config-only metadata fields are folded into the document.
  */
 function memoryYamlFromInput(input: {
+  readonly importDates?: ImportDates;
   readonly name: string;
   readonly displayName: string | null;
   readonly metadata: Readonly<Record<string, unknown>>;
@@ -935,6 +941,10 @@ function memoryYamlFromInput(input: {
   for (const [key, value] of Object.entries(input.metadata)) {
     if (MEMORY_NON_CONFIG_KEYS.has(key) || key === 'name' || key === 'tags') continue;
     if (config[key] === undefined) config[key] = value;
+  }
+  if (input.importDates) {
+    config.created = input.importDates.created.toISOString();
+    config.modified = input.importDates.modified.toISOString();
   }
   config.name = input.displayName ?? input.name;
   if (input.tags.length) config.tags = [...input.tags];

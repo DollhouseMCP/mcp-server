@@ -975,6 +975,9 @@ Comma-separated list. Multi-method deployments expose all methods at the same `/
 | Method | Use case | Required setup |
 |---|---|---|
 | `github` | Hosted, users sign in with GitHub | Register GitHub OAuth app (web flow with callback URL); set `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID` + `DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET`. The legacy `DOLLHOUSE_GITHUB_CLIENT_ID` / `_SECRET` pair (originally for portfolio sync) still works as a fallback with a deprecation warning. |
+| `apple` | Hosted, users sign in with Apple | [Configure a Services ID, return URL and signing key](./auth-server-setup.md#sign-in-with-apple). |
+| `google` | Hosted, users sign in with Google | [Register a Google Web application client](./auth-server-setup.md#google-sign-in) and set both Google credentials. |
+| `microsoft` | Hosted, Entra ID and personal Outlook accounts | [Register a Microsoft web app](./auth-server-setup.md#microsoft-sign-in) and set both Microsoft credentials. |
 | `local-password` | Self-hosted, operator-issued accounts | None at the env level — admin uses `dollhouse-create-user` to issue invite URLs |
 | `magic-link` | Hosted, email-based passwordless | SMTP config (`DOLLHOUSE_SMTP_*`) |
 | `trivial-consent` | Solo localhost dev only | None — refuses to start on non-loopback bind |
@@ -990,6 +993,35 @@ DOLLHOUSE_TLS_KEY_PATH=/path/to/key.pem
 DOLLHOUSE_TRUSTED_PROXIES=loopback
 ```
 The `loopback` keyword tells Express to ignore X-Forwarded-* headers from external clients. `req.ip` resolves to the TCP peer.
+
+Set `DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3` to refuse TLS 1.2 clients. Leaving the
+variable unset selects `TLSv1.2`, which allows both TLS 1.2 and TLS 1.3. Values
+are case-sensitive and a blank value is invalid. The minimum alone never
+enables HTTPS. Both PEM paths are required.
+
+For hybrid post-quantum key exchange on a non-Docker server, use **Node 24+
+with OpenSSL 3.5+**. Check the binary that actually starts the server with
+`node -p "process.version + ' / OpenSSL ' + process.versions.openssl"`.
+[Node 24.5.0](https://nodejs.org/en/blog/release/v24.5.0) shipped the OpenSSL
+upgrade, so the major version alone is insufficient. The package engine stays
+at `>=20.0.0` for this patch. Raising the package and CI minimum to `>=24.0.0`
+is planned for the next minor or major release.
+
+Test the actual Node listener with an [OpenSSL 3.5+ client](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/)
+that offers only the hybrid group. Substitute the listener's DNS name and
+port, and supply `-CAfile` for a private CA.
+
+```bash
+openssl s_client -connect mcp.example.com:443 -servername mcp.example.com \
+  -verify_hostname mcp.example.com -verify_return_error -tls1_3 \
+  -groups X25519MLKEM768 </dev/null
+```
+
+Confirm certificate verification, TLS 1.3 and the negotiated group
+`X25519MLKEM768`. A TLS 1.3 minimum prevents a downgrade to TLS 1.2, but a
+TLS 1.3 client can still negotiate a classical group. If a proxy terminates
+the connection, this test measures the proxy. Hosted Caddy qualification
+cannot establish the capabilities of a self-hosted Node distribution.
 
 **Behind a TLS-terminating reverse proxy** (Cloudflare Tunnel, nginx, ALB, Cloud Run):
 ```
@@ -1099,7 +1131,7 @@ See `/dollhouse/docs/SECTION-8.1-DR-RUNBOOK.md` (filesystem-only) for backup/res
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Comma-separated list. Recognized: `github`, `magic-link`, `local-password`, `trivial-consent`. Multi-method deployments expose all configured methods at the same `/interaction` endpoint. |
+| `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Comma-separated list. Recognized: `github`, `google`, `microsoft`, `apple`, `magic-link`, `local-password`, `trivial-consent`. Multi-method deployments expose all configured methods at the same `/interaction` endpoint. |
 | `DOLLHOUSE_AUTH_GENERATION` | `0` | Monotonic global authorization-invalidation generation. Increment when rotating the cookie signing secret or intentionally invalidating every session and grant. All replicas must use the same value. Never decrement it during rollback; startup refuses a value below the persisted generation. |
 | `DOLLHOUSE_PUBLIC_BASE_URL` | *(derived from bind)* | Public-facing base URL of this server. **Required behind a reverse proxy** so issued JWTs and `/.well-known/*` documents advertise the correct public origin. |
 | `DOLLHOUSE_AUTH_STORAGE_BACKEND` | `filesystem` | One of `memory`, `filesystem`, `postgres`. Memory and filesystem auth storage are single-process backends. Multi-process or multi-replica deployments must use `postgres`, which requires `DOLLHOUSE_STORAGE_BACKEND=database`, `DOLLHOUSE_DATABASE_URL`, and `DOLLHOUSE_DATABASE_POOL_SIZE` of at least `2` (one connection fences an authorization transition while another performs its work). |
@@ -1111,10 +1143,21 @@ See `/dollhouse/docs/SECTION-8.1-DR-RUNBOOK.md` (filesystem-only) for backup/res
 | `DOLLHOUSE_INVITE_TOKEN_SECRET` | *(per-replica random)* | Hex-encoded secret (decodes to ≥16 bytes) used to sign invite + magic-link tokens. Generate via `openssl rand -hex 32`. **Required for multi-replica HA** — without it, an invite issued by replica A can't be redeemed on replica B. |
 | `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID` | *(unset)* | GitHub OAuth app client ID for the embedded-AS user-auth flow. **Required when `github` is in `DOLLHOUSE_AUTH_METHODS`.** Register a web-flow OAuth app at <https://github.com/settings/developers> with the callback URL `<DOLLHOUSE_PUBLIC_BASE_URL>/auth/social/github/callback`. Falls back to the legacy `DOLLHOUSE_GITHUB_CLIENT_ID` (with a deprecation warning) when unset, so existing deployments don't break. |
 | `DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET` | *(unset)* | GitHub OAuth app client secret for the embedded-AS user-auth flow. **Required when `github` is in `DOLLHOUSE_AUTH_METHODS`.** Treat as a deployment secret. Falls back to the legacy `DOLLHOUSE_GITHUB_CLIENT_SECRET` when unset. |
+| `DOLLHOUSE_AUTH_APPLE_CLIENT_ID` | *(unset)* | Services ID for [Sign in with Apple](./auth-server-setup.md#sign-in-with-apple). |
+| `DOLLHOUSE_AUTH_APPLE_TEAM_ID` | *(unset)* | Apple Developer Team ID. |
+| `DOLLHOUSE_AUTH_APPLE_KEY_ID` | *(unset)* | Key ID for the signing key. |
+| `DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE` | *(unset)* | Mounted PKCS#8 P-256 `.p8` file. Use exactly one key source. |
+| `DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY` | *(unset)* | Alternative to the mounted file. Inject the multiline PEM through a secret manager. |
+| `DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID` | *(unset)* | Web application client ID for [Google sign-in](./auth-server-setup.md#google-sign-in). Required when `google` is enabled. |
+| `DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET` | *(unset)* | Server-side secret for the Google client. Always set or remove both credentials together. |
+| `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID` | *(unset)* | Application ID for [Microsoft sign-in](./auth-server-setup.md#microsoft-sign-in). Required when `microsoft` is enabled. |
+| `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET` | *(unset)* | Microsoft client secret value. Set or remove both credentials together. |
+| `DOLLHOUSE_AUTH_MICROSOFT_TENANT` | `common` | Accept both account types, or restrict to `organizations`, `consumers` or a lowercase tenant GUID. |
 | `DOLLHOUSE_GITHUB_CLIENT_ID` | *(unset)* | Legacy GitHub OAuth client ID. Originally introduced for the portfolio-sync feature (server → GitHub, device flow). Still used by `setup_github_auth`; also serves as the user-auth fallback when `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID` is unset. |
 | `DOLLHOUSE_GITHUB_CLIENT_SECRET` | *(unset)* | Legacy GitHub OAuth client secret. User-auth fallback only — portfolio-sync device flow does not need a secret. |
 | `DOLLHOUSE_TLS_CERT_PATH` | *(unset)* | Path to TLS certificate (PEM). Setting this AND `DOLLHOUSE_TLS_KEY_PATH` enables native HTTPS termination on this server. Leave unset when terminating TLS at an upstream proxy. |
 | `DOLLHOUSE_TLS_KEY_PATH` | *(unset)* | Path to TLS private key (PEM). Permissions must be 0600 or stricter. |
+| `DOLLHOUSE_TLS_MIN_VERSION` | `TLSv1.2` | Minimum native HTTPS version. Set `TLSv1.3` to exclude TLS 1.2 clients. |
 | `DOLLHOUSE_TRUSTED_PROXIES` | `loopback` | Express `trust proxy` setting that controls how `req.ip` resolves. `loopback` for native-HTTPS deployments; explicit CIDR (e.g. `10.0.0.0/8`) for hosted deployments behind a reverse proxy. **Misconfiguring this collapses per-IP rate limits to the proxy's egress IP.** |
 | `DOLLHOUSE_AUTH_OPEN_DCR` | `false` | When `true`, the `/reg` Dynamic Client Registration endpoint accepts unauthenticated registrations (no Initial Access Token required). **Localhost-only dev escape hatch** for MCP clients that auto-register without an IAT (Gemini CLI, claude.ai web). Default-off is the production shape. See [Dynamic Client Registration](#dynamic-client-registration-dollhouse_auth_open_dcr) for the trade-off and remote-deployment guidance. |
 | `DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED` | `false` | When `true`, every sign-in (GitHub OAuth, magic-link, local-password) is gated by the `auth_allowlist` table / `~/.dollhouse/auth/allowlist.json` file. Empty list with `REQUIRED=true` means only the bootstrap admin can sign in. The bootstrap admin always passes regardless of this setting. Recommended `true` for any non-loopback deployment with a social method configured — a startup warning fires when this is false and a social method is configured on a non-loopback bind. Manage entries via the `dollhouse-allowlist` CLI; the allowlist is intentionally NOT exposed through MCP-AQL to keep security-policy mutations out of AI-mediated surfaces. |
@@ -1428,7 +1471,7 @@ All variables are optional unless marked **required**. Variables with no default
 | `DOLLHOUSE_AUTH_LOCAL_KEY_FILE` | `~/.dollhouse/run/auth-keypair.json` | Key pair file for the local provider. Auto-generated on first use. |
 | `DOLLHOUSE_AUTH_LOCAL_DEFAULT_SUB` | *(OS username)* | Subject used for the startup convenience token printed to stderr. |
 | `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING` | `true` | Warn once at HTTP startup if local sign-in uses a flat layout, a shared portfolio override or a process GitHub token. Set to `false` to hide only the warning. |
-| `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Embedded AS only. Comma-separated: `github`, `magic-link`, `local-password`, `trivial-consent`. |
+| `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Embedded AS only. Comma-separated: `github`, `google`, `microsoft`, `apple`, `magic-link`, `local-password`, `trivial-consent`. |
 | `DOLLHOUSE_AUTH_GENERATION` | `0` | Embedded AS only. Monotonic global invalidation generation. All replicas must agree; never decrement during rollback. |
 | `DOLLHOUSE_AUTH_STORAGE_BACKEND` | `filesystem` | Embedded AS only. One of `memory`, `filesystem`, `postgres`. |
 | `DOLLHOUSE_RATE_LIMIT_BACKEND` | `memory` | Auth rate-limit backend. Set `postgres` for multi-replica HA. |
@@ -1440,10 +1483,21 @@ All variables are optional unless marked **required**. Variables with no default
 | `DOLLHOUSE_INVITE_TOKEN_SECRET` | *(per-replica random)* | Embedded AS only. Hex-encoded secret (≥16 bytes) for invite + magic-link tokens. Required for multi-replica HA. |
 | `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID` | *(unset)* | Embedded AS only. User-auth (web flow). Required when `github` is in `DOLLHOUSE_AUTH_METHODS`. |
 | `DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET` | *(unset)* | Embedded AS only. User-auth secret. Required when `github` is in `DOLLHOUSE_AUTH_METHODS`. Deployment secret. |
+| `DOLLHOUSE_AUTH_APPLE_CLIENT_ID` | *(unset)* | Services ID for [Sign in with Apple](./auth-server-setup.md#sign-in-with-apple). |
+| `DOLLHOUSE_AUTH_APPLE_TEAM_ID` | *(unset)* | Apple Developer Team ID. |
+| `DOLLHOUSE_AUTH_APPLE_KEY_ID` | *(unset)* | Key ID for the signing key. |
+| `DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE` | *(unset)* | Mounted PKCS#8 P-256 `.p8` file. Use exactly one key source. |
+| `DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY` | *(unset)* | Alternative to the mounted file. Inject the multiline PEM through a secret manager. |
+| `DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID` | *(unset)* | Web application client ID for [Google sign-in](./auth-server-setup.md#google-sign-in). Required when `google` is enabled. |
+| `DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET` | *(unset)* | Server-side secret for the Google client. Always set or remove both credentials together. |
+| `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID` | *(unset)* | Application ID for [Microsoft sign-in](./auth-server-setup.md#microsoft-sign-in). Required when `microsoft` is enabled. |
+| `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET` | *(unset)* | Microsoft client secret value. Set or remove both credentials together. |
+| `DOLLHOUSE_AUTH_MICROSOFT_TENANT` | `common` | Accept both account types, or restrict to `organizations`, `consumers` or a lowercase tenant GUID. |
 | `DOLLHOUSE_GITHUB_CLIENT_ID` | *(unset)* | Legacy: portfolio-sync device flow. Also user-auth fallback when the AUTH-prefixed var is unset. |
 | `DOLLHOUSE_GITHUB_CLIENT_SECRET` | *(unset)* | Legacy: user-auth fallback only. |
 | `DOLLHOUSE_TLS_CERT_PATH` | *(unset)* | Path to TLS certificate (PEM). Enables native HTTPS termination. Leave unset when terminating TLS at an upstream proxy. |
 | `DOLLHOUSE_TLS_KEY_PATH` | *(unset)* | Path to TLS private key (PEM). Permissions must be 0600 or stricter. |
+| `DOLLHOUSE_TLS_MIN_VERSION` | `TLSv1.2` | Minimum native HTTPS version. Set `TLSv1.3` to exclude TLS 1.2 clients. |
 | `DOLLHOUSE_TRUSTED_PROXIES` | `loopback` | Express `trust proxy` setting. Use explicit CIDR (e.g. `10.0.0.0/8`) when behind a reverse proxy. |
 
 ### Web console

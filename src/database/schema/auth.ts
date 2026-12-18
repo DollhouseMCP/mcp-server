@@ -55,6 +55,8 @@ export const authAccounts = pgTable('auth_accounts', {
   sub: varchar('sub', { length: 320 }).notNull(),
   /** Optional FK to canonical Phase 4 user record. Null when unlinked. */
   userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+  /** Explicit detach prevents legacy first-login provisioning until a verified re-link. */
+  unlinkedAt: timestamp('unlinked_at', { withTimezone: true }),
   email: varchar('email', { length: 255 }),
   emailVerified: boolean('email_verified').notNull().default(false),
   displayName: varchar('display_name', { length: 255 }),

@@ -1,7 +1,8 @@
 import { assertUserIntegrationProvider } from '../../../../src/web-console/stores/IUserIntegrationStore.js';
 import { env } from '../../../../src/config/env.js';
-import { afterEach, describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 
+import { CANARY_USER_UUID } from '../../../../src/database/internalUsers.js';
 import type { IAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/IAuthStorageLayer.js';
 import { ConsoleStoreConflictError } from '../../../../src/web-console/stores/ConsoleStoreValidation.js';
 import {
@@ -95,6 +96,7 @@ function mutationFixture(
   integrationStore?: IUserIntegrationStore,
   inviteIssuer: IConsoleAccountInviteIssuer = accountInviteIssuer(),
 ): {
+  readonly transactionRunner: InMemoryAccountAdminMutationTransactionRunner;
   readonly accountAdminStore: InMemoryConsoleAccountAdminStore;
   readonly sessionStore: InMemoryConsoleSessionStore;
   readonly invalidationStore: InMemoryConsoleSecurityInvalidationStore;
@@ -105,6 +107,9 @@ function mutationFixture(
   const adminAuditWriter = new InMemoryAdminAuditWriter();
   const sessionStore = new InMemoryConsoleSessionStore();
   const accountAllowlistStore = new InMemoryConsoleAccountAllowlistStore();
+  const transactionRunner = new InMemoryAccountAdminMutationTransactionRunner({
+    accountAdminStore: principals, accountAllowlistStore, securityInvalidationStore: invalidationStore, adminAuditWriter,
+  });
   const module = createAccountAdminModule({
     accountAdminStore: principals,
     accountAllowlistStore,
@@ -114,15 +119,10 @@ function mutationFixture(
     oauthGrantRevocationService: oauthGrantRevocationService(),
     integrationStore,
     enableAccountAllowlistRoutes: true,
-    accountAdminMutationTransactionRunner: new InMemoryAccountAdminMutationTransactionRunner({
-      accountAdminStore: principals,
-      accountAllowlistStore,
-      securityInvalidationStore: invalidationStore,
-      adminAuditWriter,
-    }),
+    accountAdminMutationTransactionRunner: transactionRunner,
     now: () => NOW,
   });
-  return { accountAdminStore: principals, sessionStore, invalidationStore, adminAuditWriter, module };
+  return { accountAdminStore: principals, sessionStore, invalidationStore, adminAuditWriter, module, transactionRunner };
 }
 
 function authStorageFixture(overrides: {
@@ -2511,6 +2511,117 @@ describe('AccountAdminModule unlinked identities', () => {
       ...overrides,
     };
   }
+
+  const linkPath = '/api/v1/admin/accounts/users/:user_id/identities/link';
+  const missing = 'The account or login was not found.';
+  const linkRequest = (userId = USER_ID, sub = SUB_UNLINKED_A) =>
+    consoleRequest({ params: { user_id: userId }, body: { sub } });
+
+  async function linkFixture(owner: string | null = null) {
+    const principals = new InMemoryConsoleAccountAdminStore([await principalFixture()], [
+      identityFixture({ sub: SUB_UNLINKED_A, linkedUserId: owner, email: INVITE_EMAIL }),
+      identityFixture({ sub: SUB_LINKED, linkedUserId: USER_ID }),
+    ]);
+    const fixture = mutationFixture(principals);
+    return { ...fixture, link: findRoute(fixture.module.routes, linkPath) };
+  }
+
+  it.each([
+    ['linked', USER_ID.toUpperCase(), null, 200, null, 'approved', '', ''],
+    ['principal_missing', UNKNOWN_USER_ID, null, 404, 'not_found', 'failed', 'Not found', missing],
+    ['principal_missing', CANARY_USER_UUID, null, 404, 'not_found', 'failed', 'Not found', missing],
+    ['identity_missing', USER_ID, null, 404, 'not_found', 'failed', 'Not found', missing],
+    ['already_linked', USER_ID.toUpperCase(), USER_ID, 409, 'already_linked', 'conflict', 'Conflict',
+      'That login is already linked to this account.'],
+    ['linked_elsewhere', USER_ID, SECOND_USER_ID, 409, 'linked_elsewhere', 'conflict', 'Conflict',
+      'That login is linked to another account. Unlink it there first.'],
+    ['policy_denied', USER_ID, null, 422, 'identity_link_not_allowed', 'rejected', 'Validation failed',
+      'This login cannot be linked.'],
+    ['link_conflict', USER_ID, null, 409, 'link_conflict', 'conflict', 'Conflict', 'The login changed. Refresh and retry.'],
+  ] as const)('decides %s under the transaction and audits only the outcome', async (
+    kind, userId, owner, status, code, result, title, detail,
+  ) => {
+    const { link, accountAdminStore, adminAuditWriter, transactionRunner } = await linkFixture(owner);
+    const principalRead = jest.spyOn(accountAdminStore, 'findPrincipal');
+    const loginRead = jest.spyOn(accountAdminStore, 'findIdentityBySub');
+    const run = jest.spyOn(transactionRunner, 'run');
+    const stage = jest.spyOn(accountAdminStore, 'stageIdentityLink');
+    if (kind === 'policy_denied' || kind === 'link_conflict') {
+      stage.mockReturnValueOnce({ outcome: { kind }, finish: jest.fn() });
+    }
+    const sub = kind === 'identity_missing' ? SUB_UNLINKED_B : SUB_UNLINKED_A;
+    const req = linkRequest(userId, sub);
+    const linked = kind === 'linked';
+    expect(await link.handler(req)).toEqual({
+      status, body: linked ? { user_id: USER_ID, sub, linked } : { type: 'about:blank', title, status, code, detail },
+    });
+    expect(principalRead).not.toHaveBeenCalled();
+    expect(loginRead).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(stage).toHaveBeenCalledTimes(1);
+    expect(stage).toHaveBeenCalledWith({ userId: userId.toLowerCase(), sub, linkedAt: NOW });
+    const events = adminAuditWriter.getEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      occurredAt: NOW, correlationId: req.consoleContext?.correlationId, operation: 'accounts.identities.link',
+      resourceKind: 'account_identity', resourceId: null, targetUserId: kind === 'principal_missing' ? null : USER_ID,
+      result, errorCode: linked ? null : kind,
+    });
+    expect(events[0].argsRedacted).toEqual({ operation: 'link' });
+    expect(events[0].resultDetailRedacted).toEqual({ linked });
+    for (const secret of [sub, INVITE_EMAIL, SECOND_USER_ID, 'invitation']) {
+      expect(JSON.stringify(events)).not.toContain(secret);
+    }
+  });
+
+  it.each([[USER_ID, '   '], [USER_ID, 'x'.repeat(321)], ['invalid', SUB_UNLINKED_A]])(
+    'rejects malformed link requests before starting a transaction for %s', async (userId, sub) => {
+      const { link, transactionRunner, adminAuditWriter } = await linkFixture();
+      const run = jest.spyOn(transactionRunner, 'run');
+      expect(await link.handler(linkRequest(userId, sub))).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
+      expect(run).not.toHaveBeenCalled();
+      expect(adminAuditWriter.getEvents()).toEqual([]);
+    },
+  );
+
+  it('reserves a pending link, rolls back a failed audit and releases the reservation for retry', async () => {
+    const { link, accountAdminStore, adminAuditWriter, module } = await linkFixture();
+    const input = { userId: USER_ID, sub: SUB_UNLINKED_A, linkedAt: NOW };
+    const audit = jest.spyOn(adminAuditWriter, 'write').mockImplementationOnce(async () => {
+      expect((await accountAdminStore.findIdentityBySub(input.sub))?.linkedUserId).toBeNull();
+      expect(await accountAdminStore.linkIdentity(input)).toEqual({ kind: 'link_conflict' });
+      throw new Error('audit unavailable');
+    });
+    await expect(link.handler(linkRequest())).rejects.toThrow('audit unavailable');
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(adminAuditWriter.getEvents()).toEqual([]);
+    expect((await accountAdminStore.findIdentityBySub(input.sub))?.linkedUserId).toBeNull();
+    expect((await link.handler(linkRequest())).status).toBe(200);
+    expect((await accountAdminStore.findIdentityBySub(input.sub))?.linkedUserId).toBe(USER_ID);
+    Object.assign(env, { DOLLHOUSE_AUTH_ENABLED: true, DOLLHOUSE_AUTH_PROVIDER: 'embedded', DOLLHOUSE_AUTH_METHODS: ['github'] });
+    const unlink = findRoute(module.routes, '/api/v1/admin/accounts/users/:user_id/identities/unlink');
+    expect(await unlink.handler(linkRequest())).toEqual({
+      status: 200, body: { user_id: USER_ID, sub: input.sub, linked: false },
+    });
+    expect((await accountAdminStore.findIdentityBySub(input.sub))?.linkedUserId).toBeNull();
+  });
+
+  it('releases a reserved subject if the transaction omits its admin audit', async () => {
+    const { transactionRunner, accountAdminStore } = await linkFixture();
+    const input = { userId: USER_ID, sub: SUB_UNLINKED_A, linkedAt: NOW };
+    await expect(transactionRunner.run(tx => tx.linkIdentity(input))).rejects.toThrow('without admin audit');
+    expect((await accountAdminStore.findIdentityBySub(input.sub))?.linkedUserId).toBeNull();
+    expect(await accountAdminStore.linkIdentity(input)).toEqual({ kind: 'linked', sub: input.sub, linkedUserId: USER_ID });
+  });
+
+  it('fails closed when the memory adapter cannot stage a link', async () => {
+    const { link, accountAdminStore, adminAuditWriter } = await linkFixture();
+    const direct = jest.spyOn(accountAdminStore, 'linkIdentity');
+    Object.defineProperty(accountAdminStore, 'stageIdentityLink', { value: undefined });
+    await expect(link.handler(linkRequest())).rejects.toThrow('cannot stage');
+    expect(direct).not.toHaveBeenCalled();
+    expect(adminAuditWriter.getEvents()).toEqual([]);
+  });
 
   const authConfig = {
     DOLLHOUSE_AUTH_ENABLED: env.DOLLHOUSE_AUTH_ENABLED,

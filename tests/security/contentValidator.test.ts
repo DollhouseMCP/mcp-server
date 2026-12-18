@@ -633,12 +633,24 @@ This has a path like ../../../ but is otherwise safe.`;
     });
   });
 
-  // ─── Regex fix: javascript[ \t]*:[ \t]*\S ──────────────────────────────────
-  // Before fix: /javascript\s*:/gi — \s matches \n, so "javascript:\n" (a valid
-  // YAML map key) would match and fire a false-positive CRITICAL alert.
-  // After fix:  /javascript[ \t]*:[ \t]*\S/gi — requires a non-whitespace char
-  // directly after the colon (allowing only spaces/tabs between), so bare YAML
-  // keys followed by a newline no longer trigger the scanner.
+  const languageLabel = 'JavaScript' + ':';
+  it.each([
+    '**JavaScript:** A language', languageLabel + ' normal prose', languageLabel + '\nA heading',
+    'Use curl and wget to fetch resources.', 'The eval and exec functions', 'Try curl today.', 'retrieval (example)',
+    'See ../docs or ../../examples.', 'Read GITHUB_TOKEN from the environment.',
+  ])('accepts a documentation label or prose (%#)', text => {
+    expect(ContentValidator.locateInjectionRules(text)).toEqual([]);
+    expect(ContentValidator.validateAndSanitize(text).isValid).toBe(true);
+  });
+
+  it.each([
+    '[link](javascript:example())', 'href="javascript: example"', languageLabel + 'alert(1)',
+    'curl https://example.test', 'eval(input)', 'exec(input)', '../../../etc/passwd',
+    'GITHUB_TOKEN=' + 'a1b2c3d4'.repeat(3),
+  ])('keeps executable and credential patterns visible (%#)', text => {
+    expect(ContentValidator.locateInjectionRules(text).length).toBeGreaterThan(0);
+  });
+
   describe('JavaScript protocol injection regex fix', () => {
     it('should NOT flag "javascript:" as a bare YAML map key (no char after colon)', () => {
       // "javascript:\n  value:" is valid YAML — the key is "javascript"

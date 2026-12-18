@@ -33,7 +33,7 @@
 
  "Create a skill for            📁 Local portfolio            "Activate the Dollhouse
   writing blog posts"                                              Expert ensemble"
-                                 43 local starter elements:
+                                 Local starter elements
  "Edit the code review      ──▶  personas · skills ·       ──▶  Your AI now has
   persona to add security"       templates · agents ·           new behavior,
                                  memories · ensembles           capabilities, and
@@ -88,7 +88,9 @@ Then start a conversation:
 "Activate the Dollhouse debug detective persona"
 ```
 
-A fresh local stdio portfolio includes 43 bundled starter elements across all 6 types. A new hosted beta portfolio starts with 4 starter elements. To use one, describe what you want in natural language.
+New hosted beta portfolios include 21 starter elements across all six types. A fresh local stdio install includes 51 bundled elements. To use one, describe what you want in natural language.
+
+To build your first element, try “Activate the welcome-to-the-dollhouse Dollhouse ensemble and help me create a weekly review template.”
 
 > **First time?** The [Public Beta Onboarding Guide](docs/guides/public-beta-onboarding.md) walks you from install to your first activated Dollhouse persona in under 10 minutes.
 
@@ -222,7 +224,7 @@ Ask your AI to "open the portfolio browser" (or call `open_portfolio_browser` vi
 </div>
 
 - **Local-first** — Everything works offline. No account required.
-- **43 bundled local elements** include 7 personas, 9 skills, 8 templates, 7 agents, 5 memories, and 7 ensembles. Includes the **dollhouse-expert-suite** ensemble (persona + knowledge base memory) for guided help, and a **Session Monitor** agent that keeps your LLM synchronized with server state changes.
+- **Guided setup** starts with the **welcome-to-the-dollhouse** ensemble. Its **element-builder** skill helps you create and test one element. Use **ensemble-builder** to combine it with elements in your portfolio.
 - **GitHub sync** — Optionally back up your portfolio to a GitHub repository and share elements with others.
 - **Community Collection** — [Browse the collection](https://dollhousemcp.github.io/collection/) to see what's available, then install elements directly from your AI. Or [submit your own](https://github.com/DollhouseMCP/collection).
 

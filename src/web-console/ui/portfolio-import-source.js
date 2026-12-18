@@ -1,3 +1,5 @@
+import { memoryTags, normalizeLocalEntry, normalizeLocalTag } from './portfolio-import-memory.js';
+import { sourceDates } from './portfolio-import-dates.js';
 import { normalizeBodyKeys } from './body-keys.js';
 import { sourceLocations, locateDiagnostic, normalizeSourceLocations } from './portfolio-import-locations.js';
 import { credentialInValue, credentialSpan, maskCredentialText, redactCredentialSource, redactCredentialValue } from './portfolio-import-secrets.js';
@@ -61,38 +63,14 @@ function markdownDefinition(source) {
   return null;
 }
 
-// Keep this list aligned with MEMORY_ENTRY_SYSTEM_FIELDS in memoryEntryAuthoring.ts.
-const LOCAL_VALIDATION_FIELDS = ['trustLevel', 'sanitizedContent', 'sanitizedPatterns'];
-const MAX_PRIOR_PATTERNS = 50;
-
-function retainLocalValidation(entry) {
-  if (!isRecord(entry) || !LOCAL_VALIDATION_FIELDS.some(field => Object.hasOwn(entry, field))) return entry;
-  const { trustLevel, sanitizedContent, sanitizedPatterns, ...authored } = entry;
-  const metadata = isRecord(authored.metadata) ? authored.metadata : {};
-  const provenance = { authoritative: false };
-  if (typeof trustLevel === 'string' && trustLevel.length > 0) provenance.prior_trust_level = trustLevel;
-  if (Array.isArray(sanitizedPatterns)) {
-    provenance.prior_sanitized_patterns = sanitizedPatterns
-      .filter(pattern => typeof pattern === 'string').slice(0, MAX_PRIOR_PATTERNS);
-  }
-  if (typeof sanitizedContent === 'string' && sanitizedContent.length > 0) provenance.had_sanitized_content = true;
-  if (Object.hasOwn(metadata, 'imported_local_validation')) {
-    provenance.previous_provenance = metadata.imported_local_validation;
-  }
-  return { ...authored, metadata: { ...metadata, imported_local_validation: provenance } };
-}
-
-function normalizeLocalTag(tag) {
-  return typeof tag === 'boolean' || Number.isFinite(tag) ? String(tag) : tag;
-}
-
 function memoryContent(record, config, body) {
   if (body === undefined && typeof record.content === 'string' && !Object.hasOwn(record, 'entries')) {
     return record.content;
   }
-  const entries = record.entries ?? (body?.trim() ? [{ content: body }] : []);
+  const fallback = body?.trim() ? [{ content: body }] : [];
+  const entries = Object.hasOwn(record, 'entries') ? record.entries : fallback;
   const { extensions, instructions } = record;
-  return JSON.stringify({ metadata: config, entries: Array.isArray(entries) ? entries.map(retainLocalValidation) : entries,
+  return JSON.stringify({ metadata: config, entries: Array.isArray(entries) ? entries.map(normalizeLocalEntry) : entries,
     extensions, instructions });
 }
 
@@ -164,12 +142,26 @@ function localElement(source, file, yaml) {
   };
 }
 
+function localMemoryRecord(record) {
+  const { data, ...outer } = record;
+  if (record.metadata !== undefined && !isRecord(record.metadata)) {
+    throw new LocalDiagnostic('invalid_memory_structure', 'Memory schema', 'Memory metadata must be an object.', 'metadata');
+  }
+  if (!isRecord(data) || !Object.hasOwn(data, 'entries')) return record;
+  if (Object.hasOwn(record, 'entries') || !Array.isArray(data.entries)) {
+    throw new LocalDiagnostic('invalid_memory_structure', 'Memory schema', 'Supply one array of entries.', 'entries');
+  }
+  return { ...data, ...outer };
+}
+
 function normalizedDefinition(record, file, body) {
+  if (file.type === 'memories') record = localMemoryRecord(record);
   const { metadata, content, display_name: displayName } = record;
   const config = { ...record, ...(isRecord(metadata) ? metadata : {}) };
   for (const key of ['metadata', 'content', 'display_name', 'entries', 'stats']) delete config[key];
   const name = config.name ?? file.stem;
-  if (Array.isArray(config.tags)) config.tags = config.tags.map(normalizeLocalTag);
+  if (file.type === 'memories' && config.tags !== undefined) config.tags = memoryTags(config.tags);
+  else if (Array.isArray(config.tags)) config.tags = config.tags.map(normalizeLocalTag);
   const tags = config.tags ?? [];
   return {
     type: file.type, name, display_name: displayName ?? null, metadata: config, tags,
@@ -182,7 +174,7 @@ function sourceText(text) {
 }
 
 /**
- * @typedef {{path: string, displayPath?: string, size?: number, text: () => Promise<string>}} LocalFile
+ * @typedef {{path: string, displayPath?: string, lastModified?: number, size?: number, text: () => Promise<string>}} LocalFile
  * @typedef {{type: string, reason: 'unreadable' | 'too_large', path?: string, diagnostics?: object[], repairs?: any[], editor?: any}} LocalIssue
  * @typedef {{items: ReturnType<typeof localElement>[], exportedAt: string | null, issues: LocalIssue[],
  *   paths?: WeakMap<object, string>, editors?: WeakMap<object, any>, plainNotes?: WeakSet<object>, locations?: WeakMap<object, Map<string, any>>, exportName?: string}} ImportSource
@@ -266,6 +258,7 @@ async function readLocalDefinition(entry, file, yaml) {
     const credential = rawCredential(raw, entry, file, path, yaml);
     if (credential) return { issue: { ...credential, editor: replacement } };
     const definition = localElement(raw, file, yaml);
+    Object.assign(definition.item, sourceDates(definition.item.metadata, entry.lastModified));
     return { ...definition, path, editor: localEditor(raw, entry, file, yaml) };
   } catch (error) {
     return { issue: localReadIssue(error, raw, entry, file, yaml, path, replacement) };
@@ -299,7 +292,7 @@ export async function readPortfolioFolder(files, yaml) {
       continue;
     }
     const { item, path, issue, editor, locations: fields } = await readLocalDefinition(entry, file, yaml);
-    if (issue) issues.push(issue);
+    if (issue) issues.push({ ...issue, ...sourceDates({}, entry.lastModified) });
     else {
       items.push(item);
       if (path) paths.set(item, path);
@@ -496,7 +489,7 @@ export function chunkPortfolio({ items, exportedAt, issues: sourceIssues, paths,
     const fields = locations?.get(item);
     const { size, issue } = prepareChunkItem(item, path ?? exportName, fields, overhead, envelopeNodes, yaml);
     if (issue) {
-      issues.push(issue);
+      issues.push({ ...issue, source_modified_at: item.source_modified_at ?? item.updated_at });
       continue;
     }
     const local = exportedAt !== null && Boolean(plainNotes?.has(item));

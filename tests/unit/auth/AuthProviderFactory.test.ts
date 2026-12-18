@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from '@jest/globals';
+import { exportPKCS8, generateKeyPair } from 'jose';
 import {
   selectAuthMode,
   resolveAuthMethods,
@@ -6,9 +7,12 @@ import {
   type AuthConfig,
 } from '../../../src/auth/AuthProviderFactory.js';
 import {
+  ALL_AUTH_METHOD_IDS,
   AuthMethodFactory,
+  type AuthMethodId,
   createDefaultAuthMethodFactory,
 } from '../../../src/auth/embedded-as/AuthMethodFactory.js';
+import { isSignupProvider } from '../../../src/auth/embedded-as/signupIntentStore.js';
 import { InMemoryAuthStorageLayer } from '../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { InMemorySigningKeyStore } from '../../../src/storage/signingKeys/InMemorySigningKeyStore.js';
@@ -118,6 +122,19 @@ describe('AuthProviderFactory two-level structure', () => {
     it('registers trivial-consent', () => {
       const factory = createDefaultAuthMethodFactory();
       expect(factory.has(TRIVIAL_CONSENT_ID)).toBe(true);
+    });
+
+    it('keeps the method type, registry and signup providers in sync', () => {
+      const expected = ['trivial-consent', 'github', 'google', 'microsoft', 'apple', 'local-password', 'magic-link'] as const;
+      const signup: Record<AuthMethodId, boolean> = {
+        'trivial-consent': false, github: true, google: true, microsoft: true, apple: true, 'local-password': false, 'magic-link': true,
+      };
+      expect(Object.keys(signup)).toEqual(expected);
+      for (const id of expected) expect(isSignupProvider(id)).toBe(signup[id]);
+      expect(isSignupProvider('unknown')).toBe(false);
+      expect(ALL_AUTH_METHOD_IDS).toEqual(expected);
+      expect(createDefaultAuthMethodFactory().list()).toEqual(expected);
+      expect(ALL_AUTH_METHOD_IDS.filter(isSignupProvider)).toEqual(['github', 'google', 'microsoft', 'apple', 'magic-link']);
     });
 
     it('registers github (C7)', () => {
@@ -297,6 +314,86 @@ describe('AuthProviderFactory two-level structure', () => {
         provider: 'embedded',
         methods: ['github'],
       })).rejects.toThrow(/DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/);
+    });
+  });
+
+  it('invalidates grants on Apple public identifier changes through the instrumented factory', async () => {
+    const { env } = await import('../../../src/config/env.js');
+    const settings = {
+      DOLLHOUSE_AUTH_APPLE_CLIENT_ID: 'org.example.web',
+      DOLLHOUSE_AUTH_APPLE_TEAM_ID: 'TESTTEAM01',
+      DOLLHOUSE_AUTH_APPLE_KEY_ID: 'EXAMPLEKEY',
+      DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY: await exportPKCS8((await generateKeyPair('ES256', { extractable: true })).privateKey),
+      DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE: undefined,
+    };
+    const original = { ...env };
+    const storage = new InMemoryAuthStorageLayer();
+    const config: AuthConfig = {
+      enabled: true, provider: 'embedded', methods: ['apple'], publicBaseUrl: LOOPBACK_BASE_URL, storage,
+      rateLimitStore: new InMemoryRateLimitStore(), signingKeyStore: new InMemorySigningKeyStore(),
+      performanceMonitor: new PerformanceMonitor(),
+    };
+    const initialize = async () => {
+      const provider = await createAuthProvider(config);
+      await provider!.validate('warmup');
+    };
+    try {
+      Object.assign(env, settings);
+      await expect(createAuthProvider({ ...config, rateLimitStore: undefined })).rejects.toThrow(/rateLimitStore/);
+      await initialize();
+      await storage.genericSet('Grant', 'prior', {});
+      await initialize();
+      expect(await storage.genericGet('Grant', 'prior')).toEqual({});
+      for (const field of ['DOLLHOUSE_AUTH_APPLE_CLIENT_ID', 'DOLLHOUSE_AUTH_APPLE_TEAM_ID', 'DOLLHOUSE_AUTH_APPLE_KEY_ID'] as const) {
+        await storage.genericSet('Grant', 'prior', {});
+        env[field] = 'NEWVALUE01';
+        await initialize();
+        expect(await storage.genericGet('Grant', 'prior')).toBeNull();
+      }
+    } finally {
+      for (const name of Object.keys(settings) as Array<keyof typeof settings>) env[name] = original[name];
+    }
+  });
+
+  it('defaults Microsoft to common and rejects malformed tenant overrides', async () => {
+    const { envSchema } = await import('../../../src/config/env.js');
+    expect(envSchema.parse({}).DOLLHOUSE_AUTH_MICROSOFT_TENANT).toBe('common');
+    for (const value of ['', 'common ', '../common', 'example.org', 'consumers?x', 'https://evil.test']) {
+      expect(envSchema.safeParse({ DOLLHOUSE_AUTH_MICROSOFT_TENANT: value }).success).toBe(false);
+    }
+  });
+
+  describe.each(['google', 'microsoft'] as const)('%s OAuth configuration', method => {
+    const id = method === 'google' ? 'DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID' : 'DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID';
+    const secret = method === 'google' ? 'DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET' : 'DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET';
+    const required = `${id} and ${secret}`;
+    const config: AuthConfig = {
+      enabled: true, provider: 'embedded', methods: [method], publicBaseUrl: LOOPBACK_BASE_URL,
+      storage: new InMemoryAuthStorageLayer(), rateLimitStore: new InMemoryRateLimitStore(),
+    };
+
+    it.each([id, secret])('rejects the single setting %s without disclosing it', async name => {
+      const { envSchema } = await import('../../../src/config/env.js');
+      const parse = () => envSchema.parse({ [name]: 'sensitive-value' });
+      expect(parse).toThrow(required);
+      expect(parse).not.toThrow(/sensitive-value/);
+    });
+
+    it('requires credentials only when explicitly selected, and the shared rate limit store', async () => {
+      const { env } = await import('../../../src/config/env.js');
+      const original = [env[id], env[secret]];
+      try {
+        env[id] = undefined;
+        env[secret] = undefined;
+        await expect(createAuthProvider({ ...config, methods: [TRIVIAL_CONSENT_ID] })).resolves.toBeDefined();
+        await expect(createAuthProvider(config)).rejects.toThrow(required);
+        env[id] = 'web-client';
+        env[secret] = 'test-secret';
+        await expect(createAuthProvider({ ...config, rateLimitStore: undefined })).rejects.toThrow(/rateLimitStore/);
+        await expect(createAuthProvider(config)).resolves.toBeDefined();
+      } finally {
+        [env[id], env[secret]] = original;
+      }
     });
   });
 

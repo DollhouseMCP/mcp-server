@@ -162,6 +162,7 @@ function buildAppEnv(secrets: Record<string, string>, runDir: string): NodeJS.Pr
     DOLLHOUSE_COOKIE_SIGNING_SECRET: secrets.cookieSigningSecret,
     DOLLHOUSE_INVITE_TOKEN_SECRET: secrets.inviteTokenSecret,
     DOLLHOUSE_MASTER_ENCRYPTION_KEY: secrets.masterEncryptionKey,
+    DOLLHOUSE_DB_SECRET_WRITE_FORMAT: 'v1', // This fixture reuses a legacy DB. Playwright covers encrypted boots.
     DOLLHOUSE_SECURITY_MODE: 'strict',
     DOLLHOUSE_RUN_DIR: path.join(runDir, 'run'),
     DOLLHOUSE_PORTFOLIO_DIR: path.join(runDir, 'portfolio'),

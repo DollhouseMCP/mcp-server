@@ -92,6 +92,15 @@ describe('MemoryLogSink', () => {
       expect(ids).toContain('LOG-4');
     });
 
+    test('sorting a single category does not change which entry is evicted next', () => {
+      const small = createSink({ appCapacity: 2 });
+      small.write(makeEntry({ id: 'first' }));
+      small.write(makeEntry({ id: 'second' }));
+      expect(small.query({ category: 'application' }).entries.map(e => e.id)).toEqual(['second', 'first']);
+      small.write(makeEntry({ id: 'third' }));
+      expect(small.query().entries.map(e => e.id)).toEqual(['second', 'third']);
+    });
+
     test('eviction in one category does not affect others', () => {
       const small = createSink({ appCapacity: 2, securityCapacity: 100 });
       for (let i = 0; i < 5; i++) {
@@ -237,6 +246,37 @@ describe('MemoryLogSink', () => {
           timestamp: `2026-02-10T${String(i).padStart(2, '0')}:00:00.000Z`,
         }));
       }
+    });
+
+    test('seeks through 600 timestamp ties across queues while new entries arrive', () => {
+      const logs = createSink({ appCapacity: 400, securityCapacity: 400 });
+      for (let i = 0; i < 600; i++) {
+        logs.write(makeEntry({ id: `LOG-1234-${i}`, category: i % 2 ? 'application' : 'security' }));
+      }
+      const ids: string[] = [];
+      let page = logs.query({ limit: 100 });
+      logs.write(makeEntry({ id: 'LOG-1234-600' }));
+      for (let n = 0; n < 6; n++) {
+        ids.push(...page.entries.map(entry => entry.id));
+        expect(page.hasMore).toBe(n < 5);
+        const { id, timestamp } = page.entries[99];
+        page = logs.query({ limit: 100, cursor: { id, timestamp, direction: 'older' } });
+      }
+      expect(page.entries).toEqual([]);
+      expect(ids).toEqual(Array.from({ length: 600 }, (_, i) => `LOG-1234-${599 - i}`));
+    });
+
+    test('seeks past an evicted boundary and polls the nearest newer page without gaps', () => {
+      const logs = createSink({ appCapacity: 3 });
+      const boundary = makeEntry({ id: 'LOG-1234-9' });
+      logs.write(makeEntry({ id: 'LOG-1234-8', category: 'security' }));
+      logs.write(boundary);
+      for (let i = 10; i < 13; i++) logs.write(makeEntry({ id: `LOG-1234-${i}` }));
+      const older = logs.query({ cursor: { ...boundary, direction: 'older' } });
+      expect(older.entries.map(e => e.id)).toEqual(['LOG-1234-8']);
+      const newer = logs.query({ cursor: { ...boundary, direction: 'newer' }, limit: 2 });
+      expect(newer.entries.map(e => e.id)).toEqual(['LOG-1234-11', 'LOG-1234-10']);
+      expect(newer.hasMore).toBe(true);
     });
 
     test('limit defaults to 50', () => {

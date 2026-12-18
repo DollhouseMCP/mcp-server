@@ -56,6 +56,7 @@ export function repairsForFinding(finding) {
 function definitionForEditor(item) {
   const definition = { ...item };
   delete definition.acknowledgment;
+  delete definition.trust_acknowledgment;
   delete definition.accepted_name;
   delete definition.proposed_name;
   delete definition.raw_note;

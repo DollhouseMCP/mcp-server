@@ -1,0 +1,63 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Virtual-user onboarding catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "personas"],
+  "properties": {
+    "version": { "const": 1 },
+    "personas": {
+      "type": "array",
+      "minItems": 8,
+      "uniqueItems": true,
+      "items": { "$ref": "#/definitions/persona" }
+    }
+  },
+  "definitions": {
+    "id": { "type": "string", "pattern": "^V(0[1-9]|[1-9][0-9]{1,2})$" },
+    "sentence": {
+      "description": "One plain sentence for a human reader. No markup, paths, links or command syntax.",
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 200,
+      "pattern": "^[A-Z][a-zA-Z0-9 ,]*[a-zA-Z0-9]\\.$"
+    },
+    "persona": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "goal", "fluency", "os", "shell", "existingState", "hosting", "client",
+        "accessibility", "allowedKnowledge", "failure", "hesitation", "recovery",
+        "passCriteria", "timeToFirstElementSeconds", "caseId", "evidenceType", "owner", "status"
+      ],
+      "properties": {
+        "id": { "$ref": "#/definitions/id" },
+        "variantOf": { "$ref": "#/definitions/id" },
+        "goal": { "$ref": "#/definitions/sentence" },
+        "fluency": { "enum": ["browser-only", "casual", "power-user", "developer", "it-admin"] },
+        "os": { "enum": ["iOS", "Windows", "Windows with WSL2", "macOS", "Linux"] },
+        "shell": { "enum": ["none", "Bash", "PowerShell", "PowerShell and Bash", "Zsh"] },
+        "existingState": { "$ref": "#/definitions/sentence" },
+        "hosting": { "enum": ["hosted-trial", "hosted-free", "hosted", "local-npm-npx", "local-to-hosted", "hosted-with-local-hooks"] },
+        "client": { "enum": ["Claude web", "Claude Desktop", "Cursor", "Claude Code", "Codex", "Generic MCP", "Antigravity"] },
+        "accessibility": { "enum": ["mobile-width", "keyboard-and-screen-reader", "standard"] },
+        "allowedKnowledge": { "const": ["public-ui", "public-docs"] },
+        "failure": { "enum": ["consent", "email", "focus", "installation", "data-preservation", "network-trust", "permissions", "client-selection"] },
+        "hesitation": { "$ref": "#/definitions/sentence" },
+        "recovery": { "$ref": "#/definitions/sentence" },
+        "passCriteria": { "$ref": "#/definitions/sentence" },
+        "timeToFirstElementSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
+        "caseId": { "type": "string", "maxLength": 64, "pattern": "^[a-z]+(-[a-z0-9]+)+$" },
+        "evidenceType": { "enum": ["manual", "fixture", "live-browser"] },
+        "owner": { "enum": ["onboarding", "auth", "console", "installation", "integrations"] },
+        "status": { "enum": ["proposed", "partial", "automated"] }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "evidenceType": { "const": "manual" } } },
+          "then": { "properties": { "status": { "const": "proposed" } } }
+        }
+      ]
+    }
+  }
+}

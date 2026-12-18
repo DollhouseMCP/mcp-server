@@ -1,4 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import { connectedSessionHistory } from './modules/runtime-sessions/ConnectedSessionHistory.js';
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
 import { createBillingConsoleModule } from './modules/billing/BillingConsoleModule.js';
 import {
@@ -215,11 +216,14 @@ import {
   PostgresPortfolioActivityEventSink,
   type IPortfolioActivityEventSink,
 } from './modules/portfolio/PortfolioActivityEvents.js';
-import { PostgresConsoleSessionActivityStore } from './stores/IConsoleSessionActivityStore.js';
+import { PostgresConsoleAuditRetentionStore, type AuditRetentionTarget } from './stores/PostgresConsoleAuditRetentionStore.js';
 import { PostgresHookStore } from './modules/hooks/PostgresHookStore.js';
 import { createRuntimeSessionModule } from './modules/runtime-sessions/RuntimeSessionModule.js';
 import { createSelfServiceModule } from './modules/self-service/SelfServiceModule.js';
 import type { AccountDeletionBillingOptions } from './modules/account-admin/AccountAdminDeletionService.js';
+import type { AccountLinkRegistry } from '../auth/embedded-as/accountLink.js';
+import { AccountLinkService, loginProvider } from './modules/self-security/AccountLinkService.js';
+import { PostgresAccountLinkStore } from './stores/PostgresAccountLinkStore.js';
 import { createSelfSecurityModule } from './modules/self-security/SelfSecurityModule.js';
 import { createSecurityAdminModule } from './modules/security-admin/index.js';
 import type { AdminTotpService } from '../auth/embedded-as/totp/AdminTotpService.js';
@@ -493,11 +497,11 @@ export class WebConsoleRegistrar {
   }
 
   private registerHostedHooks(container: DiContainerFacade, registry: ConsoleModuleRegistry, database: DatabaseInstance | undefined,
-    stores: Pick<ConsoleStoreSet, 'runtimeSessionControlStore' | 'portfolioStore'>,
+    stores: Pick<ConsoleStoreSet, 'runtimeSessionControlStore' | 'portfolioStore' | 'identityResolver'>,
     activations: ISessionActivationStateAdapter, executions: SessionExecutionReader, opaqueValueHmacKey: Buffer) {
     if (!database || this.options.enableApiV1Mount !== true || !this.options.publicBaseUrl || isRouteModuleOmitted(this.options, 'hooks')) return undefined;
     const hosted = bootstrapHostedHooks({ db: database, container, publicBaseUrl: this.options.publicBaseUrl, opaqueValueHmacKey,
-      runtime: stores.runtimeSessionControlStore, activations, executions, portfolio: stores.portfolioStore });
+      runtime: stores.runtimeSessionControlStore, activations, executions, portfolio: stores.portfolioStore, identityResolver: stores.identityResolver });
     registry.register(hosted.module);
     return hosted;
   }
@@ -1015,6 +1019,9 @@ export class WebConsoleRegistrar {
     }));
     if (onboarding) registry.register(onboarding.adminModule);
     registerRouteModule(registry, this.options, 'runtimeSessions', () => createRuntimeSessionModule({
+      ...(database && this.options.enableApiV1Mount === true && this.options.publicBaseUrl ? { connect: {
+        defaultConnectionName: env.DOLLHOUSE_DEFAULT_CONNECTION_NAME, hasHistory: connectedSessionHistory(database),
+      } } : {}),
       runtimeStore: stores.runtimeSessionControlStore,
       accountAdminStore: stores.accountAdminStore,
       now: this.options.now,
@@ -1117,6 +1124,7 @@ export class WebConsoleRegistrar {
       now: this.options.now,
     }));
     registerRouteModule(registry, this.options, 'selfSecurity', () => createSelfSecurityModule({
+      accountLinks: createAccountLinks(container, database, authStorage, opaqueValues, stores.sessionStore, !!selfSignup),
       factorStore: stores.factorStore,
       sessionStore: stores.sessionStore,
       now: this.options.now,
@@ -1264,12 +1272,16 @@ export class WebConsoleRegistrar {
     if (!container.hasRegistration('LifecycleService')) {
       throw new Error('Web console cleanup registration requires LifecycleService');
     }
+    const retentionStore = (target: AuditRetentionTarget) => database
+      ? markProductionAdapter(new PostgresConsoleAuditRetentionStore(database, target), 'PostgresConsoleAuditRetentionStore')
+      : undefined;
     const scheduler = new ConsoleStoreCleanupScheduler({
       stores: {
         ...stores,
-        sessionActivityStore: database
-          ? markProductionAdapter(new PostgresConsoleSessionActivityStore(database), 'PostgresConsoleSessionActivityStore')
-          : undefined,
+        sessionActivityStore: retentionStore('sessionActivityEvents'),
+        approvalAuditStore: retentionStore('approvalAuditEvents'),
+        sessionActivationStore: retentionStore('sessionActivationEvents'),
+        dangerZoneBlockStore: retentionStore('dangerZoneBlocks'),
       },
       intervalMs: this.options.cleanupIntervalMs,
       now: this.options.now,
@@ -3096,4 +3108,21 @@ function hasKnownUnsafeAdapterName(value: object): boolean {
     constructorName.startsWith('Empty') ||
     constructorName === 'GatekeeperSessionApprovalStore' ||
     constructorName === 'GatekeeperSessionStateReader';
+}
+
+function createAccountLinks(
+  container: DiContainerFacade, db: DatabaseInstance | undefined, storage: IAuthStorageLayer | null,
+  opaque: HmacConsoleOpaqueValueService, sessions: IConsoleSessionStore, selfSignup: boolean,
+): AccountLinkService | undefined {
+  // The embedded PostgreSQL registrar publishes this authority only after cutover.
+  if (!db || !storage || !resolveSignInAllowlistAuthority(container) || !container.hasRegistration('AuthProvider')) return;
+  const registry = container.resolve<{ accountLinks?: AccountLinkRegistry }>('AuthProvider').accountLinks;
+  if (!registry?.methods.length) return;
+  const providers = new Map(registry.methods.map(method => [loginProvider(method), {
+    id: method.id, displayName: method.displayName, kind: method.accountLink!.kind,
+  }]));
+  return new AccountLinkService({
+    registry, storage, opaque, sessions, rates: new PostgresRateLimitStore(db),
+    store: new PostgresAccountLinkStore(db, { providers, required: env.DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED, selfSignup }),
+  });
 }

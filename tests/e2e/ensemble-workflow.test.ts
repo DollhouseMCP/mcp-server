@@ -14,6 +14,9 @@
  * not direct service methods. This ensures we test the complete user-facing workflow.
  */
 
+import { PortfolioStoreStarterPortfolioProvisioner, STARTER_ELEMENT_COUNT } from '../../src/web-console/signup/StarterPortfolioProvisioner.js';
+import { ManagerBackedPortfolioElementStore } from '../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
+import { STARTER_ENSEMBLE_MEMBERS } from '../helpers/starter-ensembles.js';
 import { ActivationMetricsTracker } from '../../src/metrics/ActivationMetricsTracker.js';
 import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from '@jest/globals';
 import { createIntegrationContainer, IntegrationContainer } from '../helpers/integration-container.js';
@@ -261,53 +264,19 @@ Test project context for ensemble testing.`;
     await memoryManager.list();
   }
 
-  async function installWelcomeEnsembleFixtures() {
-    const fixtures = [
-      {
-        source: new URL('../../data/personas/dollhouse-expert.md', import.meta.url),
-        destinationDir: portfolioManager.getElementDir(ElementType.PERSONA),
-        filename: 'dollhouse-expert.md'
+  async function seedNewPortfolio() {
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const portfolioStore = new ManagerBackedPortfolioElementStore({
+      getCurrentUserId: () => userId,
+      managers: {
+        personas: personaManager, skills: skillManager, templates: templateManager,
+        agents: agentManager, memories: memoryManager, ensembles: ensembleManager,
       },
-      {
-        source: new URL('../../data/agents/research-assistant.md', import.meta.url),
-        destinationDir: portfolioManager.getElementDir(ElementType.AGENT),
-        filename: 'research-assistant.md'
-      },
-      {
-        source: new URL('../../data/skills/research-to-elements.md', import.meta.url),
-        destinationDir: portfolioManager.getElementDir(ElementType.SKILL),
-        filename: 'research-to-elements.md'
-      },
-      {
-        source: new URL('../../data/memories/welcome-to-dollhouse-guide.yaml', import.meta.url),
-        destinationDir: portfolioManager.getElementDir(ElementType.MEMORY),
-        filename: 'welcome-to-dollhouse-guide.yaml'
-      },
-      {
-        source: new URL('../../data/ensembles/welcome-to-the-dollhouse.md', import.meta.url),
-        destinationDir: portfolioManager.getElementDir(ElementType.ENSEMBLE),
-        filename: 'welcome-to-the-dollhouse.md'
-      }
-    ];
-
-    for (const fixture of fixtures) {
-      await fs.copyFile(
-        fixture.source,
-        path.join(fixture.destinationDir, fixture.filename)
-      );
-    }
-
-    await personaManager.reloadPersonas();
-    skillManager.clearCache();
-    templateManager.clearCache();
-    agentManager.clearCache();
-    memoryManager.clearCache();
-    ensembleManager.clearCache();
-
-    await skillManager.list();
-    await agentManager.list();
-    await memoryManager.list();
-    await ensembleManager.list();
+    });
+    const provisioner = new PortfolioStoreStarterPortfolioProvisioner({ portfolioStore });
+    await expect(provisioner.provisionForUser(userId)).resolves.toEqual({
+      provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false,
+    });
   }
 
   describe('Complete CRUD workflow via MCP tools', () => {
@@ -474,8 +443,8 @@ Test project context for ensemble testing.`;
   });
 
   describe('Welcome ensemble integration via MCP', () => {
-    it('should activate the shipped welcome ensemble and surface all active member types', async () => {
-      await installWelcomeEnsembleFixtures();
+    it('activates the shipped welcome ensemble and builds a template and ensemble on a fresh account', async () => {
+      await seedNewPortfolio();
 
       const activateResult = await elementCrudHandler.activateElement(
         'welcome-to-the-dollhouse',
@@ -485,11 +454,10 @@ Test project context for ensemble testing.`;
       const activateText = extractText(activateResult);
       expect(activateText).toContain("✅ Ensemble 'welcome-to-the-dollhouse' activated");
       expect(activateText).toContain('**Strategy**: sequential');
-      expect(activateText).toContain('**Activated**: 4 elements');
-      expect(activateText).toContain('dollhouse-expert');
-      expect(activateText).toContain('welcome-to-dollhouse-guide');
-      expect(activateText).toContain('research-assistant');
-      expect(activateText).toContain('research-to-elements');
+      const members = STARTER_ENSEMBLE_MEMBERS['welcome-to-the-dollhouse'];
+      expect(activateText).toContain(`**Activated**: ${members.length} elements`);
+      expect(activateText).toContain('**Failed**: 0 elements');
+      for (const member of members) expect(activateText).toContain(member);
 
       const activeEnsemblesText = extractText(await elementCrudHandler.getActiveElements('ensembles'));
       const activePersonasText = extractText(await elementCrudHandler.getActiveElements('personas'));
@@ -500,9 +468,38 @@ Test project context for ensemble testing.`;
       expect(activeEnsemblesText).toContain('welcome-to-the-dollhouse');
       expect(activePersonasText).toContain('dollhouse-expert');
       expect(activeSkillsText).toContain('research-to-elements');
+      expect(activeSkillsText).toContain('element-builder');
+      expect(activeSkillsText).toContain('ensemble-builder');
       expect(activeAgentsText).toContain('Research Assistant');
       expect(activeMemoriesText).toContain('welcome-to-dollhouse-guide');
-    }, 30000);
+
+      // Exercise the two authoring steps in the onboarding guide with both builders active.
+      const template = await elementCrudHandler.createElement({
+        type: 'templates', name: 'weekly-review', description: 'Summarize progress and plan the next step',
+        content: '## Completed\n{{completed}}\n## Next step\n{{next_step}}',
+        metadata: { variables: [
+          { name: 'completed', type: 'string', required: true },
+          { name: 'next_step', type: 'string', required: true },
+        ] },
+      });
+      expect(isSuccess(template)).toBe(true);
+      const ensemble = await elementCrudHandler.createElement({
+        type: 'ensembles', name: 'weekly-planning', description: 'Turn a weekly review into a task plan',
+        metadata: {
+          activationStrategy: 'sequential', conflictResolution: 'priority', contextSharing: 'selective',
+          elements: [
+            { element_name: 'task-manager', element_type: 'agent', role: 'primary', priority: 100, activation: 'always' },
+            { element_name: 'weekly-review', element_type: 'template', role: 'support', priority: 90, activation: 'always' },
+          ],
+        },
+      });
+      expect(isSuccess(ensemble)).toBe(true);
+      const trial = extractText(await elementCrudHandler.activateElement('weekly-planning', 'ensembles'));
+      expect(trial).toContain('**Activated**: 2 elements');
+      expect(trial).toContain('**Failed**: 0 elements');
+      expect(trial).toContain('weekly-review');
+      expect(trial).toContain('task-manager');
+    }, 60_000);
   });
 
   describe('Edit ensemble configuration via MCP', () => {

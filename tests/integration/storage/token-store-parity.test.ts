@@ -51,11 +51,7 @@ describePg('DatabaseTokenStore', () => {
     }
   });
 
-  afterAll(async () => {
-    await closeTestDb();
-  });
-
-  beforeEach(async () => {
+  const reset = async () => {
     if (!available) return;
     const db = getTestDb();
     for (const userId of [await ensureTestUser(), await ensureTestUserB()]) {
@@ -63,6 +59,11 @@ describePg('DatabaseTokenStore', () => {
         await tx.delete(userOauthTokens).where(eq(userOauthTokens.userId, userId));
       });
     }
+  };
+  beforeEach(reset);
+  afterAll(async () => {
+    await reset();
+    await closeTestDb();
   });
 
   it('selects the current database user after HTTP admission', async () => {
@@ -102,8 +103,25 @@ describePg('DatabaseTokenStore', () => {
     expect(rawRows).toHaveLength(1);
     expect(Buffer.from(rawRows[0].tokenCiphertext).toString('utf8')).not.toContain(token);
     expect(rawRows[0].keyVersion).toBe(1);
+    expect(rawRows[0].formatVersion).toBe(2);
 
     await expect(store.retrieveToken(userId)).resolves.toBe(token);
+  });
+
+  it('rejects a complete bundle copied to another owner and upgrades v1 on conflict', async () => {
+    const db = getTestDb();
+    const userA = await ensureTestUser();
+    const userB = await ensureTestUserB();
+    const provider = new StubMasterKeyProvider();
+    const store = new DatabaseTokenStore(db, provider);
+    await new DatabaseTokenStore(db, provider, 1).storeToken(userA, 'legacy');
+    await expect(store.retrieveToken(userA)).resolves.toBe('legacy');
+    await store.storeToken(userA.toUpperCase(), 'bound');
+    const [bundle] = await withUserContext(db, userA, tx => tx.select().from(userOauthTokens));
+    expect(bundle.formatVersion).toBe(2);
+    await withUserContext(db, userB, tx => tx.insert(userOauthTokens).values({ ...bundle, userId: userB }));
+    await expect(store.retrieveToken(userB)).rejects.toThrow(/authentication/);
+    await expect(store.retrieveToken(userA)).resolves.toBe('bound');
   });
 
   it('enforces user isolation at the RLS layer', async () => {

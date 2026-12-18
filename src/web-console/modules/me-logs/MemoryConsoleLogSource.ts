@@ -1,4 +1,4 @@
-import type { LogLevel, LogQueryOptions, LogQueryResult } from '../../../logging/types.js';
+import type { LogCategory, LogLevel, LogQueryOptions, LogQueryResult } from '../../../logging/types.js';
 import type { ConsoleLogPage, ConsoleLogQueryOptions, IConsoleLogSource } from './MeLogsModule.js';
 
 /** The in-memory log backend the console reads through the IConsoleLogSource port. */
@@ -16,14 +16,16 @@ export function createMemoryConsoleLogSource(sink: QueryableLogSink): IConsoleLo
     queryUserLogs(options: ConsoleLogQueryOptions): ConsoleLogPage {
       const result = sink.query({
         userId: options.userId,
+        category: (options.category ?? undefined) as LogCategory | undefined,
         level: (options.level ?? undefined) as LogLevel | undefined,
         source: options.source ?? undefined,
         message: options.message ?? undefined,
         correlationId: options.correlationId ?? undefined,
         sessionId: options.sessionId ?? undefined,
         since: options.since ?? undefined,
+        until: options.until ?? undefined,
         limit: options.limit,
-        offset: options.offset,
+        cursor: options.cursor,
       });
       return {
         entries: result.entries.map(entry => ({

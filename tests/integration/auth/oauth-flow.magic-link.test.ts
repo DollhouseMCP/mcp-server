@@ -11,7 +11,7 @@
  *   - Token replay rejected (second consume fails)
  */
 
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { decodeJwt } from 'jose';
 import { randomBytes } from 'node:crypto';
 import {
@@ -111,7 +111,11 @@ describe('MagicLinkMethod — OAuth E2E', () => {
     await harness.close();
   });
 
-  async function bootHarness(): Promise<void> {
+  async function bootHarness({ expireFirstLink = false } = {}): Promise<void> {
+    if (expireFirstLink) {
+      const issue = invites.issue.bind(invites);
+      jest.spyOn(invites, 'issue').mockImplementationOnce(input => issue({ ...input, ttlMs: 0 }));
+    }
     // Pre-allocate a port so verifyUrl can point at the same AS.
     const port = await getFreePort();
     const publicBaseUrl = `http://127.0.0.1:${port}`;
@@ -266,6 +270,38 @@ describe('MagicLinkMethod — OAuth E2E', () => {
       type: 'auth.magic_link.flood_suspected',
     });
     expect(events.length).toBeGreaterThan(0);
+  }, 30_000);
+
+  it('V02 link-expiry rejects the expired link and accepts a fresh one once in the same browser', async () => {
+    await bootHarness({ expireFirstLink: true });
+    const { interactionUrl, jar } = await startAuthorizeFlow({
+      baseUrl: harness.baseUrl,
+      authServerMetadata: await fetchAuthServerMetadata(harness.baseUrl),
+      clientId: CLIENT_ID, redirectUri: REDIRECT_URI,
+      resource: `${harness.publicBaseUrl}/mcp`, scope: OAUTH_SCOPES,
+    });
+    const request = () => postRequestLinkForm(interactionUrl, jar, 'returning@example.com');
+    const consume = (url: string, cookie: string) => fetch(`${harness.publicBaseUrl}/auth/email/verify`, {
+      method: 'POST', redirect: 'manual',
+      headers: { 'Content-Type': FORM_CONTENT_TYPE, Cookie: cookie },
+      body: new URLSearchParams({ token: tokenFromMagicUrl(url) }),
+    });
+
+    expect((await request()).status).toBe(200);
+    const expired = emailSender.sent[0].url;
+    expect(invites.verify(tokenFromMagicUrl(expired))).toMatchObject({ ok: false, reason: 'expired' });
+    expect((await fetch(expired, { redirect: 'manual', headers: { Cookie: jar.header() } })).status).toBe(400);
+    expect((await consume(expired, jar.header())).status).toBe(400);
+
+    expect((await request()).status).toBe(200);
+    expect(emailSender.sent).toHaveLength(2);
+    const fresh = emailSender.sent[1].url;
+    expect((await consume(fresh, '')).status).toBe(400);
+    const confirmation = await consume(fresh, jar.header());
+    expect(confirmation.status).toBe(200);
+    expect((await consume(fresh, jar.header())).status).toBe(400);
+    const approved = await approveClientConsentPage({ baseUrl: harness.baseUrl, response: confirmation, jar });
+    expect([302, 303]).toContain(approved.status);
   }, 30_000);
 
   it('token replay: second POST with the same token is rejected', async () => {

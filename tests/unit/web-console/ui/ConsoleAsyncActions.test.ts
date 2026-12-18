@@ -21,6 +21,7 @@ beforeEach(() => {
   Object.assign(globalThis, {
     document: window.document,
     CustomEvent: window.CustomEvent,
+    Option: window.Option,
     addEventListener: window.addEventListener.bind(window),
     dispatchEvent: window.dispatchEvent.bind(window),
     requestAnimationFrame: window.requestAnimationFrame.bind(window),

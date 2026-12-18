@@ -130,6 +130,40 @@ describe('Agent Execution Lifecycle (Issues #106, #122)', () => {
       expect(completeData._type).toBe('CompletionResult');
     });
 
+    it('retains prose in the goal, step, findings and completion summary', async () => {
+      const name = 'prose-agent';
+      const task = "Review Acme's Q1 (draft); is $100 *final*?";
+      const step = 'Checked (items);\n\t"Costs" | $100';
+      const summary = "Acme's report (final);\n\tapproved!";
+      await createAgent(name);
+      const execution = await executeAgent(name, { task });
+      expect(execution.success).toBe(true);
+      if (!execution.success) return;
+      const { goalId } = execution.data as { goalId: string };
+      expect((await updateState(name, step)).success).toBe(true);
+      const completion = await mcpAqlHandler.handleExecute({
+        operation: 'complete_execution',
+        params: { element_name: name, outcome: 'success', summary },
+      });
+      expect(completion.success).toBe(true);
+
+      const gathered = await mcpAqlHandler.handleRead({
+        operation: 'get_gathered_data',
+        params: { element_name: name, goalId },
+      });
+      expect(gathered.success).toBe(true);
+      if (!gathered.success) return;
+      expect(gathered.data).toMatchObject({
+        goal: { description: `Test goal for ${task}` },
+        entries: expect.arrayContaining([
+          expect.objectContaining({ type: 'decision', content: expect.objectContaining({ summary: step }) }),
+          ...[`Results for: ${step}`, summary].map(text => expect.objectContaining({
+            type: 'finding', content: expect.objectContaining({ summary: text }),
+          })),
+        ]),
+      });
+    });
+
     it('should record multiple steps and reflect in state', async () => {
       await createAgent('multi-step-agent');
 

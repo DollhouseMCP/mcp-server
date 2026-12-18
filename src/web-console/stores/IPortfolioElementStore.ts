@@ -80,6 +80,7 @@ export interface PreparedPortfolioImport {
 }
 
 export interface ConsolePortfolioElementCreateInput {
+  readonly importDates?: import('../../storage/IStorageLayer.js').ImportDates;
   readonly writeIntent?: 'authoring' | 'replication';
   readonly userId: string;
   readonly type: ConsolePortfolioElementType;

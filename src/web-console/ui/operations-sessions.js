@@ -1,5 +1,6 @@
 /** Privacy-reduced, cross-user runtime session control for elevated operators. */
 
+import { confirmDialog } from './ui-utils.js';
 import { del, get } from './api.js';
 import { isAbortError, pollUntilTerminal } from './polling.js';
 import { createCursorPager, escapeAttr, escapeHtml, formatTimestamp } from './operations-ui.js';
@@ -146,7 +147,7 @@ export function createOperationalSessionsView(ctx = {}) {
     if (!selectedSession) return;
     const confirmed = await confirmDialog(
       `Terminate runtime session ${selectedSession.session_id}? The owning client will be disconnected.`,
-      'Terminate session',
+      'Terminate session', 'operations-confirm',
     );
     if (!confirmed) return;
     await terminateSelectedSession();
@@ -393,23 +394,4 @@ function commandPresentation(command) {
     return { kind: 'error', message: `Termination failed${code}.` };
   }
   return { kind: 'warn', message: 'Waiting for the owning replica to acknowledge termination…' };
-}
-
-function confirmDialog(message, confirmLabel) {
-  return new Promise(resolve => {
-    document.getElementById('operations-confirm')?.remove();
-    const modal = document.createElement('div');
-    modal.id = 'operations-confirm';
-    modal.className = 'confirm-modal';
-    modal.innerHTML = `<div class="confirm-backdrop"></div><div class="confirm-card" role="dialog" aria-modal="true" aria-label="Confirm operator action"><p class="confirm-msg">${escapeHtml(message)}</p><div class="confirm-actions"><button class="btn btn-ghost" data-confirm="0" type="button">Cancel</button><button class="btn btn-primary" data-confirm="1" type="button">${escapeHtml(confirmLabel)}</button></div></div>`;
-    document.body.appendChild(modal);
-    const close = confirmed => {
-      modal.remove();
-      resolve(confirmed);
-    };
-    modal.querySelector('.confirm-backdrop').addEventListener('click', () => close(false));
-    modal.querySelector('[data-confirm="0"]').addEventListener('click', () => close(false));
-    modal.querySelector('[data-confirm="1"]').addEventListener('click', () => close(true));
-    modal.querySelector('[data-confirm="1"]').focus();
-  });
 }

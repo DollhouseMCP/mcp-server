@@ -1,32 +1,18 @@
 /**
- * Logs tab module — the authenticated user's own server logs, across all their
- * sessions.
- *
- * The look, virtual-scrolling buffer, filters, selection, detail modal and trace
- * banner are lifted from the legacy console log viewer (src/web/public/logs.js).
- * Two things differ from the legacy:
- *   - Data comes from GET /api/v1/me/logs (the backend-agnostic MemoryLogSink
- *     seam), not the old /api/logs endpoints.
- *   - Live updates are *polled* incrementally (`?since=<newestTs>`) rather than
- *     streamed over SSE. The sink is query-only; polling also sidesteps the
- *     legacy SSE backpressure/jumpiness. We poll for entries strictly newer than
- *     the newest one we hold and append them to a capped buffer.
- *
- * Server-side filters (re-fetch the buffer when changed): level, correlationId,
- * sessionId — these scope the query so history isn't limited to whatever the
- * buffer happened to hold. Client-side filters (instant, over the buffer, legacy
- * style): category, source, message.
+ * The authenticated user's logs, oldest at the top of a virtual viewport.
+ * History and live polls advance independently over the same server filters.
+ * Text and category filters preview loaded matches while re-querying.
  */
 
 import { get } from './api.js';
-import { escapeHtml } from './ui-utils.js';
+import { bindListKeys, focusItem, modalOpen, nextIndex, plainKey, trapTab } from './keyboard-nav.js';
 
 const BUFFER_SIZE = 10000;
 const ROW_HEIGHT = 22;
 const OVERSCAN = 5;
 const SEARCH_DEBOUNCE_MS = 300;
 const POLL_INTERVAL_MS = 2500;
-const INITIAL_LIMIT = 500;
+const HISTORY_LIMIT = 100;
 const POLL_LIMIT = 200;
 
 // ── State ────────────────────────────────────────────────────────────────
@@ -35,9 +21,8 @@ let filteredIndices = null;
 let paused = false;
 let autoScroll = true;
 let searchTimer = null;
-let newestTs = null;        // newest entry timestamp we hold — the poll cursor
+let pages;
 let pollTimer = null;
-let pollInFlight = false;
 let lastPollFailed = false;
 let panelActive = false;
 
@@ -62,15 +47,20 @@ let toast = () => {};
 // ── DOM references ─────────────────────────────────────────────────────
 let host;
 let viewport, scrollSpacer, jumpBtn, statusDot, statusText, entryCountEl;
+let olderBtn, sinceInput, untilInput;
 let sessionSelect, categorySelect, levelSelect, sourceInput, searchInput, pauseBtn, clearBtn;
 let detailModal, copySelectedBtn, selectCountEl;
-const rowPool = [];
+// Keep the actual focused button mounted as the virtual window moves.
+const rows = new Map();
+let cursor = null;
 
 // ── Entry point ────────────────────────────────────────────────────────────
 export async function init(panelEl, ctx = {}) {
   host = panelEl;
   toast = ctx.toast || toast;
 
+  rows.clear();
+  cursor = null;
   buildDOM(host);
   bindEvents();
   panelActive = true;
@@ -96,7 +86,7 @@ export async function init(panelEl, ctx = {}) {
 
   requestAnimationFrame(() => {
     renderViewport();
-    if (autoScroll) scrollToBottom();
+    followTail();
   });
 }
 
@@ -133,11 +123,19 @@ function buildDOM(container) {
         </div>
         <div class="log-filter-group">
           <label for="log-source">Source</label>
-          <input type="text" id="log-source" class="log-search" placeholder="source filter...">
+          <input type="text" id="log-source" maxlength="120" class="log-search" placeholder="source filter...">
         </div>
         <div class="log-filter-group">
           <label for="log-search">Search</label>
-          <input type="search" id="log-search" class="log-search" placeholder="message search...">
+          <input type="search" id="log-search" maxlength="200" class="log-search" placeholder="message search...">
+        </div>
+        <div class="log-filter-group">
+          <label for="log-since">After</label>
+          <input type="datetime-local" id="log-since" step="1">
+        </div>
+        <div class="log-filter-group">
+          <label for="log-until">Before</label>
+          <input type="datetime-local" id="log-until" step="1">
         </div>
       </div>
       <div class="log-status-bar">
@@ -149,7 +147,8 @@ function buildDOM(container) {
         <button class="log-action-btn" id="log-clear-btn">Clear</button>
         <button class="log-action-btn" id="log-copy-selected-btn" style="display:none">Copy Selected (<span id="log-select-count">0</span>)</button>
         <button class="log-action-btn" id="log-deselect-btn" style="display:none">Deselect All</button>
-        <span class="log-entry-count" id="log-entry-count">0 entries</span>
+        <span class="log-entry-count" id="log-entry-count" role="status"></span>
+        <button type="button" class="log-action-btn" id="log-older-btn" aria-controls="log-viewport" disabled>Load older logs</button>
       </div>
       <div class="log-trace-banner" id="log-trace-banner" style="display:none">
         <span class="log-trace-banner-icon">&#x1f517;</span>
@@ -157,26 +156,25 @@ function buildDOM(container) {
         <span id="log-trace-count"></span>
         <button class="log-trace-clear" id="log-trace-clear">&#x2715; Clear trace</button>
       </div>
-      <div class="log-viewport" id="log-viewport">
+      <div class="log-viewport" id="log-viewport" role="region" aria-label="Log entries" tabindex="-1">
         <div class="log-scroll-spacer" id="log-scroll-spacer"></div>
       </div>
       <button class="log-jump-bottom" id="log-jump-bottom">Jump to bottom</button>
     </div>
 
-    <div class="log-detail-modal" id="log-detail-modal" hidden>
-      <div class="log-detail-backdrop" id="log-detail-backdrop"></div>
+    <dialog class="log-detail-modal" id="log-detail-modal" aria-labelledby="log-detail-title">
       <div class="log-detail-card">
         <div class="log-detail-card-header">
           <span class="log-detail-card-title" id="log-detail-title">Log Entry</span>
           <div class="log-detail-card-actions">
             <button class="log-action-btn" id="log-detail-copy-text">Copy Text</button>
             <button class="log-action-btn" id="log-detail-copy-json">Copy JSON</button>
-            <button class="log-detail-close" id="log-detail-close">&#x2715;</button>
+            <button class="log-detail-close" id="log-detail-close" aria-label="Close log entry" autofocus>&#x2715;</button>
           </div>
         </div>
-        <div class="log-detail-card-body" id="log-detail-body"></div>
+        <div class="log-detail-card-body" id="log-detail-body" tabindex="0"></div>
       </div>
-    </div>
+    </dialog>
   `;
 
   viewport = container.querySelector('#log-viewport');
@@ -185,6 +183,9 @@ function buildDOM(container) {
   statusDot = container.querySelector('#log-status-dot');
   statusText = container.querySelector('#log-status-text');
   entryCountEl = container.querySelector('#log-entry-count');
+  olderBtn = container.querySelector('#log-older-btn');
+  sinceInput = container.querySelector('#log-since');
+  untilInput = container.querySelector('#log-until');
   sessionSelect = container.querySelector('#log-session');
   categorySelect = container.querySelector('#log-category');
   levelSelect = container.querySelector('#log-level');
@@ -200,6 +201,7 @@ function buildDOM(container) {
 
 function bindEvents() {
   viewport.addEventListener('scroll', onScroll);
+  bindListKeys(viewport, searchInput, moveLogCursor, restoreLogFocus);
   jumpBtn.addEventListener('click', () => {
     autoScroll = true;
     scrollToBottom();
@@ -215,13 +217,19 @@ function bindEvents() {
   });
 
   clearBtn.addEventListener('click', () => {
-    buffer.length = 0;
-    filteredIndices = null;
-    selectedIds.clear();
-    updateSelectionUI();
-    applyFilters();
-    renderViewport();
+    // Keep the live boundary but invalidate pending requests and old pages.
+    resetPages(pages.tail);
+    pages.cleared = true;
+    clearEntries();
   });
+  olderBtn.addEventListener('click', () => {
+    if (pages.expired) reload().catch(markPollFailed);
+    else loadOlder().catch(markPollFailed);
+  });
+  sinceInput.addEventListener('change', () => { reload().catch(markPollFailed); });
+  untilInput.addEventListener('change', () => { reload().catch(markPollFailed); });
+  if (!viewport.hasAttribute('tabindex')) viewport.tabIndex = 0;
+  viewport.addEventListener('keydown', onHistoryKey, true);
 
   // Copy selected
   copySelectedBtn.addEventListener('click', copySelectedEntries);
@@ -233,18 +241,24 @@ function bindEvents() {
 
   // Detail modal
   host.querySelector('#log-detail-close').addEventListener('click', closeDetailModal);
-  host.querySelector('#log-detail-backdrop').addEventListener('click', closeDetailModal);
-  host.querySelector('#log-detail-copy-text').addEventListener('click', () => copyDetailAs('text'));
-  host.querySelector('#log-detail-copy-json').addEventListener('click', () => copyDetailAs('json'));
-
-  // Keyboard: Escape closes modal
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && detailModal && !detailModal.hidden) {
+  detailModal.addEventListener('click', event => {
+    if (event.target === detailModal) closeDetailModal();
+  });
+  detailModal.addEventListener('cancel', event => {
+    event.preventDefault();
+    closeDetailModal();
+  });
+  detailModal.addEventListener('keydown', trapTab);
+  detailModal.addEventListener('keydown', event => {
+    if (event.key === 'ArrowLeft' && plainKey(event) && !event.shiftKey) {
+      event.preventDefault();
       closeDetailModal();
     }
   });
+  host.querySelector('#log-detail-copy-text').addEventListener('click', () => copyDetailAs('text'));
+  host.querySelector('#log-detail-copy-json').addEventListener('click', () => copyDetailAs('json'));
 
-  // category/source/message are client-side (instant); session/level/trace re-query.
+  // Category and text can preview local matches. All filters re-query the server.
   sessionSelect.addEventListener('change', () => { filterSessionId = sessionSelect.value; reload().catch(markPollFailed); });
   // Refresh the "active / Xm ago" recency right before the menu opens.
   sessionSelect.addEventListener('mousedown', () => rebuildSessionOptions());
@@ -270,9 +284,7 @@ function setTraceFilter(correlationId) {
   const banner = host.querySelector('#log-trace-banner');
   host.querySelector('#log-trace-id').textContent = correlationId;
   banner.style.display = '';
-  reload().then(() => {
-    host.querySelector('#log-trace-count').textContent = '(' + getVisibleCount() + ' entries)';
-  }).catch(markPollFailed);
+  reload().catch(markPollFailed);
 }
 
 function clearTraceFilter() {
@@ -337,15 +349,14 @@ function rebuildSessionOptions() {
   const ids = [...knownSessions.keys()].sort((a, b) =>
     knownSessions.get(a).label.localeCompare(knownSessions.get(b).label));
   if (filterSessionId && !knownSessions.has(filterSessionId)) ids.unshift(filterSessionId);
-  let html = '<option value="">All sessions</option>';
+  sessionSelect.replaceChildren(new Option('All sessions', ''));
   for (const id of ids) {
     const meta = knownSessions.get(id);
     const label = meta?.label || sessionLabel(id);
     const recency = sessionRecency(meta?.lastTs);
     const text = recency ? `${label} — ${recency}` : label;
-    html += `<option value="${escapeHtml(id)}">${escapeHtml(text)}</option>`;
+    sessionSelect.add(new Option(text, id));
   }
-  sessionSelect.innerHTML = html;
   sessionSelect.value = filterSessionId;
 }
 
@@ -354,6 +365,11 @@ function buildQuery(extra = {}) {
   const params = new URLSearchParams();
   // Server-side filters scope the query so history isn't capped to the buffer.
   if (filterLevel) params.set('level', filterLevel);
+  if (filterCategory) params.set('category', filterCategory);
+  if (filterSource) params.set('source', filterSource.trim());
+  if (filterMessage) params.set('message', filterMessage.trim());
+  if (sinceInput.value) params.set('since', new Date(sinceInput.value).toISOString());
+  if (untilInput.value) params.set('until', new Date(untilInput.value).toISOString());
   if (filterCorrelationId) params.set('correlation_id', filterCorrelationId);
   if (filterSessionId) params.set('session_id', filterSessionId);
   for (const [k, v] of Object.entries(extra)) {
@@ -363,38 +379,69 @@ function buildQuery(extra = {}) {
   return '/me/logs' + (qs ? '?' + qs : '');
 }
 
-// Full reload after a server-side filter change. Replaces the buffer.
+// Each reset creates a new request generation. A stale poll or history
+// response must never change the rows, cursors or status of a later query.
+function resetPages(tail = null) {
+  clearTimeout(searchTimer);
+  searchTimer = null;
+  pages = { tail, older: null, loading: false, polling: false, expired: false, cleared: false };
+  return pages;
+}
+
+function clearEntries() {
+  buffer.length = 0;
+  filteredIndices = null;
+  selectedIds.clear();
+  lastClickedIndex = -1;
+  autoScroll = true;
+  jumpBtn.classList.remove('visible');
+  updateSelectionUI();
+  updateEntryCount();
+  renderViewport();
+}
+
+async function fetchPage(state, cursor, limit) {
+  const res = await get(buildQuery({ cursor, limit })).catch(() => null);
+  if (res?.status === 200 && Array.isArray(res.body?.items)) return res.body;
+  if (cursor && res?.status === 400) state.expired = true;
+  return null;
+}
+
 async function reload() {
+  const state = resetPages();
+  state.loading = true;
   setStatus('reconnecting');
-  const res = await get(buildQuery({ limit: INITIAL_LIMIT })).catch(() => null);
-  if (res?.status !== 200 || !res?.body) {
-    lastPollFailed = true;
-    setStatus('disconnected');
+  updateEntryCount();
+  const body = await fetchPage(state, null, HISTORY_LIMIT);
+  if (state !== pages) return;
+  state.loading = false;
+  clearEntries();
+  if (!body) {
+    markPollFailed();
     updateEntryCount();
     return;
   }
   lastPollFailed = false;
-  buffer.length = 0;
-  selectedIds.clear();
-  updateSelectionUI();
-  // The endpoint returns newest-first; the buffer is oldest→newest (newest at
-  // the bottom, like the legacy stream).
-  const entries = (res.body.items || []).slice().reverse();
-  for (const entry of entries) buffer.push(entry);
-  newestTs = entries.length ? entries[entries.length - 1].ts : newestTs;
+  state.older = body.page?.next_cursor;
+  state.tail = body.page?.tail_cursor;
+  const entries = body.items.slice().reverse();
+  buffer.push(...entries);
   noteSessions(entries);
   rebuildSessionOptions();
-  applyFilters();
+  updateEntryCount();
   setStatus(paused ? 'paused' : 'live');
   requestAnimationFrame(() => {
     renderViewport();
-    if (autoScroll) scrollToBottom();
+    if (state === pages && state.focusId && document.activeElement === viewport) {
+      focusLogById(state.focusId);
+    }
+    followTail();
   });
 }
 
 function startPolling() {
   if (pollTimer || !panelActive) return;
-  pollTimer = setInterval(poll, POLL_INTERVAL_MS);
+  pollTimer = setInterval(() => { poll().catch(markPollFailed); }, POLL_INTERVAL_MS);
 }
 
 function stopPolling() {
@@ -405,63 +452,99 @@ function stopPolling() {
 }
 
 function markPollFailed() {
-  if (!lastPollFailed) setStatus('disconnected');
+  setStatus('disconnected');
   lastPollFailed = true;
 }
 
-// Append a batch of newest-first entries (already reversed to oldest→newest)
-// and refresh the viewport if anything was added.
-function applyFreshEntries(fresh) {
-  let added = false;
-  for (const entry of fresh) {
-    if (appendToBuffer(entry)) added = true;
+// Page Up at the start of the list continues into the previous page.
+function onHistoryKey(event) {
+  if (event.key !== 'PageUp' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (viewport.scrollTop > 0 || !pages.older || pages.expired) return;
+  event.preventDefault();
+  event.stopPropagation();
+  loadOlder(true).catch(markPollFailed);
+}
+
+async function loadOlder(moveFocus = false) {
+  const state = pages;
+  if (!state.older || state.loading) return;
+  state.loading = true;
+  updateEntryCount();
+  const body = await fetchPage(state, state.older, HISTORY_LIMIT);
+  if (state !== pages) return;
+  state.loading = false;
+  if (!body) {
+    updateEntryCount();
+    toast('Could not load older logs. Please retry.');
+    return;
   }
+  state.older = body.page?.next_cursor;
+  prependHistory(body.items.slice().reverse(), moveFocus);
+}
+
+function prependHistory(entries, moveFocus) {
+  // Preserve even a partially visible row. Use the position at response
+  // time so scrolling while the request was pending also works.
+  const top = viewport.scrollTop + entries.length * ROW_HEIGHT;
+  buffer.unshift(...entries);
+  if (lastClickedIndex >= 0) lastClickedIndex += entries.length;
+  if (noteSessions(entries)) rebuildSessionOptions();
+  scrollSpacer.style.height = (buffer.length * ROW_HEIGHT) + 'px';
+  const navigate = moveFocus && viewport.contains(document.activeElement) && entries.length > 0;
+  viewport.scrollTop = navigate ? Math.max(0, top - viewport.clientHeight) : top;
+  updateEntryCount();
+  onScroll();
+  if (navigate) viewport.querySelector(`[data-visible-index="${entries.length - 1}"]`)?.focus();
+}
+
+function applyFreshEntries(fresh) {
+  buffer.push(...fresh);
   if (noteSessions(fresh)) rebuildSessionOptions();
-  if (added && !paused) {
+  if (fresh.length || buffer.length === 0) {
     updateEntryCount();
     renderViewport();
-    if (autoScroll) scrollToBottom();
+    followTail();
   }
 }
 
-// Incremental tail: fetch only entries strictly newer than newestTs, append.
+// Automatic tailing stays bounded. Only refresh the live window when
+// nothing is being inspected. Manual history walks have no client cutoff.
+function followingTail() {
+  return autoScroll && !selectedIds.size && !activeDetailEntry && !viewport.contains(document.activeElement);
+}
+
 async function poll() {
-  if (pollInFlight || document.visibilityState !== 'visible') return;
-  pollInFlight = true;
-  try {
-    const res = await get(buildQuery({ since: newestTs ?? undefined, limit: POLL_LIMIT }));
-    if (res.status !== 200 || !res.body) {
-      markPollFailed();
-      return;
-    }
-    if (lastPollFailed) setStatus(paused ? 'paused' : 'live');
-    lastPollFailed = false;
-    applyFreshEntries((res.body.items || []).slice().reverse()); // oldest→newest
-  } catch {
-    markPollFailed();
-  } finally {
-    pollInFlight = false;
+  const state = pages;
+  if (paused || state.polling || state.loading || state.expired || searchTimer !== null) return;
+  if (document.visibilityState !== 'visible') return;
+  const refresh = buffer.length >= BUFFER_SIZE;
+  if (refresh && !followingTail()) {
+    setStatus('browsing');
+    return;
   }
+  state.polling = true;
+  const body = await fetchPage(state, refresh ? null : state.tail, POLL_LIMIT);
+  if (state !== pages) return;
+  state.polling = false;
+  if (paused) return;
+  if (!body) {
+    markPollFailed();
+    updateEntryCount();
+    return;
+  }
+  if (lastPollFailed || refresh) setStatus('live');
+  lastPollFailed = false;
+  acceptPoll(state, body, refresh);
 }
 
-// ── Buffer management ─────────────────────────────────────────────────────
-function appendToBuffer(entry) {
-  // The poll window can overlap; never double-insert.
-  if (entry.id && buffer.some(e => e.id === entry.id)) return false;
-
-  if (buffer.length >= BUFFER_SIZE) {
-    const removed = buffer.shift();
-    if (removed) selectedIds.delete(removed.id);
-    if (filteredIndices !== null) {
-      filteredIndices = filteredIndices.map(i => i - 1).filter(i => i >= 0);
-    }
+function acceptPoll(state, body, refresh) {
+  if (refresh) {
+    if (!followingTail() || state.loading || body.items[0]?.id === buffer.at(-1)?.id) return;
+    clearEntries();
   }
-  buffer.push(entry);
-  if (entry.ts && (!newestTs || entry.ts > newestTs)) newestTs = entry.ts;
-  if (filteredIndices !== null && matchesFilters(entry)) {
-    filteredIndices.push(buffer.length - 1);
-  }
-  return true;
+  if (refresh || !state.tail) state.older = body.page?.next_cursor;
+  state.tail = body.page?.tail_cursor ?? state.tail;
+  applyFreshEntries(body.items.slice().reverse());
 }
 
 // ── Filtering ────────────────────────────────────────────────────────────
@@ -472,12 +555,14 @@ function matchesFilters(entry) {
   if (filterCorrelationId && entry.correlation_id !== filterCorrelationId) return false;
   if (filterCategory && entry.category !== filterCategory) return false;
   if (filterLevel && (LEVEL_PRIORITY[entry.level] || 0) < (LEVEL_PRIORITY[filterLevel] || 0)) return false;
-  if (filterSource && !(entry.source || '').toLowerCase().includes(filterSource.toLowerCase())) return false;
-  if (filterMessage && !(entry.message || '').toLowerCase().includes(filterMessage.toLowerCase())) return false;
+  if (filterSource && !(entry.source || '').toLowerCase().includes(filterSource.trim().toLowerCase())) return false;
+  if (filterMessage && !(entry.message || '').toLowerCase().includes(filterMessage.trim().toLowerCase())) return false;
   return true;
 }
 
 function applyFilters() {
+  clearTimeout(searchTimer);
+  searchTimer = null;
   const hasFilter = filterCategory || filterLevel || filterSource || filterMessage || filterCorrelationId || filterSessionId;
   if (hasFilter) {
     filteredIndices = [];
@@ -487,12 +572,14 @@ function applyFilters() {
   } else {
     filteredIndices = null;
   }
-  updateEntryCount();
+  // Preview local matches while the server searches all retained history.
   renderViewport();
+  reload().catch(markPollFailed);
 }
 
 function applyFiltersDebounced() {
-  clearTimeout(searchTimer);
+  resetPages().loading = true;
+  updateEntryCount();
   searchTimer = setTimeout(applyFilters, SEARCH_DEBOUNCE_MS);
 }
 
@@ -506,69 +593,142 @@ function getEntry(visibleIndex) {
   return buffer[bufferIndex];
 }
 
-function renderViewport() {
-  if (!viewport) return;
-  const totalItems = getVisibleCount();
-  scrollSpacer.style.height = (totalItems * ROW_HEIGHT) + 'px';
+function pageSize() {
+  return Math.max(1, Math.floor(viewport.clientHeight / ROW_HEIGHT));
+}
 
-  const scrollTop = viewport.scrollTop;
-  let viewHeight = viewport.clientHeight;
-  if (viewHeight === 0) viewHeight = 600;
+function moveLogCursor(event) {
+  const row = event.target.closest?.('.log-entry');
+  const index = row ? Number(row.dataset.visibleIndex) : -1;
+  const next = nextIndex(event.key, index, getVisibleCount(), pageSize());
+  if (next >= 0) {
+    event.preventDefault();
+    focusEntry(getEntry(next));
+  } else if (row && ['ArrowRight', 'Enter', ' '].includes(event.key)) {
+    event.preventDefault();
+    if (!event.repeat) row.click();
+  }
+}
 
-  const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-  const endIdx = Math.min(totalItems, Math.ceil((scrollTop + viewHeight) / ROW_HEIGHT) + OVERSCAN);
-  const needed = endIdx - startIdx;
+function focusEntry(entry) {
+  cursor = entry;
+  renderViewport(true);
+  focusItem(rows.get(entry));
+}
 
-  while (rowPool.length < needed) {
-    const row = document.createElement('div');
-    row.className = 'log-entry';
+function restoreLogFocus(previous) {
+  if (searchTimer !== null) applyFilters();
+  const id = previous?.dataset.entryId;
+  // A reload replaces the rows, unlike loading older history. Keep focus on
+  // the viewport until this query can resolve the original row by ID.
+  if (id && pages.loading && !pages.older) {
+    pages.focusId = id;
+    viewport.focus();
+    return;
+  }
+  if (previous?.isConnected && previous !== document.body) {
+    focusItem(previous);
+    return;
+  }
+  focusLogById(id);
+}
+
+function focusLogById(id) {
+  const original = id ? buffer.find(entry => entry.id === id && matchesFilters(entry)) : null;
+  const target = original ?? cursor;
+  if (target) focusEntry(target);
+  else viewport.focus();
+}
+
+// Pin one extra row during smooth jumps (including Home/End), live polling
+// and modal inspection. Identity survives filtering and buffer eviction.
+function pinCursor(visible) {
+  const index = buffer.indexOf(cursor);
+  const position = filteredIndices?.indexOf(index) ?? index;
+  if (position >= 0) visible.set(cursor, position);
+}
+
+function renderViewport(pin = false) {
+  const count = getVisibleCount();
+  scrollSpacer.style.height = (count * ROW_HEIGHT) + 'px';
+  const top = Math.min(Math.floor(viewport.scrollTop / ROW_HEIGHT), Math.max(0, count - 1));
+  const start = Math.max(0, top - OVERSCAN);
+  const end = Math.min(count, top + pageSize() + OVERSCAN + 2);
+  const visible = new Map();
+  for (let i = start; i < end; i++) visible.set(getEntry(i), i);
+
+  const focused = viewport.contains(document.activeElement);
+  if (cursor && !visible.has(cursor) && (pin || focused || modalOpen())) pinCursor(visible);
+  if (!visible.has(cursor)) cursor = getEntry(top) ?? null;
+  syncRows(visible);
+  if (!pin && focused && document.activeElement === document.body) (rows.get(cursor) ?? viewport).focus();
+}
+
+function syncRows(visible) {
+  for (const [entry, row] of rows) {
+    if (visible.has(entry)) continue;
+    row.remove();
+    rows.delete(entry);
+  }
+  // Insert new rows in reading order without moving an existing focused node.
+  let before = null;
+  for (const [entry, index] of [...visible].sort((a, b) => b[1] - a[1])) {
+    before = updateRow(entry, index, before);
+  }
+}
+
+function levelClass(entry) {
+  return Object.hasOwn(LEVEL_PRIORITY, entry.level) ? entry.level : 'unknown';
+}
+
+function updateRow(entry, index, nextRow) {
+  let row = rows.get(entry);
+  if (!row) {
+    row = document.createElement('button');
+    row.type = 'button';
+    row.dataset.entryId = entry.id;
+    row.className = 'log-entry level-' + levelClass(entry);
+    row.setAttribute('aria-controls', detailModal.id);
+    row.setAttribute('aria-haspopup', 'dialog');
     row.addEventListener('click', onRowClick);
-    scrollSpacer.appendChild(row);
-    rowPool.push(row);
+    row.addEventListener('focus', () => {
+      if (cursor === entry) return;
+      cursor = entry;
+      renderViewport(true);
+    });
+    renderCompactEntry(row, entry);
+    if (nextRow) nextRow.before(row);
+    else scrollSpacer.append(row);
+    rows.set(entry, row);
   }
-
-  for (let i = 0; i < rowPool.length; i++) {
-    const row = rowPool[i];
-    if (i < needed) {
-      const visIdx = startIdx + i;
-      const entry = getEntry(visIdx);
-      if (entry) {
-        updateRow(row, entry, visIdx);
-        row.style.display = '';
-      } else {
-        row.style.display = 'none';
-      }
-    } else {
-      row.style.display = 'none';
-    }
-  }
+  row.tabIndex = entry === cursor ? 0 : -1;
+  row.setAttribute('aria-expanded', String(entry === activeDetailEntry));
+  row.style.top = (index * ROW_HEIGHT) + 'px';
+  row.dataset.visibleIndex = index;
+  const selected = selectedIds.has(entry.id);
+  row.classList.toggle('selected', selected);
+  row.firstElementChild.classList.toggle('checked', selected);
+  return row;
 }
 
-function updateRow(row, entry, visibleIndex) {
-  const isSelected = selectedIds.has(entry.id);
-  row.style.top = (visibleIndex * ROW_HEIGHT) + 'px';
-  row.style.height = ROW_HEIGHT + 'px';
-  row.dataset.entryId = entry.id;
-  row.dataset.visibleIndex = visibleIndex;
-  row.className = 'log-entry level-' + escapeHtml(entry.level) + (isSelected ? ' selected' : '');
-  row.innerHTML = renderCompactEntry(entry, isSelected);
+function span(className, value) {
+  const field = document.createElement('span');
+  field.className = className;
+  field.textContent = value ?? '';
+  return field;
 }
 
-function renderCompactEntry(entry, isSelected) {
-  const time = formatTime(entry.ts);
-  const src = escapeHtml(entry.source || '').slice(0, 30);
-  const msg = escapeHtml(entry.message || '').slice(0, 300);
-  const checkbox = '<span class="log-checkbox' + (isSelected ? ' checked' : '') + '"></span>';
-  const corrBadge = entry.correlation_id
-    ? '<span class="log-corr-badge" title="Click to trace this request" data-correlation-id="' + escapeHtml(entry.correlation_id) + '">' + escapeHtml(entry.correlation_id.slice(-8)) + '</span>'
-    : '<span class="log-corr-badge empty"></span>';
-  return checkbox +
-    '<span class="log-time">' + time + '</span>' +
-    '<span class="log-level ' + escapeHtml(entry.level) + '">' + escapeHtml(entry.level) + '</span>' +
-    '<span class="log-category">' + escapeHtml(entry.category) + '</span>' +
-    corrBadge +
-    '<span class="log-source">' + src + '</span>' +
-    '<span class="log-message">' + msg + '</span>';
+function renderCompactEntry(row, entry) {
+  const badge = span('log-corr-badge', entry.correlation_id?.slice(-8));
+  if (entry.correlation_id) {
+    badge.title = 'Click to trace this request';
+    badge.dataset.correlationId = entry.correlation_id;
+  } else badge.classList.add('empty');
+  row.append(
+    span('log-checkbox'), span('log-time', formatTime(entry.ts)),
+    span('log-level ' + levelClass(entry), entry.level), span('log-category', entry.category),
+    badge, span('log-source', entry.source?.slice(0, 30)), span('log-message', entry.message?.slice(0, 300)),
+  );
 }
 
 // ── Detail modal ─────────────────────────────────────────────────────────
@@ -576,55 +736,43 @@ let activeDetailEntry = null;
 
 function openDetailModal(entry) {
   activeDetailEntry = entry;
-  const title = host.querySelector('#log-detail-title');
   const body = host.querySelector('#log-detail-body');
-
-  title.textContent = (entry.level || '').toUpperCase() + ' — ' + (entry.source || 'unknown');
-
-  let html = '';
-  html += detailField('Timestamp', escapeHtml(entry.ts));
-  html += detailField('ID', escapeHtml(entry.id));
-  html += detailField('Category', escapeHtml(entry.category));
-  html += detailField('Level', '<span class="log-level ' + escapeHtml(entry.level) + '">' + escapeHtml(entry.level) + '</span>');
-  html += detailField('Source', escapeHtml(entry.source || ''));
-  html += detailField('Message', escapeHtml(entry.message || ''));
-
-  if (entry.session_id) {
-    html += detailField('Session ID', escapeHtml(entry.session_id));
-  }
+  host.querySelector('#log-detail-title').textContent = (entry.level || '').toUpperCase() + ' — ' + (entry.source || 'unknown');
+  body.replaceChildren(
+    detailField('Timestamp', entry.ts), detailField('ID', entry.id),
+    detailField('Category', entry.category), detailField('Level', span('log-level ' + levelClass(entry), entry.level)),
+    detailField('Source', entry.source), detailField('Message', entry.message),
+  );
+  if (entry.session_id) body.append(detailField('Session ID', entry.session_id));
   if (entry.correlation_id) {
-    html += detailField('Correlation ID',
-      '<a href="#" class="log-trace-link" data-correlation-id="' + escapeHtml(entry.correlation_id) + '">' +
-      '&#x1f517; ' + escapeHtml(entry.correlation_id) + '</a>');
-  }
-
-  body.innerHTML = html;
-  detailModal.hidden = false;
-
-  // Bind trace link click in modal
-  const traceLink = body.querySelector('.log-trace-link');
-  if (traceLink) {
-    traceLink.addEventListener('click', (e) => {
-      e.preventDefault();
-      const corrId = traceLink.dataset.correlationId;
-      if (corrId) {
-        closeDetailModal();
-        setTraceFilter(corrId);
-      }
+    const trace = document.createElement('button');
+    trace.className = 'log-trace-link';
+    trace.textContent = 'Trace ' + entry.correlation_id;
+    trace.addEventListener('click', () => {
+      closeDetailModal();
+      setTraceFilter(entry.correlation_id);
     });
+    body.append(detailField('Correlation ID', trace));
   }
+  renderViewport(true);
+  detailModal.showModal();
+  body.scrollTop = 0;
 }
 
 function closeDetailModal() {
-  detailModal.hidden = true;
+  detailModal.close();
   activeDetailEntry = null;
+  renderViewport();
+  restoreLogFocus();
 }
 
 function detailField(label, value) {
-  return '<div class="log-detail-field">' +
-    '<span class="log-detail-field-label">' + label + '</span>' +
-    '<span class="log-detail-field-value">' + value + '</span>' +
-    '</div>';
+  const field = document.createElement('div');
+  field.className = 'log-detail-field';
+  const content = span('log-detail-field-value');
+  content.append(value ?? '');
+  field.append(span('log-detail-field-label', label), content);
+  return field;
 }
 
 function copyDetailAs(format) {
@@ -648,21 +796,23 @@ function handleTraceClick(e) {
   return true;
 }
 
-function handleSelectionClick(e, entryId, visIdx) {
-  const clickedCheckbox = e.target.closest('.log-checkbox');
+function selectRange(visIdx) {
+  const start = Math.min(lastClickedIndex, visIdx);
+  const end = Math.max(lastClickedIndex, visIdx);
+  for (let i = start; i <= end; i++) {
+    const entry = getEntry(i);
+    if (entry) selectedIds.add(entry.id);
+  }
+}
 
+function handleSelectionClick(e, entryId, visIdx) {
   if (e.shiftKey && lastClickedIndex >= 0) {
-    const start = Math.min(lastClickedIndex, visIdx);
-    const end = Math.max(lastClickedIndex, visIdx);
-    for (let i = start; i <= end; i++) {
-      const entry = getEntry(i);
-      if (entry) selectedIds.add(entry.id);
-    }
-  } else if (clickedCheckbox || e.ctrlKey || e.metaKey) {
+    selectRange(visIdx);
+  } else if (e.target.closest('.log-checkbox') || e.ctrlKey || e.metaKey) {
     if (selectedIds.has(entryId)) selectedIds.delete(entryId);
     else selectedIds.add(entryId);
   } else {
-    const entry = buffer.find(en => en.id === entryId);
+    const entry = getEntry(visIdx);
     if (entry) openDetailModal(entry);
     return;
   }
@@ -676,6 +826,7 @@ function onRowClick(e) {
   const entryId = row.dataset.entryId;
   const visIdx = Number.parseInt(row.dataset.visibleIndex, 10);
   if (!entryId) return;
+  cursor = getEntry(visIdx);
   if (handleTraceClick(e)) return;
   handleSelectionClick(e, entryId, visIdx);
 }
@@ -707,11 +858,15 @@ function scheduleRender() {
   requestAnimationFrame(() => {
     updateEntryCount();
     renderViewport();
-    if (autoScroll) scrollToBottom();
+    followTail();
   });
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
+function followTail() {
+  if (autoScroll && !modalOpen() && !viewport.contains(document.activeElement)) scrollToBottom();
+}
+
 function scrollToBottom() {
   viewport.scrollTop = viewport.scrollHeight;
 }
@@ -727,12 +882,20 @@ function setStatus(status) {
 }
 
 function updateEntryCount() {
-  if (!entryCountEl) return;
-  const total = buffer.length;
-  const visible = getVisibleCount();
-  entryCountEl.textContent = filteredIndices === null
-    ? total + ' entries'
-    : visible + ' / ' + total + ' entries';
+  const loaded = getVisibleCount();
+  entryCountEl.textContent = loaded + ' loaded · ' + historyStatus();
+  olderBtn.disabled = pages.loading || (!pages.older && !pages.expired);
+  olderBtn.textContent = pages.expired ? 'Reload logs' : 'Load older logs';
+  if (filterCorrelationId) host.querySelector('#log-trace-count').textContent = '(' + loaded + ' entries)';
+}
+
+function historyStatus() {
+  if (pages.expired) return 'History expired';
+  if (pages.loading) return 'Loading…';
+  if (pages.older) return 'More available';
+  if (pages.cleared) return 'History cleared';
+  if (lastPollFailed && !buffer.length) return 'Disconnected';
+  return 'End of history';
 }
 
 function formatTime(iso) {

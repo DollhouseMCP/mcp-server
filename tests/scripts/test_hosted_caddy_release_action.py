@@ -67,6 +67,53 @@ class ReleaseActionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.render_profiles(dict(renderer, HOSTNAME='fixture.example\nrespond 200'), 'a' * 32)
 
+    def test_floor_preserves_historical_inputs_and_both_profiles(self):
+        legacy = {'PROXY_MODE': 'caddy-tls', 'HOSTNAME': 'fixture.example', 'HTTP_BIND_PORT': '80',
+                  'MCP_PORT': '8081', 'CADDY_TRUSTED_PROXIES': '192.0.2.0/24', 'CADDY_ACCESS_LOG': 'true'}
+        token = self.value['token']
+        before = release.object_digest(legacy)
+        with patch.dict('os.environ', TLS_MIN_VERSION='TLSv1.3', DOLLHOUSE_TLS_MIN_VERSION='TLSv1.3'):
+            original = release.render_profiles(legacy, token)
+        self.assertEqual(before, release.object_digest(legacy))
+        self.assertEqual(original, release.render_profiles(dict(legacy, TLS_MIN_VERSION='TLSv1.2'), token))
+        strict = dict(legacy, TLS_MIN_VERSION='TLSv1.3')
+        block = b'\ttls {\n\t\tprotocols tls1.3\n\t}\n'
+        for default, rendered in zip(original, release.render_profiles(strict, token)):
+            self.assertNotIn(b'tls {', default)
+            self.assertEqual(rendered.count(block), 1)
+            self.assertEqual(rendered.replace(block, b''), default)
+        value = dict(self.value, renderer=strict, public_base_url='https://fixture.example')
+        with patch.object(release, 'pending_control', return_value=({}, {}, None)), \
+                patch.object(release, 'validate_system'), \
+                patch.object(release, 'read_current_caddyfile', return_value=original[0]), \
+                patch.object(release, 'snapshot_files') as snapshot:
+            with self.assertRaisesRegex(ValueError, 'differs from the fixed renderer'):
+                release.prepare(value, Path('/fixture'))
+            snapshot.assert_not_called()
+
+    def test_invalid_floor_and_renderer_shapes_are_refused(self):
+        renderer = {'PROXY_MODE': 'caddy-tls', 'HOSTNAME': 'fixture.example', 'HTTP_BIND_PORT': '80',
+                    'MCP_PORT': '8081', 'CADDY_TRUSTED_PROXIES': '', 'CADDY_ACCESS_LOG': 'false',
+                    'TLS_MIN_VERSION': 'TLSv1.3'}
+        invalid = [dict(renderer, TLS_MIN_VERSION=value) for value in ('', None, 'TLSv1.1', 'tlsv1.3', 'TLSv1.3\n')]
+        invalid.extend([dict(renderer, PROXY_MODE='caddy-http'), dict(renderer, EXTRA='true'),
+                        {key: value for key, value in renderer.items() if key != 'MCP_PORT'}])
+        for profile in invalid:
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                release.render_profiles(profile, self.value['token'])
+
+    def test_adapted_hash_mismatch_refuses_release(self):
+        self.pending['token'] = self.value['token']
+        self.control.update(proxy={'id': 'fixture'}, normal_config_sha256=release.digest(b'normal'),
+                            verification_config_sha256=release.digest(b'fenced'))
+        self.session.adapt.side_effect = [b'normal', b'different floor']
+        with patch.object(release, 'read_snapshots', return_value=(b'normal', b'fenced')), \
+                patch.object(release, 'ActiveConfig', return_value=self.session):
+            with self.assertRaisesRegex(ValueError, 'adapted Caddy configuration changed'):
+                release.verified_session(Path('/fixture'), 'site', self.pending, self.control)
+        self.session.close.assert_called_once()
+        self.session.load.assert_not_called()
+
     def test_probe_deadline_does_not_multiply_by_retries(self):
         with patch.object(release.time, 'monotonic', side_effect=[0, 1, 11]), \
                 patch.object(release, 'bounded_input', return_value=b'error\n503') as call:

@@ -1,4 +1,5 @@
 """Inert hosted Caddy rendering/refusal tests; no Docker or network."""
+import base64
 import os
 from pathlib import Path
 import subprocess
@@ -20,8 +21,12 @@ class HostedCaddyRenderTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.bin)+os.pathsep+os.environ['PATH'],
                         DOLLHOUSE_HOSTED_DEPLOY_DIR=str(self.deploy), DOLLHOUSE_HOSTED_HOSTNAME='mcp.example.com',
                         DOLLHOUSE_AUTH_GITHUB_CLIENT_ID='fixture', DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET='fixture',
+                        DOLLHOUSE_DB_SECRET_KEK=base64.b64encode(bytes(range(32))).decode('ascii'),
+                        DOLLHOUSE_DB_SECRET_KEK_ID='test-caddy-render',
                         DOLLHOUSE_HOSTED_CADDY_IMAGE=self.ref, DOLLHOUSE_HOSTED_CADDY_DATA_VOLUME='fixture_data',
                         DOLLHOUSE_HOSTED_CADDY_CONFIG_VOLUME='fixture_config')
+        self.env.pop('DOLLHOUSE_DB_SECRET_KEKS_RETIRED', None)
+        self.env.pop('DOLLHOUSE_DB_SECRET_WRITE_FORMAT', None)
 
     def run_render(self, *, dry=False, mask=None):
         return subprocess.run(['bash', str(SCRIPT), *(['--dry-run'] if dry else []), 'render'], env=self.env,

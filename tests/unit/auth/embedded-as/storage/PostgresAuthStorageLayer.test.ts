@@ -48,6 +48,31 @@ describe('PostgresAuthStorageLayer', () => {
     expect(conflictOptions?.set?.userId).not.toBeNull();
   });
 
+  it('owns both inputs and inserts the change after upsert in one system transaction', async () => {
+    const account = { sub: 'github_42', provider: 'github', externalSub: '42', emailVerified: true, createdAt: 1, updatedAt: 2 };
+    const event = { type: 'auth.social.identity_changed', sub: account.sub, timestamp: 2, details: { grantsRevoked: 3 } };
+    const returning = jest.fn(async () => [{ sub: 'github_42' }]);
+    const values = jest.fn(() => ({ onConflictDoUpdate: () => ({ returning }) }));
+    const audit = jest.fn(async () => undefined);
+    transaction = {
+      execute: jest.fn(async () => [{ allowed: true }]),
+      insert: jest.fn().mockReturnValueOnce({ values }).mockReturnValueOnce({ values: audit }),
+    };
+    withSystemContextMock.mockClear();
+    const storage = new PostgresAuthStorageLayer({ db: {} as never });
+    const independent = jest.spyOn(storage, 'recordIdentityEvent');
+    const writing = storage.upsertAccountWithIdentityEvent(account, event);
+    account.sub = 'changed';
+    event.details.grantsRevoked = 0;
+    await writing;
+    expect(withSystemContextMock).toHaveBeenCalledTimes(1);
+    expect(transaction.insert).toHaveBeenCalledTimes(2);
+    expect(values).toHaveBeenCalledWith(expect.objectContaining({ sub: 'github_42' }));
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ sub: 'github_42', details: { grantsRevoked: 3 } }));
+    expect(returning.mock.invocationCallOrder[0]).toBeLessThan(audit.mock.invocationCallOrder[0]);
+    expect(independent).not.toHaveBeenCalled();
+  });
+
   it('keeps expiry OR predicates parenthesized when composing auth_kv lookups', async () => {
     const whereCalls: unknown[] = [];
     transaction = {

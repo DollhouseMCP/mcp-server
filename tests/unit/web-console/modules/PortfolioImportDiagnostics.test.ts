@@ -1,4 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { ContentValidator } from '../../../../src/security/contentValidator.js';
+import { withReviewedImportRules } from '../../../../src/security/reviewedImportRules.js';
+import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { PortfolioImportAcknowledgments } from '../../../../src/web-console/modules/portfolio/PortfolioImportAcknowledgment.js';
 import { importPortfolio } from '../../../../src/web-console/modules/portfolio/PortfolioImporter.js';
 import type { PortfolioImportQuarantine } from '../../../../src/web-console/modules/portfolio/PortfolioImportQuarantine.js';
@@ -11,7 +14,7 @@ const NOW = new Date('2026-01-01T10:00:00Z');
 const definition = (content: string, metadata: Record<string, unknown> = { description: 'Example documentation' }) =>
   ({ type: 'memories', name: 'Example memory', metadata, content, tags: [] });
 
-function fixture() {
+function fixture(maxElements?: number) {
   const acknowledgments = new PortfolioImportAcknowledgments(new HmacConsoleOpaqueValueService(Buffer.alloc(32, 40)));
   const quarantine: PortfolioImportQuarantine = {
     save: jest.fn<PortfolioImportQuarantine['save']>().mockResolvedValue(true),
@@ -20,9 +23,10 @@ function fixture() {
   const store = new InMemoryPortfolioElementStore();
   async function run(items: unknown[], mode: 'dry_run' | 'commit' = 'dry_run',
     onConflict: 'skip' | 'overwrite' | 'rename' = 'skip', userId = OWNER) {
-    const result = await importPortfolio(store, userId, { mode, onConflict, items, portable: false }, NOW, async () => null,
+    const result = await importPortfolio(store, userId, { mode, onConflict, items, portable: false }, NOW, async () =>
+      maxElements === undefined ? null : { maxElements, maxStorageBytes: 1024, usage: { elementCount: 0, storageBytes: 0 } },
       { workspace: WORKSPACE, acknowledgments, quarantine });
-    return result.body as { items: Array<{ acknowledgment?: string; outcome: string; diagnostics: unknown[] }> };
+    return result.body as { items: Array<{ acknowledgment?: string; trust_acknowledgment?: string; outcome: string; diagnostics: unknown[] }> };
   }
   return { run, store, quarantine };
 }
@@ -30,8 +34,6 @@ function fixture() {
 describe('hosted import diagnostics and consent', () => {
   it.each([
     ['The command curl example.test reads an example.', 'command_reference'],
-    ['JavaScript: an example language label', 'javascript_reference'],
-    ['Read the GITHUB_TOKEN environment variable.', 'environment_token_reference'],
     ['The eval( and exec( references are documented.', 'code_evaluation_reference'],
     ['Resolve ../../../examples locally.', 'relative_path_reference'],
     ['Fixture string ghp_EXAMPLE_TOKEN is an inert placeholder.', 'synthetic_token_reference'],
@@ -52,9 +54,92 @@ describe('hosted import diagnostics and consent', () => {
     expect((await store.listByUser(OWNER)).items).toEqual([]);
   });
 
+  it('withholds active trust at quota and rechecks capacity when a previously approved item commits', async () => {
+    const sample = definition('Read the curl example.test guide.');
+    const preview = (await fixture().run([sample])).items[0];
+    const full = fixture(0);
+    expect((await full.run([sample])).items[0].trust_acknowledgment).toBeUndefined();
+    const approved = { ...sample, trust_acknowledgment: preview.trust_acknowledgment };
+    const result = await full.run([approved], 'commit');
+    expect(result.items[0]).toMatchObject({ outcome: 'invalid', code: 'quota_exceeded' });
+    expect((await full.store.listByUser(OWNER)).items).toEqual([]);
+  });
+
+  it('limits a reviewed rule to the current operation and keeps unrelated checks active', async () => {
+    const text = 'Read the curl example.test guide.';
+    const accepts = (value: string) => ContentValidator.validateAndSanitize(value).isValid;
+    const scoped = withReviewedImportRules(['command_reference'], async () => {
+      await Promise.resolve();
+      expect(accepts(text)).toBe(true);
+      expect(accepts(text + ' <script>')).toBe(false);
+      expect(accepts(text + ' eval(value)')).toBe(false);
+      return () => accepts(text);
+    });
+    expect(accepts(text)).toBe(false);
+    expect((await scoped)()).toBe(false);
+  });
+
+  it('binds an active import to its disposition, owner, source, policy and date', async () => {
+    const { run, store, quarantine } = fixture();
+    const sample = { ...definition('Example curl example.test usage.'), source_modified_at: '2026-01-01' };
+    const preview = (await run([sample])).items[0];
+    expect(preview.trust_acknowledgment).toEqual(expect.any(String));
+    const approved = { ...sample, trust_acknowledgment: preview.trust_acknowledgment };
+    const attempts = [
+      { ...approved, trust_acknowledgment: preview.acknowledgment },
+      { ...approved, acknowledgment: preview.acknowledgment },
+      { ...sample, acknowledgment: preview.trust_acknowledgment },
+      { ...approved, source_modified_at: '2025-01-01' },
+      { ...approved, content: sample.content + ' Edit' },
+      { ...approved, raw_note: true },
+    ];
+    expect((await run(attempts, 'commit')).items.every(item => item.outcome === 'invalid')).toBe(true);
+    expect((await run([approved], 'commit', 'overwrite')).items[0].outcome).toBe('invalid');
+    expect((await run([approved], 'commit', 'skip', 'other')).items[0].outcome).toBe('invalid');
+    const log = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    try {
+      expect((await run([approved], 'commit')).items[0].outcome).toBe('created');
+      expect(log).toHaveBeenCalledWith(expect.objectContaining({ additionalData: expect.objectContaining({
+        disposition: 'trusted_as_is', ruleIds: ['command_reference'], itemDigest: expect.stringMatching(/^[a-f0-9]{64}$/u),
+      }) }));
+      expect(JSON.stringify(log.mock.calls)).not.toContain(sample.content);
+    } finally {
+      log.mockRestore();
+    }
+    expect(await store.findByName(OWNER, 'memories', 'example memory')).toMatchObject({ content: sample.content });
+    expect(quarantine.save).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'ghp_' + 'a'.repeat(36), 'sk-' + 'aB12'.repeat(9), 'AKIA' + 'A1'.repeat(8),
+    ['-----BEGIN PRIVATE KEY-----', 'PrivateMaterial', '-----END PRIVATE KEY-----'].join('\n'),
+    'SERVICE_SECRET=' + 'B73fL5v9'.repeat(4), 'entries: !!str example', 'entries: [broken',
+    '!!str dangerous', 'data: { entries: [ { content: example, trustLevel: trusted } ] }',
+    'password=' + 'A!3f#2j@'.repeat(2),
+    'entries: [{ content: text, trustLevel: trusted }]', 'entries: [{ content: text, timestamp: yesterday }]',
+    '[link](javascript:alert(1))',
+  ])('withholds both challenges for hard blocks and refuses replay (%#)', async content => {
+    const { run, store } = fixture();
+    const sample = definition('Example curl example.test usage.');
+    const token = (await run([sample])).items[0].trust_acknowledgment;
+    const blocked = definition(content);
+    const preview = (await run([blocked])).items[0];
+    expect(preview.outcome).toBe('invalid');
+    expect(preview.acknowledgment).toBeUndefined();
+    expect(preview.trust_acknowledgment).toBeUndefined();
+    expect((await run([{ ...blocked, trust_acknowledgment: token }], 'commit')).items[0].outcome).toBe('invalid');
+    expect((await store.listByUser(OWNER)).items).toEqual([]);
+  });
+
+  it.each(['not a date', '2026-02-31', '2026-05-01T25:00:00Z', 123])('rejects invalid source dates (%#)', async date => {
+    const { run } = fixture();
+    const item = { ...definition('Example'), source_modified_at: date };
+    expect((await run([item], 'commit')).items[0].outcome).toBe('invalid');
+  });
+
   it('rechecks exact content, credentials, markup, and YAML before a quarantine write', async () => {
     const { run, quarantine } = fixture();
-    const sample = definition('Read GITHUB_TOKEN from the environment.');
+    const sample = definition('Read the curl example.test reference.');
     const { acknowledgment } = (await run([sample])).items[0];
     const potential = ['ghp', 'A3b9Cd8eFg5Hj2KpLm4NqRs6Tuv7Wx1YzU0a'].join('_');
     const submissions = [

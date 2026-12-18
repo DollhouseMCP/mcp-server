@@ -7,6 +7,7 @@ import { InMemoryAuthStorageLayer } from '../../../../src/auth/embedded-as/stora
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../../src/billing/BillingConfig.js';
+import { createEntitlementUnavailableError } from '../../../../src/billing/EntitlementDeniedError.js';
 import { PromoService } from '../../../../src/billing/PostgresBilling.js';
 import { promoCodes, promoRedemptions } from '../../../../src/database/schema/billing.js';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
@@ -14,6 +15,8 @@ import { createUserIdResolver } from '../../../../src/database/UserContext.js';
 import type { DiContainerFacade } from '../../../../src/di/DiContainerFacade.js';
 import { PackageResourceLocator } from '../../../../src/paths/PackageResourceLocator.js';
 import { ContextTracker } from '../../../../src/security/encryption/ContextTracker.js';
+import { SecureYamlParser } from '../../../../src/security/secureYamlParser.js';
+import { slugNameKey } from '../../../../src/storage/ElementNameKeys.js';
 import { SessionActivationRegistry } from '../../../../src/state/SessionActivationState.js';
 import { CONSOLE_SIGNUP_INTENT_COOKIE } from '../../../../src/web-console/middleware/ConsoleCookies.js';
 import { resolveSelfSignupUserContext } from '../../../../src/web-console/WebConsoleRegistrar.js';
@@ -23,6 +26,7 @@ import {
 } from '../../../../src/web-console/signup/SelfSignupBillingProvisioner.js';
 import {
   DEFAULT_STARTER_ELEMENT_SPECS,
+  STARTER_ELEMENT_COUNT,
   loadBundledStarterElements,
   PortfolioStoreStarterPortfolioProvisioner,
   type IStarterPortfolioProvisioner,
@@ -123,22 +127,22 @@ describe('PortfolioStoreStarterPortfolioProvisioner', () => {
       },
     });
 
-    await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: 4, skippedExisting: false });
+    await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false });
     expect(bindForOperation).toHaveBeenCalledWith(USER_ID);
     expect(listByUser).toHaveBeenCalledWith(USER_ID);
     expect(create.mock.calls.map(([input]) => input.name)).toEqual(DEFAULT_STARTER_ELEMENT_SPECS.map(spec => spec.name));
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ userId: USER_ID, writeIntent: 'authoring', now: ACCEPTED_AT }));
     expect(assertOperationBinding).toHaveBeenCalledTimes(1);
     await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: 0, skippedExisting: true });
-    expect(create).toHaveBeenCalledTimes(4);
+    expect(create).toHaveBeenCalledTimes(STARTER_ELEMENT_COUNT);
   });
 
   it('accepts a duplicate create and continues seeding the remaining elements', async () => {
     const store = new InMemoryPortfolioElementStore();
     const create = jest.spyOn(store, 'create').mockRejectedValueOnce(new PortfolioElementAlreadyExistsError());
     const provisioner = new PortfolioStoreStarterPortfolioProvisioner({ portfolioStore: store });
-    await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: 3, skippedExisting: false });
-    expect(create).toHaveBeenCalledTimes(4);
+    await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: STARTER_ELEMENT_COUNT - 1, skippedExisting: false });
+    expect(create).toHaveBeenCalledTimes(STARTER_ELEMENT_COUNT);
   });
 
   it('resumes a partial seed while preserving previously written elements', async () => {
@@ -154,11 +158,54 @@ describe('PortfolioStoreStarterPortfolioProvisioner', () => {
     const existing = (await store.listByUser(USER_ID)).items;
     expect(existing).toHaveLength(1);
     await expect(provisioner.provisionForUser(USER_ID, { resume: true, recordStarted })).resolves.toEqual({
-      provisionedCount: 3, skippedExisting: false,
+      provisionedCount: STARTER_ELEMENT_COUNT - 1, skippedExisting: false,
     });
     expect((await store.listByUser(USER_ID)).items).toContainEqual(existing[0]);
     expect(recordStarted).toHaveBeenCalledTimes(1);
-    expect(create).toHaveBeenCalledTimes(6);
+    expect(create).toHaveBeenCalledTimes(STARTER_ELEMENT_COUNT + 2);
+  });
+
+  it('retries a denied late member before any ensembles, even with ensembles supplied first', async () => {
+    const store = new InMemoryPortfolioElementStore();
+    const items = await loadBundledStarterElements();
+    const ensembles = items.filter(item => item.elementType === 'ensembles');
+    const members = items.filter(item => item.elementType !== 'ensembles');
+    const provisioner = new PortfolioStoreStarterPortfolioProvisioner({
+      portfolioStore: store, loadStarterElements: async () => [...ensembles, ...members],
+    });
+    const recordStarted = jest.fn(async () => {});
+    const denial = createEntitlementUnavailableError('/billing', 'dollhouse', 'storage_bytes', 'Quota unavailable');
+    const originalCreate = store.create.bind(store);
+    const create = jest.spyOn(store, 'create').mockImplementation(async input => {
+      if (input.name === members.at(-1)!.name) throw denial;
+      return originalCreate(input);
+    });
+
+    await expect(provisioner.provisionForUser(USER_ID, { resume: false, recordStarted })).rejects.toBe(denial);
+    expect(create.mock.calls.map(([input]) => input.name)).toEqual(members.map(item => item.name));
+    const partial = (await store.listByUser(USER_ID)).items;
+    expect(partial).toHaveLength(members.length - 1);
+
+    create.mockImplementation(originalCreate);
+    await expect(provisioner.provisionForUser(USER_ID, { resume: true, recordStarted })).resolves.toEqual({
+      provisionedCount: ensembles.length + 1, skippedExisting: false,
+    });
+    const complete = (await store.listByUser(USER_ID)).items;
+    expect(complete).toHaveLength(STARTER_ELEMENT_COUNT);
+    expect(complete).toEqual(expect.arrayContaining(partial));
+    expect(recordStarted).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not mark an incomplete bundle as started or write any partial ensemble', async () => {
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    const recordStarted = jest.fn(async () => {});
+    const provisioner = new PortfolioStoreStarterPortfolioProvisioner({
+      portfolioStore,
+      specs: [...DEFAULT_STARTER_ELEMENT_SPECS, { elementType: 'skills', name: 'missing', relativePath: 'data/skills/missing.md' }],
+    });
+    await expect(provisioner.provisionForUser(USER_ID, { resume: false, recordStarted })).rejects.toThrow('missing.md');
+    expect(recordStarted).not.toHaveBeenCalled();
+    expect((await portfolioStore.listByUser(USER_ID)).items).toEqual([]);
   });
 
   it('loads and saves all bundled starter definitions with the real manager validators', async () => {
@@ -177,14 +224,28 @@ describe('PortfolioStoreStarterPortfolioProvisioner', () => {
         getCurrentUserId: () => USER_ID,
       });
       const provisioner = new PortfolioStoreStarterPortfolioProvisioner({ portfolioStore: store });
-      await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: 4, skippedExisting: false });
-      const { items } = await store.listByUser(USER_ID);
-      expect(items).toHaveLength(4);
-      expect(items.map(item => item.type)).toEqual(['personas', 'personas', 'skills', 'templates']);
+      await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false });
+      const report = await store.listByUser(USER_ID);
+      expect(report.complete).toBe(true);
+      expect(report.failures).toEqual([]);
+      expect(report.items.map(item => [item.type, slugNameKey(item.name), item.validationStatus]).sort())
+        .toEqual(DEFAULT_STARTER_ELEMENT_SPECS.map(spec => [spec.elementType, spec.name, 'valid']).sort());
+
+      const guide = await store.findByName(USER_ID, 'memories', 'welcome-to-dollhouse-guide');
+      expect(guide?.metadata).toMatchObject({ author: 'DollhouseMCP', name: 'welcome-to-dollhouse-guide' });
+      expect(guide?.tags).toContain('onboarding');
+      const original = await readFile('data/memories/welcome-to-dollhouse-guide.yaml', 'utf8');
+      expect(SecureYamlParser.parseRawYaml(guide!.content).entries)
+        .toMatchObject(SecureYamlParser.parseRawYaml(original).entries as object[]);
+      for (const name of ['workspace-preferences', 'project-notes']) {
+        const scaffold = await store.findByName(USER_ID, 'memories', name);
+        expect(scaffold?.metadata).toMatchObject({ name, author: 'DollhouseMCP', privacyLevel: 'private' });
+        expect(SecureYamlParser.parseRawYaml(scaffold!.content).entries).toEqual([]);
+      }
     } finally {
       await rm(portfolioDir, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   it('binds SessionActivationRegistry for hosted starter seeding when memory guard is off and DOLLHOUSE_USER is unset, cleaning up on success and failure', async () => {
     const previousUser = process.env.DOLLHOUSE_USER;
@@ -226,8 +287,8 @@ describe('PortfolioStoreStarterPortfolioProvisioner', () => {
         now: () => ACCEPTED_AT,
       });
 
-      await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: 4, skippedExisting: false });
-      expect(resolvedIds.length).toBeGreaterThanOrEqual(10);
+      await expect(provisioner.provisionForUser(USER_ID)).resolves.toEqual({ provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false });
+      expect(resolvedIds).toHaveLength((1 + STARTER_ELEMENT_COUNT) * 2);
       expect(resolvedIds.every(id => id === USER_ID)).toBe(true);
       expect(registry.size).toBe(0);
 
@@ -431,7 +492,7 @@ describe('PostgresSelfSignupBillingProvisioner (Free, reverse trial, and promo c
     const accountProvisioner = new SelfSignupAccountProvisioner({
       authStorage: storage,
       tosConsentStore: { recordTosAcceptance: () => Promise.resolve() },
-      starterPortfolio: { provisionForUser: () => Promise.resolve({ provisionedCount: 4, skippedExisting: false }) },
+      starterPortfolio: { provisionForUser: () => Promise.resolve({ provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false }) },
       billingProvisioner,
       now: () => fixedNow,
     });
@@ -507,7 +568,7 @@ async function signupFixture(claim: 'new' | 'existing' | 'unclaimed' = 'new') {
   }
   const recordTosAcceptance = jest.fn<ITosConsentStore['recordTosAcceptance']>(() => Promise.resolve());
   const provisionForUser = jest.fn<IStarterPortfolioProvisioner['provisionForUser']>(
-    () => Promise.resolve({ provisionedCount: 4, skippedExisting: false }),
+    () => Promise.resolve({ provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false }),
   );
   const provisionInitialEntitlement = jest.fn<ISelfSignupBillingProvisioner['provisionInitialEntitlement']>(
     () => Promise.resolve({ effectiveTier: 'pro', grantKind: 'promo', promoStatus: 'applied' }),
@@ -540,7 +601,7 @@ describe('SelfSignupAccountProvisioner', () => {
 
     expect(first).toMatchObject({
       handled: true, clearIntentCookie: true, pendingRetry: false,
-      tosAcceptedAt: ACCEPTED_AT, starterElementsProvisioned: 4,
+      tosAcceptedAt: ACCEPTED_AT, starterElementsProvisioned: STARTER_ELEMENT_COUNT,
       returnTo: '/ui/?welcome=1&plan=pro&interval=year&client=claude-code&promo_status=applied',
     });
     expect(replay).toEqual({ handled: false, clearIntentCookie: true, returnTo: '/ui/' });
@@ -777,13 +838,13 @@ describe('Starter portfolio asset packaging parity', () => {
     const packageFiles = pkgJson.files ?? [];
     const verifyScript = await readFile(path.join(repoRoot, 'scripts', 'verify-npm-package-assets.mjs'), 'utf8');
 
+    expect(verifyScript).toContain('...DEFAULT_STARTER_ELEMENT_SPECS.map(spec => spec.relativePath)');
     for (const spec of DEFAULT_STARTER_ELEMENT_SPECS) {
       const diskPath = path.resolve(repoRoot, spec.relativePath);
       const info = await stat(diskPath);
       expect(info.isFile()).toBe(true);
       expect(info.size).toBeGreaterThan(0);
       expect(isCoveredByPackageFiles(packageFiles, spec.relativePath)).toBe(true);
-      expect(verifyScript).toContain(`'${spec.relativePath}'`);
     }
   });
 
@@ -857,7 +918,7 @@ describe('Starter portfolio asset packaging parity', () => {
         const prodLocator = new PackageResourceLocator(compiledLocatorUrl);
         const loaded = await loadBundledStarterElements(DEFAULT_STARTER_ELEMENT_SPECS, prodLocator);
 
-        expect(loaded).toHaveLength(DEFAULT_STARTER_ELEMENT_SPECS.length);
+        expect(loaded).toHaveLength(STARTER_ELEMENT_COUNT);
         for (const spec of DEFAULT_STARTER_ELEMENT_SPECS) {
           const match = loaded.find(item => item.elementType === spec.elementType && item.name === spec.name);
           expect(match).toBeDefined();

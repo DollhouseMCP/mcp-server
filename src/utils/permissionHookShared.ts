@@ -263,6 +263,10 @@ export async function getInstalledHookCommand(host: string, homeDir: string, scr
   return hookScriptCommand(scriptPath, profile?.mode === 'remote' ? 'quoted-bash' : 'bash');
 }
 
+export function quotedHookCommand(scriptPath: string): string {
+  return hookScriptCommand(scriptPath, 'quoted-bash');
+}
+
 export function getGrokHookCommand(homeDir: string): string {
   return 'DOLLHOUSE_HOOK_PLATFORM=cursor DOLLHOUSE_HOOK_RESPONSE_FORMAT=claude ' +
     hookScriptCommand(getPermissionHookScriptPath(homeDir), 'quoted-bash');

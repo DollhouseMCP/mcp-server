@@ -233,6 +233,13 @@ EOF
   return 0
 }
 
+caddy_site_open() {
+  printf '{\n'
+  if [[ "${PROXY_MODE}" == caddy-tls && "${TLS_MIN_VERSION-TLSv1.2}" == TLSv1.3 ]]; then
+    printf '\ttls {\n\t\tprotocols tls1.3\n\t}\n'
+  fi
+}
+
 caddyfile_content() {
   local site_address forwarded_proto verification="${1:-false}" token="${2:-}"
   case "${PROXY_MODE}" in
@@ -253,7 +260,7 @@ caddyfile_content() {
     [[ "${token}" =~ ^[0-9a-f]{32}$ ]] || die 'invalid Caddy verification token'
     cat <<EOF
 $(caddy_global_options_block true)
-${site_address} {
+${site_address} $(caddy_site_open)
 	encode gzip
 
 $(caddy_access_log_block)
@@ -290,7 +297,7 @@ EOF
 
   cat <<EOF
 $(caddy_global_options_block)
-${site_address} {
+${site_address} $(caddy_site_open)
 	encode gzip
 
 $(caddy_access_log_block)
@@ -444,7 +451,7 @@ EOF
 }
 
 render_files() {
-  local expected_caddy_image expected_caddy_data expected_caddy_config
+  local expected_caddy_image expected_caddy_data expected_caddy_config expected_tls_min_version
   local expected_image_mode expected_runtime_image expected_migration_image
   resolve_public_base_url
   resolve_hostname
@@ -452,11 +459,14 @@ render_files() {
   validate_render_inputs
   ensure_supported_python
   require_safe_caddyfile_change
+  expected_tls_min_version="${TLS_MIN_VERSION}"
   expected_image_mode="${IMAGE_MODE}"; expected_runtime_image="${RUNTIME_IMAGE}"; expected_migration_image="${MIGRATION_IMAGE}"
   expected_caddy_image="${CADDY_IMAGE}"; expected_caddy_data="${CADDY_DATA_VOLUME}"; expected_caddy_config="${CADDY_CONFIG_VOLUME}"
   ensure_layout
   write_env_defaults
   load_env_file
+  [[ "${TLS_MIN_VERSION}" == "${expected_tls_min_version}" && "${DOLLHOUSE_TLS_MIN_VERSION}" == "${expected_tls_min_version}" ]] ||
+    die "TLS minimum changed while loading the deployment environment"
   validate_registry_selection
   [[ "${IMAGE_MODE}" == "${expected_image_mode}" && "${RUNTIME_IMAGE}" == "${expected_runtime_image}" && "${MIGRATION_IMAGE}" == "${expected_migration_image}" ]] ||
     die "image selection changed while loading the deployment environment"

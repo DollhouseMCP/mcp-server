@@ -4,6 +4,7 @@ import { withSystemContext } from '../database/admin.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import type { DrizzleTx } from '../database/db-utils.js';
 import { billingCustomers, subscriptions, subscriptionItems } from '../database/schema/billing.js';
+import { requireSubscriptionCurrency } from './StripeClient.js';
 import { lockBillingPrincipal, principalWhere } from './PostgresBilling.js';
 import { isLiveSubscriptionStatus, type Principal, type Module, type Tier } from './model.js';
 
@@ -26,11 +27,12 @@ export interface VerifiedSubscriptionSnapshot {
 }
 
 function inactiveBoundary(old: typeof subscriptions.$inferSelect | undefined, status: string, fetchedAt: Date): Date | null {
-  if (isLiveSubscriptionStatus(status)) return null;
-  // Leaving the live set (active/trialing/past_due) anchors read-only grace now. This also
-  // re-anchors rows that an older build stamped on entering past_due.
-  if (old && isLiveSubscriptionStatus(old.status)) return fetchedAt;
-  return old?.inactiveSince ?? null;
+  if (!old || isLiveSubscriptionStatus(status)) return null;
+  if (!isLiveSubscriptionStatus(old.status)) return old.inactiveSince;
+  // Stripe can pause a card-based trial when it ends. Preserve its existing grace
+  // contract separately from failed renewals, which require a terminal status.
+  if (old.status === 'trialing' && status === 'paused') return fetchedAt;
+  return ['canceled', 'unpaid', 'incomplete_expired'].includes(status) ? fetchedAt : null;
 }
 
 /** #3380 must re-fetch from Stripe BEFORE calling this trusted system-only writer.
@@ -47,7 +49,7 @@ export async function syncSubscriptionWithTx(tx: DrizzleTx, p: Principal, input:
   const projection = {
     stripeSubscriptionId: input.subscription.stripeSubscriptionId, tier: input.subscription.tier,
     billingInterval: input.subscription.billingInterval, status: input.subscription.status,
-    seatQuantity: input.subscription.seatQuantity, currency: input.subscription.currency,
+    seatQuantity: input.subscription.seatQuantity, currency: requireSubscriptionCurrency(input.subscription.currency),
     currentPeriodStart: input.subscription.currentPeriodStart ?? null, currentPeriodEnd: input.subscription.currentPeriodEnd ?? null,
     cancelAtPeriodEnd: input.subscription.cancelAtPeriodEnd ?? false, stripeUpdatedAt: input.subscription.stripeUpdatedAt ?? null,
   };
@@ -62,12 +64,14 @@ export async function syncSubscriptionWithTx(tx: DrizzleTx, p: Principal, input:
   if (old?.lastSyncedAt && input.fetchedAt < old.lastSyncedAt) return 'stale';
   if (old?.stripeUpdatedAt && input.subscription.stripeUpdatedAt && input.subscription.stripeUpdatedAt < old.stripeUpdatedAt) return 'stale';
   if (old?.lastSyncedAt?.getTime() === input.fetchedAt.getTime() && old.sourceDigest !== digest) throw new Error('Conflicting snapshot; refetch required');
+  const inactiveSince = inactiveBoundary(old, projection.status, input.fetchedAt);
+  // The Stripe digest excludes local timestamps. A replay can still repair an
+  // inactiveSince stamped by an older build on the first failed renewal.
   if (old?.sourceDigest === digest) {
-    await tx.update(subscriptions).set({ lastSyncedAt: input.fetchedAt }).where(eq(subscriptions.id, old.id));
-    return 'unchanged';
+    await tx.update(subscriptions).set({ lastSyncedAt: input.fetchedAt, inactiveSince }).where(eq(subscriptions.id, old.id));
+    return old.inactiveSince?.getTime() === inactiveSince?.getTime() ? 'unchanged' : 'applied';
   }
-  const fields = { ...projection, lastSyncedAt: input.fetchedAt, sourceDigest: digest,
-    inactiveSince: inactiveBoundary(old, input.subscription.status, input.fetchedAt) };
+  const fields = { ...projection, lastSyncedAt: input.fetchedAt, sourceDigest: digest, inactiveSince };
   const [saved] = old ? await tx.update(subscriptions).set(fields).where(eq(subscriptions.id, old.id)).returning()
     : await tx.insert(subscriptions).values({ ...fields, billingCustomerId: customer.id }).returning();
   // Keep ended module rows: these stable boundaries anchor independent 30-day grace.

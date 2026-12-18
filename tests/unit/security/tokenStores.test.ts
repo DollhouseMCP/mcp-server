@@ -1,3 +1,5 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { openToken, sealToken } from '../../../src/security/tokenStores/DatabaseTokenStore.js';
 import { describe, it, expect, jest } from '@jest/globals';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -89,5 +91,34 @@ describe('EnvVarMasterKeyProvider', () => {
   it('fails loud for missing or invalid keys', () => {
     expect(() => new EnvVarMasterKeyProvider(undefined)).toThrow(/DOLLHOUSE_MASTER_ENCRYPTION_KEY/);
     expect(() => new EnvVarMasterKeyProvider(Buffer.alloc(31).toString('base64'))).toThrow(/32 bytes/);
+  });
+});
+
+describe('Token format and owner authentication', () => {
+  const userId = randomUUID();
+  const secret = randomBytes(32).toString('base64');
+  const provider = new EnvVarMasterKeyProvider(secret, 3, '2=' + secret);
+  const bytes = randomBytes(40);
+
+  it('reads explicit v1 and binds v2 to canonical UUID and wrapping version', async () => {
+    const legacy = await sealToken(userId, bytes, provider, 1);
+    expect(await openToken(userId, legacy, provider)).toEqual(bytes);
+    const row = await sealToken(userId.toUpperCase(), bytes, provider, 2);
+    expect(await openToken(userId, row, provider)).toEqual(bytes);
+    expect(row.dekIv).not.toEqual(row.tokenIv);
+    await expect(openToken(randomUUID(), row, provider)).rejects.toThrow();
+    await expect(openToken(userId, { ...row, keyVersion: 2 }, provider)).rejects.toThrow();
+    await expect(openToken(userId, { ...row, formatVersion: 1 }, provider)).rejects.toThrow();
+    await expect(openToken(userId, { ...row, formatVersion: 3 }, provider)).rejects.toThrow();
+    await expect(openToken('invalid', row, provider)).rejects.toThrow(/UUID/);
+  });
+
+  it('rejects either truncated tag, splicing, and full bundle substitution', async () => {
+    const row = await sealToken(userId, bytes, provider, 2);
+    const other = await sealToken(randomUUID(), bytes, provider, 2);
+    await expect(openToken(userId, { ...other, userId }, provider)).rejects.toThrow();
+    await expect(openToken(userId, { ...row, tokenTag: row.tokenTag.subarray(0, 12) }, provider)).rejects.toThrow();
+    await expect(openToken(userId, { ...row, dekTag: row.dekTag.subarray(0, 12) }, provider)).rejects.toThrow();
+    await expect(openToken(userId, { ...row, tokenCiphertext: other.tokenCiphertext }, provider)).rejects.toThrow();
   });
 });
