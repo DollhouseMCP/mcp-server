@@ -46,3 +46,29 @@ describe('admin/audit — approvals & authentication logs', () => {
     expect(res.status).toBe(200);
   });
 });
+
+describe('Audit browsing uses the same elevated admin boundary as detail and export', () => {
+  it.each(['admin', 'approvals', 'authentication'])('denies self sessions on %s even with filters', async feed => {
+    const path = `/api/v1/admin/audit/${feed}?sortBy=result&sortDir=asc&q=${world.userA.id}`;
+    for (const client of [world.clients.userB, world.clients.adminUnelevated]) {
+      const response = await client.get(path);
+      expect(response.status).toBe(401);
+      expect(response.body).not.toHaveProperty('items');
+    }
+  });
+
+  it('keeps the elevated user and search criteria bound to a paged audit read', async () => {
+    const path = '/api/v1/admin/audit/admin?limit=1&sortBy=occurred_at&sortDir=desc';
+    const first = await admin().get(path);
+    expect(first.status).toBe(200);
+    const cursor = first.body.page.next_cursor;
+    expect(cursor).toEqual(expect.any(String));
+    const nextPath = `${path}&cursor=${encodeURIComponent(cursor)}`;
+    const second = await admin().get(nextPath);
+    expect(second.status).toBe(200);
+    expect(second.body.items[0].sequence_id).toBeLessThan(first.body.items[0].sequence_id);
+    expect((await admin().get(`${nextPath}&q=changed`)).status).toBe(400);
+    expect((await world.clients.userB.get(nextPath)).status).toBe(401);
+    expect((await admin().get(`${path}&user_id=${world.userB.id}`)).status).toBe(400);
+  });
+});

@@ -13,6 +13,7 @@ import type {
   IApprovalAuditQuery,
   IAuthenticationAuditQuery,
 } from './AuditQueries.js';
+import { browsePostgres } from './PostgresAuditBrowse.js';
 
 interface ApprovalAuditDbRow {
   readonly id: string;
@@ -39,6 +40,7 @@ export class PostgresApprovalAuditQuery implements IApprovalAuditQuery {
   constructor(private readonly db: DatabaseInstance) {}
 
   async listApprovalAudit(query: AuditListQuery): Promise<AuditPageDto<ApprovalAuditEventDto>> {
+    if (query.browse) return browsePostgres(this.db, 'approvals', query, query.browse, toApprovalAuditDto);
     const offset = query.cursor ? decodeCursor(query.cursor) : 0;
     const rows = await withSystemContext(this.db, tx => tx.execute(sql`
       SELECT
@@ -84,6 +86,7 @@ export class PostgresAuthenticationAuditQuery implements IAuthenticationAuditQue
   constructor(private readonly db: DatabaseInstance) {}
 
   async listAuthenticationAudit(query: AuditListQuery): Promise<AuditPageDto<AuthenticationAuditEventDto>> {
+    if (query.browse) return browsePostgres(this.db, 'authentication', query, query.browse, toAuthenticationAuditDto);
     const offset = query.cursor ? decodeCursor(query.cursor) : 0;
     const rows = await withSystemContext(this.db, tx => tx.execute(sql`
       SELECT

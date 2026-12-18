@@ -16,12 +16,12 @@ import {
 } from './AuditPrivacyProjectors.js';
 import type {
   AuditExportQuery,
-  AuditListQuery,
   IAdminAuditQuery,
   IApprovalAuditQuery,
   IAuthenticationAuditQuery,
 } from './AuditQueries.js';
 import type { AdminAuditEventDto } from './AuditDtos.js';
+import { parseListQuery } from './AuditBrowse.js';
 
 const AUDIT_CAPABILITY = 'console:admin:audit';
 const AUDIT_FIND_OPERATION = 'audit.find';
@@ -132,7 +132,7 @@ export function createAuditModule(options: AuditModuleOptions): ConsoleModuleDes
         auditOperation: AUDIT_FIND_OPERATION,
         privacyProjector: projectAuthenticationAuditPage,
         handler: req => options.authenticationAuditQuery
-          .listAuthenticationAudit(parseListQuery(req))
+          .listAuthenticationAudit(parseListQuery(req, 'authentication'))
           .then(body => ({ status: 200, body })),
       },
     ],
@@ -140,7 +140,7 @@ export function createAuditModule(options: AuditModuleOptions): ConsoleModuleDes
 }
 
 async function listAdminAudit(req: ConsoleRequest, query: IAdminAuditQuery): Promise<ConsoleHandlerResult> {
-  return { status: 200, body: await query.listAdminAudit(parseListQuery(req)) };
+  return { status: 200, body: await query.listAdminAudit(parseListQuery(req, 'admin')) };
 }
 
 async function getAdminAudit(req: ConsoleRequest, query: IAdminAuditQuery): Promise<ConsoleHandlerResult> {
@@ -172,7 +172,7 @@ function exportAdminAudit(req: ConsoleRequest, query: IAdminAuditQuery): Console
 }
 
 async function listApprovalAudit(req: ConsoleRequest, query: IApprovalAuditQuery): Promise<ConsoleHandlerResult> {
-  return { status: 200, body: await query.listApprovalAudit(parseListQuery(req)) };
+  return { status: 200, body: await query.listApprovalAudit(parseListQuery(req, 'approvals')) };
 }
 
 async function getApprovalAudit(req: ConsoleRequest, query: IApprovalAuditQuery): Promise<ConsoleHandlerResult> {
@@ -180,13 +180,6 @@ async function getApprovalAudit(req: ConsoleRequest, query: IApprovalAuditQuery)
   if (!id) return invalidParam('id');
   const body = await query.getApprovalAudit(id);
   return body ? { status: 200, body } : notFound('Approval audit event was not found.');
-}
-
-function parseListQuery(req: ConsoleRequest): AuditListQuery {
-  return {
-    limit: boundedLimit(firstQueryValue(req.query.limit), 100),
-    cursor: boundedString(firstQueryValue(req.query.cursor), 256),
-  };
 }
 
 function parseExportQuery(req: ConsoleRequest): AuditExportQuery {
