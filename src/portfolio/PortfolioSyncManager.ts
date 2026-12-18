@@ -19,7 +19,7 @@ import { ConfigManager, DollhouseConfig } from '../config/ConfigManager.js';
 import { PortfolioManager } from './PortfolioManager.js';
 import { PortfolioRepoManager } from './PortfolioRepoManager.js';
 import { GitHubPortfolioIndexer, GitHubIndexEntry } from './GitHubPortfolioIndexer.js';
-import { TokenManager } from '../security/tokenManager.js';
+import type { UserGitHubCredentialSource } from '../security/tokenManager.js';
 import { ContentValidator } from '../security/contentValidator.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
@@ -103,7 +103,7 @@ export interface PortfolioSyncManagerDependencies {
   portfolioRepoManager: PortfolioRepoManager;
   indexer: GitHubPortfolioIndexer;
   fileOperations: IFileOperationsService;
-  tokenManager: TokenManager;
+  tokenManager: Pick<UserGitHubCredentialSource, 'getUserGitHubToken'>;
   memoryRegistry?: DatabaseTenantMemoryRegistry;
   managerLookup: ElementManagerLookup;
 }
@@ -147,7 +147,7 @@ export class PortfolioSyncManager {
   private readonly repoManager: PortfolioRepoManager;
   private readonly indexer: GitHubPortfolioIndexer;
   private readonly fileOperations: IFileOperationsService;
-  private readonly tokenManager: TokenManager;
+  private readonly tokenManager: Pick<UserGitHubCredentialSource, 'getUserGitHubToken'>;
   private readonly managerLookup: ElementManagerLookup;
 
   constructor(dependencies: PortfolioSyncManagerDependencies) {
@@ -283,10 +283,10 @@ export class PortfolioSyncManager {
   /**
    * List elements available in GitHub portfolio
    */
-  private async listRemoteElements(filterType?: ElementType): Promise<SyncResult> {
+  private async listRemoteElements(filterType?: ElementType, credential?: string): Promise<SyncResult> {
     try {
       // Get GitHub token
-      const token = await this.tokenManager.getGitHubTokenAsync();
+      const token = credential ?? await this.requireGitHubToken();
       this.assertMemoryOperation();
       if (!token) {
         return {
@@ -295,10 +295,9 @@ export class PortfolioSyncManager {
         };
       }
       
-      this.repoManager.setToken(token);
       
       // Get index of GitHub portfolio
-      const index = await this.indexer.getIndex();
+      const index = await this.indexer.getIndex(false, token);
       this.assertMemoryOperation();
       
       if (!index || index.totalElements === 0) {
@@ -351,7 +350,8 @@ export class PortfolioSyncManager {
     elementName: string,
     elementType: ElementType,
     version?: string,
-    force?: boolean
+    force?: boolean,
+    credential?: string
   ): Promise<SyncResult> {
     this.assertMutationType(elementType, 'download');
     try {
@@ -361,14 +361,13 @@ export class PortfolioSyncManager {
         return validationFailure;
       }
 
-      const token = await this.requireGitHubToken();
+      const token = credential ?? await this.requireGitHubToken();
       this.assertMemoryOperation();
       if (!token) {
         return { success: false, message: 'GitHub authentication required' };
       }
-      this.repoManager.setToken(token);
 
-      const index = await this.indexer.getIndex();
+      const index = await this.indexer.getIndex(false, token);
       this.assertMemoryOperation();
       const entries = index.elements.get(elementType) || [];
       const entry = this.findRemoteElementEntry(elementName, entries);
@@ -441,7 +440,7 @@ export class PortfolioSyncManager {
   }
 
   private async requireGitHubToken(): Promise<string | null> {
-    return await this.tokenManager.getGitHubTokenAsync();
+    return await this.tokenManager.getUserGitHubToken();
   }
 
   private findRemoteElementEntry(
@@ -565,7 +564,8 @@ export class PortfolioSyncManager {
   private async uploadElement(
     elementName: string,
     elementType: ElementType,
-    confirm?: boolean
+    confirm?: boolean,
+    credential?: string
   ): Promise<SyncResult> {
     this.assertMutationType(elementType, 'upload');
     try {
@@ -596,7 +596,7 @@ export class PortfolioSyncManager {
         };
       }
 
-      const token = await this.requireGitHubToken();
+      const token = credential ?? await this.requireGitHubToken();
       this.assertMemoryOperation();
       if (!token) {
         return {
@@ -622,7 +622,6 @@ export class PortfolioSyncManager {
       };
       
       const adapter = new PortfolioElementAdapter(portfolioElement);
-      this.repoManager.setToken(token);
       return await this.saveElementToGitHub(adapter, elementName, elementType, token);
       
     } catch (error) {
@@ -712,7 +711,7 @@ export class PortfolioSyncManager {
 
     try {
       this.assertMutationType(elementType, 'upload');
-      const url = await this.repoManager.saveElement(adapter, true);
+      const url = await this.repoManager.saveElement(adapter, true, token);
       this.assertMemoryOperation();
       logger.info('Element uploaded to GitHub', { element: elementName, type: elementType, url });
       return {
@@ -751,7 +750,7 @@ export class PortfolioSyncManager {
         return { success: false, message: 'GitHub authentication required' };
       }
 
-      const index = await this.indexer.getIndex();
+      const index = await this.indexer.getIndex(false, token);
       this.assertMemoryOperation();
       const entries = index.elements.get(elementType) || [];
       const entry = entries.find(e => e.name === elementName);
@@ -901,8 +900,10 @@ export class PortfolioSyncManager {
       };
     }
     
-    // Get list of remote elements
-    const remoteResult = await this.listRemoteElements();
+    const token = await this.requireGitHubToken();
+    this.assertMemoryOperation();
+    if (!token) return { success: false, message: 'GitHub authentication required' };
+    const remoteResult = await this.listRemoteElements(undefined, token);
     this.assertMemoryOperation();
     if (!remoteResult.success || !remoteResult.elements) {
       return remoteResult;
@@ -929,7 +930,7 @@ export class PortfolioSyncManager {
     for (const element of elementsToDownload) this.assertMutationType(element.type, 'download');
     const results = PortfolioSyncManager.createBulkDownloadResults();
     await visitSequentially(elementsToDownload.values(), async element => {
-      await this.downloadBulkElement(element, results);
+      await this.downloadBulkElement(element, results, token);
       this.assertMemoryOperation();
     });
 
@@ -960,10 +961,11 @@ export class PortfolioSyncManager {
 
   private async downloadBulkElement(
     element: SyncElementInfo,
-    results: ReturnType<typeof PortfolioSyncManager.createBulkDownloadResults>
+    results: ReturnType<typeof PortfolioSyncManager.createBulkDownloadResults>,
+    token: string
   ): Promise<void> {
     try {
-      const result = await this.downloadElement(element.name, element.type, undefined, true);
+      const result = await this.downloadElement(element.name, element.type, undefined, true, token);
       this.assertMemoryOperation();
       if (result.success) {
         results.downloaded.push(element.name);
@@ -1024,9 +1026,12 @@ export class PortfolioSyncManager {
     }
 
     for (const element of localElements) this.assertMutationType(element.type, 'upload');
+    const token = await this.requireGitHubToken();
+    this.assertMemoryOperation();
+    if (!token) return { success: false, message: 'GitHub authentication required' };
     const results = PortfolioSyncManager.createBulkUploadResults();
     await visitSequentially(localElements.values(), async element => {
-      await this.uploadBulkElement(element, results);
+      await this.uploadBulkElement(element, results, token);
       this.assertMemoryOperation();
     });
 
@@ -1113,10 +1118,11 @@ export class PortfolioSyncManager {
 
   private async uploadBulkElement(
     element: { name: string; type: ElementType },
-    results: ReturnType<typeof PortfolioSyncManager.createBulkUploadResults>
+    results: ReturnType<typeof PortfolioSyncManager.createBulkUploadResults>,
+    token: string
   ): Promise<void> {
     try {
-      const result = await this.uploadElement(element.name, element.type, true);
+      const result = await this.uploadElement(element.name, element.type, true, token);
       this.assertMemoryOperation();
       if (result.success) {
         results.uploaded.push(element.name);

@@ -8,7 +8,7 @@ import { jest } from '@jest/globals';
 const MockGitHubAuthManager = jest.fn();
 const MockPortfolioRepoManager = jest.fn();
 const MockTokenManagerInstance = {
-  getGitHubTokenAsync: jest.fn(),
+  getUserGitHubToken: jest.fn(),
   getGitHubToken: jest.fn().mockReturnValue('test-token'),
   getTokenType: jest.fn().mockReturnValue('oauth'),
   validateTokenFormat: jest.fn().mockReturnValue(true),
@@ -21,7 +21,6 @@ const MockTokenManagerInstance = {
   getTokenPrefix: jest.fn().mockReturnValue('ghp_test'),
   redactToken: jest.fn().mockReturnValue('[REDACTED]'),
   createSafeErrorMessage: jest.fn((msg: string) => msg),
-  ensureTokenPermissions: jest.fn().mockResolvedValue({ isValid: true }),
   resetTokenValidationLimiter: jest.fn(),
 };
 const MockContentValidator = {
@@ -62,6 +61,9 @@ jest.unstable_mockModule('../../../../src/portfolio/PortfolioRepoManager.js', ()
 }));
 
 jest.unstable_mockModule('../../../../src/security/tokenManager.js', () => ({
+  processTokenServesUserOperations: () => true,
+  getActiveProcessGitHubTokenVar: () => null,
+  userOperationsProcessTokenVar: () => null,
   TokenManager: jest.fn().mockImplementation(() => MockTokenManagerInstance)
 }));
 
@@ -175,7 +177,6 @@ describe('SubmitToPortfolioTool', () => {
     
     // Setup portfolio repo manager mock with proper typing
     mockPortfolioRepoManager = {
-      setToken: jest.fn(),
       checkPortfolioExists: jest.fn().mockImplementation(() => Promise.resolve(true)),
       createPortfolio: jest.fn().mockImplementation(() => Promise.resolve('https://github.com/testuser/portfolio')),
       saveElement: jest.fn().mockImplementation(() => Promise.resolve('https://github.com/testuser/portfolio/blob/main/personas/sample.md')),
@@ -186,7 +187,7 @@ describe('SubmitToPortfolioTool', () => {
     MockGitHubAuthManager.mockImplementation(() => mockAuthManager);
     MockPortfolioRepoManager.mockImplementation(() => mockPortfolioRepoManager);
 
-    MockTokenManagerInstance.getGitHubTokenAsync.mockResolvedValue('test-token');
+    MockTokenManagerInstance.getUserGitHubToken.mockResolvedValue('test-token');
 
     MockContentValidator.validateAndSanitize.mockReturnValue({
       isValid: true,
@@ -564,7 +565,7 @@ describe('SubmitToPortfolioTool', () => {
   describe('Token management', () => {
     it('should fail when token cannot be retrieved', async () => {
       // @ts-expect-error - Mock for skipped test
-      MockTokenManagerInstance.getGitHubTokenAsync.mockResolvedValue(null);
+      MockTokenManagerInstance.getUserGitHubToken.mockResolvedValue(null);
 
       const result = await tool.execute({
         name: 'test-element', type: 'personas' as any
@@ -574,12 +575,12 @@ describe('SubmitToPortfolioTool', () => {
       expect(result.error).toBe('NO_TOKEN');
     });
     
-    it('should set token on PortfolioRepoManager', async () => {
+    it('passes the operation token to the repository', async () => {
       await tool.execute({
         name: 'test-element', type: 'personas' as any
       });
       
-      expect(mockPortfolioRepoManager.setToken).toHaveBeenCalledWith('test-token');
+      expect(mockPortfolioRepoManager.checkPortfolioExists).toHaveBeenCalledWith('testuser', 'test-token');
     });
   });
   
@@ -591,7 +592,7 @@ describe('SubmitToPortfolioTool', () => {
         name: 'test-element', type: 'personas' as any
       });
       
-      expect(mockPortfolioRepoManager.createPortfolio).toHaveBeenCalledWith('testuser', true);
+      expect(mockPortfolioRepoManager.createPortfolio).toHaveBeenCalledWith('testuser', true, 'test-token');
     });
     
     it('should not create portfolio if it already exists', async () => {
@@ -636,7 +637,7 @@ describe('SubmitToPortfolioTool', () => {
             content: 'test content'
           })
         }),
-        true
+        true, 'test-token'
       );
     });
     

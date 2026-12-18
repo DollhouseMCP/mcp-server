@@ -17,9 +17,8 @@ function createClient(additionalHosts?: readonly string[]): GitHubClient {
   const apiCache = new APICache();
   const rateLimitTracker = new Map<string, number[]>();
   const mockTokenManager = {
-    getGitHubTokenAsync: () => Promise.resolve(null),
+    getPublicReadGitHubToken: () => Promise.resolve(null),
     createSafeErrorMessage: (msg: string) => msg,
-    ensureTokenPermissions: () => Promise.resolve({ isValid: true }),
   } as unknown as TokenManager;
 
   return new GitHubClient(apiCache, rateLimitTracker, mockTokenManager, additionalHosts);

@@ -216,7 +216,7 @@ it.each([
     managerLookup: owners.lookup, downloader: {downloadFromGitHub: async () => ({content})},
   } as any);
   await (handler as any).downloadAndSaveElement({type: ElementType.AGENT, name: 'Legacy',
-    path: 'agents/legacy.md', action: 'add'}, 'owner', 'repo');
+    path: 'agents/legacy.md', action: 'add'}, 'owner', 'repo', 'test-token');
   const saved = SecureYamlParser.safeMatter(await readFile(path.join(directory, 'agents', 'legacy.md'), 'utf8')).data;
   expect(saved[key as string]).toEqual(value);
   expect(await readFile(path.join(directory, 'agents', 'legacy.md'), 'utf8')).toBe(content);

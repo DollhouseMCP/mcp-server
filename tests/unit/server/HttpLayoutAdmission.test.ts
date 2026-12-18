@@ -23,6 +23,61 @@ beforeEach(async () => { f = await httpLayoutFixture(); });
 afterEach(async () => { jest.restoreAllMocks(); await f.dispose(); });
 
 describe('HTTP layout admission', () => {
+  describe.each(['flat', 'override', 'per-user'])('local credentials on %s', layout => {
+    beforeEach(async () => {
+      if (layout === 'flat') await mkdir(f.legacy);
+      if (layout === 'override') {
+        await mkdir(f.legacy);
+        await writeFile(path.join(f.legacy, MIGRATION_MARKER_FILENAME), '');
+        process.env.DOLLHOUSE_PORTFOLIO_DIR = path.join(f.home, 'shared');
+      }
+      Object.assign(env, { DOLLHOUSE_AUTH_ENABLED: true, DOLLHOUSE_AUTH_PROVIDER: 'local', DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING: true });
+      await f.start();
+    });
+
+    const token = 'ghp_exampleProcessCredential';
+    it.each([
+      { active: 'GITHUB_TOKEN', second: '' }, { active: 'TEST_GITHUB_TOKEN', second: '' },
+      { active: 'GITHUB_TEST_TOKEN', second: '' },
+      { active: 'GITHUB_TOKEN', second: 'TEST_GITHUB_TOKEN' },
+    ])('warns once for $active with fallback $second', ({ active, second }) => {
+      process.env[active] = token;
+      if (second) process.env[second] = 'gho_otherCredential';
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      admitHttpRuntime();
+      admitHttpRuntime();
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String(warn.mock.calls[0][0]);
+      expect(message).toContain(layout === 'per-user' ? 'with ' + active + ' set' : active + ' is also set');
+      expect(message).not.toMatch(/ghp_|gho_|exampleProcessCredential|otherCredential/);
+      expect(message).toContain('unset all three variables GITHUB_TOKEN, TEST_GITHUB_TOKEN and GITHUB_TEST_TOKEN');
+      expect(message).toContain('setup_github_auth');
+      if (layout === 'per-user') return;
+      expect(message).toContain('Both fixes');
+      const remedy = layout === 'flat' ? 'use database storage or a per-user file layout' : 'unset DOLLHOUSE_PORTFOLIO_DIR';
+      expect(message).toContain(remedy);
+      expect(message.indexOf(remedy)).toBeLessThan(message.indexOf('unset all'));
+      expect(message.indexOf('unset all')).toBeLessThan(message.indexOf('setup_github_auth'));
+    });
+
+    it.each(['none', 'TEST_GITHUB_TOKEN', 'GITHUB_TEST_TOKEN'])('ignores malformed first value with fallback %s', alias => {
+      process.env.GITHUB_TOKEN = 'malformed';
+      if (alias !== 'none') process.env[alias] = token;
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      admitHttpRuntime();
+      expect(warn).toHaveBeenCalledTimes(layout === 'per-user' ? 0 : 1);
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/GITHUB_TOKEN|GITHUB_TEST_TOKEN|setup_github_auth|malformed|ghp_/);
+    });
+
+    it('honors the local warning setting with a process token', () => {
+      process.env.GITHUB_TOKEN = token;
+      env.DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING = false;
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      admitHttpRuntime();
+      expect(warn).not.toHaveBeenCalled();
+    });
+  });
+
   it.each([
     { name: 'local sign-in', flat: true, enabled: true, warning: true, provider: 'local', count: 1 },
     { name: 'warning disabled', flat: true, enabled: true, warning: false, provider: 'local', count: 0 },

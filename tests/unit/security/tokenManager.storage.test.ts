@@ -256,11 +256,11 @@ describe('TokenManager - Secure Storage', () => {
     });
   });
 
-  describe('getGitHubTokenAsync', () => {
+  describe('getUserGitHubToken', () => {
     it('should prefer environment variable over stored token', async () => {
       process.env.GITHUB_TOKEN = 'ghp_envtoken1234567890abcdef1234567890abcdef';
 
-      const result = await tokenManager.getGitHubTokenAsync();
+      const result = await tokenManager.getUserGitHubToken();
 
       expect(result).toBe('ghp_envtoken1234567890abcdef1234567890abcdef');
       expect(mockFileOperations.exists).not.toHaveBeenCalled();
@@ -273,7 +273,7 @@ describe('TokenManager - Secure Storage', () => {
       const storedToken = 'ghp_storedtoken567890abcdef1234567890abcdef12';
       jest.spyOn(tokenManager, 'retrieveGitHubToken').mockResolvedValue(storedToken);
 
-      const result = await tokenManager.getGitHubTokenAsync();
+      const result = await tokenManager.getUserGitHubToken();
 
       expect(result).toBe(storedToken);
     });
@@ -282,7 +282,7 @@ describe('TokenManager - Secure Storage', () => {
       delete process.env.GITHUB_TOKEN;
       jest.spyOn(tokenManager, 'retrieveGitHubToken').mockResolvedValue(null);
 
-      const result = await tokenManager.getGitHubTokenAsync();
+      const result = await tokenManager.getUserGitHubToken();
 
       expect(result).toBeNull();
     });

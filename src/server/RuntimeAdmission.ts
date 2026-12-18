@@ -1,3 +1,4 @@
+import { getActiveProcessGitHubTokenVar } from '../security/tokenManager.js';
 import path from 'node:path';
 import { ALL_AUTH_METHOD_IDS } from '../auth/embedded-as/AuthMethodFactory.js';
 import { logger } from '../utils/logger.js';
@@ -105,6 +106,31 @@ export function assertHttpLayoutAllowed(runMode: ProcessRunMode = getProcessRunM
   if (layout && isMultiUserHttpProcess(runMode)) throw new FlatLayoutUnavailableError(layout);
 }
 
+function localSharingWarning(layout: SharedPortfolio | undefined, tokenVar: string | null): string {
+  const parts = ['HTTP sign-in uses the local provider'];
+  if (layout) {
+    parts.push(layout.kind === 'flat'
+      ? 'on a flat file layout. Every token subject shares one portfolio, stored GitHub token and state.'
+      : 'with a shared DOLLHOUSE_PORTFOLIO_DIR. Every token subject shares one portfolio.');
+  }
+  if (tokenVar) {
+    parts.push(layout ? `${tokenVar} is also set.` : `with ${tokenVar} set.`,
+      'Every token subject acts through this server\'s process GitHub token.');
+  }
+  if (layout && tokenVar) parts.push('Both fixes are needed before sharing this server.');
+  if (layout) {
+    parts.push(layout.kind === 'flat'
+      ? 'Before sharing this server, use database storage or a per-user file layout.'
+      : 'Before sharing this server, unset DOLLHOUSE_PORTFOLIO_DIR.');
+  }
+  if (tokenVar) {
+    parts.push(layout ? 'Then unset' : 'Before sharing this server, unset',
+      'all three variables GITHUB_TOKEN, TEST_GITHUB_TOKEN and GITHUB_TEST_TOKEN and have each person run setup_github_auth.');
+  }
+  parts.push('If only one person uses this server, set DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING=false to turn this message off.');
+  return parts.join(' ');
+}
+
 export function admitHttpRuntime(): void {
   assertHttpLayoutAllowed('streamable-http');
   if (hasHttpRuntimeAdmitted()) return;
@@ -112,18 +138,10 @@ export function admitHttpRuntime(): void {
     throw new HttpRuntimeUnavailableError();
   }
   const layout = getSharedPortfolio();
-  if (layout && env.DOLLHOUSE_AUTH_ENABLED &&
+  const tokenVar = getActiveProcessGitHubTokenVar();
+  if ((layout || tokenVar) && env.DOLLHOUSE_AUTH_ENABLED &&
       env.DOLLHOUSE_AUTH_PROVIDER === 'local' && env.DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING) {
-    const warning = layout.kind === 'flat'
-      ? 'HTTP sign-in uses the local provider on a flat file layout. Every token subject shares one portfolio, stored GitHub token and state.'
-      : 'HTTP sign-in uses the local provider with a shared DOLLHOUSE_PORTFOLIO_DIR. Every token subject shares one portfolio.';
-    logger.warn(
-      warning + ' ' +
-      (layout.kind === 'flat'
-        ? 'Before sharing this server, use database storage or a per-user file layout. '
-        : 'Before sharing this server, unset DOLLHOUSE_PORTFOLIO_DIR. ') +
-      'If only one person uses this server, set DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING=false to turn this message off.'
-    );
+    logger.warn(localSharingWarning(layout, tokenVar));
   }
   markHttpRuntimeAdmitted();
 }

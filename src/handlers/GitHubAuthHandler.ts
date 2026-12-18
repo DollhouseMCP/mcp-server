@@ -1,4 +1,3 @@
-
 /**
  * FIX: DMCP-SEC-006 - Security audit suppression
  * This handler delegates authentication operations to GitHubAuthManager.
@@ -6,6 +5,7 @@
  * @security-audit-suppress DMCP-SEC-006
  */
 
+import { processTokenServesUserOperations } from '../security/tokenManager.js';
 import type { GitHubAuthManager, DeviceCodeResponse } from '../auth/GitHubAuthManager.js';
 import { ConfigManager } from '../config/ConfigManager.js';
 import { logger } from '../utils/logger.js';
@@ -360,7 +360,7 @@ export class GitHubAuthHandler {
               `**Alternative Options:**\n` +
               `1. Try again: Run setup_github_auth again\n` +
               `2. Use GitHub CLI: gh auth login --web\n` +
-              `3. Set token manually: export GITHUB_TOKEN=your_token`
+              (processTokenServesUserOperations() ? `3. Set token manually: export GITHUB_TOKEN=your_token` : '')
             )
           }]
         };
@@ -546,9 +546,9 @@ export class GitHubAuthHandler {
             text: this.prefix(`⚠️ **GitHub Token Invalid**\n\n`) +
                   `A GitHub token was found but it appears to be invalid or expired.\n\n` +
                   `**To fix this:**\n` +
-                  `1. Say "set up GitHub" to authenticate again\n` +
-                  `2. Or check your GITHUB_TOKEN environment variable\n\n` +
-                  `Note: Browse and install still work without authentication!`
+                  `1. Say "set up GitHub" to authenticate again` +
+                  (processTokenServesUserOperations() ? `\n2. Or check your GITHUB_TOKEN environment variable` : '') +
+                  `\n\nNote: Browse and install still work without authentication!`
           }]
         };
     }
@@ -1058,8 +1058,8 @@ export class GitHubAuthHandler {
                     `✅ Browse the public collection\n` +
                     `✅ Install community content\n` +
                     `❌ Submit content (requires reconnection)\n\n` +
-                    `To reconnect later, just say "connect to GitHub"\n\n` +
-                    `⚠️ **Note:** To fully remove authentication, also unset the GITHUB_TOKEN environment variable.`
+                    `To reconnect later, just say "connect to GitHub"` +
+                    (processTokenServesUserOperations() ? `\n\n⚠️ **Note:** To fully remove authentication, also unset the GITHUB_TOKEN environment variable.` : '')
             }]
           };
         } catch (error) {

@@ -234,7 +234,9 @@ DOLLHOUSE_HTTP_ALLOWED_HOSTS=myservice.example.com,api.example.com
 
 HTTP startup refuses a flat file layout when multi-user sign-in is configured. It also refuses a per-user file layout if `DOLLHOUSE_PORTFOLIO_DIR` would send everyone to one shared portfolio. Unset the override or use the exact portfolio path in the startup message, without substituting a symbolic link. Disabling multi-user sign-in switches the server to single-user operation.
 
-The server allows the `local` provider and embedded sign-in with only `trivial-consent` in both cases. The local provider warns once at HTTP startup. On a flat layout, even different `--sub` values share the portfolio, stored GitHub token, state and backups. Before sharing the server, switch to database storage or a per-user file layout. If the layout is already per-user but the override shares a portfolio, unset `DOLLHOUSE_PORTFOLIO_DIR`. For one person, `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING=false` silences the warning without changing what is shared.
+The server allows the `local` provider and embedded sign-in with only `trivial-consent` in both cases. The local provider warns once at HTTP startup when people share a layout or a GitHub token. On a flat layout, even different `--sub` values share the portfolio, stored GitHub token, state and backups. When a process token is active, every subject acts through that GitHub account even on a per-user layout. The warning names the active variable, the first nonempty one in the order `GITHUB_TOKEN`, `TEST_GITHUB_TOKEN`, `GITHUB_TEST_TOKEN` if its format is valid.
+
+Before sharing the server, move a flat installation to database storage or a per-user file layout first. Remove any shared `DOLLHOUSE_PORTFOLIO_DIR` override. Then unset all three variables (`GITHUB_TOKEN`, `TEST_GITHUB_TOKEN` and `GITHUB_TEST_TOKEN`) and have each person run `setup_github_auth`. For one person, `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING=false` silences the warning without changing what is shared.
 
 For a fresh start, set `DOLLHOUSE_HOME_DIR` to an absolute path with no `.dollhouse` directory. Even an empty `.dollhouse` directory counts as a flat install. Directory overrides take precedence over the home. Unset or repoint every `DOLLHOUSE_*_DIR` override that points into the old directory, including `DOLLHOUSE_PORTFOLIO_DIR`, `DOLLHOUSE_CONFIG_DIR` and `DOLLHOUSE_STATE_DIR`.
 
@@ -1091,7 +1093,7 @@ See `/dollhouse/docs/SECTION-8.1-DR-RUNBOOK.md` (filesystem-only) for backup/res
 | `DOLLHOUSE_AUTH_OIDC_REQUIRE_TYP` | `false` | When `true`, require RFC 9068 `typ: at+jwt` on incoming JWTs. Default off because many managed IdPs (Auth0, Okta, Keycloak, AWS Cognito) don't stamp typ on access tokens — hard-requiring it would break those deployments. Enable for hardening when your IdP stamps the typ; see [OIDC provider setup → Optional: enforce RFC 9068](#optional-enforce-rfc-9068-typ-atjwt-dollhouse_auth_oidc_require_typ) for the verification procedure. |
 | `DOLLHOUSE_AUTH_LOCAL_KEY_FILE` | `~/.dollhouse/run/auth-keypair.json` | Key pair file for the local provider. Auto-generated on first use. |
 | `DOLLHOUSE_AUTH_LOCAL_DEFAULT_SUB` | *(OS username)* | Subject for the startup convenience token printed to stderr. Defaults to your OS username. |
-| `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING` | `true` | Warn once at HTTP startup if local sign-in uses a flat layout or a shared portfolio override. On a per-user layout, unset `DOLLHOUSE_PORTFOLIO_DIR` to fix sharing. Set to `false` to hide only the warning. |
+| `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING` | `true` | Warn once at HTTP startup if local sign-in uses a flat layout, a shared portfolio override or a process GitHub token. Set to `false` to hide only the warning. |
 
 #### Embedded authorization server (`DOLLHOUSE_AUTH_PROVIDER=embedded`)
 
@@ -1373,7 +1375,7 @@ All variables are optional unless marked **required**. Variables with no default
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `GITHUB_TOKEN` | *(unset)* | Personal access token for GitHub portfolio sync and collection operations |
+| `GITHUB_TOKEN` | *(unset)* | In multi-user HTTP, `GITHUB_TOKEN` is used only for public collection reads. Each user runs `setup_github_auth` to connect their own GitHub account for portfolio operations. Stdio and single-user HTTP use the token for both. |
 | `GITHUB_USERNAME` | *(unset)* | GitHub username for portfolio sync |
 | `GITHUB_REPOSITORY` | *(unset)* | GitHub repository name for portfolio sync |
 
@@ -1425,7 +1427,7 @@ All variables are optional unless marked **required**. Variables with no default
 | `DOLLHOUSE_AUTH_JWKS_URI` | *(auto-derived from issuer)* | JWKS endpoint URL. Override only if your provider uses a non-standard path. |
 | `DOLLHOUSE_AUTH_LOCAL_KEY_FILE` | `~/.dollhouse/run/auth-keypair.json` | Key pair file for the local provider. Auto-generated on first use. |
 | `DOLLHOUSE_AUTH_LOCAL_DEFAULT_SUB` | *(OS username)* | Subject used for the startup convenience token printed to stderr. |
-| `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING` | `true` | Warn once at HTTP startup if local sign-in uses a flat layout or a shared portfolio override. On a per-user layout, unset `DOLLHOUSE_PORTFOLIO_DIR` to fix sharing. Set to `false` to hide only the warning. |
+| `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING` | `true` | Warn once at HTTP startup if local sign-in uses a flat layout, a shared portfolio override or a process GitHub token. Set to `false` to hide only the warning. |
 | `DOLLHOUSE_AUTH_METHODS` | `trivial-consent` | Embedded AS only. Comma-separated: `github`, `magic-link`, `local-password`, `trivial-consent`. |
 | `DOLLHOUSE_AUTH_GENERATION` | `0` | Embedded AS only. Monotonic global invalidation generation. All replicas must agree; never decrement during rollback. |
 | `DOLLHOUSE_AUTH_STORAGE_BACKEND` | `filesystem` | Embedded AS only. One of `memory`, `filesystem`, `postgres`. |

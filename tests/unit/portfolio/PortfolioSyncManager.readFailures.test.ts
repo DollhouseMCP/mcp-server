@@ -27,11 +27,11 @@ function fixture() {
     configManager: { getConfig: () => ({ sync: { enabled: true, individual: { require_confirmation: false },
       bulk: { upload_enabled: true, require_preview: false }, privacy: { scan_for_secrets: false } } }) } as any,
     portfolioManager: { getElementPath: () => localPath, getElementDir: () => path.dirname(localPath) } as any,
-    portfolioRepoManager: { saveElement, setToken: jest.fn() } as any,
+    portfolioRepoManager: { saveElement } as any,
     indexer: { getIndex: async () => ({ elements: new Map([[ElementType.SKILL,
       [{ name: 'readable', downloadUrl: 'https://example.invalid/readable.md' }]]]) }) } as any,
     fileOperations: files as any,
-    tokenManager: { getGitHubTokenAsync: async () => 'test-token' } as any,
+    tokenManager: { getUserGitHubToken: async () => 'test-token' } as any,
   });
   return { manager, files, saveElement, owner };
 }

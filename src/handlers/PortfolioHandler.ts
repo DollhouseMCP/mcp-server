@@ -9,9 +9,9 @@ import { PortfolioManager, ElementType } from '../portfolio/PortfolioManager.js'
 import { ConfigManager } from '../config/ConfigManager.js';
 import { SecureErrorHandler } from '../security/errorHandler.js';
 import { validateUsername } from '../security/InputValidator.js';
-import { PortfolioRepoManager, type PortfolioRepoOptions } from '../portfolio/PortfolioRepoManager.js';
+import { PortfolioCredentialError, PortfolioRepoManager, type PortfolioRepoOptions } from '../portfolio/PortfolioRepoManager.js';
 import { getPortfolioRepositoryName } from '../config/portfolioConfig.js';
-import { TokenManager } from '../security/tokenManager.js';
+import { TokenManager, userOperationsProcessTokenVar } from '../security/tokenManager.js';
 import { PortfolioPullHandler } from './PortfolioPullHandler.js';
 import { PortfolioIndexManager } from '../portfolio/PortfolioIndexManager.js';
 import { UnifiedIndexManager } from '../portfolio/UnifiedIndexManager.js';
@@ -42,6 +42,8 @@ import { normalizeElementType, formatElementTypesList } from '../utils/elementTy
  * @security-audit-suppress DMCP-SEC-006
  */
 interface PortfolioSyncProgress {
+    token: string;
+    writeValidated: boolean;
     syncCount: number;
     totalElements: number;
     syncText: string;
@@ -323,6 +325,26 @@ export class PortfolioHandler {
           return undefined;
     }
 
+    private authRequiredResponse() {
+        const tokenVar = userOperationsProcessTokenVar();
+        const guidance = `${this.indicatorService.getPersonaIndicator()}❌ **GitHub Authentication Required**
+
+🔐 **Quick Setup**:
+1. Run: \`setup_github_auth\` to authenticate
+2. Or use: \`gh auth login --web\` if you have GitHub CLI
+
+📝 **What this enables**:
+• Upload elements to your GitHub portfolio
+• Sync your local portfolio with GitHub
+• Share elements with the community
+
+🌐 **Need help?** Visit: https://docs.anthropic.com/en/docs/claude-code/oauth-setup`;
+        const hint = tokenVar
+            ? `\n${tokenVar} is set in the environment and is used first. If GitHub has rejected it, replace or unset it.`
+            : '';
+        return { content: [{ type: 'text', text: guidance + hint }] };
+    }
+
     private async portfolioStatusBody(username?: string) {
         this.assertMemoryOperation();
         try {
@@ -343,20 +365,7 @@ export class PortfolioHandler {
             const authStatus = await this.githubAuthManager.getAuthStatus();
             this.assertMemoryOperation();
             if (!authStatus.isAuthenticated || !authStatus.username) {
-              return {
-                content: [{
-                  type: "text",
-                  text: `${this.indicatorService.getPersonaIndicator()}❌ **GitHub Authentication Required**\n\n` +
-                `🔐 **Quick Setup**:\n` +
-                `1. Run: \`setup_github_auth\` to authenticate\n` +
-                `2. Or use: \`gh auth login --web\` if you have GitHub CLI\n\n` +
-                `📝 **What this enables**:\n` +
-                `• Upload elements to your GitHub portfolio\n` +
-                `• Sync your local portfolio with GitHub\n` +
-                `• Share elements with the community\n\n` +
-                `🌐 **Need help?** Visit: https://docs.anthropic.com/en/docs/claude-code/oauth-setup`
-                }]
-              };
+              return this.authRequiredResponse();
             }
             targetUsername = authStatus.username;
           }
@@ -419,6 +428,9 @@ export class PortfolioHandler {
           };
     
         } catch (error) {
+          if (error instanceof PortfolioCredentialError && (error.reason === 'missing' || error.reason === 'invalid')) {
+            return this.authRequiredResponse();
+          }
           if (this.boundOperation) throw error;
           return {
             content: [{
@@ -440,20 +452,7 @@ export class PortfolioHandler {
           const authStatus = await this.githubAuthManager.getAuthStatus();
           this.assertMemoryOperation();
           if (!authStatus.isAuthenticated || !authStatus.username) {
-            return {
-              content: [{
-                type: "text",
-                text: `${this.indicatorService.getPersonaIndicator()}❌ **GitHub Authentication Required**\n\n` +
-                `🔐 **Quick Setup**:\n` +
-                `1. Run: \`setup_github_auth\` to authenticate\n` +
-                `2. Or use: \`gh auth login --web\` if you have GitHub CLI\n\n` +
-                `📝 **What this enables**:\n` +
-                `• Upload elements to your GitHub portfolio\n` +
-                `• Sync your local portfolio with GitHub\n` +
-                `• Share elements with the community\n\n` +
-                `🌐 **Need help?** Visit: https://docs.anthropic.com/en/docs/claude-code/oauth-setup`
-              }]
-            };
+            return this.authRequiredResponse();
           }
     
           const username = authStatus.username;
@@ -597,8 +596,9 @@ export class PortfolioHandler {
         });
     }
 
-    private async syncPortfolioPush(username: string) {
+    private async syncPortfolioPush(username: string, token: string) {
             const progress: PortfolioSyncProgress = {
+              token, writeValidated: false,
               syncCount: 0, totalElements: 0,
               syncText: `${this.indicatorService.getPersonaIndicator()}🔄 **Syncing Portfolio...**\n\n`,
               elementCounts: {}, failedElements: [],
@@ -682,7 +682,7 @@ export class PortfolioHandler {
                 progress.syncText += `  ${statusIcon} **${elementType} complete**: ${typeProgress.successCount}/${elements.length} synced (${successRate}%)\n\n`;
               } catch (listError: any) {
                 this.assertMemoryOperation();
-                if (this.boundOperation) throw listError;
+                if (this.boundOperation || listError instanceof PortfolioCredentialError) throw listError;
                 // UX IMPROVEMENT: Better error reporting for list failures
                 const errorMessage = listError.message || 'Failed to get elements list';
                 progress.syncText += `  ❌ **Failed to list ${elementType}**: ${errorMessage}\n\n`;
@@ -707,7 +707,12 @@ export class PortfolioHandler {
                     const element = await this.loadElementByType(elementName, elementType);
                     this.assertMemoryOperation();
                     if (element) {
-                      await this.portfolioRepoManager.saveElement(element, true);
+                      if (!progress.writeValidated) {
+                        await this.portfolioRepoManager.validateWriteCredential(progress.token);
+                        this.assertMemoryOperation();
+                        progress.writeValidated = true;
+                      }
+                      await this.portfolioRepoManager.saveElement(element, true, progress.token);
                       this.assertMemoryOperation(); // Explicit consent
                       progress.syncCount++;
                       typeProgress.successCount++;
@@ -723,7 +728,7 @@ export class PortfolioHandler {
                     }
                   } catch (elementError: any) {
                     this.assertMemoryOperation();
-                    if (this.boundOperation) throw elementError;
+                    if (this.boundOperation || elementError instanceof PortfolioCredentialError) throw elementError;
                     this.appendSyncElementError(progress, elementType, elementName, elementError);
                   }
     }
@@ -930,26 +935,14 @@ export class PortfolioHandler {
           const authStatus = await this.githubAuthManager.getAuthStatus();
           this.assertMemoryOperation();
           if (!authStatus.isAuthenticated || !authStatus.username) {
-            return {
-              content: [{
-                type: "text",
-                text: `${this.indicatorService.getPersonaIndicator()}❌ **GitHub Authentication Required**\n\n` +
-                `🔐 **Quick Setup**:\n` +
-                `1. Run: \`setup_github_auth\` to authenticate\n` +
-                `2. Or use: \`gh auth login --web\` if you have GitHub CLI\n\n` +
-                `📝 **What this enables**:\n` +
-                `• Upload elements to your GitHub portfolio\n` +
-                `• Sync your local portfolio with GitHub\n` +
-                `• Share elements with the community\n\n` +
-                `🌐 **Need help?** Visit: https://docs.anthropic.com/en/docs/claude-code/oauth-setup`
-              }]
-            };
+            return this.authRequiredResponse();
           }
 
           const username = authStatus.username;
 
-          // Check if portfolio exists (PortfolioRepoManager is injected with TokenManager)
-          const portfolioExists = await this.portfolioRepoManager.checkPortfolioExists(username);
+          const token = await this.portfolioRepoManager.acquireReadCredential();
+          this.assertMemoryOperation();
+          const portfolioExists = await this.portfolioRepoManager.checkPortfolioExists(username, token);
           this.assertMemoryOperation();
 
           if (!portfolioExists) {
@@ -978,17 +971,17 @@ export class PortfolioHandler {
 
           // For now, implement basic push functionality
           if (this.boundOperation && options.direction === 'both') {
-            await this.portfolioPullHandler.preflightCombinedPull(options);
+            await this.portfolioPullHandler.preflightCombinedPull(options, token);
             this.assertMemoryOperation();
           }
           if (options.direction === 'push' || options.direction === 'both') {
-            const result = await this.syncPortfolioPush(username);
+            const result = await this.syncPortfolioPush(username, token);
             this.assertMemoryOperation();
             return result;
           }
 
           if (options.direction === 'pull' || options.direction === 'both') {
-            return this.portfolioPullHandler.executePull(options, this.indicatorService.getPersonaIndicator());
+            return this.portfolioPullHandler.executePull(options, this.indicatorService.getPersonaIndicator(), token);
           }
 
           return {

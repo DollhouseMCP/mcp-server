@@ -40,7 +40,6 @@ function createMockGitHubClient(): GitHubClient {
         '---\nname: test-persona\ndescription: A test persona\nversion: 1.0.0\n---\nYou are a test persona.'
       ).toString('base64'),
     }),
-    validateCollectionPermissions: jest.fn(),
   } as unknown as GitHubClient;
 }
 

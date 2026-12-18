@@ -139,7 +139,7 @@ describe('GitHubClient', () => {
       const validToken = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
 
       // Configure mock TokenManager to return the token
-      mockTokenManager.getGitHubTokenAsync.mockResolvedValue(validToken);
+      mockTokenManager.getPublicReadGitHubToken.mockResolvedValue(validToken);
 
       // Mock the API response (no token validation call needed with new TokenManager)
       const mockApiResponse = {
@@ -167,7 +167,7 @@ describe('GitHubClient', () => {
       );
 
       // Verify TokenManager was called
-      expect(mockTokenManager.getGitHubTokenAsync).toHaveBeenCalled();
+      expect(mockTokenManager.getPublicReadGitHubToken).toHaveBeenCalled();
     });
 
     it('should handle non-Error thrown values', async () => {

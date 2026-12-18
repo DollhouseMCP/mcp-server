@@ -385,7 +385,7 @@ These are automatically configured by the test framework and should **NOT** be s
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `GITHUB_TOKEN` | Yes (for GitHub features) | _(none)_ | Production GitHub Personal Access Token |
+| `GITHUB_TOKEN` | No | _(none)_ | In multi-user HTTP, `GITHUB_TOKEN` is used only for public collection reads. Each user runs `setup_github_auth` to connect their own GitHub account for portfolio operations. Stdio and single-user HTTP use the token for both. |
 | `GITHUB_USERNAME` | Recommended | _(none)_ | Your GitHub username |
 | `PORTFOLIO_REPOSITORY_NAME` | Recommended | _(none)_ | Portfolio repository name (just name, not "owner/repo") -- **PREFERRED** |
 | `GITHUB_REPOSITORY` | Legacy | _(none)_ | DEPRECATED: Use `PORTFOLIO_REPOSITORY_NAME` instead to avoid conflicts with GitHub Actions |

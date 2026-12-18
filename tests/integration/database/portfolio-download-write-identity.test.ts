@@ -39,8 +39,8 @@ describe('Database portfolio download identity', () => {
     const indexer = { getIndex: jest.fn(async () => ({ totalElements: 1, elements: new Map([[type, [entry]]]) })) };
     const shared = {
       portfolioManager: env.portfolioManager,
-      portfolioRepoManager: { setToken: jest.fn() },
-      tokenManager: { getGitHubTokenAsync: jest.fn(async () => 'test-token') },
+      portfolioRepoManager: {},
+      tokenManager: { getUserGitHubToken: jest.fn(async () => 'test-token') },
       fileOperations: env.container.resolve('FileOperationsService'),
       managerLookup: env.container.resolve('ElementManagerLookup'),
       // Baseline replay must exercise its DB branch, not its filesystem fallback.
@@ -96,8 +96,8 @@ describe('Database portfolio download identity', () => {
 
   function pullDownload(action: 'add' | 'update') {
     const operation: SyncAction = { type, name: 'My Persona', path: path.join(type, 'my-persona.md'), action };
-    return (pull as unknown as { downloadAndSaveElement(a: SyncAction, user: string, repo: string): Promise<void> })
-      .downloadAndSaveElement(operation, 'test-user', 'test-portfolio');
+    return (pull as unknown as { downloadAndSaveElement(a: SyncAction, user: string, repo: string, token: string): Promise<void> })
+      .downloadAndSaveElement(operation, 'test-user', 'test-portfolio', 'test-token');
   }
 
   it('sync reports a real committed row with failed return hydration as success', async () => {
@@ -293,8 +293,8 @@ it.each(['file', 'database'])('sync hydrates a nameless remote persona on %s sto
     const entry = {name: 'Legacy Persona', path: 'personas/legacy-file.md', downloadUrl: 'https://example.test/legacy-file.md'};
     const sync = new PortfolioSyncManager({
       portfolioManager: env.portfolioManager,
-      portfolioRepoManager: {setToken: jest.fn()},
-      tokenManager: {getGitHubTokenAsync: async () => 'token'},
+      portfolioRepoManager: {},
+      tokenManager: {getUserGitHubToken: async () => 'token'},
       managerLookup: env.container.resolve('ElementManagerLookup'),
       fileOperations: env.container.resolve('FileOperationsService'),
       indexer: {getIndex: async () => ({totalElements: 1, elements: new Map([[type, [entry]]])})},

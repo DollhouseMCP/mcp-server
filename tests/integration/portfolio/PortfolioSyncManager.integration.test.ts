@@ -49,7 +49,6 @@ function createMockPortfolioManager(tempDir: string) {
 
 function createMockRepoManager() {
   return {
-    setToken: jest.fn(),
     saveElement: jest.fn().mockResolvedValue('https://github.com/mock/repo')
   } as unknown as PortfolioRepoManager;
 }
@@ -145,7 +144,7 @@ describe('PortfolioSyncManager Integration', () => {
     });
 
     const tokenManager = createMockTokenManager({
-      getGitHubTokenAsync: jest.fn().mockResolvedValue('test-token')
+      getUserGitHubToken: jest.fn().mockResolvedValue('test-token')
     });
 
     return {

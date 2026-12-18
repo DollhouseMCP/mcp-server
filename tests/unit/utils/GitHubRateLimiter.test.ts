@@ -30,7 +30,7 @@ jest.unstable_mockModule('node:crypto', () => ({
 }));
 
 const mockTokenManagerInstance = {
-  getGitHubTokenAsync: mockGetGitHubTokenAsync,
+  getUserGitHubToken: mockGetGitHubTokenAsync,
   getGitHubToken: jest.fn().mockReturnValue('test-token'),
   validateTokenFormat: jest.fn().mockReturnValue(true),
   getTokenType: jest.fn().mockReturnValue('Personal Access Token'),
@@ -40,6 +40,9 @@ const mockTokenManagerInstance = {
 };
 
 jest.unstable_mockModule('../../../src/security/tokenManager.js', () => ({
+  processTokenServesUserOperations: () => true,
+  getActiveProcessGitHubTokenVar: () => null,
+  userOperationsProcessTokenVar: () => null,
   TokenManager: jest.fn().mockImplementation(() => mockTokenManagerInstance)
 }));
 

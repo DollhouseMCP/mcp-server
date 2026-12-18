@@ -20,7 +20,7 @@ jest.mock('../../../src/security/securityMonitor.js', () => ({
 
 // Create a mock TokenManager instance with all required methods
 const mockTokenManagerInstance = {
-  getGitHubTokenAsync: jest.fn(),
+  getUserGitHubToken: jest.fn(),
   retrieveGitHubToken: jest.fn(),
   storeGitHubToken: jest.fn(),
   removeStoredToken: jest.fn(),
@@ -33,7 +33,7 @@ const mockTokenManagerInstance = {
   createSafeErrorMessage: jest.fn((msg: string) => msg),
   validateTokenScopes: jest.fn().mockResolvedValue({ isValid: true, scopes: ['public_repo'] }),
   getRequiredScopes: jest.fn().mockReturnValue({ required: ['public_repo'] }),
-  ensureTokenPermissions: jest.fn().mockResolvedValue({ isValid: true }),
+
   resetTokenValidationLimiter: jest.fn(),
 };
 
@@ -133,7 +133,7 @@ describe('GitHubAuthManager', () => {
     (SecurityMonitor.logSecurityEvent as jest.Mock) = mockLogSecurityEvent;
 
     // Reset all mocked TokenManager methods
-    mockTokenManagerInstance.getGitHubTokenAsync.mockReset();
+    mockTokenManagerInstance.getUserGitHubToken.mockReset();
     mockTokenManagerInstance.retrieveGitHubToken.mockReset();
     mockTokenManagerInstance.storeGitHubToken.mockReset();
     mockTokenManagerInstance.removeStoredToken.mockReset();
@@ -167,7 +167,7 @@ describe('GitHubAuthManager', () => {
 
   describe('getAuthStatus', () => {
     it('should return not authenticated when no token exists', async () => {
-      mockTokenManagerInstance.getGitHubTokenAsync.mockResolvedValue(null);
+      mockTokenManagerInstance.getUserGitHubToken.mockResolvedValue(null);
       const status = await authManager.getAuthStatus();
       expect(status).toEqual({ isAuthenticated: false, hasToken: false });
     });
@@ -175,7 +175,7 @@ describe('GitHubAuthManager', () => {
     it('should validate token and return user info when token exists', async () => {
       const mockToken = 'ghp_testtoken123';
       const mockUserInfo = { login: 'testuser' };
-      mockTokenManagerInstance.getGitHubTokenAsync.mockResolvedValue(mockToken);
+      mockTokenManagerInstance.getUserGitHubToken.mockResolvedValue(mockToken);
 
       mockFetch.mockResolvedValueOnce({
         ok: true,
@@ -195,7 +195,7 @@ describe('GitHubAuthManager', () => {
     });
 
     it('should return invalid token status when validation fails', async () => {
-      mockTokenManagerInstance.getGitHubTokenAsync.mockResolvedValue('ghp_invalidtoken');
+      mockTokenManagerInstance.getUserGitHubToken.mockResolvedValue('ghp_invalidtoken');
       mockFetch.mockResolvedValueOnce({ ok: false, status: 401 } as Response);
       const status = await authManager.getAuthStatus();
       expect(status).toEqual({ isAuthenticated: false, hasToken: true });
@@ -227,6 +227,42 @@ describe('GitHubAuthManager', () => {
         'https://github.com/login/device/code',
         expect.objectContaining({ body: expect.stringContaining('test-client-id') })
       );
+    });
+  });
+
+  describe('fetchWithRetry', () => {
+    it('retries network failures after one and two seconds then propagates the final error', async () => {
+      jest.useFakeTimers();
+      const last = new Error('ENOTFOUND');
+      mockFetch.mockRejectedValueOnce(new Error('ECONNREFUSED')).mockRejectedValueOnce(new Error('ETIMEDOUT'))
+        .mockRejectedValueOnce(last);
+      const failed = expect(authManager['fetchWithRetry']('https://example.invalid', {})).rejects.toBe(last);
+      await jest.advanceTimersByTimeAsync(999);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(1);
+      await failed;
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('stops immediately on a non-network error', async () => {
+      const error = new Error('invalid request');
+      mockFetch.mockRejectedValueOnce(error);
+      await expect(authManager['fetchWithRetry']('https://example.invalid', {})).rejects.toBe(error);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses the configured delay and returns the first response', async () => {
+      jest.useFakeTimers();
+      const response = new Response('ok');
+      mockFetch.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce(response);
+      const pending = authManager['fetchWithRetry']('https://example.invalid', {}, 4, 50);
+      await jest.advanceTimersByTimeAsync(49);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toBe(response);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -367,7 +403,7 @@ describe('GitHubAuthManager', () => {
 
   describe('clearAuthentication', () => {
     it('should remove stored token and clear cache', async () => {
-      mockTokenManagerInstance.getGitHubTokenAsync.mockResolvedValue('ghp_token');
+      mockTokenManagerInstance.getUserGitHubToken.mockResolvedValue('ghp_token');
       mockTokenManagerInstance.removeStoredToken.mockResolvedValue();
       mockTokenManagerInstance.getTokenPrefix.mockReturnValue('ghp');
 
@@ -381,7 +417,7 @@ describe('GitHubAuthManager', () => {
     });
 
     it('should handle errors gracefully', async () => {
-      mockTokenManagerInstance.getGitHubTokenAsync.mockResolvedValue('ghp_token');
+      mockTokenManagerInstance.getUserGitHubToken.mockResolvedValue('ghp_token');
       mockTokenManagerInstance.getTokenPrefix.mockReturnValue('ghp');
       mockTokenManagerInstance.removeStoredToken.mockRejectedValue(new Error('Storage error'));
 
@@ -517,26 +553,32 @@ describe('GitHubAuthManager', () => {
       expect(mockFetch).toHaveBeenCalledTimes(3);
     });
 
-    // Note: Skipping this test due to Jest fake timers issue with promise rejections
-    // The timeout logic is tested indirectly through other tests and integration tests
-    it.skip('should timeout after MAX_POLL_ATTEMPTS', async () => {
+    it('times out after 180 polls including the final wait', async () => {
       jest.useFakeTimers();
-
-      // Mock indefinite authorization_pending
       mockOAuthResponseIndefinitely(mockFetch, GITHUB_OAUTH_ERRORS.AUTHORIZATION_PENDING);
+      const failed = expect(authManager.pollForToken(TEST_DEVICE_CODE, 10)).rejects.toThrow(/timed out/i);
+      await jest.advanceTimersByTimeAsync(1799);
+      expect(mockFetch).toHaveBeenCalledTimes(180);
+      expect(authManager['activePolling']).not.toBeNull();
+      await jest.advanceTimersByTimeAsync(1);
+      await failed;
+      expect(authManager['activePolling']).toBeNull();
+      expect(mockFetch).toHaveBeenCalledTimes(180);
+    });
 
-      // Start polling with short interval
-      const pollPromise = authManager.pollForToken(TEST_DEVICE_CODE, 10);
-
-      // Advance time beyond max attempts (180 * 10ms = 1800ms)
-      await jest.advanceTimersByTimeAsync(2000);
-
-      // Clean up timers before assertion
-      jest.useRealTimers();
-
-      // Now verify the error
-      await expect(pollPromise).rejects.toThrow(/timed out/i);
-    }, 15000);
+    it('caps slow-down waits at 30 seconds and keeps that interval after transient failures', async () => {
+      jest.useFakeTimers();
+      mockOAuthResponse(mockFetch, GITHUB_OAUTH_ERRORS.SLOW_DOWN);
+      mockNetworkError(mockFetch, 'network');
+      mockSuccessfulToken(mockFetch, 'ghp_after_wait');
+      const result = authManager.pollForToken(TEST_DEVICE_CODE, 25000);
+      await jest.advanceTimersByTimeAsync(29999);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(30000);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(1);
+      await expectSuccessfulAuth(result, 'ghp_after_wait');
+    });
 
     it('should distinguish terminal errors from transient errors', async () => {
       // Terminal error - should throw immediately
@@ -592,8 +634,8 @@ describe('GitHubAuthManager', () => {
       try {
         await expect(authManager.importOAuthHelperToken('ghp_imported_token'))
           .rejects.toThrow(/token store|retrievable/i);
-        // Must verify via the store-only path, never the env-first getGitHubTokenAsync.
-        expect(mockTokenManagerInstance.getGitHubTokenAsync).not.toHaveBeenCalled();
+        // Must verify via the store-only path, never the env-first getUserGitHubToken.
+        expect(mockTokenManagerInstance.getUserGitHubToken).not.toHaveBeenCalled();
       } finally {
         if (originalEnv === undefined) delete process.env.GITHUB_TOKEN;
         else process.env.GITHUB_TOKEN = originalEnv;

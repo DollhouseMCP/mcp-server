@@ -155,7 +155,6 @@ export class IndexingServiceRegistrar {
       syncComparer: container.resolve('PortfolioSyncComparer'),
       downloader: container.resolve('PortfolioDownloader'),
       fileOperations: container.resolve('FileOperationsService'),
-      tokenManager: container.resolve('TokenManager'),
       managerLookup: container.resolve('ElementManagerLookup'),
     }));
 

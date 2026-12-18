@@ -33,10 +33,10 @@ describe.each(['file', 'database'])('%s partial pull inventory', backend => {
     entries = new Map([[ElementType.PERSONA, [{name: 'New Persona', path: 'personas/new-persona.md'}]]]);
     download = jest.fn(async (_repo: unknown, remotePath: string) => ({content: definition(remotePath.includes('personas') ? 'New Persona' : 'Foo')}));
     pull = new PortfolioPullHandler({portfolioManager: env.portfolioManager,
-      portfolioRepoManager: {setToken: jest.fn()}, githubIndexer: {getIndex: async () => ({elements: entries, totalElements: 1, username: 'u', repository: 'r'})},
+      portfolioRepoManager: {}, githubIndexer: {getIndex: async () => ({elements: entries, totalElements: 1, username: 'u', repository: 'r'})},
       indexManager: env.container.resolve('PortfolioIndexManager'), managerLookup: lookup,
       syncComparer: new PortfolioSyncComparer(), downloader: {downloadFromGitHub: download},
-      fileOperations: env.container.resolve('FileOperationsService'), tokenManager: {getGitHubTokenAsync: async () => 'token'},
+      fileOperations: env.container.resolve('FileOperationsService'),
     } as any);
   });
   afterEach(async () => { jest.restoreAllMocks(); await env.dispose(); await cleanupAllTestData(); });
@@ -65,7 +65,7 @@ describe.each(['file', 'database'])('%s partial pull inventory', backend => {
     });
     return async () => skills.storageLayer.readContent(target.path);
   }
-  const text = async (mode = 'additive', dryRun = false) => (await pull.executePull({direction: 'pull', mode, dryRun, force: true}, '')).content[0].text;
+  const text = async (mode = 'additive', dryRun = false) => (await pull.executePull({direction: 'pull', mode, dryRun, force: true}, '', 'test-token')).content[0].text;
 
   it.each([false, true])('adds unrelated persona with failure notice (dryRun=%s)', async dryRun => {
     await unreadable();

@@ -8,12 +8,11 @@
  * 3. PERFORMANCE (PR #496 recommendation): Using FileDiscoveryUtil for optimized file search
  */
 
-import { createHash } from 'node:crypto';
 import { GitHubAuthManager } from '../../auth/GitHubAuthManager.js';
 import { PortfolioRepoManager } from '../../portfolio/PortfolioRepoManager.js';
-import { TokenManager } from '../../security/tokenManager.js';
+import { processTokenServesUserOperations, type UserGitHubCredentialSource } from '../../security/tokenManager.js';
 import { ContentValidator } from '../../security/contentValidator.js';
-import { PortfolioManager, getElementFileExtension } from '../../portfolio/PortfolioManager.js';
+import { PortfolioManager } from '../../portfolio/PortfolioManager.js';
 import { PortfolioIndexManager } from '../../portfolio/PortfolioIndexManager.js';
 import { ElementType } from '../../portfolio/types.js';
 import { logger } from '../../utils/logger.js';
@@ -129,7 +128,7 @@ export interface SubmitToPortfolioToolDependencies {
   memoryRegistry?: DatabaseTenantMemoryRegistry;
   rateLimiter: IRateLimiter;
   fileOperations: IFileOperationsService;
-  tokenManager: TokenManager;
+  tokenManager: UserGitHubCredentialSource;
   isAutoSubmitEnabled?: () => boolean;
 }
 
@@ -179,7 +178,7 @@ export class SubmitToPortfolioTool {
   }
   private readonly rateLimiter: IRateLimiter;
   private readonly fileOperations: IFileOperationsService;
-  private readonly tokenManager: TokenManager;
+  private readonly tokenManager: UserGitHubCredentialSource;
   private isAutoSubmitEnabled: () => boolean;
 
   constructor(private readonly apiCache: APICache, dependencies: SubmitToPortfolioToolDependencies) {
@@ -485,7 +484,6 @@ export class SubmitToPortfolioTool {
     };
 
     // Preserve other metadata fields that might be useful (with type safety)
-    // The field order is part of the serialized form the portfolio duplicate check hashes.
     if (fileMetadata) {
       const stringField = (field: 'category' | 'age_rating' | 'generation_method' | 'license') => {
         if (fileMetadata[field] && typeof fileMetadata[field] === 'string') metadata[field] = fileMetadata[field];
@@ -869,7 +867,7 @@ export class SubmitToPortfolioTool {
   }> {
     try {
       // Get current token
-      const token = await this.tokenManager.getGitHubTokenAsync();
+      const token = await this.tokenManager.getUserGitHubToken();
       this.assertMemoryOperation();
       if (!token) {
         return {
@@ -987,7 +985,9 @@ export class SubmitToPortfolioTool {
     } else if (tokenType === 'Personal Access Token') {
       guidance += '• Your Personal Access Token may have expired\n';
       guidance += '• Check your GitHub settings: https://github.com/settings/tokens\n';
-      guidance += '• Generate a new token if needed and update GITHUB_TOKEN environment variable\n';
+      guidance += processTokenServesUserOperations()
+        ? '• Generate a new token if needed and update GITHUB_TOKEN environment variable\n'
+        : '• Re-authenticate using `setup_github_auth`\n';
     } else {
       guidance += '• Your GitHub token may have expired or been revoked\n';
       guidance += '• Re-authenticate using `setup_github_auth`\n';
@@ -1006,10 +1006,9 @@ export class SubmitToPortfolioTool {
    * @param authStatus Authentication status containing username
    * @returns Setup result or error response
    */
-  private async setupGitHubRepository(authStatus: any): Promise<{
-    success: boolean;
-    error?: SubmitToPortfolioResult;
-  }> {
+  private async setupGitHubRepository(authStatus: any): Promise<
+    { success: true; token: string } | { success: false; error?: SubmitToPortfolioResult }
+  > {
     // SECURITY ENHANCEMENT (Task #14): Smart token management for long operations
     const tokenManagement = await this.manageTokenForLongOperation('portfolio_creation');
     this.assertMemoryOperation();
@@ -1029,18 +1028,16 @@ export class SubmitToPortfolioTool {
       logger.warn(`Token refresh recommended for portfolio creation:${guidance}`);
     }
 
-    this.portfolioRepoManager.setToken(token);
-
     // Check if portfolio exists and create if needed
     const username = authStatus.username || 'unknown';
-    const portfolioExists = await this.portfolioRepoManager.checkPortfolioExists(username);
+    const portfolioExists = await this.portfolioRepoManager.checkPortfolioExists(username, token);
     this.assertMemoryOperation();
     
     if (!portfolioExists) {
       logger.info('Creating portfolio repository...');
       // Request consent for portfolio creation
       this.assertMemoryOperation();
-      const repoUrl = await this.portfolioRepoManager.createPortfolio(username, true);
+      const repoUrl = await this.portfolioRepoManager.createPortfolio(username, true, token);
       this.assertMemoryOperation();
       if (!repoUrl) {
         return {
@@ -1054,80 +1051,7 @@ export class SubmitToPortfolioTool {
       }
     }
 
-    return { success: true };
-  }
-
-  /**
-   * Check if content already exists in the portfolio repository
-   * Prevents duplicate uploads by comparing content hashes
-   * @param repoFullName GitHub repository full name (owner/repo)
-   * @param filePath Path to the file in the repository
-   * @param content Content to check against existing
-   * @returns true if identical content exists, false otherwise
-   */
-  private async checkExistingContent(
-    repoFullName: string, 
-    filePath: string, 
-    content: string,
-    token: string
-  ): Promise<boolean> {
-    try {
-      // Attempt to fetch existing file from GitHub
-      const url = `https://api.github.com/repos/${repoFullName}/contents/${filePath}`;
-      
-      const response = await fetch(url, {
-        headers: {
-          'Accept': 'application/vnd.github.v3+json',
-          'Authorization': `Bearer ${token}`,
-          'User-Agent': 'DollhouseMCP/1.0'
-        }
-      });
-      this.assertMemoryOperation();
-
-      if (response.status === 404) {
-        // File doesn't exist, not a duplicate
-        return false;
-      }
-
-      if (!response.ok) {
-        logger.warn('Failed to check existing content', {
-          status: response.status,
-          path: filePath
-        });
-        // On error, allow upload to proceed
-        return false;
-      }
-
-      const data = await response.json();
-      this.assertMemoryOperation();
-      
-      // GitHub returns content as base64
-      const existingContent = Buffer.from(data.content, 'base64').toString('utf-8');
-      
-      // Compare content hashes
-      const existingHash = createHash('sha256').update(existingContent).digest('hex');
-      const newHash = createHash('sha256').update(content).digest('hex');
-      
-      const isDuplicate = existingHash === newHash;
-      
-      if (isDuplicate) {
-        logger.info('Duplicate content detected, skipping upload', {
-          path: filePath,
-          hash: newHash.substring(0, 8) // Log partial hash for debugging
-        });
-      }
-      
-      return isDuplicate;
-      
-    } catch (error) {
-      this.assertMemoryOperation();
-      logger.warn('Error checking for existing content', {
-        error: error instanceof Error ? error.message : String(error),
-        path: filePath
-      });
-      // On error, allow upload to proceed rather than blocking
-      return false;
-    }
+    return { success: true, token };
   }
 
   /**
@@ -1196,7 +1120,7 @@ export class SubmitToPortfolioTool {
    * @param elementType The type of the element
    * @param metadata The metadata for the element
    * @param content The content of the element
-   * @param authStatus Authentication status containing username and token
+   * @param authStatus Authentication status containing username
    * @returns Complete submission result with success message or error
    */
   private async submitElementAndHandleResponse(
@@ -1205,9 +1129,10 @@ export class SubmitToPortfolioTool {
     metadata: PortfolioElementMetadata,
     content: string,
     authStatus: any,
+    portfolioToken: string,
     localPath?: string  // Local file path for collection submission
   ): Promise<SubmitToPortfolioResult> {
-    const published = await this.publishToPortfolio(safeName, elementType, metadata, content, authStatus);
+    const published = await this.publishToPortfolio(safeName, elementType, metadata, content, portfolioToken);
     if (!published) {
       return {
         success: false,
@@ -1273,37 +1198,15 @@ export class SubmitToPortfolioTool {
     };
   }
 
-  /** Upload the definition unless the portfolio already holds identical content. */
   private async publishToPortfolio(
     safeName: string,
     elementType: ElementType,
     metadata: PortfolioElementMetadata,
     content: string,
-    authStatus: any
+    token: string
   ): Promise<{ fileUrl: string; wasDuplicate: boolean } | null> {
-    // DUPLICATE DETECTION: Check if content already exists in portfolio
-    const repoFullName = `${authStatus.username}/${this.portfolioRepoManager.getRepositoryName()}`;
-    // Issue #815: Use correct file extension per element type
-    const filePath = `${elementType}/${safeName}${getElementFileExtension(elementType)}`;
-    // Issue #852: Memories are pure YAML — don't wrap in markdown frontmatter
-    const isYamlType = getElementFileExtension(elementType) === '.yaml';
-    const fullContent = isYamlType
-      ? content  // YAML elements: use raw content (matches serialize() output)
-      : `---\n${JSON.stringify(metadata, null, 2)}\n---\n\n${content}`;
-    const isDuplicate = await this.checkExistingContent(repoFullName, filePath, fullContent, authStatus.token);
-    this.assertMemoryOperation();
-
-    let fileUrl: string | null;
-    if (isDuplicate) {
-      // Content already exists, construct the URL without uploading
-      fileUrl = `https://github.com/${repoFullName}/blob/main/${filePath}`;
-      logger.info('Skipped duplicate upload to portfolio', { elementName: safeName, path: filePath });
-    } else {
-      // TYPE SAFETY FIX #2: Use adapter pattern instead of complex type casting
-      const adapter = new PortfolioElementAdapter({ type: elementType, metadata, content });
-      // UX IMPROVEMENT: Add retry logic for transient failures
-      fileUrl = await this.saveElementWithRetry(adapter, safeName, elementType);
-    }
+    const adapter = new PortfolioElementAdapter({ type: elementType, metadata, content });
+    const fileUrl = await this.saveElementWithRetry(adapter, safeName, elementType, token);
     if (!fileUrl) return null;
     // A duplicate skip is recognisable by its blob URL; an upload reports a commit URL.
     return { fileUrl, wasDuplicate: fileUrl.includes('blob/main/') && !fileUrl.includes('/commit/') };
@@ -1384,7 +1287,7 @@ export class SubmitToPortfolioTool {
 
       // Step 7: Submit element to portfolio and handle collection submission
       const result = await step(7, 'submission', '📤 Submitting to portfolio',
-        () => this.submitElementAndHandleResponse(safeName, elementType, metadata, content, authStatus, localPath));
+        () => this.submitElementAndHandleResponse(safeName, elementType, metadata, content, authStatus, repo.token, localPath));
 
       // Step 8: Final reporting
       timings['total'] = Date.now() - startTime;
@@ -1413,7 +1316,7 @@ export class SubmitToPortfolioTool {
     if (!isTokenError) return formattedError;
     try {
       // Get current token to determine type for guidance
-      const currentToken = await this.tokenManager.getGitHubTokenAsync();
+      const currentToken = await this.tokenManager.getUserGitHubToken();
       this.assertMemoryOperation();
       if (currentToken && formattedError.message) {
         formattedError.message += this.formatTokenRefreshGuidance('portfolio submission', this.tokenManager.getTokenType(currentToken));
@@ -1988,6 +1891,7 @@ ${elementContent}
     adapter: PortfolioElementAdapter,
     elementName: string,
     elementType: ElementType,
+    token: string,
     maxRetries: number = RETRY_CONFIG.MAX_ATTEMPTS
   ): Promise<string | null> {
     const exhausted = (lastError: unknown): null => {
@@ -2003,7 +1907,7 @@ ${elementContent}
       try {
         logger.debug(`Attempting to save element (attempt ${number}/${maxRetries})`, { elementName, elementType, attempt: number });
         this.assertSubmissionType(elementType);
-        const fileUrl = await this.portfolioRepoManager.saveElement(adapter, true);
+        const fileUrl = await this.portfolioRepoManager.saveElement(adapter, true, token);
         this.assertMemoryOperation();
         if (fileUrl) {
           if (number > 1) logger.info(`Element saved successfully after ${number} attempts`, { elementName, elementType, fileUrl });
