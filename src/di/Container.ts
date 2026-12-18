@@ -2493,8 +2493,6 @@ export class DollhouseContainer {
     // Memory obligations must settle before closing any transport or storage.
     await this.memoryUpgradeLifecycle.quiesceAndDrain();
     try {
-    await this.releaseConsole(this.stdioConsole).catch(() => logger.warn('[Container] Console cleanup failed'));
-    this.stdioConsole = undefined;
     const hookClosures = await Promise.allSettled(this.hookConnectionCleanups.splice(0).map(close => close()));
     if (hookClosures.some(result => result.status === 'rejected')) {
       logger.warn('[PermissionHooks] Connection cleanup unavailable; its lease remains fail-closed');
@@ -2528,6 +2526,12 @@ export class DollhouseContainer {
     const results = await Promise.allSettled(disposalPromises.map(d => d.promise));
     this.reportDisposalFailures(disposalPromises, results);
     } finally {
+      // A follower can wait on its leader longer than the stdio deadline.
+      // Finish local block-state, metrics and log saves before that wait.
+      await this.releaseConsole(this.stdioConsole).catch((error: unknown) => {
+        logger.warn('[Container] Console cleanup failed', { error });
+      });
+      this.stdioConsole = undefined;
       if (this.securityMonitorInstance) {
         SecurityMonitor.clearInstance(this.securityMonitorInstance);
       }

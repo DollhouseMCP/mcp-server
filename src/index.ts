@@ -776,14 +776,14 @@ export class DollhouseMCPServer implements IToolHandler {
   async run(): Promise<void> {
     const transport = new StdioServerTransport();
     const startup = this.startStdio(transport);
-    const unregister = installStdioShutdown(transport, async () => {
-      // EOF can arrive as soon as connect starts reading. Let startup finish
-      // registering resources before the container drains and closes them.
-      const { deferred } = await startup;
-      await deferred;
-      await this.container.dispose();
-      await memoryUpgradeOperator?.closeAfterDrain();
-    }, this.container.resolve<MemoryUpgradeLifecycle>('MemoryUpgradeLifecycle'));
+    const unregister = installStdioShutdown(transport, {
+      waitForStartup: async () => (await startup).deferred,
+      memory: this.container.resolve<MemoryUpgradeLifecycle>('MemoryUpgradeLifecycle'),
+      dispose: async () => {
+        await this.container.dispose();
+        await memoryUpgradeOperator?.closeAfterDrain();
+      },
+    });
     try {
       await startup;
     } catch (error) {

@@ -13,22 +13,27 @@ interface StdioHost extends Pick<NodeJS.EventEmitter, 'on' | 'off'> {
   exit(code: number): void;
 }
 
+interface StdioShutdownOptions {
+  waitForStartup(): Promise<void>;
+  dispose(): Promise<void>;
+  memory: Pick<MemoryUpgradeLifecycle, 'getSummary'>;
+}
+
 /** Install only for a new stdio transport, before the SDK wraps onclose in connect(). */
 export function installStdioShutdown(
   transport: Pick<StdioServerTransport, 'close' | 'onclose'>,
-  dispose: () => Promise<void>,
-  memory: Pick<MemoryUpgradeLifecycle, 'getSummary'>,
+  { waitForStartup, dispose, memory }: StdioShutdownOptions,
   host: StdioHost = process,
 ): () => void {
-  let state: 'running' | 'stopping' | 'refused' = 'running';
+  let state: 'running' | 'stopping' | 'refused' | 'detached' = 'running';
   let transportClosed = false;
   let deadline: NodeJS.Timeout | undefined;
 
   const forceExit = () => {
-    // Never discard a pending save. The memory drain has its own deadline and
-    // retains the process on refusal so a later signal can retry it.
-    const { writes, failedWrites, retainedOwners } = memory.getSummary();
-    if (writes || failedWrites || retainedOwners) {
+    // Admitted requests may still start their first save. The memory drain
+    // owns their deadline and retains the process on refusal for a later retry.
+    const { admitted, writes, failedWrites, retainedOwners } = memory.getSummary();
+    if (admitted || writes || failedWrites || retainedOwners) {
       deadline = setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS).unref();
       return;
     }
@@ -36,6 +41,11 @@ export function installStdioShutdown(
   };
 
   const finish = async (code: number) => {
+    // EOF can arrive during connect. Give teardown its full budget once
+    // deferred setup has finished registering resources.
+    await waitForStartup();
+    if (state === 'detached') return;
+    deadline = setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS).unref();
     // Drain admitted requests and their saves before closing the SDK.
     await dispose();
     if (!transportClosed) await transport.close();
@@ -47,9 +57,9 @@ export function installStdioShutdown(
     if (state !== 'running') return;
     state = 'stopping';
     host.stdin.pause();
-    deadline = setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS).unref();
     void finish(code).catch((error: unknown) => {
       clearTimeout(deadline);
+      if (state === 'detached') return;
       if (memory.getSummary().state === 'refused') {
         state = 'refused';
         logger.error('Shutdown refused; process and pending memory work retained', { error });
@@ -69,6 +79,11 @@ export function installStdioShutdown(
   const streamError = (error: NodeJS.ErrnoException) => {
     shutdown(error.code === 'EPIPE' || error.code === 'ECONNRESET' ? 0 : 1);
   };
+  const outputError = (error: NodeJS.ErrnoException) => {
+    // Windows can report a broken output pipe as EOF.
+    if (error.code === 'EOF') disconnect();
+    else streamError(error);
+  };
   transport.onclose = () => {
     transportClosed = true;
     disconnect();
@@ -76,16 +91,18 @@ export function installStdioShutdown(
   for (const signal of SIGNALS) host.on(signal, onSignal);
   host.stdin.on('end', disconnect);
   host.stdin.on('close', disconnect);
-  for (const stream of [host.stdin, host.stdout, host.stderr]) stream.on('error', streamError);
+  host.stdin.on('error', streamError);
+  for (const stream of [host.stdout, host.stderr]) stream.on('error', outputError);
   if (host.stdin.readableEnded || host.stdin.destroyed) disconnect();
 
   // A failed npx startup may retry with another container in the same process.
   return () => {
-    state = 'stopping';
+    state = 'detached';
     clearTimeout(deadline);
     for (const signal of SIGNALS) host.off(signal, onSignal);
     host.stdin.off('end', disconnect);
     host.stdin.off('close', disconnect);
-    for (const stream of [host.stdin, host.stdout, host.stderr]) stream.off('error', streamError);
+    host.stdin.off('error', streamError);
+    for (const stream of [host.stdout, host.stderr]) stream.off('error', outputError);
   };
 }
