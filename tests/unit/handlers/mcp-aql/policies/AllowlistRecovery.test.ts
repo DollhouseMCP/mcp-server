@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import { decidePermission } from '../../../../../src/handlers/mcp-aql/evaluatePermission.js';
-import { assertActivationRecovery } from '../../../../../src/handlers/mcp-aql/policies/ActivationRecovery.js';
+import { assertActivationRecovery, assertSnapshotRecovery } from '../../../../../src/handlers/mcp-aql/policies/ActivationRecovery.js';
 import { analyzePatternSyntax, type ActiveElement } from '../../../../../src/handlers/mcp-aql/policies/ElementPolicies.js';
 import { classifyTool, evaluateCliToolPolicy, getStaticPolicyData } from '../../../../../src/handlers/mcp-aql/policies/ToolClassification.js';
 import type { ElementGatekeeperPolicy } from '../../../../../src/handlers/mcp-aql/GatekeeperTypes.js';
@@ -68,9 +68,21 @@ describe('External allowlist recovery (#3527)', () => {
     const member = { ...source(), type: 'skill', name: 'member' };
     const parent = { type, name, metadata: { name, elements: [{ element_type: 'skills', element_name: member.name }] } };
     expect(await decision(read, remove, [parent, member])).toBe('allow');
+    expect(await decision(read, { ...remove, operations: [remove, activate] }, [parent, member])).toBe('deny');
     expect(await decision(read, remove, [parent, { ...member, type: 'persona' }])).toBe('deny');
     expect(await decision(read, remove, [parent, { ...member, name: 'unrelated' }])).toBe('deny');
     expect(await decision(read, remove, [member])).toBe('deny');
+  });
+
+  it('checks owner removal against a second member even when only the first supplies an allowlist', () => {
+    const member = { ...source(), type: 'skill', name: 'member' };
+    const guard = { type: 'skill', name: 'guard', metadata: {
+      name: 'guard', gatekeeper: { scopeRestrictions: { allowedTypes: ['skill'] } },
+    } };
+    const elements = [member, guard].map(item => ({ element_type: item.type, element_name: item.name }));
+    const parent = { type, name, metadata: { name, elements } };
+    expect(() => assertActivationRecovery(guard.type, guard.metadata)).not.toThrow();
+    expect(() => assertSnapshotRecovery(parent, [parent, member, guard])).toThrow('deactivate_element');
   });
 
   it('keeps deny, confirmation, risk approval and ownership checks in force', async () => {

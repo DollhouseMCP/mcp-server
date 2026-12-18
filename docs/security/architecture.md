@@ -473,6 +473,8 @@ If an external allowlist omits the Dollhouse READ tool, send separate requests t
 
 An active ensemble can continue supplying a member's policy after you deactivate that member. In that case, deactivate the owning ensemble. Gatekeeper checks the member's name and type against the current session's policy contributors.
 
+Before activating or restoring an ensemble, Gatekeeper checks whether the combined policies permit removal of the ensemble. This check includes every member in the definition, even those skipped during activation. For example, a member skill with `allowedTypes: [skill]` prevents removal of its owner. Use `allowedTypes: [skill, ensemble]` if the skill should permit both removals.
+
 ---
 
 ## Layer 7: OAuth & API Security

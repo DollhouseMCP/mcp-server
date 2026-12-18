@@ -1,5 +1,7 @@
 import {SecurityMonitor} from '../../security/securityMonitor.js';
-import {ActivationRecoveryError, assertActivationRecovery} from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
+import {ActivationRecoveryError, assertSnapshotRecovery} from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
+import {PolicyDefinitionReader} from '../../services/policy/ActivePolicyCollector.js';
+import {requireCompletePolicyReport} from '../../services/policy/PolicyReport.js';
 import {ElementType} from '../../portfolio/types.js';
 import type {ActivationPublication, BaseElementManager} from '../base/BaseElementManager.js';
 import type {ElementManagerLookup} from '../ElementManagerLookup.js';
@@ -96,7 +98,8 @@ export class EnsembleMemberLifecycle {
       if (!ensemble || manager.storageReferenceOf(ensemble) !== reference) {
         return {success: false, message: ElementMessages.notFound(ElementType.ENSEMBLE, identifier)};
       }
-      assertActivationRecovery('ensemble', ensemble.metadata);
+      await this.assertEnsembleRecovery(ensemble, lookup, manager);
+      if (signal?.aborted) throw new Error('Ensemble activation cancelled');
       const receipts = this.session().ensembleReceipts;
       const alreadyActive = this.host.isActive(ensemble.metadata.name);
       const stored = receipts.get(reference);
@@ -323,10 +326,22 @@ export class EnsembleMemberLifecycle {
     return incomplete;
   }
 
-  async restore(identifier: string): Promise<{success: boolean}> {
+  private async assertEnsembleRecovery(ensemble: Ensemble, lookup: ElementManagerLookup,
+    refreshedEnsembles?: BaseElementManager<Ensemble>): Promise<void> {
+    // Activation refreshes the ensemble index at the root. Restore has no such guarantee.
+    const reader = new PolicyDefinitionReader(type => {
+      const normalized = normalizeElementType(type);
+      return normalized ? lookup.managerFor(normalized) : undefined;
+    }, {freshAfterInFlight: true}, {refreshedEnsembles});
+    const name = ensemble.metadata.name;
+    const snapshot = requireCompletePolicyReport(await reader.readEnsemble(ensemble, name));
+    assertSnapshotRecovery({type: 'ensemble', name}, snapshot);
+  }
+
+  async restore(identifier: string, lookup: ElementManagerLookup): Promise<{success: boolean}> {
     const ensemble = await this.host.manager.findByName(identifier);
     if (!ensemble) return {success: false};
-    assertActivationRecovery('ensemble', ensemble.metadata);
+    await this.assertEnsembleRecovery(ensemble, lookup);
     this.host.publish(ensemble.metadata.name);
     await ensemble.activate();
     return {success: true};

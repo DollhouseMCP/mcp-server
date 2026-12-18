@@ -1083,6 +1083,12 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return this._resolver.findByName(identifier, options);
   }
 
+  /** Read a policy from the refreshed index without publishing or replacing a live member instance. */
+  async findPolicySnapshot(identifier: string): Promise<T | undefined> {
+    const resolved = await this._resolver.resolveDefinition(identifier, ref => this._loader.loadElementSnapshot(ref), { refreshed: true });
+    return resolved?.definition;
+  }
+
   /** The shared name resolution with its storage reference, for a type that needs its own load (fresh or cached). */
   protected resolveDefinition(identifier: string, load?: (reference: string) => Promise<T>): Promise<ResolvedDefinition<T> | undefined> {
     return this._resolver.resolveDefinition(identifier, load);

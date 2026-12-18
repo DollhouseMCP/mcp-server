@@ -28,7 +28,7 @@ import {
   createActivePolicyCollector, normalizeLookupValue,
   toPolicyElementType, policyElementKey, mapPolicyLookups,
   type ActivePolicyCollector, type ActivePolicyCollectorFactory,
-  type PolicyElement, type PolicyMemberElement, type IndexedPolicyManagers,
+  type PolicyElement, type PolicyMemberElement,
 } from '../services/policy/ActivePolicyCollector.js';
 import { InstructionRecovery, type InstructionOptions } from './strategies/InstructionRecovery.js';
 import { ActivationLookupError } from './strategies/ActivationLookupError.js';
@@ -740,7 +740,7 @@ export class ElementCRUDHandler {
     if (this.activationStore?.isEnabled()) {
       const persistedFailures: PolicyReadFailure[] = [];
       const persistedStates = await this.activationStore.listPersistedActivationStates(sessionId);
-      const indexedManagers: IndexedPolicyManagers = new Map();
+      const reader = this.policyCollector.createDefinitionReader(indexOptions);
       const persistedLookups = new Map<string, Promise<PolicyElement | null>>();
 
       const findPersistedElement = (
@@ -755,7 +755,7 @@ export class ElementCRUDHandler {
         const existing = persistedLookups.get(lookupKey);
         if (existing) return existing;
 
-        const lookup = this.policyCollector.getIndexedPolicyManager(normalizedType, indexedManagers, indexOptions)
+        const lookup = reader.indexedManager(normalizedType)
           .then(async (manager) => {
             if (!manager) throw new PolicyUnavailableError('Policy manager is unavailable');
 
