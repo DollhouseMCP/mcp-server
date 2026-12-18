@@ -37,9 +37,10 @@ function predicates(feed: AuditFeed, browse: AuditBrowse): SQL {
   const tests: SQL[] = [];
   const timestamp = (value: string) => feed === 'authentication' ? sql`${Date.parse(value)}` : sql`${value}::timestamptz`;
   if (browse.snapshot !== undefined) {
+    const column = feed === 'admin' ? sql`sequence_id` : sql`occurred_at`;
     const bound = feed === 'approvals'
       ? sql`occurred_at < to_timestamp(${browse.snapshot + 1} / 1000.0)`
-      : sql`${feed === 'admin' ? sql`sequence_id` : sql`occurred_at`} <= ${browse.snapshot}`;
+      : sql`${column} <= ${browse.snapshot}`;
     tests.push(bound);
   }
   if (browse.from) tests.push(sql`occurred_at >= ${timestamp(browse.from)}`);
@@ -53,7 +54,8 @@ function predicates(feed: AuditFeed, browse: AuditBrowse): SQL {
     // Literal substring, including percent, underscore and backslash.
     const matches = searchFields[feed].map(key =>
       sql`strpos(lower(${sql.identifier(key)}::text), lower(${browse.q})) > 0`);
-    tests.push(sql`(${sql.join(matches, sql` OR `)})`);
+    const anyMatch = sql.join(matches, sql` OR `);
+    tests.push(sql`(${anyMatch})`);
   }
   return tests.length ? sql.join(tests, sql` AND `) : sql`true`;
 }

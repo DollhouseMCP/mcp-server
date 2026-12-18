@@ -57,6 +57,7 @@ export function createAuditModule(options: AuditModuleOptions): ConsoleModuleDes
       {
         method: 'GET',
         path: '/api/v1/admin/audit/admin',
+        queryParamValueNormalization: { q: 'nfc', actor: 'nfc', operation: 'nfc' },
         audience: 'admin',
         requiredCapability: AUDIT_CAPABILITY,
         elevation: 'admin_30m',
@@ -100,6 +101,7 @@ export function createAuditModule(options: AuditModuleOptions): ConsoleModuleDes
       {
         method: 'GET',
         path: '/api/v1/admin/audit/approvals',
+        queryParamValueNormalization: { q: 'nfc', tool_name: 'nfc', operation: 'nfc', decision_source: 'nfc' },
         audience: 'admin',
         requiredCapability: AUDIT_CAPABILITY,
         elevation: 'admin_30m',
@@ -124,6 +126,7 @@ export function createAuditModule(options: AuditModuleOptions): ConsoleModuleDes
       {
         method: 'GET',
         path: '/api/v1/admin/audit/authentication',
+        queryParamValueNormalization: { q: 'nfc', actor: 'nfc', event: 'nfc', result: 'nfc' },
         audience: 'admin',
         requiredCapability: AUDIT_CAPABILITY,
         elevation: 'admin_30m',

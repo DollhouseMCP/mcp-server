@@ -1,3 +1,4 @@
+import { db } from '../harness/pg.js';
 import { setupWorld, type World } from '../harness/world.js';
 
 let world: World;
@@ -55,6 +56,18 @@ describe('Audit browsing uses the same elevated admin boundary as detail and exp
       expect(response.status).toBe(401);
       expect(response.body).not.toHaveProperty('items');
     }
+  });
+
+  it('preserves literal Greek letters in search and exact filters through the secured router', async () => {
+    const sql = db();
+    const actor = `audit_α_${world.userA.id}`;
+    const event = 'auth.α';
+    await sql`INSERT INTO auth_identity_events (sub, type, timestamp)
+      VALUES (${actor}, ${event}, ${Date.now()}), (${actor.replace('α', 'a')}, 'auth.a', ${Date.now()})`;
+    const params = new URLSearchParams({ q: event, actor, event });
+    const response = await admin().get(`/api/v1/admin/audit/authentication?${params}`);
+    expect(response.status).toBe(200);
+    expect(response.body.items).toMatchObject([{ actor_sub: actor, event }]);
   });
 
   it('keeps the elevated user and search criteria bound to a paged audit read', async () => {

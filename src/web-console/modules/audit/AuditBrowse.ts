@@ -65,7 +65,7 @@ function invalid(message: string): never {
 
 function position(cursor: string, fingerprint: string) {
   const match = /^v1\.(\w+)\.(\d{1,16})\.([1-9]\d{0,6})$/.exec(cursor);
-  if (!match || match[1] !== fingerprint || !Number.isSafeInteger(Number(match[2]))) {
+  if (match?.[1] !== fingerprint || !Number.isSafeInteger(Number(match[2]))) {
     invalid('Invalid audit cursor for this query.');
   }
   return { snapshot: Number(match[2]), page: Number(match[3]) };
