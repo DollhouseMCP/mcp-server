@@ -21,6 +21,7 @@ import { PersonaManager } from '../../../src/persona/PersonaManager.js';
 import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
 import type { IActivationStateStore } from '../../../src/state/IActivationStateStore.js';
 import type { EnsembleManager } from '../../../src/elements/ensembles/EnsembleManager.js';
+import type { ElementManagerLookup } from '../../../src/elements/ElementManagerLookup.js';
 import type { SkillManager } from '../../../src/elements/skills/SkillManager.js';
 import type { PolicyExportService } from '../../../src/services/PolicyExportService.js';
 import { createPortfolioTestEnvironment, preConfirmAllOperations, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
@@ -46,6 +47,94 @@ describe('Ensemble Activation Registration (Issue #1769)', () => {
     await server.dispose();
     await env.cleanup();
     delete process.env.DOLLHOUSE_SESSION_ID;
+  });
+
+  describe('allowlist recovery (#3527)', () => {
+    const target = { element_name: 'restricted-team', element_type: 'ensemble' };
+    const member = { element_name: 'restricted-member', element_type: 'skill' };
+    const deactivation = { operation: 'deactivate_element', params: target };
+
+    async function createTeam({ denyPatterns = [], memberDenials = [], memberOnly = false, allowedTypes, activationStrategy = 'all' }: {
+      denyPatterns?: string[]; memberDenials?: string[]; memberOnly?: boolean; allowedTypes?: string[]; activationStrategy?: string;
+    } = {}) {
+      const externalRestrictions = { description: 'Allow only reads', allowPatterns: ['Read:*'], denyPatterns };
+      expect(await mcpAqlHandler.handleCreate({ operation: 'create_element', params: {
+        ...member, description: 'Policy fixture member', instructions: 'Review the checklist.',
+        metadata: { gatekeeper: {
+          ...(memberOnly ? { externalRestrictions } : { deny: memberDenials }),
+          ...(allowedTypes && { scopeRestrictions: { allowedTypes } }),
+        } },
+      } })).toMatchObject({ success: true });
+      expect(await mcpAqlHandler.handleCreate({ operation: 'create_element', params: {
+        ...target, description: 'Policy fixture team', metadata: {
+          activationStrategy, elements: [{ ...member, role: 'primary' }],
+          ...(!memberOnly && { gatekeeper: { allow: ['deactivate_element'], externalRestrictions } }),
+        },
+      } })).toMatchObject({ success: true });
+    }
+
+    async function preview(tool_name: string, tool_input: Record<string, unknown>) {
+      const result = await mcpAqlHandler.handleRead({ operation: 'get_effective_cli_policies', params: { tool_name, tool_input } });
+      if ('results' in result || !result.success) throw new Error(JSON.stringify(result));
+      return (result.data as { evaluation: { finalBehavior: string } }).evaluation.finalBehavior;
+    }
+
+    it('previews the real policy before and after activation and recovers through dispatch', async () => {
+      await createTeam();
+      const tool = 'mcp__dollhousemcp__mcp_aql_read';
+      expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
+      const activation = await mcpAqlHandler.handleRead({ operation: 'activate_element', params: target });
+      expect(JSON.stringify(activation)).toContain('limits or blocks Glob');
+      expect(JSON.stringify(activation)).toContain('reply helper');
+      expect(await preview('Read', { file_path: '/workspace/file' })).toBe('allow');
+      expect(await preview('Bash', { command: 'pwd' })).toBe('deny');
+      expect(await preview(tool, { operation: 'get_element_details', params: target })).toBe('deny');
+      expect(await preview(tool, deactivation)).toBe('allow');
+      expect(await mcpAqlHandler.handleRead(deactivation)).toMatchObject({ success: true });
+      expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
+    });
+
+    it('recovers the owning ensemble when its definition keeps a deactivated member policy in force', async () => {
+      await createTeam({ memberOnly: true, allowedTypes: ['skill', 'ensemble'] });
+      const tool = 'mcp__dollhousemcp__mcp_aql_read';
+      await mcpAqlHandler.handleRead({ operation: 'activate_element', params: target });
+      expect(await preview(tool, deactivation)).toBe('allow');
+      await mcpAqlHandler.handleRead({ operation: 'deactivate_element', params: member });
+      expect(await preview('Bash', { command: 'pwd' })).toBe('deny');
+      expect(await preview(tool, deactivation)).toBe('allow');
+      expect(await mcpAqlHandler.handleRead(deactivation)).toMatchObject({ success: true });
+      expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
+    });
+
+    it.each([
+      { reason: 'an explicit external denial', options: { denyPatterns: ['mcp__*'] } },
+      { reason: 'a skill-only allowlist scope', options: { memberOnly: true, allowedTypes: ['skill'] } },
+      { reason: 'a lazy member restriction on the owner allowlist', options: { activationStrategy: 'lazy', allowedTypes: ['skill'] } },
+    ])('rejects activation and restore when $reason blocks ensemble removal', async ({ options }) => {
+      await createTeam(options);
+      const manager = container.resolve<EnsembleManager>('EnsembleManager');
+      const skills = container.resolve<SkillManager>('SkillManager');
+      const prepare = jest.spyOn(skills, 'activateForEnsemble');
+      const result = await mcpAqlHandler.handleRead({ operation: 'activate_element', params: target });
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining('deactivate_element') });
+      const lookup = container.resolve<ElementManagerLookup>('ElementManagerLookup');
+      await expect(manager.restoreEnsemble(target.element_name, lookup)).rejects.toThrow('deactivate_element');
+      expect(prepare).not.toHaveBeenCalled();
+      expect(manager.isActivationKeyActive(target.element_name)).toBe(false);
+      expect(skills.isActivationKeyActive(member.element_name)).toBe(false);
+      expect(container.resolve<IActivationStateStore>('ActivationStore').getActivations('ensembles')).toHaveLength(0);
+      expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
+    });
+
+    it('keeps a refused member policy out of the active session, even through partial activation', async () => {
+      await createTeam({ memberDenials: ['deactivate_element'] });
+      for (const params of [member, target]) {
+        const result = await mcpAqlHandler.handleRead({ operation: 'activate_element', params });
+        expect(result).toMatchObject({ success: false, error: expect.stringContaining('deactivate_element') });
+      }
+      expect(container.resolve<EnsembleManager>('EnsembleManager').isActivationKeyActive(target.element_name)).toBe(false);
+      expect(container.resolve<SkillManager>('SkillManager').isActivationKeyActive(member.element_name)).toBe(false);
+    });
   });
 
   it('should make ensemble-activated skills visible via get_active_elements', async () => {

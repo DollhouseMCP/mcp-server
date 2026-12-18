@@ -38,6 +38,10 @@ const regexCache = new Map<string, RegExp>();
  * @returns RegExp that matches the pattern (never-matching if pattern exceeds length limit)
  */
 export function globToRegex(pattern: string): RegExp {
+  return compileGlob(pattern, false);
+}
+
+function compileGlob(pattern: string, multiline: boolean): RegExp {
   if (pattern.length > MAX_GLOB_PATTERN_LENGTH) {
     logger.warn('Glob pattern exceeds maximum length, returning never-matching regex', {
       patternLength: pattern.length,
@@ -46,16 +50,18 @@ export function globToRegex(pattern: string): RegExp {
     return /(?!)/;
   }
 
-  const cached = regexCache.get(pattern);
+  const key = (multiline ? 's:' : 'i:') + pattern;
+  const cached = regexCache.get(key);
   if (cached) return cached;
 
   const patternLower = pattern.toLowerCase();
 
-  // Convert glob pattern to regex
+  // Extend only wildcard tokens. Literal characters, including spaces, stay exact.
+  const wildcard = multiline ? String.raw`[\s\S]` : '.';
   const regexPattern = patternLower
     .replace(/[.+^${}()|[\]\\]/g, '\\$&') // Escape special regex chars
-    .replace(/\*/g, '.*') // * becomes .*
-    .replace(/\?/g, '.'); // ? becomes .
+    .replaceAll('*', wildcard + '*')
+    .replaceAll('?', wildcard);
 
   const compiled = new RegExp(`^${regexPattern}$`, 'i');
 
@@ -64,9 +70,47 @@ export function globToRegex(pattern: string): RegExp {
     const oldestKey = regexCache.keys().next().value;
     if (oldestKey) regexCache.delete(oldestKey);
   }
-  regexCache.set(pattern, compiled);
+  regexCache.set(key, compiled);
 
   return compiled;
+}
+
+/**
+ * Only extend Bash globs to literal arguments of one simple command. This is
+ * deliberately a subset of shell syntax. In particular, comments, expansions,
+ * continuations and command/process substitutions can change quote boundaries.
+ * Inspect the original command before trimming, sanitizing or bounding targets.
+ */
+export function hasUnsafeMultilineShellInput(command: string): boolean {
+  if (!/[\r\n\u2028\u2029]/u.test(command)) return false;
+  if (command.length > MAX_PATTERN_MATCH_TEXT_LENGTH || /[\u2028\u2029]/u.test(command)) return true;
+
+  let index = 0;
+  while (index < command.length) {
+    const ch = command[index];
+    if (ch === "'") index = command.indexOf("'", index + 1);
+    else if (ch === '"') index = endOfDoubleQuotedLiteral(command, index + 1);
+    else if ("\r\n;|&()<>#$`\\{}".includes(ch)) return true;
+    if (index < 0) return true;
+    index++;
+  }
+  return false;
+}
+
+function endOfDoubleQuotedLiteral(command: string, start: number): number {
+  let index = start;
+  while (index < command.length) {
+    const ch = command[index];
+    if (ch === '"') return index;
+    if (ch === '$' || ch === '`') return -1;
+    if (ch === '\\') {
+      index++;
+      const escaped = command[index];
+      if (escaped === '\r' || escaped === '\n') return -1;
+    }
+    index++;
+  }
+  return -1;
 }
 
 /**
@@ -74,9 +118,10 @@ export function globToRegex(pattern: string): RegExp {
  *
  * @param text - The text to match against
  * @param pattern - Glob pattern with * and ? wildcards
+ * @param mode - Enable quoted multiline matching only for Bash commands
  * @returns true if text matches the pattern
  */
-export function matchesPattern(text: string, pattern: string): boolean {
+export function matchesPattern(text: string, pattern: string, mode?: 'bash'): boolean {
   if (text.length > MAX_PATTERN_MATCH_TEXT_LENGTH) {
     logger.warn('Text exceeds maximum length for pattern matching, returning false', {
       textLength: text.length,
@@ -85,7 +130,9 @@ export function matchesPattern(text: string, pattern: string): boolean {
     return false;
   }
 
-  const regex = globToRegex(pattern);
+  const multiline = mode === 'bash' && /[\r\n]/u.test(text);
+  if (multiline && hasUnsafeMultilineShellInput(text)) return false;
+  const regex = compileGlob(pattern, multiline);
   return regex.test(text);
 }
 

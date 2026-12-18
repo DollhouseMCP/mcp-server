@@ -1257,14 +1257,21 @@ describe.each(['file', 'database'])('%s ensemble activation receipts', backend =
         return {...limits.call(this), MAX_ACTIVATION_TIME: 150};
       });
       let background!: Promise<unknown>;
+      const started = barrier();
       const perform = Ensemble.prototype['performActivation'];
       jest.spyOn(Ensemble.prototype as any, 'performActivation').mockImplementation(function(this: Ensemble, ...args: any[]) {
         const running = (perform as any).apply(this, args);
-        if (this.metadata.name === 'outer') background = running;
+        if (this.metadata.name === 'outer') {
+          background = running;
+          started.release();
+        }
         return running;
       });
       const activating = ensembles.activateEnsemble('outer', lookup);
       try {
+        // The 150 ms deadline starts after policy preflight. Measure the fixture's
+        // release delay from the same point so a slow index read cannot race it.
+        await started.promise;
         await new Promise(resolve => setTimeout(resolve, 200));
         release();
         const result = await activating;

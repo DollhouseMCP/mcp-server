@@ -961,7 +961,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
 
   activateEnsemble(identifier: string, lookup: ElementManagerLookup) { return this.lifecycle.activate(identifier, lookup); }
   deactivateEnsemble(identifier: string, lookup: ElementManagerLookup) { return this.lifecycle.deactivate(identifier, lookup); }
-  restoreEnsemble(identifier: string) { return this.lifecycle.restore(identifier); }
+  restoreEnsemble(identifier: string, lookup: ElementManagerLookup) { return this.lifecycle.restore(identifier, lookup); }
   rebuildRestoredReceipts(lookup: ElementManagerLookup) { return this.lifecycle.rebuild(lookup); }
 
   override prepareDeletedActivation(locator: string, name: string): (() => boolean) | undefined {
