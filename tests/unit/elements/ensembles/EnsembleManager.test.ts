@@ -1216,6 +1216,10 @@ elements: []
   });
 
   describe('Activation — stale cache regression (#1895)', () => {
+    const absentMembers = {managerFor: () => ({
+      refreshForFreshness: async () => {}, findPolicySnapshot: async () => undefined,
+      resolveForEnsemble: async () => undefined, list: async () => [],
+    })} as unknown as ElementManagerLookup;
     it('should return fresh element count after external file edit', async () => {
       const ensemblesDir = path.join(portfolioPath, 'ensembles');
       const fileName = 'dqm-stack.md';
@@ -1276,7 +1280,7 @@ elements:
       atomicReadFileMock(fileLockManager).mockResolvedValue(updatedContent);
 
       // activateEnsemble must call scanAndEvict() so the LRU entry is flushed
-      const result = await ensembleManager.activateEnsemble('DQM Stack', {managerFor: () => { throw new Error('No fixture members'); }});
+      const result = await ensembleManager.activateEnsemble('DQM Stack', absentMembers);
 
       expect(result.success).toBe(true);
       // Without the fix, this returns 2 (stale cache). With the fix, it returns 3.
@@ -1297,10 +1301,10 @@ elements:
       await ensembleManager.list();
 
       // First activation: should get v1 (1 element)
-      const r1 = await ensembleManager.activateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
+      const r1 = await ensembleManager.activateEnsemble('Cycle Ensemble', absentMembers);
       expect(r1.ensemble?.metadata.elements).toHaveLength(1);
 
-      await ensembleManager.deactivateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
+      await ensembleManager.deactivateEnsemble('Cycle Ensemble', absentMembers);
 
       // External edit between cycles
       await fs.writeFile(filePath, v2, 'utf-8');
@@ -1309,7 +1313,7 @@ elements:
       atomicReadFileMock(fileLockManager).mockResolvedValue(v2);
 
       // Second activation: must NOT serve stale 1-element cache
-      const r2 = await ensembleManager.activateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
+      const r2 = await ensembleManager.activateEnsemble('Cycle Ensemble', absentMembers);
       expect(r2.ensemble?.metadata.elements).toHaveLength(2);
     });
   });
@@ -1457,6 +1461,8 @@ elements:
       jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(ensemble);
       jest.spyOn(ensembleManager, 'storageReferenceOf').mockReturnValue('outer.md');
       const skills = {
+        refreshForFreshness: async () => {},
+        findPolicySnapshot: (name: string) => skills.findByName(name),
         findByName: jest.fn(async (_name: string) => ({metadata: {name: 'member-x'}})),
         storageReferenceOf: jest.fn((_item: {metadata: {name: string}}) => 'member-x.md'),
         activateSkill: jest.fn(async () => ({success: !failed, message: failed ? 'Member refused' : 'Activated'})),
@@ -1493,7 +1499,7 @@ elements:
       await ensembleManager.deactivateEnsemble('outer', lookup);
       const pending = jest.spyOn(ensembleManager, 'recordPendingActivation');
       const run = jest.spyOn(ensemble, 'runActivation');
-      expect(await ensembleManager.restoreEnsemble('outer')).toEqual({success: true});
+      expect(await ensembleManager.restoreEnsemble('outer', lookup)).toEqual({success: true});
       expect(ensemble.getStatus()).toBe('active');
       expect(ensembleManager['getActivationSet']().has('outer')).toBe(true);
       expect(pending).not.toHaveBeenCalled();

@@ -59,8 +59,9 @@ describe('Antigravity executable permission adapter', () => {
           let text = reply;
           if (realPolicy) text = JSON.stringify(await evaluatePermission(parsed, {
             permissionPromptLimiter: RateLimiterFactory.createPermissionPromptLimiter(), classifyTool, evaluateCliToolPolicy,
-            getActiveElements: async () => [{ type: 'skill', name: 'fixture', metadata: { gatekeeper: {
-              externalRestrictions: { description: 'fixture', confirmPatterns: ['Bash:make deploy*'] },
+            getActiveElements: async () => [{ type: 'ensemble', name: 'fixture', metadata: { name: 'fixture', gatekeeper: {
+              externalRestrictions: { description: 'fixture', confirmPatterns: ['Bash:make deploy*'],
+                allowPatterns: ['Read:*', 'Bash:/tools/reply.sh *'] },
             } } }],
           }));
           res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -141,9 +142,27 @@ describe('Antigravity executable permission adapter', () => {
     ['read_file', { Path: '/workspace/a' }, 'allow'],
     ['run_command', { CommandLine: 'rm -rf /tmp/fixture' }, 'deny'],
     ['run_command', { CommandLine: 'make deploy' }, 'ask'],
+    ['run_command', { CommandLine: '/tools/reply.sh --say "one\ntwo"' }, 'allow'],
+    ['run_command', { CommandLine: '/tools/reply.sh --say one\nother' }, 'deny'],
+    ['run_command', { CommandLine: 'pwd' }, 'deny'],
   ] as Array<[string, Record<string, unknown>, string]>)('uses the actual evaluator for %s -> %s', async (name, args, decision) => {
     realPolicy = true;
     expect(await run(envelope(name, args))).toMatchObject({ decision });
+  });
+
+  const removal = { operation: 'deactivate_element', element_type: 'ensemble', params: { element_name: 'fixture' } };
+  const mcp = { serverName: 'dollhousemcp', toolName: 'mcp_aql_read', arguments: removal };
+  it.each([
+    [mcp, 'allow'],
+    [{ ...mcp, serverName: 'other' }, 'deny'],
+    [{ ...mcp, arguments: { ...removal, operations: [{ operation: 'activate_element' }] } }, 'deny'],
+    [{ ...mcp, arguments: { operation: 'get_active_elements' } }, 'allow'],
+    [{ ...mcp, arguments: { operation: 'get_active_elements', params: { include_instructions: true } } }, 'deny'],
+    [{ ...mcp, serverName: 'other', toolName: 'mcp__dollhousemcp__mcp_aql_read' }, 'ask'],
+    [{ ...mcp, args: { operation: 'activate_element' } }, 'ask'],
+  ] as Array<[Record<string, unknown>, string]>)('verifies the normalized recovery envelope %j', async (args, decision) => {
+    realPolicy = true;
+    expect(await run(envelope('call_mcp_tool', args))).toMatchObject({ decision });
   });
 
   it.each(['not json', '{}', 'null', '[]', '{"decision":"invalid"}', '{"decision":"deny","reason":3}', '{"status":"outage"}', '{"decision":"deny"}\n{"decision":"allow"}'])('uses strict outage handling on malformed/outage response %s', async body => {

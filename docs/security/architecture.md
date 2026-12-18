@@ -459,12 +459,21 @@ The `assessRisk()` function returns an `irreversible: boolean` flag alongside th
 The `evaluateCliToolPolicy()` function evaluates CLI tool calls against active element `externalRestrictions`:
 - **denyPatterns** (highest priority): First pattern match = immediate deny
 - **allowPatterns**: Union semantics across elements -- tool must match at least one element's allowlist
-- Pattern matching uses `buildMatchTargets()`: tool name, `Bash:<command>`, `Edit:<file_path>`, or full MCP tool name
+- A bare tool name matches every use of that tool. Qualified targets include `Read:<file_path>`, `Edit:<file_path>`, `Write:<file_path>`, `Glob:<pattern>`, `Grep:<pattern>`, `WebFetch:<url>`, `WebSearch:<query>` and `Bash:<command>`. MCP tools use the full tool name.
+- For the five read tools, `Tool:*` works even when the host omits the input. Glob and Grep rules match the search pattern. Use host filesystem controls to restrict directories.
 - Input sanitization: Unicode NFC normalization, control character stripping, length truncation (1000 chars) to prevent DoS
+
+For Bash rules, `*` and `?` can span literal line breaks inside simple single- or double-quoted arguments. Gatekeeper rejects multiline commands with unquoted line breaks, shell operators, substitutions, ambiguous quoting or more than 1,000 characters. Use a scoped helper with file input for complex messages.
 
 ### 6.6 Gatekeeper-Essential Operations
 
 The `permission_prompt` handler exempts `confirm_operation`, `verify_challenge`, `permission_prompt`, `introspect`, `approve_cli_permission`, and read-only state operations from element deny patterns. It also exempts the default `get_active_elements` summary. Requests with `include_instructions: true` remain subject to CLI restrictions. Gatekeeper applies element type restrictions to expanded members and unfiltered instruction reads.
+
+If an external allowlist omits the Dollhouse READ tool, send separate requests to the configured Dollhouse server. Use `get_active_elements` without instructions to find the active name and type. The parameterless `get_effective_cli_policies` and `get_permission_authority` calls can help diagnose the restriction. To remove an allowlist contributor, request `deactivate_element` with its exact `element_type` and `params.element_name`. Explicit external denies, confirmations and server authorization still apply to removal. Activation checks recovery before publishing the policy. Batches, instruction reads, details, activation and other servers receive no recovery exception.
+
+An active ensemble can continue supplying a member's policy after you deactivate that member. In that case, deactivate the owning ensemble. Gatekeeper checks the member's name and type against the current session's policy contributors.
+
+Before activating or restoring an ensemble, Gatekeeper checks whether the combined policies permit removal of the ensemble. This check includes every member in the definition, even those skipped during activation. For example, a member skill with `allowedTypes: [skill]` prevents removal of its owner. Use `allowedTypes: [skill, ensemble]` if the skill should permit both removals.
 
 ---
 

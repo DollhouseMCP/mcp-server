@@ -1198,6 +1198,12 @@ export class MCPAQLHandler {
       name: el.name,
       metadata: {
         name: el.name,
+        // Definition members can supply a policy even after separate deactivation.
+        ...(el.type === 'ensemble' && Array.isArray(el.metadata.elements) && {
+          elements: el.metadata.elements.map(member => ({
+            element_type: member?.element_type, element_name: member?.element_name,
+          })),
+        }),
         description: el.metadata.description as string | undefined,
         gatekeeper: el.metadata.gatekeeper as ActiveElement['metadata']['gatekeeper'] ?? undefined,
         ...this.copyGatekeeperDiagnostics(el.metadata),

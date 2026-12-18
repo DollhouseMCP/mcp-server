@@ -1190,7 +1190,7 @@ export class DollhouseContainer {
       : memoryManager.activateMemory(a.name), activeMemoryNames);
 
     const ensembleManagers = withMemoryManager(this.resolve<ElementManagerLookup>('ElementManagerLookup'), () => memoryManager);
-    await restoreType('ensemble', (a) => ensembleManager.restoreEnsemble(a.name));
+    await restoreType('ensemble', (a) => ensembleManager.restoreEnsemble(a.name, ensembleManagers));
     await ensembleManager.rebuildRestoredReceipts(ensembleManagers);
     operation?.assertCurrent();
 
