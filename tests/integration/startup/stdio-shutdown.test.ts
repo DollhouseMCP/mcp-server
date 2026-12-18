@@ -9,6 +9,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isolatedServerEnv } from '../../helpers/isolated-server-env.cjs';
 import { DEFAULT_OPERATOR_CONFIG } from '../../../src/storage/operatorConfig/IOperatorConfigStore.js';
 
+const initializeFrame = JSON.stringify({
+  jsonrpc: '2.0', id: 1, method: 'initialize',
+  params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'shutdown-test', version: '1' } },
+}) + '\n';
+
 async function freePort(): Promise<number> {
   const server = createServer().listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -52,10 +57,7 @@ async function startServer(mode: 'stdio' | 'http' | 'web', extraEnv: NodeJS.Proc
   };
   const initialize = async () => {
     await waitFor(() => stderr.includes('DOLLHOUSEMCP_READY'));
-    child.stdin.write(JSON.stringify({
-      jsonrpc: '2.0', id: 1, method: 'initialize',
-      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'shutdown-test', version: '1' } },
-    }) + '\n');
+    child.stdin.write(initializeFrame);
     await waitFor(() => stdout.includes('\n'));
     expect(JSON.parse(stdout.split('\n')[0])).toMatchObject({ id: 1, result: { serverInfo: { name: 'dollhousemcp' } } });
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
@@ -67,21 +69,36 @@ async function startServer(mode: 'stdio' | 'http' | 'web', extraEnv: NodeJS.Proc
     finally { clearTimeout(force); }
     await rm(home, { recursive: true, force: true });
   };
-  return { child, port, home, waitFor, initialize, cleanup, output: () => stderr + stdout };
+  return { child, port, home, waitFor, initialize, cleanup, stdout: () => stdout, output: () => stderr + stdout };
 }
 
 async function expectCleanExit(
   server: Awaited<ReturnType<typeof startServer>>,
   disconnect: () => void = () => server.child.stdin.end(),
+  timeoutMs = 5_000,
 ) {
   // Only the test's finally block can send a signal, after this assertion.
-  const deadline = AbortSignal.timeout(5_000);
+  const deadline = AbortSignal.timeout(timeoutMs);
   const result = once(server.child, 'close', { signal: deadline });
   disconnect();
   await expect(result).resolves.toEqual([0, null]);
 }
 
 describe('stdio process lifetime (#3496)', () => {
+  it.each([1, 2, 3])('answers a piped initialize followed by immediate EOF (run %i)', async () => {
+    const server = await startServer('stdio', { DOLLHOUSE_WEB_CONSOLE: 'false' });
+    try {
+      // Include cold startup in the budget. Do not wait for READY or any output.
+      await expectCleanExit(server, () => server.child.stdin.end(initializeFrame), 30_000);
+      expect(server.stdout().endsWith('\n')).toBe(true);
+      expect(JSON.parse(server.stdout())).toMatchObject({
+        jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'dollhousemcp' } },
+      });
+    } finally {
+      await server.cleanup();
+    }
+  }, 40_000);
+
   it('exits on EOF with a live console listener and releases its discovery files', async () => {
     const server = await startServer('stdio');
     try {

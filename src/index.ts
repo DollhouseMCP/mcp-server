@@ -775,7 +775,8 @@ export class DollhouseMCPServer implements IToolHandler {
 
   async run(): Promise<void> {
     const transport = new StdioServerTransport();
-    const startup = this.startStdio(transport);
+    // Install the transport hooks before connect can consume buffered stdin.
+    const startup = Promise.resolve().then(() => this.startStdio(transport));
     const unregister = installStdioShutdown(transport, {
       waitForStartup: async () => (await startup).deferred,
       memory: this.container.resolve<MemoryUpgradeLifecycle>('MemoryUpgradeLifecycle'),

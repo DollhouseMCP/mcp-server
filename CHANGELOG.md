@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Stdio shutdown
+
+- Finish pending JSON-RPC replies and flush stdout when a client closes stdin immediately after sending a request. (#3496, #3516)
+
 ### Instruction recovery
 
 - Recover active instructions after context compaction with `get_active_elements` and `include_instructions: true`. Use `expand_members: true` on ensemble lookup or activation to read member instructions in one bounded response. (#3495)
