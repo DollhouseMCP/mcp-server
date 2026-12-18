@@ -17,6 +17,7 @@ import { ElementReadError } from '../../../src/elements/base/ElementReadError.js
 import { FileTokenStore } from '../../../src/security/tokenStores/FileTokenStore.js';
 import { ElementType } from '../../../src/portfolio/types.js';
 import { env } from '../../../src/config/env.js';
+import { logger } from '../../../src/utils/logger.js';
 import { admitHttpRuntime } from '../../../src/server/RuntimeAdmission.js';
 import { httpLayoutFixture } from '../../helpers/httpLayoutFixture.js';
 
@@ -483,6 +484,18 @@ it.each(['list-remote', 'download', 'upload', 'compare'] as const)('reads once f
   expect(validate).not.toHaveBeenCalled();
   if (operation === 'upload') expect(fetch.mock.calls.some(([, request]) => request?.method === 'PUT')).toBe(true);
   else expect(report).toHaveBeenCalledWith(false, personal);
+});
+
+it('limits logged GitHub token prefixes to four characters during an upload', async () => {
+  const { run, fetch } = syncFixture();
+  const logs = (['debug', 'info', 'warn', 'error'] as const).map(level =>
+    jest.spyOn(logger, level).mockImplementation(() => undefined));
+  expect(await run('upload')).toMatchObject({ success: true });
+  const put = fetch.mock.calls.find(([, request]) => request?.method === 'PUT');
+  expect(put?.[1]?.headers).toMatchObject({ Authorization: 'Bearer ' + personal });
+  const entries = logs.flatMap(log => log.mock.calls);
+  expect(entries.length).toBeGreaterThan(0);
+  expect(JSON.stringify(entries)).not.toContain(personal.slice(0, 5));
 });
 
 it('stops a sync upload on an identity refusal', async () => {

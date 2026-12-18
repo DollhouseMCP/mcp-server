@@ -700,15 +700,6 @@ export class PortfolioSyncManager {
     elementType: ElementType,
     token: string
   ): Promise<SyncResult> {
-    logger.debug('[BULK_SYNC_DEBUG] Upload element attempt', {
-      elementName,
-      elementType,
-      hasToken: !!token,
-      tokenPrefix: token.substring(0, 10) + '...',
-      adapterHasMetadata: !!adapter.metadata,
-      timestamp: new Date().toISOString()
-    });
-
     try {
       this.assertMutationType(elementType, 'upload');
       const url = await this.repoManager.saveElement(adapter, true, token);
