@@ -32,6 +32,7 @@ import {
 } from '../services/policy/ActivePolicyCollector.js';
 import { InstructionRecovery, type InstructionOptions } from './strategies/InstructionRecovery.js';
 import { ActivationLookupError } from './strategies/ActivationLookupError.js';
+import { ActivationRecoveryError } from './mcp-aql/policies/ActivationRecovery.js';
 import { atDeletionCommit, currentDeletedActivations, recordedActivation, type DeletionCleanup, captureDeletedActivations, findStoredActivation, type DeletionTarget } from './element-crud/deletionActivation.js';
 import { ElementType, PortfolioManager } from '../portfolio/PortfolioManager.js';
 import os from 'node:os';
@@ -547,6 +548,7 @@ export class ElementCRUDHandler {
 
       return { content: result.content };
     } catch (error) {
+      if (error instanceof ActivationRecoveryError) throw error;
       logger.error(`Failed to activate element:`, { type, name, error });
       return {
         content: [{

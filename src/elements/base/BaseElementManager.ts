@@ -23,6 +23,7 @@
  */
 
 import {toSingularLabel} from '../../utils/elementTypeNormalization.js';
+import { assertActivationRecovery } from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
 import { verifyImportReadability } from '../../security/reviewedImportRules.js';
 import { contentRejectionIssue } from '../../security/contentRejection.js';
 import { authoredDefinitionFields } from '../../services/validation/definitionRequestFields.js';
@@ -1458,6 +1459,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   /** All activation paths share the fence, preparation and synchronous publication order. */
   protected async activateResolved(element: T, fence: Partial<MemberActivationFence> = {},
     preflight?: () => boolean | void | Promise<boolean | void>, afterPublished?: (publication: ActivationPublication) => void): Promise<boolean> {
+    assertActivationRecovery(toSingularLabel(this.elementType), element.metadata);
     if (await preflight?.() === false) return false;
     fence.assertCurrent?.();
     await this.prepareElementActivation(element);

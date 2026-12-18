@@ -48,6 +48,69 @@ describe('Ensemble Activation Registration (Issue #1769)', () => {
     delete process.env.DOLLHOUSE_SESSION_ID;
   });
 
+  describe('allowlist recovery (#3527)', () => {
+    const target = { element_name: 'restricted-team', element_type: 'ensemble' };
+    const member = { element_name: 'restricted-member', element_type: 'skill' };
+    const deactivation = { operation: 'deactivate_element', params: target };
+
+    async function createTeam(denyPatterns: string[] = [], memberDenials: string[] = []) {
+      expect(await mcpAqlHandler.handleCreate({ operation: 'create_element', params: {
+        ...member, description: 'Policy fixture member', instructions: 'Review the checklist.',
+        metadata: { gatekeeper: { deny: memberDenials } },
+      } })).toMatchObject({ success: true });
+      expect(await mcpAqlHandler.handleCreate({ operation: 'create_element', params: {
+        ...target, description: 'Policy fixture team', metadata: {
+          elements: [{ ...member, role: 'primary' }],
+          gatekeeper: { allow: ['deactivate_element'], externalRestrictions: {
+            description: 'Allow only reads', allowPatterns: ['Read:*'], denyPatterns,
+          } },
+        },
+      } })).toMatchObject({ success: true });
+    }
+
+    async function preview(tool_name: string, tool_input: Record<string, unknown>) {
+      const result = await mcpAqlHandler.handleRead({ operation: 'get_effective_cli_policies', params: { tool_name, tool_input } });
+      if ('results' in result || !result.success) throw new Error(JSON.stringify(result));
+      return (result.data as { evaluation: { finalBehavior: string } }).evaluation.finalBehavior;
+    }
+
+    it('previews the real policy before and after activation and recovers through dispatch', async () => {
+      await createTeam();
+      const tool = 'mcp__dollhousemcp__mcp_aql_read';
+      expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
+      const activation = await mcpAqlHandler.handleRead({ operation: 'activate_element', params: target });
+      expect(JSON.stringify(activation)).toContain('limits or blocks Glob');
+      expect(JSON.stringify(activation)).toContain('reply helper');
+      expect(await preview('Read', { file_path: '/workspace/file' })).toBe('allow');
+      expect(await preview('Bash', { command: 'pwd' })).toBe('deny');
+      expect(await preview(tool, { operation: 'get_element_details', params: target })).toBe('deny');
+      expect(await preview(tool, deactivation)).toBe('allow');
+      expect(await mcpAqlHandler.handleRead(deactivation)).toMatchObject({ success: true });
+      expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
+    });
+
+    it('refuses an explicit recovery denial before members, receipts or persistence, including restore', async () => {
+      await createTeam(['mcp__*']);
+      const manager = container.resolve<EnsembleManager>('EnsembleManager');
+      const result = await mcpAqlHandler.handleRead({ operation: 'activate_element', params: target });
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining('deactivate_element') });
+      await expect(manager.restoreEnsemble(target.element_name)).rejects.toThrow('deactivate_element');
+      expect(manager.isActivationKeyActive(target.element_name)).toBe(false);
+      expect(container.resolve<SkillManager>('SkillManager').isActivationKeyActive(member.element_name)).toBe(false);
+      expect(container.resolve<IActivationStateStore>('ActivationStore').getActivations('ensembles')).toHaveLength(0);
+    });
+
+    it('keeps a refused member policy out of the active session, even through partial activation', async () => {
+      await createTeam([], ['deactivate_element']);
+      for (const params of [member, target]) {
+        const result = await mcpAqlHandler.handleRead({ operation: 'activate_element', params });
+        expect(result).toMatchObject({ success: false, error: expect.stringContaining('deactivate_element') });
+      }
+      expect(container.resolve<EnsembleManager>('EnsembleManager').isActivationKeyActive(target.element_name)).toBe(false);
+      expect(container.resolve<SkillManager>('SkillManager').isActivationKeyActive(member.element_name)).toBe(false);
+    });
+  });
+
   describe('instruction recovery (#3495)', () => {
     const names = ['persona', 'skill', 'template', 'agent', 'memory'];
     const directive = (type: string) => `Follow the ${type} checklist.`;

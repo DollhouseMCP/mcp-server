@@ -90,18 +90,18 @@ interface ElementPolicyResolutionState {
   conflictingElements: Array<{ name: string; wantedLevel: PermissionLevel }>;
 }
 
+export function blocksElementType(policy: ElementGatekeeperPolicy, type: string): boolean {
+  const { allowedTypes, blockedTypes } = policy.scopeRestrictions ?? {};
+  return Boolean((allowedTypes && !allowedTypes.includes(type)) || blockedTypes?.includes(type));
+}
+
 function applyScopeRestriction(
   state: ElementPolicyResolutionState,
   element: ActiveElement,
   policy: ElementGatekeeperPolicy,
   targetElementType?: string,
 ): boolean {
-  if (!targetElementType || !policy.scopeRestrictions) return false;
-
-  const { allowedTypes, blockedTypes } = policy.scopeRestrictions;
-  const outsideAllowList = Boolean(allowedTypes && !allowedTypes.includes(targetElementType));
-  const insideBlockList = blockedTypes?.includes(targetElementType) ?? false;
-  if (!outsideAllowList && !insideBlockList) return false;
+  if (!targetElementType || !blocksElementType(policy, targetElementType)) return false;
 
   state.scopeBlocked = true;
   state.sourceElement = element.name;
@@ -540,7 +540,7 @@ function validatePatternStrings(
 
 /**
  * Known CLI tool names used in externalRestrictions patterns.
- * Patterns should start with one of these followed by ':' to be effective.
+ * Bare tool names match the whole tool. A colon scopes a pattern to its input.
  */
 const KNOWN_TOOL_PREFIXES = new Set([
   'Bash', 'Edit', 'Write', 'Read', 'Glob', 'Grep',
@@ -607,10 +607,12 @@ function analyzeOnePattern(
   // Check for tool prefix and related issues
   const colonIndex = pattern.indexOf(':');
   if (colonIndex === -1) {
-    warnings.push(
-      `${fieldName} pattern '${pattern}' has no tool prefix (e.g., 'Bash:', 'Edit:'). ` +
-      `Patterns are matched against 'ToolName:input' strings and will not match without a prefix.`
-    );
+    if (!KNOWN_TOOL_PREFIXES.has(pattern) && !pattern.startsWith('mcp_')) {
+      warnings.push(
+        `${fieldName} pattern '${pattern}' has no tool prefix. Bare patterns match tool names only. ` +
+        `Use 'Bash:' or 'Edit:' to match commands or paths.`
+      );
+    }
   } else {
     checkToolPrefix(pattern, colonIndex, fieldName, warnings);
   }
