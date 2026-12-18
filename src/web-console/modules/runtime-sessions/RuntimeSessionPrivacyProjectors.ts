@@ -1,3 +1,4 @@
+import { defaultConnectionName } from '../../../config/connection-name.js';
 import type { ConsolePageInfo } from '../../platform/ConsolePlatformTypes.js';
 import type {
   RuntimeSessionAccountDto,
@@ -31,8 +32,13 @@ export function projectRuntimeSessionSelf(value: unknown): RuntimeSessionSelfDto
 // List envelopes: the snapshot family (`{sessions: [...]}`) — never a bare
 // array, so the shape can grow (e.g. a reserved `pagination` member) without
 // breaking consumers.
-export function projectRuntimeSessionSelfList(value: unknown): { sessions: RuntimeSessionSelfDto[] } {
-  return { sessions: arrayValue(objectValue(value).sessions).map(item => projectRuntimeSessionSelf(item)) };
+export function projectRuntimeSessionSelfList(value: unknown): { sessions: RuntimeSessionSelfDto[]; connect?: { first_run: boolean; default_connection_name: string } } {
+  const record = objectValue(value), sessions = arrayValue(record.sessions).map(item => projectRuntimeSessionSelf(item));
+  const connect = objectValue(record.connect);
+  return { sessions, ...(typeof connect.first_run === 'boolean' ? { connect: {
+    first_run: sessions.length === 0 && connect.first_run,
+    default_connection_name: defaultConnectionName(connect.default_connection_name),
+  } } : {}) };
 }
 
 export function projectRuntimeSessionAccount(value: unknown): RuntimeSessionAccountDto {

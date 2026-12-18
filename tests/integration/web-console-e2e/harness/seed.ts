@@ -103,6 +103,17 @@ export async function seedWorld(): Promise<SeededWorld> {
   return { userA, userB, admin };
 }
 
+export type StandardUsername = 'e2e_user_a' | 'e2e_user_b';
+
+/** Reuse global setup principals without resetting shared tables during browser tests. */
+export async function seededStandardUser(username: StandardUsername): Promise<SeededPrincipal> {
+  const sql = db();
+  const { sub } = principalFor(username);
+  const [user] = await sql<{ id: string }[]>`SELECT id FROM users WHERE username = ${username}`;
+  if (!user) throw new Error('Missing standard user from console global setup');
+  return { id: user.id, sub };
+}
+
 /**
  * Seed an active MCP runtime session (presence) for a principal plus a handful of
  * activity events, so the session-info, logs, metrics, and their SSE streams have
@@ -111,6 +122,7 @@ export async function seedWorld(): Promise<SeededWorld> {
 export async function seedRuntimeSession(
   principal: SeededPrincipal,
   sessionId = `e2e-sess-${principal.id.slice(0, 8)}`,
+  clientName = 'e2e-client',
 ): Promise<string> {
   const sql = db();
   const now = new Date();
@@ -122,7 +134,7 @@ export async function seedRuntimeSession(
       (session_id, user_id, account_correlation_id, replica_id, transport, client_name, client_version,
        started_at, last_active_at, request_count, error_count, lease_until, status, closed_at)
     VALUES
-      (${sessionId}, ${principal.id}, ${randomUUID()}, 'e2e-replica', 'streamable-http', 'e2e-client', '1.0.0',
+      (${sessionId}, ${principal.id}, ${randomUUID()}, 'e2e-replica', 'streamable-http', ${clientName}, '1.0.0',
        ${now}, ${now}, 5, 1, ${leaseUntil}, 'active', NULL)
   `;
 

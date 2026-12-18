@@ -1,9 +1,10 @@
 import { env } from '../../../config/env.js';
-import type { ConsoleAdminAuditResult } from '../../audit/IAdminAuditWriter.js';
+import type { ConsoleAdminAuditEvent, ConsoleAdminAuditResult } from '../../audit/IAdminAuditWriter.js';
 import { buildConsoleAdminAuditEvent } from '../../middleware/ConsoleAdminAudit.js';
 import { requireConsoleAuthentication } from '../../middleware/ConsoleAuthentication.js';
 import type { ConsoleHandlerResult, ConsoleRequest, ConsoleRouteDefinition } from '../../platform/ConsolePlatformTypes.js';
-import type { IConsoleAccountAdminStore } from '../../stores/IConsoleAccountAdminStore.js';
+import { isUuid } from '../../stores/ConsoleStoreValidation.js';
+import type { IConsoleAccountAdminStore, IdentityLinkInput, IdentityLinkOutcome } from '../../stores/IConsoleAccountAdminStore.js';
 import type { IAccountAdminMutationTransactionRunner } from './AccountAdminMutationTransaction.js';
 import {
   serializeAccountIdentityList,
@@ -42,46 +43,15 @@ export class AccountAdminIdentityService {
       return problem(400, 'invalid_request', 'Invalid request', 'sub is required.');
     }
 
-    const principal = await this.options.accountAdminStore.findPrincipal(userId);
-    if (!principal) {
-      await this.writeAttemptAudit(req, route, 'failed', 'not_found', userId, sub, 'link');
-      return problem(404, 'not_found', 'Not found', 'User principal was not found.');
-    }
-    const target = await this.options.accountAdminStore.findIdentityBySub(sub);
-    if (!target) {
-      await this.writeAttemptAudit(req, route, 'failed', 'not_found', userId, sub, 'link');
-      return problem(404, 'not_found', 'Not found', 'No login with that subject exists.');
-    }
-    if (target.linkedUserId === userId) {
-      await this.writeAttemptAudit(req, route, 'conflict', 'already_linked', userId, sub, 'link');
-      return problem(409, 'already_linked', 'Conflict', 'That login is already linked to this account.');
-    }
-    if (target.linkedUserId !== null) {
-      await this.writeAttemptAudit(req, route, 'conflict', 'linked_elsewhere', userId, sub, 'link');
-      return problem(409, 'linked_elsewhere', 'Conflict', 'That login is linked to another account; unlink it there first.');
-    }
+    if (!isUuid(userId)) return problem(400, 'invalid_request', 'Invalid request', 'A valid user ID is required.');
 
-    const occurredAt = this.now();
-    const linked = await this.options.transactionRunner.run(async tx => {
-      const result = await tx.linkIdentity({ userId, sub, linkedAt: occurredAt });
-      const ok = result !== null;
-      await tx.writeAdminAuditEvent(buildIdentityAuditEvent({
-        route,
-        req,
-        result: ok ? 'approved' : 'conflict',
-        errorCode: ok ? null : 'linked_elsewhere',
-        occurredAt,
-        userId,
-        sub,
-        argsRedacted: { operation: 'link', provider: target.provider, sub },
-        resultDetailRedacted: { linked: ok },
-      }));
-      return ok;
+    const input = { userId: userId.toLowerCase(), sub, linkedAt: this.now() };
+    const outcome = await this.options.transactionRunner.run(async tx => {
+      const decision = await tx.linkIdentity(input);
+      await tx.writeAdminAuditEvent(buildLinkAuditEvent(req, route, input, decision));
+      return decision;
     });
-    if (!linked) {
-      return problem(409, 'linked_elsewhere', 'Conflict', 'That login was linked to another account concurrently.');
-    }
-    return { status: 200, body: serializeAccountIdentityMutation(userId, sub, true) };
+    return linkResponse(outcome);
   }
 
   async unlinkIdentity(
@@ -125,31 +95,64 @@ export class AccountAdminIdentityService {
     return { status: 200, body: serializeAccountIdentityMutation(userId, sub, false) };
   }
 
-  private async writeAttemptAudit(
-    req: ConsoleRequest,
-    route: ConsoleRouteDefinition,
-    result: ConsoleAdminAuditResult,
-    errorCode: string | null,
-    userId: string,
-    sub: string,
-    operation: 'link' | 'unlink',
-  ): Promise<void> {
-    await this.options.transactionRunner.run(tx => tx.writeAdminAuditEvent(buildIdentityAuditEvent({
-      route,
-      req,
-      result,
-      errorCode,
-      occurredAt: this.now(),
-      userId,
-      sub,
-      argsRedacted: { operation, sub },
-      resultDetailRedacted: null,
-    })));
-  }
-
   private now(): Date {
     return this.options.now?.() ?? new Date();
   }
+}
+
+interface LinkPresentation {
+  status: number;
+  code: string | null;
+  result: ConsoleAdminAuditResult;
+}
+
+const LINK_PRESENTATION = {
+  linked: { status: 200, code: null, result: 'approved' },
+  principal_missing: { status: 404, code: 'not_found', result: 'failed' },
+  identity_missing: { status: 404, code: 'not_found', result: 'failed' },
+  already_linked: { status: 409, code: 'already_linked', result: 'conflict' },
+  linked_elsewhere: { status: 409, code: 'linked_elsewhere', result: 'conflict' },
+  policy_denied: { status: 422, code: 'identity_link_not_allowed', result: 'rejected' },
+  link_conflict: { status: 409, code: 'link_conflict', result: 'conflict' },
+} satisfies Record<IdentityLinkOutcome['kind'], LinkPresentation>;
+
+function linkResponse(outcome: IdentityLinkOutcome): ConsoleHandlerResult {
+  if (outcome.kind === 'linked') {
+    return {
+      status: LINK_PRESENTATION.linked.status,
+      body: serializeAccountIdentityMutation(outcome.linkedUserId, outcome.sub, true),
+    };
+  }
+  const { status, code } = LINK_PRESENTATION[outcome.kind];
+  switch (outcome.kind) {
+    case 'principal_missing':
+    case 'identity_missing':
+      return problem(status, code, 'Not found', 'The account or login was not found.');
+    case 'already_linked':
+      return problem(status, code, 'Conflict', 'That login is already linked to this account.');
+    case 'linked_elsewhere':
+      return problem(status, code, 'Conflict', 'That login is linked to another account. Unlink it there first.');
+    case 'policy_denied':
+      return problem(status, code, 'Validation failed', 'This login cannot be linked.');
+    case 'link_conflict':
+      return problem(status, code, 'Conflict', 'The login changed. Refresh and retry.');
+  }
+}
+
+function buildLinkAuditEvent(
+  req: ConsoleRequest, route: ConsoleRouteDefinition, input: IdentityLinkInput, outcome: IdentityLinkOutcome,
+): ConsoleAdminAuditEvent {
+  const linked = outcome.kind === 'linked';
+  return buildConsoleAdminAuditEvent(
+    route, 'accounts.identities.link', req, LINK_PRESENTATION[outcome.kind].result,
+    linked ? null : outcome.kind, input.linkedAt, {
+      resourceKind: 'account_identity',
+      resourceId: null,
+      targetUserId: outcome.kind === 'principal_missing' ? null : input.userId,
+      argsRedacted: { operation: 'link' },
+      resultDetailRedacted: { linked },
+    },
+  );
 }
 
 function unlinkOutcome(identity: { sub: string; provider?: string } | null) {
@@ -180,6 +183,9 @@ function usableLogin(identity: LoginMethod): boolean {
   switch (identity.provider) {
     case 'local':
       return identity.hasPassword === true && enabled.includes('local-password');
+    case 'google':
+    case 'microsoft':
+    case 'apple':
     case 'github':
     case 'magic-link':
       return enabled.includes(identity.provider);

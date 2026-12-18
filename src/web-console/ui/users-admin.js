@@ -25,6 +25,7 @@
  */
 
 import { get, post, del } from './api.js';
+import { bindDialogKeys, shortcutAllowed } from './keyboard-nav.js';
 import { confirmDialog, escapeHtml, relAgo } from './ui-utils.js';
 import { createAllowlistView, createIdentityTriageView, createBootstrapView } from './accounts-admin.js';
 import {
@@ -294,8 +295,14 @@ function renderList() {
       ${state.users.map(userRow).join('')}
     </div>`;
 
-  root.querySelectorAll('[data-user-row]').forEach(el =>
-    el.addEventListener('click', () => openDrawer(el.dataset.userRow)));
+  root.querySelectorAll('[data-user-row]').forEach(el => {
+    el.addEventListener('click', () => openDrawer(el.dataset.userRow));
+    el.addEventListener('keydown', event => {
+      if (!shortcutAllowed(event) || !['Enter', ' '].includes(event.key)) return;
+      event.preventDefault();
+      if (!event.repeat) el.click();
+    });
+  });
 }
 
 function userRow(u) {
@@ -332,9 +339,11 @@ function openDrawer(userId) {
 }
 
 function closeDrawer() {
+  const trigger = [...host.querySelectorAll('[data-user-row]')].find(row => row.dataset.userRow === state.selectedId);
   state.selectedId = null;
   const root = host.querySelector(DRAWER_ROOT_SELECTOR);
-  if (root) root.innerHTML = '';
+  root?.replaceChildren();
+  trigger?.focus();
 }
 
 function renderDrawer() {
@@ -365,7 +374,10 @@ function renderDrawer() {
       </div>
     </aside>`;
 
-  root.querySelector('#ua-drawer-close').addEventListener('click', closeDrawer);
+  bindDialogKeys(root.querySelector('.ua-drawer'), closeDrawer);
+  const closeButton = root.querySelector('#ua-drawer-close');
+  closeButton.addEventListener('click', closeDrawer);
+  closeButton.focus();
   root.querySelector('#ua-drawer-backdrop').addEventListener('click', closeDrawer);
   root.querySelector('#ua-manage-invitation')?.addEventListener('click', () => openInvitationLifecycle(u.user_id, state.hasRoute));
   wireRoleToggles(u);

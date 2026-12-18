@@ -1,3 +1,5 @@
+import { validDatabaseKeys } from './databaseSecretKeys.js';
+import { defaultConnectionName } from './connection-name.js';
 /**
  * Centralized Environment Configuration
  *
@@ -14,6 +16,7 @@
 
 import { configureStandaloneWebPaths } from './standaloneWebPaths.js';
 import { z } from 'zod';
+import { isMicrosoftTenant } from '../auth/embedded-as/methods/microsoftOidc.js';
 import { MAX_TIMER_DELAY_MS } from '../utils/timers.js';
 
 /**
@@ -75,7 +78,10 @@ if (isWebSilent) process.stderr.write = originalStderrWrite;
 /**
  * Environment variable schema with validation
  */
-const envSchema = z.object({
+export const tlsMinVersionSchema = z.enum(['TLSv1.2', 'TLSv1.3']);
+const optionalKeySetting = z.string().optional().transform(v => v || undefined);
+
+export const envSchema = z.object({
   // ============================================================================
   // Environment
   // ============================================================================
@@ -157,6 +163,7 @@ const envSchema = z.object({
   /** Start the web console alongside HTTP transport for session monitoring. */
   DOLLHOUSE_HTTP_WEB_CONSOLE: envBool(true),
   /** Public HTTPS base URL used in OAuth discovery metadata for remote connectors. */
+  DOLLHOUSE_DEFAULT_CONNECTION_NAME: z.string().optional().transform(defaultConnectionName),
   DOLLHOUSE_PUBLIC_BASE_URL: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
   /** Stable per-process replica identifier for hosted web-console/runtime control. */
@@ -168,6 +175,8 @@ const envSchema = z.object({
   /** Path to TLS private key (PEM). Required alongside DOLLHOUSE_TLS_CERT_PATH for HTTPS. */
   DOLLHOUSE_TLS_KEY_PATH: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Protocol floor for native HTTPS. Only a complete certificate/key pair enables TLS. */
+  DOLLHOUSE_TLS_MIN_VERSION: tlsMinVersionSchema.default('TLSv1.2'),
   /** CI-only escape hatch: allow non-loopback bind without TLS. Never set in production. */
   DOLLHOUSE_UNSAFE_NO_TLS: envBool(false),
   /**
@@ -188,6 +197,22 @@ const envSchema = z.object({
     .transform(v => (v && v.length > 0) ? v : undefined),
   DOLLHOUSE_AUTH_GITHUB_CLIENT_SECRET: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
+  /** Sign in with Apple Services ID and exactly one PKCS#8 key source. */
+  DOLLHOUSE_AUTH_APPLE_CLIENT_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_APPLE_TEAM_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_APPLE_KEY_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE: z.string().trim().optional().transform(value => value || undefined),
+
+  /** Web application credentials for the embedded Google OIDC method. */
+  DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET: z.string().trim().optional().transform(value => value || undefined),
+  /** Web application credentials and public-cloud audience for Microsoft OIDC. */
+  DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET: z.string().trim().optional().transform(value => value || undefined),
+  DOLLHOUSE_AUTH_MICROSOFT_TENANT: z.string().refine(isMicrosoftTenant, {
+    message: 'Expected common, consumers, organizations or a lowercase tenant GUID.',
+  }).default('common'),
   /**
    * GitHub App OAuth credentials for the web-console portfolio integration.
    * These are intentionally separate from console login GitHub credentials:
@@ -291,8 +316,15 @@ const envSchema = z.object({
   DOLLHOUSE_WEB_CONSOLE_PRODUCTION_DATABASE_USER: z.string().trim().optional()
     .transform(v => (v && v.length > 0) ? v : undefined),
   /** Base64-encoded 32-byte key used to wrap DB-stored OAuth token DEKs. Required in database mode. */
-  DOLLHOUSE_MASTER_ENCRYPTION_KEY: z.string().trim().optional()
-    .transform(v => (v && v.length > 0) ? v : undefined),
+  DOLLHOUSE_MASTER_ENCRYPTION_KEY: optionalKeySetting,
+  DOLLHOUSE_MASTER_ENCRYPTION_KEY_VERSION: z.string().regex(/^[1-9]\d{0,9}$/).default('1')
+    .transform(Number).refine(v => v <= 2147483647),
+  DOLLHOUSE_MASTER_ENCRYPTION_KEYS_RETIRED: optionalKeySetting,
+  DOLLHOUSE_DB_SECRET_KEK: optionalKeySetting,
+  DOLLHOUSE_DB_SECRET_KEK_ID: optionalKeySetting,
+  DOLLHOUSE_DB_SECRET_KEKS_RETIRED: optionalKeySetting,
+  /** v1 is restricted to the dual-reader deployment window. */
+  DOLLHOUSE_DB_SECRET_WRITE_FORMAT: z.enum(['v1', 'v2']).default('v2'),
 
   // ============================================================================
   // Auth Storage Configuration (§8.1)
@@ -591,7 +623,7 @@ const envSchema = z.object({
   /**
    * Comma-separated list of auth methods exposed by the embedded AS.
    * Recognized values (per docs/PRODUCTION-AUTH-ARCHITECTURE.md §8.1):
-   * 'trivial-consent', 'github', 'local-password', 'magic-link'.
+   * 'trivial-consent', 'github', 'google', 'microsoft', 'apple', 'local-password', 'magic-link'.
    *
    * Multi-method is supported (Phase 2 shipped) — list any combination
    * and the AS exposes them all simultaneously via the LoginChooser
@@ -668,7 +700,7 @@ const envSchema = z.object({
    * allowlist contents — operators cannot lock themselves out.
    *
    * A startup warning fires when this is `false` AND the AS binds to a
-   * non-loopback host AND a social method (github / magic-link) is
+   * non-loopback host AND a social method (github / google / microsoft / apple / magic-link) is
    * configured — naming the open-sign-in risk.
    */
   DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED: envBool(false),
@@ -950,6 +982,23 @@ const envSchema = z.object({
    * grace-period error payloads. Defaults to the web console's billing tab.
    */
   DOLLHOUSE_BILLING_PORTAL_URL: z.string().trim().min(1).default('/ui?tab=billing'),
+}).refine(
+  value => {
+    const { DOLLHOUSE_AUTH_APPLE_CLIENT_ID: clientId, DOLLHOUSE_AUTH_APPLE_TEAM_ID: teamId,
+      DOLLHOUSE_AUTH_APPLE_KEY_ID: keyId, DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY: key,
+      DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE: file } = value;
+    if (!clientId && !teamId && !keyId && !key && !file && !value.DOLLHOUSE_AUTH_METHODS?.includes('apple')) return true;
+    return !!clientId && !!teamId && !!keyId && Boolean(key) !== Boolean(file);
+  },
+  { message: 'Set DOLLHOUSE_AUTH_APPLE_CLIENT_ID, TEAM_ID, KEY_ID and exactly one of PRIVATE_KEY or PRIVATE_KEY_FILE.' },
+).refine(
+  value => Boolean(value.DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID) === Boolean(value.DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET),
+  { message: 'Set DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID and DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET together.' },
+).refine(
+  value => Boolean(value.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID) === Boolean(value.DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET),
+  { message: 'Set DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID and DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET together.' },
+).refine(validDatabaseKeys, {
+  message: 'Invalid database encryption configuration. Check IDs, versions, canonical 32-byte keys and key separation.',
 });
 
 configureStandaloneWebPaths();

@@ -29,6 +29,8 @@
 import { and, eq, gte, inArray, or, sql, type SQL } from 'drizzle-orm';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import type { DrizzleTx } from '../../../database/db-utils.js';
+import { subjectDeniedWithTx } from '../../../database/allowlistTombstone.js';
+import { lockAuthPrincipalsWithTx } from '../../../database/authPrincipalLock.js';
 import { withSystemContext } from '../../../database/admin.js';
 import {
   authAccounts,
@@ -36,6 +38,7 @@ import {
   authKv,
 } from '../../../database/schema/auth.js';
 import { authAllowlist } from '../../../database/schema/authAllowlist.js';
+import { reportIdentityAuditFailure } from '../identityAudit.js';
 import { normalizeAuthAllowlistValue } from '../allowlistIdentity.js';
 import type {
   AllowlistAddInput,
@@ -122,10 +125,20 @@ export class PostgresAuthStorageLayer implements IAuthStorageLayer {
     return rows.length > 0 ? rowToStoredAccount(rows[0]) : null;
   }
 
-  async upsertAccount(account: StoredAccount): Promise<void> {
-    account = structuredClone(account);
-    await withSystemContext(this.db, async (tx) => {
-      await upsertAuthAccountWithTx(tx, account);
+  upsertAccount(account: StoredAccount): Promise<void> {
+    return this.persistAccount(account);
+  }
+
+  upsertAccountWithIdentityEvent(account: StoredAccount, event: IdentityAuditEvent): Promise<void> {
+    return this.persistAccount(account, event);
+  }
+
+  private async persistAccount(account: StoredAccount, event?: IdentityAuditEvent): Promise<void> {
+    const owned = structuredClone({ account, event });
+    await withSystemContext(this.db, async tx => {
+      if (!await upsertAuthAccountWithTx(tx, owned.account, owned.event)) {
+        throw new Error('Authentication method is not available for this account');
+      }
     });
   }
 
@@ -217,16 +230,8 @@ export class PostgresAuthStorageLayer implements IAuthStorageLayer {
   // ---- Audit (must-fix #21) ----
 
   async recordIdentityEvent(event: IdentityAuditEvent): Promise<void> {
-    await withSystemContext(this.db, async (tx) => {
-      await tx.insert(authIdentityEvents).values({
-        type: event.type,
-        sub: event.sub ?? null,
-        provider: event.provider ?? null,
-        externalSub: event.externalSub ?? null,
-        details: event.details ?? null,
-        timestamp: event.timestamp,
-      });
-    });
+    const owned = structuredClone(event);
+    await withSystemContext(this.db, tx => insertIdentityEventWithTx(tx, owned));
   }
 
   async listIdentityEvents(filter?: IdentityEventFilter): Promise<IdentityAuditEvent[]> {
@@ -567,9 +572,28 @@ export class PostgresAuthStorageLayer implements IAuthStorageLayer {
   }
 }
 
+export async function insertIdentityEventWithTx(tx: DrizzleTx, event: IdentityAuditEvent): Promise<void> {
+  await tx.insert(authIdentityEvents).values({
+    type: event.type,
+    sub: event.sub ?? null,
+    provider: event.provider ?? null,
+    externalSub: event.externalSub ?? null,
+    details: event.details ?? null,
+    timestamp: event.timestamp,
+  });
+}
+
 /** Transaction-aware account upsert shared with the authoritative sign-in gate. */
-export async function upsertAuthAccountWithTx(tx: DrizzleTx, account: StoredAccount): Promise<void> {
+export async function upsertAuthAccountWithTx(
+  tx: DrizzleTx, account: StoredAccount, successAuditEvent?: IdentityAuditEvent,
+): Promise<boolean> {
+  const event = structuredClone(successAuditEvent);
   account = structuredClone(account);
+  if (account.provider === 'apple' || account.provider === 'microsoft') {
+    // Reentrant for the console gate. Cover direct storage writes too.
+    await lockAuthPrincipalsWithTx(tx, [account.sub]);
+    if (await subjectDeniedWithTx(tx, account.provider, account.sub)) return false;
+  }
   await assertInvitationIdentityWriteAllowed(tx, account);
   const row = storedAccountToRow(account);
   const existingUser = sql`COALESCE("auth_accounts"."user_id",
@@ -581,7 +605,11 @@ export async function upsertAuthAccountWithTx(tx: DrizzleTx, account: StoredAcco
       userId: sql`COALESCE(${authAccounts.userId}, excluded.user_id)`,
       email: row.email,
       emailVerified: row.emailVerified,
-      displayName: row.displayName,
+      // Concurrent Apple logins may both read an absent account. Preserve
+      // the first non-empty name even if a later upsert saw no user field.
+      displayName: account.provider === 'apple'
+        ? sql`COALESCE(${authAccounts.displayName}, excluded.display_name)`
+        : row.displayName,
       rawProfile: row.rawProfile,
       passwordHash: row.passwordHash,
       lastAuthAt: row.lastAuthAt,
@@ -591,6 +619,15 @@ export async function upsertAuthAccountWithTx(tx: DrizzleTx, account: StoredAcco
       invitationIdentityAllowedSql(existingUser, account)),
   }).returning({ sub: authAccounts.sub });
   if (written.length !== 1) throw new Error('Authentication method is not available for this account');
+  if (event) {
+    try {
+      await insertIdentityEventWithTx(tx, event);
+    } catch (error) {
+      reportIdentityAuditFailure('committed', account.provider);
+      throw error;
+    }
+  }
+  return true;
 }
 
 function notExpired(): SQL {

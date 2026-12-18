@@ -1,3 +1,5 @@
+import { connectClientFromSearch } from '../../web-console/ui/connect-intent.js';
+import { connectClientCookie, readConnectClientCookie } from '../../web-console/auth/ConnectIntent.js';
 import { randomBytes } from 'node:crypto';
 import express, { type Router } from 'express';
 import { buildContentSecurityPolicy } from '../../auth/embedded-as/securityHeaders.js';
@@ -7,7 +9,7 @@ import { normalizeInvitationEmail } from '../InvitationEmail.js';
 import { MAX_INVITATION_TOKEN_LENGTH } from '../InvitationToken.js';
 import { startOnboardingClaimPage } from './OnboardingClaimClient.js';
 
-/** Static, unregistered shell only. No cookies, credential consumption, or ordinary authentication on GET. */
+/** The shell may update a presentation hint. It never starts a session or consumes a credential on GET. */
 export function createOnboardingClaimPageRouter(supportEmail: string): Router {
   const normalized = normalizeInvitationEmail(supportEmail);
   const original = supportEmail.normalize('NFC').trim();
@@ -21,8 +23,14 @@ export function createOnboardingClaimPageRouter(supportEmail: string): Router {
     res.set({ 'Content-Security-Policy': buildContentSecurityPolicy(nonce).replace("script-src 'none'", `script-src 'nonce-${nonce}'`),
       'Cache-Control': 'no-store, no-transform', Pragma: 'no-cache', 'Referrer-Policy': 'no-referrer',
       'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Content-Type': 'text/html; charset=utf-8' });
-    if (req.url.includes('?')) { res.status(400).end('Invitation request unavailable'); return; }
-    const config = JSON.stringify({ claimPath: INVITATION_CLAIM_PATH, maxTokenLength: MAX_INVITATION_TOKEN_LENGTH, roles: ROLE_DESCRIPTIONS })
+    const query = new URL(req.url, 'https://console.invalid').searchParams;
+    if ([...query.keys()].some(key => key !== 'client')) { res.status(400).end('Invitation request unavailable'); return; }
+    const client = connectClientFromSearch(query);
+    // Leave ordinary invitation GETs cookie-free, but clear a previous selection on a new unhinted link.
+    if (client || readConnectClientCookie(req.headers.cookie)) {
+      res.append('Set-Cookie', connectClientCookie(client));
+    }
+    const config = JSON.stringify({ claimPath: INVITATION_CLAIM_PATH, maxTokenLength: MAX_INVITATION_TOKEN_LENGTH, roles: ROLE_DESCRIPTIONS, selectedClient: client })
       .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
     // End directly: a parent AS securityHeaders() wrapper resets CSP inside res.send.
     // This exact route owns the final nonce policy; every other auth/API route stays script-none.

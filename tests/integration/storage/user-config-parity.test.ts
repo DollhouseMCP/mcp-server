@@ -233,6 +233,7 @@ describe('IUserConfigStore contract: InMemoryUserConfigStore', () => {
   runContractSuite(
     async () => ({ store: new InMemoryUserConfigStore(), userId: randomUUID() }),
     async () => { /* GC'd with the instance. */ },
+    '../x',
   );
 });
 

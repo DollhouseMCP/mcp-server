@@ -77,6 +77,26 @@ Hello {{username}}, welcome to {{location}}!`;
       expect(result.content).not.toContain('}}');
     });
 
+    it.each([
+      ['markdown', "Acme's (draft);\n\t| A<B>C&D | $10 |"],
+      ['text', "Acme's (draft);\n\t| A<B>C&D | $10 |"],
+      ['html', 'Acme&#39;s (draft);\n\t| A&lt;B&gt;C&amp;D | $10 |'],
+    ])('honors the saved %s output format when inserting multiline prose', async (format, expected) => {
+      const file = path.join(containerContext.portfolioDir, 'templates', 'prose.md');
+      await fs.writeFile(file, `---
+name: prose
+description: Render a report
+output_format: ${format}
+variables:
+  - name: note
+    type: string
+---
+Report: {{note}}`);
+
+      const result = await renderer.render('prose', { note: "Acme's (draft);\n\t| A<B>C&D | $10 |" });
+      expect(result).toMatchObject({ success: true, content: `Report: ${expected}` });
+    });
+
     it('should substitute multiple variables in complex template', async () => {
       const templateContent = `---
 name: report

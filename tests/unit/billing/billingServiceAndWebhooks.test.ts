@@ -20,6 +20,7 @@ import { PromoRateLimiter } from '../../../src/billing/PromoRateLimiter.js';
 import { PostgresBilling } from '../../../src/billing/PostgresBilling.js';
 import {
   StripeApiError,
+  StripeClient,
   signStripeWebhookPayload,
   type IStripeClient,
 } from '../../../src/billing/StripeClient.js';
@@ -287,6 +288,28 @@ describe('StripeWebhookService & router permanent 4xx handling (#3396 Fix 2)', (
     const sig = signStripeWebhookPayload(raw, WEBHOOK_SECRET, nowSec);
     return { raw, sig };
   }
+
+  it.each(['transport', 'injected'])('returns a sanitized 500 before claiming invalid %s currency', async source => {
+    const store = createStubStore();
+    const sub = { id: 'sub_retry_1', customer: 'cus_1', status: 'active', currency: 'private-value' };
+    const fake = createMockStripe();
+    fake.retrieveSubscription.mockResolvedValue({
+      ...sub, currentPeriodStart: null, currentPeriodEnd: null, cancelAtPeriodEnd: false, metadata: {}, items: [],
+    });
+    const stripe = source === 'injected' ? fake : new StripeClient({
+      secretKey: randomUUID(), fetchFn: async () => Response.json(sub),
+    });
+    const router = createStripeWebhookRouter(new StripeWebhookService({
+      store, stripe, webhookSecret: WEBHOOK_SECRET, priceCatalog: createPriceCatalog(), now: () => fixedNow,
+    }));
+    const { raw, sig } = makeSignedPayload({
+      id: 'evt_currency', type: 'customer.subscription.updated', data: { object: { id: sub.id, customer: sub.customer } },
+    });
+    const response = await invokeRouterPost(router, raw, sig);
+    expect(response.status).toBe(500);
+    expect(response.body).toEqual({ code: 'webhook_processing_failed' });
+    expect(store.applyStripeWebhookEvent).not.toHaveBeenCalled();
+  });
 
   it.each([
     { label: 'checkout.session.completed 404 resource_missing', type: 'checkout.session.completed', data: { id: 'cs_missing_1' }, status: 404, stripeCode: 'resource_missing' },

@@ -531,3 +531,13 @@ it('renders shared callback guard failures as the same fixed help page', async (
   }
   expect(f.githubEnrollment.complete).not.toHaveBeenCalled();
 });
+
+it.each(['cursor', 'antigravity'])('carries a validated %s signup hint into the normal BFF login after activation', async client => {
+  const f = fixture(), session = f.credentials.issue('session');
+  f.githubEnrollment.complete.mockResolvedValueOnce({ status: 'activated', userId: randomUUID(), invitationId: randomUUID() });
+  const response = await request(f.app).get('/auth/onboarding/github/callback').query({ state: 's'.repeat(43), code: 'fixture-code' })
+    .set('Cookie', `${f.cookie}; ${ONBOARDING_SESSION_COOKIE}=${session.value}; __Host-dh_connect_client=${client}`);
+  expect(response.status).toBe(303);
+  expect(new URL(response.headers.location, 'https://console.example.test').searchParams.get('return_to')).toBe('/ui?tab=connect&client=' + client);
+  expect(response.headers['set-cookie']).toContainEqual(expect.stringContaining('__Host-dh_connect_client=; Path=/; Max-Age=0'));
+});

@@ -14,16 +14,21 @@
  * Do not add periodic pruning here without first redesigning the hash
  * verification path to tolerate missing keys.
  */
-import { pgTable, varchar, text, boolean, timestamp, index, uniqueIndex } from 'drizzle-orm/pg-core';
+import { check, integer, pgTable, varchar, text, boolean, timestamp, index, uniqueIndex } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
 export const auditHmacKeys = pgTable('audit_hmac_keys', {
+  formatVersion: integer('format_version').notNull().default(1),
   kid: varchar('kid', { length: 255 }).primaryKey(),
   secret: text('secret').notNull(),
   active: boolean('active').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`NOW()`),
   rotatedAt: timestamp('rotated_at', { withTimezone: true }),
 }, (table) => [
+  check('audit_hmac_keys_format', sql`${table.formatVersion} IN (1, 2)`),
+  check('audit_hmac_keys_envelope', sql`(${table.formatVersion} = 1 AND ${table.secret} NOT LIKE 'v2:%') OR
+    (${table.formatVersion} = 2 AND ${table.secret} LIKE 'v2:%' AND length(${table.secret}) BETWEEN 4 AND 1024)`),
+  check('audit_hmac_keys_deny_inactive', sql`${table.kid} <> 'allowlist-deny-v1' OR NOT ${table.active}`),
   index('idx_audit_hmac_keys_active').on(table.active),
   uniqueIndex('idx_audit_hmac_keys_active_unique')
     .on(table.active)

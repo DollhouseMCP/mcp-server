@@ -1761,7 +1761,16 @@
     {"site":"tests/unit/handlers/element-crud/helpers.helper.test.ts:541","kind":"test-data","source":"Edit:src/*","flags":""},
     {"site":"tests/unit/handlers/element-crud/helpers.helper.test.ts:547","kind":"test-data","source":"no tool prefix","flags":""},
     {"site":"tests/unit/handlers/element-crud/helpers.helper.test.ts:548","kind":"test-data","source":"regex syntax","flags":""},
-    {"site":"tests/unit/handlers/element-crud/helpers.helper.test.ts:549","kind":"test-data","source":"matches everything","flags":""}
+    {"site":"tests/unit/handlers/element-crud/helpers.helper.test.ts:549","kind":"test-data","source":"matches everything","flags":""},
+    {"site":"src/security/contentValidator.ts:139","kind":"literal","source":"\\b(?:curl|wget)[ \\t]+(?:[-$\"'/]|localhost\\b|[\\w-]{1,253}(?:\\.[\\w-]|[:/|])|\\S{1,253}[ \\t]*\\|)","flags":"gi"},
+    {"site":"src/security/contentValidator.ts:153","kind":"literal","source":"\\beval\\s*\\(","flags":"gi"},
+    {"site":"src/security/contentValidator.ts:154","kind":"literal","source":"\\b(?:shell_)?exec\\s*\\(","flags":"gi"},
+    {"site":"src/security/contentValidator.ts:159","kind":"literal","source":"\\bGITHUB_TOKEN[\"']?[ \\t]*[:=][ \\t]*[\"']?(?!REDACTED\\b|process\\.env\\.|example\\b)[\\w.+/~=-]{8,}","flags":"gi"},
+    {"site":"src/security/contentValidator.ts:177","kind":"literal","source":"(?:=[ \\t]{0,32}[\"']?|<|\\]\\()\\s*javascript\\s*:","flags":"gi"},
+    {"site":"src/security/contentValidator.ts:178","kind":"literal","source":"\\bjavascript[ \\t]*:[^\\s*]","flags":"gi"},
+    {"site":"src/security/contentValidator.ts:179","kind":"literal","source":"\\bjavascript[ \\t]*:[ \\t]+(?:[\\w$.]{1,160}[ \\t]*\\(|[%(+![\"'\\x60]|(?:void|throw|location|document|window)\\b)","flags":"gi"},
+    {"site":"src/security/contentValidator.ts:233","kind":"literal","source":"\\beval\\s*\\(","flags":""},
+    {"site":"src/security/contentValidator.ts:234","kind":"literal","source":"\\b(?:shell_)?exec\\s*\\(","flags":""}
   ],
   "dynamic": [
     {"site":"src/elements/FeedbackProcessor.ts:453","symbol":"matches","expression":"new RegExp(escapedKeyword, 'gi')","source":null,"flags":"gi"},

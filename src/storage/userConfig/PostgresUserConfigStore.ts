@@ -75,7 +75,6 @@ export class PostgresUserConfigStore implements IUserConfigStore {
     options: { readonly expectedUpdatedAt?: number } = {},
   ): Promise<void> {
     assertValidUserId(userId);
-    const now = new Date();
     const { expectedUpdatedAt } = options;
     const writeRow = {
       userId,
@@ -89,7 +88,7 @@ export class PostgresUserConfigStore implements IUserConfigStore {
       autoActivateConfig: config.autoActivateConfig,
       sourcePriorityConfig: config.sourcePriorityConfig,
       userIdentityConfig: config.userIdentityConfig,
-      updatedAt: now,
+      updatedAt: new Date(Math.max(Date.now(), (expectedUpdatedAt ?? 0) + 1)),
     };
 
     await withUserContext(this.db, userId, async (tx) => {

@@ -13,22 +13,27 @@
 
 import * as fs from 'node:fs';
 import type { ServerOptions as HttpsServerOptions } from 'node:https';
-import { env } from '../config/env.js';
+import { env, tlsMinVersionSchema } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 
 export interface TlsConfigOptions {
   certPath?: string;
   keyPath?: string;
+  minVersion?: typeof env.DOLLHOUSE_TLS_MIN_VERSION;
 }
 
 export class TlsConfig {
   private readonly certPath: string | undefined;
   private readonly keyPath: string | undefined;
+  private readonly minVersion: typeof env.DOLLHOUSE_TLS_MIN_VERSION;
   private cachedOptions: HttpsServerOptions | null | undefined;
 
   constructor(options: TlsConfigOptions = {}) {
     this.certPath = options.certPath ?? env.DOLLHOUSE_TLS_CERT_PATH;
     this.keyPath = options.keyPath ?? env.DOLLHOUSE_TLS_KEY_PATH;
+    this.minVersion = options.minVersion === undefined
+      ? env.DOLLHOUSE_TLS_MIN_VERSION
+      : tlsMinVersionSchema.parse(options.minVersion);
   }
 
   isEnabled(): boolean {
@@ -59,17 +64,11 @@ export class TlsConfig {
     const cert = readPemOrThrow(this.certPath, 'DOLLHOUSE_TLS_CERT_PATH');
     const key = readPemOrThrow(this.keyPath, 'DOLLHOUSE_TLS_KEY_PATH');
 
-    // Cycle-13 fix: pin TLS 1.2 as the floor. Node's defaults on 18+
-    // happen to match this, but an operator running an older base
-    // image (Node 16 LTS variants still in some deployment shapes)
-    // gets TLS 1.0/1.1 acceptance by default. Explicit floor protects
-    // against that and is the documented hardening pattern (NIST
-    // SP 800-52r2, RFC 8996 deprecating TLS 1.0/1.1).
-    this.cachedOptions = { cert, key, minVersion: 'TLSv1.2' };
+    this.cachedOptions = { cert, key, minVersion: this.minVersion };
     logger.info('[TlsConfig] TLS enabled', {
       certPath: this.certPath,
       keyPath: this.keyPath,
-      minVersion: 'TLSv1.2',
+      minVersion: this.minVersion,
     });
     return this.cachedOptions;
   }

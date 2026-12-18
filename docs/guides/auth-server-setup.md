@@ -381,8 +381,60 @@ The embedded server keeps filesystem accounts in `$DH_STATE/auth/accounts.json` 
 | `local-password` | Solo, small team, fully self-hosted | None at the env level — admin uses `dollhouse-create-user` to issue invite URLs |
 | `magic-link` | Hosted, email-based, no GitHub dependency | SMTP env vars (`DOLLHOUSE_SMTP_HOST/USER/PASSWORD/FROM/PORT`) |
 | `github` | Hosted, users have GitHub accounts | Register GitHub OAuth app (web flow); set `DOLLHOUSE_AUTH_GITHUB_CLIENT_ID/SECRET` |
+| `apple` | Hosted, users have Apple Accounts | [Configure Sign in with Apple](#sign-in-with-apple) |
+| `google` | Hosted, users have Google accounts | [Configure a Google Web application client](#google-sign-in) |
+| `microsoft` | Hosted, work or school accounts and personal Microsoft accounts including Outlook | [Register a Microsoft Entra web app](#microsoft-sign-in) |
 
-Multi-method is supported: `DOLLHOUSE_AUTH_METHODS=github,magic-link` exposes both at the same `/interaction` endpoint and presents a chooser.
+You can offer several methods together. For example, `DOLLHOUSE_AUTH_METHODS=github,google,microsoft,magic-link` presents all four on the sign-in page.
+
+### Sign in with Apple
+
+1. In [Apple Developer](https://developer.apple.com/help/account/capabilities/configure-sign-in-with-apple-for-the-web/), enable Sign in with Apple on a primary App ID. Register a **Services ID** for the website and associate it with that App ID. Record the Services ID and your Apple Developer Team ID.
+2. Register your public HTTPS host. If Apple supplies a domain verification file, serve its exact contents at `https://<host>/.well-known/apple-developer-domain-association.txt` from the web server or edge, without login or redirects. Register `https://<host>/auth/social/apple/callback` as the exact Return URL. The host must match `DOLLHOUSE_PUBLIC_BASE_URL`. Loopback HTTP works only with a simulated provider.
+3. Create a Sign in with Apple key for the primary App ID. Record the **Key ID** and move the downloaded `.p8` file directly into secret storage. Mount it read-only for the server account, outside the web root and repository. Disable request-body logging and tracing of token exchanges.
+4. Bootstrap the administrator with GitHub, magic link or local password. Keep that method enabled. Set the following on every replica, replacing the placeholders with your public identifiers and mounted secret path.
+
+```dotenv
+DOLLHOUSE_AUTH_PROVIDER=embedded
+DOLLHOUSE_AUTH_METHODS=github,apple
+DOLLHOUSE_AUTH_APPLE_CLIENT_ID=<Services ID>
+DOLLHOUSE_AUTH_APPLE_TEAM_ID=<Team ID>
+DOLLHOUSE_AUTH_APPLE_KEY_ID=<Key ID>
+DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY_FILE=/run/secrets/apple-signin.p8
+```
+
+Use exactly one key source. Instead of the file setting, a secret manager can inject the full PKCS#8 PEM with real line breaks into `DOLLHOUSE_AUTH_APPLE_PRIVATE_KEY`. The server validates the P-256 key at startup, signs ES256 client secrets on demand for ten minutes and refreshes them after nine minutes. It rereads the mounted file before reusing a secret. For rotation, create a replacement key, deploy the new file and matching Key ID together on every replica, check sign-in, then revoke the old key. Restart for environment changes. Changing the Services ID, Team ID or Key ID invalidates existing OAuth grants and sessions. Coordinate the switch across replicas.
+
+Allow [Apple's cross-site form POST](https://developer.apple.com/documentation/signinwithapple/incorporating-sign-in-with-apple-into-other-platforms) through the reverse proxy. Preserve the Origin header and the 303 redirect to the same site's continuation. The server checks its original signed interaction cookie on that GET. Keep the browser cookies at `SameSite=Lax`.
+
+Accounts use the signed Apple subject. The first authorization can supply a display name. Later logins keep it. Email never links accounts. Only a verified public email can match an email allowlist entry. Private Relay aliases may stop forwarding and are discarded, as are unverified addresses. For relay or email-less accounts, enable the existing public signup flow if your access policy permits it. In PostgreSQL, administrator deletion blocks the Apple subject even if its email changes. Self-service erasure leaves no subject ban.
+
+### Google sign-in
+
+1. In [Google Auth Platform](https://console.cloud.google.com/auth/overview), select the production project. Under **Branding**, supply the app name, support address, developer contact, home page, privacy policy and terms. Add the verified registrable domains used for those pages and your callback under [Authorized domains](https://developers.google.com/identity/protocols/oauth2/production-readiness/brand-verification).
+2. Choose **External** under **Audience**. In **Data Access**, select only the OpenID, email and profile scopes. Dollhouse requests `openid email profile` and does not request mailbox access.
+3. Under **Clients**, [create a Web application client](https://developers.google.com/workspace/guides/create-credentials). Add the exact authorized redirect URI `<base>/auth/social/google/callback`. Replace `<base>` with your public HTTPS `DOLLHOUSE_PUBLIC_BASE_URL` without a trailing slash.
+4. Complete any Google verification prompts. Under **Audience**, choose **Publish app** and confirm [In production](https://support.google.com/cloud/answer/15549945?hl=en).
+5. Set `DOLLHOUSE_AUTH_GOOGLE_CLIENT_ID` and `DOLLHOUSE_AUTH_GOOGLE_CLIENT_SECRET` together in the server's secret configuration. Add `google` to `DOLLHOUSE_AUTH_METHODS` with `DOLLHOUSE_AUTH_PROVIDER=embedded`. Leave both credentials and the method unset to disable Google.
+
+On a fresh installation, bootstrap the first administrator with GitHub, magic link or local password. Keep that administrator's sign-in method enabled. Changing the configured method list invalidates existing OAuth sessions and grants.
+
+Google sign-in identifies each account by the [Google subject](https://developers.google.com/identity/openid-connect/openid-connect). A verified email can satisfy an allowlist rule. It never links two accounts. Public signup also requires the existing self-signup configuration.
+
+### Microsoft sign-in
+
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com/), open **Entra ID → App registrations → New registration**. To support work, school and personal Outlook accounts, choose **Accounts in any organizational directory and personal Microsoft accounts**. The [registration guide](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app) also calls this **Any Entra ID Tenant + Personal Microsoft accounts**.
+2. Under **Authentication**, add a [Web redirect URI](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-redirect-uri) matching `https://<host>/auth/social/microsoft/callback`. Use the public HTTPS base URL from `DOLLHOUSE_PUBLIC_BASE_URL`. The server uses authorization code flow with PKCE and requests `openid profile email`. Leave implicit grants off. No Outlook mailbox permissions are needed.
+3. Save the **Application (client) ID** as `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_ID`. Under **Certificates & secrets → Client secrets**, [create a secret](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials) and store its **Value** in `DOLLHOUSE_AUTH_MICROSOFT_CLIENT_SECRET` on the server. Plan rotation before expiry.
+4. Set `DOLLHOUSE_AUTH_PROVIDER=embedded` and add `microsoft` to `DOLLHOUSE_AUTH_METHODS` on every replica. Keep the bootstrap administrator's method enabled. To disable Microsoft, remove the method and both credentials together.
+
+The [Microsoft authority](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc) defaults to `common`. Optionally set `DOLLHOUSE_AUTH_MICROSOFT_TENANT` to `organizations` for work and school, `consumers` for personal accounts, or a lowercase directory GUID to restrict sign-in to one tenant, including its guests. Match the app registration to the chosen audience. Changing the tenant or client ID invalidates existing OAuth sessions and grants.
+
+Dollhouse checks the [token issuer and signing key](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens#validate-the-issuer) against the tenant ID. It identifies an account by the [app-specific subject](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference) within that issuer. Different tenants and app registrations can give the same person different accounts.
+
+**Email and access policy.** Microsoft sign-in works without an email address. Dollhouse ignores `email`, `preferred_username` and verification hints for account linking and access. [`xms_edov`](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference) describes domain verification and cannot establish mailbox control. An email allowlist entry cannot admit a Microsoft login. With a required allowlist, enable self-signup for Microsoft users to join through `/signup` and sign in again. Without self-signup, use another sign-in method for allowlisted users.
+
+On PostgreSQL, administrator deletion blocks the same Microsoft subject from signing up again. The server retains a keyed digest of the tenant-scoped subject in `auth_kv`. Voluntary account erasure leaves no such block.
 
 ---
 

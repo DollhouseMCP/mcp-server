@@ -15,10 +15,10 @@ describe('/me/logs', () => {
     expect(body.page.next_cursor === null || typeof body.page.next_cursor === 'string').toBe(true);
   });
 
-  it('treats a garbage cursor as the first page rather than erroring', async () => {
+  it('rejects an invalid cursor without silently restarting the walk', async () => {
     const res = await world.clients.userA.get('/api/v1/me/logs?limit=5&cursor=not-a-real-cursor');
-    expect(res.status).toBe(200);
-    expect((res.body as { page: { cursor: unknown } }).page.cursor).toBeNull();
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ code: 'invalid_cursor' });
   });
 
   it('walks a second page through the opaque cursor over real HTTP', async () => {
@@ -35,9 +35,14 @@ describe('/me/logs', () => {
     const first = (await world.clients.userA.get('/api/v1/me/logs?limit=1')).body as Page;
     expect(first.items).toHaveLength(1);
     expect(first.page.next_cursor).not.toBeNull();
+    const cursor = encodeURIComponent(first.page.next_cursor ?? '');
+    const tampered = await world.clients.userA.get(`/api/v1/me/logs?cursor=${cursor}x`);
+    expect(tampered.status).toBe(400);
+    const replay = await world.clients.userB.get(`/api/v1/me/logs?cursor=${cursor}`);
+    expect(replay.status).toBe(400);
 
     const second = (await world.clients.userA.get(
-      `/api/v1/me/logs?limit=1&cursor=${encodeURIComponent(first.page.next_cursor ?? '')}`,
+      `/api/v1/me/logs?limit=1&cursor=${cursor}`,
     )).body as Page;
     expect(second.items).toHaveLength(1);
     expect(second.page.cursor).toBe(first.page.next_cursor);

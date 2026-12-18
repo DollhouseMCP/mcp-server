@@ -1,22 +1,22 @@
-import { and, asc, desc, eq, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 
+import { allowlistTombstoneKeyWithTx, subjectDeniedWithTx, tombstoneDigest } from '../../database/allowlistTombstone.js';
 import { withSystemContext } from '../../database/admin.js';
 import type { DatabaseInstance } from '../../database/connection.js';
 import type { DrizzleTx } from '../../database/db-utils.js';
 import {
   lockAuthAllowlistIdentitiesWithTx,
   lockAuthPrincipalsWithTx,
-  type AuthAllowlistLockIdentity,
 } from '../../database/authPrincipalLock.js';
 import { accountAllowlistEntries } from '../../database/schema/index.js';
-import { authIdentityEvents, authKv } from '../../database/schema/auth.js';
+import { authKv } from '../../database/schema/auth.js';
 import type { AllowlistMatchValues } from '../../auth/embedded-as/storage/IAuthStorageLayer.js';
-import { upsertAuthAccountWithTx } from '../../auth/embedded-as/storage/PostgresAuthStorageLayer.js';
+import { insertIdentityEventWithTx, upsertAuthAccountWithTx } from '../../auth/embedded-as/storage/PostgresAuthStorageLayer.js';
 import type {
   AtomicAccountProvisioningInput,
   AllowlistGateResult,
 } from '../../auth/embedded-as/allowlistGate.js';
-import { logger } from '../../utils/logger.js';
+import { reportIdentityAuditFailure } from '../../auth/embedded-as/identityAudit.js';
 import {
   ConsoleStoreConflictError,
   isUniqueViolation,
@@ -35,6 +35,20 @@ import {
   validateAllowlistRemoveInput,
   validateAllowlistUpdateInput,
 } from './IConsoleAccountAllowlistStore.js';
+
+/** Use the same bootstrap subject and registry method for sign-in and the last-login guard. */
+export async function bootstrapAdminMatcherWithTx(tx: DrizzleTx, lock: boolean) {
+  const query = tx.select({ payload: authKv.payload }).from(authKv)
+    .where(and(eq(authKv.model, 'AuthBootstrap'), eq(authKv.id, 'state')))
+    .limit(1);
+  const [row] = lock ? await query.for('update') : await query;
+  const payload = row?.payload;
+  const state = payload && typeof payload === 'object' && !Array.isArray(payload)
+    ? payload as Record<string, unknown>
+    : null;
+  return (sub: string, method: string) => state?.completed === true
+    && state.adminSub === sub && state.adminMethod === method;
+}
 
 export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllowlistStore {
   constructor(private readonly db: DatabaseInstance) {}
@@ -72,26 +86,20 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
   async provisionAccountIfAllowed(
     input: AtomicAccountProvisioningInput,
   ): Promise<AllowlistGateResult> {
+    input = structuredClone(input);
     return withSystemContext(this.db, async tx => {
-      await lockAuthPrincipalsWithTx(tx, [input.identity.sub]);
+      const { method, sub } = input.identity;
+      await lockAuthPrincipalsWithTx(tx, [sub]);
+      if ((method === 'microsoft' || method === 'apple') && await subjectDeniedWithTx(tx, method, sub)) {
+        return recordAllowlistDenialWithTx(tx, input);
+      }
       await lockAuthAllowlistIdentitiesWithTx(tx, allowlistLockIdentities({
         email: input.identity.email,
         githubUsername: input.identity.githubUsername,
         githubId: input.identity.githubId,
       }));
-      const bootstrapRows = await tx.select({ payload: authKv.payload }).from(authKv)
-        .where(and(eq(authKv.model, 'AuthBootstrap'), eq(authKv.id, 'state')))
-        .limit(1)
-        .for('update');
-      const bootstrap = bootstrapRows[0]?.payload;
-      const bootstrapRecord = bootstrap && typeof bootstrap === 'object' && !Array.isArray(bootstrap)
-        ? bootstrap as Record<string, unknown>
-        : null;
-      const isBootstrapAdmin = Boolean(
-        bootstrapRecord?.completed === true
-        && bootstrapRecord.adminSub === input.identity.sub
-        && bootstrapRecord.adminMethod === input.identity.method,
-      );
+      const matchesBootstrap = await bootstrapAdminMatcherWithTx(tx, true);
+      const isBootstrapAdmin = matchesBootstrap(input.identity.sub, input.identity.method);
 
       const values: AllowlistMatchValues = {
         email: input.identity.email,
@@ -111,28 +119,13 @@ export class PostgresConsoleAccountAllowlistStore implements IConsoleAccountAllo
       if (isBootstrapAdmin || (!decision.denied && (
         decision.matched || selfSignupAllowed || (!input.required && !hasAnyEntries)
       ))) {
-        await upsertAuthAccountWithTx(tx, input.account);
-        if (input.successAuditEvent) {
-          const event = input.successAuditEvent;
-          await tx.insert(authIdentityEvents).values({
-            type: event.type,
-            sub: event.sub ?? null,
-            provider: event.provider ?? null,
-            externalSub: event.externalSub ?? null,
-            details: event.details ?? null,
-            timestamp: event.timestamp,
-          });
+        if (!await upsertAuthAccountWithTx(tx, input.account, input.successAuditEvent)) {
+          return recordAllowlistDenialWithTx(tx, input);
         }
         return { allowed: true };
       }
 
-      await recordAllowlistDenialWithTx(tx, input);
-      return {
-        allowed: false,
-        reason: input.required
-          ? 'Sign-in allowlist is required and this identity is not on it.'
-          : 'This identity is not on the sign-in allowlist.',
-      };
+      return recordAllowlistDenialWithTx(tx, input, input.required);
     });
   }
 
@@ -184,7 +177,7 @@ export async function accountAllowlistMatchesIdentityWithTx(
   return (await latestActiveIdentityGrantWithTx(tx, values, lockMatch)) !== null;
 }
 
-async function accountAllowlistIdentityDecisionWithTx(
+export async function accountAllowlistIdentityDecisionWithTx(
   tx: DrizzleTx,
   values: AllowlistMatchValues,
   lockRows = false,
@@ -203,7 +196,7 @@ async function latestActiveIdentityGrantWithTx(
   values: AllowlistMatchValues,
   lockRow = false,
 ): Promise<number | null> {
-  const predicates = allowlistIdentityPredicates(values);
+  const predicates = allowlistIdentityPredicates(allowlistLockIdentities(values));
   if (predicates.length === 0) return null;
   const query = tx.select({ authorityOrder: accountAllowlistEntries.authorityOrder }).from(accountAllowlistEntries)
     .where(and(isNull(accountAllowlistEntries.revokedAt), or(...predicates)))
@@ -218,8 +211,10 @@ async function latestIdentityTombstoneWithTx(
   values: AllowlistMatchValues,
   lockRow = false,
 ): Promise<number | null> {
-  const predicates = allowlistIdentityPredicates(values);
-  if (predicates.length === 0) return null;
+  const identities = allowlistLockIdentities(values);
+  if (identities.length === 0) return null;
+  const key = await allowlistTombstoneKeyWithTx(tx);
+  const predicates = allowlistIdentityPredicates(identities, key);
   const query = tx.select({ authorityOrder: accountAllowlistEntries.authorityOrder }).from(accountAllowlistEntries)
     .where(and(isNotNull(accountAllowlistEntries.revokedAt), or(...predicates)))
     .orderBy(desc(accountAllowlistEntries.authorityOrder))
@@ -228,48 +223,43 @@ async function latestIdentityTombstoneWithTx(
   return rows[0]?.authorityOrder ?? null;
 }
 
-function allowlistIdentityPredicates(values: AllowlistMatchValues): SQL[] {
-  const predicates: SQL[] = [];
-  if (values.email) {
-    const pred = activeAllowlistValuePredicate('email', values.email);
-    if (pred) predicates.push(pred);
-  }
-  if (values.githubUsername) {
-    const pred = activeAllowlistValuePredicate('github_username', values.githubUsername);
-    if (pred) predicates.push(pred);
-  }
-  if (values.githubId) {
-    const pred = activeAllowlistValuePredicate('github_id', values.githubId);
-    if (pred) predicates.push(pred);
-  }
-  return predicates;
+// Only revoked rows can match digests. Active grants always use the
+// canonical plaintext value and retain their existing authority ordering.
+function allowlistIdentityPredicates(identities: readonly AllowlistIdentity[], key?: Buffer | null): (SQL | undefined)[] {
+  return identities.map(({ kind, normalizedValue }) => and(
+    eq(accountAllowlistEntries.kind, kind),
+    key
+      ? inArray(accountAllowlistEntries.normalizedValue, [normalizedValue, tombstoneDigest(key, kind, normalizedValue)])
+      : eq(accountAllowlistEntries.normalizedValue, normalizedValue),
+  ));
 }
 
 async function recordAllowlistDenialWithTx(
   tx: DrizzleTx,
   input: AtomicAccountProvisioningInput,
-): Promise<void> {
+  required = false,
+): Promise<AllowlistGateResult> {
   const details: Record<string, unknown> = { method: input.identity.method };
   if (input.identity.email !== undefined) details.email = input.identity.email;
   if (input.identity.githubUsername !== undefined) details.githubUsername = input.identity.githubUsername;
   try {
-    await tx.transaction(async savepoint => {
-      await savepoint.insert(authIdentityEvents).values({
-        type: 'auth.allowlist_denied',
-        sub: input.identity.sub,
-        provider: input.identity.provider ?? null,
-        externalSub: input.identity.externalSub ?? null,
-        details,
-        timestamp: Date.now(),
-      });
-    });
-  } catch (error) {
-    logger.warn('[allowlistGate] audit event emit failed', {
-      error: error instanceof Error ? error.message : String(error),
-      method: input.identity.method,
+    await tx.transaction(savepoint => insertIdentityEventWithTx(savepoint, {
+      type: 'auth.allowlist_denied',
       sub: input.identity.sub,
-    });
+      provider: input.identity.provider,
+      externalSub: input.identity.externalSub,
+      details,
+      timestamp: Date.now(),
+    }));
+  } catch {
+    reportIdentityAuditFailure('denied', input.identity.method);
   }
+  return {
+    allowed: false,
+    reason: required
+      ? 'Sign-in allowlist is required and this identity is not on it.'
+      : 'This identity is not on the sign-in allowlist.',
+  };
 }
 
 export async function findActiveAccountAllowlistEntryWithTx(
@@ -280,16 +270,6 @@ export async function findActiveAccountAllowlistEntryWithTx(
     .where(and(eq(accountAllowlistEntries.id, id), isNull(accountAllowlistEntries.revokedAt)))
     .limit(1);
   return rows[0] ? fromAllowlistRow(rows[0]) : null;
-}
-
-function activeAllowlistValuePredicate(
-  kind: ConsoleAccountAllowlistEntry['kind'],
-  value: string,
-): SQL | undefined {
-  return and(
-    eq(accountAllowlistEntries.kind, kind),
-    eq(accountAllowlistEntries.normalizedValue, normalizeAllowlistValue(kind, value)),
-  );
 }
 
 export async function addAccountAllowlistEntryWithTx(
@@ -354,8 +334,10 @@ export async function removeAccountAllowlistEntryWithTx(
   return rows[0] ? fromAllowlistRow(rows[0]) : null;
 }
 
-function allowlistLockIdentities(values: AllowlistMatchValues): AuthAllowlistLockIdentity[] {
-  const identities: AuthAllowlistLockIdentity[] = [];
+type AllowlistIdentity = Pick<ConsoleAccountAllowlistEntry, 'kind' | 'normalizedValue'>;
+
+export function allowlistLockIdentities(values: AllowlistMatchValues): AllowlistIdentity[] {
+  const identities: AllowlistIdentity[] = [];
   const add = (
     kind: ConsoleAccountAllowlistEntry['kind'],
     value: string | undefined,

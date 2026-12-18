@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { resolveNonOverlappingPeriod, usagePeriod } from '../../../src/billing/usagePeriod.js';
+import { resolveNonOverlappingPeriod, selectUsageWindow, usagePeriod } from '../../../src/billing/usagePeriod.js';
 
 const start = new Date('2032-01-31T12:34:56.789Z');
 const end = new Date('2033-01-31T12:34:56.789Z');
@@ -66,5 +66,33 @@ describe('non-overlapping period transitions', () => {
       new Date('2030-01-10T00:00:00Z'),
     );
     expect(resolved).toEqual({ start: jan1, end: jan15 });
+  });
+});
+
+describe('verified usage window selection', () => {
+  const row = { status: 'active', billingInterval: 'year', currentPeriodStart: start, currentPeriodEnd: end };
+  it.each(['active', 'trialing', 'past_due'])('uses the original anniversary for %s', status => {
+    const rows = [{ ...row, status }];
+    expect(selectUsageWindow(rows, start, false)).toEqual(usagePeriod(start, end, 'year', start));
+    expect(() => selectUsageWindow(rows, end, false)).toThrow('Current billing period required');
+    expect(() => selectUsageWindow(rows, new Date(start.getTime() - 1), false)).toThrow('Current billing period required');
+  });
+
+  it.each(['paused', 'unpaid', 'canceled', 'incomplete', 'incomplete_expired'])('excludes %s', status => {
+    const rows = [{ ...row, status }];
+    expect(() => selectUsageWindow(rows, start, false)).toThrow('Current billing period required');
+    expect(selectUsageWindow(rows, start, true)).toEqual({ start: new Date('2032-01-01Z'), end: new Date('2032-02-01Z') });
+  });
+
+  it.each([
+    { currentPeriodStart: null }, { currentPeriodEnd: null }, { currentPeriodStart: new Date(Number.NaN) },
+    { currentPeriodEnd: start }, { billingInterval: 'week' },
+  ])('refuses an unverified subscription window %j', overrides => {
+    expect(() => selectUsageWindow([{ ...row, ...overrides }], start, false)).toThrow();
+  });
+
+  it('never guesses between current subscriptions, even for a preview', () => {
+    expect(() => selectUsageWindow([row, { ...row, status: 'past_due' }], start, true)).toThrow('Ambiguous');
+    expect(() => selectUsageWindow([], start, false)).toThrow('Current billing period required');
   });
 });

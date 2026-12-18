@@ -36,6 +36,7 @@ export interface RuntimeSessionModuleOptions {
   readonly runtimeStore: IRuntimeSessionControlStore;
   readonly accountAdminStore: IConsoleAccountAdminStore;
   readonly now?: () => Date;
+  readonly connect?: { defaultConnectionName: string; hasHistory: (userId: string) => Promise<boolean> };
 }
 
 export function createRuntimeSessionModule(options: RuntimeSessionModuleOptions): ConsoleModuleDescriptor {
@@ -55,7 +56,7 @@ export function createRuntimeSessionModule(options: RuntimeSessionModuleOptions)
       privacyClass: 'self_private',
       idempotency: 'not_applicable',
       privacyProjector: projectRuntimeSessionSelfList,
-      handler: req => listSelfSessions(req, service),
+      handler: req => listSelfSessions(req, service, options.connect),
     },
     {
       method: 'GET',
@@ -205,10 +206,12 @@ export function createRuntimeSessionModule(options: RuntimeSessionModuleOptions)
   };
 }
 
-async function listSelfSessions(req: ConsoleRequest, service: RuntimeSessionService): Promise<ConsoleHandlerResult> {
+async function listSelfSessions(req: ConsoleRequest, service: RuntimeSessionService, connect?: RuntimeSessionModuleOptions['connect']): Promise<ConsoleHandlerResult> {
   const actor = requireConsoleAuthentication(req);
+  const sessions = await service.listSelfSessions(actor.userId);
+  const onboarding = connect ? { first_run: sessions.length === 0 && !await connect.hasHistory(actor.userId), default_connection_name: connect.defaultConnectionName } : undefined;
   // Snapshot-family envelope; the kernel applies the declared projector.
-  return { status: 200, body: { sessions: await service.listSelfSessions(actor.userId) } };
+  return { status: 200, body: { sessions, ...(onboarding ? { connect: onboarding } : {}) } };
 }
 
 async function getSelfSession(req: ConsoleRequest, service: RuntimeSessionService): Promise<ConsoleHandlerResult> {

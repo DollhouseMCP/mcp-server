@@ -36,8 +36,9 @@
  * @module auth/embedded-as/allowlistGate
  */
 
+import type { AuthMethodId } from './AuthMethodFactory.js';
 import { renderAuthPage } from './authPage.js';
-import { logger } from '../../utils/logger.js';
+import { recordIdentityChange, reportIdentityAuditFailure } from './identityAudit.js';
 import type {
   AuthAllowlistEntry,
   AllowlistMatchValues,
@@ -52,7 +53,7 @@ export interface AllowlistGateIdentity {
   /** Verified sub (e.g. `github_42`, `local_alice`, `magic-link_<hash>`). Used for audit + bootstrap-admin check. */
   sub: string;
   /** Method id that triggered the gate. Used for the bootstrap-admin method check + audit. */
-  method: 'github' | 'magic-link' | 'local-password';
+  method: Exclude<AuthMethodId, 'trivial-consent'>;
   /** Verified primary email (lowercased before match). */
   email?: string;
   /** GitHub login (lowercased before match). Only applies to the github method. */
@@ -207,23 +208,26 @@ export async function provisionAccountThroughAllowlistGate(
   account: StoredAccount,
   successAuditEvent?: IdentityAuditEvent,
 ): Promise<AllowlistGateResult> {
-  const authority = options.authority;
+  const { authority, storage } = options;
+  const owned = structuredClone({ identity, account, successAuditEvent });
   if (authority?.provisionAccountIfAllowed) {
     return authority.provisionAccountIfAllowed({
-      identity,
-      account,
+      ...owned,
       required: options.required,
       selfSignupEnabled: options.selfSignupEnabled,
       selfSignupVerified: options.selfSignupVerified,
       existingAccount: options.existingAccount,
-      successAuditEvent,
     });
   }
 
-  const gate = await checkAllowlistGate(identity, options);
-  if (gate.allowed) {
-    if (successAuditEvent) await options.storage.recordIdentityEvent(successAuditEvent);
-    await options.storage.upsertAccount(account);
+  const gate = await checkAllowlistGate(owned.identity, options);
+  if (!gate.allowed) return gate;
+  if (!owned.successAuditEvent) {
+    await storage.upsertAccount(owned.account);
+  } else if (storage.upsertAccountWithIdentityEvent) {
+    await storage.upsertAccountWithIdentityEvent(owned.account, owned.successAuditEvent);
+  } else {
+    await recordIdentityChange(storage, owned.account, owned.successAuditEvent);
   }
   return gate;
 }
@@ -340,14 +344,7 @@ async function recordDenied(storage: IAuthStorageLayer, identity: AllowlistGateI
     if (identity.externalSub !== undefined) event.externalSub = identity.externalSub;
 
     await storage.recordIdentityEvent(event);
-  } catch (err) {
-    // Audit emission failures must not block the deny path — log and
-    // continue. The user still gets denied; the audit gap is the
-    // operator's problem to address.
-    logger.warn('[allowlistGate] audit event emit failed', {
-      error: err instanceof Error ? err.message : String(err),
-      method: identity.method,
-      sub: identity.sub,
-    });
+  } catch {
+    reportIdentityAuditFailure('denied', identity.method);
   }
 }

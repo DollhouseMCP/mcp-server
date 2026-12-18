@@ -8,6 +8,7 @@ import { SEED_MEMORY_FILENAME } from '../../../src/elements/memories/constants.j
 import { matchFrontmatterFrame, SecureYamlParser } from '../../../src/security/secureYamlParser.js';
 import { ElementType } from '../../../src/portfolio/types.js';
 import { isBundledElementFilename } from '../../../src/storage/elementFileExtensions.js';
+import { STARTER_ENSEMBLE_MEMBERS } from '../../helpers/starter-ensembles.js';
 import { isolatedServerEnv } from '../../helpers/isolated-server-env.cjs';
 
 async function withStdioServer(home: string, work: (client: Client) => Promise<void>): Promise<void> {
@@ -120,9 +121,9 @@ it('seeds the default local portfolio before the first stdio request and preserv
       await expectEnsembleActivation(client, 'dollhouse-expert-suite', [
         'dollhouse-expert', 'welcome-to-dollhouse-guide',
       ]);
-      await expectEnsembleActivation(client, 'welcome-to-the-dollhouse', [
-        'dollhouse-expert', 'welcome-to-dollhouse-guide', 'research-assistant', 'research-to-elements',
-      ]);
+      for (const [name, members] of Object.entries(STARTER_ENSEMBLE_MEMBERS)) {
+        await expectEnsembleActivation(client, name, members);
+      }
     });
 
     const updated = path.join(portfolio, 'skills', 'code-review.md');
@@ -143,12 +144,13 @@ it('seeds the default local portfolio before the first stdio request and preserv
     ].join('\n');
     await writeFile(updated, edited);
     await rm(removed);
+    const remainingSkills = (await bundledFilenames(ElementType.SKILL)).filter(name => name !== path.basename(removed));
     await withStdioServer(home, async client => {
-      const skills = await bundledFilenames(ElementType.SKILL);
       expect(await listElements(client, ElementType.SKILL)).toMatchObject({
         success: true,
-        data: { pagination: { totalItems: skills.length - 1 } },
+        data: { pagination: { totalItems: remainingSkills.length } },
       });
+      expect(await readdir(path.dirname(removed))).toEqual(expect.arrayContaining(remainingSkills));
       expect(await readFile(updated, 'utf8')).toBe(edited);
       await expect(readFile(removed)).rejects.toMatchObject({ code: 'ENOENT' });
     });

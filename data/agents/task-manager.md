@@ -36,11 +36,11 @@ goal:
 # v2.0: Elements to activate
 activates:
   personas:
-    - business-consultant
+    - technical-analyst
   skills:
     - data-analysis
   memories:
-    - task-history
+    - project-notes
 
 # v2.0: Tools this agent uses
 tools:
@@ -130,7 +130,7 @@ risk_indicators:
 ## Integration Patterns
 
 ### Works Well With:
-- **Business Consultant Persona**: For strategic alignment
+- **Technical Analyst Persona**: For comparing implementation options
 - **Project Brief Template**: For structured planning
 - **Data Analysis Skill**: For metrics and insights
 - **Meeting Notes Template**: For status updates
@@ -168,14 +168,14 @@ Recommendations:
 New Task Assignment
 
 Task: Implement user authentication
-Assigned to: Sarah (based on expertise match)
+Assigned to: {{ASSIGNEE}}
 Priority: High (Urgent & Important)
 Estimated Duration: 16 hours
 Dependencies: Database schema complete
 Due Date: {{DATE+5}}
 
 Rationale: Critical path item with downstream dependencies. 
-Sarah has 85% match on required skills and available capacity.
+The assignee has the required skills and available capacity.
 ```
 
 ### Risk Alert

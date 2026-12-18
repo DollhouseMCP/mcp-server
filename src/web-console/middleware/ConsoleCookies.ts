@@ -2,6 +2,7 @@ import { SIGNUP_INTENT_COOKIE_NAME } from '../../auth/embedded-as/signupIntentSt
 import { CONSOLE_API_PREFIX } from '../platform/ConsolePlatformTypes.js';
 
 export const CONSOLE_SESSION_COOKIE = 'dh_session';
+export const CONSOLE_LINK_COOKIE = '__Host-dh_link';
 export const CONSOLE_CSRF_COOKIE = 'dh_csrf';
 export const CONSOLE_LOGIN_STATE_COOKIE = 'dh_login_state';
 export const CONSOLE_INTEGRATION_STATE_COOKIE = 'dh_integration_state';
@@ -9,6 +10,7 @@ export const CONSOLE_SIGNUP_INTENT_COOKIE = SIGNUP_INTENT_COOKIE_NAME;
 const MAX_COOKIE_VALUE_BYTES = 3500;
 
 export type ConsoleCookieName =
+  | typeof CONSOLE_LINK_COOKIE
   | typeof CONSOLE_SESSION_COOKIE
   | typeof CONSOLE_CSRF_COOKIE
   | typeof CONSOLE_LOGIN_STATE_COOKIE
@@ -58,6 +60,8 @@ function cookiePolicy(name: unknown): {
   readonly defaultMaxAgeSeconds?: number;
 } {
   switch (name) {
+    case CONSOLE_LINK_COOKIE:
+      return { path: '/', httpOnly: true, defaultMaxAgeSeconds: 300 };
     case CONSOLE_SESSION_COOKIE:
       return { path: '/', httpOnly: true };
     case CONSOLE_CSRF_COOKIE:

@@ -1,3 +1,5 @@
+import { normalizeLocalEntry, validLocalEntry } from '../../ui/portfolio-import-memory.js';
+import { importDate } from '../../ui/portfolio-import-dates.js';
 import { SECURITY_LIMITS } from '../../../security/constants.js';
 import { YAMLException } from 'js-yaml';
 import { diagnostic, isRecord, lineAt, type ImportDiagnostic } from './PortfolioImportDiagnostics.js';
@@ -73,12 +75,12 @@ function validTypeCounts(value: unknown, itemCount: number): boolean {
 }
 
 const ITEM_FIELDS = ['type', 'name', 'display_name', 'metadata', 'content', 'tags'];
-const CONSENT_FIELDS = ['acknowledgment', 'accepted_name', 'proposed_name', 'raw_note'];
+const CONSENT_FIELDS = ['source_created_at', 'source_modified_at', 'trust_acknowledgment', 'acknowledgment', 'accepted_name', 'proposed_name', 'raw_note'];
 const EXPORT_FIELDS = [...ITEM_FIELDS, 'version', 'updated_at', 'validation_status'];
 
 type ImportItemShapeReason = 'invalid_item_shape' | 'invalid_name' | 'invalid_metadata' | 'invalid_tags';
 
-export function parseImportElement(value: unknown, portable: boolean): ImportElement | ImportItemShapeReason {
+export function parseImportElement(value: unknown, portable: boolean, now = new Date()): ImportElement | ImportItemShapeReason {
   if (!isRecord(value) || !onlyFields(value, [...(portable ? EXPORT_FIELDS : ITEM_FIELDS), ...CONSENT_FIELDS])) return 'invalid_item_shape';
   const { type, name, display_name: displayName = null, metadata = {}, content = '', tags = [] } = value;
   if (!validImportOptions(value, portable)) return 'invalid_item_shape';
@@ -88,12 +90,27 @@ export function parseImportElement(value: unknown, portable: boolean): ImportEle
   if (!isRecord(metadata)) return 'invalid_metadata';
   if (typeof content !== 'string') return 'invalid_item_shape';
   if (!Array.isArray(tags) || !tags.every((tag): tag is string => typeof tag === 'string')) return 'invalid_tags';
-  return { type, name, displayName, metadata, content, tags };
+  const dates = parseSourceDates(value, portable, now);
+  if (dates === null) return 'invalid_item_shape';
+  return { type, name, displayName, metadata, content, tags, ...dates };
+}
+
+function parseSourceDates(value: Record<string, unknown>, portable: boolean, now: Date) {
+  if (value.source_created_at === null || value.source_modified_at === null) return null;
+  const modified = value.source_modified_at ?? (portable ? value.updated_at : undefined);
+  const created = value.source_created_at ?? (portable && isRecord(value.metadata) ? importDate(value.metadata.created) : undefined);
+  if (modified === undefined && created === undefined) return {};
+  const start = importDate(created ?? modified);
+  const end = importDate(modified ?? created);
+  if (!start || !end) return null;
+  const latest = Math.min(Date.parse(end), now.getTime());
+  return { importDates: { created: new Date(Math.min(Date.parse(start), latest)), modified: new Date(latest) } };
 }
 
 function validImportOptions(value: Record<string, unknown>, portable: boolean): boolean {
-  const { acknowledgment, accepted_name: acceptedName, proposed_name: proposedName, raw_note: rawNote } = value;
-  return (acknowledgment === undefined || typeof acknowledgment === 'string' && acknowledgment.length <= 80) &&
+  const { acknowledgment, trust_acknowledgment: trust, accepted_name: acceptedName, proposed_name: proposedName, raw_note: rawNote } = value;
+  return (trust === undefined || acknowledgment === undefined && typeof trust === 'string' && trust.length <= 80) &&
+    (acknowledgment === undefined || typeof acknowledgment === 'string' && acknowledgment.length <= 80) &&
     (acceptedName === undefined || validImportName(acceptedName) && acceptedName.length <= 200) &&
     (proposedName === undefined || acceptedName === undefined && !rawNote &&
       validImportName(proposedName) && proposedName.length <= SECURITY_LIMITS.MAX_NAME_LENGTH) &&
@@ -102,8 +119,9 @@ function validImportOptions(value: Record<string, unknown>, portable: boolean): 
 
 export function importOptions(value: unknown) {
   if (!isRecord(value)) return {};
-  const { acknowledgment, accepted_name: acceptedName, proposed_name: proposedName, raw_note: rawNote } = value;
+  const { acknowledgment, trust_acknowledgment: trust, accepted_name: acceptedName, proposed_name: proposedName, raw_note: rawNote } = value;
   return {
+    trust: typeof trust === 'string' ? trust : undefined,
     acknowledgment: typeof acknowledgment === 'string' ? acknowledgment : undefined,
     acceptedName: typeof acceptedName === 'string' ? acceptedName : undefined,
     proposedName: typeof proposedName === 'string' ? proposedName : undefined,
@@ -137,6 +155,7 @@ export function inspectUnsafeImportYaml(text: string): ImportDiagnostic | undefi
 }
 
 interface ImportStructure {
+  legacy?: boolean;
   issue?: ImportDiagnostic;
   data?: Record<string, unknown>;
   retainedFields?: Record<string, unknown>;
@@ -164,7 +183,8 @@ function parseJsonObject(text: string): Record<string, unknown> | undefined {
 }
 
 function hasMemoryFields(data: Record<string, unknown> | undefined): boolean {
-  return data !== undefined && (Object.hasOwn(data, 'entries') || Object.hasOwn(data, 'metadata'));
+  return data !== undefined && (Object.hasOwn(data, 'entries') || Object.hasOwn(data, 'metadata') ||
+    isRecord(data.data) && Object.hasOwn(data.data, 'entries'));
 }
 
 function inspectMemoryYaml(text: string, portable: boolean): ImportStructure {
@@ -172,7 +192,7 @@ function inspectMemoryYaml(text: string, portable: boolean): ImportStructure {
   const json = parseJsonObject(source);
   const explicit = hasMemoryFields(json) || EXPLICIT_MEMORY.some(pattern => pattern.test(text));
   const unsafe = json ? undefined : inspectUnsafeImportYaml(text);
-  if (explicit && unsafe) return { issue: unsafe };
+  if (unsafe) return { issue: unsafe };
   // Match the loader's bounded parse even when the text lacks an explicit YAML marker.
   let data;
   try {
@@ -184,14 +204,12 @@ function inspectMemoryYaml(text: string, portable: boolean): ImportStructure {
     const lineOffset = lineAt(text, text.length - text.trimStart().length) - 1;
     return { issue: yamlDiagnostic(error, lineOffset) };
   }
-  return inspectParsedMemory(data, explicit || hasMemoryFields(data), portable, unsafe);
+  return inspectParsedMemory(data, explicit || hasMemoryFields(data), portable);
 }
 
-function inspectParsedMemory(data: Record<string, unknown>, structured: boolean, portable: boolean,
-  unsafe: ImportDiagnostic | undefined): ImportStructure {
+function inspectParsedMemory(data: Record<string, unknown>, structured: boolean, portable: boolean): ImportStructure {
   const decoded = structured ? data : retainedMemoryRootFields(data);
   if (!decoded) return {};
-  if (unsafe) return { issue: unsafe };
   if (hasReservedYamlKey(decoded)) {
     return { issue: diagnostic('unsafe_yaml', 'YAML safety', 'Remove reserved object and merge keys from the definition.', 'content') };
   }
@@ -212,17 +230,32 @@ function hasReservedYamlKey(value: unknown): boolean {
   return Object.entries(value).some(([key, child]) => RESERVED_YAML_KEYS.has(key) || hasReservedYamlKey(child));
 }
 
-function checkMemoryFields(data: Record<string, unknown>, portable: boolean): { issue?: ImportDiagnostic; data?: Record<string, unknown> } {
-  if (validMemoryFields(data, portable)) return { data };
+function checkMemoryFields(data: Record<string, unknown>, portable: boolean): ImportStructure {
+  if (isRecord(data.data) && Object.hasOwn(data.data, 'entries')) {
+    const { data: nested, ...outer } = data;
+    const legacy = { ...nested, ...outer };
+    if (!Object.hasOwn(outer, 'entries') && validMemoryFields(legacy, portable)) return { data: legacy, legacy: true };
+  } else if (validMemoryFields(data, portable)) return { data };
   return { issue: diagnostic('invalid_memory_structure', 'Memory schema',
-    'Supply entries as an array and metadata as an object.', 'entries') };
+    'Check the entries array, text, dates, tags and local validation fields. Metadata must be an object.', 'entries') };
 }
 
 function validMemoryFields(data: Record<string, unknown>, portable: boolean): boolean {
   const hasEntries = Object.hasOwn(data, 'entries');
   const hasMetadata = Object.hasOwn(data, 'metadata');
+  if (Array.isArray(data.entries) && !data.entries.every(validLocalEntry)) return false;
   return (hasEntries ? Array.isArray(data.entries) : hasMetadata && !portable) &&
     (!hasMetadata || isRecord(data.metadata));
+}
+
+// Scan the original decoded fields before demoting historical validation evidence.
+export function normalizeImportMemory(element: ImportElement, portable: boolean): ImportElement {
+  if (element.type !== 'memories') return element;
+  const { data, legacy } = inspectImportStructure(element, portable);
+  if (!data || !Array.isArray(data.entries)) return element;
+  const entries = data.entries.map(normalizeLocalEntry);
+  if (JSON.stringify(data.entries) === JSON.stringify(entries) && !legacy) return element;
+  return { ...element, content: JSON.stringify({ ...data, entries }) };
 }
 
 function yamlDiagnostic(error: unknown, lineOffset: number): ImportDiagnostic {

@@ -3,7 +3,7 @@ import { withSystemContext } from '../../../database/admin.js';
 import { appendSecurityAuditEventWithTx, type AuditSink, type DurableAuditEvent } from '../../../security/auditSink.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import type { DrizzleTx } from '../../../database/db-utils.js';
-import type { ConsoleAdminAuditEvent , IAdminAuditWriter } from '../../audit/IAdminAuditWriter.js';
+import type { ConsoleAdminAuditEvent, IAdminAuditWriter } from '../../audit/IAdminAuditWriter.js';
 import {
   appendConsoleAdminAuditEventWithTx,
   type AdminAuditHmacKeyResolver,
@@ -26,6 +26,7 @@ import {
 import type {
   ConsoleRoleAssignment,
   IdentityLinkInput,
+  IdentityLinkOutcome,
   IdentityMutationResult,
   IdentityUnlinkInput,
   PrincipalAuthzVersionBumpInput,
@@ -36,7 +37,8 @@ import type {
   PrincipalStateChange,
   RoleGrantInput,
   RoleRevokeInput,
- IConsoleAccountAdminStore } from '../../stores/IConsoleAccountAdminStore.js';
+  IConsoleAccountAdminStore,
+} from '../../stores/IConsoleAccountAdminStore.js';
 import type {
   AllowlistAddInput,
   AllowlistRemoveInput,
@@ -71,7 +73,7 @@ export interface AccountAdminMutationTransactionContext extends MutationTransact
   enablePrincipal(input: PrincipalEnableInput): Promise<PrincipalStateChange | null>;
   bumpPrincipalAuthzVersion(input: PrincipalAuthzVersionBumpInput): Promise<PrincipalStateChange | null>;
   deletePrincipal(input: PrincipalDeletionInput): Promise<PrincipalDeletionOutcome | null>;
-  linkIdentity(input: IdentityLinkInput): Promise<IdentityMutationResult | null>;
+  linkIdentity(input: IdentityLinkInput): Promise<IdentityLinkOutcome>;
   unlinkIdentity(input: IdentityUnlinkInput): Promise<IdentityMutationResult | null>;
   addAllowlistEntry(input: AllowlistAddInput): Promise<ConsoleAccountAllowlistEntry>;
   updateAllowlistEntry(input: AllowlistUpdateInput): Promise<ConsoleAccountAllowlistEntry | null>;
@@ -153,20 +155,57 @@ export interface InMemoryAccountAdminMutationTransactionRunnerOptions {
   readonly securityAuditSink?: AuditSink | null;
 }
 
+interface StagedLink {
+  outcome: IdentityLinkOutcome;
+  finish(commit: boolean): void;
+}
+
+function supportsStaging(store: IConsoleAccountAdminStore): store is IConsoleAccountAdminStore & {
+  stageIdentityLink(input: IdentityLinkInput): StagedLink;
+} {
+  return 'stageIdentityLink' in store && typeof store.stageIdentityLink === 'function';
+}
+
 export class InMemoryAccountAdminMutationTransactionRunner
 implements IAccountAdminMutationTransactionRunner {
   constructor(private readonly options: InMemoryAccountAdminMutationTransactionRunnerOptions) {}
 
   async run<T>(operation: (tx: AccountAdminMutationTransactionContext) => Promise<T>): Promise<T> {
-    const auditState = { writes: 0 };
-    const result = await operation({
+    const auditState = { writes: 0, linkPending: false };
+    const staged: StagedLink[] = [];
+    let commit = false;
+    try {
+      const result = await operation(this.contextFor(staged, auditState));
+      if (auditState.writes === 0 || auditState.linkPending) {
+        throw new Error('account-admin mutation transaction completed without admin audit');
+      }
+      commit = true;
+      return result;
+    } finally {
+      for (const link of staged) {
+        link.finish(commit);
+      }
+    }
+  }
+
+  private contextFor(
+    staged: StagedLink[], auditState: { writes: number; linkPending: boolean },
+  ): AccountAdminMutationTransactionContext {
+    return {
       grantRole: input => this.options.accountAdminStore.grantRole(input),
       revokeRole: input => this.options.accountAdminStore.revokeRole(input),
       disablePrincipal: input => this.options.accountAdminStore.disablePrincipal(input),
       enablePrincipal: input => this.options.accountAdminStore.enablePrincipal(input),
       bumpPrincipalAuthzVersion: input => this.options.accountAdminStore.bumpPrincipalAuthzVersion(input),
       deletePrincipal: input => this.options.accountAdminStore.deletePrincipal(input),
-      linkIdentity: input => this.options.accountAdminStore.linkIdentity(input),
+      linkIdentity: async input => {
+        const store = this.options.accountAdminStore;
+        if (!supportsStaging(store)) throw new Error('Account store cannot stage an identity link');
+        const link = store.stageIdentityLink(input);
+        staged.push(link);
+        auditState.linkPending = true;
+        return link.outcome;
+      },
       unlinkIdentity: input => this.options.accountAdminStore.unlinkIdentity(input),
       addAllowlistEntry: input => this.options.accountAllowlistStore.add(input),
       updateAllowlistEntry: input => this.options.accountAllowlistStore.update(input),
@@ -174,14 +213,13 @@ implements IAccountAdminMutationTransactionRunner {
       appendSecurityInvalidationEvent: input => this.options.securityInvalidationStore.appendEvent(input),
       writeAdminAuditEvent: async event => {
         await this.options.adminAuditWriter.write(event);
+        auditState.linkPending = false;
         auditState.writes += 1;
       },
       writeSecurityAuditEvent: async event => {
         await this.options.securityAuditSink?.write(event);
         auditState.writes += 1;
       },
-    });
-    if (auditState.writes === 0) throw new Error('account-admin mutation transaction completed without admin audit');
-    return result;
+    };
   }
 }

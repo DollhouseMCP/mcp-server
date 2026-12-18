@@ -1,10 +1,14 @@
+import { databaseSecrets, requireEnvelope } from '../../../src/security/keys/databaseSecrets.js';
+import { allowlistTombstoneKeyWithTx } from '../../../src/database/allowlistTombstone.js';
+import { auditHmacKeys } from '../../../src/database/schema/auditHmacKeys.js';
+import { DENY_KEY_ID, encodeAuditHmacDbKey } from '../../../src/security/auditHmacKey.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
 import { withSystemContext } from '../../../src/database/admin.js';
 import { authAccounts, authKv } from '../../../src/database/schema/auth.js';
 import { accountInvitationGenerations as generations, accountInvitationClaimAssertions as claims } from '../../../src/database/schema/invitations.js';
 import { users } from '../../../src/database/schema/users.js';
-import { userAdminRoles } from '../../../src/database/schema/webConsole.js';
+import { accountAllowlistEntries, userAdminRoles } from '../../../src/database/schema/webConsole.js';
 import type { InvitationManagementAudit } from '../../../src/invitations/IInvitationManagementStore.js';
 import { PostgresInvitationManagementStore } from '../../../src/invitations/PostgresInvitationManagementStore.js';
 import { PostgresInvitationClaimStore } from '../../../src/invitations/PostgresInvitationClaimStore.js';
@@ -12,6 +16,7 @@ import { PostgresInvitationActivationStore, type InvitationActivationInput } fro
 import { PostgresOnboardingStore, ONBOARDING_SESSION_MODEL, ONBOARDING_OWNER_MODEL } from '../../../src/invitations/onboarding/PostgresOnboardingStore.js';
 import { appendSecurityAuditEventWithTx } from '../../../src/security/auditSink.js';
 import { appendConsoleAdminAuditEventWithTx } from '../../../src/web-console/audit/PostgresAdminAuditWriter.js';
+import { deleteConsolePrincipalWithTx } from '../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
 import { PostgresConsoleAccountAllowlistStore, addAccountAllowlistEntryWithTx, removeAccountAllowlistEntryWithTx } from '../../../src/web-console/stores/PostgresConsoleAccountAllowlistStore.js';
 import { closeTestDb, getTestAdminDb, isDatabaseAvailable } from './test-db-helpers.js';
 
@@ -76,6 +81,34 @@ async function expectPending(f: Fixture) {
   expect(await state(f)).toEqual({ activation_state: 'pending_activation', invitation_state: 'pending', claim_state: 'open', identities: 0, roles: 0, grants: 0, invalidations: 0, audits: 0, sessions: 0 });
 }
 
+async function eraseGithubAccount(f: Fixture, admin: boolean) {
+  const userId = randomUUID();
+  const githubId = f.input.githubId;
+  const email = `Removed-${userId}@example.org`;
+  const githubUsername = `U-${userId}`;
+  const sub = `github_${githubId}`;
+  await withSystemContext(getTestAdminDb(), async tx => {
+    await tx.insert(users).values({ id: userId, username: `erase-${userId}`, email });
+    await tx.insert(authAccounts).values({
+      userId, sub, provider: 'github', externalSub: githubId, email,
+      rawProfile: { user: { login: githubUsername } },
+    });
+    const grant = { createdByUserId: f.inviterId, createdAt: new Date(), note: email };
+    const previous = await addAccountAllowlistEntryWithTx(tx, { ...grant, kind: 'email', value: email });
+    await removeAccountAllowlistEntryWithTx(tx, { id: previous.id, revokedByUserId: f.inviterId, revokedAt: new Date() });
+    await addAccountAllowlistEntryWithTx(tx, { ...grant, kind: 'email', value: email });
+    await addAccountAllowlistEntryWithTx(tx, { ...grant, kind: 'github_username', value: githubUsername });
+    await addAccountAllowlistEntryWithTx(tx, { ...grant, kind: 'github_id', value: githubId });
+    await deleteConsolePrincipalWithTx(tx, {
+      userId, deletedByUserId: admin ? f.inviterId : userId, deletedAt: new Date(),
+      createAllowlistDenyTombstone: admin,
+    });
+  });
+  const rows = await getTestAdminDb().select().from(accountAllowlistEntries)
+    .where(eq(accountAllowlistEntries.createdByUserId, f.inviterId));
+  return { rows, sub, githubId, email: email.toUpperCase(), githubUsername: githubUsername.toLowerCase() };
+}
+
 describe('atomic invitation GitHub activation', () => {
   it.each([null, 'different-address@example.org'])('activates by immutable GitHub ID with optional unrelated metadata email %s', async email => {
     if (!databaseAvailable) return;
@@ -108,6 +141,53 @@ describe('atomic invitation GitHub activation', () => {
     expect(await state(f)).toEqual(before);
     const [identity] = await getTestAdminDb().select().from(authAccounts).where(eq(authAccounts.sub, sub));
     expect(identity.userId).toBe(f.invitation.userId);
+  });
+
+  it('blocks verified signup and enrollment on each hashed admin-deletion identifier independently', async () => {
+    if (!databaseAvailable) return;
+    const f = await fixture();
+    const { rows, email, githubId, githubUsername, sub } = await eraseGithubAccount(f, true);
+    expect(rows.map(row => row.kind).sort()).toEqual(['email', 'github_id', 'github_username']);
+    for (const row of rows) {
+      expect(row.revokedAt).toBeInstanceOf(Date);
+      expect(row.normalizedValue).toMatch(/^hmac-sha256:v1:[a-f0-9]{64}$/);
+      expect(row.displayValue).toBe(row.normalizedValue);
+      expect(row.note).toBe('Deny tombstone created by account deletion');
+    }
+
+    const store = new PostgresConsoleAccountAllowlistStore(getTestAdminDb());
+    const otherId = `${githubId}1`;
+    for (const values of [{ email }, { githubUsername }, { githubId }]) {
+      const externalSub = values.githubId ?? otherId;
+      const subject = `github_${externalSub}`;
+      await expect(store.deniesIdentity(values)).resolves.toBe(true);
+      await expect(store.provisionAccountIfAllowed({
+        identity: { sub: subject, method: 'github', provider: 'github', githubId: externalSub, ...values },
+        account: { sub: subject, provider: 'github', externalSub, email: values.email,
+          emailVerified: true, createdAt: Date.now(), updatedAt: Date.now() },
+        required: false, selfSignupEnabled: true, selfSignupVerified: true,
+      })).resolves.toMatchObject({ allowed: false });
+      await expect(activate({
+        ...f.input, githubId: externalSub, githubLogin: values.githubUsername ?? null,
+        providerEmail: values.email ?? null, providerEmailVerified: true,
+      })).rejects.toThrow('denied by current sign-in policy');
+    }
+    await expectPending(f);
+    expect(await getTestAdminDb().select().from(authAccounts).where(eq(authAccounts.sub, sub))).toEqual([]);
+    await expect(store.deniesIdentity({ githubId: otherId })).resolves.toBe(false);
+    await store.add({ kind: 'github_id', value: githubId, createdByUserId: f.inviterId, createdAt: new Date() });
+    await expect(store.deniesIdentity({ githubId })).resolves.toBe(false);
+    await expect(store.deniesIdentity({ email })).resolves.toBe(true);
+  });
+
+  it('leaves no allowlist history or deny after self-service erasure', async () => {
+    if (!databaseAvailable) return;
+    const f = await fixture();
+    const { rows, email, githubId, githubUsername } = await eraseGithubAccount(f, false);
+    expect(rows).toEqual([]);
+    const store = new PostgresConsoleAccountAllowlistStore(getTestAdminDb());
+    await expect(store.deniesIdentity({ email, githubId, githubUsername })).resolves.toBe(false);
+    await expect(activate(f.input)).resolves.toMatchObject({ status: 'activated' });
   });
 
   it.each(['email', 'github_username'] as const)('honors current matching %s deny tombstones', async kind => {
@@ -384,7 +464,19 @@ describe('atomic invitation GitHub activation', () => {
       await removeAccountAllowlistEntryWithTx(tx, { id: grant.id, revokedByUserId: f.inviterId, revokedAt: new Date() });
       await addAccountAllowlistEntryWithTx(tx, { kind: 'email', value: f.invitation.emailOriginal, createdByUserId: f.inviterId, createdAt: new Date() });
     });
-    await expect(activate({ ...f.input, providerEmail: f.invitation.emailOriginal, providerEmailVerified: true })).rejects.toMatchObject({ code: 'invitation_invalid' });
+    // Exercise the historical deny against both representations of the exact same key.
+    const envelope = requireEnvelope(databaseSecrets());
+    for (const writeFormat of [1, 2] as const) {
+      await withSystemContext(getTestAdminDb(), async tx => {
+        const key = await allowlistTombstoneKeyWithTx(tx);
+        if (!key) throw new Error('Missing fixture deny key');
+        const encoded = encodeAuditHmacDbKey(DENY_KEY_ID, key, { writeFormat, envelope });
+        await tx.update(auditHmacKeys).set(encoded).where(eq(auditHmacKeys.kid, DENY_KEY_ID));
+        expect(await allowlistTombstoneKeyWithTx(tx)).toEqual(key);
+      });
+      await expect(activate({ ...f.input, providerEmail: f.invitation.emailOriginal, providerEmailVerified: true }))
+        .rejects.toMatchObject({ code: 'invitation_invalid' });
+    }
     await expectPending(f);
   });
 
@@ -425,7 +517,9 @@ describe('atomic invitation GitHub activation', () => {
     const f = await fixture();
     if (change === 'revoke') await management().runMutation(audit, mutation => mutation.revoke(f.invitation.id, randomUUID()));
     if (change === 'regenerate') await management().runMutation(audit, mutation => mutation.regenerate({ invitationId: f.invitation.id, credentialSecret: randomBytes(32), ttlHours: 1, correlationId: randomUUID() }));
-    await expect(activate(change === 'owner' ? { ...f.input, claimOwnerHash: randomBytes(32) } : f.input)).rejects.toMatchObject({ code: change === 'revoke' ? 'invitation_revoked' : change === 'regenerate' ? 'invitation_superseded' : 'invitation_invalid' });
+    const codes = { revoke: 'invitation_revoked', regenerate: 'invitation_superseded', owner: 'invitation_invalid' };
+    const input = change === 'owner' ? { ...f.input, claimOwnerHash: randomBytes(32) } : f.input;
+    await expect(activate(input)).rejects.toMatchObject({ code: codes[change] });
     expect((await state(f)).activation_state).toBe('pending_activation');
     expect((await state(f)).identities).toBe(0);
   });

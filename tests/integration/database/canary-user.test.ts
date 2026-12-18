@@ -12,7 +12,7 @@ import { authAccounts } from '../../../src/database/schema/auth.js';
 import { users } from '../../../src/database/schema/users.js';
 import { userAdminRoles } from '../../../src/database/schema/webConsole.js';
 import { CanaryUserStateError, ensureCanaryUser } from '../../../src/web-console/canary/CanaryUser.js';
-import { PostgresConsoleAccountAdminStore } from '../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
+import { linkConsoleIdentityWithTx, PostgresConsoleAccountAdminStore } from '../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
 import { closeTestDb, getTestAdminDb } from './test-db-helpers.js';
 
 const required = process.env.DOLLHOUSE_REQUIRE_TEST_DATABASE === '1' ? describe : describe.skip;
@@ -71,7 +71,11 @@ required('the canary user on PostgreSQL', () => {
     expect(await store.disablePrincipal({ userId: CANARY_USER_UUID, disabledByUserId: by, disabledAt: at } as never)).toBeNull();
     expect(await store.bumpPrincipalAuthzVersion({ userId: CANARY_USER_UUID, bumpedAt: at } as never)).toBeNull();
     expect(await store.updatePrincipalProfile({ userId: CANARY_USER_UUID, displayName: 'Renamed', updatedAt: at } as never)).toBeNull();
-    expect(await store.linkIdentity({ userId: CANARY_USER_UUID, sub: 'local_nobody' } as never)).toBeNull();
+    for (const userId of [CANARY_USER_UUID, SYSTEM_USER_UUID]) {
+      const input = { userId, sub: 'local_nobody', linkedAt: at };
+      expect(await store.linkIdentity(input)).toEqual({ kind: 'principal_missing' });
+      expect(await db().transaction(tx => linkConsoleIdentityWithTx(tx, input))).toEqual({ kind: 'principal_missing' });
+    }
     expect(await store.deletePrincipal({ userId: CANARY_USER_UUID } as never)).toBeNull();
 
     // Still there, still inert, still unrenamed.

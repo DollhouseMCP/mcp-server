@@ -242,6 +242,7 @@ Common environment variables:
 | `DOLLHOUSE_HOSTED_HOSTNAME` | Public hostname, for example `mcp.example.com` | none |
 | `DOLLHOUSE_PUBLIC_BASE_URL` | Public URL, for example `https://mcp.example.com` | derived from hostname |
 | `DOLLHOUSE_HOSTED_PROXY_MODE` | Reverse proxy mode: `caddy-tls` or `caddy-http` | mode-specific |
+| `DOLLHOUSE_TLS_MIN_VERSION` | Minimum protocol for `caddy-tls`. Accepts exactly `TLSv1.2` or `TLSv1.3`. | `TLSv1.2` |
 | `DOLLHOUSE_HOSTED_BIND_ADDRESS` | IPv4 host interface for Caddy ports, for example `127.0.0.1` or `0.0.0.0` | mode-specific |
 | `DOLLHOUSE_HOSTED_HTTP_BIND_PORT` | Host HTTP port for Caddy | `80` for `cloud`/`enterprise`, `3000` for `lan` |
 | `DOLLHOUSE_HOSTED_HTTPS_BIND_PORT` | Host HTTPS port for Caddy TLS mode | `443` |
@@ -292,6 +293,30 @@ Remote wrapper variables:
 | `DOLLHOUSE_REMOTE_DRY_RUN` | Preview the remote plan without opening SSH | `false` |
 
 Secrets are created once and preserved in `.env.production`. The helper does not overwrite generated secrets on later runs, except for one upgrade path: if an existing deployment already has `/opt/dollhousemcp/.env`, selected values are imported once into `.env.production` so Docker Compose interpolation does not generate credentials that differ from the initialized Postgres volume. When `.env.production` already exists, only database/connection keys are reconciled from `.env`; auth and runtime secrets already present in `.env.production` are preserved. The helper records that upgrade in `.legacy-env-imported`; remove that marker only if you intentionally need to re-import from `.env`. Set `DOLLHOUSE_HOSTED_IMPORT_LEGACY_ENV=false` to disable the import.
+
+**Choosing the TLS minimum**
+
+With `caddy-tls`, the default keeps the existing Caddyfile and
+[Caddy’s TLS 1.2–1.3 range](https://caddyserver.com/docs/caddyfile/directives/tls).
+Set `DOLLHOUSE_TLS_MIN_VERSION=TLSv1.3` on the local or remote helper to
+require TLS 1.3 in both the normal and verification profiles. Check all
+clients, health checks and edge-to-origin connections for compatibility first.
+Older clients will lose access. Native CI tests hybrid
+`X25519MLKEM768` negotiation on TLS 1.3 under both minimum settings.
+Clients may still negotiate classical groups.
+
+An explicit value takes precedence over the value saved in `.env.production`.
+If neither exists, the helper selects `TLSv1.2`. Blank or misspelled values
+fail validation. Omitting an override preserves the saved floor. To roll back,
+explicitly set `DOLLHOUSE_TLS_MIN_VERSION=TLSv1.2`. A change in either
+direction changes the Caddyfile on a TLS deployment, so use the qualified
+proxy update path with a protected recovery receipt. An unchanged proxy
+requires identical configuration.
+
+`caddy-http` emits no TLS directive and refuses a strict floor, including a
+persisted one. Reset the floor to `TLSv1.2` when switching from strict TLS to
+HTTP. Configure any external TLS terminator separately. The single-host
+Caddy-to-app connection remains HTTP.
 
 For deployments behind a public edge proxy such as Cloudflare, keep `DOLLHOUSE_TRUSTED_PROXIES` scoped to the proxy that directly connects to the app container, usually the Docker bridge CIDR. Put the public edge CIDRs in `DOLLHOUSE_HOSTED_CADDY_TRUSTED_PROXIES` instead. Caddy then validates the edge hop before forwarding a normalized client IP to the app. The helper validates `DOLLHOUSE_HOSTED_CADDY_TRUSTED_PROXIES` as a comma-separated CIDR list with sane IPv4/IPv6 prefix lengths; use Cloudflare's published API to verify provider ownership/currentness. The generated Caddy access logs redact common OAuth, invite, and token query parameters such as `code`, `state`, `token`, `invite`, `access_token`, and `client_secret`.
 

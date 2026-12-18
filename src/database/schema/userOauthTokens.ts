@@ -1,4 +1,4 @@
-import { customType, integer, timestamp, uuid, pgTable } from 'drizzle-orm/pg-core';
+import { check, customType, integer, timestamp, uuid, pgTable } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { users } from './users.js';
 
@@ -15,6 +15,7 @@ const bytea = customType<{ data: Buffer; driverData: Buffer }>({
  * this table through withUserContext/withUserRead, not withSystemContext.
  */
 export const userOauthTokens = pgTable('user_oauth_tokens', {
+  formatVersion: integer('format_version').notNull().default(1),
   userId: uuid('user_id').primaryKey().references(() => users.id, { onDelete: 'cascade' }),
   tokenCiphertext: bytea('token_ciphertext').notNull(),
   tokenIv: bytea('token_iv').notNull(),
@@ -25,4 +26,6 @@ export const userOauthTokens = pgTable('user_oauth_tokens', {
   keyVersion: integer('key_version').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`NOW()`),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().default(sql`NOW()`),
-});
+}, (table) => [
+  check('user_oauth_tokens_format', sql`${table.formatVersion} IN (1, 2)`),
+]);

@@ -302,10 +302,15 @@ export interface ElementWriteMetadata {
   visibility?: string;
 }
 
-/**
- * Options for {@link IWritableStorageLayer.writeContent}.
- */
+/** Validated historical timestamps for import creates only. */
+export interface ImportDates {
+  readonly created: Date;
+  readonly modified: Date;
+}
+
+/** Options for {@link IWritableStorageLayer.writeContent}. */
 export interface WriteContentOptions {
+  readonly importDates?: ImportDates;
   /** Relative source file used to infer memory type when imported YAML omits it. Never opened by the database. */
   readonly importSourcePath?: string;
   /**
@@ -352,6 +357,7 @@ export interface ElementPublication {
 }
 
 export interface ElementSaveOptions {
+  readonly importDates?: ImportDates;
   /** Synchronous observation of the write's own bytes/locator; observer errors never fail the save. */
   onPublished?: (publication: Readonly<ElementPublication>) => void;
   saveAttempt?: SaveAttemptWitness;

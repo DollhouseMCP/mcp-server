@@ -1,3 +1,4 @@
+import { CONNECT_HOOK_SCOPE } from './ConnectOAuthConstants.js';
 /**
  * InteractionRouter
  *
@@ -556,11 +557,24 @@ async function handleAuthMethodPost(
     return;
   }
 
+  await continueAuthenticatedInteraction(req, res, details, method, result.identity, deps);
+}
+
+/** Shared by form logins and verified social callbacks. Neither may bypass step-up or consent. */
+export async function continueAuthenticatedInteraction(
+  req: Request,
+  res: Response,
+  details: OidcInteractionDetails,
+  method: IAuthMethod,
+  identity: AuthenticatedIdentity,
+  deps: Pick<InteractionRouterDeps, 'provider' | 'storage' | 'defaultResource' | 'adminStepUp'>,
+): Promise<void> {
+  const { provider, storage, defaultResource, adminStepUp } = deps;
   // Admin step-up re-auth: route to the TOTP proof instead of finishing, so the
   // issued token carries amr=['otp']. Normal logins go through client consent,
   // which finishes the interaction on approval.
   if (isAdminStepUpRequest(details)) {
-    await beginAdminStepUpProof(req, res, storage, details, result.identity, adminStepUp);
+    await beginAdminStepUpProof(req, res, storage, details, identity, adminStepUp);
     return;
   }
 
@@ -568,10 +582,10 @@ async function handleAuthMethodPost(
     res,
     provider,
     details,
-    result.identity.sub,
+    identity.sub,
     storage,
     defaultResource,
-    buildClientConsentIdentitySummary(method, result.identity),
+    buildClientConsentIdentitySummary(method, identity),
   );
 }
 
@@ -1626,6 +1640,8 @@ function renderScopeList(scopes: string[]): string {
 
 function scopeDisplay(scope: string): { title: string; description: string } {
   switch (scope) {
+    case CONNECT_HOOK_SCOPE:
+      return { title: 'Pair local permission hooks', description: 'Create or revoke evaluation-only hook installations for your account. Hook credentials remain active until their expiry or your explicit revocation.' };
     case 'mcp':
       return {
         title: 'Use DollhouseMCP tools',
@@ -1683,6 +1699,12 @@ function providerDisplayName(provider: string): string {
   switch (provider) {
     case 'github':
       return 'GitHub';
+    case 'apple':
+      return 'Apple';
+    case 'google':
+      return 'Google';
+    case 'microsoft':
+      return 'Microsoft';
     case 'magic-link':
       return 'Email magic link';
     case 'local-password':

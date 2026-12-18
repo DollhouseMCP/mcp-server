@@ -33,7 +33,7 @@
 
  "Create a skill for            📁 Local portfolio            "Activate the Dollhouse
   writing blog posts"                                              Expert ensemble"
-                                 43 local starter elements:
+                                 Local starter elements
  "Edit the code review      ──▶  personas · skills ·       ──▶  Your AI now has
   persona to add security"       templates · agents ·           new behavior,
                                  memories · ensembles           capabilities, and
@@ -100,6 +100,8 @@ For clients that use `mcpServers`, add the `dollhousemcp` entry to your existing
 
 Claude Desktop users can install the [v2.1.0 Desktop Extension](https://github.com/DollhouseMCP/mcp-server/releases/tag/v2.1.0) (`.mcpb`). For VS Code, Codex and other configuration formats, see the [client setup guide](docs/guides/quick-start.md).
 
+To build your first element, try “Activate the welcome-to-the-dollhouse Dollhouse ensemble and help me create a weekly review template.”
+
 Restart the client and ask “List my Dollhouse personas” or “Activate the Dollhouse debug-detective persona.” See [Portfolio](#portfolio) for local paths and starter elements.
 
 ### Hosted Console and PostgreSQL
@@ -107,7 +109,7 @@ Restart the client and ask “List my Dollhouse personas” or “Activate the D
 1. Open your host's Console and sign in with GitHub OAuth or an email magic link, depending on what the host enables. You can manage your portfolio in the browser, export it from your account settings or delete your account.
 2. In **Connect**, choose your client. Add the supplied Streamable HTTP URL under a separate connection name and complete OAuth in the browser. [Check the connection](docs/guides/hosted-client-connection.md) by listing elements through the hosted entry. No local server is required.
 
-New hosted beta portfolios start with **4 elements** — the `dollhouse-expert` and `debug-detective` personas, the `code-review` skill and the `meeting-notes` template. Local and hosted copies do not sync automatically.
+New hosted beta portfolios include **21 starter elements** across all six types. Local and hosted copies do not sync automatically.
 
 **Bringing an existing portfolio?** In **Portfolio → Import portfolio**, choose a folder or portfolio export. [Preview import](docs/guides/migrating-to-postgres-and-hosted.md#path-b--hosted-dollhouse) sends the selection to the host. Review file-level diagnostics, conflicts and available storage before committing. Approve repairs and preview again, skip flagged files or explicitly consent to quarantine eligible items. Assistants cannot use quarantined content.
 
@@ -263,11 +265,11 @@ The standalone [`@dollhousemcp/hooks` package](packages/hooks/README.md) is in t
 
 ## Portfolio
 
-A fresh local stdio install starts with **43 bundled elements** in `~/DollhouseMCP/users/local-user/portfolio/` (under your user profile on Windows). The server checks SHA-256 hashes against [`data/HASHES.json`](data/HASHES.json) before trusting bundled content.
+A fresh local stdio install starts with **51 bundled elements** in `~/DollhouseMCP/users/local-user/portfolio/` (under your user profile on Windows). The server checks SHA-256 hashes against [`data/HASHES.json`](data/HASHES.json) before trusting bundled content.
 
 | Personas | Skills | Templates | Agents | Memories | Ensembles |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 7 | 9 | 8 | 7 | 5 | 7 |
+| 7 | 12 | 9 | 7 | 7 | 9 |
 
 Upgrades keep existing flat portfolios in `~/.dollhouse/portfolio/` and preserve your edits and deletions. You can work with local elements offline without an account. For guided help, activate the [`dollhouse-expert-suite` ensemble](data/ensembles/dollhouse-expert-suite.md).
 
@@ -276,10 +278,11 @@ Ask your local client to “open the portfolio browser” (`open_portfolio_brows
 <div align="center">
   <img src="docs/assets/portfolio-browser.png" alt="Portfolio Browser with the local portfolio selected and filters for all six element types" width="700" />
 
-  *This example shows 44 local elements across all six types
-  and 77 elements in the Collection.*
+  *Filter your local portfolio by element type or browse the community Collection.*
 </div>
 
+- **Local-first** — Everything works offline. No account required.
+- **Guided setup** starts with the **welcome-to-the-dollhouse** ensemble. Its **element-builder** skill helps you create and test one element. Use **ensemble-builder** to combine it with elements in your portfolio.
 - **GitHub sync** — Optionally back up your portfolio to a GitHub repository and share elements with others.
 - **Community Collection** — [Browse the collection](https://dollhousemcp.github.io/collection/) to see what's available, then install elements directly from your AI. Or [submit your own](https://github.com/DollhouseMCP/collection).
 

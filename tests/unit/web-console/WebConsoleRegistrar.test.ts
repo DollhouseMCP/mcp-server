@@ -8,6 +8,7 @@ import { catalogDigest, deriveSnapshot, type PlanCatalog } from '../../../src/bi
 import { InMemoryAuthStorageLayer } from '../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { claimSignupIntentForSubject, createSignupIntent, SIGNUP_INTENT_COOKIE_NAME } from '../../../src/auth/embedded-as/signupIntentStore.js';
+import { STARTER_ELEMENT_COUNT } from '../../../src/web-console/signup/StarterElementSpecs.js';
 import { resolveSelfSignupConfiguration } from '../../../src/web-console/signup/SelfSignupConfiguration.js';
 import { bootstrapWebConsoleSelfSignup } from '../../../src/web-console/WebConsoleSelfSignupBootstrap.js';
 import type { DiContainerFacade, RegisterOptions } from '../../../src/di/DiContainerFacade.js';
@@ -20,6 +21,7 @@ const TEST_PUBLIC_BASE_URL = 'https://console.example.test';
 const FIXED_NOW_ISO = '2026-05-26T12:00:00.000Z';
 
 jest.unstable_mockModule('../../../src/web-console/stores/PostgresConsoleSessionStore.js', () => ({
+  consoleSessionFromRow: jest.fn(),
   PostgresConsoleSessionStore: class PostgresConsoleSessionStore {
     constructor(readonly database: unknown) {}
   },
@@ -45,6 +47,10 @@ jest.unstable_mockModule('../../../src/web-console/stores/PostgresConsoleFactorS
   },
 }));
 jest.unstable_mockModule('../../../src/web-console/stores/PostgresConsoleAccountAllowlistStore.js', () => ({
+  accountAllowlistIdentityDecisionWithTx: jest.fn(),
+  allowlistLockIdentities: jest.fn(),
+  bootstrapAdminMatcherWithTx: jest.fn(),
+  hasActiveAccountAllowlistEntriesWithTx: jest.fn(),
   accountAllowlistDeniesIdentityWithTx: jest.fn(),
   accountAllowlistMatchesIdentityWithTx: jest.fn(),
   addAccountAllowlistEntryWithTx: jest.fn(),
@@ -1156,7 +1162,7 @@ describe('WebConsoleRegistrar', () => {
 
     const signupOptions = {
       selfSignupConfiguration: publicSignupConfiguration(),
-      selfSignupStarterPortfolio: { provisionForUser: () => Promise.resolve({ provisionedCount: 4, skippedExisting: false }) },
+      selfSignupStarterPortfolio: { provisionForUser: () => Promise.resolve({ provisionedCount: STARTER_ELEMENT_COUNT, skippedExisting: false }) },
     };
     const composition = await new WebConsoleRegistrar({
       ...signupOptions,

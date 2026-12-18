@@ -317,10 +317,11 @@ export class UnicodeValidator {
    * Check if content contains potentially dangerous Unicode patterns
    */
   static containsDangerousUnicode(content: string): boolean {
-    // Quick check for obviously dangerous patterns
-    return this.DIRECTION_OVERRIDE_CHARS.test(content) ||
-           this.ZERO_WIDTH_CHARS.test(content) ||
-           this.NON_PRINTABLE_CHARS.test(content) ||
+    // search leaves the shared global regexes' lastIndex untouched. A test()
+    // here could otherwise cause normalize() to skip the very character found.
+    return content.search(this.DIRECTION_OVERRIDE_CHARS) !== -1 ||
+           content.search(this.ZERO_WIDTH_CHARS) !== -1 ||
+           content.search(this.NON_PRINTABLE_CHARS) !== -1 ||
            this.hasExcessiveUnicodeEscapes(content);
   }
 

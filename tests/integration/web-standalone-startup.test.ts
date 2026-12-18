@@ -68,7 +68,7 @@ async function checkShell(base: string, explicit: boolean) {
 async function checkStarters(list: Listing, portfolio: string, sentinel: boolean) {
   const expected = (await readdir(resolve('data'), { recursive: true }))
     .filter(file => file.includes(sep) && /\.(md|yaml)$/.test(file)).map(file => file.split(sep).join('/'));
-  expect(expected).toHaveLength(43);
+  expect(expected).toHaveLength(51);
   expected.push(BASELINE);
   if (sentinel) expected.push(`personas/${EXPLICIT}.md`);
   const actual = Object.entries(list.elements).flatMap(([type, items]) => items.map(item => `${type}/${item.filename}`));

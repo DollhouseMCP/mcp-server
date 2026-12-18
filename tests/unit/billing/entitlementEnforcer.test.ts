@@ -5,6 +5,7 @@ import {
   LocalEntitlements,
   catalogDigest,
   deriveSnapshot,
+  principalKey,
   type Grant,
   type PlanCatalog,
   type Principal,
@@ -24,6 +25,10 @@ import {
   type SupervisionCreditAlert,
   type SupervisionCreditLedger,
 } from '../../../src/billing/SupervisionCreditEvaluator.js';
+import {
+  computeCreditBudget, computeCrossedThresholds, thresholdAlertId, type SpendInput, type SpendResult, type PeriodUsage,
+} from '../../../src/billing/creditSpend.js';
+import { selectUsageWindow } from '../../../src/billing/usagePeriod.js';
 import { evaluatePermission } from '../../../src/handlers/mcp-aql/evaluatePermission.js';
 import { classifyTool, evaluateCliToolPolicy } from '../../../src/handlers/mcp-aql/policies/ToolClassification.js';
 import { evaluateHostedHookPolicy } from '../../../src/web-console/modules/hooks/HostedHookPolicy.js';
@@ -108,30 +113,43 @@ function makeReader(snapshot: Snapshot | null, options: {
 }
 
 class InMemoryCreditLedger implements SupervisionCreditLedger {
-  public used = 0;
   public calls = 0;
-  private readonly seenKeys = new Map<string, number>();
+  private readonly receipts = new Map<string, { input: SpendInput; bucket: string }>();
+  private readonly periods = new Map<string, PeriodUsage>();
 
-  constructor(private readonly cap: number, private readonly shouldFail = false) {}
+  constructor(private readonly snapshot: Snapshot, private readonly shouldFail = false) {}
 
-  async spend(
-    _principal: Principal,
-    input: { idempotencyKey: string; credits: number; kind: string },
-  ): Promise<{ status: 'spent'; creditsUsed: number; replayed: boolean } | { status: 'human_confirmation_required' }> {
+  async spend(principal: Principal, input: SpendInput, now = NOW): Promise<SpendResult> {
     this.calls += 1;
     if (this.shouldFail) {
       throw new Error('Billing unavailable');
     }
-    const replayed = this.seenKeys.get(input.idempotencyKey);
-    if (replayed !== undefined) {
-      return { status: 'spent', creditsUsed: replayed, replayed: true };
+    const scope = principalKey(principal);
+    const key = JSON.stringify([scope, input.idempotencyKey]);
+    const prior = this.receipts.get(key);
+    if (prior) {
+      if (prior.input.kind !== input.kind || prior.input.credits !== input.credits) {
+        return { status: 'conflict', reason: 'request_mismatch', replayed: false, creditsCharged: 0 };
+      }
+      const original = this.periods.get(prior.bucket);
+      if (!original) {
+        return { status: 'conflict', reason: 'missing_period', replayed: false, creditsCharged: 0 };
+      }
+      return { ...original, status: 'receipt', replayed: true, originalCredits: prior.input.credits, creditsCharged: 0 };
     }
-    if (this.used + input.credits > this.cap) {
-      return { status: 'human_confirmation_required' };
+    const { start, end } = selectUsageWindow([], now, true);
+    const bucket = JSON.stringify([scope, start]);
+    const usage = this.periods.get(bucket) ?? { periodStart: start, periodEnd: end, creditsUsed: 0 };
+    const budget = computeCreditBudget(this.snapshot, 10);
+    const before = usage.creditsUsed;
+    if (before + input.credits > budget.totalCapCredits) {
+      return { ...usage, ...budget, status: 'human_confirmation_required', replayed: false, creditsCharged: 0 };
     }
-    this.used += input.credits;
-    this.seenKeys.set(input.idempotencyKey, this.used);
-    return { status: 'spent', creditsUsed: this.used, replayed: false };
+    const updated = { ...usage, creditsUsed: before + input.credits };
+    this.periods.set(bucket, updated);
+    this.receipts.set(key, { input, bucket });
+    const thresholds = computeCrossedThresholds(before, updated.creditsUsed, budget.includedCreditsMonthly);
+    return { ...updated, ...budget, status: 'spent', creditsCharged: input.credits, replayed: false, thresholds };
   }
 }
 
@@ -239,7 +257,7 @@ describe('EntitlementEnforcer', () => {
         NOW,
       );
       const { reader } = makeReader(lapsedSnapshot);
-      const ledger = new InMemoryCreditLedger(0);
+      const ledger = new InMemoryCreditLedger(lapsedSnapshot);
       const evaluator = new SupervisionCreditEvaluator({
         reader,
         ledger,
@@ -702,7 +720,7 @@ describe('SupervisionCreditEvaluator', () => {
       { overLimitPolicy: 'human_confirm_fallback', monthlySpendCapCents: 0, monthlySpendCapCurrency: 'usd' },
     );
     const { reader } = makeReader(snapshot);
-    const ledger = new InMemoryCreditLedger(100);
+    const ledger = new InMemoryCreditLedger(snapshot);
     const alerts: SupervisionCreditAlert[] = [];
     const evaluator = new SupervisionCreditEvaluator({
       reader,
@@ -746,11 +764,11 @@ describe('SupervisionCreditEvaluator', () => {
 
     // Replaying k2 (same idempotency key) must NOT re-emit the 80% alert or invoke onAlert again
     const replayedSecond = await evaluator.evaluate({ principal: PRINCIPAL, idempotencyKey: 'k2', credits: 10, kind: 'llm' });
-    expect(replayedSecond).toMatchObject({
-      decision: 'allow',
-      creditsUsed: 80,
-      creditsRemaining: 20,
-      alertsEmitted: [],
+    expect(replayedSecond).toEqual({
+      decision: 'replay', reason: 'already_spent', deterministic: false, replayed: true,
+      creditsCharged: 0, originalCredits: 10, creditsUsed: 80,
+      periodStart: new Date('2030-01-01T00:00:00Z'), periodEnd: FUTURE,
+      alertsEmitted: [], gatekeeper: DETERMINISTIC_GATEKEEPER,
     });
     expect(alerts).toHaveLength(1);
 
@@ -793,7 +811,7 @@ describe('SupervisionCreditEvaluator', () => {
       { overLimitPolicy: 'metered_cap', monthlySpendCapCents: 250, monthlySpendCapCurrency: 'usd' },
     );
     const { reader } = makeReader(snapshot);
-    const ledger = new InMemoryCreditLedger(125);
+    const ledger = new InMemoryCreditLedger(snapshot);
     const alerts: SupervisionCreditAlert[] = [];
     const evaluator = new SupervisionCreditEvaluator({
       reader,
@@ -840,13 +858,16 @@ describe('SupervisionCreditEvaluator', () => {
       overLimitPolicy: 'metered_cap',
       reason: 'metered_spend_cap_reached',
       portalUrl: PORTAL_URL,
+      creditsUsed: 125, inOverage: true, alertsEmitted: [],
     });
+    expect(await evaluator.evaluate({ principal: PRINCIPAL, idempotencyKey: 'm3', kind: 'llm' })).toEqual(pastCap);
+    expect(alerts).toHaveLength(2);
   });
 
   it('escalates safely to human confirm on billing/ledger errors and tolerates alert hook failures', async () => {
     const snapshot = deriveSnapshot(CATALOG, [makeGrant({ modules: ['dollhouse', 'gateway'] })], [], NOW);
     const { reader } = makeReader(snapshot);
-    const failingLedger = new InMemoryCreditLedger(100, true);
+    const failingLedger = new InMemoryCreditLedger(snapshot, true);
     const evaluator = new SupervisionCreditEvaluator({
       reader,
       ledger: failingLedger,
@@ -862,8 +883,12 @@ describe('SupervisionCreditEvaluator', () => {
       reason: 'billing_unavailable',
     });
 
+    expect(onLedgerError).not.toHaveProperty('creditsUsed');
+    expect(onLedgerError).not.toHaveProperty('creditsRemaining');
+    expect(onLedgerError).not.toHaveProperty('inOverage');
+
     // Alert hook throwing never turns an escalation into an allow or crashes evaluation.
-    const workingLedger = new InMemoryCreditLedger(100);
+    const workingLedger = new InMemoryCreditLedger(snapshot);
     const throwingAlertEvaluator = new SupervisionCreditEvaluator({
       reader,
       ledger: workingLedger,
@@ -879,7 +904,7 @@ describe('SupervisionCreditEvaluator', () => {
   });
 
   it('bypasses metering completely in local mode and when DOLLHOUSE_BILLING_ENABLED=false', async () => {
-    const ledger = new InMemoryCreditLedger(0);
+    const ledger = new InMemoryCreditLedger(deriveSnapshot(CATALOG, [], [], NOW));
 
     const localEval = new SupervisionCreditEvaluator({
       reader: new LocalEntitlements(),
@@ -1027,5 +1052,111 @@ describe('EntitlementReader lazy snapshot provisioning', () => {
       payload: { error: { code: 'ENTITLEMENT_UNAVAILABLE' } },
     });
     expect(failedReconcile).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('supervision spend decisions', () => {
+  const request = { principal: PRINCIPAL, idempotencyKey: 'original', kind: 'llm' };
+  const snapshot = deriveSnapshot(CATALOG, [makeGrant()], [], NOW);
+  const january = new Date('2030-01-01T00:00:00Z');
+
+  function fixture(limits: Partial<Snapshot> = {}, access = snapshot) {
+    // Keep the initial reader independent so it cannot accidentally supply the budget.
+    const ledger = new InMemoryCreditLedger({ ...snapshot, ...limits });
+    const onAlert = jest.fn<(alert: SupervisionCreditAlert) => void>();
+    const evaluator = new SupervisionCreditEvaluator({
+      ledger, reader: makeReader(access).reader, creditPriceCents: 10, billingEnabled: true, onAlert, clock: () => NOW,
+    });
+    return { ledger, onAlert, evaluate: evaluator.evaluate.bind(evaluator) };
+  }
+
+  it.each([
+    ['metered_cap', 'metered_spend_cap_reached'], ['human_confirm_fallback', 'human_confirm_fallback'],
+  ] as const)('reports the measured zero under %s without a crossing', async (overLimitPolicy, reason) => {
+    const { evaluate, ledger, onAlert } = fixture({ overLimitPolicy, supervisionCreditsMonthly: 0 });
+    const refusal = await evaluate(request);
+    expect(refusal).toMatchObject({
+      decision: 'escalate_to_human_confirm', reason, overLimitPolicy, replayed: false, creditsCharged: 0,
+      creditsUsed: 0, creditsRemaining: 0, totalCapCredits: 0, inOverage: false,
+      periodStart: january, periodEnd: FUTURE, alertsEmitted: [], gatekeeper: DETERMINISTIC_GATEKEEPER,
+    });
+    expect(await evaluate(request)).toEqual(refusal);
+    expect(ledger.calls).toBe(2);
+    expect(onAlert).not.toHaveBeenCalled();
+  });
+
+  it('does not fabricate exhaustion for an oversized request or hide a subsequent real crossing', async () => {
+    const { evaluate, onAlert } = fixture({ overLimitPolicy: 'metered_cap' });
+    await evaluate({ ...request, credits: 20 });
+    const large = { ...request, idempotencyKey: 'large', credits: 81 };
+    const refusal = await evaluate(large);
+    expect(refusal).toMatchObject({
+      decision: 'escalate_to_human_confirm', creditsUsed: 20, creditsRemaining: 80, inOverage: false, alertsEmitted: [],
+    });
+    expect(await evaluate(large)).toEqual(refusal);
+    expect(onAlert).not.toHaveBeenCalled();
+    expect(await evaluate({ ...large, credits: 60 })).toMatchObject({ decision: 'allow', creditsUsed: 80, alertsEmitted: [80] });
+    expect(onAlert).toHaveBeenCalledTimes(1);
+    expect(onAlert).toHaveBeenCalledWith(expect.objectContaining({
+      alertId: thresholdAlertId(PRINCIPAL, january, 80), periodStart: january, periodEnd: FUTURE,
+    }));
+    expect(await evaluate({ ...request, idempotencyKey: 'last', credits: 20 })).toMatchObject({
+      decision: 'allow', creditsUsed: 100, creditsRemaining: 0, alertsEmitted: [100],
+    });
+  });
+
+  it('permits whole overage credits with no included allowance or percentage', async () => {
+    const { evaluate, onAlert } = fixture({
+      supervisionCreditsMonthly: 0, overLimitPolicy: 'metered_cap', monthlySpendCapCents: 25,
+    });
+    expect(await evaluate({ ...request, credits: 2 })).toMatchObject({
+      decision: 'allow', totalCapCredits: 2, creditsCharged: 2, inOverage: true, alertsEmitted: [],
+    });
+    expect(await evaluate({ ...request, idempotencyKey: 'next' })).toMatchObject({
+      decision: 'escalate_to_human_confirm', creditsUsed: 2, inOverage: true, alertsEmitted: [],
+    });
+    expect(onAlert).not.toHaveBeenCalled();
+  });
+
+  it('separates historical receipts from conflicts, including retries after a reset', async () => {
+    const { evaluate, onAlert } = fixture();
+    await evaluate(request);
+    await evaluate({ ...request, idempotencyKey: 'additional', credits: 3 });
+    const retry = { ...request, now: FUTURE };
+    expect(await evaluate(retry)).toEqual({
+      decision: 'replay', reason: 'already_spent', replayed: true, originalCredits: 1, creditsUsed: 4,
+      periodStart: january, periodEnd: FUTURE, deterministic: false, creditsCharged: 0,
+      alertsEmitted: [], gatekeeper: DETERMINISTIC_GATEKEEPER,
+    });
+    const conflict = {
+      decision: 'conflict', reason: 'idempotency_conflict', conflict: 'request_mismatch', replayed: false,
+      deterministic: false, creditsCharged: 0, alertsEmitted: [], gatekeeper: DETERMINISTIC_GATEKEEPER,
+    };
+    expect(await evaluate({ ...retry, kind: 'other' })).toEqual(conflict);
+    expect(await evaluate({ ...retry, credits: 2 })).toEqual(conflict);
+    expect(onAlert).not.toHaveBeenCalled();
+  });
+
+  it.each([[], [makeGrant({ modules: ['adapters'] })], [makeGrant({ endedAt: NOW })]])(
+    'keeps deterministic bypasses separate from blocked hosted work %#', async (...grants) => {
+      const { evaluate, ledger } = fixture({}, deriveSnapshot(CATALOG, grants, [], NOW));
+      expect(await evaluate(request)).toMatchObject({ decision: 'escalate_to_human_confirm', creditsCharged: 0 });
+      expect(await evaluate({ ...request, deterministic: true })).toMatchObject({ decision: 'allow', creditsCharged: 0 });
+      expect(await evaluate({ ...request, kind: 'deterministic_gatekeeper' })).toMatchObject({ decision: 'allow', creditsCharged: 0 });
+      expect(ledger.calls).toBe(0);
+    },
+  );
+
+  it.each([0, -1, 0.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])('rejects unit price %s', price => {
+    expect(() => computeCreditBudget(snapshot, price)).toThrow('Positive integer');
+    expect(() => new SupervisionCreditEvaluator({
+      reader: makeReader(snapshot).reader, ledger: new InMemoryCreditLedger(snapshot), creditPriceCents: price,
+    })).toThrow('Positive integer');
+  });
+
+  it('clamps overage to the SQL integer maximum', () => {
+    expect(computeCreditBudget({
+      ...snapshot, overLimitPolicy: 'metered_cap', monthlySpendCapCents: 2_147_483_647,
+    }, 1).totalCapCredits).toBe(2_147_483_647);
   });
 });

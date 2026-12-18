@@ -27,6 +27,7 @@ import { validateMemoryControlFields } from '../elements/memories/memoryYamlVali
 import { AbstractDatabaseStorageLayer } from './AbstractDatabaseStorageLayer.js';
 import { logger } from '../utils/logger.js';
 import type { ElementIndexEntry } from './types.js';
+import { importDateColumns } from './importDates.js';
 import type { ElementWriteMetadata, WriteContentOptions } from './IStorageLayer.js';
 import type { IMemoryHeadStore, MemoryHeadSnapshot, MemoryHeadToken } from './IMemoryHeadStore.js';
 import type { DatabaseMemoryLegacyMutationGuard } from './DatabaseMemoryLegacyMutationGuard.js';
@@ -406,7 +407,8 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       }
       if (synchronized) {
         await tx.update(elements)
-          .set({ memoryEntriesOutOfSync: false })
+          // Entry triggers touch updated_at. Restore import dates only after the final child write.
+          .set({ memoryEntriesOutOfSync: false, ...importDateColumns(options?.exclusive ? options.importDates : undefined) })
           .where(and(eq(elements.userId, userId), eq(elements.id, row.id)));
       }
 

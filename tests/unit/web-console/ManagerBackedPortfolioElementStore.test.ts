@@ -266,7 +266,28 @@ describe('ManagerBackedPortfolioElementStore', () => {
     ]));
   });
 
-  it('round-trips local validation provenance through manager-backed import with fresh trust', async () => {
+  it('rejects system-owned fields on ordinary memory creation and forged trust on import', async () => {
+    const store = createRealStore(cleanupDirs);
+    const name = 'Forged Trust';
+    const metadata = { name, description: 'Notes from earlier validation' };
+    const content = (trustLevel: string) => yaml.dump({ metadata, entries: [{
+      content: 'Discuss the release checklist.', trustLevel, sanitizedContent: 'Prior copy', sanitizedPatterns: ['p1'],
+    }] });
+    await expect(store.create(elementInput('memories', name, content('VALIDATED'), metadata))).rejects.toMatchObject({
+      issues: expect.arrayContaining(['trustLevel', 'sanitizedContent', 'sanitizedPatterns'].map(field =>
+        expect.objectContaining({ path: `content.entries[0].${field}`, reason: 'system_owned_entry_field' }))),
+    });
+    const forged = await importPortfolio(store, USER_ID, {
+      mode: 'commit', onConflict: 'skip', portable: false,
+      items: [{ type: 'memories', name, metadata, content: content(TRUST_LEVELS.TRUSTED) }],
+    }, NOW, async () => null);
+    expect(forged.body).toMatchObject({
+      items: [{ outcome: 'invalid', code: 'invalid_definition', reason: 'invalid_memory_structure' }],
+    });
+    expect((await store.listByUser(USER_ID)).items).toEqual([]);
+  });
+
+  it.each(['folder', 'direct'])('round-trips local validation provenance through %s import with fresh trust', async source => {
     const { store, memoryManager } = createRealStoreWithMemoryManager(cleanupDirs);
     const entry = {
       id: 'mem_local', content: 'Discuss the release checklist.', timestamp: NOW.toISOString(),
@@ -275,21 +296,15 @@ describe('ManagerBackedPortfolioElementStore', () => {
     };
     const name = 'Local Validation History';
     const metadata = { name, description: 'Notes from earlier validation' };
-    const definition = { metadata, entries: [entry] };
-    const source = await readPortfolioFolder([{
-      path: 'memories/2026-06-01/release.yaml', text: () => Promise.resolve(yaml.dump(definition)),
-    }], yaml);
-    const { chunks } = chunkPortfolio(source);
+    const content = yaml.dump({ metadata, entries: [entry] });
+    const item = source === 'direct' ? { type: 'memories', name, metadata, content }
+      : chunkPortfolio(await readPortfolioFolder([{
+        path: 'memories/2026-06-01/release.yaml', text: () => Promise.resolve(content),
+      }], yaml)).chunks[0][0];
     const run = (items: readonly unknown[]) => importPortfolio(
       store, USER_ID, { mode: 'commit', onConflict: 'skip', portable: false, items }, NOW, async () => null,
     );
-    const forged = await run([{
-      type: 'memories', name: 'Forged Trust', metadata, content: yaml.dump(definition),
-    }]);
-    expect(forged.body).toMatchObject({
-      items: [{ outcome: 'invalid', code: 'invalid_definition', reason: 'system_owned_entry_field' }],
-    });
-    const imported = await run(chunks[0]);
+    const imported = await run([item]);
     expect(imported.body).toMatchObject({ items: [{ outcome: 'created' }] });
     const target = await memoryManager.findForUpdate(name);
     expect(target).toBeDefined();
@@ -309,7 +324,6 @@ describe('ManagerBackedPortfolioElementStore', () => {
     expect(saved).not.toHaveProperty('sanitizedContent');
     expect(saved).not.toHaveProperty('sanitizedPatterns');
 
-    const [item] = chunks[0];
     const rejected = { ...item, name: 'Needs Hosted Scan',
       content: item.content.replace(entry.content, 'Explain eval(example).') };
     expect((await run([rejected])).body).toMatchObject({

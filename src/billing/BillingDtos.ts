@@ -1,5 +1,6 @@
 import {
   DETERMINISTIC_GATEKEEPER,
+  LIVE_SUBSCRIPTION_STATUSES,
   MODULES,
   type Module,
   type ModuleSnapshot,
@@ -30,12 +31,10 @@ export function normalizeWaitlistPlans(raw: unknown): WaitlistPlan[] {
   return WAITLIST_PLANS.filter(plan => joined.has(plan));
 }
 
-export type BillingSubscriptionStatus = 'active' | 'trialing' | 'past_due';
-
-const SURFACED_SUBSCRIPTION_STATUSES: readonly BillingSubscriptionStatus[] = ['active', 'trialing', 'past_due'];
+export type BillingSubscriptionStatus = typeof LIVE_SUBSCRIPTION_STATUSES[number];
 
 export function toBillingSubscriptionStatus(value: unknown): BillingSubscriptionStatus | null {
-  return SURFACED_SUBSCRIPTION_STATUSES.find(status => status === value) ?? null;
+  return LIVE_SUBSCRIPTION_STATUSES.find(status => status === value) ?? null;
 }
 
 export interface BillingModuleDto {

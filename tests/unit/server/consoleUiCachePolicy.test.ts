@@ -54,7 +54,7 @@ describe('hosted console static cache policy', () => {
       const assetBasePath = shell.text.match(/\/ui\/__assets\/[a-f0-9]{16}/)?.[0];
       expect(assetBasePath).toBeDefined();
       expect(shell.text).not.toContain('src="app.js"');
-      const localAssetUrls = [...shell.text.matchAll(/(?:src|href)="([^"]+)"/g)].map(match => match[1]);
+      const localAssetUrls = [...shell.text.matchAll(/(?:src|href)="([^"]+)"/g)].map(match => match[1]).filter(url => !url.startsWith('#'));
       expect(localAssetUrls.length).toBeGreaterThan(15);
       expect(localAssetUrls.every(url => url.startsWith(`${assetBasePath}/`))).toBe(true);
 

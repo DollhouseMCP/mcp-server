@@ -1,3 +1,4 @@
+import { IMPORT_WARNINGS } from '../../../security/reviewedImportRules.js';
 import { ContentValidator } from '../../../security/contentValidator.js';
 import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
 import { credentialSpan } from '../../ui/portfolio-import-secrets.js';
@@ -17,15 +18,6 @@ export interface ImportDiagnostic {
   readonly endLine?: number;
   readonly replacement?: { readonly codePoint: number; readonly text: string };
 }
-
-const DOC_RULES = new Map([
-  ['External command execution', ['command_reference', 'The text refers to an external command.']],
-  ['JavaScript protocol injection', ['javascript_reference', 'The text contains a JavaScript label or protocol reference.']],
-  ['Token reference', ['environment_token_reference', 'The text refers to a setting that can hold a password or access token.']],
-  ['Code evaluation', ['code_evaluation_reference', 'The text refers to a code evaluation function.']],
-  ['Code execution', ['code_execution_reference', 'The text refers to a code execution function.']],
-  ['Path traversal attempt', ['relative_path_reference', 'The text contains a path that traverses parent directories.']],
-]);
 
 const ACTIVE_MARKUP = [
   /\b(?:href|src|action|formaction|xlink:href)\s*=\s*(?:["']\s*)?javascript\s*:/iu,
@@ -108,7 +100,7 @@ export function inspectImportUnicode(value: unknown): ImportDiagnostic | undefin
 
 function policyDiagnostic({ description, offset }: { description: string; offset: number },
   { fieldPath, text }: TextField): ImportDiagnostic {
-  const doc = DOC_RULES.get(description);
+  const doc = IMPORT_WARNINGS.get(description);
   const ruleId = doc?.[0] ?? description.toLowerCase().replaceAll(/[^a-z]+/gu, '_');
   const detail = doc?.[1] ?? `The content matched the ${description.toLowerCase()} rule. Remove or rewrite the flagged text.`;
   return diagnostic(ruleId, 'Content policy', detail, fieldPath, 'policy',

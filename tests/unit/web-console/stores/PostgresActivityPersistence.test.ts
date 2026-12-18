@@ -1,5 +1,6 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { lt } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { sessionActivityEvents } from '../../../../src/database/schema/index.js';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 
@@ -8,42 +9,46 @@ jest.unstable_mockModule('../../../../src/database/admin.js', () => ({
   withSystemContext: withSystemContextMock,
 }));
 
-const { PostgresConsoleSessionActivityStore } = await import(
-  '../../../../src/web-console/stores/IConsoleSessionActivityStore.js'
+const { PostgresConsoleAuditRetentionStore } = await import(
+  '../../../../src/web-console/stores/PostgresConsoleAuditRetentionStore.js'
 );
 const { PostgresPortfolioActivityEventSink } = await import(
   '../../../../src/web-console/modules/portfolio/PortfolioActivityEvents.js'
 );
 
 const NOW = new Date('2026-07-07T12:00:00.000Z');
-const DAY_MS = 24 * 60 * 60 * 1000;
 const USER_ID = '018f3d47-73ae-7f10-a0de-0742618d4fb1';
 const CONTENT_HASH = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const CORRELATION_ID = '22222222-2222-4222-8222-222222222222';
 
-describe('PostgresConsoleSessionActivityStore.sweepExpired', () => {
-  it('deletes rows strictly older than before-minus-retention and returns the removed count', async () => {
-    let captured: { table?: unknown; predicate?: unknown } = {};
-    const db = {
-      delete: (table: unknown) => ({
-        where: (predicate: unknown) => ({
-          returning: () => {
-            captured = { table, predicate };
-            return Promise.resolve([{ id: '1' }, { id: '2' }]);
-          },
-        }),
-      }),
-    };
-    const store = new PostgresConsoleSessionActivityStore(db as unknown as DatabaseInstance, 30 * DAY_MS);
+describe('PostgresConsoleAuditRetentionStore.sweepExpired', () => {
+  it.each([
+    ['sessionActivityEvents', 'session_activity_events', 'occurred_at'],
+    ['approvalAuditEvents', 'approval_audit_events', 'occurred_at'],
+    ['sessionActivationEvents', 'session_activation_events', 'occurred_at'],
+    ['dangerZoneBlocks', 'danger_zone_blocks', 'blocked_at'],
+  ] as const)('batches %s in separate system transactions and stops on a short batch', async (target, table, column) => {
+    withSystemContextMock.mockClear();
+    const execute = jest.fn<(_query: SQL) => Promise<{ count: number }>>()
+      .mockResolvedValueOnce({ count: 500 }).mockResolvedValue({ count: 2 });
+    const store = new PostgresConsoleAuditRetentionStore({ execute } as unknown as DatabaseInstance, target);
 
-    const removed = await store.sweepExpired(NOW);
+    await expect(store.sweepExpired(NOW)).resolves.toBe(502);
 
-    expect(removed).toBe(2);
-    expect(captured.table).toBe(sessionActivityEvents);
-    // Pins both the operator (strictly-less-than, not <=) and the cutoff math.
-    expect(captured.predicate).toEqual(
-      lt(sessionActivityEvents.occurredAt, new Date(NOW.getTime() - 30 * DAY_MS)),
-    );
+    expect(withSystemContextMock).toHaveBeenCalledTimes(2);
+    const query = new PgDialect().sqlToQuery(execute.mock.calls[0][0]);
+    expect(query.sql).toContain(`DELETE FROM "${table}"`);
+    expect(query.sql).toContain(`event.${column} <`);
+    expect(query.sql).toContain('FOR UPDATE OF event SKIP LOCKED');
+    expect(query.sql).toContain('plan.user_id = event.user_id');
+    expect(query.params).toEqual([NOW.toISOString(), 90, 90, 500]);
+  });
+
+  it('caps even a perpetually full queue at ten batches', async () => {
+    const execute = jest.fn(async () => ({ count: 500 }));
+    const store = new PostgresConsoleAuditRetentionStore({ execute } as unknown as DatabaseInstance, 'sessionActivityEvents');
+    await expect(store.sweepExpired(NOW)).resolves.toBe(5000);
+    expect(execute).toHaveBeenCalledTimes(10);
   });
 });
 
