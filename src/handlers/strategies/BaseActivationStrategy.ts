@@ -105,8 +105,10 @@ export abstract class BaseActivationStrategy {
     const allowPatterns = restrictions.allowPatterns as string[] | undefined;
     if (allowPatterns?.length) {
       const shown = allowPatterns.slice(0, 5).join(', ');
-      parts.push(`> Allowed only: ${shown}${allowPatterns.length > 5 ? '...' : ''}`);
-      parts.push(...recoveryGuidance(String(metadata.name), gatekeeper as ElementGatekeeperPolicy));
+      parts.push(
+        `> Allowed only: ${shown}${allowPatterns.length > 5 ? '...' : ''}`,
+        ...recoveryGuidance(String(metadata.name), gatekeeper as ElementGatekeeperPolicy),
+      );
     }
     const approvalPolicy = restrictions.approvalPolicy as Record<string, unknown> | undefined;
     const requireApproval = approvalPolicy?.requireApproval as string[] | undefined;

@@ -46,7 +46,7 @@ function isActiveRestrictor(input: Record<string, unknown>, elements: ActiveElem
   if (!hasOnlyKeys(params, ['element_type', 'element_name']) || !validType(input, params, false)) return false;
   const name = params.element_name;
   const type = input.element_type ?? params.element_type;
-  if (typeof type !== 'string' || typeof name !== 'string' || !name || name !== name.trim()) return false;
+  if (typeof type !== 'string' || typeof name !== 'string' || name.length === 0 || name !== name.trim()) return false;
   if (elements.some(element => blocksDeactivation(element.metadata.gatekeeper, type))) return false;
   return elements.some(element => element.type === type && element.name === name && !element.executionIdentity
     && element.metadata.gatekeeper?.externalRestrictions?.allowPatterns?.length);
