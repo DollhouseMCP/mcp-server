@@ -144,9 +144,9 @@ describe('External allowlist recovery (#3527)', () => {
     for (const operation of ['deactivate_element', 'get_active_elements']) {
       expect(() => assertActivationRecovery(type, { name, gatekeeper: { deny: [operation] } })).toThrow(operation);
     }
-    expect(() => assertActivationRecovery(type, { name, gatekeeper: {
-      scopeRestrictions: { allowedTypes: ['skill'] },
-    } })).toThrow('deactivate_element');
+    for (const scopeRestrictions of [{ allowedTypes: ['skill'] }, { blockedTypes: [type] }]) {
+      expect(() => assertActivationRecovery(type, { name, gatekeeper: { scopeRestrictions } })).toThrow('deactivate_element');
+    }
   });
 
   it.each([
