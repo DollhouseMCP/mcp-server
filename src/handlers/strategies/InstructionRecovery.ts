@@ -74,7 +74,7 @@ export class InstructionRecovery {
       if (this.truncated || this.blocked(type)) return;
       try {
         if (type === ElementType.TEMPLATE) {
-          await this.visit(templates, entry => this.resolve(type, entry.name, [], undefined));
+          await this.visit(templates, entry => this.resolve(type, entry.name, []));
           // Prepared templates have no live activation set. Unfiltered reads already
           // visited them through their ensembles.
           if (filter && !this.blocked(ElementType.ENSEMBLE)) await this.activeDefinitions(ElementType.ENSEMBLE, true);

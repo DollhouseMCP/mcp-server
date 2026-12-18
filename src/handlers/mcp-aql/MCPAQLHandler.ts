@@ -1498,6 +1498,11 @@ export class MCPAQLHandler {
     };
   }
 
+  private requestHandlers(view?: MemoryCallerView, blockedInstructionTypes?: ReadonlySet<string>): HandlerRegistry {
+    const base = view?.handlers ?? this.fixedHandlers;
+    return blockedInstructionTypes ? { ...base, blockedInstructionTypes } : base;
+  }
+
   /**
    * Dispatch a handler reference to the actual handler method.
    *
@@ -1529,8 +1534,7 @@ export class MCPAQLHandler {
     blockedInstructionTypes?: ReadonlySet<string>,
   ): Promise<unknown> {
     view?.operation.assertCurrent();
-    const base = view?.handlers ?? this.fixedHandlers;
-    const handlers = blockedInstructionTypes ? { ...base, blockedInstructionTypes } : base;
+    const handlers = this.requestHandlers(view, blockedInstructionTypes);
     const [module, method] = handlerRef.split('.');
     if (!view) return this.dispatchInView(handlerRef,input,context,view,handlers);
     if (module === 'Agent') {
