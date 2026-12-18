@@ -471,6 +471,8 @@ The `permission_prompt` handler exempts `confirm_operation`, `verify_challenge`,
 
 If an external allowlist omits the Dollhouse READ tool, send separate requests to the configured Dollhouse server. Use `get_active_elements` without instructions to find the active name and type. The parameterless `get_effective_cli_policies` and `get_permission_authority` calls can help diagnose the restriction. To remove an allowlist contributor, request `deactivate_element` with its exact `element_type` and `params.element_name`. Explicit external denies, confirmations and server authorization still apply to removal. Activation checks recovery before publishing the policy. Batches, instruction reads, details, activation and other servers receive no recovery exception.
 
+An active ensemble can continue supplying a member's policy after you deactivate that member. In that case, deactivate the owning ensemble. Gatekeeper checks the member's name and type against the current session's policy contributors.
+
 ---
 
 ## Layer 7: OAuth & API Security

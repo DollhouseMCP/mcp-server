@@ -1,5 +1,5 @@
 import { normalizeMcpToolName } from '../../../security/IntegrationRequestEnvelope.js';
-import { ElementType } from '../types.js';
+import { ElementType, normalizeMCPAQLElementType } from '../types.js';
 import type { ElementGatekeeperPolicy } from '../GatekeeperTypes.js';
 import { blocksElementType, type ActiveElement } from './ElementPolicies.js';
 
@@ -41,6 +41,22 @@ export function blocksDeactivation(policy: ElementGatekeeperPolicy | undefined, 
   return Boolean(policy && (policy.deny?.includes('deactivate_element') || blocksElementType(policy, type)));
 }
 
+function hasAllowlist(element: ActiveElement): boolean {
+  return !element.executionIdentity && Boolean(element.metadata.gatekeeper?.externalRestrictions?.allowPatterns?.length);
+}
+
+/** Match a definition reference to a resolved contributor in this same policy snapshot. */
+function ownsMemberAllowlist(owner: ActiveElement, elements: ActiveElement[]): boolean {
+  const members = owner.metadata.elements;
+  if (owner.type !== 'ensemble' || !Array.isArray(members)) return false;
+  return members.some(member => {
+    if (typeof member?.element_type !== 'string' || typeof member?.element_name !== 'string') return false;
+    const type = normalizeMCPAQLElementType(member.element_type);
+    const name = member.element_name.normalize('NFC').trim();
+    return elements.some(element => element.type === type && element.name === name && hasAllowlist(element));
+  });
+}
+
 function isActiveRestrictor(input: Record<string, unknown>, elements: ActiveElement[]): boolean {
   const params = input.params;
   if (!hasOnlyKeys(params, ['element_type', 'element_name']) || !validType(input, params, false)) return false;
@@ -48,8 +64,8 @@ function isActiveRestrictor(input: Record<string, unknown>, elements: ActiveElem
   const type = input.element_type ?? params.element_type;
   if (typeof type !== 'string' || typeof name !== 'string' || name.length === 0 || name !== name.trim()) return false;
   if (elements.some(element => blocksDeactivation(element.metadata.gatekeeper, type))) return false;
-  return elements.some(element => element.type === type && element.name === name && !element.executionIdentity
-    && element.metadata.gatekeeper?.externalRestrictions?.allowPatterns?.length);
+  return elements.some(element => element.type === type && element.name === name &&
+    (hasAllowlist(element) || ownsMemberAllowlist(element, elements)));
 }
 
 /**

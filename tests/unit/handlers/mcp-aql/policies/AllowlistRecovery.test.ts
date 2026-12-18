@@ -64,6 +64,15 @@ describe('External allowlist recovery (#3527)', () => {
     expect(getStaticPolicyData().gatekeeper_essential_operations).not.toContain(remove.operation);
   });
 
+  it('requires a matching member policy in the same snapshot to recover a parent ensemble', async () => {
+    const member = { ...source(), type: 'skill', name: 'member' };
+    const parent = { type, name, metadata: { name, elements: [{ element_type: 'skills', element_name: member.name }] } };
+    expect(await decision(read, remove, [parent, member])).toBe('allow');
+    expect(await decision(read, remove, [parent, { ...member, type: 'persona' }])).toBe('deny');
+    expect(await decision(read, remove, [parent, { ...member, name: 'unrelated' }])).toBe('deny');
+    expect(await decision(read, remove, [member])).toBe('deny');
+  });
+
   it('keeps deny, confirmation, risk approval and ownership checks in force', async () => {
     for (const gatekeeper of [{ deny: [remove.operation] }, { scopeRestrictions: { blockedTypes: [type] } }]) {
       const guard = { type: 'skill', name: 'guard', metadata: { name: 'guard', gatekeeper } };

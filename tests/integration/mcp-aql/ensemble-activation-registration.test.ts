@@ -53,17 +53,16 @@ describe('Ensemble Activation Registration (Issue #1769)', () => {
     const member = { element_name: 'restricted-member', element_type: 'skill' };
     const deactivation = { operation: 'deactivate_element', params: target };
 
-    async function createTeam(denyPatterns: string[] = [], memberDenials: string[] = []) {
+    async function createTeam(denyPatterns: string[] = [], memberDenials: string[] = [], memberOnly = false) {
+      const externalRestrictions = { description: 'Allow only reads', allowPatterns: ['Read:*'], denyPatterns };
       expect(await mcpAqlHandler.handleCreate({ operation: 'create_element', params: {
         ...member, description: 'Policy fixture member', instructions: 'Review the checklist.',
-        metadata: { gatekeeper: { deny: memberDenials } },
+        metadata: { gatekeeper: memberOnly ? { externalRestrictions } : { deny: memberDenials } },
       } })).toMatchObject({ success: true });
       expect(await mcpAqlHandler.handleCreate({ operation: 'create_element', params: {
         ...target, description: 'Policy fixture team', metadata: {
           elements: [{ ...member, role: 'primary' }],
-          gatekeeper: { allow: ['deactivate_element'], externalRestrictions: {
-            description: 'Allow only reads', allowPatterns: ['Read:*'], denyPatterns,
-          } },
+          ...(!memberOnly && { gatekeeper: { allow: ['deactivate_element'], externalRestrictions } }),
         },
       } })).toMatchObject({ success: true });
     }
@@ -84,6 +83,18 @@ describe('Ensemble Activation Registration (Issue #1769)', () => {
       expect(await preview('Read', { file_path: '/workspace/file' })).toBe('allow');
       expect(await preview('Bash', { command: 'pwd' })).toBe('deny');
       expect(await preview(tool, { operation: 'get_element_details', params: target })).toBe('deny');
+      expect(await preview(tool, deactivation)).toBe('allow');
+      expect(await mcpAqlHandler.handleRead(deactivation)).toMatchObject({ success: true });
+      expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
+    });
+
+    it('recovers the owning ensemble when its definition keeps a deactivated member policy in force', async () => {
+      await createTeam([], [], true);
+      const tool = 'mcp__dollhousemcp__mcp_aql_read';
+      await mcpAqlHandler.handleRead({ operation: 'activate_element', params: target });
+      expect(await preview(tool, deactivation)).toBe('allow');
+      await mcpAqlHandler.handleRead({ operation: 'deactivate_element', params: member });
+      expect(await preview('Bash', { command: 'pwd' })).toBe('deny');
       expect(await preview(tool, deactivation)).toBe('allow');
       expect(await mcpAqlHandler.handleRead(deactivation)).toMatchObject({ success: true });
       expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
