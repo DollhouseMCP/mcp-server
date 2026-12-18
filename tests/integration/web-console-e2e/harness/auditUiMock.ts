@@ -1,8 +1,7 @@
 /**
  * Browser harness for the audit workspace.
  *
- * Models the two backend properties the UI is built around: cursor-only
- * pagination with no filter parameters, and a stricter elevation tier on the
+ * Models numbered pages with an opaque cursor and a stricter elevation tier on the
  * detail and export routes than on the lists. `detailStatus` / `exportStatus`
  * let a test reproduce the case where a list loads but a drill-in does not.
  */
@@ -106,11 +105,14 @@ function listPool(path: string, state: AuditUiMockState): Array<Record<string, u
   return state.adminEvents;
 }
 
-/** Cursor is an opaque offset here, mirroring the server's opaque cursor contract. */
+/** Page jumps take precedence over the cursor offset. */
 function page_(pool: Array<Record<string, unknown>>, url: URL) {
   const limit = Math.min(Number(url.searchParams.get('limit') ?? 50) || 50, 100);
   const cursor = url.searchParams.get('cursor');
-  const offset = cursor ? Number(cursor) || 0 : 0;
+  const page = Number(url.searchParams.get('page'));
+  const offset = page ? (page - 1) * limit : Number(cursor) || 0;
+  const q = url.searchParams.get('q')?.toLowerCase();
+  if (q) pool = pool.filter(row => String(row.operation).toLowerCase().includes(q));
   const items = pool.slice(offset, offset + limit);
   const nextOffset = offset + items.length;
   return {

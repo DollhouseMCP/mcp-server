@@ -974,7 +974,7 @@ test('OpenAPI editor waits for its initial fetch before accepting a draft', asyn
 
 const AUDIT_TAB = '.console-tab[data-tab="audit"]';
 const AUDIT_ADMIN_PANEL = '[data-audit-panel="admin"]';
-const AUDIT_ROW = '.audit-row';
+const AUDIT_ROW = '.data-list-row';
 
 async function setElevation(page: Page, capabilities: readonly string[], active = true): Promise<void> {
   await page.evaluate(({ caps, isActive }) => {
@@ -989,28 +989,25 @@ async function openAuditTab(page: Page): Promise<void> {
   await page.locator(AUDIT_TAB).click();
 }
 
-test('audit lists page through records and report integrity without inventing filters', async ({ page }) => {
+test('audit lists page from both controls and report integrity', async ({ page }) => {
   const mock = await installAuditUiMock(page);
   await loginFromConsole(page);
   await openAuditTab(page);
 
   const panel = page.locator(AUDIT_ADMIN_PANEL);
-  await panel.locator(AUDIT_ROW).first().waitFor();
   await expect(page.locator('[data-audit-nav]')).toHaveText(['Admin actions', 'Approvals', 'Authentication']);
-
-  // The backend exposes no filter parameters, so the surface must not offer any.
-  await expect(panel.locator('input, select')).toHaveCount(0);
-
-  // 75 seeded records at a 50 page size: one full page, then the remainder.
-  await expect(panel.locator(AUDIT_ROW)).toHaveCount(51); // 50 rows + header
-  await expect(panel.locator('[data-audit-previous]')).toBeDisabled();
-  await panel.locator('[data-audit-next]').click();
-  await expect.poll(() => panel.locator(AUDIT_ROW).count()).toBe(26);
-  await expect(panel.locator('[data-audit-previous]')).toBeEnabled();
-  await expect(panel.locator('[data-audit-next]')).toBeDisabled();
+  await expect(panel.locator(AUDIT_ROW)).toHaveCount(50);
+  const top = panel.locator('.data-list-top');
+  const bottom = panel.locator('.data-list-bottom');
+  await expect(top.getByText('Previous')).toBeDisabled();
+  await top.getByText('Next').click();
+  await expect(panel.locator(AUDIT_ROW)).toHaveCount(25);
+  await expect(bottom.getByText('Previous')).toBeEnabled();
+  await expect(top.getByText('Next')).toBeDisabled();
+  await expect(bottom.locator('.data-list-range')).toHaveText('51–75 · Page 2');
 
   // Integrity is reported as recorded, including records that failed verification.
-  await panel.locator('[data-audit-previous]').click();
+  await bottom.getByText('Previous').click();
   await expect(panel.locator('.audit-chip--verified').first()).toBeVisible();
   await expect(panel.locator('.audit-chip--failed').first()).toBeVisible();
 
@@ -1021,6 +1018,33 @@ test('audit lists page through records and report integrity without inventing fi
   expect(mock.listReads).toBeGreaterThan(0);
 });
 
+test('audit inspection stays at the chosen row and preserves selection and focus', async ({ page }) => {
+  await installAuditUiMock(page);
+  await loginFromConsole(page);
+  await openAuditTab(page);
+  const panel = page.locator(AUDIT_ADMIN_PANEL);
+  const row = panel.locator(AUDIT_ROW).nth(32);
+  // Center the target before measuring so Playwright needn't auto-scroll the button for the click.
+  await row.evaluate(node => node.scrollIntoView({ block: 'center', behavior: 'instant' }));
+  const viewport = panel.locator('.data-list-viewport');
+  const scroll = await viewport.evaluate(node => node.scrollTop);
+  expect(scroll).toBeGreaterThan(0);
+  await row.getByText('Open').click();
+  await expect(row.locator('+ tr .audit-detail-grid')).toContainText('corr-32');
+  expect(await viewport.evaluate(node => node.scrollTop)).toBe(scroll);
+  await expect(row).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(row.getByRole('checkbox')).toBeChecked();
+  await page.keyboard.press('ArrowDown');
+  await expect(panel.locator(AUDIT_ROW).nth(33)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(row).toBeFocused();
+  await expect(panel.locator('.audit-detail-grid')).toHaveCount(0);
+  await panel.getByRole('searchbox').fill('roles.grant');
+  await expect(panel.locator(AUDIT_ROW)).toHaveCount(37);
+  await expect(panel.locator('mark').first()).toHaveText('roles.grant');
+});
+
 test('an audit record that needs fresher elevation says so instead of failing silently', async ({ page }) => {
   const mock = await installAuditUiMock(page);
   mock.detailStatus = 401; // list tier satisfied, detail tier is not
@@ -1029,9 +1053,9 @@ test('an audit record that needs fresher elevation says so instead of failing si
 
   const panel = page.locator(AUDIT_ADMIN_PANEL);
   await panel.locator(AUDIT_ROW).first().waitFor();
-  await panel.locator('[data-audit-open]').first().click();
+  await panel.getByRole('button', { name: 'Open' }).first().click();
 
-  await expect(panel.locator('.audit-detail')).toContainText('more recent sign-in');
+  await expect(panel.locator('.data-list-detail')).toContainText('more recent sign-in');
   expect(mock.detailReads).toBe(1);
   // The list is still usable: a stricter tier on one route must not break the page.
   await expect(panel.locator(AUDIT_ROW).first()).toBeVisible();
@@ -1115,8 +1139,8 @@ test('an audit list refused for elevation reports it without stranding the panel
   await openAuditTab(page);
 
   const panel = page.locator(AUDIT_ADMIN_PANEL);
-  await expect(panel.locator('.audit-notice--error')).toContainText('more recent sign-in');
-  await expect(panel.locator('.audit-loading')).toHaveCount(0);
+  await expect(panel.locator('.data-list-status.is-error')).toContainText('more recent sign-in');
+  await expect(panel.getByText('Loading records…')).toHaveCount(0);
 });
 
 test('opening an audit record while the list reloads leaves neither stuck', async ({ page }) => {
@@ -1127,11 +1151,11 @@ test('opening an audit record while the list reloads leaves neither stuck', asyn
   const panel = page.locator(AUDIT_ADMIN_PANEL);
   await panel.locator(AUDIT_ROW).first().waitFor();
   // Interleaved list and detail requests must not cancel one another.
-  await panel.locator('[data-audit-refresh]').click();
-  await panel.locator('[data-audit-open]').first().click();
+  await panel.getByRole('button', { name: 'Refresh' }).click();
+  await panel.getByRole('button', { name: 'Open' }).first().click();
 
   await expect(panel.locator('.audit-detail-grid')).toBeVisible();
-  await expect(panel.locator('.audit-loading')).toHaveCount(0);
+  await expect(panel.getByText('Loading records…')).toHaveCount(0);
   await expect(panel.locator(AUDIT_ROW).first()).toBeVisible();
 });
 

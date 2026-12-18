@@ -5,6 +5,7 @@ This directory contains reference documents for various aspects of the Dollhouse
 ## Available Reference Documents
 
 *   [API Reference](api-reference.md) - Overview of tool categories and inspection tips.
+*   [Hosted console data lists](console-data-list.md) - Audit controls, query parameters and widget integration.
 *   [Tool List](tool-list.md) - Tool → module → handler mapping for quick navigation.
 *   [Element Types](element-types.md) - Source of truth for supported element types.
 *   [Config Schema](config-schema.md) - Breakdown of `~/.dollhouse/config.yml`.

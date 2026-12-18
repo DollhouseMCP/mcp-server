@@ -19,6 +19,7 @@ import type {
   AuditListQuery,
   IAdminAuditQuery,
 } from './AuditQueries.js';
+import { browsePostgres, type ChainPredecessor } from './PostgresAuditBrowse.js';
 
 interface AdminAuditDbRow {
   readonly id: string;
@@ -57,6 +58,17 @@ export class PostgresAdminAuditQuery implements IAdminAuditQuery {
   ) {}
 
   async listAdminAudit(query: AuditListQuery): Promise<AuditPageDto<AdminAuditEventDto>> {
+    if (query.browse) {
+      // Coalesce concurrent lookups of the same historical key within a page.
+      const keys = new Map<string, Promise<AuditHmacKeyMaterial | null>>();
+      return browsePostgres(this.db, 'admin', query, query.browse, async (row: AdminAuditDbRow & ChainPredecessor) => {
+        const pending = keys.get(row.chain_key_id) ?? resolveAuditKey(this.hmacKeyResolver, row.chain_key_id);
+        keys.set(row.chain_key_id, pending);
+        const key = await pending;
+        const sequence = row.prior_sequence === null ? null : Number(row.prior_sequence);
+        return toDto(row, verifyAdminAuditRow(toChainMaterial(row), key, row.prior_hmac, sequence));
+      });
+    }
     const afterSequenceId = query.cursor ? decodeCursor(query.cursor) : 0;
     const rows = await fetchAdminAuditRowsAfter(this.db, query.limit + 1, afterSequenceId);
     const pageRows = rows.slice(0, query.limit);
