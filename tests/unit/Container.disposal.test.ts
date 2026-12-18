@@ -17,6 +17,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { DollhouseContainer } from '../../src/di/Container.js';
+import { logger } from '../../src/utils/logger.js';
 
 describe('Container Disposal - Error Scenarios', () => {
   let container: DollhouseContainer;
@@ -109,6 +110,32 @@ describe('Container Disposal - Error Scenarios', () => {
       // Very generous tolerance for CI multi-worker saturation
       expect(timeDiff).toBeLessThan(1000); // Started within 1 second of each other
     });
+  });
+
+  it('finishes local saves before follower cleanup and reports a failed release', async () => {
+    const completed = new Set<string>();
+    const error = new Error('Leader unavailable');
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+    let savedAtRelease: string[] = [];
+    const release = async () => {
+      savedAtRelease = [...completed].sort();
+      throw error;
+    };
+    Object.assign(container, { stdioConsole: { role: 'follower', cleanup: release } });
+    container.register('DangerZoneEnforcer', () => ({
+      shutdown: async () => { completed.add('blocks'); return true; },
+    }), { override: true });
+    container.resolve('DangerZoneEnforcer');
+    for (const name of ['MetricsManager', 'LogManager']) {
+      container.register(name, () => ({
+        close: async () => { await Promise.resolve(); completed.add(name); },
+      }), { override: true });
+      container.resolve(name);
+    }
+
+    await container.dispose();
+    expect(savedAtRelease).toEqual(['LogManager', 'MetricsManager', 'blocks']);
+    expect(warn).toHaveBeenCalledWith('[Container] Console cleanup failed', { error });
   });
 
   describe('Error Scenario 1 - Single Service Disposal Fails', () => {

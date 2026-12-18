@@ -223,6 +223,7 @@ export class DollhouseContainer {
   private hookPolicyReady = false;
   private readonly hookReadyCallbacks: Array<() => void> = [];
   private readonly hookConnectionCleanups: Array<() => Promise<void>> = [];
+  private stdioConsole?: UnifiedConsoleResult;
   private readonly services = new Map<string, ServiceRecord>();
   private readonly memoryUpgradeLifecycle = new MemoryUpgradeLifecycle();
   private personasDir: string | null = null;
@@ -974,12 +975,16 @@ export class DollhouseContainer {
         metricsSink,
         mcpAqlHandler,
         registerLogSink: (sink) => logManager.registerSink(sink),
-        onPromoted: result => this.deferredPermissionServer(result),
+        onPromoted: result => {
+          this.stdioConsole = result;
+          return this.deferredPermissionServer(result);
+        },
         wireSSEBroadcasts: (webResult, mSink) => this.wireSSEBroadcasts(webResult, mSink),
         port: configPort,
         unifiedAuthMiddleware,
       });
 
+      this.stdioConsole = result;
       logger.info(`[Container] Web console started as ${result.role}`);
       return result;
     } catch (error) {
@@ -1001,11 +1006,16 @@ export class DollhouseContainer {
     const { publishBoundConsole } = await import('../web/console/UnifiedConsole.js');
     const leader = await publishBoundConsole(result, sessionId, port, true);
     await this.deferredPermissionServer(leader);
-    return async () => {
+    return () => this.releaseConsole(leader);
+  }
+
+  private async releaseConsole(result: UnifiedConsoleResult | undefined): Promise<void> {
+    if (!result) return;
+    await result.cleanup();
+    if (result.role === 'leader') {
       const { cleanupPortFile } = await import('../auto-dollhouse/portDiscovery.js');
-      await leader.cleanup();
       await cleanupPortFile();
-    };
+    }
   }
 
   private async deferredPermissionServer(consoleResult: UnifiedConsoleResult | null, timer?: StartupTimer): Promise<void> {
@@ -2516,6 +2526,12 @@ export class DollhouseContainer {
     const results = await Promise.allSettled(disposalPromises.map(d => d.promise));
     this.reportDisposalFailures(disposalPromises, results);
     } finally {
+      // A follower can wait on its leader longer than the stdio deadline.
+      // Finish local block-state, metrics and log saves before that wait.
+      await this.releaseConsole(this.stdioConsole).catch((error: unknown) => {
+        logger.warn('[Container] Console cleanup failed', { error });
+      });
+      this.stdioConsole = undefined;
       if (this.securityMonitorInstance) {
         SecurityMonitor.clearInstance(this.securityMonitorInstance);
       }
