@@ -150,7 +150,7 @@ export class ServerSetup {
       // Advisory: the digest may share an overlapping report; enforcement reads its own, fresh.
       const report = await this.elementCrudHandler.getActiveElementsForPolicyReport({ allowCoalescing: true });
       if (report.items.length === 0 && report.complete) return;
-      const digest = generatePrescriptiveDigest(report.items);
+      const digest = generatePrescriptiveDigest(report.items, toolName.startsWith('mcp_aql') ? 'mcpaql' : 'discrete');
       const failures = report.failures.map(failure => `${failure.type}: ${failure.reference ?? 'collection'}: ${failure.reason}`);
       if (response?.content?.[0]?.type === 'text') {
         response.content[0].text += '\n\n' + digest;

@@ -17,7 +17,6 @@ import { getPortfolioTools } from "../server/tools/PortfolioTools.js";
 import { getMCPAQLTools } from "../server/tools/MCPAQLTools.js";
 import { getIntegrationTools, getPromotedIntegrationTools, getRemoteMcpBridgeTools } from "../server/tools/IntegrationTools.js";
 import type { PersonaHandler } from './PersonaHandler.js';
-import type { ElementCRUDHandler } from './ElementCRUDHandler.js';
 import type { CollectionHandler } from './CollectionHandler.js';
 import type { PortfolioHandler } from './PortfolioHandler.js';
 import type { GitHubAuthHandler } from './GitHubAuthHandler.js';
@@ -91,8 +90,8 @@ export class ToolRegistry {
     this.registerMany(getPersonaExportImportTools(handler));
   }
 
-  registerElementTools(handler: ElementCRUDHandler): void {
-    this.registerMany(getElementTools(handler));
+  registerElementTools(...args: Parameters<typeof getElementTools>): void {
+    this.registerMany(getElementTools(...args));
   }
 
   registerCollectionTools(handler: CollectionHandler): void {

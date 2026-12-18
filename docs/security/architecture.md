@@ -464,7 +464,7 @@ The `evaluateCliToolPolicy()` function evaluates CLI tool calls against active e
 
 ### 6.6 Gatekeeper-Essential Operations
 
-MCP-AQL operations that can never be blocked by `permission_prompt`, even if element denyPatterns would match the MCP tool name: `confirm_operation`, `verify_challenge`, `permission_prompt`, `introspect`, `get_active_elements`, `approve_cli_permission`, and read-only state operations.
+The `permission_prompt` handler exempts `confirm_operation`, `verify_challenge`, `permission_prompt`, `introspect`, `approve_cli_permission`, and read-only state operations from element deny patterns. It also exempts the default `get_active_elements` summary. Requests with `include_instructions: true` remain subject to CLI restrictions. Gatekeeper applies element type restrictions to expanded members and unfiltered instruction reads.
 
 ---
 

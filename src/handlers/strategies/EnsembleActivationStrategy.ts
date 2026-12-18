@@ -5,7 +5,9 @@
  * Ensembles coordinate multiple elements and require all managers for activation.
  */
 
+import { InstructionRecovery, type InstructionOptions } from './InstructionRecovery.js';
 import { ActivationLookupError } from './ActivationLookupError.js';
+import type { Ensemble } from '../../elements/ensembles/Ensemble.js';
 import { EnsembleManager } from '../../elements/ensembles/EnsembleManager.js';
 import { BaseActivationStrategy } from './BaseActivationStrategy.js';
 import { ElementActivationStrategy, MCPResponse } from './ElementActivationStrategy.js';
@@ -23,7 +25,7 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
    * Activate an ensemble with all its constituent elements
    * Extracted from ElementCRUDHandler.ts lines 281-345
    */
-  async activate(name: string): Promise<MCPResponse> {
+  async activate(name: string, _context?: Record<string, unknown>, instructions?: InstructionOptions): Promise<MCPResponse> {
     // Activate via manager (which handles name tracking)
     const activationResult = await this.ensembleManager.activateEnsemble(name, this.getManagers());
     try {
@@ -76,6 +78,9 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
       }
 
       if (activationResult.notices?.length) details.push('', ...activationResult.notices);
+      if (instructions) {
+        details.push('', await this.recoverInstructions(ensemble, true, instructions));
+      }
 
       return {
         content: [{
@@ -119,6 +124,10 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
     return this.createSuccessResponse(deactivationResult.ensemble ? `✅ ${deactivationResult.message}` : deactivationResult.message);
   }
 
+  private recoverInstructions(ensemble: Ensemble, activeOnly: boolean, options: InstructionOptions): Promise<string> {
+    return new InstructionRecovery(this.managerLookup, this.ensembleManager, options).expand(ensemble, activeOnly);
+  }
+
   private getManagers(): ElementManagerLookup {
     return this.managerLookup;
   }
@@ -157,7 +166,7 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
    * Get detailed information about an ensemble
    * Extracted from ElementCRUDHandler.ts lines 807-846
    */
-  async getElementDetails(name: string): Promise<MCPResponse> {
+  async getElementDetails(name: string, instructions?: InstructionOptions): Promise<MCPResponse> {
     const ensemble = await this.ensembleManager.findByName(name);
     if (!ensemble) {
       this.throwNotFoundError(name, 'Ensemble');
@@ -183,6 +192,9 @@ export class EnsembleActivationStrategy extends BaseActivationStrategy implement
       `**Elements** (${ensemble.metadata.elements?.length || 0}):`,
       elementsList
     ];
+    if (instructions) {
+      details.push('', await this.recoverInstructions(ensemble, false, instructions));
+    }
 
     return {
       content: [{

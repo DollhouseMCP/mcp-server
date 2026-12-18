@@ -1,4 +1,4 @@
-import { generatePrescriptiveDigest, ActiveElementSummary } from '../../../dist/server/PrescriptiveDigest.js';
+import { generatePrescriptiveDigest, ActiveElementSummary } from '../../../src/server/PrescriptiveDigest.js';
 
 describe('PrescriptiveDigest', () => {
   describe('generatePrescriptiveDigest', () => {
@@ -32,7 +32,28 @@ describe('PrescriptiveDigest', () => {
         { type: 'skill', name: 'test-skill' }
       ];
       const digest = generatePrescriptiveDigest(elements);
-      expect(digest).toContain('call get_active_elements for each type to refresh');
+      expect(digest).toContain('{ operation: "get_active_elements", params: { include_instructions: true } }');
+    });
+
+    it('keeps ensembles, core personas and the recovery call visible in long sessions', () => {
+      const elements = [
+        ...Array.from({ length: 50 }, (_, i) => ({ type: 'skill', name: 'skill-' + i })),
+        { type: 'persona', name: 'architect' },
+        { type: 'ensemble', name: 'team' },
+        ...Array.from({ length: 5 }, () => ({ type: 'ensemble', name: 'x'.repeat(500) })),
+      ];
+      const digest = generatePrescriptiveDigest(elements);
+      expect(digest).toMatch(/^\[Active elements: ensemble: team/);
+      expect(digest).toContain('persona: architect');
+      expect(digest).toMatch(/\+\d+ more/);
+      expect(digest).toContain('include_instructions: true');
+      expect(digest.length).toBeLessThanOrEqual(330);
+      expect(elements[0].type).toBe('skill');
+    });
+
+    it('uses the direct argument for discrete tools', () => {
+      const digest = generatePrescriptiveDigest([{ type: 'ensemble', name: 'team' }], 'discrete');
+      expect(digest).toContain('get_active_elements({ include_instructions: true })');
     });
 
     it('should handle all element types', () => {

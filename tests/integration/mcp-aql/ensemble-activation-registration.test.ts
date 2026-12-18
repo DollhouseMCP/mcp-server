@@ -48,6 +48,97 @@ describe('Ensemble Activation Registration (Issue #1769)', () => {
     delete process.env.DOLLHOUSE_SESSION_ID;
   });
 
+  describe('instruction recovery (#3495)', () => {
+    const names = ['persona', 'skill', 'template', 'agent', 'memory'];
+    const directive = (type: string) => `Follow the ${type} checklist.`;
+    const team = { element_name: 'recovery-team', element_type: 'ensemble' };
+
+    async function read(operation: string, params: Record<string, unknown>) {
+      const result = await mcpAqlHandler.handleRead({ operation, params });
+      if ('results' in result || !result.success) throw new Error(JSON.stringify(result));
+      return JSON.stringify(result.data);
+    }
+
+    beforeEach(async () => {
+      for (const type of names) {
+        const result = await mcpAqlHandler.handleCreate({
+          operation: 'create_element',
+          params: {
+            element_type: type, element_name: 'recover-' + type, description: 'Context recovery fixture',
+            instructions: directive(type), content: 'Separate reference or private entry for ' + type,
+          },
+        });
+        expect(result).toMatchObject({ success: true });
+      }
+      const created = await mcpAqlHandler.handleCreate({
+        operation: 'create_element',
+        params: {
+          ...team, description: 'Team for post-compaction recovery',
+          metadata: {
+            elements: names.map(type => ({ element_name: 'recover-' + type, element_type: type, role: 'primary' })),
+          },
+        },
+      });
+      expect(created).toMatchObject({ success: true });
+    });
+
+    it.each(['get_element', 'get_element_details'])('expands %s only on request without activating members', async operation => {
+      const summary = await read(operation, team);
+      expect(summary).toContain('recover-skill');
+      expect(summary).not.toContain(directive('skill'));
+      expect(await read(operation, { ...team, expand_members: false })).toBe(summary);
+      const expanded = await read(operation, { ...team, expand_members: true });
+      for (const type of names) expect(expanded).toContain(directive(type));
+      expect(expanded).not.toContain('Separate reference or private entry');
+      expect(await read('get_active_elements', { include_instructions: true })).not.toContain('recover-skill');
+    });
+
+    it('applies type restrictions to indirect reads and unfiltered refreshes', async () => {
+      const guard = { element_name: 'recovery-guard', element_type: 'persona' };
+      const created = await mcpAqlHandler.handleCreate({
+        operation: 'create_element', params: {
+          ...guard, description: 'Recovery scope fixture', instructions: 'Check the response.',
+          gatekeeper: { scopeRestrictions: { blockedTypes: ['skill'] } },
+        },
+      });
+      expect(created.success).toBe(true);
+      await read('activate_element', guard);
+      const expanded = await read('get_element', { ...team, expand_members: true });
+      const activation = await read('activate_element', { ...team, expand_members: true });
+      const all = await read('get_active_elements', { include_instructions: true });
+      for (const result of [expanded, activation, all]) {
+        expect(result).toContain('withheld by element policy');
+        expect(result).not.toContain(directive('skill'));
+        expect(result).toContain(directive('persona'));
+      }
+    });
+
+    it('recovers active instructions by type or together without repeating ensemble members', async () => {
+      const activation = await read('activate_element', { ...team, expand_members: true });
+      expect(activation).toContain('**Failed**: 0');
+      expect(activation).toContain(directive('persona'));
+      expect(activation).not.toContain('private entry');
+      const summary = await read('get_active_elements', {});
+      expect(summary).toContain('recovery-team');
+      expect(summary).not.toContain(directive('skill'));
+
+      const all = await read('get_active_elements', { include_instructions: true });
+      const ensemble = await read('get_active_elements', { element_type: 'ensemble', include_instructions: true });
+      for (const type of names) {
+        expect(all.split(directive(type))).toHaveLength(2);
+        expect(ensemble).toContain(directive(type));
+        const one = await read('get_active_elements', { element_type: type, include_instructions: true });
+        expect(one).toContain(directive(type));
+        expect(one).not.toContain('recovery-team');
+      }
+      expect(all).not.toContain('Separate reference or private entry');
+      await read('deactivate_element', { element_name: 'recover-skill', element_type: 'skill' });
+      const refreshed = await read('get_active_elements', { element_type: 'ensemble', include_instructions: true });
+      expect(refreshed).toContain('recover-skill [Not active]');
+      expect(refreshed).not.toContain(directive('skill'));
+    });
+  });
+
   it('should make ensemble-activated skills visible via get_active_elements', async () => {
     // Create a skill
     await mcpAqlHandler.handleCreate({

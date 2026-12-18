@@ -1,49 +1,43 @@
-/**
- * Prescriptive Digest — Issue #492
- *
- * Appends a small text block to every MCP tool response when elements are
- * active. During normal operation the LLM already has full instructions and
- * ignores it. After context compaction, the digest tells the LLM to call
- * get_active_elements to recover the lost instructions.
- *
- * ~30-50 tokens overhead when active; zero when no elements are active.
- */
-
+/** A compact reminder for clients that have lost active instructions to compaction. */
 export interface ActiveElementSummary {
-  type: string;  // Element type (e.g., 'persona', 'skill', 'ensemble')
+  type: string;
   name: string;
 }
 
-/**
- * Generate a compact, prescriptive digest line from a list of active elements.
- * Returns an empty string when the list is empty (caller should check length first).
- *
- * @example
- * generatePrescriptiveDigest([
- *   { type: 'persona', name: 'architect' },
- *   { type: 'skill', name: 'reviewer' },
- * ]);
- * // "[Active elements: persona: architect; skill: reviewer. If you lack instructions for these, call get_active_elements for each type to refresh.]"
- */
-export function generatePrescriptiveDigest(activeElements: ActiveElementSummary[]): string {
-  if (activeElements.length === 0) {
-    return '';
+const RECOVERY_HINT = 'Recover instructions with { operation: "get_active_elements", params: { include_instructions: true } }.';
+const DISCRETE_HINT = 'Recover instructions with get_active_elements({ include_instructions: true }).';
+const MAX_SUMMARY = 190;
+const MAX_NAME = 40;
+
+function preview(name: string): string {
+  return name.length > MAX_NAME ? name.slice(0, MAX_NAME - 1) + '…' : name;
+}
+
+/** Reserve space for ensembles and personas even when a session has a long history. */
+export function generatePrescriptiveDigest(
+  activeElements: ActiveElementSummary[], mode: 'mcpaql' | 'discrete' = 'mcpaql',
+): string {
+  if (activeElements.length === 0) return '';
+
+  const byType = new Map<string, string[]>([['ensemble', []], ['persona', []]]);
+  for (const { type, name } of activeElements) {
+    const names = byType.get(type) ?? [];
+    if (names.length < 3) names.push(preview(name));
+    byType.set(type, names);
   }
 
-  // Group element names by type for compact output
-  const byType = new Map<string, string[]>();
-  for (const el of activeElements) {
-    const names = byType.get(el.type) || [];
-    names.push(el.name);
-    byType.set(el.type, names);
+  let summary = '';
+  let shown = 0;
+  for (const [type, names] of byType) {
+    for (const [index, name] of names.entries()) {
+      const separator = summary ? '; ' : '';
+      const prefix = index > 0 ? ', ' : `${separator}${type}: `;
+      if (summary.length + prefix.length + name.length > MAX_SUMMARY) break;
+      summary += prefix + name;
+      shown++;
+    }
   }
-
-  const parts = Array.from(byType.entries())
-    .map(([type, names]) => `${type}: ${names.join(', ')}`)
-    .join('; ');
-
-  return (
-    `[Active elements: ${parts}. ` +
-    `If you lack instructions for these, call get_active_elements for each type to refresh.]`
-  );
+  const omitted = activeElements.length - shown;
+  const hint = mode === 'discrete' ? DISCRETE_HINT : RECOVERY_HINT;
+  return `[Active elements: ${summary}${omitted ? `; +${omitted} more` : ''}. ${hint}]`;
 }

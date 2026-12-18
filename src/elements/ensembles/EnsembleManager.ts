@@ -962,6 +962,14 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
   activateEnsemble(identifier: string, lookup: ElementManagerLookup) { return this.lifecycle.activate(identifier, lookup); }
   deactivateEnsemble(identifier: string, lookup: ElementManagerLookup) { return this.lifecycle.deactivate(identifier, lookup); }
   restoreEnsemble(identifier: string) { return this.lifecycle.restore(identifier); }
+  /** Stateless templates have no live key. Only expose those prepared in this session. */
+  hasPreparedTemplate(ensemble: Ensemble, reference: string): boolean {
+    const receipt = this.lifecycle.getReceipt(this.storageReferenceOf(ensemble));
+    if (!receipt) return false;
+    return Array.from(receipt.members.values()).some(member =>
+      member.type === ElementType.TEMPLATE && member.reference === reference);
+  }
+
   rebuildRestoredReceipts(lookup: ElementManagerLookup) { return this.lifecycle.rebuild(lookup); }
 
   override prepareDeletedActivation(locator: string, name: string): (() => boolean) | undefined {

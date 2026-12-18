@@ -515,7 +515,7 @@ function getMethod(
  *
  * @see Issue #202 - fields is used for response filtering, not by handlers
  */
-const DISPATCH_ONLY_PARAMS = new Set(['fields']);
+const DISPATCH_ONLY_PARAMS = new Set(['fields', 'expand_members']);
 
 /**
  * Filter out dispatch-only params from a params object.
@@ -1125,6 +1125,10 @@ export class SchemaDispatcher {
 
     // Build arguments based on argBuilder type (with input context if needed)
     const args = buildArgs(params, schema, mappedParams, needsInput ? input : undefined);
+
+    if (schema.method === 'getElementDetails' && mappedParams.expand_members === true) {
+      args.push({ blockedTypes: registry.blockedInstructionTypes });
+    }
 
     // Call the handler method
     // Note: Field selection is applied at MCPAQLHandler level (Issue #202)
