@@ -1,4 +1,6 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 
 import type { DatabaseInstance } from '../../../src/database/connection.js';
 import {
@@ -11,7 +13,7 @@ const CUSTOM_REQUIRED_TABLE = 'custom_console_table';
 
 function dbWithRows(...rows: readonly unknown[][]): DatabaseInstance {
   return {
-    execute: jest.fn()
+    execute: jest.fn<(query: SQL) => Promise<unknown[]>>()
       .mockResolvedValueOnce(rows[0])
       .mockResolvedValueOnce(rows[1]),
   } as unknown as DatabaseInstance;
@@ -25,7 +27,7 @@ function identityRow(overrides: Partial<{ databaseName: string; currentUser: str
   };
 }
 
-function tableRows(missing: readonly string[] = [], tableNames = WEB_CONSOLE_PRODUCTION_REQUIRED_TABLES) {
+function tableRows(missing: readonly string[] = [], tableNames: readonly string[] = WEB_CONSOLE_PRODUCTION_REQUIRED_TABLES) {
   const missingSet = new Set(missing);
   return tableNames.filter(tableName => !missingSet.has(tableName)).map(tableName => ({
     tableName,
@@ -33,7 +35,7 @@ function tableRows(missing: readonly string[] = [], tableNames = WEB_CONSOLE_PRO
 }
 
 describe('PostgresProductionDatabaseReadiness', () => {
-  it('is ready when database identity and required migration tables match', async () => {
+  it('checks public ordinary and partitioned tables independently of app data privileges', async () => {
     const db = dbWithRows([identityRow()], tableRows());
     const readiness = createPostgresProductionDatabaseReadiness({
       db,
@@ -44,6 +46,28 @@ describe('PostgresProductionDatabaseReadiness', () => {
     await expect(readiness.getReadiness()).resolves.toEqual({
       ready: true,
       failureCodes: [],
+    });
+
+    const statement = jest.mocked(db.execute).mock.calls[1][0] as SQL;
+    const query = new PgDialect().sqlToQuery(statement).sql.replace(/\s+/gu, ' ');
+    expect(query).toContain('SELECT c.relname AS "tableName" FROM pg_catalog.pg_class c');
+    expect(query).toContain('JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace');
+    expect(query).toContain("n.nspname = 'public'");
+    expect(query).toContain("c.relkind IN ('r', 'p')");
+    expect(query).not.toContain('information_schema');
+  });
+
+  it.each(['auth_signing_keys', 'audit_hmac_keys'])('still requires %s in the catalog', async missing => {
+    const readiness = createPostgresProductionDatabaseReadiness({
+      db: dbWithRows([identityRow()], tableRows([missing])),
+      expectedDatabaseName: 'dollhouse_prod',
+      expectedCurrentUser: 'dollhouse_app',
+    });
+
+    await expect(readiness.getReadiness()).resolves.toEqual({
+      ready: false,
+      failureCodes: ['production_database_migrations_incomplete'],
+      detail: `missing required tables: ${missing} (run the database migrations for this release)`,
     });
   });
 
@@ -75,7 +99,7 @@ describe('PostgresProductionDatabaseReadiness', () => {
 
   it('fails closed when the verification query fails', async () => {
     const db = {
-      execute: jest.fn().mockRejectedValue(new Error('database unavailable')),
+      execute: jest.fn<() => Promise<never>>().mockRejectedValue(new Error('database unavailable')),
     } as unknown as DatabaseInstance;
     const readiness = createPostgresProductionDatabaseReadiness({
       db,

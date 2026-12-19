@@ -137,11 +137,14 @@ export class PostgresProductionDatabaseReadiness implements IProductionDatabaseR
   }
 
   private async listMissingRequiredTables(): Promise<readonly string[]> {
+    // Migration 0073 hides the system-only key tables from the app role's
+    // information_schema views. Check existence without requiring data grants.
     const rows = await this.options.db.execute(sql`
-      SELECT table_name AS "tableName"
-      FROM information_schema.tables
-      WHERE table_schema = 'public'
-        AND table_type = 'BASE TABLE'
+      SELECT c.relname AS "tableName"
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relkind IN ('r', 'p')
     `) as unknown as ExistingTableRow[];
     const existingTables = new Set(rows.map(row => row.tableName));
     return this.requiredTables.filter(table => !existingTables.has(table));
