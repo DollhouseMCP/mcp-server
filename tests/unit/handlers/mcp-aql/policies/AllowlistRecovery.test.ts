@@ -5,6 +5,7 @@ import { analyzePatternSyntax, type ActiveElement } from '../../../../../src/han
 import { classifyTool, evaluateCliToolPolicy, getStaticPolicyData } from '../../../../../src/handlers/mcp-aql/policies/ToolClassification.js';
 import type { ElementGatekeeperPolicy } from '../../../../../src/handlers/mcp-aql/GatekeeperTypes.js';
 import { evaluateHookSessions, type VerifiedHookPolicySession } from '../../../../../src/utils/permissionHookSessions.js';
+import { generatePrescriptiveDigest } from '../../../../../src/server/PrescriptiveDigest.js';
 
 const read = 'mcp__dollhousemcp__mcp_aql_read';
 const name = 'coordinator';
@@ -27,6 +28,29 @@ async function decision(tool: string, input: Record<string, unknown>, elements =
 }
 
 describe('External allowlist recovery (#3527)', () => {
+  it('recommends summary-only recovery when the CLI rejects instructions', async () => {
+    const elements = [source()];
+    expect(await decision(read, summary, elements)).toBe('allow');
+    expect(await decision(read, { ...summary, params: { include_instructions: true } }, elements)).toBe('deny');
+    const digest = generatePrescriptiveDigest(elements);
+    expect(digest).toContain('summary-only');
+    expect(digest).toContain('deactivate_element');
+    expect(digest).not.toContain('include_instructions');
+  });
+
+  it('keeps the instruction hint for a matching union allowlist unless a contributor denies it', () => {
+    const elements = [source(), source({ allowPatterns: ['mcp__dollhousemcp__*'] })];
+    expect(generatePrescriptiveDigest(elements)).toContain('include_instructions: true');
+    const denied = [...elements, source({ denyPatterns: [read] })];
+    expect(generatePrescriptiveDigest(denied)).not.toContain('include_instructions');
+  });
+
+  it('checks the discrete instruction endpoint independently of the AQL endpoint', () => {
+    const elements = [source({ allowPatterns: [read] })];
+    expect(generatePrescriptiveDigest(elements, 'discrete')).not.toContain('include_instructions');
+    expect(generatePrescriptiveDigest(elements)).toContain('include_instructions: true');
+  });
+
   it.each([
     ['Read', 'file_path', 'src/index.ts'], ['Glob', 'pattern', '*.ts'], ['Grep', 'pattern', 'needle'],
     ['WebFetch', 'url', 'https://example.org/'], ['WebSearch', 'query', 'topic'],

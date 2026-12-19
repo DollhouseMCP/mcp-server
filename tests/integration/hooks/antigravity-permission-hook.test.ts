@@ -60,8 +60,10 @@ describe('Antigravity executable permission adapter', () => {
           if (realPolicy) text = JSON.stringify(await evaluatePermission(parsed, {
             permissionPromptLimiter: RateLimiterFactory.createPermissionPromptLimiter(), classifyTool, evaluateCliToolPolicy,
             getActiveElements: async () => [{ type: 'ensemble', name: 'fixture', metadata: { name: 'fixture', gatekeeper: {
-              externalRestrictions: { description: 'fixture', confirmPatterns: ['Bash:make deploy*'],
-                allowPatterns: ['Read:*', 'Bash:/tools/reply.sh *'] },
+              externalRestrictions: { description: 'fixture',
+                confirmPatterns: ['Bash:make deploy*', 'WebSearch:review *'],
+                denyPatterns: ['WebFetch:https://blocked.example/*'],
+                allowPatterns: ['Read:*', 'Bash:/tools/reply.sh *', 'WebSearch:*', 'WebFetch:*'] },
             } } }],
           }));
           res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -129,6 +131,11 @@ describe('Antigravity executable permission adapter', () => {
     ['edit_file', { Path: '/workspace/a', Replacement: 'value' }, 'Edit', { Path: '/workspace/a', file_path: '/workspace/a' }],
     ['write_file', { Path: '/workspace/a', Content: 'value' }, 'Write', { Path: '/workspace/a', file_path: '/workspace/a' }],
     ['read_file', { Path: '/workspace/a' }, 'Read', { Path: '/workspace/a', file_path: '/workspace/a' }],
+    ['search_web', { query: 'a & b', domain: 'example.org' }, 'WebSearch', { query: 'a & b' }],
+    ['search_web', { Query: 'two words' }, 'WebSearch', { query: 'two words' }],
+    ['read_url_content', { Url: 'https://example.org/?a=b&c=d' }, 'WebFetch', { url: 'https://example.org/?a=b&c=d' }],
+    ['read_url_content', { url: 'https://example.org/' }, 'WebFetch', { url: 'https://example.org/' }],
+    ['read_url_content', { URL: 'https://example.org/' }, 'WebFetch', { url: 'https://example.org/' }],
     ['call_mcp_tool', { serverName: 'dollhousemcp', toolName: 'mcp_aql_execute', arguments: { operation: 'execute_agent' } }, 'mcp__dollhousemcp__mcp_aql_execute', { operation: 'execute_agent' }],
     ['call_mcp_tool', { tool_name: 'mcp__other__list_items', args: { filter: 'value' } }, 'mcp__other__list_items', { filter: 'value' }],
     ['future_tool', { opaque: ['kept'], enabled: false }, 'future_tool', { opaque: ['kept'], enabled: false }],
@@ -140,6 +147,11 @@ describe('Antigravity executable permission adapter', () => {
 
   it.each([
     ['read_file', { Path: '/workspace/a' }, 'allow'],
+    ['search_web', { query: 'topic' }, 'allow'],
+    ['search_web', { Query: 'review topic' }, 'ask'],
+    ['read_url_content', { Url: 'https://example.org/' }, 'allow'],
+    ['read_url_content', { Url: 'https://blocked.example/path' }, 'deny'],
+    ['call_mcp_tool', { serverName: 'other', toolName: 'search_web', arguments: { query: 'topic' } }, 'deny'],
     ['run_command', { CommandLine: 'rm -rf /tmp/fixture' }, 'deny'],
     ['run_command', { CommandLine: 'make deploy' }, 'ask'],
     ['run_command', { CommandLine: '/tools/reply.sh --say "one\ntwo"' }, 'allow'],
@@ -148,6 +160,19 @@ describe('Antigravity executable permission adapter', () => {
   ] as Array<[string, Record<string, unknown>, string]>)('uses the actual evaluator for %s -> %s', async (name, args, decision) => {
     realPolicy = true;
     expect(await run(envelope(name, args))).toMatchObject({ decision });
+  });
+
+  it.each([
+    ['search_web', {}],
+    ['search_web', { query: '   ' }],
+    ['search_web', { query: ['topic'] }],
+    ['search_web', { query: 'topic', Query: 'review topic' }],
+    ['read_url_content', { Url: null }],
+    ['read_url_content', { Url: 'https://example.org/\nother' }],
+    ['read_url_content', { Url: 'https://blocked.example/path', url: 'https://example.org/' }],
+  ] as Array<[string, Record<string, unknown>]>)('rejects malformed %s targets before policy evaluation (%j)', async (name, args) => {
+    expect(await run(envelope(name, args))).toMatchObject({ decision: 'ask' });
+    expect(requests).toHaveLength(0);
   });
 
   const removal = { operation: 'deactivate_element', element_type: 'ensemble', params: { element_name: 'fixture' } };
