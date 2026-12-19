@@ -4,6 +4,20 @@ Migration 0073 is additive. It identifies old rows as format 1, enforces the
 format tags, and restricts signing and audit rows to the system role. Use the
 same database for the admin and app URLs. The app role must enforce owner RLS.
 
+## Readiness and rollback after 0073
+
+Pre-fix 2.1.2 and 2.1.3 readers check `information_schema.tables` as
+`dollhouse_app`. After 0073 revokes access, both report `auth_signing_keys`
+and `audit_hmac_keys` as missing on cold start, even with v1 writes.
+Rolling back the image to unpatched 2.1.2 leaves this failure in place.
+
+Before cutover, cold-start both the candidate and rollback images against a
+migrated test database with the revocations intact. Both must use the catalog
+check and pass readiness while `dollhouse_app` cannot select from either table.
+Keep 0073 applied and writes on v1 until all readers are upgraded. If temporary
+`SELECT (active)` grants were used for recovery, revoke them once both images
+are verified and the fixed reader is deployed, then recheck readiness.
+
 ## Prepare every replica and recovery image
 
 1. Save a trusted inventory and a restorable backup. Validate legacy OAuth
