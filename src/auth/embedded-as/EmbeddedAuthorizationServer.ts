@@ -1,4 +1,5 @@
 import type { SignupActivation } from './signupIntentStore.js';
+import { companionClients, companionScopes } from './CompanionOAuthConstants.js';
 import { CONNECT_OAUTH_CLIENT_ID, CONNECT_HOOK_SCOPE } from './ConnectOAuthConstants.js';
 import { offlineAccessConsentHandlers, offlineAccessParConsentHandlers } from './offlineAccessConsent.js';
 /**
@@ -36,6 +37,7 @@ import type {
   PerformanceMonitor,
 } from '../../utils/PerformanceMonitor.js';
 import type {
+  AccessTokenScope,
   AuthClaims,
   AuthResult,
   IAuthProvider,
@@ -429,8 +431,8 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
    * The signature only proves we issued the token. Account state and the
    * issuing grant are read from storage on every call, never cached.
    */
-  async validate(token: string): Promise<AuthResult> {
-    const result = await this.tokens.validate(token);
+  async validate(token: string, requiredScope?: AccessTokenScope): Promise<AuthResult> {
+    const result = await this.tokens.validate(token, requiredScope);
     if (!result.ok) return result;
     if (!await this.storage.isAccountAllowed(result.claims.sub)) {
       return { ok: false, reason: 'Account is not available for authentication' };
@@ -495,7 +497,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
         resource: this.resource,
         authorization_servers: [this.issuer],
         bearer_methods_supported: ['header'],
-        scopes_supported: ['mcp', 'offline_access'],
+        scopes_supported: ['mcp', 'offline_access', ...companionScopes()],
         resource_documentation: joinUrl(this.publicBaseUrl, '/'),
       });
     });
@@ -756,7 +758,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
       // no-op for resource access — the mcp scope check on /mcp is the
       // gate (must-fix #15). profile/email map to id_token claims if the
       // client requests them; without configured claims they're silent.
-      scopes_supported: ['openid', 'offline_access', 'mcp', 'profile', 'email', CONNECT_HOOK_SCOPE],
+      scopes_supported: ['openid', 'offline_access', 'mcp', 'profile', 'email', CONNECT_HOOK_SCOPE, ...companionScopes()],
       subject_types_supported: ['public'],
       id_token_signing_alg_values_supported: [ALGORITHM],
     });
@@ -930,6 +932,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
       // id_token_signed_response_alg must match our keyset (ES256) since
       // oidc-provider defaults to RS256.
       clients: [
+        ...companionClients(),
         {
           client_id: CONNECT_OAUTH_CLIENT_ID, client_name: 'Dollhouse local setup',
           token_endpoint_auth_method: 'none', grant_types: ['authorization_code'],
@@ -1019,7 +1022,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
           // tokens at the OP's own userinfo endpoint (RFC 8707).
           useGrantedResource: () => true,
           getResourceServerInfo: () => ({
-            scope: 'mcp openid offline_access ' + CONNECT_HOOK_SCOPE,
+            scope: ['mcp', 'openid', 'offline_access', CONNECT_HOOK_SCOPE, ...companionScopes()].join(' '),
             accessTokenFormat: 'jwt',
             audience: this.resource,
           }),
@@ -1050,7 +1053,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
       // rejects the registration. The original consent-prompt concern is
       // moot because devInteractions.enabled=false hands consent rendering
       // to our InteractionRouter. profile+email added in cycle 24 too.
-      scopes: ['openid', 'offline_access', 'profile', 'email', 'mcp', CONNECT_HOOK_SCOPE],
+      scopes: ['openid', 'offline_access', 'profile', 'email', 'mcp', CONNECT_HOOK_SCOPE, ...companionScopes()],
       // PKCE is required for all clients; oidc-provider 9.x defaults to S256-only
       // when 'plain' is not in code_challenge_methods_supported (which it isn't).
       pkce: { required: () => true },

@@ -3,9 +3,18 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { instrumentAuthProvider } from '../../../src/auth/instrumentAuthProvider.js';
 import type { AuthResult, IAuthProvider } from '../../../src/auth/IAuthProvider.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
-import type { PerformanceMonitor } from '../../../src/utils/PerformanceMonitor.js';
+import { PerformanceMonitor } from '../../../src/utils/PerformanceMonitor.js';
 
 describe('instrumentAuthProvider', () => {
+  it('forwards the required scope to the underlying provider', async () => {
+    const validate = jest.fn<IAuthProvider['validate']>().mockResolvedValue({ ok: false, reason: 'invalid' });
+    const provider = instrumentAuthProvider({ name: 'fixture', validate }, new PerformanceMonitor());
+
+    await provider.validate('fixture-token', 'companion:mobile');
+
+    expect(validate).toHaveBeenCalledWith('fixture-token', 'companion:mobile');
+  });
+
   it('times validation without duplicating concrete provider security events', async () => {
     const providerEvent = {
       type: 'TOKEN_VALIDATION_FAILURE',

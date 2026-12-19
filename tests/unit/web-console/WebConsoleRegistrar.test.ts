@@ -910,8 +910,11 @@ describe('WebConsoleRegistrar', () => {
     });
   });
 
-  it('proves the full-surface hosted/shared production dependency inventory can close locally', async () => {
+  it.each([false, true])('closes the hosted production dependency inventory (Companion: %s)', async companionEnabled => {
     const container = new TestContainer();
+    const { env } = await import('../../../src/config/env.js');
+    const flag = jest.replaceProperty(env, 'DOLLHOUSE_COMPANION_API_ENABLED', companionEnabled);
+    if (companionEnabled) container.seed('AuthProvider', { name: 'fixture', validate: jest.fn() });
     const {
       WEB_CONSOLE_PRODUCTION_REQUIRED_TABLES,
       WebConsoleRegistrar,
@@ -953,11 +956,12 @@ describe('WebConsoleRegistrar', () => {
       },
       publicBaseUrl: TEST_PUBLIC_BASE_URL,
       registerCleanup: false,
-    }).bootstrapAndRegister(container);
+    }).bootstrapAndRegister(container).finally(() => flag.restore());
 
     expect(composition.storageBackend).toBe('postgres');
     expect(composition.routesMounted).toBe(false);
     expect(composition.apiV1Mount).not.toBeNull();
+    expect(Boolean(composition.companionRouter)).toBe(companionEnabled);
     expect(composition.consoleOAuthClient?.constructor.name).toBe('EmbeddedAsConsoleOAuthClient');
     expect(composition.githubIntegrationProvider?.constructor.name).toBe('GitHubAppIntegrationProvider');
     expect(composition.accountInviteIssuer?.constructor.name).toBe('PostgresConsoleAccountInviteIssuer');

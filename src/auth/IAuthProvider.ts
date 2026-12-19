@@ -56,6 +56,8 @@ export type AuthResult =
   | { ok: true; claims: AuthClaims }
   | { ok: false; reason: string };
 
+export type AccessTokenScope = 'mcp' | 'companion:mobile';
+
 /** The pluggable authentication provider interface. */
 export interface IAuthProvider {
   /** Human-readable provider name for logging (e.g. "local-dev", "auth0"). */
@@ -65,7 +67,7 @@ export interface IAuthProvider {
    * Validate a bearer token extracted from an HTTP request.
    * Returns claims on success or a reason string on failure.
    */
-  validate(token: string): Promise<AuthResult>;
+  validate(token: string, requiredScope?: AccessTokenScope): Promise<AuthResult>;
 
   /**
    * Whether a credential this provider already validated is still good.
