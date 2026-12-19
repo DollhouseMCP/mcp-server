@@ -12,7 +12,8 @@ import { isIntegrationRequestEnvelope, integrationRequestParams, normalizeMcpToo
  */
 
 import { MAX_INTEGRATION_REQUEST_PATH_LENGTH } from '../../../config/integration-constants.js';
-import { matchesPattern } from '../../../utils/patternMatcher.js';
+import { hasUnsafeMultilineShellInput, matchesPattern } from '../../../utils/patternMatcher.js';
+import { isActiveSummary, isAllowlistRecovery, isSingleOperation } from './RecoveryRequest.js';
 import { logger } from '../../../utils/logger.js';
 import type { ActiveElement } from './ElementPolicies.js';
 import type { RiskAssessment } from '../GatekeeperTypes.js';
@@ -65,7 +66,6 @@ const GATEKEEPER_ESSENTIAL_OPERATIONS = new Set([
   'request_blocked_agent_reset',
   'permission_prompt',
   'introspect',
-  'get_active_elements',
   'get_execution_state',
   'get_gathered_data',
   'approve_cli_permission',       // Issue #625 Phase 3
@@ -330,8 +330,9 @@ export function classifyTool(
 
 /** Classify an `mcp__*` tool call by its operation. */
 function classifyMcpToolCall(normalizedName: string, toolInput: Record<string, unknown>): ToolClassificationResult {
-  const operation = typeof toolInput.operation === 'string' ? toolInput.operation : '';
-  if (/^mcp_aql(?:_(?:read|create|update|delete|execute))?$/u.test(normalizedName) && GATEKEEPER_ESSENTIAL_OPERATIONS.has(operation)) {
+  const operation = isSingleOperation(toolInput) && typeof toolInput.operation === 'string' ? toolInput.operation : '';
+  if (operation && /^mcp_aql(?:_(?:read|create|update|delete|execute))?$/u.test(normalizedName)
+      && (GATEKEEPER_ESSENTIAL_OPERATIONS.has(operation) || isActiveSummary(normalizedName, toolInput))) {
     return {
       gatekeeperEssential: true,
       riskLevel: 'safe',
@@ -361,12 +362,18 @@ function classifyIntegrationRequest(toolInput: Record<string, unknown>): ToolCla
   };
 }
 
-/**
- * Sub-classify Bash commands by matching against known patterns.
- */
+// A prefix cut off before a newline or closing quote is not a complete command.
+function unsafeMultilineCommand(tool: string, command: unknown): boolean {
+  return tool === 'Bash' && typeof command === 'string' && (hasUnsafeMultilineShellInput(command)
+    || (command.length > MAX_MATCH_INPUT_LENGTH && /[\r\n]/u.test(command)));
+}
+
 function classifyBashCommand(
   toolInput: Record<string, unknown>
 ): ToolClassificationResult {
+  if (unsafeMultilineCommand('Bash', toolInput.command)) {
+    return { riskLevel: 'dangerous', behavior: 'deny', reason: 'Unsafe or ambiguous multiline Bash command' };
+  }
   const command = typeof toolInput.command === 'string' ? toolInput.command.trim() : '';
 
   if (!command) {
@@ -375,19 +382,19 @@ function classifyBashCommand(
 
   // Check blocked patterns first (highest priority)
   for (const pattern of BLOCKED_BASH_PATTERNS) {
-    if (matchesPattern(command, pattern)) {
+    if (matchesPattern(command, pattern, 'bash')) {
       return { riskLevel: 'blocked', behavior: 'deny', reason: `Blocked command pattern: ${pattern}` };
     }
   }
 
   // Check dangerous patterns
   for (const pattern of DANGEROUS_BASH_PATTERNS) {
-    if (matchesPattern(command, pattern)) {
+    if (matchesPattern(command, pattern, 'bash')) {
       return { riskLevel: 'dangerous', behavior: 'deny', reason: `Dangerous command pattern: ${pattern}` };
     }
   }
 
-  // Check safe patterns
+  // Multiline data may match explicit element rules, never expand static safe prefixes.
   for (const pattern of SAFE_BASH_PATTERNS) {
     if (matchesPattern(command, pattern)) {
       return { riskLevel: 'safe', behavior: 'allow', reason: `Safe command pattern: ${pattern}` };
@@ -523,8 +530,8 @@ export function assessRisk(
   // Most clients already enforce directory scoping, but this provides an
   // additional signal for approval policies to act on.
   if (SAFE_READ_TOOLS.has(toolName)) {
-    const targetPath = (toolInput.file_path ?? toolInput.path ?? '') as string;
-    if (targetPath && isOutOfScopePath(targetPath)) {
+    const targetPath = toolInput.file_path ?? toolInput.path;
+    if (typeof targetPath === 'string' && targetPath && isOutOfScopePath(targetPath)) {
       score = Math.min(100, score + 10);
       factors.push('Out-of-scope read path (+10)');
     }
@@ -609,6 +616,10 @@ export function evaluateCliToolPolicy(
 
   const startTime = performance.now();
 
+  if (unsafeMultilineCommand(toolName, toolInput.command)) {
+    return { behavior: 'deny', message: 'Unsafe or ambiguous multiline Bash command' };
+  }
+
   if (!activeElements.length) {
     decisionChain.push('No active elements — fall through to default');
     logger.debug(`[CliPolicy] ${toolName}: no active elements, fall through to default`);
@@ -623,7 +634,6 @@ export function evaluateCliToolPolicy(
   const elementTypeSummary = summarizeElementTypes(activeElements);
   logger.debug(`[CliPolicy] Evaluating ${toolName} against ${activeElements.length} elements (${elementTypeSummary}), matchTargetCount: ${matchTargets.length}`);
 
-  let anyElementHasAllowPatterns = false;
   let toolAllowedByAnyElement = false;
   let confirmation: CliToolPolicyResult | undefined;
   const elementsWithAllowPatterns: string[] = [];
@@ -638,7 +648,6 @@ export function evaluateCliToolPolicy(
       continue;
     }
     if (evaluation.hasAllowPatterns) {
-      anyElementHasAllowPatterns = true;
       elementsWithAllowPatterns.push(`${element.type} '${element.name}'`);
       toolAllowedByAnyElement ||= evaluation.allowed;
     }
@@ -650,18 +659,11 @@ export function evaluateCliToolPolicy(
   }
 
   // Step 3: If any element had allowPatterns, tool must have matched at least one
-  if (anyElementHasAllowPatterns && !toolAllowedByAnyElement) {
-    const restrictors = elementsWithAllowPatterns.join(', ');
-    decisionChain.push(`DENY: tool not in any element allowlist (restricted by: ${restrictors})`);
-    logger.debug(`[CliPolicy] DENY: ${toolName} not in any allowlist (restricted by: ${restrictors}) (${elapsed(startTime)})`);
-    return {
-      behavior: 'deny',
-      message: `Tool '${toolName}' not permitted by allowlists defined in: ${restrictors}. Either deactivate these elements or add allowPatterns to match this tool.`,
-      policyContext: { evaluatedElements, decisionChain },
-    };
+  if (elementsWithAllowPatterns.length && !toolAllowedByAnyElement) {
+    return resolveAllowlistMiss(toolName, toolInput, activeElements, elementsWithAllowPatterns, { evaluatedElements, decisionChain }, startTime);
   }
 
-  if (anyElementHasAllowPatterns) {
+  if (elementsWithAllowPatterns.length) {
     decisionChain.push('Tool matched allowlist — fall through to default');
     logger.debug(`[CliPolicy] ${toolName}: matched allowlist, fall through to default (${elapsed(startTime)})`);
   } else {
@@ -672,6 +674,24 @@ export function evaluateCliToolPolicy(
   return {
     behavior: 'evaluate',
     policyContext: { evaluatedElements, decisionChain },
+  };
+}
+
+function resolveAllowlistMiss(
+  toolName: string, toolInput: Record<string, unknown>, activeElements: ActiveElement[],
+  elementsWithAllowPatterns: string[], policyContext: PolicyEvaluationContext, startTime: number,
+): CliToolPolicyResult {
+  if (isAllowlistRecovery(toolName, toolInput, activeElements)) {
+    policyContext.decisionChain.push('Single-operation recovery — continue to approval and server checks');
+    return { behavior: 'evaluate', policyContext };
+  }
+  const restrictors = elementsWithAllowPatterns.join(', ');
+  policyContext.decisionChain.push(`DENY: tool not in any element allowlist (restricted by: ${restrictors})`);
+  logger.debug(`[CliPolicy] DENY: ${toolName} not in any allowlist (restricted by: ${restrictors}) (${elapsed(startTime)})`);
+  return {
+    behavior: 'deny',
+    message: `Tool '${toolName}' not permitted by allowlists defined in: ${restrictors}. Either deactivate these elements or add allowPatterns to match this tool.`,
+    policyContext,
   };
 }
 
@@ -689,10 +709,14 @@ function findPatternMatch(
   matchTargets: string[],
 ): { pattern: string; target: string } | null {
   if (!Array.isArray(patterns)) return null;
+  const readTool = READ_INPUTS.has(matchTargets[0]);
+  const mode = matchTargets[0] === 'Bash' ? 'bash' : undefined;
   for (const pattern of patterns) {
     if (typeof pattern !== 'string') continue;
-    for (const target of matchTargets) {
-      if (matchesPattern(target, pattern)) {
+    // A name glob such as *Read must not start matching an unrelated search query.
+    const targets = readTool && !pattern.includes(':') ? [matchTargets[0]] : matchTargets;
+    for (const target of targets) {
+      if (matchesPattern(target, pattern, mode)) {
         return { pattern, target };
       }
     }
@@ -833,11 +857,18 @@ function sanitizeMatchInput(input: string): string {
   return normalized.replaceAll(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, '');
 }
 
+const READ_INPUTS = new Map([
+  ['Read', 'file_path'], ['Glob', 'pattern'], ['Grep', 'pattern'],
+  ['WebFetch', 'url'], ['WebSearch', 'query'],
+]);
+
 /**
  * Build match target strings for a tool call.
  *
  * For Bash: matches against the tool name and "Bash:<command>"
- * For Edit/Write: matches against the tool name and "Edit:<file_path>"
+ * For Read/Edit/Write: matches against the tool name and "Edit:<file_path>"
+ * For search and web tools: pattern, URL or query. An absent input still
+ * has a qualified target for documented Tool:* rules.
  * For MCP tools: matches against the full tool name
  *
  * Inputs are truncated to MAX_MATCH_INPUT_LENGTH and sanitized to prevent
@@ -849,7 +880,12 @@ function buildMatchTargets(
 ): string[] {
   const targets = [toolName];
 
-  if (toolName === 'Bash' && typeof toolInput.command === 'string') {
+  const readKey = READ_INPUTS.get(toolName);
+  if (readKey) {
+    const value = toolInput[readKey];
+    const sanitized = typeof value === 'string' ? sanitizeMatchInput(value.slice(0, MAX_MATCH_INPUT_LENGTH)) : '';
+    targets.push(`${toolName}:${sanitized}`);
+  } else if (toolName === 'Bash' && typeof toolInput.command === 'string') {
     const sanitized = sanitizeMatchInput(toolInput.command.slice(0, MAX_MATCH_INPUT_LENGTH));
     targets.push(`Bash:${sanitized}`);
   } else if ((toolName === 'Edit' || toolName === 'Write') && typeof toolInput.file_path === 'string') {

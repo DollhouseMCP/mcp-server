@@ -338,8 +338,14 @@ describe('Autonomy challenge verification end to end', () => {
         expect(await list()).toMatchObject({ success: false, error: expect.not.stringContaining('request_policy_override') });
         await enroll();
         expect(await list({ pageSize: 0 })).toMatchObject({ success: false, error: expect.not.stringContaining('request_policy_override') });
-        await activateDenyPolicy({ scopeRestrictions: { blockedTypes: ['persona'] } }, 'absolute-scope');
-        expect(await list()).toMatchObject({ success: false, error: expect.not.stringContaining('request_policy_override') });
+
+        // Restrict a different type so the policy persona can still be deactivated (#3527).
+        const listSkills = () => runOverride(() => handler.handleRead({
+          operation: 'list_elements', element_type: 'skill', params: originalParams,
+        }));
+        expect(await listSkills()).toMatchObject({ success: false, error: expect.stringContaining('request_policy_override') });
+        await activateDenyPolicy({ scopeRestrictions: { blockedTypes: ['skill'] } }, 'absolute-scope');
+        expect(await listSkills()).toMatchObject({ success: false, error: expect.not.stringContaining('request_policy_override') });
         expect(nativeApproval).not.toHaveBeenCalled();
       });
 

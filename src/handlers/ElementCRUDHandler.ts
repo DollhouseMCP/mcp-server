@@ -28,9 +28,10 @@ import {
   createActivePolicyCollector, normalizeLookupValue,
   toPolicyElementType, policyElementKey, mapPolicyLookups,
   type ActivePolicyCollector, type ActivePolicyCollectorFactory,
-  type PolicyElement, type PolicyMemberElement, type IndexedPolicyManagers,
+  type PolicyElement, type PolicyMemberElement,
 } from '../services/policy/ActivePolicyCollector.js';
 import { ActivationLookupError } from './strategies/ActivationLookupError.js';
+import { ActivationRecoveryError } from './mcp-aql/policies/ActivationRecovery.js';
 import { atDeletionCommit, currentDeletedActivations, recordedActivation, type DeletionCleanup, captureDeletedActivations, findStoredActivation, type DeletionTarget } from './element-crud/deletionActivation.js';
 import { ElementType, PortfolioManager } from '../portfolio/PortfolioManager.js';
 import os from 'node:os';
@@ -546,6 +547,7 @@ export class ElementCRUDHandler {
 
       return { content: result.content };
     } catch (error) {
+      if (error instanceof ActivationRecoveryError) throw error;
       logger.error(`Failed to activate element:`, { type, name, error });
       return {
         content: [{
@@ -739,7 +741,7 @@ export class ElementCRUDHandler {
     if (this.activationStore?.isEnabled()) {
       const persistedFailures: PolicyReadFailure[] = [];
       const persistedStates = await this.activationStore.listPersistedActivationStates(sessionId);
-      const indexedManagers: IndexedPolicyManagers = new Map();
+      const reader = this.policyCollector.createDefinitionReader(indexOptions);
       const persistedLookups = new Map<string, Promise<PolicyElement | null>>();
 
       const findPersistedElement = (
@@ -754,7 +756,7 @@ export class ElementCRUDHandler {
         const existing = persistedLookups.get(lookupKey);
         if (existing) return existing;
 
-        const lookup = this.policyCollector.getIndexedPolicyManager(normalizedType, indexedManagers, indexOptions)
+        const lookup = reader.indexedManager(normalizedType)
           .then(async (manager) => {
             if (!manager) throw new PolicyUnavailableError('Policy manager is unavailable');
 

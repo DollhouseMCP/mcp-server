@@ -23,6 +23,7 @@
  */
 
 import {toSingularLabel} from '../../utils/elementTypeNormalization.js';
+import { assertActivationRecovery } from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
 import { contentRejectionIssue } from '../../security/contentRejection.js';
 import { authoredDefinitionFields } from '../../services/validation/definitionRequestFields.js';
 import { ElementRequestValidationError, refusedElementContent } from '../../services/validation/ElementRequestValidationError.js';
@@ -1069,6 +1070,12 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return this._resolver.findByName(identifier, options);
   }
 
+  /** Read a policy from the refreshed index without publishing or replacing a live member instance. */
+  async findPolicySnapshot(identifier: string): Promise<T | undefined> {
+    const resolved = await this._resolver.resolveDefinition(identifier, ref => this._loader.loadElementSnapshot(ref), { refreshed: true });
+    return resolved?.definition;
+  }
+
   /** The shared name resolution with its storage reference, for a type that needs its own load (fresh or cached). */
   protected resolveDefinition(identifier: string, load?: (reference: string) => Promise<T>): Promise<ResolvedDefinition<T> | undefined> {
     return this._resolver.resolveDefinition(identifier, load);
@@ -1445,6 +1452,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   /** All activation paths share the fence, preparation and synchronous publication order. */
   protected async activateResolved(element: T, fence: Partial<MemberActivationFence> = {},
     preflight?: () => boolean | void | Promise<boolean | void>, afterPublished?: (publication: ActivationPublication) => void): Promise<boolean> {
+    assertActivationRecovery(toSingularLabel(this.elementType), element.metadata);
     if (await preflight?.() === false) return false;
     fence.assertCurrent?.();
     await this.prepareElementActivation(element);
