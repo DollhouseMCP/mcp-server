@@ -3,6 +3,8 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DollhouseContainer } from '../../../src/di/Container.js';
+import type { ElementManagerLookup } from '../../../src/elements/ElementManagerLookup.js';
+import { ElementType } from '../../../src/portfolio/types.js';
 import { FileActivationStateStore } from '../../../src/state/FileActivationStateStore.js';
 import type { IActivationStateStore, PersistedActivation } from '../../../src/state/IActivationStateStore.js';
 import type { FileOperationsService } from '../../../src/services/FileOperationsService.js';
@@ -19,7 +21,7 @@ function createContainer(failedType?: string) {
   const container = new DollhouseContainer();
   const tracker = new ActivationMetricsTracker(() => 'restore-user');
   container.replace('ActivationMetricsTracker', () => tracker);
-  const callbacks = new Map(types.map(type => [type, jest.fn<() => Promise<{ success: boolean }>>()]));
+  const callbacks = new Map(types.map(type => [type, jest.fn<(...args: unknown[]) => Promise<{ success: boolean }>>()]));
   for (const type of types) {
     callbacks.get(type)!.mockResolvedValue({ success: true });
     if (type === failedType) callbacks.get(type)!.mockRejectedValueOnce(new Error('Injected storage outage'));
@@ -51,6 +53,21 @@ describe('Activation restoration exceptions (#2922)', () => {
     if (originalPersistence === undefined) delete process.env.DOLLHOUSE_ACTIVATION_PERSISTENCE;
     else process.env.DOLLHOUSE_ACTIVATION_PERSISTENCE = originalPersistence;
     await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+  });
+
+  it('passes the tenant memory manager to ensemble restore through the lookup', async () => {
+    const { container, callbacks } = createContainer();
+    const manager = { getActiveMemories: async () => [] };
+    jest.spyOn(container, 'createTenantMemoryProvider').mockReturnValue({
+      capture: () => undefined,
+      resolve: async () => ({ assertCurrent: () => {}, manager }),
+    });
+    await container.restoreActivations(createStore({ ensemble: [record('team')] }));
+    const restore = callbacks.get('ensemble')!;
+    expect(restore).toHaveBeenCalledWith('team', expect.objectContaining({ managerFor: expect.any(Function) }));
+    const lookup = restore.mock.calls[0][1] as ElementManagerLookup;
+    expect(lookup.managerFor(ElementType.MEMORY)).toBe(manager);
+    expect(lookup.managerFor(ElementType.SKILL)).toMatchObject({ activateSkill: callbacks.get('skill') });
   });
 
   it.each(types)('retains the exact %s record on exception and restores later records', async type => {

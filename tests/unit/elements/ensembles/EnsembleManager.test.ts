@@ -1494,6 +1494,24 @@ elements:
       return {ensemble, skills, lookup, result};
     }
 
+    it('refreshes before resolving the restored owner and reuses the index for nested policy reads', async () => {
+      const owner = new Ensemble({name: 'outer', allowNested: true}, [{
+        element_name: 'inner', element_type: 'ensemble', role: 'primary', priority: 50, activation: 'always',
+      }], createTestMetadataService());
+      const inner = new Ensemble({name: 'inner'}, [], createTestMetadataService());
+      const refresh = jest.spyOn(ensembleManager, 'scanAndEvict').mockResolvedValue(undefined);
+      const find = jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(owner);
+      const reindex = jest.spyOn(ensembleManager, 'refreshForFreshness').mockResolvedValue(undefined);
+      const snapshot = jest.spyOn(ensembleManager, 'findPolicySnapshot').mockResolvedValue(inner);
+
+      await expect(ensembleManager.restoreEnsemble('outer', {managerFor: () => ensembleManager})).resolves.toEqual({success: true});
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(refresh.mock.invocationCallOrder[0]).toBeLessThan(find.mock.invocationCallOrder[0]);
+      expect(snapshot).toHaveBeenCalledWith('inner');
+      expect(reindex).not.toHaveBeenCalled();
+      expect(owner.getStatus()).toBe('active');
+    });
+
     it('restores own status without orchestration or pending activation records', async () => {
       const {ensemble, lookup} = await receiptFixture();
       await ensembleManager.deactivateEnsemble('outer', lookup);

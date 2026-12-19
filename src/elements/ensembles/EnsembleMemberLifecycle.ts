@@ -98,7 +98,7 @@ export class EnsembleMemberLifecycle {
       if (!ensemble || manager.storageReferenceOf(ensemble) !== reference) {
         return {success: false, message: ElementMessages.notFound(ElementType.ENSEMBLE, identifier)};
       }
-      await this.assertEnsembleRecovery(ensemble, lookup, manager);
+      await this.assertEnsembleRecovery(ensemble, lookup);
       if (signal?.aborted) throw new Error('Ensemble activation cancelled');
       const receipts = this.session().ensembleReceipts;
       const alreadyActive = this.host.isActive(ensemble.metadata.name);
@@ -326,19 +326,20 @@ export class EnsembleMemberLifecycle {
     return incomplete;
   }
 
-  private async assertEnsembleRecovery(ensemble: Ensemble, lookup: ElementManagerLookup,
-    refreshedEnsembles?: BaseElementManager<Ensemble>): Promise<void> {
-    // Activation refreshes the ensemble index at the root. Restore has no such guarantee.
+  private async assertEnsembleRecovery(ensemble: Ensemble, lookup: ElementManagerLookup): Promise<void> {
+    // Both entry points refresh before resolving the owner. A second refresh
+    // for a nested member can evict that instance on database backends.
     const reader = new PolicyDefinitionReader(type => {
       const normalized = normalizeElementType(type);
       return normalized ? lookup.managerFor(normalized) : undefined;
-    }, {freshAfterInFlight: true}, {refreshedEnsembles});
+    }, {freshAfterInFlight: true}, {refreshedEnsembles: this.host.manager});
     const name = ensemble.metadata.name;
     const snapshot = requireCompletePolicyReport(await reader.readEnsemble(ensemble, name));
     assertSnapshotRecovery({type: 'ensemble', name}, snapshot);
   }
 
   async restore(identifier: string, lookup: ElementManagerLookup): Promise<{success: boolean}> {
+    await this.host.refresh();
     const ensemble = await this.host.manager.findByName(identifier);
     if (!ensemble) return {success: false};
     await this.assertEnsembleRecovery(ensemble, lookup);

@@ -126,6 +126,37 @@ describe('Ensemble Activation Registration (Issue #1769)', () => {
       expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
     });
 
+    it('rolls back the root and its earlier member when a grandchild skill blocks nested ensemble removal', async () => {
+      await createTeam({ memberOnly: true, allowedTypes: ['skill'] });
+      const root = { element_name: 'root-team', element_type: 'ensemble' };
+      const first = { element_name: 'first-skill', element_type: 'skill' };
+      expect(await mcpAqlHandler.handleCreate({ operation: 'create_element', params: {
+        ...first, description: 'Earlier root member', instructions: 'Review the checklist.',
+      } })).toMatchObject({ success: true });
+      expect(await mcpAqlHandler.handleCreate({ operation: 'create_element', params: {
+        ...root, description: 'Nested recovery fixture', metadata: {
+          activationStrategy: 'sequential', allowNested: true,
+          elements: [{ ...first, role: 'primary' }, { ...target, role: 'support' }],
+        },
+      } })).toMatchObject({ success: true });
+
+      const ensembles = container.resolve<EnsembleManager>('EnsembleManager');
+      const skills = container.resolve<SkillManager>('SkillManager');
+      const release = jest.spyOn(skills, 'deactivateByActivationKey');
+      const result = await mcpAqlHandler.handleRead({ operation: 'activate_element', params: root });
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining('deactivate_element') });
+      expect(release).toHaveBeenCalledWith(first.element_name, expect.anything());
+      expect(ensembles.isActivationKeyActive(root.element_name)).toBe(false);
+      expect(ensembles.isActivationKeyActive(target.element_name)).toBe(false);
+      expect(skills.isActivationKeyActive(first.element_name)).toBe(false);
+      expect(skills.isActivationKeyActive(member.element_name)).toBe(false);
+      expect(ensembles['resolveSessionState']().ensembleReceipts.size).toBe(0);
+      const store = container.resolve<IActivationStateStore>('ActivationStore');
+      expect(store.getActivations('ensemble')).toHaveLength(0);
+      expect(store.getActivations('skill')).toHaveLength(0);
+      expect(await preview('Bash', { command: 'pwd' })).toBe('allow');
+    });
+
     it('keeps a refused member policy out of the active session, even through partial activation', async () => {
       await createTeam({ memberDenials: ['deactivate_element'] });
       for (const params of [member, target]) {
