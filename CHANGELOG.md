@@ -10,6 +10,13 @@
 
 - Recover active instructions after context compaction with `get_active_elements` and `include_instructions: true`. Use `expand_members: true` on ensemble lookup or activation to read member instructions in one bounded response. (#3495)
 
+## [2.1.3] - 2026-12-18
+
+### Gatekeeper recovery
+
+- Let users inspect active restrictions and deactivate the element or owning ensemble that imposed a CLI allowlist. Explicit denials and approval requirements still apply.
+- Reject activation or restoration when a policy would block recovery. Match both bare and qualified read and search tool rules.
+
 ## [2.1.2] - 2026-12-17
 
 ### Ensemble conditions
