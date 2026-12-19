@@ -697,6 +697,8 @@ export const sessionActivityEvents = pgTable('session_activity_events', {
   subsystem: text('subsystem').notNull(),
   event: text('event').notNull(),
   message: text('message'),
+  decisionSource: text('decision_source'),
+  confirmationMethod: text('confirmation_method'),
   correlationId: uuid('correlation_id'),
   stableErrorCode: text('stable_error_code'),
 }, (table) => [
@@ -729,6 +731,8 @@ export const approvalAuditEvents = pgTable('approval_audit_events', {
   operation: text('operation'),
   result: text('result').notNull(),
   decisionSource: text('decision_source'),
+  confirmationMethod: text('confirmation_method'),
+  idempotencyKeyHash: text('idempotency_key_hash'),
   correlationId: uuid('correlation_id'),
 }, (table) => [
   check('approval_audit_events_result_check', sql`${table.result} IN ('approved', 'denied', 'errored')`),

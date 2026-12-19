@@ -123,6 +123,7 @@ export class GatekeeperSession {
     /** Issue #1947: Use caller-provided sessionId instead of generating a random one. */
     sessionId?: string,
     auditHmacResolver?: AuditHmacResolver,
+    private readonly onApprovalCreated?: ApprovalCreatedHook,
   ) {
     this.maxConfirmations = maxConfirmations;
     this.maxCliApprovals = maxCliApprovals;
@@ -445,13 +446,23 @@ export class GatekeeperSession {
     record: CliApprovalRecord,
     persistBeforeReturning = false,
   ): Promise<void> | void {
-    if (!this.confirmationStore) return;
+    this.confirmationStore?.saveCliApproval(requestId, record);
+    const saved = this.persistDecision().then(() => this.notifyApprovalCreated(record));
+    if (persistBeforeReturning) return saved;
+    void saved.catch(() => logger.warn('[GatekeeperSession] Failed to persist approval'));
+  }
 
-    this.confirmationStore.saveCliApproval(requestId, record);
-    if (persistBeforeReturning) {
-      return this.persistDecision();
-    }
-    this.persistToStore();
+  private notifyApprovalCreated(record: CliApprovalRecord): void {
+    const notify = this.onApprovalCreated;
+    if (!notify) return;
+    const { requestId, toolName, riskLevel, requestedAt } = record;
+    const event = { sessionId: this.sessionId, requestId, toolName, riskLevel,
+      expiresAt: Date.parse(requestedAt) + (record.ttlMs ?? DEFAULT_APPROVAL_TTL_MS) };
+    // Keep even synchronous work and throws outside the evaluation path.
+    setImmediate(() => {
+      void Promise.resolve().then(() => notify(event))
+        .catch(() => logger.warn('[GatekeeperSession] Approval notification unavailable'));
+    });
   }
 
   private async evictOldestCliApprovalIfAtCapacity(): Promise<void> {
@@ -590,6 +601,7 @@ export class GatekeeperSession {
     this.touch();
     this.expireStaleApprovals();
 
+    if (this.confirmationStore?.refreshCliDecisions) await this.refreshPendingDecisions(toolName, this.confirmationStore);
     const sessionApproval = this.checkCliApproval(toolName, toolInput);
     if (options.allowToolSession !== false && sessionApproval && matchesPolicy(sessionApproval, options)) {
       return sessionApproval;
@@ -611,6 +623,20 @@ export class GatekeeperSession {
       return match;
     }
     return this.commitCliDecision(match, { ...match, consumed: true });
+  }
+
+  private async refreshPendingDecisions(toolName: string, store: IConfirmationStore): Promise<void> {
+    const pending = [...this.state.cliApprovals.values()].filter(record =>
+      record.toolName === toolName && isPendingCliApproval(record) && !this.deciding.has(record.requestId));
+    if (!pending.length) return;
+    await store.refreshCliDecisions?.(pending);
+    for (const previous of pending) {
+      const id = previous.requestId;
+      const next = store.getCliApproval(id);
+      if (!next || next === previous || this.state.cliApprovals.get(id) !== previous || this.deciding.has(id)) continue;
+      this.state.cliApprovals.set(id, next);
+      if (store.getCliSessionApproval(toolName) === next) this.state.cliSessionApprovals.set(toolName, next);
+    }
   }
 
   /**
@@ -759,6 +785,12 @@ export class GatekeeperSession {
     await this.confirmationStore.persist();
   }
 }
+
+export type ApprovalCreatedHook = (event: {
+  sessionId: string; requestId: string; toolName: string; riskLevel: string; expiresAt: number;
+}) => Promise<void>;
+
+export type ApprovalNotifier = (userId: string) => ApprovalCreatedHook;
 
 function isPendingCliApproval(record: CliApprovalRecord): boolean {
   return !record.approvedAt && !record.deniedAt && !record.expiredAt && !record.cancelledAt;

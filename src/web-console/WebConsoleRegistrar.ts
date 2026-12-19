@@ -4,6 +4,8 @@ import type { IAuthProvider } from '../auth/IAuthProvider.js';
 import { createCompanionRouter } from './modules/companion/CompanionRouter.js';
 import { CompanionDeviceStore } from './modules/companion/CompanionDeviceStore.js';
 import { ApnsPushDispatcher } from './modules/companion/ApnsPushDispatcher.js';
+import { createApprovalNotifier } from './modules/companion/ApprovalNotifier.js';
+import { PostgresCompanionApprovalStore } from './modules/approvals/PostgresCompanionApprovalStore.js';
 import type { LifecycleService } from '../lifecycle/LifecycleService.js';
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
 import { createBillingConsoleModule } from './modules/billing/BillingConsoleModule.js';
@@ -531,14 +533,20 @@ export class WebConsoleRegistrar {
       throw new Error('Companion API requires AuthProvider and RateLimitStore');
     }
     const auth = container.resolve<IAuthProvider>('AuthProvider');
-    // The general console connection can bypass RLS. Only use the application role here.
-    const devices = container.hasRegistration('DatabaseInstance')
-      ? new CompanionDeviceStore(container.resolve<DatabaseInstance>('DatabaseInstance')) : undefined;
+    // Device access and approval reads use the application role for RLS.
+    const appDb = container.hasRegistration('DatabaseInstance')
+      ? container.resolve<DatabaseInstance>('DatabaseInstance') : undefined;
+    const devices = appDb ? new CompanionDeviceStore(appDb) : undefined;
+    const system = resolveConsoleDatabase(container);
+    const approvals = appDb && system ? new PostgresCompanionApprovalStore(appDb, system,
+      container.hasRegistration('AuditHmacResolver') ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined)
+      : undefined;
     const companionPush = devices ? new ApnsPushDispatcher(devices) : undefined;
+    if (companionPush) container.register('ApprovalNotifier', () => createApprovalNotifier(companionPush));
     if (companionPush && container.hasRegistration('LifecycleService')) {
       container.resolve<LifecycleService>('LifecycleService').registerCleanup(() => companionPush.close());
     }
-    return { companionRouter: createCompanionRouter({ auth, identity, windows, devices }), companionPush };
+    return { companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals }), companionPush };
   }
 
   private hostedHookMount(hostedHooks: ReturnType<typeof bootstrapHostedHooks> | undefined) {
@@ -898,6 +906,8 @@ export class WebConsoleRegistrar {
     const sessionApprovalEventSink = resolveSessionApprovalEventSink(container, database, this.options);
     const sessionExecutionReader = resolveSessionExecutionReader(container, database, this.options);
     const sessionGatekeeperReader = resolveSessionGatekeeperReader(container, database, this.options);
+    const protectedCorrelationRateLimitStore = resolveRateLimitStore(container);
+    const companion = this.companionMount(container, stores.identityResolver, protectedCorrelationRateLimitStore);
     const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader, opaqueValueHmacKey);
     const billing = await this.registerBilling(container, registry, database, stores);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
@@ -944,7 +954,6 @@ export class WebConsoleRegistrar {
       container,
       database,
     );
-    const protectedCorrelationRateLimitStore = resolveRateLimitStore(container);
     const onboarding = await bootstrapWebConsoleOnboarding({
       configuration: onboardingConfiguration, database, authStorage,
       rateLimits: protectedCorrelationRateLimitStore, opaqueValues,
@@ -1230,7 +1239,7 @@ export class WebConsoleRegistrar {
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
     const billingCleanupScheduler = billing?.cleanupScheduler ?? null;
     const composition: WebConsoleComposition = {
-      ...this.companionMount(container, stores.identityResolver, protectedCorrelationRateLimitStore),
+      ...companion,
       ...this.optionalCompositionMounts(hostedHooks, billing, onboarding, selfSignup),
       activationProfile,
       registry,

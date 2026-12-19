@@ -30,8 +30,7 @@ export function projectSessionApproval(value: unknown): SessionApprovalDto {
     reason: stringField(input.reason),
     policy_source: nullableString(input.policy_source),
     scope: approvalScope(input.scope),
-    ...(Array.isArray(input.allowed_scopes)
-      ? { allowed_scopes: input.allowed_scopes.filter(isApprovalScope) } : {}),
+    allowed_scopes: Array.isArray(input.allowed_scopes) ? input.allowed_scopes.filter(isApprovalScope) : [],
     requested_at: stringField(input.requested_at),
     expires_at: stringField(input.expires_at),
     decided_at: nullableString(input.decided_at),

@@ -10,6 +10,7 @@ import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { createStreamableHttpApp } from '../../../../src/server/createStreamableHttpApp.js';
 import { createCompanionRouter } from '../../../../src/web-console/modules/companion/CompanionRouter.js';
 import type { CompanionDeviceStore } from '../../../../src/web-console/modules/companion/CompanionDeviceStore.js';
+import type { PostgresCompanionApprovalStore } from '../../../../src/web-console/modules/approvals/PostgresCompanionApprovalStore.js';
 
 const path = '/api/v1/companion/me';
 const devicesPath = '/api/v1/companion/devices';
@@ -46,10 +47,15 @@ function fixture() {
     ]),
     revoke: jest.fn<CompanionDeviceStore['revoke']>(async () => true),
   };
-  const companionRouter = createCompanionRouter({ auth: instrumentAuthProvider(auth, new PerformanceMonitor()), identity, windows, devices });
+  const approvals = {
+    listPendingAcrossSessions: jest.fn<PostgresCompanionApprovalStore['listPendingAcrossSessions']>(async () => []),
+    find: jest.fn<PostgresCompanionApprovalStore['find']>(async () => null),
+    decide: jest.fn<PostgresCompanionApprovalStore['decide']>(),
+  };
+  const companionRouter = createCompanionRouter({ auth: instrumentAuthProvider(auth, new PerformanceMonitor()), identity, windows, devices, approvals });
   const app = createStreamableHttpApp({ host: '127.0.0.1', allowedHosts: ['127.0.0.1', 'example.test'], companionRouter });
   const call = () => request(app).get(path).set('Authorization', 'Bearer fixture');
-  return { app, auth, claims, identity, windows, userId, call, devices, row, switchUser: (id: string) => { userId = id; } };
+  return { app, auth, claims, identity, windows, userId, call, devices, approvals, row, switchUser: (id: string) => { userId = id; } };
 }
 
 describe('Native Companion API', () => {
@@ -57,6 +63,63 @@ describe('Native Companion API', () => {
   afterEach(() => {
     jest.restoreAllMocks();
     env.DOLLHOUSE_COMPANION_API_ENABLED = originalFlag;
+  });
+
+  const listPath = '/api/v1/companion/approvals';
+  const detail = '/api/v1/companion/sessions/s/approvals/a';
+  const mobile = { Authorization: 'Bearer fixture' };
+
+  it('requires instrumented mobile consent for every approval route', async () => {
+    const { app, auth, claims, approvals } = fixture();
+    const validate = jest.spyOn(auth, 'validate');
+    const client = request(app);
+    Object.assign(claims, { scopes: ['mcp'] });
+    const endpoints = () => [client.get(listPath), client.get(detail), client.post(detail + '/approve'), client.post(detail + '/deny')];
+    for (const req of endpoints()) await req.expect(401);
+    for (const req of endpoints()) await req.set(mobile).expect(403);
+    expect(validate).toHaveBeenCalledWith('fixture', 'companion:mobile');
+    for (const operation of Object.values(approvals)) expect(operation).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid filters and passes bounded limits with the authenticated principal', async () => {
+    const { app, approvals, userId } = fixture();
+    const list = () => request(app).get(listPath).set(mobile);
+    for (const query of ['status=approved', 'status=', 'limit=0', 'limit=-1', 'limit=1.5', 'limit=101', 'limit=1&limit=2']) {
+      await list().query(query).expect(400);
+    }
+    expect(approvals.listPendingAcrossSessions).not.toHaveBeenCalled();
+    await list().expect(200);
+    await list().query('limit=100').expect(200);
+    expect(approvals.listPendingAcrossSessions.mock.calls).toEqual([[userId, 50], [userId, 100]]);
+  });
+
+  it('rejects invalid keys, extra fields, unsupported encodings and oversized decisions', async () => {
+    const { app, approvals } = fixture();
+    const send = (action = 'approve', key = 'key') =>
+      request(app).post(detail + '/' + action).set(mobile).set('Idempotency-Key', key);
+    for (const action of ['approve', 'deny']) {
+      for (const key of ['', 'two words', 'x'.repeat(129)]) await send(action, key).send({}).expect(400);
+      await send(action).send({ user_id: 'foreign' }).expect(400);
+      await send(action).send({ data: 'x'.repeat(1050) }).expect(413);
+      await send(action).set('Content-Encoding', 'gzip').send({}).expect(415);
+      await send(action).type('text').send('{}').expect(400);
+    }
+    await send().send({ scope: 'tool_session' }).expect(400);
+    await send().send({ confirmation_method: 'other' }).expect(400);
+    await send('deny').send({ scope: 'once' }).expect(400);
+    expect(approvals.decide).not.toHaveBeenCalled();
+  });
+
+  it('accepts an empty denial and passcode approval without echoing errors', async () => {
+    const { app, approvals } = fixture();
+    approvals.decide.mockRejectedValue(new Error('private'));
+    for (const action of ['approve', 'deny']) {
+      const post = request(app).post(detail + '/' + action).set(mobile).set('Idempotency-Key', 'key');
+      if (action === 'approve') post.send({ confirmation_method: 'passcode' });
+      const response = await post.expect(503);
+      expect(response.body).toEqual({ code: 'companion_unavailable' });
+    }
+    expect(approvals.decide).toHaveBeenCalledTimes(2);
   });
 
   it('requires instrumented mobile consent on all device routes before parsing or touching storage', async () => {

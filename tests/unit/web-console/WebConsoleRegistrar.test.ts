@@ -965,6 +965,7 @@ describe('WebConsoleRegistrar', () => {
     expect(composition.apiV1Mount).not.toBeNull();
     expect(Boolean(composition.companionRouter)).toBe(companionEnabled);
     expect(Boolean(composition.companionPush)).toBe(companionEnabled);
+    expect(container.hasRegistration('ApprovalNotifier')).toBe(companionEnabled);
     if (composition.companionPush) {
       const close = jest.spyOn(composition.companionPush, 'close');
       for (const [cleanup] of registerCleanup.mock.calls) cleanup();
