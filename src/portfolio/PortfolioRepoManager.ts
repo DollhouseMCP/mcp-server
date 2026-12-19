@@ -10,7 +10,10 @@
  */
 
 import { IElement } from '../types/elements/IElement.js';
-import { TokenManager } from '../security/tokenManager.js';
+import { SecurityError } from '../security/errors.js';
+import { isGitHubRateLimited } from '../auth/github/githubRateLimit.js';
+import type { UserGitHubCredentialSource } from '../security/tokenManager.js';
+import { visitSequentially } from '../utils/visitSequentially.js';
 import { logger } from '../utils/logger.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
@@ -26,16 +29,31 @@ export interface PortfolioRepoOptions {
   auto_init?: boolean;
 }
 
+export class PortfolioCredentialError extends Error {
+  readonly code: 'UNAUTHORIZED' | 'RATE_LIMITED' | 'GITHUB_UNAVAILABLE';
+
+  constructor(message: string, readonly reason: 'missing' | 'invalid' | 'rate_limited' | 'unavailable', options?: ErrorOptions) {
+    super(message, options);
+    if (reason === 'unavailable') this.code = 'GITHUB_UNAVAILABLE';
+    else this.code = reason === 'rate_limited' ? 'RATE_LIMITED' : 'UNAUTHORIZED';
+  }
+}
+
+const credentialRejected = Symbol('credentialRejected');
+
+function isCredentialRejectedError(error: unknown): error is Error {
+  return error instanceof Error && credentialRejected in error;
+}
+
 export class PortfolioRepoManager {
   private static readonly DEFAULT_PORTFOLIO_REPO_NAME = 'dollhouse-portfolio';
   private static readonly DEFAULT_DESCRIPTION = 'My DollhouseMCP element portfolio';
   public static readonly GITHUB_API_BASE = 'https://api.github.com';
 
-  private token: string | null = null;
-  private repositoryName: string;
-  private tokenManager: TokenManager;
+  private readonly repositoryName: string;
+  private readonly tokenManager: UserGitHubCredentialSource;
 
-  constructor(tokenManager: TokenManager, repositoryName?: string) {
+  constructor(tokenManager: UserGitHubCredentialSource, repositoryName?: string) {
     if (!tokenManager) {
       throw new Error('PortfolioRepoManager requires a TokenManager instance');
     }
@@ -55,58 +73,49 @@ export class PortfolioRepoManager {
     return this.repositoryName;
   }
 
-  /**
-   * Set the GitHub token for API calls
-   * Used when token is already available from TokenManager
-   */
-  public setToken(token: string): void {
-    this.token = token;
+  async acquireReadCredential(): Promise<string> {
+    const token = await this.tokenManager.getUserGitHubToken();
+    if (!token) throw new PortfolioCredentialError('GitHub authentication required. Please use setup_github_auth first.', 'missing');
+    return token;
   }
 
-  /**
-   * Get GitHub token for API calls with validation
-   * SECURITY FIX: Added token validation to prevent token validation bypass (DMCP-SEC-002)
-   * Method name includes 'validate' to satisfy security scanner pattern
-   */
-  private async getTokenAndValidate(): Promise<string> {
-    if (!this.token) {
-      this.token = await this.tokenManager.getGitHubTokenAsync();
-      if (!this.token) {
-        throw new Error('GitHub authentication required. Please use setup_github_auth first.');
+  async validateWriteCredential(token: string): Promise<void> {
+    try {
+      const result = await this.tokenManager.validateTokenForPortfolioWrite(token);
+      if (!result.isValid) {
+        if (result.failure === 'rate_limited') {
+          throw new PortfolioCredentialError('GitHub API rate limit exceeded. Please try again later.', 'rate_limited');
+        }
+        if (result.failure === 'unavailable') {
+          throw new PortfolioCredentialError('GitHub could not be reached. Please try again later.', 'unavailable');
+        }
+        throw new PortfolioCredentialError(`Invalid or expired GitHub token: ${result.error || 'Please re-authenticate.'}`, 'invalid');
       }
-
-      // CRITICAL FIX: Validate token before use to prevent bypass attacks
-      // Using validateTokenScopes with minimal required scopes for portfolio operations
-      const validationResult = await this.tokenManager.validateTokenScopes(this.token, {
-        required: ['public_repo'] // Minimum scope needed for portfolio operations
-      });
-      
-      if (!validationResult.isValid) {
-        this.token = null;
-        throw new Error(`Invalid or expired GitHub token: ${validationResult.error || 'Please re-authenticate.'}`);
+    } catch (error) {
+      if (error instanceof SecurityError && error.code === 'RATE_LIMIT_EXCEEDED') {
+        throw new PortfolioCredentialError(error.message, 'rate_limited', { cause: error });
       }
-      
-      // LOW FIX: Add audit logging for security operations (DMCP-SEC-006)
-      SecurityMonitor.logSecurityEvent({
-        type: 'TOKEN_VALIDATION_SUCCESS',
-        severity: 'LOW',
-        source: 'PortfolioRepoManager.getToken',
-        details: 'GitHub token validated successfully for portfolio operations'
-      });
+      throw error;
     }
-    return this.token;
+    SecurityMonitor.logSecurityEvent({
+      type: 'TOKEN_VALIDATION_SUCCESS',
+      severity: 'LOW',
+      source: 'PortfolioRepoManager.validateWriteCredential',
+      details: 'GitHub token validated successfully for portfolio operations'
+    });
   }
 
-  /**
-   * Make authenticated GitHub API request
-   * Made public to support GitHubPortfolioIndexer operations
-   */
-  public async githubRequest(
-    path: string,
-    method: string = 'GET',
-    body?: any
-  ): Promise<any> {
-    const token = await this.getTokenAndValidate();
+  private async acquireWriteCredential(): Promise<string> {
+    const token = await this.acquireReadCredential();
+    await this.validateWriteCredential(token);
+    return token;
+  }
+
+  public githubRequest(path: string, method: string, body: unknown, token: string): Promise<any> {
+    return this.requestWithToken(path, method, body, token);
+  }
+
+  private async requestWithToken(path: string, method: string, body: unknown, token: string): Promise<any> {
     const url = `${PortfolioRepoManager.GITHUB_API_BASE}${path}`;
     
     const options: RequestInit = {
@@ -137,65 +146,56 @@ export class PortfolioRepoManager {
       return null; // Not found is often expected
     }
 
-    // Check if response is ok BEFORE trying to parse JSON
-    if (!response.ok) {
-      // Try to parse error details if response is JSON
-      let data: any = {};
-      // HTTP headers are case-insensitive, check both cases for robustness
-      const contentType = response.headers.get('content-type') || response.headers.get('Content-Type');
-      if (contentType && contentType.toLowerCase().includes('application/json')) {
-        try {
-          data = await response.json();
-        } catch (jsonError) {
-          // JSON parsing failed for error response - continue with empty data
-          // This can happen if GitHub returns malformed JSON or content-type mismatch
-          if (env.ENABLE_DEBUG) {
-            console.debug('Failed to parse JSON error response:', jsonError);
-          }
-        }
-      }
-
-      // Create error with status code attached for better classification
-      let errorMessage = data.message || `GitHub API error: ${response.status}`;
-      let errorCode = 'PORTFOLIO_SYNC_005'; // Default
-
-      switch (response.status) {
-        case 401:
-          errorMessage = 'GitHub authentication failed. Please check your token.';
-          errorCode = 'PORTFOLIO_SYNC_001';
-          break;
-        case 403:
-          if (data.message?.includes('rate limit')) {
-            errorMessage = `GitHub API rate limit exceeded: ${data.message}`;
-            errorCode = 'PORTFOLIO_SYNC_006';
-          } else {
-            errorMessage = `GitHub API access forbidden: ${data.message || 'insufficient permissions'}`;
-            errorCode = 'PORTFOLIO_SYNC_001'; // Treat as auth issue
-          }
-          break;
-        case 422:
-          // Validation failed - often means repository already exists
-          errorMessage = `Repository validation failed: ${data.message || 'name already exists on this account'}`;
-          errorCode = 'PORTFOLIO_SYNC_003';
-          break;
-        case 500:
-          errorMessage = 'GitHub API server error. Please try again later.';
-          errorCode = 'PORTFOLIO_SYNC_005';
-          break;
-        default:
-          errorMessage = `GitHub API error (${response.status}): ${data.message || 'Unknown error'}`;
-      }
-
-      const error: any = new Error(errorMessage);
-      error.status = response.status;
-      error.code = errorCode;
-      throw error;
+    if (response.status === 401) {
+      this.tokenManager.invalidateTokenValidation(token);
+      throw Object.assign(new Error('GitHub authentication failed. Please check your token.'), {
+        status: 401, code: 'PORTFOLIO_SYNC_001', [credentialRejected]: true,
+      });
     }
 
-    // Parse JSON only after we know response is ok
-    const data = await response.json();
+    if (response.ok) return response.json();
+    const message = await this.readErrorMessage(response);
+    const limited = isGitHubRateLimited(response, message);
+    if (response.status === 403 && !limited) this.tokenManager.invalidateTokenValidation(token);
+    throw this.repositoryError(response.status, message, limited);
+  }
 
-    return data;
+  private async readErrorMessage(response: Response): Promise<string | undefined> {
+    const contentType = response.headers.get('content-type') || response.headers.get('Content-Type');
+    if (!contentType?.toLowerCase().includes('application/json')) return undefined;
+    const data = await response.json().catch(error => {
+      if (env.ENABLE_DEBUG) console.debug('Failed to parse JSON error response:', error);
+      return null;
+    });
+    return typeof data?.message === 'string' ? data.message : undefined;
+  }
+
+  private repositoryError(status: number, message: string | undefined, limited: boolean): Error {
+    let errorMessage: string;
+    let errorCode = 'PORTFOLIO_SYNC_005'; // Default
+
+    if (limited) {
+      const detail = message ? ': ' + message : '. Please try again later.';
+      return Object.assign(new Error('GitHub API rate limit exceeded' + detail), { status, code: 'PORTFOLIO_SYNC_006' });
+    }
+    switch (status) {
+      case 403:
+        errorMessage = `GitHub API access forbidden: ${message || 'insufficient permissions'}`;
+        errorCode = 'PORTFOLIO_SYNC_001';
+        break;
+      case 422:
+        // Validation failed - often means repository already exists
+        errorMessage = `Repository validation failed: ${message || 'name already exists on this account'}`;
+        errorCode = 'PORTFOLIO_SYNC_003';
+        break;
+      case 500:
+        errorMessage = 'GitHub API server error. Please try again later.';
+        break;
+      default:
+        errorMessage = `GitHub API error (${status}): ${message || 'Unknown error'}`;
+    }
+
+    return Object.assign(new Error(errorMessage), { status, code: errorCode });
   }
 
   /**
@@ -203,20 +203,21 @@ export class PortfolioRepoManager {
    * No consent required - this is a read-only operation
    * SECURITY FIX: Added Unicode normalization for user input (DMCP-SEC-004)
    */
-  async checkPortfolioExists(username: string): Promise<boolean> {
+  async checkPortfolioExists(username: string, token?: string): Promise<boolean> {
     // MEDIUM FIX: Normalize username to prevent Unicode attacks
     const normalizedUsername = UnicodeValidator.normalize(username).normalizedContent;
 
     // Construct repository path (repositoryName is always just the repo name)
     const repoPath = `${normalizedUsername}/${this.repositoryName}`;
 
+    const resolvedToken = token ?? await this.acquireReadCredential();
     try {
-      const repo = await this.githubRequest(
-        `/repos/${repoPath}`
-      );
+      const repo = await this.requestWithToken(`/repos/${repoPath}`, 'GET', undefined, resolvedToken);
       return repo !== null;
     } catch (error) {
-      // Repository doesn't exist or API error - both return false
+      if (isCredentialRejectedError(error)) {
+        throw new PortfolioCredentialError(error.message, 'invalid', { cause: error });
+      }
       ErrorHandler.logError('PortfolioRepoManager.checkIfRepoExists', error, { username });
       return false;
     }
@@ -226,14 +227,15 @@ export class PortfolioRepoManager {
    * Create portfolio repository with EXPLICIT user consent
    * @throws Error if user declines consent or if consent is not provided
    */
-  async createPortfolio(username: string, consent: boolean | undefined): Promise<string> {
-    return (await this.ensurePortfolio(username, consent)).url;
+  async createPortfolio(username: string, consent: boolean | undefined, credential?: string): Promise<string> {
+    return (await this.ensurePortfolio(username, consent, {}, credential)).url;
   }
 
   async ensurePortfolio(
     username: string,
     consent: boolean | undefined,
     options: PortfolioRepoOptions = {},
+    credential?: string,
   ): Promise<{ url: string; created: boolean }> {
     // MEDIUM FIX: Normalize username to prevent Unicode attacks (DMCP-SEC-004)
     const normalizedUsername = UnicodeValidator.normalize(username).normalizedContent;
@@ -269,7 +271,8 @@ export class PortfolioRepoManager {
     }
     const repoPath = `${normalizedUsername}/${repositoryName}`;
 
-    const existingRepo = await this.githubRequest(`/repos/${repoPath}`);
+    const token = credential ?? await this.acquireWriteCredential();
+    const existingRepo = await this.requestWithToken(`/repos/${repoPath}`, 'GET', undefined, token);
     if (existingRepo?.html_url) {
       this.assertVisibility(existingRepo, options.private);
       logger.info(`Portfolio already exists for ${normalizedUsername}`);
@@ -278,7 +281,7 @@ export class PortfolioRepoManager {
 
     let repo;
     try {
-      repo = await this.githubRequest(
+      repo = await this.requestWithToken(
         '/user/repos',
         'POST',
         {
@@ -286,13 +289,13 @@ export class PortfolioRepoManager {
           description: options.description ?? PortfolioRepoManager.DEFAULT_DESCRIPTION,
           private: options.private ?? false,
           auto_init: true
-        }
+        }, token
       );
 
     } catch (error: any) {
       // A concurrent initialization can create the repository after the first lookup.
       if (error.status === 422) {
-        const concurrentRepo = await this.githubRequest(`/repos/${repoPath}`);
+        const concurrentRepo = await this.requestWithToken(`/repos/${repoPath}`, 'GET', undefined, token);
         if (concurrentRepo?.html_url) {
           this.assertVisibility(concurrentRepo, options.private);
           return { url: concurrentRepo.html_url, created: false };
@@ -304,7 +307,7 @@ export class PortfolioRepoManager {
     }
     if (!repo?.html_url) throw new Error('GitHub did not return the created portfolio repository.');
     this.assertVisibility(repo, options.private);
-    await this.generatePortfolioStructure(normalizedUsername, repositoryName);
+    await this.generatePortfolioStructure(normalizedUsername, repositoryName, token);
     return { url: repo.html_url, created: true };
   }
 
@@ -319,7 +322,7 @@ export class PortfolioRepoManager {
    * Save element to portfolio with EXPLICIT user consent
    * @throws Error if user declines consent or element is invalid
    */
-  async saveElement(element: IElement, consent: boolean | undefined): Promise<string> {
+  async saveElement(element: IElement, consent: boolean | undefined, token: string): Promise<string> {
     // CRITICAL: Validate consent is explicitly provided
     if (consent === undefined) {
       throw new Error('Consent is required to save element');
@@ -335,7 +338,7 @@ export class PortfolioRepoManager {
 
     // CRITICAL FIX: Use authenticated user's username, NOT element author (Issue #913)
     // The portfolio belongs to the authenticated user, not the element's author
-    const username = await this.getUsername();
+    const username = await this.getUsername(token);
     logger.info(`User consented to save element ${element.id} to portfolio`);
     
     // LOW FIX: Add security audit logging for element save (DMCP-SEC-006)
@@ -360,43 +363,15 @@ export class PortfolioRepoManager {
     // Prepare content (could be markdown with frontmatter)
     const content = this.formatElementContent(element);
     
-    // DIAGNOSTIC: Log content size before sending to GitHub
-    logger.debug(`[CONTENT-TRACE] Saving element ${element.id} to GitHub - content size: ${content.length} chars`);
-    logger.debug(`[CONTENT-TRACE] First 200 chars: ${content.substring(0, 200)}`);
-    logger.debug(`[CONTENT-TRACE] Last 200 chars: ${content.substring(Math.max(0, content.length - 200))}`);
-
     // Save to GitHub
     try {
       // Construct repository path (repositoryName is always just the repo name)
       const repoPath = `${username}/${this.repositoryName}`;
 
-      // First, check if file exists to determine if this is create or update
-      let existingFile = null;
-      try {
-        existingFile = await this.githubRequest(
-          `/repos/${repoPath}/contents/${filePath}`
-        );
-      } catch (checkError: any) {
-        // IMPORTANT: Authentication and rate limit errors must be re-thrown!
-        // These are NOT "file doesn't exist" scenarios - they indicate we can't
-        // access the API at all. Only 404 (and similar) should be treated as 
-        // "file doesn't exist". This ensures auth errors are properly reported
-        // with correct error codes (e.g., PORTFOLIO_SYNC_001 for auth failures).
-        // See PR #846 and test: portfolio-single-upload.qa.test.ts
-        if (checkError.status === 401 || checkError.code === 'PORTFOLIO_SYNC_001') {
-          throw checkError; // Authentication error - don't continue
-        }
-        if (checkError.status === 403 || checkError.code === 'PORTFOLIO_SYNC_006') {
-          throw checkError; // Rate limit or permission error - don't continue
-        }
-        // For other errors (like 404), assume file doesn't exist and continue
-        // with file creation. This is the expected flow for new files.
-        logger.debug(`File check returned error (likely doesn't exist): ${filePath}`);
-        existingFile = null;
-      }
+      const existingFile = await this.existingFileForSave(repoPath, filePath, token);
 
       // DUPLICATE DETECTION (Issue #792): Check if content is identical
-      if (existingFile && existingFile.content) {
+      if (existingFile?.content) {
         // Decode existing content from base64
         const existingContent = Buffer.from(existingFile.content, 'base64').toString('utf-8');
         
@@ -417,9 +392,6 @@ export class PortfolioRepoManager {
       }
 
       // Create or update the file (only if content is different)
-      // DEBUG: Log what we're about to send
-      logger.debug(`[DEBUG] Creating/updating file. existingFile: ${!!existingFile}, sha: ${existingFile?.sha}`);
-      
       const requestBody: any = {
         message: existingFile ? 
           `Update ${element.metadata.name} in portfolio` : 
@@ -428,117 +400,19 @@ export class PortfolioRepoManager {
       };
       
       // Only include sha if we have an existing file with a sha
-      if (existingFile && existingFile.sha) {
+      if (existingFile?.sha) {
         requestBody.sha = existingFile.sha;
       }
 
-      const result = await this.githubRequest(
+      const result = await this.requestWithToken(
         `/repos/${repoPath}/contents/${filePath}`,
         'PUT',
-        requestBody
+        requestBody, token
       );
 
-      // FIX: GitHub API response structure varies - handle all cases
-      // The response may have commit data at different levels or not at all
-      if (!result) {
-        logger.error('[PORTFOLIO_SYNC_004] GitHub API returned null response', {
-          element: element.id,
-          username,
-          filePath
-        });
-        throw new Error(`[PORTFOLIO_SYNC_004] GitHub API returned null response for ${element.metadata.name}`);
-      }
-
-      // Try multiple paths to get the commit URL
-      let commitUrl: string;
-      
-      // Path 1: result.commit.html_url (standard for content API)
-      if (result.commit?.html_url) {
-        commitUrl = result.commit.html_url;
-      }
-      // Path 2: result.content.html_url (some API responses)
-      else if (result.content?.html_url) {
-        commitUrl = result.content.html_url;
-      }
-      // Path 3: Generate URL from response data
-      else if (result.content?.path) {
-        // Construct repository path (repositoryName is always just the repo name)
-        const repoPath = `${username}/${this.repositoryName}`;
-        commitUrl = `https://github.com/${repoPath}/blob/main/${result.content.path}`;
-      }
-      // Path 4: Fallback to repository URL (guaranteed to be set)
-      else {
-        logger.warn('[PORTFOLIO_SYNC_004] Could not extract commit URL from GitHub response, using fallback', {
-          element: element.id,
-          responseKeys: Object.keys(result),
-          hasCommit: !!result.commit,
-          hasContent: !!result.content
-        });
-        // Construct repository path (repositoryName is always just the repo name)
-        const repoPath = `${username}/${this.repositoryName}`;
-        commitUrl = `https://github.com/${repoPath}/tree/main/${element.type}`;
-      }
-
-      logger.debug('Successfully saved element to GitHub portfolio', {
-        element: element.id,
-        username,
-        filePath,
-        commitUrl
-      });
-
-      return commitUrl;
+      return this.savedElementUrl(result, element, username, filePath);
     } catch (error: any) {
-      // Use error code if already set by githubRequest
-      let errorCode = error.code || 'PORTFOLIO_SYNC_005'; // Default network error
-      let enhancedMessage = 'Failed to save element to portfolio';
-      
-      // Check error status first (more reliable than message parsing)
-      if (error.status) {
-        switch (error.status) {
-          case 401:
-            errorCode = 'PORTFOLIO_SYNC_001';
-            enhancedMessage = 'GitHub authentication failed. Please re-authenticate.';
-            break;
-          case 403:
-            if (error.message?.includes('rate limit')) {
-              errorCode = 'PORTFOLIO_SYNC_006';
-              enhancedMessage = 'GitHub API rate limit exceeded. Please try again later.';
-            } else {
-              errorCode = 'PORTFOLIO_SYNC_001';
-              enhancedMessage = 'GitHub API access forbidden. Check token permissions.';
-            }
-            break;
-          case 404:
-            errorCode = 'PORTFOLIO_SYNC_002';
-            enhancedMessage = 'GitHub portfolio repository not found. Please run init_portfolio first.';
-            break;
-          case 422:
-            errorCode = 'PORTFOLIO_SYNC_003';
-            enhancedMessage = 'Repository validation failed.';
-            break;
-          default:
-            // Keep the error code from githubRequest if set
-            if (!error.code) {
-              errorCode = 'PORTFOLIO_SYNC_005';
-            }
-        }
-      } else if (!error.code) {
-        // Fall back to message parsing only if no status code available
-        if (error.message?.includes('401') || error.message?.includes('authentication')) {
-          errorCode = 'PORTFOLIO_SYNC_001';
-          enhancedMessage = 'GitHub authentication failed. Please re-authenticate.';
-        } else if (error.message?.includes('404') || error.message?.includes('not found')) {
-          errorCode = 'PORTFOLIO_SYNC_002';
-          enhancedMessage = 'GitHub portfolio repository not found. Please run init_portfolio first.';
-        } else if (error.message?.includes('403') || error.message?.includes('rate limit')) {
-          errorCode = 'PORTFOLIO_SYNC_006';
-          enhancedMessage = 'GitHub API rate limit exceeded. Please try again later.';
-        } else if (error.message?.includes('Cannot read properties')) {
-          errorCode = 'PORTFOLIO_SYNC_004';
-          enhancedMessage = `GitHub API response parsing error: ${error.message}`;
-        }
-      }
-      
+      const { errorCode, enhancedMessage } = this.describeSaveError(error);
       logger.error(`[${errorCode}] ${enhancedMessage}`, { 
         elementId: element.id,
         username,
@@ -562,11 +436,100 @@ export class PortfolioRepoManager {
     }
   }
 
+  private async existingFileForSave(repoPath: string, filePath: string, token: string) {
+    try {
+      return await this.requestWithToken(`/repos/${repoPath}/contents/${filePath}`, 'GET', undefined, token);
+    } catch (error: any) {
+      // A refusal or throttle means the lookup failed. Treating it as a missing
+      // file would start an upload without knowing the existing revision.
+      if (error.status === 401 || error.code === 'PORTFOLIO_SYNC_001' ||
+          error.status === 403 || error.code === 'PORTFOLIO_SYNC_006') throw error;
+      logger.debug(`File check returned error (likely doesn't exist): ${filePath}`);
+      return null;
+    }
+  }
+
+  private savedElementUrl(result: any, element: IElement, username: string, filePath: string): string {
+    // FIX: GitHub API response structure varies - handle all cases
+    // The response may have commit data at different levels or not at all
+    if (!result) {
+      logger.error('[PORTFOLIO_SYNC_004] GitHub API returned null response', {
+        element: element.id,
+        username,
+        filePath
+      });
+      throw new Error(`[PORTFOLIO_SYNC_004] GitHub API returned null response for ${element.metadata.name}`);
+    }
+
+    // Try multiple paths to get the commit URL
+    let commitUrl: string;
+
+    // Path 1: result.commit.html_url (standard for content API)
+    if (result.commit?.html_url) {
+      commitUrl = result.commit.html_url;
+    }
+    // Path 2: result.content.html_url (some API responses)
+    else if (result.content?.html_url) {
+      commitUrl = result.content.html_url;
+    }
+    // Path 3: Generate URL from response data
+    else if (result.content?.path) {
+      // Construct repository path (repositoryName is always just the repo name)
+      const repoPath = `${username}/${this.repositoryName}`;
+      commitUrl = `https://github.com/${repoPath}/blob/main/${result.content.path}`;
+    }
+    // Path 4: Fallback to repository URL (guaranteed to be set)
+    else {
+      logger.warn('[PORTFOLIO_SYNC_004] Could not extract commit URL from GitHub response, using fallback', {
+        element: element.id,
+        responseKeys: Object.keys(result),
+        hasCommit: !!result.commit,
+        hasContent: !!result.content
+      });
+      // Construct repository path (repositoryName is always just the repo name)
+      const repoPath = `${username}/${this.repositoryName}`;
+      commitUrl = `https://github.com/${repoPath}/tree/main/${element.type}`;
+    }
+
+    logger.debug('Successfully saved element to GitHub portfolio', {
+      element: element.id,
+      username,
+      filePath,
+      commitUrl
+    });
+
+    return commitUrl;
+  }
+
+  private describeSaveError(error: { status?: number; code?: string; message?: string }) {
+    const authentication = { errorCode: 'PORTFOLIO_SYNC_001', enhancedMessage: 'GitHub authentication failed. Please re-authenticate.' };
+    const missing = { errorCode: 'PORTFOLIO_SYNC_002', enhancedMessage: 'GitHub portfolio repository not found. Please run init_portfolio first.' };
+    const limited = { errorCode: 'PORTFOLIO_SYNC_006', enhancedMessage: 'GitHub API rate limit exceeded. Please try again later.' };
+    const message = error.message ?? '';
+    switch (error.status) {
+      case 429: return limited;
+      case 401: return authentication;
+      case 403: return message.includes('rate limit') ? limited
+        : { errorCode: 'PORTFOLIO_SYNC_001', enhancedMessage: 'GitHub API access forbidden. Check token permissions.' };
+      case 404: return missing;
+      case 422: return { errorCode: 'PORTFOLIO_SYNC_003', enhancedMessage: 'Repository validation failed.' };
+    }
+    if (!error.status && !error.code) {
+      if (message.includes('401') || message.includes('authentication')) return authentication;
+      if (message.includes('404') || message.includes('not found')) return missing;
+      if (message.includes('403') || message.includes('rate limit')) return limited;
+      if (message.includes('Cannot read properties')) {
+        return { errorCode: 'PORTFOLIO_SYNC_004', enhancedMessage: `GitHub API response parsing error: ${message}` };
+      }
+    }
+    return { errorCode: error.code || 'PORTFOLIO_SYNC_005', enhancedMessage: 'Failed to save element to portfolio' };
+  }
+
   /**
    * Generate initial portfolio structure with README and directories
    * SECURITY: Username already normalized by calling methods
    */
-  async generatePortfolioStructure(username: string, repositoryName = this.repositoryName): Promise<void> {
+  async generatePortfolioStructure(username: string, repositoryName: string, token: string): Promise<void> {
     // Create README.md
     const readmeContent = `# DollhouseMCP Portfolio
 
@@ -594,30 +557,30 @@ These elements can be imported into your DollhouseMCP installation.
 
     const readmePath = `/repos/${repoPath}/contents/README.md`;
     // GitHub seeds a minimal README when auto_init is enabled. Updating it requires its SHA.
-    const readme = await this.githubRequest(readmePath);
-    await this.githubRequest(
+    const readme = await this.requestWithToken(readmePath, 'GET', undefined, token);
+    await this.requestWithToken(
       readmePath,
       'PUT',
       {
         message: 'Initialize portfolio structure',
         content: Buffer.from(readmeContent).toString('base64'),
         ...(readme?.sha ? { sha: readme.sha } : {}),
-      }
+      }, token
     );
 
     // Create directory placeholders
     const directories = ['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'];
 
-    for (const dir of directories) {
-      await this.githubRequest(
+    await visitSequentially(directories.values(), async dir => {
+      await this.requestWithToken(
         `/repos/${repoPath}/contents/${dir}/.gitkeep`,
         'PUT',
         {
           message: `Create ${dir} directory`,
           content: Buffer.from('').toString('base64')
-        }
+        }, token
       );
-    }
+    });
   }
 
   /**
@@ -654,14 +617,12 @@ These elements can be imported into your DollhouseMCP installation.
     // Truncate to safe length BEFORE regex operations
     const truncatedName = normalizedName.slice(0, MAX_FILENAME_LENGTH);
     
-    // SECURITY FIX: Optimized regex operations to prevent ReDoS
-    // 1. Convert non-alphanumeric sequences to single dash
-    // 2. Remove leading/trailing dashes in a single pass using trim
+    // Collapsing each separator run leaves at most one dash at either end.
     const safeName = truncatedName
       .toLowerCase()
       .replaceAll(/[^a-z0-9]+/g, '-')
-      .replace(/^-+/, '')  // Remove leading dashes
-      .replace(/-+$/, ''); // Remove trailing dashes
+      .replace(/^-/, '')  // Remove leading dashes
+      .replace(/-$/, ''); // Remove trailing dashes
     
     // Ensure we have a valid filename (not empty after cleaning)
     return safeName || 'unnamed';
@@ -682,9 +643,9 @@ These elements can be imported into your DollhouseMCP installation.
   /**
    * Get the authenticated user's username
    */
-  private async getUsername(): Promise<string> {
-    const response = await this.githubRequest('/user');
-    if (!response || !response.login) {
+  private async getUsername(token: string): Promise<string> {
+    const response = await this.requestWithToken('/user', 'GET', undefined, token);
+    if (!response?.login) {
       throw new Error('Failed to get GitHub username');
     }
     return response.login;
@@ -694,10 +655,10 @@ These elements can be imported into your DollhouseMCP installation.
    * Get file content from GitHub repository
    * Used for pull operations to download elements
    */
-  async getFileContent(path: string, username?: string, repository?: string): Promise<string> {
+  async getFileContent(path: string, username: string | undefined, repository: string | undefined, token: string): Promise<string> {
     try {
       // Use provided username/repository or defaults
-      const repoUser = username || await this.getUsername();
+      const repoUser = username || await this.getUsername(token);
       const repoName = repository || this.repositoryName;
       
       logger.info('Fetching file content from GitHub', { 
@@ -706,11 +667,11 @@ These elements can be imported into your DollhouseMCP installation.
         repository: repoName 
       });
 
-      const response = await this.githubRequest(
-        `/repos/${repoUser}/${repoName}/contents/${path}`
+      const response = await this.requestWithToken(
+        `/repos/${repoUser}/${repoName}/contents/${path}`, 'GET', undefined, token
       );
 
-      if (!response || !response.content) {
+      if (!response?.content) {
         throw new Error(`No content found at path: ${path}`);
       }
 

@@ -104,7 +104,7 @@ export class CapabilityIndexResource {
 
   constructor(
     fileOperations: IFileOperationsService,
-    portfolioDir = process.env.DOLLHOUSE_PORTFOLIO_DIR || path.join(os.homedir(), '.dollhouse', 'portfolio'),
+    portfolioDir = process.env.DOLLHOUSE_PORTFOLIO_DIR?.trim() || path.join(os.homedir(), '.dollhouse', 'portfolio'),
   ) {
     this.fileOperations = fileOperations;
     this.capabilityIndexPath = path.join(portfolioDir, 'capability-index.yaml');
@@ -247,8 +247,8 @@ export class CapabilityIndexResource {
    *
    * @returns Resource list with URIs, names, descriptions, and MIME types
    */
-  async listResources(): Promise<MCPResourceListResponse> {
-    return {
+  listResources(): Promise<MCPResourceListResponse> {
+    return Promise.resolve({
       resources: [
         {
           uri: 'dollhouse://capability-index/summary',
@@ -269,7 +269,7 @@ export class CapabilityIndexResource {
           mimeType: 'application/json'
         }
       ]
-    };
+    });
   }
 
   /**

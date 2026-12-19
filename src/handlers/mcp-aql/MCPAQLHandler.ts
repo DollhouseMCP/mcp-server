@@ -41,7 +41,7 @@ import { type CRUDEndpoint } from './OperationRouter.js';
 import type { Gatekeeper } from './Gatekeeper.js';
 import { type ActiveElement, canOperationBeElevated } from './policies/index.js';
 import { createOwnershipPolicyServiceFromEnv } from './policies/OwnershipPolicyService.js';
-import { isGatekeeperInfraOperation, getGatekeeperDiagnostics } from './policies/ElementPolicies.js';
+import { isGatekeeperInfraOperation, getGatekeeperDiagnostics, resolveElementPolicy } from './policies/ElementPolicies.js';
 import { PermissionLevel, GatekeeperErrorCode, type GatekeeperDecision } from './GatekeeperTypes.js';
 import { IntrospectionResolver } from './IntrospectionResolver.js';
 import { SchemaDispatcher } from './SchemaDispatcher.js';
@@ -395,6 +395,8 @@ class VerificationMetricsTracker {
  * Abstracts the concrete handler types for better testability and decoupling.
  */
 export interface HandlerRegistry {
+  /** Request-local only. Never populated from client params. */
+  blockedInstructionTypes?: ReadonlySet<string>;
   integrationOperationCatalog?: AuthorizedIntegrationOperationCatalog;
   integrationRequestGateway?: AuthorizedIntegrationGateway;
   elementCRUD: ElementCRUDHandler;
@@ -1047,7 +1049,7 @@ export class MCPAQLHandler {
         operation,
         elementType,
         params: mergedParams,
-      }, context ?? integrationInvocationContext(input, 'mcp_aql_execute'), view);
+      }, context ?? integrationInvocationContext(input, 'mcp_aql_execute'), view, gatekeeperResult.blockedInstructionTypes);
       view?.operation.assertCurrent();
       this.cleanupDeletedMemoryBookkeeping(operation, elementType, mergedParams, view);
 
@@ -1101,7 +1103,7 @@ export class MCPAQLHandler {
     endpoint: CRUDEndpoint,
     startTime: number,
     handlers: HandlerRegistry = this.fixedHandlers,
-  ): Promise<{ failure?: OperationFailure; recovery?: { type: string; key: string; reason: string } }> {
+  ): Promise<{ failure?: OperationFailure; recovery?: { type: string; key: string; reason: string }; blockedInstructionTypes?: ReadonlySet<string> }> {
     const { operation, params } = input;
     const elementType = resolveInputElementType(input);
     if (!env.DOLLHOUSE_GATEKEEPER_ENABLED) {
@@ -1137,7 +1139,18 @@ export class MCPAQLHandler {
     return {
       failure: this.blockGatekeeperPolicyEdit(decision, operation, elementType, params, startTime) ?? undefined,
       recovery: policies.recovery,
+      blockedInstructionTypes: this.blockedInstructionTypes(input, policies.elements),
     };
+  }
+
+  /** The outer request can target an ensemble or omit its type. Apply the same
+   * Gatekeeper snapshot to every additional type before loading its instructions. */
+  private blockedInstructionTypes(input: OperationInput, elements: ActiveElement[]): ReadonlySet<string> | undefined {
+    if (input.params?.include_instructions !== true && input.params?.expand_members !== true) return undefined;
+    if (!elements.some(element => element.metadata.gatekeeper?.scopeRestrictions)
+        || !this.gatekeeper.allowsElementPolicyOverrides()) return undefined;
+    return new Set(Object.values(AqlElementType).filter(type =>
+      resolveElementPolicy(input.operation, elements, type, this.operations).scopeBlocked));
   }
 
   private async handleLocalPolicyDenial(action: Omit<OverrideAction, 'portfolio'>, elements: ActiveElement[], handlers: HandlerRegistry) {
@@ -1185,6 +1198,12 @@ export class MCPAQLHandler {
       name: el.name,
       metadata: {
         name: el.name,
+        // Definition members can supply a policy even after separate deactivation.
+        ...(el.type === 'ensemble' && Array.isArray(el.metadata.elements) && {
+          elements: el.metadata.elements.map(member => ({
+            element_type: member?.element_type, element_name: member?.element_name,
+          })),
+        }),
         description: el.metadata.description as string | undefined,
         gatekeeper: el.metadata.gatekeeper as ActiveElement['metadata']['gatekeeper'] ?? undefined,
         ...this.copyGatekeeperDiagnostics(el.metadata),
@@ -1485,6 +1504,11 @@ export class MCPAQLHandler {
     };
   }
 
+  private requestHandlers(view?: MemoryCallerView, blockedInstructionTypes?: ReadonlySet<string>): HandlerRegistry {
+    const base = view?.handlers ?? this.fixedHandlers;
+    return blockedInstructionTypes ? { ...base, blockedInstructionTypes } : base;
+  }
+
   /**
    * Dispatch a handler reference to the actual handler method.
    *
@@ -1513,9 +1537,10 @@ export class MCPAQLHandler {
     input: OperationInput,
     context?: IntegrationInvocationContext,
     view?: MemoryCallerView,
+    blockedInstructionTypes?: ReadonlySet<string>,
   ): Promise<unknown> {
     view?.operation.assertCurrent();
-    const handlers = view?.handlers ?? this.fixedHandlers;
+    const handlers = this.requestHandlers(view, blockedInstructionTypes);
     const [module, method] = handlerRef.split('.');
     if (!view) return this.dispatchInView(handlerRef,input,context,view,handlers);
     if (module === 'Agent') {
@@ -1697,49 +1722,32 @@ export class MCPAQLHandler {
     input: OperationInput,
     handlers: HandlerRegistry = this.fixedHandlers,
   ): Promise<unknown> {
-    const elementType = resolveInputElementType(input);
-    const { params } = input;
+    const p = input.params ?? {};
     const handler = handlers.elementCRUD;
-    const p = params as Record<string, unknown>;
-
-    // Issue #290: Use element_name/element_type parameter names
-    // Issue #323: Validate parameters before use
-    // For getActive, element_name is not required
-    if (method !== 'getActive') {
-      const name = validateRequiredString(
-        p,
-        'element_name',
-        'the name of the element to activate/deactivate'
-      );
-
-      // element_type can come from input.elementType or params.element_type
-      const type = elementType || (p.element_type as string | undefined);
-      if (!type || typeof type !== 'string' || type.trim() === '') {
-        throw new Error(
-          `Missing required parameter 'element_type'. Expected: string (persona, skill, template, agent, memory, or ensemble)`
-        );
+    const type = resolveInputElementType(input) || (p.element_type as string | undefined);
+    if (method === 'getActive') {
+      if (p.include_instructions !== undefined && typeof p.include_instructions !== 'boolean') {
+        throw new Error("Parameter 'include_instructions' must be a boolean");
       }
-
-      switch (method) {
-        case 'activate':
-          return handler.activateElement(
-            name,
-            type,
-            p.context as Record<string, unknown> | undefined
-          );
-
-        case 'deactivate':
-          return handler.deactivateElement(name, type);
-
-        default:
-          throw new Error(`Unknown Activation method: ${method}`);
-      }
+      return p.include_instructions ? handler.getActiveElements(type, { blockedTypes: handlers.blockedInstructionTypes }) : handler.getActiveElements(type);
     }
 
-    // getActive: element_type is optional - if not provided, returns all active elements
-    // Issue #501: Pass type as string | undefined — getActiveElements handles both cases
-    const type = elementType || (p.element_type as string | undefined);
-    return handler.getActiveElements(type);
+    const name = validateRequiredString(p, 'element_name', 'the name of the element to activate/deactivate');
+    if (!type || typeof type !== 'string' || type.trim() === '') {
+      throw new Error(
+        "Missing required parameter 'element_type'. Expected: string (persona, skill, template, agent, memory, or ensemble)"
+      );
+    }
+
+    if (method === 'deactivate') return handler.deactivateElement(name, type);
+    if (method !== 'activate') throw new Error(`Unknown Activation method: ${method}`);
+    if (p.expand_members !== undefined && typeof p.expand_members !== 'boolean') {
+      throw new Error("Parameter 'expand_members' must be a boolean");
+    }
+    const context = p.context as Record<string, unknown> | undefined;
+    return p.expand_members
+      ? handler.activateElement(name, type, context, { blockedTypes: handlers.blockedInstructionTypes })
+      : handler.activateElement(name, type, context);
   }
 
   /**

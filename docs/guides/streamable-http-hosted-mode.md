@@ -300,11 +300,11 @@ Session activation and Gatekeeper state remain isolated between clients.
 
 ## Session durability across restarts
 
-In `DOLLHOUSE_STORAGE_BACKEND=database` mode the JWKS signing key, the cookie-signing secret, and all OAuth state (sessions, grants, refresh tokens) live in Postgres. A `docker compose restart` of the MCP container preserves all of this — clients keep their bearer tokens, the JWKS `kid` does not change, and no user has to re-authenticate.
+With `DOLLHOUSE_AUTH_STORAGE_BACKEND=postgres`, Postgres keeps the embedded server’s signing keys and OAuth state. Keep any configured cookie and invite secrets stable across restarts.
 
-In filesystem mode the same state lives under the `run` directory (`~/.dollhouse/run/oauth-signing-key.json`, `~/.dollhouse/run/cookie-signing-secret.bin`, plus the `auth_kv/` directory). Containerized filesystem-mode deployments must mount this directory on a durable volume. If it lives on `tmpfs`, the signing keys and OAuth state disappear on every restart; the regenerated JWKS gets a fresh `kid`, prior tokens cannot validate, and prior sessions and grants no longer exist. Every user has to re-OAuth. Secret material is deliberately excluded from the public mode fingerprint.
+With `DOLLHOUSE_AUTH_STORAGE_BACKEND=filesystem`, persist the entire `$DH_STATE/auth/` directory across container replacements. It includes accounts (`accounts.json`), the bootstrap record, the allowlist, OAuth sessions and grants (`kv/`), and the signing key and any generated cookie and invite secrets (`signing-keys.json`).
 
-The PoC stack at `docker/poc/` defaults to DB mode for this reason. If you need to run filesystem-mode in a container, bind-mount the `run` directory or accept the per-restart re-auth cost.
+Also persist `$DH_RUN/invite-secret.bin` if the account CLI uses it. Mounting only the run directory loses the server’s accounts, sessions and keys when the container is replaced. Keep environment-supplied secrets and the authorization generation in the deployment configuration. See [state and run directories](./auth-server-setup.md#storage-backend-filesystem-vs-postgres) for both paths.
 
 ## Client compatibility
 
@@ -344,6 +344,26 @@ Per-client rate limiting is enforced by IP address (or `X-Forwarded-For` header 
 The default bind address is `127.0.0.1` (localhost only). In Docker containers, you must override to `0.0.0.0` so the container's port mapping works. The compose file handles this automatically.
 
 Do not bind to `0.0.0.0` on bare-metal deployments without a reverse proxy or firewall — this exposes the server to the network.
+
+### HTTP storage layout
+
+HTTP startup refuses a flat file layout when multi-user sign-in is configured. It also refuses a per-user file layout if `DOLLHOUSE_PORTFOLIO_DIR` would send everyone to one shared portfolio. Unset the override or use the exact portfolio path in the startup message, without substituting a symbolic link. Disabling multi-user sign-in switches the server to single-user operation.
+
+In multi-user HTTP, `GITHUB_TOKEN` is used only for public collection reads. Each user runs `setup_github_auth` to connect their own GitHub account for portfolio operations. Stdio and single-user HTTP use the token for both. On a multi-user HTTP server, use a personal access token with no scopes for public reads. Users can disconnect immediately with `clear_github_auth`. If a key configuration problem or database outage prevents access to the token store, or a stored token cannot be matched to its owner, affected users appear signed out of GitHub and portfolio operations are refused.
+
+The server allows the `local` provider and embedded sign-in with only `trivial-consent` in both cases. The local provider warns once at HTTP startup when people share a layout or a GitHub token. On a flat layout, even different `--sub` values share the portfolio, stored GitHub token, state and backups. When a process token is active, every subject acts through that GitHub account even on a per-user layout. The warning names the active variable, the first nonempty one in the order `GITHUB_TOKEN`, `TEST_GITHUB_TOKEN`, `GITHUB_TEST_TOKEN` if its format is valid.
+
+Before sharing the server, move a flat installation to database storage or a per-user file layout first. Remove any shared `DOLLHOUSE_PORTFOLIO_DIR` override. Then unset all three variables (`GITHUB_TOKEN`, `TEST_GITHUB_TOKEN` and `GITHUB_TEST_TOKEN`) and have each person run `setup_github_auth`. For one person, `DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING=false` silences the warning without changing what is shared.
+
+For a fresh start, set `DOLLHOUSE_HOME_DIR` to an absolute path with no `.dollhouse` directory. Even an empty `.dollhouse` directory counts as a flat install. Directory overrides take precedence over the home. Unset or repoint every `DOLLHOUSE_*_DIR` override that points into the old directory, including `DOLLHOUSE_PORTFOLIO_DIR`, `DOLLHOUSE_CONFIG_DIR` and `DOLLHOUSE_STATE_DIR`.
+
+With all paths redirected to fresh locations, the old portfolio, stored GitHub token, configuration, audit key and blocked agents stay untouched. Even after a home change, `XDG_STATE_HOME` on Linux or `LOCALAPPDATA` on Windows can select the same sign-in state. For separate file-backed sign-in accounts and signing keys, set `DOLLHOUSE_STATE_DIR` to a new, empty absolute directory. If you keep an explicit state directory, the server continues to use the accounts and keys there.
+
+To keep existing elements, use database storage. From a source checkout, run `npm run db:import -- --user USER --portfolio-dir PATH` with the old portfolio directory and the owner’s exact sign-in subject. For password user `alice`, use `local_alice`. For GitHub, use `github_` followed by the numeric ID. An unmatched value can create a separate user and the import can still report success.
+
+[Check the owner and destination before importing](./migrating-to-postgres-and-hosted.md#preview-the-database-import). `--dry-run` reads only the source. A live import leaves the flat files in place but can overwrite newer edits to elements with the same type and name. Avoid `migrate:per-user` for multi-user HTTP setup because it moves existing elements and server state to one user ID.
+
+Database deployments need no layout preparation: they use per-user paths, leaving the local flat portfolio untouched. On a database-only volume, remove leftover token-bearing files from the old `.auth` folder, including `pending_token.txt` and sign-in helper handoff files. Do not remove those files where a stdio install still uses that folder; restart any sign-in that was in flight across the change.
 
 ## Web Console
 

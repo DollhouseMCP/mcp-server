@@ -913,7 +913,6 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
       portfolioRepoManager:{},syncComparer:{compareElements:()=>({toAdd:actions,toUpdate:[],toDelete:[],toSkip:[]})},
       downloader:{downloadFromGitHub:jest.fn(async()=>({content:'metadata:\n  name: Bound owner\nentries: []\n'}))},
       fileOperations:{createDirectory:jest.fn(async()=>{}),writeFile:jest.fn(async()=>{}),deleteFile:jest.fn(async()=>{})},
-      tokenManager:{},
     };
     const index={rebuildIndex:jest.fn(async()=>{}),getElementsByType:jest.fn(async()=>[])};
     const root = new PortfolioPullHandler(deps as unknown as PortfolioPullHandlerDependencies);
@@ -932,7 +931,7 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
 
   it('refuses configured unbound helpers and forged operations before remote or local effects',async()=>{
     const f=await fixture();const p=pull(f,[ElementType.SKILL]);
-    await expect(p.root.executePull({direction:'pull'},'')).rejects.toThrow('Authentic selected');
+    await expect(p.root.executePull({direction:'pull'},'', 'test-token')).rejects.toThrow('Authentic selected');
     expect(p.deps.githubIndexer.getIndex).not.toHaveBeenCalled();expect(p.deps.portfolioManager.initialize).not.toHaveBeenCalled();
     const provider=new TenantMemoryOperationProvider(f.registry,f.tracker);
     await f.tracker.runAsync(invocation(f.tracker,f.first),async()=>{
@@ -949,7 +948,7 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
     await f.tracker.runAsync(invocation(f.tracker, f.first), async () => {
       const operation = await provider.resolve(provider.capture());
       const bound = p.root.bindMemoryOperation(provider, operation, p.index as unknown as PortfolioIndexManager);
-      await expect(bound.executePull({direction: 'pull'}, '')).rejects.toMatchObject({name: 'PortfolioPullAbortedError', cause: failure});
+      await expect(bound.executePull({direction: 'pull'}, '', 'test-token')).rejects.toMatchObject({name: 'PortfolioPullAbortedError', cause: failure});
     });
   });
 
@@ -963,7 +962,7 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
     const deps = indexDependencies(f);
     const args = [{getAuthStatus: async () => ({isAuthenticated: true, username: 'fixture'})}, deps.portfolioManager, p.root,
       undefined, undefined, {ensureInitialized: async () => {}}, f.container.resolve('PersonaIndicatorService'),
-      f.container.resolve('ConfigManager'), {}, {}, {checkPortfolioExists: async () => true, getRepositoryName: () => 'fixture'},
+      f.container.resolve('ConfigManager'), {}, {}, {acquireReadCredential: async () => 'test-token', checkPortfolioExists: async () => true, getRepositoryName: () => 'fixture'},
       undefined, {provider, dependencies: deps}];
     const portfolioHandler = new PortfolioHandler(...args as ConstructorParameters<typeof PortfolioHandler>);
     await f.tracker.runAsync(invocation(f.tracker, f.first), async () => {
@@ -989,10 +988,10 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
     await f.tracker.runAsync(invocation(f.tracker,f.first),async()=>{
       const operation=await provider.resolve(provider.capture());
       const bound=p.root.bindMemoryOperation(provider,operation,p.index as unknown as PortfolioIndexManager);
-      await expect(bound.executePull({direction:'pull'},'')).rejects.toThrow('admitted UPDATE only');
+      await expect(bound.executePull({direction:'pull'},'', 'test-token')).rejects.toThrow('admitted UPDATE only');
       expect(p.deps.portfolioManager.initialize).not.toHaveBeenCalled();
       expect(p.deps.downloader.downloadFromGitHub).not.toHaveBeenCalled();expect(p.deps.fileOperations.writeFile).not.toHaveBeenCalled();
-      const dry=await bound.executePull({direction:'pull',dryRun:true},'');expect(dry.content[0].text).toContain('Dry Run');
+      const dry=await bound.executePull({direction:'pull',dryRun:true},'', 'test-token');expect(dry.content[0].text).toContain('Dry Run');
       expect(p.deps.portfolioManager.initialize).not.toHaveBeenCalled();
     });
   });
@@ -1003,7 +1002,7 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
     const files={exists:jest.fn(async()=>true),listDirectory:jest.fn(async()=>['Nonmemory.md']),readFile:jest.fn(async()=> '---\nname: Nonmemory\n---\ntext')};
     const args=[{getAuthStatus:async()=>({isAuthenticated:true,username:'fixture'})},deps.portfolioManager,p.root,undefined,undefined,
       {ensureInitialized:async()=>{}},f.container.resolve('PersonaIndicatorService'),f.container.resolve('ConfigManager'),files,{},
-      {checkPortfolioExists:async()=>true,getRepositoryName:()=> 'fixture',saveElement:save},undefined,{provider,dependencies:deps}];
+      {acquireReadCredential: async () => 'test-token', checkPortfolioExists:async()=>true,getRepositoryName:()=> 'fixture',saveElement:save},undefined,{provider,dependencies:deps}];
     const handler=new PortfolioHandler(...args as ConstructorParameters<typeof PortfolioHandler>);
     await f.tracker.runAsync(invocation(f.tracker,f.first),async()=>{
       const operation=await provider.resolve(provider.capture());mockMemoryReads(operation.manager).mockResolvedValue([]);
@@ -1018,10 +1017,10 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
     await f.tracker.runAsync(invocation(f.tracker,f.first),async()=>{
       const operation=await provider.resolve(provider.capture());
       const bound=p.root.bindMemoryOperation(provider,operation,p.index as unknown as PortfolioIndexManager);
-      await bound.preflightCombinedPull({direction:'both'});
+      await bound.preflightCombinedPull({direction:'both'}, 'test-token');
       expect(p.deps.portfolioManager.initialize).not.toHaveBeenCalled();expect(p.index.rebuildIndex).not.toHaveBeenCalled();
       const alias=p.deps.syncComparer.compareElements().toAdd[0];alias.type=ElementType.MEMORY;alias.path='memories/changed.yaml';
-      const result=await bound.executePull({direction:'both'},'');expect(result.content[0].text).toContain('Portfolio Pull Complete');
+      const result=await bound.executePull({direction:'both'},'', 'test-token');expect(result.content[0].text).toContain('Portfolio Pull Complete');
       expect(p.deps.githubIndexer.getIndex).toHaveBeenCalledTimes(1);expect(p.index.rebuildIndex).toHaveBeenCalledTimes(1);
       expect(p.deps.downloader.downloadFromGitHub).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(p.deps.downloader.downloadFromGitHub.mock.calls)).toContain('skills/bound-owner.yaml');
@@ -1037,9 +1036,9 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
     await f.tracker.runAsync(invocation(f.tracker, f.first), async () => {
       const operation = await provider.resolve(provider.capture());
       const bound = p.root.bindMemoryOperation(provider, operation, p.index as unknown as PortfolioIndexManager);
-      await bound.preflightCombinedPull({direction: 'both'});
+      await bound.preflightCombinedPull({direction: 'both'}, 'test-token');
       failure.reference = 'mutated.md';
-      const result = await bound.executePull({direction: 'both', dryRun: true}, '');
+      const result = await bound.executePull({direction: 'both', dryRun: true}, '', 'test-token');
       expect(result.content[0].text).toContain('skills/original.md');
       expect(result.content[0].text).not.toContain('mutated.md');
       expect(p.deps.githubIndexer.getIndex).toHaveBeenCalledTimes(1);
@@ -1054,7 +1053,7 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
       const p=pull(f,[type]);
       await f.scope.run(tenant,()=>f.tracker.runAsync(invocation(f.tracker,tenant),async()=>{
         const operation=await provider.resolve(provider.capture());const bound=p.root.bindMemoryOperation(provider,operation,p.index as unknown as PortfolioIndexManager);
-        const result=await bound.executePull({direction:'pull'},'');expect(result.content[0].text).toContain('Portfolio Pull Complete');
+        const result=await bound.executePull({direction:'pull'},'', 'test-token');expect(result.content[0].text).toContain('Portfolio Pull Complete');
         expect(p.deps.portfolioManager.initialize).toHaveBeenCalledTimes(1);expect(p.deps.writeDefinitionContent).toHaveBeenCalledTimes(1);
         expect(p.deps.fileOperations.writeFile).not.toHaveBeenCalled();
         expect(p.deps.downloader.downloadFromGitHub).toHaveBeenCalledTimes(1);operation.assertCurrent();
@@ -1071,7 +1070,7 @@ describe('bound portfolio mutation helpers (actual provider, controlled remote/s
       let firstCause:unknown;
       const original=provider.assertOperation.bind(provider);
       jest.spyOn(provider,'assertOperation').mockImplementation(op=>{try{original(op);}catch(cause){firstCause??=cause;throw cause;}});
-      const caught=await bound.executePull({direction:'pull'},'').catch(cause=>cause);
+      const caught=await bound.executePull({direction:'pull'},'', 'test-token').catch(cause=>cause);
       expect(firstCause).toBeInstanceOf(Error);expect(caught).toMatchObject({name: 'PortfolioPullAbortedError', cause: firstCause});
       expect(p.deps.fileOperations.writeFile).not.toHaveBeenCalled();expect(p.deps.fileOperations.createDirectory).not.toHaveBeenCalled();
     });
@@ -1100,10 +1099,10 @@ describe('bound sync and submission route contracts (controlled remote ports)', 
     const deps={memoryRegistry:f.registry,configManager:{getConfig:()=>({sync:{enabled:true,individual:{require_confirmation:false},
       bulk:{download_enabled:true,upload_enabled:true,require_preview:false},privacy:{scan_for_secrets:false}}})},
       portfolioManager:{getElementDir:()=>f.directory,getElementPath:()=>path.join(f.directory,'fixture.md')},
-      portfolioRepoManager:{setToken:jest.fn(),saveElement:jest.fn(async()=> 'fixture-url')},
+      portfolioRepoManager:{saveElement:jest.fn(async()=> 'fixture-url')},
       indexer:{getIndex:jest.fn(async()=>({totalElements:types.length,elements:new Map(types.map(type=>[type,[{name:'Owner',path:'owner.md',downloadUrl:'https://invalid.test/owner'}]]))}))},
       fileOperations:{listDirectory:jest.fn(async():Promise<string[]>=>[]),readFile:jest.fn(async():Promise<string>=>{throw new Error('No local file');}),
-        createDirectory:jest.fn(async()=>{}),writeFile:jest.fn(async()=>{})},tokenManager:{getGitHubTokenAsync:jest.fn(async()=> 'controlled-fixture-token')}};
+        createDirectory:jest.fn(async()=>{}),writeFile:jest.fn(async()=>{})},tokenManager:{getUserGitHubToken:jest.fn(async()=> 'controlled-fixture-token')}};
     return {deps,root:new PortfolioSyncManager(deps as unknown as PortfolioSyncManagerDependencies)};
   }
 
@@ -1178,7 +1177,7 @@ describe('bound sync and submission route contracts (controlled remote ports)', 
     const auth={getAuthStatus:jest.fn(async()=>({isAuthenticated:false}))};
     const files={stat:jest.fn(async()=>({size:20})),readFile:jest.fn(async()=> '---\nname: Owner\n---\nSupported content')};
     const root=new SubmitToPortfolioTool(f.container.resolve('APICache'),{memoryRegistry:f.registry,authManager:auth,
-      portfolioRepoManager:{},portfolioManager:{getBaseDir:()=>f.directory,getElementDir:(type:ElementType)=>path.join(f.directory,type)},
+      portfolioRepoManager:{},portfolioManager:{getBaseDir:()=>f.directory,getEffectivePortfolioDir:()=>f.directory,getElementDir:(type:ElementType)=>path.join(f.directory,type)},
       rateLimiter:{},fileOperations:files,tokenManager:{}} as unknown as SubmitToPortfolioToolDependencies);
     const index={findByName:jest.fn(async(_name:string,options:{elementType:ElementType})=>
       options.elementType===(matchMemory?ElementType.MEMORY:ElementType.SKILL)

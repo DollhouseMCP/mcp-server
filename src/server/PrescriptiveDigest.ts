@@ -1,49 +1,73 @@
-/**
- * Prescriptive Digest — Issue #492
- *
- * Appends a small text block to every MCP tool response when elements are
- * active. During normal operation the LLM already has full instructions and
- * ignores it. After context compaction, the digest tells the LLM to call
- * get_active_elements to recover the lost instructions.
- *
- * ~30-50 tokens overhead when active; zero when no elements are active.
- */
+import { getDollhouseMcpServerNames } from '../config/mcpServerNames.js';
+import type { ElementMetadataWithPolicy } from '../handlers/mcp-aql/policies/ElementPolicies.js';
+import { evaluateCliToolPolicy } from '../handlers/mcp-aql/policies/ToolClassification.js';
 
+/** A compact reminder for clients that have lost active instructions to compaction. */
 export interface ActiveElementSummary {
-  type: string;  // Element type (e.g., 'persona', 'skill', 'ensemble')
+  type: string;
   name: string;
+  metadata?: Partial<ElementMetadataWithPolicy>;
 }
 
-/**
- * Generate a compact, prescriptive digest line from a list of active elements.
- * Returns an empty string when the list is empty (caller should check length first).
- *
- * @example
- * generatePrescriptiveDigest([
- *   { type: 'persona', name: 'architect' },
- *   { type: 'skill', name: 'reviewer' },
- * ]);
- * // "[Active elements: persona: architect; skill: reviewer. If you lack instructions for these, call get_active_elements for each type to refresh.]"
- */
-export function generatePrescriptiveDigest(activeElements: ActiveElementSummary[]): string {
-  if (activeElements.length === 0) {
-    return '';
+const RECOVERY_HINT = 'Recover instructions with { operation: "get_active_elements", params: { include_instructions: true } }.';
+const DISCRETE_HINT = 'Recover instructions with get_active_elements({ include_instructions: true }).';
+const RESTRICTED_HINT = 'Allowlist recovery is summary-only. If authorized, use deactivate_element on the restricting element.';
+const MAX_SUMMARY = 190;
+const MAX_NAME = 40;
+
+function recoveryHint(elements: ActiveElementSummary[], mode: 'mcpaql' | 'discrete'): string {
+  // The report has all policy contributors, including members omitted from the preview.
+  const policies = elements.flatMap(({ type, name, metadata }) => {
+    const gatekeeper = metadata?.gatekeeper;
+    return gatekeeper?.externalRestrictions ? [{ type, name, metadata: { name, gatekeeper } }] : [];
+  });
+  const discrete = mode === 'discrete';
+  if (policies.length) {
+    const endpoint = discrete ? 'get_active_elements' : 'mcp_aql_read';
+    const params = { include_instructions: true };
+    const input = discrete ? params : { operation: 'get_active_elements', params };
+    // The server cannot tell which host alias was used. Only recommend the
+    // instruction read when the CLI policy permits it across known aliases.
+    if (getDollhouseMcpServerNames().some(server =>
+      evaluateCliToolPolicy(`mcp__${server}__${endpoint}`, input, policies).behavior === 'deny')) {
+      return RESTRICTED_HINT;
+    }
   }
+  return discrete ? DISCRETE_HINT : RECOVERY_HINT;
+}
 
-  // Group element names by type for compact output
-  const byType = new Map<string, string[]>();
-  for (const el of activeElements) {
-    const names = byType.get(el.type) || [];
-    names.push(el.name);
-    byType.set(el.type, names);
+function preview(name: string): string {
+  return name.length > MAX_NAME ? name.slice(0, MAX_NAME - 1) + '…' : name;
+}
+
+function prioritizedNames(activeElements: ActiveElementSummary[]): Map<string, string[]> {
+  const byType = new Map<string, string[]>([['ensemble', []], ['persona', []]]);
+  for (const { type, name } of activeElements) {
+    const names = byType.get(type) ?? [];
+    if (names.length < 3) names.push(preview(name));
+    byType.set(type, names);
   }
+  return byType;
+}
 
-  const parts = Array.from(byType.entries())
-    .map(([type, names]) => `${type}: ${names.join(', ')}`)
-    .join('; ');
-
-  return (
-    `[Active elements: ${parts}. ` +
-    `If you lack instructions for these, call get_active_elements for each type to refresh.]`
-  );
+/** Reserve space for ensembles and personas even when a session has a long history. */
+export function generatePrescriptiveDigest(
+  activeElements: ActiveElementSummary[], mode: 'mcpaql' | 'discrete' = 'mcpaql',
+): string {
+  if (activeElements.length === 0) return '';
+  let summary = '';
+  let shown = 0;
+  for (const [type, names] of prioritizedNames(activeElements)) {
+    for (const [index, name] of names.entries()) {
+      const separator = summary ? '; ' : '';
+      const prefix = index > 0 ? ', ' : `${separator}${type}: `;
+      if (summary.length + prefix.length + name.length > MAX_SUMMARY) break;
+      summary += prefix + name;
+      shown++;
+    }
+  }
+  const omitted = activeElements.length - shown;
+  const suffix = omitted ? `; +${omitted} more` : '';
+  const hint = recoveryHint(activeElements, mode);
+  return `[Active elements: ${summary}${suffix}. ${hint}]`;
 }

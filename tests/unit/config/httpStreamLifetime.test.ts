@@ -99,3 +99,17 @@ describe('MCP stream credential recheck environment configuration', () => {
     await expect(import('../../../src/config/env.js')).rejects.toThrow('DOLLHOUSE_HTTP_STREAM_CREDENTIAL_RECHECK_MS');
   });
 });
+
+describe('HTTP local sign-in environment configuration', () => {
+  it('enables the local layout warning by default', async () => {
+    delete process.env.DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING;
+    const { env } = await import('../../../src/config/env.js');
+    expect(env.DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING).toBe(true);
+  });
+
+  it('disables the local layout warning for the string false', async () => {
+    process.env.DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING = 'false';
+    const { env } = await import('../../../src/config/env.js');
+    expect(env.DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING).toBe(false);
+  });
+});

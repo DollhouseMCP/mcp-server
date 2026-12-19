@@ -10,7 +10,7 @@
  *   - Without either marker, regular per-user content and no legacy
  *     element content → recover per-user on the portfolio root.
  *   - Otherwise, legacy root present, migration marker file absent → flat on
- *     legacy root (single-user install, never migrated).
+ *     legacy root for file storage; database storage uses per-user on that root.
  *   - Legacy root present, migration marker file present → per-user
  *     on legacy root (migrated install; base stays at `~/.dollhouse/`
  *     but layout is per-user).
@@ -47,6 +47,7 @@ import { IUserPathResolver } from './IUserPathResolver.js';
 import { PerUserPathResolver } from './PerUserPathResolver.js';
 
 export type Layout = 'flat' | 'per-user';
+export type LayoutDecisionReason = 'recorded' | 'fresh' | 'migrated' | 'recovered' | 'database' | 'legacy';
 
 /**
  * Namespaced sentinel file the flat-to-per-user migration writes at
@@ -65,6 +66,9 @@ export interface DetectOptions {
 
   /** Path to the new portfolio root (e.g. `~/DollhouseMCP/`). */
   portfolioRoot: string;
+
+  /** Elements use database storage rather than the local portfolio. */
+  databaseStorage?: boolean;
 
   /**
    * For tests: override the probe that checks what kind of filesystem
@@ -85,6 +89,7 @@ export class LegacyDetectingPathResolver implements IUserPathResolver {
     private readonly _anchorRoot: string,
     private readonly _layout: Layout,
     private readonly recordDecision = false,
+    private readonly decisionReason: LayoutDecisionReason = 'legacy',
   ) {}
 
   /**
@@ -111,7 +116,7 @@ export class LegacyDetectingPathResolver implements IUserPathResolver {
       if (kind === 'missing') return undefined;
       if (kind !== 'file') throw new Error(`Portfolio layout record must be a regular file: ${marker}`);
       if (portfolioRoot !== legacyRoot) await warnAboutLegacyContent(legacyRoot, bundled, probe);
-      return new LegacyDetectingPathResolver(new PerUserPathResolver(portfolioRoot), portfolioRoot, 'per-user');
+      return new LegacyDetectingPathResolver(new PerUserPathResolver(portfolioRoot), portfolioRoot, 'per-user', false, 'recorded');
     };
     const existing = await recorded();
     if (existing) return existing;
@@ -122,7 +127,7 @@ export class LegacyDetectingPathResolver implements IUserPathResolver {
       assertIndependentRoot(legacyRoot, portfolioRoot);
       if (await hasPerUserContent(portfolioRoot, bundled, probe)) {
         logger.info(`Recovered the per-user layout at ${portfolioRoot}; legacy root ${legacyRoot} was not followed.`);
-        return new LegacyDetectingPathResolver(new PerUserPathResolver(portfolioRoot), portfolioRoot, 'per-user', true);
+        return new LegacyDetectingPathResolver(new PerUserPathResolver(portfolioRoot), portfolioRoot, 'per-user', true, 'recovered');
       }
     }
     assertLegacyKind(legacyKind, legacyRoot);
@@ -133,6 +138,7 @@ export class LegacyDetectingPathResolver implements IUserPathResolver {
         portfolioRoot,
         'per-user',
         true,
+        'fresh',
       );
     }
 
@@ -146,13 +152,22 @@ export class LegacyDetectingPathResolver implements IUserPathResolver {
         new PerUserPathResolver(legacyRoot),
         legacyRoot,
         'per-user',
+        false,
+        'migrated',
       );
     }
 
     if (await recoverPortfolioRoot(legacyRoot, portfolioRoot, bundled, probe)) {
       assertIndependentRoot(legacyRoot, portfolioRoot);
       logger.info(`Recovered the per-user layout at ${portfolioRoot}; ${legacyRoot} has no legacy element content.`);
-      return new LegacyDetectingPathResolver(new PerUserPathResolver(portfolioRoot), portfolioRoot, 'per-user', true);
+      return new LegacyDetectingPathResolver(new PerUserPathResolver(portfolioRoot), portfolioRoot, 'per-user', true, 'recovered');
+    }
+
+    // Database elements use per-user paths on the legacy anchor without moving files.
+    if (opts.databaseStorage) {
+      return await recorded() ?? new LegacyDetectingPathResolver(
+        new PerUserPathResolver(legacyRoot), legacyRoot, 'per-user', false, 'database',
+      );
     }
 
     // Legacy root with no recorded or recoverable portfolio decision — stay flat.
@@ -179,6 +194,11 @@ export class LegacyDetectingPathResolver implements IUserPathResolver {
       // serving one layout now and silently switching on the next launch.
       throw error;
     }
+  }
+
+  /** The branch that selected this stable layout. */
+  getDecisionReason(): LayoutDecisionReason {
+    return this.decisionReason;
   }
 
   /**
@@ -278,7 +298,7 @@ async function recoverPortfolioRoot(legacyRoot: string, portfolioRoot: string, b
   if (!await hasPerUserContent(portfolioRoot, bundled, probe)) return false;
   const legacyPortfolio = path.join(legacyRoot, 'portfolio');
   if (await hasPortfolioContent(legacyPortfolio, bundled, probe)) {
-    logger.warn(`Element content exists at both ${legacyPortfolio} and ${portfolioRoot}; keeping the legacy flat layout. No files were moved or merged.`);
+    logger.warn(`Element content exists at both ${legacyPortfolio} and ${portfolioRoot}. No files were moved or merged.`);
     return false;
   }
   return true;

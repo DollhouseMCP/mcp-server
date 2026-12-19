@@ -631,6 +631,34 @@ describe('MCPAQLHandler', () => {
       });
     });
 
+    describe('instruction recovery options', () => {
+      it.each(['get_element', 'get_element_details'])('passes expand_members through %s with field selection', async operation => {
+        await handler.handleRead({ operation, params: {
+          element_name: 'team', element_type: 'ensemble', expand_members: true, fields: 'full',
+        } });
+        expect(mockRegistry.elementCRUD.getElementDetails).toHaveBeenCalledWith('team', 'ensemble', {});
+      });
+
+      it('forwards a single unfiltered refresh', async () => {
+        await handler.handleRead({ operation: 'get_active_elements', params: { include_instructions: true } });
+        expect(mockRegistry.elementCRUD.getActiveElements).toHaveBeenCalledWith(undefined, {});
+      });
+
+      it.each([
+        ['get_active_elements', 'include_instructions'],
+        ['get_element', 'expand_members'],
+        ['get_element_details', 'expand_members'],
+        ['activate_element', 'expand_members'],
+      ])('rejects non-boolean flags on %s', async (operation, flag) => {
+        const result = await handler.handleRead({ operation, params: {
+          element_name: 'team', element_type: 'ensemble', [flag]: 'true',
+        } });
+        expect(result.success).toBe(false);
+        expect(result.error).toContain(flag);
+        expect(mockRegistry.elementCRUD.activateElement).not.toHaveBeenCalled();
+      });
+    });
+
     describe('get_active_elements operation', () => {
       it('should get active elements by type', async () => {
         const input: OperationInput = {

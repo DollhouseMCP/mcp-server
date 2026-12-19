@@ -17,6 +17,29 @@ import {
 
 describe('patternMatcher', () => {
   describe('matchesPattern', () => {
+    it.each(['\n', '\r', '\r\n'])('matches quoted Bash data across %j only in shell mode', newline => {
+      const text = `reply --say "first${newline}second"`;
+      expect(matchesPattern(text, 'reply *')).toBe(false);
+      expect(matchesPattern(text, 'reply *', 'bash')).toBe(true);
+      expect(matchesPattern(text, 'reply --say "first' + '?'.repeat(newline.length) + 'second"', 'bash')).toBe(true);
+      expect(globToRegex('reply *').test(text)).toBe(false);
+      expect(matchesPattern(`reply first${newline}second`, 'reply *', 'bash')).toBe(false);
+    });
+
+    it('honors literal single quotes and escaped double quotes', () => {
+      expect(matchesPattern("send 'one\n$two'", 'send *', 'bash')).toBe(true);
+      expect(matchesPattern('send "one\\"\ntwo"', 'send *', 'bash')).toBe(true);
+    });
+
+    it.each([
+      'send "one\ntwo', 'send "one\ntwo"\nother', 'send "one\ntwo"; other',
+      'send "one\ntwo" && other', 'send "one\ntwo" | other', 'send "one\ntwo" & other',
+      'send "$(other)\ntext"', 'send "one\n`other`"', 'send "one\ntwo" <(other)',
+      'send "one\ntwo" > file', 'send # "\nother"', "send $'one\\'\nother'",
+      'send \\"one\nother"', 'send one\\\nother', 'send "one\\\nother"', "send 'one\ntwo'\rother",
+    ])('refuses ambiguous or compound multiline command %j', command => {
+      expect(matchesPattern(command, 'send *', 'bash')).toBe(false);
+    });
     describe('exact matches', () => {
       it('should match identical strings', () => {
         expect(matchesPattern('deploy', 'deploy')).toBe(true);

@@ -19,6 +19,7 @@ import { OidcSocialMethod } from '../../../../src/auth/embedded-as/methods/OidcS
 import { MagicLinkMethod, hashEmail } from '../../../../src/auth/embedded-as/methods/MagicLinkMethod.js';
 import { InMemoryAuthStorageLayer } from '../../../../src/auth/embedded-as/storage/InMemoryAuthStorageLayer.js';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import {
   assembleSecuredConsoleRouter, ConsoleModuleRegistry, createSelfSecurityModule, HmacConsoleOpaqueValueService,
   InMemoryAdminAuditWriter, InMemoryConsoleFactorStore, InMemoryConsoleIdentityResolver, InMemoryConsoleSessionStore,
@@ -123,6 +124,35 @@ async function fixture() {
 }
 
 describe('account-link proof boundary', () => {
+  it.each(['per\u200bson@example.test', 'pｅrson@example.test', 'cafe\u0301@example.test'])(
+    'never redirects a proof to a rewritten email address (%s)', async address => {
+      const { post, sendMagicLink } = await fixture();
+      await post('link').send({ method: 'magic-link', email: address }).expect(400);
+      expect(sendMagicLink).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reports only committed outcomes without exposing account or proof data', async () => {
+    const { start, registry, store, post } = await fixture();
+    const log = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    const { state, bound } = await start('future');
+    const externalSub = 'case-sensitive-Ａ';
+    const input = { state, cookie: bound, method: 'future', verify: async () => ({ externalSub, email }) };
+    expect(await registry.complete!(input)).toBe(200);
+    expect(await registry.complete!(input)).toBe(400);
+    const sub = 'future_' + externalSub;
+    await post('unlink').send({ sub }).expect(200);
+    expect(store.unlink).toHaveBeenCalledWith(expect.anything(), sub);
+    store.unlink.mockRejectedValueOnce(new Error('transaction rolled back'));
+    await post('unlink').send({ sub }).expect(500);
+    const source = 'AccountLinkService';
+    expect(log.mock.calls.map(([event]) => event).filter(event => event.source === source)).toEqual([
+      { source, type: 'OPERATION_COMPLETED', severity: 'LOW', details: 'Account link: linked' },
+      { source, type: 'OPERATION_FAILED', severity: 'MEDIUM', details: 'Account link: invalid_state' },
+      { source, type: 'OPERATION_COMPLETED', severity: 'LOW', details: 'Account unlink: unlinked' },
+    ]);
+  });
+
   it('rejects absent session, missing CSRF, foreign origins and stale proof before dispatch', async () => {
     const { app, cookie, post, store, sendMagicLink } = await fixture();
     await request(app).get(path).expect(401);

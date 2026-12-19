@@ -6,6 +6,7 @@
  * implements this interface to provide custom activation logic.
  */
 
+import type { InstructionOptions } from './InstructionRecovery.js';
 import type { ResolvedActivationTarget } from '../../state/PendingActivationDeletions.js';
 import type { PersistedActivationIdentity } from '../../state/IActivationStateStore.js';
 
@@ -37,7 +38,7 @@ export interface ElementActivationStrategy {
    * @param context - Optional activation context (parameters, variables, etc.)
    * @returns MCP-formatted response with activation result
    */
-  activate(name: string, context?: Record<string, any>): Promise<MCPResponse>;
+  activate(name: string, context?: Record<string, any>, instructions?: InstructionOptions): Promise<MCPResponse>;
 
   /**
    * Deactivate an element by name
@@ -57,5 +58,5 @@ export interface ElementActivationStrategy {
    * @param name - The name of the element to get details for
    * @returns MCP-formatted response with element details
    */
-  getElementDetails(name: string): Promise<MCPResponse>;
+  getElementDetails(name: string, instructions?: InstructionOptions): Promise<MCPResponse>;
 }

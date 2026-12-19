@@ -17,6 +17,7 @@ jest.unstable_mockModule('../../../src/collection/GitHubClient.js', () => ({
 
 // Create a mock PortfolioRepoManager instance for DI
 const mockPortfolioRepoManager = {
+  acquireReadCredential: async () => 'test-token',
   checkPortfolioExists: mockCheckPortfolioExists,
   githubRequest: mockFetchFromGitHub,
   getRepositoryName: jest.fn().mockReturnValue('dollhouse-portfolio')
@@ -43,7 +44,7 @@ import { PerformanceMonitor } from '../../../src/utils/PerformanceMonitor.js';
 
 // Create a mock TokenManager instance
 const mockTokenManagerInstance = {
-  getGitHubTokenAsync: jest.fn<() => Promise<string | null>>().mockResolvedValue('test-token'),
+  getUserGitHubToken: jest.fn<() => Promise<string | null>>().mockResolvedValue('test-token'),
   getGitHubToken: jest.fn().mockReturnValue('test-token'),
   validateTokenFormat: jest.fn().mockReturnValue(true),
   getTokenType: jest.fn().mockReturnValue('Personal Access Token'),
@@ -53,6 +54,9 @@ const mockTokenManagerInstance = {
 };
 
 jest.unstable_mockModule('../../../src/security/tokenManager.js', () => ({
+  processTokenServesUserOperations: () => true,
+  getActiveProcessGitHubTokenVar: () => null,
+  userOperationsProcessTokenVar: () => null,
   TokenManager: jest.fn().mockImplementation(() => mockTokenManagerInstance),
 }));
 
@@ -98,7 +102,7 @@ describe('GitHubPortfolioIndexer', () => {
     mockCheckPortfolioExists.mockClear();
 
     // Reset TokenManager mock
-    mockTokenManagerInstance.getGitHubTokenAsync.mockResolvedValue('test-token');
+    mockTokenManagerInstance.getUserGitHubToken.mockResolvedValue('test-token');
 
     // Create fresh indexer instance with mock PortfolioRepoManager
     indexer = new GitHubPortfolioIndexer(mockPortfolioRepoManager as any);

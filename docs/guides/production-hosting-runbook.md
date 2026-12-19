@@ -97,7 +97,7 @@ Five patterns exist; the **built-in allowlist (Pattern 1)** is the recommended s
 
 | Pattern | Where the gate lives | Gates MCP? | Gates console? | MCP client impact |
 |---|---|---|---|---|
-| **1. Built-in allowlist** (recommended) | DollhouseMCP `auth_allowlist` table or `~/.dollhouse/auth/allowlist.json` | Yes | Yes | None — gate is invisible when the user is on the list. |
+| **1. Built-in allowlist** (recommended) | DollhouseMCP `auth_allowlist` table or [`<state>/auth/allowlist.json`](./auth-server-setup.md#storage-backend-filesystem-vs-postgres) | Yes | Yes | None — gate is invisible when the user is on the list. |
 | **2. GitHub Org membership check** | GitHub's OAuth-app config | Yes | Yes | None. Non-members fail at GitHub's consent screen. |
 | **3. Cloudflare Access in front of the hostname** | Cloudflare edge | Yes | Yes | MCP clients need Cloudflare service tokens. Browser users SSO normally. |
 | **4. `oauth2-proxy` sidecar in front of everything** | Reverse proxy layer | Yes | Yes | MCP clients need a static-token bypass; adds a service to operate. |
@@ -105,7 +105,7 @@ Five patterns exist; the **built-in allowlist (Pattern 1)** is the recommended s
 
 #### Pattern 1: Built-in sign-in allowlist (recommended)
 
-DollhouseMCP ships an `auth_allowlist` table (DB mode) or `~/.dollhouse/auth/allowlist.json` (filesystem mode). The gate fires on **every** sign-in method — GitHub OAuth, magic-link, and local-password — uniformly. The bootstrap admin always passes, so you cannot lock yourself out.
+DollhouseMCP ships an `auth_allowlist` table (DB mode) or [`<state>/auth/allowlist.json`](./auth-server-setup.md#storage-backend-filesystem-vs-postgres) (filesystem mode). The gate fires on **every** sign-in method — GitHub OAuth, magic-link, and local-password — uniformly. The bootstrap admin always passes, so you cannot lock yourself out.
 
 **Enforcement mode:** controlled by `DOLLHOUSE_AUTH_ALLOWLIST_REQUIRED`.
 
@@ -178,7 +178,7 @@ While `--carry` or `--discard` runs, it holds off console changes to the identit
 
 An install that is rolled back to a version from before the console managed the allowlist would read the earlier table again, which `reconcile` has emptied. Re-add the entries there after such a rollback.
 
-For **filesystem mode** (no DB), the same CLI works, OR you can edit `~/.dollhouse/auth/allowlist.json` directly — the server picks up changes within ~1 second via fsnotify, no restart needed.
+For **filesystem mode** (no DB), the same CLI works, OR you can edit [`<state>/auth/allowlist.json`](./auth-server-setup.md#storage-backend-filesystem-vs-postgres) directly — the server picks up changes within ~1 second via fsnotify, no restart needed.
 
 **Match rules:** the gate ORs across all configured kinds. An entry matches if **any** of the verified identity values (email, GitHub username, GitHub numeric ID) is on the list. Values use NFC canonicalization without rewriting cross-script look-alikes. Email and GitHub username comparison remains case-insensitive without mapping look-alikes across scripts; numeric IDs remain exact.
 

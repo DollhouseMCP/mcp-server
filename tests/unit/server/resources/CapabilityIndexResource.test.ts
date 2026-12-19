@@ -152,6 +152,13 @@ describe('CapabilityIndexResource', () => {
       expect(actualPath).toBe(expectedPath);
     });
 
+    it.each([true, false])('trims the index directory override (blank: %s)', blank => {
+      process.env.DOLLHOUSE_PORTFOLIO_DIR = blank ? '   ' : `  ${tempDir}  `;
+      const index = new CapabilityIndexResource(fileOperationsService);
+      const root = blank ? path.join(os.homedir(), '.dollhouse', 'portfolio') : tempDir;
+      expect(index['capabilityIndexPath']).toBe(path.join(root, 'capability-index.yaml'));
+    });
+
     it('should initialize cache properties correctly', () => {
       expect((resource as any).cachedIndex).toBeNull();
       expect((resource as any).cacheTimestamp).toBe(0);

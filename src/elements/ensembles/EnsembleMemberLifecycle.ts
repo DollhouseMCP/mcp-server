@@ -1,4 +1,7 @@
 import {SecurityMonitor} from '../../security/securityMonitor.js';
+import {ActivationRecoveryError, assertSnapshotRecovery} from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
+import {PolicyDefinitionReader} from '../../services/policy/ActivePolicyCollector.js';
+import {requireCompletePolicyReport} from '../../services/policy/PolicyReport.js';
 import {ElementType} from '../../portfolio/types.js';
 import type {ActivationPublication, BaseElementManager} from '../base/BaseElementManager.js';
 import type {ElementManagerLookup} from '../ElementManagerLookup.js';
@@ -95,6 +98,8 @@ export class EnsembleMemberLifecycle {
       if (!ensemble || manager.storageReferenceOf(ensemble) !== reference) {
         return {success: false, message: ElementMessages.notFound(ElementType.ENSEMBLE, identifier)};
       }
+      await this.assertEnsembleRecovery(ensemble, lookup);
+      if (signal?.aborted) throw new Error('Ensemble activation cancelled');
       const receipts = this.session().ensembleReceipts;
       const alreadyActive = this.host.isActive(ensemble.metadata.name);
       const stored = receipts.get(reference);
@@ -108,6 +113,9 @@ export class EnsembleMemberLifecycle {
         const instances = new Set<string>();
         const activation = await ensemble.runActivation((member, cancellation, assertCurrent) => this.activateMember(
           member, lookup, change, [...ancestry, reference], instances, notices, {signal: cancellation, assertCurrent}), ancestry.length, signal);
+        // Even failed definition members can contribute policy to an active ensemble.
+        const refusal = activation.elementResults.find(item => item.error instanceof ActivationRecoveryError);
+        if (refusal) throw refusal.error;
         await ensemble.activate();
         if (signal?.aborted) throw new Error('Ensemble activation cancelled');
         if (this.getReceipt(reference) !== receipt) throw new Error('Ensemble was deleted during activation');
@@ -118,6 +126,7 @@ export class EnsembleMemberLifecycle {
           ensemble, receipt, activation, notices};
       } catch (orchestrationError) {
         await this.rollback(change, notices);
+        if (orchestrationError instanceof ActivationRecoveryError) throw orchestrationError;
         return {success: false, message: 'Ensemble orchestration failed', ensemble, receipt, orchestrationError, notices};
       }
     }, signal);
@@ -317,9 +326,23 @@ export class EnsembleMemberLifecycle {
     return incomplete;
   }
 
-  async restore(identifier: string): Promise<{success: boolean}> {
+  private async assertEnsembleRecovery(ensemble: Ensemble, lookup: ElementManagerLookup): Promise<void> {
+    // Both entry points refresh before resolving the owner. A second refresh
+    // for a nested member can evict that instance on database backends.
+    const reader = new PolicyDefinitionReader(type => {
+      const normalized = normalizeElementType(type);
+      return normalized ? lookup.managerFor(normalized) : undefined;
+    }, {freshAfterInFlight: true}, {refreshedEnsembles: this.host.manager});
+    const name = ensemble.metadata.name;
+    const snapshot = requireCompletePolicyReport(await reader.readEnsemble(ensemble, name));
+    assertSnapshotRecovery({type: 'ensemble', name}, snapshot);
+  }
+
+  async restore(identifier: string, lookup: ElementManagerLookup): Promise<{success: boolean}> {
+    await this.host.refresh();
     const ensemble = await this.host.manager.findByName(identifier);
     if (!ensemble) return {success: false};
+    await this.assertEnsembleRecovery(ensemble, lookup);
     this.host.publish(ensemble.metadata.name);
     await ensemble.activate();
     return {success: true};

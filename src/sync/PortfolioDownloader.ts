@@ -6,6 +6,7 @@
  */
 
 import { PortfolioRepoManager } from '../portfolio/PortfolioRepoManager.js';
+import { visitSequentially } from '../utils/visitSequentially.js';
 import { logger } from '../utils/logger.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 
@@ -23,7 +24,8 @@ export class PortfolioDownloader {
     repoManager: PortfolioRepoManager,
     elementPath: string,
     username: string,
-    repository: string
+    repository: string,
+    token: string
   ): Promise<ElementData> {
     try {
       logger.info('Downloading element from GitHub', {
@@ -34,10 +36,10 @@ export class PortfolioDownloader {
 
       // Fetch the file content from GitHub
       const response = await repoManager.githubRequest(
-        `/repos/${username}/${repository}/contents/${elementPath}`
+        `/repos/${username}/${repository}/contents/${elementPath}`, 'GET', undefined, token
       );
 
-      if (!response || !response.content) {
+      if (!response?.content) {
         throw new Error(`No content found at path: ${elementPath}`);
       }
 
@@ -91,7 +93,7 @@ export class PortfolioDownloader {
     const metadata: Record<string, any> = {};
     
     // Check for YAML frontmatter
-    const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---/);
+    const frontmatterMatch = /^---\n([\s\S]*?)\n---/.exec(content);
     
     if (frontmatterMatch) {
       try {
@@ -133,18 +135,19 @@ export class PortfolioDownloader {
     elementPaths: string[],
     username: string,
     repository: string,
+    token: string,
     onProgress?: (downloaded: number, total: number) => void
   ): Promise<Map<string, ElementData>> {
     const results = new Map<string, ElementData>();
     let downloaded = 0;
     
-    for (const path of elementPaths) {
+    await visitSequentially(elementPaths.values(), async path => {
       try {
         const elementData = await this.downloadFromGitHub(
           repoManager,
           path,
           username,
-          repository
+          repository, token
         );
         
         results.set(path, elementData);
@@ -157,8 +160,8 @@ export class PortfolioDownloader {
         logger.error(`Failed to download ${path}`, { error });
         // Continue with other downloads even if one fails
       }
-    }
-    
+    });
+
     return results;
   }
 }

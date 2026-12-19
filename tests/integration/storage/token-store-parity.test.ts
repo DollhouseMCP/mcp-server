@@ -9,6 +9,10 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from '@jest/globals';
 import { eq, sql } from 'drizzle-orm';
 
+import { httpLayoutFixture } from '../../helpers/httpLayoutFixture.js';
+import { TokenManager } from '../../../src/security/tokenManager.js';
+import { env } from '../../../src/config/env.js';
+import { admitHttpRuntime } from '../../../src/server/RuntimeAdmission.js';
 import { DatabaseTokenStore } from '../../../src/security/tokenStores/DatabaseTokenStore.js';
 import type { MasterKeyProvider } from '../../../src/security/keys/MasterKeyProvider.js';
 import { userOauthTokens } from '../../../src/database/schema/index.js';
@@ -60,6 +64,29 @@ describePg('DatabaseTokenStore', () => {
   afterAll(async () => {
     await reset();
     await closeTestDb();
+  });
+
+  it('selects the current database user after HTTP admission', async () => {
+    const fixture = await httpLayoutFixture();
+    TokenManager.resetStaticState();
+    try {
+      const store = new DatabaseTokenStore(getTestDb(), new StubMasterKeyProvider());
+      let user = await ensureTestUser();
+      const tokens = new TokenManager(store, () => user);
+      const personal = 'gho_databaseUser';
+      await tokens.storeGitHubToken(personal);
+      process.env.GITHUB_TOKEN = 'ghp_publicCollection';
+      env.DOLLHOUSE_AUTH_ENABLED = true;
+      env.DOLLHOUSE_STORAGE_BACKEND = 'database';
+      admitHttpRuntime();
+      expect(await tokens.getUserGitHubToken()).toBe(personal);
+      user = await ensureTestUserB();
+      expect(await tokens.getUserGitHubToken()).toBeNull();
+      expect(await tokens.getPublicReadGitHubToken()).toBe(process.env.GITHUB_TOKEN);
+    } finally {
+      TokenManager.resetStaticState();
+      await fixture.dispose();
+    }
   });
 
   it('round-trips tokens through the database with envelope encryption', async () => {

@@ -1216,6 +1216,10 @@ elements: []
   });
 
   describe('Activation — stale cache regression (#1895)', () => {
+    const absentMembers = {managerFor: () => ({
+      refreshForFreshness: async () => {}, findPolicySnapshot: async () => undefined,
+      resolveForEnsemble: async () => undefined, list: async () => [],
+    })} as unknown as ElementManagerLookup;
     it('should return fresh element count after external file edit', async () => {
       const ensemblesDir = path.join(portfolioPath, 'ensembles');
       const fileName = 'dqm-stack.md';
@@ -1276,7 +1280,7 @@ elements:
       atomicReadFileMock(fileLockManager).mockResolvedValue(updatedContent);
 
       // activateEnsemble must call scanAndEvict() so the LRU entry is flushed
-      const result = await ensembleManager.activateEnsemble('DQM Stack', {managerFor: () => { throw new Error('No fixture members'); }});
+      const result = await ensembleManager.activateEnsemble('DQM Stack', absentMembers);
 
       expect(result.success).toBe(true);
       // Without the fix, this returns 2 (stale cache). With the fix, it returns 3.
@@ -1297,10 +1301,10 @@ elements:
       await ensembleManager.list();
 
       // First activation: should get v1 (1 element)
-      const r1 = await ensembleManager.activateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
+      const r1 = await ensembleManager.activateEnsemble('Cycle Ensemble', absentMembers);
       expect(r1.ensemble?.metadata.elements).toHaveLength(1);
 
-      await ensembleManager.deactivateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
+      await ensembleManager.deactivateEnsemble('Cycle Ensemble', absentMembers);
 
       // External edit between cycles
       await fs.writeFile(filePath, v2, 'utf-8');
@@ -1309,7 +1313,7 @@ elements:
       atomicReadFileMock(fileLockManager).mockResolvedValue(v2);
 
       // Second activation: must NOT serve stale 1-element cache
-      const r2 = await ensembleManager.activateEnsemble('Cycle Ensemble', {managerFor: () => { throw new Error('No fixture members'); }});
+      const r2 = await ensembleManager.activateEnsemble('Cycle Ensemble', absentMembers);
       expect(r2.ensemble?.metadata.elements).toHaveLength(2);
     });
   });
@@ -1457,6 +1461,8 @@ elements:
       jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(ensemble);
       jest.spyOn(ensembleManager, 'storageReferenceOf').mockReturnValue('outer.md');
       const skills = {
+        refreshForFreshness: async () => {},
+        findPolicySnapshot: (name: string) => skills.findByName(name),
         findByName: jest.fn(async (_name: string) => ({metadata: {name: 'member-x'}})),
         storageReferenceOf: jest.fn((_item: {metadata: {name: string}}) => 'member-x.md'),
         activateSkill: jest.fn(async () => ({success: !failed, message: failed ? 'Member refused' : 'Activated'})),
@@ -1488,12 +1494,30 @@ elements:
       return {ensemble, skills, lookup, result};
     }
 
+    it('refreshes before resolving the restored owner and reuses the index for nested policy reads', async () => {
+      const owner = new Ensemble({name: 'outer', allowNested: true}, [{
+        element_name: 'inner', element_type: 'ensemble', role: 'primary', priority: 50, activation: 'always',
+      }], createTestMetadataService());
+      const inner = new Ensemble({name: 'inner'}, [], createTestMetadataService());
+      const refresh = jest.spyOn(ensembleManager, 'scanAndEvict').mockResolvedValue(undefined);
+      const find = jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(owner);
+      const reindex = jest.spyOn(ensembleManager, 'refreshForFreshness').mockResolvedValue(undefined);
+      const snapshot = jest.spyOn(ensembleManager, 'findPolicySnapshot').mockResolvedValue(inner);
+
+      await expect(ensembleManager.restoreEnsemble('outer', {managerFor: () => ensembleManager})).resolves.toEqual({success: true});
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(refresh.mock.invocationCallOrder[0]).toBeLessThan(find.mock.invocationCallOrder[0]);
+      expect(snapshot).toHaveBeenCalledWith('inner');
+      expect(reindex).not.toHaveBeenCalled();
+      expect(owner.getStatus()).toBe('active');
+    });
+
     it('restores own status without orchestration or pending activation records', async () => {
       const {ensemble, lookup} = await receiptFixture();
       await ensembleManager.deactivateEnsemble('outer', lookup);
       const pending = jest.spyOn(ensembleManager, 'recordPendingActivation');
       const run = jest.spyOn(ensemble, 'runActivation');
-      expect(await ensembleManager.restoreEnsemble('outer')).toEqual({success: true});
+      expect(await ensembleManager.restoreEnsemble('outer', lookup)).toEqual({success: true});
       expect(ensemble.getStatus()).toBe('active');
       expect(ensembleManager['getActivationSet']().has('outer')).toBe(true);
       expect(pending).not.toHaveBeenCalled();

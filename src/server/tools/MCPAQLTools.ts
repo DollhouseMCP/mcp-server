@@ -336,14 +336,14 @@ These queries only read data and never modify server state.
 
 Quick start examples:
 { operation: "list_elements", element_type: "persona" }
-{ operation: "get_active_elements", element_type: "persona" }
+{ operation: "get_active_elements", params: { include_instructions: true } }
 { operation: "search_elements", params: { query: "creative" } }
 { operation: "get_element", element_type: "memory", params: { element_name: "session-notes" } }
 
 Element operations:
 { operation: "activate_element", element_type: "persona", params: { element_name: "Default" } }
 { operation: "deactivate_element", element_type: "persona", params: { element_name: "Default" } }
-{ operation: "get_element_details", element_type: "skill", params: { element_name: "code-review" } }
+{ operation: "get_element_details", element_type: "ensemble", params: { element_name: "Dev Team", expand_members: true } }
 { operation: "query_elements", element_type: "persona", params: { filters: { category: "creative" } } }
 { operation: "validate_element", element_type: "agent", params: { element_name: "task-planner" } }
 { operation: "render", params: { element_name: "meeting-notes", variables: { date: "2026-03-03" } } }

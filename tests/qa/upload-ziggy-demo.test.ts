@@ -88,8 +88,6 @@ THIS IS A TEST PERSONA - Created for QA Testing Purposes`;
   });
 
   it('should upload the complete Test-Ziggy persona to GitHub portfolio', async () => {
-    // Set up mock token
-    portfolioManager.setToken('ghp_test_token_123');
     
     // Mock fetch to capture exactly what gets uploaded
     const uploadedData: any = {};
@@ -183,7 +181,7 @@ THIS IS A TEST PERSONA - Created for QA Testing Purposes`;
     console.log('\n🚀 STARTING UPLOAD PROCESS...\n');
     
     // UPLOAD TEST-ZIGGY!
-    const result = await portfolioManager.saveElement(testZiggyElement as any, true);
+    const result = await portfolioManager.saveElement(testZiggyElement as any, true, 'ghp_test_token_123');
     
     console.log('\n✅ UPLOAD COMPLETE!');
     console.log('📍 GitHub URL:', result);
@@ -220,8 +218,7 @@ THIS IS A TEST PERSONA - Created for QA Testing Purposes`;
   });
 
   it('should show that ONLY Test-Ziggy is uploaded, not other local personas', async () => {
-    portfolioManager.setToken('ghp_test_token_123');
-    
+
     // Track ALL API calls to prove we're not syncing everything
     const apiCalls: string[] = [];
     
@@ -289,7 +286,7 @@ THIS IS A TEST PERSONA - Created for QA Testing Purposes`;
 
     // Upload ONLY Test-Ziggy
     console.log('\n⬆️ UPLOADING: Only Test-Ziggy...\n');
-    await portfolioManager.saveElement(testZiggyElement as any, true);
+    await portfolioManager.saveElement(testZiggyElement as any, true, 'ghp_test_token_123');
     
     // Verify ONLY ONE upload happened
     const uploads = apiCalls.filter(call => call.startsWith('PUT'));

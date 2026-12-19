@@ -192,14 +192,13 @@ export class GitHubAuthManager {
     maxRetries: number = 3,
     retryDelay: number = 1000
   ): Promise<Response> {
-    let lastError: Error | null = null;
-    
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    const request = async (attempt: number): Promise<Response> => {
+      if (attempt > maxRetries) {
+        throw new Error('Network request failed after all retries');
+      }
       try {
-        const response = await fetch(url, options);
-        return response;
+        return await fetch(url, options);
       } catch (error) {
-        lastError = error as Error;
         ErrorHandler.logError('GitHubAuthManager.fetchWithRetry', error, { url, attempt });
         
         // Check if it's a network error that should be retried
@@ -217,23 +216,21 @@ export class GitHubAuthManager {
             nextRetryIn: retryDelay * attempt
           });
           
-          // Exponential backoff
           await new Promise(resolve => setTimeout(resolve, retryDelay * attempt));
-        } else {
-          // Not a network error or last attempt, throw immediately
-          throw error;
+          return request(attempt + 1);
         }
+        throw error;
       }
-    }
-    
-    throw lastError || new Error('Network request failed after all retries');
+    };
+
+    return request(1);
   }
   
   /**
    * Check current authentication status
    */
   async getAuthStatus(): Promise<AuthStatus> {
-    const token = await this.tokenManager.getGitHubTokenAsync();
+    const token = await this.tokenManager.getUserGitHubToken();
     
     if (!token) {
       return {
@@ -457,18 +454,15 @@ export class GitHubAuthManager {
     this.activePolling = new AbortController();
     const signal = this.activePolling.signal;
     
-    let attempts = 0;
-    
-    try {
-      while (attempts < this.MAX_POLL_ATTEMPTS) {
-        // Check if polling was aborted
-        if (signal.aborted) {
-          throw new Error('Authentication polling was cancelled');
-        }
-        
-        attempts++;
-        
-        try {
+    const poll = async (attempts: number): Promise<TokenResponse> => {
+      if (attempts > this.MAX_POLL_ATTEMPTS) {
+        throw new Error('Authentication timed out. Please try again.');
+      }
+      if (signal.aborted) {
+        throw new Error('Authentication polling was cancelled');
+      }
+
+      try {
         const response = await fetch(this.TOKEN_URL, {
           method: 'POST',
           headers: {
@@ -514,9 +508,11 @@ export class GitHubAuthManager {
         });
         await this.waitWithAbort(interval, signal);
       }
-    }
-    
-    throw new Error('Authentication timed out. Please try again.');
+      return poll(attempts + 1);
+    };
+
+    try {
+      return await poll(1);
     } finally {
       // Clear active polling reference
       this.activePolling = null;
@@ -609,7 +605,7 @@ export class GitHubAuthManager {
   async clearAuthentication(): Promise<void> {
     try {
       // Get the token before clearing it
-      const token = await this.tokenManager.getGitHubTokenAsync();
+      const token = await this.tokenManager.getUserGitHubToken();
 
       if (token) {
         // Attempt to revoke the token on GitHub
@@ -668,10 +664,7 @@ export class GitHubAuthManager {
    */
   async importOAuthHelperToken(token: string): Promise<void> {
     await this.storeToken(token);
-    // Verify through the STORE ONLY (retrieveGitHubToken), not getGitHubTokenAsync
-    // which is env-first: if the operator has GITHUB_TOKEN set in the process
-    // environment, an env hit would mask a failed session-store write (e.g. a
-    // silently-failed database write) and we would falsely report success.
+    // Confirm the session write directly, regardless of process credentials.
     const stored = await this.tokenManager.retrieveGitHubToken();
     if (!stored) {
       throw ErrorHandler.wrapError(

@@ -87,11 +87,11 @@ export class GitHubPortfolioIndexer {
   /**
    * Main method to get GitHub portfolio index
    */
-  public async getIndex(force = false): Promise<GitHubPortfolioIndex> {
-    return requireCompleteCollection(await this.getIndexReport(force))[0];
+  public async getIndex(force = false, token?: string): Promise<GitHubPortfolioIndex> {
+    return requireCompleteCollection(await this.getIndexReport(force, token))[0];
   }
 
-  public async getIndexReport(force = false): Promise<CollectionReport<GitHubPortfolioIndex>> {
+  public async getIndexReport(force = false, token?: string): Promise<CollectionReport<GitHubPortfolioIndex>> {
     const userKey = this.currentUserKey();
     const cachedIndex = this.cacheByUser.get(userKey);
     const lastFetch = this.lastFetchByUser.get(userKey) ?? null;
@@ -99,7 +99,7 @@ export class GitHubPortfolioIndexer {
       GitHubPortfolioIndexer.logCachedIndex(cachedIndex, lastFetch);
       return { items: [cachedIndex], failures: [], complete: true };
     }
-    return this.fetchFreshWithFallback(cachedIndex, lastFetch);
+    return this.fetchFreshWithFallback(cachedIndex, lastFetch, token);
   }
 
   private static logCachedIndex(cachedIndex: GitHubPortfolioIndex, lastFetch: Date | null): void {
@@ -112,10 +112,11 @@ export class GitHubPortfolioIndexer {
 
   private async fetchFreshWithFallback(
     cachedIndex: GitHubPortfolioIndex | undefined,
-    lastFetch: Date | null
+    lastFetch: Date | null,
+    token?: string
   ): Promise<CollectionReport<GitHubPortfolioIndex>> {
     try {
-      return await this.fetchFresh();
+      return await this.fetchFresh(token);
     } catch (error) {
       logger.warn('Failed to fetch fresh GitHub portfolio index, checking for stale cache', {
         error: error instanceof Error ? error.message : String(error)
@@ -192,24 +193,25 @@ export class GitHubPortfolioIndexer {
   /**
    * Fetch fresh data from GitHub
    */
-  private async fetchFresh(): Promise<CollectionReport<GitHubPortfolioIndex>> {
+  private async fetchFresh(credential?: string): Promise<CollectionReport<GitHubPortfolioIndex>> {
     const startTime = Date.now();
     logger.info('Fetching fresh GitHub portfolio index...');
 
     try {
       // Get GitHub username from token
-      const username = await this.getGitHubUsername();
+      const token = credential ?? await this.portfolioRepoManager.acquireReadCredential();
+      const username = await this.getGitHubUsername(token);
       const repository = this.portfolioRepoManager.getRepositoryName();
       
       // Check if portfolio repository exists
-      const repoExists = await this.portfolioRepoManager.checkPortfolioExists(username);
+      const repoExists = await this.portfolioRepoManager.checkPortfolioExists(username, token);
       if (!repoExists) {
         logger.info('GitHub portfolio repository does not exist', { username });
         return { items: [this.createEmptyIndex(username, repository)], failures: [], complete: true };
       }
       
       // Fetch repository content using GitHub API
-      const report = await this.fetchRepositoryContent(username, repository);
+      const report = await this.fetchRepositoryContent(username, repository, token);
       const index = report.items[0];
       if (!report.complete) return report;
       
@@ -249,7 +251,7 @@ export class GitHubPortfolioIndexer {
   /**
    * Fetch repository content from GitHub API
    */
-  private async fetchRepositoryContent(username: string, repository: string): Promise<CollectionReport<GitHubPortfolioIndex>> {
+  private async fetchRepositoryContent(username: string, repository: string, token: string): Promise<CollectionReport<GitHubPortfolioIndex>> {
     if (this.graphQLFeatureEnabled) {
       try {
         return { items: [await this.fetchWithGraphQL(username, repository)], failures: [], complete: true };
@@ -262,7 +264,7 @@ export class GitHubPortfolioIndexer {
       logger.debug('GraphQL portfolio fetch disabled; using REST API');
     }
 
-    return await this.fetchWithREST(username, repository);
+    return await this.fetchWithREST(username, repository, token);
   }
 
   /**
@@ -329,7 +331,7 @@ export class GitHubPortfolioIndexer {
   /**
    * Fetch using REST API with pagination
    */
-  private async fetchWithREST(username: string, repository: string): Promise<CollectionReport<GitHubPortfolioIndex>> {
+  private async fetchWithREST(username: string, repository: string, token: string): Promise<CollectionReport<GitHubPortfolioIndex>> {
     const normalizedUsername = UnicodeValidator.normalize(username).normalizedContent;
 
     // Construct repository path (repository parameter is always just the repo name)
@@ -337,11 +339,11 @@ export class GitHubPortfolioIndexer {
 
     // Get repository info and latest commit
     await this.portfolioRepoManager.githubRequest(
-      `/repos/${repoPath}`
+      `/repos/${repoPath}`, 'GET', undefined, token
     );
 
     const latestCommit = await this.portfolioRepoManager.githubRequest(
-      `/repos/${repoPath}/commits/HEAD`
+      `/repos/${repoPath}/commits/HEAD`, 'GET', undefined, token
     );
     
     // Initialize index
@@ -366,7 +368,7 @@ export class GitHubPortfolioIndexer {
     await visitSequentially(Object.values(ElementType).values(), async elementType => {
       try {
         logger.debug(`Fetching ${elementType} from GitHub...`);
-        const report = await this.fetchElementTypeContent(repoPath, elementType);
+        const report = await this.fetchElementTypeContent(repoPath, elementType, token);
         const entries = report.items;
         failures.push(...report.failures);
         index.elements.set(elementType, entries);
@@ -396,11 +398,12 @@ export class GitHubPortfolioIndexer {
    */
   private async fetchElementTypeContent(
     repoPath: string,
-    elementType: ElementType
+    elementType: ElementType,
+    token: string
   ): Promise<CollectionReport<GitHubIndexEntry>> {
     try {
       const contents = await this.portfolioRepoManager.githubRequest(
-        `/repos/${repoPath}/contents/${elementType}`
+        `/repos/${repoPath}/contents/${elementType}`, 'GET', undefined, token
       );
       if (!Array.isArray(contents)) {
         throw new TypeError('GitHub directory response is not an array');
@@ -554,9 +557,9 @@ export class GitHubPortfolioIndexer {
   /**
    * Get GitHub username from authenticated token
    */
-  private async getGitHubUsername(): Promise<string> {
+  private async getGitHubUsername(token: string): Promise<string> {
     try {
-      const userInfo = await this.portfolioRepoManager.githubRequest('/user');
+      const userInfo = await this.portfolioRepoManager.githubRequest('/user', 'GET', undefined, token);
       return userInfo.login;
     } catch {
       throw new Error('Failed to get GitHub username. Please ensure you are authenticated with GitHub.');

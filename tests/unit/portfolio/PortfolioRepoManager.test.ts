@@ -12,9 +12,9 @@ import { logger } from '../../../src/utils/logger.js';
 
 // Create mock TokenManager instance
 const mockTokenManagerInstance = {
-  getGitHubTokenAsync: jest.fn(() => Promise.resolve('test-token')),
-  getGitHubToken: jest.fn().mockReturnValue('test-token'),
-  validateTokenScopes: jest.fn(() => Promise.resolve({
+  getUserGitHubToken: jest.fn(() => Promise.resolve('test-token')),
+  invalidateTokenValidation: jest.fn(),
+  validateTokenForPortfolioWrite: jest.fn(() => Promise.resolve({
     isValid: true,
     scopes: ['public_repo']
   })),
@@ -24,7 +24,7 @@ const mockTokenManagerInstance = {
   redactToken: jest.fn().mockReturnValue('[REDACTED]'),
   createSafeErrorMessage: jest.fn((msg: string) => msg),
   getRequiredScopes: jest.fn().mockReturnValue({ required: ['public_repo'] }),
-  ensureTokenPermissions: jest.fn().mockResolvedValue({ isValid: true }),
+
 };
 
 // Mock modules
@@ -48,8 +48,8 @@ describe('PortfolioRepoManager', () => {
     delete process.env.GITHUB_REPOSITORY;
 
     // Reset TokenManager mock
-    mockTokenManagerInstance.getGitHubTokenAsync.mockResolvedValue('test-token');
-    mockTokenManagerInstance.validateTokenScopes.mockResolvedValue({
+    mockTokenManagerInstance.getUserGitHubToken.mockResolvedValue('test-token');
+    mockTokenManagerInstance.validateTokenForPortfolioWrite.mockResolvedValue({
       isValid: true,
       scopes: ['public_repo']
     });
@@ -124,6 +124,20 @@ describe('PortfolioRepoManager', () => {
         `https://api.github.com/repos/${username}/my-custom-repo`,
         expect.any(Object)
       );
+    });
+  });
+
+  describe('generateFileName', () => {
+    it.each([
+      ['My Skill 42', 'my-skill-42'],
+      ['--Leading', 'leading'],
+      ['Trailing___', 'trailing'],
+      ['--Many...___   Words!!', 'many-words'],
+      ['---', 'unnamed'],
+      ['', 'unnamed'],
+      ['A'.repeat(254) + '---B'.repeat(1000), 'a'.repeat(254)],
+    ])('normalizes filename case %#', (input, expected) => {
+      expect(PortfolioRepoManager.generateFileName(input)).toBe(expected);
     });
   });
 
@@ -394,7 +408,7 @@ describe('PortfolioRepoManager', () => {
       } as Response);
 
       // Act
-      const url = await manager.saveElement(mockElement, consent);
+      const url = await manager.saveElement(mockElement, consent, 'test-token');
 
       // Assert
       expect(url).toBe(commitUrl);
@@ -412,7 +426,7 @@ describe('PortfolioRepoManager', () => {
       const consent = false;
 
       // Act & Assert
-      await expect(manager.saveElement(mockElement, consent))
+      await expect(manager.saveElement(mockElement, consent, 'test-token'))
         .rejects.toThrow('User declined to save element to portfolio');
       
       // Should not make any API calls
@@ -455,7 +469,7 @@ describe('PortfolioRepoManager', () => {
       } as Response);
 
       // Act
-      await manager.saveElement(skillElement, consent);
+      await manager.saveElement(skillElement, consent, 'test-token');
 
       // Assert
       expect(mockFetch).toHaveBeenCalledWith(
@@ -483,7 +497,7 @@ describe('PortfolioRepoManager', () => {
       }
 
       // Act
-      await manager.generatePortfolioStructure(username);
+      await manager.generatePortfolioStructure(username, manager.getRepositoryName(), 'test-token');
 
       // Assert
       // Should create README.md
@@ -585,7 +599,7 @@ describe('PortfolioRepoManager', () => {
       const consent = true;
 
       // Act & Assert
-      await expect(manager.saveElement(invalidElement, consent))
+      await expect(manager.saveElement(invalidElement, consent, 'test-token'))
         .rejects.toThrow('Invalid element: name is required');
       
       // Should not make any API calls
@@ -616,7 +630,7 @@ describe('PortfolioRepoManager', () => {
         .rejects.toThrow('Consent is required');
       
       // Test saveElement
-      await expect(manager.saveElement(element, undefined as any))
+      await expect(manager.saveElement(element, undefined as any, 'test-token'))
         .rejects.toThrow('Consent is required');
       
       // Verify no API calls were made

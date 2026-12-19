@@ -1,4 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
+import { parseListQuery } from '../../../../src/web-console/modules/audit/AuditBrowse.js';
 
 import {
   InMemoryAdminAuditQuery,
@@ -589,5 +590,86 @@ describe('AuditModule', () => {
         next_cursor: null,
       },
     });
+  });
+});
+
+describe('Audit list controls', () => {
+  const makeRoutes = () => createAuditModule({
+    adminAuditQuery: new InMemoryAdminAuditQuery([
+      adminRow({ operation: 'zeta', sequenceId: 1, resultDetailRedacted: { reason: 'late approval' } }),
+      adminRow({ id: 'other', sequenceId: 2, operation: 'alpha', result: 'failed', errorCode: 'timeout' }),
+    ]),
+    approvalAuditQuery: new InMemoryApprovalAuditQuery([
+      approvalRow({ id: 'a', result: 'approved', tool_name: 'Write' }),
+      approvalRow({ id: 'b', operation: 'file.read', tool_name: 'Read', prompt: MUST_NOT_LEAK } as never),
+    ]),
+    authenticationAuditQuery: new InMemoryAuthenticationAuditQuery([
+      authenticationRow({ id: '1', actor_sub: 'one', occurred_at: '2026-05-28T12:00:00Z' }),
+      authenticationRow({ id: '2', actor_sub: 'two', token: MUST_NOT_LEAK } as never),
+    ]),
+  }).routes;
+
+  async function read(feed: string, query: Record<string, unknown>, userId = 'auditor-a') {
+    const route = findRoute(makeRoutes(), 'GET', `/api/v1/admin/audit/${feed}`);
+    const response = await route.handler({ query, consoleAuthentication: { userId } } as never);
+    return response.body as { items: Array<{ id: string }>; page: { next_cursor: string | null; limit: number } };
+  }
+
+  it('sorts before slicing and rejects a cursor after changing scope, sort, limit or feed', async () => {
+    const params = { sortBy: 'operation', sortDir: 'asc', limit: '1' };
+    const first = await read('admin', params);
+    expect(first.items[0].id).toBe('other');
+    const next = { ...params, cursor: first.page.next_cursor };
+    const second = await read('admin', next);
+    expect(second.items[0].id).toBe(ADMIN_AUDIT_ID);
+    expect(second.page.next_cursor).toBeNull();
+    await expect(read('admin', next, 'auditor-b')).rejects.toThrow('cursor');
+    await expect(read('admin', { ...next, sortDir: 'desc' })).rejects.toThrow('cursor');
+    await expect(read('admin', { ...next, limit: '2' })).rejects.toThrow('cursor');
+    await expect(read('approvals', next)).rejects.toThrow('cursor');
+  });
+
+  it('normalizes search and filter text before binding cursors without folding lookalike actors', () => {
+    const browse = (value: string, cursor?: string) => parseListQuery({
+      query: { q: value, operation: value, actor: value, cursor },
+    } as never, 'admin').browse!;
+    const first = browse('Cafe\u0301');
+    expect(first).toMatchObject({ q: 'Café', filters: { actor: 'Café', operation: 'Café' } });
+    const cursor = `v1.${first.fingerprint}.10.2`;
+    expect(browse('Café', cursor).page).toBe(2);
+    expect(() => browse('Ｃafé', cursor)).toThrow('cursor');
+  });
+
+  it('combines exact actor, operation, date and result with full-history metadata search', async () => {
+    const filters = { q: 'Late APPROVAL', actor: 'github_123', operation: 'zeta',
+      result: 'approved', from: NOW.toISOString(), to: NOW.toISOString(), limit: '1' };
+    expect((await read('admin', filters)).items).toMatchObject([{ id: ADMIN_AUDIT_ID }]);
+    expect((await read('admin', { ...filters, result: 'failed' })).items).toEqual([]);
+    expect((await read('admin', { q: 'timeout' })).items).toMatchObject([{ id: 'other' }]);
+    expect((await read('admin', { q: 'user_principal' })).items).toHaveLength(2);
+    expect((await read('admin', { q: SESSION_HASH.toString('hex') })).items).toEqual([]);
+  });
+
+  it('searches only allowed metadata and narrows by source, event and actor', async () => {
+    expect((await read('approvals', { decision_source: 'owner', tool_name: 'Read', q: 'FILE' })).items)
+      .toMatchObject([{ id: 'b' }]);
+    expect((await read('approvals', { q: MUST_NOT_LEAK })).items).toEqual([]);
+    expect((await read('authentication', { q: MUST_NOT_LEAK })).items).toEqual([]);
+    const params = { actor: 'two', event: 'console.auth.step_up.granted', limit: '1000', from: NOW.toISOString() };
+    const auth = await read('authentication', params);
+    expect(auth.items).toMatchObject([{ id: '2' }]);
+    expect(auth.page.limit).toBe(100);
+    expect((await read('authentication', { sortBy: 'occurred_at', sortDir: 'asc', limit: '1' })).items[0].id).toBe('1');
+    expect((await read('authentication', { sortBy: 'occurred_at', page: '2', limit: '1' })).items[0].id).toBe('1');
+  });
+
+  it.each([
+    { sortBy: 'chain_hmac' }, { sortBy: 'operation DESC' }, { sortDir: 'up' }, { actor: ['one', 'two'] },
+    { actor: 'a;b' }, { operation: '*' }, { from: '2026-02-30T00:00:00Z' }, { result: 'unknown' },
+    { page: '0' }, { page: '10000000' }, { limit: '20.5' }, { q: 'a'.repeat(201) },
+    { from: NOW.toISOString(), to: '2026-01-01T00:00:00Z' }, { user_id: 'someone-else' },
+    { sortBy: 'actor', cursor: 'bad' }, { sortBy: 'actor', cursor: 'v1.invalid.999.2' },
+  ])('rejects an unsupported audit query %j', async query => {
+    await expect(read('admin', query)).rejects.toThrow();
   });
 });

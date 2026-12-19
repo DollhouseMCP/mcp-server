@@ -6,7 +6,7 @@ import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { CollectionElementNotFoundError } from './CollectionErrors.js';
 import type { APICache } from '../cache/APICache.js';
 import { SECURITY_LIMITS } from '../security/constants.js';
-import type { TokenManager } from '../security/tokenManager.js';
+import { processTokenServesUserOperations, type PublicReadGitHubCredentialSource } from '../security/tokenManager.js';
 
 /** Default hosts that are always allowed for GitHub API access. */
 const DEFAULT_ALLOWED_HOSTS: ReadonlySet<string> = new Set([
@@ -17,13 +17,13 @@ const DEFAULT_ALLOWED_HOSTS: ReadonlySet<string> = new Set([
 export class GitHubClient {
   private readonly apiCache: APICache;
   private readonly rateLimitTracker: Map<string, number[]>;
-  private readonly tokenManager: TokenManager;
+  private readonly tokenManager: PublicReadGitHubCredentialSource;
   private readonly allowedHosts: ReadonlySet<string>;
 
   constructor(
     apiCache: APICache,
     rateLimitTracker: Map<string, number[]>,
-    tokenManager: TokenManager,
+    tokenManager: PublicReadGitHubCredentialSource,
     additionalAllowedHosts?: readonly string[],
   ) {
     this.apiCache = apiCache;
@@ -118,16 +118,13 @@ export class GitHubClient {
         'User-Agent': 'DollhouseMCP/1.0'
       };
       
-      // Use TokenManager for secure token handling
-      // CRITICAL FIX #471: Must use async method to retrieve OAuth tokens from secure storage
-      // The OAuth flow (setup_github_auth) stores tokens in secure OS keychain/credential store
-      // which requires async access. The sync method only checks environment variables,
-      // missing tokens stored by the OAuth authentication flow.
-      const token = await this.tokenManager.getGitHubTokenAsync();
+      const token = await this.tokenManager.getPublicReadGitHubToken();
       if (token) {
         headers['Authorization'] = `Bearer ${token}`;
       } else if (requireAuth) {
-        throw new Error('GitHub authentication required but no valid token available. Please use setup_github_auth or set GITHUB_TOKEN environment variable.');
+        throw new Error(processTokenServesUserOperations()
+        ? 'GitHub authentication required but no valid token available. Please use setup_github_auth or set GITHUB_TOKEN environment variable.'
+        : 'GitHub access is not configured on this server. Ask whoever runs the server to configure it.');
       }
       
       // Create fetch with timeout
@@ -163,12 +160,17 @@ export class GitHubClient {
    */
   private throwForErrorResponse(response: Response, token: string | null): never {
     if (response.status === 403) {
+      if (!token && !processTokenServesUserOperations()) {
+        throw new Error('This server\'s public GitHub rate limit was exceeded. Contact whoever runs the server.');
+      }
       throw new Error(token
         ? 'GitHub API rate limit exceeded or token lacks required permissions.'
         : 'GitHub API rate limit exceeded. Consider using setup_github_auth or setting GITHUB_TOKEN environment variable.');
     }
     if (response.status === 401) {
-      throw new Error('GitHub API authentication failed. Please check your GITHUB_TOKEN.');
+      throw new Error(processTokenServesUserOperations()
+        ? 'GitHub API authentication failed. Please check your GITHUB_TOKEN.'
+        : 'GitHub rejected this server\'s access. Contact whoever runs the server.');
     }
     if (response.status === 404) {
       throw new CollectionElementNotFoundError('File not found in collection. Try using search to get the correct path: search_collection_enhanced "your-search-term"');
@@ -212,18 +214,5 @@ export class GitHubClient {
     (mcpError as any).cause = error;
 
     return mcpError;
-  }
-
-  /**
-   * Validate token permissions for collection operations
-   */
-  async validateCollectionPermissions(): Promise<void> {
-    // NOTE: Using 'marketplace' scope for backward compatibility with TokenManager.
-    // This is an internal implementation detail that doesn't affect functionality. (PR #280)
-    const validation = await this.tokenManager.ensureTokenPermissions('marketplace');
-    if (!validation.isValid) {
-      const safeMessage = this.tokenManager.createSafeErrorMessage(validation.error || 'Unknown validation error');
-      throw new Error(`GitHub token validation failed: ${safeMessage}`);
-    }
   }
 }

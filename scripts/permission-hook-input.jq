@@ -1,6 +1,13 @@
 # One parse/normalization pass. NUL-framed fields are read without eval by Bash.
 # Policy session selection is deliberately absent from this client payload.
 def text: type == "string" and length > 0 and (test("[\u0000-\u001f\u007f]") | not);
+def key_count($keys): . as $obj | [$keys[] | select(. as $key | $obj | has($key))] | length;
+# Only one spelling may supply the policy target. Never synthesize an empty
+# target for a malformed web call, even when the policy permits Tool:*.
+def web_call($tool; $keys):
+  select(key_count($keys) == 1)
+  | .[$keys[]] | select(text and test("\\S"))
+  | {name: $tool, input: {($keys[0]): .}, mcp: false};
 def optional($root; $target; $keys):
   [$keys[] as $key | $root[$key] | select(type == "string" and length > 0)]
   | if length > 0 then {($target): first} else {} end;
@@ -33,13 +40,23 @@ select(length == 1) | .[0] | objects | . as $root
      | select($args | type == "object")
      | (if $name == "run_command" then
           select($args.CommandLine | type == "string") | {name: "Bash", input: {command: $args.CommandLine}, mcp: false}
+        elif $name == "search_web" then
+          $args | web_call("WebSearch"; ["query", "Query"])
+        elif $name == "read_url_content" then
+          $args | web_call("WebFetch"; ["url", "Url", "URL"])
         elif (["edit_file", "write_file", "read_file"] | index($name)) != null then
           select($args.Path | type == "string")
           | {name: ({edit_file: "Edit", write_file: "Write", read_file: "Read"}[$name]), input: ($args + {file_path: $args.Path}), mcp: false}
         elif $name == "call_mcp_tool" then
-          ($args.toolName // $args.tool_name // $args.name // $args.ToolName) as $tool
+          # Do not discard a second identity or argument envelope before recovery validation.
+          select($args | key_count(["toolName","tool_name","name","ToolName"]) == 1
+            and key_count(["serverName","server_name","ServerName"]) <= 1
+            and key_count(["arguments","args","Arguments"]) <= 1)
+          | ($args.toolName // $args.tool_name // $args.name // $args.ToolName) as $tool
           | ($args.serverName // $args.server_name // $args.ServerName) as $server
           | select($tool | text)
+          | select($server == null or (($server | text) and
+              (($tool | startswith("mcp__") | not) or ($tool | startswith("mcp__" + $server + "__")))))
           | {name: (if $tool | startswith("mcp__") then $tool
                     elif ($server | type) == "string" and ($server | length) > 0 then "mcp__" + $server + "__" + $tool else $tool end),
              input: ($args.arguments // $args.args // $args.Arguments // {}), mcp: true}

@@ -70,8 +70,11 @@ jest.unstable_mockModule('../../../src/security/securityMonitor.js', () => ({
 }));
 
 jest.unstable_mockModule('../../../src/security/tokenManager.js', () => ({
+  processTokenServesUserOperations: () => true,
+  getActiveProcessGitHubTokenVar: () => null,
+  userOperationsProcessTokenVar: () => null,
   TokenManager: {
-    getGitHubTokenAsync: jest.fn(),
+    getUserGitHubToken: jest.fn(),
     storeGitHubToken: jest.fn(),
     removeStoredToken: jest.fn(),
     validateToken: jest.fn(),

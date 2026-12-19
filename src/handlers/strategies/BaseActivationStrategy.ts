@@ -11,7 +11,19 @@ import { ElementNotFoundError } from '../../utils/ErrorHandler.js';
 import { MCPResponse } from './ElementActivationStrategy.js';
 import { getPermissionHookStatus } from '../../utils/permissionHooks.js';
 import { getGatekeeperDiagnostics } from '../mcp-aql/policies/ElementPolicies.js';
+import { evaluateCliToolPolicy } from '../mcp-aql/policies/ToolClassification.js';
+import type { ElementGatekeeperPolicy } from '../mcp-aql/GatekeeperTypes.js';
 import { collectionReportNotice, type CollectionReport } from '../../elements/base/CollectionReport.js';
+
+function recoveryGuidance(name: string, gatekeeper: ElementGatekeeperPolicy): string[] {
+  const policy = { name, type: 'element', metadata: { name, gatekeeper } };
+  const blocked = ['Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch'].filter(tool =>
+    evaluateCliToolPolicy(tool, {}, [policy]).behavior === 'deny');
+  const lines = [];
+  if (blocked.length) lines.push(`> This policy limits or blocks ${blocked.join(', ')}. Check the required paths and patterns.`);
+  lines.push('> Check that your reply helper has a scoped allow pattern. To recover, call `get_active_elements` without instructions, then `deactivate_element` with the active type and name, each in a separate request.');
+  return lines;
+}
 
 /**
  * Base class with shared utilities for activation strategies
@@ -93,7 +105,10 @@ export abstract class BaseActivationStrategy {
     const allowPatterns = restrictions.allowPatterns as string[] | undefined;
     if (allowPatterns?.length) {
       const shown = allowPatterns.slice(0, 5).join(', ');
-      parts.push(`> Allowed only: ${shown}${allowPatterns.length > 5 ? '...' : ''}`);
+      parts.push(
+        `> Allowed only: ${shown}${allowPatterns.length > 5 ? '...' : ''}`,
+        ...recoveryGuidance(String(metadata.name), gatekeeper as ElementGatekeeperPolicy),
+      );
     }
     const approvalPolicy = restrictions.approvalPolicy as Record<string, unknown> | undefined;
     const requireApproval = approvalPolicy?.requireApproval as string[] | undefined;

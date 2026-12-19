@@ -6,6 +6,7 @@ import { env } from './config/env.js';
 import { resolveDataDirectory } from './paths/resolveDataDirectory.js';
 import { hasExplicitWebPortfolio, standaloneWebStateDir } from './config/standaloneWebPaths.js';
 import { getProcessRunMode } from './config/transport.js';
+import { FlatLayoutUnavailableError } from './server/RuntimeAdmission.js';
 import { admitHttpRuntime, legacyConsoleRefusal, LegacyConsoleUnavailableError } from './web/legacyConsoleAvailability.js';
 
 import * as path from 'node:path';
@@ -71,6 +72,7 @@ import type { AuthClaims } from './auth/IAuthProvider.js';
 // The service is created eagerly here (before DI container) because error
 // handlers must be installed before any async work begins.
 import { LifecycleService } from './lifecycle/LifecycleService.js';
+import { installStdioShutdown } from './lifecycle/StdioShutdown.js';
 import { MemoryUpgradeOperator } from './lifecycle/MemoryUpgradeOperator.js';
 import type { MemoryUpgradeLifecycle } from './lifecycle/MemoryUpgradeLifecycle.js';
 
@@ -771,7 +773,27 @@ export class DollhouseMCPServer implements IToolHandler {
     return this.enhancedIndexHandlerOrThrow.getRelationshipStats();
   }
 
-  async run() {
+  async run(): Promise<void> {
+    const transport = new StdioServerTransport();
+    // Install the transport hooks before connect can consume buffered stdin.
+    const startup = Promise.resolve().then(() => this.startStdio(transport));
+    const unregister = installStdioShutdown(transport, {
+      waitForStartup: async () => (await startup).deferred,
+      memory: this.container.resolve<MemoryUpgradeLifecycle>('MemoryUpgradeLifecycle'),
+      dispose: async () => {
+        await this.container.dispose();
+        await memoryUpgradeOperator?.closeAfterDrain();
+      },
+    });
+    try {
+      await startup;
+    } catch (error) {
+      unregister();
+      throw error;
+    }
+  }
+
+  private async startStdio(transport: StdioServerTransport): Promise<{ deferred: Promise<void> }> {
     logger.debug("DollhouseMCPServer.run() started");
     logger.info("Starting DollhouseMCP server...");
 
@@ -812,29 +834,6 @@ export class DollhouseMCPServer implements IToolHandler {
       throw error; // Re-throw to prevent server from starting with incomplete initialization
     }
 
-    const transport = new StdioServerTransport();
-
-    // Set up graceful shutdown handlers
-    const cleanup = async () => {
-      logger.info("Shutting down DollhouseMCP server...");
-
-      try {
-        await this.container.dispose();
-        await memoryUpgradeOperator?.closeAfterDrain();
-        logger.info("Cleanup completed");
-      } catch (error) {
-        logger.error("Shutdown refused; process and pending memory work retained", { error });
-        return;
-      }
-
-      process.exit(0);
-    };
-
-    // Register shutdown handlers
-    process.on('SIGINT', cleanup);
-    process.on('SIGTERM', cleanup);
-    process.on('SIGHUP', cleanup);
-
     // Connect ASAP — tools are registered, server can accept requests
     timer.startPhase('mcp_connect', true);
     const server = await this.getServer();
@@ -854,7 +853,7 @@ export class DollhouseMCPServer implements IToolHandler {
     // Pattern encryption, background validator, memory auto-load, activation
     // restore, log hooks, danger zone init all move here.
     const deferredPromise = this.container.completeDeferredSetup();
-    deferredPromise.catch(err => logger.warn('[Startup] Deferred setup error:', err));
+    const deferred = deferredPromise.catch(err => logger.warn('[Startup] Deferred setup error:', err));
 
     // Issue #706 Phase 4: Wire deferred promise into ServerSetup for request buffering
     const serverSetup = this.container.resolve<ServerSetup>('ServerSetup');
@@ -867,7 +866,7 @@ export class DollhouseMCPServer implements IToolHandler {
         `critical ${report.criticalPathMs}ms, deferred ${report.deferredMs}ms, ` +
         `total ${report.totalMs}ms`);
     }).catch(() => { /* already logged */ });
-
+    return { deferred };
   }
 
   private async initializeLocalApprovalState(): Promise<void> {
@@ -1443,6 +1442,7 @@ function isEmbeddedOAuthProvider(value: unknown): value is {
 }
 
 async function assertWebFallbackAllowed(err: unknown, portfolioPrepared: boolean): Promise<void> {
+  if (err instanceof FlatLayoutUnavailableError) throw err;
   if (env.DOLLHOUSE_STORAGE_BACKEND === 'database') {
     const { DangerZoneBlockMigrationError } = await import('./storage/migration/DangerZoneBlockMigrationError.js');
     if (err instanceof DangerZoneBlockMigrationError) throw err;

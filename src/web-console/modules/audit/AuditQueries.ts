@@ -10,8 +10,10 @@ import type {
   AuditPageDto,
   AuthenticationAuditEventDto,
 } from './AuditDtos.js';
+import { browseMemory, type AuditBrowse, type AuditFeed } from './AuditBrowse.js';
 
 export interface AuditListQuery {
+  readonly browse?: AuditBrowse;
   readonly limit: number;
   readonly cursor: string | null;
 }
@@ -52,7 +54,7 @@ export class InMemoryAdminAuditQuery implements IAdminAuditQuery {
   }
 
   listAdminAudit(query: AuditListQuery): Promise<AuditPageDto<AdminAuditEventDto>> {
-    return Promise.resolve(page(this.rows, query));
+    return Promise.resolve(page(this.rows, query, 'admin'));
   }
 
   getAdminAudit(id: string): Promise<AdminAuditEventDto | null> {
@@ -70,7 +72,7 @@ export class InMemoryApprovalAuditQuery implements IApprovalAuditQuery {
   constructor(private readonly rows: readonly ApprovalAuditEventDto[] = []) {}
 
   listApprovalAudit(query: AuditListQuery): Promise<AuditPageDto<ApprovalAuditEventDto>> {
-    return Promise.resolve(page(this.rows.map(projectApprovalAuditDto), query));
+    return Promise.resolve(page(this.rows.map(projectApprovalAuditDto), query, 'approvals'));
   }
 
   getApprovalAudit(id: string): Promise<ApprovalAuditEventDto | null> {
@@ -83,7 +85,7 @@ export class InMemoryAuthenticationAuditQuery implements IAuthenticationAuditQue
   constructor(private readonly rows: readonly AuthenticationAuditEventDto[] = []) {}
 
   listAuthenticationAudit(query: AuditListQuery): Promise<AuditPageDto<AuthenticationAuditEventDto>> {
-    return Promise.resolve(page(this.rows.map(projectAuthenticationAuditDto), query));
+    return Promise.resolve(page(this.rows.map(projectAuthenticationAuditDto), query, 'authentication'));
   }
 }
 
@@ -145,7 +147,10 @@ function verifyAndProjectAdminRows(
   return projected;
 }
 
-function page<T>(rows: readonly T[], query: AuditListQuery): AuditPageDto<T> {
+function page<T extends AdminAuditEventDto | ApprovalAuditEventDto | AuthenticationAuditEventDto>(
+  rows: readonly T[], query: AuditListQuery, feed: AuditFeed,
+): AuditPageDto<T> {
+  if (query.browse) return browseMemory(rows, feed, query, query.browse);
   const start = query.cursor ? decodeCursor(query.cursor) : 0;
   const items = rows.slice(start, start + query.limit);
   return {

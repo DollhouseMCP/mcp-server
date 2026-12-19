@@ -55,6 +55,7 @@ export class SecureErrorHandler {
     'NOT_FOUND': 'Resource not found',
     'UNAUTHORIZED': 'Authentication required',
     'FORBIDDEN': 'Access forbidden',
+    'GITHUB_UNAVAILABLE': 'GitHub could not be reached. Please try again later.',
     'RATE_LIMITED': 'Too many requests',
   };
 

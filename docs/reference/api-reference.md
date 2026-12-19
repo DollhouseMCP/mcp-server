@@ -290,6 +290,7 @@ Get an element by name and type, returning full content and metadata.
 | `element_name` | string | Yes | Element name |
 | `element_type` | string | Yes | Element type |
 | `fields` | string or string[] | No | Field selection preset or array |
+| `expand_members` | boolean | No | For ensembles, include instructions from configured members without activating them. Defaults to `false`. |
 
 ### get_element_details
 
@@ -300,6 +301,7 @@ Get detailed information about a specific element (currently equivalent to `get_
 | `element_name` | string | Yes | Element name |
 | `element_type` | string | Yes | Element type |
 | `fields` | string or string[] | No | Field selection preset or array |
+| `expand_members` | boolean | No | For ensembles, include instructions from configured members without activating them. Defaults to `false`. |
 
 ### search_elements
 
@@ -350,6 +352,7 @@ Activate an element for use in the current session. Persisted per-session via `D
 |-----------|------|----------|-------------|
 | `element_name` | string | Yes | Element name |
 | `element_type` | string | Yes | Element type |
+| `expand_members` | boolean | No | For ensembles, include instructions from active members. Defaults to `false`. |
 
 ### deactivate_element
 
@@ -362,11 +365,20 @@ Deactivate an element, removing it from the current session.
 
 ### get_active_elements
 
-Get all currently active elements with rendered content.
+List active elements in this session. By default, the response contains a summary.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `element_type` | string | No | Filter by type (omit for all) |
+| `include_instructions` | boolean | No | Recover active instructions, including active members of ensembles. Defaults to `false`. |
+
+After context compaction, send one request to `mcp_aql_read` to recover instructions across all types.
+
+```json
+{ "operation": "get_active_elements", "params": { "include_instructions": true } }
+```
+
+Both options limit the additional output to 32,768 characters, with up to 8,192 characters of instructions per element, 64 visits and three levels of nested ensembles. A notice identifies missing, inactive or skipped members and any truncation. Narrow a large request by type or fetch a single ensemble with `expand_members`. Memory recovery returns only memory-level directives and excludes entry text. Templates are stateless, so recovery uses session activation records and templates prepared by active ensembles.
 
 ### validate_element
 

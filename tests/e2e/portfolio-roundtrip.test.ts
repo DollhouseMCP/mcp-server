@@ -81,9 +81,8 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
     // Initialize repo manager with JUST the repo name (not "owner/repo")
     const repoName = testEnv.testRepo.split('/')[1];
     repoManager = createRealPortfolioRepoManager(tokenManager, repoName);
-    repoManager.setToken(testEnv.githubToken);
 
-    // Initialize GitHub indexer - pass the repoManager so it uses the same instance with the token
+    // Use the same repository for indexing and pull.
     const githubIndexer = new GitHubPortfolioIndexer(repoManager);
 
     // Initialize sync comparer
@@ -101,7 +100,6 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
       syncComparer,
       downloader,
       fileOperations,
-      tokenManager
     };
     pullHandler = new PortfolioPullHandler(dependencies);
 
@@ -182,7 +180,7 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
       // Step 2: Upload to GitHub
       console.log('  2️⃣ Uploading persona to GitHub...');
       const uploadResult = await retryIfRetryable(
-        async () => await repoManager.saveElement(testPersona, true),
+        async () => await repoManager.saveElement(testPersona, true, testEnv.githubToken),
         {
           maxAttempts: 5,
           onRetry: (attempt, error) => console.log(`     ↻ Retry ${attempt} due to: ${error.message}`)
@@ -245,7 +243,7 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
         dryRun: false
       };
 
-      const pullResult = await pullHandler.executePull(pullOptions, '');
+      const pullResult = await pullHandler.executePull(pullOptions, '', testEnv.githubToken);
 
       expect(pullResult.content[0].text).toContain('✅');
       // Verify at least some files were pulled (could be many from existing test data)
@@ -284,7 +282,7 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
       // Step 2: Upload to GitHub
       console.log('  2️⃣ Uploading skill to GitHub...');
       const uploadResult = await retryIfRetryable(
-        async () => await repoManager.saveElement(testSkill, true),
+        async () => await repoManager.saveElement(testSkill, true, testEnv.githubToken),
         {
           maxAttempts: 5,
           onRetry: (attempt, error) => console.log(`     ↻ Retry ${attempt} due to: ${error.message}`)
@@ -346,7 +344,7 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
         dryRun: false
       };
 
-      const pullResult = await pullHandler.executePull(pullOptions, '');
+      const pullResult = await pullHandler.executePull(pullOptions, '', testEnv.githubToken);
 
       expect(pullResult.content[0].text).toContain('✅');
       // Verify at least some files were pulled (could be many from existing test data)
@@ -391,7 +389,7 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
       // Step 2: Upload both to GitHub
       console.log('  2️⃣ Uploading both elements to GitHub...');
       const personaResult = await retryIfRetryable(
-        async () => await repoManager.saveElement(testPersona, true),
+        async () => await repoManager.saveElement(testPersona, true, testEnv.githubToken),
         {
           maxAttempts: 5,
           onRetry: (attempt, error) => console.log(`     ↻ Persona retry ${attempt} due to: ${error.message}`)
@@ -399,7 +397,7 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
       );
 
       const skillResult = await retryIfRetryable(
-        async () => await repoManager.saveElement(testSkill, true),
+        async () => await repoManager.saveElement(testSkill, true, testEnv.githubToken),
         {
           maxAttempts: 5,
           onRetry: (attempt, error) => console.log(`     ↻ Skill retry ${attempt} due to: ${error.message}`)
@@ -446,7 +444,7 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
         dryRun: false
       };
 
-      const pullResult = await pullHandler.executePull(pullOptions, '');
+      const pullResult = await pullHandler.executePull(pullOptions, '', testEnv.githubToken);
 
       expect(pullResult.content[0].text).toContain('✅');
       // Should have added/updated at least 2 elements
@@ -492,7 +490,7 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
       });
 
       await retryIfRetryable(
-        async () => await repoManager.saveElement(testPersona, true),
+        async () => await repoManager.saveElement(testPersona, true, testEnv.githubToken),
         { maxAttempts: 5 }
       );
 
@@ -520,7 +518,7 @@ describeOrSkip('Portfolio Roundtrip E2E Tests', () => {
         dryRun: true
       };
 
-      const dryRunResult = await pullHandler.executePull(pullOptions, '');
+      const dryRunResult = await pullHandler.executePull(pullOptions, '', testEnv.githubToken);
 
       expect(dryRunResult.content[0].text).toContain('Dry Run Results');
       expect(dryRunResult.content[0].text).toContain(testPersona.metadata.name);

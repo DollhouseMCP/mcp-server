@@ -10,8 +10,9 @@ import type { SkillManager } from '../../elements/skills/SkillManager.js';
 import type { AgentManager } from '../../elements/agents/AgentManager.js';
 import type { EnsembleManager } from '../../elements/ensembles/EnsembleManager.js';
 import type { Ensemble } from '../../elements/ensembles/Ensemble.js';
+import type { ActiveElement } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 import type { ActiveReferenceFreshness, BaseElementManager } from '../../elements/base/BaseElementManager.js';
-import { ElementType } from '../../portfolio/PortfolioManager.js';
+import { ElementType } from '../../portfolio/types.js';
 import { normalizeElementTypeLenient } from '../../utils/elementTypeNormalization.js';
 import { PolicyUnavailableError } from './PolicyUnavailableError.js';
 import { requireCompletePolicyReport, type PolicyReport, type PolicyReadFailure } from './PolicyReport.js';
@@ -33,7 +34,6 @@ export type PolicyMemberElement = {
 
 /** Index freshness for one policy read; an advisory read (the coalesced digest) may refresh more cheaply. */
 export type PolicyIndexOptions = { freshAfterInFlight?: boolean; freshness?: ActiveReferenceFreshness };
-export type IndexedPolicyManagers = Map<string, Promise<BaseElementManager<any>>>;
 type PolicyMemberCandidate = { type: string; name: string; key: string };
 
 const ACTIVE_POLICY_LOOKUP_CONCURRENCY = 8;
@@ -91,6 +91,24 @@ export function policyElementKey(type: string, name: string, storageIdentity?: s
     : `${normalizedType}:name:${normalizeLookupValue(name)}`;
 }
 
+/** Both activation and enforcement must include definition members, even if orchestration skipped them. */
+function ensemblePolicyCandidates(ensemble: Ensemble, seen: ReadonlySet<string>): PolicyMemberCandidate[] {
+  const candidates: PolicyMemberCandidate[] = [];
+  const queued = new Set([policyElementKey('ensemble', ensemble.metadata.name)]);
+  const members = ensemble.metadata.elements;
+  if (!Array.isArray(members)) return candidates;
+  for (const member of members) {
+    const type = normalizeElementTypeLenient(member.element_type);
+    const name = normalizeLookupValue(member.element_name);
+    if (!type || !name) continue;
+    const key = policyElementKey(type, name);
+    if (seen.has(key) || queued.has(key)) continue;
+    queued.add(key);
+    candidates.push({ type, name, key });
+  }
+  return candidates;
+}
+
 export interface ActivePolicyCollectorDeps {
   personaManager: Pick<PersonaManager, 'getActivePersonas' | 'resolveActivePersonas' | 'getActiveReferenceReport'>;
   skillManager: Pick<SkillManager, 'getActiveSkills' | 'getActiveReferenceReport'>;
@@ -118,12 +136,11 @@ export class ActivePolicyCollector {
     }
     const types = [ElementType.PERSONA, ElementType.SKILL, ElementType.AGENT, ElementType.ENSEMBLE];
     const seen = new Set<string>();
-    const indexedManagers: IndexedPolicyManagers = new Map();
     let complete = true;
     await visitSequentially(types.values(), async type => {
       try {
         if (type === ElementType.ENSEMBLE) {
-          const report = await this.collectEnsemblePolicies(indexOptions, indexedManagers, seen);
+          const report = await this.collectEnsemblePolicies(indexOptions, seen);
           this.appendResolvedPolicyMembers(report.items, items, seen);
           failures.push(...report.failures);
           complete &&= report.complete;
@@ -151,34 +168,13 @@ export class ActivePolicyCollector {
 
   private failureReason(cause: unknown): string { return clientReadFailureReason(cause); }
 
-  private async collectEnsemblePolicies(indexOptions: PolicyIndexOptions, indexedManagers: IndexedPolicyManagers,
-    seen: Set<string>): Promise<PolicyReport<PolicyElement>> {
+  private async collectEnsemblePolicies(indexOptions: PolicyIndexOptions, seen: Set<string>): Promise<PolicyReport<PolicyElement>> {
     const staged = new Map<Ensemble, PolicyReport<PolicyElement>>();
-    const memberLookups = new Map<string, Promise<PolicyMemberElement | undefined>>();
+    const reader = this.createDefinitionReader(indexOptions);
     const active = await this.deps.ensembleManager.getActiveReferenceReport({ scanOptions: indexOptions, freshness: indexOptions.freshness,
       afterLookup: async (ensemble, reference) => {
-        const items: PolicyElement[] = [];
-        const failures: PolicyReadFailure[] = [];
-        let complete = true;
-        const localSeen = new Set(seen);
         // Definition members are bounded to this visit; activation membership stays live across awaits.
-        const candidates = this.appendEnsemblesAndCollectMembers([ensemble], items, localSeen);
-        const members = await mapPolicyLookups(candidates, async candidate => {
-          try {
-            const member = await this.findPolicyMember(candidate, indexedManagers, memberLookups, indexOptions);
-            // A member the index certifies absent contributes no policy; that is not a failure.
-            if (!member) return undefined;
-            return member.metadata?.['gatekeeper']
-              ? { type: toPolicyElementType(candidate.type), name: candidate.name, metadata: member.metadata } : undefined;
-          } catch (cause) {
-            complete = false;
-            failures.push({ type: ElementType.ENSEMBLE, reference,
-              reason: `Member ${JSON.stringify(candidate.name)}: ${this.failureReason(cause)}` });
-            return undefined;
-          }
-        });
-        this.appendResolvedPolicyMembers(members, items, localSeen);
-        staged.set(ensemble, { items, failures, complete });
+        staged.set(ensemble, await reader.readEnsemble(ensemble, reference, seen));
       },
     });
     const items: PolicyElement[] = [];
@@ -213,40 +209,6 @@ export class ActivePolicyCollector {
     return requireCompletePolicyReport(await this.collectActiveElementsForReport(indexOptions));
   }
 
-  private appendEnsemblesAndCollectMembers(
-    ensembles: Awaited<ReturnType<EnsembleManager['getActiveEnsembles']>>,
-    result: PolicyElement[],
-    seen: Set<string>,
-  ): PolicyMemberCandidate[] {
-    const candidates: PolicyMemberCandidate[] = [];
-    const queuedMemberKeys = new Set<string>();
-
-    for (const ensemble of ensembles) {
-      seen.add(policyElementKey('ensemble', ensemble.metadata.name));
-      result.push({
-        type: 'ensemble',
-        name: ensemble.metadata.name,
-        metadata: ensemble.metadata as unknown as Record<string, unknown>,
-      });
-
-      const members = (ensemble.metadata as unknown as Record<string, unknown>)?.elements as
-        Array<{ element_name: string; element_type: string }> | undefined;
-      if (!Array.isArray(members)) continue;
-
-      for (const member of members) {
-        const normalizedType = normalizeElementTypeLenient(member.element_type);
-        const normalizedName = normalizeLookupValue(member.element_name);
-        if (normalizedType === '' || normalizedName === '') continue;
-
-        const key = policyElementKey(normalizedType, normalizedName);
-        if (seen.has(key) || queuedMemberKeys.has(key)) continue;
-        queuedMemberKeys.add(key);
-        candidates.push({ type: normalizedType, name: normalizedName, key });
-      }
-    }
-    return candidates;
-  }
-
   private appendResolvedPolicyMembers(
     resolvedMembers: Array<PolicyElement | undefined>,
     result: PolicyElement[],
@@ -261,38 +223,69 @@ export class ActivePolicyCollector {
     }
   }
 
-  private findPolicyMember(
-    candidate: PolicyMemberCandidate,
-    indexedManagers: IndexedPolicyManagers,
-    memberLookups: Map<string, Promise<PolicyMemberElement | undefined>>,
-    indexOptions: PolicyIndexOptions,
-  ): Promise<PolicyMemberElement | undefined> {
-    const existing = memberLookups.get(candidate.key);
+  createDefinitionReader(indexOptions: PolicyIndexOptions): PolicyDefinitionReader {
+    return new PolicyDefinitionReader(this.deps.getManagerForType, indexOptions);
+  }
+}
+
+/** Share index refreshes and definition lookups only within one policy snapshot. */
+export class PolicyDefinitionReader {
+  private readonly indexedManagers = new Map<string, Promise<BaseElementManager<any>>>();
+  private readonly memberLookups = new Map<string, Promise<ActiveElement | undefined>>();
+
+  constructor(
+    private readonly getManagerForType: ActivePolicyCollectorDeps['getManagerForType'],
+    private readonly indexOptions: PolicyIndexOptions,
+    private readonly preflight?: { refreshedEnsembles?: BaseElementManager<Ensemble> },
+  ) {}
+
+  async readEnsemble(ensemble: Ensemble, reference: string, seen: ReadonlySet<string> = new Set()): Promise<PolicyReport<ActiveElement>> {
+    const owner: ActiveElement = {
+      type: 'ensemble', name: ensemble.metadata.name, metadata: { ...ensemble.metadata },
+    };
+    const failures: PolicyReadFailure[] = [];
+    const members = await mapPolicyLookups(ensemblePolicyCandidates(ensemble, seen), async candidate => {
+      try {
+        return await this.findPolicyMember(candidate);
+      } catch (cause) {
+        failures.push({ type: ElementType.ENSEMBLE, reference,
+          reason: `Member ${JSON.stringify(candidate.name)}: ${clientReadFailureReason(cause)}` });
+        return undefined;
+      }
+    });
+    return { items: [owner, ...members.filter(member => member !== undefined)], failures, complete: failures.length === 0 };
+  }
+
+  private findPolicyMember(candidate: PolicyMemberCandidate): Promise<ActiveElement | undefined> {
+    const existing = this.memberLookups.get(candidate.key);
     if (existing) return existing;
 
-    const lookup = this.getIndexedPolicyManager(candidate.type, indexedManagers, indexOptions)
-      // The member's manager was refreshed for this report just before the lookup.
-      .then(manager => manager.findByName(candidate.name, { refreshed: true }) as Promise<PolicyMemberElement | undefined>);
-    memberLookups.set(candidate.key, lookup);
+    const lookup = this.indexedManager(candidate.type).then(async manager => {
+      const member = this.preflight
+        ? await manager.findPolicySnapshot(candidate.name)
+        : await manager.findByName(candidate.name, { refreshed: true });
+      // A certified absence contributes no policy. A failed lookup makes the snapshot incomplete.
+      if (!member?.metadata?.gatekeeper) return undefined;
+      return { type: toPolicyElementType(candidate.type), name: candidate.name, metadata: member.metadata };
+    });
+    this.memberLookups.set(candidate.key, lookup);
     return lookup;
   }
 
-  /** The handler's policy report merge also calls this index resolver directly. */
-  getIndexedPolicyManager(
-    type: string,
-    indexedManagers: IndexedPolicyManagers,
-    indexOptions: PolicyIndexOptions,
-  ): Promise<BaseElementManager<any>> {
+  indexedManager(type: string): Promise<BaseElementManager<any>> {
     const normalizedType = normalizeElementTypeLenient(type);
-    const existing = indexedManagers.get(normalizedType);
+    if (normalizedType === ElementType.ENSEMBLE && this.preflight?.refreshedEnsembles) {
+      return Promise.resolve(this.preflight.refreshedEnsembles);
+    }
+    const existing = this.indexedManagers.get(normalizedType);
     if (existing) return existing;
 
     const indexed = Promise.resolve().then(async () => {
       const manager = this.managerFor(normalizedType);
-      await manager.refreshForFreshness(indexOptions.freshness, indexOptions);
+      await manager.refreshForFreshness(this.indexOptions.freshness, this.indexOptions);
       return manager;
     });
-    indexedManagers.set(normalizedType, indexed);
+    this.indexedManagers.set(normalizedType, indexed);
     return indexed;
   }
 
@@ -301,7 +294,7 @@ export class ActivePolicyCollector {
    * typed failure that leaves the report incomplete, never an absent member.
    */
   private managerFor(type: string): BaseElementManager<any> {
-    const manager = this.deps.getManagerForType(type);
+    const manager = this.getManagerForType(type);
     if (!manager) throw new PolicyUnavailableError(`No element manager is registered for type ${JSON.stringify(type)}`);
     return manager;
   }

@@ -42,9 +42,7 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
 
   describe('GitHub API Response Handling', () => {
     it('should handle response with commit.html_url (standard case)', async () => {
-      // Mock the token
-      portfolioManager.setToken('ghp_test_token');
-      
+
       // Mock fetch for GitHub API
       const mockFetch = jest.fn<typeof fetch>();
       (global as any).fetch = mockFetch as any;
@@ -97,13 +95,12 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
       };
 
       // This should work and return the commit URL
-      const result = await portfolioManager.saveElement(testElement, true);
+      const result = await portfolioManager.saveElement(testElement, true, 'ghp_test_token');
       expect(result).toBe(`https://github.com/${expectedUser}/${expectedRepo}/commit/abc123`);
     });
 
     it('should handle response with null commit (the bug from QA report)', async () => {
-      portfolioManager.setToken('ghp_test_token');
-      
+
       const mockFetch = jest.fn<typeof fetch>();
       (global as any).fetch = mockFetch as any;
 
@@ -151,15 +148,14 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
       };
 
       // With our fix, this should NOT throw and should use fallback
-      const result = await portfolioManager.saveElement(testElement, true);
+      const result = await portfolioManager.saveElement(testElement, true, 'ghp_test_token');
       
       // Should return the content URL as fallback
       expect(result).toBe(`https://github.com/${expectedUser}/${expectedRepo}/blob/main/personas/test.md`);
     });
 
     it('should use fallback URL when no commit or content URLs available', async () => {
-      portfolioManager.setToken('ghp_test_token');
-      
+
       const mockFetch = jest.fn<typeof fetch>();
       (global as any).fetch = mockFetch as any;
 
@@ -205,15 +201,14 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
         getStatus: () => 'inactive' as any
       };
 
-      const result = await portfolioManager.saveElement(testElement, true);
+      const result = await portfolioManager.saveElement(testElement, true, 'ghp_test_token');
       
       // Should generate URL from path using the username from element
       expect(result).toBe(`https://github.com/${expectedUser}/${expectedRepo}/blob/main/personas/test.md`);
     });
 
     it('should use ultimate fallback when response has no useful data', async () => {
-      portfolioManager.setToken('ghp_test_token');
-      
+
       const mockFetch = jest.fn<typeof fetch>();
       (global as any).fetch = mockFetch as any;
 
@@ -256,7 +251,7 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
         getStatus: () => 'inactive' as any
       };
 
-      const result = await portfolioManager.saveElement(testElement, true);
+      const result = await portfolioManager.saveElement(testElement, true, 'ghp_test_token');
       
       // Should use ultimate fallback pointing to element type directory
       expect(result).toBe(`https://github.com/${expectedUser}/${expectedRepo}/tree/main/skills`);
@@ -265,8 +260,7 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
 
   describe('Single Element Upload Behavior', () => {
     it('should upload only one element, not trigger bulk sync', async () => {
-      portfolioManager.setToken('ghp_test_token');
-      
+
       const mockFetch = jest.fn<typeof fetch>();
       (global as any).fetch = mockFetch as any;
       
@@ -319,7 +313,7 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
       };
 
       // Upload single element
-      await portfolioManager.saveElement(ziggyElement, true);
+      await portfolioManager.saveElement(ziggyElement, true, 'ghp_test_token');
       
       // Verify only ONE PUT request (single upload)
       const putRequests = apiCalls.filter(call => call.startsWith('PUT'));
@@ -333,8 +327,7 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
     });
 
     it('simulates real user flow: upload Ziggy persona to personal GitHub portfolio', async () => {
-      portfolioManager.setToken('ghp_test_token');
-      
+
       const mockFetch = jest.fn<typeof fetch>();
       (global as any).fetch = mockFetch as any;
 
@@ -391,7 +384,7 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
         getStatus: () => 'inactive' as any
       };
 
-      const result = await portfolioManager.saveElement(ziggyElement, true);
+      const result = await portfolioManager.saveElement(ziggyElement, true, 'ghp_test_token');
       
       // Verify success
       expect(result).toContain(`github.com/${expectedUser}/${expectedRepo}`);
@@ -409,8 +402,7 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
 
   describe('Error Code Reporting', () => {
     it('should return PORTFOLIO_SYNC_001 for authentication errors', async () => {
-      portfolioManager.setToken('bad_token');
-      
+
       const mockFetch = jest.fn<typeof fetch>();
       (global as any).fetch = mockFetch as any;
 
@@ -439,14 +431,13 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
         getStatus: () => 'inactive' as any
       };
 
-      await expect(portfolioManager.saveElement(testElement, true))
+      await expect(portfolioManager.saveElement(testElement, true, 'bad_token'))
         .rejects
         .toThrow('GitHub authentication failed');
     });
 
     it('should return PORTFOLIO_SYNC_006 for rate limit errors', async () => {
-      portfolioManager.setToken('ghp_test_token');
-      
+
       const mockFetch = jest.fn<typeof fetch>();
       (global as any).fetch = mockFetch as any;
 
@@ -489,7 +480,7 @@ describe('Portfolio Single Element Upload - GitHub API Response Fix', () => {
         getStatus: () => 'inactive' as any
       };
 
-      await expect(portfolioManager.saveElement(testElement, true))
+      await expect(portfolioManager.saveElement(testElement, true, 'ghp_test_token'))
         .rejects
         .toThrow('[PORTFOLIO_SYNC_006]');
     });

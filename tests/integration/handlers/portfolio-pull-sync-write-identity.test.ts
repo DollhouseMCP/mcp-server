@@ -32,8 +32,8 @@ describe('Portfolio download storage identity', () => {
     const indexer = { getIndex: jest.fn(async () => ({ totalElements: 1, elements: new Map([[type, [entry]]]) })) };
     const shared = {
       portfolioManager: env.portfolioManager,
-      portfolioRepoManager: { setToken: jest.fn() },
-      tokenManager: { getGitHubTokenAsync: jest.fn(async () => 'test-token') },
+      portfolioRepoManager: {},
+      tokenManager: { getUserGitHubToken: jest.fn(async () => 'test-token') },
       fileOperations: env.container.resolve('FileOperationsService'),
       managerLookup: env.container.resolve('ElementManagerLookup'),
     };
@@ -85,7 +85,7 @@ describe('Portfolio download storage identity', () => {
     const repo = new PortfolioRepoManager({} as any);
     let stored = remote;
     const puts: string[] = [];
-    jest.spyOn(repo as any, 'githubRequest').mockImplementation(async (url: unknown, method: unknown, body: any) => {
+    jest.spyOn(repo as any, 'requestWithToken').mockImplementation(async (url: unknown, method: unknown, body: any) => {
       if (url === '/user') return { login: 'owner' };
       if (method === 'PUT') {
         stored = Buffer.from(body.content, 'base64').toString('utf8');
@@ -108,8 +108,8 @@ describe('Portfolio download storage identity', () => {
 
   function pullDownload(action: 'add' | 'update') {
     const operation: SyncAction = { type, name: 'Foo', path: path.join(type, 'foo.md'), action };
-    return (pull as unknown as { downloadAndSaveElement(a: SyncAction, user: string, repo: string): Promise<void> })
-      .downloadAndSaveElement(operation, 'test-user', 'test-portfolio');
+    return (pull as unknown as { downloadAndSaveElement(a: SyncAction, user: string, repo: string, token: string): Promise<void> })
+      .downloadAndSaveElement(operation, 'test-user', 'test-portfolio', 'test-token');
   }
 
   it('refuses an add whose remote filename holds Bar, naming the occupant', async () => {
@@ -241,14 +241,14 @@ describe('Portfolio download storage identity', () => {
     await writeFile(file, raw('local instructions'));
     download.mockResolvedValueOnce({ content: raw('remote instructions') });
     const operation: SyncAction = { type: memoryType, name: 'test-memory', path: path.join(memoryType, 'test-memory.yaml'), action: 'update' };
-    await pull['downloadAndSaveElement'](operation, 'test-user', 'test-portfolio');
+    await pull['downloadAndSaveElement'](operation, 'test-user', 'test-portfolio', 'test-token');
     expect(await readFile(file, 'utf8')).toContain('remote instructions');
     await expect(readFile(path.join(memoryDirectory, 'test-memory.yaml'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     download.mockImplementationOnce(async () => {
       await writeFile(file, raw('concurrent instructions'));
       return { content: raw('remote instructions') };
     });
-    await expect(pull['downloadAndSaveElement'](operation, 'test-user', 'test-portfolio')).rejects.toMatchObject({ code: 'ECONTENTCONFLICT' });
+    await expect(pull['downloadAndSaveElement'](operation, 'test-user', 'test-portfolio', 'test-token')).rejects.toMatchObject({ code: 'ECONTENTCONFLICT' });
     expect(await readFile(file, 'utf8')).toContain('concurrent instructions');
   });
   it.each([['pull', 'Bar'], ['sync', 'Bar'], ['github', 'Bar'], ['pull', 'foo']])('%s refuses a replacement authored as %s', async (caller, incoming) => {

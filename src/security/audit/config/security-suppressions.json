@@ -487,6 +487,16 @@
     },
     {
       "rule": "DMCP-SEC-004",
+      "file": "src/auth/embedded-as/methods/oidcFormPost.ts",
+      "reason": "Apple form_post validates bounded, opaque codes and base64url state/tickets and compares Origin and issuer exactly. Normalization could alter the code sent to the token endpoint. Only the parsed name is display text; appleDisplayName already normalizes it to NFC, strips controls and bounds its length."
+    },
+    {
+      "rule": "DMCP-SEC-006",
+      "file": "src/web-console/stores/PostgresAccountLinkStore.ts",
+      "reason": "authorize refusals and link/unlink outcomes are written to authIdentityEvents inside the transaction. AccountLinkService reports the result to SecurityMonitor after commit. Logging from inside the transaction could report a change that rolls back."
+    },
+    {
+      "rule": "DMCP-SEC-004",
       "file": "src/auth/embedded-as/methods/GithubSocialMethod.ts",
       "reason": "EXACT GITHUB OAUTH BOUNDARY: Authorization code and state are opaque OAuth values bound to the interaction cookie and verified by exact comparison before exchange."
     },

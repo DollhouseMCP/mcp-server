@@ -18,7 +18,6 @@ import { PortfolioDownloader } from '../../../src/sync/PortfolioDownloader.js';
 import { createPortfolioTestEnvironment, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 import { FileOperationsService } from '../../../src/services/FileOperationsService.js';
 import { FileLockManager } from '../../../src/security/fileLockManager.js';
-import { TokenManager } from '../../../src/security/tokenManager.js';
 
 describe('PortfolioPullHandler Integration', () => {
   let env: PortfolioTestEnvironment;
@@ -29,7 +28,6 @@ describe('PortfolioPullHandler Integration', () => {
   let mockGithubIndexer: jest.Mocked<GitHubPortfolioIndexer>;
   let mockRepoManager: jest.Mocked<PortfolioRepoManager>;
   let mockDownloader: jest.Mocked<PortfolioDownloader>;
-  let mockTokenManager: any;
 
   beforeEach(async () => {
     env = await createPortfolioTestEnvironment('portfolio-pull-test');
@@ -53,7 +51,6 @@ describe('PortfolioPullHandler Integration', () => {
 
     // Create mock repo manager
     mockRepoManager = {
-      setToken: jest.fn(),
       githubRequest: jest.fn(),
     } as any;
 
@@ -71,11 +68,6 @@ describe('PortfolioPullHandler Integration', () => {
       }),
     } as any;
 
-    // Mock TokenManager for GitHub authentication
-    mockTokenManager = {
-      getGitHubTokenAsync: jest.fn().mockResolvedValue('mock-github-token'),
-    };
-
     // Create pull handler with dependencies
     pullHandler = new PortfolioPullHandler({
       managerLookup: owners.lookup,
@@ -86,7 +78,6 @@ describe('PortfolioPullHandler Integration', () => {
       syncComparer: new PortfolioSyncComparer(),
       downloader: mockDownloader,
       fileOperations: fileOperations,
-      tokenManager: mockTokenManager as unknown as TokenManager,
     });
   });
 
@@ -139,7 +130,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Result indicates success
       expect(result.content[0].text).toContain('✅');
@@ -187,7 +178,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: All 7 skills were added
       expect(result.content[0].text).toContain('Added: 7');
@@ -245,7 +236,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: File was updated (backup mode always updates from GitHub)
       expect(result.content[0].text).toContain('Updated: 1');
@@ -309,7 +300,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: One file was deleted
       expect(result.content[0].text).toContain('Deleted: 1');
@@ -376,7 +367,7 @@ This is test skill content.`;
       };
 
       // Should not throw error even though "missing" file doesn't exist
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Operation completed successfully (ENOENT was handled gracefully, no crash)
       expect(result.content[0].text).toContain('✅');
@@ -428,7 +419,7 @@ This is test skill content.`;
         confirmDeletions: true,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Request confirmation
       expect(result.content[0].text).toContain('⚠️');
@@ -469,7 +460,7 @@ This is test skill content.`;
         dryRun: true,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Shows planned actions
       expect(result.content[0].text).toContain('🔍 **Dry Run Results**');
@@ -534,7 +525,7 @@ This is test skill content.`;
         dryRun: true,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Shows all planned actions
       expect(result.content[0].text).toContain('🔍 **Dry Run Results**');
@@ -592,7 +583,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      await pullHandler.executePull(options, '');
+      await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Index was rebuilt and contains the new skill
       indexElements = await indexManager.getElementsByType(ElementType.SKILL);
@@ -659,7 +650,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      await pullHandler.executePull(options, '');
+      await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Index was rebuilt and no longer contains the deleted skill
       indexElements = await indexManager.getElementsByType(ElementType.SKILL);
@@ -713,7 +704,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      await pullHandler.executePull(options, '');
+      await pullHandler.executePull(options, '', 'test-token');
 
       // Planning uses manager summaries and no writes occurred, so no index rebuild is needed.
       expect(rebuildSpy).not.toHaveBeenCalled();
@@ -763,7 +754,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Only added, no deletions
       expect(result.content[0].text).toContain('Added: 1');
@@ -822,7 +813,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Added and deleted
       expect(result.content[0].text).toContain('Added: 1');
@@ -857,7 +848,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Warning message
       expect(result.content[0].text).toContain('⚠️');
@@ -894,7 +885,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // A refused download finishes as an incomplete pull, never a success header.
       expect(result.content[0].text).toContain('⚠️ **Portfolio Pull Incomplete**');
@@ -920,7 +911,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Error message
       expect(result.content[0].text).toContain('❌');
@@ -946,7 +937,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      const result = await pullHandler.executePull(options, '');
+      const result = await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: Should reject invalid mode
       expect(result.content[0].text).toContain('❌');
@@ -990,7 +981,7 @@ This is test skill content.`;
       };
 
       // Should complete without allowing path traversal
-      await pullHandler.executePull(options, '');
+      await pullHandler.executePull(options, '', 'test-token');
 
       // Verify: File was not created outside skills directory
       // We can't verify /etc/passwd wasn't modified (we're not root), but we can verify
@@ -1044,7 +1035,7 @@ This is test skill content.`;
         dryRun: false,
       };
 
-      await pullHandler.executePull(options, '');
+      await pullHandler.executePull(options, '', 'test-token');
 
       // Rebuild once after writes; planning reads manager summaries.
       // NOT once per element (which would be 3 additional calls)

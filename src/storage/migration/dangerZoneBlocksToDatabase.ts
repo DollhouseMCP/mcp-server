@@ -23,7 +23,7 @@ export interface DangerZoneBlockMigrationOptions {
   database: DatabaseInstance;
   systemDatabase: DatabaseInstance;
   userId: string;
-  pathResolver: Pick<LegacyDetectingPathResolver, 'getLayout' | 'getAnchorRoot' | 'getUserSecurityDir'>;
+  pathResolver: Pick<LegacyDetectingPathResolver, 'getLayout' | 'getAnchorRoot' | 'getUserSecurityDir' | 'getDecisionReason'>;
   /** Historical beta root; override only for isolated migration tests. */
   legacyRoot?: string;
 }
@@ -37,6 +37,27 @@ function sharedFileOwner(userIds: readonly string[], bootstrapUser: string): str
   return writers.length === 1 && writers[0] === bootstrapUser ? bootstrapUser : undefined;
 }
 
+/** Only directories beneath the configured anchor are inspected; the anchor may be an alias. */
+async function isSourceDirectory(directory: string, failure: BlockImportFailureContext): Promise<boolean> {
+  failure.stage = 'directory-inspect';
+  failure.sourcePath = directory;
+  let stat: Stats;
+  try { stat = await fs.lstat(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    failure.stage = 'directory-link';
+    throw new BlockImportValidationError('directory is a link');
+  }
+  if (!stat.isDirectory()) {
+    logger.warn('Legacy block path is not a directory', { directory });
+    return false;
+  }
+  return true;
+}
+
 async function discoverBlockSources(options: DangerZoneBlockMigrationOptions, userIds: string[], failure: BlockImportFailureContext): Promise<Source[]> {
   const root = path.join(options.legacyRoot ?? path.join(os.homedir(), '.dollhouse'), 'security', 'blocked-agents.json');
   const owner = sharedFileOwner(userIds, options.userId);
@@ -47,20 +68,38 @@ async function discoverBlockSources(options: DangerZoneBlockMigrationOptions, us
     if (path.resolve(flat) !== path.resolve(root)) sources.push({ filename: flat, userId: owner });
     return sources;
   }
+  if (resolver.getDecisionReason() === 'database') {
+    const flat = path.join(resolver.getAnchorRoot(), 'security', 'blocked-agents.json');
+    const entryIdentity = async (filename: string) => {
+      failure.stage = 'inspect';
+      failure.sourcePath = filename;
+      const parent = await fs.realpath(path.dirname(filename)).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return path.resolve(path.dirname(filename));
+        throw error;
+      });
+      return path.join(parent, path.basename(filename));
+    };
+    if (await entryIdentity(flat) !== await entryIdentity(root)) sources.push({ filename: flat, userId: owner });
+  }
   const directory = path.join(resolver.getAnchorRoot(), 'users');
+  if (!await isSourceDirectory(directory, failure)) return sources;
   failure.stage = 'directory';
-  failure.sourcePath = directory;
   const entries = await fs.readdir(directory).catch(error => {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   });
-  for (const name of entries) {
+  await entries.reduce(async (previous, name) => {
+    await previous;
     if (!UUID.test(name) || !userIds.includes(name)) {
       logger.warn('Legacy block directory has no known user', { directory: path.join(directory, name) });
-      continue;
+      return;
     }
-    sources.push({ filename: path.join(directory, name, 'security', 'blocked-agents.json'), userId: name });
-  }
+    const userDirectory = path.join(directory, name);
+    if (!await isSourceDirectory(userDirectory, failure)) return;
+    const securityDirectory = path.join(userDirectory, 'security');
+    if (!await isSourceDirectory(securityDirectory, failure)) return;
+    sources.push({ filename: path.join(securityDirectory, 'blocked-agents.json'), userId: name });
+  }, Promise.resolve());
   return sources;
 }
 
