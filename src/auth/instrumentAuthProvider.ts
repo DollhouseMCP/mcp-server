@@ -1,7 +1,7 @@
 /**
  * IAuthProvider instrumentation decorator.
  *
- * Wraps `validate(token)` with PerformanceMonitor timing so operators
+ * Wraps `validate(token, requiredScope)` with PerformanceMonitor timing so operators
  * can see token-validation latency in `/healthz`. For OIDC bridge mode
  * this includes the JWKS fetch + JWT signature verify; for the local-dev
  * provider it's just the local signing-key check. Separate from
@@ -19,7 +19,7 @@
  * @module auth/instrumentAuthProvider
  */
 
-import type { IAuthProvider, AuthResult } from './IAuthProvider.js';
+import type { AccessTokenScope, IAuthProvider, AuthResult } from './IAuthProvider.js';
 import type { PerformanceMonitor } from '../utils/PerformanceMonitor.js';
 
 const OP_VALIDATE = 'auth.validateToken';
@@ -37,8 +37,8 @@ export function instrumentAuthProvider(
   return new Proxy(provider, {
     get(target, prop, receiver) {
       if (prop === 'validate') {
-        return (token: string): Promise<AuthResult> =>
-          monitor.timeAuthOp(OP_VALIDATE, () => target.validate(token), target.name);
+        return (token: string, requiredScope?: AccessTokenScope): Promise<AuthResult> =>
+          monitor.timeAuthOp(OP_VALIDATE, () => target.validate(token, requiredScope), target.name);
       }
       const value = Reflect.get(target, prop, receiver);
       return typeof value === 'function' ? value.bind(target) : value;

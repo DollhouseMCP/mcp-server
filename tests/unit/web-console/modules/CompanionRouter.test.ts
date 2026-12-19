@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { env, envSchema } from '../../../../src/config/env.js';
 import type { AuthClaims, IAuthProvider } from '../../../../src/auth/IAuthProvider.js';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { createStreamableHttpApp } from '../../../../src/server/createStreamableHttpApp.js';
 import { createCompanionRouter } from '../../../../src/web-console/modules/companion/CompanionRouter.js';
 
@@ -33,23 +34,29 @@ function fixture() {
 
 describe('Native Companion API', () => {
   beforeEach(() => { env.DOLLHOUSE_COMPANION_API_ENABLED = true; });
-  afterEach(() => { env.DOLLHOUSE_COMPANION_API_ENABLED = originalFlag; });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    env.DOLLHOUSE_COMPANION_API_ENABLED = originalFlag;
+  });
 
   it.each([undefined, 'false', '1', 'TRUE'])('leaves the route unmounted for %s', async value => {
     env.DOLLHOUSE_COMPANION_API_ENABLED = envSchema.parse({ DOLLHOUSE_COMPANION_API_ENABLED: value }).DOLLHOUSE_COMPANION_API_ENABLED;
-    await fixture().call().expect(404);
+    const res = await fixture().call();
+    expect(res.status).toBe(404);
   });
 
   it('returns only the canonical user and native grant metadata on loopback', async () => {
     const f = fixture();
-    await f.call().query({ user_id: 'ignored' }).expect('Cache-Control', 'no-store').expect(200, {
+    const res = await f.call().query({ user_id: 'ignored' }).expect('Cache-Control', 'no-store').expect(200);
+    expect(res.body).toEqual({
       user_id: f.userId, client_id: 'dollhouse-companion', scope: 'companion:mobile', companion_api_version: 'v1',
     });
   });
 
   it('requires HTTPS outside loopback and respects the configured proxy boundary', async () => {
     const f = fixture();
-    await f.call().set('Host', 'example.test').set('X-Forwarded-Proto', 'https').expect(400, { code: 'https_required' });
+    const res = await f.call().set('Host', 'example.test').set('X-Forwarded-Proto', 'https').expect(400);
+    expect(res.body).toEqual({ code: 'https_required' });
     f.app.set('trust proxy', 'loopback');
     await f.call().set('X-Forwarded-For', '192.0.2.1').expect(400);
     await f.call().set('Host', 'example.test').set('X-Forwarded-Proto', 'https').expect(200);
@@ -57,10 +64,15 @@ describe('Native Companion API', () => {
 
   it('refuses cookie-only, malformed and invalid credentials', async () => {
     const { app } = fixture();
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent').mockImplementation(() => {});
     await request(app).get(path).set('Cookie', 'dh_session=fixture').expect(401);
     for (const header of ['Basic fixture', 'Bearer invalid', 'Bearer fixture extra']) {
       await request(app).get(path).set('Authorization', header).expect('Cache-Control', 'no-store').expect(401);
     }
+    expect(audit).toHaveBeenCalledTimes(4);
+    expect(audit).toHaveBeenCalledWith({
+      type: 'OPERATION_FAILED', severity: 'LOW', source: 'CompanionAuthMiddleware', details: 'authentication_required',
+    });
   });
 
   it.each([
@@ -90,9 +102,14 @@ describe('Native Companion API', () => {
   it('shares a rolling window per canonical user and frees capacity after a minute', async () => {
     const f = fixture();
     const now = jest.spyOn(Date, 'now').mockReturnValue(Date.now());
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent').mockImplementation(() => {});
     try {
       for (let i = 0; i < 60; i++) await f.call().expect(200);
-      await f.call().expect(429);
+      const res = await f.call().expect(429);
+      expect(res.body).toEqual({ code: 'companion_rate_limited' });
+      expect(audit).toHaveBeenCalledWith({
+        type: 'RATE_LIMIT_EXCEEDED', severity: 'LOW', source: 'CompanionAuthMiddleware', details: 'companion_rate_limited',
+      });
       f.switchUser(randomUUID());
       await f.call().expect(200);
       f.switchUser(f.userId);
@@ -107,6 +124,7 @@ describe('Native Companion API', () => {
   it('fails closed on store errors without reflecting details', async () => {
     const f = fixture();
     jest.spyOn(f.windows, 'update').mockRejectedValue(new Error('internal detail'));
-    await f.call().expect(503, { code: 'companion_unavailable' });
+    const res = await f.call().expect(503);
+    expect(res.body).toEqual({ code: 'companion_unavailable' });
   });
 });

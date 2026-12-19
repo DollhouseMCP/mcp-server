@@ -15,6 +15,7 @@ export function companionClients(): ClientMetadata[] {
     client_id: COMPANION_OAUTH_CLIENT_ID,
     client_name: 'Dollhouse Companion',
     application_type: 'native',
+    scope: `openid offline_access ${COMPANION_MOBILE_SCOPE}`,
     token_endpoint_auth_method: 'none',
     grant_types: ['authorization_code', 'refresh_token'],
     response_types: ['code'],
