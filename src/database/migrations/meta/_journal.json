@@ -519,6 +519,13 @@
       "when": 1797202800000,
       "tag": "0073_database_secret_formats",
       "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1797724800000,
+      "tag": "0074_companion_push_devices",
+      "breakpoints": true
     }
   ]
 }

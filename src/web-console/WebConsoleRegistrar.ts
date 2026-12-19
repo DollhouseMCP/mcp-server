@@ -1,5 +1,7 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { connectedSessionHistory } from './modules/runtime-sessions/ConnectedSessionHistory.js';
+import type { IAuthProvider } from '../auth/IAuthProvider.js';
+import { createCompanionRouter } from './modules/companion/CompanionRouter.js';
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
 import { createBillingConsoleModule } from './modules/billing/BillingConsoleModule.js';
 import {
@@ -387,6 +389,7 @@ export interface WebConsoleApiV1Mount {
 }
 
 export interface WebConsoleComposition {
+  readonly companionRouter?: Router;
   readonly hostedHookRouter?: import('express').Router;
   readonly billingWebhookRouter?: import('express').Router;
   readonly cancelActiveSubscriptionsForUser?: (
@@ -516,6 +519,15 @@ export class WebConsoleRegistrar {
       routeDependency('hooks', 'sessionActivationStateAdapter', sessionActivationStateAdapter, 'Hosted hooks require canonical Console activations.'),
       routeDependency('hooks', 'sessionExecutionReader', sessionExecutionReader, 'Hosted hooks require executing-agent policy references.'),
     ] : [];
+  }
+
+  private companionMount(container: DiContainerFacade, identity: IConsoleIdentityResolver, windows: IRateLimitStore | null) {
+    if (!env.DOLLHOUSE_COMPANION_API_ENABLED || !this.options.enableApiV1Mount) return {};
+    if (!windows || !container.hasRegistration('AuthProvider')) {
+      throw new Error('Companion API requires AuthProvider and RateLimitStore');
+    }
+    const auth = container.resolve<IAuthProvider>('AuthProvider');
+    return { companionRouter: createCompanionRouter({ auth, identity, windows }) };
   }
 
   private hostedHookMount(hostedHooks: ReturnType<typeof bootstrapHostedHooks> | undefined) {
@@ -1207,6 +1219,7 @@ export class WebConsoleRegistrar {
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
     const billingCleanupScheduler = billing?.cleanupScheduler ?? null;
     const composition: WebConsoleComposition = {
+      ...this.companionMount(container, stores.identityResolver, protectedCorrelationRateLimitStore),
       ...this.optionalCompositionMounts(hostedHooks, billing, onboarding, selfSignup),
       activationProfile,
       registry,
