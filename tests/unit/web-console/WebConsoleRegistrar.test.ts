@@ -926,11 +926,13 @@ describe('WebConsoleRegistrar', () => {
         .mockResolvedValueOnce(productionRequiredTableRows(WEB_CONSOLE_PRODUCTION_REQUIRED_TABLES)),
     };
     container.seed('SystemDatabaseInstance', database);
+    container.seed('DatabaseInstance', database);
     container.seed('AuditHmacResolver', { resolve: jest.fn() });
     container.seed('UserConfigStore', productionAdapter());
     container.seed('SigningKeyStore', productionAdapter());
     container.seed('RateLimitStore', productionAdapter());
-    container.seed('LifecycleService', { registerPeriodicTask: jest.fn() });
+    const registerCleanup = jest.fn<(cleanup: () => void) => void>();
+    container.seed('LifecycleService', { registerPeriodicTask: jest.fn(), registerCleanup });
     container.seed('WebConsoleAccountAllowlistAuthorityCutoverComplete', true);
     seedCanonicalPortfolioManagers(container);
 
@@ -962,6 +964,12 @@ describe('WebConsoleRegistrar', () => {
     expect(composition.routesMounted).toBe(false);
     expect(composition.apiV1Mount).not.toBeNull();
     expect(Boolean(composition.companionRouter)).toBe(companionEnabled);
+    expect(Boolean(composition.companionPush)).toBe(companionEnabled);
+    if (composition.companionPush) {
+      const close = jest.spyOn(composition.companionPush, 'close');
+      for (const [cleanup] of registerCleanup.mock.calls) cleanup();
+      expect(close).toHaveBeenCalledTimes(1);
+    }
     expect(composition.consoleOAuthClient?.constructor.name).toBe('EmbeddedAsConsoleOAuthClient');
     expect(composition.githubIntegrationProvider?.constructor.name).toBe('GitHubAppIntegrationProvider');
     expect(composition.accountInviteIssuer?.constructor.name).toBe('PostgresConsoleAccountInviteIssuer');

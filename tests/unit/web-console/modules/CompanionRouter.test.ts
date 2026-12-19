@@ -1,18 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import request from 'supertest';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { instrumentAuthProvider } from '../../../../src/auth/instrumentAuthProvider.js';
+import { PerformanceMonitor } from '../../../../src/utils/PerformanceMonitor.js';
 import { env, envSchema } from '../../../../src/config/env.js';
 import type { AuthClaims, IAuthProvider } from '../../../../src/auth/IAuthProvider.js';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { createStreamableHttpApp } from '../../../../src/server/createStreamableHttpApp.js';
 import { createCompanionRouter } from '../../../../src/web-console/modules/companion/CompanionRouter.js';
+import type { CompanionDeviceStore } from '../../../../src/web-console/modules/companion/CompanionDeviceStore.js';
 
 const path = '/api/v1/companion/me';
+const devicesPath = '/api/v1/companion/devices';
+const registration = {
+  apns_token: randomBytes(32).toString('hex').toUpperCase(),
+  bundle_id: 'org.example.app', apns_environment: 'sandbox' as const,
+  device_label: 'Phone', app_version: '1.0',
+};
 const originalFlag = env.DOLLHOUSE_COMPANION_API_ENABLED;
 
 function fixture() {
-  let userId = randomUUID();
+  let userId: string = randomUUID();
   const claims: AuthClaims = {
     sub: 'mobile', scopes: ['companion:mobile'], credentialBinding: { clientId: 'dollhouse-companion' },
   };
@@ -26,10 +35,21 @@ function fixture() {
     resolveEnabledPrincipal: async (sub: string) => sub === 'mobile' ? { sub, userId, disabledAt: null, authzVersion: 1 } : null,
   };
   const windows = new InMemoryRateLimitStore();
-  const companionRouter = createCompanionRouter({ auth, identity, windows });
+  const row = {
+    device_id: randomUUID(), bundle_id: registration.bundle_id, apns_environment: registration.apns_environment,
+    device_label: registration.device_label, registered_at: new Date(),
+  };
+  const devices = {
+    register: jest.fn<CompanionDeviceStore['register']>(async () => row),
+    list: jest.fn<CompanionDeviceStore['list']>(async () => [
+      { ...row, app_version: registration.app_version, last_seen_at: new Date() },
+    ]),
+    revoke: jest.fn<CompanionDeviceStore['revoke']>(async () => true),
+  };
+  const companionRouter = createCompanionRouter({ auth: instrumentAuthProvider(auth, new PerformanceMonitor()), identity, windows, devices });
   const app = createStreamableHttpApp({ host: '127.0.0.1', allowedHosts: ['127.0.0.1', 'example.test'], companionRouter });
   const call = () => request(app).get(path).set('Authorization', 'Bearer fixture');
-  return { app, auth, claims, identity, windows, userId, call, switchUser: (id: string) => { userId = id; } };
+  return { app, auth, claims, identity, windows, userId, call, devices, row, switchUser: (id: string) => { userId = id; } };
 }
 
 describe('Native Companion API', () => {
@@ -37,6 +57,80 @@ describe('Native Companion API', () => {
   afterEach(() => {
     jest.restoreAllMocks();
     env.DOLLHOUSE_COMPANION_API_ENABLED = originalFlag;
+  });
+
+  it('requires instrumented mobile consent on all device routes before parsing or touching storage', async () => {
+    const { app, auth, claims, devices, row } = fixture();
+    const validate = jest.spyOn(auth, 'validate');
+    const client = request(app);
+    await client.get(devicesPath).expect(401);
+    Object.assign(claims, { scopes: ['mcp'] });
+    for (const req of [client.get(devicesPath), client.post(devicesPath), client.delete(devicesPath + '/' + row.device_id)]) {
+      await req.set('Authorization', 'Bearer fixture').expect(403);
+    }
+    expect(validate).toHaveBeenCalledWith('fixture', 'companion:mobile');
+    for (const operation of Object.values(devices)) expect(operation).not.toHaveBeenCalled();
+  });
+
+  it('normalizes hex, returns metadata and scopes every device operation to the principal', async () => {
+    const { app, devices, userId, row } = fixture();
+    const client = request(app);
+    const auth = { Authorization: 'Bearer fixture' };
+    const post = await client.post(devicesPath).set(auth).send(registration).expect(200);
+    expect(devices.register).toHaveBeenCalledWith(userId, { ...registration, apns_token: registration.apns_token.toLowerCase() });
+    expect(post.body).toEqual({ ...row, registered_at: row.registered_at.toISOString() });
+    const list = await client.get(devicesPath).set(auth).expect(200);
+    expect(devices.list).toHaveBeenCalledWith(userId);
+    expect(list.body.devices).toEqual([{ ...post.body, app_version: '1.0', last_seen_at: expect.any(String) }]);
+    const url = devicesPath + '/' + row.device_id;
+    const removed = await client.delete(url).set(auth).expect(200);
+    expect(removed.body).toEqual({ revoked: true, device_id: row.device_id });
+    expect(devices.revoke).toHaveBeenCalledWith(userId, row.device_id);
+    devices.revoke.mockResolvedValueOnce(false);
+    const missing = await client.delete(url).set(auth).expect(404);
+    expect(missing.body).toEqual({ code: 'device_not_found' });
+  });
+
+  it.each([
+    { apns_token: 'a'.repeat(63) }, { apns_token: 'f'.repeat(201) }, { apns_token: 'z'.repeat(64) },
+    { device_label: 'left\u202eright' }, { app_version: '1\u0000' },
+    { apns_environment: 'dev' }, { bundle_id: undefined }, { bundle_id: 'app' }, { bundle_id: 'org..app' },
+    { bundle_id: 'app.' + 'x'.repeat(252) }, { device_label: 'x'.repeat(129) }, { app_version: 'x'.repeat(65) },
+    { user_id: randomUUID() },
+  ])('rejects invalid registration case %#', async invalid => {
+    const { app, devices } = fixture();
+    const res = await request(app).post(devicesPath).set('Authorization', 'Bearer fixture')
+      .send({ ...registration, ...invalid }).expect(400);
+    expect(res.body).toEqual({ code: 'invalid_device' });
+    expect(devices.register).not.toHaveBeenCalled();
+  });
+
+  it('normalizes display metadata and accepts the upper token bound', async () => {
+    const { app, devices, userId } = fixture();
+    await request(app).post(devicesPath).set('Authorization', 'Bearer fixture')
+      .send({ ...registration, apns_token: 'A'.repeat(200), device_label: 'Cafe\u0301' }).expect(200);
+    expect(devices.register).toHaveBeenCalledWith(userId, {
+      ...registration, apns_token: 'a'.repeat(200), device_label: 'Café',
+    });
+  });
+
+  it('rejects malformed IDs, malformed JSON and oversized bodies without disclosing request data', async () => {
+    const { app, devices } = fixture();
+    const client = request(app);
+    const auth = { Authorization: 'Bearer fixture' };
+    await client.delete(devicesPath + '/invalid').set(auth).expect(400);
+    const bad = await client.post(devicesPath).set(auth).type('json').send('{' + registration.apns_token).expect(400);
+    expect(bad.body).toEqual({ code: 'invalid_request' });
+    await client.post(devicesPath).set(auth).send({ device_label: 'x'.repeat(5000) }).expect(413);
+    expect(devices.register).not.toHaveBeenCalled();
+    expect(devices.revoke).not.toHaveBeenCalled();
+  });
+
+  it('redacts storage failures', async () => {
+    const { app, devices } = fixture();
+    devices.register.mockRejectedValueOnce(new Error(registration.apns_token));
+    const res = await request(app).post(devicesPath).set('Authorization', 'Bearer fixture').send(registration).expect(503);
+    expect(res.body).toEqual({ code: 'companion_unavailable' });
   });
 
   it.each([undefined, 'false', '1', 'TRUE'])('leaves the route unmounted for %s', async value => {

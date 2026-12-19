@@ -103,6 +103,14 @@ describe('Embedded AS Companion client', () => {
     const userId = randomUUID();
     const companionRouter = createCompanionRouter({
       auth, windows: new InMemoryRateLimitStore(),
+      devices: {
+        register: async () => { throw new Error('Unexpected registration'); },
+        list: async principal => {
+          expect(principal).toBe(userId);
+          return [];
+        },
+        revoke: async () => false,
+      },
       identity: {
         linkAccount: async () => {},
         resolveEnabledPrincipal: async sub => sub === 'local_mobile' ? { sub, userId, disabledAt: null, authzVersion: 1 } : null,
@@ -113,6 +121,9 @@ describe('Embedded AS Companion client', () => {
     await request(app).get('/api/v1/companion/me').auth(tokens.access_token, { type: 'bearer' }).expect(200, {
       user_id: userId, scope: 'companion:mobile', client_id: clientId, companion_api_version: 'v1',
     });
+    const listed = await request(app).get('/api/v1/companion/devices').auth(tokens.access_token, { type: 'bearer' });
+    expect(listed.status).toBe(200);
+    expect(listed.body).toEqual({ devices: [] });
     const denied = await request(app).post('/mcp').auth(tokens.access_token, { type: 'bearer' }).expect(401);
     expect(denied.body.error).toContain('token missing mcp scope');
   });

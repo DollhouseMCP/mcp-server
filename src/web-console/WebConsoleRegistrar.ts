@@ -2,6 +2,9 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { connectedSessionHistory } from './modules/runtime-sessions/ConnectedSessionHistory.js';
 import type { IAuthProvider } from '../auth/IAuthProvider.js';
 import { createCompanionRouter } from './modules/companion/CompanionRouter.js';
+import { CompanionDeviceStore } from './modules/companion/CompanionDeviceStore.js';
+import { ApnsPushDispatcher } from './modules/companion/ApnsPushDispatcher.js';
+import type { LifecycleService } from '../lifecycle/LifecycleService.js';
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
 import { createBillingConsoleModule } from './modules/billing/BillingConsoleModule.js';
 import {
@@ -390,6 +393,7 @@ export interface WebConsoleApiV1Mount {
 
 export interface WebConsoleComposition {
   readonly companionRouter?: Router;
+  readonly companionPush?: ApnsPushDispatcher;
   readonly hostedHookRouter?: import('express').Router;
   readonly billingWebhookRouter?: import('express').Router;
   readonly cancelActiveSubscriptionsForUser?: (
@@ -527,7 +531,14 @@ export class WebConsoleRegistrar {
       throw new Error('Companion API requires AuthProvider and RateLimitStore');
     }
     const auth = container.resolve<IAuthProvider>('AuthProvider');
-    return { companionRouter: createCompanionRouter({ auth, identity, windows }) };
+    // The general console connection can bypass RLS. Only use the application role here.
+    const devices = container.hasRegistration('DatabaseInstance')
+      ? new CompanionDeviceStore(container.resolve<DatabaseInstance>('DatabaseInstance')) : undefined;
+    const companionPush = devices ? new ApnsPushDispatcher(devices) : undefined;
+    if (companionPush && container.hasRegistration('LifecycleService')) {
+      container.resolve<LifecycleService>('LifecycleService').registerCleanup(() => companionPush.close());
+    }
+    return { companionRouter: createCompanionRouter({ auth, identity, windows, devices }), companionPush };
   }
 
   private hostedHookMount(hostedHooks: ReturnType<typeof bootstrapHostedHooks> | undefined) {
