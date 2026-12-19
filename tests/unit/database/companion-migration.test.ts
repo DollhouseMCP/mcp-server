@@ -5,7 +5,7 @@ import { companionIngestTokens, companionPushDevices } from '../../../src/databa
 
 const folder = new URL('../../../src/database/migrations/', import.meta.url);
 const tag = '0074_companion_push_devices';
-const migration = readFileSync(new URL(tag + '.sql', folder), 'utf8');
+const migration = readFileSync(new URL(tag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
 
 describe('Companion migration and Drizzle schemas', () => {
   it('registers 0074 immediately after 0073', () => {
