@@ -151,6 +151,7 @@ describe('MagicLinkMethod — OAuth E2E', () => {
     const requestResp = await postRequestLinkForm(interactionUrl, jar, 'alice@example.com');
     // Method returns kind:'next-step' → router renders 200 with new CSRF.
     expect(requestResp.status).toBe(200);
+    expect(requestResp.headers.get('content-security-policy')).toContain("form-action 'self';");
     expect(emailSender.sent).toHaveLength(1);
 
     const magicUrl = emailSender.sent[0].url;
@@ -162,6 +163,7 @@ describe('MagicLinkMethod — OAuth E2E', () => {
       headers: { Cookie: jar.header() },
     });
     expect(verifyGet.status).toBe(200);
+    expect(verifyGet.headers.get('content-security-policy')).toContain("form-action 'self';");
     expect(await verifyGet.text()).toContain('Confirm sign-in');
 
     // POST consumes the token and renders hosted client consent.
@@ -175,6 +177,7 @@ describe('MagicLinkMethod — OAuth E2E', () => {
       body: new URLSearchParams({ token: tokenParam }),
     });
     expect(verifyPost.status).toBe(200);
+    expect(verifyPost.headers.get('content-security-policy')).toContain("form-action 'self' http://127.0.0.1;");
 
     const consentPost = await approveClientConsentPage({
       baseUrl: harness.baseUrl,

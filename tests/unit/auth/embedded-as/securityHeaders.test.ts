@@ -18,6 +18,7 @@ import express from 'express';
 import type { AddressInfo } from 'node:net';
 import {
   allowCspFormActionOrigin,
+  buildContentSecurityPolicy,
   securityHeaders,
 } from '../../../../src/auth/embedded-as/securityHeaders.js';
 
@@ -43,6 +44,11 @@ async function bootApp(): Promise<{ url: string; close: () => Promise<void> }> {
   app.get('/json', (_req, res) => res.json({ display_name: '<style>literal name</style>' }));
   app.get('/text', (_req, res) => res.type('text').send('<style>literal text</style>'));
   app.get('/implicit-html', (_req, res) => res.send('<style>body{color:red}</style>'));
+  app.get('/native-consent', (_req, res) => {
+    allowCspFormActionOrigin(res, 'com.dollhouse.companion:/oauth/callback');
+    allowCspFormActionOrigin(res, 'com.dollhouse.companion:/oauth/callback');
+    res.send('ok');
+  });
   app.get('/invalid-form-action', (_req, res) => {
     allowCspFormActionOrigin(res, 'javascript:alert(1)');
     res.type('html').send('<!doctype html><html><body>ok</body></html>');
@@ -58,6 +64,30 @@ async function bootApp(): Promise<{ url: string; close: () => Promise<void> }> {
     server.once('error', reject);
   });
 }
+
+describe('OAuth form-action sources', () => {
+  it.each([
+    ['com.dollhouse.companion:/oauth/callback', 'com.dollhouse.companion:'],
+    ['org.example.2-test:/cb?state=opaque', 'org.example.2-test:'],
+    [`com.${'a'.repeat(60)}:/cb`, `com.${'a'.repeat(60)}:`],
+    ['https://client.example/cb', 'https://client.example'],
+    ['http://127.0.0.1:3000/cb', 'http://127.0.0.1:3000'],
+  ])('includes only the normalized source for %s, once', (uri, source) => {
+    const policy = buildContentSecurityPolicy('nonce', [uri, source]);
+    expect(policy).toContain(`form-action 'self' ${source};`);
+  });
+
+  it.each([
+    'javascript:alert(1)', 'data:text/html,...', 'vbscript:msgbox(1)', 'blob:https://client.example/id',
+    'file:///etc/passwd', 'about:blank', 'mailto:user@example.org', 'http:', 'https:', 'myapp:/callback',
+    '.com.foo:/cb', 'com..foo:/cb', 'com.foo.:/cb', 'com.-foo:/cb', 'com.foo-:/cb', 'com.foo+bar:/cb',
+    'com.*:/cb', 'com.foo,bar:/cb', 'com.foo bar:/cb', 'com.fo\no:/cb', ' com.foo:/cb',
+    'Com.Foo:/cb', 'com.foo://host/cb', 'com.foo:opaque', 'com.foo:; script-src *',
+    "com.foo.bar; script-src 'unsafe-inline':/cb", `com.${'a'.repeat(61)}:/cb`,
+  ])('keeps the default policy for %s', uri => {
+    expect(buildContentSecurityPolicy('nonce', [uri])).toBe(buildContentSecurityPolicy('nonce'));
+  });
+});
 
 describe('securityHeaders middleware', () => {
   it('sets hardening headers on responses', async () => {
@@ -132,7 +162,19 @@ describe('securityHeaders middleware', () => {
     }
   });
 
-  it('ignores non-HTTP form-action origins', async () => {
+  it('limits a repeated native opt-in to the consent response', async () => {
+    const { url, close } = await bootApp();
+    try {
+      const consent = await fetch(`${url}/native-consent`);
+      expect(consent.headers.get('content-security-policy')).toContain("form-action 'self' com.dollhouse.companion:;");
+      const other = await fetch(`${url}/x`);
+      expect(other.headers.get('content-security-policy')).toContain("form-action 'self';");
+    } finally {
+      await close();
+    }
+  });
+
+  it('ignores unsafe form-action sources', async () => {
     const { url, close } = await bootApp();
     try {
       const resp = await fetch(`${url}/invalid-form-action`);

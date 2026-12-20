@@ -30,6 +30,7 @@ import type {
 import type { AuthMethodId } from '../../../../src/auth/embedded-as/AuthMethodFactory.js';
 import { securityHeaders } from '../../../../src/auth/embedded-as/securityHeaders.js';
 
+const NATIVE_REDIRECT_URI = 'com.dollhouse.companion:/oauth/callback';
 const TRIVIAL_CONSENT_ID = 'trivial-consent';
 const MAGIC_LINK_ID = 'magic-link';
 const MAGIC_LINK_DISPLAY = 'Email magic link';
@@ -71,6 +72,9 @@ interface FakeProviderOptions {
 }
 
 function fakeProvider(opts: FakeProviderOptions): OidcProviderForInteractions {
+  const native = opts.details.params.redirect_uri === NATIVE_REDIRECT_URI;
+  const redirectUris = [native ? NATIVE_REDIRECT_URI : 'https://client.example.com/oauth/callback'];
+  const applicationType = native ? 'native' : 'web';
   class Grant {
     accountId?: string;
     clientId?: string;
@@ -96,15 +100,15 @@ function fakeProvider(opts: FakeProviderOptions): OidcProviderForInteractions {
         return {
           clientId: 'c',
           clientName: 'Test Client',
-          redirectUris: ['https://client.example.com/oauth/callback'],
-          applicationType: 'web',
+          redirectUris,
+          applicationType,
           scope: 'openid mcp',
           metadata() {
             return {
               client_id: 'c',
               client_name: 'Test Client',
-              redirect_uris: ['https://client.example.com/oauth/callback'],
-              application_type: 'web',
+              redirect_uris: redirectUris,
+              application_type: applicationType,
               scope: 'openid mcp',
             };
           },
@@ -176,7 +180,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
   let storage: InMemoryAuthStorageLayer;
   const details: OidcInteractionDetails = {
     uid: 'i-test-uid',
-    params: { client_id: 'c', scope: 'openid' },
+    params: { client_id: 'c', scope: 'openid', redirect_uri: NATIVE_REDIRECT_URI },
     prompt: { name: 'login', details: {} },
   };
 
@@ -234,6 +238,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
       expect(res.status).toBe(200);
       const body = await res.text();
       expect(body).toContain('Choose how to sign in');
+      expect(res.headers.get('content-security-policy')).toContain("form-action 'self';");
       expect(body).toContain('GitHub');
       expect(body).toContain(MAGIC_LINK_DISPLAY);
       expect(body).toContain(`/interaction/${details.uid}?method=github`);
@@ -254,6 +259,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
       expect(res.status).toBe(200);
       const body = await res.text();
       expect(body).toContain('OK from magic-link');
+      expect(res.headers.get('content-security-policy')).toContain("form-action 'self';");
 
       // Choice persisted: a subsequent GET without ?method= dispatches
       // to magic-link instead of rendering the chooser.
@@ -301,13 +307,13 @@ describe('InteractionRouter — multi-method dispatch', () => {
     }
   });
 
-  it('authenticated method POST renders client consent before finishing interaction', async () => {
+  it('allows the native scheme only on client consent after authentication', async () => {
     const localDetails: OidcInteractionDetails = {
       uid: 'method-client-consent-uid',
       params: {
         client_id: 'c',
         scope: 'openid mcp',
-        redirect_uri: 'https://client.example.com/oauth/callback',
+        redirect_uri: NATIVE_REDIRECT_URI,
         resource: 'https://mcp.example.com/mcp',
       },
       prompt: { name: 'login', details: {} },
@@ -331,6 +337,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
     const h = await startHarness([method], storage, localDetails, undefined, provider);
     try {
       const getRes = await fetch(`${h.url}/interaction/${localDetails.uid}`);
+      expect(getRes.headers.get('content-security-policy')).toContain("form-action 'self';");
       const getBody = await getRes.text();
       const initialCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(getBody)?.[1];
       expect(initialCsrf).toBeTruthy();
@@ -342,7 +349,10 @@ describe('InteractionRouter — multi-method dispatch', () => {
       });
 
       expect(consent.status).toBe(200);
+      expect(consent.headers.get('content-security-policy')).toContain("form-action 'self' com.dollhouse.companion:;");
       const consentHtml = await consent.text();
+      expect(consentHtml).toContain('<dt>App scheme</dt>');
+      expect(consentHtml).toContain('<dd class="callback-domain">com.dollhouse.companion:</dd>');
       expect(consentHtml).toContain('Authorize Test Client');
       expect(consentHtml).toContain('Signed in with Trivial consent');
       expect(consentHtml).toContain('Alice Example');
@@ -362,6 +372,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
       });
 
       expect(approve.status).toBe(303);
+      expect(approve.headers.get('content-security-policy')).toContain("form-action 'self';");
       expect(interactionFinished).toHaveBeenCalledTimes(1);
       expect(interactionFinished.mock.calls[0][2]).toMatchObject({
         login: { accountId: 'local_alice' },
@@ -442,7 +453,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
     try {
       const consent = await fetch(`${baseUrl}/seed-consent`);
       expect(consent.status).toBe(200);
-      expect(consent.headers.get('content-security-policy')).toContain("form-action 'self' https://client.example.com");
+      expect(consent.headers.get('content-security-policy')).toContain("form-action 'self' https://client.example.com;");
       const html = await consent.text();
       expect(html).toContain('Authorize Test Client');
       expect(html).toContain('DollhouseMCP Authorization');
