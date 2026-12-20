@@ -5,10 +5,10 @@
  * AS should carry (must-fix #7 + Phase 7 follow-ups):
  *
  *   - `Content-Security-Policy`
- *     Blocks scripts and object/embed content, limits forms and static assets
- *     to this AS, and rejects all framing. Auth pages use inline CSS today, so
- *     the middleware injects a per-response nonce into `<style>` tags rather
- *     than allowing all inline styles.
+ *     Blocks scripts and object/embed content and rejects all framing. Only
+ *     hosted client consent adds its redirect target to form-action.
+ *     The middleware adds a per-response nonce to auth pages' inline
+ *     `<style>` tags.
  *
  *   - `X-Frame-Options: DENY`
  *     Prevents the consent page (and any future login forms) from being
@@ -64,8 +64,8 @@ export function buildContentSecurityPolicy(
   ].join('; ');
 }
 
-export function allowCspFormActionOrigin(res: Response, origin: string): void {
-  const normalized = normalizeHttpOrigin(origin);
+export function allowCspFormActionOrigin(res: Response, redirectUri: string): void {
+  const normalized = normalizeFormActionSource(redirectUri);
   if (!normalized) return;
 
   const locals = res.locals as SecurityHeaderLocals;
@@ -81,8 +81,8 @@ function createCspNonce(): string {
 function buildFormActionSources(extraFormActionOrigins: readonly string[]): string[] {
   const sources = ["'self'"];
   const seen = new Set(sources);
-  for (const origin of extraFormActionOrigins) {
-    const normalized = normalizeHttpOrigin(origin);
+  for (const source of extraFormActionOrigins) {
+    const normalized = normalizeFormActionSource(source);
     if (!normalized || seen.has(normalized)) continue;
     seen.add(normalized);
     sources.push(normalized);
@@ -90,16 +90,30 @@ function buildFormActionSources(extraFormActionOrigins: readonly string[]): stri
   return sources;
 }
 
-function normalizeHttpOrigin(origin: string): string | null {
+function normalizeFormActionSource(value: string): string | null {
   try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return null;
+    const parsed = new URL(value);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.origin;
     }
-    return parsed.origin;
+    return isNativeRedirect(value, parsed.protocol) ? parsed.protocol : null;
   } catch {
     return null;
   }
+}
+
+// RFC 8252 §7.1 uses a reverse domain name and a single slash. The CSP
+// builder also revalidates the bare scheme-source stored in res.locals.
+function isNativeRedirect(value: string, protocol: string): boolean {
+  const scheme = protocol.slice(0, -1);
+  if (scheme.length > 64 || !value.startsWith(protocol) || /[\s;,*]/u.test(value)) return false;
+  const suffix = value.slice(protocol.length);
+  if (suffix && (!suffix.startsWith('/') || suffix.startsWith('//'))) return false;
+
+  // URL parsing already requires an ASCII letter at the start of the scheme.
+  const labels = scheme.split('.');
+  return labels.length >= 2 && labels.every(label =>
+    /^[a-z0-9][a-z0-9-]*$/u.test(label) && !label.endsWith('-'));
 }
 
 function getExtraFormActionOrigins(res: Response): readonly string[] {
