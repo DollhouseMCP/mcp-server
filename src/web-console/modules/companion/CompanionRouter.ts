@@ -3,7 +3,8 @@ import { z } from 'zod';
 import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
 import type { PostgresCompanionApprovalStore } from '../approvals/PostgresCompanionApprovalStore.js';
 import { COMPANION_MOBILE_SCOPE, COMPANION_OAUTH_CLIENT_ID } from '../../../auth/embedded-as/CompanionOAuthConstants.js';
-import { createCompanionAuthMiddleware, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
+import { createCompanionAuthMiddleware, rejectRequest, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
+import { ingestHandlers, tokenRouter, type IngestOptions } from './CompanionIngestRouter.js';
 
 const deviceText = z.string().transform(value => value.normalize('NFC').trim())
   .pipe(z.string().min(1).regex(/^[^\p{Cc}\p{Cs}\p{Bidi_Control}]+$/u));
@@ -24,10 +25,10 @@ type DeviceStore = Pick<CompanionDeviceStore, 'register' | 'list' | 'revoke'>;
 
 // Body parser and database exceptions can contain request data. Never forward them.
 const companionError: ErrorRequestHandler = (error, _req, res, _next) => {
-  if (error?.type === 'entity.too.large') return res.status(413).json({ code: 'request_too_large' });
-  if (error?.status === 415) return res.status(415).json({ code: 'unsupported_encoding' });
-  if (error?.status === 400) return res.status(400).json({ code: 'invalid_request' });
-  return res.status(503).json({ code: 'companion_unavailable' });
+  if (error?.type === 'entity.too.large') return rejectRequest(res, 413, 'request_too_large');
+  if (error?.status === 415) return rejectRequest(res, 415, 'unsupported_encoding');
+  if (error?.status === 400) return rejectRequest(res, 400, 'invalid_request');
+  return rejectRequest(res, 503, 'companion_unavailable');
 };
 
 function deviceRouter(store: DeviceStore): Router {
@@ -94,9 +95,18 @@ function approvalRouter(store: ApprovalStore): Router {
   return router;
 }
 
-export function createCompanionRouter(options: CompanionAuthOptions & { devices?: DeviceStore; approvals?: ApprovalStore }): Router {
+export function createCompanionRouter(options: CompanionAuthOptions & {
+  devices?: DeviceStore; approvals?: ApprovalStore; ingest?: IngestOptions;
+}): Router {
   const router = Router();
+  const { ingest } = options;
+  if (ingest) router.post('/events/ingest', ...ingestHandlers(ingest, options.windows));
+  else router.post('/events/ingest', (_req, res) => rejectRequest(res, 503, 'companion_unavailable'));
   router.use(createCompanionAuthMiddleware(options));
+  if (ingest) {
+    router.use('/ingest-tokens', tokenRouter(ingest.tokens));
+    router.get('/alerts', (_req, res) => res.json({ alerts: ingest.alerts.list(res.locals.companionUserId) }));
+  } else router.use(['/ingest-tokens', '/alerts'], (_req, res) => rejectRequest(res, 503, 'companion_unavailable'));
   if (options.devices) router.use('/devices', deviceRouter(options.devices));
   else router.use('/devices', (_req, res) => res.status(503).json({ code: 'companion_unavailable' }));
   if (options.approvals) router.use(approvalRouter(options.approvals));

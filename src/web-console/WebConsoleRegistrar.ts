@@ -3,6 +3,8 @@ import { connectedSessionHistory } from './modules/runtime-sessions/ConnectedSes
 import type { IAuthProvider } from '../auth/IAuthProvider.js';
 import { createCompanionRouter } from './modules/companion/CompanionRouter.js';
 import { CompanionDeviceStore } from './modules/companion/CompanionDeviceStore.js';
+import { CompanionIngestTokenStore } from './modules/companion/CompanionIngestTokenStore.js';
+import { RecentAlerts } from './modules/companion/RecentAlerts.js';
 import { ApnsPushDispatcher } from './modules/companion/ApnsPushDispatcher.js';
 import { createApprovalNotifier } from './modules/companion/ApprovalNotifier.js';
 import { PostgresCompanionApprovalStore } from './modules/approvals/PostgresCompanionApprovalStore.js';
@@ -542,11 +544,18 @@ export class WebConsoleRegistrar {
       ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined;
     const approvals = appDb && system ? new PostgresCompanionApprovalStore(appDb, system, auditHmac) : undefined;
     const companionPush = devices ? new ApnsPushDispatcher(devices) : undefined;
+    const ingest = appDb && system && companionPush ? {
+      tokens: new CompanionIngestTokenStore(appDb, system), push: companionPush,
+      alerts: new RecentAlerts(env.DOLLHOUSE_COMPANION_ALERT_STORE_BODY),
+    } : undefined;
     if (companionPush) container.register('ApprovalNotifier', () => createApprovalNotifier(companionPush));
     if (companionPush && container.hasRegistration('LifecycleService')) {
-      container.resolve<LifecycleService>('LifecycleService').registerCleanup(() => companionPush.close());
+      container.resolve<LifecycleService>('LifecycleService').registerCleanup(() => {
+        ingest?.alerts.close();
+        companionPush.close();
+      });
     }
-    return { companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals }), companionPush };
+    return { companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals, ingest }), companionPush };
   }
 
   private hostedHookMount(hostedHooks: ReturnType<typeof bootstrapHostedHooks> | undefined) {

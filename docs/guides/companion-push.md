@@ -1,6 +1,10 @@
-# Companion push delivery
+# Companion v1 API and push delivery
 
-Enable the hosted Companion API with `DOLLHOUSE_COMPANION_API_ENABLED=true`. Device operations use the application PostgreSQL connection and migration 0074. Configure `DOLLHOUSE_DB_SECRET_KEK` and `DOLLHOUSE_DB_SECRET_KEK_ID` before registration. Registration fails closed if the server cannot encrypt device credentials. Keep the previous wrapping key in `DOLLHOUSE_DB_SECRET_KEKS_RETIRED` until affected devices have registered again.
+The mobile app registers devices, reviews Gatekeeper requests, manages integration credentials and reads recent alerts. A self-hosted producer needs only a scoped ingest credential and the event endpoint. The server sends notifications directly to Apple Push Notification service (APNs).
+
+## Server setup
+
+Enable the hosted Companion API with `DOLLHOUSE_COMPANION_API_ENABLED=true`. Device operations use the application PostgreSQL connection and migration 0074. Apply migrations through 0075 for approval decisions. Configure both application and system database roles for the hosted API. Configure `DOLLHOUSE_DB_SECRET_KEK` and `DOLLHOUSE_DB_SECRET_KEK_ID` before registration. Registration fails closed if the server cannot encrypt device credentials. Keep the previous wrapping key in `DOLLHOUSE_DB_SECRET_KEKS_RETIRED` until affected devices have registered again.
 
 ## Sending alerts
 
@@ -10,10 +14,105 @@ Provide exactly one signing key source. Use `DOLLHOUSE_APNS_PRIVATE_KEY_FILE` fo
 
 Server code can call `companionPush.dispatch(userId, alert)` on the web console composition. The result counts alerts accepted by APNs. Set `timeSensitive` for approval requests. Optional `expiration` uses Unix seconds and `collapseId` groups alerts.
 
+## Mobile authentication
+
+Use HTTPS. Plain HTTP is available for development only when both host and client are loopback. Use the native authorization code flow with PKCE, client ID `dollhouse-companion` and scope `companion:mobile`. The default callback is `com.dollhousemcp.companion:/oauth/callback` and can be changed with `DOLLHOUSE_COMPANION_REDIRECT_URI`.
+
+Send the mobile access token in `Authorization: Bearer <access-token>` on every route except event ingest. Console cookies do not grant access. A missing or invalid bearer returns 401. Missing mobile consent or an unavailable account returns 403. Mobile routes share a limit of 60 requests per minute per user. Send uncompressed `application/json` for request bodies and omit unknown fields.
+
+`GET /api/v1/companion/me` returns `user_id`, `scope`, `client_id` and `companion_api_version` (`v1`). Use it to verify the grant before registering a device.
+
 ## Device API
 
-Use the Companion mobile grant over HTTPS with scope `companion:mobile`.
-
-- `POST /api/v1/companion/devices` accepts `apns_token` (64–200 hexadecimal characters), `apns_environment`, `bundle_id` (reverse DNS, up to 255 characters), and optional `device_label` (128 characters) and `app_version` (64 characters). Save the returned `device_id` for sign-out. Registering again refreshes the same record and clears any revocation.
+- `POST /api/v1/companion/devices` accepts up to 4 KiB with `apns_token` (64–200 hexadecimal characters), `apns_environment`, `bundle_id` (reverse DNS, up to 255 characters), and optional `device_label` (128 characters) and `app_version` (64 characters). Save the returned `device_id` for sign-out. Registering again refreshes the same record and clears any revocation.
 - `GET /api/v1/companion/devices` returns active device metadata under `devices`.
 - `DELETE /api/v1/companion/devices/:device_id` revokes an active device for the current account. Sign out after this request completes. Unknown, inactive and other accounts’ device IDs all return HTTP 404.
+
+## Gatekeeper approvals
+
+| Request | Result |
+| --- | --- |
+| `GET /api/v1/companion/approvals?status=pending&limit=50` | Pending requests across the user's active sessions, newest first, under `approvals`. Only `pending` is supported. The limit defaults to 50 and accepts 1–100. |
+| `GET /api/v1/companion/sessions/:s/approvals/:a` | One approval with tool, risk, redacted input information, status, allowed scopes and expiration. |
+| `POST /api/v1/companion/sessions/:s/approvals/:a/approve` | Approve with optional `scope` and `confirmation_method`. |
+| `POST /api/v1/companion/sessions/:s/approvals/:a/deny` | Deny with an empty body or `{}`. |
+
+Use the returned `session_id` for `:s` and `approval_id` for `:a`. Fetch the detail before presenting a decision. Both POSTs require an `Idempotency-Key` of 1–128 ASCII letters, digits or `._~-`. Generate a fresh key per decision and reuse it for retries of that same action. A successful decision or matching replay returns 200 with the approval. A conflicting or no-longer-pending decision returns 409. Missing or inaccessible approvals return 404.
+
+Decision bodies are limited to 1 KiB. Approval scope defaults to `once`. Select only from `allowed_scopes` (`once`, `session`, `input_session`). The optional confirmation method records `biometric` or `passcode`. For example, send `{"scope":"once","confirmation_method":"biometric"}`.
+
+### GATEKEEPER_APPROVAL notification
+
+The alert uses the request ID for collapse and expires with the request. Tool input stays out of the push.
+
+```json
+{
+  "aps": {
+    "alert": { "title": "Approval Required", "body": "Bash (high risk)" },
+    "category": "GATEKEEPER_APPROVAL",
+    "interruption-level": "time-sensitive"
+  },
+  "approval_id": "request-42",
+  "session_id": "session-7",
+  "tool_name": "Bash",
+  "risk_level": "high",
+  "expires_at": "2026-12-19T17:05:00.000Z"
+}
+```
+
+## Scoped integration credentials
+
+1. Call `POST /api/v1/companion/ingest-tokens` with the mobile grant. For a Zulip watcher, send `{"label":"Team mentions","source_scope":"zulip","expires_in_days":30}` (1 KiB maximum). Labels are trimmed, NFC-normalized and 1–128 characters long. Choose `zulip`, `agent`, `webhook` or `generic`. Expiration is an integer from 1 to 365 days, default 30.
+2. Save the `token` from the 201 response directly in the producer's secret store. It is shown once. Only a SHA-256 digest is stored. The response also includes `token_id`, `label`, `source_scope`, `created_at` and `expires_at`.
+3. Use `GET /api/v1/companion/ingest-tokens` to read those metadata fields plus `last_used_at` under `tokens`. Unrevoked entries include expired credentials. Rotate by minting a replacement and switching the producer before revoking the old credential.
+4. Call `DELETE /api/v1/companion/ingest-tokens/:token_id` with the UUID to revoke immediately. Success returns 200 with `revoked: true` and `token_id`. Unknown, foreign and already revoked IDs return the same 404.
+
+## Send an integration event
+
+Call `POST /api/v1/companion/events/ingest` with `Authorization: Bearer <ingest-token>` and `Content-Type: application/json`. Keep credentials out of URLs and logs. Send only text suitable for the lock screen.
+
+```json
+{
+  "source": "zulip",
+  "event_id": "zulip:mention:42",
+  "title": "New mention",
+  "subtitle": "Team",
+  "body": "You were mentioned in releases.",
+  "thread_id": "releases",
+  "deep_link_url": "https://example.org/messages/42"
+}
+```
+
+- Required fields are `source`, `event_id`, `title` (1–120 characters) and `body` (1–500). Use a stable, account-wide event ID of 1–128 ASCII letters, digits or `._:~-`. Prefix IDs by producer to avoid collisions.
+- The source must match the credential scope. A `generic` credential accepts all four sources.
+- Optional fields are `subtitle` (up to 120 characters), `thread_id` (up to 128), `deep_link_url` and `category` (only `INTEGRATION_ALERT`, the default). Display text and thread IDs are trimmed, NFC-normalized and must be nonempty without control or bidirectional formatting characters. Links require HTTPS, a valid ASCII host, no user information and a port from 1 to 65535 if present.
+- A 200 response contains `accepted: true`, `alert_id` and `deduplicated`. A retry within 15 minutes returns the original ID with `deduplicated: true` and skips dispatch. Acceptance does not guarantee APNs delivery.
+- Invalid events return 400, invalid or expired credentials return 401 and source mismatches return 403. A request over 8 KiB or an encoded notification over 4096 bytes returns 413. Unsupported media types or compression return 415. All producers for one user share 60 requests per minute, separate from mobile traffic. On 429, wait for `Retry-After` seconds before retrying.
+
+### INTEGRATION_ALERT notification
+
+The first 64 characters of `event_id` form the APNs collapse ID. The server includes both link keys when a link is present.
+
+```json
+{
+  "aps": {
+    "category": "INTEGRATION_ALERT",
+    "alert": { "title": "New mention", "subtitle": "Team", "body": "You were mentioned in releases." }
+  },
+  "alert_id": "58c55b1b-1307-44d1-8a15-f8486321ec4f",
+  "source": "zulip",
+  "title": "New mention",
+  "subtitle": "Team",
+  "body": "You were mentioned in releases.",
+  "thread_id": "releases",
+  "url": "https://example.org/messages/42",
+  "deep_link_url": "https://example.org/messages/42",
+  "created_at": "2026-12-19T17:00:00.000Z"
+}
+```
+
+## Recent alerts
+
+`GET /api/v1/companion/alerts` returns the mobile user's newest integration alerts first under `alerts`. Each entry has `alert_id`, `source`, `title`, `created_at` and any supplied `subtitle`, `thread_id` and `deep_link_url`. Bodies are omitted by default. Set `DOLLHOUSE_COMPANION_ALERT_STORE_BODY=true` to include `body` in the feed. This setting does not affect APNs display text.
+
+History holds up to 100 alerts per user for 24 hours. History and retry IDs live in memory on one server process, with space for 512 recently updated users. Restart, eviction or routing to another replica can lose history and retry protection. Route related requests to the same process when possible.

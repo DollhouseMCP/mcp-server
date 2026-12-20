@@ -106,6 +106,16 @@ describe('Companion APNs HTTP/2 delivery', () => {
       aps: { alert, category: 'GATEKEEPER_APPROVAL', 'interruption-level': 'time-sensitive' } });
   });
 
+  it('sends integration display text, category and routing fields on the wire', async () => {
+    const display = { title: 'Build', subtitle: 'Update', body: 'Complete' };
+    const url = 'https://example.org/build';
+    const userInfo = { ...display, alert_id: 'alert', source: 'agent' as const, thread_id: 'job',
+      url, deep_link_url: url, created_at: new Date().toISOString() };
+    await f.dispatcher.dispatch(user, { ...display, category: 'INTEGRATION_ALERT', userInfo, collapseId: 'job' });
+    expect(f.received[0].headers['apns-collapse-id']).toBe('job');
+    expect(JSON.parse(f.received[0].body)).toEqual({ ...userInfo, aps: { alert: display, category: 'INTEGRATION_ALERT' } });
+  });
+
   it('supports production with a mounted key, default topic and ordinary alerts', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'apns-'));
     const file = join(dir, 'key.p8');
