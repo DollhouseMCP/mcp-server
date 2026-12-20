@@ -4,6 +4,7 @@ import { importPKCS8, SignJWT } from 'jose';
 import { env, type Env } from '../../../config/env.js';
 import { logger } from '../../../utils/logger.js';
 import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
+import type { IntegrationAlert } from './CompanionIngestRouter.js';
 
 type Settings = Partial<Pick<Env, 'DOLLHOUSE_APNS_TEAM_ID' | 'DOLLHOUSE_APNS_KEY_ID' | 'DOLLHOUSE_APNS_BUNDLE_ID'
   | 'DOLLHOUSE_APNS_PRIVATE_KEY' | 'DOLLHOUSE_APNS_PRIVATE_KEY_FILE' | 'DOLLHOUSE_APNS_ENVIRONMENT'>>;
@@ -12,16 +13,25 @@ type Target = Awaited<ReturnType<Targets['deliveryTargets']>>[number];
 
 export interface ApnsAlert {
   title: string;
+  subtitle?: string;
   body: string;
   timeSensitive?: boolean;
-  category?: 'GATEKEEPER_APPROVAL';
+  category?: 'GATEKEEPER_APPROVAL' | 'INTEGRATION_ALERT';
   interruptionLevel?: 'time-sensitive';
-  userInfo?: {
+  userInfo?: (IntegrationAlert & { url?: string }) | {
     approval_id: string; session_id: string; tool_name: string; risk_level: string; expires_at: string;
   };
   collapseId?: string;
   /** Unix seconds, including zero for immediate delivery only. */
   expiration?: number;
+}
+
+export function apnsPayload(alert: ApnsAlert): string {
+  return JSON.stringify({ ...alert.userInfo, aps: {
+    alert: { title: alert.title, subtitle: alert.subtitle, body: alert.body },
+    category: alert.category,
+    'interruption-level': alert.interruptionLevel ?? (alert.timeSensitive ? 'time-sensitive' : undefined),
+  } });
 }
 
 const REFRESH_SECONDS = 45 * 60;
@@ -147,11 +157,7 @@ export class ApnsPushDispatcher {
   /** Returns the number accepted by APNs. No credentials means no database or network I/O. */
   async dispatch(userId: string, alert: ApnsAlert): Promise<number> {
     if (!this.config || this.closed) return 0;
-    const payload = JSON.stringify({ ...alert.userInfo, aps: {
-      alert: { title: alert.title, body: alert.body },
-      category: alert.category,
-      'interruption-level': alert.interruptionLevel ?? (alert.timeSensitive ? 'time-sensitive' : undefined),
-    } });
+    const payload = apnsPayload(alert);
     let delivered = 0;
     try {
       const targets = await this.devices.deliveryTargets(userId, this.config.environment);

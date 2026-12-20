@@ -1,4 +1,4 @@
-import type { RequestHandler, Response } from 'express';
+import type { Request, RequestHandler, Response } from 'express';
 import type { AuthClaims, IAuthProvider } from '../../../auth/IAuthProvider.js';
 import { COMPANION_MOBILE_SCOPE, COMPANION_OAUTH_CLIENT_ID } from '../../../auth/embedded-as/CompanionOAuthConstants.js';
 import { normalizeIp } from '../../../auth/embedded-as/rateLimit.js';
@@ -22,9 +22,9 @@ function hasMobileConsent({ scopes, credentialBinding }: AuthClaims): boolean {
 const WINDOW_MS = 60_000;
 const REQUESTS_PER_MINUTE = 60;
 
-async function reserveRequest(windows: CompanionAuthOptions['windows'], userId: string): Promise<boolean> {
+export async function reserveRequest(windows: CompanionAuthOptions['windows'], userId: string, scope = 'companion:user'): Promise<boolean> {
   const now = Date.now();
-  const quota = await windows.update<number[], boolean>('companion:user', userId, previous => {
+  const quota = await windows.update<number[], boolean>(scope, userId, previous => {
     const recent = (previous ?? []).filter(time => time > now - WINDOW_MS);
     if (recent.length >= REQUESTS_PER_MINUTE) return { state: recent, result: false };
     return { state: [...recent, now], result: true };
@@ -32,21 +32,26 @@ async function reserveRequest(windows: CompanionAuthOptions['windows'], userId: 
   return quota.result === true;
 }
 
-function rejectRequest(res: Response, status: number, code: string): void {
+export function rejectRequest(res: Response, status: number, code: string): void {
   SecurityMonitor.logSecurityEvent({
     type: status === 429 ? 'RATE_LIMIT_EXCEEDED' : 'OPERATION_FAILED',
     severity: status === 503 ? 'MEDIUM' : 'LOW',
-    source: 'CompanionAuthMiddleware',
+    source: res.locals.ingest ? 'CompanionIngest' : 'CompanionAuthMiddleware',
     details: code,
   });
+  if (status === 429) res.set('Retry-After', String(WINDOW_MS / 1000));
   res.status(status).json({ code });
+}
+
+export function secureTransport(req: Request): boolean {
+  return req.secure || (isLoopbackHost(req.hostname ?? '') &&
+    isLoopbackHost(normalizeIp(req.ip ?? req.socket.remoteAddress ?? '')));
 }
 
 export function createCompanionAuthMiddleware({ auth, identity, windows }: CompanionAuthOptions): RequestHandler {
   return async (req, res, next) => {
     res.set('Cache-Control', 'no-store');
-    const loopback = isLoopbackHost(req.hostname) && isLoopbackHost(normalizeIp(req.ip ?? req.socket.remoteAddress ?? ''));
-    if (!req.secure && !loopback) {
+    if (!secureTransport(req)) {
       rejectRequest(res, 400, 'https_required');
       return;
     }

@@ -158,16 +158,11 @@ export async function cleanupTestAgentStates(userId: string): Promise<void> {
 export async function cleanupAllTestData(): Promise<void> {
   const { withUserContext } = await import('../../../src/database/rls.js');
   const db = getTestDb();
-  if (testUserIdA) {
-    await withUserContext(db, testUserIdA, async (tx) => {
-      await tx.delete(elements).where(eq(elements.userId, testUserIdA));
-      await tx.delete(sessions).where(eq(sessions.userId, testUserIdA));
-    });
-  }
-  if (testUserIdB) {
-    await withUserContext(db, testUserIdB, async (tx) => {
-      await tx.delete(elements).where(eq(elements.userId, testUserIdB));
-      await tx.delete(sessions).where(eq(sessions.userId, testUserIdB));
+  for (const userId of [testUserIdA, testUserIdB]) {
+    if (!userId) continue;
+    await withUserContext(db, userId, async (tx) => {
+      await tx.delete(elements).where(eq(elements.userId, userId));
+      await tx.delete(sessions).where(eq(sessions.userId, userId));
     });
   }
 }

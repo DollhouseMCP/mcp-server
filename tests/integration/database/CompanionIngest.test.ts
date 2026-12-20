@@ -1,0 +1,111 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { createHash, randomUUID } from 'node:crypto';
+import { eq, sql } from 'drizzle-orm';
+import express from 'express';
+import request from 'supertest';
+import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import { withUserContext } from '../../../src/database/rls.js';
+import { companionIngestTokens as tokens } from '../../../src/database/schema/companion.js';
+import { users } from '../../../src/database/schema/users.js';
+import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
+import type { ApnsPushDispatcher } from '../../../src/web-console/modules/companion/ApnsPushDispatcher.js';
+import { CompanionIngestTokenStore } from '../../../src/web-console/modules/companion/CompanionIngestTokenStore.js';
+import { createCompanionRouter } from '../../../src/web-console/modules/companion/CompanionRouter.js';
+import { RecentAlerts } from '../../../src/web-console/modules/companion/RecentAlerts.js';
+import { closeTestDb, ensureTestUserB, getTestAdminDb, getTestDb } from './test-db-helpers.js';
+
+const describePg = process.env.DOLLHOUSE_REQUIRE_TEST_DATABASE === '1' ? describe : describe.skip;
+
+describePg('Companion producer credentials under PostgreSQL RLS', () => {
+  const owner = randomUUID();
+  const alerts = new RecentAlerts();
+  const app = express();
+  const path = '/api/v1/companion/ingest-tokens';
+  const mobile = { Authorization: 'Bearer owner' };
+  const foreign = { Authorization: 'Bearer other' };
+  const dispatch = jest.fn<ApnsPushDispatcher['dispatch']>(async () => 1);
+  const post = (token: string) => request(app).post('/api/v1/companion/events/ingest')
+    .auth(token, { type: 'bearer' }).send({ source: 'agent', event_id: 'task', title: 'Task', body: 'private content' });
+  const mint = () => request(app).post(path).set(mobile).send({ label: ' Cafe\u0301 ', source_scope: 'agent' }).expect(201);
+  let other: string;
+
+  beforeAll(async () => {
+    other = await ensureTestUserB();
+    app.use('/api/v1/companion', createCompanionRouter({
+      ingest: { alerts, tokens: new CompanionIngestTokenStore(getTestDb(), getTestAdminDb()), push: { dispatch } },
+      windows: new InMemoryRateLimitStore(),
+      auth: {
+        name: 'fixture', isCredentialActive: async () => true,
+        validate: async sub => ({ ok: true, claims: {
+          sub, scopes: ['companion:mobile'], credentialBinding: { clientId: 'dollhouse-companion' },
+        } }),
+      },
+      identity: {
+        linkAccount: async () => {},
+        resolveEnabledPrincipal: async sub => ({ sub, userId: sub === 'owner' ? owner : other, disabledAt: null, authzVersion: 1 }),
+      },
+    }));
+  });
+  beforeEach(async () => {
+    await getTestAdminDb().insert(users).values({ id: owner, username: owner });
+  });
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    alerts.close();
+    await getTestAdminDb().delete(users).where(eq(users.id, owner));
+  });
+  afterAll(closeTestDb);
+
+  it('returns the secret once, stores only a digest and revokes immediately for the owner', async () => {
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent').mockImplementation(() => {});
+    const created = await mint();
+    const { token, ...metadata } = created.body;
+    expect(/^dhc_ing_[\w-]{43}$/u.test(token)).toBe(true);
+    expect(metadata).toEqual({ token_id: expect.any(String), label: 'Café', source_scope: 'agent',
+      created_at: expect.any(String), expires_at: expect.any(String) });
+    expect(Date.parse(metadata.expires_at) - Date.parse(metadata.created_at)).toBe(30 * 86_400_000);
+    const read = (userId: string) => withUserContext(getTestDb(), userId, tx =>
+      tx.select().from(tokens).where(eq(tokens.id, metadata.token_id)));
+    expect(await read(other)).toEqual([]);
+    const [stored] = await read(owner);
+    expect(stored.tokenHash).toBe(createHash('sha256').update(token).digest('hex'));
+    expect(JSON.stringify(stored).includes(token)).toBe(false);
+    expect(stored.lastUsedAt).toBeNull();
+    const client = request(app);
+    const url = path + '/' + metadata.token_id;
+    const denied = await client.delete(url).set(foreign).expect(404);
+    const missing = await client.delete(path + '/' + randomUUID()).set(foreign).expect(404);
+    expect(denied.body).toEqual(missing.body);
+    expect((await client.get(path).set(foreign).expect(200)).body.tokens).toEqual([]);
+    await post(token).expect(200);
+    expect(dispatch).toHaveBeenCalledWith(owner, expect.objectContaining({ category: 'INTEGRATION_ALERT' }));
+    const list = await client.get(path).set(mobile).expect(200);
+    expect(list.body.tokens).toEqual([{ ...metadata, last_used_at: expect.any(String) }]);
+    expect(list.text.includes(token) || list.text.includes(stored.tokenHash)).toBe(false);
+    const revoked = await client.delete(url).set(mobile).expect(200);
+    expect(revoked.body).toEqual({ revoked: true, token_id: metadata.token_id });
+    expect((await read(owner))[0].revokedAt).toBeInstanceOf(Date);
+    expect((await client.get(path).set(mobile).expect(200)).body.tokens).toEqual([]);
+    expect((await post(token).expect(401)).body).toEqual({ code: 'authentication_required' });
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ details: 'Companion ingest token minted' }));
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ details: 'Companion ingest token revoked' }));
+    expect(JSON.stringify(audit.mock.calls)).not.toMatch(/dhc_ing_|Bearer|private content/u);
+  });
+
+  it('rejects expired credentials and inactive owners without updating last use', async () => {
+    const { token, token_id } = (await mint()).body;
+    await withUserContext(getTestDb(), owner, tx => tx.update(tokens).set({
+      createdAt: sql`now() - interval '2 days'`, expiresAt: sql`now() - interval '1 day'`,
+    }).where(eq(tokens.id, token_id)));
+    const expired = await post(token).expect(401);
+    const current = (await mint()).body.token;
+    for (const state of [{ activationState: 'pending_activation' as const }, { activationState: 'active' as const, disabledAt: new Date() },
+      { disabledAt: null, deletedAt: new Date() }]) {
+      await getTestAdminDb().update(users).set(state).where(eq(users.id, owner));
+      expect((await post(current).expect(401)).body).toEqual(expired.body);
+    }
+    const rows = await getTestAdminDb().select().from(tokens).where(eq(tokens.userId, owner));
+    expect(rows.filter(row => !row.revokedAt).every(row => row.lastUsedAt === null)).toBe(true);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+});

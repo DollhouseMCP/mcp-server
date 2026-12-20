@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import request from 'supertest';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { instrumentAuthProvider } from '../../../../src/auth/instrumentAuthProvider.js';
 import { PerformanceMonitor } from '../../../../src/utils/PerformanceMonitor.js';
 import { env, envSchema } from '../../../../src/config/env.js';
@@ -258,23 +259,27 @@ describe('Native Companion API', () => {
 
   it('shares a rolling window per canonical user and frees capacity after a minute', async () => {
     const f = fixture();
+    const server = f.app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const call = () => request(server).get(path).set(mobile);
     const now = jest.spyOn(Date, 'now').mockReturnValue(Date.now());
     const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent').mockImplementation(() => {});
     try {
-      for (let i = 0; i < 60; i++) await f.call().expect(200);
-      const res = await f.call().expect(429);
+      for (let i = 0; i < 60; i++) await call().expect(200);
+      const res = await call().expect(429);
       expect(res.body).toEqual({ code: 'companion_rate_limited' });
       expect(audit).toHaveBeenCalledWith({
         type: 'RATE_LIMIT_EXCEEDED', severity: 'LOW', source: 'CompanionAuthMiddleware', details: 'companion_rate_limited',
       });
       f.switchUser(randomUUID());
-      await f.call().expect(200);
+      await call().expect(200);
       f.switchUser(f.userId);
-      await f.call().expect(429);
+      await call().expect(429);
       now.mockReturnValue(Date.now() + 60_000);
-      await f.call().expect(200);
+      await call().expect(200);
     } finally {
       now.mockRestore();
+      await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
 

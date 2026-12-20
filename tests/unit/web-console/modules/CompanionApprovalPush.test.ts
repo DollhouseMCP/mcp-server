@@ -45,7 +45,7 @@ describe('Companion approval creation notifications', () => {
     await nextTurn();
     checkAlert(dispatch, owner, id, sessionId);
     const expires = Date.parse(session.getCliApproval(id)!.requestedAt) + 60_000;
-    expect(dispatch.mock.calls[0][1].userInfo?.expires_at).toBe(new Date(expires).toISOString());
+    expect(dispatch.mock.calls[0][1].userInfo).toMatchObject({ expires_at: new Date(expires).toISOString() });
   });
 
   it('sends once after hosted creation, skipping pending retries even if dispatch fails', async () => {
