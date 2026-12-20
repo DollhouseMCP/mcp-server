@@ -504,12 +504,14 @@ function trustEligible(findings: readonly ImportDiagnostic[]): boolean {
 
 function prepareStoreWrite(store: IPortfolioElementStore, input: ConsolePortfolioElementCreateInput,
   existing: ConsolePortfolioElementDetailRecord | null): PreparedPortfolioImport {
+  const writeIntent = input.writeIntent === 'import' ? undefined : input.writeIntent;
   return {
     storageBytes: storedBytes(input),
     publish: () => existing ? store.update({
-      ...input, canonicalName: existing.canonicalName, expectedVersion: existing.version,
+      ...input, writeIntent,
+      canonicalName: existing.canonicalName, expectedVersion: existing.version,
       expectedContentHash: existing.contentHash,
-    }) : store.create(input),
+    }) : store.create({ ...input, writeIntent }),
   };
 }
 

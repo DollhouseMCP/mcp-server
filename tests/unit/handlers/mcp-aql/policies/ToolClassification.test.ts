@@ -7,6 +7,7 @@
 
 import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals';
 import { classifyTool, evaluateCliToolPolicy, assessRisk } from '../../../../../src/handlers/mcp-aql/policies/ToolClassification.js';
+import { isDollhouseMcpServerName } from '../../../../../src/config/mcpServerNames.js';
 import { logger } from '../../../../../src/utils/logger.js';
 import type { ActiveElement } from '../../../../../src/handlers/mcp-aql/policies/ElementPolicies.js';
 import type { PolicyEvaluationContext } from '../../../../../src/handlers/mcp-aql/policies/ToolClassification.js';
@@ -209,8 +210,8 @@ describe('ToolClassification', () => {
           'search_collection', 'search_collection_enhanced',
           'get_collection_content', 'get_collection_cache_health',
           'portfolio_status', 'portfolio_config', 'search_portfolio',
-          'search_all', 'check_github_auth', 'oauth_helper_status',
-          'dollhouse_config', 'get_build_info', 'get_cache_budget_report',
+          'search_all', 'oauth_helper_status',
+          'get_build_info', 'get_cache_budget_report',
           'query_logs', 'find_similar_elements', 'get_element_relationships',
           'search_by_verb', 'get_relationship_stats',
           'get_effective_cli_policies',
@@ -763,6 +764,53 @@ describe('ToolClassification', () => {
         return result;
       });
       expect(decisions).toEqual(orders.map(() => decisions[0]));
+    });
+
+    // Reference order from the external policy evaluator on 8edaf4ab7.
+    const readEndpoint = 'mcp__dollhousemcp__mcp_aql_read';
+    const sameScope: ActiveElement = { type: 'skill', name: 'same', metadata: { name: 'same',
+      gatekeeper: { scopeRestrictions: { allowedTypes: ['persona'] } } } };
+    const sameDeny = element('same', { denyPatterns: ['Read'] });
+    const sameConfirm = element('same', { confirmPatterns: ['Read'] });
+    const sameAllow = element('same', { allowPatterns: ['Read'] });
+    const sameEmpty = element('same', {});
+    const emptyTrace = "skill 'same': no externalRestrictions";
+    const denyTrace = "DENY: skill 'same' denyPattern 'Read' matches 'Read'";
+    const confirmTrace = "CONFIRM: skill 'same' confirmPattern 'Read' matches 'Read'";
+    const allowTrace = "skill 'same': allowPattern 'Read' matches 'Read'";
+
+    it.each([
+      {
+        label: 'unmatched and denied', rules: [sameDeny, sameEmpty],
+        matches: [undefined, 'denyPatterns'], trace: [emptyTrace, denyTrace],
+      },
+      {
+        label: 'three matches', rules: [sameDeny, sameConfirm, sameAllow],
+        matches: ['allowPatterns', 'confirmPatterns', 'denyPatterns'], trace: [allowTrace, confirmTrace, denyTrace],
+      },
+      {
+        label: 'mixed sources', rules: [sameDeny, element('alpha', { confirmPatterns: ['Read'] }), sameEmpty],
+        matches: ['confirmPatterns', undefined, 'denyPatterns'],
+        trace: ["CONFIRM: skill 'alpha' confirmPattern 'Read' matches 'Read'", emptyTrace, denyTrace],
+      },
+      {
+        label: 'allowlist miss', rules: [sameAllow, element('same', { allowPatterns: ['Grep'] }), sameEmpty],
+        matches: [undefined, undefined, 'allowPatterns'],
+        trace: [emptyTrace, "skill 'same': allowPatterns defined but no match", allowTrace, 'Tool matched allowlist — fall through to default'],
+      },
+      {
+        label: 'scope block', tool: readEndpoint, input: { operation: 'get_element', element_type: 'skill' },
+        rules: [element('same', { allowPatterns: [readEndpoint] }), sameScope, sameEmpty],
+        matches: [undefined, undefined, 'allowPatterns'],
+        trace: [emptyTrace, emptyTrace, `skill 'same': allowPattern '${readEndpoint}' matches '${readEndpoint}'`,
+          "DENY: Element type 'skill' blocked by skill 'same' scope restrictions"],
+      },
+    ])('preserves summary and trace order for $label', ({ rules, matches, trace, tool = 'Read', input = {} }) => {
+      for (const order of [rules, [...rules].reverse()]) {
+        const context = policyCtx(evaluateCliToolPolicy(tool, input, order));
+        expect(context.evaluatedElements.map(item => item.matched)).toEqual(matches);
+        expect(context.decisionChain).toEqual(trace);
+      }
     });
 
     it('requires an allow match even on the confirming element', () => {
@@ -1438,5 +1486,135 @@ describe('ToolClassification', () => {
         expect.stringMatching(/DENY:.*\(\d+\.\d+ms\)/)
       );
     });
+  });
+});
+
+// Frozen results from running classifyTool in an archive of 7c7fe1313.
+// Both endpoint modes gave the same singles. Every batch was moderate.
+// Columns are configured, foreign, single underscore, bare.
+describe('MCP risk relative to 7c7fe1313', () => {
+  const foreign = isDollhouseMcpServerName('foreign') ? 'other-foreign' : 'foreign';
+  const prefixes = ['mcp__dollhousemcp__', 'mcp__' + foreign + '__', 'mcp_dollhousemcp_', ''];
+  const ordinary = ['safe', 'safe', 'moderate', 'moderate'];
+  const essentialOnly = ['safe', 'moderate', 'moderate', 'moderate'];
+  const moderate = prefixes.map(() => 'moderate');
+  const reads = [
+    'introspect', 'get_execution_state', 'get_gathered_data', 'get_pending_cli_approvals',
+    'list_integration_operations', 'describe_integration_operation', 'list_elements', 'get_element',
+    'get_element_details', 'search_elements', 'query_elements', 'get_active_elements', 'validate_element',
+    'render', 'export_element', 'browse_collection', 'search_collection', 'search_collection_enhanced',
+    'get_collection_content', 'get_collection_cache_health', 'portfolio_status', 'search_portfolio',
+    'search_all', 'oauth_helper_status', 'get_build_info', 'get_cache_budget_report', 'query_logs',
+    'query_metrics', 'find_similar_elements', 'get_element_relationships', 'search_by_verb',
+    'get_relationship_stats', 'get_effective_cli_policies',
+  ];
+  function row(operation: string, endpoint: string, head: string[], exception?: 'a' | 'b' | 'c', params: Record<string, unknown> = {}) {
+    return { operation, endpoint, head, exception, params };
+  }
+  const rows = [
+    row('sync_portfolio', 'create', moderate, undefined, { direction: 'pull', mode: 'mirror' }),
+    // (a) Audited writes and auth checks lose the static read grant.
+    row('portfolio_config', 'read', ordinary, 'a', { auto_sync: false }),
+    row('dollhouse_config', 'read', ordinary, 'a', { action: 'set' }),
+    row('check_github_auth', 'read', ordinary, 'a'),
+    // (b) Only batches of ordinary safe reads inherit the single-call class.
+    ...reads.map(name => row(name, 'read', ordinary, 'b')),
+    row('portfolio_config', 'read', ordinary, 'b'),
+    row('dollhouse_config', 'read', ordinary, 'b', { action: 'get' }),
+    // (c) A safe name on the wrong endpoint cannot route.
+    row('list_elements', 'create', ordinary, 'c'),
+    row('unknown_operation', 'read', moderate),
+    row('permission_prompt', 'read', essentialOnly),
+    row('confirm_operation', 'execute', essentialOnly),
+    row('approve_cli_permission', 'execute', essentialOnly),
+    ...['verify_challenge', 'release_deadlock', 'request_policy_override', 'request_blocked_agent_reset']
+      .map(name => row(name, 'create', essentialOnly)),
+    ...['GET', 'POST'].map(method => {
+      const risk = method === 'GET' ? 'safe' : 'dangerous';
+      return row('integration_request', 'execute', [risk, 'moderate', 'moderate', risk], undefined,
+        { method, provider: 'gmail', path: '/items' });
+    }),
+  ];
+
+  const read = { operation: 'list_elements' };
+  const readsOfSize = (length: number) => Array.from({ length }, () => read);
+  const batchCases = [
+    { label: 'at limit', operations: readsOfSize(50), expected: ordinary },
+    { label: 'over limit', operations: readsOfSize(51) },
+    { label: 'empty', operations: [] },
+    { label: 'unknown operation', operations: [read, { operation: 'unknown_operation' }] },
+    { label: 'wrong endpoint', operations: [read, { operation: 'create_element' }] },
+    { label: 'invalid element_type', operations: [{ ...read, element_type: 'invalid' }] },
+    { label: 'not an array', operations: null },
+    { label: 'null item', operations: [null] },
+    { label: 'primitive item', operations: [1] },
+    { label: 'missing operation', operations: [{}] },
+    { label: 'non-string operation', operations: [{ operation: 1 }] },
+    { label: 'invalid elementType', operations: [{ ...read, elementType: 'invalid' }] },
+    { label: 'null params', operations: [{ ...read, params: null }] },
+    { label: 'array params', operations: [{ ...read, params: [] }] },
+    { label: 'primitive params', operations: [{ ...read, params: 'invalid' }] },
+  ];
+
+  // Every batch row was moderate at HEAD. Only a nonempty, valid batch
+  // of ordinary reads qualifies for (b), even if dispatch falls back to a single.
+  it.each(batchCases)('checks batch preflight: $label', ({ operations, expected = moderate }) => {
+    for (const suffix of ['mcp_aql_read', 'mcp_aql']) {
+      const risks = prefixes.map(prefix => classifyTool(prefix + suffix, { ...read, operations }).riskLevel);
+      expect(risks).toEqual(expected);
+    }
+  });
+
+  it.each(['mcp_aql_execute', 'mcp_aql'])('keeps integration batches moderate on %s', suffix => {
+    const integration = { operation: 'integration_request', params: { method: 'GET', provider: 'gmail', path: '/items' } };
+    const input = { operation: 'execute_agent', operations: [integration] };
+    expect(prefixes.map(prefix => classifyTool(prefix + suffix, input).riskLevel)).toEqual(moderate);
+  });
+
+  it.each(['mcp_aql_read', 'mcp_aql'])('recognizes a normalized malformed batch field on %s', suffix => {
+    const input = { ...read, 'oper\u200bations': [{}] };
+    expect(prefixes.map(prefix => classifyTool(prefix + suffix, input).riskLevel)).toEqual(moderate);
+  });
+
+  it('requires an outer operation for unified routing only', () => {
+    const batch = { operations: [read] };
+    expect(prefixes.map(prefix => classifyTool(prefix + 'mcp_aql_read', batch).riskLevel)).toEqual(ordinary);
+    expect(prefixes.map(prefix => classifyTool(prefix + 'mcp_aql', batch).riskLevel)).toEqual(moderate);
+  });
+
+  // (d) Dispatch resolves these alternate inputs. At HEAD all four shapes
+  // were moderate for every prefix, with no essential bypass.
+  it.each(['list_elements', 'dollhouse_config', 'permission_prompt'])('resolves alternative shapes of %s', operation => {
+    const params = operation === 'dollhouse_config' ? { action: 'set' } : {};
+    const shapes = [
+      { tool: operation, args: params },
+      { operation, params, extra: true },
+      { operation, params, elementType: 'skill' },
+      { operation: operation.replace('_', '_\u200b'), params },
+    ];
+    for (const suffix of ['mcp_aql_read', 'mcp_aql']) {
+      for (const input of shapes) {
+        const results = prefixes.map(prefix => classifyTool(prefix + suffix, input));
+        expect(results.map(result => result.riskLevel)).toEqual(operation === 'list_elements' ? ordinary : moderate);
+        expect(results.some(result => result.gatekeeperEssential)).toBe(false);
+      }
+    }
+  });
+
+  it.each(['mcp_aql_read', 'mcp_aql'])('keeps a rejected element type moderate on %s', suffix => {
+    // (c) HEAD checked the name alone even when parsing failed.
+    const input = { operation: 'list_elements', element_type: 'invalid' };
+    expect(prefixes.map(prefix => classifyTool(prefix + suffix, input).riskLevel)).toEqual(moderate);
+  });
+
+  it.each(rows)('$operation $params on $endpoint', ({ operation, params, endpoint, head, exception }) => {
+    const single = { operation, params };
+    const batch = { operation: endpoint === 'execute' ? 'execute_agent' : operation, operations: [single, single] };
+    const endpoints = exception === 'c' ? ['mcp_aql_create'] : ['mcp_aql_' + endpoint, 'mcp_aql'];
+    for (const suffix of endpoints) {
+      const risks = (input: Record<string, unknown>) => prefixes.map(prefix => classifyTool(prefix + suffix, input).riskLevel);
+      expect(risks(single)).toEqual(exception === 'a' || exception === 'c' ? moderate : head);
+      expect(risks(batch)).toEqual(exception === 'b' ? head : moderate);
+    }
   });
 });

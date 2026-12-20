@@ -5,6 +5,7 @@
  * appropriate backend handlers based on CRUD endpoints.
  */
 
+import { UnifiedEndpoint } from '../../../../src/handlers/mcp-aql/UnifiedEndpoint.js';
 import { ElementRequestValidationError } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import type { HandlerRegistry } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
@@ -141,6 +142,19 @@ describe('MCPAQLHandler', () => {
     } as unknown as HandlerRegistry;
 
     handler = new MCPAQLHandler(mockRegistry);
+  });
+
+  it('asks for deactivation when an element policy allows editing its own gatekeeper', async () => {
+    jest.spyOn(mockRegistry.gatekeeper!, 'enforce').mockReturnValue({
+      allowed: true, permissionLevel: PermissionLevel.AUTO_APPROVE, policySource: 'element_policy', reason: 'Allowed by element',
+    });
+    const result = await handler.handleUpdate({
+      operation: 'edit_element', element_type: 'persona',
+      params: { element_name: 'editor', input: { gatekeeper: { allow: ['edit_element'] } } },
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('deactivate that element');
+    expect(result.error).not.toContain('confirm_operation');
   });
 
   it('preserves typed request issues on MCP failures', async () => {
@@ -355,8 +369,7 @@ describe('MCPAQLHandler', () => {
             name: 'Test Persona',
             description: 'A test persona for import',
             type: 'personas',
-          })
-        , 'typed');
+          }), 'typed', 'import');
       });
     });
 
@@ -746,6 +759,14 @@ describe('MCPAQLHandler', () => {
           expect(data.format).toBe('json');
         }
       });
+    });
+
+    it.each(['search_elements', 'query_elements'] as const)('%s treats pagination types as introspection metadata', async operation => {
+      const result = await handler.handleRead({
+        operation, element_type: 'persona',
+        params: { query: 'test', pagination: 'ignored', limit: '10', offset: '5', page: '2', pageSize: '10' },
+      });
+      expect(result.success).toBe(true);
     });
 
     describe('search_elements operation', () => {
@@ -1850,6 +1871,46 @@ describe('MCPAQLHandler', () => {
       };
       const createResult = await enforcingHandler.handleCreate(createInput);
       expect(createResult.success).toBe(true);
+    });
+
+    it.each([
+      ['open_setup', 'open_installer'],
+      ['open_installer', 'open_setup'],
+    ])('applies a stored deny on %s to %s across endpoints and batches', async (rule, operation) => {
+      const gatekeeper = new Gatekeeper(undefined, { enableAuditLogging: true });
+      const handler = new MCPAQLHandler({ ...enforcingRegistry, gatekeeper });
+      const unified = new UnifiedEndpoint(handler);
+      const list = { operation: 'list_elements', params: { element_type: 'persona' } };
+      jest.mocked(enforcingRegistry.elementCRUD.getActiveElementsForPolicy).mockResolvedValue([
+        { type: 'skill', name: 'guard', metadata: { name: 'guard', gatekeeper: { deny: [rule] } } },
+      ]);
+      const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+      try {
+        for (const invoke of [(input: OperationInput) => handler.handleRead(input),
+          (input: OperationInput) => unified.handle(input)]) {
+          const denied = await invoke({ operation });
+          expect(denied).toMatchObject({ success: false, error: expect.stringContaining('guard') });
+          expect((await invoke(list)).success).toBe(true);
+          const batch = { ...list, operations: [list, { operation }] };
+          expect(await invoke(batch)).toMatchObject({ results: [
+            { result: { success: true } }, { result: { success: false, error: expect.stringContaining('guard') } },
+          ] });
+        }
+        expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+          source: 'Gatekeeper.enforce',
+          additionalData: expect.objectContaining({ operation: 'open_setup', requestedOperation: operation }),
+        }));
+      } finally {
+        audit.mockRestore();
+      }
+    });
+
+    it('checks stored alias rules when confirming the canonical target', async () => {
+      jest.mocked(enforcingRegistry.elementCRUD.getActiveElementsForPolicy).mockResolvedValue([
+        { type: 'skill', name: 'guard', metadata: { name: 'guard', gatekeeper: { deny: ['open_installer'] } } },
+      ]);
+      const result = await enforcingHandler.handleExecute({ operation: 'confirm_operation', params: { operation: 'open_setup' } });
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining('denied by policy') });
     });
 
     it('should pass active elements to Gatekeeper enforce()', async () => {

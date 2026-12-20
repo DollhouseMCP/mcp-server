@@ -121,7 +121,8 @@ describe('IdentityHandler', () => {
 
       expect(initService.ensureInitialized).toHaveBeenCalled();
       expect(result.content[0].text).toContain('Anonymous');
-      expect(result.content[0].text).toContain('set_user_identity "your-username"');
+      expect(result.content[0].text).toContain('Set the DOLLHOUSE_USER environment variable when starting the server to establish your identity.');
+      expect(result.content[0].text).not.toContain('set_user_identity');
     });
 
     it('returns username and email when set', async () => {

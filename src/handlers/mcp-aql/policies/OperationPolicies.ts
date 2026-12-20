@@ -2,8 +2,8 @@
  * Operation Policies
  *
  * Default permission levels are derived from the operation's endpoint routing:
- * - READ    → AUTO_APPROVE (read-only, no side effects)
- * - CREATE  → CONFIRM_SESSION (additive state changes, safe once approved)
+ * - READ    → AUTO_APPROVE (includes activation and configuration)
+ * - CREATE  → CONFIRM_SESSION (includes imports and synchronization)
  * - UPDATE  → CONFIRM_SINGLE_USE (modifying existing data, each instance reviewed)
  * - DELETE  → CONFIRM_SINGLE_USE (destructive, each instance reviewed)
  * - EXECUTE → CONFIRM_SINGLE_USE (unpredictable side effects)
@@ -43,6 +43,7 @@
  *     This is a runtime override via element activation, not a code change.
  */
 
+import { resolveOperationName } from '../OperationRouter.js';
 import { type OperationRegistry } from '../OperationRegistry.js';
 import { PermissionLevel, type OperationPolicy } from '../GatekeeperTypes.js';
 import { type CRUDEndpoint } from '../OperationRouter.js';
@@ -205,7 +206,7 @@ export const OPERATION_POLICIES = OPERATION_POLICY_OVERRIDES;
  * @returns The override policy, or undefined if no override exists
  */
 export function getOperationPolicy(operation: string): OperationPolicy | undefined {
-  return OPERATION_POLICY_OVERRIDES[operation];
+  return OPERATION_POLICY_OVERRIDES[resolveOperationName(operation)];
 }
 
 /**
@@ -221,7 +222,7 @@ export function getOperationPolicy(operation: string): OperationPolicy | undefin
  */
 export function getDefaultPermissionLevel(operation: string, operations: OperationRegistry): PermissionLevel {
   // 1. Check for explicit override
-  const override = OPERATION_POLICY_OVERRIDES[operation];
+  const override = OPERATION_POLICY_OVERRIDES[resolveOperationName(operation, operations.routes)];
   if (override) {
     return override.defaultLevel;
   }
@@ -244,7 +245,7 @@ export function getDefaultPermissionLevel(operation: string, operations: Operati
  * @returns true if the operation can be elevated
  */
 export function canOperationBeElevated(operation: string): boolean {
-  const override = OPERATION_POLICY_OVERRIDES[operation];
+  const override = getOperationPolicy(operation);
   // Default to allowing elevation for operations without explicit overrides
   return override?.canBeElevated ?? true;
 }

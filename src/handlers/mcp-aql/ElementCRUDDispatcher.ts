@@ -99,7 +99,7 @@ export class ElementCRUDDispatcher {
       description,
       content: elementData.content as string | undefined,
       metadata: elementData.metadata as Record<string, unknown> | undefined,
-    }, 'typed');
+    }, 'typed', 'import');
   }
 
   private parseExportPackage(data: unknown): ExportPackage {

@@ -755,7 +755,7 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
     });
 
     it('should reject validation without an identifier', async () => {
-      await expect(personaManager.validatePersona('')).rejects.toThrow('Missing Persona Identifier. Usage: validate_persona "persona_name"');
+      await expect(personaManager.validatePersona('')).rejects.toThrow('Missing Persona Identifier. Usage: { operation: "validate_element", params: { element_name: "<persona name>", element_type: "persona" } }');
     });
   });
 });

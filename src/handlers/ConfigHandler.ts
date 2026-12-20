@@ -3,6 +3,7 @@
  * Provides unified interface for all configuration management operations
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
 import { ConfigManager } from '../config/ConfigManager.js';
 import { SecureErrorHandler } from '../security/errorHandler.js';
 import { getFriendlyNullValue } from '../config/wizardTemplates.js';
@@ -24,8 +25,10 @@ import {
 import {
   AgentSkillConverter,
   type SkillConversionOptions,
+  type SkillConversionResult,
 } from '../converters/AgentSkillConverter.js';
 import * as yaml from 'js-yaml';
+import { toJsonData } from '../utils/jsonData.js';
 
 /** Valid indicator style values */
 const VALID_INDICATOR_STYLES = ['full', 'minimal', 'compact', 'custom'] as const;
@@ -59,6 +62,18 @@ export interface ConfigOperationOptions {
 
 export type SkillFormatConversionOptions = SkillConversionOptions;
 
+/**
+ * Run synchronous work behind the contract of an async function: a returned
+ * value resolves the promise and a throw rejects it, never throwing synchronously.
+ */
+function runAsPromise<T>(work: () => T): Promise<T> {
+  try {
+    return Promise.resolve(work());
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
 export class ConfigHandler {
   constructor(
     private readonly configManager: ConfigManager,
@@ -73,8 +88,8 @@ export class ConfigHandler {
    * This operation is pure/in-memory: it does not read or write files.
    * Use `roundtrip_state` for lossless reverse conversion of supported fields.
    */
-  async convertSkillFormat(options: SkillFormatConversionOptions) {
-    return this.agentSkillConverter.convert(options);
+  convertSkillFormat(options: SkillFormatConversionOptions): Promise<SkillConversionResult> {
+    return runAsPromise(() => this.agentSkillConverter.convert(options));
   }
   
   /**
@@ -90,8 +105,6 @@ export class ConfigHandler {
    * @returns Promise resolving to content object with operation result
    * @async
    * 
-   * @note The wizard action is async and will await the handleWizard method
-   * @since v1.4.0 - handleWizard made async for better config fetching
    */
   async handleConfigOperation(options: ConfigOperationOptions) {
     const indicator = this.indicatorService.getPersonaIndicator();
@@ -102,7 +115,7 @@ export class ConfigHandler {
       
       switch (options.action) {
         case 'get':
-          return this.handleGet(options, indicator);
+          return runAsPromise(() => this.handleGet(options, indicator));
 
         case 'set':
           return this.handleSet(options, indicator);
@@ -114,13 +127,13 @@ export class ConfigHandler {
           return this.handleReset(options, indicator);
 
         case 'export':
-          return this.handleExport(options, indicator);
+          return runAsPromise(() => this.handleExport(options, indicator));
 
         case 'import':
           return this.handleImport(options, indicator);
 
         case 'wizard':
-          return await this.handleWizard(indicator);
+          return this.handleWizard(indicator);
 
         default:
           return {
@@ -143,7 +156,7 @@ export class ConfigHandler {
     }
   }
   
-  private async handleGet(options: ConfigOperationOptions, indicator: string) {
+  private handleGet(options: ConfigOperationOptions, indicator: string) {
     // Get a specific setting or all settings
     if (options.setting) {
       // Handle source_priority as a special case
@@ -163,7 +176,7 @@ export class ConfigHandler {
           content: [{
             type: "text",
             text: `${indicator}❌ Setting '${options.setting}' not found.\n\n` +
-                  `Use \`dollhouse_config action: "get"\` to see all available settings.`
+                  `Use \`${formatOperationCall('dollhouse_config', { action: 'get' })}\` to see all available settings.`
           }]
         };
       }
@@ -208,7 +221,7 @@ export class ConfigHandler {
         content: [{
           type: "text",
           text: `${indicator}❌ Both 'setting' and 'value' are required for set operation.\n\n` +
-                `Example: \`dollhouse_config action: "set", setting: "sync.enabled", value: true\``
+                `Example: \`${formatOperationCall('dollhouse_config', { action: 'set', setting: 'sync.enabled', value: 'true' })}\``
         }]
       };
     }
@@ -272,7 +285,7 @@ export class ConfigHandler {
         content: [{
           type: "text",
           text: `${indicator}❌ 'setting' is required for delete operation.\n\n` +
-                `Example: \`dollhouse_config action: "delete", setting: "sync.privacy.excluded_patterns"\``
+                `Example: \`${formatOperationCall('dollhouse_config', { action: 'delete', setting: 'sync.privacy.excluded_patterns' })}\``
         }]
       };
     }
@@ -324,7 +337,7 @@ export class ConfigHandler {
     };
   }
 
-  private async handleExport(options: ConfigOperationOptions, indicator: string) {
+  private handleExport(options: ConfigOperationOptions, indicator: string) {
     // Serialize the in-memory config for the MCP response. Previously this
     // called configManager.exportConfig(format) which takes a *filePath*,
     // not a format — so it was writing a file at path './yaml' and
@@ -378,7 +391,7 @@ export class ConfigHandler {
    * @returns Promise with wizard interface content
    * @async
    */
-  private async handleWizard(indicator: string) {
+  private handleWizard(indicator: string) {
     // Get current configuration to show the user
     const config = this.configManager.getConfig();
     const friendlyConfig = this.makeFriendlyConfig(config);
@@ -454,7 +467,9 @@ Customize how DollhouseMCP shows information.
    * Uses centralized friendly values for i18n support
    */
   private makeFriendlyConfig(config: any): any {
-    const friendly = JSON.parse(JSON.stringify(config)); // Deep clone
+    // JSON data, not a structured clone: undefined-valued keys are dropped and
+    // dates become strings, which is what the YAML display has always shown.
+    const friendly: any = toJsonData(config);
 
     // Helper function to replace null values with friendly messages
     const replaceFriendlyValue = (obj: any, path: string = '') => {
@@ -559,10 +574,10 @@ When searching for elements, the system will check sources in this order:
 ${config.priority.map((s, i) => `${i + 1}. ${getSourceDisplayName(s)}`).join('\n')}
 
 To change settings, use:
-\`dollhouse_config action: "set", setting: "source_priority.order", value: ["local", "github", "collection"]\`
-\`dollhouse_config action: "set", setting: "source_priority.stop_on_first", value: true\`
-\`dollhouse_config action: "set", setting: "source_priority.check_all_for_updates", value: false\`
-\`dollhouse_config action: "set", setting: "source_priority.fallback_on_error", value: true\``;
+\`${formatOperationCall('dollhouse_config', { action: 'set', setting: 'source_priority.order', value: '["local", "github", "collection"]' })}\`
+\`${formatOperationCall('dollhouse_config', { action: 'set', setting: 'source_priority.stop_on_first', value: 'true' })}\`
+\`${formatOperationCall('dollhouse_config', { action: 'set', setting: 'source_priority.check_all_for_updates', value: 'false' })}\`
+\`${formatOperationCall('dollhouse_config', { action: 'set', setting: 'source_priority.fallback_on_error', value: 'true' })}\``;
   }
 
   /**

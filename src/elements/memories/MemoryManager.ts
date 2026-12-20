@@ -27,7 +27,7 @@ import type { MemoryHeadUpdateAdapter, MemoryUpdateCandidate, PendingMemoryUpdat
 import type { ElementValidationResult } from '../../types/elements/IElement.js';
 import { ElementType } from '../../portfolio/types.js';
 import { toSingularLabel } from '../../utils/elementTypeNormalization.js';
-import { BaseElementManager, type MemberActivationFence, type ActivationPublication, type ElementManagerDeps, type ElementUpdateTarget } from '../base/BaseElementManager.js';
+import { BaseElementManager, type DefinitionIntent, type MemberActivationFence, type ActivationPublication, type ElementManagerDeps, type ElementUpdateTarget } from '../base/BaseElementManager.js';
 import {
   STORAGE_LAYER_CONFIG
 } from '../../config/performance-constants.js';
@@ -883,7 +883,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       if (this.upgradeTargetKey() !== target) throw new MemoryDrainRefusedError('Memory owner changed during lookup');
       const selected = this.certifyFreshMutationTarget(name, summaries, failures);
       if (selected && !selected.reference) throw new MemoryDrainRefusedError('Memory target is ambiguous or has no persisted path');
-      if (!selected) throw new Error(`Memory '${name}' not found. Use list_elements to see available memories.`);
+      if (!selected) throw new Error(`${ElementMessages.notFound(ElementType.MEMORY, name)}. ${ElementMessages.listAvailable(ElementType.MEMORY)}`);
       const path = selected.reference;
       const content = await this.readUpgradeContent(path);
       const memory = await this.hydrateDefinitionFromContent(content, path, { stored: true, suppressLoadPolicy: true });
@@ -2438,7 +2438,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
   /**
    * Create a new memory with metadata
    */
-  async create(metadata: Partial<MemoryMetadata> & { content?: string; instructions?: string }): Promise<Memory> {
+  async create(metadata: Partial<MemoryMetadata> & { content?: string; instructions?: string }, intent?: DefinitionIntent): Promise<Memory> {
     if (this.guardedUpdateAdapter) throw new Error('Dormant memory adapter supports UPDATE only');
     // This API creates one initial entry from content; entries belong to structured definitions.
     if (Object.hasOwn(metadata, 'entries')) {
@@ -2450,7 +2450,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     const validationResult = await this.validateAuthoredCreate({...metadata, entries: metadata.content === undefined ? [] : [{content: metadata.content}]}, {
       name: metadata.name,
       description: metadata.description
-    });
+    }, intent);
 
     if (!validationResult.isValid) {
       throw new Error(`Validation failed: ${validationResult.errors.join(', ')}`);

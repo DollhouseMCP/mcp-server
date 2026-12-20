@@ -5,6 +5,7 @@
  * Uses the PersonaManager's unique API and PersonaIndicatorService for formatting.
  */
 
+import { formatOperationCall } from '../../utils/operationCall.js';
 import type { PersonaManager } from '../../persona/PersonaManager.js';
 import type { PersonaIndicatorService } from '../../services/PersonaIndicatorService.js';
 import { ElementNotFoundError } from '../../utils/ErrorHandler.js';
@@ -157,7 +158,7 @@ export class PersonaActivationStrategy extends BaseActivationStrategy implements
     });
     if (restrictionSummaries.length > 0) {
       const summary = restrictionSummaries.join('\n');
-      text += `\n\n**Loaded CLI Restrictions:**\n${summary}\n> Use \`get_effective_cli_policies\` for full details.`;
+      text += `\n\n**Loaded CLI Restrictions:**\n${summary}\n> Use \`${formatOperationCall('get_effective_cli_policies')}\` for full details.`;
     }
 
     return Promise.resolve({

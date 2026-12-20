@@ -75,12 +75,12 @@ export class GenericElementValidator implements ElementValidator {
 
   protected requestShapeIssues(_record: Record<string, unknown>): {path: string; message: string}[] { return []; }
 
-  private validateRawText(record: Record<string, unknown>, gatekeeperBaseline?: Record<string, unknown>): ValidationResult {
+  private validateRawText(record: Record<string, unknown>, gatekeeperBaseline?: Record<string, unknown>, storedRestrictions = false): ValidationResult {
     const shapeIssues = this.requestShapeIssues(record);
     if (shapeIssues.length) return {isValid: false, errors: shapeIssues.map(issue => issue.message), issues: shapeIssues, warnings: []};
     // Memory entries have their own raw string/authority owner, including stored-echo rules.
     const result = validateRawRequestTextFields(Object.fromEntries(Object.entries(record)
-      .filter(([field]) => !this.rawTypeFields.includes(field))), this.elementType, gatekeeperBaseline);
+      .filter(([field]) => !this.rawTypeFields.includes(field))), this.elementType, gatekeeperBaseline, storedRestrictions);
     if (!result.isValid) return result;
     const issues = requestControlNormalizationIssues(record, this.typeControlFields, this.typeFieldAliases);
     return {...result, isValid: issues.length === 0, errors: issues.map(issue => issue.message), issues};
@@ -160,7 +160,7 @@ export class GenericElementValidator implements ElementValidator {
       return ValidatorHelpers.fail(['Data must be a non-null object']);
     }
 
-    const rawSecurity = this.validateRawText(data as Record<string, unknown>);
+    const rawSecurity = this.validateRawText(data as Record<string, unknown>, undefined, options?.storedRestrictions);
     if (!rawSecurity.isValid) return rawSecurity;
 
     // STEP 3: NORMALIZE at the boundary (before value validation)
@@ -241,7 +241,7 @@ export class GenericElementValidator implements ElementValidator {
     const requestChanges = {...changes as Record<string, unknown>};
     // A repeated stored name is not authored input, including during Unicode normalization.
     if (!isChangedRequestName(element as Record<string, unknown>, requestChanges.name)) delete requestChanges.name;
-    const rawSecurity = this.validateRawText(requestChanges, options?.gatekeeperBaseline);
+    const rawSecurity = this.validateRawText(requestChanges, options?.gatekeeperBaseline, options?.storedRestrictions);
     if (!rawSecurity.isValid) return rawSecurity;
 
     // STEP 3: NORMALIZE only authored changes at the boundary.
@@ -766,17 +766,17 @@ function asMetadataRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-export function collectGatekeeperAuthoringIssues(input: Record<string, unknown> | undefined, metadata?: unknown, baseline?: Record<string, unknown>): {path: string; message: string}[] {
+export function collectGatekeeperAuthoringIssues(input: Record<string, unknown> | undefined, metadata?: unknown, baseline?: Record<string, unknown>, storedRestrictions = false): {path: string; message: string}[] {
   return [
     ...requestControlNormalizationIssues(input ?? {}, GATEKEEPER_CONTROL_FIELDS),
     ...requestControlNormalizationIssues(asMetadataRecord(metadata) ?? {}, GATEKEEPER_CONTROL_FIELDS).map(issue => ({...issue, path: `metadata.${issue.path}`})),
-    ...getGatekeeperAuthoringIssues(baseline ? effectiveTypeFields(baseline, input ?? {}, {}, []) : input),
-    ...getGatekeeperAuthoringIssues(baseline ? effectiveTypeFields(baseline, asMetadataRecord(metadata) ?? {}, {}, []) : asMetadataRecord(metadata)).map(issue => ({...issue, path:`metadata.${issue.path}`})),
+    ...getGatekeeperAuthoringIssues(baseline ? effectiveTypeFields(baseline, input ?? {}, {}, []) : input, storedRestrictions ? undefined : input),
+    ...getGatekeeperAuthoringIssues(baseline ? effectiveTypeFields(baseline, asMetadataRecord(metadata) ?? {}, {}, []) : asMetadataRecord(metadata), storedRestrictions ? undefined : asMetadataRecord(metadata)).map(issue => ({...issue, path:`metadata.${issue.path}`})),
   ].map(issue => ({...issue, message:issue.message.replace(/^Invalid gatekeeper policy:\s*/, '').trim()}));
 }
 
 /** Scan every received string key and value, excluding synthetic array index keys. */
-export function validateRawRequestTextFields(record: Record<string, unknown>, type: ElementType, gatekeeperBaseline?: Record<string, unknown>): ValidationResult {
+export function validateRawRequestTextFields(record: Record<string, unknown>, type: ElementType, gatekeeperBaseline?: Record<string, unknown>, storedRestrictions = false): ValidationResult {
   const issues: ElementRequestIssue[] = [];
   const seen = new WeakSet<object>();
   const visit = (value: unknown, path: string, field = ''): void => {
@@ -796,7 +796,7 @@ export function validateRawRequestTextFields(record: Record<string, unknown>, ty
   visit(record, '');
   if (issues.length === 0) {
     issues.push(...requestControlNormalizationIssues(record, ['version']),
-      ...collectGatekeeperAuthoringIssues(record, record.metadata, gatekeeperBaseline));
+      ...collectGatekeeperAuthoringIssues(record, record.metadata, gatekeeperBaseline, storedRestrictions));
   }
   return {isValid: issues.length === 0, errors: issues.map(issue => issue.message), warnings: [], ...(issues.length ? {issues} : {})};
 }

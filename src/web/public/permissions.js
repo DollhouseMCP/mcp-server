@@ -356,9 +356,10 @@
     card.dataset.authorityDirty = dirty ? 'true' : 'false';
     card.setAttribute('aria-busy', authorityUiState.requestState === AUTHORITY_MODE_REQUEST_STATES.saving ? 'true' : 'false');
 
-    if (authorityUiState.feedback) {
+    const feedback = [authorityUiState.feedback, ...authority.warnings ?? []].filter(Boolean).join(' ');
+    if (feedback) {
       message.hidden = false;
-      message.textContent = authorityUiState.feedback;
+      message.textContent = feedback;
       message.dataset.kind = authorityUiState.feedbackKind;
     } else {
       message.hidden = true;
@@ -646,6 +647,7 @@
         <span class="perm-source-type">${esc(el.type)}</span>
         <span class="perm-source-name">${esc(el.element_name || el.name || '')}</span>
         ${invalidBadge}
+        ${(el.guidance || []).map(line => '<span class="perm-source-warning">' + esc(line) + '</span>').join('')}
         ${description}
       </li>
     `;
@@ -673,6 +675,7 @@
           element_name: element.element_name,
           description: element.description,
           invalidGatekeeperPolicy: !!element.invalidGatekeeperPolicy,
+          guidance: element.guidance,
           invalidGatekeeperMessage: element.invalidGatekeeperMessage,
         };
       }),

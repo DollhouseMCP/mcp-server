@@ -1,3 +1,5 @@
+import { JSON_SCHEMA, load } from 'js-yaml';
+import { getAnyOperationSchema } from '../../../src/handlers/mcp-aql/OperationSchema.js';
 import { SyncHandler, SyncOperationOptions } from '../../../src/handlers/SyncHandlerV2.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { DollhouseContainer } from '../../../src/di/Container.js';
@@ -302,6 +304,18 @@ describe('SyncHandler', () => {
       });
 
       describe('download formatting', () => {
+        it('forwards the documented download type as the portfolio index key', async () => {
+          const example = getAnyOperationSchema('portfolio_element_manager')!.examples![0];
+          const { params } = load(example, { schema: JSON_SCHEMA }) as { params: SyncOperationOptions };
+          mockServices.configManager.getSetting.mockReturnValue(true);
+          mockServices.syncManager.handleSyncOperation.mockResolvedValue({ success: true, message: 'Download complete' });
+          const result = await handler.handleSyncOperation(params);
+          expect(mockServices.syncManager.handleSyncOperation).toHaveBeenCalledWith(
+            expect.objectContaining({ operation: 'download', element_type: ElementType.PERSONA }),
+          );
+          expect(result.content[0].text).toContain('Element Downloaded');
+        });
+
         it('should format single download result', async () => {
           mockServices.syncManager.handleSyncOperation.mockResolvedValue({
             success: true,

@@ -14,6 +14,7 @@
  * @since v2.1.0 - Durable block storage (Issue #402)
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { validateAgentName } from './validateAgentName.js';
 import { logger } from '../utils/logger.js';
@@ -25,6 +26,13 @@ import { isStateObject } from '../state/persistence-utils.js';
 import { FileDangerZoneBlockStore, ResetSnapshotChangedError } from '../state/FileDangerZoneBlockStore.js';
 import { SlidingWindowRateLimiter } from '../utils/SlidingWindowRateLimiter.js';
 import type { DialogApprovalRequest, DialogApprovalResult } from '../web/console/consoleToken.js';
+
+function verifyChallengeResolution(verificationId: string, localStdio: boolean): string {
+  const call = localStdio
+    ? formatOperationCall('verify_challenge', { challenge_id: verificationId })
+    : formatOperationCall('verify_challenge', { challenge_id: verificationId, code: '<code from screen>' });
+  return `Use ${call} to unblock this agent.`;
+}
 
 /** Rolling-window size for block-duration metrics (matches SecurityMonitor/LogManager). */
 const METRICS_WINDOW_SIZE = 1000;
@@ -657,7 +665,7 @@ export class DangerZoneEnforcer {
         return {
           blocked: true,
           reason: `Blocked-agent state is unavailable (${this.unavailableReason}) at ${this.store.location}.`,
-          resolution: 'Request a local reset using request_blocked_agent_reset and review the desktop prompt.',
+          resolution: `Request a local reset with ${formatOperationCall('request_blocked_agent_reset')} and review the desktop prompt.`,
         };
       }
       return {
@@ -672,14 +680,13 @@ export class DangerZoneEnforcer {
       return { blocked: false };
     }
 
-    const codeParameter = localStdio ? '' : ', code: "<code from screen>"';
     return {
       blocked: true,
       eventId: context.eventId,
       reason: context.reason,
       // Issue #142 / #405: Actionable verify_challenge instructions
       resolution: context.verificationId
-        ? `Use verify_challenge with params { challenge_id: "${context.verificationId}"${codeParameter} } to unblock this agent.`
+        ? verifyChallengeResolution(context.verificationId, localStdio)
         : 'Contact administrator to enable danger zone operations',
       verificationId: context.verificationId,
       sessionId: context.sessionId,

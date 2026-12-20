@@ -552,7 +552,7 @@ describe('MCP-AQL Permission Guard Integration', () => {
   });
 
   describe('Permission reason messages', () => {
-    it('should include "additive, non-destructive nature" for CREATE violations', async () => {
+    it('should include "creation, import or synchronization role" for CREATE violations', async () => {
       const result = await mcpAqlHandler.handleRead({
         operation: 'create_element',
         params: {
@@ -564,11 +564,11 @@ describe('MCP-AQL Permission Guard Integration', () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        expect(result.error).toContain('additive, non-destructive nature');
+        expect(result.error).toContain('This operation is classified as CREATE due to its creation, import or synchronization role.');
       }
     });
 
-    it('should include "read-only, safe nature" for READ violations', async () => {
+    it('should include "query, activation or configuration role" for READ violations', async () => {
       const result = await mcpAqlHandler.handleCreate({
         operation: 'list_elements',
         params: {
@@ -578,7 +578,7 @@ describe('MCP-AQL Permission Guard Integration', () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        expect(result.error).toContain('read-only, safe nature');
+        expect(result.error).toContain('This operation is classified as READ due to its query, activation or configuration role.');
       }
     });
 

@@ -240,7 +240,7 @@ interface TypeDetails extends TypeInfo {
     "operations": [
       { "name": "create_element", "endpoint": "CREATE", "description": "Create a new element of any type" },
       { "name": "import_element", "endpoint": "CREATE", "description": "Import an element from exported data" },
-      { "name": "activate_element", "endpoint": "CREATE", "description": "Activate an element for use in session" },
+      { "name": "activate_element", "endpoint": "READ", "description": "Activate an element for use in session" },
       { "name": "list_elements", "endpoint": "READ", "description": "List elements with filtering and pagination" },
       { "name": "get_element", "endpoint": "READ", "description": "Get an element by name" },
       { "name": "edit_element", "endpoint": "UPDATE", "description": "Edit an element using GraphQL-aligned nested input objects" },
@@ -273,7 +273,7 @@ interface TypeDetails extends TypeInfo {
       "description": "Create a new element of any type",
       "permissions": {
         "readOnly": false,
-        "destructive": false
+        "destructive": true
       },
       "parameters": [
         { "name": "element_name", "type": "string", "required": true, "description": "Element name" },

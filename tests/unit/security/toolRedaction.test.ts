@@ -1,6 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
 import { getApprovableToolNames } from '../../../src/security/approvableTools.js';
-import { TOOL_REDACTION, canonicalJSON, redactToolInput } from '../../../src/security/toolRedaction.js';
+import { TOOL_REDACTION, canonicalJSON, normalizeCliApprovalRecord, redactToolInput } from '../../../src/security/toolRedaction.js';
+import { projectSessionApproval } from '../../../src/web-console/modules/approvals/ApprovalPrivacyProjectors.js';
+import { GatekeeperHandler, type GatekeeperHandlerDeps } from '../../../src/handlers/mcp-aql/GatekeeperHandler.js';
 import { StaticAuditHmacKeyResolver } from '../../../src/security/auditHmacKey.js';
 
 const resolver = new StaticAuditHmacKeyResolver('11'.repeat(32));
@@ -139,5 +141,36 @@ describe('toolRedaction', () => {
   it('canonicalJSON skips undefined values so explicit-vs-implicit absence hashes identically', () => {
     expect(canonicalJSON({ a: 1, b: undefined, c: 2 })).toBe(canonicalJSON({ a: 1, c: 2 }));
     expect(canonicalJSON([1, undefined, 2])).toBe('[1,null,2]');
+  });
+});
+
+describe.each([
+  ['digest', { toolInputDigest: { provider: 'mail', path: '/items' }, toolInputHash: 'static:hash' }],
+  ['legacy toolInput', { toolInput: { provider: 'mail', path: '/items' } }],
+] as const)('restored entry_point in the %s branch', (_branch, shape) => {
+  const restore = (entryPoint: string) => normalizeCliApprovalRecord({
+    requestId: 'cli-11111111-1111-4111-8111-111111111111', toolName: 'integration_request', ...shape, entry_point: entryPoint,
+  }, false, resolver);
+
+  /** The approval message for a restored record, through the real approve_cli_permission handler. */
+  const approvalMessage = async (record: Awaited<ReturnType<typeof restore>>) => {
+    const handler = new GatekeeperHandler({
+      gatekeeper: { approveCliRequest: async () => record },
+    } as unknown as GatekeeperHandlerDeps);
+    const result = await handler.dispatch('approveCliPermission', { request_id: record.requestId, scope: 'single' });
+    return (result as { message: string }).message;
+  };
+
+  it.each(['discrete_tool', 'legacy_unknown_entry'])('drops the removed or unknown entry point %s', async entryPoint => {
+    const restored = await restore(entryPoint);
+    expect(restored).not.toHaveProperty('entry_point');
+    expect(projectSessionApproval({ entry_point: restored.entry_point, approval_id: restored.requestId })).not.toHaveProperty('entry_point');
+    expect(await approvalMessage(restored)).toBe("Approved single use of 'integration_request'. Retry the original call with the same arguments.");
+  });
+
+  it.each(['mcp_aql_execute', 'mcp_aql', 'promoted_tool', 'legacy_tool_args'])('keeps the supported entry point %s', async entryPoint => {
+    const restored = await restore(entryPoint);
+    expect(restored.entry_point).toBe(entryPoint);
+    expect(projectSessionApproval({ entry_point: restored.entry_point })).toMatchObject({ entry_point: entryPoint });
   });
 });

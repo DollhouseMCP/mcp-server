@@ -969,7 +969,7 @@ it.each([
   [2/3] 🔄 Syncing "second"... ❌
 
 🛑 **Sync stopped** — 1/3 elements synced.
-GitHub refused the token. Run \`setup_github_auth\` to sign in again.${hint}`);
+GitHub refused the token. Run \`{ operation: "setup_github_auth" }\` to sign in again.${hint}`);
 });
 
 it('reports zero saves when the first upload returns 401', async () => {

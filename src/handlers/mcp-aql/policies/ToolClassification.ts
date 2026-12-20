@@ -1,3 +1,7 @@
+import { batchRejection } from '../BatchPreflight.js';
+import { isConfigRead, resolveOperationName } from '../OperationRouter.js';
+import type { OperationInput } from '../types.js';
+import { effectiveRequest, receivedEndpoint, retiredCandidates, retiredRequest } from './RetiredTools.js';
 import { isIntegrationRequestEnvelope, integrationRequestParams, normalizeMcpToolName } from '../../../security/IntegrationRequestEnvelope.js';
 /**
  * Tool Classification for CLI-Level Permission Prompts
@@ -13,7 +17,7 @@ import { isIntegrationRequestEnvelope, integrationRequestParams, normalizeMcpToo
 
 import { MAX_INTEGRATION_REQUEST_PATH_LENGTH } from '../../../config/integration-constants.js';
 import { hasUnsafeMultilineShellInput, matchesPattern } from '../../../utils/patternMatcher.js';
-import { isActiveSummary, isAllowlistRecovery, isSingleOperation } from './RecoveryRequest.js';
+import { isActiveSummary, isAllowlistRecovery, isSingleOperation, removesContributor } from './RecoveryRequest.js';
 import { logger } from '../../../utils/logger.js';
 import { resolveInputElementType } from '../shared.js';
 import { blocksElementType, type ActiveElement } from './ElementPolicies.js';
@@ -48,6 +52,8 @@ export interface CliToolPolicyResult {
   behavior: 'allow' | 'deny' | 'evaluate' | 'confirm';
   message?: string;
   confirmSource?: string;
+  denySource?: string;
+  retiredConfirmation?: boolean;
   policyContext?: PolicyEvaluationContext;
 }
 
@@ -101,12 +107,9 @@ const SAFE_MCP_OPERATIONS = new Set([
   'get_collection_content',
   'get_collection_cache_health',
   'portfolio_status',
-  'portfolio_config',
   'search_portfolio',
   'search_all',
-  'check_github_auth',
   'oauth_helper_status',
-  'dollhouse_config',
   'get_build_info',
   'get_cache_budget_report',
   'query_logs',
@@ -319,7 +322,7 @@ export function classifyTool(
 
   // MCP tool calls: auto-allow gatekeeper-essential and safe read-only operations, evaluate others
   if (toolName.startsWith('mcp__')) {
-    return classifyMcpToolCall(normalizedName, toolInput);
+    return classifyMcpToolCall(normalizedName, toolInput, receivedEndpoint(toolName)?.endpoint);
   }
 
   // Edit, Write, Agent, NotebookEdit, etc.: moderate risk
@@ -334,7 +337,7 @@ export function classifyTool(
 const AQL_ENDPOINT = /^mcp_aql(?:_(?:read|create|update|delete|execute))?$/u;
 
 /** Classify an `mcp__*` tool call by its operation. */
-function classifyMcpToolCall(normalizedName: string, toolInput: Record<string, unknown>): ToolClassificationResult {
+function classifyMcpToolCall(normalizedName: string, toolInput: Record<string, unknown>, endpoint: string | undefined): ToolClassificationResult {
   const operation = isSingleOperation(toolInput) && typeof toolInput.operation === 'string' ? toolInput.operation : '';
   if (operation && AQL_ENDPOINT.test(normalizedName)
       && (GATEKEEPER_ESSENTIAL_OPERATIONS.has(operation) || isActiveSummary(normalizedName, toolInput))) {
@@ -345,13 +348,36 @@ function classifyMcpToolCall(normalizedName: string, toolInput: Record<string, u
       reason: `Gatekeeper-essential operation '${operation}' — cannot be blocked by permission_prompt`,
     };
   }
-  if (operation && SAFE_MCP_OPERATIONS.has(operation)) {
+  const request = endpoint ? effectiveRequest(toolInput, endpoint) : undefined;
+  if (!request?.operations || request.hasBatchField) return moderateMcpRisk();
+  const calls = request.operations;
+  if (!request.standalone && batchRejection(calls)) return moderateMcpRisk();
+  let result: ToolClassificationResult | undefined;
+  for (const call of calls) {
+    result = classifyOperation(call);
+    if (result.riskLevel !== 'safe') return result;
+  }
+  return result ?? moderateMcpRisk();
+}
+
+// Without a concrete call, argument-dependent operations must be treated as writes.
+export function isReadOnlyOperation(operation: string, params?: Record<string, unknown>): boolean {
+  return SAFE_MCP_OPERATIONS.has(operation) || (params !== undefined && isConfigRead(operation, params));
+}
+
+function classifyOperation(call: OperationInput): ToolClassificationResult {
+  const operation = resolveOperationName(call.operation);
+  if (isReadOnlyOperation(operation, call.params ?? {})) {
     return {
       riskLevel: 'safe',
       behavior: 'allow',
       reason: `Read-only MCP operation '${operation}'`,
     };
   }
+  return moderateMcpRisk();
+}
+
+function moderateMcpRisk(): ToolClassificationResult {
   return { riskLevel: 'moderate', behavior: 'evaluate', reason: 'MCP tool call requires policy evaluation' };
 }
 
@@ -611,7 +637,8 @@ export function getStaticPolicyData() {
 export function evaluateCliToolPolicy(
   toolName: string,
   toolInput: Record<string, unknown>,
-  activeElements: ActiveElement[]
+  activeElements: ActiveElement[],
+  purpose: 'hook' | 'activation' = 'hook',
 ): CliToolPolicyResult {
   const evaluatedElements: PolicyEvaluationContext['evaluatedElements'] = [];
   const decisionChain: string[] = [];
@@ -639,20 +666,7 @@ export function evaluateCliToolPolicy(
   const targetType = AQL_ENDPOINT.test(normalizeMcpToolName(toolName)) && typeof toolInput.operation === 'string'
     ? resolveInputElementType({ ...toolInput, operation: toolInput.operation }) : undefined;
   const policyContext = { evaluatedElements, decisionChain };
-  const restrictions = activeElements.map(element =>
-    evaluateElementRestrictions(element, matchTargets, targetType));
-  // Live and persisted policies can share a source. Order their matched
-  // rules too, so both the selected reason and the trace are deterministic.
-  restrictions.sort((a, b) => {
-    if (a.source !== b.source) return a.source < b.source ? -1 : 1;
-    const left = JSON.stringify(a), right = JSON.stringify(b);
-    if (left === right) return 0;
-    return left < right ? -1 : 1;
-  });
-  for (const rule of restrictions) {
-    evaluatedElements.push(rule.summary);
-    decisionChain.push(...rule.trace);
-  }
+  const restrictions = collectRestrictions(activeElements, matchTargets, targetType, policyContext);
   const denial = resolveExplicitDenial(restrictions, targetType, policyContext, startTime);
   if (denial) return denial;
 
@@ -665,6 +679,9 @@ export function evaluateCliToolPolicy(
     decisionChain.push('Single-operation recovery — continue to approval and server checks');
   }
 
+  // Keep the literal allowlist result final. A migrated confirmation cannot satisfy it.
+  const migrated = purpose === 'activation' ? undefined : applyRetiredRestrictions(toolName, toolInput, activeElements, restrictions, policyContext);
+  if (migrated?.behavior === 'deny') return migrated;
   const confirmation = restrictions.find(rule => rule.confirm);
   if (confirmation?.confirm) {
     logger.debug(`[CliPolicy] CONFIRM: ${confirmation.label} confirm pattern matched (${elapsed(startTime)})`);
@@ -676,6 +693,7 @@ export function evaluateCliToolPolicy(
     };
   }
 
+  if (migrated) return migrated;
   if (allowed) {
     decisionChain.push('Tool matched allowlist — fall through to default');
     logger.debug(`[CliPolicy] ${toolName}: matched allowlist, fall through to default (${elapsed(startTime)})`);
@@ -685,6 +703,69 @@ export function evaluateCliToolPolicy(
   }
 
   return { behavior: 'evaluate', policyContext };
+}
+
+function collectRestrictions(
+  activeElements: ActiveElement[], matchTargets: string[], targetType: string | undefined,
+  { evaluatedElements, decisionChain }: PolicyEvaluationContext,
+) {
+  const restrictions = activeElements.map(element =>
+    evaluateElementRestrictions(element, matchTargets, targetType));
+  // Live and persisted policies can share a source. Order their matched
+  // rules too, so both the selected reason and the trace are deterministic.
+  restrictions.sort((a, b) => {
+    if (a.source !== b.source) return a.source < b.source ? -1 : 1;
+    const left = restrictionOrderKey(a), right = restrictionOrderKey(b);
+    if (left === right) return 0;
+    return left < right ? -1 : 1;
+  });
+  for (const rule of restrictions) {
+    evaluatedElements.push(rule.summary);
+    decisionChain.push(...rule.trace);
+  }
+  return restrictions;
+}
+
+// Compare the matched rules first, then the patterns used for retired calls.
+// The contributor is needed for recovery but may contain unrelated, cyclic metadata.
+function restrictionOrderKey(rule: ReturnType<typeof evaluateElementRestrictions>): string {
+  const { source, label, deny, confirm, allow, hasAllowPatterns, scopeBlocked, summary, trace } = rule;
+  // Preserve the original object key order and omission of undefined fields.
+  const matched = { source, label, deny, confirm, allow, hasAllowPatterns, scopeBlocked, summary, trace };
+  return JSON.stringify([matched, rule.denyPatterns, rule.confirmPatterns]);
+}
+
+function applyRetiredRestrictions(
+  tool: string, input: Record<string, unknown>, elements: ActiveElement[],
+  rules: ReturnType<typeof evaluateElementRestrictions>[], context: PolicyEvaluationContext,
+): CliToolPolicyResult | undefined {
+  const candidates = retiredCandidates(tool);
+  if (!candidates || !rules.some(rule => findPatternMatch('denyPatterns', rule.denyPatterns, candidates.names)
+    || findPatternMatch('confirmPatterns', rule.confirmPatterns, candidates.names))) return undefined;
+  const { names, standalone } = retiredRequest(candidates, input);
+  if (!names.length || (standalone && essentialRequest(standalone))) return undefined;
+  let confirmation: CliToolPolicyResult | undefined;
+  for (const rule of rules) {
+    if (standalone && removesContributor(standalone, rule.element, elements)) continue;
+    const deny = findPatternMatch('denyPatterns', rule.denyPatterns, names);
+    if (deny) {
+      const message = 'Denied by ' + rule.label + ' retired rule "' + deny.matchedPattern + '" covering ' + deny.matchedTarget;
+      context.decisionChain.push(message);
+      return { behavior: 'deny', message, denySource: rule.source, policyContext: context };
+    }
+    const confirm = findPatternMatch('confirmPatterns', rule.confirmPatterns, names);
+    if (confirm && !confirmation) confirmation = {
+      behavior: 'confirm', retiredConfirmation: true, confirmSource: rule.source, policyContext: context,
+      message: 'Requires approval for retired rule "' + confirm.matchedPattern + '" in ' + rule.label,
+    };
+  }
+  return confirmation;
+}
+
+function essentialRequest(input: { operation: string; params?: Record<string, unknown> }) {
+  if (GATEKEEPER_ESSENTIAL_OPERATIONS.has(input.operation)) return true;
+  const instructions = input.params?.include_instructions;
+  return input.operation === 'get_active_elements' && (instructions === undefined || instructions === false);
 }
 
 function resolveExplicitDenial(
@@ -773,7 +854,10 @@ function evaluateElementRestrictions(
   } else if (hasAllowPatterns) {
     decisionChain.push(`${label}: allowPatterns defined but no match`);
   }
-  return { source: `${type}:${name}`, label, deny, confirm, allow, hasAllowPatterns, scopeBlocked, summary, trace: decisionChain };
+  return {
+    source: `${type}:${name}`, label, deny, confirm, allow, hasAllowPatterns, scopeBlocked, summary, trace: decisionChain,
+    element, denyPatterns, confirmPatterns,
+  };
 }
 
 /** Format elapsed time since startTime in milliseconds. */

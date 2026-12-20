@@ -32,6 +32,11 @@ async function readPresenceOrMissing(root, name, readPeerPresence) {
   }
 }
 
+// Read the next file only after the previous peer's liveness and lease checks.
+async function* readPresenceEntries(root, names, readPeerPresence) {
+  for (const name of names) yield readPresenceOrMissing(root, name, readPeerPresence);
+}
+
 function matchesAuthorityPeer(peer, profile, session, processExists) {
   if (peer === undefined || peer.hostPlatform !== platform || !processExists(peer.pid)) return false;
   if (profile.pinnedSessionId && profile.pinnedSessionId !== peer.id) return false;
@@ -50,8 +55,7 @@ async function authority(runDir, session) {
   const names = await listPresenceNames(root);
   if (names.length > 256) throw new Error('Oversized inventory');
   let selected;
-  for (const name of names) {
-    const peer = await readPresenceOrMissing(root, name, readPeerPresence);
+  for await (const peer of readPresenceEntries(root, names, readPeerPresence)) {
     if (!matchesAuthorityPeer(peer, profile, session, processExists)) continue;
     if (selected || peer.expiresAt <= Date.now()) throw new Error('Session unavailable');
     selected = peer;
@@ -68,7 +72,7 @@ async function validProjection({ policyRevision, additionalContext }) {
   if (!additionalContext.startsWith(header)) return false;
   const [directive, ...lines] = additionalContext.slice(header.length).split('\n');
   if (directive === COMPACT_TEXT.empty) return lines.length === 0;
-  if (![COMPACT_TEXT.mcpaql, COMPACT_TEXT.discrete, COMPACT_TEXT.restricted].includes(directive) || !lines.length) return false;
+  if (![COMPACT_TEXT.instructions, COMPACT_TEXT.restricted].includes(directive) || !lines.length) return false;
   if (lines.at(-1) === COMPACT_TEXT.omitted) lines.pop();
   return lines.length <= 64 && lines.every(validCompactIdentity);
 }

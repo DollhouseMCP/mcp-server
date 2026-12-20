@@ -7,7 +7,7 @@
 - `src/portfolio/VerbTriggerManager.ts` – verb/action mapping  
 - `src/portfolio/RelationshipManager.ts` – relationship discovery  
 - `src/handlers/EnhancedIndexHandler.ts` – MCP tooling facade  
-- `src/server/tools/EnhancedIndexTools.ts` – registered MCP tools  
+- `src/server/tools/MCPAQLTools.ts` – MCP-AQL tools
 
 ---
 
@@ -123,7 +123,7 @@ context:
 ### Integration Points
 
 - **DI Container** (`src/di/Container.ts`) registers `EnhancedIndexManager`, injects dependencies, and exposes `EnhancedIndexHandler`.
-- **MCP Tools** (`src/server/tools/EnhancedIndexTools.ts`) register:
+- **MCP-AQL operations** defined in `src/handlers/mcp-aql/OperationSchema.ts` include:
   - `find_similar_elements`
   - `get_element_relationships`
   - `search_by_verb`

@@ -1,3 +1,4 @@
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { integrationRetryGuidance } from '../../security/IntegrationEntryPoint.js';
 import type { PolicyReport } from '../../services/policy/PolicyReport.js';
 import { effectiveCliApprovalScopes, requireCliApprovalScope } from './CliApprovalScopes.js';
@@ -14,6 +15,7 @@ import { env } from '../../config/env.js';
 import type { ChallengeMetadata } from '../../state/IChallengeStore.js';
 import { ConsoleTokenStore, type DialogApprovalRequest } from '../../web/console/consoleToken.js';
 import { ApprovalService } from '../../web-console/modules/approvals/ApprovalService.js';
+import { buildElementPolicyReport } from './ElementPolicyReport.js';
 import { localOverrideActor, type OverrideAction, type resolveOverrideRule } from './LocalPolicyOverrides.js';
 import { getPermissionHookStatus } from '../../utils/permissionHooks.js';
 import {
@@ -33,7 +35,6 @@ import type { ActiveElement } from './policies/index.js';
 import {
   findConfirmAdvisoryElements,
   findConfirmDenyingElement,
-  getGatekeeperDiagnostics,
 } from './policies/ElementPolicies.js';
 import {
   assessRisk,
@@ -162,6 +163,12 @@ function localApprovalRequest(
 ): DialogApprovalRequest {
   const operationDigest = createHash('sha256').update(JSON.stringify(operation)).digest('hex');
   return { requestId, sessionId, operationDigest, expiresAt };
+}
+
+export function authorityWarnings(state: Awaited<ReturnType<typeof readPermissionAuthorityState>>,
+  context: Parameters<typeof localOverrideActor>[0]) {
+  if (!state.warnings?.length) return {};
+  return { warnings: localOverrideActor(context) ? state.warnings : ['Review Claude Code permission settings locally.'] };
 }
 
 export class GatekeeperHandler {
@@ -321,9 +328,8 @@ export class GatekeeperHandler {
       elementType,
     });
     throw new Error(
-      `Operation cannot be confirmed — ${denyingElement.type} "${denyingElement.name}" has sandboxed this session. ` +
-      `All confirmations are blocked while this element is active. ` +
-      `Deactivate the element to restore confirmation capability.`
+      `${denyingElement.type} "${denyingElement.name}" blocks explicit confirm_operation requests. ` +
+      'Existing grants remain valid. Ordinary pending calls still auto-confirm for that dispatch only.'
     );
   }
 
@@ -370,7 +376,7 @@ export class GatekeeperHandler {
     if (challengeIsForDeadlockRelief(challengePreCheck)) {
       throw new VerificationError(
         GatekeeperErrorCode.VERIFICATION_FAILED,
-        'This verification code is reserved for deadlock relief. Use release_deadlock with challenge_id and code to complete the reset.'
+        `This verification code is reserved for deadlock relief. Use ${formatOperationCall('release_deadlock', { challenge_id: '<this challenge_id>', code: '<this code>' })} to complete the reset.`
       );
     }
 
@@ -727,8 +733,8 @@ export class GatekeeperHandler {
       challenge_id: challengeId,
       agent_name: agentName,
       message: session?.transport === 'stdio'
-        ? `Agent '${agentName}' is now blocked. Call verify_challenge with the challenge ID to request approval.`
-        : `Agent '${agentName}' is now blocked. A verification code has been displayed to the user. They must type it to proceed via verify_challenge.`,
+        ? `Agent '${agentName}' is now blocked. Call ${formatOperationCall('verify_challenge', { challenge_id: challengeId })} to request approval.`
+        : `Agent '${agentName}' is now blocked. A verification code has been displayed to the user. They must type it to proceed with ${formatOperationCall('verify_challenge', { challenge_id: challengeId, code: '<displayed code>' })}.`,
     };
   }
 
@@ -936,6 +942,7 @@ export class GatekeeperHandler {
       behavior: 'deny',
       denialKind: 'hard',
       message: elementDecision.message,
+      ...(elementDecision.denySource && { policySource: elementDecision.denySource }),
       ...(agentIdentity && { agent_identity: agentIdentity }),
       classification: {
         riskLevel: classification.riskLevel,
@@ -983,9 +990,13 @@ export class GatekeeperHandler {
       ttlMs,
     });
 
+    const approveCall = formatOperationCall('approve_cli_permission', { request_id: requestId });
+    const message = this.deps.contextTracker?.getSessionContext?.()?.transport === 'stdio'
+      ? `Requires human approval. Request ID: ${requestId}. This denial grants no permission. To ask the user, call ${approveCall}: it opens a local approval dialog, and the tool stays blocked unless the user approves there.`
+      : `Requires human approval. Request ID: ${requestId}. This denial grants no permission. Do not approve it yourself: an approval may be relayed with ${approveCall} only after the operator has explicitly approved this request.`;
     return {
       behavior: 'deny',
-      message: `Requires human approval. Request ID: ${requestId}. Call approve_cli_permission to authorize.`,
+      message,
       classification: {
         riskLevel: classification.riskLevel,
         reason: classification.reason,
@@ -1024,9 +1035,9 @@ export class GatekeeperHandler {
     const reportingScope = params.reporting_scope === 'dashboard';
     const report: PolicyReport<ActiveElement> = reportingScope && !toolName
       ? await this.deps.getPolicyReportElements(reportSessionId)
-      : { items: await this.deps.getActiveElements(), failures: [], complete: true };
+      : { items: await this.deps.getActiveElements(reportSessionId), failures: [], complete: true };
     const policyElements = report.items;
-    const elementPolicies = this.buildElementPolicyReport(policyElements);
+    const elementPolicies = buildElementPolicyReport(policyElements);
     const combined = this.combineElementPolicies(elementPolicies);
     const evaluation = toolName ? await this.evaluateToolAgainstPolicies(toolName, toolInput, policyElements, params) : undefined;
     const enforcement = this.buildEnforcementAdvisory(combined, elementPolicies);
@@ -1054,26 +1065,6 @@ export class GatekeeperHandler {
     };
   }
 
-  private buildElementPolicyReport(policyElements: ActiveElement[]): Array<Record<string, unknown>> {
-    return policyElements.map(el => {
-      const diagnostics = getGatekeeperDiagnostics(el.metadata);
-      return {
-        type: el.type,
-        name: el.name,
-        allowPatterns: el.metadata.gatekeeper?.externalRestrictions?.allowPatterns ?? [],
-        confirmPatterns: el.metadata.gatekeeper?.externalRestrictions?.confirmPatterns ?? [],
-        denyPatterns: el.metadata.gatekeeper?.externalRestrictions?.denyPatterns ?? [],
-        allowOperations: el.metadata.gatekeeper?.allow ?? [],
-        confirmOperations: el.metadata.gatekeeper?.confirm ?? [],
-        denyOperations: el.metadata.gatekeeper?.deny ?? [],
-        description: el.metadata.gatekeeper?.externalRestrictions?.description ?? null,
-        invalidGatekeeperPolicy: !!diagnostics,
-        invalidGatekeeperMessage: diagnostics?.message,
-        sessionIds: (el.metadata as Record<string, unknown>).sessionIds ?? undefined,
-      };
-    });
-  }
-
   private combineElementPolicies(elementPolicies: Array<Record<string, unknown>>): {
     allowPatterns: unknown[];
     confirmPatterns: unknown[];
@@ -1098,7 +1089,7 @@ export class GatekeeperHandler {
     policyElements: ActiveElement[],
     params: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    const outcome = await this.toolDecision(toolName, toolInput, params, async () => policyElements);
+    const outcome = await this.toolDecision(toolName, toolInput, params, () => Promise.resolve(policyElements));
     const { classification: toolClassification, elementDecision: policyResult } = outcome;
 
     return {
@@ -1158,7 +1149,7 @@ export class GatekeeperHandler {
     hookStatus: ReturnType<typeof getPermissionHookStatus>
   ): string | undefined {
     if (hasCliRestrictions && !enforcementReady) {
-      return 'Policies are loaded but NOT enforced. No permission hook detected and permission_prompt has not been called. Run open_setup and reinstall, or launch the CLI client with --permission-prompt-tool.';
+      return `Policies are loaded but NOT enforced. No permission hook detected and permission_prompt has not been called. Run ${formatOperationCall('open_setup')} and reinstall, or launch the CLI client with --permission-prompt-tool.`;
     }
     if (hasCliRestrictions && hookStatus.installed && !this.deps.gatekeeper.isPermissionPromptActive) {
       return `Policies are loaded. Permission hook detected for ${hookStatus.host ?? 'a supported client'}, so enforcement depends on using that client configuration.`;
@@ -1174,6 +1165,7 @@ export class GatekeeperHandler {
     const authorityState = await readPermissionAuthorityState();
     return {
       defaultMode: authorityState.defaultMode,
+      ...authorityWarnings(authorityState, this.deps.contextTracker?.getSessionContext?.()),
       updatedAt: authorityState.updatedAt,
       supportedHosts: [...PERMISSION_AUTHORITY_HOSTS],
       supportedModes: [...PERMISSION_AUTHORITY_MODES],

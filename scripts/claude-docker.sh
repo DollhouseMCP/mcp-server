@@ -16,7 +16,7 @@ IMAGE_NAME="claude-mcp-test-env"
 MCP_CONFIG="/home/claude/.config/claude-code/config.json"
 
 # Check if API key is set
-if [ -z "$ANTHROPIC_API_KEY" ]; then
+if [[ -z "$ANTHROPIC_API_KEY" ]]; then
     echo -e "${RED}❌ ANTHROPIC_API_KEY not set${NC}"
     echo "Please export your API key first:"
     echo "  export ANTHROPIC_API_KEY='sk-ant-api03-...'"
@@ -30,27 +30,27 @@ show_usage() {
     echo "Options:"
     echo "  -b, --build           Build the Docker image first"
     echo "  -i, --interactive     Run in interactive mode"
-    echo "  -a, --allow-all       Allow ALL DollhouseMCP tools (recommended)"
-    echo "  -t, --allow TOOLS     Allow specific tools (comma-separated)"
+    echo "  -a, --allow-all       Pre-approve all DollhouseMCP tools"
+    echo "  -t, --allow TOOLS     Pre-approve named tools (comma-separated)"
     echo "  -d, --dangerous       Use --dangerously-skip-permissions (not recommended)"
     echo "  -m, --model MODEL     Use specific model (default: sonnet)"
     echo "  -h, --help            Show this help message"
     echo ""
     echo "Permission Modes:"
     echo "  Default:    Asks for permission for each tool"
-    echo "  --allow-all: Pre-approves all DollhouseMCP tools (safe)"
+    echo "  --allow-all: Pre-approves all DollhouseMCP tools"
     echo "  --allow:    Pre-approves specific tools only"
     echo "  --dangerous: Bypasses ALL permissions (risky)"
     echo ""
     echo "Examples:"
-    echo "  $0 --allow-all 'List all personas'"
-    echo "  $0 --allow mcp__dollhousemcp__list_elements 'Show personas'"
-    echo "  $0 --interactive --allow-all"
+    echo "  $0 --allow mcp__dollhousemcp__mcp_aql_read 'Show personas'"
+    echo "  This pre-approves every operation the read endpoint routes, including activation and configuration changes."
+    echo "  $0 --interactive"
     echo ""
     echo "MCP Tool Examples:"
-    echo "  'Use mcp__dollhousemcp__list_elements to list personas'"
-    echo "  'Use mcp__dollhousemcp__get_build_info to show version'"
-    echo "  'Use mcp__dollhousemcp__browse_collection to browse'"
+    echo "  'Use mcp__dollhousemcp__mcp_aql_read with { operation: \"list_elements\", params: { element_type: \"persona\" } } to list personas'"
+    echo "  'Use mcp__dollhousemcp__mcp_aql_read with { operation: \"get_build_info\" } to show version'"
+    echo "  'Use mcp__dollhousemcp__mcp_aql_read with { operation: \"browse_collection\" } to browse'"
 }
 
 # Parse arguments
@@ -101,10 +101,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Validate prompt input if provided
-if [ -n "$PROMPT" ]; then
+if [[ -n "$PROMPT" ]]; then
     # Check prompt length (max 1000 characters for safety)
-    if [ ${#PROMPT} -gt 1000 ]; then
-        echo -e "${RED}❌ Error: Prompt too long (max 1000 characters)${NC}"
+    if [[ ${#PROMPT} -gt 1000 ]]; then
+        echo -e "${RED}❌ Error: Prompt too long (max 1000 characters)${NC}" >&2
         echo "Your prompt is ${#PROMPT} characters"
         exit 1
     fi
@@ -117,7 +117,7 @@ if [ -n "$PROMPT" ]; then
 fi
 
 # Build if requested
-if [ "$BUILD" = true ]; then
+if [[ "$BUILD" = true ]]; then
     echo -e "${YELLOW}🔨 Building Docker image...${NC}"
     docker build -f docker/test-configs/Dockerfile.claude-testing -t "$IMAGE_NAME" .
     echo -e "${GREEN}✅ Build complete${NC}"
@@ -129,7 +129,7 @@ DOCKER_ARGS+=("run" "--rm")
 DOCKER_ARGS+=("-e" "ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY")
 
 # Add interactive flags if needed
-if [ "$INTERACTIVE" = true ]; then
+if [[ "$INTERACTIVE" = true ]]; then
     DOCKER_ARGS+=("-it")
 else
     DOCKER_ARGS+=("-i")
@@ -146,8 +146,8 @@ CLAUDE_ARGS+=("claude" "--model" "$MODEL" "--mcp-config" "$MCP_CONFIG")
 case "$PERMISSION_MODE" in
     "allow")
         CLAUDE_ARGS+=("--allowedTools" "$ALLOWED_TOOLS")
-        if [ "$ALLOWED_TOOLS" = "mcp__dollhousemcp__*" ]; then
-            echo -e "${GREEN}✅ Pre-approving all DollhouseMCP tools (safe)${NC}"
+        if [[ "$ALLOWED_TOOLS" = "mcp__dollhousemcp__*" ]]; then
+            echo -e "${GREEN}✅ Pre-approving all DollhouseMCP tools${NC}"
         else
             echo -e "${GREEN}✅ Pre-approving specific tools: $ALLOWED_TOOLS${NC}"
         fi
@@ -162,10 +162,10 @@ case "$PERMISSION_MODE" in
 esac
 
 # Execute based on mode (without eval)
-if [ "$INTERACTIVE" = true ]; then
+if [[ "$INTERACTIVE" = true ]]; then
     echo -e "${GREEN}🚀 Starting interactive Claude Code session...${NC}"
     docker "${DOCKER_ARGS[@]}" "${CLAUDE_ARGS[@]}"
-elif [ -n "$PROMPT" ]; then
+elif [[ -n "$PROMPT" ]]; then
     echo -e "${GREEN}📝 Sending prompt: $PROMPT${NC}"
     echo "$PROMPT" | docker "${DOCKER_ARGS[@]}" "${CLAUDE_ARGS[@]}"
 else

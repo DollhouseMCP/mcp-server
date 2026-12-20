@@ -1,18 +1,10 @@
 # Gatekeeper Confirmation & Sandbox Model
 
-## Overview
+## The confirmation flow
 
-DollhouseMCP's Gatekeeper enforces a multi-layer permission system on every MCP-AQL operation. This document describes how confirmation flows work, how elements control them, and how the sandbox model prevents automated abuse — including through agentic loop integrations like Zulip bridges.
+Gatekeeper evaluates each request against active policies. A denial blocks the operation even if a confirmation exists. In ordinary MCP-AQL dispatch, the handler automatically confirms a pending decision for that dispatch alone. It does not save a reusable grant or wait for a second call.
 
-## The Confirmation Flow
-
-When an operation requires confirmation (e.g., `create_element`, `execute_agent`), the flow is:
-
-1. **LLM calls operation** → Gatekeeper evaluates 4 layers → blocks with `confirmationPending`
-2. **LLM calls `confirm_operation`** → handler records the confirmation
-3. **LLM retries operation** → Gatekeeper finds the session confirmation → allows
-
-This is the same flow regardless of client: Claude Code, Zulip bridge, any MCP client.
+Clients can also call `confirm_operation` explicitly. That handler checks the target policy and can record a session grant or an approval for one exact action. A single-use approval is consumed once across all spellings of the operation.
 
 ## Permission Levels
 
@@ -21,7 +13,7 @@ Every operation has a default permission level:
 | Level | Behavior | Operations |
 |---|---|---|
 | **AUTO_APPROVE** | No confirmation needed | All reads, search, list, activate, deactivate, introspect |
-| **CONFIRM_SESSION** | One confirmation unlocks for the entire session | create, import, install, submit, sync, auth setup |
+| **CONFIRM_SESSION** | An explicit grant is reusable within its session and scope. Automatic confirmation covers one dispatch. | create, import, install, submit, sync, auth setup |
 | **CONFIRM_SINGLE_USE** | Fresh confirmation required every time | edit, delete, clear, execute_agent, abort |
 | **DENY** | Hard-blocked, cannot be confirmed | (none by default — elements can add) |
 
@@ -33,17 +25,14 @@ Active elements (personas, skills, agents, ensembles) can declare gatekeeper pol
 gatekeeper:
   # Internal operations (MCP-AQL layer)
   allow:
-    - read_*
-    - list_*
-    - search_*
-    - get_*
+    - list_elements
+    - search_elements
+    - get_element
   confirm:
-    - edit_*
-    - update_*
+    - edit_element
     - execute_agent
   deny:
-    - delete_*
-    - clear_*
+    - delete_element
 
   # External tool calls (CLI layer)
   externalRestrictions:
@@ -64,18 +53,18 @@ gatekeeper:
       - "WebSearch:*"
 ```
 
-Internal operations follow **element deny > element confirm > element allow > route default**.
+Operation lists match exact names only. An alias names the same operation as its canonical spelling. Only external tool patterns support wildcards. Internal operations follow **element deny > element confirm > element allow > route default**.
 
 For external tools, explicit denials, scope restrictions and required allowlist misses take priority over confirmation. When any active element defines a nonempty allowlist, a tool must match at least one allow pattern across the active elements. A confirmation pattern requires review and cannot add a tool to the allowlist. The narrowly scoped session recovery operations retain their separate checks.
 
-Both systems (internal and external) are evaluated across all active elements on every request. A single element definition controls both the MCP operation surface and the external tool surface.
+The server checks MCP operations during dispatch. A client can also call the permission hook to evaluate external tool use against active elements. Dispatching an MCP operation does not by itself invoke that client hook. Integration requests also have their own server-side policy checks.
 
 ### Choose the Right Policy Surface
 
 Use the two policy surfaces differently:
 
 - `gatekeeper.allow / confirm / deny`
-  - For Dollhouse / MCP-AQL operation names such as `read_*`, `edit_*`, `delete_element`, or `execute_agent`
+  - For Dollhouse / MCP-AQL operation names such as `list_elements`, `edit_element`, `delete_element`, or `execute_agent`
 - `gatekeeper.externalRestrictions.allowPatterns / confirmPatterns / denyPatterns`
   - For external tool or hook patterns such as `Read:*`, `Edit:*`, `Write:*`, `Bash:git status*`, or `Bash:rm *`
 
@@ -83,23 +72,20 @@ Use the two policy surfaces differently:
 
 ### Directly Usable Profiles
 
-#### Read-only analyst
+#### Analyst with selected operations blocked
 
 ```yaml
 gatekeeper:
   allow:
-    - read_*
-    - list_*
-    - search_*
-    - get_*
-    - browse_*
-    - query_*
+    - list_elements
+    - search_elements
+    - get_element
+    - browse_collection
+    - query_elements
   deny:
-    - create_*
-    - edit_*
-    - update_*
-    - delete_*
-    - clear_*
+    - create_element
+    - edit_element
+    - delete_element
     - execute_agent
   externalRestrictions:
     description: "Read-only shell and tool usage"
@@ -119,16 +105,14 @@ gatekeeper:
 ```yaml
 gatekeeper:
   allow:
-    - read_*
-    - list_*
-    - search_*
-    - get_*
+    - list_elements
+    - search_elements
+    - get_element
   confirm:
-    - create_*
-    - edit_*
-    - update_*
+    - create_element
+    - edit_element
   deny:
-    - delete_*
+    - delete_element
   externalRestrictions:
     description: "Confirm writes, block high-risk external actions"
     allowPatterns:
@@ -150,22 +134,11 @@ gatekeeper:
 
 ## The Sandbox Model
 
-### Nuclear Sandbox: `deny: ['confirm_operation']`
+### Denying explicit confirmation
 
-When any active element has `deny: ['confirm_operation']` in its gatekeeper policy, **ALL confirmations are blocked**. The LLM cannot unlock any gated operation — the session becomes effectively read-only.
+`deny: [confirm_operation]` blocks explicit confirmation requests, including those from bridges. It does not revoke earlier approvals, stop automatic confirmation of ordinary pending calls, or make a session read-only. To prevent an action, deny the operation itself. An operation absent from the lists keeps its default policy.
 
-Operations still available:
-- All AUTO_APPROVE operations (read, search, list, activate, deactivate, export, introspect)
-
-Operations blocked:
-- All CONFIRM_SESSION operations (create, import, install, submit, sync)
-- All CONFIRM_SINGLE_USE operations (edit, delete, clear, execute_agent, abort)
-
-The human can restore confirmation capability by deactivating the sandboxing element (deactivate_element is AUTO_APPROVE).
-
-**This is critical for safety.** See "Why This Matters" below.
-
-### Granular Lockdown: `deny: ['specific_operation']`
+### Denying specific operations
 
 Denying specific operations creates targeted restrictions:
 
@@ -173,7 +146,7 @@ Denying specific operations creates targeted restrictions:
 gatekeeper:
   deny:
     - execute_agent     # Cannot run agents
-    - delete_element    # Cannot delete anything
+    - delete_element    # Blocks deletion through this operation
 ```
 
 `confirm_operation` cannot override a deny. The operation is hard-blocked regardless of confirmation state. The element must be deactivated or edited to restore access.
@@ -184,53 +157,9 @@ When an active element has `confirm: ['confirm_operation']`, confirmations still
 
 This surfaces the element author's intent for human awareness without blocking the flow.
 
-## Why This Matters: The Session-Allow Problem
+## Client and bridge approvals
 
-MCP clients like Claude Code have their own permission system. When the LLM calls an MCP tool, the client asks the user: "Allow once" / "Allow for session" / "Deny."
-
-**If the user clicks "Allow for session" for the MCP AQL execute endpoint**, the client stops asking. All subsequent tool calls go through automatically. At this point, **the DollhouseMCP Gatekeeper is the only protection** between the LLM and destructive operations.
-
-Without a sandbox, the LLM can automate the confirmation loop:
-
-1. Call `execute_agent` → gatekeeper blocks
-2. Call `confirm_operation` → gatekeeper records confirmation
-3. Retry `execute_agent` → passes
-4. Repeat indefinitely
-
-The human clicked "allow for session" once and isn't reviewing individual operations. The LLM rubber-stamps its own confirmations.
-
-**`deny: ['confirm_operation']` breaks this loop.** Step 2 fails — the sandbox blocks the confirmation. The LLM cannot proceed regardless of what the MCP client allows.
-
-This is the same class of problem that caused the widely-reported incident where an LLM destroyed 2.5 years of Terraform infrastructure in an automated session.
-
-## Agentic Loop Flow (Zulip Bridge, etc.)
-
-In bridge integrations, the bridge IS the human-in-the-loop:
-
-1. Agent calls `execute_agent` → Gatekeeper blocks → `confirmationPending`
-2. Block bubbles up through the agentic loop
-3. Bridge surfaces the request to the human (e.g., Zulip chat message)
-4. Human approves → bridge calls `confirm_operation` on behalf of the human
-5. Handler evaluates the TARGET operation with **full element policies** (deny/confirm/allow)
-6. If target is denied → hard refusal, bridge reports denial to human
-7. If target needs confirmation → records it, agent retries → passes
-8. For CONFIRM_SINGLE_USE operations → confirmation consumed, next call needs fresh approval
-
-**Key architectural property:** The `confirm_operation` handler skips element policies for itself (preventing cascading loops) but evaluates them fully for the target operation. This means element policies like `deny: ['execute_agent']` are respected through the bridge — the bridge cannot override element-level denials.
-
-The sandbox (`deny: ['confirm_operation']`) also works through bridges — if the sandboxing element is active, the bridge's confirm call is rejected, and the human is informed that the session is sandboxed.
-
-## Interactive Session Flow
-
-In direct MCP client sessions (Claude Code, etc.):
-
-1. LLM calls operation → Gatekeeper blocks → failure message with human-readable summary: *"Approval needed: Create a new agent called 'code-reviewer'"*
-2. LLM calls `confirm_operation` → `skipElementPolicies` in primary enforcement ensures this always reaches the handler
-3. Handler checks for nuclear sandbox (`deny: ['confirm_operation']` on any active element) → if found, hard refusal with clear message
-4. Handler checks for advisory (`confirm: ['confirm_operation']` on any active element) → if found, advisory included in response
-5. Handler evaluates target operation with full element policies → determines confirmation level
-6. Records confirmation → returns human-readable summary with advisory if applicable
-7. LLM retries → passes
+A client that needs a human decision must obtain it before sending the operation. A bridge that uses explicit confirmation must handle a refusal and check the target operation separately. Allowing a tool for the session may remove client prompts for every operation on it.
 
 ## Implementation Details
 
@@ -246,7 +175,8 @@ Some operations have `canBeElevated: false` in their route policy, meaning eleme
 - `execute_agent` — always CONFIRM_SINGLE_USE
 - `delete_element` — always CONFIRM_SINGLE_USE
 - `clear` — always CONFIRM_SINGLE_USE
-- `confirm_operation` — always AUTO_APPROVE (cannot be downgraded by allow)
+- `clear_github_auth`, `abort_execution` and `resume_from_handoff` — CONFIRM_SINGLE_USE
+- `release_deadlock`, `request_blocked_agent_reset`, `request_policy_override`, `permission_prompt` and `approve_cli_permission` — AUTO_APPROVE
 
 This is a server-side invariant that element authors cannot override.
 
@@ -255,9 +185,9 @@ This is a server-side invariant that element authors cannot override.
 | Layer | Internal (MCP-AQL) | External (CLI tools) |
 |---|---|---|
 | **Policy source** | `gatekeeper.allow/confirm/deny` | `gatekeeper.externalRestrictions.allowPatterns/confirmPatterns/denyPatterns` |
-| **Enforcement** | `Gatekeeper.enforce()` | `ToolClassification.evaluateElementPolicies()` |
-| **Priority** | deny > confirm > allow > route default | deny > confirm > allow > static classification |
+| **Enforcement** | `Gatekeeper.enforce()` | `ToolClassification.evaluateCliToolPolicy()` |
+| **Priority** | deny > confirm > allow > route default | deny, scope and allowlist checks before confirmation |
 | **Scope** | All active elements evaluated | All active elements evaluated |
 | **Export** | Via MCP-AQL introspection | Via `PolicyExportService` to bridge imports |
 
-Both systems are defined in the same element, enforced per-request, and respect the same priority hierarchy.
+An element can define both kinds of policy. External tool checks depend on the client invoking the hook.

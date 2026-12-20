@@ -59,7 +59,7 @@ function compileGlob(pattern: string, multiline: boolean): RegExp {
   // Extend only wildcard tokens. Literal characters, including spaces, stay exact.
   const wildcard = multiline ? String.raw`[\s\S]` : '.';
   const regexPattern = patternLower
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&') // Escape special regex chars
+    .replace(/[.+^${}()|[\]\\]/g, String.raw`\$&`) // Escape special regex chars
     .replaceAll('*', wildcard + '*')
     .replaceAll('?', wildcard);
 

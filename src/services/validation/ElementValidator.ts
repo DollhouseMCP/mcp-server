@@ -63,6 +63,8 @@ export interface ValidationReport {
 export interface ElementValidationOptions {
   /** Console diff baseline: policy structure uses the effective value; raw checks still use changes. */
   gatekeeperBaseline?: Record<string, unknown>;
+  /** Imported policy arrays receive structural checks without new-author spelling rules. */
+  storedRestrictions?: boolean;
   /** Internal edit projection, invoked after shared raw admission and authored-field normalization. */
   prepareEditFields?: (normalized: Record<string, unknown>) => Promise<Record<string, unknown>>;
   /** Internal prepared-candidate check after raw authoring validation; trust state is manager-owned. */

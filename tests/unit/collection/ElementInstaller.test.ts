@@ -166,6 +166,7 @@ describe('ElementInstaller - Source Priority Support (Issue #1447)', () => {
       expect(result.alreadyExists).toBe(true);
       expect(result.source).toBe(ElementSource.LOCAL);
       expect(result.message).toContain('already exists');
+      expect(result.message).toBe('Element "creative-writer" already exists in local portfolio.');
       expect(managerLookup.managerFor).toHaveBeenCalledWith(elementType);
       expect(localManager.findByName).toHaveBeenCalledWith(elementName);
       expect(mockUnifiedIndexManager.search).not.toHaveBeenCalled();

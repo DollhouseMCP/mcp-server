@@ -3,6 +3,7 @@ import { checkDefinition } from '../elements/base/definitionAdmission.js';
  * Core persona management operations
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
 import type { ActivationMetricsTracker } from '../metrics/ActivationMetricsTracker.js';
 import type { DeletionReport, ElementDeletionTarget } from '../elements/base/ElementDeletion.js';
 import { randomUUID } from 'node:crypto';
@@ -31,7 +32,7 @@ import { generateUniqueId } from '../utils/filesystem.js';
 import { logger } from '../utils/logger.js';
 import { isDefaultPersona } from '../constants/defaultPersonas.js';
 import type { PersonaImporter, ImportResult } from './export-import/PersonaImporter.js';
-import { BaseElementManager, type ElementManagerDeps, type MemberActivationFence, type ActivationPublication } from '../elements/base/BaseElementManager.js';
+import { BaseElementManager, type DefinitionIntent, type ElementManagerDeps, type MemberActivationFence, type ActivationPublication } from '../elements/base/BaseElementManager.js';
 import { collectionReportEvidence, collectionReportNotice, requireCompleteCollection } from '../elements/base/CollectionReport.js';
 import { VALIDATION_CONSTANTS } from '../elements/base/ElementValidation.js';
 import type { TriggerValidationService } from '../services/validation/TriggerValidationService.js';
@@ -593,7 +594,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       }
       return {
         success: false,
-        message: "Persona name is required for deactivation. Use 'deactivate_element' with a specific persona name."
+        message: `Persona name is required for deactivation. Use ${formatOperationCall('deactivate_element', { element_name: '<persona name>', element_type: 'persona' })}.`
       };
     }
 
@@ -1000,7 +1001,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
    *
    * @since v2.0.0 - Replaces createPersona() and createNewPersona()
    */
-  async create(data: Partial<PersonaElementMetadata> & { content?: string; instructions?: string }): Promise<PersonaElement> {
+  async create(data: Partial<PersonaElementMetadata> & { content?: string; instructions?: string }, intent?: DefinitionIntent): Promise<PersonaElement> {
     this.initializePathValidator();
 
     // Keep both text fields and the separately validated inputs out of metadata overrides.
@@ -1027,7 +1028,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       name,
       description,
       content: effectiveInstructions
-    });
+    }, intent);
 
     if (!validationResult.isValid) {
       throw new Error(`Validation failed: ${validationResult.errors.join(', ')}`);
@@ -1095,7 +1096,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
    */
   async validatePersona(personaIdentifier: string) {
     if (!personaIdentifier) {
-      throw new Error('Missing Persona Identifier. Usage: validate_persona "persona_name"');
+      throw new Error(`Missing Persona Identifier. Usage: ${formatOperationCall('validate_element', { element_name: '<persona name>', element_type: 'persona' })}`);
     }
 
     const persona = await this.findPersonaAsync(personaIdentifier);
@@ -1394,7 +1395,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
 
     const personasMap = await this.getAllPersonas();
     const result = await this.personaImporter.importPersona(source, personasMap, overwrite, (raw, shadowed) =>
-      this.validateDefinitionRequest(raw, {kind: 'create'}, 'authoring', undefined, shadowed ? [shadowed] : []));
+      this.validateDefinitionRequest(raw, {kind: 'create'}, 'import', undefined, shadowed ? [shadowed] : []));
     if (result.success && result.persona) {
       // Convert legacy PersonaMetadata to PersonaElementMetadata
       const elementMetadata = this.toPersonaElementMetadata(result.persona.metadata);

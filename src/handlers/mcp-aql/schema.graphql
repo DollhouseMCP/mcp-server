@@ -1,6 +1,6 @@
 # GraphQL schema for MCP-AQL (MCP Agent Query Language)
-# This schema defines 4 CRUD endpoints that consolidate all element operations
-# into a streamlined query interface for AI agents.
+# MCP-AQL exposes five endpoints or one unified mcp_aql endpoint in single mode.
+# This schema covers four of the five. Execution uses mcp_aql_execute or mcp_aql.
 
 scalar JSON
 
@@ -46,19 +46,16 @@ type OperationResult {
 
 type Mutation {
   """
-  Additive, non-destructive operations.
+  Creation and import operations.
 
   Safety annotations:
   - readOnly: false
-  - destructive: false
+  - destructive: true
 
   Supported operations:
   - create_element: Create a new element
   - import_element: Import an element from exported data
   - addEntry: Add an entry to a memory element
-  - activate_element: Activate an element for use in session
-
-  These operations add new data or state without removing or overwriting existing content.
   """
   mcp_aql_create(input: OperationInput!): OperationResult!
 
@@ -77,7 +74,7 @@ type Mutation {
   mcp_aql_update(input: OperationInput!): OperationResult!
 
   """
-  Destructive operations that remove data or execute state-changing behaviors.
+  Destructive operations that remove data.
 
   Safety annotations:
   - readOnly: false
@@ -85,10 +82,9 @@ type Mutation {
 
   Supported operations:
   - delete_element: Permanently delete an element
-  - execute_agent: Run an agent (may modify multiple elements)
   - clear: Clear entries from a memory element
 
-  These operations remove data or trigger complex workflows with side effects.
+  These operations remove data.
   Use with caution.
   """
   mcp_aql_delete(input: OperationInput!): OperationResult!
@@ -96,11 +92,11 @@ type Mutation {
 
 type Query {
   """
-  Safe, read-only operations.
+  Read, search, activation and configuration operations.
 
   Safety annotations:
-  - readOnly: true
-  - destructive: false
+  - readOnly: false
+  - destructive: true
 
   Supported operations:
   - list_elements: List elements with filtering and pagination
@@ -111,9 +107,10 @@ type Query {
   - validate_element: Validate an element's structure
   - render: Render a template with variables
   - export_element: Export an element to portable format
+  - activate_element: Activate an element for use in session
   - deactivate_element: Deactivate an active element
 
-  These operations only read data and never modify server state.
+  Most operations here only read. Activation, deactivation, dollhouse_config (set, delete, reset, import) and portfolio_config change session or configuration state.
   """
   mcp_aql_read(input: OperationInput!): OperationResult!
 }

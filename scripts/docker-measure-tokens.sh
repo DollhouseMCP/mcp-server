@@ -10,12 +10,11 @@ echo ""
 
 # Function to measure tokens for a configuration
 measure_config() {
-    local mode=$1
-    local aql_mode=$2
-    local label=$3
+    local aql_mode=$1
+    local label=$2
 
     echo "Testing: $label"
-    echo "  MCP_INTERFACE_MODE=$mode MCP_AQL_ENDPOINT_MODE=$aql_mode"
+    echo "  MCP_AQL_ENDPOINT_MODE=$aql_mode"
     echo ""
 
     # Create the MCP initialize and tools/list request
@@ -24,7 +23,6 @@ measure_config() {
 
     # Run the container and send the request
     local response=$(echo "$request" | docker run --rm -i \
-        -e MCP_INTERFACE_MODE="$mode" \
         -e MCP_AQL_ENDPOINT_MODE="$aql_mode" \
         -e NODE_ENV=production \
         dollhousemcp-token-test 2>/dev/null)
@@ -32,9 +30,9 @@ measure_config() {
     # Extract the tools/list response (second JSON object)
     local tools_response=$(echo "$response" | grep -o '{"jsonrpc":"2.0","id":2.*' | head -1)
 
-    if [ -z "$tools_response" ]; then
-        echo "  ERROR: Could not get tools response"
-        echo "  Raw response: $response"
+    if [[ -z "$tools_response" ]]; then
+        echo "  ERROR: Could not get tools response" >&2
+        echo "  Raw response: $response" >&2
         return 1
     fi
 
@@ -60,20 +58,15 @@ measure_config() {
 }
 
 echo "=============================================================================="
-echo "  CONFIGURATION 1: DISCRETE TOOLS"
-echo "=============================================================================="
-measure_config "discrete" "crude" "Discrete (42+ individual tools)"
-
-echo "=============================================================================="
-echo "  CONFIGURATION 2: CRUDE ENDPOINTS (5 tools)"
+echo "  CONFIGURATION 1: CRUDE ENDPOINTS (5 tools)"
 echo "  (Create, Read, Update, Delete, Execute)"
 echo "=============================================================================="
-measure_config "mcpaql" "crude" "MCP-AQL CRUDE (5 endpoints)"
+measure_config "crude" "MCP-AQL CRUDE (5 endpoints)"
 
 echo "=============================================================================="
-echo "  CONFIGURATION 3: SINGLE ENDPOINT (1 tool)"
+echo "  CONFIGURATION 2: SINGLE ENDPOINT (1 tool)"
 echo "=============================================================================="
-measure_config "mcpaql" "single" "MCP-AQL Single (1 endpoint)"
+measure_config "single" "MCP-AQL Single (1 endpoint)"
 
 echo "=============================================================================="
 echo "  MEASUREMENT COMPLETE"

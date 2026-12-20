@@ -263,12 +263,13 @@ export async function decidePermission(
   const elementDecision = deps.evaluateCliToolPolicy(toolName, input, elements);
   const result = { classification, ownership, elements, elementDecision };
   if (elementDecision.behavior === 'deny') {
-    return { ...result, decision: 'deny', denialKind: 'hard', reason: elementDecision.message };
+    return { ...result, decision: 'deny', denialKind: 'hard', reason: elementDecision.message,
+      ...(elementDecision.denySource && { policySource: elementDecision.denySource }) };
   }
   if (ownership?.behavior === 'confirm') {
     return { ...result, decision: 'ask', reason: ownership.reason, policySource: ownership.policySource };
   }
-  if (elementDecision.behavior === 'confirm') {
+  if (elementDecision.behavior === 'confirm' && !elementDecision.retiredConfirmation) {
     return { ...result, decision: 'ask', reason: elementDecision.message || 'Requires confirmation per element policy',
       policySource: elementDecision.confirmSource || 'unknown' };
   }
@@ -286,6 +287,9 @@ export async function decidePermission(
       .join(', ') || 'env:DOLLHOUSE_CLI_APPROVAL_POLICY';
     return { ...result, decision: 'ask', reason, policySource,
       denyReason: `Tool '${toolName}' classified as ${riskLevel}: ${reason}` };
+  }
+  if (elementDecision.retiredConfirmation) {
+    return { ...result, decision: 'ask', reason: elementDecision.message, policySource: elementDecision.confirmSource };
   }
   return { ...result, decision: 'allow' };
 }

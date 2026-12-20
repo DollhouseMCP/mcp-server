@@ -18,7 +18,7 @@ export interface HookPresence extends HookStartup {
 export const PRESENCE_NAME: RegExp;
 export const LEASE_MS: number;
 export const MAX_COMPACT_BYTES: number;
-export const COMPACT_TEXT: Readonly<Record<'mcpaql' | 'discrete' | 'restricted' | 'empty' | 'omitted', string>>;
+export const COMPACT_TEXT: Readonly<Record<'instructions' | 'restricted' | 'empty' | 'omitted', string>>;
 export function validCompactIdentity(line: string): boolean;
 export function compactHeader(revision: string): string;
 export function compactSessionKey(id: unknown): string | undefined;

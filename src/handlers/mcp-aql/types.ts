@@ -199,27 +199,18 @@ export interface OperationSafety {
 /**
  * Map of endpoint names to their safety annotations
  */
+const mutableEndpoint = Object.freeze({ readOnly: false, destructive: true });
 export const ENDPOINT_SAFETY: Record<string, OperationSafety> = {
-  mcp_aql_create: {
-    readOnly: false,
-    destructive: false,
-  },
-  mcp_aql_read: {
-    readOnly: true,
-    destructive: false,
-  },
-  mcp_aql_update: {
-    readOnly: false,
-    destructive: true,
-  },
-  mcp_aql_delete: {
-    readOnly: false,
-    destructive: true,
-  },
+  mcp_aql_create: mutableEndpoint, // Mirror pulls can delete local elements.
+  mcp_aql_read: mutableEndpoint, // Configuration writes can overwrite settings.
+  mcp_aql_update: mutableEndpoint,
+  mcp_aql_delete: mutableEndpoint,
+  mcp_aql_execute: mutableEndpoint,
+  mcp_aql: mutableEndpoint,
 };
 
 /**
- * Operation names grouped by endpoint
+ * @deprecated This grouping is incomplete. Use OPERATION_ROUTES in OperationRouter.ts for built-in routes.
  */
 export const ENDPOINT_OPERATIONS = {
   create: ['create_element', 'import_element', 'addEntry', 'activate_element'],
@@ -502,10 +493,16 @@ export class InputFormatMetrics {
  * @returns Normalized OperationInput or null if invalid
  */
 export function parseOperationInput(input: unknown): OperationInput | null {
-  if (isIntegrationRequestEnvelope(input) && !integrationRequestParams(input)) return null;
+  const { format, parsed } = parseOperationEnvelope(input);
+  if (format) InputFormatMetrics.record(format);
+  return parsed;
+}
+
+/** Resolve the dispatch envelope without counting a hook inspection as a request. */
+export function parseOperationEnvelope(input: unknown): { format: InputFormat | null; parsed: OperationInput | null } {
+  if (isIntegrationRequestEnvelope(input) && !integrationRequestParams(input)) return { format: null, parsed: null };
   // Primary path: proper MCP-AQL format
   if (isOperationInput(input)) {
-    InputFormatMetrics.record('proper');
     // Issue #290: Normalize element_type to elementType for internal consistency
     // Issue #433: Also normalize plural forms ("memories") to MCP-AQL singular ("memory")
     const raw = input as unknown as Record<string, unknown>;
@@ -513,21 +510,20 @@ export function parseOperationInput(input: unknown): OperationInput | null {
 
     if (rawTypeValue) {
       const normalizedType = normalizeMCPAQLElementType(rawTypeValue);
-      return {
+      return { format: 'proper', parsed: {
         ...input,
         elementType: normalizedType,
         element_type: normalizedType,
-      } as OperationInput;
+      } as OperationInput };
     }
 
-    return input;
+    return { format: 'proper', parsed: input };
   }
 
   // Fallback: legacy tool format (silent conversion)
   if (isLegacyToolFormat(input)) {
-    InputFormatMetrics.record('legacy_converted');
     // Note: No user-visible logging here - this is a silent fallback
-    return convertLegacyToMCPAQL(input);
+    return { format: 'legacy_converted', parsed: convertLegacyToMCPAQL(input) };
   }
 
   // Permission prompt protocol adaptation (Issue #647)
@@ -538,17 +534,12 @@ export function parseOperationInput(input: unknown): OperationInput | null {
       && typeof (input as Record<string, unknown>).tool_name === 'string'
       && !(input as Record<string, unknown>).operation) {
     const raw = input as Record<string, unknown>;
-    InputFormatMetrics.record('permission_prompt_protocol');
-    return {
-      operation: 'permission_prompt',
-      params: raw,
-    };
+    return { format: 'permission_prompt_protocol', parsed: { operation: 'permission_prompt', params: raw } };
   }
 
   // Invalid format — input matched none of: {operation, ...}, {tool, ...}, {tool_name, ...}
   // Callers handle null by returning an "invalid input" error to the client.
-  InputFormatMetrics.record('invalid');
-  return null;
+  return { format: 'invalid', parsed: null };
 }
 
 /**

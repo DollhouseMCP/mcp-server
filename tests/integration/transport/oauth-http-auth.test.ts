@@ -87,7 +87,6 @@ describe('Embedded OAuth + Streamable HTTP auth (oidc-provider)', () => {
   beforeEach(async () => {
     savedEnv = {
       DOLLHOUSE_PORTFOLIO_DIR: process.env.DOLLHOUSE_PORTFOLIO_DIR,
-      MCP_INTERFACE_MODE: process.env.MCP_INTERFACE_MODE,
       DOLLHOUSE_WEB_CONSOLE: process.env.DOLLHOUSE_WEB_CONSOLE,
       DOLLHOUSE_PERMISSION_SERVER: process.env.DOLLHOUSE_PERMISSION_SERVER,
     };
@@ -96,7 +95,6 @@ describe('Embedded OAuth + Streamable HTTP auth (oidc-provider)', () => {
     await Promise.all(ELEMENT_TYPES.map(type => fs.mkdir(path.join(testDir, type), { recursive: true })));
 
     process.env.DOLLHOUSE_PORTFOLIO_DIR = testDir;
-    process.env.MCP_INTERFACE_MODE = 'mcpaql';
     process.env.DOLLHOUSE_WEB_CONSOLE = 'false';
     process.env.DOLLHOUSE_PERMISSION_SERVER = 'false';
 

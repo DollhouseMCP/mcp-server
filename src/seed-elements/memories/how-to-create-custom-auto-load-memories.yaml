@@ -88,29 +88,21 @@ autoLoad:
 
 ### Step 2: Create the Memory
 
-#### Using MCP Tools:
+#### Using MCP-AQL:
 
-```javascript
-// In Claude Code or compatible MCP client
-create_element({
-  type: "memories",
-  name: "my-project-context",
-  description: "Core project information for AI context",
-  content: "# Project: MyApp\n\n## Architecture\n...",
-  metadata: {
-    autoLoad: true,
-    priority: 5
+Send this request to `mcp_aql_create` (CRUDE endpoints) or to `mcp_aql` (single endpoint):
+
+```json
+{
+  "operation": "create_element",
+  "params": {
+    "element_name": "my-project-context",
+    "element_type": "memory",
+    "description": "Core project information for AI context",
+    "content": "# Project: MyApp\n\n## Architecture\n...",
+    "metadata": { "autoLoad": true, "priority": 5 }
   }
-})
-```
-
-#### Using CLI:
-
-```bash
-dollhouse create memory my-project-context \
-  --autoLoad true \
-  --priority 5 \
-  --content "# Project: MyApp..."
+}
 ```
 
 #### Manual YAML:
@@ -173,12 +165,25 @@ priority: 50
 
 ### Step 4: Optimize Token Usage
 
-Check token estimate:
+Validate the memory:
+
+```json
+{ "operation": "validate_element", "params": { "element_name": "my-project-context", "element_type": "memory" } }
+```
+
+Check its size by word count (file storage):
 
 ```bash
-dollhouse validate memory my-project-context
-# Output includes: "Estimated tokens: 1,234"
+wc -w ~/.dollhouse/portfolio/memories/my-project-context.yaml
 ```
+
+In a local stdio session, when auto-load is enabled and finds memories marked for auto-load, the server loads them at startup and records one summary event with the number loaded and their total estimated tokens. While that event is still in the log, read it with:
+
+```json
+{ "operation": "query_logs", "params": { "category": "security", "message": "Auto-load complete" } }
+```
+
+No result means no summary was recorded or it has left the log: auto-load is turned off (`autoLoad.enabled` is false, or the server was started with `DOLLHOUSE_DISABLE_AUTOLOAD=true`), no memory is marked for auto-load, auto-load stopped on an error, the server is a shared HTTP server or the multi-user web console, the server's log level is set above `info` (`LOG_LEVEL` is `warn` or `error`), or the log has dropped older entries. The estimate for a single memory is not available through `query_logs`.
 
 **Token Guidelines**:
 - **Small** (0-1,000): Ideal for auto-load
@@ -194,16 +199,25 @@ Reduce token count:
 
 ### Step 5: Test Your Memory
 
-```bash
-# Check if memory will auto-load
-dollhouse config show autoLoad
+Check that auto-load is enabled:
 
-# Validate memory syntax
-dollhouse validate memory my-project-context
-
-# See auto-load order
-dollhouse list memories --filter autoLoad=true --sort priority
+```json
+{ "operation": "dollhouse_config", "params": { "action": "get", "setting": "autoLoad.enabled" } }
 ```
+
+Validate the memory:
+
+```json
+{ "operation": "validate_element", "params": { "element_name": "my-project-context", "element_type": "memory" } }
+```
+
+List your memories:
+
+```json
+{ "operation": "list_elements", "params": { "element_type": "memory" } }
+```
+
+`get_element_details` shows a memory's description, status, retention, tags and content, but not `autoLoad` or `priority`. Those two fields are in the memory's stored source: with file storage, at the top of `~/.dollhouse/portfolio/memories/my-project-context.yaml`.
 
 ## Advanced Configuration
 
@@ -317,15 +331,16 @@ content: |
    ```
 
 2. Verify config:
-   ```bash
-   dollhouse config show autoLoad.enabled
-   # Should output: true
+   ```json
+   { "operation": "dollhouse_config", "params": { "action": "get", "setting": "autoLoad.enabled" } }
    ```
+   The result should be `true`.
 
-3. Check startup logs:
-   ```bash
-   # Look for: "[ServerStartup] Auto-load complete: X memories loaded"
+3. In a local stdio session, check the auto-load summary:
+   ```json
+   { "operation": "query_logs", "params": { "category": "security", "message": "Auto-load complete" } }
    ```
+   No result means no summary was recorded or it has left the log: auto-load is turned off (`autoLoad.enabled` is false, or the server was started with `DOLLHOUSE_DISABLE_AUTOLOAD=true`), no memory is marked for auto-load, auto-load stopped on an error, the server is a shared HTTP server or the multi-user web console, the server's log level is set above `info` (`LOG_LEVEL` is `warn` or `error`), or the log has dropped older entries.
 
 ### Budget Exceeded
 

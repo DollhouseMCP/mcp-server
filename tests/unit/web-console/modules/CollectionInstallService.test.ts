@@ -74,7 +74,7 @@ describe('CollectionInstallService', () => {
     const create = jest.spyOn(store, 'create').mockRejectedValue(new PortfolioElementRequestValidationError(['Invalid name'], issues));
     const result = await run(serviceWith(installerReturning(validatedSkill()), store), {path: 'library/skills/code-review.md'});
     expect(result).toMatchObject({status: 422, body: {code: 'collection_element_invalid', issues}});
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({writeIntent: 'authoring'}));
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({writeIntent: 'import'}));
   });
 
   it('installs a validated element into the portfolio and returns 201', async () => {

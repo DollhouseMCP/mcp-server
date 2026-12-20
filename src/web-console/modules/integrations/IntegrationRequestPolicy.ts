@@ -1,4 +1,4 @@
-import { DOLLHOUSE_MCP_SERVER_NAMES } from '../../../config/constants.js';
+import { getDollhouseMcpServerNames } from '../../../config/mcpServerNames.js';
 import { matchesPattern } from '../../../utils/patternMatcher.js';
 import type { IntegrationInvocationContext } from '../../../security/IntegrationEntryPoint.js';
 import { env } from '../../../config/env.js';
@@ -202,28 +202,31 @@ export class IntegrationRequestPolicyEnforcer {
   }
 
   private warnLegacyPatterns(activeElements: ActiveElement[]): void {
-    if (env.MCP_INTERFACE_MODE !== 'mcpaql') return;
     for (const element of activeElements) {
       const policy = element.metadata.gatekeeper;
       for (const action of ['deny', 'confirm', 'allow'] as const) {
-        const patterns = [...(policy?.[action] ?? []), ...(policy?.externalRestrictions?.[`${action}Patterns`] ?? [])];
-        for (const pattern of patterns) {
-          this.warnLegacyPattern(element, action, pattern);
+        for (const pattern of policy?.[action] ?? []) {
+          this.warnLegacyPattern(element, action, pattern, 'operation');
+        }
+        for (const pattern of policy?.externalRestrictions?.[`${action}Patterns`] ?? []) {
+          this.warnLegacyPattern(element, action, pattern, 'external');
         }
       }
     }
   }
 
-  private warnLegacyPattern(element: ActiveElement, action: 'allow' | 'deny' | 'confirm', pattern: string): void {
-    if (!targetsLegacyIntegrationTool(pattern)) return;
-    const key = JSON.stringify([element.type, element.name, element.metadata.version, action, pattern]);
+  private warnLegacyPattern(element: ActiveElement, action: LegacyAction, pattern: string, source: LegacySource): void {
+    const advice = legacyIntegrationAdvice(pattern, action, source);
+    if (!advice) return;
+    const field = source === 'operation' ? `gatekeeper.${action}` : `gatekeeper.externalRestrictions.${action}Patterns`;
+    const key = JSON.stringify([element.type, element.name, element.metadata.version, field, pattern]);
     if (this.warnedLegacyPatterns.has(key)) return;
     if (this.warnedLegacyPatterns.size >= 512) {
       const oldest = this.warnedLegacyPatterns.values().next().value;
       if (oldest !== undefined) this.warnedLegacyPatterns.delete(oldest);
     }
     this.warnedLegacyPatterns.add(key);
-    logger.warn(`Integration policy on ${element.type}:${element.name} targets the old prefixed integration_request tool name. In MCP-AQL mode use gatekeeper.${action}: ['integration_request']; patterns are not rewritten.`);
+    logger.warn(`Integration policy on ${element.type}:${element.name} in ${field}. ${advice}`);
   }
 
   /**
@@ -365,12 +368,35 @@ function canonicalizePolicyPath(path: string): CanonicalIntegrationRequestPath {
 }
 
 
-function targetsLegacyIntegrationTool(pattern: string): boolean {
-  if (!pattern.startsWith('mcp__')) return false;
-  const toolPattern = pattern.split(':', 1)[0];
-  const separator = toolPattern.lastIndexOf('__');
-  // Use the existing glob semantics for both a server-wide and global MCP wildcard.
-  const target = separator === 3 ? `mcp__${DOLLHOUSE_MCP_SERVER_NAMES[0]}__integration_request`
-    : toolPattern.slice(0, separator + 2) + 'integration_request';
-  return matchesPattern(target, toolPattern);
+type LegacyAction = 'allow' | 'deny' | 'confirm';
+type LegacySource = 'operation' | 'external';
+
+function legacyIntegrationAdvice(pattern: string, action: LegacyAction, source: LegacySource): string | undefined {
+  if (!pattern.startsWith('mcp__')) return undefined;
+  // Never include scoped paths or request details in the warning.
+  const tool = pattern.split(':', 1)[0];
+  if (!getDollhouseMcpServerNames().some(name => matchesPattern(`mcp__${name}__integration_request`, tool))) {
+    return undefined;
+  }
+
+  const review: string[] = [];
+  if (/[*?]/u.test(tool)) {
+    review.push('Check which servers and tools the wildcard matches before changing integration access.');
+  }
+  if (tool !== pattern) {
+    review.push('Review the request-level target integration_request:<scope> in externalRestrictions. Keep the scope.');
+  }
+  if (action === 'allow' && source === 'operation') {
+    review.push("The prefixed tool name had no effect in this operation list. Integration requests are allowed by default at the operation level, and an operation allow does not bypass request-level checks or write approval.");
+  } else if (action === 'allow') {
+    review.push('Check which integration calls the external allowlist permits. Removing the last external allow can remove the allowlist.');
+  }
+  if (review.length) {
+    if (source === 'operation' && action !== 'allow') review.unshift('This operation list matches exact operation names only.');
+    return review.join(' ');
+  }
+  if (source === 'external') {
+    return 'See “Check integration changes” in the migration guide for how the hook checks the old prefixed name for integration_request. Review request-level rules separately.';
+  }
+  return `The prefixed tool name had no effect in this operation list. To apply the rule to every integration request, use gatekeeper.${action}: ['integration_request'].`;
 }

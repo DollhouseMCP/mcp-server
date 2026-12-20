@@ -2,6 +2,7 @@
  * Persona export functionality
  */
 
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { Persona } from '../../types/persona.js';
 import { isDefaultPersona } from '../../constants/defaultPersonas.js';
 import { MAX_PERSONA_SIZE } from '../../constants/limits.js';
@@ -99,8 +100,8 @@ ${base64}
 \`\`\`
 
 💡 To import this persona:
-- Use: import_persona "<paste the base64 data here>"
-- Or save to a file and use: import_persona "/path/to/file.json"`;
+- Use: ${formatOperationCall('import_persona', { source: '<paste the base64 data here>' })}
+- Or save to a file and use: ${formatOperationCall('import_persona', { source: '/path/to/file.json' })}`;
   }
 
   /**
@@ -127,9 +128,8 @@ ${personaList}
 ${base64}
 \`\`\`
 
-💡 To import this bundle:
-- Use: import_persona "<paste the base64 data here>"
-- Or save to a file and use: import_persona "/path/to/bundle.json"`;
+💡 Decode the base64 data to UTF-8 and pass the resulting JSON text as a string:
+${formatOperationCall('import_persona', { source: '<decoded bundle JSON>' })}`;
   }
 
 }

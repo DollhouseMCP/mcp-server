@@ -18,7 +18,6 @@ import {
   detectUnknownMetadataProperties,
   formatUnknownPropertyWarnings,
   formatElementResolutionWarnings,
-  collectGatekeeperAuthoringIssues,
   findRequestDescriptionIssues,
   resolveRequestElementTypes,
   formatGatekeeperValidationMessage,
@@ -34,7 +33,7 @@ import {
 import type { McpToolResponse } from './responseFormatter.js';
 import type { EnsembleElement } from '../../elements/ensembles/types.js';
 
-import { validateRawRequestTextFields } from '../../services/validation/GenericElementValidator.js';
+import { collectGatekeeperAuthoringIssues, validateRawRequestTextFields } from '../../services/validation/GenericElementValidator.js';
 import { ElementRequestValidationError, refuseElementRequest, refuseElementRequestIssues } from '../../services/validation/ElementRequestValidationError.js';
 
 const DUPLICATE_ELEMENT_ERROR_FRAGMENT = 'already exists';
@@ -165,6 +164,7 @@ function addPersonaIndicator(response: McpToolResponse, indicator: string) {
 }
 
 interface ValidatedCreateInput {
+  intent: 'authoring' | 'import';
   validatedName: string;
   validatedDescription: string;
   content?: string;
@@ -300,7 +300,7 @@ async function createPersona(
       description: input.validatedDescription,
       instructions: input.instructions,
       content: input.content,
-    });
+    }, input.intent);
     return formatCreatedResponse(
       context,
       input.warningText,
@@ -322,7 +322,7 @@ async function createSkill(
       description: input.validatedDescription,
       instructions: input.instructions,
       content: input.content || '',
-    });
+    }, input.intent);
     return formatCreatedResponse(
       context,
       input.warningText,
@@ -344,7 +344,7 @@ async function createTemplate(
       instructions: input.instructions,
       content: input.content || '',
       metadata: input.sanitized,
-    });
+    }, input.intent);
     return formatCreatedResponse(
       context,
       input.warningText,
@@ -364,7 +364,8 @@ async function createAgent(
       input.validatedName,
       input.validatedDescription,
       input.instructions || '',
-      { ...input.sanitized, content: input.content || '' }
+      { ...input.sanitized, content: input.content || '' },
+      input.intent
     );
     if (!agent.success) {
       const failureReason = agent.message || 'Unknown error';
@@ -388,7 +389,7 @@ async function createMemory(
       description: input.validatedDescription,
       content: input.content,
       instructions: input.instructions,
-    });
+    }, input.intent);
     return formatCreatedResponse(
       context,
       input.warningText,
@@ -417,7 +418,7 @@ async function createEnsemble(
       elements: resolutionResult.resolved,
       instructions: input.instructions,
       content: input.content,
-    });
+    }, input.intent);
     return formatCreatedResponse(
       context,
       `${input.warningText}${resolutionWarningText}`,
@@ -464,7 +465,7 @@ function createDisplayName(name: string): string {
     ? name : validatedName;
 }
 
-export async function createElement(context: ElementCrudContext, args: CreateElementArgs) {
+export async function createElement(context: ElementCrudContext, args: CreateElementArgs, intent: 'authoring' | 'import' = 'authoring') {
   await context.ensureInitialized();
 
   try {
@@ -493,7 +494,7 @@ export async function createElement(context: ElementCrudContext, args: CreateEle
       refuseElementRequestIssues(skillProcedureIssues(args), 'Invalid skill instructions');
     }
 
-    const gatekeeperIssues = collectGatekeeperAuthoringIssues({ ...args }, sanitized);
+    const gatekeeperIssues = collectGatekeeperAuthoringIssues({ ...args }, sanitized, undefined, intent === 'import');
     if (gatekeeperIssues.length > 0) {
       throw new ElementRequestValidationError([formatGatekeeperValidationMessage(gatekeeperIssues.map(issue => issue.message))], gatekeeperIssues);
     }
@@ -510,6 +511,7 @@ export async function createElement(context: ElementCrudContext, args: CreateEle
     logUnknownCreateMetadata(normalizedType, name, unknownPropertyWarnings);
     // The dispatch owns manager error formatting; keep its typed refusals intact.
     return createNormalizedElement(context, normalizedType, {
+      intent,
       validatedName,
       validatedDescription,
       content,

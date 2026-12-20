@@ -1,3 +1,4 @@
+import type { CRUDEndpoint } from '../handlers/mcp-aql/OperationRouter.js';
 import { validDatabaseKeys } from './databaseSecretKeys.js';
 import { defaultConnectionName } from './connection-name.js';
 /**
@@ -71,7 +72,7 @@ const originalStderrWrite = process.stderr.write.bind(process.stderr);
 const suppressStreamWrite = () => true;
 process.stdout.write = isWebSilent ? suppressStreamWrite : process.stderr.write.bind(process.stderr);
 if (isWebSilent) process.stderr.write = suppressStreamWrite;
-dotenv.config({ path: ['.env.local', '.env'] });
+dotenv.config({ path: ['.env.local', '.env'], quiet: true });
 process.stdout.write = originalStdoutWrite;
 if (isWebSilent) process.stderr.write = originalStderrWrite;
 
@@ -423,27 +424,15 @@ export const envSchema = z.object({
   // ============================================================================
   // MCP Interface Configuration (Issue #237)
   // ============================================================================
-  /**
-   * MCP interface mode - controls which tool interface is exposed to LLMs:
-   * - 'discrete': ~40 individual tools (list_elements, create_element, etc.) - ~3,000 tokens
-   * - 'mcpaql': Consolidated MCP-AQL interface - uses MCP_AQL_ENDPOINT_MODE for style
-   *
-   * Default: 'mcpaql' - recommended for token efficiency and cleaner tool discovery
-   */
   /** Optional custom client server key, in addition to dollhousemcp and legacy DollhouseMCP. */
   DOLLHOUSE_MCP_SERVER_NAME: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/u).optional(),
 
-  MCP_INTERFACE_MODE: z.enum(['discrete', 'mcpaql']).default('mcpaql'),
-
   /**
-   * MCP-AQL endpoint mode (only applies when MCP_INTERFACE_MODE='mcpaql'):
+   * MCP-AQL endpoint mode:
    * - 'crude': 5 CRUDE tools (Create, Read, Update, Delete, Execute) - ~4,300 tokens
    * - 'single': 1 tool (mcp_aql) - ~350 tokens, ideal for multi-server deployments
    */
   MCP_AQL_ENDPOINT_MODE: z.enum(['crude', 'single']).default('crude'),
-
-  // Backward compatibility alias for MCP_AQL_MODE (deprecated, use MCP_AQL_ENDPOINT_MODE)
-  MCP_AQL_MODE: z.enum(['crude', 'single']).optional(),
 
   // ============================================================================
   // Unified Logging Configuration (docs/LOGGING-DESIGN.md)
@@ -1021,6 +1010,39 @@ configureStandaloneWebPaths();
  * Type is automatically inferred from the schema
  */
 export const env = envSchema.parse(process.env);
+
+export function getMcpAqlEndpointMode(): 'crude' | 'single' {
+  return env.MCP_AQL_ENDPOINT_MODE;
+}
+
+export function getMcpAqlTool<E extends CRUDEndpoint>(endpoint: E): 'mcp_aql' | `mcp_aql_${Lowercase<E>}` {
+  return getMcpAqlEndpointMode() === 'single' ? 'mcp_aql' : `mcp_aql_${endpoint.toLowerCase() as Lowercase<E>}`;
+}
+
+export function getMcpAqlReadTool(): 'mcp_aql' | 'mcp_aql_read' {
+  return getMcpAqlTool('READ');
+}
+
+const discreteRequested = process.env.MCP_INTERFACE_MODE?.trim().toLowerCase() === 'discrete';
+
+export function admitToolRuntime(): void {
+  if (discreteRequested || process.env.MCP_INTERFACE_MODE?.trim().toLowerCase() === 'discrete') {
+    throw new Error('MCP_INTERFACE_MODE=discrete was removed. Migrate permission rules before removing this setting. See docs/guides/migration-from-legacy-tools.md#3-review-permission-rules-and-allowlists');
+  }
+}
+
+export const REMOVED_INTERFACE_MODE_WARNING = 'MCP_INTERFACE_MODE has been removed and is ignored; MCP-AQL is the only interface. Remove MCP_INTERFACE_MODE from your environment.';
+
+export const REMOVED_AQL_MODE_WARNING = 'MCP_AQL_MODE has been removed and is ignored. Set MCP_AQL_ENDPOINT_MODE to crude or single instead.';
+
+export function getRemovedEnvironmentWarnings(
+  source: Readonly<Record<string, string | undefined>> = process.env,
+): readonly string[] {
+  const warnings: string[] = [];
+  if (source.MCP_INTERFACE_MODE !== undefined) warnings.push(REMOVED_INTERFACE_MODE_WARNING);
+  if (source.MCP_AQL_MODE !== undefined) warnings.push(REMOVED_AQL_MODE_WARNING);
+  return warnings;
+}
 
 /**
  * Environment type (inferred from schema)

@@ -141,6 +141,46 @@ describe('PortfolioHandler', () => {
       .rejects.toMatchObject({ name: 'ElementUnreadableError' });
   });
 
+  describe('unified search install hints', () => {
+    const valid = 'library/skills/editor.md';
+    const hint = '{ operation: "install_collection_content", params: { path: "library/skills/editor.md" } }';
+    function result(name: string, source: 'local' | 'collection', collectionPath?: string) {
+      return { source, matchType: 'name', score: 1, entry: { name, source, elementType: ElementType.SKILL, collectionPath } };
+    }
+
+    async function search(items: ReturnType<typeof result>[]) {
+      unifiedIndexManager.searchReport = jest.fn(async () => ({ items, failures: [], complete: true }));
+      const sources = [...new Set(items.map(item => item.source))];
+      const response = await handler.searchAll({ query: 'editor', sources });
+      expect(unifiedIndexManager.searchReport).toHaveBeenCalledWith(expect.objectContaining({ query: 'editor' }));
+      return response.content[0].text;
+    }
+
+    it.each([
+      { label: 'local', items: [result('local editor', 'local', valid)], visible: '**local editor**' },
+      { label: 'rejected filename', items: [result('draft', 'collection', 'library/skills/_draft.md')], visible: '**draft**' },
+      { label: 'missing path', items: [result('missing', 'collection')], visible: '**missing**' },
+      { label: 'empty', items: [], visible: 'No elements found' },
+    ])('omits install calls for $label results', async ({ items, visible }) => {
+      const text = await search(items);
+      expect(text).toContain(visible);
+      expect(text).not.toMatch(/install_collection_content|<collection path>/);
+    });
+
+    it('places the only install call inside the installable collection entry', async () => {
+      const text = await search([
+        result('local editor', 'local'),
+        result('remote editor', 'collection', valid),
+        result('last editor', 'collection', 'library/skills/_draft.md'),
+      ]);
+      expect(text).toContain('**remote editor**');
+      expect(text).toContain('**last editor**');
+      expect(text.slice(text.indexOf('**remote editor**'), text.indexOf('**last editor**'))).toContain(hint);
+      expect(text.match(/install_collection_content/g)).toHaveLength(1);
+      expect(text).not.toContain('<collection path>');
+    });
+  });
+
   describe('portfolioStatus', () => {
     it('requires authentication when username missing', async () => {
       authManager.getAuthStatus.mockResolvedValue({ isAuthenticated: false });
@@ -171,7 +211,7 @@ describe('PortfolioHandler', () => {
 
       const result = await handler.portfolioStatus();
 
-      expect(result.content[0].text).toContain('Use init_portfolio');
+      expect(result.content[0].text).toContain('Use `{ operation: "init_portfolio" }` to create one');
     });
   });
 

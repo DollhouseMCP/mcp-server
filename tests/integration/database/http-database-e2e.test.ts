@@ -201,7 +201,6 @@ describe('MCP HTTP+Database E2E Tests', () => {
       NODE_ENV: 'test',
       DOLLHOUSE_PORTFOLIO_DIR: testDir,
       DOLLHOUSE_SESSION_ID: 'http-db-e2e-test',
-      MCP_INTERFACE_MODE: 'mcpaql',
       DOLLHOUSE_WEB_CONSOLE: 'false',
       DOLLHOUSE_HTTP_WEB_CONSOLE: 'false',
       DOLLHOUSE_PERMISSION_SERVER: 'false',

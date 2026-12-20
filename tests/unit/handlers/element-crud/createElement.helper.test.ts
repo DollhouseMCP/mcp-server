@@ -138,7 +138,8 @@ describe('createElement helper', () => {
         expect.objectContaining({
           name: expect.any(String),
           description: expect.any(String),
-        })
+        }),
+        'authoring'
       );
       expect(result.content[0].text).toContain('✅');
     });
@@ -162,7 +163,8 @@ describe('createElement helper', () => {
       });
 
       expect(mockContext.personaManager.create).toHaveBeenCalledWith(
-        expect.objectContaining({ description: substantiveDescription })
+        expect.objectContaining({ description: substantiveDescription }),
+        'authoring'
       );
     });
 
@@ -176,7 +178,8 @@ describe('createElement helper', () => {
       });
 
       expect(mockContext.personaManager.create).toHaveBeenCalledWith(
-        expect.objectContaining({ description: maximumDescription })
+        expect.objectContaining({ description: maximumDescription }),
+        'authoring'
       );
     });
 
@@ -314,7 +317,8 @@ describe('createElement helper', () => {
           description: expect.any(String),
           content: 'Skill implementation',
           complexity: 'intermediate',
-        })
+        }),
+        'authoring'
       );
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).toContain(TEST_SKILL_NAME);
@@ -330,7 +334,8 @@ describe('createElement helper', () => {
       expect(mockContext.skillManager.create).toHaveBeenCalledWith(
         expect.objectContaining({
           content: '',
-        })
+        }),
+        'authoring'
       );
       expect(result.content[0].text).toContain('✅');
     });
@@ -357,6 +362,7 @@ describe('createElement helper', () => {
             variables: [{ name: 'name', type: 'string', required: true }],
           },
         }),
+        'authoring'
       );
       expect(result.content[0].text).toContain('✅');
     });
@@ -380,7 +386,8 @@ describe('createElement helper', () => {
         expect.objectContaining({
           specializations: ['research'],
           content: 'Agent instructions',
-        })
+        }),
+        'authoring'
       );
       expect(result.content[0].text).toContain('✅');
     });
@@ -450,7 +457,8 @@ describe('createElement helper', () => {
           expect.any(String),
           expect.any(String),
           '',
-          expect.any(Object)
+          expect.any(Object),
+          'authoring'
         );
         expect(result.content[0].text).toContain('✅');
       });
@@ -469,7 +477,8 @@ describe('createElement helper', () => {
           expect.any(String),
           expect.any(String),
           'Execute goals methodically.',
-          expect.objectContaining({ content: 'Reference: OWASP Top 10 guidelines.' })
+          expect.objectContaining({ content: 'Reference: OWASP Top 10 guidelines.' }),
+          'authoring'
         );
       });
 
@@ -486,7 +495,8 @@ describe('createElement helper', () => {
           expect.any(String),
           expect.any(String),
           '',
-          expect.objectContaining({ content: 'Reference material for the agent.' })
+          expect.objectContaining({ content: 'Reference material for the agent.' }),
+          'authoring'
         );
       });
 
@@ -670,7 +680,8 @@ describe('createElement helper', () => {
         expect.objectContaining({
           name: 'code-review-team',
           description: 'Team for code reviews',
-        })
+        }),
+        'authoring'
       );
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).toContain(TEST_ENSEMBLE_NAME);

@@ -220,12 +220,12 @@ When you interact with DollhouseMCP, you're using **MCP-AQL** — a protocol lay
 | Endpoint | Purpose | Example Operations |
 |----------|---------|-------------------|
 | **Create** | Add new things | `create_element`, `addEntry`, `install_collection_content` |
-| **Read** | Look at things (safe, no side effects) | `list_elements`, `search_elements`, `get_active_elements` |
+| **Read** | Query information, activate elements and change settings | `list_elements`, `search_elements`, `get_active_elements` |
 | **Update** | Modify existing things | `edit_element` |
 | **Delete** | Remove things | `delete_element` |
 | **Execute** | Run agents and workflows | `execute_agent`, `confirm_operation` |
 
-You don't need to memorize these — the AI discovers available operations automatically via introspection. The important design idea is that these are semantic endpoints, not tool-by-tool functional endpoints, so the model can reason about intent first and parameters second. But understanding the model helps when things don't work as expected: operations that create or delete require confirmation, while read operations work immediately.
+You don't need to memorize these — the AI discovers available operations automatically via introspection. The important design idea is that these are semantic endpoints, not tool-by-tool functional endpoints, so the model can reason about intent first and parameters second. See the [Gatekeeper confirmation model](../security/gatekeeper-confirmation-model.md) for when an operation needs approval.
 
 ### The Gatekeeper
 

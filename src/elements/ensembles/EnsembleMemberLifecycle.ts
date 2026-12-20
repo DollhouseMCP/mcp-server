@@ -1,5 +1,5 @@
 import {SecurityMonitor} from '../../security/securityMonitor.js';
-import {ActivationRecoveryError, assertSnapshotRecovery} from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
+import {ActivationRecoveryError, assertSnapshotRecovery, inActivationGraph} from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
 import {PolicyDefinitionReader} from '../../services/policy/ActivePolicyCollector.js';
 import {requireCompletePolicyReport} from '../../services/policy/PolicyReport.js';
 import {ElementType} from '../../portfolio/types.js';
@@ -72,7 +72,7 @@ export class EnsembleMemberLifecycle {
   }
 
   activate(identifier: string, lookup: ElementManagerLookup): Promise<EnsembleActivationOutcome> {
-    return this.activateNested(identifier, lookup, []);
+    return inActivationGraph(() => this.activateNested(identifier, lookup, []));
   }
   deactivate(identifier: string, lookup: ElementManagerLookup): Promise<EnsembleDeactivationOutcome> {
     return this.deactivateNested(identifier, lookup, new Set());

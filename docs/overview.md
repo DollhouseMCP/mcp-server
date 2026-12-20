@@ -35,7 +35,7 @@ The sections below explain the “why” behind the project, how the parts fit t
 | **MCP Server** | Serves model-context-protocol tools to clients (Claude, Gemini CLI). Coordinates handlers, DI container, and tool registration. | `src/index.ts`, `src/handlers/`, `src/server/tools/` |
 | **Portfolio Management** | Loads and validates elements from disk, runs Enhanced Capability Index, handles GitHub sync. | `src/portfolio/`, `src/services/PortfolioManager.ts` |
 | **Enhanced Capability Index** | Adds semantic search, verb triggers, relationship graphs, and diagnostics. | `src/portfolio/EnhancedIndexManager.ts`, `docs/architecture/enhanced-index-architecture.md` |
-| **Collection Integration** | Installs from and submits to the community repository with validation gates. | `src/handlers/CollectionHandler.ts`, `src/server/tools/CollectionTools.ts` |
+| **Collection Integration** | Installs from and submits to the community repository with validation gates. | `src/handlers/CollectionHandler.ts`, `src/handlers/mcp-aql/OperationSchema.ts` |
 | **Tooling & Automation** | Scripts, tests, and docs that keep the ecosystem consistent. | `scripts/`, `tests/`, `docs/` |
 
 Each component favors dependency injection (`src/di/Container.ts`) so services can be mocked in tests, replaced in custom deployments, or extended by contributors.

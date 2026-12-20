@@ -1,3 +1,4 @@
+import { retiredNotices } from '../handlers/mcp-aql/policies/RetiredTools.js';
 import { consoleRunDirectory } from '../config/standaloneWebPaths.js';
 import { getDollhouseMcpServerNames } from '../config/mcpServerNames.js';
 import { homedir } from 'node:os';
@@ -38,6 +39,7 @@ export interface PermissionAuthorityHostState {
 }
 
 export interface PermissionAuthorityState {
+  warnings?: string[];
   version: 1;
   defaultMode: PermissionAuthorityMode;
   updatedAt: string;
@@ -102,7 +104,34 @@ export function getDefaultPermissionAuthorityState(now = new Date()): Permission
   };
 }
 
+function hostRuleWarning(notice: ReturnType<typeof retiredNotices>[number]) {
+  const reason = notice.explicit ? 'Dead host rule' : 'Review host wildcard for retired names';
+  return reason + ' (Claude Code). ' + notice.message;
+}
+
+function hostNotices(rules: Rules) {
+  return retiredNotices({ description: 'Claude Code settings',
+    denyPatterns: rules.deny, allowPatterns: rules.allow, confirmPatterns: rules.ask }, true);
+}
+
+async function withHostWarnings(state: PermissionAuthorityState, homeDir: string, removed?: Rules): Promise<PermissionAuthorityState> {
+  try {
+    const { rules } = parseSettings(await readSettingsFile(getClaudeHookSettingsPath(homeDir)));
+    const warnings = hostNotices(rules).map(hostRuleWarning);
+    if (removed) warnings.push(...hostNotices(removed).map(notice => 'Removed from Claude Code settings. ' + notice.message));
+    if (warnings.length) return { ...state, warnings };
+  } catch (error) {
+    logger.warn('[PermissionAuthority] Cannot check host rules', { error });
+    return { ...state, warnings: ['Could not inspect Claude Code permission rules. Review the settings before relying on them.'] };
+  }
+  return state;
+}
+
 export async function readPermissionAuthorityState(homeDir = homedir()): Promise<PermissionAuthorityState> {
+  return withHostWarnings(await readStoredAuthority(homeDir), homeDir);
+}
+
+async function readStoredAuthority(homeDir: string): Promise<PermissionAuthorityState> {
   const statePath = getPermissionAuthorityStatePath(homeDir);
   try {
     const raw = await fs.readFile(statePath, 'utf-8');
@@ -140,7 +169,7 @@ export function getHostAuthorityMode(
 export async function setPermissionAuthorityMode(input: SetPermissionAuthorityModeInput): Promise<PermissionAuthorityState> {
   const homeDir = input.homeDir ?? homedir();
   const now = input.now ?? new Date();
-  const state = await readPermissionAuthorityState(homeDir);
+  const state = await readStoredAuthority(homeDir);
   const normalizedHost = normalizeAuthorityHostInput(input.host);
   const normalizedMode = normalizeAuthorityModeInput(input.mode);
   const normalizedReason = normalizeAuthorityReason(input.reason);
@@ -187,7 +216,7 @@ export async function setPermissionAuthorityMode(input: SetPermissionAuthorityMo
       },
     });
 
-    return state;
+    return withHostWarnings(state, homeDir, update.removed);
   } catch (error) {
     throw withAuthorityContext(error, `Failed to set permission authority for ${normalizedHost} to ${normalizedMode}`);
   }
@@ -337,34 +366,77 @@ function difference(entries: string[], excluded: string[]): string[] {
   return entries.filter(entry => !skip.has(entry));
 }
 
-function conflictsWithRestriction(allow: string, restriction: string): boolean {
-  if (restriction.endsWith('*')) {
-    return allow.startsWith(restriction.slice(0, -1));
-  }
-  return allow === restriction || (!restriction.includes(':') && allow.startsWith(`${restriction}:`));
+// Earlier v2 writers only checked the restriction side. Keep reading their exports.
+function previouslyCovered(allow: string, restriction: string): boolean {
+  return matchesPrefix(restriction, allow) || (!restriction.includes(':') && allow.startsWith(`${restriction}:`));
 }
 
-function managedRules(policies: AuthorityPolicySnapshot): Rules {
+function matchesPrefix(pattern: string, value: string): boolean {
+  return pattern.endsWith('*') ? value.startsWith(pattern.slice(0, -1)) : pattern === value;
+}
+
+function simplePattern(pattern: string): boolean {
+  return !pattern.includes('?') && !pattern.slice(0, -1).includes('*');
+}
+
+// Each cell says whether these two prefixes have a common match. A star
+// can match nothing or absorb the next character on the opposite side.
+// Keep just the previous row and the current one, even for long host rules.
+function globsOverlap(left: string, right: string): boolean {
+  // Plain names and trailing stars are the common case for MCP tools.
+  if (simplePattern(left) && simplePattern(right)) {
+    return matchesPrefix(left, right) || matchesPrefix(right, left);
+  }
+  let previous = [true];
+  for (const char of right) previous.push(char === '*' && previous.at(-1) === true);
+  for (const a of left) {
+    const current = [a === '*' && previous[0]];
+    let j = 0;
+    for (const b of right) {
+      const overlap = a === '*' || b === '*'
+        ? previous[j + 1] || current[j]
+        : previous[j] && (a === b || a === '?' || b === '?');
+      current.push(overlap);
+      j++;
+    }
+    previous = current;
+  }
+  return previous.at(-1) === true;
+}
+
+function conflictsWithRestriction(allow: string, restriction: string): boolean {
+  if (globsOverlap(allow, restriction)) return true;
+  if (allow.includes(':') === restriction.includes(':')) return false;
+  // A bare tool also covers its argument-specific rules.
+  return allow.includes(':')
+    ? globsOverlap(allow, `${restriction}:*`)
+    : globsOverlap(`${allow}:*`, restriction);
+}
+
+function managedRules(policies: AuthorityPolicySnapshot) {
   const deny = readPatterns(policies.combinedDenyPatterns);
-  const required = getDollhouseMcpServerNames().map(name => `mcp__${name}__mcp_aql_execute*`);
+  const required = getDollhouseMcpServerNames().flatMap(name =>
+    [`mcp__${name}__mcp_aql_execute*`, `mcp__${name}__mcp_aql`]);
   const candidates = [...readPatterns(policies.combinedConfirmPatterns), ...required];
   const ask = difference([...new Set(candidates)], deny);
   const allow = difference(readPatterns(policies.combinedAllowPatterns), [...deny, ...ask]);
-  return { allow, ask, deny };
+  return { allow, ask, deny, required };
 }
 
-function composeRules(user: Rules, managed: Rules) {
+function composeRules(user: Rules, managed: ReturnType<typeof managedRules>) {
   const stronger = new Set([...managed.deny, ...managed.ask]);
+  // Only the server's mandatory endpoint prompts override broader grants.
+  const overlapsRequired = (allow: string) => managed.required.some(rule => conflictsWithRestriction(allow, rule));
   const restrictions = [...user.deny, ...user.ask, ...stronger];
   const added = {
     allow: difference(managed.allow, user.allow)
-      .filter(allow => !restrictions.some(rule => conflictsWithRestriction(allow, rule))),
+      .filter(allow => !overlapsRequired(allow) && !restrictions.some(rule => previouslyCovered(allow, rule))),
     ask: difference(managed.ask, user.ask),
     deny: difference(managed.deny, user.deny),
   };
-  const hiddenAllows = user.allow.filter(entry => stronger.has(entry));
+  const hiddenAllows = user.allow.filter(entry => stronger.has(entry) || overlapsRequired(entry));
   const written = {
-    allow: [...user.allow.filter(entry => !stronger.has(entry)), ...added.allow],
+    allow: [...difference(user.allow, hiddenAllows), ...added.allow],
     ask: [...user.ask, ...added.ask],
     deny: [...user.deny, ...added.deny],
   };
@@ -379,9 +451,9 @@ function validateOwnership({ baseline, added, hiddenAllows }: AuthorityV2, origi
   const overlap = decisions.some(key => added[key].some(rule => baseline[key].includes(rule)));
   const missingOriginal = difference(original.ask, baseline.ask).length > 0
     || difference(original.deny, baseline.deny).length > 0;
-  const invalidHidden = hiddenAllows.some(rule => !baseline.allow.includes(rule) || !restrictions.includes(rule))
+  const invalidHidden = hiddenAllows.some(rule => !baseline.allow.includes(rule) || !restrictions.some(other => conflictsWithRestriction(rule, other)))
     || [...added.ask, ...added.deny].some(rule => baseline.allow.includes(rule) && !hiddenAllows.includes(rule));
-  const conflictingAllow = added.allow.some(allow => restrictions.some(rule => conflictsWithRestriction(allow, rule)));
+  const conflictingAllow = added.allow.some(allow => restrictions.some(rule => previouslyCovered(allow, rule)));
   if (new Set(owned).size !== owned.length || overlap || missingOriginal || invalidHidden || conflictingAllow) {
     throw new Error('Contradictory permission authority ownership.');
   }
@@ -451,6 +523,7 @@ function userSettings(parsed: ParsedSettings, original = parsed): Settings {
 }
 
 interface AuthorityUpdate {
+  removed?: Rules;
   sync?: Pick<PermissionAuthorityHostState, 'backupPath' | 'lastSyncedAt'>;
   change?: { path: string; before: string | null; after: string | null };
 }
@@ -545,7 +618,12 @@ async function prepareClaudeSettings(input: {
     permissions: { ...user.permissions, ...written },
     [marker]: metadata,
   }, null, 2) + '\n';
-  return { sync: { backupPath, lastSyncedAt: syncedAt }, change: { path, before: raw, after } };
+  const removed = session ? {
+    allow: difference(current.rules.allow, written.allow),
+    ask: difference(current.rules.ask, written.ask),
+    deny: difference(current.rules.deny, written.deny),
+  } : undefined;
+  return { removed, sync: { backupPath, lastSyncedAt: syncedAt }, change: { path, before: raw, after } };
 }
 
 async function createAuthorityBackup(

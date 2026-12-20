@@ -1,16 +1,3 @@
-import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
-import { generateCompactRecovery } from '../../server/PrescriptiveDigest.js';
-import { clientReadFailureReason } from '../../elements/base/ElementReadError.js';
-import type { PolicyElement } from '../../services/policy/ActivePolicyCollector.js';
-import { requireCompletePolicyReport, type PolicyReport } from '../../services/policy/PolicyReport.js';
-import { PolicyUnavailableError } from '../../services/policy/PolicyUnavailableError.js';
-import { integrationOperationError } from './IntegrationOperationResult.js';
-import { integrationInvocationContext, type IntegrationInvocationContext } from '../../security/IntegrationEntryPoint.js';
-import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.js';
-import type { SessionContext } from '../../context/SessionContext.js';
-import { realpath } from 'node:fs/promises';
-import { ConsoleTokenStore } from '../../web/console/consoleToken.js';
-import { isLocalOverrideOperation, localOverrideActor, resolveOverrideRule, type LocalPolicyOverrides, type OverrideAction } from './LocalPolicyOverrides.js';
 /**
  * MCPAQLHandler - Unified handler for all MCP-AQL operations
  *
@@ -34,11 +21,24 @@ import { isLocalOverrideOperation, localOverrideActor, resolveOverrideRule, type
  * - data: never (discriminated union enforces this)
  */
 
+import { generateCompactRecovery } from '../../server/PrescriptiveDigest.js';
+import { formatOperationCall } from '../../utils/operationCall.js';
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { clientReadFailureReason } from '../../elements/base/ElementReadError.js';
+import { requireCompletePolicyReport, type PolicyReport } from '../../services/policy/PolicyReport.js';
+import { PolicyUnavailableError } from '../../services/policy/PolicyUnavailableError.js';
+import { integrationOperationError } from './IntegrationOperationResult.js';
+import { integrationInvocationContext, type IntegrationInvocationContext } from '../../security/IntegrationEntryPoint.js';
+import { batchRejection } from './BatchPreflight.js';
+import type { SessionContext } from '../../context/SessionContext.js';
+import { realpath } from 'node:fs/promises';
+import { ConsoleTokenStore } from '../../web/console/consoleToken.js';
+import { isLocalOverrideOperation, localOverrideActor, resolveOverrideRule, type LocalPolicyOverrides, type OverrideAction } from './LocalPolicyOverrides.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../../storage/TenantMemoryOperationProvider.js';
 import type { ContextTracker } from '../../security/encryption/ContextTracker.js';
 import { OperationRegistry } from './OperationRegistry.js';
 import type { AuthorizedIntegrationGateway, AuthorizedIntegrationOperationCatalog } from '../../web-console/modules/integrations/AuthorizedIntegrationGateway.js';
-import { type CRUDEndpoint } from './OperationRouter.js';
+import { type CRUDEndpoint, resolveOperationName } from './OperationRouter.js';
 import type { Gatekeeper } from './Gatekeeper.js';
 import { type ActiveElement, canOperationBeElevated } from './policies/index.js';
 import { createOwnershipPolicyServiceFromEnv } from './policies/OwnershipPolicyService.js';
@@ -90,7 +90,7 @@ import type { IChallengeStore } from '../../state/IChallengeStore.js';
 import type { IVerificationNotifier } from '../../services/VerificationNotifier.js';
 import { generateDisplayCode } from '@dollhousemcp/safety';
 import { randomUUID } from 'node:crypto';
-import type { ElementCRUDHandler } from '../ElementCRUDHandler.js';
+import type { ElementCRUDHandler, PolicyReportElement } from '../ElementCRUDHandler.js';
 import type { MemoryManager } from '../../elements/memories/MemoryManager.js';
 import type { AgentManager, AgentMemoryOperationBinding } from '../../elements/agents/AgentManager.js';
 import type { CircuitBreakerState } from '../../elements/agents/resilienceEvaluator.js';
@@ -856,25 +856,13 @@ export class MCPAQLHandler {
     const blockedTypes = this.blockedInstructionTypes({ operation, params: { include_instructions: true } }, policies);
     const manifest = await handlers.elementCRUD.getRecoveryManifest({ blockedTypes });
     view?.operation.assertCurrent();
-    return generateCompactRecovery(manifest, policies, env.MCP_INTERFACE_MODE);
+    return generateCompactRecovery(manifest, policies);
   }
 
   private async getPolicyReportElements(sessionId?: string, handlers: HandlerRegistry = this.fixedHandlers): Promise<PolicyReport<ActiveElement>> {
     try {
       const rawElements = await handlers.elementCRUD.getPolicyElementsForReport(sessionId);
-      const items = rawElements.items.map((el) => ({
-        type: el.type,
-        name: el.name,
-        metadata: {
-          name: el.name,
-          description: el.metadata.description as string | undefined,
-          gatekeeper: el.metadata.gatekeeper as ActiveElement['metadata']['gatekeeper'] ?? undefined,
-          ...this.copyGatekeeperDiagnostics(el.metadata),
-          ...(Array.isArray((el as { sessionIds?: string[] }).sessionIds)
-            ? { sessionIds: (el as { sessionIds?: string[] }).sessionIds }
-            : {}),
-        },
-      }));
+      const items = this.toActivePolicyElements(rawElements.items, sessionId);
       return { ...rawElements, items };
     } catch (error) {
       logger.warn('Failed to gather policy elements for dashboard reporting', { error, sessionId });
@@ -888,7 +876,7 @@ export class MCPAQLHandler {
   }
 
   /**
-   * Handle CREATE operations (additive, non-destructive)
+   * Handle CREATE operations, including imports and mirror pulls that can overwrite or delete data.
    *
    * CREATE endpoint operations:
    * - create_element: Create new elements
@@ -908,7 +896,7 @@ export class MCPAQLHandler {
   }
 
   /**
-   * Handle READ operations (read-only, safe)
+   * Handle READ operations, including activation and configuration changes.
    *
    * READ endpoint operations:
    * - list_elements: List elements with filtering
@@ -1110,7 +1098,7 @@ export class MCPAQLHandler {
     const hasOperation = input && typeof input === 'object' && typeof (input as any).operation === 'string';
     const hint = hasOperation
       ? 'The input structure looks correct but validation failed. If content contains markdown or special characters, ensure the JSON is properly escaped.'
-      : 'Use format: { operation: "list_elements", params: { type: "personas" } }';
+      : `Use format: ${formatOperationCall('list_elements', { element_type: 'persona' })}`;
     return this.failure(
       `Invalid input: expected OperationInput with "operation" and optional "params". ${diagnostic}. ${hint}`,
       startTime
@@ -1149,7 +1137,7 @@ export class MCPAQLHandler {
       if (override?.status === 'consumed') return {};
       if (override?.status === 'pending') {
         return { failure: this.failure(
-          `[Gatekeeper] ${decision.reason}. To ask the local operator to approve this action once, call request_policy_override with request_id "${override.requestId}".`,
+          `[Gatekeeper] ${decision.reason}. To ask the local operator to approve this action once, call ${formatOperationCall('request_policy_override', { request_id: override.requestId })}.`,
           startTime,
         ) };
       }
@@ -1176,11 +1164,12 @@ export class MCPAQLHandler {
   private async handleLocalPolicyDenial(action: Omit<OverrideAction, 'portfolio'>, elements: ActiveElement[], handlers: HandlerRegistry) {
     const overrides = handlers.localPolicyOverrides;
     const actor = localOverrideActor(this.contextTracker?.getSessionContext?.());
-    if (!overrides || !actor || !isLocalOverrideOperation(action.operation) ||
+    const operation = resolveOperationName(action.operation, this.operations.routes);
+    if (!overrides || !actor || !isLocalOverrideOperation(operation) ||
         !this.gatekeeper.allowsElementPolicyOverrides()) return undefined;
     const portfolio = await this.localOverridePortfolio(handlers);
     if (!portfolio) return undefined;
-    const candidate = { ...action, portfolio };
+    const candidate = { ...action, operation, portfolio };
     const rule = resolveOverrideRule(candidate, elements, this.operations);
     if (!rule || !await this.canOverrideLocalPolicy(handlers)) return undefined;
     return overrides.handleDenial(
@@ -1212,12 +1201,14 @@ export class MCPAQLHandler {
   }
 
 
-  private toActivePolicyElements(rawElements: PolicyElement[], sessionId?: string): ActiveElement[] {
+  private toActivePolicyElements(rawElements: PolicyReportElement[], sessionId?: string): ActiveElement[] {
     const activeElements: ActiveElement[] = rawElements.map((el) => ({
       type: el.type,
       name: el.name,
+      ...(el.recoveryOwners && { recoveryOwners: el.recoveryOwners }),
       metadata: {
         name: el.name,
+        ...(el.sessionIds && { sessionIds: el.sessionIds }),
         // Definition members can supply a policy even after separate deactivation.
         ...(el.type === 'ensemble' && Array.isArray(el.metadata.elements) && {
           elements: el.metadata.elements.map(member => ({
@@ -1362,15 +1353,13 @@ export class MCPAQLHandler {
       return null;
     }
 
-    logger.warn(`[MCPAQLHandler] Gatekeeper policy edit blocked from element-policy elevation — requires explicit confirmation`, {
+    logger.warn(`[MCPAQLHandler] Gatekeeper policy edit refused under an element-policy allow`, {
       operation,
       elementType,
       policySource: decision.policySource,
     });
-    const elementTypeFragment = elementType ? `, element_type: "${elementType}"` : '';
     return this.failure(
-      `Editing gatekeeper policies requires explicit user confirmation and cannot be auto-approved by element policies. ` +
-      `Use confirm_operation with params { operation: "edit_element"${elementTypeFragment} } to approve, then retry.`,
+      "Editing gatekeeper policies is refused while an active element's policy allows edit_element: element policies cannot approve changes to gatekeeper policies. Ask the user to deactivate that element, then retry.",
       startTime
     );
   }
@@ -1442,15 +1431,15 @@ export class MCPAQLHandler {
     endpoint: CRUDEndpoint
   ): Promise<BatchResult> {
     const normalizedOperations = batch.operations.map(item => parseOperationInput(item));
-    if (normalizedOperations.some(item => item !== null &&
-      isIntegrationPolicyOperation(item.operation) && this.operations.getIntegrationHandler(item.operation))) {
+    const rejection = batchRejection(normalizedOperations, name => Boolean(this.operations.getIntegrationHandler(name)));
+    if (rejection === 'integration') {
       return { success: false, results: [],
         summary: { total: batch.operations.length, succeeded: 0, failed: batch.operations.length },
         error: 'Integration operations require individual calls with operation and params; batches are rejected before dispatch.',
         _meta: this.buildMeta(performance.now()) };
     }
     // Issue #221/#543: Reject oversized batches to prevent resource exhaustion
-    if (batch.operations.length > SECURITY_LIMITS.MAX_BATCH_OPERATIONS) {
+    if (rejection === 'size') {
       SecurityMonitor.logSecurityEvent({
         type: 'BATCH_REJECTED',
         severity: 'MEDIUM',
@@ -1536,7 +1525,7 @@ export class MCPAQLHandler {
    * Examples:
    * - "ElementCRUD.create" → this.handlers.elementCRUD.createElement(...)
    * - "Memory.addEntry" → this.handlers.memoryManager.addEntry(...)
-   * - "Agent.execute" → this.handlers.agentManager.executeAgent(...)
+   * - "Execute.execute" → this.dispatchExecute(...)
    *
    * DISPATCH STRATEGY (Issue #247):
    * 1. Check if operation is schema-driven → use SchemaDispatcher
@@ -1555,7 +1544,7 @@ export class MCPAQLHandler {
   private async dispatch(
     handlerRef: string,
     input: OperationInput,
-    context?: IntegrationInvocationContext,
+    context: IntegrationInvocationContext,
     view?: MemoryCallerView,
     blockedInstructionTypes?: ReadonlySet<string>,
   ): Promise<unknown> {
@@ -1563,9 +1552,6 @@ export class MCPAQLHandler {
     const handlers = this.requestHandlers(view, blockedInstructionTypes);
     const [module, method] = handlerRef.split('.');
     if (!view) return this.dispatchInView(handlerRef,input,context,view,handlers);
-    if (module === 'Agent') {
-      throw new Error('Tenant-bound agent memory composition is required');
-    }
     if (module === 'EnhancedIndex') {
       const handler = handlers.enhancedIndexHandler;
       if (!(handler instanceof EnhancedIndexHandler)) throw new Error('Tenant-bound portfolio/index memory composition is required');
@@ -1594,7 +1580,7 @@ export class MCPAQLHandler {
     return this.dispatchInView(handlerRef,input,context,view,handlers);
   }
 
-  private async dispatchInView(handlerRef:string,input:OperationInput,context:IntegrationInvocationContext|undefined,
+  private async dispatchInView(handlerRef:string,input:OperationInput,context:IntegrationInvocationContext,
     view:MemoryCallerView|undefined,handlers:HandlerRegistry):Promise<unknown> {
     view?.operation.assertCurrent();
     const {operation,params}=input;
@@ -1619,7 +1605,6 @@ export class MCPAQLHandler {
     const dispatchers: Record<string, () => unknown> = {
       ElementCRUD: () => view ? new ElementCRUDDispatcher(handlers).dispatch(method, input) : this.dispatchElementCRUD(method, input),
       Memory: () => view ? view.saves.dispatch(method, p, view.operation.assertCurrent) : this.dispatchMemory(method, p),
-      Agent: () => this.dispatchAgent(method, p),
       Template: () => this.dispatchTemplate(method, p),
       Activation: () => this.dispatchActivation(method, input, handlers),
       Search: () => view ? new SearchHandler(handlers).dispatch(method, input) : this.dispatchSearch(method, input),
@@ -1680,31 +1665,6 @@ export class MCPAQLHandler {
     params: Record<string, unknown>
   ): Promise<unknown> {
     return this.requireOrdinary(this.memorySaveHandler).dispatch(method, params);
-  }
-
-  /**
-   * Dispatch Agent operations to AgentManager
-   */
-  private async dispatchAgent(
-    method: string,
-    params: Record<string, unknown>
-  ): Promise<unknown> {
-    const manager = this.handlers.agentManager;
-    // Issue #290: Use element_name parameter
-    // Issue #323: Validate parameter before use
-    const agentName = validateRequiredString(
-      params,
-      'element_name',
-      'the name of the agent to execute'
-    );
-
-    if (method === 'execute') {
-      return manager.executeAgent(
-        agentName,
-        params.parameters as Record<string, unknown>
-      );
-    }
-    throw new Error(`Unknown Agent method: ${method}`);
   }
 
   /**
@@ -2138,7 +2098,7 @@ export class MCPAQLHandler {
       this.recordDeadlockReliefRejectedAttempt('expired_or_not_found');
       throw new VerificationError(
         GatekeeperErrorCode.VERIFICATION_TIMEOUT,
-        'Deadlock relief challenge not found. It may have expired or already been used. Retry release_deadlock to receive a new code.',
+        `Deadlock relief challenge not found. It may have expired or already been used. Retry with ${formatOperationCall('release_deadlock')} to receive a new code.`,
       );
     }
 
@@ -2156,7 +2116,7 @@ export class MCPAQLHandler {
       this.recordDeadlockReliefRejectedAttempt('wrong_code');
       throw new VerificationError(
         GatekeeperErrorCode.VERIFICATION_FAILED,
-        'Verification failed: incorrect code. The code has been consumed (one-time use). Retry release_deadlock to receive a new code.',
+        `Verification failed: incorrect code. The code has been consumed (one-time use). Retry with ${formatOperationCall('release_deadlock')} to receive a new code.`,
       );
     }
 
@@ -2404,7 +2364,7 @@ export class MCPAQLHandler {
    * - DELETE endpoint operations: base 80 (destructive, data loss)
    * - EXECUTE endpoint operations: base 60 (unpredictable side effects)
    * - UPDATE endpoint operations: base 40 (modifies existing data)
-   * - CREATE endpoint operations: base 20 (additive, low risk)
+   * - CREATE endpoint operations: base 20 (audit score only)
    *
    * Modifiers:
    * - Operations with canBeElevated: false get +10 (structurally dangerous)

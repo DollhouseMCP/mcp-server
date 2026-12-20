@@ -4,6 +4,7 @@ import type { AuditSink } from '../../security/auditSink.js';
 import { canonicalJSON, formatToolInputForReview, type AuditHmacResolver } from '../../security/toolRedaction.js';
 import type { RateLimiter } from '../../utils/RateLimiter.js';
 import { PermissionLevel } from './GatekeeperTypes.js';
+import { resolveOperationName } from './OperationRouter.js';
 import type { OperationRegistry } from './OperationRegistry.js';
 import { findConfirmDenyingElement, getGatekeeperDiagnostics, resolveElementPolicy, type ActiveElement } from './policies/ElementPolicies.js';
 import { getDefaultPermissionLevel } from './policies/OperationPolicies.js';
@@ -77,17 +78,18 @@ export function resolveOverrideRule(
   elements: ActiveElement[],
   operations: OperationRegistry,
 ): OverrideRule | undefined {
+  action = { ...action, operation: resolveOperationName(action.operation, operations.routes) };
   if (!isLocalOverrideOperation(action.operation) || !hasReviewableQuery(action) ||
       operations.getRoute(action.operation)?.endpoint !== 'READ' ||
       getDefaultPermissionLevel(action.operation, operations) !== PermissionLevel.AUTO_APPROVE ||
       findConfirmDenyingElement(elements) ||
       elements.some(element => getGatekeeperDiagnostics(element.metadata))) return undefined;
 
-  const denying = elements.filter(element => element.metadata.gatekeeper?.deny?.includes(action.operation));
+  const denying = elements.filter(element => element.metadata.gatekeeper?.deny?.some(name => resolveOperationName(name, operations.routes) === action.operation));
   const source = denying[0];
   // Executing agents can have synthesized denies from their tools allowlist.
   if (denying.length !== 1 || source.executionIdentity || !DISCRETIONARY_POLICY_SOURCES.has(source.type)) return undefined;
-  const remaining = elements.map(element => element === source ? withoutDeny(element, action.operation) : element);
+  const remaining = elements.map(element => element === source ? withoutDeny(element, action.operation, operations) : element);
   if (resolveElementPolicy(action.operation, remaining, action.elementType, operations).permissionLevel !== PermissionLevel.AUTO_APPROVE) {
     return undefined;
   }
@@ -99,11 +101,12 @@ export function resolveOverrideRule(
   };
 }
 
-function withoutDeny(element: ActiveElement, operation: string): ActiveElement {
+function withoutDeny(element: ActiveElement, operation: string, operations: OperationRegistry): ActiveElement {
   const gatekeeper = element.metadata.gatekeeper!;
+  const deny = gatekeeper.deny?.filter(name => resolveOperationName(name, operations.routes) !== operation);
   return {
     ...element,
-    metadata: { ...element.metadata, gatekeeper: { ...gatekeeper, deny: gatekeeper.deny?.filter(name => name !== operation) } },
+    metadata: { ...element.metadata, gatekeeper: { ...gatekeeper, deny } },
   };
 }
 

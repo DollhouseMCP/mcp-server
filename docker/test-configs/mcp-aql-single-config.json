@@ -6,7 +6,6 @@
       "env": {
         "DOLLHOUSE_PORTFOLIO_DIR": "/app/portfolio",
         "DOLLHOUSE_CACHE_DIR": "/app/cache",
-        "MCP_INTERFACE_MODE": "mcpaql",
         "MCP_AQL_ENDPOINT_MODE": "single",
         "NODE_ENV": "test",
         "LOG_LEVEL": "info"

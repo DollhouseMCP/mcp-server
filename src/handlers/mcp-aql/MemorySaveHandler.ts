@@ -1,6 +1,8 @@
 import { visitSequentially } from '../../utils/visitSequentially.js';
 import { assertMemoryValues } from '../../elements/memories/memoryValues.js';
 import { withIssuePaths, isDefinitionRefusal } from '../../services/validation/ElementRequestValidationError.js';
+import { ElementType } from '../../portfolio/types.js';
+import { ElementMessages } from '../../utils/elementMessages.js';
 import { MemoryDrainRefusedError, MemoryWriteOutcomeError } from '../../lifecycle/MemoryUpgradeLifecycle.js';
 import { MEMORY_SECURITY_EVENTS } from '../../elements/memories/constants.js';
 import { STORAGE_LAYER_CONFIG } from '../../config/performance-constants.js';
@@ -131,7 +133,7 @@ export class MemorySaveHandler {
     if (this.handlers.memoryUpgradeLifecycle) return manager.runFreshMemoryMutation(memoryName, execute);
     const memory = await manager.find(m => m.metadata.name === memoryName);
     this.checkOrigin(origin);
-    if (!memory) throw new Error(`Memory '${memoryName}' not found. Use list_elements to see available memories.`);
+    if (!memory) throw new Error(`${ElementMessages.notFound(ElementType.MEMORY, memoryName)}. ${ElementMessages.listAvailable(ElementType.MEMORY)}`);
     return execute(memory);
   }
 

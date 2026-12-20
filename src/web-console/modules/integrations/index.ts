@@ -33,10 +33,6 @@ export * from './IntegrationRequestPolicy.js';
 export {
   IntegrationOperationCatalogError,
   type GeneratedIntegrationSkill,
-  type GeneratedIntegrationSkillWriteResult,
-  type IntegrationGeneratedSkillInput,
-  type IntegrationOpenApiIngestInput,
-  type IntegrationOpenApiIngestResult,
   type IntegrationOperationCatalogResult,
   type IntegrationOperationDescribeInput,
   type IntegrationOperationDetails,

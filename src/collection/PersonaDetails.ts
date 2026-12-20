@@ -3,6 +3,7 @@
  */
 
 
+import { collectionInstallHint } from './collectionPath.js';
 import { GitHubClient } from './GitHubClient.js';
 import { PersonaMetadata } from '../types/persona.js';
 import { ContentValidator } from '../security/contentValidator.js';
@@ -10,8 +11,8 @@ import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { SecurityError } from '../errors/SecurityError.js';
 
 export class PersonaDetails {
-  private githubClient: GitHubClient;
-  private baseUrl = 'https://api.github.com/repos/DollhouseMCP/collection/contents';
+  private readonly githubClient: GitHubClient;
+  private readonly baseUrl = 'https://api.github.com/repos/DollhouseMCP/collection/contents';
   
   constructor(githubClient: GitHubClient) {
     this.githubClient = githubClient;
@@ -81,9 +82,11 @@ export class PersonaDetails {
       textParts.push(`**🔗 Triggers:** ${metadata.triggers.join(', ')}\n\n`);
     }
     
+    const install = collectionInstallHint(path);
+    if (install) {
+      textParts.push(`**📥 Installation:**\nUse: \`${install}\`\n\n`);
+    }
     textParts.push(
-      `**📥 Installation:**\n`,
-      `Use: \`install_collection_content "${path}"\`\n\n`,
       `**📄 Full Content:**\n\`\`\`\n${content}\n\`\`\``
     );
     

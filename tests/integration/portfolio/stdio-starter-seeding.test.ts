@@ -19,7 +19,6 @@ async function withStdioServer(home: string, work: (client: Client) => Promise<v
     cwd: home,
     env: isolatedServerEnv(home, {
       NODE_ENV: 'production',
-      MCP_INTERFACE_MODE: 'mcpaql',
       DOLLHOUSE_WEB_CONSOLE: 'false',
       DOLLHOUSE_PERMISSION_SERVER: 'false',
     }),

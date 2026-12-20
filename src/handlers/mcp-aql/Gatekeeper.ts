@@ -1,6 +1,3 @@
-import { env } from '../../config/env.js';
-import type { IntegrationEntryPoint } from '../../security/IntegrationEntryPoint.js';
-import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.js';
 /**
  * Gatekeeper Policy Engine
  *
@@ -19,8 +16,12 @@ import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.
  * - Audit logging for all decisions
  */
 
+import { ENDPOINT_SAFETY } from './types.js';
+import { getMcpAqlTool } from '../../config/env.js';
+import type { IntegrationEntryPoint } from '../../security/IntegrationEntryPoint.js';
+import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.js';
 import { type OperationRegistry } from './OperationRegistry.js';
-import { getRoute } from './OperationRouter.js';
+import { getRoute, resolveOperationName } from './OperationRouter.js';
 import type { CRUDEndpoint } from './OperationRouter.js';
 import { logger } from '../../utils/logger.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
@@ -143,18 +144,6 @@ export class Gatekeeper {
   private readonly contextTracker?: ContextTracker;
   private readonly defaultClientInfo?: ClientInfo;
 
-  /**
-   * Permission flags for each CRUDE endpoint.
-   * These define the security characteristics of each endpoint.
-   */
-  private static readonly ENDPOINT_PERMISSIONS: Record<CRUDEndpoint, EndpointPermissions> = {
-    CREATE: { readOnly: false, destructive: false },
-    READ: { readOnly: true, destructive: false },
-    UPDATE: { readOnly: false, destructive: true },
-    DELETE: { readOnly: false, destructive: true },
-    EXECUTE: { readOnly: false, destructive: true },
-  };
-
   constructor(
     clientInfo?: ClientInfo,
     configOptions?: GatekeeperConfigOptions,
@@ -267,7 +256,7 @@ export class Gatekeeper {
         severity: 'MEDIUM',
         source: 'Gatekeeper.validateRoute',
         details: `Unknown operation: "${operation}"`,
-        additionalData: { operation, calledEndpoint, sessionId: session.sessionId },
+        additionalData: { ...operationIdentity(operation), calledEndpoint, sessionId: session.sessionId },
       });
 
       throw new Error(
@@ -292,7 +281,7 @@ export class Gatekeeper {
         source: 'Gatekeeper.validateRoute',
         details: `Security violation: Operation "${operation}" called via wrong endpoint`,
         additionalData: {
-          operation,
+          ...operationIdentity(operation),
           expectedEndpoint: route.endpoint,
           actualEndpoint: calledEndpoint,
           permissionReason: this.getPermissionReason(route.endpoint),
@@ -302,7 +291,7 @@ export class Gatekeeper {
 
       let requiredInputs = operation.endsWith('_spec') ? ', spec' : ' and optional skill_name';
       if (operation === 'integration_request') requiredInputs = ', method, path and optional query/body';
-      const expectedEndpoint = env.MCP_AQL_ENDPOINT_MODE === 'single' ? 'mcp_aql' : `mcp_aql_${route.endpoint.toLowerCase()}`;
+      const expectedEndpoint = getMcpAqlTool(route.endpoint);
       const managementGuidance = isIntegrationPolicyOperation(operation)
         ? ` Use operation ${operation} with params: provider${requiredInputs}.`
         : '';
@@ -329,13 +318,14 @@ export class Gatekeeper {
    * @returns A GatekeeperDecision indicating whether the operation is allowed
    */
   enforce(input: EnforceInput, operations: OperationRegistry): GatekeeperDecision {
-    const { operation, endpoint, elementType, activeElements = [], skipElementPolicies = false } = input;
+    const { endpoint, elementType, activeElements = [], skipElementPolicies = false } = input;
+    const operation = resolveOperationName(input.operation, operations.routes);
     const session = this.resolveSession();
 
     // Layer 1: Route validation (throws if invalid)
     // Uses pre-resolved session to avoid double-resolve
     try {
-      this.validateRouteWithSession(operation, endpoint, session, operations);
+      this.validateRouteWithSession(input.operation, endpoint, session, operations);
     } catch (error) {
       // Convert thrown error to decision for consistent return type
       return {
@@ -375,7 +365,7 @@ export class Gatekeeper {
         ? resolveOverrideRule({ operation, elementType, params: input.params ?? {} }, activeElements, operations)
         : undefined;
       decision.denialKind = rule?.kind ?? 'hard';
-      this.logAuditEvent(operation, endpoint, decision, elementType, session);
+      this.logAuditEvent(input.operation, endpoint, decision, elementType, session);
       return decision;
     }
 
@@ -386,7 +376,7 @@ export class Gatekeeper {
         allowed: true, permissionLevel: policyResult.permissionLevel,
         reason: 'Input-bound integration authorization required',
       };
-      this.logAuditEvent(operation, endpoint, decision, elementType, session);
+      this.logAuditEvent(input.operation, endpoint, decision, elementType, session);
       return decision;
     }
 
@@ -401,13 +391,13 @@ export class Gatekeeper {
         reason: `Operation "${operation}" approved via session confirmation`,
         policySource: 'session_confirmation',
       };
-      this.logAuditEvent(operation, endpoint, decision, elementType, session);
+      this.logAuditEvent(input.operation, endpoint, decision, elementType, session);
       return decision;
     }
 
     // Layer 4: Apply default/element policy
     const decision = createDecisionFromPolicy(operation, policyResult, elementType);
-    this.logAuditEvent(operation, endpoint, decision, elementType, session);
+    this.logAuditEvent(input.operation, endpoint, decision, elementType, session);
     return decision;
   }
 
@@ -434,7 +424,7 @@ export class Gatekeeper {
       source: 'Gatekeeper.recordConfirmation',
       details: `Confirmation recorded for operation "${operation}"`,
       additionalData: {
-        operation,
+        ...operationIdentity(operation),
         permissionLevel: level,
         elementType,
         sessionId: session.sessionId,
@@ -564,7 +554,7 @@ export class Gatekeeper {
    * @returns The permission flags for the endpoint
    */
   static getPermissions(endpoint: CRUDEndpoint): EndpointPermissions {
-    return Gatekeeper.ENDPOINT_PERMISSIONS[endpoint];
+    return ENDPOINT_SAFETY[`mcp_aql_${endpoint.toLowerCase()}`];
   }
 
   /**
@@ -618,9 +608,9 @@ export class Gatekeeper {
   private static getPermissionReasonStatic(endpoint: CRUDEndpoint): string {
     switch (endpoint) {
       case 'CREATE':
-        return 'additive, non-destructive nature';
+        return 'creation, import or synchronization role';
       case 'READ':
-        return 'read-only, safe nature';
+        return 'query, activation or configuration role';
       case 'UPDATE':
         return 'data modification capabilities';
       case 'DELETE':
@@ -653,7 +643,7 @@ export class Gatekeeper {
     const auditEntry: GatekeeperAuditEntry = {
       timestamp: new Date().toISOString(),
       sessionId: resolvedSession.sessionId,
-      operation,
+      ...operationIdentity(operation),
       endpoint,
       elementType,
       decision,
@@ -671,6 +661,10 @@ export class Gatekeeper {
       });
     }
   }
+}
+
+function operationIdentity(requestedOperation: string) {
+  return { operation: resolveOperationName(requestedOperation), requestedOperation };
 }
 
 // Re-export types and utilities for convenience

@@ -1,5 +1,7 @@
+import { getMcpAqlReadTool } from '../../../config/env.js';
 import { normalizeMcpToolName } from '../../../security/IntegrationRequestEnvelope.js';
-import { ElementType, normalizeMCPAQLElementType } from '../types.js';
+import { resolveInputElementType } from '../shared.js';
+import { ElementType, normalizeMCPAQLElementType, type OperationInput } from '../types.js';
 import type { ElementGatekeeperPolicy } from '../GatekeeperTypes.js';
 import { blocksElementType, type ActiveElement } from './ElementPolicies.js';
 
@@ -22,9 +24,13 @@ export function isSingleOperation(input: Record<string, unknown>): boolean {
     && (!Object.hasOwn(input, 'params') || isRecord(input.params));
 }
 
+function isRecoveryEndpoint(endpoint: string): boolean {
+  return endpoint === 'mcp_aql_read' || endpoint === getMcpAqlReadTool();
+}
+
 /** Only the summary is essential. Instruction reads stay subject to #3479. */
 export function isActiveSummary(endpoint: string, input: Record<string, unknown>): boolean {
-  if (endpoint !== 'mcp_aql_read' || input.operation !== 'get_active_elements' || !isSingleOperation(input)) return false;
+  if (!isRecoveryEndpoint(endpoint) || input.operation !== 'get_active_elements' || !isSingleOperation(input)) return false;
   const params = input.params ?? {};
   if (!hasOnlyKeys(params, ['element_type', 'include_instructions'])) return false;
   if (Object.hasOwn(params, 'include_instructions') && params.include_instructions !== false) return false;
@@ -46,15 +52,33 @@ function hasAllowlist(element: ActiveElement): boolean {
 }
 
 /** Match a definition reference to a resolved contributor in this same policy snapshot. */
-function ownsMemberAllowlist(owner: ActiveElement, elements: ActiveElement[]): boolean {
+function ownsMember(owner: ActiveElement, elements: ActiveElement[]): boolean {
   const members = owner.metadata.elements;
   if (owner.type !== 'ensemble' || !Array.isArray(members)) return false;
   return members.some(member => {
     if (typeof member?.element_type !== 'string' || typeof member?.element_name !== 'string') return false;
     const type = normalizeMCPAQLElementType(member.element_type);
     const name = member.element_name.normalize('NFC').trim();
-    return elements.some(element => element.type === type && element.name === name && hasAllowlist(element));
+    return elements.some(element => element.type === type && element.name === name);
   });
+}
+
+export function removesContributor(input: OperationInput, contributor: ActiveElement, elements: ActiveElement[]): boolean {
+  if (input.operation !== 'deactivate_element' || contributor.executionIdentity) return false;
+  const type = resolveInputElementType(input);
+  const name = input.params?.element_name;
+  if (type === contributor.type && name === contributor.name) return true;
+  if (type !== 'ensemble') return false;
+  const remaining = new Set([...elements, ...contributor.recoveryOwners ?? []].filter(el => el.type === 'ensemble'));
+  let members = [contributor];
+  // Every nonempty frontier removes its owners, even in a cyclic snapshot.
+  while (members.length && remaining.size) {
+    const parents = [...remaining].filter(owner => ownsMember(owner, members));
+    if (parents.some(parent => parent.name === name)) return true;
+    for (const parent of parents) remaining.delete(parent);
+    members = parents;
+  }
+  return false;
 }
 
 function isActiveRestrictor(input: Record<string, unknown>, elements: ActiveElement[]): boolean {
@@ -65,7 +89,7 @@ function isActiveRestrictor(input: Record<string, unknown>, elements: ActiveElem
   if (typeof type !== 'string' || typeof name !== 'string' || name.length === 0 || name !== name.trim()) return false;
   if (elements.some(element => blocksDeactivation(element.metadata.gatekeeper, type))) return false;
   return elements.some(element => element.type === type && element.name === name &&
-    (hasAllowlist(element) || ownsMemberAllowlist(element, elements)));
+    (hasAllowlist(element) || ownsMember(element, elements.filter(hasAllowlist))));
 }
 
 /**
@@ -75,12 +99,12 @@ function isActiveRestrictor(input: Record<string, unknown>, elements: ActiveElem
  */
 export function isAllowlistRecovery(tool: string, input: Record<string, unknown>, elements: ActiveElement[]): boolean {
   const endpoint = normalizeMcpToolName(tool);
-  if (!tool.startsWith('mcp__') || endpoint !== 'mcp_aql_read' || !isSingleOperation(input)) return false;
+  if (!tool.startsWith('mcp__') || !isRecoveryEndpoint(endpoint) || !isSingleOperation(input)) return false;
   switch (input.operation) {
     case 'get_active_elements': return isActiveSummary(endpoint, input);
     case 'get_permission_authority':
     case 'get_effective_cli_policies':
-      return !Object.hasOwn(input, 'element_type') && hasOnlyKeys(input.params ?? {}, []);
+      return endpoint === 'mcp_aql_read' && !Object.hasOwn(input, 'element_type') && hasOnlyKeys(input.params ?? {}, []);
     case 'deactivate_element': return isActiveRestrictor(input, elements);
     default: return false;
   }

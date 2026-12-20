@@ -13,6 +13,7 @@
  * codeql[js/missing-rate-limiting] — Acknowledged; localhost-only binding mitigates DoS risk.
  */
 
+import { visitSequentially } from '../utils/visitSequentially.js';
 import express, { Router } from 'express';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, extname, resolve } from 'node:path';
@@ -380,13 +381,13 @@ function registerStatsRoute(router: Router, portfolioDir: string): void {
       const stats: Record<string, number> = {};
       let total = 0;
 
-      for (const type of ELEMENT_TYPES) {
+      await visitSequentially(ELEMENT_TYPES.values(), async type => {
         try {
           if (type === 'memories') {
             const memElements = await loadMemoriesFromIndex(portfolioDir);
             stats[type] = memElements.length;
             total += memElements.length;
-            continue;
+            return;
           }
           const typeDir = join(portfolioDir, type);
           const files = await readdir(typeDir);
@@ -396,13 +397,57 @@ function registerStatsRoute(router: Router, portfolioDir: string): void {
         } catch {
           stats[type] = 0;
         }
-      }
+      });
 
       res.json({ stats, total });
     } catch {
       res.status(500).json({ error: 'Failed to get stats' });
     }
   });
+}
+
+function validateDownloadedDefinition(content: string, elementPath: string, pluralType: string, name: string, res: express.Response) {
+  // Validate content through the security pipeline before writing
+  const ext = extname(elementPath);
+  try {
+    if (ext === '.yaml' || ext === '.yml') {
+      // Validate YAML content for bombs, circular references, malicious patterns
+      if (!ContentValidator.validateYamlContent(content)) {
+        res.status(422).json({ error: 'Content failed YAML validation — potentially malicious patterns detected' });
+        return false;
+      }
+      SecureYamlParser.parseRawYaml(content);
+    } else {
+      // Validate markdown+frontmatter content
+      SecureYamlParser.parse(content);
+    }
+  } catch (parseErr) {
+    res.status(422).json({ error: `Content failed parse validation: ${(parseErr as Error).message}` });
+    return false;
+  }
+
+  // Validate content body for injection patterns
+  const singularType = pluralType.slice(0, -1);
+  const contextTypes = ['persona', 'skill', 'template', 'agent', 'memory'] as const;
+  type ContentContext = typeof contextTypes[number];
+  const contentContext = contextTypes.includes(singularType as ContentContext) ? singularType as ContentContext : undefined;
+  const validationResult = ContentValidator.validateAndSanitize(content, {
+    contentContext,
+  });
+  if (!validationResult.isValid) {
+    logger.warn('[WebUI] Install blocked — content validation failed', {
+      element: `${pluralType}/${name}`,
+      patterns: validationResult.detectedPatterns,
+      severity: validationResult.severity,
+    });
+    res.status(422).json({
+      error: 'Content failed security validation',
+      patterns: validationResult.detectedPatterns,
+      severity: validationResult.severity,
+    });
+    return false;
+  }
+  return true;
 }
 
 /** Register collection index proxy route (shared between simple and gateway) */
@@ -508,46 +553,7 @@ export function createApiRoutes(portfolioDir: string): Router {
       }
       const content = await response.text();
 
-      // Validate content through the security pipeline before writing
-      const ext = extname(elementPath);
-      try {
-        if (ext === '.yaml' || ext === '.yml') {
-          // Validate YAML content for bombs, circular references, malicious patterns
-          if (!ContentValidator.validateYamlContent(content)) {
-            res.status(422).json({ error: 'Content failed YAML validation — potentially malicious patterns detected' });
-            return;
-          }
-          SecureYamlParser.parseRawYaml(content);
-        } else {
-          // Validate markdown+frontmatter content
-          SecureYamlParser.parse(content);
-        }
-      } catch (parseErr) {
-        res.status(422).json({ error: `Content failed parse validation: ${(parseErr as Error).message}` });
-        return;
-      }
-
-      // Validate content body for injection patterns
-      const singularType = pluralType.slice(0, -1);
-      const contextTypes = ['persona', 'skill', 'template', 'agent', 'memory'] as const;
-      type ContentContext = typeof contextTypes[number];
-      const contentContext = contextTypes.includes(singularType as ContentContext) ? singularType as ContentContext : undefined;
-      const validationResult = ContentValidator.validateAndSanitize(content, {
-        contentContext,
-      });
-      if (!validationResult.isValid) {
-        logger.warn('[WebUI] Install blocked — content validation failed', {
-          element: `${pluralType}/${name}`,
-          patterns: validationResult.detectedPatterns,
-          severity: validationResult.severity,
-        });
-        res.status(422).json({
-          error: 'Content failed security validation',
-          patterns: validationResult.detectedPatterns,
-          severity: validationResult.severity,
-        });
-        return;
-      }
+      if (!validateDownloadedDefinition(content, elementPath, pluralType, name, res)) return;
 
       // Determine filename
       const filename = elementPath.split('/').pop() || `${name}.md`;

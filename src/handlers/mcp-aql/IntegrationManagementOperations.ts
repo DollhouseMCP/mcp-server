@@ -1,3 +1,5 @@
+import type { CRUDEndpoint } from './OperationRouter.js';
+
 /** Strict management actions; names and policy targets are server-owned. */
 export const INTEGRATION_MANAGEMENT_OPERATIONS = {
   create_integration_spec: { endpoint: 'CREATE', resource: 'openapi_spec', action: 'create', method: 'createSpec' },
@@ -15,4 +17,10 @@ export function isIntegrationManagementOperation(operation: string): operation i
 /** These operations own exact-input authorization inside the integration boundary. */
 export function isIntegrationPolicyOperation(operation: string): boolean {
   return operation === 'integration_request' || isIntegrationManagementOperation(operation);
+}
+
+export function integrationEndpoint(name: string): CRUDEndpoint {
+  if (name === 'integration_request') return 'EXECUTE';
+  if (isIntegrationManagementOperation(name)) return INTEGRATION_MANAGEMENT_OPERATIONS[name].endpoint;
+  return 'READ';
 }

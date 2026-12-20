@@ -106,8 +106,6 @@
     "web-console:doctor": "node scripts/web-console-doctor.mjs",
     "web-console:preview": "tsx scripts/web-console-preview.ts",
     "web-console:preview:compiled": "npm run build && cross-env WEB_CONSOLE_PREVIEW_COMPILED=1 tsx scripts/web-console-preview.ts",
-    "tools:count": "node scripts/count-tools.js",
-    "tools:list": "node scripts/count-tools.js --json",
     "memory:cleanup:duplicates": "tsx src/utils/cleanup-duplicate-memories.ts",
     "calibration:local": "tsx tests/calibration/run-local.ts",
     "calibration:docker": "./scripts/run-calibration.sh docker",

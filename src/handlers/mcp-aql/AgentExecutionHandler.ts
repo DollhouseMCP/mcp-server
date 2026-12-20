@@ -1,3 +1,4 @@
+import { formatOperationCall } from '../../utils/operationCall.js';
 import type { OperationRegistry } from './OperationRegistry.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { logger } from '../../utils/logger.js';
@@ -208,7 +209,7 @@ export class AgentExecutionHandler {
       if (this.abortedGoals.has(this.sessionKey(goalId))) {
         throw new Error(
           `Agent '${target.name}' execution was aborted (goalId: ${goalId}). ` +
-          `Further execution operations are rejected. Use execute_agent to start a new execution.`
+          `Further execution operations are rejected. Use the 'execute_agent' operation to start a new execution.`
         );
       }
     }
@@ -448,7 +449,7 @@ export class AgentExecutionHandler {
     if (!executingAgent || !ownedGoalId) {
       throw new Error(
         `No active goal found for agent '${target.name}' in this session. ` +
-        'Use execute_agent to start a new goal first.',
+        "Use the 'execute_agent' operation to start a new goal first.",
       );
     }
 
@@ -597,8 +598,8 @@ export class AgentExecutionHandler {
     if (!executionEntry) {
       throw new Error(
         `No active execution found for agent '${target.name}' in this session. ` +
-        'Use execute_agent to start a new goal. If you are reporting progress for ' +
-        'the current goal, use mcp_aql_create record_execution_step.',
+        "Use the 'execute_agent' operation to start a new goal. If you are reporting progress for " +
+        "the current goal, use the 'record_execution_step' operation.",
       );
     }
 
@@ -611,8 +612,8 @@ export class AgentExecutionHandler {
       const goalDetail = requiredGoalId ? ` Goal '${requiredGoalId}' is not owned here.` : '';
       throw new Error(
         `No active goal found for agent '${target.name}' in this session.${goalDetail} ` +
-        'Use execute_agent to start a new goal. If you are reporting progress for ' +
-        'the current goal, use mcp_aql_create record_execution_step.',
+        "Use the 'execute_agent' operation to start a new goal. If you are reporting progress for " +
+        "the current goal, use the 'record_execution_step' operation.",
       );
     }
     return ownedGoalId;
@@ -782,7 +783,7 @@ export class AgentExecutionHandler {
     ) {
       throw new Error(
         `Execution state changed while aborting agent '${target.name}'. ` +
-        'The newer execution policy was preserved; retry abort_execution to abort it.'
+        `The newer execution policy was preserved; retry ${formatOperationCall('abort_execution', { element_name: target.name })} to abort it.`
       );
     }
   }

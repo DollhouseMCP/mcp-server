@@ -7,7 +7,7 @@
 import type { ActivationMetricsTracker } from '../../metrics/ActivationMetricsTracker.js';
 import { ELEMENT_FILE_EXTENSIONS } from '../../storage/ElementNameKeys.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
-import { BaseElementManager, type MemberActivationFence, type ActivationPublication, type ElementManagerDeps } from '../base/BaseElementManager.js';
+import { BaseElementManager, type DefinitionIntent, type MemberActivationFence, type ActivationPublication, type ElementManagerDeps } from '../base/BaseElementManager.js';
 import { Skill } from './Skill.js';
 import type { SkillMetadata } from './Skill.js';
 import { ElementType } from '../../portfolio/types.js';
@@ -87,9 +87,9 @@ export class SkillManager extends BaseElementManager<Skill> {
    * Create a new skill element and persist it to disk.
    * FIX: Issue #20 - Add duplicate name checking
    */
-  async create(data: Partial<SkillMetadata> & { content?: string; instructions?: string }): Promise<Skill> {
+  async create(data: Partial<SkillMetadata> & { content?: string; instructions?: string }, intent?: DefinitionIntent): Promise<Skill> {
     // Use specialized validator for input validation
-    const validationResult = await this.validateAuthoredCreate(data, data);
+    const validationResult = await this.validateAuthoredCreate(data, data, intent);
 
     if (!validationResult.isValid) {
       throw new Error(`Validation failed: ${validationResult.errors.join(', ')}`);

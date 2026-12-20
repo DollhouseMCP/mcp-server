@@ -1,3 +1,4 @@
+import { resolveOperationName } from './OperationRouter.js';
 import { effectiveCliApprovalScopes, requireCliApprovalScope } from './CliApprovalScopes.js';
 /**
  * Gatekeeper Session Management
@@ -156,7 +157,8 @@ export class GatekeeperSession {
       // Restore confirmations
       for (const record of this.confirmationStore.getAllConfirmations()) {
         // One-shot actions are process-local. Never revive legacy, unbound grants.
-        if (record.permissionLevel !== 'CONFIRM_SESSION') {
+        // Do not promote a legacy alias-specific grant to all spellings.
+        if (record.permissionLevel !== 'CONFIRM_SESSION' || resolveOperationName(record.operation) !== record.operation) {
           continue;
         }
         const key = record.elementType
@@ -265,6 +267,7 @@ export class GatekeeperSession {
   ): void {
     this.touch();
 
+    operation = resolveOperationName(operation);
     // Enforce max confirmations (LRU eviction)
     if (this.state.confirmations.size >= this.maxConfirmations) {
       // Remove oldest confirmation
@@ -297,6 +300,7 @@ export class GatekeeperSession {
     operation: string, elementType?: string,
     options: { params?: Record<string, unknown>; inspect?: boolean; level?: PermissionLevel } = {},
   ): ConfirmationRecord | undefined {
+    operation = resolveOperationName(operation);
     if (!this.state.confirmations.size) {
       return undefined;
     }
@@ -331,6 +335,7 @@ export class GatekeeperSession {
    */
   revokeConfirmation(operation: string, elementType?: string): boolean {
     this.touch();
+    operation = resolveOperationName(operation);
     const key = this.getConfirmationKey(operation, elementType);
     let deleted = this.state.confirmations.delete(key);
     for (const [id, record] of this.state.confirmations) {
@@ -624,7 +629,7 @@ export class GatekeeperSession {
     const match = candidates.find(record => record.toolInputHash === inputHash &&
       this.state.cliApprovals.get(record.requestId) === record && !this.deciding.has(record.requestId) &&
       isUsableCliApproval(record));
-    if (!match || match.scope !== 'single' || options.consume === false) {
+    if (match?.scope !== 'single' || options.consume === false) {
       return match;
     }
     const consumed = await this.commitCliDecision(match, { ...match, consumed: true });

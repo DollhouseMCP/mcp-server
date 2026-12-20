@@ -215,7 +215,13 @@ export class UnicodeValidator {
     return this.normalizeText(text, true);
   }
 
-  private static normalizeText(content: string, scalarText: boolean): UnicodeValidationResult {
+  /** Preview the same dispatch text without emitting a second security event. */
+  static previewNormalizedText(content: string): string {
+    return this.normalizeText(content, false, null).normalizedContent;
+  }
+
+  private static normalizeText(content: string, scalarText: boolean,
+    monitor: Pick<typeof SecurityMonitor, 'logSecurityEvent'> | null = SecurityMonitor): UnicodeValidationResult {
     const issues: string[] = [];
     let normalized = content;
     let severity: UnicodeSeverity = 'low';
@@ -233,7 +239,7 @@ export class UnicodeValidator {
       severity = escalateSeverity(severity, 'high');
       normalized = normalized.replace(this.DIRECTION_OVERRIDE_CHARS, '');
 
-      SecurityMonitor.logSecurityEvent({
+      monitor?.logSecurityEvent({
         type: 'UNICODE_DIRECTION_OVERRIDE',
         severity: 'HIGH',
         source: 'UnicodeValidator',
@@ -272,7 +278,7 @@ export class UnicodeValidator {
       issues.push(`Mixed script usage detected: ${mixedScriptResult.scripts.join(', ')}`);
       severity = escalateSeverity(severity, 'high');
 
-      SecurityMonitor.logSecurityEvent({
+      monitor?.logSecurityEvent({
         type: 'UNICODE_MIXED_SCRIPT',
         severity: 'HIGH',
         source: 'UnicodeValidator',
@@ -290,7 +296,7 @@ export class UnicodeValidator {
 
       // Log if this happens in legitimate multilingual context
       if (!mixedScriptResult.isSuspicious) {
-        SecurityMonitor.logSecurityEvent({
+        monitor?.logSecurityEvent({
           type: 'UNICODE_VALIDATION_ERROR',
           severity: 'LOW',
           source: 'UnicodeValidator',

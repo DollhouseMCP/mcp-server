@@ -441,40 +441,36 @@ common-commands: 200
 
 ## Measuring Token Usage
 
-### Method 1: Validation Command
+### Method 1: Auto-load Summary
 
-```bash
-dollhouse validate memory my-memory
+In a local stdio session, when auto-load is enabled and finds memories marked for auto-load, the server loads them at startup and records one summary event with the number of memories loaded and their total estimated tokens (`totalTokens`). While that event is still in the log, read it with:
 
-# Output includes:
-# "Estimated tokens: 1,234"
+```json
+{ "operation": "query_logs", "params": { "category": "security", "message": "Auto-load complete" } }
 ```
 
-### Method 2: Startup Logs
+No result means no summary was recorded or it has left the log: auto-load is turned off (`autoLoad.enabled` is false, or the server was started with `DOLLHOUSE_DISABLE_AUTOLOAD=true`), no memory is marked for auto-load, auto-load stopped on an error, the server is a shared HTTP server or the multi-user web console, the server's log level is set above `info` (`LOG_LEVEL` is `warn` or `error`), or the log has dropped older entries. The estimate for a single memory is not available through `query_logs`.
+
+### Method 2: Word Count
+
+Estimate one memory from its word count (file storage), using the ratios above:
 
 ```bash
-# Look for auto-load summary in logs:
-# "[ServerStartup] Auto-load complete: 5 memories loaded (~3,200 tokens)"
+wc -w ~/.dollhouse/portfolio/memories/my-memory.yaml
 ```
 
-### Method 3: Bulk Analysis
+### Method 3: Configuration Review
 
-```bash
-# Get token counts for all auto-load memories
-for memory in $(dollhouse list memories --filter autoLoad=true --json | jq -r '.[].name'); do
-  echo "Memory: $memory"
-  dollhouse validate memory "$memory" | grep "Estimated tokens"
-done
+Read the total budget:
+
+```json
+{ "operation": "dollhouse_config", "params": { "action": "get", "setting": "autoLoad.maxTokenBudget" } }
 ```
 
-### Method 4: Configuration Review
+Read the limit for a single memory:
 
-```bash
-# Check current budget
-dollhouse config show autoLoad.maxTokenBudget
-
-# Check budget utilization
-dollhouse config show autoLoad | grep -E "(maxTokenBudget|totalLoaded)"
+```json
+{ "operation": "dollhouse_config", "params": { "action": "get", "setting": "autoLoad.maxSingleMemoryTokens" } }
 ```
 
 ## Performance Impact
@@ -522,9 +518,16 @@ Some AI services charge per token:
 **Symptom**: "Token budget reached, loaded X memories, skipping remaining Y"
 
 **Diagnosis**:
+In a local stdio session, read the auto-load summary with its total estimate (recorded only when auto-load ran and found memories marked for auto-load; see Method 1):
+
+```json
+{ "operation": "query_logs", "params": { "category": "security", "message": "Auto-load complete" } }
+```
+
+Then compare each auto-load memory's word count (file storage):
+
 ```bash
-# List auto-load memories with estimates
-dollhouse list memories --filter autoLoad=true --format detailed
+wc -w ~/.dollhouse/portfolio/memories/*.yaml
 ```
 
 **Solutions**:
@@ -538,11 +541,15 @@ dollhouse list memories --filter autoLoad=true --format detailed
 **Symptom**: "Memory 'xyz' is very large (~12,000 tokens)"
 
 **Diagnosis**:
-```bash
-# Validate specific memory
-dollhouse validate memory xyz
+Validate the memory:
 
-# Check word count
+```json
+{ "operation": "validate_element", "params": { "element_name": "xyz", "element_type": "memory" } }
+```
+
+Check its word count:
+
+```bash
 wc -w ~/.dollhouse/portfolio/memories/xyz.yaml
 ```
 

@@ -538,7 +538,7 @@ describe('strict management policy boundaries', () => {
     await f.gatekeeper.approveCliRequest(approvalRequestId(pending), 'single');
     const request = jest.fn<IntegrationRequestGateway['request']>();
     const facade = new AuthorizedIntegrationGateway({ gateway: { request } as unknown as IntegrationRequestGateway, policyEnforcer: f.enforcer });
-    expect(await facade.request(input)).toMatchObject({ ok: false, error: { code: 'invalid_integration_path', status: 400 } });
+    expect(await facade.request(input, { entry_point: 'mcp_aql_execute' })).toMatchObject({ ok: false, error: { code: 'invalid_integration_path', status: 400 } });
     expect(request).not.toHaveBeenCalled();
     expect(await f.enforcer.authorize(input)).toMatchObject({ allowed: true, approvalContext: { requestId: approvalRequestId(pending) } });
   });
@@ -548,6 +548,11 @@ describe('strict management policy boundaries', () => {
     const operations = new OperationRegistry(new AuthorizedIntegrationOperationCatalog({ catalog: {} as IntegrationOperationCatalog, policyEnforcer: enforcer }));
     return { gatekeeper, enforcer, operations };
   }
+  it('enforces the bare integration target on the server', async () => {
+    const f = fixture([element({ externalRestrictions: { description: 'Guard', denyPatterns: ['integration_request'] } })]);
+    await expect(f.enforcer.authorize({ provider: 'gmail', method: 'GET', path: '/messages' }))
+      .resolves.toMatchObject({ allowed: false, error: { code: 'integration_request_denied_by_policy' } });
+  });
   const oldPath = '_internal:/integration/openapi_spec';
   const input = { provider: 'gmail', method: 'PUT', path: `${oldPath}/create`, body: { spec: {} } };
   function element(gatekeeper: ActiveElement['metadata']['gatekeeper']): ActiveElement {

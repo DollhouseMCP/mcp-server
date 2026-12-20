@@ -85,104 +85,6 @@ describe('IntegrationOperationCatalog', () => {
       await expect(f.catalog.updateSkill({ provider: 'gmail' })).rejects.toThrow('different skill_name');
     });
   });
-  it('names legacy revisions by new content and refuses to skip an edited revision collision', async () => {
-    const portfolioStore = new InMemoryPortfolioElementStore();
-    const f = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore });
-    await runAsUser(f.contextTracker, async () => {
-      await f.catalog.createSkill({ provider: 'gmail' });
-      const existing = await portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME);
-      if (!existing) throw new Error('Missing generated skill');
-      await portfolioStore.update({ userId: USER_ID, type: 'skills', canonicalName: GENERATED_SKILL_NAME,
-        expectedVersion: existing.version, content: 'User edits', now: new Date(TIMESTAMP) });
-      const revision = await f.catalog.regenerateSkill({ provider: 'gmail' });
-      expect(revision.portfolioAction).toBe('created_revision');
-      const current = await portfolioStore.findByName(USER_ID, 'skills', revision.portfolioName);
-      if (!current) throw new Error('Missing revision');
-      await portfolioStore.update({ userId: USER_ID, type: 'skills', canonicalName: current.canonicalName,
-        expectedVersion: current.version, content: 'Edited revision', now: new Date(TIMESTAMP) });
-      await expect(f.catalog.regenerateSkill({ provider: 'gmail' })).rejects.toThrow('occupied');
-      const renamed = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore, descriptor: descriptor({ displayName: 'Different generated content' }) });
-      const next = await runAsUser(renamed.contextTracker, () => renamed.catalog.regenerateSkill({ provider: 'gmail' }));
-      expect(next.portfolioAction).toBe('created_revision');
-      expect(next.portfolioName).not.toBe(revision.portfolioName);
-    });
-  });
-
-
-  it.each(['regeneration', 'ingestion'] as const)('reports a vanished generated skill during %s without recreating it', async action => {
-    const portfolioStore = new InMemoryPortfolioElementStore();
-    const f = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore,
-      descriptor: descriptor({ ownership: 'byo', ownerUserId: USER_ID }) });
-    await runAsUser(f.contextTracker, async () => {
-      await f.catalog.createSkill({ provider: 'gmail' });
-      const beforeSpec = await f.specStore.findByDescriptorId(DESCRIPTOR_ID);
-      if (action === 'regeneration') {
-        await f.specStore.upsert({ descriptorId: DESCRIPTOR_ID, spec: openApiSpec(), specHash: 'b'.repeat(64),
-          createdAt: new Date(TIMESTAMP), updatedAt: new Date(TIMESTAMP) });
-      }
-      const original = portfolioStore.update.bind(portfolioStore);
-      const update = jest.spyOn(portfolioStore, 'update').mockImplementationOnce(async input => {
-        expect(await portfolioStore.delete(input)).not.toBeNull();
-        return original(input);
-      });
-      const pending = action === 'regeneration'
-        ? f.catalog.regenerateSkill({ provider: 'gmail' })
-        : f.catalog.ingestOpenApiSpec({ provider: 'gmail', spec: openApiSpec(), regenerateSkill: true });
-      await expect(pending).rejects.toMatchObject({ code: 'integration_skill_missing', status: 404 });
-      expect(update).toHaveBeenCalledTimes(1);
-      expect(await portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME)).toBeNull();
-      expect((await portfolioStore.listByUser(USER_ID)).items).toHaveLength(0);
-      // Spec ingestion commits before optional regeneration; a skill failure is not a spec rollback.
-      if (action === 'ingestion') {
-        const persisted = await f.specStore.findByDescriptorId(DESCRIPTOR_ID);
-        expect(persisted).not.toBeNull();
-        expect(persisted?.specHash).not.toBe(beforeSpec?.specHash);
-      }
-    });
-  });
-
-  it('preserves beta skill metadata when spec and scopes are unchanged', async () => {
-    const portfolioStore = new InMemoryPortfolioElementStore();
-    const f = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore });
-    await runAsUser(f.contextTracker, async () => {
-      await f.catalog.createSkill({ provider: 'gmail' });
-      const original = await portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME);
-      if (!original) throw new Error('Missing skill');
-      const integration = { ...(original.metadata.integration as Record<string, unknown>) };
-      delete integration.generatedProjectionHash;
-      await portfolioStore.update({ userId: USER_ID, type: 'skills', canonicalName: GENERATED_SKILL_NAME,
-        expectedVersion: original.version, content: String(original.metadata.instructions),
-        metadata: { ...original.metadata, integration, description: 'User description', custom: 'preserve' },
-        tags: ['user-tag'], now: new Date(TIMESTAMP) });
-      const before = await portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME);
-      expect(await f.catalog.regenerateSkill({ provider: 'gmail' })).toMatchObject({ portfolioAction: 'skipped' });
-      expect(await portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME)).toEqual(before);
-    });
-  });
-
-  it('distinguishes revisions when non-rendered spec or scope inputs change', async () => {
-    const portfolioStore = new InMemoryPortfolioElementStore();
-    const f = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore });
-    await runAsUser(f.contextTracker, async () => {
-      await f.catalog.createSkill({ provider: 'gmail' });
-      const base = await portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME);
-      if (!base) throw new Error('Missing skill');
-      await portfolioStore.update({ userId: USER_ID, type: 'skills', canonicalName: GENERATED_SKILL_NAME,
-        expectedVersion: base.version, content: 'Keep user edits', now: new Date(TIMESTAMP) });
-      const first = await f.catalog.regenerateSkill({ provider: 'gmail' });
-      await f.specStore.upsert({ descriptorId: DESCRIPTOR_ID, spec: { ...openApiSpec(), components: { schemas: { Unused: { type: 'string' } } } },
-        specHash: 'b'.repeat(64), createdAt: new Date(TIMESTAMP), updatedAt: new Date(TIMESTAMP) });
-      const second = await f.catalog.regenerateSkill({ provider: 'gmail' });
-      expect(second.content).toBe(first.content);
-      expect(second.portfolioName).not.toBe(first.portfolioName);
-      expect(second.portfolioAction).toBe('created_revision');
-      const changedScopes = createCatalog({ scopes: [GMAIL_READONLY, 'unrelated.scope'], portfolioStore });
-      const third = await runAsUser(changedScopes.contextTracker, () => changedScopes.catalog.regenerateSkill({ provider: 'gmail' }));
-      expect(third.content).toBe(first.content);
-      expect(third.portfolioName).not.toBe(first.portfolioName);
-    });
-  });
-
   it('discloses failed skill discovery in the operation catalog', async () => {
     const portfolioStore = new InMemoryPortfolioElementStore();
     const f = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore });
@@ -462,13 +364,13 @@ describe('IntegrationOperationCatalog', () => {
     } satisfies Partial<IntegrationOperationCatalogError>);
   });
 
-  it('ingests, normalizes, stores, and hashes a BYO OpenAPI spec', async () => {
+  it('writes, normalizes, stores, and hashes a BYO OpenAPI spec', async () => {
     const { catalog, contextTracker, specStore } = createCatalog({
       descriptor: descriptor({ ownership: 'byo', ownerUserId: USER_ID }),
       scopes: [GMAIL_READONLY],
     });
 
-    const result = await runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
+    const result = await runAsUser(contextTracker, () => catalog.updateSpec({
       provider: 'gmail',
       spec: {
         ...openApiSpec(),
@@ -503,7 +405,7 @@ describe('IntegrationOperationCatalog', () => {
       scopes: [GMAIL_READONLY],
     });
 
-    await runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
+    await runAsUser(contextTracker, () => catalog.updateSpec({
       provider: 'gmail',
       spec: {
         openapi: '3.1.0',
@@ -522,14 +424,14 @@ describe('IntegrationOperationCatalog', () => {
       .toBe('get_reports_report_id_daily_v1');
   });
 
-  it('rejects curated spec ingestion through the self-service path', async () => {
+  it('rejects curated spec writes through the self-service path', async () => {
     const { catalog, contextTracker } = createCatalog({ scopes: [GMAIL_READONLY] });
 
-    await expect(runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
+    await expect(runAsUser(contextTracker, () => catalog.createSpec({
       provider: 'gmail',
       spec: openApiSpec(),
     }))).rejects.toMatchObject({
-      code: 'integration_openapi_ingest_forbidden',
+      code: 'integration_spec_forbidden',
       status: 403,
     });
   });
@@ -540,7 +442,7 @@ describe('IntegrationOperationCatalog', () => {
       scopes: [GMAIL_READONLY],
     });
 
-    await expect(runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
+    await expect(runAsUser(contextTracker, () => catalog.createSpec({
       provider: 'gmail',
       spec: {
         ...openApiSpec(),
@@ -548,7 +450,7 @@ describe('IntegrationOperationCatalog', () => {
       },
     }))).rejects.toMatchObject({ code: 'invalid_openapi_spec' });
 
-    await expect(runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
+    await expect(runAsUser(contextTracker, () => catalog.createSpec({
       provider: 'gmail',
       spec: {
         ...openApiSpec(),
@@ -563,7 +465,7 @@ describe('IntegrationOperationCatalog', () => {
       scopes: [GMAIL_READONLY],
     });
 
-    await expect(runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
+    await expect(runAsUser(contextTracker, () => catalog.createSpec({
       provider: 'gmail',
       spec: {
         openapi: '3.1.0',
@@ -583,13 +485,13 @@ describe('IntegrationOperationCatalog', () => {
   it.each([
     ['protocol-relative', '//evil.example.com/messages'],
     ['backslash-bearing', String.raw`/gmail\v1/messages`],
-  ])('rejects %s OpenAPI operation paths during ingestion', async (_label, unsafePath) => {
+  ])('rejects %s OpenAPI operation paths on spec creation', async (_label, unsafePath) => {
     const { catalog, contextTracker } = createCatalog({
       descriptor: descriptor({ ownership: 'byo', ownerUserId: USER_ID }),
       scopes: [GMAIL_READONLY],
     });
 
-    await expect(runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
+    await expect(runAsUser(contextTracker, () => catalog.createSpec({
       provider: 'gmail',
       spec: {
         ...openApiSpec(),
@@ -635,7 +537,7 @@ describe('IntegrationOperationCatalog', () => {
       scopes: [GMAIL_READONLY],
     });
 
-    const result = await runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
+    const result = await runAsUser(contextTracker, () => catalog.updateSpec({
       provider: 'gmail',
       spec: {
         ...openApiSpec(),
@@ -659,7 +561,7 @@ describe('IntegrationOperationCatalog', () => {
       nested = { allOf: [nested] };
     }
 
-    await expect(runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
+    await expect(runAsUser(contextTracker, () => catalog.createSpec({
       provider: 'gmail',
       spec: {
         ...openApiSpec(),
@@ -671,94 +573,13 @@ describe('IntegrationOperationCatalog', () => {
     });
   });
 
-  it('regenerates skill helpers while preserving user edits as a new revision', async () => {
-    const portfolioStore = new InMemoryPortfolioElementStore([{
-      userId: USER_ID,
-      type: 'skills',
-      name: GENERATED_SKILL_NAME,
-      canonicalName: GENERATED_SKILL_NAME,
-      displayName: 'User edited Gmail helper',
-      version: 1,
-      updatedAt: new Date('2026-06-17T00:00:00Z'),
-      validationStatus: 'valid',
-      tags: [],
-      metadata: { name: GENERATED_SKILL_NAME, source: 'user' },
-      content: 'my custom instructions',
-    }]);
-    const { catalog, contextTracker } = createCatalog({
-      descriptor: descriptor({ ownership: 'byo', ownerUserId: USER_ID }),
-      scopes: [GMAIL_READONLY],
-      portfolioStore,
-    });
-
-    const result = await runAsUser(contextTracker, () => catalog.ingestOpenApiSpec({
-      provider: 'gmail',
-      spec: openApiSpec(),
-      regenerateSkill: true,
-    }));
-
-    expect(result.generatedSkill).toMatchObject({
-      written: true,
-      portfolioAction: 'created_revision',
-      portfolioName: expect.stringMatching(/^using-gmail-integration-[a-f0-9]{12}$/u),
-    });
-    await expect(portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME))
-      .resolves.toMatchObject({ content: 'my custom instructions' });
-    await expect(portfolioStore.findByName(USER_ID, 'skills', result.generatedSkill?.portfolioName ?? ''))
-      .resolves.toMatchObject({
-        metadata: expect.objectContaining({ source: 'integration_openapi_spec' }),
-        tags: expect.arrayContaining(['integration-generated', 'integration:gmail']),
-    });
-  });
-
-  it('preserves edited managed skill content by creating a revision', async () => {
-    const portfolioStore = new InMemoryPortfolioElementStore([{
-      userId: USER_ID,
-      type: 'skills',
-      name: GENERATED_SKILL_NAME,
-      canonicalName: GENERATED_SKILL_NAME,
-      displayName: null,
-      version: 2,
-      updatedAt: new Date('2026-06-17T00:00:00Z'),
-      validationStatus: 'valid',
-      tags: ['integration-generated', 'integration:gmail'],
-      metadata: {
-        name: GENERATED_SKILL_NAME,
-        instructions: 'original generated instructions',
-        source: 'integration_openapi_spec',
-        integration: {
-          provider: 'gmail',
-          descriptorId: DESCRIPTOR_ID,
-          specHash: SPEC_HASH,
-          scopeFingerprint: GMAIL_READONLY,
-          generated: true,
-        },
-      },
-      content: 'user-edited managed instructions',
-    }]);
-    const { catalog, contextTracker } = createCatalog({
-      scopes: [GMAIL_READONLY, GMAIL_SEND],
-      portfolioStore,
-    });
-
-    const result = await runAsUser(contextTracker, () => catalog.regenerateSkill({ provider: 'gmail' }));
-
-    expect(result).toMatchObject({
-      written: true,
-      portfolioAction: 'created_revision',
-      portfolioName: expect.stringMatching(/^using-gmail-integration-[a-f0-9]{12}$/u),
-    });
-    await expect(portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME))
-      .resolves.toMatchObject({ content: 'user-edited managed instructions' });
-  });
-
   it('updates an untouched managed skill in place when granted scopes change', async () => {
     const portfolioStore = new InMemoryPortfolioElementStore();
     const initial = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore });
-    await runAsUser(initial.contextTracker, () => initial.catalog.regenerateSkill({ provider: 'gmail' }));
+    await runAsUser(initial.contextTracker, () => initial.catalog.createSkill({ provider: 'gmail' }));
     const expanded = createCatalog({ scopes: [GMAIL_READONLY, GMAIL_SEND], portfolioStore });
 
-    const result = await runAsUser(expanded.contextTracker, () => expanded.catalog.regenerateSkill({ provider: 'gmail' }));
+    const result = await runAsUser(expanded.contextTracker, () => expanded.catalog.updateSkill({ provider: 'gmail' }));
 
     expect(result).toMatchObject({
       written: true,
@@ -772,14 +593,14 @@ describe('IntegrationOperationCatalog', () => {
       });
   });
 
-  it('regenerates the stored-spec skill after granted scopes change', async () => {
+  it('generates the stored-spec skill for the granted scopes', async () => {
     const portfolioStore = new InMemoryPortfolioElementStore();
     const { catalog, contextTracker } = createCatalog({
       scopes: [GMAIL_READONLY, GMAIL_SEND],
       portfolioStore,
     });
 
-    const result = await runAsUser(contextTracker, () => catalog.regenerateSkill({ provider: 'gmail' }));
+    const result = await runAsUser(contextTracker, () => catalog.createSkill({ provider: 'gmail' }));
 
     expect(result).toMatchObject({
       written: true,
@@ -924,7 +745,7 @@ describe('strict integration management', () => {
       });
     });
 
-    it('keeps unedited skills eligible after descriptor rename in strict and discrete regeneration', async () => {
+    it('keeps unedited skills eligible after descriptor rename', async () => {
       const portfolioStore = generatedStore(managerBacked);
       const f = createCatalog({ scopes: [GMAIL_READONLY], portfolioStore });
       await runAsUser(f.contextTracker, () => f.catalog.createSkill({ provider: 'gmail' }));
@@ -932,7 +753,6 @@ describe('strict integration management', () => {
       await runAsUser(renamed.contextTracker, async () => {
         expect(await renamed.catalog.updateSkill({ provider: 'gmail' })).toMatchObject({ outcome: 'updated' });
       });
-      expect(await runAsUser(f.contextTracker, () => f.catalog.regenerateSkill({ provider: 'gmail' }))).toMatchObject({ portfolioAction: 'updated' });
       expect((await portfolioStore.listByUser(USER_ID)).items).toHaveLength(1);
     });
   });
@@ -1095,6 +915,54 @@ describe('strict integration management', () => {
       if (race === 'edited') {
         expect((await f.portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME))?.content).toBe('concurrent edit');
       }
+    });
+  });
+
+  interface PreUpgradeSkill {
+    readonly displayName: string;
+    readonly metadata: Record<string, unknown> & { readonly instructions: string; readonly integration: Record<string, unknown> };
+    readonly content: string;
+    readonly tags: string[];
+  }
+  const fixture = JSON.parse(fs.readFileSync(
+    path.join(process.cwd(), 'tests/fixtures/integrations/pre-upgrade-generated-skill.json'), 'utf8')) as PreUpgradeSkill;
+
+  it('uses a skill generated before the upgrade', () => {
+    expect(fixture.metadata.instructions).toContain('in discrete mode call integration_request with those arguments');
+  });
+
+  it('reports a pre-upgrade skill as outdated, changes nothing on listing, and refreshes only on update', async () => {
+    const f = strictFixture();
+    await runAsUser(f.contextTracker, async () => {
+      await f.portfolioStore.create({ userId: USER_ID, type: 'skills', name: GENERATED_SKILL_NAME, displayName: fixture.displayName,
+        metadata: fixture.metadata, content: fixture.content, tags: fixture.tags, now: new Date(TIMESTAMP) });
+      const before = await f.portfolioStore.listByUser(USER_ID);
+      const listed = await f.catalog.listOperations({ provider: 'gmail' });
+      expect(listed.skillStatus).toContainEqual(expect.objectContaining({ skill_name: GENERATED_SKILL_NAME, status: 'outdated', guidance: expect.stringContaining('update_integration_skill') }));
+      expect(await f.portfolioStore.listByUser(USER_ID)).toEqual(before);
+      expect(await f.catalog.updateSkill({ provider: 'gmail' })).toMatchObject({ outcome: 'updated', skill_name: GENERATED_SKILL_NAME });
+      const relisted = await f.catalog.listOperations({ provider: 'gmail' });
+      expect(relisted.skillStatus).toContainEqual(expect.objectContaining({ skill_name: GENERATED_SKILL_NAME, status: 'current' }));
+      const stored = await f.portfolioStore.findByName(USER_ID, 'skills', GENERATED_SKILL_NAME);
+      expect(String(stored?.metadata.instructions)).not.toContain('in discrete mode');
+    });
+  });
+
+  it.each(['edited', 'legacy'] as const)('preserves a pre-upgrade %s skill', async status => {
+    const f = strictFixture();
+    const integration = { ...fixture.metadata.integration };
+    delete integration.generatedProjectionHash;
+    const metadata = status === 'edited'
+      ? { ...fixture.metadata, instructions: 'my instructions' }
+      : { ...fixture.metadata, integration };
+    await runAsUser(f.contextTracker, async () => {
+      await f.portfolioStore.create({ userId: USER_ID, type: 'skills', name: GENERATED_SKILL_NAME, displayName: fixture.displayName,
+        metadata, content: fixture.content, tags: fixture.tags, now: new Date(TIMESTAMP) });
+      const seeded = await f.portfolioStore.listByUser(USER_ID);
+      const listed = await f.catalog.listOperations({ provider: 'gmail' });
+      expect(listed.skillStatus).toContainEqual(expect.objectContaining({ skill_name: GENERATED_SKILL_NAME, status }));
+      await expect(f.catalog.updateSkill({ provider: 'gmail' })).rejects.toThrow('different skill_name');
+      expect(await f.portfolioStore.listByUser(USER_ID)).toEqual(seeded);
     });
   });
 
