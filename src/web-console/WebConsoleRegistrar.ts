@@ -538,9 +538,9 @@ export class WebConsoleRegistrar {
       ? container.resolve<DatabaseInstance>('DatabaseInstance') : undefined;
     const devices = appDb ? new CompanionDeviceStore(appDb) : undefined;
     const system = resolveConsoleDatabase(container);
-    const approvals = appDb && system ? new PostgresCompanionApprovalStore(appDb, system,
-      container.hasRegistration('AuditHmacResolver') ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined)
-      : undefined;
+    const auditHmac = container.hasRegistration('AuditHmacResolver')
+      ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined;
+    const approvals = appDb && system ? new PostgresCompanionApprovalStore(appDb, system, auditHmac) : undefined;
     const companionPush = devices ? new ApnsPushDispatcher(devices) : undefined;
     if (companionPush) container.register('ApprovalNotifier', () => createApprovalNotifier(companionPush));
     if (companionPush && container.hasRegistration('LifecycleService')) {

@@ -123,7 +123,7 @@ describePg('Companion Gatekeeper decisions under PostgreSQL', () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
-  it('makes a mobile one-shot grant usable exactly once in the originating session', async () => {
+  it.each([false, true])('honors a timely mobile grant once after the request TTL (prior sweep %s)', async priorSweep => {
     const sessionId = await seed(owner, []);
     const resolver = new StaticAuditHmacKeyResolver('77'.repeat(32));
     const gatekeeper = new GatekeeperSession(undefined, 100, 100,
@@ -136,6 +136,8 @@ describePg('Companion Gatekeeper decisions under PostgreSQL', () => {
     const key = randomUUID();
     const send = () => request(app).post(url).set(own).set('Idempotency-Key', key).send({}).expect(200);
     const first = await send();
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse(first.body.expires_at) + 1);
+    if (priorSweep) expect(gatekeeper.getPendingCliApprovals()).toEqual([]);
     expect(await gatekeeper.checkCliApprovalForInput('Bash', {})).toBeUndefined();
     const retry = () => gatekeeper.checkCliApprovalForInput('Bash', input);
     expect((await retry())?.requestId).toBe(id);

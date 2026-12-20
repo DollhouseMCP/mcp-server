@@ -599,9 +599,9 @@ export class GatekeeperSession {
     options: CliMatchOptions = {},
   ): Promise<CliApprovalRecord | undefined> {
     this.touch();
+    if (this.confirmationStore?.refreshCliDecisions) await this.refreshPendingDecisions(toolName, this.confirmationStore);
     this.expireStaleApprovals();
 
-    if (this.confirmationStore?.refreshCliDecisions) await this.refreshPendingDecisions(toolName, this.confirmationStore);
     const sessionApproval = this.checkCliApproval(toolName, toolInput);
     if (options.allowToolSession !== false && sessionApproval && matchesPolicy(sessionApproval, options)) {
       return sessionApproval;
@@ -626,14 +626,15 @@ export class GatekeeperSession {
   }
 
   private async refreshPendingDecisions(toolName: string, store: IConfirmationStore): Promise<void> {
-    const pending = [...this.state.cliApprovals.values()].filter(record =>
-      record.toolName === toolName && isPendingCliApproval(record) && !this.deciding.has(record.requestId));
+    const pending = store.getAllCliApprovals().filter(record =>
+      record.toolName === toolName && isPendingCliApproval(record) && this.state.cliApprovals.has(record.requestId) &&
+      !this.deciding.has(record.requestId));
     if (!pending.length) return;
     await store.refreshCliDecisions?.(pending);
     for (const previous of pending) {
       const id = previous.requestId;
       const next = store.getCliApproval(id);
-      if (!next || next === previous || this.state.cliApprovals.get(id) !== previous || this.deciding.has(id)) continue;
+      if (!next || isPendingCliApproval(next) || !this.state.cliApprovals.has(id) || this.deciding.has(id)) continue;
       this.state.cliApprovals.set(id, next);
       if (store.getCliSessionApproval(toolName) === next) this.state.cliSessionApprovals.set(toolName, next);
     }
@@ -694,8 +695,15 @@ export class GatekeeperSession {
 
   private markExpiredIfStale(record: CliApprovalRecord, now: number): boolean {
     if (!isPendingCliApproval(record) || approvalAge(record, now) <= approvalTtl(record)) return false;
-    record.expiredAt = new Date(recordedExpiryTime(record)).toISOString();
+    const expiredAt = new Date(recordedExpiryTime(record)).toISOString();
     this.localCliInputs.delete(record);
+    // A synchronous sweep cannot know whether another replica already approved
+    // the request. Keep expiry local until the next durable decision refresh.
+    if (this.confirmationStore?.refreshCliDecisions) {
+      this.state.cliApprovals.set(record.requestId, { ...record, expiredAt });
+      return true;
+    }
+    record.expiredAt = expiredAt;
     if (this.confirmationStore) {
       this.confirmationStore.saveCliApproval(record.requestId, record);
       this.persistToStore();
