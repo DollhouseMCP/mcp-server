@@ -129,18 +129,20 @@ Most MCP servers expose dozens of individual tools, each consuming context token
 
 **MCP-AQL** (Model Context Protocol – **A**dvanced **A**gent **A**PI **A**dapter **Q**uery **L**anguage) organizes all operations into 5 semantic endpoints — **CRUDE**: Create, Read, Update, Delete, Execute. The A pulls quadruple duty: **A**dvanced query capabilities, **A**gent-first design, **A**PI consolidation, and **A**dapter layer to bridge other MCP servers and APIs to work directly with LLMs. Each endpoint groups operations by what they do to state, giving the LLM clear semantic signals about the consequences of each action:
 
-| Endpoint | Purpose | Permission Level |
+| Endpoint | Purpose | Default behavior |
 |----------|---------|-----------------|
-| **Create** | Add new elements, install from collection, add memory entries | Confirm once per session |
-| **Read** | List, search, get details, activate, introspect | Auto-approved (safe, no side effects) |
-| **Update** | Edit existing elements | Confirm each time |
-| **Delete** | Remove elements, clear entries | Confirm each time |
-| **Execute** | Run agents, manage execution lifecycle, confirm operations | Confirm each time |
+| **Create** | Add new elements, install from collection, add memory entries | Confirmed by the server, no prompt to you |
+| **Read** | List, search, get details, introspect, activate and deactivate elements, manage configuration | No confirmation needed |
+| **Update** | Edit existing elements | Confirmed by the server, no prompt to you |
+| **Delete** | Remove elements, clear entries | Confirmed by the server, no prompt to you |
+| **Execute** | Run agents, manage execution lifecycle, confirm operations | Confirmed by the server, no prompt to you |
+
+Nothing waits on you, and nothing is saved for later calls. A few operations have their own setting. The server's other checks and your client's prompts still apply.
 
 ### Why This Matters
 
-- **Semantic clarity** — The LLM knows that calling `mcp_aql_read` is always safe. Calling `mcp_aql_delete` is always destructive. No guessing.
-- **Host-level permission control** — MCP clients like Claude Code can set different approval policies per endpoint (auto-approve reads, require confirmation for deletes).
+- **Semantic clarity** — `mcp_aql_read` never creates, edits or deletes elements. It does carry activation and configuration operations, which change session or configuration state. `mcp_aql_delete` is always destructive.
+- **Host-level permission control** — MCP clients like Claude Code can set different approval policies per endpoint (for example, require confirmation for deletes).
 - **Progressive disclosure through introspection** — The LLM starts with just 5 tool endpoints. It discovers operations, parameters, element formats, and usage examples at runtime by asking the server:
 
   ```json
@@ -152,7 +154,7 @@ Most MCP servers expose dozens of individual tools, each consuming context token
 
   Elements use the same principle: YAML frontmatter provides metadata for quick scanning, full markdown content loads only when activated. The LLM can list 200 elements at a glance and deep-dive into the ones it needs.
 
-- **Token efficiency** — 5 endpoints at ~4,300 tokens vs ~29,600 for ~40 discrete tools (85% reduction). Single mode reduces further to ~350 tokens.
+- **Token efficiency** — The five endpoint tool definitions take about 4,600 tokens. Single mode has one tool, and its definition takes about 900. These are the sizes of the tool definitions, measured with the `cl100k_base` tokenizer. Your client's own accounting may differ.
 
 > [Full MCP-AQL documentation](docs/architecture/mcp-aql/README.md) — protocol design, CRUDE pattern rationale, introspection system, endpoint modes, and debugging.
 
@@ -163,53 +165,47 @@ Most MCP servers expose dozens of individual tools, each consuming context token
 Every MCP-AQL operation passes through the Gatekeeper — a server-side permission system that Dollhouse elements directly control. When you activate a Dollhouse Persona, Skill, or Ensemble, its permission policies take effect immediately.
 
 ```
- Example: Activate a "read-only analyst" persona
+ Example: Activate an analyst persona with operation denials
 
  ┌─────────────────────────────────────────────────────────────────┐
- │  Persona: read-only-analyst                                     │
+ │  Persona: analyst                                               │
  │                                                                 │
  │  gatekeeper:                                                    │
  │    allow:  [list_elements, search, get_element, introspect]     │
  │    deny:   [create_element, edit_element, delete_element,       │
  │             execute_agent, confirm_operation]                    │
  └─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
- ┌─────────────────────────────────────────────────────────────────┐
- │  What the LLM CAN do:           What the LLM CANNOT do:        │
- │                                                                 │
- │  ✓ List and search elements     ✗ Create new elements           │
- │  ✓ Read element details         ✗ Edit existing elements        │
- │  ✓ Introspect operations        ✗ Delete anything               │
- │  ✓ Activate/deactivate          ✗ Run agents                    │
- │                                 ✗ Confirm any gated operation   │
- └─────────────────────────────────────────────────────────────────┘
 ```
+
+While this persona is active, the server refuses the five operations in `deny`. The operations in `allow` are approved without a confirmation step, and everything else follows its usual rules.
 
 **This works even if the MCP client has "Always Allow" enabled.** The Gatekeeper runs server-side — after the client approves the tool call, the Gatekeeper still enforces the active element's policies. A deny from any active element cannot be overridden by the LLM or the client.
 
 ### How Policy Resolution Works
 
 ```
- deny  >  confirm  >  allow  >  route default
- (highest priority)              (lowest priority)
+ deny  >  scope restriction  >  confirm  >  allow  >  route default
+ (highest priority)                              (lowest priority)
 ```
 
-1. **Element deny** — hard-blocked, cannot be confirmed or bypassed
-2. **Element confirm** — requires user confirmation even if the route default is auto-approve
-3. **Element allow** — auto-approves operations that would normally require confirmation
-4. **Route default** — the endpoint's built-in permission level (reads auto-approve, deletes confirm)
+1. **Element deny** — blocked by default, with a narrow local operator exception for some queries
+2. **Scope restriction** — an element's `scopeRestrictions` can block an operation based on the element type it targets
+3. **Element confirm** — marks the operation for confirmation even where the route default would not require one. The server supplies that confirmation itself, so the request still goes ahead
+4. **Element allow** — skips the confirmation step for an operation that would otherwise be confirmed. It cannot lift the protection on operations such as `delete_element` and `execute_agent`
+5. **Route default** — the endpoint's built-in behavior from the table above
+
+For an ordinary call, the caller cannot tell a `confirm` entry from an `allow` entry. Only the server's logs show the difference. A `confirm` entry is therefore not a human veto, so use `deny` to block an operation. Integration requests are the exception: a `confirm` rule on an integration request requires approval of that exact request.
 
 Policies stack across all active elements. If one persona allows an operation but another denies it, deny wins. This lets you compose elements with confidence — a security-focused persona can lock down operations while a skill adds capabilities.
 
 ### What This Means in Practice
 
-- **Activate a read-only persona** → the LLM can only browse and search, even if you've given the MCP client full access
+- **Activate the analyst persona** → the server refuses the five operations in its `deny` list, including `confirm_operation` calls sent directly
 - **Activate a security analyst ensemble** → `delete_element` and `rm -rf *` are denied, but code review tools work normally
-- **Deactivate the restrictive element** → full access returns immediately
-- **Nuclear sandbox** → `deny: ['confirm_operation']` blocks ALL confirmations, making the session completely read-only until the element is deactivated
+- **Deactivate a restrictive element** → its policies stop applying. Other active policies still apply.
+- **Blocked confirmations** → `deny: ['confirm_operation']` stops direct `confirm_operation` calls. See [local approvals and recovery](https://github.com/DollhouseMCP/mcp-server/blob/main/README.md#local-approvals-and-recovery).
 
-> **Platform compatibility**: The Gatekeeper enforces policies server-side — deny and allow decisions work on any MCP client. The confirmation flow (where the LLM calls `confirm_operation` in response to a block) has been tested extensively on Claude Code and the DollhouseMCP Bridge. It should work on any MCP client where the LLM can interpret structured tool responses and make follow-up tool calls, but has not been rigorously verified on all platforms.
+> **Platform compatibility**: The Gatekeeper enforces policies server-side — deny and allow decisions work on any MCP client. By default the server confirms a call itself, so the model has no approval step to perform. A client can still record a confirmation with `confirm_operation`, but that call cannot turn a denial into permission and does not show that a person agreed. How different clients handle that call has not been verified.
 
 > [Gatekeeper documentation](docs/security/gatekeeper-confirmation-model.md) — confirmation flows, element policy syntax, sandbox model, external tool restrictions, and the session-allow problem.
 
@@ -306,18 +302,14 @@ Then point your MCP client at `node <path>/node_modules/@dollhousemcp/mcp-server
 
 | Mode | Endpoints | Tokens | Env Variable | Best For |
 |------|-----------|--------|-------------|----------|
-| **CRUDE** (default) | 5 | ~4,300 | `MCP_AQL_ENDPOINT_MODE=crude` | Most users. Semantic grouping with host-level permission control |
-| **Single** | 1 | ~350 | `MCP_AQL_ENDPOINT_MODE=single` | Multi-server setups with constrained context windows |
-| **Discrete** | ~40 | ~29,600 | `MCP_INTERFACE_MODE=discrete` | Backward compatibility with v1 tool names |
-
-> **Note**: CRUDE and Single are controlled by `MCP_AQL_ENDPOINT_MODE`. Discrete mode uses a different variable: `MCP_INTERFACE_MODE=discrete`.
+| **CRUDE** (default) | 5 | ~4,600 | `MCP_AQL_ENDPOINT_MODE=crude` | Most users. Semantic grouping with host-level permission control |
+| **Single** | 1 | ~900 | `MCP_AQL_ENDPOINT_MODE=single` | Multi-server setups with constrained context windows |
 
 ### Common Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MCP_AQL_ENDPOINT_MODE` | `crude` | Endpoint mode: `crude`, `single` |
-| `MCP_INTERFACE_MODE` | `mcpaql` | Interface style: `mcpaql`, `discrete` |
 | `DOLLHOUSE_PORTFOLIO_DIR` | Detected from install layout | Custom portfolio root |
 | `GITHUB_TOKEN` | — | Personal access token for GitHub operations |
 

@@ -934,7 +934,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       if (this.upgradeTargetKey() !== target) throw new MemoryDrainRefusedError('Memory owner changed during lookup');
       const selected = this.certifyFreshMutationTarget(name, summaries, failures);
       if (selected && !selected.reference) throw new MemoryDrainRefusedError('Memory target is ambiguous or has no persisted path');
-      if (!selected) throw new Error(`Memory '${name}' not found. Use list_elements to see available memories.`);
+      if (!selected) throw new Error(`${ElementMessages.notFound(ElementType.MEMORY, name)}. ${ElementMessages.listAvailable(ElementType.MEMORY)}`);
       const path = selected.reference;
       const content = await this.readUpgradeContent(path);
       const memory = await this.hydrateDefinitionFromContent(content, path, { suppressLoadPolicy: true });

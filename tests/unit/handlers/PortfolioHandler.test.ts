@@ -171,7 +171,7 @@ describe('PortfolioHandler', () => {
 
       const result = await handler.portfolioStatus();
 
-      expect(result.content[0].text).toContain('Use init_portfolio');
+      expect(result.content[0].text).toContain('Use `{ operation: "init_portfolio" }` to create one');
     });
   });
 

@@ -14,6 +14,8 @@ You have access to DollhouseMCP through MCP-AQL endpoints. These are the tools r
 - `mcp_aql_delete` — Delete elements, clear memory entries
 - `mcp_aql_execute` — Run agents, confirm operations, manage execution lifecycle
 
+If the server runs in single mode, you have one tool, `mcp_aql`, instead of these five. Send it the same `operation` and `params`.
+
 Every call takes an `operation` field specifying what to do, plus `params` for operation-specific parameters.
 
 ---
@@ -66,13 +68,13 @@ mcp_aql_read { "operation": "search_elements", "params": { "query": "security" }
 mcp_aql_read { "operation": "get_element", "element_type": "persona", "params": { "element_name": "creative-writer" } }
 ```
 
-Note: `element_type` accepts both singular (`persona`) and plural (`personas`) forms for all operations. Both work interchangeably.
+Note: `element_type` accepts both the singular (`persona`) and plural (`personas`) forms in ordinary requests. Some filters compare the value exactly as written, such as the `elementType` option of `search_collection_enhanced`.
 
 ### Activating and Deactivating
 
 ```json
-mcp_aql_read { "operation": "activate_element", "params": { "element_name": "creative-writer", "element_type": "personas" } }
-mcp_aql_read { "operation": "deactivate_element", "params": { "element_name": "creative-writer", "element_type": "personas" } }
+mcp_aql_read { "operation": "activate_element", "params": { "element_name": "creative-writer", "element_type": "persona" } }
+mcp_aql_read { "operation": "deactivate_element", "params": { "element_name": "creative-writer", "element_type": "persona" } }
 mcp_aql_read { "operation": "get_active_elements" }
 ```
 
@@ -139,31 +141,45 @@ mcp_aql_delete {
 }
 ```
 
-Deletion requires confirmation via the Gatekeeper.
+The server confirms a delete itself, for that call, without waiting for a person. See [The Gatekeeper](#the-gatekeeper).
 
 ---
 
 ## The Gatekeeper
 
-Some operations require user confirmation before they execute. When this happens, the response will indicate that confirmation is needed.
+The Gatekeeper checks each operation on the server before it runs. By default:
 
-To confirm:
+| Endpoint | What It Does | Default behavior |
+|----------|-------------|-------------------|
+| `mcp_aql_create` | Add new things | Confirmed by the server, no prompt to the user |
+| `mcp_aql_read` | Read elements, activate and deactivate them, and manage configuration | No confirmation needed |
+| `mcp_aql_update` | Modify existing things | Confirmed by the server, no prompt to the user |
+| `mcp_aql_delete` | Remove things | Confirmed by the server, no prompt to the user |
+| `mcp_aql_execute` | Run agents and workflows | Confirmed by the server, no prompt to the user |
 
-```json
-mcp_aql_execute { "operation": "confirm_operation", "params": { "operation": "create_element" } }
-```
+Nothing waits on the user, and nothing is saved for later calls. A few operations have their own setting. The server's other checks and the user's client prompts still apply.
 
-Then retry the original operation.
+A confirmation recorded through `confirm_operation` does not show that a person agreed, because the server can confirm calls without one.
 
-**Default permission levels by endpoint:**
-- **Read operations** auto-approve (safe, no side effects)
-- **Create operations** require session confirmation (confirm once, then allowed for the session)
-- **Update and Delete operations** require single-use confirmation (confirm every time)
-- **Execute operations** require single-use confirmation by default, but some execution lifecycle operations (`complete_execution`, `continue_execution`, `prepare_handoff`) use session confirmation instead. `confirm_operation` itself auto-approves.
+### Approving integration writes
 
-Individual operations may override their endpoint default. When in doubt, just call the operation — if confirmation is needed, the response will tell you.
+Integration writes use their own approval, and `confirm_operation` cannot replace it. A write is an `integration_request` with the method POST, PUT, PATCH or DELETE. A call to a promoted tool, which is a separately advertised shortcut for one provider operation, follows the same rule. A GET needs no approval by default.
 
-Integration operations handle approval themselves: instead of asking for `confirm_operation`, the response says the request needs human approval and gives a request ID. Ask the user, and once they approve, retry the identical call.
+1. Send the write. If no approval matches, nothing is sent to the provider. The response carries the error `integration_request_approval_required`, with `approvalRequest.requestId` and `approvalRequest.allowedScopes`. A policy denial looks different and cannot be approved this way.
+2. Tell the user what the write will do, and wait for them to agree. If you need to see what is pending, call `get_pending_cli_approvals` on `mcp_aql_read`, or on `mcp_aql` in single mode.
+3. In the same session, send the approval. Replace `cli-abc123` with the `requestId` from the response. Single use is the only scope allowed for a write.
+
+   ```json
+   mcp_aql_execute { "operation": "approve_cli_permission", "params": { "request_id": "cli-abc123", "scope": "single" } }
+   ```
+
+4. Retry the original call with the same arguments. The approval is used up by the matching call. A call with changed input needs a fresh approval.
+
+On stdio, sending the approval opens a native dialog where the operator decides, and refusal or expiry prevents approval. On other transports, the server records the approval directly, so the user's agreement in step 2 matters. A bridge in front of the server may add its own review.
+
+### If an allowlist blocks Dollhouse calls
+
+An active element can supply an allowlist of tool names. If it leaves out the Dollhouse tool you need, the call can be refused, including the call that would remove the restriction. The server makes a narrow exception for recovery on the `mcp_aql_read` tool of the Dollhouse server. Send these as separate requests: `get_active_elements` for the active summary, then, if the user authorizes it, `deactivate_element` for the element that supplies the allowlist or the ensemble that owns it. Give the exact name and the singular `element_type`, such as `persona` or `ensemble`. Single mode has no allowlist exception. There, send the same requests to `mcp_aql` only if the allowlist permits that tool. See [scoped recovery](../security/architecture.md#66-gatekeeper-essential-operations) for the full rules.
 
 Do not try to bypass the Gatekeeper. It is a security feature that protects the user's portfolio.
 
@@ -178,7 +194,7 @@ mcp_aql_execute {
   "operation": "execute_agent",
   "params": {
     "element_name": "code-reviewer",
-    "parameters": { "files": "src/index.ts" }
+    "parameters": { "files": "src/index.ts", "review_type": "security" }
   }
 }
 ```
@@ -265,12 +281,14 @@ mcp_aql_read {
 Browse and install community elements:
 
 ```json
-mcp_aql_read { "operation": "browse_collection", "params": { "section": "personas" } }
+mcp_aql_read { "operation": "browse_collection", "params": { "section": "library", "type": "personas" } }
 mcp_aql_read { "operation": "search_collection", "params": { "query": "code review" } }
-mcp_aql_create { "operation": "install_collection_content", "params": { "path": "personas/creative-writer.md" } }
+mcp_aql_create { "operation": "install_collection_content", "params": { "path": "library/personas/creative-writer.md" } }
 ```
 
-The `path` parameter uses the format `{type}/{filename}` as shown in collection browse results.
+Collection operations use their own parameter names, so follow these examples rather than `element_type`.
+
+The `path` parameter is the full collection path from browse results. It starts with `library/`, then a plural type directory (`personas`, `skills`, `templates`, `agents`, `ensembles` or `memories`), then at least one more segment, such as `library/personas/writing/editor.md`. Memories end in `.yaml` or `.yml`. The other five types end in `.md`. A path in this form can still point to a file that does not exist.
 
 ---
 
@@ -288,7 +306,9 @@ Then call an operation:
 mcp_aql_execute { "operation": "integration_request", "params": { "provider": "github", "method": "GET", "path": "/user" } }
 ```
 
-Use `introspect` for the other integration operations: `describe_integration_operation`, plus creating and updating specs and skills. Writes need the user's approval (see The Gatekeeper).
+Use `introspect` for the other integration operations: `describe_integration_operation`, plus creating and updating specs and skills. Writes need the user's approval (see [Approving integration writes](#approving-integration-writes)).
+
+`list_integration_operations` also reports a status for each generated skill: `current`, `outdated`, `legacy`, `edited` or `unreadable`. Listing only reports the status and changes nothing. The [upgrade guide](migration-from-legacy-tools.md#skill-statuses) explains what each status means and what to do about it.
 
 ---
 
@@ -324,11 +344,17 @@ mcp_aql_execute { "operation": "abort_execution", "params": { "element_name": "m
 
 ### Continuing Agent Execution
 
+Use this request for a paused execution after recording at least one step. It is a resume call, not a step you need after every `execute_agent`.
+
 ```json
-mcp_aql_execute { "operation": "continue_execution", "params": { "element_name": "my-agent" } }
+mcp_aql_execute { "operation": "continue_execution", "params": { "element_name": "my-agent", "parameters": { "pr_number": "12", "repo": "example" } } }
 ```
 
+The `parameters` object holds the goal parameters you passed to `execute_agent`, here the `pr_number` and `repo` of the agent's goal template. Send them again when you resume. The result of the previous step goes in a separate field, `previousStepResult`, not in `parameters`.
+
 ### Reviewing Gathered Data
+
+Replace `goal_abc123` with the `goalId` returned by `execute_agent`.
 
 ```json
 mcp_aql_read { "operation": "get_gathered_data", "params": { "element_name": "my-agent", "goalId": "goal_abc123" } }
@@ -338,8 +364,12 @@ mcp_aql_read { "operation": "get_gathered_data", "params": { "element_name": "my
 
 ```json
 mcp_aql_read { "operation": "export_element", "params": { "element_name": "my-persona", "element_type": "persona" } }
-mcp_aql_create { "operation": "import_element", "params": { "data": { ... } } }
+mcp_aql_create { "operation": "import_element", "params": { "data": {"exportVersion": "1.0", "elementType": "skill", "elementName": "Proofread", "format": "json", "data": "{\"name\": \"Proofread\", \"description\": \"Review drafts\", \"content\": \"Check spelling and grammar.\"}"} } }
 ```
+
+The outer `data` is an export package like the one `export_element` returns. Its `elementType` and `elementName` identify the element. Its inner `data` field holds the element itself as a JSON string, and the `name` in that string should match `elementName`.
+
+The import fails if an element with that name already exists. Adding `overwrite: true` skips only the first check for an existing element, and the import still fails when the element exists. To import a separate copy, give it a new name in both places.
 
 ### Getting Extended Element Details
 
@@ -353,7 +383,7 @@ mcp_aql_read { "operation": "get_element_details", "element_type": "skill", "par
 
 1. **Use snake_case for all parameter names**: `element_name`, `element_type`, not `elementName`
 2. **Check introspection first** if you're unsure about an operation's parameters
-3. **Respect the Gatekeeper**: When confirmation is required, ask the user — don't try to work around it
+3. **Respect the Gatekeeper**: If a request is refused or an integration write needs approval, tell the user — don't try to work around it
 4. **Element names are case-sensitive**: Use exact names from `list_elements` results
 5. **The `content` field is for the markdown body** of an element (instructions, methodology, reference material)
 6. **The `description` field is a short summary** (one or two sentences)

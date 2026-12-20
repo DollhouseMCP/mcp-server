@@ -20,7 +20,6 @@ describe('HTTP write sandbox enforcement', () => {
     savedEnv = {
       DOLLHOUSE_PORTFOLIO_DIR: process.env.DOLLHOUSE_PORTFOLIO_DIR,
       DOLLHOUSE_HOME_DIR: process.env.DOLLHOUSE_HOME_DIR,
-      MCP_INTERFACE_MODE: process.env.MCP_INTERFACE_MODE,
       DOLLHOUSE_WEB_CONSOLE: process.env.DOLLHOUSE_WEB_CONSOLE,
       DOLLHOUSE_PERMISSION_SERVER: process.env.DOLLHOUSE_PERMISSION_SERVER,
     };
@@ -31,7 +30,6 @@ describe('HTTP write sandbox enforcement', () => {
     );
     process.env.DOLLHOUSE_PORTFOLIO_DIR = portfolioRoot;
     process.env.DOLLHOUSE_HOME_DIR = homeRoot;
-    process.env.MCP_INTERFACE_MODE = 'mcpaql';
     process.env.DOLLHOUSE_WEB_CONSOLE = 'false';
     process.env.DOLLHOUSE_PERMISSION_SERVER = 'false';
   });

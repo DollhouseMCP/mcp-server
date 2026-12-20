@@ -6,16 +6,16 @@ This is a lookup reference for the DollhouseMCP MCP server API. It documents eve
 
 ---
 
-## Interface Modes
+## Endpoints
 
-### MCP-AQL CRUDE (Default)
+### CRUDE mode (default)
 
-The server exposes **5 MCP tool endpoints** that accept an `operation` field routing to the appropriate handler:
+The server exposes **5 MCP tool endpoints** that accept an `operation` field routing to the appropriate handler. In single mode, send every request to the one `mcp_aql` tool with the same `operation` and `params`.
 
 | Endpoint | Tool Name | Semantics |
 |----------|-----------|-----------|
 | **Create** | `mcp_aql_create` | Additive, non-destructive (create elements, add entries, install, import) |
-| **Read** | `mcp_aql_read` | Safe, read-only (list, get, search, activate, introspect, validate, render) |
+| **Read** | `mcp_aql_read` | Query, activate and configure (list, get, search, activate, deactivate, introspect, validate, render, `dollhouse_config`) |
 | **Update** | `mcp_aql_update` | Modify existing state (edit elements, upgrade format) |
 | **Delete** | `mcp_aql_delete` | Remove state (delete elements, clear memory entries) |
 | **Execute** | `mcp_aql_execute` | Runtime execution lifecycle (run agents, confirm operations, manage handoffs) |
@@ -31,10 +31,6 @@ Every call follows this shape:
 ```
 
 `element_type` accepts both singular (`persona`) and plural (`personas`) forms. It can appear at the top level or inside `params`.
-
-### Discrete Mode (Backward Compatibility)
-
-The server can also expose each operation as a separate MCP tool (40+ individual tools). This mode exists for backward compatibility with v1.x integrations. Configure via server startup options. The MCP-AQL CRUDE interface is the default and recommended mode.
 
 ---
 
@@ -70,23 +66,19 @@ When in doubt about an operation's exact parameters or behavior, introspect it. 
 
 ## Gatekeeper (Permission System)
 
-Some operations require user confirmation before executing. Default permission levels by endpoint:
+The Gatekeeper checks each operation on the server before it runs. By default:
 
-| Endpoint | Default Policy |
-|----------|---------------|
-| **Read** | Auto-approve (safe, no side effects) |
-| **Create** | Session confirmation (confirm once, allowed for remainder of session) |
-| **Update** | Single-use confirmation (confirm every time) |
-| **Delete** | Single-use confirmation (confirm every time) |
-| **Execute** | Single-use confirmation (some lifecycle operations use session confirmation) |
+| Endpoint | Default behavior |
+|----------|------------------|
+| `mcp_aql_create` | Confirmed by the server, no prompt |
+| `mcp_aql_read` | No confirmation needed |
+| `mcp_aql_update` | Confirmed by the server, no prompt |
+| `mcp_aql_delete` | Confirmed by the server, no prompt |
+| `mcp_aql_execute` | Confirmed by the server, no prompt |
 
-When confirmation is needed, the response will indicate it. Confirm with:
+No one is asked to approve, and nothing is saved for later calls. The server's other checks and the client's prompts still apply.
 
-```json
-mcp_aql_execute { "operation": "confirm_operation", "params": { "operation": "create_element" } }
-```
-
-Then retry the original operation. Individual operations may override their endpoint default. Elements can also define custom gatekeeper policies via the `gatekeeper` field that take effect when activated.
+Individual operations may override their endpoint default. Elements can also define custom gatekeeper policies via the `gatekeeper` field that take effect when activated.
 
 ---
 
@@ -140,7 +132,7 @@ Create a new element of any type.
 | `systemPrompt` | string | Agents | Custom system prompt for LLM context |
 | `autonomy` | object | Agents | `{ riskTolerance, maxAutonomousSteps, requiresApproval, autoApprove }` |
 | `resilience` | object | Agents | `{ onStepLimitReached, onExecutionFailure, maxRetries, maxContinuations }` |
-| `gatekeeper` | object | No | Per-element security policy: `{ allow?, confirm?, deny?, scopeRestrictions?, externalRestrictions?: { description, allowPatterns?, confirmPatterns?, denyPatterns? } }`. Use `allow/confirm/deny` for MCP-AQL operation patterns like `read_*` or `delete_element`; use `externalRestrictions` for external tool patterns like `Read:*` or `Bash:git status*`. |
+| `gatekeeper` | object | No | Per-element security policy: `{ allow?, confirm?, deny?, scopeRestrictions?, externalRestrictions?: { description, allowPatterns?, confirmPatterns?, denyPatterns? } }`. Use `allow/confirm/deny` for MCP-AQL operation names like `list_elements` or `delete_element`; use `externalRestrictions` for external tool patterns like `Read:*` or `Bash:git status*`. |
 | `metadata` | object | No | Additional metadata. For ensembles: include `elements` array. |
 
 ### import_element
@@ -169,7 +161,7 @@ Install an element from the community collection to the local portfolio.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `path` | string | Yes | Content path (e.g., `personas/creative-writer.md`) |
+| `path` | string | Yes | Content path (e.g., `library/personas/creative-writer.md`) |
 
 ### submit_collection_content
 
@@ -444,6 +436,13 @@ Advanced collection search with pagination, filtering, and sorting.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `query` | string | Yes | Search query |
+| `elementType` | unknown | No | Element type filter. The value is converted to text and compared exactly. If it is missing, empty, `false` or zero, the filter is ignored. |
+| `category` | unknown | No | Category filter. The value is converted to text and compared exactly. If it is missing, empty, `false` or zero, the filter is ignored. |
+| `page` | unknown | No | Page number, starting at 1. Numeric strings are accepted. |
+| `pageSize` | unknown | No | Results per page, 1–100. The default is 25, and it also applies when the value is zero or cannot be read as a whole number. Numeric strings are accepted. |
+| `sortBy` | unknown | No | `relevance`, `name` or `date`. Other values use `relevance`. |
+
+Introspection reports these five options as `unknown`. The descriptions above give the values the server accepts. These five names are camelCase, unlike the snake_case names used elsewhere in this reference, so send them exactly as shown. To limit the number of results, use `pageSize`. A `limit` parameter is ignored.
 
 ### get_collection_content
 
@@ -809,7 +808,7 @@ Resume agent execution from a handoff block. Validates integrity and verifies ag
 
 ### confirm_operation
 
-Confirm a pending operation that requires user approval (Gatekeeper flow).
+Record a confirmation for an operation. The server can confirm calls without a person, so a recorded confirmation does not show that a person approved.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -822,8 +821,8 @@ Request approval for a pending CLI tool permission. On stdio, the desktop dialog
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `request_id` | string | Yes | Approval request ID from `permission_prompt` deny response |
-| `scope` | string | No | `single` (default) or `tool_session` |
+| `request_id` | string | Yes | `approvalRequest.requestId` from `permission_prompt` or `integration_request` |
+| `scope` | string | No | `single` (default), `tool_session` or `input_session`, subject to the request’s allowed scopes. Integration writes permit only `single` |
 
 ---
 

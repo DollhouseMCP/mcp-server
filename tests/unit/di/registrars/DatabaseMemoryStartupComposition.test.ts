@@ -4,7 +4,7 @@ import type { SQL } from 'drizzle-orm';
 import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import type { DiContainerFacade } from '../../../../src/di/DiContainerFacade.js';
 
-const originalEnv = (await import('../../../../src/config/env.js')).env;
+const envModule = await import('../../../../src/config/env.js');
 const tenant = '10af0385-1c1e-4a81-8679-0a3432d73374';
 let protectedModes = '0';
 const statements: string[] = [];
@@ -17,8 +17,8 @@ const execute = jest.fn(async (query: SQL) => {
 });
 const db = { transaction: async (body: (tx: { execute: typeof execute }) => Promise<unknown>) => body({ execute }) } as unknown as DatabaseInstance;
 const connection = { db, close: jest.fn(async () => {}) };
-jest.unstable_mockModule('../../../../src/config/env.js', () => ({ env: {
-  ...originalEnv, DOLLHOUSE_DATABASE_URL: 'postgres://test-only/served', DOLLHOUSE_DATABASE_ADMIN_URL: undefined,
+jest.unstable_mockModule('../../../../src/config/env.js', () => ({ ...envModule, env: {
+  ...envModule.env, DOLLHOUSE_DATABASE_URL: 'postgres://test-only/served', DOLLHOUSE_DATABASE_ADMIN_URL: undefined,
   DOLLHOUSE_WEB_CONSOLE_PRODUCTION_DATABASE_NAME: undefined,
 } }));
 jest.unstable_mockModule('../../../../src/database/bootstrap.js', () => ({

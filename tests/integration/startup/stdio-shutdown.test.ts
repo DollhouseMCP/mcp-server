@@ -1,76 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isolatedServerEnv } from '../../helpers/isolated-server-env.cjs';
-import { DEFAULT_OPERATOR_CONFIG } from '../../../src/storage/operatorConfig/IOperatorConfigStore.js';
-
-const initializeFrame = JSON.stringify({
-  jsonrpc: '2.0', id: 1, method: 'initialize',
-  params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'shutdown-test', version: '1' } },
-}) + '\n';
-
-async function freePort(): Promise<number> {
-  const server = createServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  await new Promise<void>(done => server.close(() => done()));
-  if (!address || typeof address === 'string') throw new Error('No test port');
-  return address.port;
-}
-
-async function startServer(mode: 'stdio' | 'http' | 'web', extraEnv: NodeJS.ProcessEnv = {}) {
-  const port = await freePort();
-  const home = await mkdtemp(join(tmpdir(), 'mcp-stdio-shutdown-'));
-  // The stdio console reads operator settings before the environment default.
-  const state = join(home, 'state');
-  await mkdir(join(state, 'operator'), { recursive: true });
-  await writeFile(join(state, 'operator', 'operator-config.json'),
-    JSON.stringify({ ...DEFAULT_OPERATOR_CONFIG, consoleConfig: { port } }));
-  const args = mode === 'stdio' ? [] : [`--${mode}`, `--port=${port}`, '--no-open'];
-  const child = spawn(process.execPath, [resolve('dist/index.js'), ...args], {
-    cwd: home,
-    env: isolatedServerEnv(home, {
-      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_ENV: 'production',
-      DOLLHOUSE_STATE_DIR: state, DOLLHOUSE_WEB_CONSOLE_PORT: String(port), DOLLHOUSE_HTTP_WEB_CONSOLE: 'false',
-      ...extraEnv,
-    }),
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  const closed = once(child, 'close');
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', chunk => { stdout += chunk; });
-  child.stderr.on('data', chunk => { stderr += chunk; });
-  const waitFor = async (ready: () => boolean | Promise<boolean>) => {
-    const deadline = Date.now() + 30_000;
-    while (!await ready()) {
-      if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
-        throw new Error(`Server failed to become ready: ${stderr.slice(-500)}`);
-      }
-      await delay(25);
-    }
-  };
-  const initialize = async () => {
-    await waitFor(() => stderr.includes('DOLLHOUSEMCP_READY'));
-    child.stdin.write(initializeFrame);
-    await waitFor(() => stdout.includes('\n'));
-    expect(JSON.parse(stdout.split('\n')[0])).toMatchObject({ id: 1, result: { serverInfo: { name: 'dollhousemcp' } } });
-    child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-  };
-  const cleanup = async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    const force = setTimeout(() => child.kill('SIGKILL'), 5_000);
-    try { await closed; }
-    finally { clearTimeout(force); }
-    await rm(home, { recursive: true, force: true });
-  };
-  return { child, port, home, waitFor, initialize, cleanup, stdout: () => stdout, output: () => stderr + stdout };
-}
+import { initializeFrame, startServer } from './spawnedServer.js';
 
 async function expectCleanExit(
   server: Awaited<ReturnType<typeof startServer>>,
@@ -78,9 +10,7 @@ async function expectCleanExit(
   timeoutMs = 5_000,
 ) {
   // Only the test's finally block can send a signal, after this assertion.
-  const deadline = AbortSignal.timeout(timeoutMs);
-  const result = once(server.child, 'close', { signal: deadline });
-  disconnect();
+  const result = server.waitForExit(disconnect, timeoutMs);
   await expect(result).resolves.toEqual([0, null]);
 }
 

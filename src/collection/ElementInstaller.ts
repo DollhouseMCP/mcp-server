@@ -27,6 +27,7 @@ import * as path from 'node:path';
 import { type ElementManagerLookup, withMemoryManager } from '../elements/ElementManagerLookup.js';
 import type { GitHubClient } from './GitHubClient.js';
 import type { IElementMetadata } from '../types/elements/IElement.js';
+import { resolveCollectionElementType } from './collectionPath.js';
 import { validatePath, validateFilename, validateContentSize } from '../security/InputValidator.js';
 import { SECURITY_LIMITS } from '../security/constants.js';
 import { ContentValidator } from '../security/contentValidator.js';
@@ -36,7 +37,6 @@ import { SecureErrorHandler } from '../security/errorHandler.js';
 import {
   CollectionContentInvalidError,
   CollectionElementNotFoundError,
-  CollectionPathInvalidError,
 } from './CollectionErrors.js';
 import type { PortfolioManager } from '../portfolio/PortfolioManager.js';
 import { ElementType } from '../portfolio/PortfolioManager.js';
@@ -107,16 +107,6 @@ export interface CollectionFetchAndValidateResult {
   readonly metadata: IElementMetadata;
   readonly content: string;
 }
-
-/** Path second-segment → element type, covering all six collection types. */
-const COLLECTION_ELEMENT_TYPE_BY_SEGMENT: Readonly<Partial<Record<string, ElementType>>> = {
-  personas: ElementType.PERSONA,
-  skills: ElementType.SKILL,
-  templates: ElementType.TEMPLATE,
-  agents: ElementType.AGENT,
-  memories: ElementType.MEMORY,
-  ensembles: ElementType.ENSEMBLE,
-};
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -333,7 +323,7 @@ export class ElementInstaller {
     if (localExists) {
       return {
         success: false,
-        message: `Element "${elementName}" already exists in local portfolio. Use force=true to overwrite.`,
+        message: `Element "${elementName}" already exists in local portfolio.`,
         alreadyExists: true,
         source: ElementSource.LOCAL
       };
@@ -516,7 +506,7 @@ export class ElementInstaller {
         // FIX (SonarCloud): Combine multiple push() calls into single call
         suggestions.push(
           'Element not found in local portfolio',
-          'Try: force=true to reinstall, or check element name spelling'
+          'Check the element name spelling'
         );
         break;
 
@@ -881,7 +871,7 @@ export class ElementInstaller {
    */
   async fetchAndValidate(collectionPath: string): Promise<CollectionFetchAndValidateResult> {
     const sanitizedPath = validatePath(collectionPath);
-    const elementType = this.resolveCollectionElementType(sanitizedPath);
+    const elementType = resolveCollectionElementType(sanitizedPath);
     const raw = await this.fetchCollectionContent(sanitizedPath);
     this.assertMemoryOperation();
 
@@ -897,31 +887,6 @@ export class ElementInstaller {
       metadata,
       content: body,
     };
-  }
-
-  /**
-   * Resolve the element type from a collection path for the no-write seam,
-   * covering all six element types and enforcing the per-type file extension
-   * (memories are `.yaml`/`.yml`; every other type is `.md`). Rejecting the
-   * mismatch keeps a `.md` payload from being treated as a memory and vice
-   * versa.
-   */
-  private resolveCollectionElementType(sanitizedPath: string): ElementType {
-    const pathParts = sanitizedPath.split('/');
-    if (pathParts.length < 3 || pathParts[0] !== 'library') {
-      throw new CollectionPathInvalidError('Invalid collection path format. Expected: library/[element-type]/[element].[ext]');
-    }
-    const elementType = COLLECTION_ELEMENT_TYPE_BY_SEGMENT[pathParts[1]];
-    if (!elementType) {
-      throw new CollectionPathInvalidError(`Unknown element type: ${pathParts[1]}. Valid types: ${Object.keys(COLLECTION_ELEMENT_TYPE_BY_SEGMENT).join(', ')}`);
-    }
-    const isMemory = elementType === ElementType.MEMORY;
-    const hasMemoryExtension = sanitizedPath.endsWith('.yaml') || sanitizedPath.endsWith('.yml');
-    const hasMarkdownExtension = sanitizedPath.endsWith('.md');
-    if (isMemory ? !hasMemoryExtension : !hasMarkdownExtension) {
-      throw new CollectionPathInvalidError(`Invalid file type for ${pathParts[1]}. Expected ${isMemory ? '.yaml/.yml' : '.md'}.`);
-    }
-    return elementType;
   }
 
   /**
@@ -985,7 +950,7 @@ export class ElementInstaller {
     // .yaml/.yml, everything else .md) — the same resolution the web-console
     // seam uses, so the MCP install path and the console path can never
     // disagree about what is installable.
-    return this.resolveCollectionElementType(sanitizedPath);
+    return resolveCollectionElementType(sanitizedPath);
   }
 
   /**

@@ -3,6 +3,8 @@
  * Implements detailed error tracking as specified in Issue #785
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
+
 export enum CollectionErrorCode {
   // Authentication & Authorization (COLL_AUTH_xxx)
   COLL_AUTH_001 = "COLL_AUTH_001", // Token validation failed
@@ -43,18 +45,21 @@ export const CollectionErrorMessages: Record<CollectionErrorCode, string> = {
   [CollectionErrorCode.COLL_VAL_002]: "Content exceeds size limit"
 };
 
+const setupGitHubAuth = formatOperationCall('setup_github_auth');
+const enableAutoSubmit = formatOperationCall('portfolio_config', { auto_submit: true });
+
 export const CollectionErrorSolutions: Record<CollectionErrorCode, string> = {
-  [CollectionErrorCode.COLL_AUTH_001]: "Run 'setup_github_auth' to re-authenticate",
-  [CollectionErrorCode.COLL_AUTH_002]: "Re-authenticate with 'setup_github_auth' to get proper scopes",
-  [CollectionErrorCode.COLL_AUTH_003]: "Run 'setup_github_auth' to restart authentication",
-  [CollectionErrorCode.COLL_AUTH_004]: "Token expired. Run 'setup_github_auth' to refresh",
+  [CollectionErrorCode.COLL_AUTH_001]: `Call ${setupGitHubAuth} to re-authenticate`,
+  [CollectionErrorCode.COLL_AUTH_002]: `Re-authenticate with ${setupGitHubAuth} to get proper scopes`,
+  [CollectionErrorCode.COLL_AUTH_003]: `Call ${setupGitHubAuth} to restart authentication`,
+  [CollectionErrorCode.COLL_AUTH_004]: `Token expired. Call ${setupGitHubAuth} to refresh`,
   
   [CollectionErrorCode.COLL_API_001]: "Wait for rate limit to reset or use a different token",
   [CollectionErrorCode.COLL_API_002]: "Verify repository exists and you have access",
   [CollectionErrorCode.COLL_API_003]: "Check GitHub status and try again",
   [CollectionErrorCode.COLL_API_004]: "Check network connection and retry",
   
-  [CollectionErrorCode.COLL_CFG_001]: "Run 'configure_collection_submission autoSubmit: true'",
+  [CollectionErrorCode.COLL_CFG_001]: 'Enable auto-submit with ' + enableAutoSubmit,
   [CollectionErrorCode.COLL_CFG_002]: "Check collection repository configuration",
   
   [CollectionErrorCode.COLL_VAL_001]: "Verify element has proper metadata and content",

@@ -202,7 +202,6 @@ export class IntegrationRequestPolicyEnforcer {
   }
 
   private warnLegacyPatterns(activeElements: ActiveElement[]): void {
-    if (env.MCP_INTERFACE_MODE !== 'mcpaql') return;
     for (const element of activeElements) {
       const policy = element.metadata.gatekeeper;
       for (const action of ['deny', 'confirm', 'allow'] as const) {
@@ -223,7 +222,7 @@ export class IntegrationRequestPolicyEnforcer {
       if (oldest !== undefined) this.warnedLegacyPatterns.delete(oldest);
     }
     this.warnedLegacyPatterns.add(key);
-    logger.warn(`Integration policy on ${element.type}:${element.name} targets the old prefixed integration_request tool name. In MCP-AQL mode use gatekeeper.${action}: ['integration_request']; patterns are not rewritten.`);
+    logger.warn(`Integration policy on ${element.type}:${element.name} targets a prefixed client tool name for the integration_request operation. Use gatekeeper.${action}: ['integration_request']; patterns are not rewritten.`);
   }
 
   /**

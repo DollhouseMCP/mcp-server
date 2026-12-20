@@ -13,6 +13,7 @@ import { DollhouseMCPServer } from '../../../src/index.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import type { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import type { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
+import type { ContextTracker } from '../../../src/security/encryption/ContextTracker.js';
 import { createPortfolioTestEnvironment, preConfirmAllOperations, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 
 const EXTERNAL_FILE_PATH = '/some/file.ts';
@@ -593,6 +594,43 @@ describe('permission_prompt Integration', () => {
         expect(req.toolName).toBe('Edit');
         expect(data.classification).toMatchObject({ stage: 'approval_required' });
       }
+    });
+
+    // The stdio runtime runs every request in the local stdio session, so the
+    // policy setup and the prompt run in that session too. The relayed (non-stdio)
+    // text is asserted at its owner, GatekeeperHandler.test.ts.
+    const inStdioSession = <T>(work: () => Promise<T>) =>
+      container.resolve<ContextTracker>('ContextTracker').runAsync({ type: 'test', timestamp: Date.now(), session: {
+        userId: 'local-user', sessionId: 'approval-stdio', tenantId: null, transport: 'stdio', createdAt: Date.now(), roles: ['admin'],
+      } }, work);
+
+    it('states the stdio approval-required denial and grants nothing', async () => {
+      await inStdioSession(async () => {
+        await createAndActivateWithApproval('approval-text-stdio', {
+          externalRestrictions: {
+            description: 'Requires approval for moderate tools',
+            approvalPolicy: { requireApproval: ['moderate'] },
+          },
+        });
+
+        const result = await mcpAqlHandler.handleRead({
+          operation: 'permission_prompt',
+          params: { tool_name: 'Edit', input: { file_path: SOURCE_FILE_PATH, old_string: 'a', new_string: 'b' } },
+        });
+        expect(result.success).toBe(true);
+        if (!('data' in result)) throw new Error('Expected an operation result');
+        const data = result.data as Record<string, unknown>;
+        expect(data.classification).toMatchObject({ stage: 'approval_required' });
+        const requestId = (data.approvalRequest as Record<string, unknown>).requestId as string;
+        expect(data.message).toBe(`Requires human approval. Request ID: ${requestId}. This denial grants no permission. To ask the user, call { operation: "approve_cli_permission", params: { request_id: "${requestId}" } }: it opens a local approval dialog, and the tool stays blocked unless the user approves there.`);
+        expect(data.message).not.toContain('scope');
+
+        const pending = await mcpAqlHandler.handleRead({ operation: 'get_pending_cli_approvals' });
+        expect(pending.success).toBe(true);
+        if (!('data' in pending)) throw new Error('Expected an operation result');
+        const pendingList = (pending.data as Record<string, unknown>).pending as Array<Record<string, unknown>>;
+        expect(pendingList).toContainEqual(expect.objectContaining({ requestId }));
+      });
     });
 
     it('should approve and then allow on retry', async () => {

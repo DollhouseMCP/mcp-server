@@ -1,5 +1,6 @@
 import { isIntegrationRequestEnvelope, integrationRequestParams, normalizeMcpToolName } from './IntegrationRequestEnvelope.js';
 import { createHmac } from 'node:crypto';
+import { isIntegrationEntryPoint, type IntegrationEntryPoint } from './IntegrationEntryPoint.js';
 import { formatCompleteDisplayText, formatDisplayPreview } from './validators/displayText.js';
 
 import type { AuditHmacKeyMaterial } from './auditHmacKey.js';
@@ -226,6 +227,13 @@ function integrationDigest(toolName: string, raw: Record<string, unknown>): Reco
   });
 }
 
+type NormalizedCliApprovalRecord<T> = Omit<T, 'toolInput' | 'entry_point'> & {
+  toolInputDigest: Record<string, unknown>;
+  toolInputHash: string;
+  toolInputDetail?: Record<string, unknown>;
+  entry_point?: IntegrationEntryPoint;
+};
+
 /**
  * Normalize a possibly-old-shape CliApprovalRecord into the new digest+hash
  * shape. New-shape records are passed through with the `toolInput` field
@@ -233,6 +241,7 @@ function integrationDigest(toolName: string, raw: Record<string, unknown>): Reco
  * `resolver` — callers reading old data must therefore provide one.
  */
 export async function normalizeCliApprovalRecord<T extends {
+  entry_point?: unknown;
   toolName: string;
   toolInputDigest?: Record<string, unknown>;
   toolInputHash?: string;
@@ -242,21 +251,14 @@ export async function normalizeCliApprovalRecord<T extends {
   record: T,
   retainRaw: boolean,
   resolver: AuditHmacResolver | undefined,
-): Promise<Omit<T, 'toolInput'> & {
-  toolInputDigest: Record<string, unknown>;
-  toolInputHash: string;
-  toolInputDetail?: Record<string, unknown>;
-}> {
+): Promise<NormalizedCliApprovalRecord<T>> {
   if (record.toolInputDigest && record.toolInputHash) {
-    const { toolInput: _ignored, toolInputDetail: detail, ...rest } = record;
+    const { toolInput: _ignored, entry_point: rawEntryPoint, toolInputDetail: detail, ...rest } = record;
     return {
       ...rest,
+      ...(isIntegrationEntryPoint(rawEntryPoint) ? { entry_point: rawEntryPoint } : {}),
       ...(retainRaw && detail ? { toolInputDetail: detail } : {}),
-    } as Omit<T, 'toolInput'> & {
-      toolInputDigest: Record<string, unknown>;
-      toolInputHash: string;
-      toolInputDetail?: Record<string, unknown>;
-    };
+    } as NormalizedCliApprovalRecord<T>;
   }
   if (!resolver) {
     throw new Error(
@@ -266,9 +268,10 @@ export async function normalizeCliApprovalRecord<T extends {
   }
   const raw = record.toolInput ?? {};
   const redacted = await redactToolInput(record.toolName, raw, resolver);
-  const { toolInput: _ignored, ...rest } = record;
+  const { toolInput: _ignored, entry_point: rawEntryPoint, ...rest } = record;
   return {
     ...rest,
+    ...(isIntegrationEntryPoint(rawEntryPoint) ? { entry_point: rawEntryPoint } : {}),
     toolInputDigest: redacted.digest,
     toolInputHash: redacted.hash,
     toolInputDetail: retainRaw ? redacted.detail : undefined,

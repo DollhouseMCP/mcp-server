@@ -9,6 +9,7 @@
  * - Provides audit logging for consent decisions
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
 import { IElement } from '../types/elements/IElement.js';
 import { SecurityError } from '../security/errors.js';
 import { isGitHubRateLimited } from '../auth/github/githubRateLimit.js';
@@ -75,7 +76,7 @@ export class PortfolioRepoManager {
 
   async acquireReadCredential(): Promise<string> {
     const token = await this.tokenManager.getUserGitHubToken();
-    if (!token) throw new PortfolioCredentialError('GitHub authentication required. Please use setup_github_auth first.', 'missing');
+    if (!token) throw new PortfolioCredentialError(`GitHub authentication required. Please call ${formatOperationCall('setup_github_auth')} first.`, 'missing');
     return token;
   }
 
@@ -503,7 +504,7 @@ export class PortfolioRepoManager {
 
   private describeSaveError(error: { status?: number; code?: string; message?: string }) {
     const authentication = { errorCode: 'PORTFOLIO_SYNC_001', enhancedMessage: 'GitHub authentication failed. Please re-authenticate.' };
-    const missing = { errorCode: 'PORTFOLIO_SYNC_002', enhancedMessage: 'GitHub portfolio repository not found. Please run init_portfolio first.' };
+    const missing = { errorCode: 'PORTFOLIO_SYNC_002', enhancedMessage: `GitHub portfolio repository not found. Please call ${formatOperationCall('init_portfolio')} first.` };
     const limited = { errorCode: 'PORTFOLIO_SYNC_006', enhancedMessage: 'GitHub API rate limit exceeded. Please try again later.' };
     const message = error.message ?? '';
     switch (error.status) {

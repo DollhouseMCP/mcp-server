@@ -45,7 +45,6 @@ function approvalTransport(
       ...childEnv,
       NODE_ENV: 'test',
       TEST_MODE: 'true',
-      MCP_INTERFACE_MODE: 'mcpaql',
       DOLLHOUSE_STORAGE_BACKEND: 'file',
       DOLLHOUSE_PORTFOLIO_DIR: portfolio,
       DOLLHOUSE_CONSOLE_TOKEN_FILE: tokenFile,

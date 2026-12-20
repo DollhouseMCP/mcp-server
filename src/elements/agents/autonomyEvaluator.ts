@@ -55,6 +55,7 @@
  * @since v2.0.0
  */
 
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { logger } from '../../utils/logger.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { formatDisplayPreview } from '../../security/validators/displayText.js';
@@ -526,7 +527,9 @@ function evaluateSafetyDirective(
       // Issue #142: Include verification info (without displayCode) so LLM knows how to unblock
       verification: {
         verificationId: dzChallenge.challengeId,
-        prompt: useDialog ? 'Call verify_challenge with this ID to request human approval.' : dzChallenge.prompt,
+        prompt: useDialog
+          ? `Call ${formatOperationCall('verify_challenge', { challenge_id: dzChallenge.challengeId })} to request human approval.`
+          : dzChallenge.prompt,
         // displayCode intentionally omitted — shown via OS dialog only
         challengeType: dzChallenge.challengeType,
         expiresAt: dzChallenge.expiresAt,
@@ -546,7 +549,7 @@ function evaluateSafetyDirective(
         dialog: 'action', expiresAt: expiry, reason,
       });
       expiresAt = new Date(expiry).toISOString();
-      prompt = 'Call verify_challenge with this ID to request human approval.';
+      prompt = `Call ${formatOperationCall('verify_challenge', { challenge_id: verificationId })} to request human approval.`;
     } else {
       storeAndDisplayChallenge({
         challengeId: verificationId, displayCode, expiresAt,

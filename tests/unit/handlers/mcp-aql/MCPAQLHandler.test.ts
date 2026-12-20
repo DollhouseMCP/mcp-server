@@ -143,6 +143,19 @@ describe('MCPAQLHandler', () => {
     handler = new MCPAQLHandler(mockRegistry);
   });
 
+  it('asks for deactivation when an element policy allows editing its own gatekeeper', async () => {
+    jest.spyOn(mockRegistry.gatekeeper!, 'enforce').mockReturnValue({
+      allowed: true, permissionLevel: PermissionLevel.AUTO_APPROVE, policySource: 'element_policy', reason: 'Allowed by element',
+    });
+    const result = await handler.handleUpdate({
+      operation: 'edit_element', element_type: 'persona',
+      params: { element_name: 'editor', input: { gatekeeper: { allow: ['edit_element'] } } },
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('deactivate that element');
+    expect(result.error).not.toContain('confirm_operation');
+  });
+
   it('preserves typed request issues on MCP failures', async () => {
     const issues = [{path: 'name', message: 'Name changes when loaded'}];
     (mockRegistry.elementCRUD.createElement as jest.Mock).mockRejectedValue(new ElementRequestValidationError(['Invalid name'], issues));
@@ -746,6 +759,14 @@ describe('MCPAQLHandler', () => {
           expect(data.format).toBe('json');
         }
       });
+    });
+
+    it.each(['search_elements', 'query_elements'] as const)('%s treats pagination types as introspection metadata', async operation => {
+      const result = await handler.handleRead({
+        operation, element_type: 'persona',
+        params: { query: 'test', pagination: 'ignored', limit: '10', offset: '5', page: '2', pageSize: '10' },
+      });
+      expect(result.success).toBe(true);
     });
 
     describe('search_elements operation', () => {

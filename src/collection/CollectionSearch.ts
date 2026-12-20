@@ -2,6 +2,8 @@
  * Search for content in the collection
  */
 
+import { collectionInstallHint } from './collectionPath.js';
+import { formatOperationCall } from '../utils/operationCall.js';
 import { GitHubClient } from './GitHubClient.js';
 import { CollectionCache, CollectionItem } from '../cache/CollectionCache.js';
 import { CollectionIndexCache } from '../cache/CollectionIndexCache.js';
@@ -13,10 +15,10 @@ import { IndexEntry, SearchResults, SearchOptions, CollectionIndex } from '../ty
 import { InvertedIndex } from './InvertedIndex.js';
 
 export class CollectionSearch {
-  private githubClient: GitHubClient;
-  private collectionCache: CollectionCache;
-  private indexCache: CollectionIndexCache;
-  private searchBaseUrl = 'https://api.github.com/search/code';
+  private readonly githubClient: GitHubClient;
+  private readonly collectionCache: CollectionCache;
+  private readonly indexCache: CollectionIndexCache;
+  private readonly searchBaseUrl = 'https://api.github.com/search/code';
 
   // Inverted index for fast search
   private invertedIndex: InvertedIndex | null = null;
@@ -281,12 +283,13 @@ export class CollectionSearch {
         'ensembles': '🎼'
       };
       const icon = contentIcons[contentType] || '📄';
+      const install = collectionInstallHint(item.path);
       
       textParts.push(
         `   ${icon} **${item.name.replace('.md', '')}**\n`,
         `      📂 Path: ${item.path}\n`,
-        `      📥 Install: \`install_collection_content "${item.path}"\`\n`,
-        `      👁️ Details: \`get_collection_content "${item.path}"\`\n\n`
+        install ? `      📥 Install: \`${install}\`\n` : '',
+        `      👁️ Details: \`${formatOperationCall('get_collection_content', { path: item.path })}\`\n\n`
       );
     });
     
@@ -300,7 +303,7 @@ export class CollectionSearch {
     const index = await this.indexCache.getIndex();
 
     // Build or rebuild inverted index if needed
-    await this.ensureInvertedIndex(index);
+    this.ensureInvertedIndex(index);
 
     // If inverted index is available, use it for fast search
     if (this.invertedIndex && !this.invertedIndex.isEmpty()) {
@@ -314,7 +317,7 @@ export class CollectionSearch {
   /**
    * Ensure inverted index is built and up-to-date
    */
-  private async ensureInvertedIndex(collectionIndex: CollectionIndex): Promise<void> {
+  private ensureInvertedIndex(collectionIndex: CollectionIndex): void {
     // Check if we need to rebuild the index
     const needsRebuild = !this.invertedIndex ||
       this.lastIndexVersion !== collectionIndex.version ||
@@ -657,14 +660,15 @@ export class CollectionSearch {
         'memories': '🧠'
       };
       const icon = contentIcons[item.type] || '📄';
+      const install = collectionInstallHint(item.path);
       
       textParts.push(
         `   ${icon} **${item.name}** (${item.type})\n`,
         `      📝 ${item.description}\n`,
         `      🏷️ Tags: ${item.tags.join(', ')}\n`,
         `      📂 Path: ${item.path}\n`,
-        `      📥 Install: \`install_collection_content "${item.path}"\`\n`,
-        `      👁️ Details: \`get_collection_content "${item.path}"\`\n\n`
+        install ? `      📥 Install: \`${install}\`\n` : '',
+        `      👁️ Details: \`${formatOperationCall('get_collection_content', { path: item.path })}\`\n\n`
       );
     });
     

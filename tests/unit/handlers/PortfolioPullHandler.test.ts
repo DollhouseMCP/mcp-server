@@ -333,7 +333,7 @@ describe('PortfolioPullHandler', () => {
         expect(result.content[0].text).toContain('skills/old-skill');
         expect(result.content[0].text).toContain('🔗 **To Skip (1):**');
         expect(result.content[0].text).toContain('templates/skip-template (up-to-date)');
-        expect(result.content[0].text).toContain('Run without `dryRun: true`');
+        expect(result.content[0].text).toContain('Run without `dry_run: true`');
 
         // Verify no actual operations were performed
         expect(mockDeps.downloader.downloadFromGitHub).not.toHaveBeenCalled();
@@ -386,7 +386,8 @@ describe('PortfolioPullHandler', () => {
         expect(result.content[0].text).toContain('⚠️ Pull operation would delete 2 local elements');
         expect(result.content[0].text).toContain('delete1');
         expect(result.content[0].text).toContain('delete2');
-        expect(result.content[0].text).toContain('force: true');
+        expect(result.content[0].text).toContain('{ operation: "sync_portfolio", params: { direction: "pull", mode: "mirror", confirm_deletions: false } }');
+        expect(result.content[0].text).not.toContain('force: true');
       });
 
       it('should proceed with deletions when force is true', async () => {

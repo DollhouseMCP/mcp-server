@@ -361,7 +361,7 @@ describe('ApprovalModule', () => {
       .toEqual({ approvals: [expect.objectContaining({ approval_id: APPROVAL_ID })] });
   });
 
-  it.each(['discrete_tool', 'mcp_aql_execute', 'mcp_aql', 'promoted_tool', 'legacy_tool_args'] as const)('preserves %s attribution through the console DTO and privacy boundary', async entryPoint => {
+  it.each(['mcp_aql_execute', 'mcp_aql', 'promoted_tool', 'legacy_tool_args'] as const)('preserves %s attribution through the console DTO and privacy boundary', async entryPoint => {
     const { module, approvalStore } = await fixture();
     approvalStore.seed(USER_ID, SESSION_ID, approvalRecord(APPROVAL_ID, { toolName: 'integration_request', entry_point: entryPoint }));
     const response = await findRoute(module.routes, 'GET', APPROVAL_LIST_PATH).handler(request({ params: { session_id: SESSION_ID } }));

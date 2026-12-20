@@ -7,9 +7,9 @@
  * This will read the version from package.json and update all references in README.md
  */
 
-import { readFileSync, writeFileSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -54,23 +54,10 @@ updates.forEach(({ pattern, replacement }) => {
 });
 
 // Add (Current) to the new version in changelog if it exists
-const changelogPattern = new RegExp(`(### v${currentVersion} - [^\\n]+)(?! \\(Current\\))`, 'g');
+const changelogPattern = new RegExp(String.raw`(### v${currentVersion} - [^\n]+)(?! \(Current\))`, 'g');
 readme = readme.replace(changelogPattern, '$1 (Current)');
 
 // Write updated README
 writeFileSync(readmePath, readme);
 
 console.log(`✅ README.md updated to v${currentVersion}`);
-
-// Count tools and tests for reference
-try {
-  // This is a simple count - in production you might want to actually parse the TypeScript interface
-  const interfaceContent = readFileSync(join(rootDir, 'src/server/types.ts'), 'utf8');
-  const toolCount = (interfaceContent.match(/^\s*\w+\([^)]*\):\s*Promise<any>/gm) || []).length;
-  console.log(`\n📊 Current counts for reference:`);
-  console.log(`   Tools: ${toolCount}`);
-  console.log(`   Tests: Run 'npm test' to get accurate count`);
-  console.log(`\n💡 Don't forget to update these counts in README if they've changed!`);
-} catch (e) {
-  // Ignore if file structure changes
-}

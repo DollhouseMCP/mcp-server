@@ -2,17 +2,17 @@
 
 ## TL;DR — What You Need to Know
 
-**Your elements are fine.** All your personas, skills, templates, agents, and memories work without changes. The server reads them, normalizes them, and handles everything.
+**If you used discrete mode, check your permission rules.** Discrete mode, which exposed one tool per operation, has been removed from the server. That change is separate from the v2.0 changes described below. Rules written for discrete mode tool names no longer protect the same actions. By default, the server confirms create, update, delete and execute calls itself and does not wait for a person. The [upgrade guide](migration-from-legacy-tools.md#upgrading-from-discrete-mode) explains what to review.
 
-**You don't need to do anything special.** Install v2.0, restart your client, and keep working. Here's what you'll notice:
+For v2.0 itself, install it, restart your client, and expect the following.
 
-1. **The AI now asks for confirmation** before creating, editing, or deleting elements. This is the new Gatekeeper — a permission system that prevents accidental changes. When it asks, just confirm and it proceeds. First confirmation per operation type lasts the whole session.
+1. **Your agents auto-upgrade.** The first time you run a v1.x agent, the server converts it to the v2.0 format automatically. When backups are enabled, the server tries to back up your original V1 agent (at `~/.dollhouse/portfolio/.backups/agents/`). The file is then updated in place with the V2 format. It still does the same thing — the new format just has more capabilities available.
 
-2. **Your agents auto-upgrade.** The first time you run a v1.x agent, the server converts it to the v2.0 format automatically. Your original V1 agent is backed up first (at `~/.dollhouse/portfolio/.backups/agents/`), then the file is updated in place with the V2 format. It still does the same thing — the new format just has more capabilities available.
+2. **Your memories stick around.** Retention enforcement is opt-in and disabled by default in both v1.x and v2.0 — memories are permanent unless you explicitly configure a retention policy. No action needed.
 
-3. **Your memories stick around.** Retention enforcement is opt-in and disabled by default in both v1.x and v2.0 — memories are permanent unless you explicitly configure a retention policy. No action needed.
+3. **Backups are made before changes.** When backups are enabled, the server makes a backup at `~/.dollhouse/portfolio/.backups/` before it saves over or deletes an element. A backup can be turned off, or can fail without stopping the operation, and a new element has no earlier version to back up. Check that a backup exists before you rely on it.
 
-4. **Everything gets backed up automatically.** Before any save or delete, v2.0 creates a backup at `~/.dollhouse/portfolio/.backups/`. If anything goes wrong, your data is recoverable.
+If you use elements that restrict what an assistant may do, such as allowlists or ensembles, read the [recovery notes](../security/architecture.md#66-gatekeeper-essential-operations). The server can refuse to activate or restore an element when its policy would block the requests needed to recover.
 
 That's it for most users. The detailed technical changes are below if you need them.
 
@@ -23,7 +23,7 @@ That's it for most users. The detailed technical changes are below if you need t
 For users who want to be thorough:
 
 - [ ] Install v2.0 and restart your MCP client
-- [ ] Confirm the Gatekeeper prompts when they appear (this is normal)
+- [ ] If you used discrete mode, review permission rules that match individual tool names
 - [ ] If you have agents, run one to trigger auto-upgrade to V2 schema
 - [ ] If you want time-limited memories, enable retention policy and add explicit `retention` values
 - [ ] Explore new features: ensembles, introspection, community collection
@@ -50,21 +50,23 @@ create_skill({ name: "my-skill", content: "..." })
 v2.0 routes all operations through 5 semantic endpoints:
 
 ```
-mcp_aql_create({ operation: "create_element", params: { element_name: "my-persona", element_type: "persona", ... }})
+mcp_aql_create({ operation: "create_element", params: { element_name: "my-persona", element_type: "persona", description: "Writing assistant", instructions: "Help revise drafts." }})
 mcp_aql_read({ operation: "list_elements", element_type: "personas" })
 mcp_aql_read({ operation: "activate_element", params: { element_name: "my-persona", element_type: "persona" }})
-mcp_aql_create({ operation: "create_element", params: { element_name: "my-skill", element_type: "skill", ... }})
+mcp_aql_create({ operation: "create_element", params: { element_name: "my-skill", element_type: "skill", description: "Review drafts", content: "Check spelling and grammar." }})
 ```
 
 The 5 endpoints are:
 
-| Endpoint | What It Does | Permission Default |
+| Endpoint | What It Does | Default behavior |
 |----------|-------------|-------------------|
-| `mcp_aql_create` | Add new things | Confirm once per session |
-| `mcp_aql_read` | Look at things (safe) | Auto-approve |
-| `mcp_aql_update` | Modify existing things | Confirm every time |
-| `mcp_aql_delete` | Remove things | Confirm every time |
-| `mcp_aql_execute` | Run agents and workflows | Confirm every time |
+| `mcp_aql_create` | Add new things | Confirmed by the server, no prompt to you |
+| `mcp_aql_read` | Read elements, activate and deactivate them, and manage configuration | No confirmation needed |
+| `mcp_aql_update` | Modify existing things | Confirmed by the server, no prompt to you |
+| `mcp_aql_delete` | Remove things | Confirmed by the server, no prompt to you |
+| `mcp_aql_execute` | Run agents and workflows | Confirmed by the server, no prompt to you |
+
+[Section 4](#4-the-gatekeeper-new-in-v20) explains what this means.
 
 ### Configuration Options
 
@@ -74,9 +76,12 @@ The tool interface is configurable via environment variable:
 |------|---------|--------------|
 | **CRUDE (default)** | `MCP_AQL_ENDPOINT_MODE=crude` | 5 CRUDE endpoints |
 | Single | `MCP_AQL_ENDPOINT_MODE=single` | 1 unified `mcp_aql` endpoint |
-| Discrete (v1.x compat) | `MCP_INTERFACE_MODE=discrete` | ~40 individual tools |
 
-If you need v1.x tool names during transition, set `MCP_INTERFACE_MODE=discrete`. This is not recommended long-term.
+Separately from v2.0, discrete mode has been removed. `MCP_INTERFACE_MODE` no longer does anything: the server ignores it and logs a warning at startup, so delete it from your configuration.
+
+### Upgrading from discrete mode
+
+The [upgrade guide](migration-from-legacy-tools.md#upgrading-from-discrete-mode) lists the operation that replaces each removed tool (`reload_elements` has no replacement), shows how to pass parameters, and explains how to update permission rules that match tool names.
 
 ---
 
@@ -112,7 +117,7 @@ New operations added in v2.0 (no v1.x equivalent):
 | `get_gathered_data` | READ | Get aggregated execution data |
 | `prepare_handoff` | EXECUTE | Serialize agent state for session transfer |
 | `resume_from_handoff` | EXECUTE | Resume from a handoff block |
-| `confirm_operation` | EXECUTE | Approve a gatekeeper-blocked operation |
+| `confirm_operation` | EXECUTE | Record a confirmation for an operation. The record does not show that a person agreed |
 | `introspect` | READ | Discover available operations at runtime |
 | `query_elements` | READ | Structured filtering with tags, category, author |
 | `upgrade_element` | UPDATE | Convert v1 elements to v2 format |
@@ -120,50 +125,44 @@ New operations added in v2.0 (no v1.x equivalent):
 
 ### Activation Routing Change
 
-`activate_element` and `deactivate_element` moved from CREATE to **READ** in v2.0. Activation is treated as a read-only policy evaluation. If you're calling these via MCP-AQL, use `mcp_aql_read`.
+`activate_element` and `deactivate_element` moved from CREATE to **READ** in v2.0. Both change session state. The read endpoint also carries `dollhouse_config`, which can change configuration. Send these operations to `mcp_aql_read` in CRUDE mode or to `mcp_aql` in single mode.
 
 ---
 
 ## 4. The Gatekeeper (New in v2.0)
 
-v2.0 introduces a three-layer permission system called the **Gatekeeper**. This is the most significant behavioral change from v1.x.
+v2.0 introduces the **Gatekeeper**, a permission system that checks each operation on the server before it runs. This is the most significant behavioral change from v1.x.
 
 ### What It Does
 
-Every operation is checked server-side before execution:
+For each operation, the Gatekeeper makes four checks in order:
 
-1. **Route policies**: Each operation has a default permission level based on its endpoint (reads auto-approve, creates/deletes require confirmation)
-2. **Element policies**: Active personas and skills can add `allow`, `confirm`, and `deny` lists that override defaults
-3. **Session confirmation**: Once you confirm an operation type, it stays confirmed for the session
+1. It checks that the operation was sent to the endpoint that carries it.
+2. It resolves the policies of any active elements. An element policy can allow, confirm or deny operations.
+3. It looks for a saved confirmation that already covers the call.
+4. It applies the permission level that results.
+
+A denial at any point stops the request. Integration writes follow a separate approval path.
+
+Reads, including activation and deactivation, need no confirmation. By default the server does not ask anyone to approve a create, update, delete or execute call. It supplies the confirmation itself, lets the call through, and saves nothing for later calls. A few operations have their own setting.
 
 ### What This Means for You
 
-When you call an operation that requires confirmation, the response will indicate that approval is needed. You then call `confirm_operation` and retry:
+If you want a person to approve a delete, set that up in your client. A confirmation recorded through `confirm_operation` does not show that a person agreed.
 
-```
-// First attempt — blocked by Gatekeeper
-mcp_aql_create({ operation: "create_element", params: { ... } })
-// Response includes: { requiresConfirmation: true, operation: "create_element",
-//   message: "Operation 'create_element' requires confirmation..." }
-
-// Confirm (this is a session confirmation — only needed once per operation type)
-mcp_aql_execute({ operation: "confirm_operation", params: { operation: "create_element" } })
-
-// Retry — now it works
-mcp_aql_create({ operation: "create_element", params: { ... } })
-```
-
-For most LLM clients, this happens transparently — the AI handles the confirmation flow automatically.
+Use `gatekeeper.deny` to block an operation by name. A `confirm` entry in an element policy is not a veto. The [upgrade guide](migration-from-legacy-tools.md#what-the-server-does-by-default) explains how `confirm` and `allow` entries behave. Other checks still apply, including separate integration approvals and client prompts.
 
 ### Configuration
 
 ```bash
-# Disable gatekeeper entirely (not recommended)
+# Skip the operation-level policy and confirmation (not recommended)
 DOLLHOUSE_GATEKEEPER_ENABLED=false
 
-# Disable element policy overrides (Layer 2 only)
+# Skip the policies of active elements, including their denies
 DOLLHOUSE_GATEKEEPER_ELEMENT_POLICY_OVERRIDES=false
 ```
+
+Neither setting turns off every check. Checks that run independently of the Gatekeeper, such as verification challenges and integration approvals, still apply.
 
 ---
 
@@ -205,7 +204,7 @@ activates:
   personas: ["security-analyst"]
   skills: ["code-review", "threat-modeling"]
 tools:
-  allowed: ["Read", "Grep", "Glob"]
+  allowed: ["mcp_aql_read"]
 system_prompt: "You are a thorough code reviewer..."
 resilience:
   max_retries: 3
@@ -216,9 +215,11 @@ resilience:
 Detailed methodology and reference material...
 ```
 
+In this example, `tools.allowed` lists `mcp_aql_read`. A non-empty `allowed` list denies every endpoint it leaves out, with exceptions for agent lifecycle and safety operations such as `execute_agent` and `verify_challenge`. See the [upgrade guide](migration-from-legacy-tools.md#4-review-agents-and-elements) for the rules.
+
 ### Auto-Conversion
 
-V1 agents are automatically converted to V2 on first execution via `execute_agent`. The original V1 file is backed up before conversion (via the universal backup system at `~/.dollhouse/portfolio/.backups/agents/`), then updated in place with the V2 format. You can also explicitly convert with:
+V1 agents are automatically converted to V2 on first execution via `execute_agent`. When backups are enabled, the server tries to back up the original V1 file before saving the conversion (via the universal backup system at `~/.dollhouse/portfolio/.backups/agents/`). The file is then updated in place with the V2 format. You can also explicitly convert with:
 
 ```
 mcp_aql_update({ operation: "upgrade_element", params: { element_name: "my-agent", element_type: "agent" } })
@@ -248,7 +249,7 @@ elements:
 ---
 ```
 
-Activating an ensemble activates all its member elements. Deactivating it deactivates them all. Member elements inherit combined gatekeeper policies.
+Activating an ensemble activates its members according to the ensemble's settings, so some members may not be activated. An active ensemble can still apply policy from its definition, even if a member was skipped or deactivated separately. If a member's restriction stays in effect through its ensemble, an authorized user can deactivate the owning ensemble.
 
 No migration needed — v1.x simply doesn't have ensembles. They're additive.
 
@@ -260,7 +261,7 @@ No migration needed — v1.x simply doesn't have ensembles. They're additive.
 |--|------|------|
 | **Retention enforcement** | Opt-in (disabled by default) | Opt-in (disabled by default) |
 | **Default per-memory retention** | Permanent | Permanent |
-| **Backup system** | None | Automatic pre-save and pre-delete backups |
+| **Backup system** | None | Pre-save and pre-delete backups, when enabled |
 
 Retention enforcement is **disabled by default** in both versions (`retentionPolicy.enabled: false` in ConfigManager). Memories are permanent unless you explicitly enable retention and set a retention period:
 
@@ -311,10 +312,9 @@ New configuration options in v2.0:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `MCP_INTERFACE_MODE` | `mcpaql` | Tool interface mode (`mcpaql` or `discrete`) |
 | `MCP_AQL_ENDPOINT_MODE` | `crude` | MCP-AQL mode (`crude` or `single`) |
 | `DOLLHOUSE_GATEKEEPER_ENABLED` | `true` | Enable/disable gatekeeper |
-| `DOLLHOUSE_GATEKEEPER_ELEMENT_POLICY_OVERRIDES` | `true` | Enable/disable element policy layer |
+| `DOLLHOUSE_GATEKEEPER_ELEMENT_POLICY_OVERRIDES` | `true` | Enable/disable the rules of active elements |
 | `DOLLHOUSE_GITHUB_OWNERSHIP_POLICY` | `confirm` | Authorship-aware GitHub ownership policy for CLI permission hooks (#3153): agents may comment on or review any PR/issue, but merging, editing, closing, marking ready, updating the branch, pushing to a PR head branch or editing/closing an issue is gated on who authored it. `off` disables, `confirm` asks the human, `deny` blocks. Fails closed (asks) when the lookup fails. |
 | `DOLLHOUSE_GITHUB_OWNER_LOGIN` | *(unset)* | GitHub login of the human who owns this session. When unset, resolved from the authenticated `gh` user. |
 | `DOLLHOUSE_GITHUB_TEAMMATES` | *(unset)* | Comma-separated GitHub logins whose PRs and issues the agent may also modify. |

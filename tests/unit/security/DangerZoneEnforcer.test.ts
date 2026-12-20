@@ -247,6 +247,7 @@ describe('DangerZoneEnforcer', () => {
       expect(result.resolution).toContain('verify_challenge');
       expect(result.resolution).toContain('verify-xyz');
       expect(result.resolution).toContain('code');
+      expect(result.resolution).toBe('Use { operation: "verify_challenge", params: { challenge_id: "verify-xyz", code: "<code from screen>" } } to unblock this agent.');
     });
 
     it('should show admin contact when no verificationId', async () => {

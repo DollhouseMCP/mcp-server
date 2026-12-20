@@ -2,6 +2,7 @@
  * Core persona management operations
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
 import type { ActivationMetricsTracker } from '../metrics/ActivationMetricsTracker.js';
 import type { DeletionReport, ElementDeletionTarget } from '../elements/base/ElementDeletion.js';
 import { randomUUID } from 'node:crypto';
@@ -586,7 +587,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       }
       return {
         success: false,
-        message: "Persona name is required for deactivation. Use 'deactivate_element' with a specific persona name."
+        message: `Persona name is required for deactivation. Use ${formatOperationCall('deactivate_element', { element_name: '<persona name>', element_type: 'persona' })}.`
       };
     }
 
@@ -1086,7 +1087,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
    */
   async validatePersona(personaIdentifier: string) {
     if (!personaIdentifier) {
-      throw new Error('Missing Persona Identifier. Usage: validate_persona "persona_name"');
+      throw new Error(`Missing Persona Identifier. Usage: ${formatOperationCall('validate_element', { element_name: '<persona name>', element_type: 'persona' })}`);
     }
 
     const persona = await this.findPersonaAsync(personaIdentifier);

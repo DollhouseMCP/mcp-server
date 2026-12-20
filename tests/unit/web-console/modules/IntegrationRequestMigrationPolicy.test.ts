@@ -94,9 +94,9 @@ describe('integration request migration policy', () => {
   it('records attribution outside the hash and audits the consuming entry point', async () => {
     const { gatekeeper, enforcer } = fixture();
     const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
-    const first = await enforcer.authorize(input, undefined, { entry_point: 'discrete_tool' });
+    const first = await enforcer.authorize(input, undefined, { entry_point: 'mcp_aql_execute' });
     const originalRecord = gatekeeper.getPendingCliApprovals()[0];
-    expect(originalRecord.entry_point).toBe('discrete_tool');
+    expect(originalRecord.entry_point).toBe('mcp_aql_execute');
     const second = await enforcer.authorize(input, undefined, { entry_point: 'mcp_aql' });
     const secondRecord = gatekeeper.getPendingCliApprovals().find(record => record.requestId === id(second));
     expect(secondRecord?.toolInputHash).toBe(originalRecord.toolInputHash);
@@ -117,35 +117,27 @@ describe('integration request migration policy', () => {
     expect(await enforcer.authorize(input)).toMatchObject({ allowed: true });
   });
   it.each(['mcp__DollhouseMCP__integration_request', 'mcp__DollhouseMCP__integration_request*', 'mcp__DollhouseMCP__integration_request:write'])('warns for legacy prefixed pattern %s without rewriting policy', async pattern => {
-    const previous = env.MCP_INTERFACE_MODE;
-    env.MCP_INTERFACE_MODE = 'mcpaql';
-    try {
-      const element = guard('deny');
-      element.metadata.gatekeeper!.deny = [pattern];
-      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
-      await fixture([element]).enforcer.authorize({ ...input, method: 'GET' });
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("gatekeeper.deny: ['integration_request']"));
-      expect(element.metadata.gatekeeper!.deny).toEqual([pattern]);
-    } finally { env.MCP_INTERFACE_MODE = previous; }
+    const element = guard('deny');
+    element.metadata.gatekeeper!.deny = [pattern];
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+    await fixture([element]).enforcer.authorize({ ...input, method: 'GET' });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("gatekeeper.deny: ['integration_request']"));
+    expect(element.metadata.gatekeeper!.deny).toEqual([pattern]);
   });
 
   it.each(['mcp__DollhouseMCP__*', 'mcp__*', 'mcp__other__integration_request'])('deduplicates legacy allow warnings for %s by element version', async pattern => {
-    const previous = env.MCP_INTERFACE_MODE;
-    env.MCP_INTERFACE_MODE = 'mcpaql';
-    try {
-      const element = guard('allow');
-      element.metadata.version = '1';
-      element.metadata.gatekeeper = { externalRestrictions: { description: 'Legacy allow', allowPatterns: [pattern] } };
-      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
-      const { enforcer } = fixture([element]);
-      await enforcer.authorize(input);
-      await enforcer.authorize(input);
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("gatekeeper.allow: ['integration_request']"));
-      element.metadata.version = '2';
-      await enforcer.authorize(input);
-      expect(warn).toHaveBeenCalledTimes(2);
-    } finally { env.MCP_INTERFACE_MODE = previous; }
+    const element = guard('allow');
+    element.metadata.version = '1';
+    element.metadata.gatekeeper = { externalRestrictions: { description: 'Legacy allow', allowPatterns: [pattern] } };
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+    const { enforcer } = fixture([element]);
+    await enforcer.authorize(input);
+    await enforcer.authorize(input);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("gatekeeper.allow: ['integration_request']"));
+    element.metadata.version = '2';
+    await enforcer.authorize(input);
+    expect(warn).toHaveBeenCalledTimes(2);
   });
 
   it('retains exact-input session reuse for ordinary reads and refuses reuse after pattern confirm is activated', async () => {

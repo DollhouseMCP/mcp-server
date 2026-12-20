@@ -106,7 +106,6 @@ export async function createHttpTestEnvironment(
   const savedEnv: Record<string, string | undefined> = {
     DOLLHOUSE_PORTFOLIO_DIR: process.env.DOLLHOUSE_PORTFOLIO_DIR,
     DOLLHOUSE_HOME_DIR: process.env.DOLLHOUSE_HOME_DIR,
-    MCP_INTERFACE_MODE: process.env.MCP_INTERFACE_MODE,
     DOLLHOUSE_WEB_CONSOLE: process.env.DOLLHOUSE_WEB_CONSOLE,
     DOLLHOUSE_PERMISSION_SERVER: process.env.DOLLHOUSE_PERMISSION_SERVER,
     DOLLHOUSE_SUPPRESS_VERIFICATION_DIALOG: process.env.DOLLHOUSE_SUPPRESS_VERIFICATION_DIALOG,
@@ -123,7 +122,6 @@ export async function createHttpTestEnvironment(
   // Configure env before container construction
   process.env.DOLLHOUSE_PORTFOLIO_DIR = testDir;
   process.env.DOLLHOUSE_HOME_DIR = testHomeDir;
-  process.env.MCP_INTERFACE_MODE = 'mcpaql';
   process.env.DOLLHOUSE_WEB_CONSOLE = 'false';
   process.env.DOLLHOUSE_PERMISSION_SERVER = 'false';
   // Suppress OS-native verification dialogs so unattended HTTP integration
@@ -220,7 +218,6 @@ export async function createHttpTestEnvironmentWithConsole(
   const savedEnv: Record<string, string | undefined> = {
     DOLLHOUSE_PORTFOLIO_DIR: process.env.DOLLHOUSE_PORTFOLIO_DIR,
     DOLLHOUSE_HOME_DIR: process.env.DOLLHOUSE_HOME_DIR,
-    MCP_INTERFACE_MODE: process.env.MCP_INTERFACE_MODE,
     DOLLHOUSE_WEB_CONSOLE: process.env.DOLLHOUSE_WEB_CONSOLE,
     DOLLHOUSE_PERMISSION_SERVER: process.env.DOLLHOUSE_PERMISSION_SERVER,
     DOLLHOUSE_SUPPRESS_VERIFICATION_DIALOG: process.env.DOLLHOUSE_SUPPRESS_VERIFICATION_DIALOG,
@@ -235,7 +232,6 @@ export async function createHttpTestEnvironmentWithConsole(
 
   process.env.DOLLHOUSE_PORTFOLIO_DIR = testDir;
   process.env.DOLLHOUSE_HOME_DIR = testHomeDir;
-  process.env.MCP_INTERFACE_MODE = 'mcpaql';
   process.env.DOLLHOUSE_WEB_CONSOLE = 'false';
   process.env.DOLLHOUSE_PERMISSION_SERVER = 'false';
   process.env.DOLLHOUSE_SUPPRESS_VERIFICATION_DIALOG = 'true';

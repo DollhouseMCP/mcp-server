@@ -2,6 +2,7 @@
  * GitHub API client for collection integration
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { CollectionElementNotFoundError } from './CollectionErrors.js';
 import type { APICache } from '../cache/APICache.js';
@@ -123,7 +124,7 @@ export class GitHubClient {
         headers['Authorization'] = `Bearer ${token}`;
       } else if (requireAuth) {
         throw new Error(processTokenServesUserOperations()
-        ? 'GitHub authentication required but no valid token available. Please use setup_github_auth or set GITHUB_TOKEN environment variable.'
+        ? `GitHub authentication required but no valid token available. Please call ${formatOperationCall('setup_github_auth')} or set the GITHUB_TOKEN environment variable.`
         : 'GitHub access is not configured on this server. Ask whoever runs the server to configure it.');
       }
       
@@ -165,7 +166,7 @@ export class GitHubClient {
       }
       throw new Error(token
         ? 'GitHub API rate limit exceeded or token lacks required permissions.'
-        : 'GitHub API rate limit exceeded. Consider using setup_github_auth or setting GITHUB_TOKEN environment variable.');
+        : `GitHub API rate limit exceeded. Consider calling ${formatOperationCall('setup_github_auth')} or setting the GITHUB_TOKEN environment variable.`);
     }
     if (response.status === 401) {
       throw new Error(processTokenServesUserOperations()
@@ -173,7 +174,7 @@ export class GitHubClient {
         : 'GitHub rejected this server\'s access. Contact whoever runs the server.');
     }
     if (response.status === 404) {
-      throw new CollectionElementNotFoundError('File not found in collection. Try using search to get the correct path: search_collection_enhanced "your-search-term"');
+      throw new CollectionElementNotFoundError(`File not found in collection. Search for the correct path with ${formatOperationCall('search_collection_enhanced', { query: 'your-search-term' })}`);
     }
     throw new Error(`GitHub API error: ${response.status} ${response.statusText}`);
   }

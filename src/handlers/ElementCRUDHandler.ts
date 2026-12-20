@@ -40,7 +40,7 @@ import path from 'node:path';
 import { SkillManager } from '../elements/skills/index.js';
 import { TemplateManager } from '../elements/templates/TemplateManager.js';
 import { TemplateRenderer } from '../utils/TemplateRenderer.js';
-import { AgentManager, type AgentMemoryOperationBinding } from '../elements/agents/AgentManager.js';
+import { AgentManager } from '../elements/agents/AgentManager.js';
 import { MemoryManager } from '../elements/memories/MemoryManager.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
 import { EnsembleManager } from '../elements/ensembles/EnsembleManager.js';
@@ -181,17 +181,6 @@ export class ElementCRUDHandler {
     }
   }
 
-  private agentMemoryBinding?: AgentMemoryOperationBinding;
-
-  private requireAgentMemoryComposition(): AgentMemoryOperationBinding | undefined {
-    // A bound handler must retain the exact authentic operation for nested agent reads.
-    if (this.memoryProvider || this.operationCheck && !this.agentMemoryBinding) {
-      throw new Error('Tenant-bound agent memory composition is required');
-    }
-    this.operationCheck?.();
-    return this.agentMemoryBinding;
-  }
-
   private async bindMemoryOperation(): Promise<ElementCRUDHandler> {
     if (!this.memoryProvider) throw new Error('Trusted memory provider required');
     const capture = this.memoryProvider.capture();
@@ -217,7 +206,6 @@ export class ElementCRUDHandler {
         forkOnEditStrategy: this.forkOnEditStrategy
       });
     bound.operationCheck = operation.assertCurrent;
-    bound.agentMemoryBinding = Object.freeze({provider,operation});
     let snapshots = this.tenantPolicySnapshots.get(operation.manager);
     if (!snapshots) {
       snapshots = new Map(); this.tenantPolicySnapshots.set(operation.manager, snapshots);
@@ -1503,178 +1491,6 @@ export class ElementCRUDHandler {
         content: [{
           type: "text",
           text: `❌ ${result.error || 'Failed to render template'}`
-        }]
-      };
-    }
-  }
-
-  /**
-   * Execute an agent with goal parameters
-   * Returns context for LLM to drive the agentic loop
-   */
-  async executeAgent(name: string, parameters: Record<string, any>): Promise<MCPResponse> {
-    if (this.memoryProvider) return (await this.bindMemoryOperation()).executeAgent(name, parameters);
-    const binding = this.requireAgentMemoryComposition();
-    try {
-      const result = binding ? await this.agentManager.executeAgent(name, parameters, {}, binding)
-        : await this.agentManager.executeAgent(name, parameters);
-      this.operationCheck?.();
-
-      return {
-        content: [{
-          type: "text",
-          text: JSON.stringify(result, null, 2)
-        }]
-      };
-    } catch (error) {
-      if (binding) throw error;
-      // FIX: Issue #275 - Re-throw ElementNotFoundError for consistent error handling
-      if (error instanceof ElementNotFoundError) {
-        throw error;
-      }
-      logger.error(`Failed to execute agent '${name}':`, error);
-      return {
-        content: [{
-          type: "text",
-          text: `❌ Failed to execute agent: ${error instanceof Error ? error.message : 'Unknown error'}`
-        }]
-      };
-    }
-  }
-
-  /**
-   * Record a step in agent execution
-   */
-  async recordAgentStep(args: {
-    agentName: string;
-    stepDescription: string;
-    outcome: "success" | "failure" | "partial";
-    findings?: string;
-    confidence?: number;
-    nextActionHint?: string;
-    riskScore?: number;
-  }) {
-    try {
-      const result = await this.agentManager.recordAgentStep(args);
-
-      return {
-        content: [{
-          type: "text",
-          text: JSON.stringify(result, null, 2)
-        }]
-      };
-    } catch (error) {
-      // FIX: Issue #275 - Re-throw ElementNotFoundError for consistent error handling
-      if (error instanceof ElementNotFoundError) {
-        throw error;
-      }
-      logger.error(`Failed to record agent step for '${args.agentName}':`, error);
-      return {
-        content: [{
-          type: "text",
-          text: `❌ Failed to record step: ${error instanceof Error ? error.message : 'Unknown error'}`
-        }]
-      };
-    }
-  }
-
-  /**
-   * Complete an agent goal
-   */
-  async completeAgentGoal(args: {
-    agentName: string;
-    goalId?: string;
-    outcome: "success" | "failure" | "partial";
-    summary: string;
-  }) {
-    try {
-      const result = await this.agentManager.completeAgentGoal(args);
-
-      return {
-        content: [{
-          type: "text",
-          text: JSON.stringify(result, null, 2)
-        }]
-      };
-    } catch (error) {
-      // FIX: Issue #275 - Re-throw ElementNotFoundError for consistent error handling
-      if (error instanceof ElementNotFoundError) {
-        throw error;
-      }
-      logger.error(`Failed to complete agent goal for '${args.agentName}':`, error);
-      return {
-        content: [{
-          type: "text",
-          text: `❌ Failed to complete goal: ${error instanceof Error ? error.message : 'Unknown error'}`
-        }]
-      };
-    }
-  }
-
-  /**
-   * Get agent state
-   */
-  async getAgentState(args: {
-    agentName: string;
-    includeDecisionHistory?: boolean;
-    includeContext?: boolean;
-  }) {
-    try {
-      const result = await this.agentManager.getAgentState(args);
-
-      return {
-        content: [{
-          type: "text",
-          text: JSON.stringify(result, null, 2)
-        }]
-      };
-    } catch (error) {
-      // FIX: Issue #275 - Re-throw ElementNotFoundError for consistent error handling
-      if (error instanceof ElementNotFoundError) {
-        throw error;
-      }
-      logger.error(`Failed to get agent state for '${args.agentName}':`, error);
-      return {
-        content: [{
-          type: "text",
-          text: `❌ Failed to get state: ${error instanceof Error ? error.message : 'Unknown error'}`
-        }]
-      };
-    }
-  }
-
-  /**
-   * Continue agent execution from previous state
-   */
-  async continueAgentExecution(args: {
-    agentName: string;
-    parameters?: Record<string, any>;
-    previousStepResult?: string;
-  }): Promise<MCPResponse> {
-    if (this.memoryProvider) return (await this.bindMemoryOperation()).continueAgentExecution(args);
-    const binding = this.requireAgentMemoryComposition();
-    try {
-      const result = binding ? await this.agentManager.continueAgentExecution(args, binding)
-        : await this.agentManager.continueAgentExecution(args);
-      this.operationCheck?.();
-
-      return {
-        content: [{
-          type: "text",
-          text: JSON.stringify(result, null, 2)
-        }]
-      };
-    } catch (error) {
-      if (binding) throw error;
-      // FIX: Issue #275 - Re-throw ElementNotFoundError for consistent error handling
-      if (error instanceof ElementNotFoundError) {
-        throw error;
-      }
-      logger.error(`Failed to continue agent execution for '${args.agentName}':`, error);
-      return {
-        content: [{
-          type: "text",
-          text: `❌ Failed to continue execution: ${error instanceof Error ? error.message : 'Unknown error'}`
         }]
       };
     }

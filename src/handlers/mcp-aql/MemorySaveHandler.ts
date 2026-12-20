@@ -1,3 +1,6 @@
+import { visitSequentially } from '../../utils/visitSequentially.js';
+import { ElementType } from '../../portfolio/types.js';
+import { ElementMessages } from '../../utils/elementMessages.js';
 import { MemoryDrainRefusedError, MemoryWriteOutcomeError } from '../../lifecycle/MemoryUpgradeLifecycle.js';
 import { MEMORY_SECURITY_EVENTS } from '../../elements/memories/constants.js';
 import { STORAGE_LAYER_CONFIG } from '../../config/performance-constants.js';
@@ -128,7 +131,7 @@ export class MemorySaveHandler {
     if (this.handlers.memoryUpgradeLifecycle) return manager.runFreshMemoryMutation(memoryName, execute);
     const memory = await manager.find(m => m.metadata.name === memoryName);
     this.checkOrigin(origin);
-    if (!memory) throw new Error(`Memory '${memoryName}' not found. Use list_elements to see available memories.`);
+    if (!memory) throw new Error(`${ElementMessages.notFound(ElementType.MEMORY, memoryName)}. ${ElementMessages.listAvailable(ElementType.MEMORY)}`);
     return execute(memory);
   }
 
@@ -368,7 +371,7 @@ export class MemorySaveHandler {
       logger.info(`[MCPAQLHandler] Flushing ${pending.length} pending memory save(s) on shutdown (total coalesced: ${this.debounceMetrics.coalesced}, total written: ${this.debounceMetrics.written})`);
     }
     const flushedKeys = new Set<string>();
-    for (const [key, entry] of pending) {
+    await visitSequentially(pending.values(), async ([key, entry]) => {
       const { memory, manager } = entry;
       flushedKeys.add(key);
       const saved = await this.flushOne(key, memory, manager, 'shutdown', entry);
@@ -376,19 +379,19 @@ export class MemorySaveHandler {
       // candidates. Preserve newer coalesced work under the same key too.
       if (this.pendingSaves.get(key) === entry &&
         (saved || this.failedMemorySaves.get(key)?.memory === memory)) this.pendingSaves.delete(key);
-    }
+    });
     // Retry any failure-ledger entry not already attempted above. Direct Map
     // iteration is safe: saveMemoryTracked only deletes the current key on
     // success, which the iteration protocol tolerates.
-    for (const [key, entry] of this.failedMemorySaves) {
-      if (flushedKeys.has(key)) continue;
+    await visitSequentially(this.failedMemorySaves.entries(), async ([key, entry]) => {
+      if (flushedKeys.has(key)) return;
       const recovered = await this.runInOrigin(entry, () =>
         this.retryLedgerEntryIfAlive(key, entry, 'Shutdown retry')
       );
       if (recovered) {
         this.debounceMetrics.written++;
       }
-    }
+    });
   }
 
   /** Write one tracked save during shutdown flush, reporting unrecoverable loss. */

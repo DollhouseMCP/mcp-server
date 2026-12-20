@@ -7,11 +7,33 @@ import { OperationRegistry, BASE_OPERATION_REGISTRY } from '../../../../src/hand
  * that enable LLMs to discover available operations and types.
  */
 
-import { describe, it, expect } from '@jest/globals';
+import { env } from '../../../../src/config/env.js';
+import { ToolRegistry } from '../../../../src/handlers/ToolRegistry.js';
+import type { MCPAQLHandler } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
+import { describe, it, expect, jest } from '@jest/globals';
 import { IntrospectionResolver } from '../../../../src/handlers/mcp-aql/IntrospectionResolver.js';
 import { getOperationSchema, getAnyOperationSchema } from '../../../../src/handlers/mcp-aql/OperationSchema.js';
 
 describe('IntrospectionResolver', () => {
+  it.each(['crude', 'single'] as const)('reports registered tools and logical endpoints in %s mode', mode => {
+    const setting = jest.replaceProperty(env, 'MCP_AQL_ENDPOINT_MODE', mode);
+    try {
+      const operations = new OperationRegistry(undefined, {} as AuthorizedIntegrationGateway);
+      const tools = new ToolRegistry();
+      tools.registerMCPAQLTools({ operations } as MCPAQLHandler);
+      const names = tools.getAllTools().map(tool => tool.name);
+      expect(names).toHaveLength(mode === 'single' ? 1 : 5);
+      for (const [name, route] of Object.entries(operations.routes)) {
+        const { operation } = IntrospectionResolver.resolve({ query: 'operations', name }, operations);
+        expect(operation?.endpoint).toBe(route.endpoint);
+        expect(names).toContain(operation?.mcpTool);
+        expect(operation?.mcpTool).toBe(mode === 'single' ? 'mcp_aql' : `mcp_aql_${route.endpoint.toLowerCase()}`);
+      }
+    } finally {
+      setting.restore();
+    }
+  });
+
   it('introspects an arbitrary integration JSON body as unknown while preserving typed properties', () => {
     const registry = new OperationRegistry(undefined, {} as AuthorizedIntegrationGateway);
     const result = IntrospectionResolver.resolve({ query: 'operations', name: 'integration_request' }, registry);
@@ -23,6 +45,16 @@ describe('IntrospectionResolver', () => {
 
   describe('resolve()', () => {
     describe('operations query', () => {
+      it.each([
+        ['base', BASE_OPERATION_REGISTRY],
+        ['with integrations', new OperationRegistry(undefined, {} as AuthorizedIntegrationGateway)],
+      ] as const)('lists each registered operation exactly once (%s)', (_, registry) => {
+        const { operations } = IntrospectionResolver.resolve({ query: 'operations' }, registry);
+        const names = operations!.map(op => op.name);
+        expect(new Set(names).size).toBe(names.length);
+        expect(names.sort()).toEqual(Object.keys(registry.routes).sort());
+      });
+
       it('should list all operations when query is "operations" with no name', () => {
         const result = IntrospectionResolver.resolve({ query: 'operations' }, BASE_OPERATION_REGISTRY);
 
@@ -165,6 +197,13 @@ describe('IntrospectionResolver', () => {
         expect(op.examples).toBeDefined();
         expect(Array.isArray(op.examples)).toBe(true);
         expect(op.examples.length).toBeGreaterThan(0);
+      });
+
+      it('returns canonical details for an operation alias', () => {
+        const operations = new OperationRegistry();
+        const details = (name: string) => IntrospectionResolver.resolve({ query: 'operations', name }, operations).operation;
+        expect(details('open_installer')).toMatchObject({ name: 'open_setup' });
+        expect(details('open_installer')).toEqual(details('open_setup'));
       });
 
       it('should return null for unknown operation', () => {
@@ -348,6 +387,24 @@ describe('IntrospectionResolver', () => {
   });
 
   describe('Operation parameter completeness', () => {
+    it.each([
+      ['search_collection_enhanced', { elementType: 'unknown', category: 'unknown', sortBy: 'unknown', page: 'unknown', pageSize: 'unknown' }],
+      ['search_elements', { pagination: 'object', page: 'number', pageSize: 'number', limit: 'number', offset: 'number' }],
+      ['query_elements', { pagination: 'object', page: 'number', pageSize: 'number', limit: 'number', offset: 'number' }],
+    ] as const)('describes the supported search options for %s', (name, expected) => {
+      const { operation } = IntrospectionResolver.resolve({ query: 'operations', name }, BASE_OPERATION_REGISTRY);
+      expect(Object.fromEntries(operation!.parameters.map(param => [param.name, param.type]))).toMatchObject(expected);
+    });
+
+    it.each([
+      ['browse_collection', 'section', ['library', 'showcase', 'catalog']],
+      ['sync_portfolio', 'direction', ['push', 'pull']],
+      ['sync_portfolio', 'mode', ['additive', 'mirror', 'backup']],
+    ] as const)('lists allowed values for %s.%s', (name, key, values) => {
+      const { operation } = IntrospectionResolver.resolve({ query: 'operations', name }, BASE_OPERATION_REGISTRY);
+      expect(operation!.parameters.find(param => param.name === key)?.enum).toEqual(values);
+    });
+
     it('should have parameters defined for all operations', () => {
       const result = IntrospectionResolver.resolve({ query: 'operations' }, BASE_OPERATION_REGISTRY);
 
@@ -813,7 +870,7 @@ describe('IntrospectionResolver', () => {
         expect(paramNames).toContain('parameters');
         expect(paramNames).toContain('maxAutonomousSteps');
 
-        // maxAutonomousSteps was NOT in the legacy OPERATION_PARAMETERS — schema adds it
+        // maxAutonomousSteps comes from the operation schema
         const maxStepsParam = result.operation!.parameters.find(p => p.name === 'maxAutonomousSteps');
         expect(maxStepsParam).toBeDefined();
         expect(maxStepsParam!.required).toBe(false);
@@ -837,7 +894,7 @@ describe('IntrospectionResolver', () => {
         }, BASE_OPERATION_REGISTRY);
 
         expect(result.operation!.description).toContain('record_execution_step');
-        expect(result.operation!.description).toContain('mcp_aql_create');
+        expect(result.operation!.description).toContain("the 'record_execution_step' operation");
         expect(result.operation!.description).toContain('complete_execution');
       });
     });

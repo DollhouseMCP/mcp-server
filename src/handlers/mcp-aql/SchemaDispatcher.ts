@@ -1052,7 +1052,7 @@ export class SchemaDispatcher {
     registry: HandlerRegistry,
     input: OperationInput | undefined,
     operations: OperationRegistry,
-    context?: IntegrationInvocationContext
+    context: IntegrationInvocationContext
   ): Promise<unknown> {
     // Get schema definition
     const schema = operations.getDispatchSchema(operation);

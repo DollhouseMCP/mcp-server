@@ -445,24 +445,14 @@ describe('OperationSchema', () => {
    */
   describe('Introspection fields (Issue #254)', () => {
     describe('returns field', () => {
-      it('should define returns for collection operations', () => {
-        const schema = getOperationSchema('browse_collection');
+      it.each([
+        ['browse_collection', 'CollectionBrowseResult'],
+        ['render', 'RenderResult'],
+        ['introspect', 'IntrospectionResult'],
+      ])('should define returns for %s', (operation, name) => {
+        const schema = getOperationSchema(operation);
         expect(schema?.returns).toBeDefined();
-        expect(schema?.returns?.name).toBe('CollectionBrowseResult');
-        expect(schema?.returns?.kind).toBe('object');
-      });
-
-      it('should define returns for template render', () => {
-        const schema = getOperationSchema('render');
-        expect(schema?.returns).toBeDefined();
-        expect(schema?.returns?.name).toBe('RenderResult');
-        expect(schema?.returns?.kind).toBe('object');
-      });
-
-      it('should define returns for introspect', () => {
-        const schema = getOperationSchema('introspect');
-        expect(schema?.returns).toBeDefined();
-        expect(schema?.returns?.name).toBe('IntrospectionResult');
+        expect(schema?.returns?.name).toBe(name);
         expect(schema?.returns?.kind).toBe('object');
       });
     });
@@ -590,7 +580,7 @@ describe('OperationSchema', () => {
       it('should document the canonical execution loop in execute_agent description', () => {
         const desc = EXECUTION_SCHEMAS.execute_agent.description;
         expect(desc).toContain('record_execution_step');
-        expect(desc).toContain('mcp_aql_create');
+        expect(desc).toContain("the 'record_execution_step' operation");
         expect(desc).toContain('complete_execution');
         expect(desc).toContain('not the normal next call after execute_agent');
       });

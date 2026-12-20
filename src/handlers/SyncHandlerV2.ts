@@ -8,6 +8,8 @@
  * - PersonaIndicatorService for persona indicator formatting
  */
 
+import { textResponse } from './textResponse.js';
+import { formatOperationCall } from '../utils/operationCall.js';
 import { PortfolioSyncManager, SyncOperation, SyncResult } from '../portfolio/PortfolioSyncManager.js';
 import { ConfigManager } from '../config/ConfigManager.js';
 import { SecureErrorHandler } from '../security/errorHandler.js';
@@ -83,7 +85,7 @@ export class SyncHandler {
             text: `${indicator}⚠️ **Sync is Disabled**\n\n` +
                   `Portfolio sync is currently disabled for privacy.\n\n` +
                   `To enable sync:\n` +
-                  `\`dollhouse_config action: "set", setting: "sync.enabled", value: true\`\n\n` +
+                  `\`${formatOperationCall('dollhouse_config', { action: 'set', setting: 'sync.enabled', value: 'true' })}\`\n\n` +
                   `You can still use \`list-remote\` and \`compare\` to view differences.`
           }]
         };
@@ -173,15 +175,12 @@ export class SyncHandler {
   
   private formatListResult(result: SyncResult, indicator: string) {
     if (!result.elements || result.elements.length === 0) {
-      return {
-        content: [{
-          type: "text",
-          text: `${indicator}📋 **GitHub Portfolio is Empty**\n\n` +
-                `No elements found in your GitHub portfolio.\n\n` +
-                `Upload elements using:\n` +
-                `\`sync_portfolio operation: "upload", element_name: "name", element_type: "type"\``
-        }]
-      };
+      return textResponse(
+        `${indicator}📋 **GitHub Portfolio is Empty**\n\n` +
+        `No elements found in your GitHub portfolio.\n\n` +
+        `Upload elements using:\n` +
+        `\`${formatOperationCall('portfolio_element_manager', { operation: 'upload', element_name: '<element name>', element_type: '<element type>' })}\``
+      );
     }
     
     let text = `${indicator}📋 **GitHub Portfolio Contents**\n\n`;

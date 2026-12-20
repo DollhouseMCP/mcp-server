@@ -136,13 +136,13 @@ not mcp_aql_create. This operation is classified as DELETE due to its destructiv
 
 An operation was called via the wrong CRUDE endpoint. Each operation is classified to a specific endpoint:
 
-| Endpoint | Operations | Safety |
+| Endpoint | Operations | Effect |
 |----------|------------|--------|
-| `mcp_aql_create` | `create_element`, `import_element`, `activate_element`, `addEntry` | Non-destructive |
-| `mcp_aql_read` | `list_elements`, `get_element`, `search`, `introspect`, etc. | Read-only |
+| `mcp_aql_create` | `create_element`, `import_element`, `record_execution_step`, `addEntry` | Non-destructive |
+| `mcp_aql_read` | `list_elements`, `get_element`, `search`, `introspect`, `activate_element`, `get_execution_state` | Queries, activation and configuration |
 | `mcp_aql_update` | `edit_element` | Modifying |
 | `mcp_aql_delete` | `delete_element`, `clear`, `clear_github_auth` | Destructive |
-| `mcp_aql_execute` | `execute_agent`, `get_execution_state`, etc. | Runtime lifecycle |
+| `mcp_aql_execute` | `execute_agent`, `complete_execution`, `continue_execution` | Runtime lifecycle |
 
 ### Example - Incorrect
 
@@ -185,11 +185,12 @@ An operation was called via the wrong CRUDE endpoint. Each operation is classifi
    |-------------------|--------------|
    | Create new elements | `mcp_aql_create` |
    | Read/query/list elements | `mcp_aql_read` |
+   | Activate or deactivate elements, change configuration | `mcp_aql_read` |
    | Modify existing elements | `mcp_aql_update` |
    | Delete elements/data | `mcp_aql_delete` |
    | Execute agents | `mcp_aql_execute` |
 
-3. **Consider Single Mode** - If using `MCP_INTERFACE_MODE=single`, routing is handled server-side via `UnifiedEndpoint`
+3. **Consider Single Mode** - If using `MCP_AQL_ENDPOINT_MODE=single`, the server routes each request to the right handler
 
 ---
 
@@ -559,21 +560,31 @@ interface ExportPackage {
 
 #### Error Message
 
-```
+The import returns this message first:
+
+```text
 Element 'MyPersona' already exists. Use overwrite: true to replace.
 ```
 
-### Solution
+Setting `overwrite: true` does not replace the element. With it set, the import returns this message instead:
 
-```javascript
-{
-  operation: "import_element",
-  params: {
-    data: { /* export package */ },
-    overwrite: true  // Allow replacement
-  }
-}
+```text
+❌ **Element Already Exists**
+
+A persona named "MyPersona" already exists
+
+Choose a different name or delete the existing persona first.
 ```
+
+#### Cause
+
+Import checks for an existing element twice. The first check uses the package's `elementName` and `elementType` and returns the first message. `overwrite: true` skips only this check.
+
+The second check runs when the server creates the element. It uses the `name` inside the package's `data` string, or the package's `elementName` if the data has no name. An existing element with that name still stops the import, which is why `overwrite: true` does not help.
+
+#### Solution
+
+To change the existing persona, use `edit_element`. To replace it, delete it and import again. To import a separate copy, give the copy a new name in two places: the package's `elementName`, and the `name` inside the package's `data` string.
 
 ---
 

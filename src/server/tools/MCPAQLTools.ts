@@ -10,9 +10,6 @@
  * 1 tool: mcp_aql (~350 tokens)
  * Ideal for multi-server deployments where token budget is constrained.
  *
- * Note: These tools are only registered when MCP_INTERFACE_MODE=mcpaql (default).
- * When MCP_INTERFACE_MODE=discrete, discrete tools are registered instead.
- *
  * ## Why 5 CRUDE Endpoints? (Default Mode)
  *
  * The 5-endpoint CRUDE pattern (Create, Read, Update, Delete, Execute) was chosen for:
@@ -24,14 +21,13 @@
  *    tool annotations that describe safety and destructiveness. The 5-endpoint
  *    split maps directly to distinct permission levels:
  *    - CREATE: additive, non-destructive (readOnlyHint: false, destructiveHint: false)
- *    - READ: safe, read-only (readOnlyHint: true, destructiveHint: false)
+ *    - READ: reads plus activation and configuration (readOnlyHint: true, destructiveHint: false); see the tool description
  *    - UPDATE: modifying, potentially destructive (readOnlyHint: false, destructiveHint: true)
  *    - DELETE: destructive (readOnlyHint: false, destructiveHint: true)
  *    - EXECUTE: non-idempotent, potentially destructive (readOnlyHint: false, destructiveHint: true)
  *
- * 3. **Granular Permission Control**: Users can grant READ endpoint full access
- *    while locking down CREATE, UPDATE, DELETE, and EXECUTE. This enables safe
- *    read-only integrations without exposing mutation capabilities.
+ * 3. **Granular Permission Control**: Clients can set separate permissions for
+ *    each endpoint. READ includes activation and configuration changes.
  *
  * ## Why Single Endpoint? (Minimal Mode)
  *
@@ -83,7 +79,7 @@ import { UnifiedEndpoint } from '../../handlers/mcp-aql/UnifiedEndpoint.js';
 import { type CRUDEndpoint } from '../../handlers/mcp-aql/OperationRouter.js';
 import { ElementType } from '../../handlers/mcp-aql/types.js';
 import type { ToolDefinition, ToolHandler } from '../../handlers/types/ToolTypes.js';
-import { env } from '../../config/env.js';
+import { getMcpAqlEndpointMode } from '../../config/env.js';
 import { ELEMENT_ROLES } from '../../elements/ensembles/constants.js';
 
 // ============================================================================
@@ -104,6 +100,18 @@ function getElementTypesString(): string {
  */
 function getOperationsString(endpoint: CRUDEndpoint, handler: MCPAQLHandler): string {
   return handler.operations.getOperationsForEndpoint(endpoint).join(', ');
+}
+
+/**
+ * First schema example for an operation. OperationSchema owns example text;
+ * quick starts reuse it instead of keeping a second hand-written copy.
+ */
+function schemaExample(handler: MCPAQLHandler, operation: string): string {
+  const example = handler.operations.getSchema(operation)?.examples?.[0];
+  if (!example) {
+    throw new Error(`Operation "${operation}" has no schema example`);
+  }
+  return example;
 }
 
 // ============================================================================
@@ -156,12 +164,9 @@ const operationInputSchema = {
  * Returns different tools based on MCP_AQL_ENDPOINT_MODE environment variable:
  * - 'crude' (default): 5 CRUDE endpoints (Create, Read, Update, Delete, Execute) (~4,300 tokens)
  * - 'single': 1 unified endpoint (~350 tokens)
- *
- * Note: MCP_AQL_MODE is supported as a deprecated alias for backward compatibility.
  */
 export function getMCPAQLTools(handler: MCPAQLHandler): Array<{ tool: ToolDefinition; handler: ToolHandler }> {
-  // Use MCP_AQL_ENDPOINT_MODE, falling back to deprecated MCP_AQL_MODE for backward compatibility
-  const mode = env.MCP_AQL_ENDPOINT_MODE ?? env.MCP_AQL_MODE ?? 'crude';
+  const mode = getMcpAqlEndpointMode();
 
   if (mode === 'single') {
     return getUnifiedTools(handler);
@@ -172,7 +177,7 @@ export function getMCPAQLTools(handler: MCPAQLHandler): Array<{ tool: ToolDefini
 }
 
 /**
- * Get the unified single endpoint tool (MCP_AQL_MODE=single)
+ * Get the unified single endpoint tool (MCP_AQL_ENDPOINT_MODE=single)
  * Token footprint: ~300-400 tokens
  */
 function getUnifiedTools(handler: MCPAQLHandler): Array<{ tool: ToolDefinition; handler: ToolHandler }> {
@@ -200,12 +205,12 @@ Quick start examples:
 { operation: "record_execution_step", params: { element_name: "MyAgent", stepDescription: "Reviewed auth module", outcome: "success", findings: "Found 2 issues" } }
 { operation: "complete_execution", params: { element_name: "MyAgent", outcome: "success", summary: "Review complete" } }
 
-Execution loop: call execute_agent once to start, then record_execution_step after
-each work chunk, then complete_execution when done. Use continue_execution only to
-resume a paused execution, and pass the same goal parameters you used for
-execute_agent when resuming.
+Execution loop: call the 'execute_agent' operation once to start, then the
+'record_execution_step' operation after each work chunk, then the 'complete_execution'
+operation when done. Call the 'continue_execution' operation only to resume a paused
+execution, and pass the same goal parameters you used for execute_agent when resuming.
 
-Gatekeeper: Some operations may return a confirmation prompt instead of executing immediately. Use confirm_operation to approve, then retry.
+Gatekeeper: Policy may refuse an operation. The refusal explains why and what to do next.
 
 Discover all operations:
 { operation: "introspect", params: { query: "operations" } }`;
@@ -273,21 +278,23 @@ Note: addEntry content supports markdown (headers, lists, bold, tables, code blo
 
 Execution lifecycle — record agent progress (appends step records, like addEntry):
 { operation: "record_execution_step", params: { element_name: "code-reviewer", stepDescription: "Analyzed files", outcome: "success", findings: "Found 3 issues" } }
-This is the normal next lifecycle call after mcp_aql_execute { operation: "execute_agent", ... }.
+This is the normal next lifecycle call after mcp_aql_execute starts an agent.
 Response flow: record_execution_step returns { autonomy: { continue, factors, notifications? } }. Check autonomy.continue to decide whether to proceed. Check autonomy.notifications for permission_pending (gatekeeper blocks), autonomy_pause, or danger_zone alerts to relay to human operators.
 
 Import & portfolio:
-{ operation: "import_element", element_type: "skill", params: { element_name: "code-formatter", data: "..." } }
-{ operation: "import_persona", params: { source: "/path/to/persona.md" } }
-{ operation: "install_collection_content", params: { element_type: "persona", element_name: "Creative-Writer" } }
-{ operation: "submit_collection_content", params: { element_type: "skill", element_name: "code-formatter" } }
+${schemaExample(handler, 'import_element')}
+A full path on the server is safest. Relative paths start in the server’s working directory.
+{ operation: "import_persona", params: { source: "persona.md" } }
+${schemaExample(handler, 'install_collection_content')}
+${schemaExample(handler, 'submit_collection_content')}
 { operation: "init_portfolio" }  // New GitHub portfolio repositories are public by default
 { operation: "sync_portfolio" }
-{ operation: "portfolio_element_manager", params: { action: "push", element_type: "persona", element_name: "Tech-Writer" } }
+${schemaExample(handler, 'portfolio_element_manager')}
 
 Auth & verification:
 { operation: "setup_github_auth" }
-{ operation: "configure_oauth", params: { client_id: "your-client-id" } }
+Use the client ID from your GitHub OAuth app in place of the example ID.
+${schemaExample(handler, 'configure_oauth')}
 { operation: "verify_challenge", params: { challenge_id: "550e8400-e29b-41d4-a716-446655440000" } }
 On stdio, request approval with the challenge ID and enter any authenticator proof in the server-owned dialog. Legacy HTTP verification still takes the challenge ID and verification code.
 { operation: "release_deadlock" }
@@ -322,17 +329,17 @@ Discover element format specs (required fields, syntax, examples) — use mcp_aq
       }
     },
 
-    // mcp_aql_read - Safe, read-only operations
+    // mcp_aql_read - Read, search, activation and configuration
     {
       tool: {
         name: "mcp_aql_read",
-        description: String.raw`Safe, read-only operations.
+        description: String.raw`Read, search, activation and configuration operations.
 
 Supported operations: ${getOperationsString('READ', handler)}
 
 Element types: ${elementTypes}
 
-These queries only read data and never modify server state.
+Most operations here only read. Activation, deactivation, dollhouse_config (set, delete, reset, import) and portfolio_config change session or configuration state.
 
 Quick start examples:
 { operation: "list_elements", element_type: "persona" }
@@ -363,10 +370,10 @@ Execution lifecycle — read-only queries:
 For execution-state reads, reuse the same element_name you passed to execute_agent. If element_name is missing, retry with the same agent name rather than inventing a new one.
 
 Collection:
-{ operation: "browse_collection", params: { section: "personas" } }
+{ operation: "browse_collection", params: { section: "library", type: "personas" } }
 { operation: "search_collection", params: { query: "creative" } }
-{ operation: "search_collection_enhanced", params: { query: "creative", page: 1 } }
-{ operation: "get_collection_content", params: { element_type: "persona", element_name: "Creative-Writer" } }
+${schemaExample(handler, 'search_collection_enhanced')}
+${schemaExample(handler, 'get_collection_content')}
 { operation: "get_collection_cache_health" }
 
 Portfolio:
@@ -376,7 +383,7 @@ Portfolio:
 { operation: "search_all", params: { query: "creative" } }
 
 System:
-{ operation: "dollhouse_config" }
+${schemaExample(handler, 'dollhouse_config')}
 { operation: "get_build_info" }
 { operation: "get_cache_budget_report" }
 { operation: "query_logs", params: { level: "error", limit: 10 } }
@@ -391,7 +398,7 @@ Auth:
 { operation: "oauth_helper_status" }
 
 Gatekeeper & CLI policies:
-{ operation: "permission_prompt", params: { tool: "Bash", prompt: "run npm test" } }
+${schemaExample(handler, 'permission_prompt')}
 { operation: "evaluate_permission", params: { tool_name: "Bash", input: { command: "git status" }, platform: "claude_code" } }
 { operation: "get_effective_cli_policies" }
 { operation: "get_pending_cli_approvals" }
@@ -439,12 +446,12 @@ Element types: ${elementTypes}
 
 These operations modify existing data, potentially overwriting previous values.
 
-Note: Memories are append-only and do not support edit_element. Use addEntry (CREATE) to add new entries.
+Note: Memories are append-only and do not support edit_element. To add new entries, call the 'addEntry' operation through mcp_aql_create.
 
 Quick start example:
 { operation: "edit_element", element_type: "persona", params: { element_name: "MyPersona", input: { description: "Updated description" } } }
 { operation: "edit_element", element_type: "persona", params: { element_name: "Friendly-Teacher", input: { instructions: "Updated behavioral directives." } } }
-{ operation: "edit_element", element_type: "agent", params: { element_name: "code-reviewer", input: { instructions: "Updated agent behavioral profile.", goal: { template: "Complete: {task}" } } } }
+{ operation: "edit_element", element_type: "agent", params: { element_name: "code-reviewer", input: { instructions: "Updated agent behavioral profile.", goal: { template: "Review {files} for {review_type} issues" } } } }
 { operation: "upgrade_element", element_type: "agent", params: { element_name: "task-planner" } }
 
 Discover required parameters — use mcp_aql_read:
@@ -480,7 +487,7 @@ Element types: ${elementTypes}
 
 These operations remove data. Use with caution.
 
-⚠️ SECURITY: Do not auto-allow this endpoint in your host settings (e.g., Claude Code settings.json). Each delete operation should require explicit human approval. Auto-allowing bypasses the per-operation confirmation gate, leaving only element deny policies as protection against unintended data loss.
+⚠️ SECURITY: Review each delete request in your host before allowing it. The server applies its own policy checks independently.
 
 Quick start examples:
 { operation: "delete_element", element_type: "persona", params: { element_name: "Old-Persona" } }
@@ -521,33 +528,34 @@ These operations manage runtime execution state. Unlike CRUD operations (which m
 - complete_execution: Signal successful completion once the goal is done
 - continue_execution: Resume a previously paused execution with the same goal parameters
 - abort_execution: Abort a running execution, rejecting further operations
-- confirm_operation: Confirm a pending operation that requires user approval (Gatekeeper flow)
+- confirm_operation: Record a confirmation for an operation
 - approve_cli_permission: Approve a pending CLI tool permission request
 - prepare_handoff: Serialize goal progress into a portable handoff block for session transfer
 - resume_from_handoff: Resume agent execution from a handoff block with integrity validation
 
 IMPORTANT: Execute operations are potentially destructive (agents can perform any action) and non-idempotent (calling execute_agent twice creates two separate executions).
 
-⚠️ SECURITY: Do not auto-allow this endpoint in your host settings (e.g., Claude Code settings.json). Each execution should require explicit human approval. Auto-allowing bypasses the per-operation confirmation gate. While DangerZone verification and element deny policies still provide protection, the primary human review checkpoint is lost.
+⚠️ SECURITY: Review each execution request in your host before allowing it. The server applies its own policy checks independently.
 
 Canonical loop:
-1. Call execute_agent once to start the goal and receive { goalId, stateVersion, activeElements, safetyTier, ... }.
-2. After each chunk of work, use mcp_aql_create: { operation: "record_execution_step", ... }.
+1. Call the 'execute_agent' operation once to start the goal and receive { goalId, stateVersion, activeElements, safetyTier, ... }.
+2. After each chunk of work, use the record_execution_step operation on mcp_aql_create.
 3. Read record_execution_step.autonomy.continue and any autonomy.notifications to decide whether to continue, pause for a human, or handle a gatekeeper block.
-4. When the goal is finished, call complete_execution.
-Use continue_execution only when an already-started goal was paused and you are resuming it with the same goal parameters. It is not the normal next call after execute_agent.
+4. When the goal is finished, call the 'complete_execution' operation.
+Call the 'continue_execution' operation only when an already-started goal was paused and you are resuming it with the same goal parameters. It is not the normal next call after execute_agent.
 
 Quick start examples:
-{ operation: "execute_agent", params: { element_name: "code-reviewer", parameters: { objective: "Review code" } } }
+{ operation: "execute_agent", params: { element_name: "code-reviewer", parameters: { files: "src/index.ts", review_type: "security" } } }
 Next lifecycle step — use mcp_aql_create:
 { operation: "record_execution_step", params: { element_name: "code-reviewer", stepDescription: "Reviewed auth module", outcome: "success", findings: "Found 2 security issues" } }
 { operation: "complete_execution", params: { element_name: "code-reviewer", outcome: "success", summary: "Completed review" } }
 { operation: "abort_execution", params: { element_name: "data-collector", reason: "User requested cancellation" } }
 { operation: "continue_execution", params: { element_name: "rubric-qa-agent", previousStepResult: "Verified citation set", parameters: { run_dir: "/app/run", deliverable_path: "/app/run/output.docx" } } }
 { operation: "confirm_operation", params: { operation: "execute_agent" } }
-{ operation: "approve_cli_permission", params: { request_id: "req-123", decision: "allow" } }
-{ operation: "prepare_handoff", params: { element_name: "code-reviewer" } }
-{ operation: "resume_from_handoff", params: { element_name: "code-reviewer", handoff_block: "..." } }
+${schemaExample(handler, 'approve_cli_permission')}
+Use the goalId from execute_agent. For a paused goal with a recorded step, pass the handoffBlock from prepare_handoff unchanged to resume_from_handoff in the owning session.
+${schemaExample(handler, 'prepare_handoff')}
+${schemaExample(handler, 'resume_from_handoff')}
 
 Discover required parameters — use mcp_aql_read:
 { operation: "introspect", params: { query: "operations", name: "execute_agent" } }`,

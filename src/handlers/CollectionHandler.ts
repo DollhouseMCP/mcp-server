@@ -1,3 +1,5 @@
+import { COLLECTION_SECTIONS } from '../types/collection.js';
+import { formatOperationCall } from '../utils/operationCall.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
 import type { PortfolioIndexManager } from '../portfolio/PortfolioIndexManager.js';
 import { bindTenantMemoryIndexView, type TenantMemoryIndexDependencies } from '../portfolio/TenantMemoryIndexView.js';
@@ -147,12 +149,6 @@ export class CollectionHandler {
     private async browseCollectionBody(section?: string, type?: string) {
         this.assertMemoryOperation();
         try {
-          // FIX #471: Replace legacy category validation with proper section/type validation
-          // Valid sections: library, showcase, catalog
-          // Valid types for MCP: personas, skills, agents, templates (others filtered per Issue #144)
-          // Note: tools, prompts, ensembles, memories exist in collection but are filtered from MCP
-          const validSections = ['library', 'showcase', 'catalog'];
-          
           // ⚠️ CRITICAL: When adding new element types, you MUST update this array!
           // See docs/developer-guide/ADDING_NEW_ELEMENT_TYPES_CHECKLIST.md for complete checklist
           // This array is often forgotten and causes validation failures for new types
@@ -160,8 +156,8 @@ export class CollectionHandler {
           
           // Validate section if provided
           const validatedSection = section ? sanitizeInput(section.toLowerCase(), 100) : undefined;
-          if (validatedSection && !validSections.includes(validatedSection)) {
-            throw new Error(`Invalid section '${validatedSection}'. Must be one of: ${validSections.join(', ')}`);
+          if (validatedSection && !COLLECTION_SECTIONS.includes(validatedSection)) {
+            throw new Error(`Invalid section '${validatedSection}'. Must be one of: ${COLLECTION_SECTIONS.join(', ')}`);
           }
           
           // Validate type if provided (only valid when section is 'library')
@@ -509,10 +505,10 @@ export class CollectionHandler {
           }
           
           errorMessage += `🛠️ **Step-by-step troubleshooting**:\n`;
-          errorMessage += `1. 📝 **List all content**: Use \`list_portfolio\` to see what's available\n`;
+          errorMessage += `1. 📝 **List your content**: Use \`${formatOperationCall('list_elements', { element_type: '<element type>' })}\` for each element type to find the exact name\n`;
           errorMessage += `2. 🔍 **Check spelling**: Verify the exact name and try variations
 `;
-          errorMessage += `3. 🎯 **Specify type**: Try \`submit_collection_content "${contentIdentifier}" --type=personas\`\n\n`;
+          errorMessage += `3. 🎯 **Use the exact name**: Pass the exact element name as content: \`${formatOperationCall('submit_collection_content', { content: '<exact element name>' })}\`; the element type is detected from the name\n\n`;
           errorMessage += `4. 📁 **Browse files**: Check your portfolio directory manually
 
 `;
@@ -568,7 +564,7 @@ export class CollectionHandler {
           // Provide contextual troubleshooting based on error type
           if (error.message?.includes('auth') || error.message?.includes('token')) {
             errorMessage += `🔐 **Authentication Issue**:\n`;
-            errorMessage += `• Run: \`setup_github_auth\` to re-authenticate\n`;
+            errorMessage += `• Run: \`${formatOperationCall('setup_github_auth')}\` to re-authenticate\n`;
             errorMessage += `• Check: \`gh auth status\` if you have GitHub CLI\n\n`;
           }
 
@@ -586,8 +582,8 @@ export class CollectionHandler {
           errorMessage += `🚑 **Emergency Alternatives**:\n`;
           errorMessage += `1. 🔄 **Retry**: Try the same command again
 `;
-          errorMessage += `2. 📝 **Check content**: Use \`list_portfolio\` to verify the element exists\n`;
-          errorMessage += `3. 🎯 **Specify type**: Add \`--type=personas\` if you know the element type\n`;
+          errorMessage += `2. 📝 **Check content**: Use \`${formatOperationCall('list_elements', { element_type: '<element type>' })}\` to verify the element exists\n`;
+          errorMessage += `3. 🎯 **Use the exact name**: Pass the exact element name as content; the element type is detected from the name\n`;
           errorMessage += `4. 🚑 **Manual upload**: Copy content directly to GitHub via web interface
 
 `;
@@ -761,11 +757,11 @@ export class CollectionHandler {
 
       const message = `**Collection Submission Configuration**\n\n` +
         `• **Auto-submit**: ${autoSubmitEnabled ? '✅ Enabled' : '❌ Disabled'}\n\n` +
-        `When auto-submit is enabled, the \`submit_collection_content\` tool will:\n` +
+        `When auto-submit is enabled, the 'submit_collection_content' operation will:\n` +
         `1. Upload content to your GitHub portfolio\n` +
         `2. Automatically create a submission issue in DollhouseMCP/collection\n\n` +
         `To change this setting, use:\n` +
-        `\`\`\`\nconfigure_collection_submission autoSubmit: true/false\n\`\`\``;
+        `\`\`\`\n${formatOperationCall('portfolio_config', { auto_submit: true })}\n${formatOperationCall('portfolio_config', { auto_submit: false })}\n\`\`\``;
 
       return {
         content: [

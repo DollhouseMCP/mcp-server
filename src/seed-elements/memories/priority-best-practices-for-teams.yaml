@@ -508,17 +508,24 @@ deployment-procedures: 200
 
 ### Dashboard Query
 
-```bash
-# Check current auto-load status
-dollhouse list memories --filter autoLoad=true --sort priority
+List your memories:
 
-# See token usage
-dollhouse config show autoLoad.maxTokenBudget
+```json
+{ "operation": "list_elements", "params": { "element_type": "memory" } }
+```
 
-# Validate all auto-load memories
-for memory in $(dollhouse list memories --filter autoLoad=true --json | jq -r '.[].name'); do
-  dollhouse validate memory "$memory"
-done
+A memory's `autoLoad` and `priority` are not shown by `get_element_details`; they are in the memory's stored source (with file storage, at the top of `~/.dollhouse/portfolio/memories/my-memory.yaml`).
+
+Read the token budget:
+
+```json
+{ "operation": "dollhouse_config", "params": { "action": "get", "setting": "autoLoad.maxTokenBudget" } }
+```
+
+Validate one auto-load memory:
+
+```json
+{ "operation": "validate_element", "params": { "element_name": "my-memory", "element_type": "memory" } }
 ```
 
 ## Quick Reference

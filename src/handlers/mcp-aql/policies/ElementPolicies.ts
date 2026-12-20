@@ -12,6 +12,7 @@
  * 4. Operation default permission (fallback)
  */
 
+import { formatOperationCall } from '../../../utils/operationCall.js';
 import { type OperationRegistry } from '../OperationRegistry.js';
 import {
   PermissionLevel,
@@ -226,13 +227,15 @@ function createDenyDecision(
   targetElementType?: string,
 ): GatekeeperDecision {
   const { permissionLevel, sourceElement, scopeBlocked } = result;
+  const agentName = sourceElement ?? '<agent name>';
+  const abortCall = formatOperationCall('abort_execution', { element_name: agentName });
   if (scopeBlocked) {
     return {
       allowed: false,
       permissionLevel,
       errorCode: GatekeeperErrorCode.SCOPE_RESTRICTION,
       reason: `Operation "${operation}" is not allowed on element type "${targetElementType}" due to scope restrictions in active element "${sourceElement}"`,
-      suggestion: `If "${sourceElement}" is an executing agent, call abort_execution for it. Otherwise, deactivate the element or use a different element type`,
+      suggestion: `If "${sourceElement}" is an executing agent, call ${abortCall}. Otherwise, deactivate the element or use a different element type`,
       policySource: 'element_policy',
       sourceIdentity: result.sourceIdentity,
     };
@@ -243,7 +246,7 @@ function createDenyDecision(
     permissionLevel,
     errorCode: GatekeeperErrorCode.ELEMENT_POLICY_VIOLATION,
     reason: `Operation "${operation}" is blocked by active element "${sourceElement}"'s deny policy`,
-    suggestion: `If "${sourceElement}" is an executing agent, call abort_execution for it. Otherwise, deactivate the element to proceed`,
+    suggestion: `If "${sourceElement}" is an executing agent, call ${abortCall}. Otherwise, deactivate the element to proceed`,
     policySource: 'element_policy',
     sourceIdentity: result.sourceIdentity,
   };

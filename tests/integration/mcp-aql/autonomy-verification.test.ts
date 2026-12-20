@@ -285,7 +285,7 @@ describe('Autonomy challenge verification end to end', () => {
       async function deniedRequest() {
         const denial = await list();
         expect(denial).toMatchObject({ success: false, error: expect.stringContaining('request_policy_override') });
-        const id = 'error' in denial ? denial.error?.match(/request_id "([^"]+)"/u)?.[1] : undefined;
+        const id = 'error' in denial ? denial.error?.match(/request_id: "([^"]+)"/u)?.[1] : undefined;
         expect(id).toMatch(UUID_V4);
         return id!;
       }
@@ -364,7 +364,7 @@ describe('Autonomy challenge verification end to end', () => {
         await activateDenyPolicy({ deny: [operation] });
         const read = () => runOverride(() => handler.handleRead({ operation, element_type: 'persona', params }));
         const refusal = await read();
-        const id = 'error' in refusal ? refusal.error?.match(/request_id "([^"]+)"/u)?.[1] : undefined;
+        const id = 'error' in refusal ? refusal.error?.match(/request_id: "([^"]+)"/u)?.[1] : undefined;
         expect(id).toMatch(UUID_V4);
         nativeApproval.mockResolvedValueOnce({ confirmed: true, code: totp.generate() });
         expect(await ask(id!)).toMatchObject({ success: true, data: { approved: true } });

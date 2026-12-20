@@ -1,6 +1,6 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
-import { getIntegrationTools, getPromotedIntegrationTools, getRemoteMcpBridgeTools } from '../../../../src/server/tools/IntegrationTools.js';
+import { getIntegrationReadTools, getIntegrationTools, getPromotedIntegrationTools, getRemoteMcpBridgeTools } from '../../../../src/server/tools/IntegrationTools.js';
 import type { IntegrationRequestGateway } from '../../../../src/web-console/modules/integrations/IntegrationRequestGateway.js';
 import {
   IntegrationPolicyUnavailableError,
@@ -18,6 +18,7 @@ import {
 } from '../../../../src/web-console/modules/integrations/AuthorizedIntegrationGateway.js';
 
 const REMOTE_DOCS = 'remote-docs';
+const EXECUTE_CONTEXT = { entry_point: 'mcp_aql_execute' } as const;
 
 function allowingPolicy(): IntegrationRequestPolicyEnforcer {
   return {
@@ -71,7 +72,7 @@ describe('IntegrationTools', () => {
       provider: 'gmail',
       method: 'POST',
       path: '/gmail/v1/users/me/messages/send',
-    });
+    }, EXECUTE_CONTEXT);
 
     expect(policy.authorize).toHaveBeenCalledWith({
       provider: 'gmail',
@@ -79,7 +80,7 @@ describe('IntegrationTools', () => {
       path: '/gmail/v1/users/me/messages/send',
       query: undefined,
       body: undefined,
-    }, undefined, { entry_point: 'discrete_tool' });
+    }, undefined, EXECUTE_CONTEXT);
     expect(gateway.request).not.toHaveBeenCalled();
     expect(JSON.parse(result.content[0].text)).toMatchObject({
       ok: false,
@@ -118,7 +119,7 @@ describe('IntegrationTools', () => {
       provider: 'gmail',
       method: 'GET',
       path: '/gmail/v1/users/me/profile',
-    });
+    }, EXECUTE_CONTEXT);
 
     expect(gateway.request).toHaveBeenCalled();
     expect(JSON.parse(result.content[0].text)).toMatchObject({
@@ -148,7 +149,7 @@ describe('IntegrationTools', () => {
       provider: 'gmail',
       method: 'GET',
       path: '/gmail/v1/users/me/profile',
-    });
+    }, EXECUTE_CONTEXT);
 
     expect(gateway.request).not.toHaveBeenCalled();
     expect(JSON.parse(result.content[0].text)).toMatchObject({
@@ -164,6 +165,7 @@ describe('IntegrationTools', () => {
     const gateway = {
       request: jest.fn<IntegrationRequestGateway['request']>(),
     } as unknown as IntegrationRequestGateway;
+    expect(getIntegrationTools(authorized(gateway, allowingPolicy())).map(entry => entry.tool.name)).toEqual(['integration_request']);
     const catalog = {
       listOperations: jest.fn<IntegrationOperationCatalog['listOperations']>().mockResolvedValue({
         provider: 'gmail',
@@ -188,22 +190,19 @@ describe('IntegrationTools', () => {
       describeOperation: jest.fn<IntegrationOperationCatalog['describeOperation']>(),
     } as unknown as IntegrationOperationCatalog;
 
-    const tools = getIntegrationTools(authorized(gateway, allowingPolicy()), authorizedCatalog(catalog, allowingPolicy()));
+    const tools = getIntegrationReadTools(authorizedCatalog(catalog, allowingPolicy()));
     expect(tools.map(entry => entry.tool.name)).toEqual([
-      'integration_request',
-      'ingest_openapi_spec',
-      'regenerate_integration_skill',
-      'list_operations',
-      'describe_operation',
+      'list_integration_operations',
+      'describe_integration_operation',
     ]);
 
-    const listTool = tools.find(candidate => candidate.tool.name === 'list_operations');
-    if (!listTool) throw new Error('list_operations tool missing');
+    const listTool = tools.find(candidate => candidate.tool.name === 'list_integration_operations');
+    if (!listTool) throw new Error('list_integration_operations tool missing');
     const result = await listTool.handler({
       provider: 'gmail',
       include_unavailable: true,
       include_skill: true,
-    });
+    }, EXECUTE_CONTEXT);
 
     expect(catalog.listOperations).toHaveBeenCalledWith({
       provider: 'gmail',
@@ -566,170 +565,7 @@ describe('IntegrationTools', () => {
     });
   });
 
-  it('runs integration write policy before OpenAPI ingestion', async () => {
-    const gateway = {
-      request: jest.fn<IntegrationRequestGateway['request']>(),
-    } as unknown as IntegrationRequestGateway;
-    const policy = approvalRequiredPolicy('cli-00000000-0000-4000-8000-000000000002');
-    const catalog = {
-      ingestOpenApiSpec: jest.fn<IntegrationOperationCatalog['ingestOpenApiSpec']>(),
-      regenerateSkill: jest.fn<IntegrationOperationCatalog['regenerateSkill']>(),
-      listOperations: jest.fn<IntegrationOperationCatalog['listOperations']>(),
-      describeOperation: jest.fn<IntegrationOperationCatalog['describeOperation']>(),
-    } as unknown as IntegrationOperationCatalog;
-
-    const ingestTool = getIntegrationTools(authorized(gateway, allowingPolicy()), authorizedCatalog(catalog, policy))
-      .find(candidate => candidate.tool.name === 'ingest_openapi_spec');
-    if (!ingestTool) throw new Error('ingest_openapi_spec tool missing');
-
-    const result = await ingestTool.handler({
-      provider: 'gmail',
-      spec: { openapi: '3.1.0', paths: { '/profile': { get: { responses: { 200: { description: 'ok' } } } } } },
-    });
-
-    expect(policy.authorize).toHaveBeenCalledWith({
-      provider: 'gmail',
-      method: 'PUT',
-      path: '_internal:/integration/openapi_spec',
-      body: {
-        spec: { openapi: '3.1.0', paths: { '/profile': { get: { responses: { 200: { description: 'ok' } } } } } },
-        regenerateSkill: false,
-      },
-    });
-    expect(catalog.ingestOpenApiSpec).not.toHaveBeenCalled();
-    expect(JSON.parse(result.content[0].text)).toMatchObject({
-      ok: false,
-      error: { code: 'integration_request_approval_required' },
-    });
-  });
-
-  it('calls OpenAPI ingestion through the operation catalog', async () => {
-    const gateway = {
-      request: jest.fn<IntegrationRequestGateway['request']>(),
-    } as unknown as IntegrationRequestGateway;
-    const catalog = {
-      ingestOpenApiSpec: jest.fn<IntegrationOperationCatalog['ingestOpenApiSpec']>().mockResolvedValue({
-        provider: 'gmail',
-        descriptorId: '00000000-0000-4000-8000-000000000001',
-        specHash: 'b'.repeat(64),
-        operationCount: 1,
-      }),
-      regenerateSkill: jest.fn<IntegrationOperationCatalog['regenerateSkill']>(),
-      listOperations: jest.fn<IntegrationOperationCatalog['listOperations']>(),
-      describeOperation: jest.fn<IntegrationOperationCatalog['describeOperation']>(),
-    } as unknown as IntegrationOperationCatalog;
-
-    const ingestTool = getIntegrationTools(authorized(gateway, allowingPolicy()), authorizedCatalog(catalog, allowingPolicy()))
-      .find(candidate => candidate.tool.name === 'ingest_openapi_spec');
-    if (!ingestTool) throw new Error('ingest_openapi_spec tool missing');
-
-    const result = await ingestTool.handler({
-      provider: 'gmail',
-      spec: { openapi: '3.1.0', paths: { '/profile': { get: { responses: { 200: { description: 'ok' } } } } } },
-      source_url: 'https://gmail.googleapis.com/openapi.json',
-      regenerate_skill: true,
-    });
-
-    expect(catalog.ingestOpenApiSpec).toHaveBeenCalledWith({
-      provider: 'gmail',
-      spec: { openapi: '3.1.0', paths: { '/profile': { get: { responses: { 200: { description: 'ok' } } } } } },
-      sourceUrl: 'https://gmail.googleapis.com/openapi.json',
-      regenerateSkill: true,
-    });
-    expect(JSON.parse(result.content[0].text)).toMatchObject({
-      ok: true,
-      result: {
-        provider: 'gmail',
-        operationCount: 1,
-      },
-    });
-  });
-
-  it('fails closed for integration management writes when policy evaluation is unavailable', async () => {
-    const gateway = {
-      request: jest.fn<IntegrationRequestGateway['request']>(),
-    } as unknown as IntegrationRequestGateway;
-    const policy = {
-      authorize: jest.fn<IntegrationRequestPolicyEnforcer['authorize']>()
-        .mockRejectedValue(new IntegrationPolicyUnavailableError()),
-    } as unknown as IntegrationRequestPolicyEnforcer;
-    const catalog = {
-      ingestOpenApiSpec: jest.fn<IntegrationOperationCatalog['ingestOpenApiSpec']>(),
-      regenerateSkill: jest.fn<IntegrationOperationCatalog['regenerateSkill']>(),
-      listOperations: jest.fn<IntegrationOperationCatalog['listOperations']>(),
-      describeOperation: jest.fn<IntegrationOperationCatalog['describeOperation']>(),
-    } as unknown as IntegrationOperationCatalog;
-
-    const ingestTool = getIntegrationTools(authorized(gateway, allowingPolicy()), authorizedCatalog(catalog, policy))
-      .find(candidate => candidate.tool.name === 'ingest_openapi_spec');
-    if (!ingestTool) throw new Error('ingest_openapi_spec tool missing');
-
-    const result = await ingestTool.handler({
-      provider: 'gmail',
-      spec: { openapi: '3.1.0', paths: { '/profile': { get: { responses: { 200: { description: 'ok' } } } } } },
-    });
-
-    expect(catalog.ingestOpenApiSpec).not.toHaveBeenCalled();
-    expect(JSON.parse(result.content[0].text)).toMatchObject({
-      ok: false,
-      error: {
-        code: 'integration_request_policy_unavailable',
-        status: 503,
-      },
-    });
-  });
-
-  it('calls generated skill regeneration through the operation catalog', async () => {
-    const gateway = {
-      request: jest.fn<IntegrationRequestGateway['request']>(),
-    } as unknown as IntegrationRequestGateway;
-    const catalog = {
-      ingestOpenApiSpec: jest.fn<IntegrationOperationCatalog['ingestOpenApiSpec']>(),
-      regenerateSkill: jest.fn<IntegrationOperationCatalog['regenerateSkill']>().mockResolvedValue({
-        name: 'using-gmail-integration',
-        content: '# Using Gmail',
-        byteLength: 13,
-        truncated: false,
-        regeneration: {
-          source: 'openapi_spec',
-          specHash: 'c'.repeat(64),
-          scopeFingerprint: 'gmail.readonly',
-          policy: 'regenerate_on_spec_hash_or_granted_scope_change_preserve_user_edits_by_creating_new_revision',
-        },
-        written: true,
-        portfolioAction: 'updated',
-        portfolioName: 'using-gmail-integration',
-      }),
-      listOperations: jest.fn<IntegrationOperationCatalog['listOperations']>(),
-      describeOperation: jest.fn<IntegrationOperationCatalog['describeOperation']>(),
-    } as unknown as IntegrationOperationCatalog;
-
-    const policy = allowingPolicy();
-    const tool = getIntegrationTools(authorized(gateway, allowingPolicy()), authorizedCatalog(catalog, policy))
-      .find(candidate => candidate.tool.name === 'regenerate_integration_skill');
-    if (!tool) throw new Error('regenerate_integration_skill tool missing');
-
-    const result = await tool.handler({ provider: 'gmail' });
-
-    expect(policy.authorize).toHaveBeenCalledWith({
-      provider: 'gmail',
-      method: 'PUT',
-      path: '_internal:/integration/generated_skill',
-    });
-    expect(catalog.regenerateSkill).toHaveBeenCalledWith({ provider: 'gmail' });
-    expect(JSON.parse(result.content[0].text)).toMatchObject({
-      ok: true,
-      result: {
-        portfolioAction: 'updated',
-        portfolioName: 'using-gmail-integration',
-      },
-    });
-  });
-
   it('returns structured operation catalog errors', async () => {
-    const gateway = {
-      request: jest.fn<IntegrationRequestGateway['request']>(),
-    } as unknown as IntegrationRequestGateway;
     const catalog = {
       listOperations: jest.fn<IntegrationOperationCatalog['listOperations']>(),
       describeOperation: jest.fn<IntegrationOperationCatalog['describeOperation']>()
@@ -741,14 +577,14 @@ describe('IntegrationTools', () => {
         )),
     } as unknown as IntegrationOperationCatalog;
 
-    const describeTool = getIntegrationTools(authorized(gateway, allowingPolicy()), authorizedCatalog(catalog, allowingPolicy()))
-      .find(candidate => candidate.tool.name === 'describe_operation');
-    if (!describeTool) throw new Error('describe_operation tool missing');
+    const describeTool = getIntegrationReadTools(authorizedCatalog(catalog, allowingPolicy()))
+      .find(candidate => candidate.tool.name === 'describe_integration_operation');
+    if (!describeTool) throw new Error('describe_integration_operation tool missing');
 
     const result = await describeTool.handler({
       provider: 'gmail',
       operation_id: 'missing',
-    });
+    }, EXECUTE_CONTEXT);
 
     expect(JSON.parse(result.content[0].text)).toMatchObject({
       ok: false,

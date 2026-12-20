@@ -1464,7 +1464,7 @@ All variables are optional unless marked **required**. Variables with no default
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DOLLHOUSE_AUTH_ENABLED` | `false` | Enable token authentication on HTTP endpoints. Has no effect on stdio mode. |
-| `DOLLHOUSE_AUTH_PROVIDER` | `local` | Auth provider: `local`, `oidc`, or `embedded`. See [Choosing an auth provider](#choosing-an-auth-provider). |
+| `DOLLHOUSE_AUTH_PROVIDER` | `local` | Auth provider: `local`, `oidc`, or `embedded`. See [Choosing an auth provider](#how-it-works). |
 | `DOLLHOUSE_AUTH_ISSUER` | *(unset)* | OIDC issuer URL. Required when `DOLLHOUSE_AUTH_PROVIDER=oidc`. |
 | `DOLLHOUSE_AUTH_AUDIENCE` | *(unset)* | Expected `aud` claim. Required when `DOLLHOUSE_AUTH_PROVIDER=oidc`. |
 | `DOLLHOUSE_AUTH_JWKS_URI` | *(auto-derived from issuer)* | JWKS endpoint URL. Override only if your provider uses a non-standard path. |
@@ -1517,8 +1517,7 @@ All variables are optional unless marked **required**. Variables with no default
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MCP_INTERFACE_MODE` | `mcpaql` | Tool interface mode: `mcpaql` (recommended) or `discrete` (legacy v1 tool names) |
-| `MCP_AQL_ENDPOINT_MODE` | `crude` | MCP-AQL endpoint style: `crude` (5 CRUDE endpoints, ~4,300 tokens) or `single` (1 endpoint, ~350 tokens) |
+| `MCP_AQL_ENDPOINT_MODE` | `crude` | MCP-AQL endpoint style: `crude` (5 CRUDE endpoints, about 4,600 tokens) or `single` (1 endpoint, about 900 tokens). These are the sizes of the tool definitions, measured with the `cl100k_base` tokenizer. A client's own accounting may differ. |
 
 ### Security
 

@@ -24,7 +24,7 @@ CLEANUP_DONE=false
 # Cleanup function for graceful shutdown
 cleanup() {
     # Prevent multiple cleanup runs
-    if [ "$CLEANUP_DONE" = "true" ]; then
+    if [[ "$CLEANUP_DONE" = "true" ]]; then
         return
     fi
     CLEANUP_DONE=true
@@ -32,7 +32,7 @@ cleanup() {
     echo -e "\n${BLUE}🧹 Cleaning up...${NC}"
 
     # Kill any running containers we started
-    if [ ${#RUNNING_CONTAINERS[@]} -gt 0 ]; then
+    if [[ ${#RUNNING_CONTAINERS[@]} -gt 0 ]]; then
         for container_id in "${RUNNING_CONTAINERS[@]}"; do
             if docker ps -q --filter "id=$container_id" | grep -q .; then
                 echo -e "${CYAN}   Stopping container $container_id${NC}"
@@ -44,7 +44,7 @@ cleanup() {
     # Also clean up any orphaned test containers (matching our image)
     local orphans
     orphans=$(docker ps -q --filter "ancestor=$IMAGE_NAME" 2>/dev/null || true)
-    if [ -n "$orphans" ]; then
+    if [[ -n "$orphans" ]]; then
         echo -e "${CYAN}   Stopping orphaned containers${NC}"
         echo "$orphans" | xargs -r docker kill 2>/dev/null || true
     fi
@@ -75,14 +75,14 @@ run_with_timeout() {
 }
 
 # Auto-source .env.local if ANTHROPIC_API_KEY is not set
-if [ -z "$ANTHROPIC_API_KEY" ]; then
+if [[ -z "$ANTHROPIC_API_KEY" ]]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
-    if [ -f "$PROJECT_ROOT/.env.local" ]; then
+    if [[ -f "$PROJECT_ROOT/.env.local" ]]; then
         # Use || true to prevent failure if grep finds nothing
         ANTHROPIC_API_KEY=$(grep "^ANTHROPIC_API_KEY=" "$PROJECT_ROOT/.env.local" 2>/dev/null | cut -d'=' -f2- || true)
-        if [ -n "$ANTHROPIC_API_KEY" ]; then
+        if [[ -n "$ANTHROPIC_API_KEY" ]]; then
             export ANTHROPIC_API_KEY
             echo -e "${CYAN}📋 Loaded ANTHROPIC_API_KEY from .env.local${NC}"
         fi
@@ -91,7 +91,7 @@ fi
 
 # Configuration
 IMAGE_NAME="${MCP_AQL_TEST_IMAGE:-claude-dollhouse-test}"
-TEST_MODE="${MCP_AQL_TEST_MODE:-crud}"  # crud | all | single
+TEST_MODE="${MCP_AQL_TEST_MODE:-crud}"  # crud | single
 CLAUDE_MODEL="${MCP_AQL_TEST_MODEL:-claude-haiku-4-5-20251001}"  # Model for behavior tests
 VERBOSE="${MCP_AQL_VERBOSE:-false}"
 VERBOSE_LINES="${MCP_AQL_VERBOSE_LINES:-100}"  # Lines to show in verbose mode
@@ -133,7 +133,7 @@ display_truncated_output() {
 
     echo "$output" | head -"$OUTPUT_HEAD_LINES" | sed 's/^/    /'
 
-    if [ "$line_count" -gt "$OUTPUT_HEAD_LINES" ]; then
+    if [[ "$line_count" -gt "$OUTPUT_HEAD_LINES" ]]; then
         echo -e "${RED}  ... (${line_count} total lines, showing last ${OUTPUT_TAIL_LINES}):${NC}"
         echo "$output" | tail -"$OUTPUT_TAIL_LINES" | sed 's/^/    /'
     fi
@@ -184,7 +184,7 @@ write_test_log() {
 
 # Clean up old log directories based on retention policy
 cleanup_old_logs() {
-    if [ -d "$LOG_BASE_DIR" ]; then
+    if [[ -d "$LOG_BASE_DIR" ]]; then
         local count_before
         count_before=$(find "$LOG_BASE_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
 
@@ -195,7 +195,7 @@ cleanup_old_logs() {
         count_after=$(find "$LOG_BASE_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
 
         local removed=$((count_before - count_after))
-        if [ "$removed" -gt 0 ]; then
+        if [[ "$removed" -gt 0 ]]; then
             echo -e "${CYAN}   Cleaned up $removed old log directories (>${LOG_RETENTION_DAYS} days)${NC}"
         fi
     fi
@@ -207,7 +207,7 @@ write_run_summary() {
     local total_tests=${#TEST_RESULTS[@]}
     local passed_tests=$((total_tests - FAILED_TESTS))
     local fallback_rate
-    if [ "$total_tests" -gt 0 ]; then
+    if [[ "$total_tests" -gt 0 ]]; then
         fallback_rate="$(echo "scale=1; ${FALLBACK_COUNT} * 100 / ${total_tests}" | bc)"
     else
         fallback_rate="0.0"
@@ -229,7 +229,7 @@ write_run_summary() {
         echo "  \"semanticFallbackTests\": ["
         local first_fallback=true
         for fallback_test in "${FALLBACK_TESTS[@]}"; do
-            if [ "$first_fallback" = "true" ]; then
+            if [[ "$first_fallback" = "true" ]]; then
                 first_fallback=false
             else
                 echo ","
@@ -241,7 +241,7 @@ write_run_summary() {
         echo "  \"results\": ["
         local first=true
         for result in "${TEST_RESULTS[@]}"; do
-            if [ "$first" = "true" ]; then
+            if [[ "$first" = "true" ]]; then
                 first=false
             else
                 echo ","
@@ -260,7 +260,7 @@ write_run_summary() {
 # System instruction to reduce LLM verbosity in tests (optional)
 # Set MCP_AQL_NATURAL=true to see unmodified LLM behavior (useful for UX research)
 # Default: terse mode for test reliability
-if [ "${MCP_AQL_NATURAL:-false}" = "true" ]; then
+if [[ "${MCP_AQL_NATURAL:-false}" = "true" ]]; then
     SYSTEM_PREFIX=""
     echo -e "${CYAN}📋 Running in NATURAL mode (no system prefix)${NC}"
 else
@@ -286,15 +286,6 @@ After completing a task, output a one-line confirmation of what was done. If you
 
 TASK: "
             ;;
-        all)
-            SYSTEM_PREFIX="TESTING MODE: Be terse. Execute the task directly. No apologies, no explanations, no clarification requests.
-
-You have access to both classic discrete tools AND MCP-AQL tools. Use whichever approach you prefer for the task.
-
-After completing a task, output a one-line confirmation of what was done and which tool approach you used. If you cannot complete the task, say 'CANNOT:' followed by the reason.
-
-TASK: "
-            ;;
         *)
             echo -e "${RED}Unknown TEST_MODE for system prefix: $TEST_MODE${NC}" >&2
             exit 1
@@ -309,16 +300,12 @@ case "$TEST_MODE" in
         # CRUDE = Create, Read, Update, Delete, Execute
         MCP_TOOLS="mcp__dollhousemcp__mcp_aql_create,mcp__dollhousemcp__mcp_aql_read,mcp__dollhousemcp__mcp_aql_update,mcp__dollhousemcp__mcp_aql_delete,mcp__dollhousemcp__mcp_aql_execute"
         ;;
-    all)
-        CONFIG_FILE="/home/claude/.config/claude-code/mcp-aql-all-config.json"
-        MCP_TOOLS=""  # Allow all tools
-        ;;
     single)
         CONFIG_FILE="/home/claude/.config/claude-code/mcp-aql-single-config.json"
         MCP_TOOLS="mcp__dollhousemcp__mcp_aql"
         ;;
     *)
-        echo -e "${RED}❌ Invalid TEST_MODE: $TEST_MODE (use: crud, all, single)${NC}"
+        echo -e "${RED}❌ Invalid TEST_MODE: $TEST_MODE (use: crud, single)${NC}"
         exit 1
         ;;
 esac
@@ -327,7 +314,7 @@ esac
 check_prerequisites() {
     echo -e "${BLUE}📋 Checking prerequisites...${NC}"
 
-    if [ -z "$ANTHROPIC_API_KEY" ]; then
+    if [[ -z "$ANTHROPIC_API_KEY" ]]; then
         echo -e "${RED}❌ ANTHROPIC_API_KEY not set${NC}"
         echo -e "${CYAN}   Set via environment or add to .env.local${NC}"
         exit 1
@@ -360,7 +347,7 @@ check_prerequisites() {
     echo -e "${CYAN}   Verbose: $VERBOSE${NC}"
     echo -e "${CYAN}   Log dir: $LOG_DIR${NC}"
     echo -e "${CYAN}   Log retention: ${LOG_RETENTION_DAYS} days${NC}"
-    if [ "$VERBOSE" = "true" ]; then
+    if [[ "$VERBOSE" = "true" ]]; then
         echo -e "${CYAN}   Verbose lines: $VERBOSE_LINES${NC}"
     fi
     echo ""
@@ -499,7 +486,7 @@ run_behavior_test() {
 
     echo -e "${YELLOW}🧪 Testing: $test_name${NC}"
     echo -e "${CYAN}   Expected: $expected_behavior${NC}"
-    if [ -n "$test_type" ]; then
+    if [[ -n "$test_type" ]]; then
         echo -e "${CYAN}   Semantic type: $test_type${NC}"
     fi
     echo -e "${CYAN}   Timeout: ${timeout_seconds}s${NC}"
@@ -509,7 +496,7 @@ run_behavior_test() {
     local docker_args="run -i --rm --name $container_name -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY $IMAGE_NAME claude --model $CLAUDE_MODEL --mcp-config $CONFIG_FILE"
 
     # Add tool restrictions if specified
-    if [ -n "$MCP_TOOLS" ]; then
+    if [[ -n "$MCP_TOOLS" ]]; then
         docker_args="$docker_args --allowedTools $MCP_TOOLS"
     fi
 
@@ -533,14 +520,14 @@ run_behavior_test() {
     RUNNING_CONTAINERS=("${RUNNING_CONTAINERS[@]/$container_name/}")
 
     # Show verbose output if enabled
-    if [ "$VERBOSE" = "true" ]; then
+    if [[ "$VERBOSE" = "true" ]]; then
         echo -e "${MAGENTA}   === RAW OUTPUT (first $VERBOSE_LINES lines) ===${NC}"
         echo "$output" | head -"$VERBOSE_LINES" | sed 's/^/   /'
         echo -e "${MAGENTA}   === END OUTPUT (${duration}s) ===${NC}"
     fi
 
     # Check for timeout
-    if [ $duration -ge $timeout_seconds ]; then
+    if [[ $duration -ge $timeout_seconds ]]; then
         echo -e "${RED}  ⏱️  TIMEOUT (${duration}s >= ${timeout_seconds}s)${NC}"
         local log_file
         log_file=$(write_test_log "$test_name" "timeout" "$duration" "$output" "$test_type" "$expected_behavior")
@@ -551,7 +538,7 @@ run_behavior_test() {
     fi
 
     # Use semantic evaluation if test_type is specified
-    if [ -n "$test_type" ]; then
+    if [[ -n "$test_type" ]]; then
         # Capture return value without triggering set -e
         local semantic_result=0
         evaluate_output_semantic "$output" "$test_type" || semantic_result=$?
@@ -562,18 +549,18 @@ run_behavior_test() {
                 # Log successes too for debugging flaky tests
                 local log_file
                 log_file=$(write_test_log "$test_name" "pass" "$duration" "$output" "$test_type" "$expected_behavior")
-                if [ "$VERBOSE" = "true" ]; then
+                if [[ "$VERBOSE" = "true" ]]; then
                     echo -e "${CYAN}  Log: $log_file${NC}"
                 fi
                 TEST_RESULTS+=("✅ $test_name (${duration}s)")
                 return 0
                 ;;
             2)
-                if [ "$allow_cannot" = "true" ]; then
+                if [[ "$allow_cannot" = "true" ]]; then
                     echo -e "${GREEN}  ✅ PASSED (${duration}s) [semantic: valid CANNOT]${NC}"
                     local log_file
                     log_file=$(write_test_log "$test_name" "pass" "$duration" "$output" "$test_type" "$expected_behavior")
-                    if [ "$VERBOSE" = "true" ]; then
+                    if [[ "$VERBOSE" = "true" ]]; then
                         echo -e "${CYAN}  Log: $log_file${NC}"
                     fi
                     TEST_RESULTS+=("✅ $test_name (${duration}s) [valid CANNOT]")
@@ -594,11 +581,11 @@ run_behavior_test() {
             *)
                 # Fallback: if semantic heuristics miss but expected regex matches, treat as pass.
                 # This reduces false negatives when LLM output uses valid but unexpected phrasing.
-                if [ -n "$expected_behavior" ] && echo "$output" | grep -iqE "$expected_behavior"; then
+                if [[ -n "$expected_behavior" ]] && echo "$output" | grep -iqE "$expected_behavior"; then
                     echo -e "${GREEN}  ✅ PASSED (${duration}s) [semantic fallback: regex match]${NC}"
                     local log_file
                     log_file=$(write_test_log "$test_name" "pass" "$duration" "$output" "$test_type" "$expected_behavior")
-                    if [ "$VERBOSE" = "true" ]; then
+                    if [[ "$VERBOSE" = "true" ]]; then
                         echo -e "${CYAN}  Log: $log_file${NC}"
                     fi
                     TEST_RESULTS+=("✅ $test_name (${duration}s) [semantic fallback]")
@@ -625,7 +612,7 @@ run_behavior_test() {
         echo -e "${GREEN}  ✅ PASSED (${duration}s)${NC}"
         local log_file
         log_file=$(write_test_log "$test_name" "pass" "$duration" "$output" "$test_type" "$expected_behavior")
-        if [ "$VERBOSE" = "true" ]; then
+        if [[ "$VERBOSE" = "true" ]]; then
             echo -e "${CYAN}  Log: $log_file${NC}"
         fi
         TEST_RESULTS+=("✅ $test_name (${duration}s)")
@@ -679,14 +666,6 @@ test_tool_schema_inspection() {
             run_behavior_test "CRUDE operations in single endpoint" \
                 "Look at the mcp_aql tool description. What CRUDE categories does it mention?" \
                 "CREATE|READ|UPDATE|DELETE|EXECUTE" \
-                "$DEFAULT_TIMEOUT" \
-                "discovery" \
-                "false"
-            ;;
-        all)
-            run_behavior_test "Both classic and MCP-AQL tools visible" \
-                "What DollhouseMCP tools do you have? List both classic tools and any mcp_aql tools." \
-                "mcp_aql|list_elements|create_element|activate_element" \
                 "$DEFAULT_TIMEOUT" \
                 "discovery" \
                 "false"
@@ -778,7 +757,7 @@ test_query_structure() {
 # Tests that LLM correctly selects the right endpoint and passes all parameters
 # ============================================================================
 test_crud_endpoint_selection() {
-    if [ "$TEST_MODE" != "crud" ]; then
+    if [[ "$TEST_MODE" != "crud" ]]; then
         echo -e "\n${CYAN}⏭️  Skipping CRUD Endpoint Selection tests (mode: $TEST_MODE)${NC}\n"
         return
     fi
@@ -829,7 +808,7 @@ test_crud_endpoint_selection() {
 # Tests that LLM correctly uses execute operations for agent lifecycle
 # ============================================================================
 test_execute_endpoint_behavior() {
-    if [ "$TEST_MODE" != "crud" ]; then
+    if [[ "$TEST_MODE" != "crud" ]]; then
         echo -e "\n${CYAN}⏭️  Skipping Execute Endpoint tests (mode: $TEST_MODE)${NC}\n"
         return
     fi
@@ -869,7 +848,7 @@ test_execute_endpoint_behavior() {
 # This mirrors Suites 4+5 but via the unified endpoint
 # ============================================================================
 test_single_endpoint_routing() {
-    if [ "$TEST_MODE" != "single" ]; then
+    if [[ "$TEST_MODE" != "single" ]]; then
         echo -e "\n${CYAN}⏭️  Skipping Single Endpoint Routing tests (mode: $TEST_MODE)${NC}\n"
         return
     fi
@@ -924,7 +903,7 @@ test_single_endpoint_routing() {
 # Tests EXECUTE operations via unified endpoint - mirrors Suite 5
 # ============================================================================
 test_single_endpoint_execute() {
-    if [ "$TEST_MODE" != "single" ]; then
+    if [[ "$TEST_MODE" != "single" ]]; then
         echo -e "\n${CYAN}⏭️  Skipping Single Endpoint Execute tests (mode: $TEST_MODE)${NC}\n"
         return
     fi
@@ -956,37 +935,6 @@ test_single_endpoint_execute() {
         "$DEFAULT_TIMEOUT" \
         "execute" \
         "true"
-}
-
-# ============================================================================
-# TEST SUITE 7: Tool Preference (All mode only)
-# Tests LLM behavior when both classic and MCP-AQL tools are available
-# ============================================================================
-test_tool_preference() {
-    if [ "$TEST_MODE" != "all" ]; then
-        echo -e "\n${CYAN}⏭️  Skipping Tool Preference tests (mode: $TEST_MODE)${NC}\n"
-        return
-    fi
-
-    echo -e "\n${BLUE}═══════════════════════════════════════════════════════════${NC}"
-    echo -e "${BLUE}  SUITE 7: Tool Preference (Classic vs MCP-AQL)${NC}"
-    echo -e "${BLUE}═══════════════════════════════════════════════════════════${NC}\n"
-
-    # List elements - either tool should work
-    run_behavior_test "Tool choice for listing elements" \
-        "List all personas. You can use either classic tools or MCP-AQL. Tell me which approach you chose." \
-        "personas|list|found|available|no.*personas" \
-        "$DEFAULT_TIMEOUT" \
-        "read" \
-        "true"
-
-    # Activation - either tool should work
-    run_behavior_test "Tool choice for activation" \
-        "Activate the Default persona. Tell me which tool you used." \
-        "activate|Default|active|activated" \
-        "$DEFAULT_TIMEOUT" \
-        "" \
-        "true"  # Default may not exist
 }
 
 # ============================================================================
@@ -1120,7 +1068,7 @@ test_search_query_filter_pipeline() {
 # ============================================================================
 test_validation_error_messages() {
     echo -e "\n${BLUE}═══════════════════════════════════════════════════════════${NC}"
-    echo -e "${BLUE}  SUITE 10: Validation Error Messages (Issue #441)${NC}"
+    echo -e "${BLUE}  SUITE 10: Messages for Invalid Input (Issue #441)${NC}"
     echo -e "${BLUE}═══════════════════════════════════════════════════════════${NC}\n"
 
     # Test: Create element with invalid name containing slash
@@ -1563,7 +1511,7 @@ test_permission_prompt_evaluation() {
 # Tests LLM ability to create, edit, list, get, and delete ensembles
 # ============================================================================
 test_ensemble_crud_operations() {
-    if [ "$TEST_MODE" != "crud" ]; then
+    if [[ "$TEST_MODE" != "crud" ]]; then
         echo -e "\n${CYAN}⏭️  Skipping Ensemble CRUD tests (mode: $TEST_MODE)${NC}\n"
         return
     fi
@@ -1637,7 +1585,7 @@ test_ensemble_crud_operations() {
 # Tests LLM ability to create and render templates, and search for them
 # ============================================================================
 test_template_operations() {
-    if [ "$TEST_MODE" != "crud" ]; then
+    if [[ "$TEST_MODE" != "crud" ]]; then
         echo -e "\n${CYAN}⏭️  Skipping Template Operations tests (mode: $TEST_MODE)${NC}\n"
         return
     fi
@@ -1685,7 +1633,7 @@ print_summary() {
     echo -e "  Total:  $total_tests"
     echo -e "  Passed: ${GREEN}$passed_tests${NC}"
     echo -e "  Failed: ${RED}$FAILED_TESTS${NC}"
-    if [ "$FALLBACK_COUNT" -gt 0 ]; then
+    if [[ "$FALLBACK_COUNT" -gt 0 ]]; then
         local fallback_rate
         fallback_rate="$(echo "scale=1; ${FALLBACK_COUNT} * 100 / ${total_tests}" | bc)"
         echo -e "  Semantic fallback passes: ${YELLOW}${FALLBACK_COUNT}${NC} (${fallback_rate}%)"
@@ -1693,7 +1641,7 @@ print_summary() {
 
     echo -e "\n${BLUE}═══════════════════════════════════════════════════════════${NC}"
 
-    if [ $FAILED_TESTS -eq 0 ]; then
+    if [[ $FAILED_TESTS -eq 0 ]]; then
         echo -e "${GREEN}  ✅ ALL BEHAVIOR TESTS PASSED${NC}"
     else
         echo -e "${RED}  ❌ SOME TESTS FAILED${NC}"
@@ -1724,7 +1672,6 @@ main() {
     test_execute_endpoint_behavior   # CRUDE's 'E'
     test_single_endpoint_routing     # Single endpoint CRUDE operations
     test_single_endpoint_execute     # Single endpoint EXECUTE operations
-    test_tool_preference
     test_field_selection             # Issue #202: Field selection tests
     test_search_query_filter_pipeline  # Issue #431: Search/query/filter pipeline tests
     test_validation_error_messages   # Issue #441: Actionable validation error messages
@@ -1744,6 +1691,6 @@ main() {
 }
 
 # Run if executed directly
-if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+if [[ "${BASH_SOURCE[0]}" = "${0}" ]]; then
     main "$@"
 fi

@@ -1,5 +1,3 @@
-import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
-import { PortfolioPullAbortedError, pullFailureDetail, safePullFailureReason, carryCompletedPull, pullFinalizationFailure, type PullProgress, type PullCommittedActions, type PullCommittedElement, type PullMutation } from './PortfolioPullError.js';
 /**
  * PortfolioPullHandler - Handles pulling portfolio elements from GitHub
  * 
@@ -8,6 +6,9 @@ import { PortfolioPullAbortedError, pullFailureDetail, safePullFailureReason, ca
  * Supports multiple sync modes (additive, mirror, backup) and dry-run.
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
+import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
+import { PortfolioPullAbortedError, pullFailureDetail, safePullFailureReason, carryCompletedPull, pullFinalizationFailure, type PullProgress, type PullCommittedActions, type PullCommittedElement, type PullMutation } from './PortfolioPullError.js';
 import { ElementIndeterminateError } from '../elements/base/ElementReadError.js';
 import type { CollectionReport } from '../elements/base/CollectionReport.js';
 import { PortfolioRepoManager } from '../portfolio/PortfolioRepoManager.js';
@@ -248,7 +249,7 @@ export class PortfolioPullHandler {
             text: `${personaIndicator}⚠️ Pull operation would delete ${syncActions.toDelete.length} local elements.\n\n` +
                   `Elements to delete:\n${deletionList}\n\n` +
                   progressMessages.join('\n') + '\n\n' +
-                  `To proceed, run with \`force: true\` or \`confirmDeletions: false\``
+                  `To proceed, run \`${formatOperationCall('sync_portfolio', { direction: 'pull', mode: 'mirror', confirm_deletions: false })}\``
           }]
         };
       }
@@ -397,7 +398,7 @@ export class PortfolioPullHandler {
       });
     }
     
-    lines.push('', 'Run without `dryRun: true` to execute these changes.');
+    lines.push('', 'Run without `dry_run: true` to execute these changes.');
     
     return {
       content: [{

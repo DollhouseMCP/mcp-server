@@ -424,7 +424,7 @@ This is test skill content.`;
       // Verify: Request confirmation
       expect(result.content[0].text).toContain('⚠️');
       expect(result.content[0].text).toContain('would delete');
-      expect(result.content[0].text).toContain('force: true');
+      expect(result.content[0].text).toContain('{ operation: "sync_portfolio", params: { direction: "pull", mode: "mirror", confirm_deletions: false } }');
 
       // Verify: Local-only file still exists (not deleted without confirmation)
       const exists = await fs.access(localSkillPath).then(() => true).catch(() => false);

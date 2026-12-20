@@ -13,7 +13,6 @@ import { env } from '../../../src/config/env.js';
 const original = {
   portfolio: process.env.DOLLHOUSE_PORTFOLIO_DIR,
   home: process.env.DOLLHOUSE_HOME_DIR,
-  mode: env.MCP_INTERFACE_MODE,
   endpoint: env.MCP_AQL_ENDPOINT_MODE,
 };
 const containers: DollhouseContainer[] = [];
@@ -28,16 +27,14 @@ afterEach(async () => {
   else process.env.DOLLHOUSE_PORTFOLIO_DIR = original.portfolio;
   if (original.home === undefined) delete process.env.DOLLHOUSE_HOME_DIR;
   else process.env.DOLLHOUSE_HOME_DIR = original.home;
-  env.MCP_INTERFACE_MODE = original.mode;
   env.MCP_AQL_ENDPOINT_MODE = original.endpoint;
 });
 
-async function create(configured: boolean, mode: 'discrete' | 'mcpaql'): Promise<HandlerBundle> {
+async function create(configured: boolean): Promise<HandlerBundle> {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'integration-read-registration-'));
   directories.push(directory);
   process.env.DOLLHOUSE_PORTFOLIO_DIR = directory;
   process.env.DOLLHOUSE_HOME_DIR = path.join(directory, 'home');
-  env.MCP_INTERFACE_MODE = mode;
   const container = new DollhouseContainer();
   containers.push(container);
   await container.preparePortfolio();
@@ -63,7 +60,7 @@ function names(bundle: HandlerBundle): string[] {
 describe('Integration READ registration', () => {
   it.each([true, false])('isolates two real containers, configured-first=%s', async configuredFirst => {
     env.MCP_AQL_ENDPOINT_MODE = 'crude';
-    const bundles = [await create(configuredFirst, 'mcpaql'), await create(!configuredFirst, 'mcpaql')];
+    const bundles = [await create(configuredFirst), await create(!configuredFirst)];
     for (const [index, bundle] of bundles.entries()) {
       const configured = index === 0 ? configuredFirst : !configuredFirst;
       expect(bundle.mcpAqlHandler.operations.getRoute('list_integration_operations') !== undefined).toBe(configured);
@@ -79,17 +76,6 @@ describe('Integration READ registration', () => {
       }
       const discovery = await bundle.mcpAqlHandler.handleRead({ operation: 'introspect', params: { query: 'operations' } });
       expect(JSON.stringify(discovery).includes('list_integration_operations')).toBe(configured);
-    }
-  }, 60_000);
-
-  it('keeps all five static tools in discrete mode and both read handlers operational', async () => {
-    const bundle = await create(true, 'discrete');
-    expect(names(bundle)).toEqual(expect.arrayContaining([
-      'integration_request', 'ingest_openapi_spec', 'regenerate_integration_skill', 'list_operations', 'describe_operation',
-    ]));
-    for (const name of ['list_operations', 'describe_operation']) {
-      const result = await bundle.toolRegistry.getHandler(name)!({ provider: 'missing', operation_id: 'missing' });
-      expect(JSON.parse(result.content[0].text)).toMatchObject({ ok: false, error: { code: expect.any(String) } });
     }
   }, 60_000);
 });

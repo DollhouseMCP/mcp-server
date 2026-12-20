@@ -1,6 +1,7 @@
 import { jest } from '@jest/globals';
 import { PersonaImporter } from '../../src/persona/export-import/PersonaImporter.js';
-import { ExportedPersona } from '../../src/persona/export-import/PersonaExporter.js';
+import { formatOperationCall } from '../../src/utils/operationCall.js';
+import { PersonaExporter, type ExportedPersona } from '../../src/persona/export-import/PersonaExporter.js';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
@@ -55,6 +56,18 @@ describe('PersonaImporter Basic Tests', () => {
     expect(result.success).toBe(true);
     expect(validate).toHaveBeenCalledTimes(1);
     if (format === 'markdown') expect(validate).toHaveBeenCalledWith(markdown);
+  });
+
+  it('imports an exported bundle using the inline JSON hint', async () => {
+    const exporter = new PersonaExporter('test-user');
+    const bundle = exporter.exportBundle([{ ...mockExportedPersona, unique_id: 'bundle-test' }]);
+    const encoded = exporter.toBase64(bundle);
+    const hint = exporter.formatBundleResult(bundle, encoded);
+    expect(hint).toContain(formatOperationCall('import_persona', { source: '<decoded bundle JSON>' }));
+    const source = Buffer.from(encoded, 'base64').toString('utf8');
+    const result = await importer.importPersona(source, new Map());
+    expect(result.success).toBe(true);
+    expect(result.message).toContain(mockExportedPersona.metadata.name);
   });
 
   describe('JSON Import', () => {

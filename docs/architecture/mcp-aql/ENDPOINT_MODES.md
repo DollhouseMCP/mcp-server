@@ -26,11 +26,13 @@ applies_to: PR #292 (MCP-AQL Single Endpoint)
 | Aspect | CRUDE Mode (5 Endpoints) | Single Mode (1 Endpoint) |
 |--------|--------------------------|--------------------------|
 | **Endpoints** | 5 semantic endpoints | 1 unified endpoint |
-| **Token Cost** | ~4,314 tokens | ~1,100 tokens |
+| **Token Cost** | About 4,600 tokens | About 900 tokens |
 | **Routing** | Client chooses endpoint | Server routes internally |
 | **Permission Control** | Endpoint-level granularity | Operation-level only |
 | **Client Complexity** | Must know which endpoint to use | Simple single entry point |
 | **Error Messages** | Semantic endpoint mismatch errors | Generic routing errors |
+
+The token costs are the sizes of the tool definitions, measured with the `cl100k_base` tokenizer. A client's own accounting may differ.
 
 ```mermaid
 graph TB
@@ -66,38 +68,17 @@ graph TB
 
 ## Configuration
 
-MCP-AQL mode is configured via the `MCP_INTERFACE_MODE` environment variable:
+The endpoint mode is configured with the `MCP_AQL_ENDPOINT_MODE` environment variable:
 
 ```bash
 # CRUDE mode (default) - 5 semantic endpoints
-MCP_INTERFACE_MODE=crude
+MCP_AQL_ENDPOINT_MODE=crude
 
 # Single mode - 1 unified endpoint
-MCP_INTERFACE_MODE=single
-
-# Both modes - All 6 endpoints available
-MCP_INTERFACE_MODE=all
+MCP_AQL_ENDPOINT_MODE=single
 ```
 
-### Configuration Implementation
-
-```typescript
-// Environment variable parsing
-const MCP_INTERFACE_MODE = process.env.MCP_INTERFACE_MODE || 'crude';
-
-// Available values: 'crude', 'single', 'all'
-switch (MCP_INTERFACE_MODE) {
-  case 'crude':
-    // Register: mcp_aql_create, mcp_aql_read, mcp_aql_update, mcp_aql_delete, mcp_aql_execute
-    break;
-  case 'single':
-    // Register: mcp_aql
-    break;
-  case 'all':
-    // Register all 6 endpoints
-    break;
-}
-```
+`MCP_INTERFACE_MODE` has been removed. The server ignores it and logs a warning at startup.
 
 ---
 
@@ -115,7 +96,7 @@ Each CRUDE endpoint exposes operations matching its semantic category:
   name: 'mcp_aql_create',
   description: `Additive, non-destructive operations.
 
-Supported operations: create_element, import_element, addEntry, activate_element, install_collection_content, submit_collection_content, init_portfolio, sync_portfolio, portfolio_element_manager, setup_github_auth, configure_oauth, import_persona
+Supported operations: create_element, import_element, addEntry, verify_challenge, release_deadlock, request_blocked_agent_reset, request_policy_override, beetlejuice_beetlejuice_beetlejuice, record_execution_step, install_collection_content, submit_collection_content, init_portfolio, sync_portfolio, portfolio_element_manager, setup_github_auth, configure_oauth, import_persona
 
 Element types: persona, skill, template, agent, memory, ensemble
 
@@ -132,17 +113,19 @@ These operations add new data without removing or overwriting existing content.`
 }
 ```
 
+`beetlejuice_beetlejuice_beetlejuice` is a test trigger for the verification system, not an operation for everyday use. It blocks the named agent (by default `beetlejuice-test-agent`) and returns a challenge ID with instructions for `verify_challenge`. Calling it leaves a real block in place, so do not use it to explore the operation list.
+
 #### mcp_aql_read
 
 ```typescript
-// Safe, read-only operations
+// mcp_aql_read - Read, search, activation and configuration
 {
   name: 'mcp_aql_read',
-  description: `Safe, read-only operations.
+  description: `Read, search, activation and configuration operations.
 
-Supported operations: search, list_elements, get_element, get_element_details, search_elements, query_elements, get_active_elements, validate_element, render, export_element, deactivate_element, introspect, browse_collection, search_collection, search_collection_enhanced, get_collection_content, get_collection_cache_health, portfolio_status, portfolio_config, search_portfolio, search_all, check_github_auth, oauth_helper_status, dollhouse_config, get_build_info, find_similar_elements, get_element_relationships, search_by_verb, get_relationship_stats
+Supported operations: activate_element, open_portfolio_browser, open_logs, open_metrics, open_permissions, open_setup, permission_prompt, evaluate_permission, get_effective_cli_policies, get_permission_authority, get_pending_cli_approvals, search, list_elements, get_element, get_element_details, search_elements, query_elements, get_active_elements, validate_element, render, export_element, deactivate_element, introspect, get_capabilities, get_execution_state, get_gathered_data, browse_collection, search_collection, search_collection_enhanced, get_collection_content, get_collection_cache_health, portfolio_status, portfolio_config, search_portfolio, search_all, check_github_auth, oauth_helper_status, dollhouse_config, convert_skill_format, get_build_info, get_cache_budget_report, query_logs, query_metrics, find_similar_elements, get_element_relationships, search_by_verb, get_relationship_stats
 
-These queries only read data and never modify server state.`
+Most operations here only read. Activation, deactivation, dollhouse_config (set, delete, reset, import) and portfolio_config change session or configuration state.`
 }
 ```
 
@@ -154,7 +137,7 @@ These queries only read data and never modify server state.`
   name: 'mcp_aql_update',
   description: `Modifying operations that overwrite data.
 
-Supported operations: edit_element
+Supported operations: edit_element, upgrade_element
 
 These operations modify existing data, potentially overwriting previous values.`
 }
@@ -182,7 +165,7 @@ These operations remove data. Use with caution.`
   name: 'mcp_aql_execute',
   description: `Execution lifecycle operations for executable elements.
 
-Supported operations: execute_agent, get_execution_state, record_execution_step, complete_execution, continue_execution
+Supported operations: confirm_operation, approve_cli_permission, execute_agent, complete_execution, continue_execution, abort_execution, prepare_handoff, resume_from_handoff
 
 These operations manage runtime execution state. Unlike CRUD operations, Execute operations handle the execution lifecycle.
 
@@ -304,7 +287,7 @@ sequenceDiagram
     participant Router as OperationRouter
     participant Handler as CRUDE Handler
 
-    Client->>mcp_aql: { operation: "delete_element", ... }
+    Client->>mcp_aql: { operation: "delete_element", element_type: "persona", params: { element_name: "OldPersona" } }
     mcp_aql->>Unified: handle(input)
     Unified->>Router: getRoute("delete_element")
     Router-->>Unified: { endpoint: "DELETE", ... }
@@ -380,24 +363,23 @@ graph TB
 
 ### Token Measurement
 
-Empirical token measurements from Claude Code MCP tool listing:
+These are the sizes of the tool definitions, measured as described under [Mode Comparison](#mode-comparison):
 
-| Mode | Endpoints/Tools | Measured Tokens | Token Reduction vs Discrete |
-|------|-----------------|-----------------|----------------------------|
-| **Discrete** | 42 tools | **~29,592** | — |
-| **CRUDE** | 5 endpoints | **~4,314** | 85% reduction |
-| **Single** | 1 endpoint | **~1,100** | 96% reduction |
+| Mode | Endpoints/Tools | Measured Tokens |
+|------|-----------------|-----------------|
+| **CRUDE** | 5 endpoints | **about 4,600** |
+| **Single** | 1 endpoint | **about 900** |
 
 **Per-Endpoint Breakdown (CRUDE Mode):**
 
 | Endpoint | Tokens |
 |----------|--------|
-| mcp_aql_create | 858 |
-| mcp_aql_read | 911 |
-| mcp_aql_update | 766 |
-| mcp_aql_delete | 783 |
-| mcp_aql_execute | 996 |
-| **Total** | **4,314** |
+| mcp_aql_create | about 1,330 |
+| mcp_aql_read | about 1,630 |
+| mcp_aql_update | about 410 |
+| mcp_aql_delete | about 310 |
+| mcp_aql_execute | about 950 |
+| **Total** | **about 4,600** |
 
 ### Help Text Generation
 
@@ -413,9 +395,11 @@ export function getOperationHelp(): string {
 - create_element: Create a new element
 - import_element: Import an element from exported data
 - addEntry: Add an entry to a memory element
-- activate_element: Activate an element for use in session
+- record_execution_step: Record agent progress
 
-### READ Operations (safe, read-only)
+### READ Operations (read, search, activation and configuration)
+- activate_element: Activate an element for use in session
+- get_execution_state: Query current execution state
 - list_elements: List elements with filtering and pagination
 - get_element: Retrieve a single element by name
 - search_elements: Full-text search across elements
@@ -430,7 +414,6 @@ export function getOperationHelp(): string {
 
 ### EXECUTE Operations (runtime lifecycle, potentially destructive)
 - execute_agent: Start execution of an agent
-- get_execution_state: Query current execution state
 ...
 `.trim();
 }

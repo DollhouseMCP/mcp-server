@@ -2,8 +2,6 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { ForkOnEditStrategy } from '../../../src/collection/shared-pool/ForkOnEditStrategy.js';
 import type { IProvenanceStore } from '../../../src/collection/shared-pool/IProvenanceStore.js';
-import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
-import { getElementTools } from '../../../src/server/tools/ElementTools.js';
 import { SECURITY_LIMITS } from '../../../src/security/constants.js';
 import { MCPAQLHandler, type HandlerRegistry } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import { Gatekeeper } from '../../../src/handlers/mcp-aql/Gatekeeper.js';
@@ -107,8 +105,8 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
     {type:ElementType.SKILL, input:{content:'a'.repeat(SECURITY_LIMITS.MAX_CONTENT_LENGTH+1)}, path:'content'},
     {type:ElementType.MEMORY, input:{entries:'wrong'}, path:'entries'},
   ];
-  it.each(refusals.flatMap(item=>[false,true].flatMap(nested=>['mcp-aql','discrete'].map(route=>({...item,nested,route})))))(
-    '$route $type $path nested=$nested refuses before writes',async({type,input,path,nested,route})=>{
+  it.each(refusals.flatMap(item=>[false,true].map(nested=>({...item,nested}))))(
+    'mcp-aql $type $path nested=$nested refuses before writes',async({type,input,path,nested})=>{
       const manager=await seed(type);
       const before=(await manager.findForUpdate(name))!.content;
       const save=jest.spyOn(manager,'save');
@@ -117,18 +115,7 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
       const ordinary=jest.spyOn(manager,'writeOrdinaryDefinitionContent');
       const handler=mcpHandler();
       const authored=nested?{metadata:input}:input;
-      let result:unknown;
-      if(route==='mcp-aql') {
-        result=await handler.handleUpdate({operation:'edit_element',params:{element_name:name,element_type:type,input:authored}});
-      } else {
-        // Exercise the real discrete adapter and refusal formatter with the same real managers.
-        const discrete=Object.assign(Object.create(ElementCRUDHandler.prototype), {getContext:()=>context}) as ElementCRUDHandler;
-        const tool=getElementTools(discrete).find(entry=>entry.tool.name==='edit_element')!;
-        const response=await tool.handler({name,type,input:authored});
-        expect(response.isError).toBe(true);
-        expect(response.content[0].text).toContain('refused:');
-        result=response.structuredContent;
-      }
+      const result=await handler.handleUpdate({operation:'edit_element',params:{element_name:name,element_type:type,input:authored}});
       const prefix=path.startsWith('[')?'metadata':'metadata.';
       const expectedPath=nested?prefix+path:path;
       expect(result).toMatchObject({success:false,code:'element_request_invalid',issues:expect.arrayContaining([expect.objectContaining({path:expectedPath,message:expect.any(String)})])});
@@ -153,8 +140,8 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
     {field: 'category', value: 'c'.repeat(51)},
     {field: 'name', value: 'Different Name'},
     {field: 'extraNotes', value: Array.from({length: 100}, () => 'a'.repeat(1000))},
-  ].flatMap(item => (item.field === 'extraNotes' ? [true] : [false, true]).flatMap(nested => ['mcp-aql', 'discrete'].map(route => ({...item, nested, route}))))) (
-    '$route refuses shared $field nested=$nested before any fork', async ({field, value, nested, route}) => {
+  ].flatMap(item => (item.field === 'extraNotes' ? [true] : [false, true]).map(nested => ({...item, nested})))) (
+    'mcp-aql refuses shared $field nested=$nested before any fork', async ({field, value, nested}) => {
       const type = ElementType.SKILL;
       const manager = await seed(type);
       const target = (await manager.findForUpdate(name))!;
@@ -172,16 +159,7 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
       context.forkOnEditStrategy = fork;
       const calls = [jest.spyOn(manager, 'save'), jest.spyOn(manager, 'writeOrdinaryDefinitionContent'), jest.spyOn(manager, 'replaceEditedElement')];
       const input = nested ? {metadata: {[field]: value}} : {[field]: value};
-      let result: unknown;
-      if (route === 'mcp-aql') {
-        result = await mcpHandler().handleUpdate({operation: 'edit_element', params: {element_name: name, element_type: type, input}});
-      } else {
-        const discrete = Object.assign(Object.create(ElementCRUDHandler.prototype), {getContext: () => context}) as ElementCRUDHandler;
-        const tool = getElementTools(discrete).find(entry => entry.tool.name === 'edit_element')!;
-        const response = await tool.handler({name, type, input});
-        expect(response.isError).toBe(true);
-        result = response.structuredContent;
-      }
+      const result = await mcpHandler().handleUpdate({operation: 'edit_element', params: {element_name: name, element_type: type, input}});
       expect(result).toMatchObject({success: false, code: 'element_request_invalid', issues: expect.arrayContaining([
         expect.objectContaining({path: field === 'extraNotes' ? 'metadata' : `${nested ? 'metadata.' : ''}${field}`})])});
       expect(evaluate).not.toHaveBeenCalled();

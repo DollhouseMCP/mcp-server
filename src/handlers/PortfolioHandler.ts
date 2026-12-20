@@ -1,3 +1,6 @@
+import { textResponse } from './textResponse.js';
+import { bulletList } from '../utils/bulletList.js';
+import { formatOperationCall } from '../utils/operationCall.js';
 import { PortfolioPullAbortedError, pullResultFinalizationFailure } from './PortfolioPullError.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../storage/TenantMemoryOperationProvider.js';
 import { elementReadFailure } from '../elements/base/ElementReadError.js';
@@ -336,7 +339,7 @@ export class PortfolioHandler {
         const guidance = `${this.indicatorService.getPersonaIndicator()}❌ **GitHub Authentication Required**
 
 🔐 **Quick Setup**:
-1. Run: \`setup_github_auth\` to authenticate
+1. Run: \`${formatOperationCall('setup_github_auth')}\` to authenticate
 2. Or use: \`gh auth login --web\` if you have GitHub CLI
 
 📝 **What this enables**:
@@ -411,10 +414,10 @@ export class PortfolioHandler {
             statusText += `  • Ensembles: ${ensembles}\n`;
             statusText += `  • **Total**: ${totalElements}\n\n`;
     
-            statusText += `🔄 **Sync Status**: Use sync_portfolio to update GitHub\n`;
+            statusText += `🔄 **Sync Status**: Use \`${formatOperationCall('sync_portfolio')}\` to update GitHub\n`;
           } else {
             statusText += `❌ **Repository**: No portfolio found\n`;
-            statusText += `💡 **Next Step**: Use init_portfolio to create one\n\n`;
+            statusText += `💡 **Next Step**: Use \`${formatOperationCall('init_portfolio')}\` to create one\n\n`;
             
             statusText += `📝 **What you'll get**:\n`;
             statusText += `  • GitHub repository for your elements\n`;
@@ -464,7 +467,7 @@ export class PortfolioHandler {
           this.assertMemoryOperation();
 
           const nextStep = options.repositoryName === undefined
-            ? 'Use portfolio_status to see details or sync_portfolio to upload elements.'
+            ? `Use ${formatOperationCall('portfolio_status')} to see details, then ${formatOperationCall('sync_portfolio')} to upload elements.`
             : 'For future status and sync calls, configure PORTFOLIO_REPOSITORY_NAME with this repository name.';
           if (!created) {
             return {
@@ -625,7 +628,7 @@ export class PortfolioHandler {
                 ? String(progress.syncCount)
                 : `${progress.syncCount}/${progress.totalElements}`;
               progress.syncText += `\n🛑 **Sync stopped** — ${count} elements synced.\n`;
-              progress.syncText += 'GitHub refused the token. Run `setup_github_auth` to sign in again.';
+              progress.syncText += `GitHub refused the token. Run \`${formatOperationCall('setup_github_auth')}\` to sign in again.`;
               progress.syncText += this.processTokenHint();
             }
 
@@ -814,8 +817,8 @@ export class PortfolioHandler {
             if (progress.syncCount > 0) {
               progress.syncText += `🚀 **Next Steps**:\n`;
               progress.syncText += `  • View your portfolio: https://github.com/${username}/${this.portfolioRepoManager.getRepositoryName()}\n`;
-              progress.syncText += `  • Share individual elements using \`submit_collection_content <name>\`\n`;
-              progress.syncText += `  • Keep portfolio updated with \`sync_portfolio\` regularly\n\n`;
+              progress.syncText += `  • Share individual elements using \`${formatOperationCall('submit_collection_content', { content: '<element name>' })}\`\n`;
+              progress.syncText += `  • Keep portfolio updated with \`${formatOperationCall('sync_portfolio')}\` regularly\n\n`;
             }
 
             progress.syncText += `Your elements are now available on GitHub!`;
@@ -855,10 +858,10 @@ export class PortfolioHandler {
               const uniqueErrorCodes = [...new Set(errorCodes)];
               
               if (uniqueErrorCodes.includes('PORTFOLIO_SYNC_001')) {
-                progress.syncText += `  • 🔐 **Auth Error**: Run \`setup_github_auth\` to re-authenticate\n`;
+                progress.syncText += `  • 🔐 **Auth Error**: Run \`${formatOperationCall('setup_github_auth')}\` to re-authenticate\n`;
               }
               if (uniqueErrorCodes.includes('PORTFOLIO_SYNC_002')) {
-                progress.syncText += `  • 📁 **Repo Missing**: Run \`init_portfolio\` to create your repository\n`;
+                progress.syncText += `  • 📁 **Repo Missing**: Run \`${formatOperationCall('init_portfolio')}\` to create your repository\n`;
               }
               if (uniqueErrorCodes.includes('PORTFOLIO_SYNC_004')) {
                 progress.syncText += `  • 🔧 **API Error**: GitHub response format issue - please report this bug\n`;
@@ -869,8 +872,8 @@ export class PortfolioHandler {
               
               // General tips
               progress.syncText += `  • Check element file formats and metadata\n`;
-              progress.syncText += `  • Try syncing individual elements with \`portfolio_element_manager\` (upload operation)\n`;
-              progress.syncText += `  • Use \`sync_portfolio\` with \`dry_run=true\` to preview issues\n\n`;
+              progress.syncText += `  • Try syncing individual elements with \`${formatOperationCall('portfolio_element_manager', { operation: 'upload', element_name: '<element name>', element_type: '<element type>' })}\`\n`;
+              progress.syncText += `  • Use \`${formatOperationCall('sync_portfolio', { dry_run: true })}\` to preview issues\n\n`;
               
               // Add error code legend if we found any
               if (uniqueErrorCodes.length > 0) {
@@ -960,21 +963,20 @@ export class PortfolioHandler {
           this.assertMemoryOperation();
 
           if (!portfolioExists) {
-            return {
-              content: [{
-                type: "text",
-                text: `${this.indicatorService.getPersonaIndicator()}❌ **No Portfolio Repository Found**\n\n` +
-                      `🏠 **Quick Setup**:\n` +
-                      `1. Run: \`init_portfolio\` to create your GitHub portfolio\n` +
-                      `2. This creates: https://github.com/[username]/${this.portfolioRepoManager.getRepositoryName()}\n\n` +
-                      `📝 **What you'll get**:\n` +
-                      `• Public repository to showcase your AI elements\n` +
-                      `• Organized structure for personas, skills, templates, and agents\n` +
-                      `• Automatic syncing of your local portfolio\n` +
-                      `• Community sharing capabilities\n\n` +
-                      `🚀 **After setup**: Use \`sync_portfolio\` to upload your content!`
-              }]
-            };
+            return textResponse(
+              `${this.indicatorService.getPersonaIndicator()}❌ **No Portfolio Repository Found**\n\n` +
+              `🏠 **Quick Setup**:\n` +
+              `1. Run: \`${formatOperationCall('init_portfolio')}\` to create your GitHub portfolio\n` +
+              `2. This creates: https://github.com/[username]/${this.portfolioRepoManager.getRepositoryName()}\n\n` +
+              `📝 **What you'll get**:\n` +
+              bulletList([
+                'Public repository to showcase your AI elements',
+                'Organized structure for personas, skills, templates, and agents',
+                'Automatic syncing of your local portfolio',
+                'Community sharing capabilities',
+              ]) + '\n\n' +
+              `🚀 **After setup**: Use \`${formatOperationCall('sync_portfolio')}\` to upload your content!`
+            );
           }
 
           if (options.dryRun) {
@@ -1061,24 +1063,32 @@ export class PortfolioHandler {
               return text;
     }
 
+    private searchSummary(count: number, elementType?: ElementType): string {
+      let text = '';
+      if (elementType) {
+        text += `**Type Filter**: ${elementType}\n`;
+      }
+
+      text += `**Found**: ${count} element${count === 1 ? '' : 's'}\n\n`;
+
+      if (count === 0) {
+        text += `No elements found matching your search criteria.\n\n`;
+        text += `**Tips for better results:**\n`;
+        text += `• Try different keywords or partial names\n`;
+        text += `• Remove the type filter to search all element types\n`;
+      }
+      return text;
+    }
+
     private formatPortfolioSearch(query: string, results: Awaited<ReturnType<PortfolioIndexManager['search']>>, elementType: ElementType | undefined, maxResults: number) {
           // Format the results
           let text = `${this.indicatorService.getPersonaIndicator()}🔍 **Portfolio Search Results**\n\n`;
           text += `**Query**: "${query}"\n`;
 
-          if (elementType) {
-            text += `**Type Filter**: ${elementType}\n`;
-          }
-
-          text += `**Found**: ${results.length} element${results.length === 1 ? '' : 's'}\n\n`;
-
+          text += this.searchSummary(results.length, elementType);
           if (results.length === 0) {
-            text += `No elements found matching your search criteria.\n\n`;
-            text += `**Tips for better results:**\n`;
-            text += `• Try different keywords or partial names\n`;
-            text += `• Remove the type filter to search all element types\n`;
             text += `• Check spelling and try synonyms\n`;
-            text += `• Use the list_elements tool to see all available content`;
+            text += `• List each element type with \`${formatOperationCall('list_elements', { element_type: '<element type>' })}\``;
           } else {
             text += `**Results:**\n\n`;
 
@@ -1091,17 +1101,12 @@ export class PortfolioHandler {
             }
 
             text += `💡 **Next steps:**\n`;
-            text += `• Use get_element_details to see full content\n`;
-            text += `• Use activate_element to activate elements\n`;
-            text += `• Use submit_collection_content to share with the community`;
+            text += `• Use \`${formatOperationCall('get_element_details', { element_name: '<element name>', element_type: '<element type>' })}\` to see full content\n`;
+            text += `• Use \`${formatOperationCall('activate_element', { element_name: '<element name>', element_type: '<element type>' })}\` to activate elements\n`;
+            text += `• Use \`${formatOperationCall('submit_collection_content', { content: '<element name>' })}\` to share with the community`;
           }
 
-          return {
-            content: [{
-              type: "text",
-              text
-            }]
-          };
+          return textResponse(text);
 
     }
 
@@ -1229,20 +1234,11 @@ export class PortfolioHandler {
           text += `**Sources**: ${sources.join(', ')}
 `;
           
-          if (elementType) {
-            text += `**Type Filter**: ${elementType}\n`;
-          }
-          
-          text += `**Found**: ${results.length} element${results.length === 1 ? '' : 's'}\n\n`;
-    
+          text += this.searchSummary(results.length, elementType);
           if (results.length === 0) {
-            text += `No elements found matching your search criteria.\n\n`;
-            text += `**Tips for better results:**\n`;
-            text += `• Try different keywords or partial names\n`;
-            text += `• Remove the type filter to search all element types\n`;
             text += `• Include more sources: local, github, collection\n`;
             text += `• Check spelling and try synonyms\n`;
-            text += `• Use browse_collection to explore available content`;
+            text += `• Use \`${formatOperationCall('browse_collection')}\` to explore available content`;
           } else {
             text += `**Results:**\n\n`;
             
@@ -1257,18 +1253,13 @@ export class PortfolioHandler {
             }
             
             text += `💡 **Next steps:**\n`;
-            text += `• Use get_element_details to see full content\n`;
-            text += `• Use install_collection_content for collection items\n`;
-            text += `• Use activate_element for local elements\n`;
+            text += `• Use \`${formatOperationCall('get_element_details', { element_name: '<element name>', element_type: '<element type>' })}\` to see full content\n`;
+            text += `• Use \`${formatOperationCall('install_collection_content', { path: '<collection path>' })}\` for collection items\n`;
+            text += `• Use \`${formatOperationCall('activate_element', { element_name: '<element name>', element_type: '<element type>' })}\` for local elements\n`;
             text += `• Check for duplicates before submitting new content`;
           }
     
-          return {
-            content: [{
-              type: "text",
-              text
-            }]
-          };
+          return textResponse(text);
 
     }
 

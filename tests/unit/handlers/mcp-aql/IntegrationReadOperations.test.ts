@@ -29,8 +29,8 @@ import { MCPAQLHandler, type HandlerRegistry } from '../../../../src/handlers/mc
 import { buildOperationSummary } from '../../../../src/handlers/mcp-aql/OperationSummary.js';
 import { Gatekeeper } from '../../../../src/handlers/mcp-aql/Gatekeeper.js';
 import { getMCPAQLTools } from '../../../../src/server/tools/MCPAQLTools.js';
-import { getIntegrationTools } from '../../../../src/server/tools/IntegrationTools.js';
-import { AuthorizedIntegrationOperationCatalog, type AuthorizedIntegrationGateway } from '../../../../src/web-console/modules/integrations/AuthorizedIntegrationGateway.js';
+import { getIntegrationReadTools } from '../../../../src/server/tools/IntegrationTools.js';
+import { AuthorizedIntegrationOperationCatalog } from '../../../../src/web-console/modules/integrations/AuthorizedIntegrationGateway.js';
 import { IntegrationRequestPolicyEnforcer } from '../../../../src/web-console/modules/integrations/IntegrationRequestPolicy.js';
 import { getDefaultPermissionLevel, getOperationsAtLevel } from '../../../../src/handlers/mcp-aql/policies/OperationPolicies.js';
 import type { ActiveElement } from '../../../../src/handlers/mcp-aql/policies/ElementPolicies.js';
@@ -41,10 +41,10 @@ import { StaticAuditHmacKeyResolver } from '../../../../src/security/auditHmacKe
 import { env } from '../../../../src/config/env.js';
 
 const LIST = 'list_integration_operations';
+const EXECUTE_CONTEXT = { entry_point: 'mcp_aql_execute' } as const;
 const DESCRIBE = 'describe_integration_operation';
 const originalMode = env.MCP_AQL_ENDPOINT_MODE;
-const originalInterface = env.MCP_INTERFACE_MODE;
-afterEach(() => { env.MCP_INTERFACE_MODE = originalInterface; env.MCP_AQL_ENDPOINT_MODE = originalMode; jest.restoreAllMocks(); });
+afterEach(() => { env.MCP_AQL_ENDPOINT_MODE = originalMode; jest.restoreAllMocks(); });
 
 function setup(configured = true, options: Parameters<typeof createCatalog>[0] = { scopes: [GMAIL_READONLY] }, policy: { gatekeeper?: Gatekeeper; elements?: ActiveElement[]; tools?: AgentToolConfig; dbMode?: boolean } = {}) {
   const fixture = createCatalog(options);
@@ -65,7 +65,7 @@ function setup(configured = true, options: Parameters<typeof createCatalog>[0] =
     isDbMode: policy.dbMode ?? true,
   } as unknown as HandlerRegistry;
   const handler = new MCPAQLHandler(handlers, fixture.contextTracker);
-  const standalone = getIntegrationTools({} as AuthorizedIntegrationGateway, catalog);
+  const standalone = getIntegrationReadTools(catalog);
   return { ...fixture, handler, standalone, gatekeeper };
 }
 
@@ -84,7 +84,6 @@ const MANAGEMENT = ['create_integration_spec', 'update_integration_spec', 'creat
 describe.each(['crude', 'single'] as const)('strict integration management routing (%s)', mode => {
 
   it('preserves original-call retry guidance after a real management approval', async () => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
     await invoke(fixture, 'create_integration_spec', { provider: 'gmail', spec: openApiSpec() });
@@ -98,7 +97,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
     expect(JSON.stringify(result)).not.toContain('with operation integration_request');
   });
   it('audits an approval-required management call as failed without changing its response', async () => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
     const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
@@ -110,7 +108,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
   });
 
   it.each(MANAGEMENT)('advertises %s only when configured and rejects wrong endpoints', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
     const endpoint = operation.startsWith('create') ? 'CREATE' : 'UPDATE';
@@ -122,7 +119,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
   });
 
   it.each(MANAGEMENT)('blocks whole batches containing %s before dispatch', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
     const list = jest.spyOn(fixture.catalog, 'listOperations');
@@ -159,7 +155,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
   });
 
   it.each(['create_integration_spec', 'update_integration_spec'])('rejects regenerate_skill on %s before catalog writes', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
     const before = await fixture.specStore.findByDescriptorId(DESCRIPTOR_ID);
@@ -170,7 +165,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
   });
 
   it.each(MANAGEMENT)('rejects boundary-changing flags for %s without writes', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
     const create = jest.spyOn(fixture.specStore, 'create');
@@ -185,7 +179,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
   });
 
   it.each(MANAGEMENT)('preserves payload keys and rejects unconfigured calls for %s', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const method = { create_integration_spec: 'createSpec', update_integration_spec: 'updateSpec', create_integration_skill: 'createSkill', update_integration_skill: 'updateSkill' }[operation] as 'createSpec';
     const payload = JSON.parse('{"name":"root","nested":{"constructor":{"name":"retained"},"prototype":42,"__proto__":{"name":"retained"}}}');
@@ -211,7 +204,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
   });
 
   it.each(MANAGEMENT)('enforces identity, visibility and connection before writing %s', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     for (const state of ['unauthenticated', 'disconnected', 'invisible', 'non-owner'] as const) {
       if (state === 'non-owner' && operation.endsWith('skill')) continue;
@@ -230,7 +222,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
   });
 
   it.each(MANAGEMENT.flatMap(operation => [false, true].map(confirm => ({ operation, confirm }))))('uses one management approval for $operation (element confirm: $confirm)', async ({ operation, confirm }) => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const elements: ActiveElement[] = confirm ? [{ type: 'persona', name: 'guard', metadata: { name: 'guard', gatekeeper: {
       confirm: [operation], externalRestrictions: { description: 'Allow target', allowPatterns: ['integration_request:*'] },
@@ -281,7 +272,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
   });
 
   it.each(MANAGEMENT)('never treats element allow or generic confirmation as management approval for %s', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const elements: ActiveElement[] = [{ type: 'persona', name: 'guard', metadata: { name: 'guard', gatekeeper: {
       allow: [operation],
@@ -295,7 +285,6 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
   });
 
   it.each(['mcp_aql_create', 'mcp_aql_update'])('enforces executing agent restriction %s', async denied => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup(true, undefined, { tools: { allowed: [], denied: [denied] }, dbMode: false });
     await runAsUser(fixture.contextTracker, async () => {
@@ -305,29 +294,19 @@ describe.each(['crude', 'single'] as const)('strict integration management routi
       }
     });
   });
-
-  it('removes both legacy management tools only in MCP-AQL registration', () => {
-    const fixture = setup();
-    const tools = getIntegrationTools({} as AuthorizedIntegrationGateway, new AuthorizedIntegrationOperationCatalog({
-      catalog: fixture.catalog, policyEnforcer: new IntegrationRequestPolicyEnforcer({ gatekeeper: fixture.gatekeeper, getActiveElements: async () => [] }),
-    }), false);
-    expect(tools.map(entry => entry.tool.name)).toEqual(['integration_request']);
-    expect(fixture.standalone.map(entry => entry.tool.name)).toEqual(expect.arrayContaining(['ingest_openapi_spec', 'regenerate_integration_skill']));
-  });
 });
 
 describe.each(['crude', 'single'] as const)('Integration catalog READ operations (%s)', mode => {
   it('preserves standalone results, parameters and in-memory skill previews', async () => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
     const writeSpec = jest.spyOn(fixture.specStore, 'upsert');
-    for (const [operation, oldName, params] of [
-      [LIST, 'list_operations', { provider: 'gmail', include_unavailable: true, include_skill: true, fields: ['missing'] }],
-      [DESCRIBE, 'describe_operation', { provider: 'gmail', operation_id: 'listMessages', fields: ['missing'] }],
+    for (const [operation, params] of [
+      [LIST, { provider: 'gmail', include_unavailable: true, include_skill: true, fields: ['missing'] }],
+      [DESCRIBE, { provider: 'gmail', operation_id: 'listMessages', fields: ['missing'] }],
     ] as const) {
       await runAsUser(fixture.contextTracker, async () => {
-        const expected = await fixture.standalone.find(tool => tool.tool.name === oldName)!.handler(params);
+        const expected = await fixture.standalone.find(tool => tool.tool.name === operation)!.handler(params, EXECUTE_CONTEXT);
         const result = await invoke(fixture, operation, params);
         expect(result.success).toBe(true);
         expect(result.data).toEqual(expected);
@@ -337,12 +316,11 @@ describe.each(['crude', 'single'] as const)('Integration catalog READ operations
   });
 
   it('agrees across dispatch, introspection, capabilities and descriptions', async () => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
     for (const operation of [LIST, DESCRIBE]) {
       const details = await invoke(fixture, 'introspect', { query: 'operations', name: operation });
-      expect(details.data.operation).toMatchObject({ element_name: operation, endpoint: 'READ', mcpTool: 'mcp_aql_read' });
+      expect(details.data.operation).toMatchObject({ element_name: operation, endpoint: 'READ', mcpTool: mode === 'single' ? 'mcp_aql' : 'mcp_aql_read' });
       expect(details.data.operation.parameters.map((p: { element_name: string }) => p.element_name)).toContain('provider');
       const capabilities = await invoke(fixture, 'get_capabilities');
       expect(JSON.stringify(capabilities)).toContain(operation);
@@ -356,7 +334,6 @@ describe.each(['crude', 'single'] as const)('Integration catalog READ operations
   });
 
   it.each([true, false])('keeps availability per handler with configured-first=%s', async configuredFirst => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const pair = [setup(configuredFirst), setup(!configuredFirst)];
     for (const [index, fixture] of pair.entries()) {
@@ -377,18 +354,16 @@ describe.each(['crude', 'single'] as const)('Integration catalog READ operations
 
 
   it('preserves arbitrary nested result keys despite a fields parameter', async () => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
     const payload = JSON.parse('{"name":"root","nested":{"name":"nested","constructor":{"name":"retained"},"prototype":42,"__proto__":{"name":"also retained"}}}');
     jest.spyOn(fixture.catalog, 'listOperations').mockResolvedValue(payload);
     const params = { provider: 'gmail', fields: ['missing'] };
-    const expected = await fixture.standalone.find(tool => tool.tool.name === 'list_operations')!.handler(params);
+    const expected = await fixture.standalone.find(tool => tool.tool.name === LIST)!.handler(params, EXECUTE_CONTEXT);
     expect((await invoke(fixture, LIST, params)).data).toEqual(expected);
   });
 
   it.each(['disconnected', 'invisible'] as const)('preserves %s provider checks', async state => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup(true, {
       scopes: [GMAIL_READONLY],
@@ -397,7 +372,7 @@ describe.each(['crude', 'single'] as const)('Integration catalog READ operations
     });
     await runAsUser(fixture.contextTracker, async () => {
       const params = { provider: 'gmail', include_unavailable: true };
-      const expected = await fixture.standalone.find(tool => tool.tool.name === 'list_operations')!.handler(params);
+      const expected = await fixture.standalone.find(tool => tool.tool.name === LIST)!.handler(params, EXECUTE_CONTEXT);
       expect(responseText(expected).ok).toBe(false);
       expect((await invoke(fixture, LIST, params)).data).toEqual(expected);
     });
@@ -405,7 +380,6 @@ describe.each(['crude', 'single'] as const)('Integration catalog READ operations
   });
 
   it('filters scopes without granting them or writing a preview', async () => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const portfolioStore = new InMemoryPortfolioElementStore();
     const fixture = setup(true, { scopes: [GMAIL_READONLY], portfolioStore });
@@ -435,10 +409,9 @@ describe.each(['crude', 'single'] as const)('Integration catalog READ operations
     }
   });
   it('retains configured discovery without identity and returns the catalog error', async () => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup();
-    const expected = await fixture.standalone.find(tool => tool.tool.name === 'list_operations')!.handler({ provider: 'gmail' });
+    const expected = await fixture.standalone.find(tool => tool.tool.name === LIST)!.handler({ provider: 'gmail' }, EXECUTE_CONTEXT);
     expect(responseText(expected).ok).toBe(false);
     const result = await invoke(fixture, LIST, { provider: 'gmail' });
     expect(result.success).toBe(true);
@@ -448,7 +421,6 @@ describe.each(['crude', 'single'] as const)('Integration catalog READ operations
 });
 describe.each(['crude', 'single'] as const)('Integration READ policy enforcement (%s)', mode => {
   it.each([LIST, DESCRIBE])('confirms %s without leaking through a shared Gatekeeper', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const elements: ActiveElement[] = [{ type: 'persona', name: 'reviewer', metadata: { name: 'reviewer', gatekeeper: { confirm: [operation] } } }];
     const configured = setup(true, undefined, { elements, dbMode: false });
@@ -474,13 +446,11 @@ describe.each(['crude', 'single'] as const)('Integration READ policy enforcement
   });
 
   it.each([LIST, DESCRIBE])('reports %s as already approved with no confirmation policy', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     expect(await invoke(setup(true, undefined, { dbMode: false }), 'confirm_operation', { operation })).toMatchObject({ success: true, data: { confirmed: true } });
   });
 
   it.each([LIST, DESCRIBE])('uses the configured schema description in the %s confirmation summary', async operation => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup(true, undefined, { dbMode: false });
     const confirmation = await invoke(fixture, 'confirm_operation', { operation, provider: 'gmail' });
@@ -498,7 +468,6 @@ describe.each(['crude', 'single'] as const)('Integration READ policy enforcement
   });
 
   it.each([{ allowed: [], denied: ['mcp_aql_read'] }, { allowed: ['mcp_aql_create'] }])('enforces agent tool restrictions %j', async tools => {
-    env.MCP_INTERFACE_MODE = 'mcpaql';
     env.MCP_AQL_ENDPOINT_MODE = mode;
     const fixture = setup(true, undefined, { tools, dbMode: false });
     const catalogCall = jest.spyOn(fixture.catalog, 'listOperations');

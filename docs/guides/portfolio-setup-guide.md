@@ -68,7 +68,7 @@ For later status and sync calls to use a custom repository name, set `PORTFOLIO_
 Ask your AI: "Install the creative writer persona from the collection"
 
 ```json
-mcp_aql_create { "operation": "install_collection_content", "params": { "element_type": "persona", "element_name": "Creative-Writer" } }
+mcp_aql_create { "operation": "install_collection_content", "params": { "path": "library/personas/creative-writer.md" } }
 ```
 
 > **Expected result:** The Creative Writer persona is installed to `~/.dollhouse/portfolio/personas/creative-writer.md`.
@@ -77,21 +77,33 @@ mcp_aql_create { "operation": "install_collection_content", "params": { "element
 
 Ask your AI: "Upload the creative writer persona to my GitHub portfolio"
 
+Individual uploads and downloads require sync, which is off by default. To opt in, enable sync, then request the upload. The first request goes to the read endpoint because `dollhouse_config` is a read-endpoint operation, even when it changes a setting. The upload request returns a preview.
+
 ```json
-mcp_aql_create { "operation": "portfolio_element_manager", "params": { "action": "push", "element_type": "persona", "element_name": "creative-writer" } }
+mcp_aql_read { "operation": "dollhouse_config", "params": { "action": "set", "setting": "sync.enabled", "value": "true" } }
+mcp_aql_create { "operation": "portfolio_element_manager", "params": { "operation": "upload", "element_type": "personas", "element_name": "creative-writer" } }
 ```
 
-> **Expected result:** The persona is uploaded to your GitHub portfolio repository.
+`portfolio_element_manager` takes its own `operation` inside `params`. The outer `operation` picks the MCP-AQL operation, and the inner one picks the action, such as `list-remote`, `download`, `upload` or `compare`.
+
+Review the preview. If you approve, repeat the request with `options.dry_run` set to `false`:
+
+```json
+mcp_aql_create { "operation": "portfolio_element_manager", "params": { "operation": "upload", "element_type": "personas", "element_name": "creative-writer", "options": { "dry_run": false } } }
+```
+
+The success response confirms the upload to your GitHub portfolio.
 
 ### Step 5 — Optional Community Submission
 
-Ask your AI: "Submit the creative writer persona to the community collection"
+`submit_collection_content` publishes the persona to your GitHub portfolio. To also open a community review issue, turn on `auto_submit`. It is off by default and separate from portfolio sync. Turn it on, then submit the persona:
 
 ```json
-mcp_aql_create { "operation": "submit_collection_content", "params": { "element_type": "persona", "element_name": "creative-writer" } }
+mcp_aql_read { "operation": "portfolio_config", "params": { "auto_submit": true } }
+mcp_aql_create { "operation": "submit_collection_content", "params": { "content": "creative-writer" } }
 ```
 
-> **Expected result:** A GitHub issue is created in the DollhouseMCP collection repository for review. You'll receive a link to the submission issue.
+The response reports what happened to the review issue: a link to a new or existing issue, or a note that the step was skipped or failed. The upload to your portfolio is separate and can succeed on its own. You can also open the review issue yourself on GitHub, which needs no server setting.
 
 ---
 
@@ -127,13 +139,13 @@ Each directory contains a `.gitkeep` so GitHub tracks the folder even while empt
 ### List Remote Elements
 
 ```json
-mcp_aql_create { "operation": "portfolio_element_manager", "params": { "action": "list" } }
+mcp_aql_create { "operation": "portfolio_element_manager", "params": { "operation": "list-remote" } }
 ```
 
 ### Download from GitHub
 
 ```json
-mcp_aql_create { "operation": "portfolio_element_manager", "params": { "action": "pull", "element_type": "persona", "element_name": "creative-writer" } }
+mcp_aql_create { "operation": "portfolio_element_manager", "params": { "operation": "download", "element_type": "personas", "element_name": "creative-writer" } }
 ```
 
 ### Upload Updates
@@ -141,7 +153,7 @@ mcp_aql_create { "operation": "portfolio_element_manager", "params": { "action":
 Increment your element's version, then:
 
 ```json
-mcp_aql_create { "operation": "portfolio_element_manager", "params": { "action": "push", "element_type": "persona", "element_name": "creative-writer" } }
+mcp_aql_create { "operation": "portfolio_element_manager", "params": { "operation": "upload", "element_type": "personas", "element_name": "creative-writer" } }
 ```
 
 ---
@@ -173,7 +185,7 @@ Browse available elements before installing:
 - **From your AI**: "Browse the community collection for personas" or "Search the collection for code review"
 
 ```json
-mcp_aql_read { "operation": "browse_collection", "params": { "section": "personas" } }
+mcp_aql_read { "operation": "browse_collection", "params": { "section": "library", "type": "personas" } }
 mcp_aql_read { "operation": "search_collection", "params": { "query": "code review" } }
 ```
 

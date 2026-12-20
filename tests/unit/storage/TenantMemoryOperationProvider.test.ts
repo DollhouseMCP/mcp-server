@@ -420,12 +420,15 @@ describe('actual CRUD and activation caller plumbing (transport reads controlled
     expect(list).toHaveBeenCalledTimes(1); // Already-started work is not cancelled or labelled rolled back.
   });
   it('refuses unattributed configured agent execution before tenant selection or state effects', async () => {
-    const f=await fixture();const tracker=f.tracker;
-    const provider=new TenantMemoryOperationProvider(f.registry,tracker);const handler=crud(f,provider,tracker);
+    const f=await fixture();
+    const provider=new TenantMemoryOperationProvider(f.registry,f.tracker);const fixed=await f.registry.resolve(f.registry.capture());
     const agent=f.container.resolve<AgentManager>('AgentManager');
     const execute=jest.spyOn(agent,'executeAgent');const resume=jest.spyOn(agent,'continueAgentExecution');
-    await expect(handler.executeAgent('agent',{})).rejects.toThrow('Attributed');
-    await expect(handler.continueAgentExecution({agentName:'agent'})).rejects.toThrow('Attributed');
+    const handler=aql(f,provider,fixed,permissiveGate());f.builds.mockClear();
+    for(const operation of ['execute_agent','continue_execution']) {
+      const result=await handler.handleExecute({operation,params:{element_name:'agent',parameters:{}}});
+      expect(result.success).toBe(false);expect(JSON.stringify(result)).toContain('Attributed');
+    }
     expect(execute).not.toHaveBeenCalled();expect(resume).not.toHaveBeenCalled();expect(f.builds).not.toHaveBeenCalled();
   });
 
@@ -824,19 +827,20 @@ describe('actual agent execution retains its authentic selected memory operation
     });
   });
 
-  it('routes real configured CRUD execution and continuation through their captured manager', async () => {
+  it('routes real configured AQL execution and continuation through their captured manager', async () => {
     const f=await fixture(); const provider=new TenantMemoryOperationProvider(f.registry,f.tracker);
     await f.tracker.runAsync(invocation(f.tracker,f.first),async()=>{
       const {manager,resolver}=await composedAgent(f); const selected=await f.registry.resolve(f.registry.capture());
       const memory=new Memory({name:'Selected Memory'},f.container.resolve('MetadataService')); await memory.addEntry('Selected CRUD entry');
       const list=mockMemoryReads(selected).mockResolvedValue([memory]); const resolve=jest.spyOn(provider,'resolve');
-      const handler=crud(f,provider,f.tracker,undefined,manager);
-      const response=await handler.executeAgent('Bound Reader',{});
-      const result=JSON.parse(response.content[0].text);
-      expect(result.activeElements.memories).toEqual([{name:'Selected Memory',content:"Memory 'Selected Memory' with 1 entries"}]);
+      const handler=aql(f,provider,selected,permissiveGate(),{agentManager:manager});
+      const response=await handler.handleExecute({operation:'execute_agent',params:{element_name:'Bound Reader',parameters:{}}});
+      expect(response.success).toBe(true);
+      const result=(response as {data:{goalId:string;activeElements:{memories:unknown}}}).data;
+      expect(result.activeElements.memories).toEqual([{element_name:'Selected Memory',content:"Memory 'Selected Memory' with 1 entries"}]);
       await manager.recordAgentStep({agentName:'Bound Reader',goalId:result.goalId,stepDescription:'Read selected memory',outcome:'success'});
-      const continued=await handler.continueAgentExecution({agentName:'Bound Reader'});
-      expect(JSON.parse(continued.content[0].text).activeElements.memories).toEqual(result.activeElements.memories);
+      const continued=await handler.handleExecute({operation:'continue_execution',params:{element_name:'Bound Reader'}});
+      expect(continued).toMatchObject({success:true,data:{activeElements:{memories:result.activeElements.memories}}});
       expect(list).toHaveBeenCalledTimes(2); expect(resolve).toHaveBeenCalledTimes(2); expect(resolver).not.toHaveBeenCalled();
     });
   });

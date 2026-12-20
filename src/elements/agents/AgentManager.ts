@@ -1,3 +1,9 @@
+/**
+ * AgentManager - Refactored to extend BaseElementManager
+ * Manages agent CRUD operations, metadata sanitization, and state persistence.
+ */
+
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { normalizeAgentAliases } from './agentFields.js';
 import { agentGoalShapeIssues, normalizeAgentGoalDefaults } from './agentGoalInput.js';
 import { markContentRejection } from '../../security/contentRejection.js';
@@ -8,11 +14,6 @@ import { certifyNamedReference } from '../base/ElementNameEvidence.js';
 import { foldedNameKey } from '../../storage/ElementNameKeys.js';
 import { ElementMissingError, identityResolutionFailure } from '../base/ElementReadError.js';
 import type { DeletionReport, ElementDeletionTarget } from '../base/ElementDeletion.js';
-/**
- * AgentManager - Refactored to extend BaseElementManager
- * Manages agent CRUD operations, metadata sanitization, and state persistence.
- */
-
 import { visitSequentially } from '../../utils/visitSequentially.js';
 import type { Memory } from '../memories/Memory.js';
 import * as path from 'node:path';
@@ -1917,12 +1918,10 @@ export class AgentManager extends BaseElementManager<Agent> {
       message += ` Required goal parameters: ${requiredParamNames.join(', ')}.`;
     }
 
-    message += ' Discover the full execution contract via mcp_aql_read introspect: ' +
-      '{ operation: "introspect", params: { query: "operations", name: "execute_agent" } }.';
+    message += ` Discover the full execution contract with ${formatOperationCall('introspect', { query: 'operations', name: 'execute_agent' })}.`;
 
     if (context.operationName === 'continue_execution') {
-      message += ' If you are reporting progress after execute_agent, use ' +
-        'mcp_aql_create record_execution_step instead. continue_execution is only ' +
+      message += " If you are reporting progress after execute_agent, use the 'record_execution_step' operation instead. continue_execution is only " +
         'for resuming a previously paused execution and still requires the same ' +
         'goal parameters as execute_agent.';
     }
@@ -3359,7 +3358,7 @@ export class AgentManager extends BaseElementManager<Agent> {
         `${missingGoalMessage} ` +
         `for agent '${params.agentName}'. ` +
         `Available goals: ${goalStatuses || 'none'}. ` +
-        `Use execute_agent to start a new goal first.`
+        `Use the 'execute_agent' operation to start a new goal first.`
       );
     }
 
@@ -4030,13 +4029,13 @@ export class AgentManager extends BaseElementManager<Agent> {
         if (params.goalId) {
           throw new Error(
             `Goal '${params.goalId}' is not an in-progress goal for agent '${params.agentName}'. ` +
-            'Use execute_agent to start a new goal.'
+            "Use the 'execute_agent' operation to start a new goal."
           );
         }
         throw new Error(
           `continue_execution requires an in-progress goal for agent '${params.agentName}'. ` +
-          `Use execute_agent to start a new goal. If you are reporting progress for ` +
-          `the current goal, use mcp_aql_create record_execution_step.`
+          `Use the 'execute_agent' operation to start a new goal. If you are reporting progress for ` +
+          `the current goal, use the 'record_execution_step' operation.`
         );
       }
 
@@ -4047,7 +4046,7 @@ export class AgentManager extends BaseElementManager<Agent> {
         throw new Error(
           `continue_execution is only for resuming a paused execution after at least ` +
           `one recorded step for agent '${params.agentName}'. After execute_agent, the ` +
-          `next lifecycle call is mcp_aql_create record_execution_step.`
+          `next lifecycle call is the 'record_execution_step' operation.`
         );
       }
 
