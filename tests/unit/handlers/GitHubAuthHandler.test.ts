@@ -670,7 +670,7 @@ describe('GitHubAuthHandler (DI)', () => {
         const diagnostics = await handler.getOAuthHelperStatus();
         const diagnosticsText = diagnostics.content[0].text;
 
-        expect(diagnosticsText).toContain('Run `setup_github_auth` to try again.');
+        expect(diagnosticsText).toContain('Run `{ operation: "setup_github_auth" }` to try again.');
         expect(diagnosticsText).not.toContain('Run \nsetup_github_auth\n');
       });
     });
@@ -702,7 +702,7 @@ describe('GitHubAuthHandler (DI)', () => {
         const diagnosticsText = diagnostics.content[0].text;
 
         expect(diagnosticsText).toContain('Process appears to have stopped');
-        expect(diagnosticsText).toContain('You may need to run `setup_github_auth` again.');
+        expect(diagnosticsText).toContain('You may need to run `{ operation: "setup_github_auth" }` again.');
         expect(diagnosticsText).not.toContain('run \nsetup_github_auth\n');
 
         killSpy.mockRestore();

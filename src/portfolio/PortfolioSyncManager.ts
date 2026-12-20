@@ -1,4 +1,3 @@
-import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 /**
  * PortfolioSyncManager - Handles synchronization between local and GitHub portfolios
  * 
@@ -11,6 +10,8 @@ import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCom
  * - Bulk operations with configuration checks
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
+import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { visitSequentially } from '../utils/visitSequentially.js';
@@ -198,7 +199,7 @@ export class PortfolioSyncManager {
     if (!config.sync.enabled && params.operation !== 'list-remote') {
       return {
         success: false,
-        message: 'Sync is disabled. Enable it with: dollhouse_config --action update --setting sync.enabled --value true'
+        message: `Sync is disabled. Enable it with: ${formatOperationCall('dollhouse_config', { action: 'set', setting: 'sync.enabled', value: 'true' })}`
       };
     }
 
@@ -266,14 +267,14 @@ export class PortfolioSyncManager {
     if (operation === 'download' && !config.sync.bulk.download_enabled) {
       return {
         allowed: false,
-        message: 'Bulk download is disabled. Enable with: dollhouse_config --action update --setting sync.bulk.download_enabled --value true'
+        message: `Bulk download is disabled. Enable with: ${formatOperationCall('dollhouse_config', { action: 'set', setting: 'sync.bulk.download_enabled', value: 'true' })}`
       };
     }
     
     if (operation === 'upload' && !config.sync.bulk.upload_enabled) {
       return {
         allowed: false,
-        message: 'Bulk upload is disabled. Enable with: dollhouse_config --action update --setting sync.bulk.upload_enabled --value true'
+        message: `Bulk upload is disabled. Enable with: ${formatOperationCall('dollhouse_config', { action: 'set', setting: 'sync.bulk.upload_enabled', value: 'true' })}`
       };
     }
     
@@ -291,7 +292,7 @@ export class PortfolioSyncManager {
       if (!token) {
         return {
           success: false,
-          message: 'GitHub authentication required. Use setup_github_auth first.'
+          message: `GitHub authentication required. Call ${formatOperationCall('setup_github_auth')} first.`
         };
       }
       
@@ -543,7 +544,7 @@ export class PortfolioSyncManager {
     logger.warn('Sync conflict detected', { element: elementName, type: elementType, conflict: conflictInfo });
     return {
       success: false,
-      message: `Local version exists. Please confirm download will overwrite:\n\n${diff}\n\nTo proceed, use --force flag`,
+      message: `Local version exists. Please confirm download will overwrite:\n\n${diff}\n\nTo proceed, repeat the request to the 'portfolio_element_manager' operation with options: { force: true }`,
       data: { requiresConfirmation: true },
       conflicts: [conflictInfo]
     };
@@ -591,7 +592,7 @@ export class PortfolioSyncManager {
       if (config.sync.individual.require_confirmation && !confirm) {
         return {
           success: false,
-          message: `Please confirm upload of '${elementName}' (${elementType}) to GitHub.\n\nContent preview:\n${content.substring(0, 500)}...\n\nTo proceed, use --confirm flag`,
+          message: `Please confirm upload of '${elementName}' (${elementType}) to GitHub.\n\nContent preview:\n${content.substring(0, 500)}...\n\nTo proceed, repeat the request to the 'portfolio_element_manager' operation with options: { dry_run: false }`,
           data: { requiresConfirmation: true }
         };
       }
@@ -715,7 +716,7 @@ export class PortfolioSyncManager {
       if (uploadError instanceof Error && uploadError.message.includes('repository does not exist')) {
         return {
           success: false,
-          message: 'GitHub portfolio repository not found. Please initialize it first using init_portfolio tool.'
+          message: `GitHub portfolio repository not found. Please initialize it first with ${formatOperationCall('init_portfolio')}.`
         };
       }
       throw uploadError;
@@ -936,7 +937,7 @@ export class PortfolioSyncManager {
     const lines = elementsToDownload.map(e => `- ${e.name} (${e.type})`).join('\n');
     return {
       success: false,
-      message: `Bulk download preview:\n\n${elementsToDownload.length} elements will be downloaded:\n${lines}\n\nTo proceed, use --confirm flag`,
+      message: `Bulk download preview:\n\n${elementsToDownload.length} elements will be downloaded:\n${lines}\n\nTo proceed, repeat the request to the 'portfolio_element_manager' operation with options: { dry_run: false }`,
       data: { requiresConfirmation: true },
       elements: elementsToDownload
     };
@@ -1093,7 +1094,7 @@ export class PortfolioSyncManager {
     const lines = localElements.map(e => `- ${e.name} (${e.type})`).join('\n');
     return {
       success: false,
-      message: `Bulk upload preview:\n\n${localElements.length} elements will be uploaded:\n${lines}\n\nTo proceed, use --confirm flag`,
+      message: `Bulk upload preview:\n\n${localElements.length} elements will be uploaded:\n${lines}\n\nTo proceed, repeat the request to the 'portfolio_element_manager' operation with options: { dry_run: false }`,
       data: { requiresConfirmation: true },
       elements: previewElements
     };

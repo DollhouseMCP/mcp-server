@@ -1,55 +1,61 @@
 /**
- * Tests for MCP_INTERFACE_MODE environment variable
+ * Tests for the removed MCP_INTERFACE_MODE setting and the MCP-AQL endpoint mode.
  *
- * Verifies that the correct tools are registered based on the interface mode:
- * - 'discrete': Registers ~40 individual tools (list_elements, create_element, etc.)
- * - 'mcpaql': Registers only MCP-AQL tools (1 or 4 depending on MCP_AQL_ENDPOINT_MODE)
+ * MCP_INTERFACE_MODE has been removed: it is ignored by parsing and reported as a
+ * startup warning. MCP_AQL_ENDPOINT_MODE selects 5 CRUDE tools or 1 unified tool.
  */
 
 import { OperationRegistry } from '../../../src/handlers/mcp-aql/OperationRegistry.js';
-import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import { getRemovedEnvironmentWarnings, REMOVED_AQL_MODE_WARNING, REMOVED_INTERFACE_MODE_WARNING } from '../../../src/config/env.js';
+import { describe, it, expect, afterEach, jest } from '@jest/globals';
 
-describe('MCP_INTERFACE_MODE Configuration', () => {
+describe('Removed MCP_INTERFACE_MODE setting', () => {
   const originalEnv = { ...process.env };
 
   afterEach(() => {
-    // Restore original environment
     process.env = { ...originalEnv };
-    // Clear module cache to allow re-importing with new env
     jest.resetModules();
   });
 
-  describe('Environment Variable Parsing', () => {
-    it('should default to mcpaql mode when not set', async () => {
-      delete process.env.MCP_INTERFACE_MODE;
-      jest.resetModules();
+  it('reports nothing when the setting is absent', () => {
+    expect(getRemovedEnvironmentWarnings({})).toEqual([]);
+    expect(getRemovedEnvironmentWarnings({ MCP_INTERFACE_MODE: undefined })).toEqual([]);
+  });
 
-      const { env } = await import('../../../src/config/env.js');
-      expect(env.MCP_INTERFACE_MODE).toBe('mcpaql');
-    });
+  it.each(['discrete', 'mcpaql', '', 'x; rm -rf'])('warns once for value %j without echoing it', value => {
+    const warnings = getRemovedEnvironmentWarnings({ MCP_INTERFACE_MODE: value });
+    expect(warnings).toEqual([REMOVED_INTERFACE_MODE_WARNING]);
+    if (value !== '') {
+      expect(warnings.join('\n')).not.toContain(value);
+    }
+  });
 
-    it('should accept discrete mode', async () => {
-      process.env.MCP_INTERFACE_MODE = 'discrete';
-      jest.resetModules();
+  it('parsing ignores the removed key', async () => {
+    process.env.MCP_INTERFACE_MODE = 'discrete';
+    delete process.env.MCP_AQL_ENDPOINT_MODE;
+    jest.resetModules();
 
-      const { env } = await import('../../../src/config/env.js');
-      expect(env.MCP_INTERFACE_MODE).toBe('discrete');
-    });
+    const { env } = await import('../../../src/config/env.js');
+    expect(Object.hasOwn(env, 'MCP_INTERFACE_MODE')).toBe(false);
+    expect(env.MCP_AQL_ENDPOINT_MODE).toBe('crude');
+  });
 
-    it('should accept mcpaql mode', async () => {
-      process.env.MCP_INTERFACE_MODE = 'mcpaql';
-      jest.resetModules();
+  it('getMcpAqlEndpointMode returns the parsed endpoint mode', async () => {
+    process.env.MCP_AQL_ENDPOINT_MODE = 'single';
+    jest.resetModules();
 
-      const { env } = await import('../../../src/config/env.js');
-      expect(env.MCP_INTERFACE_MODE).toBe('mcpaql');
-    });
+    const { env, getMcpAqlEndpointMode } = await import('../../../src/config/env.js');
+    expect(getMcpAqlEndpointMode()).toBe(env.MCP_AQL_ENDPOINT_MODE);
+    expect(getMcpAqlEndpointMode()).toBe('single');
+  });
+});
 
-    it('should reject invalid mode values', async () => {
-      process.env.MCP_INTERFACE_MODE = 'invalid';
-      jest.resetModules();
+describe('MCP-AQL endpoint mode configuration', () => {
+  const originalEnv = { ...process.env };
 
-      await expect(import('../../../src/config/env.js')).rejects.toThrow();
-    });
+  afterEach(() => {
+    process.env = { ...originalEnv };
+    jest.resetModules();
   });
 
   describe('MCP_AQL_ENDPOINT_MODE Configuration', () => {
@@ -78,44 +84,32 @@ describe('MCP_INTERFACE_MODE Configuration', () => {
     });
   });
 
-  describe('Backward Compatibility', () => {
-    it('should support deprecated MCP_AQL_MODE as fallback', async () => {
-      process.env.MCP_AQL_MODE = 'single';
+  describe('Removed MCP_AQL_MODE setting', () => {
+    it.each(['single', 'crude', '', 'invalid'])('warns once and ignores %j', async value => {
+      process.env.MCP_AQL_MODE = value;
       delete process.env.MCP_AQL_ENDPOINT_MODE;
       jest.resetModules();
+      const { env, getMcpAqlEndpointMode } = await import('../../../src/config/env.js');
+      expect(Object.hasOwn(env, 'MCP_AQL_MODE')).toBe(false);
+      expect(getMcpAqlEndpointMode()).toBe('crude');
+      expect(getRemovedEnvironmentWarnings({ MCP_AQL_MODE: value })).toEqual([REMOVED_AQL_MODE_WARNING]);
+      expect(REMOVED_AQL_MODE_WARNING).toContain('Set MCP_AQL_ENDPOINT_MODE');
+    });
 
-      const { env } = await import('../../../src/config/env.js');
-      // MCP_AQL_MODE is parsed but MCP_AQL_ENDPOINT_MODE takes precedence
-      expect(env.MCP_AQL_MODE).toBe('single');
+    it('uses the explicit endpoint mode and reports both removed settings', async () => {
+      process.env.MCP_AQL_MODE = 'crude';
+      process.env.MCP_AQL_ENDPOINT_MODE = 'single';
+      jest.resetModules();
+      const { getMcpAqlEndpointMode } = await import('../../../src/config/env.js');
+      expect(getMcpAqlEndpointMode()).toBe('single');
+      expect(getRemovedEnvironmentWarnings({ MCP_AQL_MODE: 'crude', MCP_INTERFACE_MODE: 'discrete' }))
+        .toEqual([REMOVED_INTERFACE_MODE_WARNING, REMOVED_AQL_MODE_WARNING]);
     });
   });
 });
 
-describe('Tool Registration by Interface Mode', () => {
-  // These tests verify the actual tool registration behavior
-  // They require more setup but provide end-to-end validation
-
-  describe('Discrete Mode Tool Registration', () => {
-    beforeEach(() => {
-      process.env.MCP_INTERFACE_MODE = 'discrete';
-    });
-
-    it('should register discrete tools in discrete mode', async () => {
-      jest.resetModules();
-
-      // In discrete mode, getMCPAQLTools is not called for tool registration
-      // The discrete tools are registered via other methods
-      // This test validates the mode is correctly set
-      const { env } = await import('../../../src/config/env.js');
-      expect(env.MCP_INTERFACE_MODE).toBe('discrete');
-    });
-  });
-
+describe('Tool Registration by Endpoint Mode', () => {
   describe('MCP-AQL Mode Tool Registration', () => {
-    beforeEach(() => {
-      process.env.MCP_INTERFACE_MODE = 'mcpaql';
-    });
-
     it('should return 4 CRUD tools when endpoint mode is crud', async () => {
       process.env.MCP_AQL_ENDPOINT_MODE = 'crude';
       jest.resetModules();
@@ -284,10 +278,7 @@ describe('Token Estimation', () => {
     expect(stats.total).toBe(calculatedTotal);
   });
 
-  it('should show significant token difference between modes', async () => {
-    // Test that discrete mode uses significantly more tokens than mcpaql mode
-    // This validates the token savings claim
-
+  it('keeps the CRUDE tool set within its token budget', async () => {
     jest.resetModules();
 
     const { getMCPAQLTools } = await import('../../../src/server/tools/MCPAQLTools.js');
@@ -316,9 +307,6 @@ describe('Token Estimation', () => {
     // one compact example in its endpoint's tool description for unambiguous LLM routing
     expect(mcpAqlTokens).toBeLessThan(5500);
 
-    // The ratio between discrete and mcpaql should be significant
-    // (We can't easily test discrete here without full handlers,
-    // but we verify mcpaql is reasonably sized)
     // Issue #244: Added EXECUTE endpoint making 5 tools (CRUDE)
     expect(mcpAqlRegistry.getToolCount()).toBe(5);
   });

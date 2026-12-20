@@ -653,11 +653,6 @@ export const suppressions: Suppression[] = [
   },
   {
     rule: RULE_DMCP_SEC_004,
-    file: 'src/server/types.ts',
-    reason: 'Type definition file does not process user input'
-  },
-  {
-    rule: RULE_DMCP_SEC_004,
     file: 'src/server/tools/*.ts',
     reason: 'Server tools receive normalized input from ServerSetup'
   },
@@ -894,11 +889,6 @@ export const suppressions: Suppression[] = [
     rule: RULE_DMCP_SEC_006,
     file: 'src/update/**/*.ts',
     reason: 'Update system has its own logging and is not a direct security operation'
-  },
-  {
-    rule: RULE_DMCP_SEC_006,
-    file: 'src/server/types.ts',
-    reason: 'Type definition file does not perform operations'
   },
   {
     rule: RULE_DMCP_SEC_006,
@@ -1173,12 +1163,12 @@ export const suppressions: Suppression[] = [
   {
     rule: RULE_OWASP_A03_002,
     file: 'scripts/measure-docker-tokens.ts',
-    reason: 'Command injection mitigated: interfaceMode and endpointMode are validated against VALID_INTERFACE_MODES and VALID_ENDPOINT_MODES allowlists before use in spawn(). TypeScript types also constrain parameters at compile time. PR #292'
+    reason: 'Command injection mitigated: endpointMode is validated against VALID_ENDPOINT_MODES allowlist before use in spawn(). TypeScript types also constrain parameters at compile time. PR #292'
   },
   {
     rule: RULE_OWASP_A03_002,
     file: '**/scripts/measure-docker-tokens.ts',
-    reason: 'Command injection mitigated: interfaceMode and endpointMode are validated against VALID_INTERFACE_MODES and VALID_ENDPOINT_MODES allowlists before use in spawn(). TypeScript types also constrain parameters at compile time. PR #292'
+    reason: 'Command injection mitigated: endpointMode is validated against VALID_ENDPOINT_MODES allowlist before use in spawn(). TypeScript types also constrain parameters at compile time. PR #292'
   },
 
   // ========================================

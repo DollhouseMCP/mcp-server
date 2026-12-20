@@ -37,7 +37,8 @@ describe('TemplateActivationStrategy', () => {
       expect(result.content[0].text).toContain('✅');
       expect(result.content[0].text).toContain('test-template');
       expect(result.content[0].text).toContain('var1, var2');
-      expect(result.content[0].text).toContain('render_template');
+      expect(result.content[0].text).toContain('{ operation: "render", params: { element_name: "test-template" } }');
+      expect(result.content[0].text).not.toContain('render_template');
       expect(mockTemplateManager.list).toHaveBeenCalled();
     });
 

@@ -58,7 +58,6 @@ RUN echo '{\n\
       "env": {\n\
         "DOLLHOUSE_PORTFOLIO_DIR": "/app/portfolio",\n\
         "DOLLHOUSE_CACHE_DIR": "/app/cache",\n\
-        "MCP_INTERFACE_MODE": "mcpaql",\n\
         "MCP_AQL_ENDPOINT_MODE": "crude",\n\
         "NODE_ENV": "test",\n\
         "LOG_LEVEL": "info"\n\
@@ -175,7 +174,6 @@ chmod +x /usr/local/bin/test-dollhouse
 # Copy alternate MCP config files for different test modes
 COPY docker/test-configs/mcp-aql-single-config.json /tmp/mcp-aql-single-config.json
 COPY docker/test-configs/mcp-aql-all-config.json /tmp/mcp-aql-all-config.json
-COPY docker/test-configs/mcp-discrete-config.json /tmp/mcp-discrete-config.json
 
 # Create a non-root user for security and set up configs for both users
 RUN useradd -m -s /bin/bash claude && \
@@ -185,16 +183,14 @@ RUN useradd -m -s /bin/bash claude && \
     cp /tmp/claude-code-config.json /root/.config/claude-code/config.json && \
     cp /tmp/mcp-aql-single-config.json /root/.config/claude-code/mcp-aql-single-config.json && \
     cp /tmp/mcp-aql-all-config.json /root/.config/claude-code/mcp-aql-all-config.json && \
-    cp /tmp/mcp-discrete-config.json /root/.config/claude-code/mcp-discrete-config.json && \
     # Set up config for claude user (used at runtime)
     mkdir -p /home/claude/.config/claude-code && \
     cp /tmp/claude-code-config.json /home/claude/.config/claude-code/config.json && \
     cp /tmp/mcp-aql-single-config.json /home/claude/.config/claude-code/mcp-aql-single-config.json && \
     cp /tmp/mcp-aql-all-config.json /home/claude/.config/claude-code/mcp-aql-all-config.json && \
-    cp /tmp/mcp-discrete-config.json /home/claude/.config/claude-code/mcp-discrete-config.json && \
     chown -R claude:claude /home/claude && \
     # Clean up templates
-    rm /tmp/claude-code-config.json /tmp/mcp-aql-single-config.json /tmp/mcp-aql-all-config.json /tmp/mcp-discrete-config.json
+    rm /tmp/claude-code-config.json /tmp/mcp-aql-single-config.json /tmp/mcp-aql-all-config.json
 
 # Health check to verify DollhouseMCP can start
 # More comprehensive health check that actually tests MCP server startup

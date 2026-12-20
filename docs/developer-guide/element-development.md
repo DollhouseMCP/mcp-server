@@ -123,11 +123,14 @@ The server exposes element operations through two primary handlers:
 - `PersonaHandler` (`src/handlers/PersonaHandler.ts`) – persona-specific install/export flows.
 - `ElementCRUDHandler` (`src/handlers/ElementCRUDHandler.ts`) – generic list/create/edit/validate/delete across skill/template/agent/memory types. It orchestrates the managers, template rendering, and indicator output.
 
-MCP tool definitions live in `src/server/tools/ElementTools.ts` and `src/server/tools/PersonaTools.ts`. Adding a new capability usually means:
+To add a standard operation, one that the schema-driven dispatcher handles:
 
-1. Implement the logic in the relevant handler.
-2. Register a tool definition that validates input and calls the handler.
-3. Document the tool in `docs/reference/api-reference.md`.
+1. Implement the logic in the relevant service or manager, and expose a method on the handler. If the operation needs a new dependency, also wire `MCPAQLHandler.ts`, `HandlerRegistry` and `src/di/Container.ts`.
+2. Add the operation's name, endpoint, handler reference and description to `OPERATION_ROUTES` in `src/handlers/mcp-aql/OperationRouter.ts`. Check the endpoint's default permission level, and add an exception in `src/handlers/mcp-aql/policies/OperationPolicies.ts` only if the operation needs one.
+3. In `src/handlers/mcp-aql/OperationSchema.ts`, add the matching handler, method, parameters, argument mapping, return value and example to a group that `SCHEMA_DRIVEN_OPERATIONS` includes. `OperationRegistry.ts` builds routes and schemas from these definitions, so it normally needs no edit.
+4. Test introspection, accepted and rejected calls, endpoint matching, policy and examples in both endpoint modes, then document the operation in `docs/reference/api-reference.md`.
+
+The tool definitions in `src/server/tools/MCPAQLTools.ts` build their operation lists from the registry. Edit that file only to change hand-written tool guidance, not to add an operation.
 
 ---
 

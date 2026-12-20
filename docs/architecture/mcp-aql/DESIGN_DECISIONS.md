@@ -50,7 +50,7 @@ nature, but this was semantically confusing:
 mcp_aql_delete({ operation: "execute_agent", ... })
 
 // After: Clear semantic intent
-mcp_aql_execute({ operation: "execute_agent", ... })
+mcp_aql_execute({ operation: "execute_agent", params: { element_name: "Reviewer", parameters: {} } })
 ```
 
 ### Code Reference
@@ -272,7 +272,7 @@ browse_collection: {
     type: { type: 'string', description: 'Element type filter' },
   },
   returns: { name: 'CollectionBrowseResult', kind: 'object', description: '...' },
-  examples: ['{ operation: "browse_collection", params: { section: "personas" } }'],
+  examples: ['{ operation: "browse_collection", params: { section: "library", type: "personas" } }'],
 }
 ```
 
@@ -359,7 +359,7 @@ limited context for actual work. With introspection (and ~1,100 tokens for Singl
 { operation: "introspect", params: { query: "operations", name: "create_element" } }
 
 // Step 3: Use the operation
-{ operation: "create_element", ... }
+{ operation: "create_element", element_type: "persona", params: { element_name: "Editor", description: "Writing assistant", instructions: "Help revise drafts." } }
 ```
 
 ### Code Reference

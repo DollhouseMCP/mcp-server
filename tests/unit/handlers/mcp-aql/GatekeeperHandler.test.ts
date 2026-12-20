@@ -7,8 +7,9 @@ import { OperationRegistry } from '../../../../src/handlers/mcp-aql/OperationReg
 import { RateLimiterFactory } from '../../../../src/utils/RateLimiter.js';
 import { classifyTool } from '../../../../src/handlers/mcp-aql/policies/ToolClassification.js';
 import type { HandlerRegistry } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
+import { ContextTracker } from '../../../../src/security/encryption/ContextTracker.js';
 
-function fixture() {
+function fixture(contextTracker?: ContextTracker) {
   const collect = jest.fn<GatekeeperHandlerDeps['getActiveElements']>().mockResolvedValue([]);
   const report = jest.fn<GatekeeperHandlerDeps['getPolicyReportElements']>().mockResolvedValue({ items: [], failures: [], complete: true });
   const gatekeeper = new Gatekeeper(undefined, { enableAuditLogging: false });
@@ -19,7 +20,7 @@ function fixture() {
   const limiter = RateLimiterFactory.createPermissionPromptLimiter();
   const consume = jest.spyOn(limiter, 'consumeToken');
   const handler = new GatekeeperHandler({
-    handlers: {} as HandlerRegistry, operations, gatekeeper, executingAgents: new Map(),
+    handlers: {} as HandlerRegistry, operations, gatekeeper, executingAgents: new Map(), contextTracker,
     getActiveElements: collect, getPolicyReportElements: report,
     getEndpointForOperation: operation => operations.getRoute(operation)!.endpoint,
     resolvePermissionPromptLimiter: () => limiter,
@@ -157,5 +158,37 @@ describe('Effective tool policy across entry points', () => {
     expect(f.collect).not.toHaveBeenCalled();
     await expect(prompt('mcp__other__mcp_aql_create')).resolves.toMatchObject({ behavior: 'deny' });
     expect(f.collect).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Approval-required denial text by transport', () => {
+  const edit = { tool_name: 'Edit', input: { file_path: 'src/index.ts', old_string: 'a', new_string: 'b' } };
+  const policy = [{ type: 'persona', name: 'reviewer', metadata: { name: 'reviewer',
+    gatekeeper: { externalRestrictions: { description: 'review edits', approvalPolicy: { requireApproval: ['moderate' as const] } } } } }];
+  const stdioText = 'Requires human approval. Request ID: cli-text. This denial grants no permission. To ask the user, call { operation: "approve_cli_permission", params: { request_id: "cli-text" } }: it opens a local approval dialog, and the tool stays blocked unless the user approves there.';
+  const relayText = 'Requires human approval. Request ID: cli-text. This denial grants no permission. Do not approve it yourself: an approval may be relayed with { operation: "approve_cli_permission", params: { request_id: "cli-text" } } only after the operator has explicitly approved this request.';
+
+  it.each([
+    ['stdio', stdioText],
+    ['http', relayText],
+    [undefined, relayText],
+  ] as const)('states the %s denial and grants nothing', async (transport, expected) => {
+    const tracker = new ContextTracker();
+    const f = fixture(tracker);
+    f.collect.mockResolvedValue(policy);
+    f.createApproval.mockResolvedValue('cli-text');
+    const prompt = () => f.handler.dispatch('permissionPrompt', edit);
+    const response = transport === undefined ? await prompt() : await tracker.runAsync({
+      type: 'test', timestamp: Date.now(), session: {
+        userId: 'local-user', sessionId: `approval-${transport}`, tenantId: null, transport, createdAt: Date.now(), roles: ['admin'],
+      },
+    }, prompt);
+    expect(response).toMatchObject({
+      behavior: 'deny', message: expected,
+      classification: { stage: 'approval_required' }, approvalRequest: { requestId: 'cli-text', toolName: 'Edit' },
+    });
+    expect((response as { message: string }).message).not.toContain('scope');
+    expect(f.createApproval).toHaveBeenCalledTimes(1);
+    await expect(f.gatekeeper.checkCliApprovalForInput('Edit', edit.input)).resolves.toBeFalsy();
   });
 });

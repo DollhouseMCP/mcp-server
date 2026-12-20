@@ -1,6 +1,8 @@
-import { env } from '../config/env.js';
 /** Attribution is server-owned metadata, never part of an approved request hash. */
-export const INTEGRATION_ENTRY_POINTS = ['discrete_tool', 'mcp_aql_execute', 'mcp_aql', 'promoted_tool', 'legacy_tool_args'] as const;
+
+import { getMcpAqlEndpointMode } from '../config/env.js';
+
+export const INTEGRATION_ENTRY_POINTS = ['mcp_aql_execute', 'mcp_aql', 'promoted_tool', 'legacy_tool_args'] as const;
 export type IntegrationEntryPoint = typeof INTEGRATION_ENTRY_POINTS[number];
 export interface IntegrationInvocationContext {
   readonly entry_point: IntegrationEntryPoint;
@@ -14,16 +16,18 @@ export function integrationInvocationContext(input: unknown, fallback: Integrati
 }
 
 
-/** Retry attribution follows the originating interface, even if the current mode differs. */
+export function defaultMcpAqlEntryPoint(): 'mcp_aql' | 'mcp_aql_execute' {
+  return getMcpAqlEndpointMode() === 'single' ? 'mcp_aql' : 'mcp_aql_execute';
+}
+
+/** Retry attribution follows the originating endpoint. */
 export function integrationRetryGuidance(entryPoint?: IntegrationEntryPoint): string {
   switch (entryPoint) {
     case 'promoted_tool': return 'Retry the original promoted tool with the same arguments.';
     case 'legacy_tool_args': return 'Retry the original endpoint with {tool: "integration_request", args: <same arguments>}.';
-    case 'discrete_tool': return 'Retry integration_request with the same arguments.';
     case 'mcp_aql': return 'Retry mcp_aql with operation integration_request and the same params.';
     case 'mcp_aql_execute': return 'Retry mcp_aql_execute with operation integration_request and the same params.';
     default:
-      if (env.MCP_INTERFACE_MODE === 'discrete') return integrationRetryGuidance('discrete_tool');
-      return integrationRetryGuidance(env.MCP_AQL_ENDPOINT_MODE === 'single' ? 'mcp_aql' : 'mcp_aql_execute');
+      return integrationRetryGuidance(defaultMcpAqlEntryPoint());
   }
 }

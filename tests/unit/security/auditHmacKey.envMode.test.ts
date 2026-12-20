@@ -15,6 +15,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 // Other env keys aren't referenced by this resolver, so a minimal object is
 // safer than partially mocking the real schema.
 jest.unstable_mockModule('../../../src/config/env.js', () => ({
+  getMcpAqlEndpointMode: () => 'crude',
   env: {
     DOLLHOUSE_AUDIT_HMAC_SECRET: 'cc'.repeat(32),
   },

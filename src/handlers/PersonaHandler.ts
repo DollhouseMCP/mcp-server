@@ -15,6 +15,9 @@
  * @security-audit-suppress DMCP-SEC-006
  */
 
+import { ElementMessages } from '../utils/elementMessages.js';
+import { textResponse } from './textResponse.js';
+import { formatOperationCall } from '../utils/operationCall.js';
 import { ElementRequestValidationError } from '../services/validation/ElementRequestValidationError.js';
 import { PersonaExporter, PersonaImporter } from '../persona/export-import/index.js';
 import { SecureErrorHandler } from '../security/errorHandler.js';
@@ -68,14 +71,9 @@ export class PersonaHandler {
     }));
 
     if (personaList.length === 0 && report.complete) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}You don't have any personas installed yet. Would you like to browse the DollhouseMCP collection on GitHub to see what's available? I can show you personas for creative writing, technical analysis, and more. Just say "yes" or use 'browse_collection'.`,
-          },
-        ],
-      };
+      return textResponse(
+        `${this.indicatorService.getPersonaIndicator()}You don't have any personas installed yet. Would you like to browse the DollhouseMCP collection on GitHub to see what's available? I can show you personas for creative writing, technical analysis, and more. Just say "yes" or call ${formatOperationCall('browse_collection', { section: 'library', type: 'personas' })}.`
+      );
     }
 
     return {
@@ -118,7 +116,7 @@ export class PersonaHandler {
 
     if (!persona) {
       // FIX: Issue #20 - Return error response instead of throwing (using standardized formatter)
-      const response = formatNotFoundError(ElementType.PERSONA, personaIdentifier, 'list_personas');
+      const response = formatNotFoundError(ElementType.PERSONA, personaIdentifier, 'list_elements');
       // Add persona indicator prefix
       response.content[0].text = `${this.indicatorService.getPersonaIndicator()}${response.content[0].text}`;
       return response;
@@ -215,7 +213,7 @@ export class PersonaHandler {
 
     if (!persona) {
       // FIX: Issue #20 - Return error response instead of throwing (using standardized formatter)
-      const response = formatNotFoundError(ElementType.PERSONA, personaIdentifier, 'list_personas');
+      const response = formatNotFoundError(ElementType.PERSONA, personaIdentifier, 'list_elements');
       // Add persona indicator prefix
       response.content[0].text = `${this.indicatorService.getPersonaIndicator()}${response.content[0].text}`;
       return response;
@@ -309,21 +307,16 @@ export class PersonaHandler {
         additionalData: { personaId: newPersona.unique_id }
       });
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}✅ **Persona Created Successfully!**\n\n` +
-              `🎭 **${newPersona.metadata.name}** by ${newPersona.metadata.author}\n` +
-              `🆔 Unique ID: ${newPersona.unique_id}\n` +
-              `📄 Saved as: ${newPersona.filename}\n` +
-              `📊 ${await this.postImportListingNotice()}\n\n` +
-              `🎯 **Ready to use:** \`activate_persona "${newPersona.metadata.name}"\`\n` +
-              `📤 **Share it:** \`submit_collection_content "${newPersona.metadata.name}"\`\n` +
-              `✏️ **Edit it:** \`mcp_aql_update({ operation: "edit_element", element_type: "personas", params: { element_name: ${JSON.stringify(newPersona.metadata.name)}, input: { description: "new value" } } })\``,
-          },
-        ],
-      };
+      return textResponse(
+        `${this.indicatorService.getPersonaIndicator()}✅ **Persona Created Successfully!**\n\n` +
+        `🎭 **${newPersona.metadata.name}** by ${newPersona.metadata.author}\n` +
+        `🆔 Unique ID: ${newPersona.unique_id}\n` +
+        `📄 Saved as: ${newPersona.filename}\n` +
+        `📊 ${await this.postImportListingNotice()}\n\n` +
+        `🎯 **Ready to use:** \`${formatOperationCall('activate_element', { element_name: newPersona.metadata.name, element_type: 'persona' })}\`\n` +
+        `📤 **Share it:** \`${formatOperationCall('submit_collection_content', { content: newPersona.metadata.name })}\`\n` +
+        `✏️ **Edit it:** \`${formatOperationCall('edit_element', { element_name: newPersona.metadata.name, element_type: 'persona', input: { description: 'new value' } })}\``
+      );
     } catch (error) {
       const sanitized = SecureErrorHandler.sanitizeError(error);
       return {
@@ -465,16 +458,11 @@ export class PersonaHandler {
 
   async validatePersona(personaIdentifier: string) {
     if (!personaIdentifier) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}❌ **Missing Persona Identifier**\n\n` +
-              `Usage: \`validate_persona "persona_name"\`\n\n` +
-              `Use \`list_personas\` to see available personas.`,
-          },
-        ],
-      };
+      return textResponse(
+        `${this.indicatorService.getPersonaIndicator()}❌ **Missing Persona Identifier**\n\n` +
+        `Usage: \`${formatOperationCall('validate_element', { element_name: '<persona name>', element_type: 'persona' })}\`\n\n` +
+        ElementMessages.listAvailable(ElementType.PERSONA)
+      );
     }
 
     const persona = await this.personaManager.find(p =>
@@ -484,16 +472,11 @@ export class PersonaHandler {
     );
 
     if (!persona) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${this.indicatorService.getPersonaIndicator()}❌ **Persona Not Found**\n\n` +
-              `Could not find persona: "${personaIdentifier}"\n\n` +
-              `Use \`list_personas\` to see available personas.`,
-          },
-        ],
-      };
+      return textResponse(
+        `${this.indicatorService.getPersonaIndicator()}❌ **Persona Not Found**\n\n` +
+        `Could not find persona: "${personaIdentifier}"\n\n` +
+        ElementMessages.listAvailable(ElementType.PERSONA)
+      );
     }
 
     const indicator = this.indicatorService.getPersonaIndicator();
@@ -533,7 +516,7 @@ export class PersonaHandler {
 
       if (issues.length > 0) {
         report += `**Recommendation:** Fix the issues above before using this persona.\n`;
-        report += `Use \`mcp_aql_update({ operation: "edit_element", element_type: "personas", params: { element_name: ${JSON.stringify(persona.metadata.name)}, input: { description: "new value" } } })\` to make corrections.`;
+        report += `Use \`${formatOperationCall('edit_element', { element_name: persona.metadata.name, element_type: 'persona', input: { description: 'new value' } })}\` to make corrections.`;
       } else {
         report += `**Status:** Persona is functional but could be improved.\n`;
         report += `Address warnings above for optimal performance.`;

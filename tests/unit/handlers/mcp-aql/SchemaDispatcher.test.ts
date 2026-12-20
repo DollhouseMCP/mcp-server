@@ -1,4 +1,3 @@
-import { BASE_OPERATION_REGISTRY } from '../../../../src/handlers/mcp-aql/OperationRegistry.js';
 /**
  * Unit tests for SchemaDispatcher
  *
@@ -9,11 +8,24 @@ import { BASE_OPERATION_REGISTRY } from '../../../../src/handlers/mcp-aql/Operat
  * - Error handling
  */
 
+import { BASE_OPERATION_REGISTRY, type OperationRegistry } from '../../../../src/handlers/mcp-aql/OperationRegistry.js';
 import { jest } from '@jest/globals';
 import { SchemaDispatcher, __test__ } from '../../../../src/handlers/mcp-aql/SchemaDispatcher.js';
 import type { HandlerRegistry } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
+import type { OperationInput } from '../../../../src/handlers/mcp-aql/types.js';
+import type { IntegrationInvocationContext } from '../../../../src/security/IntegrationEntryPoint.js';
 
 const { getNestedValue, SAFE_PATH_PATTERN, FORBIDDEN_PATHS } = __test__;
+
+/** Every dispatch in this file runs as an mcp_aql_execute call. */
+const DISPATCH_CONTEXT: IntegrationInvocationContext = { entry_point: 'mcp_aql_execute' };
+const dispatch = (
+  operation: string,
+  params: Record<string, unknown>,
+  registry: HandlerRegistry,
+  input: OperationInput | undefined,
+  operations: OperationRegistry,
+) => SchemaDispatcher.dispatch(operation, params, registry, input, operations, DISPATCH_CONTEXT);
 
 describe('SchemaDispatcher', () => {
   // Mock handlers for testing
@@ -105,7 +117,7 @@ describe('SchemaDispatcher', () => {
 
   describe('dispatch() - Collection operations', () => {
     it('should dispatch browse_collection', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'browse_collection',
         { section: 'skills', type: 'productivity' },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -118,7 +130,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should dispatch search_collection', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'search_collection',
         { query: 'test' },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -128,7 +140,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should dispatch search_collection_enhanced with spread args', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'search_collection_enhanced',
         { query: 'test', limit: 10 },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -141,7 +153,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should dispatch get_collection_cache_health with no args', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'get_collection_cache_health',
         {},
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -153,7 +165,7 @@ describe('SchemaDispatcher', () => {
 
   describe('dispatch() - Auth operations', () => {
     it('should dispatch setup_github_auth', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'setup_github_auth',
         {},
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -163,7 +175,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should dispatch check_github_auth', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'check_github_auth',
         {},
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -173,7 +185,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should dispatch configure_oauth with client_id', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'configure_oauth',
         { client_id: 'test-client-id' },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -185,7 +197,7 @@ describe('SchemaDispatcher', () => {
 
   describe('dispatch() - Enhanced Index operations', () => {
     it('should dispatch find_similar_elements with mapped params', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'find_similar_elements',
         { element_name: 'TestPersona', element_type: 'persona', limit: 5 },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -200,7 +212,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should dispatch search_by_verb with default limit', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'search_by_verb',
         { verb: 'create' },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -216,7 +228,7 @@ describe('SchemaDispatcher', () => {
   describe('dispatch() - Template operations', () => {
     it('should dispatch render', async () => {
       // Issue #290: Use element_name for consistency
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'render',
         { element_name: 'TestTemplate', variables: { foo: 'bar' } },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -233,7 +245,7 @@ describe('SchemaDispatcher', () => {
 
   describe('dispatch() - Persona operations', () => {
     it('should dispatch import_persona', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'import_persona',
         { source: '/path/to/persona.md', overwrite: true },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -248,7 +260,7 @@ describe('SchemaDispatcher', () => {
 
   describe('dispatch() - Config operations', () => {
     it('should dispatch dollhouse_config', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'dollhouse_config',
         { action: 'get', setting: 'debug' },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -261,7 +273,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should dispatch get_build_info', async () => {
-      const result = await SchemaDispatcher.dispatch(
+      const result = await dispatch(
         'get_build_info',
         {},
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -278,7 +290,7 @@ describe('SchemaDispatcher', () => {
 
   describe('dispatch() - Introspection', () => {
     it('should dispatch introspect', async () => {
-      const result = await SchemaDispatcher.dispatch(
+      const result = await dispatch(
         'introspect',
         { query: 'operations' },
         mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -293,13 +305,13 @@ describe('SchemaDispatcher', () => {
   describe('dispatch() - Error handling', () => {
     it('should throw for unknown operations', async () => {
       await expect(
-        SchemaDispatcher.dispatch('nonexistent', {}, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
+        dispatch('nonexistent', {}, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
       ).rejects.toThrow("No schema definition found for operation 'nonexistent'");
     });
 
     it('should throw for missing required params', async () => {
       await expect(
-        SchemaDispatcher.dispatch('search_collection', {}, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
+        dispatch('search_collection', {}, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
       ).rejects.toThrow("Missing required parameter 'query' for operation 'search_collection'");
     });
 
@@ -310,7 +322,7 @@ describe('SchemaDispatcher', () => {
       };
 
       await expect(
-        SchemaDispatcher.dispatch('browse_collection', {}, registryWithoutCollection, undefined, BASE_OPERATION_REGISTRY)
+        dispatch('browse_collection', {}, registryWithoutCollection, undefined, BASE_OPERATION_REGISTRY)
       ).rejects.toThrow('CollectionHandler operations not available');
     });
   });
@@ -335,7 +347,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should resolve type from input.elementType when params.element_type is missing', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         { element_name: 'TestPersona', description: 'A test persona' },
         registryWithElementCRUD,
@@ -354,7 +366,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should resolve type from params.type when input.elementType is missing', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         { element_name: 'TestSkill', element_type: 'skill', description: 'A test skill' },
         registryWithElementCRUD,
@@ -373,7 +385,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should prefer input.elementType over params.element_type (source order)', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         { element_name: 'TestElement', element_type: 'template', description: 'Test' },
         registryWithElementCRUD,
@@ -390,7 +402,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should handle list_elements with type from input', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'list_elements',
         {},
         registryWithElementCRUD,
@@ -402,7 +414,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should handle get_element with type from input', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'get_element',
         { element_name: 'MyPersona' },
         registryWithElementCRUD,
@@ -413,7 +425,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should handle edit_element with namedWithType argBuilder', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'edit_element',
         { element_name: 'MyPersona', input: { description: 'Updated description' } },
         registryWithElementCRUD,
@@ -431,7 +443,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should merge top-level template variables into metadata on create_element', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'RenderTemplate',
@@ -456,7 +468,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should ignore non-array top-level template variables on create_element', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'RenderTemplate',
@@ -487,7 +499,7 @@ describe('SchemaDispatcher', () => {
 
     it('should throw if type cannot be resolved from any source', async () => {
       await expect(
-        SchemaDispatcher.dispatch(
+        dispatch(
           'create_element',
           { element_name: 'NoType', description: 'Missing type' },
           registryWithElementCRUD,
@@ -506,7 +518,7 @@ describe('SchemaDispatcher', () => {
           params: { element_type: 'persona' },
         };
 
-        await SchemaDispatcher.dispatch(
+        await dispatch(
           'list_elements',
           { element_type: 'persona' },
           registryWithElementCRUD,
@@ -525,7 +537,7 @@ describe('SchemaDispatcher', () => {
           params: { element_name: 'test', description: 'Test', element_type: 'persona' },
         };
 
-        await SchemaDispatcher.dispatch(
+        await dispatch(
           'create_element',
           { element_name: 'test', description: 'Test' },
           registryWithElementCRUD,
@@ -557,7 +569,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('uses the schema-provided JSON default when exporting', async () => {
-      const result = await SchemaDispatcher.dispatch(
+      const result = await dispatch(
         'export_element',
         { element_name: 'portable-persona', element_type: 'persona' },
         registryWithElementCRUD, undefined, BASE_OPERATION_REGISTRY
@@ -585,7 +597,7 @@ describe('SchemaDispatcher', () => {
         },
       };
 
-      await SchemaDispatcher.dispatch('import_element', { data }, registryWithElementCRUD, undefined, BASE_OPERATION_REGISTRY);
+      await dispatch('import_element', { data }, registryWithElementCRUD, undefined, BASE_OPERATION_REGISTRY);
 
       expect(mockElementCRUD.createElement).toHaveBeenCalledWith({
         name: 'imported-persona',
@@ -607,7 +619,7 @@ describe('SchemaDispatcher', () => {
       };
 
       await expect(
-        SchemaDispatcher.dispatch('import_element', { data, overwrite: false }, registryWithElementCRUD, undefined, BASE_OPERATION_REGISTRY)
+        dispatch('import_element', { data, overwrite: false }, registryWithElementCRUD, undefined, BASE_OPERATION_REGISTRY)
       ).rejects.toThrow("Element 'existing-persona' already exists. Use overwrite: true to replace.");
       expect(mockElementCRUD.createElement).not.toHaveBeenCalled();
     });
@@ -638,7 +650,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should convert snake_case params to camelCase', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'sync_portfolio',
         { direction: 'push', dry_run: true, confirm_deletions: false },
         registryWithPortfolio, undefined, BASE_OPERATION_REGISTRY
@@ -654,7 +666,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should apply default values during conversion', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'sync_portfolio',
         { direction: 'pull' },
         registryWithPortfolio, undefined, BASE_OPERATION_REGISTRY
@@ -670,7 +682,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should respect mapTo override over paramStyle', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'search_portfolio',
         { query: 'test', type: 'persona', fuzzy_match: true },
         registryWithPortfolio, undefined, BASE_OPERATION_REGISTRY
@@ -688,7 +700,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should handle search_all with multiple snake_case params', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'search_all',
         { query: 'test', page_size: 20, sort_by: 'name' },
         registryWithPortfolio, undefined, BASE_OPERATION_REGISTRY
@@ -704,18 +716,18 @@ describe('SchemaDispatcher', () => {
     });
 
     it('validates fields as a string or an array containing only strings', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'search_portfolio',
         { query: 'test', fields: 'minimal' },
         registryWithPortfolio, undefined, BASE_OPERATION_REGISTRY
       );
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'search_portfolio',
         { query: 'test', fields: ['element_name', 'description'] },
         registryWithPortfolio, undefined, BASE_OPERATION_REGISTRY
       );
 
-      await expect(SchemaDispatcher.dispatch(
+      await expect(dispatch(
         'search_portfolio',
         { query: 'test', fields: ['element_name', 42] },
         registryWithPortfolio, undefined, BASE_OPERATION_REGISTRY
@@ -725,7 +737,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should handle init_portfolio with snake_case params', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'init_portfolio',
         { repository_name: 'my-portfolio', private: true, description: 'My notes' },
         registryWithPortfolio, undefined, BASE_OPERATION_REGISTRY
@@ -741,7 +753,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should dispatch portfolio_element_manager to syncHandler', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'portfolio_element_manager',
         { operation: 'download', element_name: 'TestPersona', element_type: 'persona' },
         registryWithPortfolio, undefined, BASE_OPERATION_REGISTRY
@@ -782,7 +794,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should merge systemPrompt from top level into metadata', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'TestAgent',
@@ -806,7 +818,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should merge system_prompt (snake_case) from top level into metadata as systemPrompt (Issue #725)', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'SnakePromptAgent',
@@ -835,7 +847,7 @@ describe('SchemaDispatcher', () => {
         parameters: [{ name: 'task', type: 'string', required: true }],
       };
 
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'TestAgent',
@@ -864,7 +876,7 @@ describe('SchemaDispatcher', () => {
         skills: ['code-analysis'],
       };
 
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'TestAgent',
@@ -893,7 +905,7 @@ describe('SchemaDispatcher', () => {
         denied: ['delete_file'],
       };
 
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'TestAgent',
@@ -922,7 +934,7 @@ describe('SchemaDispatcher', () => {
         maxAutonomousSteps: 10,
       };
 
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'TestAgent',
@@ -954,7 +966,7 @@ describe('SchemaDispatcher', () => {
         autonomy: { riskTolerance: 'low' },
       };
 
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'CompleteAgent',
@@ -976,7 +988,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should NOT overwrite V2 fields already in metadata', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'TestAgent',
@@ -1002,7 +1014,7 @@ describe('SchemaDispatcher', () => {
     });
 
     it('should NOT merge V2 fields for non-agent types', async () => {
-      await SchemaDispatcher.dispatch(
+      await dispatch(
         'create_element',
         {
           element_name: 'TestPersona',
@@ -1031,7 +1043,7 @@ describe('SchemaDispatcher', () => {
   describe('dispatch() - Type validation', () => {
     describe('string type validation', () => {
       it('should accept valid string parameter', async () => {
-        await SchemaDispatcher.dispatch(
+        await dispatch(
           'search_collection',
           { query: 'test query' },
           mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1042,32 +1054,32 @@ describe('SchemaDispatcher', () => {
 
       it('should reject number when string expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch('search_collection', { query: 123 }, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
+          dispatch('search_collection', { query: 123 }, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
         ).rejects.toThrow("Parameter 'query' for operation 'search_collection' must be a string, got number");
       });
 
       it('should reject object when string expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch('search_collection', { query: { foo: 'bar' } }, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
+          dispatch('search_collection', { query: { foo: 'bar' } }, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
         ).rejects.toThrow("Parameter 'query' for operation 'search_collection' must be a string, got object");
       });
 
       it('should reject null when string expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch('search_collection', { query: null }, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
+          dispatch('search_collection', { query: null }, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
         ).rejects.toThrow("Parameter 'query' for operation 'search_collection' must be a string, got null");
       });
 
       it('should reject array when string expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch('search_collection', { query: ['test'] }, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
+          dispatch('search_collection', { query: ['test'] }, mockRegistry, undefined, BASE_OPERATION_REGISTRY)
         ).rejects.toThrow("Parameter 'query' for operation 'search_collection' must be a string, got array");
       });
     });
 
     describe('number type validation', () => {
       it('should accept valid number parameter', async () => {
-        await SchemaDispatcher.dispatch(
+        await dispatch(
           'find_similar_elements',
           { element_name: 'test', limit: 10, threshold: 0.5 },
           mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1078,7 +1090,7 @@ describe('SchemaDispatcher', () => {
 
       it('should reject string when number expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'find_similar_elements',
             { element_name: 'test', limit: 'ten' },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1088,7 +1100,7 @@ describe('SchemaDispatcher', () => {
 
       it('should reject NaN', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'find_similar_elements',
             { element_name: 'test', limit: Number.NaN },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1099,7 +1111,7 @@ describe('SchemaDispatcher', () => {
 
     describe('boolean type validation', () => {
       it('should accept valid boolean parameter', async () => {
-        await SchemaDispatcher.dispatch(
+        await dispatch(
           'import_persona',
           { source: '/path/to/file', overwrite: true },
           mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1110,7 +1122,7 @@ describe('SchemaDispatcher', () => {
 
       it('should reject string when boolean expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'import_persona',
             { source: '/path/to/file', overwrite: 'true' },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1120,7 +1132,7 @@ describe('SchemaDispatcher', () => {
 
       it('should reject number when boolean expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'import_persona',
             { source: '/path/to/file', overwrite: 1 },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1132,7 +1144,7 @@ describe('SchemaDispatcher', () => {
     describe('object type validation', () => {
       it('should accept valid object parameter', async () => {
         // Issue #290: Use element_name for render operation
-        await SchemaDispatcher.dispatch(
+        await dispatch(
           'render',
           { element_name: 'test', variables: { foo: 'bar' } },
           mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1143,7 +1155,7 @@ describe('SchemaDispatcher', () => {
 
       it('should reject string when object expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'render',
             { element_name: 'test', variables: 'not an object' },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1153,7 +1165,7 @@ describe('SchemaDispatcher', () => {
 
       it('should reject array when object expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'render',
             { element_name: 'test', variables: ['array'] },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1163,7 +1175,7 @@ describe('SchemaDispatcher', () => {
 
       it('should reject null when object expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'render',
             { element_name: 'test', variables: null },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1174,7 +1186,7 @@ describe('SchemaDispatcher', () => {
 
     describe('string[] type validation', () => {
       it('should accept valid string array parameter', async () => {
-        await SchemaDispatcher.dispatch(
+        await dispatch(
           'get_element_relationships',
           { element_name: 'test', relationship_types: ['similar', 'depends'] },
           mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1185,7 +1197,7 @@ describe('SchemaDispatcher', () => {
 
       it('should reject non-array when string[] expected', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'get_element_relationships',
             { element_name: 'test', relationship_types: 'similar' },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1195,7 +1207,7 @@ describe('SchemaDispatcher', () => {
 
       it('should reject array with non-string elements', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'get_element_relationships',
             { element_name: 'test', relationship_types: ['similar', 123] },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1206,7 +1218,7 @@ describe('SchemaDispatcher', () => {
 
     describe('optional parameter validation', () => {
       it('should allow undefined for optional parameters', async () => {
-        await SchemaDispatcher.dispatch(
+        await dispatch(
           'find_similar_elements',
           { element_name: 'test' }, // limit and threshold are optional
           mockRegistry, undefined, BASE_OPERATION_REGISTRY
@@ -1217,7 +1229,7 @@ describe('SchemaDispatcher', () => {
 
       it('should still validate type when optional param is provided', async () => {
         await expect(
-          SchemaDispatcher.dispatch(
+          dispatch(
             'find_similar_elements',
             { element_name: 'test', limit: 'ten' },
             mockRegistry, undefined, BASE_OPERATION_REGISTRY

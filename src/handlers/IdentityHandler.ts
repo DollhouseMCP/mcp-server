@@ -121,6 +121,8 @@ export class IdentityHandler {
         }
       });
 
+      const emailLine = currentEmail ? `📧 **Email:** ${currentEmail}\n` : '';
+      const emailEnvLine = currentEmail ? `• Set environment variable \`DOLLHOUSE_EMAIL=${currentEmail}\` for contact info\n` : '';
       return {
         content: [
           {
@@ -128,12 +130,11 @@ export class IdentityHandler {
             text: this.withIndicator(
               `✅ **User Identity Set**\n\n` +
                 `👤 **Username:** ${currentUsername}\n` +
-                `${currentEmail ? `📧 **Email:** ${currentEmail}\n` : ''}` +
+                emailLine +
                 `\n🎯 **Next Steps:**\n` +
                 `• New personas you create will be attributed to "${currentUsername}"\n` +
                 `• Set environment variable \`DOLLHOUSE_USER=${currentUsername}\` to persist this setting\n` +
-                `${currentEmail ? `• Set environment variable \`DOLLHOUSE_EMAIL=${currentEmail}\` for contact info\n` : ''}` +
-                `• Use \`clear_user_identity\` to return to anonymous mode`
+                emailEnvLine
             ),
           },
         ],
@@ -173,14 +174,16 @@ export class IdentityHandler {
                 `🔒 **Status:** Anonymous mode\n` +
                 `📝 **Attribution:** Personas will use anonymous IDs\n\n` +
                 `**To set your identity:**\n` +
-                `• Use: \`set_user_identity "your-username"\`\n` +
-                `• Or set environment variable: \`DOLLHOUSE_USER=your-username\``
+                `• Set the DOLLHOUSE_USER environment variable when starting the server to establish your identity.\n` +
+                `• Example: \`DOLLHOUSE_USER=your-username\``
             ),
           },
         ],
       };
     }
 
+    const emailLine = email ? `📧 **Email:** ${email}\n` : '';
+    const emailEnvLine = email ? `• \`DOLLHOUSE_EMAIL=${email}\`\n` : '';
     return {
       content: [
         {
@@ -189,14 +192,13 @@ export class IdentityHandler {
             `👤 **User Identity: ${currentUsername}**\n\n` +
               `✅ **Status:** Authenticated\n` +
               `👤 **Username:** ${currentUsername}\n` +
-              `${email ? `📧 **Email:** ${email}\n` : ''}` +
+              emailLine +
               `📝 **Attribution:** New personas will be credited to "${currentUsername}"\n\n` +
               `**Environment Variables:**\n` +
               `• \`DOLLHOUSE_USER=${currentUsername}\`\n` +
-              `${email ? `• \`DOLLHOUSE_EMAIL=${email}\`\n` : ''}` +
+              emailEnvLine +
               `\n**Management:**\n` +
-              `• Use \`clear_user_identity\` to return to anonymous mode\n` +
-              `• Use \`set_user_identity "new-username"\` to change username`
+              `• To change the username, restart the server with a different DOLLHOUSE_USER value.`
           ),
         },
       ],
@@ -256,7 +258,7 @@ export class IdentityHandler {
             : this.withIndicator(
                 `ℹ️ **Already in Anonymous Mode**\n\n` +
                   `👤 No user identity was set.\n\n` +
-                  `Use \`set_user_identity "username"\` to set your identity.`
+                  `Set the DOLLHOUSE_USER environment variable when starting the server to establish your identity.`
               ),
         },
       ],

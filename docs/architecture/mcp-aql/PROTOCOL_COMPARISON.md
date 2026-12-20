@@ -18,7 +18,7 @@ applies_to: PR #297 (Field Selection)
 - [For MongoDB Developers](#for-mongodb-developers)
 - [For REST API Developers](#for-rest-api-developers)
 - [For SQL Developers](#for-sql-developers)
-- [For Classic MCP Users](#for-classic-mcp-users)
+- [For Classic MCP Users](#for-classic-mcp-users-dollhousemcp-migration)
 - [Comprehensive Concept Mapping](#comprehensive-concept-mapping)
 - [Code Examples: Same Operation Across Protocols](#code-examples-same-operation-across-protocols)
 
@@ -38,14 +38,14 @@ for consolidating multiple MCP tools into semantic endpoints. The core ideas are
 
 MCP-AQL supports multiple endpoint modes with different token trade-offs:
 
-| Mode | Endpoints | Token Cost | Reduction | Use Case |
-|------|-----------|------------|-----------|----------|
-| **Discrete** | Many individual tools | ~30,000 | Baseline | Traditional MCP |
-| **CRUDE** | 5 semantic endpoints | ~4,300 | ~85% | Host-level permission control |
-| **Single** | 1 unified endpoint | ~1,100 | ~96% | Maximum token efficiency |
+| Mode | Endpoints | Token Cost | Use Case |
+|------|-----------|------------|----------|
+| **CRUDE** | 5 semantic endpoints | About 4,600 | Host-level permission control |
+| **Single** | 1 unified endpoint | About 900 | Maximum token efficiency |
 
-**Response Token Savings:** Field selection (`fields` parameter) provides additional ~73-86%
-reduction in response tokens. Combined with endpoint consolidation, total savings can exceed 98%.
+The token costs are the sizes of the tool definitions, measured with the `cl100k_base` tokenizer. A client's own accounting may differ.
+
+**Response size:** Field selection (the `fields` parameter) can return a smaller response. The saving depends on the records and the fields you choose.
 
 ### Why Compare?
 
@@ -295,7 +295,7 @@ can support a `fields` parameter for specific fields or define presets for commo
     fields: ["element_name", "description", "metadata.tags"]
   }
 }
-// Returns only requested fields, saving ~85% tokens
+// Returns only the requested fields, so the response can be smaller
 ```
 
 **Preset Field Sets (DollhouseMCP):**
@@ -313,11 +313,13 @@ DollhouseMCP defines preset field sets for common use cases:
 }
 ```
 
-| Preset | Fields Included | Token Savings |
+| Preset | Fields Included | Response size |
 |--------|-----------------|---------------|
-| `minimal` | `element_name`, `description` | ~86% |
-| `standard` | `element_name`, `description`, `metadata.tags`, `metadata.triggers` | ~73% |
-| `full` | All fields (default) | 0% |
+| `minimal` | `element_name`, `description` | Smallest |
+| `standard` | `element_name`, `description`, `metadata.tags`, `metadata.triggers` | Smaller than full |
+| `full` | All fields (default) | Largest |
+
+How much smaller depends on the records and the fields you choose.
 
 > **Note:** Preset names and field mappings are implementation-specific.
 > Other MCP-AQL implementations may define different presets for their domain.
@@ -745,18 +747,18 @@ get_memory              add_memory_entry        clear_memory
 MCP-AQL consolidates into 5 semantic endpoints:
 
 ```
-mcp_aql_create  - CREATE operations (create, import, activate, add entry)
-mcp_aql_read    - READ operations (list, get, search, introspect)
+mcp_aql_create  - CREATE operations (create, import, add entry)
+mcp_aql_read    - READ operations (list, get, search, introspect, activate)
 mcp_aql_update  - UPDATE operations (edit)
 mcp_aql_delete  - DELETE operations (delete, clear)
-mcp_aql_execute - EXECUTE operations (execute_agent, update state)
+mcp_aql_execute - EXECUTE operations (execute_agent, complete_execution)
 ```
 
 **Token cost by mode:**
-| Mode | Token Cost | Reduction |
-|------|------------|-----------|
-| CRUDE (5 endpoints) | ~4,300 | ~85% |
-| Single (1 endpoint) | ~1,100 | ~96% |
+| Mode | Token Cost |
+|------|------------|
+| CRUDE (5 endpoints) | About 4,600 |
+| Single (1 endpoint) | About 900 |
 
 ### Migration Examples
 
@@ -809,7 +811,7 @@ mcp_aql_execute - EXECUTE operations (execute_agent, update state)
 | `get_persona` | `get_element` + `element_type: "persona"` | READ |
 | `edit_persona` | `edit_element` + `element_type: "persona"` | UPDATE |
 | `delete_persona` | `delete_element` + `element_type: "persona"` | DELETE |
-| `activate_persona` | `activate_element` + `element_type: "persona"` | CREATE |
+| `activate_persona` | `activate_element` + `element_type: "persona"` | READ |
 | `search_elements` | `search` | READ |
 | `render_template` | `render` | READ |
 | `execute_agent` | `execute_agent` | EXECUTE |
@@ -825,7 +827,7 @@ mcp_aql_execute - EXECUTE operations (execute_agent, update state)
 | Endpoint | readOnly | destructive | Description |
 |----------|----------|-------------|-------------|
 | CREATE | false | false | Additive, non-destructive |
-| READ | true | false | Safe, read-only |
+| READ | true | false | Queries, activation and configuration |
 | UPDATE | false | true | Modifying |
 | DELETE | false | true | Destructive |
 | EXECUTE | false | true | Potentially destructive, non-idempotent |
@@ -841,10 +843,10 @@ mcp_aql_execute - EXECUTE operations (execute_agent, update state)
 { operation: "introspect", params: { query: "operations" } }
 
 // Step 2: Get details for relevant operation (~100 tokens)
-{ operation: "introspect", params: { query: "operations", name: "create_resource" } }
+{ operation: "introspect", params: { query: "operations", name: "create_element" } }
 
 // Step 3: Use the operation
-{ operation: "create_resource", ... }
+{ operation: "create_element", element_type: "persona", params: { element_name: "Tutor", description: "Teaching assistant", instructions: "Explain concepts using examples." } }
 ```
 
 ### Batch Operations (DollhouseMCP Feature)
@@ -852,12 +854,11 @@ mcp_aql_execute - EXECUTE operations (execute_agent, update state)
 DollhouseMCP's MCP-AQL implementation includes batch operations for multi-element processing:
 
 ```javascript
-// Execute multiple operations in a single request
+// Endpoint: mcp_aql_create
 {
   operations: [
-    { operation: "create_element", element_type: "persona", params: { ... } },
-    { operation: "create_element", element_type: "skill", params: { ... } },
-    { operation: "activate_element", element_type: "persona", params: { ... } }
+    { operation: "create_element", element_type: "persona", params: { element_name: "Copyeditor", description: "Writing assistant", instructions: "Help revise drafts." } },
+    { operation: "create_element", element_type: "skill", params: { element_name: "ReviewDraft", description: "Review drafts", content: "Check spelling and grammar." } }
   ]
 }
 
@@ -866,10 +867,9 @@ DollhouseMCP's MCP-AQL implementation includes batch operations for multi-elemen
   success: true,
   results: [
     { index: 0, operation: "create_element", result: { success: true, data: ... } },
-    { index: 1, operation: "create_element", result: { success: true, data: ... } },
-    { index: 2, operation: "activate_element", result: { success: true, data: ... } }
+    { index: 1, operation: "create_element", result: { success: true, data: ... } }
   ],
-  summary: { total: 3, succeeded: 3, failed: 0 }
+  summary: { total: 2, succeeded: 2, failed: 0 }
 }
 ```
 
@@ -924,7 +924,7 @@ mutation CreateUser($input: UserInput!) {
 # Variables
 {
   "input": {
-    "name": "CreativeWriter",
+    "name": "StoryWorkshop",
     "email": "writer@example.com",
     "bio": "A creative writing assistant"
   }
@@ -934,7 +934,7 @@ mutation CreateUser($input: UserInput!) {
 **MongoDB:**
 ```javascript
 db.users.insertOne({
-  name: "CreativeWriter",
+  name: "StoryWorkshop",
   email: "writer@example.com",
   bio: "A creative writing assistant",
   created_at: new Date()
@@ -947,7 +947,7 @@ POST /api/personas HTTP/1.1
 Content-Type: application/json
 
 {
-  "name": "CreativeWriter",
+  "name": "StoryWorkshop",
   "description": "A creative writing assistant",
   "instructions": "You are a creative writer who excels at storytelling, poetry, and imaginative content."
 }
@@ -957,7 +957,7 @@ Content-Type: application/json
 ```sql
 INSERT INTO personas (name, description, instructions, created_at)
 VALUES (
-  'CreativeWriter',
+  'StoryWorkshop',
   'A creative writing assistant',
   'You are a creative writer who excels at storytelling, poetry, and imaginative content.',
   NOW()
@@ -968,7 +968,7 @@ VALUES (
 ```javascript
 // Tool: create_persona
 {
-  name: "CreativeWriter",
+  name: "StoryWorkshop",
   description: "A creative writing assistant",
   instructions: "You are a creative writer who excels at storytelling, poetry, and imaginative content."
 }
@@ -981,7 +981,7 @@ VALUES (
   operation: "create_element",
   element_type: "persona",
   params: {
-    element_name: "CreativeWriter",
+    element_name: "StoryWorkshop",
     description: "A creative writing assistant",
     instructions: "You are a creative writer who excels at storytelling, poetry, and imaginative content."
   }
@@ -1063,7 +1063,7 @@ mutation UpdatePersona($name: String!, $input: UpdatePersonaInput!) {
 
 # Variables
 {
-  "name": "CreativeWriter",
+  "name": "StoryWorkshop",
   "input": {
     "description": "An enhanced creative writing assistant with poetry expertise"
   }
@@ -1073,14 +1073,14 @@ mutation UpdatePersona($name: String!, $input: UpdatePersonaInput!) {
 **MongoDB:**
 ```javascript
 db.personas.updateOne(
-  { name: "CreativeWriter" },
+  { name: "StoryWorkshop" },
   { $set: { description: "An enhanced creative writing assistant with poetry expertise" } }
 );
 ```
 
 **REST:**
 ```http
-PATCH /api/personas/CreativeWriter HTTP/1.1
+PATCH /api/personas/StoryWorkshop HTTP/1.1
 Content-Type: application/json
 
 {
@@ -1092,14 +1092,14 @@ Content-Type: application/json
 ```sql
 UPDATE personas
 SET description = 'An enhanced creative writing assistant with poetry expertise'
-WHERE name = 'CreativeWriter';
+WHERE name = 'StoryWorkshop';
 ```
 
 **Classic MCP:**
 ```javascript
 // Tool: edit_persona
 {
-  name: "CreativeWriter",
+  name: "StoryWorkshop",
   description: "An enhanced creative writing assistant with poetry expertise"
 }
 ```
@@ -1111,7 +1111,7 @@ WHERE name = 'CreativeWriter';
   operation: "edit_element",
   element_type: "persona",
   params: {
-    element_name: "CreativeWriter",
+    element_name: "StoryWorkshop",
     input: {
       description: "An enhanced creative writing assistant with poetry expertise"
     }
@@ -1189,13 +1189,11 @@ and **developer-friendly**.
 
 ### Token Efficiency Summary
 
-| Feature | Token Savings | Description |
-|---------|---------------|-------------|
-| **CRUDE Consolidation** | ~85-96% | Semantic endpoints instead of discrete tools |
-| **On-Demand Introspection** | ~95% | Query schemas as needed vs. upfront parsing |
-| **Field Selection** | ~70-90% | Return only requested fields in responses |
+| Feature | Effect | Description |
+|---------|--------|-------------|
+| **Field Selection** | Smaller responses | Return only requested fields in responses |
 
-> Token savings are implementation-dependent. Values shown are from DollhouseMCP benchmarks.
+> The saving depends on the records and the fields chosen.
 
 For more details, see:
 - [OVERVIEW.md](./OVERVIEW.md) - Architecture overview

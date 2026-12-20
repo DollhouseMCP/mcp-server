@@ -18,6 +18,7 @@ import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals
 import { DollhouseMCPServer } from '../../../src/index.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
+import { UnifiedEndpoint } from '../../../src/handlers/mcp-aql/UnifiedEndpoint.js';
 import { AgentManager } from '../../../src/elements/agents/AgentManager.js';
 import { createPortfolioTestEnvironment, preConfirmAllOperations, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 
@@ -909,6 +910,39 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
       expect(save).not.toHaveBeenCalled();
       expect(await agentManager.findForUpdate('bad-deny-agent')).toBeUndefined();
       save.mockRestore();
+    });
+  });
+
+  describe('Blocked agents on both endpoint shapes', () => {
+    /** Run execute_agent through mcp_aql_execute (crude) or the single mcp_aql endpoint. */
+    function executeThrough(shape: 'crude' | 'single', name: string) {
+      const params = { element_name: name, parameters: { task: 'integration-test' } };
+      return shape === 'crude'
+        ? mcpAqlHandler.handleExecute({ operation: 'execute_agent', params })
+        : new UnifiedEndpoint(mcpAqlHandler).handle({ operation: 'execute_agent', params });
+    }
+
+    it.each(['crude', 'single'] as const)('refuses a blocked agent and runs an unblocked one through %s', async shape => {
+      const dangerZoneEnforcer = container.resolve<
+        import('../../../src/security/DangerZoneEnforcer.js').DangerZoneEnforcer
+      >('DangerZoneEnforcer');
+      await createAgent(`blocked-${shape}-agent`);
+      await createAgent(`allowed-${shape}-agent`);
+      dangerZoneEnforcer.block(
+        `blocked-${shape}-agent`,
+        'Dangerous action requires verification',
+        ['test-pattern'],
+        'test-verification-id',
+      );
+
+      try {
+        const refused = await executeThrough(shape, `blocked-${shape}-agent`);
+        expect(refused).toMatchObject({ success: false });
+        expect(JSON.stringify(refused)).toContain('is blocked due to danger zone trigger');
+        expect(await executeThrough(shape, `allowed-${shape}-agent`)).toMatchObject({ success: true });
+      } finally {
+        (await dangerZoneEnforcer.unblock(`blocked-${shape}-agent`));
+      }
     });
   });
 });

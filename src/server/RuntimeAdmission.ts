@@ -1,3 +1,4 @@
+import { formatOperationCall } from '../utils/operationCall.js';
 import { getActiveProcessGitHubTokenVar } from '../security/tokenManager.js';
 import path from 'node:path';
 import { ALL_AUTH_METHOD_IDS } from '../auth/embedded-as/AuthMethodFactory.js';
@@ -125,7 +126,7 @@ function localSharingWarning(layout: SharedPortfolio | undefined, tokenVar: stri
   }
   if (tokenVar) {
     parts.push(layout ? 'Then unset' : 'Before sharing this server, unset',
-      'all three variables GITHUB_TOKEN, TEST_GITHUB_TOKEN and GITHUB_TEST_TOKEN and have each person run setup_github_auth.');
+      `all three variables GITHUB_TOKEN, TEST_GITHUB_TOKEN and GITHUB_TEST_TOKEN and have each person call ${formatOperationCall('setup_github_auth')}.`);
   }
   parts.push('If only one person uses this server, set DOLLHOUSE_AUTH_LOCAL_LAYOUT_WARNING=false to turn this message off.');
   return parts.join(' ');

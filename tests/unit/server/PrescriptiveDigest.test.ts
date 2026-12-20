@@ -51,11 +51,6 @@ describe('PrescriptiveDigest', () => {
       expect(elements[0].type).toBe('skill');
     });
 
-    it('uses the direct argument for discrete tools', () => {
-      const digest = generatePrescriptiveDigest([{ type: 'ensemble', name: 'team' }], 'discrete');
-      expect(digest).toContain('get_active_elements({ include_instructions: true })');
-    });
-
     it('should handle all element types', () => {
       const elements: ActiveElementSummary[] = [
         { type: 'persona', name: 'p1' },

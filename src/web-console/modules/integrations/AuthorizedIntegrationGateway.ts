@@ -17,15 +17,11 @@ import {
   type IntegrationOperationCatalog,
   type IntegrationSpecWriteInput,
   type IntegrationSkillWriteInput,
-  type IntegrationGeneratedSkillInput,
-  type IntegrationOpenApiIngestInput,
-  type IntegrationOpenApiIngestResult,
   type IntegrationOperationCatalogResult,
   type IntegrationOperationDescribeInput,
   type IntegrationOperationDetails,
   type IntegrationOperationListInput,
   type IntegrationPromotedOperationListInput,
-  type GeneratedIntegrationSkillWriteResult,
 } from './IntegrationOperationCatalog.js';
 import {
   type IntegrationRemoteMcpBridge,
@@ -49,13 +45,8 @@ import { safeIntegrationAuditProvider } from './IntegrationSecurityAudit.js';
  *
  * For `request()` the facade passes the SAME input object to `authorize()`
  * and to the downstream call, so the exact-input HMAC that approval
- * verification binds to always matches what is actually executed. The
- * management-write facades (ingestOpenApiSpec / regenerateSkill / remote-MCP
- * callTool) authorize on a synthetic `_internal:/...` sentinel target
- * carrying the behavior-changing content (the spec and regenerate flag, or
- * the tool arguments). Provenance-only `sourceUrl` remains outside the bound
- * scope, and the sentinel path is gateway-rejectable so a management approval
- * can never be replayed as a real integration_request.
+ * verification binds to always matches what is actually executed. Remote MCP calls bind the tool arguments to a synthetic
+ * target that cannot be replayed as a real integration request.
  */
 
 type PolicyErrorShape = NonNullable<IntegrationRequestPolicyDecision['error']>;
@@ -87,11 +78,8 @@ const POLICY_DENIED_FALLBACK_ERROR: PolicyErrorShape = {
   status: 403,
 };
 
-export const INTEGRATION_OPENAPI_SPEC_POLICY_PATH = '_internal:/integration/openapi_spec';
-export const INTEGRATION_GENERATED_SKILL_POLICY_PATH = '_internal:/integration/generated_skill';
 export const INTEGRATION_REMOTE_MCP_POLICY_PATH_PREFIX = '_internal:/integration/remote_mcp/';
 
-const DISCRETE_REQUEST_CONTEXT: IntegrationInvocationContext = Object.freeze({ entry_point: 'discrete_tool' });
 
 export class AuthorizedIntegrationGateway {
   constructor(private readonly options: {
@@ -99,7 +87,7 @@ export class AuthorizedIntegrationGateway {
     readonly policyEnforcer: IntegrationRequestPolicyEnforcer;
   }) {}
 
-  async request(input: IntegrationRequestInput, context: IntegrationInvocationContext = DISCRETE_REQUEST_CONTEXT): Promise<IntegrationAuthorizedOutcome<IntegrationRequestResult>> {
+  async request(input: IntegrationRequestInput, context: IntegrationInvocationContext): Promise<IntegrationAuthorizedOutcome<IntegrationRequestResult>> {
     if (input.path.trim().toLowerCase().startsWith('_internal:')) {
       return { ok: false, error: { code: 'invalid_integration_path',
         message: 'Internal management paths cannot be used for integration requests.', status: 400 } };
@@ -120,42 +108,6 @@ export class AuthorizedIntegrationOperationCatalog {
     readonly catalog: IntegrationOperationCatalog;
     readonly policyEnforcer: IntegrationRequestPolicyEnforcer;
   }) {}
-
-  async ingestOpenApiSpec(input: IntegrationOpenApiIngestInput): Promise<IntegrationAuthorizedOutcome<IntegrationOpenApiIngestResult>> {
-    // `path` is a gateway-rejectable `_internal:/...` sentinel (not a real absolute path),
-    // so a management-write approval can never be replayed as a real integration_request call.
-    const decision = await authorizeOrDeny(this.options.policyEnforcer, {
-      provider: input.provider,
-      method: 'PUT',
-      path: INTEGRATION_OPENAPI_SPEC_POLICY_PATH,
-      body: {
-        spec: input.spec,
-        regenerateSkill: input.regenerateSkill === true,
-      },
-    });
-    if (!decision.authorized) return decision.denial;
-    const result = await this.options.catalog.ingestOpenApiSpec(input);
-    return {
-      ok: true,
-      result,
-      ...(decision.approvalContext ? { approvalContext: decision.approvalContext } : {}),
-    };
-  }
-
-  async regenerateSkill(input: IntegrationGeneratedSkillInput): Promise<IntegrationAuthorizedOutcome<GeneratedIntegrationSkillWriteResult>> {
-    const decision = await authorizeOrDeny(this.options.policyEnforcer, {
-      provider: input.provider,
-      method: 'PUT',
-      path: INTEGRATION_GENERATED_SKILL_POLICY_PATH,
-    });
-    if (!decision.authorized) return decision.denial;
-    const result = await this.options.catalog.regenerateSkill(input);
-    return {
-      ok: true,
-      result,
-      ...(decision.approvalContext ? { approvalContext: decision.approvalContext } : {}),
-    };
-  }
 
   async createSpec(input: IntegrationSpecWriteInput, operations: OperationRegistry) {
     const decision = await this.authorizeManagement('create_integration_spec', input, operations);

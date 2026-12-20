@@ -12,7 +12,7 @@ export type CRUDEndpoint = 'CREATE' | 'READ' | 'UPDATE' | 'DELETE' | 'EXECUTE';
 
 /**
  * Handler reference in dot notation format: "Module.method"
- * Examples: "ElementCRUD.create", "Memory.addEntry", "Agent.execute"
+ * Examples: "ElementCRUD.create", "Memory.addEntry", "Execute.execute"
  *
  * The format is resolved by MCPAQLHandler to actual manager method calls.
  * @see src/handlers/mcp-aql/MCPAQLHandler.ts for resolution logic

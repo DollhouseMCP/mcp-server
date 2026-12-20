@@ -72,7 +72,6 @@ describe('Memory addEntry Transport Regression', () => {
         DOLLHOUSE_PORTFOLIO_DIR: testDir,
         DOLLHOUSE_LOG_DIR: logDir,
         DOLLHOUSE_SESSION_ID: 'addentry-transport-test',
-        MCP_INTERFACE_MODE: 'mcpaql',
         DOLLHOUSE_WEB_CONSOLE: 'false',
         GITHUB_TOKEN: '',
         GITHUB_TEST_TOKEN: '',

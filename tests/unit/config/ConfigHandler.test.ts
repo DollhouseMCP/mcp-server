@@ -2,14 +2,15 @@
  * ConfigHandler Tests
  *
  * Tests for the ConfigHandler class focusing on:
- * - Async handleWizard method behavior
+ * - handleWizard method behavior
  * - Wizard action path in handleConfigOperation
  * - Config display formatting in wizard context
  * - Current config values display accuracy
  */
 
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
-import { ConfigHandler } from '../../../src/handlers/ConfigHandler.js';
+import { ConfigHandler, type SkillFormatConversionOptions } from '../../../src/handlers/ConfigHandler.js';
+import type { AgentSkillConverter } from '../../../src/converters/AgentSkillConverter.js';
 import type { InitializationService } from '../../../src/services/InitializationService.js';
 import type { PersonaIndicatorService } from '../../../src/services/PersonaIndicatorService.js';
 import type { IndicatorConfig } from '../../../src/config/indicator-config.js';
@@ -68,6 +69,28 @@ describe('ConfigHandler', () => {
     jest.resetAllMocks();
   });
 
+  describe('convertSkillFormat', () => {
+    it('keeps a converter failure a rejected promise, not a synchronous throw', async () => {
+      const converter = {
+        convert: jest.fn(() => {
+          throw new Error('convert failed');
+        }),
+      };
+      const handler = new ConfigHandler(
+        mockConfigManager,
+        mockInitService as unknown as InitializationService,
+        mockPersonaIndicatorService as unknown as PersonaIndicatorService,
+        converter as unknown as AgentSkillConverter
+      );
+
+      let result: Promise<unknown> | undefined;
+      expect(() => {
+        result = handler.convertSkillFormat({} as SkillFormatConversionOptions);
+      }).not.toThrow();
+      await expect(result).rejects.toThrow('convert failed');
+    });
+  });
+
   it.each([
     { action: 'reset' as const, section: 'console' },
     { action: 'reset' as const },
@@ -111,7 +134,7 @@ describe('ConfigHandler', () => {
       expect(result.content[0].text).toContain('email: (optional - not set)');
     });
 
-    it('should handle async operation correctly', async () => {
+    it('should return the wizard content', () => {
       // Arrange
       const mockConfig = {
         user: { username: 'testuser', email: 'test@example.com' },
@@ -119,14 +142,8 @@ describe('ConfigHandler', () => {
       
       mockConfigManager.getConfig.mockReturnValue(mockConfig);
 
-      // Act
-      const resultPromise = (configHandler as any).handleWizard();
-      
-      // Assert - Should return a promise
-      expect(resultPromise).toBeInstanceOf(Promise);
-      
-      const result = await resultPromise;
-      expect(result).toBeDefined();
+      const result = (configHandler as any).handleWizard();
+      expect(result).not.toBeInstanceOf(Promise);
       expect(result.content).toBeDefined();
     });
 
@@ -195,6 +212,38 @@ describe('ConfigHandler', () => {
   });
 
   describe('handleConfigOperation', () => {
+    it('keeps a failed setting read a rejected promise', async () => {
+      mockConfigManager.getSetting.mockImplementation(() => {
+        throw new Error('read failed');
+      });
+
+      await expect(configHandler.handleConfigOperation({ action: 'get', setting: 'sync.enabled' }))
+        .rejects.toThrow('read failed');
+    });
+
+    it('keeps a failed export serialization a rejected promise', async () => {
+      const circular: Record<string, unknown> = {};
+      circular.self = circular;
+      mockConfigManager.getConfig.mockReturnValue(circular);
+
+      await expect(configHandler.handleConfigOperation({ action: 'export', format: 'json' }))
+        .rejects.toThrow('circular structure');
+    });
+
+    it('shows the wizard configuration as JSON data', async () => {
+      mockConfigManager.getConfig.mockReturnValue({
+        user: { username: null, email: undefined },
+        sync: { last_sync: new Date('2026-01-02T03:04:05.000Z') },
+      });
+
+      const result = await configHandler.handleConfigOperation({ action: 'wizard' });
+      const shown = result.content[0].text.split('```yaml\n')[1].split('```')[0];
+
+      expect(shown).toBe(
+        "user:\n  username: (not set - anonymous mode active)\nsync:\n  last_sync: '2026-01-02T03:04:05.000Z'\n\n"
+      );
+    });
+
     it('should handle wizard action correctly', async () => {
       // Arrange
       const mockConfig = { user: { username: 'test' } };
@@ -398,34 +447,6 @@ describe('ConfigHandler', () => {
       expect(result.content[0].text).toContain('full, minimal, compact, custom');
     });
 
-    it('should reject invalid bracket style values', async () => {
-      // Act
-      const result = await configHandler.handleConfigOperation({
-        action: 'set',
-        setting: 'display.indicator.bracketStyle',
-        value: 'diamond',
-      });
-
-      // Assert
-      expect(mockConfigManager.updateSetting).not.toHaveBeenCalled();
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('square, round, curly, angle, none');
-    });
-
-    it('should reject wrong type for boolean settings', async () => {
-      // Act
-      const result = await configHandler.handleConfigOperation({
-        action: 'set',
-        setting: 'display.indicator.showVersion',
-        value: 'notaboolean', // not a valid boolean string
-      });
-
-      // Assert
-      expect(mockConfigManager.updateSetting).not.toHaveBeenCalled();
-      expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('boolean');
-    });
-
     it('should validate custom format placeholders', async () => {
       // Act - Valid format
       const validResult = await configHandler.handleConfigOperation({
@@ -442,18 +463,15 @@ describe('ConfigHandler', () => {
       expect(validResult.content[0].text).toContain('✅');
     });
 
-    it('should reject invalid custom format', async () => {
-      // Act - Invalid format (invalid placeholder)
-      const result = await configHandler.handleConfigOperation({
-        action: 'set',
-        setting: 'display.indicator.customFormat',
-        value: '[{invalid} {name}]',
-      });
-
-      // Assert
+    it.each([
+      ['display.indicator.bracketStyle', 'diamond', 'square, round, curly, angle, none'],
+      ['display.indicator.showVersion', 'notaboolean', 'boolean'],
+      ['display.indicator.customFormat', '[{invalid} {name}]', 'Invalid placeholder'],
+    ])('should reject an invalid value for %s', async (setting, value, expected) => {
+      const result = await configHandler.handleConfigOperation({ action: 'set', setting, value });
       expect(mockConfigManager.updateSetting).not.toHaveBeenCalled();
       expect(result.content[0].text).toContain('❌');
-      expect(result.content[0].text).toContain('Invalid placeholder');
+      expect(result.content[0].text).toContain(expected);
     });
 
     it('should handle non-indicator settings normally', async () => {

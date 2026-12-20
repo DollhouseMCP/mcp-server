@@ -1,6 +1,3 @@
-import { env } from '../../config/env.js';
-import type { IntegrationEntryPoint } from '../../security/IntegrationEntryPoint.js';
-import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.js';
 /**
  * Gatekeeper Policy Engine
  *
@@ -19,6 +16,9 @@ import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.
  * - Audit logging for all decisions
  */
 
+import { getMcpAqlEndpointMode } from '../../config/env.js';
+import type { IntegrationEntryPoint } from '../../security/IntegrationEntryPoint.js';
+import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.js';
 import { type OperationRegistry } from './OperationRegistry.js';
 import { getRoute } from './OperationRouter.js';
 import type { CRUDEndpoint } from './OperationRouter.js';
@@ -301,7 +301,7 @@ export class Gatekeeper {
 
       let requiredInputs = operation.endsWith('_spec') ? ', spec' : ' and optional skill_name';
       if (operation === 'integration_request') requiredInputs = ', method, path and optional query/body';
-      const expectedEndpoint = env.MCP_AQL_ENDPOINT_MODE === 'single' ? 'mcp_aql' : `mcp_aql_${route.endpoint.toLowerCase()}`;
+      const expectedEndpoint = getMcpAqlEndpointMode() === 'single' ? 'mcp_aql' : `mcp_aql_${route.endpoint.toLowerCase()}`;
       const managementGuidance = isIntegrationPolicyOperation(operation)
         ? ` Use operation ${operation} with params: provider${requiredInputs}.`
         : '';

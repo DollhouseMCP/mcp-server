@@ -1,3 +1,11 @@
+import type { PersonaDetails } from '../../../src/collection/PersonaDetails.js';
+import type { CollectionSearch } from '../../../src/collection/CollectionSearch.js';
+import { JSON_SCHEMA, load } from 'js-yaml';
+import { BASE_OPERATION_REGISTRY } from '../../../src/handlers/mcp-aql/OperationRegistry.js';
+import type { HandlerRegistry } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
+import { SchemaDispatcher } from '../../../src/handlers/mcp-aql/SchemaDispatcher.js';
+import type { CollectionBrowser } from '../../../src/collection/CollectionBrowser.js';
+import { formatOperationCall } from '../../../src/utils/operationCall.js';
 import { CollectionHandler } from '../../../src/handlers/CollectionHandler.js';
 import { ElementType } from '../../../src/portfolio/PortfolioManager.js';
 import { describe, it, expect, beforeEach, jest, afterEach } from '@jest/globals';
@@ -101,7 +109,45 @@ describe('CollectionHandler', () => {
     );
   });
 
+  it.each(['browse_collection', 'search_collection_enhanced'])('accepts the %s schema example', async operation => {
+    const example = BASE_OPERATION_REGISTRY.getSchema(operation)!.examples![0];
+    const { params } = load(example, { schema: JSON_SCHEMA }) as { params: Record<string, unknown> };
+    const handlers = { collectionHandler: handler } as HandlerRegistry;
+    mockServices.collectionBrowser.browseCollection.mockResolvedValue({ items: [], categories: [] });
+    mockServices.collectionBrowser.formatBrowseResults.mockReturnValue('accepted');
+    mockServices.collectionSearch.formatSearchResultsWithPagination.mockReturnValue('accepted');
+    const dispatch = (input: Record<string, unknown>) => SchemaDispatcher.dispatch(
+      operation, input, handlers, undefined, BASE_OPERATION_REGISTRY, { entry_point: 'mcp_aql' },
+    );
+    const accepted = { content: [{ type: 'text', text: 'accepted' }] };
+    await expect(dispatch(params)).resolves.toEqual(accepted);
+    if (operation === 'search_collection_enhanced') {
+      await expect(dispatch({ ...params, pageSize: '10', elementType: null, category: null, sortBy: null })).resolves.toEqual(accepted);
+      expect(mockServices.collectionSearch.searchCollectionWithOptions).toHaveBeenLastCalledWith(
+        params.query, expect.objectContaining({ pageSize: 10, elementType: undefined, category: undefined, sortBy: 'relevance' }),
+      );
+      await expect(dispatch({ ...params, category: 42, elementType: true, sortBy: 1 })).resolves.toEqual(accepted);
+      expect(mockServices.collectionSearch.searchCollectionWithOptions).toHaveBeenLastCalledWith(
+        params.query, expect.objectContaining({ category: '42', elementType: 'true', sortBy: 'relevance' }),
+      );
+    }
+  });
+
   describe('browseCollection', () => {
+    it.each<[string, string | undefined]>([
+      ['library', undefined], ['showcase', undefined], ['catalog', undefined],
+      ...['personas', 'skills', 'agents', 'templates', 'memories'].map<[string, string]>(type => ['library', type]),
+    ])('accepts the navigation printed for %s / %s', async (section, type) => {
+      const browser = container.resolve<CollectionBrowser>('CollectionBrowser');
+      const text = browser.formatBrowseResults([], [{ name: type ?? section }], type ? section : undefined);
+      expect(text).toContain(formatOperationCall('browse_collection', type ? { section, type } : { section }));
+
+      mockServices.collectionBrowser.browseCollection.mockResolvedValue({ items: [], categories: [] });
+      mockServices.collectionBrowser.formatBrowseResults.mockReturnValue('accepted');
+      const result = await handler.browseCollection(section, type);
+      expect(result.content[0].text).toBe('accepted');
+    });
+
     it('should call the collection browser and format results', async () => {
       const browseResult = { items: [{ name: 'test-item' }], categories: [], sections: ['library'] };
       const formattedText = 'Formatted browse results';
@@ -170,6 +216,31 @@ describe('CollectionHandler', () => {
   });
 
   describe('getCollectionContent', () => {
+    it.each([
+      ['showcase', 'showcase/personas/author.md', false],
+      ['catalog', 'catalog/personas/author.md', false],
+      ['library', 'library/memories/author.md', false],
+      ['library', 'library/personas/author.md', true],
+    ] as const)('checks installation from browse through details and search for %s (%s)', async (section, path, allowed) => {
+      const browser = container.resolve<CollectionBrowser>('CollectionBrowser');
+      const details = container.resolve<PersonaDetails>('PersonaDetails');
+      const search = container.resolve<CollectionSearch>('CollectionSearch');
+      const item = { path, name: 'author', description: 'Writer', tags: [], type: 'personas', version: '1', author: 'A', created: '', sha: '' };
+      const browse = browser.formatBrowseResults([item], [], section);
+      expect(browse).toContain(formatOperationCall('get_collection_content', { path }));
+      mockServices.personaDetails.getCollectionContent.mockResolvedValue({ metadata: item, content: 'Details' });
+      mockServices.personaDetails.formatPersonaDetails.mockImplementation(details.formatPersonaDetails.bind(details));
+      const response = await handler.getCollectionContent(path);
+      expect(response.content[0].text).toContain('Full Content');
+      const page = search.formatSearchResultsWithPagination({
+        items: [item], total: 1, page: 1, pageSize: 10, hasMore: false, query: 'author', searchTime: 1,
+      });
+      for (const text of [browse, response.content[0].text, search.formatSearchResults([item], 'author'), page]) {
+        expect(text.includes('install_collection_content')).toBe(allowed);
+        if (allowed) expect(text).toContain(formatOperationCall('install_collection_content', { path }));
+      }
+    });
+
     it('should get content and format details', async () => {
       const content = { metadata: { name: 'details-item', description: 'test description' } as any, content: 'details' };
       const formattedText = 'Formatted details';
@@ -380,7 +451,8 @@ describe('CollectionHandler', () => {
       expect(result.content[0].text).toContain('✅ Enabled');
       expect(result.content[0].text).toContain('submit_collection_content');
       expect(result.content[0].text).toContain('Upload content to your GitHub portfolio');
-      expect(result.content[0].text).toContain('configure_collection_submission');
+      expect(result.content[0].text).toContain('{ operation: "portfolio_config", params: { auto_submit: true } }');
+      expect(result.content[0].text).not.toContain('configure_collection_submission');
     });
 
     it('should return disabled status when auto-submit is disabled', async () => {
@@ -389,7 +461,8 @@ describe('CollectionHandler', () => {
       expect(result.content[0].text).toContain('>>');
       expect(result.content[0].text).toContain('Collection Submission Configuration');
       expect(result.content[0].text).toContain('❌ Disabled');
-      expect(result.content[0].text).toContain('configure_collection_submission');
+      expect(result.content[0].text).toContain('{ operation: "portfolio_config", params: { auto_submit: true } }');
+      expect(result.content[0].text).not.toContain('configure_collection_submission');
     });
 
     it('should return disabled status when environment variable is not "true"', async () => {

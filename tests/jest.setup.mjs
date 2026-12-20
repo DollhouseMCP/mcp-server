@@ -4,10 +4,6 @@
 process.env.NODE_ENV = 'test';
 process.env.PERSONAS_DIR = 'test-personas';
 
-// Use discrete mode for tests - integration tests use individual tools like activate_element
-// Production default is 'mcpaql' but tests need discrete tools to be registered
-process.env.MCP_INTERFACE_MODE = 'discrete';
-
 // ── Real MCP-client-config pollution guard (issue #2338) ─────────────────────
 // A unit test must never patch a user's REAL MCP client config. The NVM
 // mitigation helpers in src/web/routes/setupRoutes.ts resolve those paths from

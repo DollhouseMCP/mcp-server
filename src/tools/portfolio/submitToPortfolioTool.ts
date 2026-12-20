@@ -8,6 +8,9 @@
  * 3. PERFORMANCE (PR #496 recommendation): Using FileDiscoveryUtil for optimized file search
  */
 
+import { ElementMessages } from '../../utils/elementMessages.js';
+import { bulletList } from '../../utils/bulletList.js';
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { GitHubAuthManager } from '../../auth/GitHubAuthManager.js';
 import { PortfolioRepoManager } from '../../portfolio/PortfolioRepoManager.js';
 import { processTokenServesUserOperations, type UserGitHubCredentialSource } from '../../security/tokenManager.js';
@@ -329,7 +332,7 @@ export class SubmitToPortfolioTool {
         error: {
           success: false,
           message: `Content "${displayName}" found in multiple element types:\n\n${matchDetails}\n\n` +
-                  `Please specify the element type using the --type parameter to avoid ambiguity.`,
+                  `Rename one of the elements so the name is unique, then submit it by that name.`,
           error: 'MULTIPLE_MATCHES_FOUND'
         }
       };
@@ -346,16 +349,20 @@ export class SubmitToPortfolioTool {
       success: false,
       message: `Could not find ${elementType} named "${displayName}" in local portfolio.\n\n` +
               `**Searched in**: ${elementDir}\n\n` +
-              `**Troubleshooting Tips**:\n` +
-              `• Check if the file exists using your file explorer\n` +
-              `• Try using the exact filename (without extension)\n` +
-              `• Use \`list_portfolio\` to see all available ${elementType}\n` +
-              `• If unsure of the type, omit --type and let the system detect it\n\n` +
-              `**Common name formats that work**:\n` +
-              `• "my-element" (kebab-case)\n` +
-              `• "My Element" (with spaces)\n` +
-              `• "MyElement" (PascalCase)\n` +
-              `• Partial matches are supported`,
+              '**Troubleshooting Tips**:\n' +
+              bulletList([
+                'Check if the file exists using your file explorer',
+                'Try using the exact filename (without extension)',
+                ElementMessages.listAvailable(elementType),
+                'The element type is detected from the name, so pass the exact element name',
+              ]) + '\n\n' +
+              '**Common name formats that work**:\n' +
+              bulletList([
+                '"my-element" (kebab-case)',
+                '"My Element" (with spaces)',
+                '"MyElement" (PascalCase)',
+                'Partial matches are supported',
+              ]),
       error: 'CONTENT_NOT_FOUND'
     };
   }
@@ -372,14 +379,14 @@ export class SubmitToPortfolioTool {
       message += `\n`;
     }
     message += `🛠️ **Troubleshooting Steps**:\n`;
-    message += `1. 📝 Use \`list_portfolio\` to see all available content\n`;
+    message += `1. 📝 Use \`${formatOperationCall('list_elements', { element_type: '<element type>' })}\` for each element type to find the exact name\n`;
     message += `2. 🔍 Check exact spelling and try variations:\n`;
     message += `   • "${displayName.toLowerCase()}" (lowercase)\n`;
     message += `   • "${displayName.replaceAll(/[^a-z0-9]/gi, '-').toLowerCase()}" (normalized)\n`;
     if (displayName.includes('.')) {
       message += `   • "${displayName.replaceAll('.', '')}" (no dots)\n`;
     }
-    message += `3. 🎯 Specify element type: \`submit_collection_content "${displayName}" --type=personas\`\n`;
+    message += `3. 🎯 Pass the exact element name: \`${formatOperationCall('submit_collection_content', { content: '<exact element name>' })}\`\n`;
     message += `4. 📁 Check if file exists in portfolio directories\n\n`;
     message += `📝 **Tip**: The system searches filenames AND metadata names with fuzzy matching.`;
     return { success: false, message, error: 'CONTENT_NOT_FOUND' };
@@ -657,7 +664,7 @@ export class SubmitToPortfolioTool {
           errorCode = CollectionErrorCode.COLL_AUTH_002;
           // Provide OAuth-specific guidance if it's an OAuth token
           if (tokenType === 'OAuth Access Token') {
-            enhancedDetails = `OAuth token missing 'public_repo' scope. Please re-authenticate with 'setup_github_auth' to get the correct scope.`;
+            enhancedDetails = `OAuth token missing 'public_repo' scope. Please re-authenticate with ${formatOperationCall('setup_github_auth')} to get the correct scope.`;
           }
         } else {
           errorCode = CollectionErrorCode.COLL_AUTH_001;
@@ -867,7 +874,7 @@ export class SubmitToPortfolioTool {
         logger.info('OAuth token detected for long operation', {
           operationType,
           tokenType,
-          guidance: 'OAuth tokens are time-limited. If operation fails, re-authenticate using setup_github_auth'
+          guidance: `OAuth tokens are time-limited. If the operation fails, re-authenticate with ${formatOperationCall('setup_github_auth')}`
         });
       }
 
@@ -919,17 +926,17 @@ export class SubmitToPortfolioTool {
     
     if (tokenType === 'OAuth Access Token') {
       guidance += '• Your OAuth token may have expired\n';
-      guidance += '• Run `setup_github_auth` to authenticate again\n';
+      guidance += `• Run \`${formatOperationCall('setup_github_auth')}\` to authenticate again\n`;
       guidance += '• This will generate a fresh token for continued access\n';
     } else if (tokenType === 'Personal Access Token') {
       guidance += '• Your Personal Access Token may have expired\n';
       guidance += '• Check your GitHub settings: https://github.com/settings/tokens\n';
       guidance += processTokenServesUserOperations()
         ? '• Generate a new token if needed and update GITHUB_TOKEN environment variable\n'
-        : '• Re-authenticate using `setup_github_auth`\n';
+        : `• Re-authenticate with \`${formatOperationCall('setup_github_auth')}\`\n`;
     } else {
       guidance += '• Your GitHub token may have expired or been revoked\n';
-      guidance += '• Re-authenticate using `setup_github_auth`\n';
+      guidance += `• Re-authenticate with \`${formatOperationCall('setup_github_auth')}\`\n`;
       guidance += '• Ensure your token has the required permissions\n';
     }
 
@@ -1250,7 +1257,7 @@ export class SubmitToPortfolioTool {
       }
     } catch {
       // If we can't get token info, provide generic guidance
-      formattedError.message += '\n\n🔄 **Authentication Issue**: Try running `setup_github_auth` to refresh your authentication.';
+      formattedError.message += `\n\n🔄 **Authentication Issue**: Try running \`${formatOperationCall('setup_github_auth')}\` to refresh your authentication.`;
     }
     return formattedError;
   }
@@ -1479,7 +1486,7 @@ ${elementContent}
 - [ ] No duplicate of existing collection content
 
 ---
-*This submission was created automatically via the DollhouseMCP submit_collection_content tool (v${PACKAGE_VERSION}).*`;
+*This submission was created automatically by the DollhouseMCP submit_collection_content operation (v${PACKAGE_VERSION}).*`;
   }
 
   /** One POST to the collection repository under the request timeout; returns the issue URL. */

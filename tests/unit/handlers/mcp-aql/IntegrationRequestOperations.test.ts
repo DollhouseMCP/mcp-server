@@ -61,7 +61,6 @@ describe('integration request EXECUTE operation', () => {
     const expected = {
       mcp_aql: 'Retry mcp_aql with operation integration_request',
       mcp_aql_execute: 'Retry mcp_aql_execute with operation integration_request',
-      discrete_tool: 'Retry integration_request with the same arguments.',
       promoted_tool: 'Retry the original promoted tool',
       legacy_tool_args: 'Retry the original endpoint',
     }[entryPoint];
@@ -82,9 +81,9 @@ describe('integration request EXECUTE operation', () => {
     expect(JSON.stringify(response)).toContain('Retry the original call');
     expect(JSON.stringify(response)).not.toContain('with operation integration_request');
   });
-  it.each(['execute', 'single', 'legacy'] as const)('preserves discrete bytes and calls gateway once through %s', async mode => {
+  it.each(['execute', 'single', 'legacy'] as const)('preserves the gateway result bytes and calls gateway once through %s', async mode => {
     const { handler, gateway, request } = setup();
-    const standalone = await getIntegrationTools(gateway)[0].handler(params);
+    const standalone = await getIntegrationTools(gateway)[0].handler(params, { entry_point: 'mcp_aql_execute' });
     request.mockClear();
     const input = mode === 'legacy' ? { tool: 'integration_request', args: { ...params, fields: ['missing'] } }
       : { operation: 'integration_request', params: { ...params, fields: ['missing'] } };
@@ -135,7 +134,7 @@ describe('integration envelope validation and client classification', () => {
   });
 });
 
-describe.each(['discrete', 'execute', 'single', 'legacy'] as const)('request policy through %s', mode => {
+describe.each(['execute', 'single', 'legacy'] as const)('request policy through %s', mode => {
   it.each(['deny', 'confirm', 'allow'] as const)('honors %s without a second approval or gateway call', async policy => {
     const elements = [{ type: 'skill', name: 'guard', metadata: { name: 'guard', gatekeeper: { [policy]: ['integration_request'] } } }];
     const gatekeeper = new Gatekeeper(undefined, undefined, undefined, 'request-policy', new StaticAuditHmacKeyResolver('ac'.repeat(32)));
@@ -148,7 +147,6 @@ describe.each(['discrete', 'execute', 'single', 'legacy'] as const)('request pol
     } as unknown as HandlerRegistry);
     const request = { ...params, method: 'POST', body: { text: 'approved bytes' } };
     const invoke = async () => {
-      if (mode === 'discrete') return getIntegrationTools(gateway)[0].handler(request);
       const input = mode === 'legacy' ? { tool: 'integration_request', args: request } : { operation: 'integration_request', params: request };
       const result = mode === 'single' ? await new UnifiedEndpoint(handler).handle(input) : await handler.handleExecute(input);
       return 'data' in result ? result.data : result;
@@ -162,7 +160,7 @@ describe.each(['discrete', 'execute', 'single', 'legacy'] as const)('request pol
     } else {
       expect(gatekeeper.getPendingCliApprovals()).toHaveLength(1);
       const approval = gatekeeper.getPendingCliApprovals()[0];
-      const expectedEntry = { discrete: 'discrete_tool', execute: 'mcp_aql_execute', single: 'mcp_aql', legacy: 'legacy_tool_args' }[mode];
+      const expectedEntry = { execute: 'mcp_aql_execute', single: 'mcp_aql', legacy: 'legacy_tool_args' }[mode];
       expect(approval.entry_point).toBe(expectedEntry);
       expect(approval.allowedScopes).toEqual(['single']);
       await gatekeeper.approveCliRequest(approval.requestId, 'single');

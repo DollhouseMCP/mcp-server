@@ -225,7 +225,7 @@ export async function ownedAuthenticated(caseName: string,
     const foreignToken = await auth.issue(foreignSubject, { displayName: f.runtime.foreignUsername, scopes: ['mcp'] });
     const environment = {
       DOLLHOUSE_USER: f.runtime.selectedUsername, DOLLHOUSE_PORTFOLIO_DIR: path.join(directory, 'portfolio'),
-      MCP_INTERFACE_MODE: 'mcpaql', DOLLHOUSE_STORAGE_BACKEND: 'database',
+      DOLLHOUSE_STORAGE_BACKEND: 'database',
       DOLLHOUSE_DATABASE_URL: f.runtime.appUrl, DOLLHOUSE_DATABASE_ADMIN_URL: f.runtime.systemUrl,
       DOLLHOUSE_DATABASE_POOL_SIZE: '3', DOLLHOUSE_DATABASE_SSL: 'disable',
       DOLLHOUSE_DATABASE_MEMORY_GUARDED: 'true', DOLLHOUSE_AUTH_ENABLED: 'true',

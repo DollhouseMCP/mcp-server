@@ -1,15 +1,3 @@
-import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
-import { clientReadFailureReason } from '../../elements/base/ElementReadError.js';
-import type { PolicyElement } from '../../services/policy/ActivePolicyCollector.js';
-import { requireCompletePolicyReport, type PolicyReport } from '../../services/policy/PolicyReport.js';
-import { PolicyUnavailableError } from '../../services/policy/PolicyUnavailableError.js';
-import { integrationOperationError } from './IntegrationOperationResult.js';
-import { integrationInvocationContext, type IntegrationInvocationContext } from '../../security/IntegrationEntryPoint.js';
-import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.js';
-import type { SessionContext } from '../../context/SessionContext.js';
-import { realpath } from 'node:fs/promises';
-import { ConsoleTokenStore } from '../../web/console/consoleToken.js';
-import { isLocalOverrideOperation, localOverrideActor, resolveOverrideRule, type LocalPolicyOverrides, type OverrideAction } from './LocalPolicyOverrides.js';
 /**
  * MCPAQLHandler - Unified handler for all MCP-AQL operations
  *
@@ -33,6 +21,19 @@ import { isLocalOverrideOperation, localOverrideActor, resolveOverrideRule, type
  * - data: never (discriminated union enforces this)
  */
 
+import { formatOperationCall } from '../../utils/operationCall.js';
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { clientReadFailureReason } from '../../elements/base/ElementReadError.js';
+import type { PolicyElement } from '../../services/policy/ActivePolicyCollector.js';
+import { requireCompletePolicyReport, type PolicyReport } from '../../services/policy/PolicyReport.js';
+import { PolicyUnavailableError } from '../../services/policy/PolicyUnavailableError.js';
+import { integrationOperationError } from './IntegrationOperationResult.js';
+import { integrationInvocationContext, type IntegrationInvocationContext } from '../../security/IntegrationEntryPoint.js';
+import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.js';
+import type { SessionContext } from '../../context/SessionContext.js';
+import { realpath } from 'node:fs/promises';
+import { ConsoleTokenStore } from '../../web/console/consoleToken.js';
+import { isLocalOverrideOperation, localOverrideActor, resolveOverrideRule, type LocalPolicyOverrides, type OverrideAction } from './LocalPolicyOverrides.js';
 import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../../storage/TenantMemoryOperationProvider.js';
 import type { ContextTracker } from '../../security/encryption/ContextTracker.js';
 import { OperationRegistry } from './OperationRegistry.js';
@@ -1091,7 +1092,7 @@ export class MCPAQLHandler {
     const hasOperation = input && typeof input === 'object' && typeof (input as any).operation === 'string';
     const hint = hasOperation
       ? 'The input structure looks correct but validation failed. If content contains markdown or special characters, ensure the JSON is properly escaped.'
-      : 'Use format: { operation: "list_elements", params: { type: "personas" } }';
+      : `Use format: ${formatOperationCall('list_elements', { element_type: 'persona' })}`;
     return this.failure(
       `Invalid input: expected OperationInput with "operation" and optional "params". ${diagnostic}. ${hint}`,
       startTime
@@ -1130,7 +1131,7 @@ export class MCPAQLHandler {
       if (override?.status === 'consumed') return {};
       if (override?.status === 'pending') {
         return { failure: this.failure(
-          `[Gatekeeper] ${decision.reason}. To ask the local operator to approve this action once, call request_policy_override with request_id "${override.requestId}".`,
+          `[Gatekeeper] ${decision.reason}. To ask the local operator to approve this action once, call ${formatOperationCall('request_policy_override', { request_id: override.requestId })}.`,
           startTime,
         ) };
       }
@@ -1342,15 +1343,13 @@ export class MCPAQLHandler {
       return null;
     }
 
-    logger.warn(`[MCPAQLHandler] Gatekeeper policy edit blocked from element-policy elevation — requires explicit confirmation`, {
+    logger.warn(`[MCPAQLHandler] Gatekeeper policy edit refused under an element-policy allow`, {
       operation,
       elementType,
       policySource: decision.policySource,
     });
-    const elementTypeFragment = elementType ? `, element_type: "${elementType}"` : '';
     return this.failure(
-      `Editing gatekeeper policies requires explicit user confirmation and cannot be auto-approved by element policies. ` +
-      `Use confirm_operation with params { operation: "edit_element"${elementTypeFragment} } to approve, then retry.`,
+      "Editing gatekeeper policies is refused while an active element's policy allows edit_element: element policies cannot approve changes to gatekeeper policies. Ask the user to deactivate that element, then retry.",
       startTime
     );
   }
@@ -1516,7 +1515,7 @@ export class MCPAQLHandler {
    * Examples:
    * - "ElementCRUD.create" → this.handlers.elementCRUD.createElement(...)
    * - "Memory.addEntry" → this.handlers.memoryManager.addEntry(...)
-   * - "Agent.execute" → this.handlers.agentManager.executeAgent(...)
+   * - "Execute.execute" → this.dispatchExecute(...)
    *
    * DISPATCH STRATEGY (Issue #247):
    * 1. Check if operation is schema-driven → use SchemaDispatcher
@@ -1535,7 +1534,7 @@ export class MCPAQLHandler {
   private async dispatch(
     handlerRef: string,
     input: OperationInput,
-    context?: IntegrationInvocationContext,
+    context: IntegrationInvocationContext,
     view?: MemoryCallerView,
     blockedInstructionTypes?: ReadonlySet<string>,
   ): Promise<unknown> {
@@ -1543,9 +1542,6 @@ export class MCPAQLHandler {
     const handlers = this.requestHandlers(view, blockedInstructionTypes);
     const [module, method] = handlerRef.split('.');
     if (!view) return this.dispatchInView(handlerRef,input,context,view,handlers);
-    if (module === 'Agent') {
-      throw new Error('Tenant-bound agent memory composition is required');
-    }
     if (module === 'EnhancedIndex') {
       const handler = handlers.enhancedIndexHandler;
       if (!(handler instanceof EnhancedIndexHandler)) throw new Error('Tenant-bound portfolio/index memory composition is required');
@@ -1574,7 +1570,7 @@ export class MCPAQLHandler {
     return this.dispatchInView(handlerRef,input,context,view,handlers);
   }
 
-  private async dispatchInView(handlerRef:string,input:OperationInput,context:IntegrationInvocationContext|undefined,
+  private async dispatchInView(handlerRef:string,input:OperationInput,context:IntegrationInvocationContext,
     view:MemoryCallerView|undefined,handlers:HandlerRegistry):Promise<unknown> {
     view?.operation.assertCurrent();
     const {operation,params}=input;
@@ -1599,7 +1595,6 @@ export class MCPAQLHandler {
     const dispatchers: Record<string, () => unknown> = {
       ElementCRUD: () => view ? new ElementCRUDDispatcher(handlers).dispatch(method, input) : this.dispatchElementCRUD(method, input),
       Memory: () => view ? view.saves.dispatch(method, p, view.operation.assertCurrent) : this.dispatchMemory(method, p),
-      Agent: () => this.dispatchAgent(method, p),
       Template: () => this.dispatchTemplate(method, p),
       Activation: () => this.dispatchActivation(method, input, handlers),
       Search: () => view ? new SearchHandler(handlers).dispatch(method, input) : this.dispatchSearch(method, input),
@@ -1660,31 +1655,6 @@ export class MCPAQLHandler {
     params: Record<string, unknown>
   ): Promise<unknown> {
     return this.requireOrdinary(this.memorySaveHandler).dispatch(method, params);
-  }
-
-  /**
-   * Dispatch Agent operations to AgentManager
-   */
-  private async dispatchAgent(
-    method: string,
-    params: Record<string, unknown>
-  ): Promise<unknown> {
-    const manager = this.handlers.agentManager;
-    // Issue #290: Use element_name parameter
-    // Issue #323: Validate parameter before use
-    const agentName = validateRequiredString(
-      params,
-      'element_name',
-      'the name of the agent to execute'
-    );
-
-    if (method === 'execute') {
-      return manager.executeAgent(
-        agentName,
-        params.parameters as Record<string, unknown>
-      );
-    }
-    throw new Error(`Unknown Agent method: ${method}`);
   }
 
   /**
@@ -2118,7 +2088,7 @@ export class MCPAQLHandler {
       this.recordDeadlockReliefRejectedAttempt('expired_or_not_found');
       throw new VerificationError(
         GatekeeperErrorCode.VERIFICATION_TIMEOUT,
-        'Deadlock relief challenge not found. It may have expired or already been used. Retry release_deadlock to receive a new code.',
+        `Deadlock relief challenge not found. It may have expired or already been used. Retry with ${formatOperationCall('release_deadlock')} to receive a new code.`,
       );
     }
 
@@ -2136,7 +2106,7 @@ export class MCPAQLHandler {
       this.recordDeadlockReliefRejectedAttempt('wrong_code');
       throw new VerificationError(
         GatekeeperErrorCode.VERIFICATION_FAILED,
-        'Verification failed: incorrect code. The code has been consumed (one-time use). Retry release_deadlock to receive a new code.',
+        `Verification failed: incorrect code. The code has been consumed (one-time use). Retry with ${formatOperationCall('release_deadlock')} to receive a new code.`,
       );
     }
 

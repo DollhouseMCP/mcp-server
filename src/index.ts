@@ -2,7 +2,7 @@
 
 // Load environment variables from .env files BEFORE anything else
 // This ensures .env.local and .env are loaded for all modules
-import { env } from './config/env.js';
+import { env, getRemovedEnvironmentWarnings } from './config/env.js';
 import { resolveDataDirectory } from './paths/resolveDataDirectory.js';
 import { hasExplicitWebPortfolio, standaloneWebStateDir } from './config/standaloneWebPaths.js';
 import { getProcessRunMode } from './config/transport.js';
@@ -30,7 +30,6 @@ import type { OperationalTelemetry, StartupTimer } from "./telemetry/index.js";
 import { PACKAGE_VERSION } from "./generated/version.js";
 import { joinUrl } from './auth/oauth/url.js';
 import type { IndicatorConfig } from "./config/indicator-config.js";
-import type { IToolHandler } from "./server/index.js";
 import type { ToolRegistry } from "./handlers/ToolRegistry.js";
 import type { PersonaHandler } from "./handlers/PersonaHandler.js";
 import type { ElementCRUDHandler } from "./handlers/ElementCRUDHandler.js";
@@ -130,7 +129,7 @@ function toPathSafeAuthUserId(subject: string, providerName: string | undefined)
   }
 }
 
-export class DollhouseMCPServer implements IToolHandler {
+export class DollhouseMCPServer {
   private server: LowLevelMcpServer | undefined;
   private readonly capabilities: Record<string, unknown>;
   public personasDir: string | null;
@@ -445,11 +444,6 @@ export class DollhouseMCPServer implements IToolHandler {
     return this.elementCrudHandlerOrThrow.renderTemplate(name, variables);
   }
 
-  async executeAgent(name: string, parameters: Record<string, any>) {
-    await this.ensureInitialized();
-    return this.elementCrudHandlerOrThrow.executeAgent(name, parameters);
-  }
-  
   /**
    * Create a new element in the portfolio.
    * @param args.elements - For ensembles: array of element references (Issue #278)
@@ -1699,6 +1693,7 @@ async function main(): Promise<void> {
       return;
     }
   }
+  for (const warning of getRemovedEnvironmentWarnings()) logger.warn(warning);
   if (runMode === 'web') {
     if (!env.DOLLHOUSE_DEBUG && !env.ENABLE_DEBUG) {
       logger.setMinLevel('error');

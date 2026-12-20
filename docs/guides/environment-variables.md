@@ -68,7 +68,7 @@ That's it! The `.env` file already has all the defaults configured.
   - [File Locking](#file-locking)
   - [Backup Configuration](#backup-configuration)
   - [Memory Save Throttling](#memory-save-throttling)
-  - [Metrics](#metrics)
+  - [Metrics](#metrics-collection-6-variables)
   - [GitHub API & Portfolio](#github-api--portfolio)
   - [Search & Similarity](#search--similarity)
   - [Unified Logging](#unified-logging)
@@ -415,24 +415,13 @@ These are automatically configured by the test framework and should **NOT** be s
 
 ### MCP Interface Configuration
 
-DollhouseMCP uses two hierarchical environment variables to control the tool interface exposed to LLMs.
+MCP-AQL is the only tool interface. Discrete mode, which exposed one tool per operation, has been removed. `MCP_AQL_ENDPOINT_MODE` sets the endpoint mode.
 
-#### Level 1: Interface Mode
+#### Server Name
 
 | Variable | Values | Default | Description |
 |----------|--------|---------|-------------|
 | `DOLLHOUSE_MCP_SERVER_NAME` | Client server key (letters, digits, underscores, hyphens; max 128 characters) | unset | Optional additional server name for integration classification/redaction and managed host permission rules |
-| `MCP_INTERFACE_MODE` | `mcpaql`, `discrete` | `mcpaql` | Tool interface style |
-
-- **`mcpaql`** (default): MCP-AQL consolidated interface -- uses `MCP_AQL_ENDPOINT_MODE` for grouping
-- **`discrete`**: ~40 individual tools (legacy) -- ~29,600 tokens
-
-#### Level 2: Endpoint Mode (MCP-AQL only)
-
-| Variable | Values | Default | Description |
-|----------|--------|---------|-------------|
-| `MCP_AQL_ENDPOINT_MODE` | `crude`, `single` | `crude` | MCP-AQL endpoint grouping |
-| `MCP_AQL_MODE` | `crude`, `single` | _(none)_ | DEPRECATED: backward-compatibility alias for `MCP_AQL_ENDPOINT_MODE` |
 
 The installer server name `dollhousemcp` and legacy `DollhouseMCP` are always recognized.
 Set `DOLLHOUSE_MCP_SERVER_NAME` to the exact server key used by your client when it has
@@ -440,10 +429,18 @@ a custom name; this setting does not rename the client configuration. Local host
 classification compares server names case-insensitively. Managed Claude Code forced-ask
 rules are emitted for both built-in spellings and the configured spelling as written.
 
-**Only applies when `MCP_INTERFACE_MODE=mcpaql` (the default)**
+#### Endpoint Mode
 
-- **`crude`** (default): 5 CRUDE endpoints (Create, Read, Update, Delete, Execute) -- ~4,300 tokens
-- **`single`**: 1 unified endpoint -- ~1,100 tokens, ideal for constrained contexts
+| Variable | Values | Default | Description |
+|----------|--------|---------|-------------|
+| `MCP_AQL_ENDPOINT_MODE` | `crude`, `single` | `crude` | MCP-AQL endpoint grouping |
+
+`MCP_INTERFACE_MODE` and `MCP_AQL_MODE` have been removed. The server ignores both and logs a warning at startup. Delete them and use `MCP_AQL_ENDPOINT_MODE`.
+
+- **`crude`** (default): five endpoint tools named for create, read, update, delete and execute. The tool definitions take about 4,600 tokens.
+- **`single`**: one endpoint tool, `mcp_aql`. Its definition takes about 900 tokens, which suits constrained contexts.
+
+These figures are the sizes of the tool definitions, measured with the `cl100k_base` tokenizer. Your client's own accounting may differ.
 
 #### Examples
 
@@ -453,9 +450,6 @@ rules are emitted for both built-in spellings and the configured spelling as wri
 
 # Minimal tokens: MCP-AQL with single endpoint
 MCP_AQL_ENDPOINT_MODE=single
-
-# Legacy: Discrete individual tools
-MCP_INTERFACE_MODE=discrete
 ```
 
 #### Claude Desktop Configuration
@@ -480,8 +474,8 @@ These variables control the Gatekeeper policy enforcement engine that protects a
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DOLLHOUSE_GATEKEEPER_ENABLED` | `true` | Master switch for Gatekeeper. When `true`, all MCP-AQL operations pass through the 4-layer Gatekeeper `enforce()` pipeline. When `false`, falls back to route validation only. |
-| `DOLLHOUSE_GATEKEEPER_ELEMENT_POLICY_OVERRIDES` | `true` | Element policy layer (Layer 2) kill switch. When `true`, active element policies (allow/confirm/deny/scopeRestrictions) can override default operation permission levels. When `false`, Layer 2 is bypassed entirely -- only route validation and default permission levels apply. Use for emergency lockdown, hardened deployments, or policy debugging. |
+| `DOLLHOUSE_GATEKEEPER_ENABLED` | `true` | Master switch for Gatekeeper. When `true`, all MCP-AQL operations pass through the 4-layer Gatekeeper `enforce()` pipeline. When `false`, the check that each request goes to the right endpoint still runs, and the rest of the Gatekeeper's operation checks are skipped. Other checks, such as the confirmation sandbox, activation recovery checks and integration approvals, still run. |
+| `DOLLHOUSE_GATEKEEPER_ELEMENT_POLICY_OVERRIDES` | `true` | Kill switch for active element policies. When `true`, active element policies (allow/confirm/deny/scopeRestrictions) can override default operation permission levels. When `false`, the policies of active elements are skipped, including their denies and scope restrictions. Operation defaults and saved confirmations still apply, and so do the confirmation sandbox, activation recovery checks and integration approvals. Because this setting removes element denies, use it to debug policies, not as a lockdown. |
 | `DOLLHOUSE_POLICY_EXPORT_ENABLED` | `true` | Policy export opt-in. When `true`, `PolicyExportService` writes the security policy blueprint to `~/.dollhouse/bridge/imports/policies/` on activation changes. The DollhouseBridge permission-prompt server watches this file to evaluate permissions locally. Set to `false` to disable policy file export. |
 | `DOLLHOUSE_GITHUB_OWNERSHIP_POLICY` | `confirm` | Authorship-aware GitHub ownership policy (Issue #3153). Agents may comment on or review any PR or issue, but merging, updating the branch, editing, closing, marking ready, pushing to a PR's head branch, or editing/closing an issue is gated on who authored the target. `off` disables the policy, `confirm` asks the human, `deny` blocks outright. Commands that redirect repository context (`cd`, `pushd`, `GH_REPO`, or Git directory options) require confirmation unless the target is explicitly pinned by repository and selector or URL. Implicit-repository ownership results are never cached. If the ownership lookup fails, the policy fails closed and asks. |
 | `DOLLHOUSE_GITHUB_OWNER_LOGIN` | _(none)_ | GitHub login of the human who owns this session. When unset the policy resolves it from the authenticated `gh` user; if that fails, every GitHub mutation asks for confirmation. |
@@ -1012,6 +1006,6 @@ jobs:
 
 ### Outbound integration write approval
 
-`DOLLHOUSE_INTEGRATION_WRITE_APPROVAL` defaults to `on`. Real outbound POST, PUT, PATCH and DELETE requests require a single-use approval bound to the exact request, across discrete, MCP-AQL and promoted tools. GET requests do not require this default approval. POST-based reads (for example GraphQL queries) also prompt.
+`DOLLHOUSE_INTEGRATION_WRITE_APPROVAL` defaults to `on`. Real outbound POST, PUT, PATCH and DELETE requests require a single-use approval bound to the exact request, across MCP-AQL and promoted tools, which are separately advertised shortcuts for one provider operation. GET requests do not require this default approval. POST-based reads (for example GraphQL queries) also require approval by default.
 
 An operator may set this variable to `off`; elements and model-supplied parameters cannot opt out. Element deny/confirm rules and additional approval requirements still apply. Internal remote-MCP and legacy management sentinel calls retain their existing policy behavior. This setting does not change Bash/Edit CLI permission policy.

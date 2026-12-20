@@ -2,29 +2,23 @@
  * Browse collection content from GitHub
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
 import type { GitHubClient } from './GitHubClient.js';
 import type { CollectionCache, CollectionItem } from '../cache/CollectionCache.js';
 import { CollectionSeeder } from './CollectionSeeder.js';
 import type { CollectionIndexManager } from './CollectionIndexManager.js';
-import type { CollectionIndex, IndexEntry } from '../types/collection.js';
+import { collectionInstallHint } from './collectionPath.js';
+import { COLLECTION_SECTIONS, type CollectionIndex, type IndexEntry } from '../types/collection.js';
 import { logger } from '../utils/logger.js';
 import { ElementType } from '../portfolio/types.js';
 
-// Top-level collection sections. Used as an allowlist so untrusted `section`
-// input can never be interpolated into a GitHub API URL (SSRF guard).
-const COLLECTION_SECTIONS: ReadonlySet<string> = new Set(['library', 'showcase', 'catalog']);
-
-// Content types supported by MCP server
-// Now includes memories (IP concerns resolved)
-// ⚠️ CRITICAL: When adding new element types, you MUST update this array!
-// Also update validTypes array in src/index.ts
-// See docs/developer-guide/ADDING_NEW_ELEMENT_TYPES_CHECKLIST.md for complete guide
+// Keep these content types aligned with CollectionHandler.browseCollection.
 const MCP_SUPPORTED_TYPES = new Set([
-  ElementType.PERSONA,    // personas - supported by PersonaTools and ElementTools
-  ElementType.SKILL,      // skills - supported by ElementTools
-  ElementType.AGENT,      // agents - supported by ElementTools
-  ElementType.TEMPLATE,   // templates - supported by ElementTools
-  ElementType.MEMORY      // memories - supported by ElementTools (restored)
+  ElementType.PERSONA,
+  ElementType.SKILL,
+  ElementType.AGENT,
+  ElementType.TEMPLATE,
+  ElementType.MEMORY
 ]);
 
 /**
@@ -67,7 +61,7 @@ export class CollectionBrowser {
     // rather than being interpolated into a GitHub API path. The GitHub-API
     // fallback below builds `${baseUrl}/${section}/${type}` directly, so this
     // is the primary defense; GitHubClient's path-traversal check is secondary.
-    if (section !== undefined && !COLLECTION_SECTIONS.has(section)) {
+    if (section !== undefined && !COLLECTION_SECTIONS.includes(section)) {
       logger.debug('Rejecting browse request for unknown collection section', { section });
       return { items: [], categories: [] };
     }
@@ -96,7 +90,7 @@ export class CollectionBrowser {
         
         // Filter to only show content directories
         const sections = data.filter((item: any) => 
-          item.type === 'dir' && ['library', 'showcase', 'catalog'].includes(item.name)
+          item.type === 'dir' && COLLECTION_SECTIONS.includes(item.name)
         );
         
         return { items: [], categories: [], sections };
@@ -148,11 +142,7 @@ export class CollectionBrowser {
       
       // If no section provided, show top-level sections
       if (!section) {
-        const sections = [
-          { name: 'library', type: 'dir' },
-          { name: 'showcase', type: 'dir' },
-          { name: 'catalog', type: 'dir' }
-        ];
+        const sections = COLLECTION_SECTIONS.map(name => ({ name, type: 'dir' }));
         return { items: [], categories: [], sections };
       }
       
@@ -375,7 +365,7 @@ export class CollectionBrowser {
         };
         textParts.push(
           `   ${icon} **${sec.name}** - ${descriptions[sec.name] || 'Content collection'}\n`,
-          `      Browse: \`browse_collection "${sec.name}"\`\n\n`
+          `      Browse: \`${formatOperationCall('browse_collection', { section: sec.name })}\`\n\n`
         );
       });
       return textParts.join('');
@@ -394,15 +384,14 @@ export class CollectionBrowser {
           'memories': '🧠'
         };
         const icon = typeIcons[cat.name] || '📁';
-        textParts.push(`   ${icon} **${cat.name}** - Browse: \`browse_collection "library" "${cat.name}"\`\n`);
+        textParts.push(`   ${icon} **${cat.name}** - Browse: \`${formatOperationCall('browse_collection', { section: 'library', type: cat.name })}\`\n`);
       });
       textParts.push('\n');
-    } else if (categories.length > 0) {
-      // Only show category navigation for non-library sections (showcase, catalog)
+    } else if (section && categories.length > 0) {
+      // Only library content types accept a browse request with a type.
       textParts.push(`**📁 Subdirectories in ${section}${typeSuffix} (${categories.length}):**\n`);
       categories.forEach((cat: any) => {
-        const browsePath = type ? `"${section}" "${type}/${cat.name}"` : `"${section}" "${cat.name}"`;
-        textParts.push(`   📂 **${cat.name}** - Browse: \`browse_collection ${browsePath}\`\n`);
+        textParts.push(`   📂 **${cat.name}**\n`);
       });
       textParts.push('\n');
     }
@@ -425,11 +414,12 @@ export class CollectionBrowser {
         // This fixes the mismatch where browse returned "Code Review.md" but file is "code-review.md"
         const fullPath = item.path || (section + (type ? `/${type}` : '') + `/${item.name}`);
         const displayName = item.name.replace('.md', '');
-        textParts.push(
-          `   ▫️ **${displayName}**\n`,
-          `      📥 Install: \`install_collection_content "${fullPath}"\`\n`,
-          `      👁️ Details: \`get_collection_content "${fullPath}"\`\n\n`
-        );
+        textParts.push(`   ▫️ **${displayName}**\n`);
+        const install = section === 'library' ? collectionInstallHint(fullPath) : '';
+        if (install) {
+          textParts.push(`      📥 Install: \`${install}\`\n`);
+        }
+        textParts.push(`      👁️ Details: \`${formatOperationCall('get_collection_content', { path: fullPath })}\`\n\n`);
       });
     }
     

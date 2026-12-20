@@ -197,6 +197,55 @@ describe('Gatekeeper Confirm/Retry Flow (Issue #1601)', () => {
     });
   });
 
+  describe('documented confirmation scopes', () => {
+    it('a session confirmation with element_type covers that type only', async () => {
+      await expect(mcpAqlHandler.handleExecute({
+        operation: 'confirm_operation',
+        params: { operation: 'create_element', element_type: 'skills' },
+      })).resolves.toMatchObject({ success: true, data: { level: 'session', scope: 'Scoped to element type: skill' } });
+
+      const enforcement = jest.spyOn(gatekeeper, 'enforce');
+      await mcpAqlHandler.handleCreate({
+        operation: 'create_element',
+        params: { element_name: 'scoped-skill', element_type: 'skills', description: 'Scoped skill', content: '# Scoped\n\nSkill.' },
+      });
+      await mcpAqlHandler.handleCreate({
+        operation: 'create_element',
+        params: { element_name: 'scoped-persona', element_type: 'personas', description: 'Scoped persona', instructions: 'You are a test persona.' },
+      });
+      const decisions = enforcement.mock.calls.flatMap(([input], index) =>
+        input.operation === 'create_element' && !input.inspectConfirmation ? [enforcement.mock.results[index].value] : []);
+      expect(decisions).toMatchObject([
+        { allowed: true, policySource: 'session_confirmation' },
+        { confirmationPending: true },
+      ]);
+    });
+
+    it('a single-use confirmation covers only one retry with the exact params passed as params.params', async () => {
+      const confirm = (params: Record<string, unknown>) =>
+        mcpAqlHandler.handleExecute({ operation: 'confirm_operation', params });
+      const remove = () => mcpAqlHandler.handleDelete({
+        operation: 'delete_element', params: { element_type: 'skills', element_name: 'absent' },
+      });
+
+      await expect(confirm({ operation: 'delete_element', element_type: 'skills' }))
+        .resolves.toMatchObject({ success: true, data: { level: 'single_use' } });
+      const enforcement = jest.spyOn(gatekeeper, 'enforce');
+      await remove();
+      await expect(confirm({ operation: 'delete_element', element_type: 'skills', params: { element_type: 'skills', element_name: 'absent' } }))
+        .resolves.toMatchObject({ success: true, data: { level: 'single_use', scope: 'Exact action and arguments' } });
+      await remove();
+      await remove();
+      const decisions = enforcement.mock.calls.flatMap(([input], index) =>
+        input.operation === 'delete_element' && !input.inspectConfirmation ? [enforcement.mock.results[index].value] : []);
+      expect(decisions).toMatchObject([
+        { confirmationPending: true },
+        { allowed: true, policySource: 'session_confirmation' },
+        { confirmationPending: true },
+      ]);
+    });
+  });
+
   describe('deny policy overrides confirmation', () => {
     it('should block operation even after confirmation when deny policy active', async () => {
       // Pre-confirm create so we can make the persona

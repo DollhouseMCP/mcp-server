@@ -1,3 +1,4 @@
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { integrationRetryGuidance } from '../../security/IntegrationEntryPoint.js';
 import type { PolicyReport } from '../../services/policy/PolicyReport.js';
 import { effectiveCliApprovalScopes, requireCliApprovalScope } from './CliApprovalScopes.js';
@@ -369,7 +370,7 @@ export class GatekeeperHandler {
     if (challengeIsForDeadlockRelief(challengePreCheck)) {
       throw new VerificationError(
         GatekeeperErrorCode.VERIFICATION_FAILED,
-        'This verification code is reserved for deadlock relief. Use release_deadlock with challenge_id and code to complete the reset.'
+        `This verification code is reserved for deadlock relief. Use ${formatOperationCall('release_deadlock', { challenge_id: '<this challenge_id>', code: '<this code>' })} to complete the reset.`
       );
     }
 
@@ -726,8 +727,8 @@ export class GatekeeperHandler {
       challenge_id: challengeId,
       agent_name: agentName,
       message: session?.transport === 'stdio'
-        ? `Agent '${agentName}' is now blocked. Call verify_challenge with the challenge ID to request approval.`
-        : `Agent '${agentName}' is now blocked. A verification code has been displayed to the user. They must type it to proceed via verify_challenge.`,
+        ? `Agent '${agentName}' is now blocked. Call ${formatOperationCall('verify_challenge', { challenge_id: challengeId })} to request approval.`
+        : `Agent '${agentName}' is now blocked. A verification code has been displayed to the user. They must type it to proceed with ${formatOperationCall('verify_challenge', { challenge_id: challengeId, code: '<displayed code>' })}.`,
     };
   }
 
@@ -982,9 +983,13 @@ export class GatekeeperHandler {
       ttlMs,
     });
 
+    const approveCall = formatOperationCall('approve_cli_permission', { request_id: requestId });
+    const message = this.deps.contextTracker?.getSessionContext?.()?.transport === 'stdio'
+      ? `Requires human approval. Request ID: ${requestId}. This denial grants no permission. To ask the user, call ${approveCall}: it opens a local approval dialog, and the tool stays blocked unless the user approves there.`
+      : `Requires human approval. Request ID: ${requestId}. This denial grants no permission. Do not approve it yourself: an approval may be relayed with ${approveCall} only after the operator has explicitly approved this request.`;
     return {
       behavior: 'deny',
-      message: `Requires human approval. Request ID: ${requestId}. Call approve_cli_permission to authorize.`,
+      message,
       classification: {
         riskLevel: classification.riskLevel,
         reason: classification.reason,
@@ -1096,7 +1101,7 @@ export class GatekeeperHandler {
     policyElements: ActiveElement[],
     params: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    const outcome = await this.toolDecision(toolName, toolInput, params, async () => policyElements);
+    const outcome = await this.toolDecision(toolName, toolInput, params, () => Promise.resolve(policyElements));
     const { classification: toolClassification, elementDecision: policyResult } = outcome;
 
     return {
@@ -1155,7 +1160,7 @@ export class GatekeeperHandler {
     hookStatus: ReturnType<typeof getPermissionHookStatus>
   ): string | undefined {
     if (hasCliRestrictions && !enforcementReady) {
-      return 'Policies are loaded but NOT enforced. No permission hook detected and permission_prompt has not been called. Run open_setup and reinstall, or launch the CLI client with --permission-prompt-tool.';
+      return `Policies are loaded but NOT enforced. No permission hook detected and permission_prompt has not been called. Run ${formatOperationCall('open_setup')} and reinstall, or launch the CLI client with --permission-prompt-tool.`;
     }
     if (hasCliRestrictions && hookStatus.installed && !this.deps.gatekeeper.isPermissionPromptActive) {
       return `Policies are loaded. Permission hook detected for ${hookStatus.host ?? 'a supported client'}, so enforcement depends on using that client configuration.`;

@@ -19,6 +19,7 @@ import type { IntegrationOperationCatalog } from '../../../../src/web-console/mo
 import type { IntegrationRemoteMcpBridge } from '../../../../src/web-console/modules/integrations/IntegrationRemoteMcpBridge.js';
 
 const REMOTE_DOCS = 'remote-docs';
+const EXECUTE_CONTEXT = { entry_point: 'mcp_aql_execute' } as const;
 
 const REQUEST = {
   provider: 'gmail',
@@ -81,7 +82,7 @@ describe('AuthorizedIntegrationGateway', () => {
     const authorized = new AuthorizedIntegrationGateway({ gateway, policyEnforcer });
 
     const input = { ...REQUEST };
-    const outcome = await authorized.request(input);
+    const outcome = await authorized.request(input, EXECUTE_CONTEXT);
 
     // Identity, not equality: the approval HMAC binds to the exact input the
     // enforcer saw, so the facade must not rebuild or normalize it in between.
@@ -107,7 +108,7 @@ describe('AuthorizedIntegrationGateway', () => {
     } as unknown as IntegrationRequestPolicyEnforcer;
     const authorized = new AuthorizedIntegrationGateway({ gateway, policyEnforcer });
 
-    const outcome = await authorized.request({ ...REQUEST });
+    const outcome = await authorized.request({ ...REQUEST }, EXECUTE_CONTEXT);
 
     expect(gateway.request).not.toHaveBeenCalled();
     expect(outcome).toEqual({
@@ -133,7 +134,7 @@ describe('AuthorizedIntegrationGateway', () => {
     } as unknown as IntegrationRequestPolicyEnforcer;
     const authorized = new AuthorizedIntegrationGateway({ gateway, policyEnforcer });
 
-    await authorized.request({ provider: untrustedProvider, method: 'GET', path: '/anything' });
+    await authorized.request({ provider: untrustedProvider, method: 'GET', path: '/anything' }, EXECUTE_CONTEXT);
 
     const event = SecurityMonitor.getRecentEvents().find(entry => entry.source === 'AuthorizedIntegrationGateway');
     expect(event?.details).toContain('provider <invalid>');
@@ -150,8 +151,8 @@ describe('AuthorizedIntegrationGateway', () => {
     } as unknown as IntegrationRequestPolicyEnforcer;
     const authorized = new AuthorizedIntegrationGateway({ gateway, policyEnforcer });
 
-    await authorized.request({ ...REQUEST });
-    await authorized.request({ ...REQUEST });
+    await authorized.request({ ...REQUEST }, EXECUTE_CONTEXT);
+    await authorized.request({ ...REQUEST }, EXECUTE_CONTEXT);
 
     const events = SecurityMonitor.getRecentEvents()
       .filter(entry => entry.source === 'AuthorizedIntegrationGateway');
@@ -168,7 +169,7 @@ describe('AuthorizedIntegrationGateway', () => {
     } as unknown as IntegrationRequestPolicyEnforcer;
     const authorized = new AuthorizedIntegrationGateway({ gateway, policyEnforcer });
 
-    const outcome = await authorized.request({ ...REQUEST });
+    const outcome = await authorized.request({ ...REQUEST }, EXECUTE_CONTEXT);
 
     expect(gateway.request).not.toHaveBeenCalled();
     expect(outcome).toMatchObject({
@@ -188,7 +189,7 @@ describe('AuthorizedIntegrationGateway', () => {
     } as unknown as IntegrationRequestPolicyEnforcer;
     const authorized = new AuthorizedIntegrationGateway({ gateway, policyEnforcer });
 
-    const outcome = await authorized.request({ ...REQUEST });
+    const outcome = await authorized.request({ ...REQUEST }, EXECUTE_CONTEXT);
 
     expect(gateway.request).not.toHaveBeenCalled();
     expect(outcome).toMatchObject({
@@ -212,7 +213,7 @@ describe('AuthorizedIntegrationGateway', () => {
     } as unknown as IntegrationRequestPolicyEnforcer;
     const authorized = new AuthorizedIntegrationGateway({ gateway, policyEnforcer });
 
-    await expect(authorized.request({ ...REQUEST })).rejects.toThrow('unexpected policy backend failure');
+    await expect(authorized.request({ ...REQUEST }, EXECUTE_CONTEXT)).rejects.toThrow('unexpected policy backend failure');
 
     expect(gateway.request).not.toHaveBeenCalled();
     expect(SecurityMonitor.getRecentEvents()).toContainEqual(expect.objectContaining({
@@ -228,7 +229,7 @@ describe('AuthorizedIntegrationGateway', () => {
     } as unknown as IntegrationRequestGateway;
     const authorized = new AuthorizedIntegrationGateway({ gateway, policyEnforcer: enforcerAllowing() });
 
-    await expect(authorized.request({ ...REQUEST })).rejects.toMatchObject({
+    await expect(authorized.request({ ...REQUEST }, EXECUTE_CONTEXT)).rejects.toMatchObject({
       code: 'integration_request_rate_limited',
       status: 429,
     });
@@ -236,81 +237,6 @@ describe('AuthorizedIntegrationGateway', () => {
 });
 
 describe('AuthorizedIntegrationOperationCatalog', () => {
-  it('authorizes spec ingestion against the gateway-rejectable sentinel target', async () => {
-    const catalog = {
-      ingestOpenApiSpec: jest.fn<IntegrationOperationCatalog['ingestOpenApiSpec']>().mockResolvedValue({
-        provider: 'gmail',
-        descriptorId: '00000000-0000-4000-8000-000000000001',
-        specHash: 'a'.repeat(64),
-        operationCount: 1,
-      }),
-    } as unknown as IntegrationOperationCatalog;
-    const policyEnforcer = enforcerAllowing();
-    const authorized = new AuthorizedIntegrationOperationCatalog({ catalog, policyEnforcer });
-
-    const spec = { openapi: '3.1.0', paths: {} };
-    const outcome = await authorized.ingestOpenApiSpec({ provider: 'gmail', spec, sourceUrl: null, regenerateSkill: false });
-
-    expect(policyEnforcer.authorize).toHaveBeenCalledWith({
-      provider: 'gmail',
-      method: 'PUT',
-      path: '_internal:/integration/openapi_spec',
-      body: { spec, regenerateSkill: false },
-    });
-    expect(outcome).toMatchObject({ ok: true, result: { operationCount: 1 } });
-  });
-
-  it('binds the regenerate-skill side effect into spec-ingestion approval input', async () => {
-    const catalog = {
-      ingestOpenApiSpec: jest.fn<IntegrationOperationCatalog['ingestOpenApiSpec']>().mockResolvedValue({
-        provider: 'gmail',
-        descriptorId: '00000000-0000-4000-8000-000000000001',
-        specHash: 'a'.repeat(64),
-        operationCount: 1,
-      }),
-    } as unknown as IntegrationOperationCatalog;
-    const policyEnforcer = enforcerAllowing();
-    const authorized = new AuthorizedIntegrationOperationCatalog({ catalog, policyEnforcer });
-    const spec = { openapi: '3.1.0', paths: {} };
-
-    await authorized.ingestOpenApiSpec({ provider: 'gmail', spec, sourceUrl: null, regenerateSkill: false });
-    await authorized.ingestOpenApiSpec({ provider: 'gmail', spec, sourceUrl: null, regenerateSkill: true });
-
-    expect(policyEnforcer.authorize).toHaveBeenNthCalledWith(1, expect.objectContaining({
-      body: { spec, regenerateSkill: false },
-    }));
-    expect(policyEnforcer.authorize).toHaveBeenNthCalledWith(2, expect.objectContaining({
-      body: { spec, regenerateSkill: true },
-    }));
-  });
-
-  it('never mutates through the catalog when policy denies a management write', async () => {
-    const catalog = {
-      ingestOpenApiSpec: jest.fn<IntegrationOperationCatalog['ingestOpenApiSpec']>(),
-      regenerateSkill: jest.fn<IntegrationOperationCatalog['regenerateSkill']>(),
-    } as unknown as IntegrationOperationCatalog;
-    const policyEnforcer = {
-      authorize: jest.fn<IntegrationRequestPolicyEnforcer['authorize']>().mockResolvedValue({
-        allowed: false,
-        error: { code: 'integration_request_approval_required', message: 'Approval required.', status: 403 },
-      }),
-    } as unknown as IntegrationRequestPolicyEnforcer;
-    const authorized = new AuthorizedIntegrationOperationCatalog({ catalog, policyEnforcer });
-
-    const ingest = await authorized.ingestOpenApiSpec({ provider: 'gmail', spec: {}, sourceUrl: null, regenerateSkill: false });
-    const regenerate = await authorized.regenerateSkill({ provider: 'gmail' });
-
-    expect(catalog.ingestOpenApiSpec).not.toHaveBeenCalled();
-    expect(catalog.regenerateSkill).not.toHaveBeenCalled();
-    expect(ingest).toMatchObject({ ok: false, error: { code: 'integration_request_approval_required' } });
-    expect(regenerate).toMatchObject({ ok: false, error: { code: 'integration_request_approval_required' } });
-    expect(policyEnforcer.authorize).toHaveBeenCalledWith({
-      provider: 'gmail',
-      method: 'PUT',
-      path: '_internal:/integration/generated_skill',
-    });
-  });
-
   it('passes reads through without a policy check', async () => {
     const catalog = {
       listOperations: jest.fn<IntegrationOperationCatalog['listOperations']>(),

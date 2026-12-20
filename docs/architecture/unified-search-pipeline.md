@@ -2,7 +2,7 @@
 
 **Last Updated:** October 2025  
 **Audience:** Engineers maintaining `search_all`, `search_portfolio`, and GitHub/collection discovery features.  
-**Primary code:** `src/portfolio/UnifiedIndexManager.ts`, `src/handlers/PortfolioHandler.ts`, `src/server/tools/PortfolioTools.ts`.
+**Primary code:** `src/portfolio/UnifiedIndexManager.ts`, `src/handlers/PortfolioHandler.ts`, `src/handlers/mcp-aql/OperationSchema.ts`.
 
 ---
 
@@ -127,7 +127,7 @@ Duplicate detection relies on canonicalized names plus semantic similarity; dupl
 3. Call `unifiedIndexManager.search(options)`.  
 4. Format Markdown response with icons, match summaries, duplicate warnings, and pagination hints.
 
-`PortfolioTools.ts` exposes `search_all` as an MCP tool; CLI/AI clients can call it directly with JSON payloads.
+Call the `search_all` operation through `mcp_aql_read` in CRUDE mode or `mcp_aql` in single mode.
 
 ---
 

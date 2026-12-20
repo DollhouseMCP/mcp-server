@@ -5,6 +5,9 @@
  * @security-audit-suppress DMCP-SEC-006
  */
 
+import { textResponse } from './textResponse.js';
+import { bulletList } from '../utils/bulletList.js';
+import { formatOperationCall } from '../utils/operationCall.js';
 import { processTokenServesUserOperations } from '../security/tokenManager.js';
 import type { GitHubAuthManager, DeviceCodeResponse } from '../auth/GitHubAuthManager.js';
 import { ConfigManager } from '../config/ConfigManager.js';
@@ -358,7 +361,7 @@ export class GitHubAuthHandler {
               `⚠️ **OAuth Helper Launch Failed**\n\n` +
               `${errorDetail}\n\n` +
               `**Alternative Options:**\n` +
-              `1. Try again: Run setup_github_auth again\n` +
+              `1. Try again: Run \`${formatOperationCall('setup_github_auth')}\` again\n` +
               `2. Use GitHub CLI: gh auth login --web\n` +
               (processTokenServesUserOperations() ? `3. Set token manually: export GITHUB_TOKEN=your_token` : '')
             )
@@ -456,8 +459,8 @@ export class GitHubAuthHandler {
               `✅ **GitHub Authentication Completed**\n\n` +
               `The OAuth helper finished successfully, but the GitHub token is not available to this server process.${legacyNotice}\n\n` +
               `**To fix this:**\n` +
-              `1. Run \`check_github_auth\` again after the server refreshes\n` +
-              `2. If it still fails, run \`setup_github_auth\` to authenticate again`
+              `1. Run \`${formatOperationCall('check_github_auth')}\` again after the server refreshes\n` +
+              `2. If it still fails, run \`${formatOperationCall('setup_github_auth')}\` to authenticate again`
             )
           }]
         };
@@ -474,7 +477,7 @@ export class GitHubAuthHandler {
           this.sanitizeOAuthHelperResultMessage(helperHealth.resultMessage) || statusLabel.defaultMessage,
           '',
           '**To try again:**',
-          'Run: `setup_github_auth` to get a new code',
+          `Run: \`${formatOperationCall('setup_github_auth')}\` to get a new code`,
           ''
         ];
 
@@ -523,7 +526,7 @@ export class GitHubAuthHandler {
           `User code: ${helperHealth.userCode} (expired)`,
           '',
           '**To try again:**',
-          'Run: `setup_github_auth` to get a new code',
+          `Run: \`${formatOperationCall('setup_github_auth')}\` to get a new code`,
           ''
         ];
 
@@ -555,7 +558,7 @@ export class GitHubAuthHandler {
 
     private notConnectedResponse(removedLegacyPendingToken: boolean) {
         const legacyNotice = removedLegacyPendingToken
-          ? `\n\nA stale plaintext OAuth fallback file from an earlier failed flow was removed. Please run \`setup_github_auth\` again to reconnect.`
+          ? `\n\nA stale plaintext OAuth fallback file from an earlier failed flow was removed. Please run \`${formatOperationCall('setup_github_auth')}\` again to reconnect.`
           : '';
         return {
           content: [{
@@ -617,7 +620,7 @@ export class GitHubAuthHandler {
     private formatNoOAuthHelperStatus(): string {
         return `**Status:** No OAuth process detected\n` +
           `**State File:** Not found\n\n` +
-          `No active authentication process. Run \`setup_github_auth\` to start one.\n`;
+          `No active authentication process. Run \`${formatOperationCall('setup_github_auth')}\` to start one.\n`;
     }
 
     private formatTerminalOAuthHelperStatus(health: OAuthHelperHealth): string {
@@ -654,7 +657,7 @@ export class GitHubAuthHandler {
         if (!health.processAlive) {
           statusText += `⚠️ **WARNING:** Process appears to have stopped!\n` +
             `The helper process (PID ${health.pid}) is not responding.\n` +
-            `You may need to run \`setup_github_auth\` again.\n\n`;
+            `You may need to run \`${formatOperationCall('setup_github_auth')}\` again.\n\n`;
         }
         return statusText;
     }
@@ -665,7 +668,7 @@ export class GitHubAuthHandler {
           `**Process ID:** ${health.pid}\n` +
           `**Started:** ${health.startTime?.toLocaleString()}\n` +
           `**Expired:** ${health.expiresAt?.toLocaleString()}\n\n` +
-          `The authentication request has expired. Run \`setup_github_auth\` to try again.\n\n`;
+          `The authentication request has expired. Run \`${formatOperationCall('setup_github_auth')}\` to try again.\n\n`;
     }
 
     private formatOAuthHelperFileLocations(
@@ -712,7 +715,7 @@ export class GitHubAuthHandler {
         return `**🔧 Troubleshooting Tips:**\n` +
           `1. The helper process may have crashed\n` +
           `2. Check the log file for errors: ${logFile}\n` +
-          `3. Try running \`setup_github_auth\` again\n` +
+          `3. Try running \`${formatOperationCall('setup_github_auth')}\` again\n` +
           `4. Ensure DOLLHOUSE_GITHUB_CLIENT_ID is set\n` +
           `5. Check your internet connection\n`;
     }
@@ -1120,38 +1123,34 @@ export class GitHubAuthHandler {
             `To use your own OAuth app, provide a client_id parameter.\n\n`
           : `To update the configuration, provide a new client_id parameter.\n\n`;
 
-        return {
-          content: [{
-            type: "text",
-            text: this.prefix(`✅ **GitHub OAuth Configuration**\n\n`) +
-                  `**Current Status:** ${isUsingDefault ? 'Using Default' : 'Configured'}\n` +
-                  `**Client ID:** ${maskedClientId}\n` +
-                  `**Source:** ${source}\n\n` +
-                  `Your GitHub OAuth is ready to use! You can now:\n` +
-                  `• Run setup_github_auth to connect\n` +
-                  `• Submit content to the collection\n` +
-                  `• Access authenticated features\n\n` +
-                  note
-          }]
-        };
+        return textResponse(
+          this.prefix(`✅ **GitHub OAuth Configuration**\n\n`) +
+          `**Current Status:** ${isUsingDefault ? 'Using Default' : 'Configured'}\n` +
+          `**Client ID:** ${maskedClientId}\n` +
+          `**Source:** ${source}\n\n` +
+          `Your GitHub OAuth is ready to use! You can now:\n` +
+          `• Run \`${formatOperationCall('setup_github_auth')}\` to connect\n` +
+          `• Submit content to the collection\n` +
+          `• Access authenticated features\n\n` +
+          note
+        );
     }
 
     private oauthNotConfiguredResponse() {
-        return {
-          content: [{
-            type: "text",
-            text: this.prefix(`⚠️ **GitHub OAuth Not Configured**\n\n`) +
-                  `No GitHub OAuth client ID is currently configured.\n\n` +
-                  `**To set up OAuth:**\n` +
-                  `1. Create a GitHub OAuth app at: https://github.com/settings/applications/new\n` +
-                  `2. Use these settings:\n` +
-                  `   • Homepage URL: https://github.com/DollhouseMCP\n` +
-                  `   • Authorization callback URL: http://localhost:3000/callback\n` +
-                  `3. Copy your Client ID (starts with "Ov23li")\n` +
-                  `4. Run: configure_oauth with your client_id parameter\n\n` +
-                  `**Need help?** Check the documentation for detailed setup instructions.`
-          }]
-        };
+        return textResponse(
+          this.prefix(`⚠️ **GitHub OAuth Not Configured**\n\n`) +
+          `No GitHub OAuth client ID is currently configured.\n\n` +
+          `**To set up OAuth:**\n` +
+          `1. Create a GitHub OAuth app at: https://github.com/settings/applications/new\n` +
+          `2. Use these settings:\n` +
+          bulletList([
+            'Homepage URL: https://github.com/DollhouseMCP',
+            'Authorization callback URL: http://localhost:3000/callback',
+          ], '   ') + '\n' +
+          `3. Copy your Client ID (starts with "Ov23li")\n` +
+          `4. Run: \`${formatOperationCall('configure_oauth', { client_id: '<your client ID>' })}\`\n\n` +
+          `**Need help?** Check the documentation for detailed setup instructions.`
+        );
     }
 
     private invalidClientIdResponse() {
@@ -1170,19 +1169,16 @@ export class GitHubAuthHandler {
 
     private oauthConfiguredResponse(clientId: string) {
         const maskedClientId = clientId.substring(0, 10) + '...';
-        return {
-          content: [{
-            type: "text",
-            text: this.prefix(`✅ **GitHub OAuth Configured Successfully**\n\n`) +
-                  `**Client ID:** ${maskedClientId}\n` +
-                  `**Saved to:** ~/.dollhouse/config.json\n\n` +
-                  `Your GitHub OAuth is now ready! Next steps:\n` +
-                  `• Run setup_github_auth to connect your account\n` +
-                  `• Start submitting content to the collection\n` +
-                  `• Access authenticated features\n\n` +
-                  `**Note:** Your client ID is securely stored in your local config file.`
-          }]
-        };
+        return textResponse(
+          this.prefix(`✅ **GitHub OAuth Configured Successfully**\n\n`) +
+          `**Client ID:** ${maskedClientId}\n` +
+          `**Saved to:** ~/.dollhouse/config.json\n\n` +
+          `Your GitHub OAuth is now ready! Next steps:\n` +
+          `• Run \`${formatOperationCall('setup_github_auth')}\` to connect your account\n` +
+          `• Start submitting content to the collection\n` +
+          `• Access authenticated features\n\n` +
+          `**Note:** Your client ID is securely stored in your local config file.`
+        );
     }
 
     private spawnHelperProcess(helperPath: string, deviceResponse: DeviceCodeResponse, clientId: string, flowId: string) {

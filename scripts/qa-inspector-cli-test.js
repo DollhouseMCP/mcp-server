@@ -16,7 +16,9 @@ import { fileURLToPath } from 'node:url';
 import {
   QA_MODE_CONTRACTS,
   createIsolatedQaEnvironment,
+  forEachSequentially,
   timestampForFilename,
+  validateExpectedRefusal,
   validateToolCallResult,
   validateToolSurface,
 } from './qa-mcp-mode-contract.js';
@@ -64,7 +66,7 @@ function inspectorArguments(method, options) {
   return args;
 }
 
-function runInspectorCommand(method, options, environment) {
+function runInspectorProcess(method, options, environment) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, inspectorArguments(method, options), {
       // inspector-cli 0.21.1 resolves ../package.json against process.cwd().
@@ -96,26 +98,29 @@ function runInspectorCommand(method, options, environment) {
     });
     child.once('close', (code, signal) => {
       clearTimeout(timeoutId);
-      if (timedOut) {
-        reject(new Error(`Inspector ${method} timed out after ${COMMAND_TIMEOUT_MS}ms`));
-        return;
-      }
-      if (code !== 0) {
-        const detail = tail(
-          [stderr.trim(), stdout.trim()].filter(Boolean).join('\n') ||
-            `signal ${signal ?? 'unknown'}`,
-        );
-        reject(new Error(`Inspector ${method} exited with code ${code}: ${detail}`));
-        return;
-      }
-
-      try {
-        resolve(JSON.parse(stdout));
-      } catch (error) {
-        reject(new Error(`Inspector ${method} returned invalid JSON: ${failureMessage(error)}`));
-      }
+      resolve({ exitCode: code, signal, timedOut, stdout, stderr });
     });
   });
+}
+
+async function runInspectorCommand(method, options, environment) {
+  const { exitCode, signal, timedOut, stdout, stderr } = await runInspectorProcess(method, options, environment);
+  if (timedOut) {
+    throw new Error(`Inspector ${method} timed out after ${COMMAND_TIMEOUT_MS}ms`);
+  }
+  if (exitCode !== 0) {
+    const detail = tail(
+      [stderr.trim(), stdout.trim()].filter(Boolean).join('\n') ||
+        `signal ${signal ?? 'unknown'}`,
+    );
+    throw new Error(`Inspector ${method} exited with code ${exitCode}: ${detail}`);
+  }
+
+  try {
+    return JSON.parse(stdout);
+  } catch (error) {
+    throw new Error(`Inspector ${method} returned invalid JSON: ${failureMessage(error)}`);
+  }
 }
 
 async function runInspectorCall(call, environment) {
@@ -174,11 +179,34 @@ async function runMode(contract) {
       console.log(`  FAIL tools/list: ${failureMessage(error)}`);
     }
 
-    for (const call of contract.calls) {
+    await forEachSequentially(contract.calls, async (call) => {
       const result = await runInspectorCall(call, isolated.environment);
       tests.push(result);
       console.log(`  ${result.success ? 'PASS' : 'FAIL'} ${call.label}`);
-    }
+    });
+
+    await forEachSequentially(contract.refusals, async (call) => {
+      const refusalStartedAt = Date.now();
+      let outcome;
+      try {
+        const processResult = await runInspectorProcess('tools/call', {
+          toolName: call.tool,
+          toolArguments: call.arguments,
+        }, isolated.environment);
+        outcome = { kind: 'process', ...processResult };
+      } catch (error) {
+        outcome = { kind: 'launch-error', error };
+      }
+      const validation = validateExpectedRefusal(call, outcome);
+      tests.push({
+        test: `tools/call refused: ${call.label}`,
+        tool: call.tool,
+        success: validation.success,
+        error: validation.error,
+        duration_ms: elapsed(refusalStartedAt),
+      });
+      console.log(`  ${validation.success ? 'PASS' : 'FAIL'} refused: ${call.label}`);
+    });
   } finally {
     await isolated.dispose();
   }
@@ -228,9 +256,9 @@ export async function runInspectorQa() {
   const modeResults = [];
 
   console.log('Starting MCP Inspector CLI mode-matrix QA');
-  for (const contract of QA_MODE_CONTRACTS) {
+  await forEachSequentially(QA_MODE_CONTRACTS, async (contract) => {
     modeResults.push(await runMode(contract));
-  }
+  });
 
   const { report, reportPath } = await writeReport(modeResults, startedAt);
   console.log(`\nInspector QA: ${report.summary.successful_tests}/${report.summary.total_tests} checks passed`);

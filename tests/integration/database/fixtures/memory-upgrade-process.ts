@@ -251,7 +251,7 @@ export async function ownedUpgradeProcess(caseName: string,
     const token = await auth.issue(subject, { displayName: f.runtime.selectedUsername, scopes: ['mcp'] });
     // No guarded registry/mode/quotas are installed: this is genuine OFF.
     const environment = {
-      DOLLHOUSE_USER: f.runtime.selectedUsername, MCP_INTERFACE_MODE: 'mcpaql', DOLLHOUSE_STORAGE_BACKEND: 'database',
+      DOLLHOUSE_USER: f.runtime.selectedUsername, DOLLHOUSE_STORAGE_BACKEND: 'database',
       DOLLHOUSE_DATABASE_URL: f.runtime.appUrl, DOLLHOUSE_DATABASE_ADMIN_URL: f.runtime.systemUrl,
       DOLLHOUSE_DATABASE_POOL_SIZE: '3', DOLLHOUSE_DATABASE_SSL: 'disable', DOLLHOUSE_DATABASE_MEMORY_GUARDED: 'false',
       DOLLHOUSE_AUTH_ENABLED: 'true', DOLLHOUSE_AUTH_PROVIDER: 'local', DOLLHOUSE_AUTH_LOCAL_KEY_FILE: keyFile,

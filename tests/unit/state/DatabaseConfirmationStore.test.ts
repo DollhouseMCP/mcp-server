@@ -72,3 +72,30 @@ describe('DatabaseConfirmationStore approval audit methods', () => {
     expect(JSON.stringify(refs)).not.toContain('npm test');
   });
 });
+
+describe.each([
+  ['digest', { toolInputDigest: { command: 'npm test' }, toolInputHash: 'static:hash' }],
+  ['legacy toolInput', { toolInput: { command: 'npm test' } }],
+] as const)('DatabaseConfirmationStore restored entry_point in the %s branch', (_branch, shape) => {
+  const restore = async (entryPoint: string) => {
+    const store = new DatabaseConfirmationStore({} as any, USER_ID, 'session-a', auditResolver);
+    await store['restoreCliApprovals']([['cli-entry', {
+      requestId: 'cli-entry', toolName: 'Bash', ...shape, entry_point: entryPoint,
+      riskLevel: 'moderate', riskScore: 40, irreversible: false, requestedAt: new Date().toISOString(),
+      consumed: false, scope: 'single', denyReason: 'test',
+    }]]);
+    const restored = store.getCliApproval('cli-entry');
+    expect(restored?.toolName).toBe('Bash');
+    return restored;
+  };
+
+  it.each(['discrete_tool', 'legacy_unknown_entry'])('drops the removed or unknown entry point %s', async entryPoint => {
+    const restored = await restore(entryPoint);
+    expect(restored?.entry_point).toBeUndefined();
+    expect(restored).not.toHaveProperty('entry_point');
+  });
+
+  it.each(['mcp_aql_execute', 'mcp_aql', 'promoted_tool', 'legacy_tool_args'])('keeps the supported entry point %s', async entryPoint => {
+    expect((await restore(entryPoint))?.entry_point).toBe(entryPoint);
+  });
+});

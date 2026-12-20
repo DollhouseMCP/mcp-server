@@ -96,7 +96,7 @@ type Mutation {
 
 type Query {
   """
-  Safe, read-only operations.
+  Read, search, activation and configuration operations.
 
   Safety annotations:
   - readOnly: true
@@ -113,7 +113,7 @@ type Query {
   - export_element: Export an element to portable format
   - deactivate_element: Deactivate an active element
 
-  These operations only read data and never modify server state.
+  Most operations here only read. Activation, deactivation, dollhouse_config (set, delete, reset, import) and portfolio_config change session or configuration state.
   """
   mcp_aql_read(input: OperationInput!): OperationResult!
 }

@@ -314,7 +314,8 @@ This is a sample persona with enough instructional content to satisfy validation
       }));
       expect(result.content[0].text).toContain('Persona Created Successfully');
       expect(result.content[0].text).toContain('New Persona');
-      expect(result.content[0].text).toContain('mcp_aql_update({ operation: "edit_element", element_type: "personas", params: { element_name: "New Persona", input: { description: "new value" } } })');
+      expect(result.content[0].text).toContain('{ operation: "edit_element", params: { element_name: "New Persona", element_type: "persona", input: { description: "new value" } } }');
+      expect(result.content[0].text).not.toContain('mcp_aql_update(');
     });
 
     it('should return error when required fields are missing', async () => {

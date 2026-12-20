@@ -198,7 +198,6 @@ describe('MCP Protocol Smoke Tests', () => {
         NODE_ENV: 'test',
         DOLLHOUSE_PORTFOLIO_DIR: testDir,
         DOLLHOUSE_SESSION_ID: 'smoke-test',
-        MCP_INTERFACE_MODE: 'mcpaql',
         DOLLHOUSE_WEB_CONSOLE: 'false',
         GITHUB_TOKEN: '',
         TEST_GITHUB_TOKEN: '',

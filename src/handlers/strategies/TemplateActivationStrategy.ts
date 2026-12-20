@@ -6,6 +6,7 @@
  * maintaining active state.
  */
 
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { TemplateManager } from '../../elements/templates/TemplateManager.js';
 import { BaseActivationStrategy } from './BaseActivationStrategy.js';
 import { ElementActivationStrategy, MCPResponse } from './ElementActivationStrategy.js';
@@ -29,7 +30,7 @@ export class TemplateActivationStrategy extends BaseActivationStrategy implement
     }
 
     const variables = template.metadata.variables?.map((v: any) => v.name).join(', ') || 'none';
-    let text = `✅ Template '${name}' ready to use\nVariables: ${variables}\n\nUse 'render_template' to generate content with this template.`;
+    let text = `✅ Template '${name}' ready to use\nVariables: ${variables}\n\nUse ${formatOperationCall('render', { element_name: name })} to generate content with this template.`;
     const gatekeeperWarning = this.formatGatekeeperValidityWarning(template.metadata as unknown as Record<string, unknown>);
     if (gatekeeperWarning) {
       text += gatekeeperWarning;
