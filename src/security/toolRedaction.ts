@@ -399,6 +399,10 @@ function genericRedactValue(key: string, value: unknown, depth = 0): unknown {
   return value;
 }
 
+export function containsSecretValue(value: string): boolean {
+  return SECRET_VALUE_PATTERNS.some(pattern => pattern.test(value));
+}
+
 function redactString(value: string): string {
   // First sweep: scrub URL-like substrings embedded inside larger strings
   // (e.g. natural-language descriptions like "visit https://u:p@host/").
@@ -410,7 +414,7 @@ function redactString(value: string): string {
   // value IS a single URL (no surrounding text). Idempotent with the
   // embedded sweep above.
   scrubbed = scrubUrlLike(scrubbed);
-  if (SECRET_VALUE_PATTERNS.some((pattern) => pattern.test(scrubbed))) {
+  if (containsSecretValue(scrubbed)) {
     scrubbed = '[REDACTED]';
   }
   return capString(scrubbed);

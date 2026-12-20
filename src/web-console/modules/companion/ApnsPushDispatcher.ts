@@ -14,6 +14,11 @@ export interface ApnsAlert {
   title: string;
   body: string;
   timeSensitive?: boolean;
+  category?: 'GATEKEEPER_APPROVAL';
+  interruptionLevel?: 'time-sensitive';
+  userInfo?: {
+    approval_id: string; session_id: string; tool_name: string; risk_level: string; expires_at: string;
+  };
   collapseId?: string;
   /** Unix seconds, including zero for immediate delivery only. */
   expiration?: number;
@@ -142,9 +147,10 @@ export class ApnsPushDispatcher {
   /** Returns the number accepted by APNs. No credentials means no database or network I/O. */
   async dispatch(userId: string, alert: ApnsAlert): Promise<number> {
     if (!this.config || this.closed) return 0;
-    const payload = JSON.stringify({ aps: {
+    const payload = JSON.stringify({ ...alert.userInfo, aps: {
       alert: { title: alert.title, body: alert.body },
-      ...(alert.timeSensitive ? { 'interruption-level': 'time-sensitive' } : {}),
+      category: alert.category,
+      'interruption-level': alert.interruptionLevel ?? (alert.timeSensitive ? 'time-sensitive' : undefined),
     } });
     let delivered = 0;
     try {

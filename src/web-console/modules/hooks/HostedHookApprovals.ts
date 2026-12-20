@@ -1,5 +1,5 @@
 import { usableHookApproval, type HookApprovalGrant } from './HookApprovalGrant.js';
-import { GatekeeperSession } from '../../../handlers/mcp-aql/GatekeeperSession.js';
+import { GatekeeperSession, type ApprovalNotifier } from '../../../handlers/mcp-aql/GatekeeperSession.js';
 import type { IConfirmationStore } from '../../../state/IConfirmationStore.js';
 import { redactToolInput, type AuditHmacResolver } from '../../../security/toolRedaction.js';
 import type { ActiveElement } from '../../../handlers/mcp-aql/policies/ElementPolicies.js';
@@ -10,6 +10,7 @@ import type { HookCredential } from './HookTypes.js';
 export class HostedHookApprovals {
   constructor(private readonly options: {
     auditHmac: AuditHmacResolver;
+    onApprovalCreated?: ApprovalNotifier;
     confirmationStore: (userId: string, sessionId: string) => IConfirmationStore;
   }) {}
 
@@ -23,7 +24,8 @@ export class HostedHookApprovals {
     const bound = { ...input.input, __hookBinding: { credentialId: c.id, installationId: c.installationId, version: c.version, sessionId,
       policy: policyHashes } };
     const confirmation = metadataOnlyStore(this.options.confirmationStore(c.userId, sessionId));
-    const session = new GatekeeperSession(undefined, 100, 100, confirmation, sessionId, this.options.auditHmac);
+    const session = new GatekeeperSession(undefined, 100, 100, confirmation, sessionId, this.options.auditHmac,
+      this.options.onApprovalCreated?.(c.userId));
     await session.initialize();
     const hash = (await redactToolInput(input.tool_name, bound, this.options.auditHmac)).hash;
     const approved = await session.checkCliApprovalForInput(input.tool_name, bound, {

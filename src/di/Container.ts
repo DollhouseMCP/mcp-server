@@ -21,7 +21,7 @@ import type { MigrationManager } from "../portfolio/MigrationManager.js";
 import { EnhancedIndexHandler } from "../handlers/EnhancedIndexHandler.js";
 import { MCPAQLHandler, type HandlerRegistry, type TenantHandlerRegistry } from "../handlers/mcp-aql/MCPAQLHandler.js";
 import { Gatekeeper } from "../handlers/mcp-aql/Gatekeeper.js";
-import { GatekeeperSession } from "../handlers/mcp-aql/GatekeeperSession.js";
+import { GatekeeperSession, type ApprovalNotifier } from "../handlers/mcp-aql/GatekeeperSession.js";
 import type { AuditHmacResolver } from "../security/toolRedaction.js";
 import { FileAuditSink } from "../security/auditSink.js";
 import { LocalPolicyOverrides } from "../handlers/mcp-aql/LocalPolicyOverrides.js";
@@ -1661,7 +1661,9 @@ export class DollhouseContainer {
         new DbChallenge(db, httpUserId, sid, this.resolve('AuditHmacResolver')));
       child.register('VerificationStore', () => child.resolve('ChallengeStore'));
       child.register('GatekeeperSession', () =>
-        new GatekeeperSession(undefined, 100, undefined, child.resolve('ConfirmationStore'), sid, (this.hasRegistration('AuditHmacResolver') ? this.resolve<AuditHmacResolver>('AuditHmacResolver') : undefined)));
+        new GatekeeperSession(undefined, 100, undefined, child.resolve('ConfirmationStore'), sid,
+          this.hasRegistration('AuditHmacResolver') ? this.resolve<AuditHmacResolver>('AuditHmacResolver') : undefined,
+          this.hasRegistration('ApprovalNotifier') ? this.resolve<ApprovalNotifier>('ApprovalNotifier')(httpUserId) : undefined));
     } else {
       child.register('ActivationStore', () =>
         new FileActivationStateStore(this.resolve('FileOperationsService'), userStateDir, sid));

@@ -96,6 +96,16 @@ describe('Companion APNs HTTP/2 delivery', () => {
     expect(f.open).toHaveBeenCalledTimes(1);
   });
 
+  it('sends approval routing fields beside aps and iOS category inside aps', async () => {
+    const userInfo = { approval_id: 'cli-id', session_id: 'session', tool_name: 'Bash',
+      risk_level: 'high', expires_at: new Date().toISOString() };
+    await f.dispatcher.dispatch(user, { ...alert, category: 'GATEKEEPER_APPROVAL', userInfo,
+      interruptionLevel: 'time-sensitive', collapseId: userInfo.approval_id });
+    expect(f.received[0].headers['apns-collapse-id']).toBe(userInfo.approval_id);
+    expect(JSON.parse(f.received[0].body)).toEqual({ ...userInfo,
+      aps: { alert, category: 'GATEKEEPER_APPROVAL', 'interruption-level': 'time-sensitive' } });
+  });
+
   it('supports production with a mounted key, default topic and ordinary alerts', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'apns-'));
     const file = join(dir, 'key.p8');

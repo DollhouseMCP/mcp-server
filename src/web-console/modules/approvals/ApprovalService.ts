@@ -1,3 +1,4 @@
+import { env } from '../../../config/env.js';
 import { effectiveCliApprovalScopes } from '../../../handlers/mcp-aql/CliApprovalScopes.js';
 import type { ConsoleHandlerResult, ConsoleRequest } from '../../platform/ConsolePlatformTypes.js';
 import { requireConsoleRequestContext } from '../../platform/ConsoleRequestContext.js';
@@ -10,8 +11,6 @@ import { toCliApprovalScope, toConsoleApprovalScope } from './ApprovalStore.js';
 import type {
   ApprovalDialog, ConsoleTokenStore, DialogApprovalRequest, DialogApprovalResult,
 } from '../../../web/console/consoleToken.js';
-
-const DEFAULT_APPROVAL_TTL_MS = 300_000;
 
 export class ApprovalService {
   constructor(private readonly options: {
@@ -46,7 +45,7 @@ export class ApprovalService {
     if (!await this.isOwnedActiveSession(actor.userId, sessionId)) return notFound();
     const records = await this.options.approvalStore.list(actor.userId, sessionId);
     const body: SessionApprovalListDto = {
-      approvals: records.map(record => this.toDto(sessionId, record)),
+      approvals: records.map(record => ApprovalService.toDto(sessionId, record, this.now())),
     };
     return { status: 200, body };
   }
@@ -65,9 +64,9 @@ export class ApprovalService {
 
     const record = await this.options.approvalStore.find(actor.userId, sessionId, approvalId);
     if (!record) return notFound('Approval was not found.');
-    const currentStatus = this.statusOf(record);
+    const currentStatus = ApprovalService.statusOf(record, this.now());
     if (currentStatus !== 'pending') {
-      return { status: 200, body: this.toDto(sessionId, record) };
+      return { status: 200, body: ApprovalService.toDto(sessionId, record, this.now()) };
     }
     const allowedScopes = effectiveCliApprovalScopes(record);
     const requestedScope = parsed.scope === 'session' && allowedScopes?.includes('input_session')
@@ -96,7 +95,7 @@ export class ApprovalService {
       };
     await this.options.approvalStore.save(actor.userId, sessionId, approvalId, updated);
     await this.recordEvent(actor.userId, sessionId, record, decision, toConsoleApprovalScope(requestedScope), requireConsoleRequestContext(req).correlationId);
-    return { status: 200, body: this.toDto(sessionId, updated) };
+    return { status: 200, body: ApprovalService.toDto(sessionId, updated, this.now()) };
   }
 
   private async isOwnedActiveSession(userId: string, sessionId: string): Promise<boolean> {
@@ -104,17 +103,17 @@ export class ApprovalService {
     return session?.userId === userId;
   }
 
-  private statusOf(record: ConsoleApprovalRecord): ConsoleApprovalStatus {
+  private static statusOf(record: ConsoleApprovalRecord, now: Date): ConsoleApprovalStatus {
     if (record.cancelledAt) return 'cancelled_session_terminated';
     if (record.deniedAt) return 'denied';
     if (record.approvedAt) return 'approved';
     if (record.expiredAt) return 'expired';
-    if (this.expiresAt(record).getTime() <= this.now().getTime()) return 'expired';
+    if (this.expiresAt(record).getTime() <= now.getTime()) return 'expired';
     return 'pending';
   }
 
-  private toDto(sessionId: string, record: ConsoleApprovalRecord): SessionApprovalDto {
-    const status = this.statusOf(record);
+  static toDto(sessionId: string, record: ConsoleApprovalRecord, now = new Date()): SessionApprovalDto {
+    const status = this.statusOf(record, now);
     const allowedScopes = effectiveCliApprovalScopes(record);
     return {
       approval_id: record.requestId,
@@ -130,15 +129,15 @@ export class ApprovalService {
       reason: record.denyReason,
       policy_source: record.policySource ?? null,
       scope: toConsoleApprovalScope(record.scope),
-      ...(allowedScopes ? { allowed_scopes: allowedScopes.map(toConsoleApprovalScope) } : {}),
+      allowed_scopes: allowedScopes?.map(toConsoleApprovalScope) ?? ['once', 'session'],
       requested_at: record.requestedAt,
       expires_at: this.expiresAt(record).toISOString(),
       decided_at: record.approvedAt ?? record.deniedAt ?? record.expiredAt ?? record.cancelledAt ?? null,
     };
   }
 
-  private expiresAt(record: ConsoleApprovalRecord): Date {
-    return new Date(new Date(record.requestedAt).getTime() + (record.ttlMs ?? DEFAULT_APPROVAL_TTL_MS));
+  private static expiresAt(record: ConsoleApprovalRecord): Date {
+    return new Date(Date.parse(record.requestedAt) + (record.ttlMs ?? env.DOLLHOUSE_CLI_APPROVAL_TTL_MS));
   }
 
   private async recordEvent(

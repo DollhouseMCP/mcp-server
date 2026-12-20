@@ -526,6 +526,13 @@
       "when": 1797724800000,
       "tag": "0074_companion_push_devices",
       "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1797811200000,
+      "tag": "0075_companion_approval_decisions",
+      "breakpoints": true
     }
   ]
 }

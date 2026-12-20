@@ -22,7 +22,7 @@ export interface SessionApprovalDto {
   readonly reason: string;
   readonly policy_source: string | null;
   readonly scope: ConsoleApprovalScope;
-  readonly allowed_scopes?: readonly ConsoleApprovalScope[];
+  readonly allowed_scopes: readonly ConsoleApprovalScope[];
   readonly requested_at: string;
   readonly expires_at: string;
   readonly decided_at: string | null;

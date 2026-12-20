@@ -1,3 +1,4 @@
+import type { DrizzleTx } from '../../../database/db-utils.js';
 import { approvalAuditEvents, sessionActivityEvents, users } from '../../../database/schema/index.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import { withSystemContext } from '../../../database/admin.js';
@@ -14,6 +15,8 @@ export interface SessionApprovalDecisionEvent {
   readonly toolName: string;
   readonly operation: string | null;
   readonly decisionSource: string | null;
+  readonly confirmationMethod?: 'biometric' | 'passcode';
+  readonly idempotencyKeyHash?: string;
   readonly correlationId: string | null;
   readonly occurredAt: Date;
 }
@@ -39,40 +42,49 @@ export class PostgresSessionApprovalEventSink implements ISessionApprovalEventSi
   constructor(private readonly db: DatabaseInstance) {}
 
   async recordApprovalDecision(event: SessionApprovalDecisionEvent): Promise<void> {
-    await withSystemContext(this.db, async (tx) => {
-      const principalRows = await tx
-        .select({ accountCorrelationId: users.accountCorrelationId })
-        .from(users)
-        .where(eq(users.id, event.userId))
-        .limit(1);
-      const principal = firstPrincipal(principalRows);
-      if (!principal) {
-        throw new Error('Cannot record approval audit event for unknown user');
-      }
-      await tx.insert(sessionActivityEvents).values({
-        userId: event.userId,
-        sessionId: event.sessionId,
-        occurredAt: event.occurredAt,
-        level: 'info',
-        subsystem: 'approvals',
-        event: event.type,
-        message: `Approval ${event.decision}`,
-        correlationId: null,
-        stableErrorCode: null,
-      });
-      await tx.insert(approvalAuditEvents).values({
-        id: event.approvalId,
-        occurredAt: event.occurredAt,
-        userId: event.userId,
-        accountCorrelationId: principal.accountCorrelationId,
-        sessionId: event.sessionId,
-        toolName: event.toolName,
-        operation: event.operation,
-        result: event.decision,
-        decisionSource: event.decisionSource,
-        correlationId: event.correlationId,
-      }).onConflictDoNothing();
+    await withSystemContext(this.db, tx => PostgresSessionApprovalEventSink.recordInTransaction(tx, event));
+  }
+
+  static async recordInTransaction(tx: DrizzleTx, event: SessionApprovalDecisionEvent): Promise<void> {
+    const principalRows = await tx
+      .select({ accountCorrelationId: users.accountCorrelationId })
+      .from(users)
+      .where(eq(users.id, event.userId))
+      .limit(1);
+    const principal = firstPrincipal(principalRows);
+    if (!principal) {
+      throw new Error('Cannot record approval audit event for unknown user');
+    }
+    await tx.insert(sessionActivityEvents).values({
+      userId: event.userId,
+      sessionId: event.sessionId,
+      occurredAt: event.occurredAt,
+      level: 'info',
+      subsystem: 'approvals',
+      event: event.type,
+      message: `Approval ${event.decision}`,
+      decisionSource: event.decisionSource,
+      confirmationMethod: event.confirmationMethod,
+      correlationId: null,
+      stableErrorCode: null,
     });
+    const audit = tx.insert(approvalAuditEvents).values({
+      id: event.approvalId,
+      occurredAt: event.occurredAt,
+      userId: event.userId,
+      accountCorrelationId: principal.accountCorrelationId,
+      sessionId: event.sessionId,
+      toolName: event.toolName,
+      operation: event.operation,
+      result: event.decision,
+      decisionSource: event.decisionSource,
+      confirmationMethod: event.confirmationMethod,
+      idempotencyKeyHash: event.idempotencyKeyHash,
+      correlationId: event.correlationId,
+    });
+    // A new mobile receipt must commit with its decision or roll back both.
+    if (event.idempotencyKeyHash) await audit;
+    else await audit.onConflictDoNothing();
   }
 }
 

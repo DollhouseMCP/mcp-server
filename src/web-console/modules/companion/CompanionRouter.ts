@@ -1,6 +1,7 @@
 import { json, Router, type ErrorRequestHandler } from 'express';
 import { z } from 'zod';
 import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
+import type { PostgresCompanionApprovalStore } from '../approvals/PostgresCompanionApprovalStore.js';
 import { COMPANION_MOBILE_SCOPE, COMPANION_OAUTH_CLIENT_ID } from '../../../auth/embedded-as/CompanionOAuthConstants.js';
 import { createCompanionAuthMiddleware, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
 
@@ -22,8 +23,9 @@ const deviceRegistration = z.strictObject({
 type DeviceStore = Pick<CompanionDeviceStore, 'register' | 'list' | 'revoke'>;
 
 // Body parser and database exceptions can contain request data. Never forward them.
-const deviceError: ErrorRequestHandler = (error, _req, res, _next) => {
+const companionError: ErrorRequestHandler = (error, _req, res, _next) => {
   if (error?.type === 'entity.too.large') return res.status(413).json({ code: 'request_too_large' });
+  if (error?.status === 415) return res.status(415).json({ code: 'unsupported_encoding' });
   if (error?.status === 400) return res.status(400).json({ code: 'invalid_request' });
   return res.status(503).json({ code: 'companion_unavailable' });
 };
@@ -46,15 +48,59 @@ function deviceRouter(store: DeviceStore): Router {
     }
     return res.json({ revoked: true, device_id: id.data });
   });
-  router.use(deviceError);
   return router;
 }
 
-export function createCompanionRouter(options: CompanionAuthOptions & { devices?: DeviceStore }): Router {
+type ApprovalStore = Pick<PostgresCompanionApprovalStore, 'listPendingAcrossSessions' | 'find' | 'decide'>;
+const listQuery = z.strictObject({
+  status: z.literal('pending').default('pending'),
+  limit: z.string().regex(/^(?:[1-9]\d?|100)$/u).transform(Number).default(50),
+});
+const approveBody = z.strictObject({
+  scope: z.enum(['once', 'session', 'input_session']).optional(),
+  confirmation_method: z.enum(['biometric', 'passcode']).optional(),
+});
+const denyBody = z.strictObject({}).transform((): z.infer<typeof approveBody> => ({}));
+const keySchema = z.string().regex(/^[a-zA-Z0-9._~-]{1,128}$/u);
+const detailPath = '/sessions/:session_id/approvals/:approval_id';
+
+function approvalRouter(store: ApprovalStore): Router {
+  const router = Router();
+  router.get('/approvals', async (req, res) => {
+    const query = listQuery.safeParse(req.query);
+    if (!query.success) return res.status(400).json({ code: 'invalid_query' });
+    return res.json({ approvals: await store.listPendingAcrossSessions(res.locals.companionUserId, query.data.limit) });
+  });
+  router.get(detailPath, async (req, res) => {
+    const dto = await store.find({ userId: res.locals.companionUserId,
+      sessionId: req.params.session_id, approvalId: req.params.approval_id });
+    return dto ? res.json(dto) : res.status(404).json({ code: 'approval_not_found' });
+  });
+  for (const action of ['approve', 'deny'] as const) {
+    router.post(`${detailPath}/${action}`, json({ limit: '1kb', inflate: false }), async (req, res) => {
+      const key = keySchema.safeParse(req.get('Idempotency-Key'));
+      if (!key.success) return res.status(400).json({ code: 'invalid_idempotency_key' });
+      const hasBody = req.get('Transfer-Encoding') || Number(req.get('Content-Length')) > 0;
+      if (hasBody && !req.is('application/json')) return res.status(400).json({ code: 'invalid_request' });
+      const body = (action === 'approve' ? approveBody : denyBody).safeParse(req.body ?? {});
+      if (!body.success) return res.status(400).json({ code: 'invalid_request' });
+      const { scope, confirmation_method: confirmationMethod } = body.data;
+      const result = await store.decide({ userId: res.locals.companionUserId, sessionId: req.params.session_id,
+        approvalId: req.params.approval_id, key: key.data, decision: action === 'approve' ? 'approved' : 'denied',
+        scope, confirmationMethod });
+      return res.status(result.status).json(result.body);
+    });
+  }
+  return router;
+}
+
+export function createCompanionRouter(options: CompanionAuthOptions & { devices?: DeviceStore; approvals?: ApprovalStore }): Router {
   const router = Router();
   router.use(createCompanionAuthMiddleware(options));
   if (options.devices) router.use('/devices', deviceRouter(options.devices));
   else router.use('/devices', (_req, res) => res.status(503).json({ code: 'companion_unavailable' }));
+  if (options.approvals) router.use(approvalRouter(options.approvals));
+  else router.use(['/approvals', detailPath], (_req, res) => res.status(503).json({ code: 'companion_unavailable' }));
   router.get('/me', (_req, res) => {
     res.json({
       user_id: res.locals.companionUserId,
@@ -63,5 +109,6 @@ export function createCompanionRouter(options: CompanionAuthOptions & { devices?
       companion_api_version: 'v1',
     });
   });
+  router.use(companionError);
   return router;
 }

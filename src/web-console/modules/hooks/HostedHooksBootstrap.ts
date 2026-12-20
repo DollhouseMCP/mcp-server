@@ -21,6 +21,7 @@ import type { IRuntimeSessionControlStore } from '../../services/runtime/IRuntim
 import { PostgresHookStore } from './PostgresHookStore.js';
 import { CanonicalHostedHookPolicyReader } from './HostedHookPolicy.js';
 import { HostedHookApprovals } from './HostedHookApprovals.js';
+import type { ApprovalNotifier } from '../../../handlers/mcp-aql/GatekeeperSession.js';
 import { HookRateLimiter } from './HookRateLimiter.js';
 import { HostedHookService } from './HostedHookService.js';
 import { createHostedHookRouter } from './HostedHookRouter.js';
@@ -56,6 +57,8 @@ export function bootstrapHostedHooks(options: {
     },
   });
   const approvals = new HostedHookApprovals({ auditHmac,
+    onApprovalCreated: options.container.hasRegistration('ApprovalNotifier')
+      ? options.container.resolve<ApprovalNotifier>('ApprovalNotifier') : undefined,
     confirmationStore: (userId, sessionId) => new DatabaseConfirmationStore(options.db, userId, sessionId, auditHmac) });
   const windows = new PostgresHookWindowStore(options.db);
   const limiter = new HookRateLimiter(windows);

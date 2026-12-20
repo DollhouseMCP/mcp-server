@@ -21,7 +21,7 @@ export function mergeConfirmationSnapshot(base: ConfirmationSnapshot, next: Conf
     permissionPromptActive: promptChanged ? next.permissionPromptActive : current.permissionPromptActive,
   };
 }
-function entries(value: unknown): Map<string, unknown> {
+export function confirmationEntries(value: unknown): Map<string, unknown> {
   if (!Array.isArray(value)) throw new Error('Invalid persisted confirmation state');
   const result = new Map<string, unknown>();
   for (const entry of value) {
@@ -31,7 +31,7 @@ function entries(value: unknown): Map<string, unknown> {
   return result;
 }
 function mergeEntries(before: unknown, after: unknown, latest: unknown, decision?: CliDecision): Array<[string, unknown]> {
-  const base = entries(before), next = entries(after), current = entries(latest);
+  const base = confirmationEntries(before), next = confirmationEntries(after), current = confirmationEntries(latest);
   if (decision) {
     const id = decision.previous.requestId;
     const stored = current.get(id) as CliApprovalRecord | undefined;
@@ -74,12 +74,18 @@ export class ConfirmationWriter {
   private tail: Promise<void> = Promise.resolve();
   baseline = emptyConfirmationSnapshot();
 
+  serialize(work: () => Promise<void>): Promise<void> {
+    const pending = this.tail.then(work);
+    this.tail = pending.catch(() => undefined);
+    return pending;
+  }
+
   persist(
     cache: ConfirmationCache,
     write: (next: ConfirmationSnapshot) => Promise<void>,
     decision?: CliDecision,
   ): Promise<void> {
-    const pending = this.tail.then(async () => {
+    return this.serialize(async () => {
       const requests = new Map(cache.cliApprovals);
       const sessions = new Map(cache.cliSessionApprovals);
       if (decision) {
@@ -109,8 +115,6 @@ export class ConfirmationWriter {
         }
       }
     });
-    this.tail = pending.catch(() => undefined);
-    return pending;
   }
 }
 
