@@ -66,6 +66,15 @@ describe('Embedded AS Companion client', () => {
     expect(location.searchParams.get('error')).toBe('invalid_scope');
   });
 
+  it('rejects an unregistered reverse-DNS callback before login', async () => {
+    const response = await request(harness.app).get('/auth').query({
+      client_id: clientId, redirect_uri: 'org.example.other:/callback', scope, resource, response_type: 'code',
+      code_challenge: 'a'.repeat(43), code_challenge_method: 'S256',
+    }).expect(400);
+    expect(response.headers.location).toBeUndefined();
+    expect(response.headers['content-security-policy']).toContain("form-action 'self';");
+  });
+
   it('uses a configured callback for S256 authorization', async () => {
     env.DOLLHOUSE_COMPANION_REDIRECT_URI = 'org.example.companion:/callback';
     const { interactionUrl } = await startAuthorizeFlow({ baseUrl: harness.baseUrl, clientId, scope, resource,
@@ -83,6 +92,7 @@ describe('Embedded AS Companion client', () => {
       baseUrl, authServerMetadata: metadata, clientId, redirectUri, scope, resource,
     });
     const page = await fetch(interactionUrl, { headers: { Cookie: jar.header() } });
+    expect(page.headers.get('content-security-policy')).toContain("form-action 'self';");
     jar.ingest(page.headers);
     const csrf = /name="csrf_token"\s+value="([^"]+)"/u.exec(await page.text())?.[1];
     if (!csrf) throw new Error('Missing consent form');
@@ -90,8 +100,10 @@ describe('Embedded AS Companion client', () => {
       method: 'POST', redirect: 'manual', headers: { Cookie: jar.header() },
       body: new URLSearchParams({ csrf_token: csrf, action: 'approve' }),
     });
+    expect(response.headers.get('content-security-policy')).toContain("form-action 'self' com.dollhousemcp.companion:;");
     expect(await response.clone().text()).toContain('Use Dollhouse Companion');
     const approved = await approveClientConsentPage({ baseUrl, response, jar });
+    expect(approved.headers.get('content-security-policy')).toContain("form-action 'self';");
     jar.ingest(approved.headers);
     const code = await followToCodeRedirect({ baseUrl, start: approved.headers.get('location'), jar, redirectUriPrefix: redirectUri });
     const { body: tokens } = await request(harness.app).post('/token').type('form').send({
