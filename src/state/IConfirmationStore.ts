@@ -118,6 +118,9 @@ export interface IConfirmationStore {
    */
   getAllCliApprovals(): CliApprovalRecord[];
 
+  /** Synchronize durable decisions for locally pending requests on a tool retry. */
+  refreshCliDecisions?(pending: readonly CliApprovalRecord[]): Promise<void>;
+
   // ── Session-Scoped CLI Approvals ──────────────────────────────────
 
   /**

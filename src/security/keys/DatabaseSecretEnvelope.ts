@@ -5,8 +5,8 @@ import {
 } from '../../web-console/security/SecretEncryption.js';
 
 export interface SecretIdentity {
-  table: 'auth_signing_keys' | 'audit_hmac_keys';
-  kind: 'jwks' | 'cookie' | 'invite' | 'audit' | 'allowlist-deny';
+  table: 'auth_signing_keys' | 'audit_hmac_keys' | 'companion_push_devices';
+  kind: 'jwks' | 'cookie' | 'invite' | 'audit' | 'allowlist-deny' | 'apns';
   kid: string;
 }
 

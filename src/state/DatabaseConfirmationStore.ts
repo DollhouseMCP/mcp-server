@@ -16,10 +16,10 @@
 import { logger } from '../utils/logger.js';
 import type { ConfirmationRecord, CliApprovalRecord } from '../handlers/mcp-aql/GatekeeperTypes.js';
 import { env } from '../config/env.js';
-import { normalizeCliApprovalRecord, type AuditHmacResolver } from '../security/toolRedaction.js';
+import { canonicalJSON, normalizeCliApprovalRecord, type AuditHmacResolver } from '../security/toolRedaction.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import { withUserContext } from '../database/rls.js';
-import { ConfirmationWriter, mergeConfirmationSnapshot, type ConfirmationSnapshot } from './confirmationSnapshot.js';
+import { confirmationEntries, ConfirmationWriter, mergeConfirmationSnapshot, type ConfirmationSnapshot } from './confirmationSnapshot.js';
 import { withSystemContext } from '../database/admin.js';
 import { sessions } from '../database/schema/index.js';
 import { and, eq, type SQL } from 'drizzle-orm';
@@ -159,6 +159,36 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
 
   getAllCliApprovals(): CliApprovalRecord[] {
     return Array.from(this.cliApprovals.values());
+  }
+
+  /** A mobile or console decision can commit on a different replica. Advance
+   * only the affected baseline entries, preserving unrelated local changes
+   * and the compare-and-set check on subsequent one-shot consumption. */
+  refreshCliDecisions(pending: readonly CliApprovalRecord[]): Promise<void> {
+    return this.writer.serialize(async () => {
+      const row = await loadSessionRow(this.db, this.userId, this.sessionId);
+      if (!row) return;
+      const latest = confirmationEntries(row.cliApprovals);
+      const grants = confirmationEntries(row.cliSessionApprovals);
+      const base = confirmationEntries(this.writer.baseline.cliApprovals);
+      const sessionBase = confirmationEntries(this.writer.baseline.cliSessionApprovals);
+      for (const previous of pending) {
+        const { requestId, toolName } = previous;
+        const saved = latest.get(requestId) as CliApprovalRecord | undefined;
+        if (this.cliApprovals.get(requestId) !== previous || previous.expiredAt || !isDecisionFor(previous, saved)) continue;
+        const next = { ...previous, approvedAt: saved.approvedAt, deniedAt: saved.deniedAt,
+          scope: saved.scope, consumed: saved.consumed };
+        base.set(requestId, saved);
+        this.cliApprovals.set(requestId, next);
+        const promoted = grants.get(toolName) as CliApprovalRecord | undefined;
+        if (next.scope === 'tool_session' && promoted?.requestId === requestId) {
+          sessionBase.set(toolName, promoted);
+          this.cliSessionApprovals.set(toolName, next);
+        }
+      }
+      this.writer.baseline.cliApprovals = [...base];
+      this.writer.baseline.cliSessionApprovals = [...sessionBase];
+    });
   }
 
   // ── Session-Scoped CLI Approvals ──────────────────────────────────
@@ -307,6 +337,13 @@ export class DatabaseConfirmationStore implements IConfirmationStore {
  * truncated" and surface a warning to the operator.
  */
 export const APPROVAL_SEARCH_ROW_LIMIT = 1000;
+
+function isDecisionFor(previous: CliApprovalRecord, saved?: CliApprovalRecord): saved is CliApprovalRecord {
+  if (!saved?.approvedAt && !saved?.deniedAt) return false;
+  // Bind the decision to the exact reviewed request, including its scope restrictions.
+  return canonicalJSON({ ...saved, approvedAt: undefined, deniedAt: undefined,
+    scope: previous.scope, consumed: previous.consumed }) === canonicalJSON(previous);
+}
 
 async function normalizeApprovalEntries(
   entries: unknown,

@@ -343,6 +343,7 @@ describe('ApprovalModule', () => {
       approval_id: APPROVAL_ID,
       session_id: SESSION_ID,
       status: 'pending',
+      allowed_scopes: [],
       tool_name: 'Bash',
       tool_input_digest: { command: 'npm test' },
       tool_input_detail: { command: 'npm test -- --runInBand' },

@@ -1,0 +1,124 @@
+import { json, Router, type ErrorRequestHandler } from 'express';
+import { z } from 'zod';
+import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
+import type { PostgresCompanionApprovalStore } from '../approvals/PostgresCompanionApprovalStore.js';
+import { COMPANION_MOBILE_SCOPE, COMPANION_OAUTH_CLIENT_ID } from '../../../auth/embedded-as/CompanionOAuthConstants.js';
+import { createCompanionAuthMiddleware, rejectRequest, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
+import { ingestHandlers, tokenRouter, type IngestOptions } from './CompanionIngestRouter.js';
+
+const deviceText = z.string().transform(value => value.normalize('NFC').trim())
+  .pipe(z.string().min(1).regex(/^[^\p{Cc}\p{Cs}\p{Bidi_Control}]+$/u));
+
+const deviceRegistration = z.strictObject({
+  apns_token: z.string().regex(/^[a-fA-F0-9]{64,200}$/u).toLowerCase(),
+  apns_environment: z.enum(['sandbox', 'production']),
+  bundle_id: z.string().max(255).refine(value => {
+    const parts = value.split('.');
+    return parts.length >= 2 && parts.every(part =>
+      /^[a-zA-Z0-9-]{1,63}$/u.test(part) && !part.startsWith('-') && !part.endsWith('-'));
+  }),
+  device_label: deviceText.pipe(z.string().max(128)).optional(),
+  app_version: deviceText.pipe(z.string().max(64)).optional(),
+});
+
+type DeviceStore = Pick<CompanionDeviceStore, 'register' | 'list' | 'revoke'>;
+
+// Body parser and database exceptions can contain request data. Never forward them.
+const companionError: ErrorRequestHandler = (error, _req, res, _next) => {
+  if (error?.type === 'entity.too.large') return rejectRequest(res, 413, 'request_too_large');
+  if (error?.status === 415) return rejectRequest(res, 415, 'unsupported_encoding');
+  if (error?.status === 400) return rejectRequest(res, 400, 'invalid_request');
+  return rejectRequest(res, 503, 'companion_unavailable');
+};
+
+function deviceRouter(store: DeviceStore): Router {
+  const router = Router();
+  router.post('/', json({ limit: '4kb', inflate: false }), async (req, res) => {
+    const input = deviceRegistration.safeParse(req.body);
+    if (!input.success) return res.status(400).json({ code: 'invalid_device' });
+    return res.json(await store.register(res.locals.companionUserId, input.data));
+  });
+  router.get('/', async (_req, res) => {
+    res.json({ devices: await store.list(res.locals.companionUserId) });
+  });
+  router.delete('/:device_id', async (req, res) => {
+    const id = z.uuid().safeParse(req.params.device_id);
+    if (!id.success) return res.status(400).json({ code: 'invalid_device_id' });
+    if (!await store.revoke(res.locals.companionUserId, id.data)) {
+      return res.status(404).json({ code: 'device_not_found' });
+    }
+    return res.json({ revoked: true, device_id: id.data });
+  });
+  return router;
+}
+
+type ApprovalStore = Pick<PostgresCompanionApprovalStore, 'listPendingAcrossSessions' | 'find' | 'decide'>;
+const listQuery = z.strictObject({
+  status: z.literal('pending').default('pending'),
+  limit: z.string().regex(/^(?:[1-9]\d?|100)$/u).transform(Number).default(50),
+});
+const approveBody = z.strictObject({
+  scope: z.enum(['once', 'session', 'input_session']).optional(),
+  confirmation_method: z.enum(['biometric', 'passcode']).optional(),
+});
+const denyBody = z.strictObject({}).transform((): z.infer<typeof approveBody> => ({}));
+const keySchema = z.string().regex(/^[a-zA-Z0-9._~-]{1,128}$/u);
+const detailPath = '/sessions/:session_id/approvals/:approval_id';
+
+function approvalRouter(store: ApprovalStore): Router {
+  const router = Router();
+  router.get('/approvals', async (req, res) => {
+    const query = listQuery.safeParse(req.query);
+    if (!query.success) return res.status(400).json({ code: 'invalid_query' });
+    return res.json({ approvals: await store.listPendingAcrossSessions(res.locals.companionUserId, query.data.limit) });
+  });
+  router.get(detailPath, async (req, res) => {
+    const dto = await store.find({ userId: res.locals.companionUserId,
+      sessionId: req.params.session_id, approvalId: req.params.approval_id });
+    return dto ? res.json(dto) : res.status(404).json({ code: 'approval_not_found' });
+  });
+  for (const action of ['approve', 'deny'] as const) {
+    router.post(`${detailPath}/${action}`, json({ limit: '1kb', inflate: false }), async (req, res) => {
+      const key = keySchema.safeParse(req.get('Idempotency-Key'));
+      if (!key.success) return res.status(400).json({ code: 'invalid_idempotency_key' });
+      const hasBody = req.get('Transfer-Encoding') || Number(req.get('Content-Length')) > 0;
+      if (hasBody && !req.is('application/json')) return res.status(400).json({ code: 'invalid_request' });
+      const body = (action === 'approve' ? approveBody : denyBody).safeParse(req.body ?? {});
+      if (!body.success) return res.status(400).json({ code: 'invalid_request' });
+      const { scope, confirmation_method: confirmationMethod } = body.data;
+      const result = await store.decide({ userId: res.locals.companionUserId, sessionId: req.params.session_id,
+        approvalId: req.params.approval_id, key: key.data, decision: action === 'approve' ? 'approved' : 'denied',
+        scope, confirmationMethod });
+      return res.status(result.status).json(result.body);
+    });
+  }
+  return router;
+}
+
+export function createCompanionRouter(options: CompanionAuthOptions & {
+  devices?: DeviceStore; approvals?: ApprovalStore; ingest?: IngestOptions;
+}): Router {
+  const router = Router();
+  const { ingest } = options;
+  if (ingest) router.post('/events/ingest', ...ingestHandlers(ingest, options.windows));
+  else router.post('/events/ingest', (_req, res) => rejectRequest(res, 503, 'companion_unavailable'));
+  router.use(createCompanionAuthMiddleware(options));
+  if (ingest) {
+    router.use('/ingest-tokens', tokenRouter(ingest.tokens));
+    router.get('/alerts', (_req, res) => res.json({ alerts: ingest.alerts.list(res.locals.companionUserId) }));
+  } else router.use(['/ingest-tokens', '/alerts'], (_req, res) => rejectRequest(res, 503, 'companion_unavailable'));
+  if (options.devices) router.use('/devices', deviceRouter(options.devices));
+  else router.use('/devices', (_req, res) => res.status(503).json({ code: 'companion_unavailable' }));
+  if (options.approvals) router.use(approvalRouter(options.approvals));
+  else router.use(['/approvals', detailPath], (_req, res) => res.status(503).json({ code: 'companion_unavailable' }));
+  router.get('/me', (_req, res) => {
+    res.json({
+      user_id: res.locals.companionUserId,
+      scope: COMPANION_MOBILE_SCOPE,
+      client_id: COMPANION_OAUTH_CLIENT_ID,
+      companion_api_version: 'v1',
+    });
+  });
+  router.use(companionError);
+  return router;
+}

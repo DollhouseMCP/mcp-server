@@ -7,6 +7,8 @@ import {
   authAllowlist,
   authIdentityEvents,
   authKv,
+  companionIngestTokens,
+  companionPushDevices,
   consoleLoginTransactions,
   consoleSessions,
   dangerZoneBlocks,
@@ -96,6 +98,8 @@ export async function purgeUserScopedData(
   await tx.delete(dangerZoneBlockEvidence).where(eq(dangerZoneBlockEvidence.userId, userId));
   await tx.delete(hookCredentials).where(eq(hookCredentials.userId, userId));
   await tx.delete(hookDeviceAuthorizations).where(eq(hookDeviceAuthorizations.userId, userId));
+  await tx.delete(companionPushDevices).where(eq(companionPushDevices.userId, userId));
+  await tx.delete(companionIngestTokens).where(eq(companionIngestTokens.userId, userId));
   await tx.delete(sessions).where(eq(sessions.userId, userId));
   await tx.delete(userSettings).where(eq(userSettings.userId, userId));
   // elements last: cascades element_tags, element_relationships, memory_entries,
@@ -128,6 +132,8 @@ export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
   'danger_zone_block_evidence',
   'hook_credentials',
   'hook_device_authorizations',
+  'companion_push_devices',
+  'companion_ingest_tokens',
   'sessions',
   'user_settings',
   'elements',

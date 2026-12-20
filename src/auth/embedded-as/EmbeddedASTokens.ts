@@ -9,6 +9,7 @@ import {
 } from 'jose';
 
 import type {
+  AccessTokenScope,
   AuthClaims,
   AuthResult,
   IssueOptions,
@@ -45,9 +46,9 @@ export class EmbeddedASTokens {
     private readonly signingKeyStore?: ISigningKeyStore,
   ) {}
 
-  async validate(token: string): Promise<AuthResult> {
+  async validate(token: string, requiredScope: AccessTokenScope = 'mcp'): Promise<AuthResult> {
     if (this.signingKeyStore) {
-      return await this.validateWithStore(token);
+      return await this.validateWithStore(token, requiredScope);
     }
     const { publicSigningKey, keyset } = await this.ensureInitialized();
     try {
@@ -59,7 +60,7 @@ export class EmbeddedASTokens {
         crit: {},
       });
       return logEmbeddedTokenValidationResult(
-        buildEmbeddedAsAuthResult(payload, protectedHeader, keyset.kid),
+        buildEmbeddedAsAuthResult(payload, protectedHeader, keyset.kid, requiredScope),
         'EmbeddedASTokens.validate',
       );
     } catch (error) {
@@ -91,7 +92,7 @@ export class EmbeddedASTokens {
       .sign(privateSigningKey);
   }
 
-  private async validateWithStore(token: string): Promise<AuthResult> {
+  private async validateWithStore(token: string, requiredScope: AccessTokenScope): Promise<AuthResult> {
     await this.ensureInitialized();
     try {
       const protectedHeader = decodeProtectedHeader(token);
@@ -118,7 +119,7 @@ export class EmbeddedASTokens {
         crit: {},
       });
       return logEmbeddedTokenValidationResult(
-        buildEmbeddedAsAuthResult(payload, protectedHeader, keyset.kid),
+        buildEmbeddedAsAuthResult(payload, protectedHeader, keyset.kid, requiredScope),
         'EmbeddedASTokens.validateWithStore',
       );
     } catch (error) {
@@ -175,6 +176,7 @@ function buildEmbeddedAsAuthResult(
   payload: Record<string, unknown>,
   protectedHeader: { kid?: string },
   activeKid: string,
+  requiredScope: AccessTokenScope,
 ): AuthResult {
   if (!protectedHeader.kid) {
     return { ok: false, reason: 'token missing kid header' };
@@ -187,8 +189,8 @@ function buildEmbeddedAsAuthResult(
   }
   const scopeClaim = typeof payload.scope === 'string' ? payload.scope : '';
   const scopes = new Set(scopeClaim.split(/\s+/).filter(Boolean));
-  if (!scopes.has('mcp')) {
-    return { ok: false, reason: 'token missing mcp scope' };
+  if (!scopes.has(requiredScope)) {
+    return { ok: false, reason: `token missing ${requiredScope} scope` };
   }
   return { ok: true, claims: claimsFromPayload(payload, payload.sub) };
 }

@@ -1,5 +1,14 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { connectedSessionHistory } from './modules/runtime-sessions/ConnectedSessionHistory.js';
+import type { IAuthProvider } from '../auth/IAuthProvider.js';
+import { createCompanionRouter } from './modules/companion/CompanionRouter.js';
+import { CompanionDeviceStore } from './modules/companion/CompanionDeviceStore.js';
+import { CompanionIngestTokenStore } from './modules/companion/CompanionIngestTokenStore.js';
+import { RecentAlerts } from './modules/companion/RecentAlerts.js';
+import { ApnsPushDispatcher } from './modules/companion/ApnsPushDispatcher.js';
+import { createApprovalNotifier } from './modules/companion/ApprovalNotifier.js';
+import { PostgresCompanionApprovalStore } from './modules/approvals/PostgresCompanionApprovalStore.js';
+import type { LifecycleService } from '../lifecycle/LifecycleService.js';
 import { bootstrapHostedHooks } from './modules/hooks/HostedHooksBootstrap.js';
 import { createBillingConsoleModule } from './modules/billing/BillingConsoleModule.js';
 import {
@@ -387,6 +396,8 @@ export interface WebConsoleApiV1Mount {
 }
 
 export interface WebConsoleComposition {
+  readonly companionRouter?: Router;
+  readonly companionPush?: ApnsPushDispatcher;
   readonly hostedHookRouter?: import('express').Router;
   readonly billingWebhookRouter?: import('express').Router;
   readonly cancelActiveSubscriptionsForUser?: (
@@ -516,6 +527,35 @@ export class WebConsoleRegistrar {
       routeDependency('hooks', 'sessionActivationStateAdapter', sessionActivationStateAdapter, 'Hosted hooks require canonical Console activations.'),
       routeDependency('hooks', 'sessionExecutionReader', sessionExecutionReader, 'Hosted hooks require executing-agent policy references.'),
     ] : [];
+  }
+
+  private companionMount(container: DiContainerFacade, identity: IConsoleIdentityResolver, windows: IRateLimitStore | null) {
+    if (!env.DOLLHOUSE_COMPANION_API_ENABLED || !this.options.enableApiV1Mount) return {};
+    if (!windows || !container.hasRegistration('AuthProvider')) {
+      throw new Error('Companion API requires AuthProvider and RateLimitStore');
+    }
+    const auth = container.resolve<IAuthProvider>('AuthProvider');
+    // Device access and approval reads use the application role for RLS.
+    const appDb = container.hasRegistration('DatabaseInstance')
+      ? container.resolve<DatabaseInstance>('DatabaseInstance') : undefined;
+    const devices = appDb ? new CompanionDeviceStore(appDb) : undefined;
+    const system = resolveConsoleDatabase(container);
+    const auditHmac = container.hasRegistration('AuditHmacResolver')
+      ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined;
+    const approvals = appDb && system ? new PostgresCompanionApprovalStore(appDb, system, auditHmac) : undefined;
+    const companionPush = devices ? new ApnsPushDispatcher(devices) : undefined;
+    const ingest = appDb && system && companionPush ? {
+      tokens: new CompanionIngestTokenStore(appDb, system), push: companionPush,
+      alerts: new RecentAlerts(env.DOLLHOUSE_COMPANION_ALERT_STORE_BODY),
+    } : undefined;
+    if (companionPush) container.register('ApprovalNotifier', () => createApprovalNotifier(companionPush));
+    if (companionPush && container.hasRegistration('LifecycleService')) {
+      container.resolve<LifecycleService>('LifecycleService').registerCleanup(() => {
+        ingest?.alerts.close();
+        companionPush.close();
+      });
+    }
+    return { companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals, ingest }), companionPush };
   }
 
   private hostedHookMount(hostedHooks: ReturnType<typeof bootstrapHostedHooks> | undefined) {
@@ -875,6 +915,8 @@ export class WebConsoleRegistrar {
     const sessionApprovalEventSink = resolveSessionApprovalEventSink(container, database, this.options);
     const sessionExecutionReader = resolveSessionExecutionReader(container, database, this.options);
     const sessionGatekeeperReader = resolveSessionGatekeeperReader(container, database, this.options);
+    const protectedCorrelationRateLimitStore = resolveRateLimitStore(container);
+    const companion = this.companionMount(container, stores.identityResolver, protectedCorrelationRateLimitStore);
     const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader, opaqueValueHmacKey);
     const billing = await this.registerBilling(container, registry, database, stores);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
@@ -921,7 +963,6 @@ export class WebConsoleRegistrar {
       container,
       database,
     );
-    const protectedCorrelationRateLimitStore = resolveRateLimitStore(container);
     const onboarding = await bootstrapWebConsoleOnboarding({
       configuration: onboardingConfiguration, database, authStorage,
       rateLimits: protectedCorrelationRateLimitStore, opaqueValues,
@@ -1207,6 +1248,7 @@ export class WebConsoleRegistrar {
     const cleanupScheduler = this.createCleanupScheduler(stores, database, container);
     const billingCleanupScheduler = billing?.cleanupScheduler ?? null;
     const composition: WebConsoleComposition = {
+      ...companion,
       ...this.optionalCompositionMounts(hostedHooks, billing, onboarding, selfSignup),
       activationProfile,
       registry,

@@ -1,6 +1,7 @@
 import express, { type Express, type Router } from 'express';
 import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
 import { hostHeaderValidation, localhostHostValidation } from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
+import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import { invitationAdminBodyBoundary } from './invitationAdminBodyBoundary.js';
 
@@ -27,10 +28,12 @@ export function createStreamableHttpApp(options: {
   readonly onboarding?: OnboardingHttpRouters;
   readonly selfSignupRouter?: Router;
   readonly hostedHookRouter?: Router;
+  readonly companionRouter?: Router;
   readonly billingWebhookRouter?: Router;
   readonly consoleOwnsImportBody?: boolean;
 }): Express {
-  if (!options.onboarding && !options.selfSignupRouter && !options.hostedHookRouter && !options.billingWebhookRouter && !options.consoleOwnsImportBody) {
+  const companion = env.DOLLHOUSE_COMPANION_API_ENABLED && options.companionRouter;
+  if (!options.onboarding && !options.selfSignupRouter && !options.hostedHookRouter && !companion && !options.billingWebhookRouter && !options.consoleOwnsImportBody) {
     return createMcpExpressApp(options);
   }
   const app = express();
@@ -53,6 +56,7 @@ export function createStreamableHttpApp(options: {
   // Hooks own their size limit and fixed JSON parse-error response. The SDK's
   // earlier generic parser must never handle raw native tool_input errors.
   if (options.hostedHookRouter) app.use(options.hostedHookRouter);
+  if (companion) app.use('/api/v1/companion', companion);
   // Stripe webhooks require exact raw request body bytes for HMAC-SHA256 verification
   // before global express.json() consumes and re-serializes the stream.
   if (options.billingWebhookRouter) app.use(options.billingWebhookRouter);

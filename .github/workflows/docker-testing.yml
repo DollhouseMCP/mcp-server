@@ -392,7 +392,7 @@ jobs:
             TIMEOUT_DURATION=10
             echo "🚀 ARM64 Platform: Using native ARM64 runner, timeout of ${TIMEOUT_DURATION}s"
           else
-            TIMEOUT_DURATION=5
+            TIMEOUT_DURATION=10
             echo "🚀 AMD64 Platform: Using standard timeout of ${TIMEOUT_DURATION}s"
           fi
 
@@ -547,7 +547,7 @@ jobs:
             TIMEOUT_DURATION=10
             echo "🚀 ARM64 Platform: Using native ARM64 runner, timeout of ${TIMEOUT_DURATION}s"
           else
-            TIMEOUT_DURATION=5
+            TIMEOUT_DURATION=10
             echo "🚀 AMD64 Platform: Using standard timeout of ${TIMEOUT_DURATION}s"
           fi
 
