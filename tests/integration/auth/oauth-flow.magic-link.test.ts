@@ -12,6 +12,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import { expectHostedAuthPage } from '../../helpers/expectHostedAuthPage.js';
 import { decodeJwt } from 'jose';
 import { randomBytes } from 'node:crypto';
 import {
@@ -72,6 +73,7 @@ async function postRequestLinkForm(
   });
   jar.ingest(consent.headers);
   const html = await consent.text();
+  expectHostedAuthPage(consent, html);
   const csrfMatch = /name="csrf_token"\s+value="([^"]+)"/.exec(html);
   if (!csrfMatch) throw new Error('CSRF token not found in magic-link request render');
   const csrfToken = csrfMatch[1];
@@ -151,7 +153,7 @@ describe('MagicLinkMethod — OAuth E2E', () => {
     const requestResp = await postRequestLinkForm(interactionUrl, jar, 'alice@example.com');
     // Method returns kind:'next-step' → router renders 200 with new CSRF.
     expect(requestResp.status).toBe(200);
-    expect(requestResp.headers.get('content-security-policy')).toContain("form-action 'self';");
+    expectHostedAuthPage(requestResp, await requestResp.text());
     expect(emailSender.sent).toHaveLength(1);
 
     const magicUrl = emailSender.sent[0].url;
@@ -163,8 +165,9 @@ describe('MagicLinkMethod — OAuth E2E', () => {
       headers: { Cookie: jar.header() },
     });
     expect(verifyGet.status).toBe(200);
-    expect(verifyGet.headers.get('content-security-policy')).toContain("form-action 'self';");
-    expect(await verifyGet.text()).toContain('Confirm sign-in');
+    const confirmation = await verifyGet.text();
+    expectHostedAuthPage(verifyGet, confirmation);
+    expect(confirmation).toContain('Confirm sign-in');
 
     // POST consumes the token and renders hosted client consent.
     const tokenParam = new URL(magicUrl).searchParams.get('token')!;

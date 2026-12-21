@@ -687,8 +687,8 @@ const SIGNUP_STYLES = `
     font-weight: 600;
   }
   .consent input { flex: none; width: 1rem; height: 1rem; margin: .15rem 0 0; }
-  .auth-panel .tos-error { border-color: #b91c1c; background: #fff2f2; }
-  .tos-error input { outline: 2px solid #b91c1c; outline-offset: 2px; }
+  .auth-panel .tos-error { border-color: var(--alert-text); background: var(--alert-bg); color: var(--alert-text); }
+  .tos-error input { outline: 2px solid var(--alert-text); outline-offset: 2px; }
   .tos-error input:focus-visible { outline: 3px solid var(--signal-2); outline-offset: 3px; }
   .auth-panel button + button { margin-top: .75rem; }
   .turnstile-wrap { margin-bottom: 1rem; }

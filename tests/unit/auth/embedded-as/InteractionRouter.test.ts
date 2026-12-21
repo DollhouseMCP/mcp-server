@@ -8,6 +8,8 @@
 
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import express from 'express';
+import request from 'supertest';
+import { expectHostedAuthPage } from '../../../helpers/expectHostedAuthPage.js';
 import type { AddressInfo } from 'node:net';
 import {
   ADMIN_STEP_UP_CLAIMS_MODEL,
@@ -238,7 +240,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
       expect(res.status).toBe(200);
       const body = await res.text();
       expect(body).toContain('Choose how to sign in');
-      expect(res.headers.get('content-security-policy')).toContain("form-action 'self';");
+      expectHostedAuthPage(res, body);
       expect(body).toContain('GitHub');
       expect(body).toContain(MAGIC_LINK_DISPLAY);
       expect(body).toContain(`/interaction/${details.uid}?method=github`);
@@ -287,7 +289,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
     }
   });
 
-  it('POST without prior method choice returns invalid_interaction', async () => {
+  it('POST without prior method choice returns invalid_interaction or a self-only browser error', async () => {
     const methods = [
       fakeMethod({ id: 'github', displayName: 'GitHub' }),
       fakeMethod({ id: MAGIC_LINK_ID, displayName: MAGIC_LINK_DISPLAY }),
@@ -302,9 +304,32 @@ describe('InteractionRouter — multi-method dispatch', () => {
       expect(res.status).toBe(400);
       const json = await res.json() as { error: string };
       expect(json.error).toBe('invalid_interaction');
+
+      const response = await fetch(`${h.url}/interaction/${details.uid}`, {
+        method: 'POST', headers: { accept: 'text/html' },
+      });
+      const html = await response.text();
+      expect(response.status).toBe(400);
+      expect(html).toContain('Your sign-in session expired');
+      expectHostedAuthPage(response, html);
     } finally {
       await h.close();
     }
+  });
+
+  it.each([
+    'javascript:alert(1)', 'data:text/plain,hi', 'vbscript:msgbox(1)', 'file:///cb', 'blob:https://example.org/id',
+    'about:blank', 'myapp:/cb', 'com..bad:/cb', 'Com.Bad:/cb', 'com.bad:/cb; script-src *', 'com.bad:/cb\u0000',
+  ])('keeps consent self-only for malformed callback %s', async redirectUri => {
+    const interaction = { ...details, params: { ...details.params, redirect_uri: redirectUri } };
+    const app = express();
+    app.use(securityHeaders());
+    app.get('/', (_req, res, next) => {
+      renderClientConsentForIdentity(res, fakeProvider({ details: interaction }), interaction,
+        'local_alice', storage, 'https://mcp.example.com/mcp').catch(next);
+    });
+    const response = await request(app).get('/').expect(200);
+    expect(response.headers['content-security-policy']).toContain("form-action 'self';");
   });
 
   it('allows the native scheme only on client consent after authentication', async () => {
@@ -349,8 +374,10 @@ describe('InteractionRouter — multi-method dispatch', () => {
       });
 
       expect(consent.status).toBe(200);
-      expect(consent.headers.get('content-security-policy')).toContain("form-action 'self' com.dollhouse.companion:;");
       const consentHtml = await consent.text();
+      expectHostedAuthPage(consent, consentHtml, 'com.dollhouse.companion:');
+      expect(consentHtml).toContain('grid-template-columns: minmax(0, 1fr);');
+      expect(consentHtml).toMatch(/\.scope-title\s*\{[^}]*flex-wrap: wrap;/);
       expect(consentHtml).toContain('<dt>App scheme</dt>');
       expect(consentHtml).toContain('<dd class="callback-domain">com.dollhouse.companion:</dd>');
       expect(consentHtml).toContain('Authorize Test Client');
@@ -453,8 +480,8 @@ describe('InteractionRouter — multi-method dispatch', () => {
     try {
       const consent = await fetch(`${baseUrl}/seed-consent`);
       expect(consent.status).toBe(200);
-      expect(consent.headers.get('content-security-policy')).toContain("form-action 'self' https://client.example.com;");
       const html = await consent.text();
+      expectHostedAuthPage(consent, html, 'https://client.example.com');
       expect(html).toContain('Authorize Test Client');
       expect(html).toContain('DollhouseMCP Authorization');
       expect(html).toContain('OAuth client authorization');
@@ -690,9 +717,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
         const proofPage = await primaryPost.text();
         expect(proofPage).toContain('Administrative verification');
         expect(proofPage).toContain('Sign-in verification for <strong>mcp.dollhousemcp.com</strong>');
-        const policy = primaryPost.headers.get('content-security-policy');
-        expect(policy).toContain("script-src 'none'");
-        expect(policy).not.toContain("'unsafe-inline'");
+        expectHostedAuthPage(primaryPost, proofPage);
         const proofCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(proofPage)![1];
 
         const proofPost = await fetch(`${h.url}/interaction/${adminDetails.uid}`, {

@@ -16,6 +16,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { expectHostedAuthPage } from '../../helpers/expectHostedAuthPage.js';
 import { decodeJwt } from 'jose';
 import { LocalAccountMethod } from '../../../src/auth/embedded-as/methods/LocalAccountMethod.js';
 import { LocalLoginRateLimiter } from '../../../src/auth/embedded-as/rateLimit.js';
@@ -69,6 +70,7 @@ async function postConsentForm(
   });
   jar.ingest(consent.headers);
   const html = await consent.text();
+  expectHostedAuthPage(consent, html);
   const csrfMatch = /name="csrf_token"\s+value="([^"]+)"/.exec(html);
   if (!csrfMatch) throw new Error('CSRF token not found in interaction render');
   const csrfToken = csrfMatch[1];
