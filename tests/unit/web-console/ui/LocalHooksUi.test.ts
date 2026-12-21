@@ -50,6 +50,16 @@ function deferred<T>() {
 }
 
 describe('Connect Local Hooks private owner workflow', () => {
+  it('renders model alerts in the owner decision history as text', async () => {
+    const report = { provider: 'anthropic', reqs: 11, anomalies: ['ttft_cliff', '<img>'] };
+    get.mockImplementation(async path => ({ status: 200, body: path.endsWith('decisions')
+      ? { decisions: [{ installationId: credential.installationId, decision: 'deny', model_integrity: report }] }
+      : { installations: [credential], sessions: [] } }));
+    const root = await render();
+    const alert = root.querySelector('[data-hook-decisions] .audit-chip--model')!;
+    expect(alert.textContent).toContain('ttft_cliff, <img> · anthropic · 11 requests');
+    expect(alert.querySelector('img')).toBeNull();
+  });
   it('generates a token-free one-command installer and refuses another origin or plaintext remote target', () => {
     const command = ui.hookInstallerCommand(profile, 'claude_code', 'https://hooks.example.test');
     expect(command).toContain('npx -y @dollhousemcp/hooks install'); expect(command).not.toContain(profile.token);

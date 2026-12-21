@@ -16,13 +16,13 @@ function identityString(key: string): SQL {
 // input hash, credential or free-form policy reason enters the admin feed.
 export const approvalAuditSource = sql`
   SELECT id, occurred_at, account_correlation_id, session_id, tool_name, operation,
-    result, decision_source, correlation_id FROM approval_audit_events
+    result, decision_source, correlation_id, NULL::jsonb AS model_integrity FROM approval_audit_events
   UNION ALL
   SELECT 'hook-' || d.id, d.created_at, u.account_correlation_id,
     CASE jsonb_array_length(d.session_ids)
       WHEN 0 THEN 'no session' WHEN 1 THEN d.session_ids ->> 0 ELSE 'multiple sessions' END,
     CASE WHEN d.tool_name ~ '^[[:alnum:]_.:/-]{1,200}$' THEN d.tool_name ELSE 'Other tool' END,
-    'evaluate_permission', d.decision, 'hook:' || c.host_platform, NULL::uuid
+    'evaluate_permission', d.decision, 'hook:' || c.host_platform, NULL::uuid, d.model_integrity
   FROM hook_decisions d
   JOIN hook_credentials c ON c.id = d.credential_id AND c.user_id = d.user_id AND c.installation_id = d.installation_id
   JOIN users u ON u.id = d.user_id`;

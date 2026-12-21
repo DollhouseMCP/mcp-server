@@ -1,4 +1,5 @@
 import type { ConsoleAdminAuditEvent } from '../../audit/IAdminAuditWriter.js';
+import { integrityFields } from '../../../utils/modelIntegrity.js';
 import {
   verifyAdminAuditRow,
   type AdminAuditChainVerification,
@@ -186,6 +187,7 @@ function projectApprovalAuditDto(row: ApprovalAuditEventDto): ApprovalAuditEvent
     operation: row.operation,
     result: row.result,
     decision_source: row.decision_source,
+    ...integrityFields(row.model_integrity),
     correlation_id: row.correlation_id,
     integrity: {
       status: row.integrity.status,

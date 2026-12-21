@@ -104,7 +104,7 @@ export interface PermissionHookStartupRepairSummary {
 }
 
 export interface HookAssetDescriptor {
-  kind: 'bridge' | 'port-helper' | 'config-helper' | 'input-helper' | 'response-helper' | 'profile-helper' | 'diagnostics-helper' | 'lock-helper' | 'wrapper';
+  kind: 'bridge' | 'port-helper' | 'config-helper' | 'input-helper' | 'response-helper' | 'profile-helper' | 'diagnostics-helper' | 'lock-helper' | 'integrity-helper' | 'wrapper';
   sourcePath: string;
   targetPath: string;
 }
@@ -287,6 +287,11 @@ export function getManagedHookAssets(
   const normalized = normalizeHookHost(host);
   const hooksDir = dirname(getPermissionHookScriptPath(homeDir));
   const assets: HookAssetDescriptor[] = [
+    ...['permission-integrity.mjs', 'permission-integrity-claude.mjs', 'permission-integrity-signals.mjs'].map(file => ({
+      kind: 'integrity-helper' as const,
+      sourcePath: join(repoRootFromModule(), 'scripts', file),
+      targetPath: join(hooksDir, file),
+    })),
     {
       kind: 'port-helper',
       sourcePath: join(repoRootFromModule(), 'scripts', 'permission-port-discovery.sh'),

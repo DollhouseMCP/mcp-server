@@ -14,12 +14,14 @@ import { HIGH_RISK_HOOK_PLATFORMS, HOOK_PLATFORM_LABELS, normalizeHookPlatform, 
 import { getPermissionHookRunDir } from '../utils/permissionHookShared.js';
 import { installRemotePermissionHook } from '../utils/remotePermissionHooks.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
+import { runIntegrity } from './hookIntegrity.js';
 
 const runFile = promisify(execFile);
 const PLATFORM_COLUMN = 'AI coding tool'.padEnd(Math.max(...Object.values(HOOK_PLATFORM_LABELS).map(label => label.length)) + 2);
 const USAGE = `Usage
   dollhouse-hooks setup [--endpoint HTTPS_ORIGIN] [--platform HOSTS] [--high-risk-only] [--no-open] [--device-label LABEL]
   dollhouse-hooks status
+  dollhouse-hooks integrity (--check FILE | --recent [HOURS]) [--json]
   dollhouse-hooks install --platform HOST --endpoint HTTPS_URL --installation-id UUID [--high-risk-only]
   dollhouse-hooks --version (standalone @dollhousemcp/hooks package)
 
@@ -186,6 +188,7 @@ async function status() {
 try {
   const args = process.argv.slice(2);
   if (args.includes('--help') || args.includes('-h')) stdout.write(USAGE + '\n');
+  else if (args[0] === 'integrity') stdout.write(await runIntegrity(args.slice(1)));
   else {
     const { command, values, flags } = readOptions(args);
     if (command === 'setup') await setup(values, flags);

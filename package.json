@@ -178,6 +178,8 @@
     "scripts/permission-hook-input.jq",
     "scripts/permission-hook-response.jq",
     "scripts/permission-hook-profile.mjs",
+    "scripts/permission-integrity*.mjs",
+    "scripts/permission-integrity.d.mts",
     "scripts/permission-hook-profile.d.mts",
     "scripts/permission-hook-diagnostics.mjs",
     "scripts/permission-hook-diagnostics.d.mts",

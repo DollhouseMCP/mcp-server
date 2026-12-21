@@ -547,6 +547,13 @@
       "when": 1797984000000,
       "tag": "0077_custom_hook_platform",
       "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "7",
+      "when": 1798070400000,
+      "tag": "0078_hook_model_integrity",
+      "breakpoints": true
     }
   ]
 }

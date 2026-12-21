@@ -133,6 +133,20 @@ Use the full evaluation URL ending in `/hooks/v1/evaluate` and the installation 
 - **Request denied, expired or already claimed?** Run `setup` again and approve the new code after checking the device and tools.
 - **Installation incomplete?** Run `npx -y @dollhousemcp/hooks status`. Check the hook settings for any selected tool marked ✗ before retrying.
 
+## Local model integrity audit
+
+Reinstall the Claude Code wrapper to collect new model alerts during `PreToolUse`. The audit command also works offline without installation or a token.
+
+```sh
+dollhouse-hooks integrity --recent
+dollhouse-hooks integrity --recent 12 --json
+dollhouse-hooks integrity --check /path/to/session.jsonl
+```
+
+`--recent` scans session files modified within 48 hours by default under `$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`. The session column is a local path fingerprint. Each row shows the model, effort, request count, masked experiment arm, percentage of zero-thinking samples, median thinking tokens, thinking tokens per second, warm first-thinking latency in milliseconds, percentage of requests with parallel tools and anomaly keys. Missing metrics appear as dashes or JSON null. Offline reads leave live checkpoints unchanged.
+
+See the [wire contract](../../docs/reference/hook-wire-contract.md#optional-claude-code-model-integrity-reports) for privacy limits, timing and thresholds.
+
 ## License and links
 
 [AGPL-3.0-or-later](https://github.com/DollhouseMCP/mcp-server/blob/main/LICENSE) with [LICENSE-ADDITIONAL-TERMS.md](https://github.com/DollhouseMCP/mcp-server/blob/main/LICENSE-ADDITIONAL-TERMS.md).

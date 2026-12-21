@@ -73,6 +73,7 @@
 /* Integrity is a factual state, not a judgement: an unverifiable record is
    reported plainly rather than styled as a failure. */
 .audit-chip--verified { border-color: rgba(16, 185, 129, 0.35); }
+.audit-chip--model { border-color: #d99a30; white-space: normal; overflow-wrap: anywhere; }
 .audit-chip--not_available { border-color: var(--line); font-style: italic; }
 .audit-chip--failed,
 .audit-chip--broken { border-color: rgba(239, 68, 68, 0.35); }

@@ -108,5 +108,10 @@ select(length == 1) | .[0] | objects | . as $root
      + optional($root; "model"; ["modelName"])
      + optional($root.toolCall; "tool_use_id"; ["id"])
    else $payload end) as $payload
-| [$call.name, $event, ($call.mcp | tostring), (if $call.input == null then "" else $payload | tojson end)]
+# Local-only frame. Never include a session selector in the evaluation body.
+| (if $platform == "claude_code" and ($root.session_id | type == "string" and length <= 256)
+      and ($payload.transcript_path | type == "string" and length <= 4096)
+   then {session_id: $root.session_id, transcript_path: $payload.transcript_path} | tojson
+   else "" end) as $context
+| [$call.name, $event, ($call.mcp | tostring), (if $call.input == null then "" else $payload | tojson end), $context]
 | .[] | ., "\u0000"

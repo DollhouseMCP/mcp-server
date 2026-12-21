@@ -9,6 +9,8 @@
 
 import express, { Router, type Response, type Request } from 'express';
 import { homedir } from 'node:os';
+import { appendPermissionDiagnostic } from '../../../scripts/permission-hook-diagnostics.mjs';
+import { parseModelIntegrity, integrityWarning, type ModelIntegrity } from '../../utils/modelIntegrity.js';
 import { PermissionHookCredentials, type HookCredentialVerifier, type VerifiedHookCredential } from '../../utils/permissionHookCredentials.js';
 import { LocalHookSessionDirectory } from '../../utils/localPermissionHookSessions.js';
 import { HOOK_PLATFORM_LABELS } from '../../utils/hookPlatforms.js';
@@ -467,6 +469,14 @@ async function evaluateInstalledHook(
   return outcome;
 }
 
+async function recordIntegrity(path: string, report: ModelIntegrity) {
+  for (const key of report.anomalies) {
+    await appendPermissionDiagnostic(path, {
+      platform: 'claude_code', stage: 'model_integrity', outcome: key.replace('.', '_'),
+    });
+  }
+}
+
 export function registerPermissionRoutes(
   router: Router,
   handler: MCPAQLHandler,
@@ -492,6 +502,7 @@ export function registerPermissionRoutes(
 
     const body = (req.body ?? {}) as {
       tool_name?: string;
+      model_integrity?: unknown;
       input?: PermissionDecisionInput;
       platform?: string;
       session_id?: string;
@@ -529,6 +540,12 @@ export function registerPermissionRoutes(
       return;
     }
 
+    const report = platform === 'claude_code' ? parseModelIntegrity(body.model_integrity) : undefined;
+    if (report) {
+      void recordIntegrity(getPermissionHookDiagnosticsPath(authorityHomeDir), report).catch(() => {
+        // Best-effort diagnostics must never interrupt Gatekeeper.
+      });
+    }
     const startMs = Date.now();
     try {
       const outcome = await evaluateInstalledHook(hookSessions, credential, context, {
@@ -547,7 +564,7 @@ export function registerPermissionRoutes(
       // Track decision for live dashboard feed
       decisionTracker.trackDecision(context, tool_name, input || {}, result, platform);
 
-      res.json({ ...result, _dollhouseHook: { version: 1, installationId: credential.installationId } });
+      res.json({ ...result, ...integrityWarning(report), _dollhouseHook: { version: 1, installationId: credential.installationId } });
     } catch {
       const elapsedMs = Date.now() - startMs;
       logger.error(`[WebUI/Gateway] evaluate_permission error (${elapsedMs}ms)`);

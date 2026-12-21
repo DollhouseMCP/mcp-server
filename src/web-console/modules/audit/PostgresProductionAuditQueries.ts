@@ -14,8 +14,10 @@ import type {
   IAuthenticationAuditQuery,
 } from './AuditQueries.js';
 import { approvalAuditSource, browsePostgres } from './PostgresAuditBrowse.js';
+import { integrityFields } from '../../../utils/modelIntegrity.js';
 
 interface ApprovalAuditDbRow {
+  readonly model_integrity?: unknown;
   readonly id: string;
   readonly occurred_at: Date | string;
   readonly account_correlation_id: string;
@@ -151,6 +153,7 @@ function toApprovalAuditDto(row: ApprovalAuditDbRow): ApprovalAuditEventDto {
     operation: row.operation,
     result: row.result,
     decision_source: row.decision_source,
+    ...integrityFields(row.model_integrity),
     correlation_id: row.correlation_id,
     integrity: integrityFromApprovalAuditVerification(verifyApprovalAuditRow(row)),
   };

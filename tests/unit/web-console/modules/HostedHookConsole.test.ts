@@ -35,6 +35,32 @@ describe('hosted hook credentials cross the Console cookie/CSRF boundary only', 
     Cookie: 'dh_session=fixture-session; dh_csrf=csrf', 'Idempotency-Key': randomUUID() });
   const hooksPath = '/api/v1/me/hooks';
 
+  it('accepts only bounded anomaly enums without changing native or wrapped permission decisions', async () => {
+    const mint = await request(app).post(hooksPath).set(headers()).send({ hostPlatform: 'claude_code' });
+    await f.connect(user, 'claude_code', 'deny');
+    const report = { provider: 'anthropic', reqs: 15, anomalies: ['ttft_cliff'] };
+    const evaluate = (model_integrity: unknown, native = false) => {
+      const args = { command: 'make deploy' };
+      const body = native ? { hook_event_name: 'PreToolUse', tool_input: args } : { input: args };
+      return request(app).post('/hooks/v1/evaluate').set('Authorization', 'Bearer ' + mint.body.token)
+        .send({ ...body, tool_name: 'Bash', model_integrity });
+    };
+    const plain = await evaluate(undefined);
+    expect(plain.body.hookSpecificOutput.permissionDecision).toBe('deny');
+    for (const native of [true, false]) {
+      const response = await evaluate(report, native);
+      expect(response.body.systemMessage).toContain('ttft_cliff');
+      expect(response.body.hookSpecificOutput).toEqual(plain.body.hookSpecificOutput);
+    }
+    for (const invalid of [{ ...report, raw: '<script>' }, { ...report, anomalies: ['x'.repeat(8192)] }]) {
+      expect((await evaluate(invalid)).body).toEqual(plain.body);
+    }
+    const feed = await request(app).get(hooksPath + '/decisions').set('Cookie', 'dh_session=fixture-session');
+    const reports = feed.body.decisions.flatMap((item: { model_integrity?: unknown }) => item.model_integrity ?? []);
+    expect(reports).toEqual([report, report]);
+    expect(JSON.stringify(feed.body)).not.toContain('<script>');
+  });
+
   it('binds custom evaluation, decision visibility and revocation to the issuing user and platform', async () => {
     const mint = await request(app).post(hooksPath).set(headers()).send({ hostPlatform: 'custom' });
     expect(mint.status).toBe(201);

@@ -1,5 +1,6 @@
 import { pgTable, uuid, text, integer, timestamp, jsonb, index, unique, foreignKey, primaryKey } from 'drizzle-orm/pg-core';
 import { users } from './users.js';
+import type { ModelIntegrity } from '../../utils/modelIntegrity.js';
 
 export const hookCredentials = pgTable('hook_credentials', {
   id: uuid('id').primaryKey(),
@@ -31,6 +32,7 @@ export const hookDecisions = pgTable('hook_decisions', {
   decision: text('decision').notNull(),
   reasonCode: text('reason_code').notNull(),
   sessionIds: jsonb('session_ids').notNull().default([]),
+  model_integrity: jsonb('model_integrity').$type<ModelIntegrity>(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [index('hook_decisions_user_created_idx').on(t.userId, t.createdAt),
   foreignKey({ columns: [t.credentialId, t.userId], foreignColumns: [hookCredentials.id, hookCredentials.userId] }).onDelete('cascade')]);
