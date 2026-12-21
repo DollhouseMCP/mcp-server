@@ -11,6 +11,7 @@ import { getTestDb, getTestAdminDb, ensureTestUser, ensureTestUserB, isDatabaseA
 import { withUserContext } from '../../../src/database/rls.js';
 import { hookCredentials, hookDecisions } from '../../../src/database/schema/hookCredentials.js';
 import { PostgresHookStore } from '../../../src/web-console/modules/hooks/PostgresHookStore.js';
+import { PostgresApprovalAuditQuery } from '../../../src/web-console/modules/audit/PostgresProductionAuditQueries.js';
 import { PostgresHookWindowStore } from '../../../src/web-console/modules/hooks/PostgresHookWindowStore.js';
 import { HookRateLimiter } from '../../../src/web-console/modules/hooks/HookRateLimiter.js';
 import { createHookCredential, parseHookCredentialInput } from '../../../src/web-console/modules/hooks/HookTypes.js';
@@ -87,7 +88,11 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
     const audit = { id: randomUUID(), userId: b, credentialId: issued.credential.id, installationId: issued.credential.installationId,
       toolName: 'Bash', inputHash: 'fixture:hmac-only', decision: 'deny' as const, reasonCode: 'policy' as const, sessionIds: [], createdAt: new Date() };
     await expect(store.audit(audit)).rejects.toThrow();
-    await store.audit({ ...audit, userId: a });
+    const report = { provider: 'anthropic', reqs: 17, anomalies: ['cache_wipe'] } as const;
+    await store.audit({ ...audit, userId: a, model_integrity: { ...report, anomalies: [...report.anomalies] } });
+    expect((await store.decisions(a)).find(d => d.id === audit.id)?.model_integrity).toEqual(report);
+    const query = new PostgresApprovalAuditQuery(getTestAdminDb());
+    expect(await query.getApprovalAudit('hook-' + audit.id)).toMatchObject({ model_integrity: report, result: 'deny' });
     expect(await withUserContext(getTestDb(), b, tx => tx.select().from(hookDecisions).where(eq(hookDecisions.credentialId, issued.credential.id)))).toEqual([]);
     expect(JSON.stringify(await store.decisions(a))).not.toContain(issued.token);
     const schema = await getTestAdminDb().execute(sql`SELECT column_name FROM information_schema.columns WHERE table_name = 'hook_decisions'`);

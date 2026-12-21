@@ -9,6 +9,7 @@ import { withSystemContext } from '../../../database/admin.js';
 import { withUserContext } from '../../../database/rls.js';
 import { users } from '../../../database/schema/users.js';
 import { hookCredentials, hookDecisions, hookApprovalConsumptions } from '../../../database/schema/hookCredentials.js';
+import { integrityFields } from '../../../utils/modelIntegrity.js';
 import { assertUuid } from '../../stores/ConsoleStoreValidation.js';
 import { SecurityMonitor } from '../../../security/securityMonitor.js';
 import { createHookCredential, hookTokenHash, hookTokenId, newHookToken, publicHookCredential,
@@ -149,7 +150,7 @@ export class PostgresHookStore implements HookStore {
     assertUuid(userId, 'userId');
     const rows = await withUserContext(this.db, userId, tx => tx.select().from(hookDecisions)
       .where(eq(hookDecisions.userId, userId)).orderBy(desc(hookDecisions.createdAt)).limit(100));
-    return rows as HookDecisionAudit[];
+    return rows.map(({ model_integrity, ...row }) => ({ ...row, ...integrityFields(model_integrity) })) as HookDecisionAudit[];
   }
   async claimApprovals(c: HookCredential, grants: HookApprovalGrant[], audit?: HookDecisionAudit): Promise<boolean> {
     if (!grants.length) return true;

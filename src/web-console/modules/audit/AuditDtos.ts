@@ -47,6 +47,7 @@ export interface AdminAuditEventDto {
 }
 
 export interface ApprovalAuditEventDto {
+  readonly model_integrity?: import('../../../utils/modelIntegrity.js').ModelIntegrity;
   readonly id: string;
   readonly occurred_at: string;
   readonly account_correlation_id: string;

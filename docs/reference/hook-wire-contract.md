@@ -83,3 +83,34 @@ Match `_dollhouseHook.installationId` exactly to the locally stored UUID. The HT
 Use a 2-second connect timeout and a 5-second total request timeout to match the wrapper defaults. The hosted wrapper makes one attempt and pauses probes for 20 seconds after DNS or connection failures. Block on any transport error, invalid or unbound response, or outage such as `{"status":"outage","code":"session_unavailable","reason":"…"}`. HTTP 400 indicates an invalid request or required HTTPS, 429 indicates throttling and 503 includes invalid, expired or revoked credentials and unavailable policy sessions. Resolve the cause before requesting a fresh decision.
 
 Review redacted decisions in **Connect → Local Hooks**. Administrators can filter **Audit → Approvals** by source `hook:custom`. Revoking an installation prevents further evaluation with its token. CLI status checks local files only.
+
+## Optional Claude Code model integrity reports
+
+The Claude Code command wrapper can add this field alongside `input` on both local and hosted evaluations. Native hosted Claude requests may also include it alongside `tool_input`. Direct clients must omit it when there are no new anomalies.
+
+```json
+{
+  "model_integrity": {
+    "provider": "anthropic",
+    "reqs": 42,
+    "anomalies": ["cache_wipe", "metadata_drift.arm"]
+  }
+}
+```
+
+Both servers accept exactly three fields and at most 512 bytes of compact JSON. The provider enum reserves `openai` and `unknown` alongside `anthropic`. Only Claude Code collects telemetry today. `reqs` is an integer from 0 through 10,000,000. The nonempty array contains unique keys from this list.
+
+* `cache_wipe` marks a full rebuild of at least 80% of the preceding context (at least 50,000 tokens) in under 50 minutes, excluding compaction and known expiry.
+* `ttft_cliff` requires four consecutive warm hits. Each needs at least 20,000 cache reads, fewer than 20,000 creations and at least 50 ms to first thinking. A spike is at least 2,800 ms at 500,000 or more context tokens, or both 2.5 times and 1,500 ms above the earlier sub-500,000 median.
+* `thinking_collapse` and `thinking_tps_shift` compare rolling 20-request samples with opening depth, skip rate and decode speed. These are indicators for investigation. They cannot prove model substitution.
+* `metadata_drift.` followed by `model`, `requested`, `arm`, `route`, `betas`, `epoch`, `signature`, `speed`, `tier`, `geo` or `fallback` identifies the changed or atypical field.
+
+An invalid report within the normal request body limit is ignored. Reports are client observations and never enter session selection, policy checks, tool hashes or approval consumption. A valid report adds a top-level `systemMessage` to a decision. Follow the original `hookSpecificOutput.permissionDecision` exactly. Local diagnostics use stage `model_integrity` and replace the dot in each key with an underscore. Hosted decisions store the report in nullable JSONB, visible in **Connect → Local Hooks** and **Audit → Approvals**. The existing audit chain status is independent.
+
+### Collection and flush timing
+
+The live file-checkpoint collector requires POSIX ownership and permission checks. It uses the host session ID to derive a private checkpoint filename. It never forwards that ID, transcript content, signatures, experiment arms or request identifiers in the report. Existing wrapper metadata and policy input follow the separate rules above. Only the local audit command shows a masked arm. Checkpoints use a 0700 directory and atomic 0600 files under `~/.dollhouse/state/model-integrity/` or `DOLLHOUSE_INTEGRITY_STATE_DIR`. Route credentials and tool block IDs are hashed before storage. Offline audits and report validation also work on Windows.
+
+In a read-only sample of 24 local Claude Code transcripts and the hook diagnostic log, 64 tool blocks with usage had a single same-tool diagnostic within two seconds. The usage timestamp preceded the diagnostic in 59 matches and followed it in 5. Diagnostics are recorded at completion and have no shared request ID. This shows current-turn timestamps are common, but cannot establish when the bytes became readable at hook entry. Do not assume a guaranteed flush order.
+
+The collector accepts both zero-turn and one-turn lag. It correlates request references across calls, counts repeated assistant blocks once and retries an incomplete line at its original byte offset. First-thinking latency is estimated from the thinking block timestamp minus the request timestamp and thinking duration. Missing samples are never treated as zero thinking. Live reads advance by at most 64 KiB or 32 lines per call and skip oversized records through their newline. The wrapper overlaps collection with credential loading and starts a 3 ms timer afterward. Slow I/O can defer a warning to a later hook. Timers depend on event-loop scheduling. A busy session, missing file or telemetry failure leaves permission evaluation intact.

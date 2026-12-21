@@ -4,6 +4,7 @@ import { isLoopbackHost } from '../../../auth/oauth/url.js';
 import type { HookStore } from './HookTypes.js';
 import { HostedHookService, outage } from './HostedHookService.js';
 import type { HookEvaluationInput } from '../../../utils/permissionHookSessions.js';
+import { parseModelIntegrity } from '../../../utils/modelIntegrity.js';
 
 export function createHostedHookRouter(store: HookStore, service: HostedHookService): Router {
   const router = Router();
@@ -21,7 +22,8 @@ export function createHostedHookRouter(store: HookStore, service: HostedHookServ
       }
       const parsed = parseHostedHookInput(req.body, credential.hostPlatform);
       if (!parsed) { const r = outage('invalid_request', 400); res.status(r.status).json(r.body); return; }
-      const result = await service.evaluate(credential, parsed.input, parsed.native);
+      const report = credential.hostPlatform === 'claude_code' ? parseModelIntegrity(req.body.model_integrity) : undefined;
+      const result = await service.evaluate(credential, parsed.input, parsed.native, report);
       res.status(result.status).json(result.body);
     } catch { const r = outage(); res.status(r.status).json(r.body); }
   });

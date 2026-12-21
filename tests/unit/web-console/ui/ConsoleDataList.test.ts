@@ -230,6 +230,23 @@ describe('ConsoleDataList', () => {
     expect(find('td[data-field=operation] mark').textContent).toBe('İ');
   });
 
+  it('renders model alerts as text separately from approval chain verification', async () => {
+    await mount('approvals');
+    expect(find('td[data-field=model_integrity]').textContent).toBe('—');
+    expect(dom.window.document.querySelector('.audit-chip--model')).toBeNull();
+    const record = { ...first, model_integrity: { provider: 'anthropic', reqs: 17, anomalies: ['cache_wipe', '<img>'] } };
+    get.mockResolvedValueOnce(page([record]));
+    click('Refresh');
+    await settle();
+    expect(find('.audit-chip--model').textContent).toBe('cache_wipe, <img>');
+    expect(find('.audit-chip--model').querySelector('img')).toBeNull();
+    get.mockResolvedValueOnce({ status: 200, body: record });
+    key('Enter', find(ROW));
+    await settle();
+    expect(find('.audit-detail-grid').textContent).toContain('Requests observed17');
+    expect(find('.audit-detail-grid').querySelector('img')).toBeNull();
+  });
+
   it('shows a failed integrity chip and the chain failure reason on inline inspection', async () => {
     await mount();
     const record = { ...first, integrity: { status: 'failed', reason: 'chain_prev_mismatch' } };

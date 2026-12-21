@@ -178,6 +178,12 @@ function renderDecisions(root, decisions, installations) {
     const row = element('p', 'connect-hooks-decision', d.createdAt + ' · ');
     const host = hosts.get(d.installationId);
     if (host) row.append(host + ' · ');
+    if (d.model_integrity) {
+      const report = d.model_integrity;
+      const badge = element('span', 'audit-chip audit-chip--model');
+      badge.textContent = 'Model alerts · ' + report.anomalies.join(', ') + ' · ' + report.provider + ' · ' + report.reqs + ' requests';
+      row.append(badge, ' ');
+    }
     row.append(element('strong', '', d.toolName), ' · ' + d.decision + ' · ' + d.reasonCode + ' · HMAC ' + d.inputHash);
     return row;
   });

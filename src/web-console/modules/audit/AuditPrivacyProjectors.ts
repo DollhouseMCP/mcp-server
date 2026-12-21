@@ -13,6 +13,7 @@ import {
   stringField,
 } from '../../platform/ConsoleProjectorHelpers.js';
 import { CONSOLE_CAPABILITIES } from '../../platform/ConsolePlatformTypes.js';
+import { integrityFields } from '../../../utils/modelIntegrity.js';
 import {
   CONSOLE_ADMIN_AUDIT_RESULTS,
   CONSOLE_ADMIN_AUDIT_ROLES,
@@ -78,6 +79,7 @@ export function projectApprovalAuditEvent(value: unknown): ApprovalAuditEventDto
     operation: nullableStringField(record, 'operation'),
     result: stringField(record, 'result'),
     decision_source: nullableStringField(record, 'decision_source'),
+    ...integrityFields(record.model_integrity),
     correlation_id: nullableStringField(record, 'correlation_id'),
     integrity: {
       status: integrity.status === 'verified' ? 'verified' : 'not_available',
