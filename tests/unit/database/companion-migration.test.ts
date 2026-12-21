@@ -1,23 +1,30 @@
 import { describe, expect, it } from '@jest/globals';
 import { readFileSync } from 'node:fs';
 import { getTableConfig } from 'drizzle-orm/pg-core';
-import { companionIngestTokens, companionPushDevices } from '../../../src/database/schema/index.js';
+import { companionAuthChallenges, companionIngestTokens, companionPushDevices } from '../../../src/database/schema/index.js';
 
 const folder = new URL('../../../src/database/migrations/', import.meta.url);
 const tag = '0074_companion_push_devices';
-const migration = readFileSync(new URL(tag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
+const challengeTag = '0076_companion_auth_challenges';
+const extension = readFileSync(new URL(challengeTag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
+const migration = readFileSync(new URL(tag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n') + extension;
 
 describe('Companion migration and Drizzle schemas', () => {
   it('registers 0074 immediately after 0073', () => {
     const { entries } = JSON.parse(readFileSync(new URL('meta/_journal.json', folder), 'utf8'));
     expect(entries[74]).toMatchObject({ idx: 74, tag, breakpoints: true, version: '7' });
     expect(entries[74].when).toBeGreaterThan(entries[73].when);
+    expect(entries[76]).toMatchObject({ idx: 76, tag: challengeTag, breakpoints: true, version: '7' });
+    expect(entries[76].when).toBeGreaterThan(entries[75].when);
   });
 
-  it.each([companionPushDevices, companionIngestTokens])('matches the SQL columns and owner policy', table => {
+  it.each([companionPushDevices, companionIngestTokens, companionAuthChallenges])('matches the SQL columns and owner policy', table => {
     const config = getTableConfig(table);
     const ddl = migration.split(`CREATE TABLE "${config.name}"`)[1].split(');')[0];
     const names = Array.from(ddl.matchAll(/^ {2}"([a-z_]+)"/gmu), match => match[1]);
+    if (table === companionPushDevices) {
+      names.push(...Array.from(extension.matchAll(/ADD COLUMN "([a-z_]+)"/gu), match => match[1]));
+    }
     expect(names).toEqual(config.columns.map(column => column.name));
     expect(config.foreignKeys[0].onDelete).toBe('cascade');
     expect(migration).toContain(`ALTER TABLE "${config.name}" ENABLE ROW LEVEL SECURITY`);

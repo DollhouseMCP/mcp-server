@@ -29,6 +29,7 @@ export function createStreamableHttpApp(options: {
   readonly selfSignupRouter?: Router;
   readonly hostedHookRouter?: Router;
   readonly companionRouter?: Router;
+  readonly qrLoginRouter?: Router;
   readonly billingWebhookRouter?: Router;
   readonly consoleOwnsImportBody?: boolean;
 }): Express {
@@ -57,6 +58,7 @@ export function createStreamableHttpApp(options: {
   // earlier generic parser must never handle raw native tool_input errors.
   if (options.hostedHookRouter) app.use(options.hostedHookRouter);
   if (companion) app.use('/api/v1/companion', companion);
+  if (companion && options.qrLoginRouter) app.use('/api/v1/auth/qr-login/challenges', options.qrLoginRouter);
   // Stripe webhooks require exact raw request body bytes for HMAC-SHA256 verification
   // before global express.json() consumes and re-serializes the stream.
   if (options.billingWebhookRouter) app.use(options.billingWebhookRouter);

@@ -16,9 +16,9 @@ export interface ApnsAlert {
   subtitle?: string;
   body: string;
   timeSensitive?: boolean;
-  category?: 'GATEKEEPER_APPROVAL' | 'INTEGRATION_ALERT';
+  category?: 'GATEKEEPER_APPROVAL' | 'INTEGRATION_ALERT' | 'AUTH_MFA_CHALLENGE';
   interruptionLevel?: 'time-sensitive';
-  userInfo?: (IntegrationAlert & { url?: string }) | {
+  userInfo?: (IntegrationAlert & { url?: string }) | { challenge_id: string; url: string } | {
     approval_id: string; session_id: string; tool_name: string; risk_level: string; expires_at: string;
   };
   collapseId?: string;
@@ -160,7 +160,9 @@ export class ApnsPushDispatcher {
     const payload = apnsPayload(alert);
     let delivered = 0;
     try {
-      const targets = await this.devices.deliveryTargets(userId, this.config.environment);
+      const targets = alert.category === 'AUTH_MFA_CHALLENGE'
+        ? await this.devices.deliveryTargets(userId, this.config.environment, true)
+        : await this.devices.deliveryTargets(userId, this.config.environment);
       for (const target of targets) {
         if (this.closed) break;
         if (await this.deliver(this.config, target, alert, payload)) delivered++;
