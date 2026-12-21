@@ -872,32 +872,37 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     // Use inherited getElementFilename() for consistent filename normalization
     const filename = this.getElementFilename(fullMetadata.name);
 
-    // Issue #613: Check metadata name uniqueness (not just filename)
-    await this.assertNameAvailable(fullMetadata.name);
+    const ensemble = await this.saveNewElement(fullMetadata.name, async options => {
+      // Create ensemble
+      const ensemble = new Ensemble(fullMetadata, fullMetadata.elements, this.metadataService);
 
-    // Create ensemble
-    const ensemble = new Ensemble(fullMetadata, fullMetadata.elements, this.metadataService);
+      // Set instructions and content if provided (v2.0 dual-field architecture)
+      if (metadata.instructions) {
+        ensemble.instructions = metadata.instructions;
+      }
+      if (metadata.content) {
+        ensemble.content = metadata.content;
+      }
 
-    // Set instructions and content if provided (v2.0 dual-field architecture)
-    if (metadata.instructions) {
-      ensemble.instructions = metadata.instructions;
-    }
-    if (metadata.content) {
-      ensemble.content = metadata.content;
-    }
-
-    // Save to disk
-    await this.validatePreparedRequest(ensemble, filename, 'metadata.');
-    await this.save(ensemble, filename);
+      // Save to disk
+      await this.validatePreparedRequest(ensemble, filename, 'metadata.');
+      await this.save(ensemble, filename, options);
+      return ensemble;
+    });
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.
 
     // Log creation
     SecurityMonitor.logSecurityEvent({
-      type: ENSEMBLE_SECURITY_EVENTS.SAVED,
+      type: 'ELEMENT_CREATED',
       severity: 'LOW',
       source: 'EnsembleManager.create',
-      details: `Created ensemble: ${fullMetadata.name}`
+      details: `Created ensemble: ${ensemble.metadata.name}`,
+      additionalData: {
+        elementCount: ensemble.metadata.elements.length,
+        activationStrategy: ensemble.metadata.activationStrategy,
+        conflictResolution: ensemble.metadata.conflictResolution
+      }
     });
 
     return ensemble;

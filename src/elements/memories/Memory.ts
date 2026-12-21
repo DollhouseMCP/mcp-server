@@ -198,9 +198,6 @@ export class Memory extends BaseElement implements IElement {
   // instructions inherited from BaseElement (v2.0 dual-field architecture)
   // content: overridden below with a custom getter that returns formatted entries
 
-  /** Bounded set for log deduplication — caps at 10k to prevent unbounded growth in long-running HTTP servers. */
-  private static readonly createdMemoryNames = new Set<string>();
-  private static readonly MAX_CREATED_MEMORY_NAMES = 10_000;
   // Issue #1948: Instance-injected service refs (replaces static resolvers).
   // Set via constructor params when MemoryManager creates Memory instances.
   private readonly _memoryManagerRef?: { list(): Promise<Memory[]>; save(memory: Memory, filePath?: string): Promise<void> };
@@ -402,19 +399,6 @@ export class Memory extends BaseElement implements IElement {
       enablePersistence: false // Future enhancement
     };
     this.searchIndex = new MemorySearchIndex(indexConfig);
-
-    // Log memory creation (once per unique name, bounded to prevent unbounded growth)
-    if (!this.appendCandidate && !Memory.createdMemoryNames.has(this.metadata.name)) {
-      SecurityMonitor.logSecurityEvent({
-        type: MEMORY_SECURITY_EVENTS.MEMORY_CREATED,
-        severity: 'LOW',
-        source: 'Memory.constructor',
-        details: `Memory created: ${this.metadata.name} with ${this.storageBackend} backend`
-      });
-      if (Memory.createdMemoryNames.size < Memory.MAX_CREATED_MEMORY_NAMES) {
-        Memory.createdMemoryNames.add(this.metadata.name);
-      }
-    }
   }
 
   /**

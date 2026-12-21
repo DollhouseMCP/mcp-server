@@ -11,6 +11,7 @@
  * @since v2.2.0 — Phase 4, Step 4.3
  */
 
+import { ElementCreateConflict } from './ElementCreateConflict.js';
 import { createHash } from 'node:crypto';
 import { eq, and, gt, lt, sql, desc, inArray, arrayOverlaps } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
@@ -511,9 +512,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       if (isUniqueViolation(err)) {
         if (options.saveAttempt) options.saveAttempt.refusedBeforeWrite = true;
         const label = options.elementLabel ?? 'Memory';
-        const conflict = new Error(`${label} '${values.name}' already exists`) as NodeJS.ErrnoException;
-        conflict.code = 'EEXIST';
-        throw conflict;
+        throw new ElementCreateConflict(`${label} '${values.name}' already exists`);
       }
       throw err;
     }

@@ -161,27 +161,27 @@ export class TemplateManager extends BaseElementManager<Template> {
     // Use inherited getElementFilename() for consistent filename normalization
     const filename = this.getElementFilename(sanitizedName);
 
-    // FIX: Issue #20 - Check for duplicate before creating
-    await this.assertNameAvailable(sanitizedName);
+    const template = await this.saveNewElement(sanitizedName, async options => {
+      const metadata = { ...data.metadata };
+      delete metadata.unique_id;
+      const template = new Template(
+        {
+          ...metadata,
+          name: sanitizedName,
+          description: data.description || ''
+        },
+        data.content || '',
+        this.metadataService
+      );
+      template.instructions = typeof data.instructions === 'string' && data.instructions
+        ? data.instructions
+        : this.definitionMetadataFields(data.metadata ?? {}).instructions ?? '';
+      delete template.metadata.instructions;
 
-    const metadata = { ...data.metadata };
-    delete metadata.unique_id;
-    const template = new Template(
-      {
-        ...metadata,
-        name: sanitizedName,
-        description: data.description || ''
-      },
-      data.content || '',
-      this.metadataService
-    );
-    template.instructions = typeof data.instructions === 'string' && data.instructions
-      ? data.instructions
-      : this.definitionMetadataFields(data.metadata ?? {}).instructions ?? '';
-    delete template.metadata.instructions;
-
-    await this.validatePreparedRequest(template, filename, 'metadata.');
-    await this.save(template, filename);
+      await this.validatePreparedRequest(template, filename, 'metadata.');
+      await this.save(template, filename, options);
+      return template;
+    });
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.
 

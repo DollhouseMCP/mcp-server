@@ -22,6 +22,7 @@
  * 4. MEDIUM: Input validation and sanitization throughout
  */
 
+import { ElementCreateConflict } from '../../storage/ElementCreateConflict.js';
 import {toSingularLabel} from '../../utils/elementTypeNormalization.js';
 import { assertActivationRecovery } from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
 import { verifyImportReadability } from '../../security/reviewedImportRules.js';
@@ -821,7 +822,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   private async writeGuardedDefinition<R>(element: T, write: ElementDefinitionWrite<T>,
     publish: (filePath: string, options?: ElementSaveOptions) => Promise<R>): Promise<R> {
     if (write.kind === 'create') {
-      return this.withNewElementClaim(element, () => publish(write.path ?? this.getElementFilename(element.metadata.name), {
+      return this.withNewElementClaim(element.metadata.name, () => publish(write.path ?? this.getElementFilename(element.metadata.name), {
         exclusive: true, importDates: write.importDates,
       }));
     }
@@ -839,13 +840,20 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
 
   protected beforeSourceSave(_element: T, _filePath: string): Promise<void> { return Promise.resolve(); }
 
-  /** Claim a selector-equivalent name until exclusive publication completes. */
-  protected async saveNewElement(element: T, filePath: string): Promise<void> {
-    await this.withNewElementClaim(element, () => this.save(element, filePath, { exclusive: true }));
+  /** Check the name under lock before constructing a candidate or emitting creation events. */
+  protected async saveNewElement<R>(name: string, create: (options: ElementSaveOptions) => Promise<R>): Promise<R> {
+    try {
+      return await this.withNewElementClaim(name, () => create({ exclusive: true }));
+    } catch (error) {
+      if (error instanceof ElementCreateConflict) {
+        error.message = this.duplicateNameRefusal(name, error.storedName);
+      }
+      throw error;
+    }
   }
 
-  private async withNewElementClaim<R>(element: T, publish: () => Promise<R>): Promise<R> {
-    const keys = [...new Set([foldedNameKey(element.metadata.name), slugNameKey(element.metadata.name)])]
+  private async withNewElementClaim<R>(name: string, publish: () => Promise<R>): Promise<R> {
+    const keys = [...new Set([foldedNameKey(name), slugNameKey(name)])]
       .sort((left, right) => {
         if (left < right) return -1;
         return left > right ? 1 : 0;
@@ -853,9 +861,9 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const withKeys = (index: number, operation: () => Promise<R>): Promise<R> => index === keys.length
       ? operation() : this.fileLockManager.withNameLock(keys[index], () => withKeys(index + 1, operation));
     return withKeys(0, async () => {
-      const occupant = await this.nameTakenBy(element.metadata.name);
+      const occupant = await this.nameTakenBy(name);
       if (occupant !== undefined) {
-        throw Object.assign(new Error(`Element '${occupant}' already exists`), { code: 'EEXIST', occupantName: occupant });
+        throw new ElementCreateConflict(`Element '${occupant}' already exists`, occupant);
       }
       return publish();
     });
@@ -958,20 +966,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     });
   }
 
-  /**
-   * The one create refusal for a name another definition holds, for every type: thrown, with the
-   * stored name when it differs from the requested text. A type whose create also writes a target
-   * file another definition could hold passes whether that target is taken.
-   */
-  protected async assertNameAvailable(name: string, targetTaken = false): Promise<void> {
-    const refusal = await this.duplicateNameRefusal(name, targetTaken);
-    if (refusal) throw new Error(refusal);
-  }
-
-  /** The duplicate-name refusal message, or undefined when the name is free (assertNameAvailable's rule). */
-  protected async duplicateNameRefusal(name: string, targetTaken = false): Promise<string | undefined> {
-    const existing = await this.nameTakenBy(name);
-    if (existing === undefined && !targetTaken) return undefined;
+  private duplicateNameRefusal(name: string, existing?: string): string {
     const label = this.getElementLabel();
     const article = /^[aeiou]/iu.test(label) ? 'An' : 'A';
     const stored = existing === undefined || existing === name ? '' : ` (stored as "${existing}")`;
