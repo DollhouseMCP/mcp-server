@@ -1,5 +1,8 @@
 import { normalizeMCPAQLElementType } from '../handlers/mcp-aql/types.js';
+import { SECURITY_LIMITS } from '../security/constants.js';
+import { PathValidator } from '../security/pathValidator.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
+import { logger } from '../utils/logger.js';
 import type {
   PersistedActivation,
   PersistedActivationIdentity,
@@ -24,6 +27,30 @@ export function normalizeActivationIdentifier(value: string): string {
   return UnicodeValidator.normalize(value).normalizedContent.trim();
 }
 
+function checkedIdentifier(raw: unknown, maxLength: number): string | undefined {
+  // Check before trimming or normalization can silently erase a control or format character.
+  if (typeof raw !== 'string' || /[\p{C}\p{Zl}\p{Zp}]/u.test(raw)) return undefined;
+  const value = normalizeActivationIdentifier(raw);
+  if (!value || value.length > maxLength || /^\.+$/.test(value)) return undefined;
+  if (/[<>|`;]|&&|\$[({]|^(?:javascript|file):(?=\S)/i.test(value)) return undefined;
+  return value;
+}
+
+function normalizeActivationName(raw: string): string | undefined {
+  const name = checkedIdentifier(raw, SECURITY_LIMITS.MAX_NAME_LENGTH);
+  if (!name || name.includes('\\')) return undefined;
+  // A literal encoded percent can occur in a display name ("Save 50%25 Now").
+  // Keep nested escapes like %252e visible to the path check. Never rewrite the stored name.
+  const pathCheck = name.replaceAll(/%25(?![\da-f]{2})/gi, '%');
+  return PathValidator.isPathSyntax(pathCheck) ? undefined : name;
+}
+
+function normalizeStorageKey(raw: string): string | undefined {
+  // The console passes either kind of identity to the active storage backend.
+  const key = checkedIdentifier(raw, SECURITY_LIMITS.MAX_FILENAME_LENGTH);
+  return key && !PathValidator.isPathShaped(key) ? key : undefined;
+}
+
 export function normalizeActivationIdentity(
   identity: PersistedActivationIdentity | undefined,
 ): PersistedActivationIdentity | undefined {
@@ -32,7 +59,7 @@ export function normalizeActivationIdentity(
     (identity.kind !== 'file' && identity.kind !== 'database') ||
     typeof identity.value !== 'string'
   ) return undefined;
-  const value = normalizeActivationIdentifier(identity.value);
+  const value = normalizeStorageKey(identity.value);
   return value ? { kind: identity.kind, value } : undefined;
 }
 
@@ -41,12 +68,13 @@ export function normalizeActivationInput(
   filename?: string,
   identity?: PersistedActivationIdentity,
 ): NormalizedActivationInput | undefined {
-  const normalizedName = normalizeActivationIdentifier(name);
+  const normalizedName = normalizeActivationName(name);
   if (!normalizedName) return undefined;
-  const normalizedFilename = typeof filename === 'string'
-    ? normalizeActivationIdentifier(filename)
-    : undefined;
+  // Dropping a supplied key would turn an exact lookup into a different, name-only lookup.
+  const normalizedFilename = filename === undefined ? undefined : normalizeStorageKey(filename);
+  if (filename !== undefined && !normalizedFilename) return undefined;
   const normalizedIdentity = normalizeActivationIdentity(identity);
+  if (identity !== undefined && !normalizedIdentity) return undefined;
   return {
     name: normalizedName,
     ...(normalizedFilename ? { filename: normalizedFilename } : {}),
@@ -79,8 +107,10 @@ export function normalizePersistedActivation(
 
 export function normalizePersistedActivationMap(
   activations: Record<string, PersistedActivation[]>,
+  source: 'restore' | 'snapshot' = 'restore',
 ): Record<string, PersistedActivation[]> {
   const normalized: Record<string, PersistedActivation[]> = {};
+  let dropped = 0;
   for (const [rawType, entries] of Object.entries(activations)) {
     const type = normalizeActivationType(rawType);
     if (!type || !Array.isArray(entries)) continue;
@@ -88,7 +118,12 @@ export function normalizePersistedActivationMap(
       const normalizedEntry = normalizePersistedActivation(entry);
       return normalizedEntry ? [normalizedEntry] : [];
     });
+    dropped += entries.length - normalizedEntries.length;
     if (normalizedEntries.length > 0) normalized[type] = normalizedEntries;
+  }
+  // Snapshots are re-read on every console poll. Only log a count on initial restore.
+  if (source === 'restore' && dropped > 0) {
+    logger.debug('Skipped invalid persisted activations', { dropped });
   }
   return normalized;
 }

@@ -24,6 +24,9 @@ set +x
 set +a
 HOOK_CURL_CONFIG=""
 export -n HOOK_CURL_CONFIG INPUT TOOL_INPUT PAYLOAD RESPONSE NORMALIZED_RESPONSE EMITTED_RESPONSE
+export -n INTEGRITY_CONTEXT MODEL_INTEGRITY
+INTEGRITY_CONTEXT=""
+MODEL_INTEGRITY=""
 
 RUN_DIR="${DOLLHOUSE_RUN_DIR:-$HOME/.dollhouse/run}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -176,6 +179,13 @@ handle_outage() {
   local reason="DollhouseMCP Gatekeeper unavailable: $failure."
   local decision="ask"
   debug "$reason"
+
+  # Unknown hosts cannot safely defer to native permissions or owner handoff.
+  if [[ "$HOOK_PLATFORM" == "custom" ]]; then
+    append_diagnostic_record "$stage" "outage_deny"
+    format_host_decision "deny" "$reason" || return 2
+    return 0
+  fi
 
   if [[ "$HOOK_HANDOFF_ACTIVE" == "true" ]]; then
     append_diagnostic_record "owner_handoff" "outage_deferred"
@@ -363,7 +373,8 @@ read_hook_input() {
     IFS= read -r -d '' TOOL_NAME &&
     IFS= read -r -d '' HOOK_EVENT &&
     IFS= read -r -d '' MCP_TOOL &&
-    IFS= read -r -d '' PAYLOAD
+    IFS= read -r -d '' PAYLOAD &&
+    { IFS= read -r -d '' INTEGRITY_CONTEXT || INTEGRITY_CONTEXT=""; }
   } < <(jq -jes --arg platform "$HOOK_PLATFORM" -f "$SCRIPT_DIR/permission-hook-input.jq" <<< "$INPUT" 2>/dev/null) || return 1
   [[ -n "${TOOL_NAME//[[:space:]]/}" && -n "$PAYLOAD" ]]
 }
@@ -386,18 +397,34 @@ HOOK_HANDOFF_ACTIVE="false"
 HOOK_HANDOFF_PRESENT="false"
 HOOK_ENDPOINT=""
 HOOK_CONNECT_COOLDOWN="false"
+INPUT_VALID=true
+read_hook_input 2>/dev/null || INPUT_VALID=false
+# Only advance the checkpoint when the compact jq object can carry a report.
+# Reserve room under the local body limit even for four-byte characters.
+INTEGRITY_ACTION=""
+if [[ "$INPUT_VALID" == true && "$HOOK_PLATFORM" == "claude_code" && -n "$INTEGRITY_CONTEXT" &&
+      "$PAYLOAD" == \{*\} && ${#PAYLOAD} -lt 25000 ]]; then
+  INTEGRITY_ACTION=integrity
+fi
 if ! { IFS= read -r -d '' HOOK_CURL_CONFIG && IFS= read -r -d '' HOOK_INSTALLATION_ID &&
        IFS= read -r -d '' HOOK_HANDOFF_ACTIVE && IFS= read -r -d '' HOOK_HANDOFF_PRESENT &&
-       { IFS= read -r -d '' HOOK_ENDPOINT || true; } && { IFS= read -r -d '' HOOK_CONNECT_COOLDOWN || true; }; } \
-    < <(node "$SCRIPT_DIR/permission-hook-profile.mjs" curl-config 2>/dev/null); then
+       { IFS= read -r -d '' HOOK_ENDPOINT || true; } && { IFS= read -r -d '' HOOK_CONNECT_COOLDOWN || true; } &&
+       { IFS= read -r -d '' MODEL_INTEGRITY || MODEL_INTEGRITY=""; }; } \
+    < <(node "$SCRIPT_DIR/permission-hook-profile.mjs" curl-config "$INTEGRITY_ACTION" <<< "$INTEGRITY_CONTEXT" 2>/dev/null); then
   HOOK_CURL_CONFIG=""
   HOOK_HANDOFF_ACTIVE="false"
   HOOK_HANDOFF_PRESENT="false"
 fi
 
-if ! read_hook_input 2>/dev/null; then
+if [[ "$INPUT_VALID" != true ]]; then
   handle_outage "parse_tool_name_failed" "could not parse the hook tool name or input"
   exit $?
+fi
+
+# Accept only the helper's compact JSON grammar. The server checks enum membership.
+INTEGRITY_PATTERN='^\{"provider":"anthropic","reqs":(0|[1-9][0-9]{0,6}|10000000),"anomalies":\["[a-z_.]+"(,"[a-z_.]+")*\]\}$'
+if [[ -n "$INTEGRITY_ACTION" && ${#MODEL_INTEGRITY} -le 512 && "$MODEL_INTEGRITY" =~ $INTEGRITY_PATTERN ]]; then
+  PAYLOAD="${PAYLOAD%\}},\"model_integrity\":$MODEL_INTEGRITY}"
 fi
 
 if [[ -z "$HOOK_CURL_CONFIG" ]]; then

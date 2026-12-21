@@ -19,6 +19,7 @@ export async function installRemotePermissionHook(platform: string, rawProfile: 
   if (options.highRiskOnly && host !== 'claude-code' && host !== 'vscode') throw new Error('This matcher preset is supported by Claude Code and VS Code; use the documented native matcher for other hosts');
   const home = options.homeDir ?? homedir();
   await configureRemoteHookProfile(getPermissionHookRunDir(home), hostPlatform, profile);
+  if (host === 'custom') return installPermissionHook(host, { homeDir: home });
   const script = getPrimaryHookScriptPath(host, home);
   const quotedCommand = "bash '" + script.replaceAll("'", String.raw`'\''`) + "'";
   const existingPaths: Record<string, string[]> = {

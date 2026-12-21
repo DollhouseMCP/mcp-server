@@ -13,9 +13,11 @@ import type {
   IApprovalAuditQuery,
   IAuthenticationAuditQuery,
 } from './AuditQueries.js';
-import { browsePostgres } from './PostgresAuditBrowse.js';
+import { approvalAuditSource, browsePostgres } from './PostgresAuditBrowse.js';
+import { integrityFields } from '../../../utils/modelIntegrity.js';
 
 interface ApprovalAuditDbRow {
+  readonly model_integrity?: unknown;
   readonly id: string;
   readonly occurred_at: Date | string;
   readonly account_correlation_id: string;
@@ -43,17 +45,7 @@ export class PostgresApprovalAuditQuery implements IApprovalAuditQuery {
     if (query.browse) return browsePostgres(this.db, 'approvals', query, query.browse, toApprovalAuditDto);
     const offset = query.cursor ? decodeCursor(query.cursor) : 0;
     const rows = await withSystemContext(this.db, tx => tx.execute(sql`
-      SELECT
-        id,
-        occurred_at,
-        account_correlation_id,
-        session_id,
-        tool_name,
-        operation,
-        result,
-        decision_source,
-        correlation_id
-      FROM approval_audit_events
+      SELECT * FROM (${approvalAuditSource}) audit
       ORDER BY occurred_at DESC, id DESC
       LIMIT ${query.limit + 1}
       OFFSET ${offset}
@@ -63,17 +55,7 @@ export class PostgresApprovalAuditQuery implements IApprovalAuditQuery {
 
   async getApprovalAudit(id: string): Promise<ApprovalAuditEventDto | null> {
     const rows = await withSystemContext(this.db, tx => tx.execute(sql`
-      SELECT
-        id,
-        occurred_at,
-        account_correlation_id,
-        session_id,
-        tool_name,
-        operation,
-        result,
-        decision_source,
-        correlation_id
-      FROM approval_audit_events
+      SELECT * FROM (${approvalAuditSource}) audit
       WHERE id = ${id}
       LIMIT 1
     `)) as unknown as ApprovalAuditDbRow[];
@@ -171,6 +153,7 @@ function toApprovalAuditDto(row: ApprovalAuditDbRow): ApprovalAuditEventDto {
     operation: row.operation,
     result: row.result,
     decision_source: row.decision_source,
+    ...integrityFields(row.model_integrity),
     correlation_id: row.correlation_id,
     integrity: integrityFromApprovalAuditVerification(verifyApprovalAuditRow(row)),
   };

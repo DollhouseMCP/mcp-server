@@ -19,7 +19,7 @@ import type {
   AuditListQuery,
   IAdminAuditQuery,
 } from './AuditQueries.js';
-import { browsePostgres, type ChainPredecessor } from './PostgresAuditBrowse.js';
+import { adminPredecessorJoin, browsePostgres, type ChainPredecessor } from './PostgresAuditBrowse.js';
 
 interface AdminAuditDbRow {
   readonly id: string;
@@ -64,9 +64,7 @@ export class PostgresAdminAuditQuery implements IAdminAuditQuery {
       return browsePostgres(this.db, 'admin', query, query.browse, async (row: AdminAuditDbRow & ChainPredecessor) => {
         const pending = keys.get(row.chain_key_id) ?? resolveAuditKey(this.hmacKeyResolver, row.chain_key_id);
         keys.set(row.chain_key_id, pending);
-        const key = await pending;
-        const sequence = row.prior_sequence === null ? null : Number(row.prior_sequence);
-        return toDto(row, verifyAdminAuditRow(toChainMaterial(row), key, row.prior_hmac, sequence));
+        return projectWithPredecessor(row, await pending);
       });
     }
     const afterSequenceId = query.cursor ? decodeCursor(query.cursor) : 0;
@@ -93,43 +91,15 @@ export class PostgresAdminAuditQuery implements IAdminAuditQuery {
   }
 
   async getAdminAudit(id: string): Promise<AdminAuditEventDto | null> {
-    const rows = await executeAdminAuditRows(this.db, tx => tx.execute(sql`
-        SELECT
-          id,
-          sequence_id,
-          occurred_at,
-          actor_user_id,
-          actor_sub,
-          actor_role,
-          actor_capability_role,
-          actor_console_session_hash,
-          capability,
-          elevation_acr,
-          elevation_amr,
-          elevation_auth_time,
-          endpoint,
-          operation,
-          resource_kind,
-          resource_id,
-          target_user_id,
-          args_redacted,
-          result,
-          error_code,
-          result_detail_redacted,
-          correlation_id,
-          client_ip,
-          user_agent,
-          chain_key_id,
-          chain_prev,
-          chain_hmac
-        FROM admin_audit_events
-        WHERE id = ${id}
-        LIMIT 1
-      `));
+    const rows = await executeAdminAuditRows<AdminAuditDbRow & ChainPredecessor>(this.db, tx => tx.execute(sql`
+      SELECT p.*, prior.*
+      FROM (SELECT * FROM admin_audit_events WHERE id = ${id} LIMIT 1) p
+      ${adminPredecessorJoin}
+    `));
     const row = rows.at(0);
     if (!row) return null;
     const keyMaterial = await resolveAuditKey(this.hmacKeyResolver, row.chain_key_id);
-    return toDto(row, verifyAdminAuditRow(toChainMaterial(row), keyMaterial));
+    return projectWithPredecessor(row, keyMaterial);
   }
 
   async *streamAdminAudit(query: AuditExportQuery): AsyncIterable<AdminAuditEventDto> {
@@ -163,12 +133,20 @@ export class PostgresAdminAuditQuery implements IAdminAuditQuery {
 // stay cast-free.
 type AdminAuditTransaction = Parameters<Parameters<DatabaseInstance['transaction']>[0]>[0];
 
-async function executeAdminAuditRows(
+async function executeAdminAuditRows<Row extends AdminAuditDbRow = AdminAuditDbRow>(
   db: DatabaseInstance,
   runQuery: (tx: AdminAuditTransaction) => Promise<unknown>,
-): Promise<AdminAuditDbRow[]> {
+): Promise<Row[]> {
   const result = await withSystemContext(db, runQuery);
-  return result as AdminAuditDbRow[];
+  return result as Row[];
+}
+
+function projectWithPredecessor(
+  row: AdminAuditDbRow & ChainPredecessor,
+  key: AuditHmacKeyMaterial | null,
+): AdminAuditEventDto {
+  const sequence = row.prior_sequence === null ? null : Number(row.prior_sequence);
+  return toDto(row, verifyAdminAuditRow(toChainMaterial(row), key, row.prior_hmac, sequence));
 }
 
 async function fetchAdminAuditRowsAfter(

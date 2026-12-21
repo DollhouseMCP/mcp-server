@@ -1,4 +1,5 @@
 import type { HookApprovalGrant } from './HookApprovalGrant.js';
+import { integrityWarning, type ModelIntegrity } from '../../../utils/modelIntegrity.js';
 import { randomUUID } from 'node:crypto';
 import type { HookCredential, HookStore, HookDecisionAudit } from './HookTypes.js';
 import type { IRuntimeSessionControlStore, RuntimeSessionPresence } from '../../services/runtime/IRuntimeSessionControlStore.js';
@@ -10,7 +11,7 @@ import { evaluateHostedHookPolicy, type HostedHookPolicyReader } from './HostedH
 import type { HostedHookApprovals } from './HostedHookApprovals.js';
 import type { HookRateLimiter } from './HookRateLimiter.js';
 
-const NATIVE_ASK_HOSTS = new Set(['claude_code', 'vscode', 'cursor', 'antigravity']);
+const NATIVE_ASK_HOSTS = new Set(['claude_code', 'vscode', 'cursor', 'antigravity', 'custom']);
 type Outcome = { status: number; body: Record<string, unknown> };
 export class HostedHookService {
   constructor(readonly options: {
@@ -18,8 +19,8 @@ export class HostedHookService {
     approvals: HostedHookApprovals; limiter: HookRateLimiter; auditHmac: AuditHmacResolver;
   }) {}
 
-  async evaluate(c: HookCredential, input: HookEvaluationInput, native: boolean): Promise<Outcome> {
-    const state = { sessions: [] as string[], approvalsRequired: false, grants: [] as HookApprovalGrant[] };
+  async evaluate(c: HookCredential, input: HookEvaluationInput, native: boolean, report?: ModelIntegrity): Promise<Outcome> {
+    const state = { sessions: [] as string[], approvalsRequired: false, grants: [] as HookApprovalGrant[], report };
     let auditHash: string;
     try { auditHash = (await redactToolInput(input.tool_name, input.input, this.options.auditHmac)).hash; }
     catch { return outage('evaluation_unavailable'); }
@@ -36,15 +37,16 @@ export class HostedHookService {
     if (!saved) return outage('evaluation_unavailable');
     result = saved.result; code = saved.code;
     if ('status' in result) return outage(code, code === 'rate_limited' ? 429 : 503);
-    const response = formatPermissionResponse(result.decision, c.hostPlatform, input.input, result.reason);
+    const response = { ...formatPermissionResponse(result.decision, c.hostPlatform, input.input, result.reason), ...integrityWarning(report) };
     return { status: 200, body: native ? response : { ...response, _dollhouseHook: { version: 1, installationId: c.installationId } } };
   }
 
   private async persistDecision(c: HookCredential, input: HookEvaluationInput, auditHash: string,
-    state: { sessions: string[]; grants: HookApprovalGrant[] }, result: HookPolicyResult, code: HookDecisionAudit['reasonCode']) {
+    state: { sessions: string[]; grants: HookApprovalGrant[]; report?: ModelIntegrity }, result: HookPolicyResult, code: HookDecisionAudit['reasonCode']) {
     let audit: HookDecisionAudit = { id: randomUUID(), userId: c.userId, credentialId: c.id, installationId: c.installationId,
       toolName: input.tool_name, inputHash: auditHash, decision: 'decision' in result ? result.decision : 'outage',
-      reasonCode: code, sessionIds: state.sessions, createdAt: new Date() };
+      reasonCode: code, sessionIds: state.sessions, createdAt: new Date(),
+      ...(state.report ? { model_integrity: state.report } : {}) };
     try {
       if ('decision' in result && result.decision === 'allow' && state.grants.length) {
         // The allowing audit and ALL grant receipts commit together. An audit

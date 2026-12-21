@@ -242,7 +242,7 @@ export class DatabaseActivationStateStore implements IActivationStateStore {
   private normalizeActivationsForSnapshot(
     raw: Record<string, PersistedActivation[]>,
   ): Record<string, PersistedActivation[]> {
-    return normalizePersistedActivationMap(raw);
+    return normalizePersistedActivationMap(raw, 'snapshot');
   }
 
   private persistAsync(): void {

@@ -5,8 +5,7 @@ function shellWord(value: string): string {
 }
 
 /** An independently launched client does not inherit the standalone console's environment. */
-export function hookScriptCommand(scriptPath: string, mode: 'bash' | 'quoted-bash' | 'direct'): string {
-  const runDir = standaloneWebRunOverride();
+export function hookScriptCommand(scriptPath: string, mode: 'bash' | 'quoted-bash' | 'direct', runDir = standaloneWebRunOverride()): string {
   // Keep existing registrations byte-identical when the client uses the default runtime.
   if (!runDir && mode === 'bash') return `bash ${scriptPath}`;
   const command = mode === 'direct' ? shellWord(scriptPath) : `bash ${shellWord(scriptPath)}`;

@@ -1,4 +1,4 @@
-import { constants, realpathSync } from 'node:fs';
+import { constants, readFileSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -11,9 +11,10 @@ const TOKEN = /^[A-Za-z0-9._~+/-]+=*$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const MAX_PROFILE_BYTES = 16 * 1024;
 export const HOOK_PLATFORMS = Object.freeze({ claude_code: 'claude-code', codex: 'codex', cursor: 'cursor',
-  vscode: 'vscode', gemini: 'gemini-cli', windsurf: 'windsurf', antigravity: 'antigravity' });
+  vscode: 'vscode', gemini: 'gemini-cli', windsurf: 'windsurf', antigravity: 'antigravity', custom: 'custom' });
 
 export function resolveHookPlatformAlias(platform) {
+  if (platform === 'generic') return 'custom';
   return platform === 'grok-build' || platform === 'grok' ? 'cursor' : platform;
 }
 
@@ -268,6 +269,30 @@ function isInvokedDirectly() {
   catch { return false; }
 }
 
+// Reuse the profile process and read only the local metadata frame from jq.
+async function collectFrame(delivery) {
+  const platform = process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code';
+  if (platform !== 'claude_code') return;
+  const frame = readFileSync(0, 'utf8').trim();
+  if (!frame) return;
+  const { collectIntegrity } = await import('./permission-integrity.mjs');
+  await collectIntegrity(platform, JSON.parse(frame), undefined, delivery);
+}
+
+function startIntegrity() {
+  let send;
+  const frame = new Promise(resolve => { send = resolve; });
+  const delivery = { expired: false, send };
+  void collectFrame(delivery).then(() => send(null), () => send(null));
+  return async () => {
+    // Bash can consume the NUL-framed response while pending I/O finishes.
+    const timer = setTimeout(() => { delivery.expired = true; send(null); }, 3);
+    const report = await frame;
+    clearTimeout(timer);
+    return report ? JSON.stringify(report) : '';
+  };
+}
+
 if (isInvokedDirectly()) {
   try {
     const runDir = process.env.DOLLHOUSE_RUN_DIR || join(homedir(), '.dollhouse', 'run');
@@ -275,6 +300,7 @@ if (isInvokedDirectly()) {
     else if (process.argv[2] === 'remote-recovered') await remoteHookCooldown(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code', 'clear');
     else if (process.argv[2] === 'clear-handoff') await clearHookHandoff(runDir);
     else if (process.argv[2] === 'curl-config') {
+      const integrityFrame = process.argv[3] === 'integrity' ? startIntegrity() : null;
       let config = '', installationId = '', endpoint = '', cooldown = false;
       try {
         const profile = await readHookProfile(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code');
@@ -282,7 +308,8 @@ if (isInvokedDirectly()) {
           if (profile.mode === 'remote') { endpoint = profile.endpoint; cooldown = await remoteHookCooldown(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code'); } }
       } catch { /* Missing/unsafe credentials cannot enable evaluation. */ }
       const handoff = await readHookHandoff(runDir);
-      process.stdout.write(config + '\0' + installationId + '\0' + String(handoff.active) + '\0' + String(handoff.present) + '\0' + endpoint + '\0' + String(cooldown) + '\0');
+      const integrity = integrityFrame ? await integrityFrame() : '';
+      process.stdout.write(config + '\0' + installationId + '\0' + String(handoff.active) + '\0' + String(handoff.present) + '\0' + endpoint + '\0' + String(cooldown) + '\0' + integrity + '\0');
     } else throw new Error('Unsupported hook profile action');
   } catch {
     // No exception object, token, endpoint or raw profile is written to diagnostics.

@@ -101,6 +101,14 @@ const DEDUP_WINDOW_MS = 60_000;
 /** Maximum dedup cache entries before LRU eviction */
 const DEDUP_MAX_SIZE = 500;
 
+// Challenge decisions, proof failures and device key changes carry their
+// attribution in metadata, which the noise suppression key deliberately omits.
+function isDiscreteEvent(event: SecurityEvent): boolean {
+  return event.type === 'INTEGRATION_SECURITY_DECISION' || event.type === 'PORTFOLIO_IMPORT_PROCESSED'
+    || event.source === 'CompanionAuthChallenges'
+    || (event.source === 'CompanionDeviceStore' && typeof event.metadata?.device_id === 'string');
+}
+
 export class SecurityMonitor {
   // ── Instance state (used when wired via DI) ──────────────────────────
   private _eventCount = 0;
@@ -149,9 +157,7 @@ export class SecurityMonitor {
   }
 
   instanceLogSecurityEvent(event: SecurityEvent): void {
-    // Each authorized import or integration decision has its own attribution.
-    const isDiscreteEvent = event.type === 'INTEGRATION_SECURITY_DECISION' || event.type === 'PORTFOLIO_IMPORT_PROCESSED';
-    if (!isDiscreteEvent
+    if (!isDiscreteEvent(event)
       && this._dedup.shouldSuppress(`${event.type}\0${event.source}\0${event.details}`)) {
       return;
     }

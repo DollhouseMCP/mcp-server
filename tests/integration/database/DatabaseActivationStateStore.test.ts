@@ -4,6 +4,7 @@
  */
 
 import { DatabaseActivationStateStore } from '../../../src/state/DatabaseActivationStateStore.js';
+import { pathTraversalPayloads } from '../../fixtures/security/activation-payloads.js';
 import {
   getTestDb,
   ensureTestUser,
@@ -109,6 +110,26 @@ describe('DatabaseActivationStateStore', () => {
     const restored = new DatabaseActivationStateStore(getTestDb(), userId, TEST_SESSION_ID);
     await restored.initialize();
     expect(restored.getActivations('agent')).toHaveLength(2);
+  });
+
+  it('persists display names but refuses unsafe names and lookup keys', async () => {
+    if (!dbAvailable) return;
+    const userId = await ensureTestUser();
+    const store = new DatabaseActivationStateStore(getTestDb(), userId, TEST_SESSION_ID);
+    await store.initialize();
+    store.recordActivation('skill', 'CI/CD Helper');
+    for (const payload of pathTraversalPayloads) {
+      store.recordActivation('skill', payload);
+      store.recordActivation('persona', 'Safe', payload);
+      store.recordActivation('agent', 'Safe', undefined, { kind: 'file', value: payload });
+    }
+    await store.awaitPendingWrites();
+    const skill = [{ name: 'CI/CD Helper', activatedAt: expect.any(String) }];
+    expect(store.getActivations('skill')).toEqual(skill);
+    expect(store.getActivations('persona')).toEqual([]);
+    expect(store.getActivations('agent')).toEqual([]);
+    const states = await store.listPersistedActivationStates(TEST_SESSION_ID);
+    expect(states.map(state => state.activations)).toEqual([{ skill }]);
   });
 
   it('should record deactivation', async () => {

@@ -73,7 +73,7 @@ describe('OAuth form-action sources', () => {
     ['https://client.example/cb', 'https://client.example'],
     ['http://127.0.0.1:3000/cb', 'http://127.0.0.1:3000'],
   ])('includes only the normalized source for %s, once', (uri, source) => {
-    const policy = buildContentSecurityPolicy('nonce', [uri, source]);
+    const policy = buildContentSecurityPolicy('nonce', [uri, uri]);
     expect(policy).toContain(`form-action 'self' ${source};`);
   });
 
@@ -83,6 +83,9 @@ describe('OAuth form-action sources', () => {
     '.com.foo:/cb', 'com..foo:/cb', 'com.foo.:/cb', 'com.-foo:/cb', 'com.foo-:/cb', 'com.foo+bar:/cb',
     'com.*:/cb', 'com.foo,bar:/cb', 'com.foo bar:/cb', 'com.fo\no:/cb', ' com.foo:/cb',
     'Com.Foo:/cb', 'com.foo://host/cb', 'com.foo:opaque', 'com.foo:; script-src *',
+    'com.foo:', 'com.foo:/cb\u0000', 'com.foo:/cb\u007f', 'com.foo:/cb\u0085',
+    'com.foo:/cb;script-src', 'com.foo:/cb x', 'com.foo:/cb,x', 'com.foo:/cb*',
+    'https://*.example.org/cb', 'https://client.example%3B/cb', 'https://client.example%2C/cb',
     "com.foo.bar; script-src 'unsafe-inline':/cb", `com.${'a'.repeat(61)}:/cb`,
   ])('keeps the default policy for %s', uri => {
     expect(buildContentSecurityPolicy('nonce', [uri])).toBe(buildContentSecurityPolicy('nonce'));

@@ -602,6 +602,7 @@ describe('Audit list controls', () => {
     approvalAuditQuery: new InMemoryApprovalAuditQuery([
       approvalRow({ id: 'a', result: 'approved', tool_name: 'Write' }),
       approvalRow({ id: 'b', operation: 'file.read', tool_name: 'Read', prompt: MUST_NOT_LEAK } as never),
+      approvalRow({ id: 'hook-c', operation: 'evaluate_permission', result: 'ask', decision_source: 'hook:custom' }),
     ]),
     authenticationAuditQuery: new InMemoryAuthenticationAuditQuery([
       authenticationRow({ id: '1', actor_sub: 'one', occurred_at: '2026-05-28T12:00:00Z' }),
@@ -651,6 +652,8 @@ describe('Audit list controls', () => {
   });
 
   it('searches only allowed metadata and narrows by source, event and actor', async () => {
+    expect((await read('approvals', { decision_source: 'hook:custom', result: 'ask', q: 'CUSTOM' })).items)
+      .toMatchObject([{ id: 'hook-c', operation: 'evaluate_permission' }]);
     expect((await read('approvals', { decision_source: 'owner', tool_name: 'Read', q: 'FILE' })).items)
       .toMatchObject([{ id: 'b' }]);
     expect((await read('approvals', { q: MUST_NOT_LEAK })).items).toEqual([]);

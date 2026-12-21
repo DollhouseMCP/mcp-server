@@ -25,10 +25,11 @@ type StdioTransport = Pick<StdioServerTransport, 'close' | 'onclose' | 'onmessag
 function trackResponses(transport: StdioTransport, stdout: Writable) {
   const pending = new Set<RequestId>();
   let interrupted = false;
-  let release: (() => void) | undefined;
+  let releasePending: (() => void) | undefined;
+  let releaseFlush: (() => void) | undefined;
 
   const complete = (id: RequestId) => {
-    if (pending.delete(id) && pending.size === 0) release?.();
+    if (pending.delete(id) && pending.size === 0) releasePending?.();
   };
 
   // The SDK parses all complete frames synchronously in its data listener.
@@ -45,27 +46,35 @@ function trackResponses(transport: StdioTransport, stdout: Writable) {
   };
   const send = transport.send.bind(transport);
   transport.send = async message => {
-    await send(message);
-    if (!('method' in message) && message.id !== undefined) complete(message.id);
+    try {
+      await send(message);
+    } finally {
+      if (!('method' in message) && message.id !== undefined) complete(message.id);
+    }
+  };
+
+  // send() resolves immediately below the high water mark. Queue a
+  // callback behind those bytes without ending the process-wide stream.
+  const flush = async () => {
+    if (!stdout.writableLength) return;
+    await new Promise<void>(resolve => {
+      releaseFlush = resolve;
+      stdout.write('', () => resolve());
+    });
   };
 
   return {
+    flush,
     async drain() {
       if (!interrupted && pending.size) {
-        await new Promise<void>(resolve => { release = resolve; });
+        await new Promise<void>(resolve => { releasePending = resolve; });
       }
-      // send() resolves immediately below the high water mark. Queue a
-      // callback behind those bytes without ending the process-wide stream.
-      if (!interrupted && stdout.writableLength) {
-        await new Promise<void>(resolve => {
-          release = resolve;
-          stdout.write('', () => resolve());
-        });
-      }
+      if (!interrupted) await flush();
     },
     interrupt() {
       interrupted = true;
-      release?.();
+      releasePending?.();
+      releaseFlush?.();
     },
   };
 }
@@ -78,6 +87,8 @@ export function installStdioShutdown(
 ): () => void {
   let state: 'running' | 'stopping' | 'refused' | 'detached' = 'running';
   let transportClosed = false;
+  let draining = false;
+  let flushAfterDispose = true;
   let deadline: NodeJS.Timeout | undefined;
   let exitCode = 0;
   const responses = trackResponses(transport, host.stdout);
@@ -86,9 +97,16 @@ export function installStdioShutdown(
     // Admitted requests may still start their first save. The memory drain
     // owns their deadline and retains the process on refusal for a later retry.
     const { admitted, writes, failedWrites, retainedOwners } = memory.getSummary();
-    if (admitted || writes || failedWrites || retainedOwners) {
-      // A wedged RPC must not prevent the memory drain from starting.
+    const memoryBusy = Boolean(admitted || writes || failedWrites || retainedOwners);
+    if (draining) {
+      // Give disposal its own bounded attempt even when an RPC or pipe stalls.
+      if (!memoryBusy) exitCode = 1;
+      flushAfterDispose = memoryBusy;
       responses.interrupt();
+      deadline = setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS);
+      return;
+    }
+    if (memoryBusy) {
       deadline = setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS).unref();
       return;
     }
@@ -102,11 +120,22 @@ export function installStdioShutdown(
     if (state === 'detached') return;
     // Keep Node alive while the final handler or output write is pending.
     deadline ??= setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS);
+    draining = true;
     await responses.drain();
+    draining = false;
     if (state !== 'stopping') return;
-    deadline.unref();
+    // Keep the deadline referenced on failure so Node cannot exit 0 by default.
+    if (exitCode === 0) deadline.unref();
     // Drain admitted requests and their saves before closing the SDK.
     await dispose();
+    // An admitted handler can write its response during the memory drain.
+    // Wait only for queued bytes, never for the RPC that stalled the drain.
+    if (flushAfterDispose && host.stdout.writableLength) {
+      clearTimeout(deadline);
+      deadline = setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS);
+      await responses.flush();
+    }
+    if (state !== 'stopping') return;
     if (!transportClosed) await transport.close();
     clearTimeout(deadline);
     host.exit(exitCode);
@@ -134,6 +163,7 @@ export function installStdioShutdown(
     // Signals and broken pipes can also arrive while EOF is draining.
     if (code) exitCode = code;
     deadline ??= setTimeout(forceExit, SHUTDOWN_TIMEOUT_MS);
+    flushAfterDispose = false;
     responses.interrupt();
     host.stdin.pause();
     shutdown();
@@ -165,6 +195,7 @@ export function installStdioShutdown(
   // A failed npx startup may retry with another container in the same process.
   return () => {
     state = 'detached';
+    flushAfterDispose = false;
     responses.interrupt();
     clearTimeout(deadline);
     for (const signal of SIGNALS) host.off(signal, onSignal);

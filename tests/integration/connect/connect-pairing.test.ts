@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 let cli: typeof import('../../../src/cli/connect.js');
-import { CONNECT_CLIENTS } from '../../../src/cli/connect/clients.js';
+import { CONNECT_CLIENTS, hookHost } from '../../../src/cli/connect/clients.js';
 import { commitLocalFiles } from '../../../src/cli/connect/files.js';
 import { antigravityHookCommand } from '../../../src/utils/antigravityHooks.js';
 import { getPrimaryHookScriptPath, quotedHookCommand } from '../../../src/utils/permissionHookShared.js';
@@ -22,6 +22,8 @@ import { HOOK_PLATFORMS } from '../../../scripts/permission-hook-profile.mjs';
 import { type ASHarness, startASHarness, CookieJar, absoluteUrl, approveClientConsentPage } from '../auth/oauth-flow-helpers.js';
 
 const shell = process.platform === 'win32' ? describe.skip : describe;
+const connectHosts = new Set(CONNECT_CLIENTS.map(hookHost));
+const connectHooks = Object.entries(HOOK_PLATFORMS).filter(([, host]) => connectHosts.has(host));
 shell('connect: real PKCE, account pairing, staged installed hooks and production evaluate route', () => {
   let root: string, home: string, harness: ASHarness, f: Awaited<ReturnType<typeof hostedHookFixture>>;
   const user = randomUUID(), output: string[] = [], seen: unknown[] = [], inputs: unknown[] = [];
@@ -40,7 +42,7 @@ shell('connect: real PKCE, account pairing, staged installed hooks and productio
       const evaluation = createHostedHookRouter(f.store, f.service);
       app.use(evaluation);
     } });
-    for (const host of Object.keys(HOOK_PLATFORMS)) await f.connect(user, host, 'allow');
+    for (const [platform] of connectHooks) await f.connect(user, platform, 'allow');
   });
   afterAll(async () => {
     if (harness) await harness.close();
@@ -84,7 +86,7 @@ shell('connect: real PKCE, account pairing, staged installed hooks and productio
     await writeFile(join(bin, 'curl'), `#!${process.execPath}\nconst fs=require('node:fs'),cp=require('node:child_process');fs.appendFileSync(${JSON.stringify(capture)},JSON.stringify({argv:process.argv,env:process.env})+'\\n');const r=cp.spawnSync(${JSON.stringify(realCurl)},process.argv.slice(2),{input:fs.readFileSync(0)});process.stdout.write(r.stdout);process.stderr.write(r.stderr);process.exit(r.status??1);\n`, { mode: 0o700 });
     const settings = JSON.parse(await readFile(join(home, '.claude/settings.json'), 'utf8'));
     expect(settings.unrelated).toBe(true); expect(settings.hooks.SessionStart[0].hooks[0].command).toBe('echo unrelated');
-    for (const [platform, host] of Object.entries(HOOK_PLATFORMS)) {
+    for (const [platform, host] of connectHooks) {
       const path = join(home, '.dollhouse/run', `hook-config-${host}.json`), profile = JSON.parse(await readFile(path, 'utf8'));
       expect((await stat(path)).mode & 0o777).toBe(0o600); expect(profile.endpoint).toBe(harness.baseUrl + '/hooks/v1/evaluate');
       expect(profile.token).toMatch(/^dhk_/u); expect(output.join('\n')).not.toContain(profile.token);
@@ -120,7 +122,7 @@ shell('connect: real PKCE, account pairing, staged installed hooks and productio
       hooks: { PreToolUse: [{ matcher: 'Write', hooks: [existing, unrelated] }], SessionStart: otherEvent },
     }));
     const install = async () => {
-      const hooks = Object.values(HOOK_PLATFORMS).map(platform => ({ platform, profile: {
+      const hooks = [...connectHosts].map(platform => ({ platform, profile: {
         version: 1 as const, mode: 'remote' as const, token: randomUUID(), installationId: randomUUID(),
         endpoint: harness.baseUrl + '/hooks/v1/evaluate',
       } }));

@@ -28,6 +28,44 @@ Send the mobile access token in `Authorization: Bearer <access-token>` on every 
 - `GET /api/v1/companion/devices` returns active device metadata under `devices`.
 - `DELETE /api/v1/companion/devices/:device_id` revokes an active device for the current account. Sign out after this request completes. Unknown, inactive and other accounts’ device IDs all return HTTP 404.
 
+## Signed login challenges
+
+Apply migration 0076 and configure an HTTPS public base URL. To enroll or rotate a key, include both `device_signing_key_id` (8–128 ASCII letters, digits or `._-`) and `device_signing_public_key` in device registration. Send only the public P-256 JWK fields `kty`, `crv`, `x` and `y`. Omit both fields to refresh an active registration without changing its key. Revocation clears the key.
+
+### Location and retention
+
+`approximate_location` defaults to `Unknown`. Enable `DOLLHOUSE_COMPANION_TRUST_CF_IPCOUNTRY=true` only when every trusted ingress strips client-supplied `CF-IPCountry` values and sets the header from a trusted source. Restrict `DOLLHOUSE_TRUSTED_PROXIES` to those peers. The QR route checks the immediate socket peer against Express proxy trust. Only a two-letter ASCII country code is stored, in uppercase. Missing, malformed and unknown codes (`XX`, `T1`) fall back to `Unknown`. Never forward an IP address or use location as an authentication factor.
+
+The hosted console cleanup task runs hourly by default. It removes up to ten batches of 500 challenges per run, oldest first, once expiry is more than an hour in the past. This grace period supports retries and status checks. It never extends approval validity. Cleanup includes anonymous QR rows and all decision states, skips locked rows and resumes on the next run.
+
+Account deletion uses the system database through `PostgresConsoleAccountAdminStore` or `PostgresAccountAdminMutationTransactionRunner`. Both enter `withSystemContext`, which verifies `SUPERUSER` or `BYPASSRLS` before clearing the tenant setting. Hard deletion cascades to owned challenges and devices. When the user row is retained as a tombstone, `purgeUserScopedData` deletes both by user ID in that same transaction. Anonymous QR rows expire through scheduled cleanup.
+
+### QR login
+
+1. The initiating browser or CLI calls `POST /api/v1/auth/qr-login/challenges`. Render only `qr_url`. Keep `poll_token` private to the initiating transaction and out of URLs, logs and QR images.
+2. Poll `GET /api/v1/auth/qr-login/challenges/:id/status` with `X-QR-Poll-Token`. Approval transitions to `consumed` once and returns the authorized `user_id` to that caller. Reuse returns 409. A denied or expired challenge cannot be exchanged.
+3. The endpoint does not issue a console cookie. A session issuer must perform the exchange itself and bind it to the initiating transaction. Never accept a user ID supplied by a client as proof of login.
+
+### Push MFA
+
+The web console composition exposes `companionChallenges.createPushMfaChallenge(userId, summary, location)` for a login transaction that has already verified the first factor. Pass `trustedChallengeCountry(req)` from `AuthChallengeRouter` or omit location. Save the returned challenge ID in that transaction and display `expected_number` only there. A null result indicates throttling or unavailable delivery. Offer independent fallback factors. Complete the factor only when `consumePushMfaChallenge(userId, id)` succeeds for that transaction. Each approval can be consumed once.
+
+Each user can request three pushes per rolling minute and ten per rolling hour by default. Set `DOLLHOUSE_COMPANION_PUSH_MFA_PER_HOUR` to an integer from 1 to 60 to tune the hourly limit. Both limits share one reservation in the rate-limit store. Throttled requests create no row and send no push. Delivery failures still count.
+
+### Hosted login follow-up (#3560)
+
+The hosted sign-in UI and Embedded AS do not yet start these challenges. Bind QR and push to the initiating browser interaction before enabling them. The Embedded AS must resolve the authenticated subject, enforce consent and existing TOTP or recovery requirements, and record authentication time. Continue through `ConsoleBffAuthModule.completeLogin` for state and PKCE verification, enabled-principal checks, and session and CSRF cookie issuance. A consumed QR response alone cannot establish the OAuth subject or satisfy those checks.
+
+### Mobile decision
+
+For a scanned QR URL or an `AUTH_MFA_CHALLENGE` push, fetch `GET /api/v1/companion/auth-challenges/:id` with the mobile grant. Verify the origin and show the requester and expiry. Both flows expire after 90 seconds. For push approval, ask the user to choose from `number_choices`.
+
+POST to the same path with `/approve` or `/deny` appended. Send a fresh `Idempotency-Key` per decision and reuse it on retry. Include `device_id`, `key_id`, `confirmation_method` (`biometric` or `passcode`) and `signature`. Only push approval includes `number_choice`. Denials can include `report_unrecognized`.
+
+If the device signs an incorrect number, the server marks the push challenge as `denied`. On HTTP 400 `invalid_number_choice`, dismiss the prompt. Further decisions return HTTP 409 `already_resolved`. Mobile GET continues to show `approved` after the initiating transaction consumes an approval.
+
+Sign the UTF-8 string formed by joining these six values with LF using ES256. Use `dollhouse-auth-v1`, the challenge ID, origin, action (`approve` or `deny`), exact `expires_at` and the selected two-digit string. Use an empty sixth value when no number applies. Encode the raw 64-byte IEEE P1363 signature as unpadded base64url.
+
 ## Gatekeeper approvals
 
 | Request | Result |

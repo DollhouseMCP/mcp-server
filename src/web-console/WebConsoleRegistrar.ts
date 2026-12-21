@@ -2,6 +2,9 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { connectedSessionHistory } from './modules/runtime-sessions/ConnectedSessionHistory.js';
 import type { IAuthProvider } from '../auth/IAuthProvider.js';
 import { createCompanionRouter } from './modules/companion/CompanionRouter.js';
+import { CompanionAuthChallengeStore, CompanionChallengeRetentionStore } from './modules/companion/CompanionAuthChallengeStore.js';
+import { AuthChallenges } from './modules/companion/AuthChallenges.js';
+import { qrLoginRouter } from './modules/companion/AuthChallengeRouter.js';
 import { CompanionDeviceStore } from './modules/companion/CompanionDeviceStore.js';
 import { CompanionIngestTokenStore } from './modules/companion/CompanionIngestTokenStore.js';
 import { RecentAlerts } from './modules/companion/RecentAlerts.js';
@@ -397,6 +400,8 @@ export interface WebConsoleApiV1Mount {
 
 export interface WebConsoleComposition {
   readonly companionRouter?: Router;
+  readonly qrLoginRouter?: Router;
+  readonly companionChallenges?: AuthChallenges;
   readonly companionPush?: ApnsPushDispatcher;
   readonly hostedHookRouter?: import('express').Router;
   readonly billingWebhookRouter?: import('express').Router;
@@ -544,6 +549,9 @@ export class WebConsoleRegistrar {
       ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined;
     const approvals = appDb && system ? new PostgresCompanionApprovalStore(appDb, system, auditHmac) : undefined;
     const companionPush = devices ? new ApnsPushDispatcher(devices) : undefined;
+    const base = this.options.publicBaseUrl;
+    const challenges = appDb && system && companionPush && base && new URL(base).protocol === 'https:'
+      ? new AuthChallenges(new CompanionAuthChallengeStore(appDb, system), base, windows, companionPush) : undefined;
     const ingest = appDb && system && companionPush ? {
       tokens: new CompanionIngestTokenStore(appDb, system), push: companionPush,
       alerts: new RecentAlerts(env.DOLLHOUSE_COMPANION_ALERT_STORE_BODY),
@@ -555,7 +563,10 @@ export class WebConsoleRegistrar {
         companionPush.close();
       });
     }
-    return { companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals, ingest }), companionPush };
+    return {
+      companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals, ingest, challenges }),
+      qrLoginRouter: qrLoginRouter(challenges, windows), companionChallenges: challenges, companionPush,
+    };
   }
 
   private hostedHookMount(hostedHooks: ReturnType<typeof bootstrapHostedHooks> | undefined) {
@@ -1324,6 +1335,7 @@ export class WebConsoleRegistrar {
         approvalAuditStore: retentionStore('approvalAuditEvents'),
         sessionActivationStore: retentionStore('sessionActivationEvents'),
         dangerZoneBlockStore: retentionStore('dangerZoneBlocks'),
+        companionChallengeStore: database ? new CompanionChallengeRetentionStore(database) : undefined,
       },
       intervalMs: this.options.cleanupIntervalMs,
       now: this.options.now,

@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { access, readFile } from 'node:fs/promises';
+import { access, lstat, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { HOOK_PLATFORMS, readHookProfile } from '../../scripts/permission-hook-profile.mjs';
 import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
@@ -18,6 +18,7 @@ import {
 
 export async function detectHookPlatforms(home: string): Promise<HookPlatform[]> {
   const paths: Record<HookPlatform, string[]> = {
+    custom: [], // Explicit opt-in only, even after installation.
     claude_code: [join(home, '.claude')],
     codex: [join(home, '.codex')],
     cursor: [join(home, '.cursor'), getGrokHomePath(home)],
@@ -50,6 +51,7 @@ async function wrapperRegistered(platform: HookPlatform, home: string): Promise<
   const host = HOOK_PLATFORMS[platform];
   const script = getPrimaryHookScriptPath(host, home);
   await access(script, constants.X_OK);
+  if (platform === 'custom') return (await lstat(script)).isFile();
   if (platform === 'antigravity') {
     const settings = JSON.parse(await readFile(getAntigravityHookSettingsPath(home), 'utf8')) as unknown;
     return hasAntigravityHook(settings, antigravityHookCommand(script));

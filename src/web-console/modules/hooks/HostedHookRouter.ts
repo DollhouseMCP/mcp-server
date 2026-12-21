@@ -4,6 +4,7 @@ import { isLoopbackHost } from '../../../auth/oauth/url.js';
 import type { HookStore } from './HookTypes.js';
 import { HostedHookService, outage } from './HostedHookService.js';
 import type { HookEvaluationInput } from '../../../utils/permissionHookSessions.js';
+import { parseModelIntegrity } from '../../../utils/modelIntegrity.js';
 
 export function createHostedHookRouter(store: HookStore, service: HostedHookService): Router {
   const router = Router();
@@ -21,7 +22,8 @@ export function createHostedHookRouter(store: HookStore, service: HostedHookServ
       }
       const parsed = parseHostedHookInput(req.body, credential.hostPlatform);
       if (!parsed) { const r = outage('invalid_request', 400); res.status(r.status).json(r.body); return; }
-      const result = await service.evaluate(credential, parsed.input, parsed.native);
+      const report = credential.hostPlatform === 'claude_code' ? parseModelIntegrity(req.body.model_integrity) : undefined;
+      const result = await service.evaluate(credential, parsed.input, parsed.native, report);
       res.status(result.status).json(result.body);
     } catch { const r = outage(); res.status(r.status).json(r.body); }
   });
@@ -40,7 +42,7 @@ export function parseHostedHookInput(raw: unknown, platform: string): { native: 
   if (native ? platform !== 'claude_code' : Object.hasOwn(b, 'session_id') || Object.hasOwn(b, 'sessionId')) return null;
   if (b.platform !== undefined && b.platform !== platform) return null;
   const tool = b.tool_name, input = native ? b.tool_input : b.input;
-  if (typeof tool !== 'string' || !tool.trim() || tool.length > 200 || /\p{Cc}/u.test(tool) ||
+  if (typeof tool !== 'string' || !tool.trim() || tool.length > 200 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(tool) ||
       !input || typeof input !== 'object' || Array.isArray(input)) return null;
   return { native, input: { tool_name: tool.normalize('NFC'), input: input as Record<string, unknown> } };
 }

@@ -65,13 +65,11 @@ export function buildContentSecurityPolicy(
 }
 
 export function allowCspFormActionOrigin(res: Response, redirectUri: string): void {
-  const normalized = normalizeFormActionSource(redirectUri);
-  if (!normalized) return;
-
+  // Validate and deduplicate at header construction so a bare CSP scheme
+  // never has to double as a valid native callback URI.
   const locals = res.locals as SecurityHeaderLocals;
   const existing = locals[FORM_ACTION_EXTRA_ORIGINS_LOCAL] ?? [];
-  if (existing.includes(normalized)) return;
-  locals[FORM_ACTION_EXTRA_ORIGINS_LOCAL] = [...existing, normalized];
+  locals[FORM_ACTION_EXTRA_ORIGINS_LOCAL] = [...existing, redirectUri];
 }
 
 function createCspNonce(): string {
@@ -91,10 +89,12 @@ function buildFormActionSources(extraFormActionOrigins: readonly string[]): stri
 }
 
 function normalizeFormActionSource(value: string): string | null {
+  // Check the raw input before URL can strip whitespace or control characters.
+  if (/[\s\p{Cc}]/u.test(value)) return null;
   try {
     const parsed = new URL(value);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.origin;
+      return /[;,*]/u.test(parsed.origin) ? null : parsed.origin;
     }
     return isNativeRedirect(value, parsed.protocol) ? parsed.protocol : null;
   } catch {
@@ -102,13 +102,13 @@ function normalizeFormActionSource(value: string): string | null {
   }
 }
 
-// RFC 8252 §7.1 uses a reverse domain name and a single slash. The CSP
-// builder also revalidates the bare scheme-source stored in res.locals.
+// RFC 8252 §7.1: require a single slash and at least two DNS labels.
+// Match the original prefix to reject mixed case instead of silently
+// accepting URL's lowercased protocol. Never emit the path or query.
 function isNativeRedirect(value: string, protocol: string): boolean {
   const scheme = protocol.slice(0, -1);
-  if (scheme.length > 64 || !value.startsWith(protocol) || /[\s;,*]/u.test(value)) return false;
-  const suffix = value.slice(protocol.length);
-  if (suffix && (!suffix.startsWith('/') || suffix.startsWith('//'))) return false;
+  if (scheme.length > 64 || !value.startsWith(protocol + '/') || /[;,*]/u.test(value)) return false;
+  if (value[protocol.length + 1] === '/') return false;
 
   // URL parsing already requires an ASCII letter at the start of the scheme.
   const labels = scheme.split('.');

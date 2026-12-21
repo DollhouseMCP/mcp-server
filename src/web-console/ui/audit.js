@@ -26,9 +26,12 @@ const definitions = [
   {
     id: 'approvals', label: 'Approvals', empty: 'No approval decisions have been recorded.',
     columns: [when, { key: 'tool_name', label: 'Tool' }, operation, result,
-      { key: 'decision_source', label: 'Decided by' }, integrity],
+      { key: 'decision_source', label: 'Decided by' }, integrity,
+      { key: 'model_integrity', label: 'Model alerts',
+        value: item => item.model_integrity?.anomalies.join(', ') || '—',
+        className: item => item.model_integrity?.anomalies.length ? 'audit-chip audit-chip--model' : '' }],
     filterFacets: [{ key: 'tool_name', label: 'Tool' }, operation, { key: 'decision_source', label: 'Source' },
-      { ...result, options: ['approved', 'denied', 'errored'] }],
+      { ...result, options: ['approved', 'denied', 'errored', 'allow', 'deny', 'ask', 'outage'] }],
     detail: approvalDetail,
   },
   {
@@ -100,7 +103,7 @@ function auditConfig(definition, path) {
   return {
     ...definition,
     selectable: true,
-    sortableFields: definition.columns.map(column => column.key).filter(key => key !== 'integrity'),
+    sortableFields: definition.columns.map(column => column.key).filter(key => !['integrity', 'model_integrity'].includes(key)),
     filterFacets: [...definition.filterFacets,
       { key: 'from', label: 'From', type: 'datetime-local' }, { key: 'to', label: 'Through', type: 'datetime-local' }],
     async fetchPage({ signal, filters, q, cursor, ...paging }) {
@@ -305,7 +308,10 @@ function adminDetail(record, highlight) {
 }
 
 function approvalDetail(record, highlight) {
+  const report = record.model_integrity;
   return detailBlock([
+    ...(report ? [['Model alerts', report.anomalies.join(', ')], ['Provider', report.provider],
+      ['Requests observed', String(report.reqs)]] : []),
     ['Occurred', when.value(record)], ['Session', record.session_id], ['Tool', record.tool_name],
     ['Operation', record.operation], ['Result', record.result], ['Decided by', record.decision_source],
     ['Account correlation', record.account_correlation_id], ['Correlation', record.correlation_id],

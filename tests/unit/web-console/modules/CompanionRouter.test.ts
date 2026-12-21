@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import request from 'supertest';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { instrumentAuthProvider } from '../../../../src/auth/instrumentAuthProvider.js';
 import { PerformanceMonitor } from '../../../../src/utils/PerformanceMonitor.js';
@@ -167,6 +167,26 @@ describe('Native Companion API', () => {
       .send({ ...registration, ...invalid }).expect(400);
     expect(res.body).toEqual({ code: 'invalid_device' });
     expect(devices.register).not.toHaveBeenCalled();
+  });
+
+  it('accepts only complete P-256 public signing credentials and rejects private key material', async () => {
+    const { app, devices, userId } = fixture();
+    const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const jwk = pair.publicKey.export({ format: 'jwk' });
+    const keyId = randomUUID();
+    const register = (id?: string, key?: unknown) => request(app).post(devicesPath).set(mobile)
+      .send({ ...registration, device_signing_key_id: id, device_signing_public_key: key });
+    await register(keyId, jwk).expect(200);
+    expect(devices.register).toHaveBeenCalledWith(userId, expect.objectContaining({
+      device_signing_key_id: keyId, device_signing_public_key: jwk,
+    }));
+    await register(undefined, jwk).expect(400);
+    await register('short', jwk).expect(400);
+    for (const key of [undefined, pair.privateKey.export({ format: 'jwk' }), { ...jwk, kty: 'RSA' },
+      { ...jwk, crv: 'P-384' }, { ...jwk, x: 'A'.repeat(43) }, { ...jwk, y: jwk.y + '=' }]) {
+      await register(keyId, key).expect(400);
+    }
+    expect(devices.register).toHaveBeenCalledTimes(1);
   });
 
   it('normalizes display metadata and accepts the upper token bound', async () => {

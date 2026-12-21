@@ -11,6 +11,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import { commandInjectionPayloads, pathTraversalPayloads } from '../../fixtures/security/activation-payloads.js';
 
 const TEST_STATE_DIR = path.join(os.tmpdir(), 'dollhouse-test-state');
 
@@ -314,6 +315,48 @@ describe('FileActivationStateStore', () => {
   // ── recordActivation ────────────────────────────────────────────────
 
   describe('recordActivation()', () => {
+    it.each([
+      'Q&A Helper', 'CI/CD Helper', 'C++ Expert', 'Save 50%25 Now', 'हिन्दी सहायक', 'ผู้ช่วยไทย',
+      'Thinking...', 'Café Reviewer 2.0', 'healthy-persona', 'Q: C# Guide, @team 🚀', 'a..b', 'a/b', 'x'.repeat(100),
+      'JavaScript: Async Patterns', 'File: Naming Helper',
+    ])('writes and restores the display name %s unchanged', async name => {
+      store.recordActivation('skill', name);
+      await Promise.resolve();
+      const record = { name, activatedAt: expect.any(String) };
+      expect(store.getActivations('skill')).toEqual([record]);
+      const json = mockFileOps.writeFile.mock.calls[0][1];
+      expect(JSON.parse(json).activations.skill).toEqual([record]);
+
+      const legacy = new FileActivationStateStore(createMockFileOps({ readFileResult: json }), TEST_STATE_DIR, 'test-session');
+      await legacy.initialize();
+      expect(legacy.getActivations('skill')).toEqual([record]);
+    });
+
+    it('rejects unsafe element names before adding, updating or persisting a record', async () => {
+      const invalidNames = [
+        ...pathTraversalPayloads, ...commandInjectionPayloads,
+        '', '   ', '.', '..', '../foo', 'foo/../bar', 'foo/..', '..\\bar', 'a\\b', 'foo\\..',
+        String.raw`..\..\windows\system32`, '/etc/passwd', '\\windows\\system32', 'C:\\Windows\\System32',
+        '%2e%2e%2f', '%2e%2e%2fetc%2fpasswd', 'file:///etc/passwd', '<script>alert(1)</script>',
+        'javascript:alert(1)', 'JavaScript:void(0)', 'FILE:/etc/hosts',
+        '%2e%2E', 'a%2Fb', '%252e%252e', 'a%5Cb', 'C:foo.md', 'bad<name>',
+        'a\0b', 'a\x1bb', 'a\x7fb', 'a\u0085b', '\tname', 'name\n', 'a\rb', 'a\u202eb',
+        'a.\uFFFE.b', 'a\u200Bb', 'a\u2028b', 'a\u2029b', 'a'.repeat(101),
+      ];
+      for (const name of invalidNames) store.recordActivation('persona', name, 'stable.md');
+      await Promise.resolve();
+      expect(store.getActivations('persona')).toEqual([]);
+      expect(mockFileOps.writeFile).not.toHaveBeenCalled();
+      expect(mockLogSecurityEvent).not.toHaveBeenCalled();
+
+      store.recordActivation('persona', 'Café Reviewer 2.0', 'stable.md');
+      for (const name of invalidNames) store.recordActivation('persona', name, 'stable.md');
+      await Promise.resolve();
+      expect(mockFileOps.writeFile).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(mockFileOps.writeFile.mock.calls[0][1]).activations.persona)
+        .toEqual([expect.objectContaining({ name: 'Café Reviewer 2.0', filename: 'stable.md' })]);
+    });
+
     it('should add an activation for a valid element type', () => {
       store.recordActivation('skill', 'code-reviewer');
 

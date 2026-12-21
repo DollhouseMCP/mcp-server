@@ -26,16 +26,50 @@ const AUTH_STYLES = `
     --step-0: 1rem;
     --step-1: 1.125rem;
     --step-2: clamp(1.5rem, 1.25rem + 1vw, 2rem);
-    --gutter: clamp(1rem, 4vw, 2.5rem);
+    --gutter: max(16px, min(4vw, 2.5rem), env(safe-area-inset-left, 0px), env(safe-area-inset-right, 0px));
+    --wash: #dbe8ff;
+    --on-signal: #fff;
+    --signal-hover: #18358f;
+    --alert-bg: #fff2f2;
+    --alert-text: #991b1b;
+    --success: #166534;
+    --warning: #9a3412;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --ink-950: #f3f7ff;
+      --ink-900: #e1ebff;
+      --ink-700: #c8d5e9;
+      --ink-500: #a8bad6;
+      --line: #3b506f;
+      --paper: #0a1020;
+      --paper-strong: #18243a;
+      --surface-1: #263955;
+      --surface-2: #101b30;
+      --signal: #96bfff;
+      --signal-2: #60a5fa;
+      --accent-soft: #39251e;
+      --wash: #172f55;
+      --on-signal: #0a1020;
+      --signal-hover: #bdd7ff;
+      --shadow-card: 0 1.5rem 2.9rem -1.35rem rgba(0, 0, 0, .55);
+      --alert-bg: #401e2b;
+      --alert-text: #ffbaba;
+      --success: #86efac;
+      --warning: #fdba74;
+    }
   }
   *, *::before, *::after { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body {
     margin: 0;
     min-height: 100vh;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    overflow-wrap: anywhere;
     color: var(--ink-900);
     background:
-      radial-gradient(110% 65% at 0% 0%, #dbe8ff, transparent 64%),
+      radial-gradient(110% 65% at 0% 0%, var(--wash), transparent 64%),
       radial-gradient(90% 50% at 100% 0%, var(--accent-soft), transparent 62%),
       var(--paper);
     font: var(--step-0)/1.55 var(--font-body);
@@ -48,6 +82,7 @@ const AUTH_STYLES = `
     gap: .55rem 1rem;
     min-height: 4.25rem;
     padding: .65rem var(--gutter);
+    padding-top: calc(.65rem + env(safe-area-inset-top, 0px));
     background: var(--paper-strong);
     border-bottom: 1px solid var(--line);
   }
@@ -62,12 +97,11 @@ const AUTH_STYLES = `
   .auth-panel {
     width: min(32rem, calc(100% - 2 * var(--gutter)));
     margin: clamp(1.5rem, 5vh, 3rem) auto;
-    padding: clamp(1.2rem, 4vw, 2.35rem);
+    padding: clamp(16px, 4vw, 2.35rem);
     background: var(--paper-strong);
     border: 1px solid var(--line);
     border-radius: 1.3rem;
     box-shadow: var(--shadow-card);
-    overflow-wrap: anywhere;
   }
   h1, h2 {
     margin: 0;
@@ -88,7 +122,7 @@ const AUTH_STYLES = `
   .auth-panel input:not([type=hidden], [type=checkbox]) {
     display: block;
     width: 100%;
-    min-height: 2.8rem;
+    min-height: 44px;
     margin: .3rem 0 .85rem;
     padding: .55rem .75rem;
     border: 1px solid #8497b4;
@@ -96,7 +130,7 @@ const AUTH_STYLES = `
     background: var(--paper-strong);
     color: var(--ink-950);
     font: inherit;
-    font-size: 1rem;
+    font-size: 16px;
   }
   input::placeholder { color: var(--ink-500); opacity: 1; }
   input[type=checkbox] { accent-color: var(--signal); }
@@ -106,18 +140,20 @@ const AUTH_STYLES = `
     display: inline-flex;
     justify-content: center;
     align-items: center;
-    min-height: 2.85rem;
+    min-height: 44px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     padding: .62rem 1rem;
     border: 1px solid var(--signal);
     border-radius: .6rem;
     background: var(--signal);
-    color: #fff;
+    color: var(--on-signal);
     font: 800 var(--step--1)/1.35 var(--font-body);
     cursor: pointer;
     text-align: center;
     text-decoration: none;
   }
-  .btn:hover, .auth-panel button:hover { background: #18358f; color: #fff; }
+  .btn:hover, .auth-panel button:hover { background: var(--signal-hover); color: var(--on-signal); }
   .btn.btn-secondary, .auth-panel button.btn-secondary {
     border-color: #8497b4;
     background: var(--paper-strong);
@@ -142,10 +178,10 @@ const AUTH_STYLES = `
   .auth-alert {
     margin: 1rem 0 0;
     padding: .65rem .85rem;
-    border: 1px solid #f0a8a8;
+    border: 1px solid var(--alert-text);
     border-radius: .55rem;
-    background: #fff2f2;
-    color: #991b1b;
+    background: var(--alert-bg);
+    color: var(--alert-text);
     font-size: var(--step--1);
   }
   .auth-symbol {
@@ -160,7 +196,7 @@ const AUTH_STYLES = `
     color: var(--signal);
   }
   code { font-family: var(--font-mono); overflow-wrap: anywhere; }
-  .backlink { display: inline-block; margin-top: 1rem; font-weight: 700; }
+  .backlink { display: inline-flex; align-items: center; min-height: 44px; margin-top: 1rem; font-weight: 700; }
   .qr { display: flex; justify-content: center; margin-bottom: 1rem; }
   .qr svg { width: 200px; height: 200px; max-width: 100%; }
 `;
@@ -184,7 +220,7 @@ export function renderAuthPage(title: string, content: string, options: AuthPage
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>${escapeAuthHtml(title)}</title>
 <link rel="icon" type="image/png" href="/dollhouse-logo.png">
 <link rel="stylesheet" href="/fonts.css">

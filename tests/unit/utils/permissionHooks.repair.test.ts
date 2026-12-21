@@ -29,6 +29,22 @@ describe('permissionHooks repair flows', () => {
     await rm(tempHome, { recursive: true, force: true });
   });
 
+  it('never provisions custom during startup but repairs a previously opted-in wrapper', async () => {
+    const wrapper = join(tempHome, '.dollhouse', 'hooks', 'pretooluse-custom.sh');
+    const profile = join(tempHome, '.dollhouse', 'run', 'hook-config-custom.json');
+    await installPermissionHook('codex', { homeDir: tempHome });
+    await repairPermissionHooksOnStartup(tempHome);
+    await expect(readFile(wrapper)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(profile)).rejects.toMatchObject({ code: 'ENOENT' });
+    const result = await installPermissionHook('generic', { homeDir: tempHome });
+    expect(result).toMatchObject({ scriptPath: wrapper, host: 'custom', configured: true });
+    const original = await readFile(profile, 'utf8');
+    await rm(wrapper);
+    await repairPermissionHooksOnStartup(tempHome);
+    expect(await readFile(wrapper, 'utf8')).toContain('pretooluse-dollhouse.sh');
+    expect(await readFile(profile, 'utf8')).toBe(original);
+  });
+
   it('reconciles stale installed hook assets and rewrites them automatically', async () => {
     await installPermissionHook('codex', { homeDir: tempHome });
     const sharedScriptPath = getPermissionHookScriptPath(tempHome);

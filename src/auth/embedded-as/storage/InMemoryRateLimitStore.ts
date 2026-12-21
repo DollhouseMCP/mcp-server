@@ -15,7 +15,10 @@ export class InMemoryRateLimitStore implements IRateLimitStore {
   private readonly entries = new Map<string, StoredRateLimitEntry>();
 
   async get<TState>(scope: string, key: string): Promise<RateLimitEntry<TState> | null> {
-    const composite = makeKey(scope, key);
+    return this.read<TState>(makeKey(scope, key));
+  }
+
+  private read<TState>(composite: string): RateLimitEntry<TState> | null {
     const entry = this.entries.get(composite);
     if (!entry) return null;
     if (entry.expiresAt !== undefined && entry.expiresAt < Date.now()) {
@@ -32,7 +35,8 @@ export class InMemoryRateLimitStore implements IRateLimitStore {
     options: RateLimitUpdateOptions = {},
   ): Promise<RateLimitUpdate<TState, TResult>> {
     const composite = makeKey(scope, key);
-    const current = await this.get<TState>(scope, key);
+    // Do not yield between read and write. Racing reservations must see one another.
+    const current = this.read<TState>(composite);
     const next = compute(current?.state ?? null);
     if (next.state === null) {
       this.entries.delete(composite);

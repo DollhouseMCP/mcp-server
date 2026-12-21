@@ -19,7 +19,7 @@ import { SecurityMonitor } from '../security/securityMonitor.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import { withUserContext, withUserRead } from '../database/rls.js';
 import { sessions } from '../database/schema/sessions.js';
-import { ACTIVATION_SESSION_ID_PATTERN } from './activation-record-utils.js';
+import { SESSION_ID_PATTERN } from '../services/sessionIdentity.js';
 
 // ── Validation ──────────────────────────────────────────────────────
 
@@ -53,7 +53,7 @@ export function validateDbStoreParams(userId: string, sessionId: string): void {
 
 /** Validate a session identifier at database query/reporting boundaries. */
 export function validateDbSessionId(sessionId: string): void {
-  if (!ACTIVATION_SESSION_ID_PATTERN.test(sessionId)) {
+  if (!SESSION_ID_PATTERN.test(sessionId)) {
     throw new Error(
       `[db-persistence-utils] Invalid sessionId — must contain only letters, numbers, hyphens, or underscores ` +
       `(1-64 characters), got '${sessionId.slice(0, 40)}'`,

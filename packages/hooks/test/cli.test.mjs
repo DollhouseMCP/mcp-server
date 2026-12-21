@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +13,7 @@ import { HOOK_PLATFORMS, hookProfilePath } from '../dist/scripts/permission-hook
 
 const runFile = promisify(execFile);
 const entry = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
-const devices = Object.keys(HOOK_PLATFORMS);
+const devices = Object.keys(HOOK_PLATFORMS).filter(id => id !== 'custom');
 
 async function privateHome(t) {
   const home = await mkdtemp(join(tmpdir(), "dollhouse hooks owner's "));
@@ -28,7 +28,7 @@ function cli(home, run, args, overrides = {}) {
   });
 }
 
-async function deviceServer(t, home, reply, { verifyUrl } = {}) {
+async function deviceServer(t, home, reply, { verifyUrl, evaluate } = {}) {
   const cert = join(home, 'fixture.pem');
   const key = join(home, 'fixture.key');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
@@ -48,7 +48,7 @@ async function deviceServer(t, home, reply, { verifyUrl } = {}) {
         res.writeHead(201).end(JSON.stringify({ deviceCode, userCode,
           verificationUrl: verifyUrl ?? origin + '/ui?hook_device=' + userCode, expiresIn: 60, interval: 1 }));
       } else {
-        const response = reply(origin);
+        const response = req.url === '/hooks/v1/evaluate' ? evaluate() : reply(origin);
         res.writeHead(response.status).end(JSON.stringify(response.body));
       }
     } catch {
@@ -86,7 +86,7 @@ test('detects all seven tools from their on-disk locations', async t => {
   assert.deepEqual((await detectHookPlatforms(home)).sort(), [...devices].sort());
 });
 
-test('default setup uses TLS and installs every platform with a private profile, then reports actual status', async t => {
+test('explicit setup uses TLS and installs every named tool with a private profile, then reports actual status', async t => {
   const { home, run } = await privateHome(t);
   let issued;
   let pending = true;
@@ -131,6 +131,90 @@ test('default setup uses TLS and installs every platform with a private profile,
   assert.match(disabled.stdout, /Codex CLI.*✗/u);
   assert.match(disabled.stdout, /Cursor.*✗/u);
 });
+
+for (const alias of ['custom', 'generic']) {
+  test(`setup --platform ${alias} installs only the opt-in standard wrapper`, async t => {
+    const { home } = await privateHome(t);
+    const run = join(home, 'private run');
+    let issued;
+    const fixture = await deviceServer(t, home, origin => {
+      issued = approval(['custom'], origin + '/hooks/v1/evaluate');
+      return { status: 200, body: issued };
+    }, { evaluate: () => ({ status: 200, body: {
+      _dollhouseHook: { version: 1, installationId: issued.installations[0].installationId },
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' },
+    } }) });
+    const label = 'Example agent';
+    const args = ['setup', '--platform', alias, '--device-label', label, '--no-open', '--endpoint', fixture.origin];
+    const result = await cli(home, run, args, fixture.env);
+    const [credential] = issued.installations;
+    assert.deepEqual(fixture.requests[0].body, { platforms: ['custom'], deviceLabel: label, highRiskOnly: false });
+    assert.deepEqual((await readdir(home)).sort(), ['.dollhouse', 'fixture.key', 'fixture.pem', 'private run']);
+    assert.deepEqual(await detectHookPlatforms(home), []);
+    const path = join(run, 'hook-config-custom.json');
+    assert.equal(hookProfilePath(run, alias), path);
+    assert.equal((await stat(run)).mode & 0o777, 0o700);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    const wrapper = join(home, '.dollhouse', 'hooks', 'pretooluse-custom.sh');
+    assert.ok((await stat(wrapper)).mode & 0o100);
+    assert.match(result.stdout, /Custom \(Standard PreToolUse\)\s+✓/u);
+    assert.match(result.stdout, /stdin .*tool_name.*tool_input/u);
+    assert.match(result.stdout, /stdout .*hookSpecificOutput.*permissionDecision/u);
+    assert.match(result.stdout, /^printf .*\| DOLLHOUSE_RUN_DIR=.*pretooluse-custom\.sh'$/mu);
+    const smoke = result.stdout.trim().split('\n').at(-1);
+    const check = await runFile('bash', ['-c', smoke], {
+      env: { ...process.env, HOME: home, CURL_CA_BUNDLE: join(home, 'fixture.pem') }, timeout: 15_000,
+    });
+    assert.ok(!(check.stdout + check.stderr).includes(credential.token));
+    assert.equal(JSON.parse(check.stdout).hookSpecificOutput.permissionDecision, 'ask');
+    assert.deepEqual(fixture.requests.at(-1).body, { platform: 'custom', tool_name: 'Bash', input: { command: 'pwd' } });
+    assert.ok(fixture.requests.at(-1).headers.authorization === 'Bearer ' + credential.token);
+    const status = async () => (await cli(home, run, ['status'])).stdout;
+    const installed = await status();
+    assert.match(installed, /Custom \(Standard PreToolUse\)\s+remote\s+https:.*✓/u);
+    assert.ok(installed.includes(credential.installationId));
+    assert.ok(!(installed + result.stdout + result.stderr).includes(credential.token));
+    await chmod(wrapper, 0o600);
+    assert.match(await status(), /Custom .*✗/u);
+    await chmod(wrapper, 0o700);
+    await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, 'utf8')), revoked: true }));
+    assert.match(await status(), /Custom .*✗/u);
+    await writeFile(path, '{');
+    assert.match(await status(), /Custom .*✗/u);
+  });
+}
+
+test('manual custom installation reads a hidden token only from an interactive terminal',
+  { skip: !['darwin', 'linux'].includes(process.platform) }, async t => {
+    const { home, run } = await privateHome(t);
+    const [credential] = approval(['custom'], 'https://console.example.test/hooks/v1/evaluate').installations;
+    const args = ['install', '--platform', 'custom', '--endpoint', credential.endpoint, '--installation-id', credential.installationId];
+    await assert.rejects(cli(home, run, args), error => error.stderr.includes('interactive terminal'));
+    const command = [process.env.HOOK_CLI_TEST_NODE ?? process.execPath, entry, ...args];
+    // script(1) allocates a real PTY. Wait for raw mode before sending the secret.
+    const quote = word => "'" + word.replaceAll("'", String.raw`'\''`) + "'";
+    // macOS script rejects Node's socketpair as stdin. Give it a POSIX pipe.
+    const [program, ...scriptArgs] = process.platform === 'darwin'
+      ? ['sh', '-c', 'cat | script -q /dev/null "$@"', 'manual', ...command]
+      : ['script', '-qec', command.map(quote).join(' '), '/dev/null'];
+    const child = spawn(program, scriptArgs, {
+      env: { ...process.env, HOME: home, DOLLHOUSE_RUN_DIR: run, SHELL: '/bin/sh' }, timeout: 15_000,
+    });
+    let output = '', sent = false;
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      if (!sent && output.includes('Hosted Hook Token (hidden')) {
+        sent = true;
+        child.stdin.end(credential.token + '\n');
+      }
+    });
+    child.stderr.on('data', chunk => { output += chunk; });
+    const code = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
+    assert.ok(!output.includes(credential.token));
+    assert.equal(code, 0, output);
+    assert.match(output, /pretooluse-custom\.sh/u);
+    assert.equal(JSON.parse(await readFile(hookProfilePath(run, 'custom'), 'utf8')).token, credential.token);
+  });
 
 test('auto-detects Grok from .grok alone, installs both registrations and verifies the native hook', async t => {
   const { home, run } = await privateHome(t);

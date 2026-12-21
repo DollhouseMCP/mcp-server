@@ -36,10 +36,6 @@ export async function openAccountSettings({ hasRoute, toast }) {
   themeForm.dataset.canPut = String(hasRoute('PUT', '/me/settings/:key'));
   themeForm.dataset.canDelete = String(hasRoute('DELETE', '/me/settings/:key'));
 
-  const profilePromise = profileForm.hidden ? Promise.resolve() : loadProfile(profileForm, hasRoute);
-  const settingsPromise = themeForm.hidden ? Promise.resolve() : loadTheme(themeForm);
-  await Promise.all([profilePromise, settingsPromise]);
-
   profileForm.addEventListener('submit', event => {
     event.preventDefault();
     void saveProfile(profileForm, toast);
@@ -77,6 +73,10 @@ export async function openAccountSettings({ hasRoute, toast }) {
     });
     if (!result.ok) deleteButton.disabled = deleteInput.value !== 'DELETE';
   });
+
+  const profilePromise = profileForm.hidden ? Promise.resolve() : loadProfile(profileForm);
+  const settingsPromise = themeForm.hidden ? Promise.resolve() : loadTheme(themeForm);
+  await Promise.allSettled([profilePromise, settingsPromise]);
 }
 
 function accountPanel() {
@@ -125,17 +125,22 @@ function accountPanel() {
   return panel;
 }
 
-async function loadProfile(form, hasRoute) {
-  const response = await get(PROFILE_PATH);
+async function loadProfile(form) {
+  let response;
+  try {
+    response = await get(PROFILE_PATH);
+  } catch {
+    showLoadError(form, 'profile', loadProfile);
+    return;
+  }
   if (response.status !== 200 || !response.body) {
-    showFeedback(form, 'profile', detail(response, 'Profile could not be loaded.'), 'error');
+    showLoadError(form, 'profile', loadProfile, response);
     return;
   }
   form.elements.display_name.value = response.body.display_name ?? '';
-  form.elements.display_name.disabled = !hasRoute('PATCH', PROFILE_PATH);
-  form.querySelector('button[type="submit"]').disabled = !hasRoute('PATCH', PROFILE_PATH);
   form.querySelector('[data-profile-username]').textContent = response.body.username || '—';
   form.querySelector('[data-profile-email]').textContent = response.body.email || 'Not provided';
+  setFormBusy(form, false);
 }
 
 async function saveProfile(form, toast) {
@@ -158,9 +163,15 @@ async function saveProfile(form, toast) {
 }
 
 async function loadTheme(form) {
-  const response = await get(SETTINGS_PATH);
+  let response;
+  try {
+    response = await get(SETTINGS_PATH);
+  } catch {
+    showLoadError(form, 'theme', loadTheme);
+    return;
+  }
   if (response.status !== 200 || !response.body) {
-    showFeedback(form, 'theme', detail(response, 'Settings could not be loaded.'), 'error');
+    showLoadError(form, 'theme', loadTheme, response);
     return;
   }
   const savedTheme = response.body.display_config?.theme;
@@ -281,14 +292,42 @@ function setFormBusy(form, busy) {
   form.querySelector(THEME_RESET_SELECTOR).disabled = busy || !hasSavedTheme || form.dataset.canDelete !== 'true';
 }
 
+function showLoadError(form, area, reload, response) {
+  const section = area === 'profile' ? 'Profile' : 'Settings';
+  if (area === 'profile') {
+    form.querySelector('[data-profile-username]').textContent = '—';
+    form.querySelector('[data-profile-email]').textContent = '—';
+  }
+  const fallback = `${section} could not be loaded.`;
+  const message = response ? detail(response, fallback) : `${fallback} The console could not reach the server.`;
+  const feedback = showFeedback(form, area, message, 'error');
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.className = 'btn btn-ghost';
+  retry.textContent = 'Retry';
+  retry.setAttribute('aria-label', `Retry loading ${section.toLowerCase()}`);
+  retry.addEventListener('click', async () => {
+    const hadFocus = document.activeElement === retry;
+    retry.disabled = true;
+    await reload(form);
+    // A repeated failure or an unsupported theme replaces this message.
+    feedback.remove();
+    if (hadFocus && form.isConnected && document.activeElement === document.body) {
+      const control = form.querySelector('input:enabled, select:enabled, button:enabled');
+      (control ?? form.closest('[role="dialog"]').querySelector('[data-account-close]')).focus();
+    }
+  });
+  feedback.append(' ', retry);
+}
+
 function showFeedback(form, area, message, kind) {
-  form.querySelector(`[data-${area}-feedback]`).innerHTML = `<p class="portfolio-message portfolio-message--${kind}">${escapeHtml(message)}</p>`;
+  const feedback = document.createElement('p');
+  feedback.className = `portfolio-message portfolio-message--${kind}`;
+  feedback.textContent = message;
+  form.querySelector(`[data-${area}-feedback]`).replaceChildren(feedback);
+  return feedback;
 }
 
 function detail(response, fallback) {
   return typeof response.body?.detail === 'string' ? response.body.detail : fallback;
-}
-
-function escapeHtml(value) {
-  return String(value ?? '').replaceAll(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
 }

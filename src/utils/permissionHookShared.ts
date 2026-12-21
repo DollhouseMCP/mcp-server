@@ -104,7 +104,7 @@ export interface PermissionHookStartupRepairSummary {
 }
 
 export interface HookAssetDescriptor {
-  kind: 'bridge' | 'port-helper' | 'config-helper' | 'input-helper' | 'response-helper' | 'profile-helper' | 'diagnostics-helper' | 'lock-helper' | 'wrapper';
+  kind: 'bridge' | 'port-helper' | 'config-helper' | 'input-helper' | 'response-helper' | 'profile-helper' | 'diagnostics-helper' | 'lock-helper' | 'integrity-helper' | 'wrapper';
   sourcePath: string;
   targetPath: string;
 }
@@ -116,6 +116,7 @@ export interface HookAssetAuditResult {
 }
 
 export const MANAGED_HOOK_WRAPPER_BASENAMES = {
+  'custom': 'pretooluse-custom.sh',
   'antigravity': 'pretooluse-antigravity.sh',
   'vscode': 'pretooluse-vscode.sh',
   'cursor': 'pretooluse-cursor.sh',
@@ -182,7 +183,7 @@ function isHookMarkerFilename(entry: string): boolean {
 export function readHostSpecificHookStatus(homeDir: string, host: string): PermissionHookStatus {
   const normalized = normalizeHookHost(host);
   const status = readMarkerStatus(getPermissionHookMarkerPath(homeDir, normalized));
-  if (status.installed || status.assetsPrepared) {
+  if (status.installed || status.assetsPrepared || (normalized === 'custom' && status.scriptPath)) {
     return status;
   }
   if (normalized === 'claude-code') {
@@ -286,6 +287,11 @@ export function getManagedHookAssets(
   const normalized = normalizeHookHost(host);
   const hooksDir = dirname(getPermissionHookScriptPath(homeDir));
   const assets: HookAssetDescriptor[] = [
+    ...['permission-integrity.mjs', 'permission-integrity-claude.mjs', 'permission-integrity-signals.mjs'].map(file => ({
+      kind: 'integrity-helper' as const,
+      sourcePath: join(repoRootFromModule(), 'scripts', file),
+      targetPath: join(hooksDir, file),
+    })),
     {
       kind: 'port-helper',
       sourcePath: join(repoRootFromModule(), 'scripts', 'permission-port-discovery.sh'),

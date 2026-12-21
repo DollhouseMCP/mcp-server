@@ -64,6 +64,7 @@ export const WEB_CONSOLE_PRODUCTION_REQUIRED_TABLES = [
   'hook_credentials',
   'hook_decisions',
   'hook_approval_consumptions',
+  'companion_auth_challenges',
   'companion_push_devices',
   'companion_ingest_tokens',
   'user_admin_roles',

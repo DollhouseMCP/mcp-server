@@ -533,6 +533,27 @@
       "when": 1797811200000,
       "tag": "0075_companion_approval_decisions",
       "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "7",
+      "when": 1797897600000,
+      "tag": "0076_companion_auth_challenges",
+      "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "7",
+      "when": 1797984000000,
+      "tag": "0077_custom_hook_platform",
+      "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "7",
+      "when": 1798070400000,
+      "tag": "0078_hook_model_integrity",
+      "breakpoints": true
     }
   ]
 }

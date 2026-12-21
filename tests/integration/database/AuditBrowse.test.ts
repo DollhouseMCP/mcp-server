@@ -39,6 +39,9 @@ required('Audit browsing on PostgreSQL', () => {
     const params = { sortBy: 'operation', sortDir: 'desc', actor: actorSub, q: '%_MATCH', limit: '1' };
     const first = await reader.listAdminAudit(query('admin', params));
     expect(first.items).toMatchObject([{ operation: 'audit.third', integrity: { status: 'verified' } }]);
+    const event = first.items[0];
+    expect(await reader.getAdminAudit(event.id)).toEqual(event);
+    expect(await reader.getAdminAudit(randomUUID())).toBeNull();
     await write('audit.z', '100%_match');
     const second = await reader.listAdminAudit(query('admin', { ...params, cursor: first.page.next_cursor! }));
     expect(second.items).toMatchObject([{ operation: 'audit.first', integrity: { status: 'verified' } }]);
@@ -46,6 +49,27 @@ required('Audit browsing on PostgreSQL', () => {
     const refreshed = await reader.listAdminAudit(query('admin', { ...params, limit: '5', sortBy: 'occurred_at' }));
     expect(refreshed.items.map(item => item.operation)).toEqual(['audit.z', 'audit.third', 'audit.first']);
     expect(refreshed.items.every(item => item.integrity.status === 'verified')).toBe(true);
+
+    // Exercise broken edges on a transaction-local copy. The target event's
+    // own signature stays valid and its predecessor is outside the filter.
+    await db.transaction(async tx => {
+      await tx.execute(sql`CREATE TEMP TABLE admin_audit_events ON COMMIT DROP AS
+        SELECT * FROM public.admin_audit_events WHERE actor_sub = ${actorSub} AND sequence_id <= ${event.sequence_id}`);
+      const isolated = new PostgresAdminAuditQuery(tx as unknown as typeof db, keys);
+      const checkBoth = async (reason: string) => {
+        const list = await isolated.listAdminAudit(query('admin', { ...params, operation: event.operation }));
+        expect(list.items).toMatchObject([{ id: event.id, integrity: { status: 'failed', reason } }]);
+        expect(await isolated.getAdminAudit(event.id)).toEqual(list.items[0]);
+      };
+      await tx.execute(sql`UPDATE pg_temp.admin_audit_events SET sequence_id = sequence_id + 1
+        WHERE id = ${event.id}`);
+      await checkBoth('sequence_gap');
+      await tx.execute(sql`UPDATE pg_temp.admin_audit_events SET sequence_id = ${event.sequence_id}
+        WHERE id = ${event.id}`);
+      await tx.execute(sql`UPDATE pg_temp.admin_audit_events SET chain_hmac = ${randomBytes(32)}
+        WHERE operation = 'audit.second'`);
+      await checkBoth('chain_prev_mismatch');
+    });
   });
 
   it('filters approval metadata before paging and accepts a direct jump on the original snapshot', async () => {
@@ -70,7 +94,8 @@ required('Audit browsing on PostgreSQL', () => {
   it('queries only projected identity strings and treats search punctuation literally', async () => {
     const db = getTestAdminDb();
     const actor = randomUUID();
-    const details = { error_code: "a'b%_", token: 'private-proof', client_ip: { hidden: 'private-proof' } };
+    const privateProof = randomUUID();
+    const details = { error_code: "a'b%_", token: privateProof, client_ip: { hidden: privateProof } };
     await db.execute(sql`INSERT INTO auth_identity_events (type, sub, timestamp, details)
       VALUES ('auth.test', ${actor}, ${occurredAt.getTime()}, ${JSON.stringify(details)}::jsonb)`);
     const reader = new PostgresAuthenticationAuditQuery(db);
@@ -78,6 +103,6 @@ required('Audit browsing on PostgreSQL', () => {
       actor, q, sortBy: 'error_code', event: 'auth.test', result: 'recorded', to: occurredAt.toISOString(),
     }));
     expect((await search("A'B%_")).items).toMatchObject([{ actor_sub: actor, result: 'recorded', client_ip: null }]);
-    expect((await search('private-proof')).items).toEqual([]);
+    expect((await search(privateProof)).items).toEqual([]);
   });
 });

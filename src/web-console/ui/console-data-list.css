@@ -38,7 +38,7 @@
   background: var(--paper-strong);
   border: 1px solid var(--line);
 }
-.data-list-top { top: 5.75rem; border-radius: var(--radius-md) var(--radius-md) 0 0; }
+.data-list-top { top: var(--data-list-header-height, 0px); border-radius: var(--radius-md) var(--radius-md) 0 0; }
 .data-list-bottom { bottom: 0; border-radius: 0 0 var(--radius-md) var(--radius-md); }
 .data-list-range { margin-right: auto; font-variant-numeric: tabular-nums; font-weight: 600; }
 .data-list-pager input { width: 5.5rem; }
@@ -70,8 +70,7 @@
 .data-list mark { color: var(--on-signal); background: var(--signal); }
 .data-list-detail > td { padding: 0.35rem; }
 @media (max-width: 45rem) {
-  .data-list-frame { overflow: hidden; }
-  .data-list-top { top: 0; }
+  .data-list-frame { overflow: clip; }
   .data-list-pager { gap: 0.3rem; }
   .data-list-pager .data-list-range { flex: 1 0 100%; }
   .data-list-pager input { width: 4rem; }

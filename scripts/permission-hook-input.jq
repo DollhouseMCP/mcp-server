@@ -30,7 +30,19 @@ def minimize($name):
       else . end
   else . end;
 
+def visible: type == "string" and test("\\S") and (test("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]") | not);
+def standard_call:
+  key_count(["tool_name","toolName","tool","name"]) == 1 and
+  key_count(["tool_input","toolInput","toolArgs","input"]) == 1 and
+  ([.tool_input, .toolInput, .toolArgs, .input] | any(type == "object")) and
+  ([.tool_name, .toolName, .tool, .name] | any(visible and length <= 200)) and
+  (all(.hook_event_name, .hookEventName, .agent_action_name, .event_name, .eventName, .event;
+    . == null or . == "PreToolUse")) and
+  (all(.cwd, .model, .turn_id, .turnId, .tool_use_id, .toolUseId, .transcript_path, .transcriptPath;
+    . == null or visible));
+
 select(length == 1) | .[0] | objects | . as $root
+| select($platform != "custom" or standard_call)
 | (.hook_event_name // .hookEventName // .agent_action_name // .event_name // .eventName // .event // "") as $event
 | select(($event | type) == "string" and ($event | test("[\u0000-\u001f\u007f]") | not))
 | (has("mcp_server_name") or has("mcpServerName") or has("server_name") or $event == "beforeMCPExecution") as $mcp
@@ -96,5 +108,10 @@ select(length == 1) | .[0] | objects | . as $root
      + optional($root; "model"; ["modelName"])
      + optional($root.toolCall; "tool_use_id"; ["id"])
    else $payload end) as $payload
-| [$call.name, $event, ($call.mcp | tostring), (if $call.input == null then "" else $payload | tojson end)]
+# Local-only frame. Never include a session selector in the evaluation body.
+| (if $platform == "claude_code" and ($root.session_id | type == "string" and length <= 256)
+      and ($payload.transcript_path | type == "string" and length <= 4096)
+   then {session_id: $root.session_id, transcript_path: $payload.transcript_path} | tojson
+   else "" end) as $context
+| [$call.name, $event, ($call.mcp | tostring), (if $call.input == null then "" else $payload | tojson end), $context]
 | .[] | ., "\u0000"

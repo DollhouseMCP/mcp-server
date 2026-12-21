@@ -12,11 +12,25 @@ function identityString(key: string): SQL {
     THEN nullif(e.details ->> ${key}::text, '') END`;
 }
 
+// Reuse the elevated approval metadata projection. No device label, arguments,
+// input hash, credential or free-form policy reason enters the admin feed.
+export const approvalAuditSource = sql`
+  SELECT id, occurred_at, account_correlation_id, session_id, tool_name, operation,
+    result, decision_source, correlation_id, NULL::jsonb AS model_integrity FROM approval_audit_events
+  UNION ALL
+  SELECT 'hook-' || d.id, d.created_at, u.account_correlation_id,
+    CASE jsonb_array_length(d.session_ids)
+      WHEN 0 THEN 'no session' WHEN 1 THEN d.session_ids ->> 0 ELSE 'multiple sessions' END,
+    CASE WHEN d.tool_name ~ '^[[:alnum:]_.:/-]{1,200}$' THEN d.tool_name ELSE 'Other tool' END,
+    'evaluate_permission', d.decision, 'hook:' || c.host_platform, NULL::uuid, d.model_integrity
+  FROM hook_decisions d
+  JOIN hook_credentials c ON c.id = d.credential_id AND c.user_id = d.user_id AND c.installation_id = d.installation_id
+  JOIN users u ON u.id = d.user_id`;
+
 const sources = {
   admin: sql`SELECT e.*, e.actor_sub AS actor, coalesce(e.target_user_id::text, e.resource_id) AS target
     FROM admin_audit_events e`,
-  approvals: sql`SELECT id, occurred_at, account_correlation_id, session_id, tool_name, operation,
-    result, decision_source, correlation_id FROM approval_audit_events`,
+  approvals: approvalAuditSource,
   authentication: sql`SELECT e.id, e.timestamp AS occurred_at, e.type AS event, a.user_id AS actor_user_id,
     e.sub AS actor_sub, coalesce(e.sub, a.user_id::text) AS actor, e.details,
     coalesce(${identityString('result')}, 'recorded') AS result,
@@ -29,7 +43,9 @@ const sources = {
 // water mark so those reads cannot shift later offsets.
 const watermarks = {
   admin: sql`(SELECT max(sequence_id) FROM admin_audit_events)`,
-  approvals: sql`(SELECT floor(extract(epoch FROM max(occurred_at)) * 1000)::bigint FROM approval_audit_events)`,
+  approvals: sql`floor(extract(epoch FROM greatest(
+    (SELECT max(occurred_at) FROM approval_audit_events), (SELECT max(created_at) FROM hook_decisions)
+  )) * 1000)::bigint`,
   authentication: sql`(SELECT max(timestamp) FROM auth_identity_events)`,
 };
 
@@ -62,7 +78,7 @@ function predicates(feed: AuditFeed, browse: AuditBrowse): SQL {
 
 // Lookup happens after LIMIT, once per displayed event using the sequence
 // index. Its chain neighbour can be outside the filter or on another page.
-const predecessor = sql`LEFT JOIN LATERAL (
+export const adminPredecessorJoin = sql`LEFT JOIN LATERAL (
     SELECT sequence_id AS prior_sequence, chain_hmac AS prior_hmac
     FROM admin_audit_events WHERE sequence_id < p.sequence_id
     ORDER BY sequence_id DESC LIMIT 1
@@ -91,7 +107,7 @@ export async function browsePostgres<Row, Item>(
       ORDER BY ${order}
       LIMIT ${query.limit + 1} OFFSET ${(browse.page - 1) * query.limit}
     ) p
-    ${feed === 'admin' ? predecessor : sql.empty()}
+    ${feed === 'admin' ? adminPredecessorJoin : sql.empty()}
     ORDER BY ${order}
   `)) as unknown as (Row & { high_water: string })[];
   const result = browsePage(rows, query, browse, browse.snapshot ?? Number(rows[0]?.high_water ?? 0));

@@ -27,6 +27,7 @@ Keep this file in sync with:
 | Codex | `pretooluse-codex.sh` | `codex` | Allow: exit `0` with zero stdout bytes. Deny: JSON on stdout: `hookSpecificOutput.hookEventName = "PreToolUse"`, `permissionDecision = "deny"`, `permissionDecisionReason` optional |
 | Cursor | `pretooluse-cursor.sh` | `cursor` | JSON on stdout: `{ permission: "allow" | "deny" | "ask", reason? }` |
 | VS Code / Copilot | `pretooluse-vscode.sh` | `vscode` | JSON on stdout: Claude-compatible `hookSpecificOutput` payload |
+| Custom (Standard PreToolUse) | `pretooluse-custom.sh` | `custom` | [v1 hook wire contract](../reference/hook-wire-contract.md) with `allow`, `deny` or `ask`. Outages always deny. |
 | Antigravity | `pretooluse-antigravity.sh` | `antigravity` | JSON on stdout: `{ decision: "allow" | "deny" | "ask" | "force_ask", reason? }` |
 | Gemini CLI | `pretooluse-gemini.sh` | `gemini` | JSON on stdout: `{ decision: "allow" | "deny", reason? }` |
 | Windsurf | `pretooluse-windsurf.sh` | `windsurf` | Exit `0` to allow, exit `2` to block; denial reason goes to stderr |

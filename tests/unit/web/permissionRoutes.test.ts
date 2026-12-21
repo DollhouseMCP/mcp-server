@@ -335,6 +335,14 @@ describe('permissionRoutes', () => {
   });
 
   describe('GET /api/permissions/status', () => {
+    it('shows the verified standard platform in the permission policy decision feed', async () => {
+      const app = createApp(createMockHandler(), { homeDir: tempHome, hostPlatform: 'custom' });
+      await request(app).post('/api/evaluate_permission').send({ tool_name: 'Read', input: {}, platform: 'custom' }).expect(200);
+      const status = await request(app).get('/api/permissions/status').expect(200);
+      expect(status.body.recentDecisions[0]).toMatchObject({ platform: 'custom', decision: 'allow',
+        details: expect.arrayContaining([expect.objectContaining({ label: 'Platform', value: 'Custom (Standard PreToolUse)' })]) });
+    });
+
     it('should return policy status', async () => {
       await installPermissionHook('codex', { homeDir: tempHome });
       await repairPermissionHooksOnStartup(tempHome);

@@ -29,9 +29,23 @@ process.env.MCP_INTERFACE_MODE = 'discrete';
 // a dollhousemcp `command` that points under os.tmpdir(), or at a
 // `dollhousemcp-nvm.sh` wrapper that does not exist. No real app produces that;
 // only a leaking test does. Detect-only, read-only, prefix-independent.
-import { userInfo, platform, tmpdir } from 'node:os';
+import { homedir, userInfo, platform, tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
+
+// The isolated Jest environment creates and removes a native home per suite.
+// Pin state before security tests import the server. Stdio activation
+// persistence also uses os.homedir() directly, independently of the override.
+if (expect.getState().testPath?.includes(join('tests', 'security') + sep)) {
+  const home = homedir();
+  if (home === userInfo().homedir || home !== process.env.DOLLHOUSE_HOME_DIR) {
+    throw new Error('Security tests require an isolated native home');
+  }
+  process.env.DOLLHOUSE_STATE_DIR = join(home, '.dollhouse', 'state');
+  // An empty override blocks dotenv from restoring a developer path while
+  // letting PortfolioManager use each test's baseDir or the isolated home.
+  process.env.DOLLHOUSE_PORTFOLIO_DIR = '';
+}
 
 // Mirror of getConfigPath() in src/web/routes/setupRoutes.ts for EVERY client the
 // install/open-config endpoints can resolve — not just the JSON NVM clients. Kept

@@ -12,6 +12,7 @@ const {
 const { LifecycleService } = await import('../../../../src/lifecycle/LifecycleService.js');
 
 const NOW = new Date('2026-05-26T12:00:00.000Z');
+type Sweep = (before?: Date) => Promise<number>;
 
 function stores(overrides: {
   readonly sessions?: jest.Mock<(before?: Date) => Promise<number>>;
@@ -72,6 +73,7 @@ describe('ConsoleStoreCleanupScheduler', () => {
         approvalAuditEvents: 0,
         sessionActivationEvents: 0,
         dangerZoneBlocks: 0,
+        companionAuthChallenges: 0,
       },
       errors: [],
     });
@@ -127,6 +129,7 @@ describe('ConsoleStoreCleanupScheduler', () => {
         approvalAuditEvents: 0,
         sessionActivationEvents: 0,
         dangerZoneBlocks: 0,
+        companionAuthChallenges: 0,
       },
       errors: [{ store: 'consoleSessions', error: failure }],
     });
@@ -160,6 +163,7 @@ describe('ConsoleStoreCleanupScheduler', () => {
         approvalAuditEvents: 0,
         sessionActivationEvents: 0,
         dangerZoneBlocks: 0,
+        companionAuthChallenges: 0,
       },
       errors: [
         { store: 'consoleSessions', error: sessionFailure },
@@ -169,18 +173,20 @@ describe('ConsoleStoreCleanupScheduler', () => {
     expect(cleanupStores.loginTransactionStore.sweepExpired).toHaveBeenCalledTimes(1);
   });
 
-  it('runs all four retention stores at the same cutoff even if one fails', async () => {
+  it('runs all retention stores at the same cutoff even if one fails', async () => {
     const failure = new Error('approval cleanup failed');
-    const activity = jest.fn(async () => 5);
-    const approval = jest.fn(async () => { throw failure; });
-    const activation = jest.fn(async () => 7);
-    const blocks = jest.fn(async () => 8);
+    const activity = jest.fn<Sweep>(async () => 5);
+    const approval = jest.fn<Sweep>(async () => { throw failure; });
+    const activation = jest.fn<Sweep>(async () => 7);
+    const blocks = jest.fn<Sweep>(async () => 8);
+    const challenges = jest.fn<Sweep>(async () => 9);
     const scheduler = new ConsoleStoreCleanupScheduler({
       stores: {
         ...stores({ activity }),
         approvalAuditStore: { sweepExpired: approval },
         sessionActivationStore: { sweepExpired: activation },
         dangerZoneBlockStore: { sweepExpired: blocks },
+        companionChallengeStore: { sweepExpired: challenges },
       },
       now: () => NOW,
     });
@@ -192,15 +198,16 @@ describe('ConsoleStoreCleanupScheduler', () => {
       approvalAuditEvents: 0,
       sessionActivationEvents: 7,
       dangerZoneBlocks: 8,
+      companionAuthChallenges: 9,
     });
     expect(result?.errors).toEqual([{ store: 'approvalAuditEvents', error: failure }]);
-    for (const sweep of [activity, approval, activation, blocks]) {
+    for (const sweep of [activity, approval, activation, blocks, challenges]) {
       expect(sweep).toHaveBeenCalledWith(NOW);
     }
   });
 
   it('sweeps stale runtime session presence when a runtime store is configured', async () => {
-    const runtime = jest.fn(() => Promise.resolve(4));
+    const runtime = jest.fn<Sweep>(() => Promise.resolve(4));
     const cleanupStores = stores({ runtime });
     const scheduler = new ConsoleStoreCleanupScheduler({
       stores: cleanupStores,

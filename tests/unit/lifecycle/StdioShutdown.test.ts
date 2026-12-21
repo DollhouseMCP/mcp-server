@@ -14,6 +14,18 @@ const initialize = JSON.stringify({
 }) + '\n';
 const result = { protocolVersion: '2024-11-05', capabilities: {}, serverInfo };
 
+function delayedOutput(highWaterMark: number) {
+  let output = '';
+  const stdout = new Writable({
+    highWaterMark,
+    write(chunk, _encoding, done) {
+      if (!chunk.length) return done();
+      setTimeout(() => { output += chunk; done(); }, 50);
+    },
+  });
+  return { stdout, output: () => output };
+}
+
 function fixture({ stdin = new PassThrough(), startup = Promise.resolve(), stdout = new PassThrough() }: {
   stdin?: PassThrough; startup?: Promise<void>; stdout?: Writable;
 } = {}) {
@@ -47,14 +59,7 @@ describe('stdio shutdown', () => {
   });
 
   it.each([1, 16_384])('flushes a delayed response before disposal with stdout highWaterMark %i', async highWaterMark => {
-    let output = '';
-    const stdout = new Writable({
-      highWaterMark,
-      write(chunk, _encoding, done) {
-        if (!chunk.length) return done();
-        setTimeout(() => { output += chunk; done(); }, 50);
-      },
-    });
+    const { stdout, output } = delayedOutput(highWaterMark);
     const { host, connect, dispose, close } = fixture({ stdout });
     await connect();
     host.stdin.end(initialize);
@@ -62,8 +67,8 @@ describe('stdio shutdown', () => {
     expect(dispose).not.toHaveBeenCalled();
     expect(host.exit).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1);
-    expect(output.endsWith('\n')).toBe(true);
-    expect(JSON.parse(output)).toEqual({ jsonrpc: '2.0', id: 0, result });
+    expect(output().endsWith('\n')).toBe(true);
+    expect(JSON.parse(output())).toEqual({ jsonrpc: '2.0', id: 0, result });
     expect(dispose).toHaveBeenCalledTimes(1);
     expect(close).toHaveBeenCalledTimes(1);
     expect(host.exit).toHaveBeenCalledWith(0);
@@ -80,6 +85,29 @@ describe('stdio shutdown', () => {
     expect(dispose).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(75);
     expect(JSON.parse(stdout.read().toString())).toEqual({ jsonrpc: '2.0', id: 0, result });
+    expect(host.exit).toHaveBeenCalledWith(0);
+  });
+
+  it('delivers every complete frame to a slow reader across multiple buffered writes', async () => {
+    const stdout = new PassThrough({ highWaterMark: 1024 });
+    const { host, transport, dispose } = fixture({ stdout });
+    await transport.start();
+    const replies = Array.from({ length: 21 }, (_, id) => ({
+      jsonrpc: '2.0' as const, id, result: { text: 'x'.repeat(512) },
+    }));
+    // The SDK installs a drain listener for each backpressured send.
+    stdout.setMaxListeners(replies.length);
+    host.stdin.end(replies.map(({ id }) => initialize.replace('"id":0', `"id":${id}`)).join(''));
+    const sent = Promise.all(replies.map(reply => transport.send(reply)));
+    await jest.advanceTimersByTimeAsync(100);
+    expect(stdout.writableNeedDrain).toBe(true);
+    expect(dispose).not.toHaveBeenCalled();
+    expect(host.exit).not.toHaveBeenCalled();
+    let output = '';
+    stdout.on('data', chunk => { output += chunk; });
+    await sent;
+    await jest.advanceTimersByTimeAsync(1);
+    expect(output).toBe(replies.map(reply => JSON.stringify(reply) + '\n').join(''));
     expect(host.exit).toHaveBeenCalledWith(0);
   });
 
@@ -114,13 +142,49 @@ describe('stdio shutdown', () => {
     expect(host.exit).toHaveBeenCalledWith(0);
   });
 
-  it('bounds the wait for a missing response', async () => {
-    const { host, transport } = fixture();
+  it.each(['throw', 'reject'])('releases the request ID when send fails via %s', async failure => {
+    const error = new Error('send failed');
+    jest.spyOn(StdioServerTransport.prototype, 'send').mockImplementationOnce(() => {
+      if (failure === 'throw') throw error;
+      return Promise.reject(error);
+    });
+    const { host, transport, dispose } = fixture();
+    await transport.start();
+    host.stdin.end(initialize);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(dispose).not.toHaveBeenCalled();
+    await expect(transport.send({ jsonrpc: '2.0', id: 0, result })).rejects.toBe(error);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(host.exit).toHaveBeenCalledWith(0);
+  });
+
+  it('disposes and closes before failing a missing response at the drain deadline', async () => {
+    const { host, transport, dispose, close } = fixture();
     await transport.start();
     host.stdin.end(initialize);
     await jest.advanceTimersByTimeAsync(3_999);
+    expect(dispose).not.toHaveBeenCalled();
     expect(host.exit).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(host.exit.mock.invocationCallOrder[0]);
+    expect(host.exit).toHaveBeenCalledWith(1);
+  });
+
+  it('bounds stalled disposal with a fresh deadline after a stdout timeout', async () => {
+    const stdout = new Writable({ write() { /* reader never catches up */ } });
+    const { host, connect, dispose } = fixture({ stdout });
+    dispose.mockReturnValue(new Promise<void>(() => {}));
+    await connect();
+    host.stdin.end(initialize);
+    await jest.advanceTimersByTimeAsync(4_000);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(3_999);
+    expect(host.exit).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(host.exit).toHaveBeenCalledTimes(1);
     expect(host.exit).toHaveBeenCalledWith(1);
   });
 
@@ -153,6 +217,49 @@ describe('stdio shutdown', () => {
     host.emit('SIGINT');
     await jest.advanceTimersByTimeAsync(4_000);
     expect(host.exit).toHaveBeenCalledWith(1);
+  });
+
+  it.each([1, 16_384])('flushes a reply queued during memory handoff with highWaterMark %i', async highWaterMark => {
+    const { stdout, output } = delayedOutput(highWaterMark);
+    const { host, transport, memory, close } = fixture({ stdout });
+    await transport.start();
+    const request = memory.runRequest(() => new Promise<void>(resolve => setTimeout(resolve, 5_000)));
+    const sent = request.then(() => transport.send({ jsonrpc: '2.0', id: 0, result }));
+    host.stdin.end(initialize);
+    await jest.advanceTimersByTimeAsync(4_000);
+    expect(memory.getSummary().state).toBe('quiescing');
+    await jest.advanceTimersByTimeAsync(1_049);
+    expect(memory.getSummary().state).toBe('drained');
+    expect(stdout.writableLength).toBeGreaterThan(0);
+    expect(close).not.toHaveBeenCalled();
+    expect(host.exit).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    await sent;
+    expect(JSON.parse(output())).toEqual({ jsonrpc: '2.0', id: 0, result });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(host.exit).toHaveBeenCalledWith(0);
+  });
+
+  it.each(['timeout', 'EPIPE'])('bounds the final flush after memory handoff on %s', async reason => {
+    const stdout = new Writable({ write() { /* the late reply stays queued */ } });
+    const { host, transport, memory, dispose } = fixture({ stdout });
+    await transport.start();
+    const request = memory.runRequest(() => new Promise<void>(resolve => setTimeout(resolve, 5_000)));
+    const sent = request.then(() => transport.send({ jsonrpc: '2.0', id: 0, result }));
+    host.stdin.end(initialize);
+    await jest.advanceTimersByTimeAsync(5_000);
+    await sent;
+    expect(host.exit).not.toHaveBeenCalled();
+    if (reason === 'EPIPE') {
+      stdout.emit('error', { code: reason });
+    } else {
+      await jest.advanceTimersByTimeAsync(3_999);
+      expect(host.exit).not.toHaveBeenCalled();
+    }
+    await jest.advanceTimersByTimeAsync(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(host.exit).toHaveBeenCalledTimes(1);
+    expect(host.exit).toHaveBeenCalledWith(reason === 'EPIPE' ? 0 : 1);
   });
 
   it('hands a stalled RPC to the memory drain at the deadline and retains refused work', async () => {
@@ -298,14 +405,19 @@ describe('stdio shutdown', () => {
     expect(host.exit).toHaveBeenCalledWith(0);
   });
 
-  it('cancels the fallback on drain refusal and permits a later signal to retry', async () => {
+  it('ignores stream errors and EOF while refused until a later signal retries', async () => {
     const { host, memory, transport, dispose } = fixture();
     let retained = true;
     memory.registerOwner({ hasRetainedMemoryWork: () => retained, flushPendingSaves: async () => {} });
     host.stdin.emit('end');
     await jest.advanceTimersByTimeAsync(5_000);
     expect(memory.getSummary().state).toBe('refused');
+    host.stdin.emit('error', { code: 'ECONNRESET' });
+    host.stdout.emit('error', { code: 'EPIPE' });
+    host.stderr.emit('error', { code: 'EIO' });
     host.stdin.emit('close');
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(memory.getSummary().state).toBe('refused');
     expect(dispose).toHaveBeenCalledTimes(1);
     expect(transport.close).not.toHaveBeenCalled();
     expect(host.exit).not.toHaveBeenCalled();

@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { SUPPORTED_PLATFORMS } from '../../../handlers/mcp-aql/evaluatePermission.js';
 import type { HookApprovalGrant } from './HookApprovalGrant.js';
+import type { ModelIntegrity } from '../../../utils/modelIntegrity.js';
 import { assertUuid } from '../../stores/ConsoleStoreValidation.js';
 
 export type HookBindingMode = 'pinned' | 'host-strictest-union' | 'strict-single';
@@ -14,6 +15,7 @@ export interface HookCredential {
 }
 export type PublicHookCredential = Omit<HookCredential, 'tokenHash' | 'authzVersion'>;
 export interface HookDecisionAudit {
+  model_integrity?: ModelIntegrity;
   id: string; userId: string; credentialId: string; installationId: string;
   toolName: string; inputHash: string; decision: 'allow' | 'deny' | 'ask' | 'outage';
   reasonCode: 'policy' | 'session_unavailable' | 'approval_required' | 'rate_limited' | 'evaluation_unavailable';
