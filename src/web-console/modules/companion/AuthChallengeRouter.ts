@@ -1,22 +1,31 @@
 import { Router, json, type ErrorRequestHandler } from 'express';
 import { z } from 'zod';
 import { normalizeIp } from '../../../auth/embedded-as/rateLimit.js';
+import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
 import { rejectRequest, reserveRequest, secureTransport, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
 import { challengeIdSchema, signingKeyId } from './authChallengeCrypto.js';
 import type { AuthChallenges } from './AuthChallenges.js';
 
+// Reject altered protocol values to preserve signed bytes and opaque identifiers.
+function canonical(value: string): boolean {
+  const checked = UnicodeValidator.normalize(value);
+  return checked.isValid && checked.normalizedContent === value;
+}
+
+const challengeId = challengeIdSchema.refine(canonical);
 const proof = {
-  device_id: z.uuid(), key_id: signingKeyId, confirmation_method: z.enum(['biometric', 'passcode']),
-  signature: z.string(),
+  device_id: z.uuid().refine(canonical), key_id: signingKeyId.refine(canonical),
+  confirmation_method: z.enum(['biometric', 'passcode']).refine(canonical),
+  signature: z.string().refine(canonical),
 };
-const approve = z.strictObject({ ...proof, number_choice: z.string().optional() });
+const approve = z.strictObject({ ...proof, number_choice: z.string().refine(canonical).optional() });
 const deny = z.strictObject({ ...proof, report_unrecognized: z.boolean().optional() });
-const idempotency = z.string().regex(/^[a-zA-Z0-9._~-]{1,128}$/u);
+const idempotency = z.string().regex(/^[a-zA-Z0-9._~-]{1,128}$/u).refine(canonical);
 
 export function mobileChallengeRouter(challenges: AuthChallenges): Router {
   const router = Router();
   router.param('id', (_req, res, next, id) => {
-    if (!challengeIdSchema.safeParse(id).success) return rejectRequest(res, 404, 'challenge_not_found');
+    if (!challengeId.safeParse(id).success) return rejectRequest(res, 404, 'challenge_not_found');
     next();
   });
   router.get('/:id', async (req, res) => {
@@ -37,7 +46,8 @@ export function mobileChallengeRouter(challenges: AuthChallenges): Router {
 }
 
 // Never echo an arbitrary User-Agent or forward a client-supplied location.
-function requesterSummary(agent = '') {
+function requesterSummary(rawAgent = '') {
+  const agent = UnicodeValidator.normalize(rawAgent).normalizedContent;
   const browsers = [['Edg/', 'Edge'], ['Firefox/', 'Firefox'], ['Chrome/', 'Chrome'], ['Safari/', 'Safari']];
   const systems = [['iPhone', 'iOS'], ['iPad', 'iPadOS'], ['Android', 'Android'], ['Windows', 'Windows'],
     ['Macintosh', 'macOS'], ['Linux', 'Linux']];
@@ -52,7 +62,8 @@ export function qrLoginRouter(challenges: AuthChallenges | undefined, windows: C
     res.set('Cache-Control', 'no-store');
     if (!secureTransport(req)) return rejectRequest(res, 400, 'https_required');
     if (!challenges) return rejectRequest(res, 503, 'companion_unavailable');
-    if (req.get('Origin') && req.get('Origin') !== challenges.origin) return rejectRequest(res, 403, 'invalid_origin');
+    const origin = req.get('Origin');
+    if (origin && (!canonical(origin) || origin !== challenges.origin)) return rejectRequest(res, 403, 'invalid_origin');
     const ip = normalizeIp(req.ip ?? req.socket.remoteAddress ?? '');
     const create = req.method === 'POST';
     const scope = create ? 'companion:qr-create' : 'companion:qr-poll';
@@ -65,7 +76,7 @@ export function qrLoginRouter(challenges: AuthChallenges | undefined, windows: C
     });
     router.get('/:id/status', async (req, res) => {
       const token = req.get('X-QR-Poll-Token');
-      if (!token || !/^[A-Za-z0-9_-]{43}$/u.test(token) || !challengeIdSchema.safeParse(req.params.id).success) {
+      if (!token || !canonical(token) || !/^[A-Za-z0-9_-]{43}$/u.test(token) || !challengeId.safeParse(req.params.id).success) {
         return rejectRequest(res, 403, 'invalid_poll_token');
       }
       const result = await challenges.poll(req.params.id, token);

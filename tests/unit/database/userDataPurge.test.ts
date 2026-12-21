@@ -18,6 +18,7 @@ import {
   authAllowlist,
   authIdentityEvents,
   authKv,
+  companionAuthChallenges,
   companionIngestTokens,
   companionPushDevices,
   consoleLoginTransactions,
@@ -194,7 +195,7 @@ describe('purgeUserScopedData', () => {
       sessionActivityEvents, portfolioSyncJobs, userIntegrations, userOauthTokens,
       integrationProviderDescriptors, securityInvalidationEvents, runtimeSessionPresence,
       sessionActivationEvents, approvalAuditEvents, consoleLoginTransactions, consoleSessions,
-      hookDeviceAuthorizations, companionPushDevices, companionIngestTokens,
+      hookDeviceAuthorizations, companionAuthChallenges, companionPushDevices, companionIngestTokens,
       sessions, userSettings, elements, dangerZoneBlocks, dangerZoneBlockEvidence,
     ]) {
       expect(tables).toContain(table);
@@ -203,6 +204,8 @@ describe('purgeUserScopedData', () => {
     expect(deletes.find(d => d.table === elements)?.predicate).toEqual(eq(elements.userId, USER_ID));
     expect(deletes.find(d => d.table === hookDeviceAuthorizations)?.predicate)
       .toEqual(eq(hookDeviceAuthorizations.userId, USER_ID));
+    expect(deletes.find(d => d.table === companionAuthChallenges)?.predicate)
+      .toEqual(eq(companionAuthChallenges.userId, USER_ID));
     expect(deletes.find(d => d.table === companionPushDevices)?.predicate)
       .toEqual(eq(companionPushDevices.userId, USER_ID));
     expect(deletes.find(d => d.table === companionIngestTokens)?.predicate)

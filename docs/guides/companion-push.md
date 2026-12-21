@@ -48,6 +48,8 @@ For a scanned QR URL or an `AUTH_MFA_CHALLENGE` push, fetch `GET /api/v1/compani
 
 POST to the same path with `/approve` or `/deny` appended. Send a fresh `Idempotency-Key` per decision and reuse it on retry. Include `device_id`, `key_id`, `confirmation_method` (`biometric` or `passcode`) and `signature`. Only push approval includes `number_choice`. Denials can include `report_unrecognized`.
 
+If the device signs an incorrect number, the server marks the push challenge as `denied`. On HTTP 400 `invalid_number_choice`, dismiss the prompt. Further decisions return HTTP 409 `already_resolved`. Mobile GET continues to show `approved` after the initiating transaction consumes an approval.
+
 Sign the UTF-8 string formed by joining these six values with LF using ES256. Use `dollhouse-auth-v1`, the challenge ID, origin, action (`approve` or `deny`), exact `expires_at` and the selected two-digit string. Use an empty sixth value when no number applies. Encode the raw 64-byte IEEE P1363 signature as unpadded base64url.
 
 ## Gatekeeper approvals

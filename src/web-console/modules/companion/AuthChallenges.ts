@@ -39,31 +39,41 @@ function receipt(input: Decision): Resolution {
   };
 }
 
+function mobileStatus(row: Challenge) {
+  if (row.status === 'pending' && expired(row)) return 'expired';
+  return row.status === 'consumed' ? 'approved' : row.status;
+}
+
 function isReplay(row: Challenge, fields: Resolution): boolean {
-  const previous = row.status === 'consumed' ? 'approved' : row.status;
-  return previous === fields.status && row.idempotencyKey === fields.idempotencyKey
+  return mobileStatus(row) === fields.status && row.idempotencyKey === fields.idempotencyKey
     && row.approvedByDeviceId === fields.approvedByDeviceId && row.approvedByKeyId === fields.approvedByKeyId
     && row.confirmationMethod === fields.confirmationMethod && row.reportUnrecognized === fields.reportUnrecognized;
 }
 
 async function validateProof(tx: MobileTransaction, row: Challenge, input: Decision): Promise<Result | undefined> {
   const needsNumber = row.kind === 'push_mfa' && input.action === 'approve';
-  if (needsNumber && !/^[0-9]{2}$/u.test(input.number_choice ?? '')) return failure(400, 'invalid_number_choice');
   if (!needsNumber && input.number_choice !== undefined) return failure(400, 'invalid_request');
   const key = await tx.signingKey(input.device_id, input.key_id);
   if (!key) return failure(403, 'device_not_enrolled');
   if (!verifyDecision(key, row, input)) return failure(403, 'invalid_signature');
-  if (needsNumber && !matchesNumber(row.expectedNumber, input.number_choice)) return failure(400, 'invalid_number_choice');
+  if (needsNumber && !matchesNumber(row.expectedNumber, input.number_choice)) {
+    // A failed approval must neither replay as a successful denial nor roll back
+    // on a conflicting idempotency key from another challenge.
+    if (row.status === 'pending' && !await tx.resolve({ ...receipt(input), status: 'denied', idempotencyKey: null })) {
+      return failure(410, 'challenge_expired');
+    }
+    return failure(400, 'invalid_number_choice');
+  }
   return undefined;
 }
 
 async function decideLocked(tx: MobileTransaction, userId: string, origin: string, input: Decision): Promise<Result> {
   const row = tx.challenge;
   if (!visible(row, userId, origin)) return failure(404, 'challenge_not_found');
-  if (expired(row)) return failure(410, 'challenge_expired');
   const fields = receipt(input);
   const changed = row.status === 'pending';
-  if (!changed && !isReplay(row, fields)) return failure(409, 'already_resolved');
+  if (!changed && row.status !== 'expired' && !isReplay(row, fields)) return failure(409, 'already_resolved');
+  if (expired(row)) return failure(410, 'challenge_expired');
   const error = await validateProof(tx, row, input);
   if (error) return error;
   if (changed && !await tx.resolve(fields)) return failure(410, 'challenge_expired');
@@ -134,7 +144,7 @@ export class AuthChallenges {
     if (!visible(row, userId, this.origin)) return failure(404, 'challenge_not_found');
     return { status: 200, body: {
       challenge_id: id, kind: row.kind, origin: row.origin,
-      status: row.status === 'pending' && expired(row) ? 'expired' : row.status,
+      status: mobileStatus(row),
       requester_summary: row.requesterSummary, approximate_location: row.approximateLocation,
       created_at: row.createdAt.toISOString(), expires_at: row.expiresAt.toISOString(),
       ...(row.kind === 'push_mfa' ? { number_choices: row.numberChoices } : {}),
@@ -144,6 +154,13 @@ export class AuthChallenges {
   async decide(userId: string, id: string, input: Decision): Promise<Result> {
     try {
       const result = await this.store.decide(userId, id, tx => decideLocked(tx, userId, this.origin, input));
+      const code = result.body.code;
+      if (code === 'invalid_signature' || code === 'invalid_number_choice' || code === 'device_not_enrolled') {
+        SecurityMonitor.logSecurityEvent({
+          type: 'VERIFICATION_FAILED', severity: 'MEDIUM', source: 'CompanionAuthChallenges',
+          details: 'Companion challenge verification failed', metadata: { user_id: userId, challenge_id: id, code },
+        });
+      }
       if (result.changed) audit(userId, id, 'Companion challenge ' + result.body.status, input.report_unrecognized);
       return result;
     } catch (error) {

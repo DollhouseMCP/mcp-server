@@ -130,6 +130,7 @@ describe('Companion signed authentication challenges', () => {
       challenge_id: id, status: 'consumed', user_id: f.user, expires_at: expiresAt,
     });
     await poll().expect(409);
+    expect((await f.inspect(id).expect(200)).body.status).toBe('approved');
     await approve().expect(200, { challenge_id: id, status: 'approved' });
     f.switchUser();
     await f.inspect(id).expect(404);
@@ -140,6 +141,7 @@ describe('Companion signed authentication challenges', () => {
     const { body: { challenge_id: id } } = await f.create();
     const proof = f.proof(id);
     await f.post(id, 'approve', '').send(proof).expect(400);
+    await f.post(id).send({ ...proof, signature: proof.signature + '\u200b' }).expect(400, { code: 'invalid_request' });
     await f.post(id).send({ ...proof, number_choice: '00' }).expect(400);
     await f.post(id).send({ ...proof, device_id: randomUUID() }).expect(403, { code: 'device_not_enrolled' });
     await f.post(id).send({ ...proof, key_id: randomUUID() }).expect(403, { code: 'device_not_enrolled' });
@@ -170,12 +172,11 @@ describe('Companion signed authentication challenges', () => {
     expect(choices).toHaveLength(3);
     expect(new Set(choices).size).toBe(3);
     expect(choices).toContain(answer);
-    for (const choice of choices) expect(choice).toMatch(/^[0-9]{2}$/u);
+    for (const choice of choices) expect(choice).toMatch(/^\d{2}$/u);
     const wrong = choices.find(n => n !== answer);
-    await f.post(id).send(f.proof(id)).expect(400, { code: 'invalid_number_choice' });
-    await f.post(id).send(f.proof(id, 'approve', wrong)).expect(400, { code: 'invalid_number_choice' });
     const proof = f.proof(id, 'approve', answer);
     await f.post(id).send({ ...proof, number_choice: wrong }).expect(403, { code: 'invalid_signature' });
+    expect((await f.inspect(id).expect(200)).body.status).toBe('pending');
     const key = randomUUID();
     const send = () => f.post(id, 'approve', key).send(proof);
     const first = await send().expect(200);
@@ -185,7 +186,39 @@ describe('Companion signed authentication challenges', () => {
     expect(await f.challenges.consumePushMfaChallenge(randomUUID(), id)).toBe(false);
     expect(await f.challenges.consumePushMfaChallenge(f.user, id)).toBe(true);
     expect(await f.challenges.consumePushMfaChallenge(f.user, id)).toBe(false);
+    expect((await f.inspect(id).expect(200)).body.status).toBe('approved');
     await send().expect(200, first.body);
+  });
+
+  it('denies a signed wrong choice exactly once and audits each failed proof without logging the proof', async () => {
+    const f = fixture();
+    const { challenge_id: id, expected_number: answer } = (await f.trigger())!;
+    const log = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    const wrong = f.rows.get(id)!.numberChoices!.find(n => n !== answer)!;
+    const key = randomUUID();
+    const input = f.proof(id, 'approve', wrong);
+    const correct = f.proof(id, 'approve', answer);
+    await f.post(id).send({ ...input, device_id: randomUUID() }).expect(403, { code: 'device_not_enrolled' });
+    await f.post(id).send({ ...input, signature: correct.signature }).expect(403, { code: 'invalid_signature' });
+    await f.post(id, 'approve', key).send(input).expect(400, { code: 'invalid_number_choice' });
+    expect((await f.inspect(id).expect(200)).body.status).toBe('denied');
+    await f.post(id).send(correct).expect(409, { code: 'already_resolved' });
+    await f.post(id, 'approve', key).send(input).expect(409, { code: 'already_resolved' });
+    await f.post(id, 'deny', key).send(f.proof(id, 'deny')).expect(409, { code: 'already_resolved' });
+    expect(await f.challenges.consumePushMfaChallenge(f.user, id)).toBe(false);
+    const failures = log.mock.calls.map(([event]) => event).filter(event => event.source === 'CompanionAuthChallenges');
+    expect(failures.map(event => event.metadata)).toEqual(
+      ['device_not_enrolled', 'invalid_signature', 'invalid_number_choice'].map(code =>
+        ({ user_id: f.user, challenge_id: id, code })),
+    );
+    expect(JSON.stringify(failures)).not.toContain(input.signature);
+  });
+
+  it('rejects a signed push approval without a number', async () => {
+    const f = fixture();
+    const { challenge_id: id } = (await f.trigger())!;
+    await f.post(id).send(f.proof(id)).expect(400, { code: 'invalid_number_choice' });
+    expect((await f.inspect(id).expect(200)).body.status).toBe('denied');
   });
 
   it('requires a signed denial, audits reports once and hides push requests from other users', async () => {
@@ -201,7 +234,8 @@ describe('Companion signed authentication challenges', () => {
     expect(log).toHaveBeenCalledWith(expect.objectContaining({
       source: 'CompanionAuthChallenges', severity: 'HIGH', metadata: expect.objectContaining({ report_unrecognized: true }),
     }));
-    expect(log.mock.calls.filter(([event]) => event.source === 'CompanionAuthChallenges')).toHaveLength(1);
+    expect(log.mock.calls.filter(([event]) =>
+      event.source === 'CompanionAuthChallenges' && event.type === 'OPERATION_COMPLETED')).toHaveLength(1);
     expect(f.rows.get(id)?.reportUnrecognized).toBe(true);
     const next = (await f.trigger())!;
     f.switchUser();
@@ -213,7 +247,7 @@ describe('Companion signed authentication challenges', () => {
   it('expires outstanding signatures and unredeemed approvals', async () => {
     const f = fixture();
     const { challenge_id: id, expected_number: answer } = (await f.trigger())!;
-    const { body } = await f.create();
+    const { body } = await f.create().expect(200);
     await f.post(body.challenge_id).send(f.proof(body.challenge_id)).expect(200);
     jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 91_000);
     await f.post(id).send(f.proof(id, 'approve', answer)).expect(410, { code: 'challenge_expired' });

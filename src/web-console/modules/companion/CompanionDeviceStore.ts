@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { DevicePublicKey } from './authChallengeCrypto.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
@@ -27,9 +28,9 @@ function identity(userId: string, bundle: string, environment: string, hash: str
   return { table: 'companion_push_devices', kind: 'apns', kid } as const;
 }
 
-function audit(details: string): void {
+function audit(details: string, metadata?: Record<string, string>): void {
   SecurityMonitor.logSecurityEvent({
-    type: 'OPERATION_COMPLETED', severity: 'LOW', source: 'CompanionDeviceStore', details,
+    type: 'OPERATION_COMPLETED', severity: 'LOW', source: 'CompanionDeviceStore', details, metadata,
   });
 }
 
@@ -42,17 +43,24 @@ export class CompanionDeviceStore {
     const deviceTokenHash = createHash('sha256').update(token).digest('hex');
     const deviceToken = this.envelope().seal(identity(userId, bundleId, apnsEnvironment, deviceTokenHash), Buffer.from(token));
     const fields = {
-      deviceSigningKeyId: input.device_signing_key_id,
-      deviceSigningPublicKey: input.device_signing_public_key,
       deviceToken, apnsEnvironment, deviceLabel: input.device_label ?? null, appVersion: input.app_version ?? null,
     };
-    const [row] = await withUserContext(this.db, userId, tx => tx.insert(devices)
-      .values({ userId, bundleId, deviceTokenHash, ...fields })
-      .onConflictDoUpdate({
-        target: [devices.userId, devices.bundleId, devices.deviceTokenHash],
-        set: { ...fields, lastSeenAt: sql`now()`, revokedAt: null },
-      }).returning(metadata));
+    const { row, keyEvent } = await withUserContext(this.db, userId, async tx => {
+      // The upsert locks this device through the key comparison and update.
+      const [{ previousId, previousKey, ...row }] = await tx.insert(devices)
+        .values({ userId, bundleId, deviceTokenHash, ...fields })
+        .onConflictDoUpdate({
+          target: [devices.userId, devices.bundleId, devices.deviceTokenHash],
+          set: { ...fields, lastSeenAt: sql`now()`, revokedAt: null },
+        }).returning({ ...metadata, previousId: devices.deviceSigningKeyId, previousKey: devices.deviceSigningPublicKey });
+      const { device_signing_key_id: keyId, device_signing_public_key: key } = input;
+      if (!keyId || !key || (previousId === keyId && isDeepStrictEqual(previousKey, key))) return { row };
+      await tx.update(devices).set({ deviceSigningKeyId: keyId, deviceSigningPublicKey: key })
+        .where(and(eq(devices.userId, userId), eq(devices.id, row.device_id)));
+      return { row, keyEvent: previousId ? 'Companion signing key rotated' : 'Companion signing key enrolled' };
+    });
     audit('Companion device registered');
+    if (keyEvent) audit(keyEvent, { user_id: userId, device_id: row.device_id });
     return row;
   }
 

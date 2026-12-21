@@ -7,6 +7,7 @@ import {
   authAllowlist,
   authIdentityEvents,
   authKv,
+  companionAuthChallenges,
   companionIngestTokens,
   companionPushDevices,
   consoleLoginTransactions,
@@ -98,6 +99,7 @@ export async function purgeUserScopedData(
   await tx.delete(dangerZoneBlockEvidence).where(eq(dangerZoneBlockEvidence.userId, userId));
   await tx.delete(hookCredentials).where(eq(hookCredentials.userId, userId));
   await tx.delete(hookDeviceAuthorizations).where(eq(hookDeviceAuthorizations.userId, userId));
+  await tx.delete(companionAuthChallenges).where(eq(companionAuthChallenges.userId, userId));
   await tx.delete(companionPushDevices).where(eq(companionPushDevices.userId, userId));
   await tx.delete(companionIngestTokens).where(eq(companionIngestTokens.userId, userId));
   await tx.delete(sessions).where(eq(sessions.userId, userId));

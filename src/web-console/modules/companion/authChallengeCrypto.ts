@@ -30,7 +30,7 @@ export function pollDigest(value: string): Buffer {
 }
 
 export function matchesNumber(expected: string | null, choice?: string): boolean {
-  return !!expected && !!choice && /^[0-9]{2}$/u.test(expected) && /^[0-9]{2}$/u.test(choice)
+  return !!expected && !!choice && /^\d{2}$/u.test(expected) && /^\d{2}$/u.test(choice)
     && timingSafeEqual(Buffer.from(expected), Buffer.from(choice));
 }
 
