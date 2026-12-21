@@ -29,7 +29,7 @@ describe('MCP Tools Security Tests', () => {
 
     testDir = path.join(homedir(), '.dollhouse', 'portfolio');
     expect(homedir()).not.toBe(userInfo().homedir);
-    expect(process.env.DOLLHOUSE_PORTFOLIO_DIR).toBe(testDir);
+    expect(process.env.DOLLHOUSE_PORTFOLIO_DIR).toBeFalsy();
     expect(process.env.DOLLHOUSE_STATE_DIR).toBe(path.join(homedir(), '.dollhouse', 'state'));
     await fs.mkdir(testDir, { recursive: true });
 
