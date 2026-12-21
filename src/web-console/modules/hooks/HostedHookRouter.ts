@@ -40,7 +40,7 @@ export function parseHostedHookInput(raw: unknown, platform: string): { native: 
   if (native ? platform !== 'claude_code' : Object.hasOwn(b, 'session_id') || Object.hasOwn(b, 'sessionId')) return null;
   if (b.platform !== undefined && b.platform !== platform) return null;
   const tool = b.tool_name, input = native ? b.tool_input : b.input;
-  if (typeof tool !== 'string' || !tool.trim() || tool.length > 200 || /\p{Cc}/u.test(tool) ||
+  if (typeof tool !== 'string' || !tool.trim() || tool.length > 200 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(tool) ||
       !input || typeof input !== 'object' || Array.isArray(input)) return null;
   return { native, input: { tool_name: tool.normalize('NFC'), input: input as Record<string, unknown> } };
 }

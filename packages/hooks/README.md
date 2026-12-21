@@ -41,10 +41,19 @@ Setup checks for the paths below. Any one match is enough. Names are case-insens
 | Windsurf | `windsurf`, `devin`, `devin-desktop` | `~/.codeium/windsurf`, `~/.windsurf`, `~/.devin` | No |
 | Gemini CLI | `gemini`, `gemini-cli`, `gemini-cli-mcp-client` | `~/.gemini` | No |
 | Antigravity | `antigravity`, `antigravity-client`, `antigravity-cli` | `~/.gemini/antigravity`, `~/.antigravity`, `~/.gemini/config/hooks.json` | No |
+| Custom (Standard PreToolUse) | `custom`, `generic` | Explicit opt-in only | No |
 
 **VS Code** uses `~/Library/Application Support/Code/User` on macOS, `~/.config/Code/User` on Linux and `%APPDATA%\Code\User` on Windows (falling back to `~/AppData/Roaming/Code/User` if `APPDATA` is unset).
 
 For **Grok Build (Cursor)**, setup writes `~/.cursor/hooks.json` for the Agents Window. If `~/.grok` exists, it also writes a command hook to `~/.grok/hooks/dollhouse-gatekeeper.json`. Both registrations share one `cursor` installation.
+
+## Other tools (Custom / Standard PreToolUse)
+
+```sh
+npx -y @dollhousemcp/hooks setup --platform custom --device-label "Example agent"
+```
+
+Use `custom` or `generic` for a tool that can run a command before each action. Approve the device, register the printed wrapper command in your tool and run the printed smoke test. Setup leaves editor settings alone. By default, connect an MCP session named `custom` for your account. For the JSON formats, manual installation, direct HTTPS calls and how to handle `allow`, `deny` and `ask`, see the [v1 hook wire contract](https://github.com/DollhouseMCP/mcp-server/blob/main/docs/reference/hook-wire-contract.md).
 
 ## Commands and options
 
@@ -82,7 +91,7 @@ npx -y @dollhousemcp/hooks setup --platform vscode --no-open --device-label "Rem
 
 ### `status`
 
-`dollhouse-hooks status` checks local settings and profiles for all seven tools. It takes no options and makes no request to the Console.
+`dollhouse-hooks status` checks local settings and profiles for all platforms. It takes no options and makes no request to the Console. For Custom, it checks the executable wrapper and valid, non-revoked profile only.
 
 | Column | Meaning |
 | --- | --- |

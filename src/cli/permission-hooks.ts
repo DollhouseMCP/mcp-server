@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { homedir, hostname } from 'node:os';
+import { resolve } from 'node:path';
 import { stdin, stderr, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
@@ -8,7 +9,9 @@ import { promisify } from 'node:util';
 import { HOOK_PLATFORMS, validateHookInstallationId, validateHookProfile, validateRemoteHookEndpoint } from '../../scripts/permission-hook-profile.mjs';
 import { authorizeHookDevice, DEFAULT_HOOK_ORIGIN, getSetupOrigin, HookCliError } from '../utils/hookCliDevice.js';
 import { detectHookPlatforms, getHookCliStatus } from '../utils/hookCliStatus.js';
+import { hookScriptCommand } from '../utils/hookScriptCommand.js';
 import { HIGH_RISK_HOOK_PLATFORMS, HOOK_PLATFORM_LABELS, normalizeHookPlatform, type HookPlatform } from '../utils/hookPlatforms.js';
+import { getPermissionHookRunDir } from '../utils/permissionHookShared.js';
 import { installRemotePermissionHook } from '../utils/remotePermissionHooks.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
 
@@ -20,7 +23,8 @@ const USAGE = `Usage
   dollhouse-hooks install --platform HOST --endpoint HTTPS_URL --installation-id UUID [--high-risk-only]
   dollhouse-hooks --version (standalone @dollhousemcp/hooks package)
 
-  Grok Build (Cursor) accepts --platform cursor, grok-build, or grok.`;
+  Grok Build (Cursor) accepts --platform cursor, grok-build, or grok.
+  Custom (Standard PreToolUse) requires --platform custom or generic.`;
 
 const commandOptions = {
   setup: { text: ['--endpoint', '--platform', '--device-label'], flags: ['--high-risk-only', '--no-open'] },
@@ -105,6 +109,19 @@ async function choosePlatforms(raw: string | undefined, highRiskOnly: boolean) {
   return stdin.isTTY && stderr.isTTY ? pickPlatforms(eligible) : eligible;
 }
 
+function printCustomIntegration(scriptPath: string) {
+  const command = hookScriptCommand(scriptPath, 'direct', resolve(getPermissionHookRunDir()));
+  const input = '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pwd"}}';
+  stdout.write(`\nInstalled wrapper  ${scriptPath}
+PreToolUse command  ${command}
+stdin   ${input}
+stdout  {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":""}}
+Run only on allow. Block on deny or error. On ask, require explicit approval.
+Smoke test
+printf '%s\\n' '${input}' | ${command}
+`);
+}
+
 async function setup(values: Map<string, string>, flags: Set<string>) {
   const origin = getSetupOrigin(values.get('--endpoint') ?? DEFAULT_HOOK_ORIGIN);
   const deviceLabel = values.get('--device-label') ?? hostname();
@@ -117,13 +134,16 @@ async function setup(values: Map<string, string>, flags: Set<string>) {
   const handoff = await authorizeHookDevice(origin, { platforms, deviceLabel, highRiskOnly }, !flags.has('--no-open'));
   stdout.write(PLATFORM_COLUMN + 'Installed\n');
   let failed = false;
+  let customScript: string | undefined;
   // The installers share runtime assets. Finish each write before starting the next host.
   await visitSequentially(handoff.values(), async ({ platform, profile }) => {
     const result = await installRemotePermissionHook(HOOK_PLATFORMS[platform], profile, { highRiskOnly }).catch(() => null);
     const installed = result?.installed === true && result.configured;
+    if (installed && platform === 'custom') customScript = result.scriptPath;
     stdout.write(HOOK_PLATFORM_LABELS[platform].padEnd(PLATFORM_COLUMN.length) + (installed ? '✓' : '✗') + '\n');
     failed ||= !installed;
   });
+  if (customScript) printCustomIntegration(customScript);
   if (failed) {
     throw new HookCliError('Some hooks could not be installed. Check dollhouse-hooks status and your tool settings before retrying.');
   }
@@ -148,6 +168,7 @@ async function manualInstall(values: Map<string, string>, highRiskOnly: boolean)
     const profile = validateHookProfile({ version: 1, mode: 'remote', endpoint, installationId, token });
     const installed = await installRemotePermissionHook(HOOK_PLATFORMS[id], profile, { highRiskOnly });
     if (!installed.configured) throw new HookCliError('The hook is disabled in your tool settings.');
+    if (id === 'custom' && installed.scriptPath) printCustomIntegration(installed.scriptPath);
   } finally { terminal.close(); }
   stderr.write('Hosted hook profile and wrapper installed.\n');
 }

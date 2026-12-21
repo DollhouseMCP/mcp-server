@@ -28,6 +28,7 @@ const REQUIRED_PACKAGE_ENTRIES = [
   'data/skills/portfolio-import-triage.md',
   'scripts/pretooluse-dollhouse.sh',
   'scripts/pretooluse-antigravity.sh',
+  'scripts/pretooluse-custom.sh',
   'scripts/permission-port-discovery.sh',
   'scripts/permission-hook-config.sh',
   'scripts/permission-hook-input.jq',

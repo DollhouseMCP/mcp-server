@@ -14,6 +14,31 @@ function framed(program: 'input' | 'response', platform: string, input: string):
 }
 
 describeShell('permission hook wire payload', () => {
+  it.each([['tool_name', 'tool_input'], ['toolName', 'toolInput'], ['name', 'input'], ['tool', 'toolArgs']])(
+    'normalizes custom %s and %s, minimizing edits before transport', (name, args) => {
+      const metadata = { cwd: '/tmp', turn_id: 't', tool_use_id: 'u', model: 'm', transcript_path: 'local' };
+      const fields = framed('input', 'custom', JSON.stringify({ hook_event_name: 'PreToolUse', [name]: 'Edit',
+        [args]: { file_path: 'file', old_string: 'PRIVATE', new_string: 'PRIVATE' }, session_id: 'ignored', ...metadata }));
+      expect(JSON.parse(fields[3])).toEqual({ tool_name: 'Edit', input: { file_path: 'file' }, platform: 'custom', ...metadata });
+    });
+
+  it.each([{ tool_name: 'Bad\u0085Name' }, { model: 'bad\nmodel' }, { name: 'Read' }, { input: [] },
+    { hook_event_name: 'PostToolUse' }, { toolInput: {} }, { tool_name: 'x\u202ey' }])(
+    'rejects malformed or ambiguous custom fields %p', fields => {
+      expect(() => framed('input', 'custom', JSON.stringify({ tool_name: 'Bash', input: {}, ...fields }))).toThrow();
+    });
+
+  it.each(['allow', 'deny', 'ask'])('returns only the bound custom %s decision', permissionDecision => {
+    const hookSpecificOutput = { hookEventName: 'PreToolUse', permissionDecision };
+    const marker = { version: 1, installationId: 'fixture-installation' };
+    const payload = JSON.stringify({ hookSpecificOutput, _dollhouseHook: marker, extra: 'discard' });
+    expect(JSON.parse(framed('response', 'custom', payload)[4])).toEqual({
+      hookSpecificOutput: { ...hookSpecificOutput, permissionDecisionReason: '' },
+    });
+    expect(framed('response', 'custom', payload.replace('fixture-installation', 'wrong'))[0]).toBe('outage');
+    expect(framed('response', 'custom', payload.replace('PreToolUse', 'other'))[0]).toBe('malformed');
+  });
+
   it.each([
     ['Write', { file_path: 'fixture.txt', content: 'PRIVATE_BODY', encoding: 'utf8' }, { file_path: 'fixture.txt', encoding: 'utf8' }],
     ['Edit', { file_path: 'fixture.txt', old_string: 'PRIVATE_OLD', new_string: 'PRIVATE_NEW' }, { file_path: 'fixture.txt' }],

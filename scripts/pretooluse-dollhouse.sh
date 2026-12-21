@@ -177,6 +177,13 @@ handle_outage() {
   local decision="ask"
   debug "$reason"
 
+  # Unknown hosts cannot safely defer to native permissions or owner handoff.
+  if [[ "$HOOK_PLATFORM" == "custom" ]]; then
+    append_diagnostic_record "$stage" "outage_deny"
+    format_host_decision "deny" "$reason" || return 2
+    return 0
+  fi
+
   if [[ "$HOOK_HANDOFF_ACTIVE" == "true" ]]; then
     append_diagnostic_record "owner_handoff" "outage_deferred"
     [[ "$HOOK_PLATFORM" != "$ANTIGRAVITY_PLATFORM" ]] || emit_response '{"decision":"allow"}'

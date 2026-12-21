@@ -116,6 +116,7 @@ export interface HookAssetAuditResult {
 }
 
 export const MANAGED_HOOK_WRAPPER_BASENAMES = {
+  'custom': 'pretooluse-custom.sh',
   'antigravity': 'pretooluse-antigravity.sh',
   'vscode': 'pretooluse-vscode.sh',
   'cursor': 'pretooluse-cursor.sh',
@@ -182,7 +183,7 @@ function isHookMarkerFilename(entry: string): boolean {
 export function readHostSpecificHookStatus(homeDir: string, host: string): PermissionHookStatus {
   const normalized = normalizeHookHost(host);
   const status = readMarkerStatus(getPermissionHookMarkerPath(homeDir, normalized));
-  if (status.installed || status.assetsPrepared) {
+  if (status.installed || status.assetsPrepared || (normalized === 'custom' && status.scriptPath)) {
     return status;
   }
   if (normalized === 'claude-code') {

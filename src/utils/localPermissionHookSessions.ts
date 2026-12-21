@@ -167,5 +167,5 @@ export function verifiedHookHost(clientName: string | undefined, configuredHost?
   const name = typeof source === 'string' ? source.trim().toLowerCase() : undefined;
   // Setup/display aliases are not necessarily MCP client identities. Codex
   // initializes as codex-mcp-client. Keep ambiguous CLI and extension labels out.
-  return name === 'copilot' || name === 'codex-cli' ? null : normalizeHookPlatform(name);
+  return name === 'copilot' || name === 'codex-cli' ? null : normalizeHookPlatform(source);
 }

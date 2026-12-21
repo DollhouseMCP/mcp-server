@@ -28,7 +28,7 @@ const definitions = [
     columns: [when, { key: 'tool_name', label: 'Tool' }, operation, result,
       { key: 'decision_source', label: 'Decided by' }, integrity],
     filterFacets: [{ key: 'tool_name', label: 'Tool' }, operation, { key: 'decision_source', label: 'Source' },
-      { ...result, options: ['approved', 'denied', 'errored'] }],
+      { ...result, options: ['approved', 'denied', 'errored', 'allow', 'deny', 'ask', 'outage'] }],
     detail: approvalDetail,
   },
   {

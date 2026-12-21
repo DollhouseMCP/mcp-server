@@ -89,6 +89,23 @@ describeShell('installed hosted hooks over verified HTTPS', () => {
     expect((await readHookProfile(join(home, '.dollhouse', 'run'), host))?.mode).toBe('remote');
     if (process.platform !== 'win32') expect((await stat(getPermissionHookDiagnosticsPath(home))).mode & 0o777).toBe(0o600);
   });
+  it('denies malformed custom events and revoked credentials even for read-only calls', async () => {
+    const issued = await install('custom', 'allow');
+    const bad = await run('custom', { toolName: 'Read', toolInput: [] });
+    expect(decision('custom', bad.stdout, bad.code)).toBe('deny');
+    expect(seen).toHaveLength(0);
+    const result = await run('custom', { hook_event_name: 'PreToolUse', tool_name: 'Write',
+      tool_input: { file_path: 'target', content: 'PRIVATE_FILE_BODY' } });
+    expect(JSON.parse(result.stdout)).toEqual({ hookSpecificOutput: {
+      hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: expect.any(String),
+    } });
+    expect(seen).toEqual([{ platform: 'custom', tool_name: 'Write', input: { file_path: 'target' } }]);
+    await f.store.revoke(issued.bound.userId, issued.bound.id);
+    const revoked = await run('custom', { name: 'Read', input: { file_path: 'target' } });
+    expect(decision('custom', revoked.stdout, revoked.code)).toBe('deny');
+    expect(revoked.stdout).toContain('unavailable');
+    expect(f.store.audits).toHaveLength(1);
+  });
   it('runs the installed native Grok command with cursor authority and Claude-compatible responses', async () => {
     await mkdir(join(home, '.grok'));
     const issued = await install('cursor');

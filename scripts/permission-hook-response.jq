@@ -10,6 +10,15 @@ elif .status == "outage" then
   {status: "outage", code: (.code | strings // "")}
 elif $platform == "codex" and length == 0 then
   {status: "success"}
+elif $platform == "custom" then
+  select(($ARGS.named.http_status // "200") == "200")
+  | select(has("status") | not)
+  | .hookSpecificOutput | objects
+  | select(.hookEventName == "PreToolUse" and (.permissionDecision | valid_decision))
+  | select((has("permissionDecisionReason") | not) or (.permissionDecisionReason | type == "string"))
+  | {status: "success", output: {hookSpecificOutput: {
+      hookEventName, permissionDecision, permissionDecisionReason: (.permissionDecisionReason // "")
+    }}}
 else
   (if has("hookSpecificOutput") then
      .hookSpecificOutput

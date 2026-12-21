@@ -152,6 +152,7 @@ const platformFormatters: Record<string, (decision: string, reason?: string) => 
   codex: formatCodex,
   vscode: formatClaudeCode,
   claude_code: formatClaudeCode,
+  custom: formatClaudeCode,
 };
 
 /** Known platform identifiers */
@@ -185,18 +186,9 @@ export function formatPermissionResponse(
   _input: Record<string, unknown>,
   reason?: string,
 ): Record<string, unknown> {
-  switch (platform) {
-    case 'antigravity': return formatAntigravity(decision, reason);
-    case 'gemini': return formatGemini(decision, reason);
-    case 'cursor': return formatCursor(decision, reason);
-    case 'windsurf': return formatWindsurf(decision, reason);
-    case 'codex': return formatCodex(decision, reason);
-    case 'claude_code': return formatClaudeCode(decision, reason);
-    default:
-      // Import lazily to avoid circular dependency at module load time
-      warnOnUnknownPlatform(platform);
-      return formatClaudeCode(decision, reason);
-  }
+  if (Object.hasOwn(platformFormatters, platform)) return platformFormatters[platform](decision, reason);
+  warnOnUnknownPlatform(platform);
+  return formatClaudeCode(decision, reason);
 }
 
 /**

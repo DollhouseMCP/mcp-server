@@ -35,6 +35,30 @@ describe('hosted hook credentials cross the Console cookie/CSRF boundary only', 
     Cookie: 'dh_session=fixture-session; dh_csrf=csrf', 'Idempotency-Key': randomUUID() });
   const hooksPath = '/api/v1/me/hooks';
 
+  it('binds custom evaluation, decision visibility and revocation to the issuing user and platform', async () => {
+    const mint = await request(app).post(hooksPath).set(headers()).send({ hostPlatform: 'custom' });
+    expect(mint.status).toBe(201);
+    const { credential, token } = mint.body;
+    const evaluate = (platform = 'custom') => request(app).post('/hooks/v1/evaluate')
+      .set('Authorization', 'Bearer ' + token).send({ platform, tool_name: 'Bash', input: { command: 'make deploy' } });
+    await f.connect(randomUUID(), 'custom', 'allow');
+    await f.connect(user, 'claude_code', 'allow');
+    expect((await evaluate()).status).toBe(503);
+    expect((await evaluate('generic')).status).toBe(400);
+    const session = await f.connect(user, 'generic', 'ask');
+    const response = await evaluate();
+    expect(response.body).toMatchObject({ _dollhouseHook: { version: 1, installationId: credential.installationId },
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' } });
+    const feed = await request(app).get(hooksPath + '/decisions').set('Cookie', 'dh_session=fixture-session');
+    expect(feed.body.decisions).toContainEqual(expect.objectContaining({
+      installationId: credential.installationId, decision: 'ask', reasonCode: 'policy', sessionIds: [session],
+    }));
+    expect(JSON.stringify(feed.body)).not.toContain('make deploy');
+    expect(await f.store.decisions(randomUUID())).toEqual([]);
+    expect((await request(app).delete(hooksPath + '/' + credential.id).set(headers())).status).toBe(204);
+    expect((await evaluate()).status).toBe(503);
+  });
+
   it('manifests both cleanup routes as private owner deletes before the generic revoke route', () => {
     const paths = [hooksPath + '/inactive', hooksPath + '/:id/purge', hooksPath + '/:id'];
     const routes = registry.createRouteManifest().routes.filter(route => route.method === 'DELETE');
