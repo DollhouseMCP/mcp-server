@@ -359,6 +359,28 @@ describe('GitHub Workflow Validation', () => {
       expect(content).toContain('notifications/initialized');
       expect(content).toContain(".result.tools | type == \"array\" and length > 0");
     });
+
+    it.each([
+      ['Test MCP server initialization', 'test_exit_code', 'if echo "$docker_output" | grep -q'],
+      ['Test MCP server with tools/list', 'tools_exit_code', 'if [ -n "$tools_response" ]'],
+      ['Test Docker Compose startup', 'exit_code', 'if echo "$docker_output" | grep -q'],
+    ])('requires a clean exit before accepting a reply in %s', (name, status, check) => {
+      const workflow = yaml.load(fs.readFileSync(path.join(workflowDir, 'docker-testing.yml'), 'utf8')) as Workflow;
+      const steps = Object.values(workflow.jobs).flatMap(job => job.steps);
+      const script = steps.find(step => step.name?.includes(name))?.run ?? '';
+      const command = script.indexOf('docker_output=$(timeout');
+      const capture = script.indexOf(`${status}=$?`);
+      const gate = script.indexOf(`if [ "$${status}" -ne 0 ]; then`);
+      const validation = script.indexOf(check);
+      expect(command).toBeGreaterThanOrEqual(0);
+      expect(capture).toBeGreaterThan(command);
+      expect(script.slice(command, capture)).not.toContain('|| true');
+      expect(gate).toBeGreaterThan(capture);
+      expect(validation).toBeGreaterThan(gate);
+      const failure = script.slice(gate, validation);
+      expect(failure).toContain(`"$${status}" -eq 124`);
+      expect(failure).toContain('exit 1');
+    });
   });
 
   describe('Shell Command Patterns', () => {
@@ -376,9 +398,10 @@ describe('GitHub Workflow Validation', () => {
         
         Object.entries(workflow.jobs).forEach(([_jobName, job]) => {
           job.steps.forEach((step, _index) => {
-            if (step.run && !step.shell) {
+            const { run } = step;
+            if (run && !step.shell) {
               problematicPatterns.forEach(({ pattern, description: _description }) => {
-                if (pattern.test(step.run)) {
+                if (pattern.test(run)) {
                   // This should fail - we need shell: bash for these patterns
                   expect(step.shell).toBe('bash');
                 }
@@ -597,7 +620,7 @@ describe('GitHub Workflow Validation', () => {
       expect(checkout?.with?.ref).toBe('${{ github.event.pull_request.head.sha }}');
       expect(checkout?.with?.['fetch-depth']).toBe(0);
       expect(checkout?.with?.['persist-credentials']).toBe(false);
-      expect(workflow.jobs['claude-review'].permissions?.['id-token']).toBeUndefined();
+      expect(workflow.jobs['claude-review'].permissions ?? {}).not.toHaveProperty('id-token');
       expect(verifyCheckout?.run).toContain('git rev-parse HEAD');
       expect(verifyCheckout?.run).toContain("--jq '.head.sha'");
       expect(verifyCheckout?.run).toContain('EXPECTED_HEAD_SHA');

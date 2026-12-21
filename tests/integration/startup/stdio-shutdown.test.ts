@@ -1,4 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
+import type { JSONRPCMessage, JSONRPCResponse } from '@modelcontextprotocol/sdk/types.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -13,6 +14,18 @@ const initializeFrame = JSON.stringify({
   jsonrpc: '2.0', id: 1, method: 'initialize',
   params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'shutdown-test', version: '1' } },
 }) + '\n';
+
+function responses(stdout: string) {
+  // Only parse complete frames. Notifications and server requests carry a method.
+  return stdout.split('\n').slice(0, -1)
+    .filter(line => line.trim())
+    .map(line => JSON.parse(line) as JSONRPCMessage)
+    .filter((message): message is JSONRPCResponse => !('method' in message));
+}
+
+function initializeResponse(stdout: string) {
+  return responses(stdout).find(message => message.id === 1);
+}
 
 async function freePort(): Promise<number> {
   const server = createServer().listen(0, '127.0.0.1');
@@ -44,7 +57,7 @@ async function startServer(mode: 'stdio' | 'http' | 'web', extraEnv: NodeJS.Proc
   const closed = once(child, 'close');
   let stdout = '';
   let stderr = '';
-  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
   child.stderr.on('data', chunk => { stderr += chunk; });
   const waitFor = async (ready: () => boolean | Promise<boolean>) => {
     const deadline = Date.now() + 30_000;
@@ -58,8 +71,8 @@ async function startServer(mode: 'stdio' | 'http' | 'web', extraEnv: NodeJS.Proc
   const initialize = async () => {
     await waitFor(() => stderr.includes('DOLLHOUSEMCP_READY'));
     child.stdin.write(initializeFrame);
-    await waitFor(() => stdout.includes('\n'));
-    expect(JSON.parse(stdout.split('\n')[0])).toMatchObject({ id: 1, result: { serverInfo: { name: 'dollhousemcp' } } });
+    await waitFor(() => initializeResponse(stdout) !== undefined);
+    expect(initializeResponse(stdout)).toMatchObject({ id: 1, result: { serverInfo: { name: 'dollhousemcp' } } });
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   };
   const cleanup = async () => {
@@ -85,19 +98,49 @@ async function expectCleanExit(
 }
 
 describe('stdio process lifetime (#3496)', () => {
+  it('finds the initialize reply among notifications and leaves a partial frame buffered', () => {
+    const notification = '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n';
+    const reply = '{"jsonrpc":"2.0","id":1,"result":{}}';
+    expect(initializeResponse(notification + reply)).toBeUndefined();
+    expect(initializeResponse(notification + reply + '\n' + notification + '{')).toEqual(JSON.parse(reply));
+  });
+
   it.each([1, 2, 3])('answers a piped initialize followed by immediate EOF (run %i)', async () => {
     const server = await startServer('stdio', { DOLLHOUSE_WEB_CONSOLE: 'false' });
     try {
       // Include cold startup in the budget. Do not wait for READY or any output.
       await expectCleanExit(server, () => server.child.stdin.end(initializeFrame), 30_000);
       expect(server.stdout().endsWith('\n')).toBe(true);
-      expect(JSON.parse(server.stdout())).toMatchObject({
+      expect(initializeResponse(server.stdout())).toMatchObject({
         jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'dollhousemcp' } },
       });
     } finally {
       await server.cleanup();
     }
   }, 40_000);
+
+  it('delivers all 21 replies when a slow reader resumes after EOF', async () => {
+    const server = await startServer('stdio', { DOLLHOUSE_WEB_CONSOLE: 'false' });
+    try {
+      await server.initialize();
+      const requests = Array.from({ length: 20 }, (_, i) => ({
+        jsonrpc: '2.0', id: i + 2, method: 'tools/list', params: {},
+      }));
+      server.child.stdout.pause();
+      await expectCleanExit(server, () => {
+        server.child.stdin.end(requests.map(request => JSON.stringify(request) + '\n').join(''));
+        setTimeout(() => server.child.stdout.resume(), 250);
+      }, 10_000);
+      expect(server.stdout().endsWith('\n')).toBe(true);
+      const replies = responses(server.stdout());
+      expect(replies).toHaveLength(21);
+      for (const { id } of requests) {
+        expect(replies.find(reply => reply.id === id)).toMatchObject({ result: { tools: expect.any(Array) } });
+      }
+    } finally {
+      await server.cleanup();
+    }
+  }, 50_000);
 
   it('exits on EOF with a live console listener and releases its discovery files', async () => {
     const server = await startServer('stdio');
