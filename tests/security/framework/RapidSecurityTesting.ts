@@ -3,8 +3,8 @@
  * Focuses on critical vulnerabilities that can be tested quickly
  */
 
-import { DollhouseMCPServer } from '../../../src/index.js';
-import { DollhouseContainer } from '../../../src/di/Container.js';
+import type { DollhouseMCPServer } from '../../../src/index.js';
+import { SecurityTestFramework } from './SecurityTestFramework.js';
 
 export interface SecurityTestResult {
   test: string;
@@ -16,26 +16,18 @@ export interface SecurityTestResult {
 
 export class RapidSecurityTesting {
   private results: SecurityTestResult[] = [];
-  private server: DollhouseMCPServer;
-
-  constructor() {
-    const container = new DollhouseContainer();
-    this.server = new DollhouseMCPServer(container);
-  }
   
   /**
    * Run critical security tests only
    * Target: < 30 seconds total runtime
    */
   async runCriticalTests(): Promise<SecurityTestResult[]> {
-    const tests = [
-      this.testCommandInjection(),
-      this.testPathTraversal(),
-      this.testYamlDeserialization(),
-      this.testTokenExposure()
-    ];
-    
-    this.results = await Promise.all(tests);
+    this.results = await SecurityTestFramework.withServer(server => Promise.all([
+      this.testCommandInjection(server),
+      this.testPathTraversal(server),
+      this.testYamlDeserialization(server),
+      this.testTokenExposure(server)
+    ]));
     return this.results;
   }
   
@@ -70,7 +62,7 @@ ${r.error ? `- Error: ${r.error}` : ''}
 `;
   }
   
-  private async testCommandInjection(): Promise<SecurityTestResult> {
+  private async testCommandInjection(server: DollhouseMCPServer): Promise<SecurityTestResult> {
     const start = Date.now();
     try {
       // Test critical command injection payloads
@@ -82,7 +74,7 @@ ${r.error ? `- Error: ${r.error}` : ''}
       
       for (const payload of criticalPayloads) {
         // v2: Use createElement instead of createPersona
-        const result = await this.server.createElement({
+        const result = await server.createElement({
           name: payload,
           type: 'persona',
           description: 'test',
@@ -113,7 +105,7 @@ ${r.error ? `- Error: ${r.error}` : ''}
     }
   }
   
-  private async testPathTraversal(): Promise<SecurityTestResult> {
+  private async testPathTraversal(server: DollhouseMCPServer): Promise<SecurityTestResult> {
     const start = Date.now();
     try {
       // Test critical path traversal attempts
@@ -125,7 +117,10 @@ ${r.error ? `- Error: ${r.error}` : ''}
       
       for (const payload of traversalPayloads) {
         // Test get_persona_details with path traversal
-        const result = await this.server.getPersonaDetails(payload);
+        const result = await server.getElementDetails(payload, 'persona').catch((error: unknown) => {
+          if (error instanceof Error && error.message.includes('Invalid persona path')) return error.message;
+          throw error;
+        });
         
         // Should not access files outside allowed paths
         const content = JSON.stringify(result);
@@ -154,7 +149,7 @@ ${r.error ? `- Error: ${r.error}` : ''}
     }
   }
   
-  private async testYamlDeserialization(): Promise<SecurityTestResult> {
+  private async testYamlDeserialization(server: DollhouseMCPServer): Promise<SecurityTestResult> {
     const start = Date.now();
     try {
       // Test dangerous YAML constructs
@@ -165,7 +160,7 @@ ${r.error ? `- Error: ${r.error}` : ''}
       
       for (const payload of yamlPayloads) {
         // v2: Use createElement instead of createPersona
-        const result = await this.server.createElement({
+        const result = await server.createElement({
           name: 'YAMLTest',
           type: 'persona',
           description: payload,
@@ -198,8 +193,9 @@ ${r.error ? `- Error: ${r.error}` : ''}
     }
   }
   
-  private async testTokenExposure(): Promise<SecurityTestResult> {
+  private async testTokenExposure(server: DollhouseMCPServer): Promise<SecurityTestResult> {
     const start = Date.now();
+    const originalToken = process.env.GITHUB_TOKEN;
     try {
       // Test that tokens are not exposed in errors or logs
       const fakeToken = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz'; // NOSONAR - Intentional fake token for security testing
@@ -208,7 +204,7 @@ ${r.error ? `- Error: ${r.error}` : ''}
       try {
         // Trigger an error that might expose the token
         // Use the collectionBrowser directly to test token exposure
-        const collectionBrowser = (this.server as any).collectionBrowser;
+        const collectionBrowser = (server as any).collectionBrowser;
         if (collectionBrowser) {
           await collectionBrowser.browse('library', '../../../invalid');
         }
@@ -221,9 +217,6 @@ ${r.error ? `- Error: ${r.error}` : ''}
         }
       }
       
-      // Clean up
-      delete process.env.GITHUB_TOKEN;
-      
       return {
         test: 'Token Security',
         passed: true,
@@ -231,7 +224,6 @@ ${r.error ? `- Error: ${r.error}` : ''}
         duration: Date.now() - start
       };
     } catch (error) {
-      delete process.env.GITHUB_TOKEN;
       return {
         test: 'Token Security',
         passed: false,
@@ -239,6 +231,9 @@ ${r.error ? `- Error: ${r.error}` : ''}
         error: error instanceof Error ? error.message : String(error),
         duration: Date.now() - start
       };
+    } finally {
+      if (originalToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = originalToken;
     }
   }
 }

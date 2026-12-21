@@ -85,6 +85,7 @@ describe('Element YAML security (BaseElementManager integration)', () => {
   let fileOperationsService: FileOperationsService;
   let validationRegistry: ValidationRegistry;
   let manager: TestElementManager;
+  const suitePortfolio = process.env.DOLLHOUSE_PORTFOLIO_DIR;
 
   const __filename = fileURLToPath(import.meta.url);
   const __dirname = path.dirname(__filename);
@@ -128,8 +129,9 @@ describe('Element YAML security (BaseElementManager integration)', () => {
   });
 
   afterEach(async () => {
+    if (suitePortfolio === undefined) delete process.env.DOLLHOUSE_PORTFOLIO_DIR;
+    else process.env.DOLLHOUSE_PORTFOLIO_DIR = suitePortfolio;
     await fs.rm(tempDir, { recursive: true, force: true });
-    delete process.env.DOLLHOUSE_PORTFOLIO_DIR;
   });
 
   it('rejects YAML bombs during load()', async () => {
