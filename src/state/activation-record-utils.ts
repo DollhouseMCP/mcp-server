@@ -32,7 +32,7 @@ function checkedIdentifier(raw: unknown, maxLength: number): string | undefined 
   if (typeof raw !== 'string' || /[\p{C}\p{Zl}\p{Zp}]/u.test(raw)) return undefined;
   const value = normalizeActivationIdentifier(raw);
   if (!value || value.length > maxLength || /^\.+$/.test(value)) return undefined;
-  if (/[<>|`;]|&&|\$[({]|^(?:javascript|file):/i.test(value)) return undefined;
+  if (/[<>|`;]|&&|\$[({]|^(?:javascript|file):(?=\S)/i.test(value)) return undefined;
   return value;
 }
 

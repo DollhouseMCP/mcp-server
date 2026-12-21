@@ -318,6 +318,7 @@ describe('FileActivationStateStore', () => {
     it.each([
       'Q&A Helper', 'CI/CD Helper', 'C++ Expert', 'Save 50%25 Now', 'हिन्दी सहायक', 'ผู้ช่วยไทย',
       'Thinking...', 'Café Reviewer 2.0', 'healthy-persona', 'Q: C# Guide, @team 🚀', 'a..b', 'a/b', 'x'.repeat(100),
+      'JavaScript: Async Patterns', 'File: Naming Helper',
     ])('writes and restores the display name %s unchanged', async name => {
       store.recordActivation('skill', name);
       await Promise.resolve();
@@ -337,6 +338,7 @@ describe('FileActivationStateStore', () => {
         '', '   ', '.', '..', '../foo', 'foo/../bar', 'foo/..', '..\\bar', 'a\\b', 'foo\\..',
         String.raw`..\..\windows\system32`, '/etc/passwd', '\\windows\\system32', 'C:\\Windows\\System32',
         '%2e%2e%2f', '%2e%2e%2fetc%2fpasswd', 'file:///etc/passwd', '<script>alert(1)</script>',
+        'javascript:alert(1)', 'JavaScript:void(0)', 'FILE:/etc/hosts',
         '%2e%2E', 'a%2Fb', '%252e%252e', 'a%5Cb', 'C:foo.md', 'bad<name>',
         'a\0b', 'a\x1bb', 'a\x7fb', 'a\u0085b', '\tname', 'name\n', 'a\rb', 'a\u202eb',
         'a.\uFFFE.b', 'a\u200Bb', 'a\u2028b', 'a\u2029b', 'a'.repeat(101),
