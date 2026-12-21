@@ -97,12 +97,12 @@ describe('PostgresProductionDatabaseReadiness', () => {
     });
   });
 
-  it('fails closed when the verification query fails', async () => {
-    const db = {
-      execute: jest.fn<() => Promise<never>>().mockRejectedValue(new Error('database unavailable')),
-    } as unknown as DatabaseInstance;
+  it.each(['identity', 'catalog'])('fails closed when the %s query fails', async query => {
+    const execute = jest.fn<(statement: SQL) => Promise<unknown[]>>();
+    if (query === 'catalog') execute.mockResolvedValueOnce([identityRow()]);
+    execute.mockRejectedValue(new Error('database unavailable'));
     const readiness = createPostgresProductionDatabaseReadiness({
-      db,
+      db: { execute } as unknown as DatabaseInstance,
       expectedDatabaseName: 'dollhouse_prod',
     });
 

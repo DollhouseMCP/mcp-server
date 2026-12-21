@@ -16,6 +16,12 @@ describePg('Production database readiness after migration 0073', () => {
   let system: ReturnType<typeof createDatabaseConnection>;
   let app: ReturnType<typeof createDatabaseConnection>;
 
+  function appReadiness() {
+    return createPostgresProductionDatabaseReadiness({
+      db: app.db, expectedDatabaseName: databaseName, expectedCurrentUser: 'dollhouse_app',
+    });
+  }
+
   beforeAll(async () => {
     // Global setup re-grants DML after migration. Migrate a fresh database with
     // the usual default grants so 0073 itself must remove them from both tables.
@@ -49,6 +55,16 @@ describePg('Production database readiness after migration 0073', () => {
       SELECT rolname, rolsuper, rolbypassrls FROM pg_catalog.pg_roles WHERE rolname = current_user
     `;
     expect(role).toMatchObject({ rolname: 'dollhouse_app', rolsuper: false, rolbypassrls: false });
+    // The owner's default ACL lists every table privilege supported by this
+    // PostgreSQL version, including MAINTAIN on 17 and later.
+    const privileges = await app.client`
+      SELECT c.relname, p.privilege_type
+      FROM pg_catalog.pg_class c
+      CROSS JOIN LATERAL pg_catalog.aclexplode(pg_catalog.acldefault('r', c.relowner)) p
+      WHERE c.oid IN ('public.auth_signing_keys'::regclass, 'public.audit_hmac_keys'::regclass)
+        AND pg_catalog.has_table_privilege(current_user, c.oid, p.privilege_type)
+    `;
+    expect(privileges).toHaveLength(0);
     const visible = await app.client`
       SELECT table_name FROM information_schema.tables
       WHERE table_schema = 'public' AND table_name IN ('auth_signing_keys', 'audit_hmac_keys')
@@ -57,11 +73,27 @@ describePg('Production database readiness after migration 0073', () => {
     await expect(app.client`SELECT active FROM public.auth_signing_keys LIMIT 0`).rejects.toMatchObject({ code: '42501' });
     await expect(app.client`SELECT active FROM public.audit_hmac_keys LIMIT 0`).rejects.toMatchObject({ code: '42501' });
 
-    const readiness = createPostgresProductionDatabaseReadiness({
-      db: app.db, expectedDatabaseName: databaseName, expectedCurrentUser: 'dollhouse_app',
-    });
-    await expect(readiness.getReadiness()).resolves.toEqual({ ready: true, failureCodes: [] });
+    await expect(appReadiness().getReadiness()).resolves.toEqual({ ready: true, failureCodes: [] });
   });
+
+  it.each(['auth_signing_keys', 'audit_hmac_keys'])(
+    'reports a missing %s and recovers when the table returns',
+    async name => {
+      const readiness = appReadiness();
+      const table = system.client(name);
+      await system.client`ALTER TABLE public.${table} RENAME TO temporarily_missing`;
+      try {
+        await expect(readiness.getReadiness()).resolves.toEqual({
+          ready: false,
+          failureCodes: ['production_database_migrations_incomplete'],
+          detail: `missing required tables: ${name} (run the database migrations for this release)`,
+        });
+      } finally {
+        await system.client`ALTER TABLE public.temporarily_missing RENAME TO ${table}`;
+      }
+      await expect(readiness.getReadiness()).resolves.toEqual({ ready: true, failureCodes: [] });
+    },
+  );
 
   it('accepts partitioned tables but rejects views and tables outside public', async () => {
     await system.client`CREATE TABLE public.partitioned_events (id int) PARTITION BY RANGE (id)`;

@@ -11,12 +11,18 @@ Pre-fix 2.1.2 and 2.1.3 readers check `information_schema.tables` as
 and `audit_hmac_keys` as missing on cold start, even with v1 writes.
 Rolling back the image to unpatched 2.1.2 leaves this failure in place.
 
+The fixed reader checks `pg_catalog.pg_class` and `pg_catalog.pg_namespace`
+as `dollhouse_app`. Both key tables must exist in `public`, but the app
+needs no table or column privileges on them.
+
 Before cutover, cold-start both the candidate and rollback images against a
 migrated test database with the revocations intact. Both must use the catalog
 check and pass readiness while `dollhouse_app` cannot select from either table.
-Keep 0073 applied and writes on v1 until all readers are upgraded. If temporary
-`SELECT (active)` grants were used for recovery, revoke them once both images
-are verified and the fixed reader is deployed, then recheck readiness.
+Keep 0073 applied and writes on v1 until all readers are upgraded.
+
+After both images pass and the fixed reader is deployed and verified on beta,
+revoke the temporary `SELECT (active)` grants from #3530 on both key tables
+for `dollhouse_app`. Cold-start again to confirm readiness with the grants removed.
 
 ## Prepare every replica and recovery image
 
