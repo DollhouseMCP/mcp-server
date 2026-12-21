@@ -150,6 +150,24 @@ describe('PostgresAdminAuditQuery', () => {
     ]);
   });
 
+  it.each([
+    { sequence: 2, linked: true, reason: null },
+    { sequence: 2, linked: false, reason: 'chain_prev_mismatch' },
+    { sequence: 3, linked: true, reason: 'sequence_gap' },
+  ])('checks the same predecessor in detail and list for sequence $sequence, linked=$linked', async ({
+    sequence, linked, reason,
+  }) => {
+    const first = adminAuditRow(1, null);
+    // The event itself is correctly signed even when the link is wrong.
+    const next = adminAuditRow(sequence, linked ? first.chain_hmac : Buffer.alloc(32, 9));
+    const db = adminAuditDb([first, next]);
+    const query = new PostgresAdminAuditQuery(db, keyResolver());
+    const detail = await query.getAdminAudit(next.id);
+    expect(detail?.integrity).toEqual({ status: reason ? 'failed' : 'verified', reason });
+    const list = await query.listAdminAudit({ limit: 2, cursor: null });
+    expect(detail).toEqual(list.items[1]);
+  });
+
   it('marks content tampering failed without throwing or hiding the row', async () => {
     const [original] = continuousAdminAuditRows(1);
     const tampered = { ...original, result: 'failed' as const };
@@ -297,7 +315,14 @@ function adminAuditDb(rows: readonly AdminAuditDbRowFixture[]) {
           .slice(0, 1));
       }
       if (text.includes('WHERE id =')) {
-        return Promise.resolve(rows.filter(row => row.id === String(params[0])).slice(0, 1));
+        const row = rows.find(item => item.id === params[0]);
+        if (!row) return Promise.resolve([]);
+        const prior = rows.findLast(item => item.sequence_id < row.sequence_id);
+        return Promise.resolve([{
+          ...row,
+          prior_sequence: prior ? String(prior.sequence_id) : null,
+          prior_hmac: prior?.chain_hmac ?? null,
+        }]);
       }
       return Promise.resolve([]);
     }),

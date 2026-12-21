@@ -1,4 +1,6 @@
-import { focusItem, nextIndex, shortcutAllowed } from './keyboard-nav.js';
+import { focusItem, nextIndex, plainKey, shortcutAllowed } from './keyboard-nav.js';
+
+const SEARCH_DELAY_MS = 600;
 
 export function element(tag, className = '', text = '') {
   const node = document.createElement(tag);
@@ -30,18 +32,38 @@ function select(options) {
   return input;
 }
 
+// NFC can combine characters, and lowercasing İ produces two code units.
+// Map matches back to the original graphemes without rewriting audit text.
+function sourceRanges(text) {
+  const ranges = [];
+  for (const { segment, index } of new Intl.Segmenter().segment(text)) {
+    const range = { start: index, end: index + segment.length };
+    const length = segment.normalize('NFC').toLowerCase().length;
+    for (let i = 0; i < length; i++) ranges.push(range);
+  }
+  return ranges;
+}
+
 /** Match literal text only. Neither the needle nor the value is markup. */
 function highlight(value, needle) {
-  const fragment = document.createDocumentFragment();
   const text = String(value ?? '');
-  const lower = text.toLowerCase();
+  if (!needle) return document.createTextNode(text);
+  const normalized = text.normalize('NFC');
+  const lower = normalized.toLowerCase();
+  let index = lower.indexOf(needle);
+  if (index < 0) return document.createTextNode(text);
+  const fragment = document.createDocumentFragment();
+  const ranges = normalized === text && lower.length === text.length ? null : sourceRanges(text);
   let start = 0;
-  let index = needle ? lower.indexOf(needle) : -1;
   while (index >= 0) {
-    const end = index + needle.length;
-    fragment.append(text.slice(start, index), element('mark', '', text.slice(index, end)));
-    start = end;
-    index = lower.indexOf(needle, start);
+    const next = index + needle.length;
+    const from = ranges ? ranges[index].start : index;
+    const to = ranges ? ranges[next - 1].end : next;
+    if (from >= start) {
+      fragment.append(text.slice(start, from), element('mark', '', text.slice(from, to)));
+      start = to;
+    }
+    index = lower.indexOf(needle, next);
   }
   fragment.append(text.slice(start));
   return fragment;
@@ -89,6 +111,7 @@ function pager(list, position) {
       range.textContent = count ? `${offset + 1}–${offset + count} · Page ${list.page}` : `Page ${list.page}`;
       first.disabled = prev.disabled = busy || list.page === 1;
       next.disabled = busy || !list.hasNext;
+      go.disabled = jump.disabled = busy;
       jump.value = String(list.page);
       size.value = String(list.limit);
     },
@@ -128,14 +151,27 @@ export class ConsoleDataList {
     this.root.addEventListener('keydown', event => this.onKey(event));
     this.inputs.get('q').input.placeholder = 'Search all records';
     container.append(this.root);
+    // The admin band scrolls away. Only the sticky header covers the pager,
+    // and its rows wrap differently as the controls and viewport change.
+    const header = document.querySelector('.site-header');
+    if (header && typeof ResizeObserver !== 'undefined') {
+      this.headerObserver = new ResizeObserver(() => {
+        this.root.style.setProperty('--data-list-header-height', `${header.getBoundingClientRect().height}px`);
+      });
+      this.headerObserver.observe(header, { box: 'border-box' });
+    }
   }
 
   activate() {
-    if (!this.controller) this.resetPage();
+    if (!this.rows && !this.controller && !this.pending) this.resetPage();
   }
 
   destroy() {
-    this.cancel();
+    clearTimeout(this.timer);
+    this.pending = null;
+    this.controller?.abort();
+    this.closeDetail();
+    this.headerObserver?.disconnect();
     this.root.remove();
     this.selected.clear();
   }
@@ -148,8 +184,11 @@ export class ConsoleDataList {
     for (const facet of [search, ...this.config.filterFacets]) {
       const input = facetInput(facet);
       input.name = facet.key;
-      const typing = ['text', 'search'].includes(input.type);
-      input.addEventListener(typing ? 'input' : 'change', () => this.resetPage(typing ? 250 : 0));
+      if (['text', 'search'].includes(input.type)) {
+        this.bindSearch(input);
+      } else {
+        input.addEventListener('change', () => this.resetPage());
+      }
       this.inputs.set(facet.key, { input, label: facet.label });
       const group = facet.key === 'q' ? tools : facets;
       group.append(labelled(facet.label, input));
@@ -166,12 +205,29 @@ export class ConsoleDataList {
     return toolbar;
   }
 
+  bindSearch(input) {
+    input.enterKeyHint = 'search';
+    input.addEventListener('compositionstart', () => clearTimeout(this.timer));
+    input.addEventListener('compositionend', () => this.resetPage(SEARCH_DELAY_MS));
+    input.addEventListener('input', event => {
+      if (!event.isComposing) this.resetPage(SEARCH_DELAY_MS);
+    });
+    input.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.shiftKey || !plainKey(event) || !this.timer) return;
+      event.preventDefault();
+      this.flushPage();
+    });
+  }
+
   readFilters() {
     this.chips.replaceChildren();
     this.filters = {};
-    this.q = this.inputs.get('q').input.value.trim();
     for (const [key, { label, input }] of this.inputs) {
-      const value = input.value.trim();
+      const value = input.value.trim().normalize('NFC');
+      if (key === 'q') {
+        this.q = value;
+        this.needle = value.toLowerCase();
+      }
       if (!value) continue;
       if (key !== 'q') this.filters[key] = input.type === 'datetime-local' ? new Date(value).toISOString() : value;
       const remove = button(`${label} · ${value} ×`, () => {
@@ -211,12 +267,6 @@ export class ConsoleDataList {
     }
   }
 
-  cancel() {
-    clearTimeout(this.timer);
-    this.controller?.abort();
-    this.closeDetail();
-  }
-
   resetPage(delay = 0) {
     this.cursor = null;
     this.hasNext = false;
@@ -230,39 +280,61 @@ export class ConsoleDataList {
 
   go(page, focus = false, delay = 0) {
     if (!Number.isInteger(page) || page < 1 || page > 9999999) return;
-    this.cancel();
-    this.controller = new AbortController();
+    clearTimeout(this.timer);
+    this.closeDetail();
     this.page = page;
-    this.rows = [];
-    this.body.replaceChildren();
+    this.pending = { focus };
+    this.body.inert = true;
     this.status.textContent = 'Loading records…';
     this.status.classList.remove('is-error');
     this.table.setAttribute('aria-busy', 'true');
     this.pagers.forEach(bar => bar.update(0, true));
-    const load = () => { void this.load(this.controller.signal, focus); };
-    if (delay) this.timer = setTimeout(load, delay);
-    else load();
+    if (delay) this.timer = setTimeout(() => this.flushPage(), delay);
+    else this.flushPage();
+  }
+
+  // Aborting a fetch cannot stop a scan already running on the server.
+  // Let it finish, then send only the latest settled request.
+  flushPage() {
+    clearTimeout(this.timer);
+    this.timer = null;
+    if (this.controller || !this.pending) return;
+    const { focus } = this.pending;
+    this.pending = null;
+    this.controller = new AbortController();
+    void this.load(this.controller.signal, focus);
   }
 
   async load(signal, focus) {
     const { page, limit, cursor, sortBy, sortDir, q, filters } = this;
     try {
       const result = await this.config.fetchPage({ page, limit, cursor, sortBy, sortDir, q, filters, signal });
-      if (signal.aborted) return;
+      if (signal.aborted || this.pending) return;
       this.hasNext = Boolean(result.page.next_cursor);
       this.cursor = result.page.next_cursor ?? cursor;
+      this.body.inert = false;
       this.showRows(result.items, focus);
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || this.pending) return;
       this.hasNext = false;
+      this.rows = [];
+      this.body.replaceChildren();
+      this.body.inert = false;
       this.status.classList.add('is-error');
       this.status.textContent = error?.message || 'These records could not be loaded.';
     } finally {
-      if (!signal.aborted) {
-        this.table.setAttribute('aria-busy', 'false');
-        this.pagers.forEach(bar => bar.update(this.rows.length, false));
-      }
+      this.controller = null;
+      if (!signal.aborted) this.finishPage();
     }
+  }
+
+  finishPage() {
+    if (this.pending) {
+      if (!this.timer) this.flushPage();
+      return;
+    }
+    this.table.setAttribute('aria-busy', 'false');
+    this.pagers.forEach(bar => bar.update(this.rows.length, false));
   }
 
   showRows(items, focus) {
@@ -296,7 +368,7 @@ export class ConsoleDataList {
       cell.dataset.field = column.key;
       const value = column.value ? column.value(item) : item[column.key];
       const content = element('span', column.className?.(item));
-      content.append(highlight(value ?? '—', this.q.toLowerCase()));
+      content.append(highlight(value ?? '—', this.needle));
       cell.append(content);
     }
     row.addEventListener('click', event => {
@@ -370,7 +442,7 @@ export class ConsoleDataList {
   }
 
   async loadDetail(item, cell, signal) {
-    const needle = this.q.toLowerCase();
+    const needle = this.needle;
     try {
       const content = await this.config.renderDetail(item, signal, value => highlight(value, needle));
       if (!signal.aborted) cell.replaceChildren(content);
@@ -380,7 +452,7 @@ export class ConsoleDataList {
   }
 
   onKey(event) {
-    if (!shortcutAllowed(event)) return;
+    if (this.body.inert || !shortcutAllowed(event)) return;
     const row = event.target.closest('.data-list-row');
     if (event.key === 'Escape' && this.detail) {
       event.preventDefault();

@@ -4,7 +4,9 @@
 
 Audit requires an elevated session with `console:admin:audit`. The three feeds cover administrative actions, approval metadata and authentication events for the deployment. The existing five-minute step-up still applies to admin and approval detail requests and to admin export. Authentication expands the fields already in the list response.
 
-Search matches a literal phrase anywhere in the permitted history, ignoring case. Combine exact filters with local start and end times. Remove a chip to clear one condition, or use Reset to clear all conditions. Click a column heading to sort or reverse it. Choose Highlight to follow one field down the table. Clicking a cell also highlights its field.
+Search matches a literal phrase anywhere in the permitted history, ignoring case. Search and text filters apply after a short pause. Press Enter to apply them immediately. If a request is still running, only the latest search runs next.
+
+Combine exact filters with local start and end times. Remove a chip to clear one condition, or use Reset to clear all conditions. Click a column heading to sort or reverse it. Choose Highlight to follow one field down the table. Clicking a cell also highlights its field.
 
 | Key | Effect with a row focused |
 | --- | --- |
