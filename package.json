@@ -288,7 +288,7 @@
     "ts-jest": "^29.4.9",
     "ts-jest-resolver": "^2.0.1",
     "tsx": "^4.21.0",
-    "typescript": "^5.9.3"
+    "typescript": "^7.1.2"
   },
   "workspaces": [
     "packages/safety",
