@@ -83,6 +83,7 @@ export async function request(method, path, options = {}) {
   const res = await fetch(API_PREFIX + normalizeUnicode(path), {
     method,
     credentials: 'same-origin',
+    cache: 'no-store',
     redirect: 'manual',
     headers: buildHeaders(method, options),
     body: normalizedBody === undefined ? undefined : JSON.stringify(normalizedBody),

@@ -481,6 +481,7 @@ describe('secured console router authentication', () => {
     const response = await request(app).get(HEALTH_PATH);
 
     expect(response.status).toBe(503);
+    expect(response.headers['cache-control']).toBeUndefined();
     expect(response.body).toEqual({
       status: 'not_ready',
       ready: false,
@@ -511,6 +512,7 @@ describe('secured console router authentication', () => {
     const response = await request(app).get(CONTEXT_PATH).set('Cookie', sessionCookie());
 
     expect(response.status).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
     expect(response.body).toEqual({
       userId: USER_ID,
       authSub: AUTH_SUB,
@@ -570,6 +572,7 @@ describe('secured console router authentication', () => {
     const { app } = await buildApp(session);
     const call = request(app).get(CONTEXT_PATH);
     const response = cookie ? await call.set('Cookie', cookie) : await call;
+    expect(response.headers['cache-control']).toBe('no-store');
 
     expect(response.status).toBe(401);
     expect(response.body.code).toBe('unauthenticated');
