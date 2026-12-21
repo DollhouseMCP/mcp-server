@@ -1058,10 +1058,12 @@ async function renderOAuthClientConsentPage(
       font-weight: 800;
     }
     .auth-shell {
-      width: min(76rem, calc(100vw - (2 * var(--gutter))));
-      margin: 1.65rem auto 2.4rem;
+      width: min(76rem, calc(100% - 2 * var(--gutter)));
+      margin: 1rem auto 2.4rem;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1rem;
     }
-    .auth-shell { display: grid; gap: 1rem; }
     .auth-hero {
       border: 1px solid var(--line);
       border-radius: .85rem;
@@ -1094,17 +1096,14 @@ async function renderOAuthClientConsentPage(
       min-width: 0;
       max-width: 55%;
       border: 1px solid color-mix(in srgb, var(--signal) 24%, var(--line));
-      border-radius: 999px;
+      border-radius: .65rem;
       background: color-mix(in srgb, var(--surface-1) 70%, var(--paper-strong));
       color: var(--ink-700);
       font-family: var(--font-mono);
       font-size: 0.72rem;
       font-weight: 700;
-      line-height: 1;
-      overflow: hidden;
+      line-height: 1.4;
       padding: 0.48rem 0.78rem;
-      text-overflow: ellipsis;
-      white-space: nowrap;
     }
     .hero-body {
       padding: 1.45rem 1.6rem 1.5rem;
@@ -1127,7 +1126,7 @@ async function renderOAuthClientConsentPage(
     }
     .auth-layout {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 21rem;
+      grid-template-columns: minmax(0, 1fr);
       gap: 1rem;
       align-items: start;
     }
@@ -1163,14 +1162,15 @@ async function renderOAuthClientConsentPage(
       display: flex;
       align-items: baseline;
       justify-content: space-between;
-      gap: 0.75rem;
+      flex-wrap: wrap;
+      gap: .25rem .75rem;
       color: var(--ink-900);
       font-family: var(--font-heading);
       font-size: 0.93rem;
       font-weight: 700;
     }
     .scope-title code {
-      flex-shrink: 0;
+      max-width: 100%;
       color: var(--ink-500);
       font-weight: 500;
     }
@@ -1254,7 +1254,7 @@ async function renderOAuthClientConsentPage(
       border-radius: 999px;
       border: 1px solid color-mix(in srgb, #22c55e 30%, var(--line));
       background: color-mix(in srgb, #22c55e 15%, var(--surface-1));
-      color: #16a34a;
+      color: var(--success);
       font-family: var(--font-mono);
       font-size: 0.68rem;
       font-weight: 700;
@@ -1265,7 +1265,7 @@ async function renderOAuthClientConsentPage(
     .auth-badge--accent {
       border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
       background: var(--accent-soft);
-      color: #9a3412;
+      color: var(--warning);
     }
     .details-panel {
       border: 1px solid var(--line);
@@ -1309,13 +1309,13 @@ async function renderOAuthClientConsentPage(
     .auth-shell .status-copy {
       margin-top: 0.65rem;
     }
+    @media (min-width: 821px) {
+      .auth-shell { margin-top: 1.65rem; }
+      .auth-layout { grid-template-columns: minmax(0, 1fr) 21rem; }
+    }
     @media (max-width: 820px) {
       .host-stat {
         max-width: 100%;
-      }
-      .auth-shell {
-        width: min(100vw - 1.25rem, 76rem);
-        margin-top: 1rem;
       }
       .hero-header {
         align-items: flex-start;
@@ -1325,9 +1325,10 @@ async function renderOAuthClientConsentPage(
         max-width: 100%;
       }
       .hero-body {
-        padding: 1.2rem;
+        padding: 1rem;
       }
-      .auth-layout { grid-template-columns: 1fr; }
+      .eyebrow, .client-chip, dt, code { font-size: .875rem; }
+      .auth-badge { font-size: .8125rem; border-radius: .5rem; }
       form { flex-direction: column; }
       .auth-shell .btn { width: 100%; }
     }
