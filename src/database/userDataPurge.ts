@@ -132,6 +132,7 @@ export const USER_SCOPED_CASCADE_PURGE_TABLES: readonly string[] = [
   'danger_zone_block_evidence',
   'hook_credentials',
   'hook_device_authorizations',
+  'companion_auth_challenges',
   'companion_push_devices',
   'companion_ingest_tokens',
   'sessions',

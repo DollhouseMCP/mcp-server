@@ -48,6 +48,7 @@ export interface StreamableHttpRuntimeOptions {
   /** Separate least-privilege hosted hook route; never part of cookie or MCP auth. */
   hostedHookRouter?: Router;
   companionRouter?: Router;
+  qrLoginRouter?: Router;
   /** Separate unauthenticated raw-body Stripe webhook route; mounted before express.json(). */
   billingWebhookRouter?: Router;
   host?: string;
@@ -625,6 +626,7 @@ export async function createStreamableHttpRuntime(
     selfSignupRouter: options.selfSignupRouter,
     hostedHookRouter: options.hostedHookRouter,
     companionRouter: options.companionRouter,
+    qrLoginRouter: options.qrLoginRouter,
     billingWebhookRouter: options.billingWebhookRouter,
     consoleOwnsImportBody: options.webConsoleApiV1 !== undefined,
   });

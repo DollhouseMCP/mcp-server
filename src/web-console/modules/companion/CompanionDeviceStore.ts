@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm';
+import type { DevicePublicKey } from './authChallengeCrypto.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import { withUserContext } from '../../../database/rls.js';
 import { companionPushDevices as devices } from '../../../database/schema/companion.js';
@@ -12,6 +13,8 @@ type Registration = {
   bundle_id: string;
   device_label?: string;
   app_version?: string;
+  device_signing_key_id?: string;
+  device_signing_public_key?: DevicePublicKey;
 };
 
 const metadata = {
@@ -39,6 +42,8 @@ export class CompanionDeviceStore {
     const deviceTokenHash = createHash('sha256').update(token).digest('hex');
     const deviceToken = this.envelope().seal(identity(userId, bundleId, apnsEnvironment, deviceTokenHash), Buffer.from(token));
     const fields = {
+      deviceSigningKeyId: input.device_signing_key_id,
+      deviceSigningPublicKey: input.device_signing_public_key,
       deviceToken, apnsEnvironment, deviceLabel: input.device_label ?? null, appVersion: input.app_version ?? null,
     };
     const [row] = await withUserContext(this.db, userId, tx => tx.insert(devices)
@@ -60,7 +65,7 @@ export class CompanionDeviceStore {
   async revoke(userId: string, deviceId: string, registration?: string): Promise<boolean> {
     // A fresh seal on every upsert prevents a late APNs response revoking a new registration.
     const rows = await withUserContext(this.db, userId, tx => tx.update(devices)
-      .set({ revokedAt: sql`now()` }).where(and(
+      .set({ revokedAt: sql`now()`, deviceSigningKeyId: null, deviceSigningPublicKey: null }).where(and(
         eq(devices.userId, userId), eq(devices.id, deviceId), isNull(devices.revokedAt),
         registration === undefined ? undefined : eq(devices.deviceToken, registration),
       )).returning({ id: devices.id }));
@@ -68,11 +73,11 @@ export class CompanionDeviceStore {
     return rows.length > 0;
   }
 
-  async deliveryTargets(userId: string, environment: Registration['apns_environment']) {
+  async deliveryTargets(userId: string, environment: Registration['apns_environment'], signingOnly = false) {
     const rows = await withUserContext(this.db, userId, tx => tx.select({
       id: devices.id, bundleId: devices.bundleId, sealed: devices.deviceToken, hash: devices.deviceTokenHash,
     }).from(devices).where(and(eq(devices.userId, userId), isNull(devices.revokedAt),
-      eq(devices.apnsEnvironment, environment))));
+      signingOnly ? isNotNull(devices.deviceSigningKeyId) : undefined, eq(devices.apnsEnvironment, environment))));
     const envelope = this.envelope();
     return rows.map(({ id, bundleId, sealed, hash }) => ({
       bundleId,

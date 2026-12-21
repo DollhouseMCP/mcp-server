@@ -96,6 +96,11 @@ describe('Companion APNs HTTP/2 delivery', () => {
     expect(f.open).toHaveBeenCalledTimes(1);
   });
 
+  it('targets only signing devices for MFA', async () => {
+    await f.dispatcher.dispatch(user, { ...alert, category: 'AUTH_MFA_CHALLENGE' });
+    expect(f.devices.deliveryTargets).toHaveBeenCalledWith(user, 'sandbox', true);
+  });
+
   it('sends approval routing fields beside aps and iOS category inside aps', async () => {
     const userInfo = { approval_id: 'cli-id', session_id: 'session', tool_name: 'Bash',
       risk_level: 'high', expires_at: new Date().toISOString() };

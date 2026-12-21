@@ -22,11 +22,12 @@ function hasMobileConsent({ scopes, credentialBinding }: AuthClaims): boolean {
 const WINDOW_MS = 60_000;
 const REQUESTS_PER_MINUTE = 60;
 
-export async function reserveRequest(windows: CompanionAuthOptions['windows'], userId: string, scope = 'companion:user'): Promise<boolean> {
+export async function reserveRequest(windows: CompanionAuthOptions['windows'], userId: string,
+  scope = 'companion:user', limit = REQUESTS_PER_MINUTE): Promise<boolean> {
   const now = Date.now();
   const quota = await windows.update<number[], boolean>(scope, userId, previous => {
     const recent = (previous ?? []).filter(time => time > now - WINDOW_MS);
-    if (recent.length >= REQUESTS_PER_MINUTE) return { state: recent, result: false };
+    if (recent.length >= limit) return { state: recent, result: false };
     return { state: [...recent, now], result: true };
   }, { expiresAt: now + 2 * WINDOW_MS });
   return quota.result === true;

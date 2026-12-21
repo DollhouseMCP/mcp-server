@@ -28,6 +28,28 @@ Send the mobile access token in `Authorization: Bearer <access-token>` on every 
 - `GET /api/v1/companion/devices` returns active device metadata under `devices`.
 - `DELETE /api/v1/companion/devices/:device_id` revokes an active device for the current account. Sign out after this request completes. Unknown, inactive and other accounts’ device IDs all return HTTP 404.
 
+## Signed login challenges
+
+Apply migration 0076 and configure an HTTPS public base URL. To enroll or rotate a key, include both `device_signing_key_id` (8–128 ASCII letters, digits or `._-`) and `device_signing_public_key` in device registration. Send only the public P-256 JWK fields `kty`, `crv`, `x` and `y`. Omit both fields to refresh an active registration without changing its key. Revocation clears the key.
+
+### QR login
+
+1. The initiating browser or CLI calls `POST /api/v1/auth/qr-login/challenges`. Render only `qr_url`. Keep `poll_token` private to the initiating transaction and out of URLs, logs and QR images.
+2. Poll `GET /api/v1/auth/qr-login/challenges/:id/status` with `X-QR-Poll-Token`. Approval transitions to `consumed` once and returns the authorized `user_id` to that caller. Reuse returns 409. A denied or expired challenge cannot be exchanged.
+3. The endpoint does not issue a console cookie. A session issuer must perform the exchange itself and bind it to the initiating transaction. Never accept a user ID supplied by a client as proof of login.
+
+### Push MFA
+
+The web console composition exposes `companionChallenges.createPushMfaChallenge(userId, summary, location)` for a login transaction that has already verified the first factor. Save the returned challenge ID in that transaction and display `expected_number` only there. A null result indicates throttling or unavailable delivery. Offer independent fallback factors. Complete the factor only when `consumePushMfaChallenge(userId, id)` succeeds for that transaction. Each approval can be consumed once.
+
+### Mobile decision
+
+For a scanned QR URL or an `AUTH_MFA_CHALLENGE` push, fetch `GET /api/v1/companion/auth-challenges/:id` with the mobile grant. Verify the origin and show the requester and expiry. Both flows expire after 90 seconds. For push approval, ask the user to choose from `number_choices`.
+
+POST to the same path with `/approve` or `/deny` appended. Send a fresh `Idempotency-Key` per decision and reuse it on retry. Include `device_id`, `key_id`, `confirmation_method` (`biometric` or `passcode`) and `signature`. Only push approval includes `number_choice`. Denials can include `report_unrecognized`.
+
+Sign the UTF-8 string formed by joining these six values with LF using ES256. Use `dollhouse-auth-v1`, the challenge ID, origin, action (`approve` or `deny`), exact `expires_at` and the selected two-digit string. Use an empty sixth value when no number applies. Encode the raw 64-byte IEEE P1363 signature as unpadded base64url.
+
 ## Gatekeeper approvals
 
 | Request | Result |
