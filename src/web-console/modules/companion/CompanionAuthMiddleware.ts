@@ -23,13 +23,19 @@ const WINDOW_MS = 60_000;
 const REQUESTS_PER_MINUTE = 60;
 
 export async function reserveRequest(windows: CompanionAuthOptions['windows'], userId: string,
-  scope = 'companion:user', limit = REQUESTS_PER_MINUTE): Promise<boolean> {
+  scope = 'companion:user', limit = REQUESTS_PER_MINUTE, hourlyLimit?: number): Promise<boolean> {
   const now = Date.now();
+  // Keep both windows in one atomic store update. A burst rejection must
+  // never use up an hourly slot (or vice versa).
+  const retention = hourlyLimit === undefined ? WINDOW_MS : 60 * WINDOW_MS;
   const quota = await windows.update<number[], boolean>(scope, userId, previous => {
-    const recent = (previous ?? []).filter(time => time > now - WINDOW_MS);
-    if (recent.length >= limit) return { state: recent, result: false };
+    const recent = (previous ?? []).filter(time => time > now - retention);
+    const burst = hourlyLimit === undefined ? recent : recent.filter(time => time > now - WINDOW_MS);
+    if (burst.length >= limit || (hourlyLimit !== undefined && recent.length >= hourlyLimit)) {
+      return { state: recent, result: false };
+    }
     return { state: [...recent, now], result: true };
-  }, { expiresAt: now + 2 * WINDOW_MS });
+  }, { expiresAt: now + 2 * retention });
   return quota.result === true;
 }
 
