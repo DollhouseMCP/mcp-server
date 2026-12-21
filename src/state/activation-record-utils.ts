@@ -1,4 +1,5 @@
 import { normalizeMCPAQLElementType } from '../handlers/mcp-aql/types.js';
+import { SECURITY_LIMITS, VALIDATION_PATTERNS } from '../security/constants.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import type {
   PersistedActivation,
@@ -41,8 +42,17 @@ export function normalizeActivationInput(
   filename?: string,
   identity?: PersistedActivationIdentity,
 ): NormalizedActivationInput | undefined {
+  // Reject controls before trimming or Unicode normalization can turn them into a
+  // different, valid name. SAFE_NAME excludes separators and percent-encoded bytes.
+  // Snapshots use this same check before the console attempts any path lookup.
+  if (typeof name !== 'string' || /[\p{C}\p{Zl}\p{Zp}]/u.test(name)) {
+    return undefined;
+  }
   const normalizedName = normalizeActivationIdentifier(name);
-  if (!normalizedName) return undefined;
+  if (normalizedName.length > SECURITY_LIMITS.MAX_NAME_LENGTH ||
+      normalizedName.includes('..') || !VALIDATION_PATTERNS.SAFE_NAME.test(normalizedName)) {
+    return undefined;
+  }
   const normalizedFilename = typeof filename === 'string'
     ? normalizeActivationIdentifier(filename)
     : undefined;

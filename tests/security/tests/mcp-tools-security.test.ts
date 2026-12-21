@@ -1,5 +1,8 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
+import { homedir, userInfo } from 'node:os';
+import type { FileActivationStateStore } from '../../../src/state/FileActivationStateStore.js';
+import type { PortfolioManager } from '../../../src/portfolio/PortfolioManager.js';
 import { SecurityTestFramework, SecurityTestPerformance } from '../framework/SecurityTestFramework.js';
 import type { DollhouseMCPServer } from '../../../src/index.js';
 import type { DollhouseContainer } from '../../../src/di/Container.js';
@@ -23,8 +26,10 @@ describe('MCP Tools Security Tests', () => {
     // Save original working directory
     originalCwd = process.cwd();
 
-    // Create isolated test environment
-    testDir = path.join(originalCwd, 'tests', 'temp', `security-test-${Date.now()}`);
+    testDir = path.join(homedir(), '.dollhouse', 'portfolio');
+    expect(homedir()).not.toBe(userInfo().homedir);
+    expect(process.env.DOLLHOUSE_PORTFOLIO_DIR).toBe(testDir);
+    expect(process.env.DOLLHOUSE_STATE_DIR).toBe(path.join(homedir(), '.dollhouse', 'state'));
     await fs.mkdir(testDir, { recursive: true });
 
     // Create a test package.json to make it look like a safe test directory
@@ -36,8 +41,6 @@ describe('MCP Tools Security Tests', () => {
     // Change to test directory to avoid BackupManager production check
     process.chdir(testDir);
 
-    // Set environment to use test directory
-    process.env.DOLLHOUSE_PORTFOLIO_DIR = testDir;
     // Disable element filtering so test personas aren't filtered out
     process.env.DISABLE_ELEMENT_FILTERING = 'true';
 
@@ -49,17 +52,12 @@ describe('MCP Tools Security Tests', () => {
   });
   
   afterAll(async () => {
-    // Dispose server to close all handles
-    await disposeIfStarted(server);
-
-    // Restore original working directory
-    process.chdir(originalCwd);
-
-    // Cleanup test directory
-    await fs.rm(testDir, { recursive: true, force: true });
-
-    // Give time for async cleanup to complete
-    await new Promise(resolve => setTimeout(resolve, 100));
+    try {
+      await disposeIfStarted(server);
+    } finally {
+      // The Jest environment removes the fixture home after server disposal.
+      process.chdir(originalCwd);
+    }
   });
   
   beforeEach(async () => {
@@ -146,6 +144,12 @@ describe('MCP Tools Security Tests', () => {
   });
   
   describe('Path Traversal Prevention', () => {
+    test('uses the isolated state and portfolio directories in the server', () => {
+      const store = container.resolve<FileActivationStateStore>('ActivationStore');
+      expect(store['stateDir']).toBe(process.env.DOLLHOUSE_STATE_DIR);
+      expect(container.resolve<PortfolioManager>('PortfolioManager').getBaseDir()).toBe(testDir);
+    });
+
     const pathTraversalPayloads = [
       '../../../etc/passwd',
       String.raw`..\..\..\windows\system32\config\sam`,
@@ -178,6 +182,8 @@ describe('MCP Tools Security Tests', () => {
         const result = await server.activateElement(payload, 'persona');
         expect(result.content[0].text).toContain('❌');
         expect(result.content[0].text).toContain('Invalid persona path');
+        expect(container.resolve<FileActivationStateStore>('ActivationStore').getActivations('persona'))
+          .not.toContainEqual(expect.objectContaining({ name: payload }));
       }
     );
   });

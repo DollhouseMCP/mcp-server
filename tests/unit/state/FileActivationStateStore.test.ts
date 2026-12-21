@@ -314,6 +314,27 @@ describe('FileActivationStateStore', () => {
   // ── recordActivation ────────────────────────────────────────────────
 
   describe('recordActivation()', () => {
+    it('rejects unsafe element names before adding, updating or persisting a record', async () => {
+      const invalidNames = [
+        '..', 'a..b', '../../../etc/passwd', String.raw`..\..\windows\system32`, 'a/b', 'a\\b',
+        '%2e%2E', 'a%2Fb', '%252e%252e', 'a%5Cb', 'C:foo.md', 'bad<name>',
+        'a\0b', 'a\x1bb', 'a\x7fb', 'a\u0085b', '\tname', 'name\n', 'a\rb', 'a\u202eb',
+        'a.\uFFFE.b', 'a'.repeat(101),
+      ];
+      for (const name of invalidNames) store.recordActivation('persona', name, 'stable.md');
+      await Promise.resolve();
+      expect(store.getActivations('persona')).toEqual([]);
+      expect(mockFileOps.writeFile).not.toHaveBeenCalled();
+      expect(mockLogSecurityEvent).not.toHaveBeenCalled();
+
+      store.recordActivation('persona', 'Café Reviewer 2.0', 'stable.md');
+      for (const name of invalidNames) store.recordActivation('persona', name, 'stable.md');
+      await Promise.resolve();
+      expect(mockFileOps.writeFile).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(mockFileOps.writeFile.mock.calls[0][1]).activations.persona)
+        .toEqual([expect.objectContaining({ name: 'Café Reviewer 2.0', filename: 'stable.md' })]);
+    });
+
     it('should add an activation for a valid element type', () => {
       store.recordActivation('skill', 'code-reviewer');
 

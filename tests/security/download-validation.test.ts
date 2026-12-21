@@ -15,8 +15,6 @@
  */
 
 import { jest } from '@jest/globals';
-import * as path from 'path';
-import * as os from 'os';
 import { ElementInstaller } from '../../src/collection/ElementInstaller.js';
 import { GitHubClient } from '../../src/collection/GitHubClient.js';
 import { DollhouseContainer } from '../../src/di/Container.js';
@@ -27,18 +25,9 @@ jest.setTimeout(30000);
 describe('ElementInstaller Security - Download-Then-Validate Vulnerability Fix', () => {
   let installer: InstanceType<typeof ElementInstaller>;
   let mockGitHubClient: jest.Mocked<GitHubClient>;
-  let originalEnv: NodeJS.ProcessEnv;
   let container: InstanceType<typeof DollhouseContainer>;
 
   beforeEach(async () => {
-    // Backup original environment
-    originalEnv = { ...process.env };
-    
-    // Set test environment with temporary directory
-    const tempDir = os.tmpdir();
-    const testPortfolioDir = path.join(tempDir, 'test-portfolio');
-    process.env.DOLLHOUSE_PORTFOLIO_DIR = testPortfolioDir;
-    
     // Create mock GitHub client
     mockGitHubClient = {
       fetchFromGitHub: jest.fn(),
@@ -53,8 +42,6 @@ describe('ElementInstaller Security - Download-Then-Validate Vulnerability Fix',
   });
 
   afterEach(async () => {
-    // Restore original environment
-    Object.assign(process.env, originalEnv);
     // Dispose container and all its services
     await container.dispose();
   });

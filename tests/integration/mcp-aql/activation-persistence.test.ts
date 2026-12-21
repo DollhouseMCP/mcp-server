@@ -133,7 +133,8 @@ describe('Activation Persistence Integration (Issue #598)', () => {
         : type === 'ensemble' ? container.resolve<EnsembleManager>('EnsembleManager')
           : type === 'memory' ? container.resolve<MemoryManager>('MemoryManager')
             : container.resolve<AgentManager>('AgentManager');
-    expect(activationStore.getActivations(type)).toHaveLength(1);
+    // '..' is still accepted live, but must never be saved for replay.
+    expect(activationStore.getActivations(type)).toHaveLength(alias === '..' ? 0 : 1);
     expect(manager['getActivationSet']().size).toBe(1);
     return { handler, manager };
   }
@@ -325,7 +326,7 @@ describe('Activation Persistence Integration (Issue #598)', () => {
     jest.spyOn(consumer as unknown as { getSessionActivationStore(): IActivationStateStore }, 'getSessionActivationStore').mockReturnValue(activationStore);
     for (const name of ['.', '..']) {
       const { handler, manager } = await createActive(type, name);
-      expect(activationStore.getActivations(type).map(record => record.name)).toEqual([name]);
+      expect(activationStore.getActivations(type).map(record => record.name)).toEqual(name === '..' ? [] : [name]);
       const file = path.join(env.testDir, `${type}s`, manager['getElementFilename'](name));
       const original = await fs.readFile(file, 'utf8');
       await fs.writeFile(file, '---\nname: [invalid\n---');
@@ -397,6 +398,40 @@ describe('Activation Persistence Integration (Issue #598)', () => {
     } finally {
       if (oldLimit === undefined) delete process.env[limitKey]; else process.env[limitKey] = oldLimit;
     }
+  });
+
+  it('skips poisoned names on restore and repeated console policy polls without rewriting the snapshot', async () => {
+    const { handler } = await createActive('persona', 'healthy-persona');
+    const stateDir = path.join(env.testDir, 'legacy-state');
+    await fs.mkdir(stateDir);
+    const file = path.join(stateDir, 'activations-legacy.json');
+    const names = ['../../../etc/passwd', 'healthy-persona', '..\\windows\\system32', '%2e%2E%2fetc', 'bad\0name'];
+    const activatedAt = new Date().toISOString();
+    const original = JSON.stringify({
+      version: 1, sessionId: 'legacy', lastUpdated: activatedAt,
+      activations: { persona: names.map(name => ({ name, activatedAt })) },
+    });
+    await fs.writeFile(file, original);
+    const legacy = new FileActivationStateStore(container.resolve('FileOperationsService'), stateDir, 'legacy');
+    const errors = jest.spyOn(logger, 'error');
+    const warnings = jest.spyOn(logger, 'warn');
+    await legacy.initialize();
+    const healthy = [{ name: 'healthy-persona', activatedAt }];
+    expect(legacy.getActivations('persona')).toEqual(healthy);
+    const snapshots = jest.spyOn(activationStore, 'listPersistedActivationStates')
+      .mockImplementation(async session => {
+        const states = await legacy.listPersistedActivationStates(session);
+        expect(states).toMatchObject([{ sessionId: 'legacy', activations: { persona: healthy } }]);
+        return states;
+      });
+    for (const session of [undefined, 'legacy', undefined]) {
+      const report = await handler.getPolicyElementsForReport(session);
+      expect(report).toMatchObject({ complete: true, failures: [] });
+    }
+    expect(snapshots).toHaveBeenCalledTimes(3);
+    expect(errors.mock.calls.map(([message]) => message)).not.toContain('Path access denied');
+    expect(warnings.mock.calls.map(([message]) => message)).not.toContain('Path traversal attempt detected');
+    expect(await fs.readFile(file, 'utf8')).toBe(original);
   });
 
   it('exports only the current session even when another session has persisted policies', async () => {
