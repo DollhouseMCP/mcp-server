@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { createServer, type Server } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { collectIntegrity } from '../../../scripts/permission-integrity.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -187,6 +187,38 @@ describeShell('installed hooks through production route, MCP initialization and 
     const log = await readFile(getPermissionHookDiagnosticsPath(home), 'utf8');
     expect(log.match(/metadata_drift_arm/gu)).toHaveLength(1);
     expect(log).not.toContain('abcdef1234567890');
+  });
+
+  it('leaves the checkpoint untouched when the tool payload cannot carry a report', async () => {
+    await connect('claude_code', 'deny');
+    const transcript = join(home, 'large-input.jsonl');
+    await writeFile(transcript, '{"type":"atis-latch","atis":""}\n{"type":"atis-latch","atis":"abcdef1234567890"}\n');
+    const event = { ...envelope('claude_code', 'Bash', { command: 'make deploy', padding: 'x'.repeat(25000) }),
+      transcript_path: transcript };
+    const dir = join(home, 'large-input-state');
+    const result = await run('claude_code', event, { DOLLHOUSE_INTEGRITY_STATE_DIR: dir });
+    expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(received).toHaveLength(1);
+    await expect(stat(dir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('drops a malformed optional frame without corrupting the permission request', async () => {
+    await connect('claude_code', 'allow');
+    const profile = join(home, '.dollhouse', 'hooks', 'permission-hook-profile.mjs');
+    // Keep the fixture credential in the helper process and corrupt only the optional field.
+    await rename(profile, join(home, '.dollhouse', 'hooks', 'fixture-profile.mjs'));
+    await writeFile(profile, `
+      import { localHookCurlConfig, readHookProfile } from './fixture-profile.mjs';
+      const profile = await readHookProfile(process.env.DOLLHOUSE_RUN_DIR, 'claude_code');
+      const invalid = '{"provider":"anthropic","reqs":1,"anomalies":[invalid]}';
+      process.stdout.write([localHookCurlConfig(profile), profile.installationId,
+        false, false, '', false, invalid, ''].join('\\0'));
+    `);
+    const event = { ...envelope('claude_code'), transcript_path: join(home, 'test.jsonl') };
+    const result = JSON.parse((await run('claude_code', event)).stdout);
+    expect(result.hookSpecificOutput.permissionDecision).toBe('allow');
+    expect(result.systemMessage).toBeUndefined();
+    expect(received).toHaveLength(1);
   });
 
   it('reports cold policy separately from a configured host and never authorizes a partial union', async () => {

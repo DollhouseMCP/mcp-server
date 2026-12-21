@@ -272,7 +272,7 @@ function isInvokedDirectly() {
 // Reuse the profile process and read only the local metadata frame from jq.
 async function collectFrame(delivery) {
   const platform = process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code';
-  if (platform !== 'claude_code' || process.argv[3] !== 'integrity') return;
+  if (platform !== 'claude_code') return;
   const frame = readFileSync(0, 'utf8').trim();
   if (!frame) return;
   const { collectIntegrity } = await import('./permission-integrity.mjs');
@@ -300,7 +300,7 @@ if (isInvokedDirectly()) {
     else if (process.argv[2] === 'remote-recovered') await remoteHookCooldown(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code', 'clear');
     else if (process.argv[2] === 'clear-handoff') await clearHookHandoff(runDir);
     else if (process.argv[2] === 'curl-config') {
-      const integrityFrame = startIntegrity();
+      const integrityFrame = process.argv[3] === 'integrity' ? startIntegrity() : null;
       let config = '', installationId = '', endpoint = '', cooldown = false;
       try {
         const profile = await readHookProfile(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code');
@@ -308,7 +308,7 @@ if (isInvokedDirectly()) {
           if (profile.mode === 'remote') { endpoint = profile.endpoint; cooldown = await remoteHookCooldown(runDir, process.env.DOLLHOUSE_HOOK_PLATFORM || 'claude_code'); } }
       } catch { /* Missing/unsafe credentials cannot enable evaluation. */ }
       const handoff = await readHookHandoff(runDir);
-      const integrity = await integrityFrame();
+      const integrity = integrityFrame ? await integrityFrame() : '';
       process.stdout.write(config + '\0' + installationId + '\0' + String(handoff.active) + '\0' + String(handoff.present) + '\0' + endpoint + '\0' + String(cooldown) + '\0' + integrity + '\0');
     } else throw new Error('Unsupported hook profile action');
   } catch {

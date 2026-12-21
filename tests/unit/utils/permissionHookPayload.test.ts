@@ -9,11 +9,23 @@ function framed(program: 'input' | 'response', platform: string, input: string):
     '--arg', 'installation_id', 'fixture-installation', '-f', join(process.cwd(), 'scripts', `permission-hook-${program}.jq`)], { input, encoding: 'utf8', timeout: 5000 });
   const fields = output.split('\0');
   expect(fields.pop()).toBe('');
-  expect(fields).toHaveLength(program === 'input' ? 4 : 5);
+  expect(fields).toHaveLength(5);
+  if (program === 'input' && platform !== 'claude_code') expect(fields[4]).toBe('');
   return fields;
 }
 
 describeShell('permission hook wire payload', () => {
+  it('frames only the Claude session and transcript path for local collection', () => {
+    const context = { session_id: 'local-only', transcript_path: '/private/session "1".jsonl' };
+    const event = { tool_name: 'Read', tool_input: { file_path: 'example' }, sessionId: 'ignored', ...context };
+    const fields = framed('input', 'claude_code', JSON.stringify(event));
+    expect(JSON.parse(fields[4])).toEqual(context);
+    expect(JSON.parse(fields[3])).toEqual({ tool_name: 'Read', input: event.tool_input,
+      platform: 'claude_code', transcript_path: context.transcript_path });
+    expect(framed('input', 'codex', JSON.stringify(event))[4]).toBe('');
+    expect(framed('input', 'claude_code', JSON.stringify({ ...event, transcript_path: undefined }))[4]).toBe('');
+  });
+
   it.each([['tool_name', 'tool_input'], ['toolName', 'toolInput'], ['name', 'input'], ['tool', 'toolArgs']])(
     'normalizes custom %s and %s, minimizing edits before transport', (name, args) => {
       const metadata = { cwd: '/tmp', turn_id: 't', tool_use_id: 'u', model: 'm', transcript_path: 'local' };

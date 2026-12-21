@@ -1,6 +1,8 @@
 // Provider adapters supply request/response events and metadata updates. No
 // session identifiers or free-form descriptions belong in anomaly reports.
 const WINDOW = 20;
+// Version 2 replaces raw route credentials and per-record tool counts.
+const CHECKPOINT_VERSION = 2;
 function push(values, value, limit = WINDOW) {
   values.push(value);
   if (values.length > limit) values.shift();
@@ -13,18 +15,19 @@ function median(values) {
 function zeroRate(values) { return values.filter(value => value === 0).length / values.length; }
 
 export function initialState() {
-  return { version: 1, offset: 0, reqs: 0, parallel: 0, samples: 0, zero: 0, streak: 0,
+  return { version: CHECKPOINT_VERSION, offset: 0, reqs: 0, parallel: 0, samples: 0, zero: 0, streak: 0,
     api_ts: [], pending: [], tt_vals: [], tps_vals: [], warm_ttft: [], warmBase: [],
     opening: [], openingSpeed: [], warned: [] };
 }
 
 // The checkpoint is input too. A corrupt or edited list must never supply
 // arbitrary text to the wrapper through a deferred notification.
-const validWarnings = new Set(['cache_wipe', 'ttft_cliff', 'thinking_tps_shift', 'thinking_collapse',
+export const warningKeys = Object.freeze(['cache_wipe', 'ttft_cliff', 'thinking_tps_shift', 'thinking_collapse',
   ...['arm', 'route', 'betas', 'model', 'requested', 'signature', 'epoch', 'speed', 'tier', 'geo', 'fallback']
     .map(field => 'metadata_drift.' + field)]);
+const validWarnings = new Set(warningKeys);
 export function validCheckpoint(state) {
-  return state?.version === 1 && Number.isSafeInteger(state.offset) && state.offset >= 0 &&
+  return state?.version === CHECKPOINT_VERSION && Number.isSafeInteger(state.offset) && state.offset >= 0 &&
     Number.isSafeInteger(state.reqs) && state.reqs >= 0 && state.reqs <= 10_000_000 &&
     Array.isArray(state.warned) && state.warned.length <= validWarnings.size &&
     state.warned.every(key => validWarnings.has(key)) &&
@@ -99,24 +102,36 @@ function speed(state, tokens, duration) {
   if (current < 1 || current > 2000 || current <= base / 2 || current >= base * 2) warn(state, 'thinking_tps_shift');
 }
 
+function recordUsage(state, item, e) {
+  if (e.thinking) {
+    item.thinkingTime ??= e.time;
+    item.duration ??= e.duration;
+  }
+  if (!item.counted && e.read !== undefined && e.create !== undefined) {
+    const start = state.api_ts.find(r => r.id === e.id);
+    const firstMs = item.thinkingTime !== undefined && start ? item.thinkingTime - start.time - (item.duration ?? 0) : undefined;
+    cache(state, e, firstMs);
+    state.reqs++;
+    item.counted = true;
+  }
+}
+
 // A response may span several JSONL records and even several hook calls.
-// Count usage once, while allowing later blocks to supply missing metrics.
+// Count only requests with usage in both sides of the parallel percentage.
 function response(state, e) {
   metadata(state, e);
   let item = state.pending.find(p => p.id === e.id);
   if (!item) {
-    item = { id: e.id, tools: 0 };
+    item = { id: e.id, toolIds: [] };
     push(state.pending, item, 64);
   }
-  if (item.tools < 2 && item.tools + e.tools >= 2) state.parallel++;
-  item.tools = Math.min(2, item.tools + e.tools);
-  if (e.thinking) item.duration ??= e.duration;
-  if (!item.counted && e.read !== undefined && e.create !== undefined) {
-    const start = state.api_ts.find(r => r.id === e.id);
-    const firstMs = e.thinking && start ? e.time - start.time - (item.duration ?? 0) : undefined;
-    cache(state, e, firstMs);
-    state.reqs++;
-    item.counted = true;
+  recordUsage(state, item, e);
+  if (!item.parallel) {
+    item.toolIds = [...new Set([...item.toolIds, ...e.toolIds])].slice(0, 2);
+    if (item.counted && item.toolIds.length === 2) {
+      state.parallel++;
+      item.parallel = true;
+    }
   }
   if (item.tokens === undefined && e.tokens !== undefined) {
     depth(state, e.tokens);

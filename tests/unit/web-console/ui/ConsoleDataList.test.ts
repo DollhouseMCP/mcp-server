@@ -232,6 +232,8 @@ describe('ConsoleDataList', () => {
 
   it('renders model alerts as text separately from approval chain verification', async () => {
     await mount('approvals');
+    expect(find('td[data-field=model_integrity]').textContent).toBe('—');
+    expect(dom.window.document.querySelector('.audit-chip--model')).toBeNull();
     const record = { ...first, model_integrity: { provider: 'anthropic', reqs: 17, anomalies: ['cache_wipe', '<img>'] } };
     get.mockResolvedValueOnce(page([record]));
     click('Refresh');

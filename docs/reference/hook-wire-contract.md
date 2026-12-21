@@ -109,7 +109,7 @@ An invalid report within the normal request body limit is ignored. Reports are c
 
 ### Collection and flush timing
 
-The local collector uses the host session ID to derive a private checkpoint filename. It never forwards that ID, transcript content, signatures, experiment arms or request identifiers in the report. Existing wrapper metadata and policy input follow the separate rules above. Only the local audit command shows a masked arm. Checkpoints use a 0700 directory and atomic 0600 files under `~/.dollhouse/state/model-integrity/` or `DOLLHOUSE_INTEGRITY_STATE_DIR`.
+The live file-checkpoint collector requires POSIX ownership and permission checks. It uses the host session ID to derive a private checkpoint filename. It never forwards that ID, transcript content, signatures, experiment arms or request identifiers in the report. Existing wrapper metadata and policy input follow the separate rules above. Only the local audit command shows a masked arm. Checkpoints use a 0700 directory and atomic 0600 files under `~/.dollhouse/state/model-integrity/` or `DOLLHOUSE_INTEGRITY_STATE_DIR`. Route credentials and tool block IDs are hashed before storage. Offline audits and report validation also work on Windows.
 
 In a read-only sample of 24 local Claude Code transcripts and the hook diagnostic log, 64 tool blocks with usage had a single same-tool diagnostic within two seconds. The usage timestamp preceded the diagnostic in 59 matches and followed it in 5. Diagnostics are recorded at completion and have no shared request ID. This shows current-turn timestamps are common, but cannot establish when the bytes became readable at hook entry. Do not assume a guaranteed flush order.
 

@@ -14,14 +14,14 @@ const fields = {
   params: { model: true, betas: [true], output_config: { effort: true } },
   thinkingDurationMs: true, diagnostics: usage.diagnostics,
   message: { model: true, id: true, usage, thinkingDurationMs: true, diagnostics: usage.diagnostics,
-    content: [{ type: true, signature: 'header' }] },
+    content: [{ type: true, id: true, signature: 'header' }] },
 };
 
 function stringEnd(bytes, start) {
   let end = start;
   for (;;) {
     end = bytes.indexOf(34, end + 1);
-    if (end < 0) throw new SyntaxError();
+    if (end < 0) throw new SyntaxError('Unterminated JSON string');
     let i = end;
     while (bytes[i - 1] === 92) i--;
     if ((end - i) % 2 === 0) return end + 1;
@@ -48,20 +48,21 @@ function project(bytes) {
       return undefined;
     }
     while (bytes[pos] > 32 && ![44, 93, 125].includes(bytes[pos])) pos++;
-    if (pos === start) throw new SyntaxError();
+    if (pos === start) throw new SyntaxError('Missing JSON value');
     return schema === true && pos - start <= 24 ? JSON.parse(bytes.toString('ascii', start, pos)) : undefined;
   }
   function value(schema, depth) {
-    if (depth > 48) throw new SyntaxError();
+    if (depth > 48) throw new SyntaxError('JSON nesting limit exceeded');
     const ch = peek();
     if (ch !== 123 && ch !== 91) return scalar(schema);
     pos++;
     const array = ch === 91;
     const select = schema && typeof schema === 'object' && Array.isArray(schema) === array;
-    const out = select ? (array ? [] : Object.create(null)) : undefined;
+    let out;
+    if (select) out = array ? [] : Object.create(null);
     const end = array ? 93 : 125;
     if (peek() !== end) children(array, select && schema, out, depth);
-    if (bytes[pos++] !== end) throw new SyntaxError();
+    if (bytes[pos++] !== end) throw new SyntaxError('Missing closing JSON delimiter');
     return out;
   }
   function children(array, schema, out, depth) {
@@ -76,51 +77,60 @@ function project(bytes) {
     }
   }
   function member(schema, out, depth) {
-    if (peek() !== 34) throw new SyntaxError();
+    if (peek() !== 34) throw new SyntaxError('Expected a quoted JSON key');
     let key;
     if (schema) key = quoted(40);
     else pos = stringEnd(bytes, pos);
-    if (peek() !== 58) throw new SyntaxError();
+    if (peek() !== 58) throw new SyntaxError('Missing colon after JSON key');
     pos++;
     const include = schema && Object.hasOwn(schema, key);
     const item = value(include && schema[key], depth + 1);
     if (include && item !== undefined) out[key] = item;
   }
   const result = value(fields, 0);
-  if (peek() !== undefined) throw new SyntaxError();
+  if (peek() !== undefined) throw new SyntaxError('Trailing data after JSON value');
   return result;
 }
 
-// Claude currently wraps the header in envelope field 2, then field 1.
-// Only follow those two lengths. Never examine the encrypted payload.
 function varint(cursor) {
   let n = 0;
   for (let shift = 0; shift <= 49; shift += 7) {
     const b = cursor.bytes[cursor.pos++];
-    if (b === undefined) throw new RangeError();
+    if (b === undefined) throw new RangeError('Truncated protobuf varint');
     n += (b & 127) * 2 ** shift;
     if (b < 128 && Number.isSafeInteger(n)) return n;
   }
-  throw new RangeError();
+  throw new RangeError('Protobuf varint exceeds safe integer range');
+}
+
+function readHeaderField(cursor, result) {
+  const tag = varint(cursor), field = Math.floor(tag / 8);
+  if (!field) throw new RangeError('Invalid protobuf field number');
+  switch (tag % 8) {
+    case 0: {
+      const n = varint(cursor);
+      if ([1, 3, 7, 8].includes(field)) result[field] = n;
+      break;
+    }
+    case 1: cursor.pos += 8; break;
+    case 2: {
+      const size = varint(cursor), start = cursor.pos;
+      if (size > cursor.bytes.length - start) throw new RangeError('Truncated protobuf field');
+      cursor.pos += size;
+      if (field === 8) {
+        result[8] = cursor.bytes.subarray(start, cursor.pos).equals(Buffer.from('thinking')) ? 'thinking' : 'other';
+      }
+      break;
+    }
+    case 5: cursor.pos += 4; break;
+    default: throw new RangeError('Unsupported protobuf wire type');
+  }
 }
 
 function headerFields(bytes) {
   const cursor = { bytes, pos: 0 };
   const result = {};
-  while (cursor.pos < bytes.length) {
-    const tag = varint(cursor), field = Math.floor(tag / 8), wire = tag % 8;
-    if (!field) throw new RangeError();
-    if (wire === 0) {
-      const n = varint(cursor);
-      if ([1, 3, 7, 8].includes(field)) result[field] = n;
-    } else if (wire === 2) {
-      const size = varint(cursor), start = cursor.pos;
-      if (size > bytes.length - start) throw new RangeError();
-      if (field === 8) result[8] = bytes.subarray(start, start + size).equals(Buffer.from('thinking')) ? 'thinking' : 'other';
-      cursor.pos += size;
-    } else if (wire === 1 || wire === 5) cursor.pos += wire === 1 ? 8 : 4;
-    else throw new RangeError();
-  }
+  while (cursor.pos < bytes.length) readHeaderField(cursor, result);
   if (cursor.pos !== bytes.length || result[1] === undefined) return undefined;
   return { epoch: result[1], field3: result[3], field7: result[7], kind: result[8] };
 }
@@ -129,9 +139,13 @@ export function signatureHeader(prefix) {
   try {
     const bytes = Buffer.from(prefix.slice(0, 160), 'base64');
     const c = { bytes, pos: 0 };
-    if (varint(c) === 8) varint(c);
-    else c.pos = 0;
-    if (varint(c) !== 18) return headerFields(bytes);
+    // A bare header starts with the epoch (tag 8). Once we see envelope
+    // field 2 (tag 18), follow only its field 1, never fall back on bad lengths.
+    const tag = varint(c);
+    if (tag === 8) {
+      varint(c);
+      if (c.pos === bytes.length || varint(c) !== 18) return headerFields(bytes);
+    } else if (tag !== 18) return undefined;
     const outer = varint(c);
     const start = c.pos;
     if (varint(c) !== 10) return undefined;
@@ -150,6 +164,18 @@ function arm(value) {
   return undefined;
 }
 
+// Only two distinct IDs are needed to establish parallelism. Keep raw tool
+// identifiers out of both events and checkpoints.
+function toolIds(blocks) {
+  const ids = new Set();
+  for (const block of blocks) {
+    if (block.type !== 'tool_use' || typeof block.id !== 'string' || !block.id) continue;
+    ids.add(hash(block.id));
+    if (ids.size === 2) break;
+  }
+  return [...ids];
+}
+
 function assistant(row, time) {
   const msg = row.message;
   if (!token(msg?.model)) return undefined;
@@ -162,7 +188,7 @@ function assistant(row, time) {
   return {
     type: 'response', id: hash(key), time, model: msg.model, requested: token(row.requestedModel),
     effort: effort(row.effort), signature: thinking?.signature, thinking: Boolean(thinking),
-    tools: blocks.filter(block => block.type === 'tool_use').length,
+    toolIds: toolIds(blocks),
     duration: metric(msg.thinkingDurationMs ?? row.thinkingDurationMs),
     tokens: metric(u?.output_tokens_details?.thinking_tokens),
     read: metric(u?.cache_read_input_tokens), create: metric(u?.cache_creation_input_tokens),
@@ -178,7 +204,10 @@ export function claudeEvent(line) {
   const time = Date.parse(row.timestamp);
   switch (row.type) {
     case 'atis-latch': return { type: 'arm', arm: arm(row.atis) };
-    case 'api-request-route': return { type: 'route', route: [row.route, row.provider, row.credential].map(token).join('/') };
+    case 'api-request-route': {
+      const credential = token(row.credential);
+      return { type: 'route', route: [token(row.route), token(row.provider), credential && hash(credential)].join('/') };
+    }
     case 'api-request': {
       if (typeof row.id !== 'string' || !Number.isFinite(time)) return undefined;
       const betas = row.params?.betas;

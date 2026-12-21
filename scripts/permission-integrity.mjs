@@ -61,6 +61,7 @@ async function scan(file, size, state, live) {
   return start;
 }
 
+// Live checkpoints require POSIX ownership and modes. Offline audits do not.
 function privateMode(info, mode) {
   return info.uid === process.getuid?.() && (info.mode & 0o7777) === mode;
 }
@@ -70,7 +71,9 @@ async function load(path) {
   try {
     file = await open(path, READ_FLAGS);
     const info = await file.stat();
-    if (!info.isFile() || info.nlink !== 1 || !privateMode(info, 0o600) || info.size > CHUNK) throw new Error();
+    if (!info.isFile() || info.nlink !== 1 || !privateMode(info, 0o600) || info.size > CHUNK) {
+      throw new Error('Unsafe or oversized integrity checkpoint');
+    }
     const state = JSON.parse(await file.readFile('utf8'));
     if (validCheckpoint(state)) return state;
   } catch (error) {
@@ -143,6 +146,7 @@ async function checkpoint(dir, id, file, info, deliver) {
 }
 
 export async function collectIntegrity(platform, context, stateDir, deliver) {
+  if (!process.getuid) return null;
   try {
     const id = context?.session_id;
     if (platform !== 'claude_code' || typeof id !== 'string' || !id.length || id.length > 256) return null;

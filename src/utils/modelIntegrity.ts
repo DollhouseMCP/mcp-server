@@ -1,4 +1,4 @@
-const anomalyKeys = [
+export const anomalyKeys = [
   'cache_wipe', 'ttft_cliff', 'thinking_collapse', 'thinking_tps_shift',
   'metadata_drift.model', 'metadata_drift.requested', 'metadata_drift.arm', 'metadata_drift.route',
   'metadata_drift.betas', 'metadata_drift.epoch', 'metadata_drift.signature', 'metadata_drift.speed',
